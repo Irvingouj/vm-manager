@@ -39,7 +39,7 @@ The program decides everything it decided before, in the same place: the Gateway
 
 ## What it changes in earlier decisions
 
-- ADR 0002, "The host process holds the credentials of every registered Resource and can reach Postgres, so a V8 escape exposes them": no longer. Code that escapes V8 is in a process with no credential; what it can do is ask operations as the Users whose requests are in flight in that process, of that one Application. "Splitting the credential-holding broker into its own process is roadmap work" is done by this.
+- ADR 0002, "The host process holds the credentials of every registered Resource and can reach Postgres, so a V8 escape exposes them": the process that runs the code no longer holds them. Code that escapes V8 is in a process with no credential and no connection; through the channels it can only ask operations as the Users whose requests are in flight in that process, of that one Application. "Splitting the credential-holding broker into its own process is roadmap work" is done by this. What is not done: that process still runs with the program's rights in the operating system, so escaped code can ask the system for what those rights reach (the Storage directory, another process of the same user). Confining the engine process is the step that closes it ("Consequences").
 - ADR 0002, "A context serves one request at a time, so the host keeps a pool of contexts": each request has an isolate of its own, made for it and dropped after it, now inside its Application's engine process.
 - ADR 0015, "It contains the host that runs Applications": the program still contains it, and runs it as children of itself.
 - `blackbox/CONTRACT.md`, "A failure the code cannot catch", promised that requests in flight on the same Application are answered normally whatever one of them does. For a fault of the engine that is no longer promised: they are lost with it. For a stack overflow and for a request ended at a limit it still is.
@@ -56,7 +56,7 @@ The program decides everything it decided before, in the same place: the Gateway
 
 - An Application's first request after 2 idle minutes pays for a process start. Each request and each operation pays for a crossing. Both are measured below.
 - The engine threads are per Application now (as many as the program had in all), so one Application's busy code no longer takes engine threads from another's.
-- The engine process needs nothing of the system but its two channels, memory and CPU. Taking the rest away from it (system calls, the network, the file system) is roadmap work this makes possible; nothing here does it.
+- The engine process needs nothing of the system but its two channels, memory and CPU. Taking the rest away from it (system calls, the network, the file system, the sight of other processes) is roadmap work this makes possible; nothing here does it, and until it is done ADR 0002's container (a read-only root, the network limited to the ingress port and Postgres) remains what bounds code that escapes V8.
 - Within one Application, a V8 escape still reaches the requests of other Users in flight in that process. A process for each request would close that.
 - The vendored runtime gains one patch (a host-fed stream says when it is first read), listed in `vendor/VENDORED.md`.
 
