@@ -1,31 +1,9 @@
+use crate::v8_helpers::throw_dom_exception;
 use ring::rand;
 use v8;
 
 /// Largest buffer `crypto.getRandomValues` will fill, per the Web Crypto spec.
 const RANDOM_VALUES_QUOTA: usize = 65536;
-
-/// Falls back to a plain `Error` when the context has no `DOMException`.
-fn throw_dom_exception(scope: &mut v8::PinScope, name: &str, message: &str) {
-    let message = v8::String::new(scope, message).unwrap();
-    let global = scope.get_current_context().global(scope);
-    let key = v8::String::new(scope, "DOMException").unwrap();
-
-    let ctor = global
-        .get(scope, key.into())
-        .and_then(|value| v8::Local::<v8::Function>::try_from(value).ok());
-
-    let exception = match ctor {
-        Some(ctor) => {
-            let name = v8::String::new(scope, name).unwrap();
-            ctor.new_instance(scope, &[message.into(), name.into()])
-                .map(|e| e.into())
-                .unwrap_or_else(|| v8::Exception::error(scope, message))
-        }
-        None => v8::Exception::error(scope, message),
-    };
-
-    scope.throw_exception(exception);
-}
 
 /// The views the spec allows; float views and DataView are deliberately absent.
 fn is_integer_view(value: v8::Local<v8::Value>) -> bool {

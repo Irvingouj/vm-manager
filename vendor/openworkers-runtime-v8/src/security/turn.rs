@@ -13,8 +13,29 @@
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::cell::RefCell;
 
 use super::CpuEnforcer;
+
+thread_local! {
+    /// The CPU limit of the turn this thread runs, if it has an enforcer. A
+    /// native that runs asks it: V8's own termination is only seen at a
+    /// JavaScript boundary, so a native cannot be cut any other way
+    /// (vendor/VENDORED.md, patch 39).
+    static TURN_LIMIT: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+
+/// Whether the CPU limit of the turn this thread runs has fired. A turn
+/// without an enforcer holds a flag that is never set, so a native never reads
+/// an earlier turn's (vendor/VENDORED.md, patch 39).
+pub fn turn_limit_reached() -> bool {
+    TURN_LIMIT.with(|limit| {
+        limit
+            .borrow()
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::SeqCst))
+    })
+}
 
 pub struct Turn {
     handle: v8::IsolateHandle,
@@ -83,6 +104,10 @@ impl<'a> TurnGuard<'a> {
             cpu.begin_turn();
         }
 
+        // The one place every turn goes through: the turn's own limit, or a
+        // flag that is never set when the turn has no enforcer.
+        TURN_LIMIT.with(|limit| *limit.borrow_mut() = cpu.map(CpuEnforcer::limit_flag));
+
         Self {
             turn,
             cpu,
@@ -100,6 +125,10 @@ impl Drop for TurnGuard<'_> {
         if self.turn.end() {
             self.memory_hit.store(true, Ordering::SeqCst);
         }
+
+        // No earlier turn's limit survives into whatever this thread does
+        // next (vendor/VENDORED.md, patch 39).
+        TURN_LIMIT.with(|limit| *limit.borrow_mut() = None);
     }
 }
 

@@ -13,32 +13,29 @@ pub(super) fn setup_hmac(scope: &mut v8::PinScope, subtle_obj: v8::Local<v8::Obj
                 return;
             }
 
-            let algo = if let Some(algo_str) = args.get(0).to_string(scope) {
-                algo_str.to_rust_string_lossy(scope)
-            } else {
-                retval.set(v8::undefined(scope).into());
-                return;
+            // A name: a string of at most 1 KiB; a view here is refused,
+            // never turned into a string of its numbers.
+            let algo = match crate::v8_helpers::name_arg(scope, &args, 0) {
+                Some(name) => name,
+                None => return,
             };
 
-            let key_data =
-                if let Ok(uint8_array) = v8::Local::<v8::Uint8Array>::try_from(args.get(1)) {
-                    let len = uint8_array.byte_length();
-                    let mut bytes = vec![0u8; len];
-                    uint8_array.copy_contents(&mut bytes);
-                    bytes
-                } else {
+            let key_data = match crate::v8_helpers::uint8_array_bytes(scope, args.get(1)) {
+                Ok(bytes) => bytes,
+                Err(crate::v8_helpers::CopyRefusal::NotBytes(_)) => {
                     retval.set(v8::undefined(scope).into());
                     return;
-                };
+                }
+                Err(crate::v8_helpers::CopyRefusal::Threw) => return,
+            };
 
-            let data = if let Ok(uint8_array) = v8::Local::<v8::Uint8Array>::try_from(args.get(2)) {
-                let len = uint8_array.byte_length();
-                let mut bytes = vec![0u8; len];
-                uint8_array.copy_contents(&mut bytes);
-                bytes
-            } else {
-                retval.set(v8::undefined(scope).into());
-                return;
+            let data = match crate::v8_helpers::uint8_array_bytes(scope, args.get(2)) {
+                Ok(bytes) => bytes,
+                Err(crate::v8_helpers::CopyRefusal::NotBytes(_)) => {
+                    retval.set(v8::undefined(scope).into());
+                    return;
+                }
+                Err(crate::v8_helpers::CopyRefusal::Threw) => return,
             };
 
             let algorithm = match algo.to_uppercase().as_str() {
@@ -56,8 +53,11 @@ pub(super) fn setup_hmac(scope: &mut v8::PinScope, subtle_obj: v8::Local<v8::Obj
             let tag = hmac::sign(&key, &data);
             let result_bytes = tag.as_ref();
 
-            let array_buffer =
-                crate::v8_helpers::create_array_buffer_from_vec(scope, result_bytes.to_vec());
+            let Some(array_buffer) =
+                crate::v8_helpers::array_buffer_or_range_error(scope, result_bytes.to_vec())
+            else {
+                return;
+            };
 
             retval.set(array_buffer.into());
         },
@@ -78,43 +78,38 @@ pub(super) fn setup_hmac(scope: &mut v8::PinScope, subtle_obj: v8::Local<v8::Obj
                 return;
             }
 
-            let algo = if let Some(algo_str) = args.get(0).to_string(scope) {
-                algo_str.to_rust_string_lossy(scope)
-            } else {
-                retval.set(v8::Boolean::new(scope, false).into());
-                return;
+            // A name: a string of at most 1 KiB; a view here is refused,
+            // never turned into a string of its numbers.
+            let algo = match crate::v8_helpers::name_arg(scope, &args, 0) {
+                Some(name) => name,
+                None => return,
             };
 
-            let key_data =
-                if let Ok(uint8_array) = v8::Local::<v8::Uint8Array>::try_from(args.get(1)) {
-                    let len = uint8_array.byte_length();
-                    let mut bytes = vec![0u8; len];
-                    uint8_array.copy_contents(&mut bytes);
-                    bytes
-                } else {
+            let key_data = match crate::v8_helpers::uint8_array_bytes(scope, args.get(1)) {
+                Ok(bytes) => bytes,
+                Err(crate::v8_helpers::CopyRefusal::NotBytes(_)) => {
                     retval.set(v8::Boolean::new(scope, false).into());
                     return;
-                };
+                }
+                Err(crate::v8_helpers::CopyRefusal::Threw) => return,
+            };
 
-            let signature =
-                if let Ok(uint8_array) = v8::Local::<v8::Uint8Array>::try_from(args.get(2)) {
-                    let len = uint8_array.byte_length();
-                    let mut bytes = vec![0u8; len];
-                    uint8_array.copy_contents(&mut bytes);
-                    bytes
-                } else {
+            let signature = match crate::v8_helpers::uint8_array_bytes(scope, args.get(2)) {
+                Ok(bytes) => bytes,
+                Err(crate::v8_helpers::CopyRefusal::NotBytes(_)) => {
                     retval.set(v8::Boolean::new(scope, false).into());
                     return;
-                };
+                }
+                Err(crate::v8_helpers::CopyRefusal::Threw) => return,
+            };
 
-            let data = if let Ok(uint8_array) = v8::Local::<v8::Uint8Array>::try_from(args.get(3)) {
-                let len = uint8_array.byte_length();
-                let mut bytes = vec![0u8; len];
-                uint8_array.copy_contents(&mut bytes);
-                bytes
-            } else {
-                retval.set(v8::Boolean::new(scope, false).into());
-                return;
+            let data = match crate::v8_helpers::uint8_array_bytes(scope, args.get(3)) {
+                Ok(bytes) => bytes,
+                Err(crate::v8_helpers::CopyRefusal::NotBytes(_)) => {
+                    retval.set(v8::Boolean::new(scope, false).into());
+                    return;
+                }
+                Err(crate::v8_helpers::CopyRefusal::Threw) => return,
             };
 
             let algorithm = match algo.to_uppercase().as_str() {
@@ -141,6 +136,13 @@ pub(super) fn setup_hmac(scope: &mut v8::PinScope, subtle_obj: v8::Local<v8::Obj
 
     // JS wrappers for sign/verify with key management
     let code = r#"
+        // The helper, taken when this script loads (setup, before any
+        // Application code): the code can replace the global, and the name it
+        // reads must still be read without running a conversion of the code's
+        // (vendor/VENDORED.md, patch 35).
+        const __hmacAlgoName = globalThis.__algorithmName;
+        const __hmacHashName = globalThis.__hashName;
+
         // Simple key storage (per-isolate)
         const __cryptoKeys = new Map();
         let __nextKeyId = 1;
@@ -153,10 +155,18 @@ pub(super) fn setup_hmac(scope: &mut v8::PinScope, subtle_obj: v8::Local<v8::Obj
                         return;
                     }
 
-                    const algoName = typeof algorithm === 'string' ? algorithm : algorithm.name;
-                    const hashName = typeof algorithm === 'object' && algorithm.hash
-                        ? (typeof algorithm.hash === 'string' ? algorithm.hash : algorithm.hash.name)
-                        : 'SHA-256';
+                    // The algorithm's name is a name: a string of at most
+                    // 1 KiB, never a view's numbers (vendor/VENDORED.md,
+                    // patch 35).
+                    const algoName = __hmacAlgoName(algorithm);
+                    if (typeof algoName !== 'string') {
+                        reject(new TypeError('importKey: the algorithm is not a name'));
+                        return;
+                    }
+                    // The hash is read once; a String object's own value is a
+                    // name too.
+                    const hash = typeof algorithm === 'object' ? algorithm.hash : undefined;
+                    const hashName = __hmacHashName(hash, 'SHA-256');
 
                     if (algoName !== 'HMAC') {
                         reject(new Error('Only HMAC algorithm is supported'));
@@ -164,10 +174,10 @@ pub(super) fn setup_hmac(scope: &mut v8::PinScope, subtle_obj: v8::Local<v8::Obj
                     }
 
                     let keyBytes;
-                    if (keyData instanceof ArrayBuffer) {
-                        keyBytes = new Uint8Array(keyData);
-                    } else if (keyData instanceof Uint8Array) {
-                        keyBytes = keyData;
+                    if (keyData instanceof ArrayBuffer || ArrayBuffer.isView(keyData)) {
+                        // Web Crypto takes a copy of the key; the copy is
+                        // bounded (vendor/VENDORED.md, patch 25).
+                        keyBytes = new Uint8Array(crypto.subtle.__nativeCopyBytes(keyData));
                     } else {
                         reject(new Error('Key data must be ArrayBuffer or Uint8Array'));
                         return;
@@ -192,7 +202,7 @@ pub(super) fn setup_hmac(scope: &mut v8::PinScope, subtle_obj: v8::Local<v8::Obj
         crypto.subtle.sign = function(algorithm, key, data) {
             return new Promise((resolve, reject) => {
                 try {
-                    const algoName = typeof algorithm === 'string' ? algorithm : algorithm.name;
+                    const algoName = __hmacAlgoName(algorithm);
 
                     if (algoName !== 'HMAC') {
                         reject(new Error('Only HMAC algorithm is supported'));
@@ -231,7 +241,7 @@ pub(super) fn setup_hmac(scope: &mut v8::PinScope, subtle_obj: v8::Local<v8::Obj
         crypto.subtle.verify = function(algorithm, key, signature, data) {
             return new Promise((resolve, reject) => {
                 try {
-                    const algoName = typeof algorithm === 'string' ? algorithm : algorithm.name;
+                    const algoName = __hmacAlgoName(algorithm);
 
                     if (algoName !== 'HMAC') {
                         reject(new Error('Only HMAC algorithm is supported'));

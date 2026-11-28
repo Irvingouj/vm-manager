@@ -3,6 +3,7 @@
 
 use crate::execution_context::ExecutionContext;
 use crate::locker_managed_isolate::LockerManagedIsolate;
+use crate::Natives;
 use openworkers_core::{
     Event, OperationsHandle, RuntimeLimits, Script, TerminationReason, WorkerCode,
 };
@@ -97,10 +98,44 @@ impl Worker {
     /// Create a new worker with an OperationsHandler
     ///
     /// All operations (fetch, log, etc.) go through the runner's OperationsHandler.
+    /// The context gets the natives the embedding serves (see [`Natives`]);
+    /// an embedder that serves every operation kind asks for
+    /// [`Worker::new_with_all_natives`] by name.
     pub async fn new_with_ops(
         script: Script,
         limits: Option<RuntimeLimits>,
         ops: OperationsHandle,
+    ) -> Result<Self, TerminationReason> {
+        Self::new_with_natives(script, limits, ops, Natives::Served).await
+    }
+
+    /// The same as [`Worker::new_with_ops`], named for what it does: the
+    /// runtime's natives for the kinds of operation the embedding does not
+    /// serve are never put into the context (see [`Natives::Served`]).
+    pub async fn new_with_served_natives(
+        script: Script,
+        limits: Option<RuntimeLimits>,
+        ops: OperationsHandle,
+    ) -> Result<Self, TerminationReason> {
+        Self::new_with_natives(script, limits, ops, Natives::Served).await
+    }
+
+    /// A worker with every native the runtime has, asked for by name: for a
+    /// host that serves the KV, storage, database, D1, worker, Durable Object
+    /// and WebSocket operations too (see [`Natives::All`]).
+    pub async fn new_with_all_natives(
+        script: Script,
+        limits: Option<RuntimeLimits>,
+        ops: OperationsHandle,
+    ) -> Result<Self, TerminationReason> {
+        Self::new_with_natives(script, limits, ops, Natives::All).await
+    }
+
+    async fn new_with_natives(
+        script: Script,
+        limits: Option<RuntimeLimits>,
+        ops: OperationsHandle,
+        natives: Natives,
     ) -> Result<Self, TerminationReason> {
         let limits = limits.unwrap_or_default();
         let isolate = Arc::new(LockerManagedIsolate::new(limits.clone()));
@@ -116,6 +151,7 @@ impl Worker {
                 limits,
                 script,
                 ops,
+                natives,
             )?
         };
 

@@ -20,7 +20,7 @@ use v8;
 
 use super::super::scheduler::SchedulerMessage;
 use super::fetch::resolve_reject;
-use crate::v8_helpers::throw_type_error;
+use crate::v8_helpers::{throw_argument, throw_type_error};
 
 /// The socket id an op was given, or a TypeError thrown in its place.
 fn socket_id(scope: &mut v8::PinScope, value: v8::Local<v8::Value>) -> Option<u64> {
@@ -109,10 +109,11 @@ pub fn setup_websocket(
             } else {
                 match serde_v8::from_v8_any::<HashMap<String, String>>(scope, headers) {
                     Ok(headers) => headers,
-                    Err(e) => {
-                        let message =
-                            format!("WebSocket: the headers are not a name/value object: {e}");
-                        return throw_type_error(scope, &message);
+                    Err(error) => {
+                        let message = format!(
+                            "WebSocket: the headers are not a name/value object: {error}"
+                        );
+                        return throw_argument(scope, &error, &message);
                     }
                 }
             };

@@ -143,3 +143,17 @@ strip = "debuginfo"
 
 [patch."https://github.com/openworkers/openworkers-runtime-v8"]
 openworkers-runtime-v8 = { path = "vendor/openworkers-runtime-v8" }
+
+# The runtime's argument reader (serde_v8) and the macro that generates the
+# natives' argument reading (glue_v8), patched so that a value the guest's own
+# code throws while it is read is an error, not a panic, and leaves the throw
+# as the answer (vendor/VENDORED.md, patches 18 and 19).
+[patch.crates-io]
+openworkers-serde-v8 = { path = "vendor/openworkers-serde-v8" }
+openworkers-glue-v8 = { path = "vendor/openworkers-glue-v8" }
+
+# The shared web surface, patched so that a compression stream whose codec
+# refuses a chunk (its bound) fails its readable side too (vendor/VENDORED.md,
+# patch 21).
+[patch."https://github.com/openworkers/openworkers-wintertc"]
+openworkers-wintertc = { path = "vendor/openworkers-wintertc" }

@@ -23,9 +23,9 @@ mod timeout_guard;
 mod turn;
 
 #[cfg(not(feature = "sandbox"))]
-pub use array_buffer_allocator::CustomAllocator;
+pub use array_buffer_allocator::{BufferBudget, CustomAllocator};
 pub use cpu_enforcer::CpuEnforcer;
 pub use cpu_timer::{CpuTimer, get_thread_cpu_time};
 pub use heap_limit::{HeapLimitState, install_heap_limit_callback};
 pub use timeout_guard::TimeoutGuard;
-pub use turn::{Turn, TurnGuard, next_request_id};
+pub use turn::{Turn, TurnGuard, next_request_id, turn_limit_reached};

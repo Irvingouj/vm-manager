@@ -471,7 +471,7 @@ impl Engine {
         let ops: OperationsHandle = Arc::clone(host) as OperationsHandle;
         // The context is made, and the script's top level runs, with no
         // request in flight.
-        let mut worker = match Worker::new_with_ops(script, Some(limits), ops).await {
+        let mut worker = match Worker::new_with_served_natives(script, Some(limits), ops).await {
             Ok(worker) => worker,
             Err(reason) => {
                 host.uncaught(&describe(&reason));

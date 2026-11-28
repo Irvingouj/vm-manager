@@ -132,7 +132,10 @@ pub fn run_to_exit(mut command: Command, timeout: Duration) -> Result<Finished, 
         .map_err(|e| format!("cannot start {command:?}: {e}"))?;
     let stdout = child.stdout.take().map(drain);
     let stderr = child.stderr.take().map(drain);
+    // The rig's memory cap, for as long as the program runs.
+    let watch = crate::memory_cap::Watch::start(child.id());
     let status = wait_with_timeout(&mut child, timeout);
+    drop(watch);
     let collect = |reader: Option<thread::JoinHandle<String>>| {
         reader
             .map(|r| r.join().unwrap_or_default())

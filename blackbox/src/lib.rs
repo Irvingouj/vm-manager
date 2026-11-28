@@ -63,6 +63,11 @@
 //!   they printed, the local Postgres seen from outside, a mirror that hands
 //!   over Postgres's archive, and a project whose handler does what each
 //!   path says;
+//! - [`natives`] is what the tests of "No argument and no native of the
+//!   runtime lets an Application stop the program" share: the program with
+//!   a hostile Application that calls every function it can reach, the
+//!   walk of the battery of arguments over programs of its own, and what
+//!   ended a request or the program;
 //! - [`oidc`] is the harness's own identity provider, [`browser`] a small
 //!   browser with a cookie jar that follows redirects a step at a time, and
 //!   [`sessions`] what the tests of sign-in and sessions share;
@@ -188,6 +193,8 @@ pub mod log;
 pub mod logs;
 pub mod look;
 pub mod lost_answer;
+pub mod memory_cap;
+pub mod natives;
 pub mod oidc;
 pub mod out_of_reach;
 pub mod outbound;

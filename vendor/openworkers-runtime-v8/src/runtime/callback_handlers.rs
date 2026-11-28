@@ -75,25 +75,37 @@ pub fn populate_upgrade_meta(
 /// Populate result object for StreamChunk callback.
 ///
 /// Sets: { done: boolean, value?: Uint8Array, error?: string }
+///
+/// A chunk the request's buffers cannot hold is the *stream's* failure: the
+/// result carries the error chunk the guest's stream already understands, so
+/// its read rejects, rather than a chunk that quietly had no value
+/// (blackbox/CONTRACT.md, "Bounds decided before the allocation": "A chunk the
+/// host cannot hand over ... fails the stream it belongs to").
 pub fn populate_stream_chunk_result(
     scope: &mut v8::PinScope,
     result_obj: v8::Local<v8::Object>,
     chunk: stream_manager::StreamChunk,
-) {
+) -> Result<(), String> {
     match chunk {
         stream_manager::StreamChunk::Data(bytes) => {
-            // {done: false, value: Uint8Array}
-            let done_key = v8::String::new(scope, "done").unwrap();
-            let done_val = v8::Boolean::new(scope, false);
-            result_obj.set(scope, done_key.into(), done_val.into());
-
             // Create Uint8Array from bytes
             // Use Vec::from(bytes) instead of to_vec() - avoids copy if Bytes is uniquely owned
             let vec: Vec<u8> = bytes.into();
             let len = vec.len();
-            let array_buffer = crate::v8_helpers::create_array_buffer_from_vec(scope, vec);
+            let Some(array_buffer) = crate::v8_helpers::create_array_buffer_from_vec(scope, vec)
+            else {
+                // No throw here: this runs outside any guest frame, and the
+                // caller answers the read with the error chunk instead.
+                return Err(format!(
+                    "the request's buffers are full; a chunk of {len} bytes cannot be handed over"
+                ));
+            };
             let uint8_array = v8::Uint8Array::new(scope, array_buffer, 0, len).unwrap();
 
+            // {done: false, value: Uint8Array}
+            let done_key = v8::String::new(scope, "done").unwrap();
+            let done_val = v8::Boolean::new(scope, false);
+            result_obj.set(scope, done_key.into(), done_val.into());
             let value_key = v8::String::new(scope, "value").unwrap();
             result_obj.set(scope, value_key.into(), uint8_array.into());
         }
@@ -110,6 +122,8 @@ pub fn populate_stream_chunk_result(
             result_obj.set(scope, error_key.into(), error_val.into());
         }
     }
+
+    Ok(())
 }
 
 /// Populate result object for StorageResult callback.
@@ -132,7 +146,22 @@ pub fn populate_storage_result(
 
             if let Some(body) = maybe_body {
                 let len = body.len();
-                let array_buffer = crate::v8_helpers::create_array_buffer_from_vec(scope, body);
+                let Some(array_buffer) = crate::v8_helpers::create_array_buffer_from_vec(scope, body)
+                else {
+                    // No throw outside a guest frame: the answer carries the
+                    // error, as a storage op's error does.
+                    let error_key = v8::String::new(scope, "error").unwrap();
+                    let error_val = v8::String::new(
+                        scope,
+                        &format!(
+                            "the request's buffers are full; a body of {len} bytes cannot be handed over"
+                        ),
+                    )
+                    .unwrap();
+                    result_obj.set(scope, success_key.into(), v8::Boolean::new(scope, false).into());
+                    result_obj.set(scope, error_key.into(), error_val.into());
+                    return;
+                };
                 let uint8_array = v8::Uint8Array::new(scope, array_buffer, 0, len).unwrap();
                 let body_key = v8::String::new(scope, "body").unwrap();
                 result_obj.set(scope, body_key.into(), uint8_array.into());
@@ -229,8 +258,11 @@ pub fn populate_storage_result(
                 openworkers_core::ResponseBody::Bytes(bytes) => {
                     let body_bytes: Vec<u8> = bytes.into();
                     let len = body_bytes.len();
-                    let array_buffer =
-                        crate::v8_helpers::create_array_buffer_from_vec(scope, body_bytes);
+                    let Some(array_buffer) =
+                        crate::v8_helpers::array_buffer_or_range_error(scope, body_bytes)
+                    else {
+                        return;
+                    };
                     let uint8_array = v8::Uint8Array::new(scope, array_buffer, 0, len).unwrap();
                     let body_key = v8::String::new(scope, "body").unwrap();
                     result_obj.set(scope, body_key.into(), uint8_array.into());

@@ -135,7 +135,7 @@ pub enum CallbackMessage {
     FetchStreamingSuccess(CallbackId, HttpResponseMeta, stream_manager::StreamId),
     /// A binding answered a 101 that hands over the socket of this id
     BindingUpgrade(CallbackId, HttpResponseMeta, WebSocketId),
-    StreamChunk(CallbackId, stream_manager::StreamChunk),
+    StreamChunk(CallbackId, stream_manager::StreamId, stream_manager::StreamChunk),
     StorageResult(CallbackId, StorageResult),
     KvResult(CallbackId, KvResult),
     DatabaseResult(CallbackId, DatabaseResult),
@@ -606,7 +606,7 @@ pub async fn run_event_loop(
                             let chunk = tokio::select! {
                                 biased;
                                 _ = cancel.cancelled() => {
-                                    let _ = callback_tx.send(CallbackMessage::StreamChunk(callback_id, stream_manager::StreamChunk::Error(CANCELLED.into())));
+                                    let _ = callback_tx.send(CallbackMessage::StreamChunk(callback_id, stream_id, stream_manager::StreamChunk::Error(CANCELLED.into())));
                                     return;
                                 }
                                 r = manager.read_chunk(stream_id) => match r {
@@ -615,7 +615,7 @@ pub async fn run_event_loop(
                                 },
                             };
 
-                            let _ = callback_tx.send(CallbackMessage::StreamChunk(callback_id, chunk));
+                            let _ = callback_tx.send(CallbackMessage::StreamChunk(callback_id, stream_id, chunk));
                         });
                     }
 

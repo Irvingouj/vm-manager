@@ -61,6 +61,7 @@ pub use execution_context::durable_object::{
 };
 pub use execution_helpers::ListenerMarks;
 pub use gc::{ExternalMemoryGuard, GcTraceable, JsLock, JsLockRef, Tracked, tracked_guard};
+pub use runtime::bindings::Natives;
 
 // Re-export derive macro
 pub use gc_derive::GcTraceable as DeriveGcTraceable;

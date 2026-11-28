@@ -41,16 +41,22 @@ pub(super) fn setup_ecdsa(scope: &mut v8::PinScope, subtle_obj: v8::Local<v8::Ob
             let result = v8::Object::new(scope);
 
             // Private key (PKCS#8 format)
-            let private_buffer = crate::v8_helpers::create_array_buffer_from_vec(
+            let Some(private_buffer) = crate::v8_helpers::array_buffer_or_range_error(
                 scope,
                 pkcs8_bytes.as_ref().to_vec(),
-            );
+            ) else {
+                return;
+            };
             let private_key_str = v8::String::new(scope, "privateKey").unwrap();
             result.set(scope, private_key_str.into(), private_buffer.into());
 
             // Public key (uncompressed point format)
-            let public_buffer =
-                crate::v8_helpers::create_array_buffer_from_vec(scope, public_key_bytes.to_vec());
+            let Some(public_buffer) = crate::v8_helpers::array_buffer_or_range_error(
+                scope,
+                public_key_bytes.to_vec(),
+            ) else {
+                return;
+            };
             let public_key_str = v8::String::new(scope, "publicKey").unwrap();
             result.set(scope, public_key_str.into(), public_buffer.into());
 
@@ -73,25 +79,22 @@ pub(super) fn setup_ecdsa(scope: &mut v8::PinScope, subtle_obj: v8::Local<v8::Ob
                 return;
             }
 
-            let private_key_data =
-                if let Ok(uint8_array) = v8::Local::<v8::Uint8Array>::try_from(args.get(0)) {
-                    let len = uint8_array.byte_length();
-                    let mut bytes = vec![0u8; len];
-                    uint8_array.copy_contents(&mut bytes);
-                    bytes
-                } else {
+            let private_key_data = match crate::v8_helpers::uint8_array_bytes(scope, args.get(0)) {
+                Ok(bytes) => bytes,
+                Err(crate::v8_helpers::CopyRefusal::NotBytes(_)) => {
                     retval.set(v8::undefined(scope).into());
                     return;
-                };
+                }
+                Err(crate::v8_helpers::CopyRefusal::Threw) => return,
+            };
 
-            let data = if let Ok(uint8_array) = v8::Local::<v8::Uint8Array>::try_from(args.get(1)) {
-                let len = uint8_array.byte_length();
-                let mut bytes = vec![0u8; len];
-                uint8_array.copy_contents(&mut bytes);
-                bytes
-            } else {
-                retval.set(v8::undefined(scope).into());
-                return;
+            let data = match crate::v8_helpers::uint8_array_bytes(scope, args.get(1)) {
+                Ok(bytes) => bytes,
+                Err(crate::v8_helpers::CopyRefusal::NotBytes(_)) => {
+                    retval.set(v8::undefined(scope).into());
+                    return;
+                }
+                Err(crate::v8_helpers::CopyRefusal::Threw) => return,
             };
 
             let rng = rand::SystemRandom::new();
@@ -118,8 +121,12 @@ pub(super) fn setup_ecdsa(scope: &mut v8::PinScope, subtle_obj: v8::Local<v8::Ob
                 }
             };
 
-            let array_buffer =
-                crate::v8_helpers::create_array_buffer_from_vec(scope, sig.as_ref().to_vec());
+            let Some(array_buffer) = crate::v8_helpers::array_buffer_or_range_error(
+                scope,
+                sig.as_ref().to_vec(),
+            ) else {
+                return;
+            };
 
             retval.set(array_buffer.into());
         },
@@ -140,36 +147,31 @@ pub(super) fn setup_ecdsa(scope: &mut v8::PinScope, subtle_obj: v8::Local<v8::Ob
                 return;
             }
 
-            let public_key_data =
-                if let Ok(uint8_array) = v8::Local::<v8::Uint8Array>::try_from(args.get(0)) {
-                    let len = uint8_array.byte_length();
-                    let mut bytes = vec![0u8; len];
-                    uint8_array.copy_contents(&mut bytes);
-                    bytes
-                } else {
+            let public_key_data = match crate::v8_helpers::uint8_array_bytes(scope, args.get(0)) {
+                Ok(bytes) => bytes,
+                Err(crate::v8_helpers::CopyRefusal::NotBytes(_)) => {
                     retval.set(v8::Boolean::new(scope, false).into());
                     return;
-                };
+                }
+                Err(crate::v8_helpers::CopyRefusal::Threw) => return,
+            };
 
-            let sig_data =
-                if let Ok(uint8_array) = v8::Local::<v8::Uint8Array>::try_from(args.get(1)) {
-                    let len = uint8_array.byte_length();
-                    let mut bytes = vec![0u8; len];
-                    uint8_array.copy_contents(&mut bytes);
-                    bytes
-                } else {
+            let sig_data = match crate::v8_helpers::uint8_array_bytes(scope, args.get(1)) {
+                Ok(bytes) => bytes,
+                Err(crate::v8_helpers::CopyRefusal::NotBytes(_)) => {
                     retval.set(v8::Boolean::new(scope, false).into());
                     return;
-                };
+                }
+                Err(crate::v8_helpers::CopyRefusal::Threw) => return,
+            };
 
-            let data = if let Ok(uint8_array) = v8::Local::<v8::Uint8Array>::try_from(args.get(2)) {
-                let len = uint8_array.byte_length();
-                let mut bytes = vec![0u8; len];
-                uint8_array.copy_contents(&mut bytes);
-                bytes
-            } else {
-                retval.set(v8::Boolean::new(scope, false).into());
-                return;
+            let data = match crate::v8_helpers::uint8_array_bytes(scope, args.get(2)) {
+                Ok(bytes) => bytes,
+                Err(crate::v8_helpers::CopyRefusal::NotBytes(_)) => {
+                    retval.set(v8::Boolean::new(scope, false).into());
+                    return;
+                }
+                Err(crate::v8_helpers::CopyRefusal::Threw) => return,
             };
 
             // Verify using UnparsedPublicKey
@@ -189,11 +191,18 @@ pub(super) fn setup_ecdsa(scope: &mut v8::PinScope, subtle_obj: v8::Local<v8::Ob
 
     // JS wrappers for ECDSA - extends the existing functions
     let code = r#"
+        // The helper, taken when this script loads (setup, before any
+        // Application code): the code can replace the global, and the name it
+        // reads must still be read without running a conversion of the code's
+        // (vendor/VENDORED.md, patch 35).
+        const __ecdsaAlgoName = globalThis.__algorithmName;
+        const __ecdsaHashName = globalThis.__hashName;
+
         // Extend generateKey to support ECDSA
         crypto.subtle.generateKey = function(algorithm, extractable, keyUsages) {
             return new Promise((resolve, reject) => {
                 try {
-                    const algoName = typeof algorithm === 'string' ? algorithm : algorithm.name;
+                    const algoName = __ecdsaAlgoName(algorithm);
 
                     if (algoName === 'ECDSA') {
                         const namedCurve = algorithm.namedCurve || 'P-256';
@@ -242,14 +251,21 @@ pub(super) fn setup_ecdsa(scope: &mut v8::PinScope, subtle_obj: v8::Local<v8::Ob
         crypto.subtle.importKey = function(format, keyData, algorithm, extractable, keyUsages) {
             return new Promise((resolve, reject) => {
                 try {
-                    const algoName = typeof algorithm === 'string' ? algorithm : algorithm.name;
+                    // The algorithm's name is a name: a string of at most
+                    // 1 KiB, never a view's numbers (vendor/VENDORED.md,
+                    // patch 35).
+                    const algoName = __ecdsaAlgoName(algorithm);
+                    if (typeof algoName !== 'string') {
+                        reject(new TypeError('importKey: the algorithm is not a name'));
+                        return;
+                    }
 
                     if (algoName === 'ECDSA') {
                         let keyBytes;
-                        if (keyData instanceof ArrayBuffer) {
-                            keyBytes = new Uint8Array(keyData);
-                        } else if (keyData instanceof Uint8Array) {
-                            keyBytes = keyData;
+                        if (keyData instanceof ArrayBuffer || ArrayBuffer.isView(keyData)) {
+                            // Web Crypto takes a copy of the key; the copy is
+                            // bounded (vendor/VENDORED.md, patch 25).
+                            keyBytes = new Uint8Array(crypto.subtle.__nativeCopyBytes(keyData));
                         } else {
                             reject(new Error('Key data must be ArrayBuffer or Uint8Array'));
                             return;
@@ -297,7 +313,7 @@ pub(super) fn setup_ecdsa(scope: &mut v8::PinScope, subtle_obj: v8::Local<v8::Ob
         crypto.subtle.sign = function(algorithm, key, data) {
             return new Promise((resolve, reject) => {
                 try {
-                    const algoName = typeof algorithm === 'string' ? algorithm : algorithm.name;
+                    const algoName = __ecdsaAlgoName(algorithm);
 
                     if (algoName === 'ECDSA') {
                         if (key.type !== 'private' || key.algorithm.name !== 'ECDSA') {
@@ -340,7 +356,7 @@ pub(super) fn setup_ecdsa(scope: &mut v8::PinScope, subtle_obj: v8::Local<v8::Ob
         crypto.subtle.verify = function(algorithm, key, signature, data) {
             return new Promise((resolve, reject) => {
                 try {
-                    const algoName = typeof algorithm === 'string' ? algorithm : algorithm.name;
+                    const algoName = __ecdsaAlgoName(algorithm);
 
                     if (algoName === 'ECDSA') {
                         if (key.algorithm.name !== 'ECDSA') {

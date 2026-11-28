@@ -124,7 +124,9 @@ pub(crate) fn dispatch_ws_event(
         }
         WebSocketIncoming::Binary(bytes) => {
             let type_val = v8::String::new(scope, "message").unwrap();
-            let ab = crate::v8_helpers::create_array_buffer_from_vec(scope, bytes);
+            let Some(ab) = crate::v8_helpers::array_buffer_or_range_error(scope, bytes) else {
+                return;
+            };
             call_guest(scope, callback, &[type_val.into(), ab.into()]);
         }
         WebSocketIncoming::Closed { code, reason } => {

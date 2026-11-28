@@ -305,6 +305,7 @@ impl Machine {
             .unwrap_or_else(|e| panic!("cannot run the tool: {e}"));
         Running {
             args: args.iter().map(|a| (*a).to_owned()).collect(),
+            _watch: crate::memory_cap::Watch::start(child.id()),
             child,
             outputs,
             began,
@@ -344,6 +345,7 @@ impl Machine {
         (
             Running {
                 args: args.iter().map(|a| (*a).to_owned()).collect(),
+                _watch: crate::memory_cap::Watch::start(child.id()),
                 child,
                 outputs,
                 began,
@@ -390,6 +392,8 @@ impl Machine {
             })
         });
         let deadline = began + TOOL_TIMEOUT;
+        // The rig's memory cap, for as long as the tool runs.
+        let _watch = crate::memory_cap::Watch::start(child.id());
         let status = loop {
             if let Ok(Some(status)) = child.try_wait() {
                 break Some(status);
@@ -610,6 +614,8 @@ pub fn platform_tables_holding(platform: &Platform, needle: &str) -> Vec<String>
 /// A run of the tool started by [`Machine::spawn_into_files`].
 pub struct Running {
     args: Vec<String>,
+    /// The rig's memory cap on the process ([`crate::memory_cap`]).
+    _watch: crate::memory_cap::Watch,
     child: std::process::Child,
     outputs: PathBuf,
     began: Instant,

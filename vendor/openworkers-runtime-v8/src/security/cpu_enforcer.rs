@@ -127,6 +127,14 @@ impl CpuEnforcer {
     pub fn was_terminated(&self) -> bool {
         self.terminated.load(Ordering::SeqCst)
     }
+
+    /// The request's flag, set when its CPU limit has fired. A native that runs
+    /// cannot be cut by V8's termination (that one is only seen at a JavaScript
+    /// boundary), so it asks this flag and returns
+    /// (blackbox/CONTRACT.md, "Termination"; vendor/VENDORED.md, patch 39).
+    pub fn limit_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.terminated)
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -700,7 +708,7 @@ pub(crate) mod watchdog {
         // worker is made
         #[test]
         fn with_no_watchdog_no_worker_is_made() {
-            use crate::Worker;
+            use crate::{Natives, Worker};
             use openworkers_core::{DefaultOps, Script, TerminationReason};
 
             DEAD.with(|dead| dead.set(true));
@@ -764,6 +772,7 @@ pub(crate) mod watchdog {
                         limits,
                         Script::new(code),
                         ops,
+                        Natives::Served,
                     )
                     .unwrap()
                 };

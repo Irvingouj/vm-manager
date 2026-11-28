@@ -11,7 +11,7 @@ use super::fetch::{register_callbacks_with_error, resolve_reject};
 use super::state::FetchState;
 use crate::runtime::SchedulerMessage;
 use crate::runtime::scheduler::Waiting;
-use crate::v8_helpers::throw_type_error;
+use crate::v8_helpers::{throw_argument, throw_type_error};
 
 /// The runner, which knows the namespace of each binding.
 struct Ids(OperationsHandle);
@@ -31,15 +31,25 @@ pub fn setup_durable_object_ids(scope: &mut v8::PinScope, ops: OperationsHandle)
                 return;
             };
 
-            let Ok(binding) = serde_v8::from_v8_any::<String>(scope, args.get(0)) else {
-                return throw_type_error(scope, "durable object: the binding name is not a string");
+            let binding = match serde_v8::from_v8_any::<String>(scope, args.get(0)) {
+                Ok(value) => value,
+                Err(error) => {
+                    return throw_argument(scope, &error, "durable object: the binding name is not a string");
+                }
             };
 
-            let Ok(kind) = serde_v8::from_v8_any::<String>(scope, args.get(1)) else {
-                return throw_type_error(scope, "durable object: the id kind is not a string");
+            let kind = match serde_v8::from_v8_any::<String>(scope, args.get(1)) {
+                Ok(value) => value,
+                Err(error) => {
+                    return throw_argument(scope, &error, "durable object: the id kind is not a string");
+                }
             };
 
-            let value = serde_v8::from_v8_any::<String>(scope, args.get(2));
+            let value = match serde_v8::from_v8_any::<String>(scope, args.get(2)) {
+                Ok(value) => Ok(value),
+                Err(serde_v8::Error::PendingException) => return,
+                Err(error) => Err(error),
+            };
 
             let source = match (kind.as_str(), value) {
                 ("name", Ok(name)) => ObjectIdSource::Name(name),

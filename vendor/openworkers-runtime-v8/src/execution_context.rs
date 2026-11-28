@@ -26,7 +26,8 @@ use crate::execution_helpers::{
 };
 use crate::request_context::RequestContext;
 use crate::runtime::stream_manager;
-use crate::runtime::{SchedulerMessage, bindings, crypto, text_encoding};
+use crate::runtime::bindings::{self, Natives};
+use crate::runtime::{SchedulerMessage, crypto, text_encoding};
 use crate::security::{CpuEnforcer, TimeoutGuard, TurnGuard, next_request_id};
 use openworkers_core::{
     Event, HttpMethod, HttpResponse, OperationsHandle, RequestBody, ResponseBody, RuntimeLimits,
@@ -126,6 +127,7 @@ impl ExecutionContext {
         limits: RuntimeLimits,
         script: Script,
         ops: OperationsHandle,
+        natives: Natives,
     ) -> Result<Self, TerminationReason> {
         // Create channels for this context
         let (scheduler_tx, scheduler_rx) = mpsc::unbounded_channel();
@@ -147,6 +149,14 @@ impl ExecutionContext {
 
         let slots = Rc::new(crate::context_slots::ContextSlots::default());
 
+        // The isolate's pointer, for the collection a native asks for before it
+        // refuses a buffer the host would make (blackbox/CONTRACT.md, "Bounds
+        // decided before the allocation": only what the code still holds
+        // counts).
+        // SAFETY: the isolate is locked here, and every later use is under the
+        // same lock.
+        let isolate_ptr = unsafe { isolate.as_raw_isolate_ptr() };
+
         // Create NEW context in the pooled isolate
         let context = {
             use std::pin::pin;
@@ -157,6 +167,26 @@ impl ExecutionContext {
             let scope = &mut v8::ContextScope::new(&mut scope, context);
 
             crate::context_slots::attach(scope, &slots);
+
+            crate::context_slots::set(
+                scope,
+                Rc::new(crate::v8_helpers::IsolateForCollection(isolate_ptr)),
+            );
+
+            // The buffers a native makes for the code count against the
+            // request's buffer bound, which is the isolate's ArrayBuffer
+            // allocator (blackbox/CONTRACT.md, "Bounds decided before the
+            // allocation"), and are given back when they are collected.
+            #[cfg(not(feature = "sandbox"))]
+            // `BufferBudget::new` keeps the isolate's allocator: the buffer
+            // bound the host-made buffers are counted in (vendor/VENDORED.md,
+            // patch 34).
+            crate::context_slots::set(
+                scope,
+                Rc::new(crate::security::BufferBudget::new(Arc::clone(
+                    &pooled.buffer_allocator,
+                ))),
+            );
 
             // Setup global aliases (self, global) for compatibility
             bindings::setup_global_aliases(scope);
@@ -175,6 +205,7 @@ impl ExecutionContext {
                 ops.clone(),
                 #[cfg(feature = "invoke")]
                 inline_calls.clone(),
+                natives,
             );
             bindings::setup_stream_ops(
                 scope,
@@ -184,8 +215,15 @@ impl ExecutionContext {
                 stream_manager.clone(),
             );
             bindings::setup_response_stream_ops(scope, stream_manager.clone());
-            bindings::setup_websocket(scope, ws_event_callbacks.clone());
-            bindings::setup_durable_object_ids(scope, ops.clone());
+            // WebSockets and Durable Objects answer operation kinds a host
+            // that serves HTTP events through `invoke` does not serve. Their
+            // natives and classes are never put into such a context, so
+            // nothing the code does (a new realm, a constructor) brings one
+            // back (blackbox/CONTRACT.md, "What Application code can reach").
+            if natives.all() {
+                bindings::setup_websocket(scope, ws_event_callbacks.clone());
+                bindings::setup_durable_object_ids(scope, ops.clone());
+            }
             crypto::setup_crypto(scope);
 
             // Native text encoding (can't be serialized in snapshot)
@@ -283,10 +321,6 @@ impl ExecutionContext {
             )
             .await;
         });
-
-        // SAFETY: the isolate is locked here, and every later use re-acquires
-        // the lock through `pooled` before rebuilding a `v8::Isolate`.
-        let isolate_ptr = unsafe { isolate.as_raw_isolate_ptr() };
 
         let request = RequestContext::new(
             context,
@@ -1278,14 +1312,9 @@ impl ExecutionContext {
                     let socket = read_response_socket(scope, handle);
 
                     // A response whose body is a stream the host feeds (the
-                    // request's own body given back): said here, before the
-                    // response is handed to the host, so that the host can
-                    // send it itself and knows whether the guest read it
-                    // (vendor/VENDORED.md, patch 6).
-                    if let Some(stream_id) = get_response_stream_id(scope, handle) {
-                        self.request.stream_manager.note_host_response(stream_id);
-                    }
-
+                    // request's own body given back) is noted inside the
+                    // answer's own read, before the response is handed to the
+                    // host (vendor/VENDORED.md, patches 6 and 27).
                     read_response_object(
                         scope,
                         handle,

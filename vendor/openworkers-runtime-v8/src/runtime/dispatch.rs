@@ -143,12 +143,29 @@ pub(crate) fn dispatch(
             }
         }
 
-        CallbackMessage::StreamChunk(callback_id, chunk) => {
+        CallbackMessage::StreamChunk(callback_id, stream_id, chunk) => {
             let callback = tables.stream.borrow_mut().remove(&callback_id);
 
             if let Some(callback) = callback {
                 let result_obj = v8::Object::new(scope);
-                callback_handlers::populate_stream_chunk_result(scope, result_obj, chunk);
+                let unreadable = callback_handlers::populate_stream_chunk_result(
+                    scope,
+                    result_obj,
+                    chunk,
+                )
+                .err();
+
+                if let Some(reason) = unreadable {
+                    // A chunk the buffers cannot hold fails the stream it
+                    // belongs to: the read rejects with this, and the stream
+                    // stops being fed (blackbox/CONTRACT.md, "Bounds decided
+                    // before the allocation").
+                    tables.stream_manager.cancel_stream(stream_id);
+                    let error_key = v8::String::new(scope, "error").unwrap();
+                    let error_val = v8::String::new(scope, &reason).unwrap();
+                    result_obj.set(scope, error_key.into(), error_val.into());
+                }
+
                 let callback = v8::Local::new(scope, &callback);
                 call_guest(scope, callback, &[result_obj.into()]);
             }

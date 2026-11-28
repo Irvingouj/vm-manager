@@ -1,0 +1,16 @@
+[package]
+name = "openworkers-glue-v8"
+version = "152.2.0"
+edition = "2024"
+license = "MIT"
+description = "V8 Glue - Rust to V8 binding macros for OpenWorkers"
+repository = "https://github.com/openworkers/glue-v8"
+
+[lib]
+name = "glue_v8"
+proc-macro = true
+
+[dependencies]
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full", "parsing"] }

@@ -15,6 +15,7 @@ use std::time::Instant;
 use tokio::sync::Mutex;
 
 use crate::LockerManagedIsolate;
+use crate::Natives;
 use crate::async_waiter::AsyncWaiter;
 use crate::execution_context::ExecutionContext;
 use crate::pool_common::{LocalPoolStats, PinnedExecuteRequest, PinnedPoolConfig, PinnedPoolStats};
@@ -738,6 +739,10 @@ pub async fn execute_pinned(req: PinnedExecuteRequest) -> Result<(), Termination
             limits,
             script,
             ops.clone(),
+            // The pool serves HTTP events too: the natives of the other kinds
+            // of operation are not put into its contexts. A host that serves
+            // them asks for `Worker::new_with_all_natives` by name.
+            Natives::Served,
         )
         // locker + js_lock dropped here — V8 mutex released
     };

@@ -17,6 +17,7 @@ use tokio::time::{Instant, Sleep};
 
 use super::ExecutionContext;
 use crate::LockerManagedIsolate;
+use crate::Natives;
 use crate::execution_helpers::{
     EventLoopExit, check_exit_condition, get_completion_state, get_response_stream_id,
     read_response_object, read_response_socket, signal_client_disconnect, trigger_fetch_handler,
@@ -254,6 +255,9 @@ impl DurableObject {
                 spec.limits.clone(),
                 spec.script.clone(),
                 Arc::clone(&spec.ops),
+                // A Durable Object's glue uses the sockets and storage
+                // natives: its context asks for every native by name.
+                Natives::All,
             )?
         };
 
@@ -716,11 +720,17 @@ impl ExecutionContext {
                     v8::String::new(scope, &text).unwrap().into(),
                     v8::undefined(scope).into(),
                 ),
-                WebSocketIncoming::Binary(bytes) => (
-                    "message",
-                    crate::v8_helpers::create_array_buffer_from_vec(scope, bytes).into(),
-                    v8::undefined(scope).into(),
-                ),
+                WebSocketIncoming::Binary(bytes) => {
+                    // A refused buffer leaves its RangeError pending; this host
+                    // serves no Durable Object (blackbox/CONTRACT.md, "What
+                    // Application code can reach").
+                    let buffer = match crate::v8_helpers::array_buffer_or_range_error(scope, bytes) {
+                        Some(buffer) => buffer,
+                        None => v8::ArrayBuffer::new(scope, 0),
+                    };
+
+                    ("message", buffer.into(), v8::undefined(scope).into())
+                }
                 WebSocketIncoming::Closed { code, reason } => (
                     "close",
                     v8::Number::new(scope, code as f64).into(),

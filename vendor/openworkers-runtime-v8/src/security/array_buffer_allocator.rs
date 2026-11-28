@@ -74,6 +74,23 @@ impl CustomAllocator {
     pub fn current_usage(&self) -> usize {
         self.count.load(Ordering::SeqCst)
     }
+
+    /// The most bytes this allocator lets the request hold at once.
+    pub fn max_bytes(&self) -> usize {
+        self.max
+    }
+
+    /// Whether `n` more bytes fit under the limit. The buffers the host makes
+    /// for the code (`create_array_buffer_from_vec`) ask this before they
+    /// allocate, so that they count exactly as the ones the code makes and
+    /// their refusal is a `RangeError` instead of V8's failed allocation
+    /// (blackbox/CONTRACT.md, "Bounds decided before the allocation").
+    ///
+    /// Nothing else allocates on an isolate between this answer and the
+    /// allocation that follows it: one isolate runs one thread.
+    pub fn would_fit(&self, n: usize) -> bool {
+        self.count.load(Ordering::SeqCst).saturating_add(n) <= self.max
+    }
 }
 
 /// Called by V8 when JS code does `new ArrayBuffer(n)` or `new Uint8Array(n)`.
@@ -148,6 +165,22 @@ unsafe extern "C" fn free(allocator: &CustomAllocator, data: *mut c_void, n: usi
     allocator.count.fetch_sub(n, Ordering::SeqCst);
     // SAFETY: data was allocated by allocate/allocate_uninitialized with size n
     let _ = unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(data as *mut u8, n)) };
+}
+
+/// The request's buffer budget as a context reads it: the isolate's
+/// ArrayBuffer allocator, under which the buffers a native makes for the code
+/// (`create_array_buffer_from_vec`) count exactly as the ones the code makes
+/// (blackbox/CONTRACT.md, "Bounds decided before the allocation").
+#[cfg(not(feature = "sandbox"))]
+pub struct BufferBudget {
+    pub allocator: Arc<CustomAllocator>,
+}
+
+#[cfg(not(feature = "sandbox"))]
+impl BufferBudget {
+    pub fn new(allocator: Arc<CustomAllocator>) -> Self {
+        Self { allocator }
+    }
 }
 
 /// Called when the allocator itself is dropped (isolate destroyed).

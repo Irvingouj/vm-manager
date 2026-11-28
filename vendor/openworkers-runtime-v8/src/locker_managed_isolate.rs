@@ -10,6 +10,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64};
 use v8;
 
+#[cfg(not(feature = "sandbox"))]
+use crate::security::CustomAllocator;
 use crate::security::{HeapLimitState, Turn, install_heap_limit_callback};
 use openworkers_core::RuntimeLimits;
 
@@ -34,6 +36,11 @@ pub struct LockerManagedIsolate {
     pub(crate) foreground: Arc<crate::platform::ForegroundTasks>,
     /// The request that runs JS here, for the guards that stop one request.
     pub(crate) turn: Arc<Turn>,
+    /// The isolate's ArrayBuffer allocator: the bound the request's buffers
+    /// are held to, including the ones a native makes for the code
+    /// (blackbox/CONTRACT.md, "Bounds decided before the allocation").
+    #[cfg(not(feature = "sandbox"))]
+    pub(crate) buffer_allocator: Arc<CustomAllocator>,
     /// Heap limit state - must be kept alive for the isolate's lifetime
     #[allow(dead_code)]
     _heap_limit_state: Box<HeapLimitState>,
@@ -53,7 +60,17 @@ impl LockerManagedIsolate {
 
         let heap_max = limits.heap_max_mb * 1024 * 1024;
 
-        let params = crate::v8_helpers::worker_create_params(&limits, &memory_limit_hit);
+        // ArrayBuffers live outside the V8 heap and the code's own are capped
+        // by this allocator; the buffers a native makes for the code are
+        // allocated through it too, so both count against one bound.
+        #[cfg(not(feature = "sandbox"))]
+        let buffer_allocator = CustomAllocator::new(heap_max, Arc::clone(&memory_limit_hit));
+
+        let params = crate::v8_helpers::worker_create_params(
+            &limits,
+            #[cfg(not(feature = "sandbox"))]
+            &buffer_allocator,
+        );
         let mut isolate = crate::v8_helpers::new_isolate(params);
         let foreground = crate::platform::register(&isolate);
         let turn = Arc::new(Turn::new(
@@ -81,6 +98,8 @@ impl LockerManagedIsolate {
             pending_memory_delta: Arc::new(AtomicI64::new(0)),
             foreground,
             turn,
+            #[cfg(not(feature = "sandbox"))]
+            buffer_allocator,
             _heap_limit_state: heap_limit_state,
         }
     }

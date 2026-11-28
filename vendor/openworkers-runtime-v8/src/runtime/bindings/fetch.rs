@@ -5,7 +5,7 @@ use super::super::scheduler::FetchFuture;
 use super::super::call_args;
 use super::super::{CallbackId, SchedulerMessage};
 use super::state::FetchState;
-use crate::v8_helpers::throw_type_error;
+use crate::v8_helpers::{throw_argument, throw_type_error};
 use openworkers_core::{
     D1Op, DatabaseOp, HttpMethod, HttpRequest, KvOp, OperationsHandle, RequestBody, SqlParam,
     StorageOp,
@@ -71,17 +71,32 @@ struct DatabaseParams {
     params: Vec<SqlParam>,
 }
 
+/// Why a request's options were not read: the guest's own code threw while
+/// they were read (its exception is pending and is the answer), or the options
+/// are not a request and `message` says why.
+enum NotARequest {
+    Threw,
+    Message(String),
+}
+
 /// The request a JS options object describes, or why it describes none.
 fn parse_http_request(
     scope: &mut v8::PinScope,
     options: v8::Local<v8::Value>,
-) -> Result<HttpRequest, String> {
-    let opts: FetchOptions = serde_v8::from_v8_any(scope, options)
-        .map_err(|e| format!("fetch: the options are not a request object: {e}"))?;
+) -> Result<HttpRequest, NotARequest> {
+    let opts: FetchOptions = match serde_v8::from_v8_any(scope, options) {
+        Ok(opts) => opts,
+        Err(serde_v8::Error::PendingException) => return Err(NotARequest::Threw),
+        Err(e) => {
+            return Err(NotARequest::Message(format!(
+                "fetch: the options are not a request object: {e}"
+            )));
+        }
+    };
     let method: HttpMethod = opts
         .method
         .parse()
-        .map_err(|()| format!("fetch: unknown method \"{}\"", opts.method))?;
+        .map_err(|()| NotARequest::Message(format!("fetch: unknown method \"{}\"", opts.method)))?;
     let body = match opts.body {
         Some(buf) => RequestBody::Bytes(bytes::Bytes::from(buf.to_vec())),
         None => RequestBody::None,
@@ -93,6 +108,15 @@ fn parse_http_request(
         headers: opts.headers,
         body,
     })
+}
+
+/// Throws why a request's options were not read, unless the guest's own
+/// exception is pending: that one is the answer, and is not replaced.
+fn throw_not_a_request(scope: &mut v8::PinScope, why: NotARequest) {
+    match why {
+        NotARequest::Threw => {}
+        NotARequest::Message(message) => throw_type_error(scope, &message),
+    }
 }
 
 /// The resolve and reject callbacks an async op takes, or a TypeError thrown
@@ -169,13 +193,16 @@ where
                 return;
             };
 
-            let Ok(binding_name) = serde_v8::from_v8_any::<String>(scope, args.get(0)) else {
-                return throw_type_error(scope, "binding fetch: the binding name is not a string");
+            let binding_name = match serde_v8::from_v8_any::<String>(scope, args.get(0)) {
+                Ok(value) => value,
+                Err(error) => {
+                    return throw_argument(scope, &error, "binding fetch: the binding name is not a string");
+                }
             };
 
             let request = match parse_http_request(scope, args.get(1)) {
                 Ok(request) => request,
-                Err(message) => return throw_type_error(scope, &message),
+                Err(why) => return throw_not_a_request(scope, why),
             };
 
             let Some((success_fn, error_fn)) = resolve_reject(scope, args.get(2), args.get(3))
@@ -205,6 +232,7 @@ pub fn setup_fetch(
     next_id: Rc<RefCell<CallbackId>>,
     ops: OperationsHandle,
     #[cfg(feature = "invoke")] inline_calls: Rc<std::cell::Cell<u32>>,
+    natives: super::Natives,
 ) {
     let state = FetchState {
         scheduler_tx,
@@ -219,6 +247,18 @@ pub fn setup_fetch(
 
     store_state!(scope, state);
 
+    // The natives of the kinds this embedder does not serve are never put into
+    // the context (see `super::Natives`): not registered and then deleted,
+    // which code could race or undo, but absent from the start.
+    if !natives.all() {
+        setup_served_js_helpers(scope);
+
+        #[cfg(feature = "invoke")]
+        setup_invoke(scope);
+
+        return;
+    }
+
     // Create __nativeFetchStreaming for streaming fetch
     let native_fetch_streaming_fn = v8::Function::new(
         scope,
@@ -231,7 +271,7 @@ pub fn setup_fetch(
 
             let request = match parse_http_request(scope, args.get(0)) {
                 Ok(request) => request,
-                Err(message) => return throw_type_error(scope, &message),
+                Err(why) => return throw_not_a_request(scope, why),
             };
 
             let Some((resolve, reject)) = resolve_reject(scope, args.get(1), args.get(2)) else {
@@ -280,17 +320,25 @@ pub fn setup_fetch(
                 return;
             };
 
-            let Ok(binding_name) = serde_v8::from_v8_any::<String>(scope, args.get(0)) else {
-                return throw_type_error(scope, "storage: the binding name is not a string");
+            let binding_name = match serde_v8::from_v8_any::<String>(scope, args.get(0)) {
+                Ok(value) => value,
+                Err(error) => {
+                    return throw_argument(scope, &error, "storage: the binding name is not a string");
+                }
             };
 
-            let Ok(operation) = serde_v8::from_v8_any::<String>(scope, args.get(1)) else {
-                return throw_type_error(scope, "storage: the operation is not a string");
+            let operation = match serde_v8::from_v8_any::<String>(scope, args.get(1)) {
+                Ok(value) => value,
+                Err(error) => {
+                    return throw_argument(scope, &error, "storage: the operation is not a string");
+                }
             };
 
             let params = match serde_v8::from_v8_any::<StorageParams>(scope, args.get(2)) {
-                Ok(params) => params,
-                Err(e) => return throw_type_error(scope, &format!("storage: bad parameters: {e}")),
+                Ok(value) => value,
+                Err(error) => {
+                    return throw_argument(scope, &error, &format!("storage: bad parameters: {error}"));
+                }
             };
 
             let storage_op = match operation.as_str() {
@@ -343,17 +391,25 @@ pub fn setup_fetch(
                 return;
             };
 
-            let Ok(binding_name) = serde_v8::from_v8_any::<String>(scope, args.get(0)) else {
-                return throw_type_error(scope, "kv: the binding name is not a string");
+            let binding_name = match serde_v8::from_v8_any::<String>(scope, args.get(0)) {
+                Ok(value) => value,
+                Err(error) => {
+                    return throw_argument(scope, &error, "kv: the binding name is not a string");
+                }
             };
 
-            let Ok(operation) = serde_v8::from_v8_any::<String>(scope, args.get(1)) else {
-                return throw_type_error(scope, "kv: the operation is not a string");
+            let operation = match serde_v8::from_v8_any::<String>(scope, args.get(1)) {
+                Ok(value) => value,
+                Err(error) => {
+                    return throw_argument(scope, &error, "kv: the operation is not a string");
+                }
             };
 
             let params = match serde_v8::from_v8_any::<KvParams>(scope, args.get(2)) {
-                Ok(params) => params,
-                Err(e) => return throw_type_error(scope, &format!("kv: bad parameters: {e}")),
+                Ok(value) => value,
+                Err(error) => {
+                    return throw_argument(scope, &error, &format!("kv: bad parameters: {error}"));
+                }
             };
 
             let kv_op = match operation.as_str() {
@@ -406,12 +462,18 @@ pub fn setup_fetch(
                 return;
             };
 
-            let Ok(binding_name) = serde_v8::from_v8_any::<String>(scope, args.get(0)) else {
-                return throw_type_error(scope, "database: the binding name is not a string");
+            let binding_name = match serde_v8::from_v8_any::<String>(scope, args.get(0)) {
+                Ok(value) => value,
+                Err(error) => {
+                    return throw_argument(scope, &error, "database: the binding name is not a string");
+                }
             };
 
-            let Ok(operation) = serde_v8::from_v8_any::<String>(scope, args.get(1)) else {
-                return throw_type_error(scope, "database: the operation is not a string");
+            let operation = match serde_v8::from_v8_any::<String>(scope, args.get(1)) {
+                Ok(value) => value,
+                Err(error) => {
+                    return throw_argument(scope, &error, "database: the operation is not a string");
+                }
             };
 
             let params = match serde_v8::from_v8_any::<DatabaseParams>(scope, args.get(2)) {
@@ -461,14 +523,17 @@ pub fn setup_fetch(
                 return;
             };
 
-            let Ok(binding_name) = serde_v8::from_v8_any::<String>(scope, args.get(0)) else {
-                return throw_type_error(scope, "d1: the binding name is not a string");
+            let binding_name = match serde_v8::from_v8_any::<String>(scope, args.get(0)) {
+                Ok(value) => value,
+                Err(error) => {
+                    return throw_argument(scope, &error, "d1: the binding name is not a string");
+                }
             };
 
             let d1_op = match serde_v8::from_v8_any::<D1Op>(scope, args.get(1)) {
                 Ok(op) => op,
-                Err(e) => {
-                    return throw_type_error(scope, &format!("D1_TYPE_ERROR: {e}"));
+                Err(error) => {
+                    return throw_argument(scope, &error, &format!("D1_TYPE_ERROR: {error}"));
                 }
             };
 
@@ -508,17 +573,23 @@ pub fn setup_fetch(
                 return;
             };
 
-            let Ok(binding) = serde_v8::from_v8_any::<String>(scope, args.get(0)) else {
-                return throw_type_error(scope, "durable object: the binding name is not a string");
+            let binding = match serde_v8::from_v8_any::<String>(scope, args.get(0)) {
+                Ok(value) => value,
+                Err(error) => {
+                    return throw_argument(scope, &error, "durable object: the binding name is not a string");
+                }
             };
 
-            let Ok(id) = serde_v8::from_v8_any::<String>(scope, args.get(1)) else {
-                return throw_type_error(scope, "durable object: the id is not a string");
+            let id = match serde_v8::from_v8_any::<String>(scope, args.get(1)) {
+                Ok(value) => value,
+                Err(error) => {
+                    return throw_argument(scope, &error, "durable object: the id is not a string");
+                }
             };
 
             let request = match parse_http_request(scope, args.get(2)) {
                 Ok(request) => request,
-                Err(message) => return throw_type_error(scope, &message),
+                Err(why) => return throw_not_a_request(scope, why),
             };
 
             let Some((resolve, reject)) = resolve_reject(scope, args.get(3), args.get(4)) else {
@@ -545,7 +616,63 @@ pub fn setup_fetch(
         native_binding_durable_object_fn
     );
 
-    // JavaScript fetch implementation using Promises with streaming support
+    // The runtime's own `fetch`, which an embedder serving its own replaces
+    // (the platform serves `fetch` through the `invoke` binding); the helpers
+    // it builds on were installed by `setup_served_js_helpers`.
+    let code = r#"
+        globalThis.fetch = async function(input, options) {
+            // Normalize input (handles Request, URL, string)
+            const normalized = __normalizeFetchInput(input, options);
+            let { url, method, headers, body } = normalized;
+
+            if (body instanceof ReadableStream) {
+                console.warn('[fetch] ReadableStream body detected - buffering entire stream before sending');
+            }
+
+            body = await __encodeFetchBody(body, headers);
+
+            // Check for WebSocket upgrade
+            const upgradeKey = Object.keys(headers).find(
+                function(k) { return k.toLowerCase() === 'upgrade'; }
+            );
+
+            if (upgradeKey && headers[upgradeKey].toLowerCase() === 'websocket') {
+                return new Promise(function(resolve, reject) {
+                    __nativeWebSocketConnect(url, headers, function(wsId) {
+                        const ws = WebSocket.__adopt(wsId);
+                        resolve(new Response(null, { status: 101, webSocket: ws }));
+                    }, reject);
+                });
+            }
+
+            return new Promise((resolve, reject) => {
+                const fetchOptions = { url, method, headers, body };
+
+                // Use streaming fetch
+                __nativeFetchStreaming(fetchOptions, (meta) => {
+                    // meta = {status, statusText, headers, streamId}
+                    resolve(__responseFromMeta(meta));
+                }, reject);
+            });
+        };
+    "#;
+
+    setup_served_js_helpers(scope);
+    exec_js!(scope, code);
+}
+
+/// Calls settled inline, panics included, in one round of the event loop or
+/// one turn of a Durable Object. Past this, the calls go through the
+/// scheduler. One poll runs up to MAX_COALESCE_ROUNDS (4) rounds, so it may
+/// settle up to 4 x 16 calls inline before it gives the thread back.
+#[cfg(feature = "invoke")]
+const MAX_INLINE_CALLS: u32 = 16;
+
+/// The JS helpers a `fetch` body goes through, whose bytes the native ops take
+/// as they are. An embedder that serves `fetch` itself installs them all the
+/// same: the platform's own `fetch` (`__vm_fetch`) calls
+/// `__encodeFetchBody` (crates/vibe/src/runner/prelude.js).
+fn setup_served_js_helpers(scope: &mut v8::PinScope) {
     let code = r#"
         // Serialize FormData to multipart/form-data
         async function __serializeFormData(formData) {
@@ -592,8 +719,7 @@ pub fn setup_fetch(
 
         // The bytes a fetch body carries, as the native ops take them. Sets the
         // content type a FormData or URLSearchParams body implies when the
-        // caller set none. The global fetch and the assets and worker bindings
-        // all send their body through it.
+        // caller set none.
         globalThis.__encodeFetchBody = async function(body, headers) {
             let contentType = null;
 
@@ -630,53 +756,10 @@ pub fn setup_fetch(
 
             return body ?? null;
         };
-
-        globalThis.fetch = async function(input, options) {
-            // Normalize input (handles Request, URL, string)
-            const normalized = __normalizeFetchInput(input, options);
-            let { url, method, headers, body } = normalized;
-
-            if (body instanceof ReadableStream) {
-                console.warn('[fetch] ReadableStream body detected - buffering entire stream before sending');
-            }
-
-            body = await __encodeFetchBody(body, headers);
-
-            // Check for WebSocket upgrade
-            const upgradeKey = Object.keys(headers).find(
-                function(k) { return k.toLowerCase() === 'upgrade'; }
-            );
-
-            if (upgradeKey && headers[upgradeKey].toLowerCase() === 'websocket') {
-                return new Promise(function(resolve, reject) {
-                    __nativeWebSocketConnect(url, headers, function(wsId) {
-                        const ws = WebSocket.__adopt(wsId);
-                        resolve(new Response(null, { status: 101, webSocket: ws }));
-                    }, reject);
-                });
-            }
-
-            return new Promise((resolve, reject) => {
-                const fetchOptions = { url, method, headers, body };
-
-                // Use streaming fetch
-                __nativeFetchStreaming(fetchOptions, (meta) => {
-                    // meta = {status, statusText, headers, streamId}
-                    resolve(__responseFromMeta(meta));
-                }, reject);
-            });
-        };
     "#;
 
     exec_js!(scope, code);
 }
-
-/// Calls settled inline, panics included, in one round of the event loop or
-/// one turn of a Durable Object. Past this, the calls go through the
-/// scheduler. One poll runs up to MAX_COALESCE_ROUNDS (4) rounds, so it may
-/// settle up to 4 x 16 calls inline before it gives the thread back.
-#[cfg(feature = "invoke")]
-const MAX_INLINE_CALLS: u32 = 16;
 
 /// Calls a host function inline, and settles its promise at once when it is ready.
 ///
@@ -693,12 +776,18 @@ fn setup_invoke(scope: &mut v8::PinScope) {
                 return;
             };
 
-            let Ok(binding) = serde_v8::from_v8_any::<String>(scope, args.get(0)) else {
-                return throw_type_error(scope, "invoke: the binding name is not a string");
+            let binding = match serde_v8::from_v8_any::<String>(scope, args.get(0)) {
+                Ok(value) => value,
+                Err(error) => {
+                    return throw_argument(scope, &error, "invoke: the binding name is not a string");
+                }
             };
 
-            let Ok(command) = serde_v8::from_v8_any::<String>(scope, args.get(1)) else {
-                return throw_type_error(scope, "invoke: the command is not a string");
+            let command = match serde_v8::from_v8_any::<String>(scope, args.get(1)) {
+                Ok(value) => value,
+                Err(error) => {
+                    return throw_argument(scope, &error, "invoke: the command is not a string");
+                }
             };
 
             // Patched (vendor/VENDORED.md, patch 5): the arguments are read as

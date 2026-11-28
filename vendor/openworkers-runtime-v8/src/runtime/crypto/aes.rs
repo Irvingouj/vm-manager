@@ -2,13 +2,16 @@ use ring::aead;
 use v8;
 
 use super::uint8_array_arg;
-use crate::v8_helpers::{create_array_buffer_from_vec, throw_error, throw_type_error};
+use crate::v8_helpers::{throw_error, throw_type_error};
 
 /// Why an op did not answer: an argument was wrong, or the arguments were
 /// right and the cipher refused.
 enum Failure {
     Argument(String),
     Operation(&'static str),
+    /// The copy bound refused it and the `RangeError` is thrown: nothing more
+    /// may be thrown.
+    Threw,
 }
 
 impl From<String> for Failure {
@@ -17,8 +20,21 @@ impl From<String> for Failure {
     }
 }
 
-fn bytes_arg(args: &v8::FunctionCallbackArguments, index: i32) -> Result<Vec<u8>, String> {
-    uint8_array_arg("AES-GCM", args, index)
+impl From<super::Unreadable> for Failure {
+    fn from(why: super::Unreadable) -> Self {
+        match why {
+            super::Unreadable::NotAView(message) => Failure::Argument(message),
+            super::Unreadable::Threw => Failure::Threw,
+        }
+    }
+}
+
+fn bytes_arg(
+    scope: &mut v8::PinScope,
+    args: &v8::FunctionCallbackArguments,
+    index: i32,
+) -> Result<Vec<u8>, super::Unreadable> {
+    uint8_array_arg(scope, "AES-GCM", args, index)
 }
 
 /// Ring has no AES-192, so WebCrypto's middle key size is rejected here.
@@ -42,11 +58,14 @@ fn nonce(bytes: &[u8]) -> Result<aead::Nonce, String> {
 
 /// Seals (key, nonce, plaintext, aad) into ciphertext with the tag appended,
 /// which is the layout WebCrypto hands back from encrypt().
-fn seal(args: &v8::FunctionCallbackArguments) -> Result<Vec<u8>, Failure> {
-    let key = gcm_key(&bytes_arg(args, 0)?)?;
-    let nonce = nonce(&bytes_arg(args, 1)?)?;
-    let aad = bytes_arg(args, 3)?;
-    let mut data = bytes_arg(args, 2)?;
+fn seal(
+    scope: &mut v8::PinScope,
+    args: &v8::FunctionCallbackArguments,
+) -> Result<Vec<u8>, Failure> {
+    let key = gcm_key(&bytes_arg(scope, args, 0)?)?;
+    let nonce = nonce(&bytes_arg(scope, args, 1)?)?;
+    let aad = bytes_arg(scope, args, 3)?;
+    let mut data = bytes_arg(scope, args, 2)?;
 
     key.seal_in_place_append_tag(nonce, aead::Aad::from(&aad), &mut data)
         .map_err(|_| Failure::Operation("AES-GCM: the plaintext is too long"))?;
@@ -54,11 +73,14 @@ fn seal(args: &v8::FunctionCallbackArguments) -> Result<Vec<u8>, Failure> {
     Ok(data)
 }
 
-fn open(args: &v8::FunctionCallbackArguments) -> Result<Vec<u8>, Failure> {
-    let key = gcm_key(&bytes_arg(args, 0)?)?;
-    let nonce = nonce(&bytes_arg(args, 1)?)?;
-    let aad = bytes_arg(args, 3)?;
-    let mut data = bytes_arg(args, 2)?;
+fn open(
+    scope: &mut v8::PinScope,
+    args: &v8::FunctionCallbackArguments,
+) -> Result<Vec<u8>, Failure> {
+    let key = gcm_key(&bytes_arg(scope, args, 0)?)?;
+    let nonce = nonce(&bytes_arg(scope, args, 1)?)?;
+    let aad = bytes_arg(scope, args, 3)?;
+    let mut data = bytes_arg(scope, args, 2)?;
 
     let plain = key
         .open_in_place(nonce, aead::Aad::from(&aad), &mut data)
@@ -70,9 +92,13 @@ fn open(args: &v8::FunctionCallbackArguments) -> Result<Vec<u8>, Failure> {
 /// Answers an op with its bytes, or throws what stopped it.
 fn answer(scope: &mut v8::PinScope, mut retval: v8::ReturnValue, result: Result<Vec<u8>, Failure>) {
     match result {
-        Ok(out) => retval.set(create_array_buffer_from_vec(scope, out).into()),
+        Ok(out) => match crate::v8_helpers::array_buffer_or_range_error(scope, out) {
+            Some(buffer) => retval.set(buffer.into()),
+            None => {}
+        },
         Err(Failure::Argument(message)) => throw_type_error(scope, &message),
         Err(Failure::Operation(message)) => throw_error(scope, message),
+        Err(Failure::Threw) => {}
     }
 }
 
@@ -81,7 +107,8 @@ pub(super) fn setup_aes(scope: &mut v8::PinScope, subtle_obj: v8::Local<v8::Obje
     let seal_fn = v8::Function::new(
         scope,
         |scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, retval: v8::ReturnValue| {
-            answer(scope, retval, seal(&args));
+            let result = seal(scope, &args);
+            answer(scope, retval, result);
         },
     )
     .unwrap();
@@ -92,7 +119,8 @@ pub(super) fn setup_aes(scope: &mut v8::PinScope, subtle_obj: v8::Local<v8::Obje
     let open_fn = v8::Function::new(
         scope,
         |scope: &mut v8::PinScope, args: v8::FunctionCallbackArguments, retval: v8::ReturnValue| {
-            answer(scope, retval, open(&args));
+            let result = open(scope, &args);
+            answer(scope, retval, result);
         },
     )
     .unwrap();
@@ -102,6 +130,13 @@ pub(super) fn setup_aes(scope: &mut v8::PinScope, subtle_obj: v8::Local<v8::Obje
 
     // JS wrappers: AES-GCM generateKey/importKey, plus exportKey and encrypt/decrypt
     let code = r#"
+        // The helper, taken when this script loads (setup, before any
+        // Application code): the code can replace the global, and the name it
+        // reads must still be read without running a conversion of the code's
+        // (vendor/VENDORED.md, patch 35).
+        const __aesAlgoName = globalThis.__algorithmName;
+        const __aesHashName = globalThis.__hashName;
+
         const __aesBytes = (value) => {
             if (value instanceof ArrayBuffer) {
                 return new Uint8Array(value);
@@ -116,7 +151,7 @@ pub(super) fn setup_aes(scope: &mut v8::PinScope, subtle_obj: v8::Local<v8::Obje
 
         // The nonce and the extra authenticated data ride on the algorithm object.
         const __aesGcmArgs = (algorithm, key, data) => {
-            if (algorithm.name !== 'AES-GCM' || key.algorithm.name !== 'AES-GCM') {
+            if (__aesAlgoName(algorithm) !== 'AES-GCM' || key.algorithm.name !== 'AES-GCM') {
                 throw new Error('Only AES-GCM is supported for encrypt and decrypt');
             }
 
@@ -134,7 +169,7 @@ pub(super) fn setup_aes(scope: &mut v8::PinScope, subtle_obj: v8::Local<v8::Obje
         const __generateKeyFallback = crypto.subtle.generateKey;
 
         crypto.subtle.generateKey = function(algorithm, extractable, keyUsages) {
-            const algoName = typeof algorithm === 'string' ? algorithm : algorithm.name;
+            const algoName = __aesAlgoName(algorithm);
 
             if (algoName !== 'AES-GCM') {
                 return __generateKeyFallback.call(crypto.subtle, algorithm, extractable, keyUsages);
@@ -162,7 +197,7 @@ pub(super) fn setup_aes(scope: &mut v8::PinScope, subtle_obj: v8::Local<v8::Obje
         const __importKeyFallback = crypto.subtle.importKey;
 
         crypto.subtle.importKey = function(format, keyData, algorithm, extractable, keyUsages) {
-            const algoName = typeof algorithm === 'string' ? algorithm : algorithm.name;
+            const algoName = __aesAlgoName(algorithm);
 
             if (algoName !== 'AES-GCM') {
                 return __importKeyFallback.call(crypto.subtle, format, keyData, algorithm, extractable, keyUsages);

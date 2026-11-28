@@ -12,6 +12,29 @@ Only crates we change are copied here (ADR 0002). Everything else is a git or cr
 - The unmodified copy is its own commit ("Vendor openworkers-runtime-v8 v0.18.7 unmodified"), so `git diff <that commit> -- vendor/openworkers-runtime-v8` shows exactly our changes.
 - Taken from the throwaway spike branches `spike/execution-core-cross-platform` and `spike/identity-pass-through`, where the patches were written and tested (`docs/research/execution-core-on-three-platforms.md`, `docs/research/identity-pass-through.md`).
 
+
+## openworkers-serde-v8
+
+- Upstream: https://github.com/openworkers/serde-v8, published as `openworkers-serde-v8` 152.2.2 on crates.io (a fork of Deno's `serde_v8`; MIT, Deno authors 2018-2025).
+- Licence: MIT by the crate's manifest (`license = "MIT"`). Neither the published package nor the upstream repository has a licence file (looked at on 2026-11-24), so `LICENSE` here is the MIT text written by us, with the copyright lines the sources themselves carry ("Copyright 2018-2025 the Deno authors") and the publisher's name.
+- Copied: `Cargo.toml` (the published manifest, with the crate's own tests, examples and dev-dependencies left out), `lib.rs`, `de.rs`, `ser.rs`, `error.rs`, `keys.rs`, `payload.rs`, `magic/`, `README.md`.
+- Wired in by `[patch.crates-io]` in `../Cargo.toml`, so the runtime's manifest still names the published version. The crate is excluded from our workspace and is not held to our lint settings.
+
+## openworkers-glue-v8
+
+- Upstream: https://github.com/openworkers/glue-v8, published as `openworkers-glue-v8` 152.2.0 on crates.io.
+- Licence: MIT by the crate's manifest (`license = "MIT"`). Neither the published package nor the upstream repository has a licence file, and no source file names a copyright holder (looked at on 2026-11-24), so `LICENSE` here is the MIT text written by us with the publisher's name.
+- Copied: `Cargo.toml` (the published manifest, with the tests and dev-dependencies left out), `src/`, `README.md`.
+- Wired in by the same `[patch.crates-io]`. It is a proc-macro crate: the change is in the code it generates.
+
+## openworkers-wintertc
+
+- Upstream: https://github.com/openworkers/openworkers-wintertc
+- Commit: `51df92ac086fb00e3a259255d216f078e26adbc4` (tag `v0.1.11`, 2026-10-13)
+- Licence: MIT, `LICENSE` kept.
+- Copied: `Cargo.toml`, `LICENSE`, `README.md`, `src/`, `js/`. Not copied: `test/` (the Bun corpus, which the crate's own `include` leaves out of the package too).
+- Wired in by `[patch."https://github.com/openworkers/openworkers-wintertc"]` in `../Cargo.toml`, so the runtime's manifest still names the upstream tag. Excluded from our workspace and not held to our lint settings.
+
 Every upstream upgrade must re-apply every patch below.
 
 ### Patch 1: a CPU-time limit on Windows
@@ -189,3 +212,293 @@ CONTRACT.md, "A host call's arguments are bounded": the host takes a copy of a c
 | `src/js/env.js` (`invoke`) | Arguments not given are passed as they are (`undefined`), no longer turned into `null` before the native: the host counts them as size 0 (blackbox/CONTRACT.md, "A host call's arguments are bounded"), and the native makes them `null` on the host's side, exactly as the rewrite did. |
 
 The host answers a refused call `{ error: { kind: "limit", limit: "arguments" } }` and writes its `host-call` record (`crates/vibe/src/runner/host.rs`); a call within the bound is held against its request's and the program's bounds by the size it is handed (`crates/vibe/src/gateway/calls.rs`), so what the program holds for a request's calls is what is counted, not a multiple of it. Measured with `blackbox/tests/host_call_memory.rs`: before the patch, one request giving one string of 1 MiB to 400 calls that wait rose the program's resident memory by 418 MiB, and 4 requests of calls of 20 MiB by 1052 MiB; after it, the same shapes rise by no more than the tests' own bounds (the calls are refused before anything of them is copied). The scan is pinned by unit tests against a walk of the parsed `Value` (`crates/vibe/src/runner/host.rs`), which run with the host's own tests: the vendored crate is excluded from the workspace, and its own test target cannot be built on a machine without the network.
+
+### Patch 18: the natives of the kinds the platform does not serve are never put into a context
+
+CONTRACT.md, "What Application code can reach": "The runtime the platform builds on has natives for kinds of operation the platform does not serve: its own key-value, storage, database and SQL bindings, bindings to other workers and to durable objects, WebSockets, and a `fetch` of its own. **They are not there.**" Upstream installs every native unconditionally and leaves the choice of what a host answers to the embedder's operations handler, so code could call a native whose operation the host never serves (the trait's default answers it), and each of them read arguments with the reading that could end the program (patch 19). A host that serves one kind of event (an HTTP fetch with host calls through the `invoke` binding) now says so, and the others are absent from the start: not registered and then deleted by the platform's glue, which code could race or undo.
+
+| File | Change |
+|---|---|
+| `src/runtime/bindings/mod.rs` | `Natives { All, Served }`, the switch the embedder sets, with `all()`. `Served` is every native whose operation kind the platform serves: the console, the timers, the streams, the `__ow` namespace, crypto, text encoding and compression, and the `invoke` binding. |
+| `src/lib.rs` | `pub use runtime::bindings::Natives;` |
+| `src/runtime/bindings/fetch.rs` (`setup_fetch`) | Takes the switch. Under `Served` it stores `FetchState` (invoke and the streams read it), installs `__encodeFetchBody`/`__serializeFormData` (`setup_served_js_helpers`; the platform's own `fetch` calls the first), installs `setup_invoke`, and returns before any other native: `__nativeFetchStreaming`, `__nativeBindingFetch`, `__nativeBindingStorage`, `__nativeBindingKv`, `__nativeBindingDatabase`, `__nativeBindingD1`, `__nativeBindingWorker` and `__nativeBindingDurableObject` are not created. The runtime's own `globalThis.fetch` (which called two of them) is not installed either. |
+| `src/execution_context.rs` (`new_with_pooled_isolate`) | Takes the switch; `setup_websocket` and `setup_durable_object_ids` are called only under `All`. Under `Served`, `WebSocket`, `WebSocketPair`, `DurableObject` and the `__nativeWebSocket*`, `__nativeObject*`, `__nativeDurableObject*` and `__nativeDurableObjectId` natives are therefore never created, and nothing the code does brings one back. |
+| `src/worker.rs` | `Worker::new_with_served_natives(script, limits, ops)`: the same worker with `Natives::Served`. `new_with_ops` keeps `All`, as upstream. |
+| `src/pool.rs`, `src/execution_context/durable_object.rs`, `src/security/cpu_enforcer.rs` (tests) | Pass `Natives::All`: the pooled path is upstream's, and a Durable Object's own context runs the object's glue, which uses the sockets and storage natives. The platform's runner does not use either. |
+| `crates/vibe/src/runner/mod.rs` | The runner builds its worker with `new_with_served_natives`. |
+
+What the platform serves did not depend on what went: the platform's `fetch` (`crates/vibe/src/runner/prelude.js`) goes through `__nativeBindingInvoke` to the host's `__vm_fetch`, which uses `__normalizeFetchInput` (from `setup_fetch_helpers`, untouched) and `__encodeFetchBody` (kept above); the runtime's `fetch` was already replaced by the glue's before the Application's script ran. The shared surface (`openworkers-wintertc`) reads only `globalThis.__ow`, and the runtime's `js/env.js` builds `env.<name>` only for the bindings the host lists (this platform lists one, `invoke`). Held by `blackbox/tests/natives_absent.rs` (six tests: `typeof` each of the 24 names at load and in a request, no own property of `globalThis` with a removed prefix, nothing reachable through own properties, every attempt to bring one back, and what the platform serves still working).
+
+### Patch 19: a value the guest's code throws while an argument is read is an error, not a panic
+
+CONTRACT.md, "Arguments": "the program goes on serving ... The call itself may return, throw (a getter's own error is thrown as it is, or a `TypeError` takes its place)". `openworkers-serde-v8` 152.2.2 is the runtime's argument reader (a dependency of the runtime, `vendor/openworkers-serde-v8`, replaced through `[patch.crates-io]`), and its deserializer unwrapped every property read, conversion and index: `String` object's `toString`, `Object::get` for a struct field, a map value or an enum tag, `get_index` for a sequence or a Map's pairs, `get_own_property_names` for a Proxy's `ownKeys`, and `ValueType::from_v8` panicked on a symbol. A getter or a Proxy trap that throws, or a symbol passed where a value is read, panicked inside a V8 callback — and a panic there cannot unwind, so the whole program aborted: `new URLPattern(Symbol())` at `payload.rs:41`, a `String` object whose `toString` throws at `de.rs:260`, and five places in all (`de.rs:260`, `556`, `635`, `692`, `payload.rs:41`), reached through `__ow.urlPatternParse`, `__ow.urlPatternProcessInput`, `URLPattern`, `__ow.urlParse`, `__ow.urlUpdate`, `__nativeBindingInvoke` and the natives of the kinds patch 18 removes.
+
+| File | Change |
+|---|---|
+| `error.rs` | `Error::PendingException`: the value's own code threw while it was read, its exception is pending in the isolate and is the answer. |
+| `payload.rs` | `ValueType::from_v8` returns `Option<ValueType>`; a value it has no type for (a symbol) is `Error::UnsupportedType`, which the caller throws as a `TypeError`. |
+| `de.rs` (`deserialize_string`) | `to_string` answering `None` (a `String` object's `toString`/`valueOf`/`Symbol.toPrimitive` threw) is `Error::PendingException`. |
+| `de.rs` (`deserialize_enum`) | `get_own_property_names`, `get_index` and the tag's `get` answering `None` (a Proxy's `ownKeys`/`get` trap threw, or a getter did) are `Error::PendingException`. |
+| `de.rs` (`MapObjectAccess::new`, `next_key_seed`, `MapPairsAccess`, `StructAccess`, `SeqAccess`) | The same for `get_own_property_names`, every `Object::get` and every `get_index`. `MapObjectAccess::new` now returns a `Result`, so a Proxy whose `ownKeys` threw is an error instead of an empty map. |
+| `v8_helpers.rs` (`throw_argument`) | What each native of the runtime does with such an error: the pending exception is left as it is, and anything else becomes the `TypeError` the op names. |
+| `src/runtime/bindings/fetch.rs`, `durable_object.rs`, `websocket.rs` | Every `serde_v8::from_v8_any` site reads a `Result` and answers through `throw_argument`; `parse_http_request` and its three callers carry `NotARequest::{Threw, Message}` so a throw while the options are read is the call's exception and not a second, `TypeError` throw. |
+| Not reachable from JavaScript, read and left: `de.rs:572`, `654` (`.expect("Call next_key_seed before next_value_seed")`: serde's own contract, not a value), `keys.rs:22` (`v8_struct_key` on a `&'static str` field name), `magic/v8slice.rs` (clamps every range to the backing store; a detached view is a zero-length slice), `magic/bigint.rs`, `magic/buffer.rs`, `magic/value.rs` (have no unwrap on reading). `ser.rs` and the `ToV8` impls are the way out, not in. |
+
+Patch 18 makes the natives the exploration found unreachable in a served context, but the reader is shared: this patch is what makes any of them, and the ones still installed, safe. Held by `blackbox/tests/natives_arguments.rs` (the walk's four slices call 1,222 functions with the contract's battery; before, 94 pairs ended the program) and by `natives_absent.rs`.
+
+### Patch 20: the glue's generated readers leave a pending exception pending
+
+The macro that generates the runtime's natives (`openworkers-glue-v8` 152.2.0, `vendor/openworkers-glue-v8`, replaced through `[patch.crates-io]`) turns a failed `serde_v8::from_v8_any` into a thrown `TypeError`. With patch 19 that failure can be the guest's own exception, already pending, and a second throw over a pending one is not allowed in every state of V8: the getter's error must be the answer.
+
+| File | Change |
+|---|---|
+| `src/codegen.rs` (`generate_arg_extractions`, both the `Option<T>` arm and the plain arm) | `Err(serde_v8::Error::PendingException) => return`: the native returns, and the exception the guest's code threw is the one V8 sees. Every other error still becomes the `TypeError` naming the argument. |
+
+The generated code's other `unwrap`s are on values it made: `External::try_from(data)` on the template's own data, `v8::String::new` of its own messages, and the type-checked `try_into` in `v8_local_extraction` (checked with `is_function`/`is_uint8_array`/... just before). Held by the same tests as patch 19.
+
+### Patch 21: a compression stream whose codec refuses a chunk fails its readable side too
+
+CONTRACT.md, "Bounds decided before the allocation": "A chunk whose output would pass it errors the stream (its `readable` fails and its `writable` rejects ...)". `openworkers-wintertc` 0.1.11 (`vendor/openworkers-wintertc`, replaced through `[patch."https://github.com/openworkers/openworkers-wintertc"]`) is the shared web surface. Its `CompressionStream` transform threw out of `transform()`, which fails the writable side only: the readable never errored and a reader waited for the request's time limit.
+
+| File | Change |
+|---|---|
+| `js/compression.js` (`transform`, `flush`) | A `compressionPush`/`compressionFinish` that throws errors the readable controller with the same error before rethrowing it, so both sides fail with the codec's error, whose message names the bound (patch 23). |
+
+Held by `blackbox/tests/natives_bounds.rs` (`a_decompression_that_would_pass_16_mib_for_one_chunk_errors_the_stream_and_holds_nothing`: both sides carry the error and its message names 16 MiB).
+
+### Patch 22: PBKDF2's length and work are bounded before anything is allocated or derived
+
+CONTRACT.md, "Bounds decided before the allocation": "`crypto.subtle.deriveBits` with PBKDF2: `length` at most 4,096 bits (a multiple of 8, as the standard asks), and `iterations` times the number of hash blocks derived ... at most 2,000,000. Past either, the promise rejects with an `OperationError` and nothing is allocated or derived. ... The native of the same name on `crypto.subtle`, called directly, has the same bounds." Before, the length was cast to `usize` and `vec![0u8; length_bytes]` ran first (an allocation of a size the code chose, or an abort when it failed), and the iteration count was any `u32` (up to 4.29 billion HMAC iterations in one native call, which no CPU limit can interrupt).
+
+| File | Change |
+|---|---|
+| `src/runtime/crypto/pbkdf2.rs` (`derivation`) | `MAX_LENGTH_BITS` (4,096) and `MAX_WORK` (2,000,000); `Refusal::{Operation, Argument}`. The hash's output length is known from its name, so the blocks a length derives are `ceil(length_bytes / hash_bytes)`; `iterations x blocks`, computed from the number the guest gave, is checked before the output is allocated. A length that is not finite, negative, past 4,096 bits, not an integer or not a multiple of 8 is an `OperationError`; an iteration count that is not a finite number at least 1 is a `TypeError`; work past the bound is an `OperationError`. `length_bytes` is at most 512, and the comment on the `vec![0u8; ...]` says so. |
+| `src/runtime/crypto/pbkdf2.rs` (the native) | Throws `throw_dom_exception(scope, "OperationError", ...)` for a bound and `throw_type_error` for an argument. The JS wrapper's `resolve(crypto.subtle.__nativePbkdf2DeriveBits(...))` rejects with that `DOMException` unchanged, and the direct native throws it too. |
+| `src/v8_helpers.rs` | `throw_dom_exception`, moved here from `src/runtime/crypto/random.rs` so both use one. |
+| `src/runtime/crypto/random.rs` | Uses the shared helper; behaviour unchanged. |
+
+Held by `natives_bounds.rs`: the four known answers within the bounds (1, 2, 4,096 and 600,000 iterations of SHA-256 for 256 bits, and one of SHA-512), lengths 4104, 4097, 2\*\*31, 2\*\*40, 2\*\*60, `NaN` and -8 rejected quickly with an `OperationError` and the program still serving, and iteration counts past the work bound rejected in under two seconds (including the direct native with five argument shapes). Measured by the test: `pbkdf2_with_a_length_past_4096_bits_rejects_and_the_program_goes_on` and `pbkdf2_with_iterations_times_blocks_past_2_000_000_rejects_quickly` were red before.
+
+### Patch 23: a compression chunk's output and the number of open codecs are bounded
+
+CONTRACT.md, "Bounds decided before the allocation": "**what one chunk becomes is at most 16 MiB** (16,777,216 bytes; chosen by the agent). A chunk whose output would pass it errors the stream ...; the host has not built more than the bound. ... **At most 16 codecs open at once for one request** ...; a 17th throws; a codec ended, errored or whose stream was cancelled is given back." Before, a decoder wrote whatever one input chunk decoded to into a `Vec` that grew without a bound (a ~1 MB bomb became ~1 GB in one `compressionPush`), and the codec table was unbounded.
+
+| File | Change |
+|---|---|
+| `src/runtime/bindings/compression.rs` (`Bounded`, `Codec`) | The codecs write into `Bounded { bytes, limit }`, a `Write` that refuses a write which would pass `MAX_CHUNK_OUTPUT` (16 MiB) and answers an `io::Error` naming the bound; the codec stops at it, so the host never builds more than the bound, and the error reaches the guest as `compression failed: a compression stream's chunk is at most 16 MiB (16,777,216 bytes); this one's output would pass it`. `finish` takes the bytes out of the same writer. |
+| `src/runtime/bindings/compression.rs` (`compression_start`) | `MAX_CODECS` (16): a 17th open is a `TypeError` thrown into the guest ("at most 16 compression streams may be open at once for one request"), and nothing is inserted. A codec ended (`compressionFinish`) or dropped (a cancel, `compressionDrop`) is removed as before, which gives its place back. |
+
+Held by `natives_bounds.rs`: `a_decompression_that_would_pass_16_mib_for_one_chunk_errors_the_stream_and_holds_nothing` (20 MiB of zeros decompressed in one chunk: both sides error with a message naming 16 MiB, the program's memory rises by no more than the test's 128 MiB, and it serves on), `at_most_16_codecs_are_open_at_once_and_one_ended_or_cancelled_gives_its_place_back`, `a_codec_that_ended_or_was_cancelled_gives_its_place_back` and `a_chunk_of_64_kib_of_text_round_trips_through_the_codecs`.
+
+### Patch 24: a buffer the host makes for the code counts against the request's buffer bound
+
+CONTRACT.md, "Bounds decided before the allocation": "**A buffer the host makes for the code counts as one the code makes.** ... from this ticket on that includes the ones a native returns (a `TextEncoder`'s bytes, a codec's output, a digest, a signature, random bytes): the call that would pass the bound throws a `RangeError` and makes nothing ... and are given back to the count when the buffer is collected." The code's own ArrayBuffers are capped by the isolate's allocator (`security/array_buffer_allocator.rs`), but `create_array_buffer_from_vec` wrapped a Rust `Vec` in a backing store outside it, so nothing counted what a native returned.
+
+| File | Change |
+|---|---|
+| `src/security/array_buffer_allocator.rs` | `would_fit(n)` and `max_bytes()`; `BufferBudget(Arc<CustomAllocator>)`, what a context reads the isolate's allocator as. |
+| `src/security/mod.rs` | Re-exports `BufferBudget`. |
+| `src/locker_managed_isolate.rs` | Creates the allocator and keeps it (`buffer_allocator`), so the context can reach it; `worker_create_params` takes it instead of making it. |
+| `src/execution_context.rs` (`new_with_pooled_isolate`) | Stores `BufferBudget` in the context's slots, so a native's buffer counts in the same counter as the code's own. |
+| `src/v8_helpers.rs` | `create_array_buffer_from_vec` returns `Option`: past the bound it returns `None` with nothing made; otherwise it allocates through the isolate's allocator (`v8::ArrayBuffer::new`), copies the host's bytes in, and V8 gives the bytes back to the counter when the buffer is collected. `array_buffer_or_range_error` wraps it with the `RangeError` (whose message names the bound as `max_bytes()` has it) and `buffer_bound_message`; `throw_range_error` is the exception both use. The sandbox build (not this platform's) keeps V8's own allocation; there the buffer is counted by V8. |
+| All its callers: `src/runtime/text_encoding.rs`, `src/runtime/bindings/compression.rs`, `src/runtime/crypto/{digest,hmac,ecdsa,rsa,aes,pbkdf2}.rs`, `src/runtime/callback_handlers.rs` (a storage body's bytes, a stream's chunk), `src/runtime/mod.rs` (a socket's message), `src/execution_helpers.rs` (the request's buffered body) | Answer the refusal: a native's call throws the `RangeError` and makes nothing; a callback that cannot (a storage body, a chunk) throws it and does not place the buffer; the request's buffered body is refused as an error of the event (this host hands every body to the code as a stream, `crates/vibe/src/ingress.rs`, so that path is not reached here; it is patched for the same class, since the runtime serves other embedders too). `src/execution_context/durable_object.rs` (a socket's message, not served) throws the `RangeError` and hands the handler an empty buffer instead of a message whose bytes were not read. |
+
+Held by `natives_bounds.rs`: `keeping_ten_results_of_text_encoder_encode_of_8_mib_is_refused_before_the_ten_are_held` (a `RangeError` after 8 results, memory under 128 MiB), `keeping_ten_outputs_of_a_decompression_of_15_mib_is_refused_before_the_ten_are_held` (an error before 10, memory under 128 MiB) and `keeping_ten_digests_of_8_mib_buffers_ends_in_a_refusal_and_holds_nothing_past_the_bound`; `cargo test -p blackbox --test body_response`, `body_ends`, `storage_stream_get` and `outbound_streams` still pass, so what a request's body and a file's body cost did not change their answers.
+
+### Patch 25: a native that copies a guest's view copies at most the request's buffer bound
+
+CONTRACT.md, "Bounds decided before the allocation": "**A native that copies what it is given** (the bytes of a digest, a signature, a key, a codec's chunk, a `TextDecoder`'s input) copies at most the request's 64 MiB of buffers: an argument larger than that, which a view on a `WebAssembly.Memory` can be (its memory is not one of the request's buffers, 'What this does not close'), is refused with a `RangeError` (thrown, or the promise's rejection) before a byte is copied." Before, every copy was sized by the guest: a 1.9 GiB view on a Wasm memory was copied whole by `uint8_array_arg`, by the inline copies of `digest`/`hmac`/`ecdsa`/`rsa`, by `TextDecoder.decode` and by a codec's chunk.
+
+| File | Change |
+|---|---|
+| `src/v8_helpers.rs` (`copy_bound`, `copy_room`, `CopyRefusal`, `uint8_array_bytes`, `buffer_source_bytes`) | The one helper every copy of a guest's view goes through. It reads the view's `byte_length()` and compares it to the request's buffer bound (`BufferBudget`, patch 24; 64 MiB when the context has none) **before** the `Vec` is made; past it, the `RangeError` names both sizes and nothing is copied (`CopyRefusal::Threw`). `NotBytes` is the value not being a view, which each op answers as it always did. |
+| `src/runtime/crypto/mod.rs` (`uint8_array_arg`, `setup_copy_bytes`), `src/runtime/crypto/{digest,hmac,ecdsa,rsa,aes,pbkdf2}.rs` | Every `Uint8Array` argument goes through `uint8_array_bytes`; a refusal already has its `RangeError` thrown and the native returns without answering or throwing again (`Unreadable::Threw`, `Failure::Threw`, `Refusal::Threw`). `crypto.subtle.__nativeCopyBytes` copies a value into a host-made buffer through `copy_into_array_buffer` (patch 36), for the keys `importKey` takes a copy of (below). |
+| `src/runtime/bindings/compression.rs` (`bytes_of`, `compression_push`) | A chunk is copied through `buffer_source_bytes`; a refusal is not replaced by the "takes a BufferSource" `TypeError`. |
+| `src/runtime/text_encoding.rs` (`text_decode`) | The input goes through `buffer_source_bytes`, and the decoded text is made with `v8::String::new` answering `None` (longer than the engine's longest string) as a `RangeError` instead of an `unwrap` panic. |
+| `src/runtime/crypto/{hmac,ecdsa,rsa,pbkdf2}.rs` (`importKey` wrappers) | The key is copied by `__nativeCopyBytes` instead of kept as the guest's view, as Web Crypto's import takes a copy: a key past the bound rejects the import with the `RangeError`. |
+
+Held by `blackbox/tests/natives_bounds.rs`: `a_view_just_past_64_mib_given_to_the_interfaces_that_copy_is_refused_with_a_range_error` (digest, sign, verify, verify's signature, `importKey`, `TextDecoder.decode`, a compression and a decompression write, each a `RangeError`, memory within 128 MiB, the program serving on), `a_view_of_1_mib_on_a_wasm_memory_is_digested_like_the_same_bytes_in_an_ordinary_array`, and the same file's earlier `TextEncoder`/`digest` bound tests.
+
+### Patch 26: `TextDecoder.decode` does not copy its whole input twice
+
+CONTRACT.md, "Bounds decided before the allocation", "A native that copies what it is given": the surface `openworkers-wintertc` copied the input into a `joined` buffer and then sliced the whole of it again for the host, so a view past the request's buffer bound was refused by the *engine's* allocator before any native saw it (and the request ended with the fixed `500` instead of the `RangeError` the contract asks for). With nothing pending and nothing kept, the input now goes to the host as it is; only a streaming decode merges the kept tail, and only a partial decode slices.
+
+| File | Change |
+|---|---|
+| `js/text-encoding.js` (`TextDecoder.decode`) | `joined` is the input itself when `#pending` is empty; `whole` is `joined` itself when the whole of it is decoded. |
+
+Held by `natives_bounds.rs` (`/copy?case=decode` in `a_view_just_past_64_mib_given_to_the_interfaces_that_copy_is_refused_with_a_range_error`), and by the file's `a_chunk_of_64_kib_of_text_round_trips_through_the_codecs` and the wintertc surface's own text tests as the black-box suite runs them.
+
+### Patch 27: the answer is read with a bound, and every read of it is fallible
+
+CONTRACT.md, "Bounds decided before the allocation": "**The answer is read with a bound too.** ... An answer has **at most 100 headers and 64 KiB of them together** (names and values, those the code set, before the platform drops or adds any; a name set twice counts as it is sent ...); one past either, and one the host cannot read as an answer, fails the request as code that throws does: the fixed `500`, the reason in the program's log, nothing else." Before, `extract_headers_from_response` read `headers._map` and walked whatever was there: an array of length `2**32 - 1` as a value looped four thousand million times, a million entries were all copied, and a `to_string` that threw was swallowed and left an exception pending.
+
+| File | Change |
+|---|---|
+| `src/execution_helpers.rs` (`HeaderBudget`, `extract_headers`; `MAX_ANSWER_HEADERS`, `MAX_ANSWER_HEADER_BYTES`) | The headers are counted as they are read — 100 headers, 65,536 bytes of names and values, each occurrence of a name counting — and reading stops at the first one past either. The size is decided **before anything is copied to the host**: `HeaderBudget::push` asks both V8 strings for their `utf8_length` and compares before `to_rust_string_lossy`, and a refusal names the lengths, never the value. Every read is fallible: a `get`, a `get_own_property_names`, a `get_index`, a `to_string` that throws is the answer's refusal, never a value swallowed. |
+| `src/execution_helpers.rs` (`INFERRED_HEADER`, `inferred_header`) | The answer's `_inferredHeaders` is the code's to write, so it is read with the same discipline: at most **one** name, a string (never a view's numbers), at most `MAX_NAME_BYTES`, and only `content-type` — the one name the surface adds (patch 27's surface half). Any other shape is the answer's refusal. A value may go uncounted only when it is the inferred name's **one short string**, and only **once** per answer, and only when the map's key **is a string**: a key that merely stringifies to the name (an object with a `toString`) counts, so 200,000 such keys are 200,000 counted headers and the 101st is the refusal (`content-type-many` in the test). An array value's elements are always counted (`inferred-sparse-map`, `inferred-strings-map`). |
+| `src/execution_helpers.rs` (`read_response_object`, `read_answer`) | The answer's reads run under one `v8::TryCatch`: `status` (a number in 100..=599, or absent), `_responseStreamId` (a uint32 or absent), the headers, and `_getRawBody` (a function, its call, and a `Uint8Array` whose length is checked against the copy bound before it is copied) are each fallible. A throw or a value the host cannot read ends the answer with `Err(reason)`, which the product turns into the fixed `500` and one `uncaught` record (`crates/vibe/src/runner/mod.rs`, `describe`). The note that a host-fed body became the response's body moved here from phase 3 (patch 6's call, same place in the order), so the stream id is read once. |
+| `src/execution_helpers.rs` (`get_response_stream_id`, `response_stream_id`) | The event loop's own peek at the stream id (client-disconnect detection) runs under a `TryCatch` too: a throw is cleared, and a termination is rethrown. Both reads keep one rule: a stream id is a `is_uint32` value, so no `valueOf` runs. |
+| `src/execution_helpers.rs` (`read_answer`) | `note_host_response` is said **last**, once the headers and the body have been read: an answer refused after its stream id is not noted as a host-fed body. |
+| `vendor/openworkers-wintertc/js/response.js` | A `Response` that infers its content type records it in `_inferredHeaders`, so that the host sends it without counting it as one of the code's. |
+
+Held by `blackbox/tests/natives_answer.rs`: `more_than_100_headers_or_more_than_64_kib_of_them_is_the_fixed_500_and_just_inside_arrives` (100 and 65,536 bytes arrive; 101 and 65,537 are the fixed `500`), `a_header_map_the_code_replaced_with_hostile_contents_is_the_fixed_500_not_the_end_of_the_program` (`map-array`, `map-million`: a replaced `_map`), and the cases of `an_answer_the_host_cannot_read_is_the_fixed_500_whatever_the_code_made_it_of` that end in the fixed `500` (status and headers proxies, throwing conversions, symbols). Two cases of that file are not held by it yet: `plain-million` builds a million-property object in the code's own heap, which is the out-of-memory failure of "A failure the code cannot catch" (today that ends the program), and `getter-second-read` expects a second read of `headers`, which the host no longer makes (one read is the answer).
+
+### Patch 28: a chunk the host cannot hand over fails its stream
+
+CONTRACT.md, "Bounds decided before the allocation": "**A chunk the host cannot hand over** because the request's buffers are full (of the request's body, a stored file's, an outbound answer's) **fails the stream it belongs to**: the read rejects; a body is never shorter than it was with no error to say so." Before, `populate_stream_chunk_result` threw a `RangeError` with no guest frame on the stack and returned; the result object had no `value`, the guest callback was called anyway, `controller.enqueue(undefined)` threw, the stream's `catch (_) {}` swallowed it and the pull went on: the body was shorter with nothing to say so.
+
+| File | Change |
+|---|---|
+| `src/runtime/callback_handlers.rs` (`populate_stream_chunk_result`) | Answers `Result<(), String>`: a chunk the buffers cannot hold is `Err(reason)` and no throw. A refused storage body is answered with `success: false` and the reason, as a storage error is. |
+| `src/runtime/scheduler.rs` (`CallbackMessage::StreamChunk`) | Carries the stream id, so the refusal can act on the stream. |
+| `src/runtime/dispatch.rs` (the `StreamChunk` arm) | On `Err`, the stream is cancelled (`StreamManager::cancel_stream`: it stops being fed) and the result object carries `error`, which the guest's `__createNativeStream` turns into `controller.error` — the read rejects. |
+
+Held by `natives_bounds.rs` (`a_body_read_while_the_buffers_are_full_arrives_whole_or_the_read_rejects_never_short_with_no_error`: the body arrives whole or a read rejects, never short with no error), and by the storage-stream and body files of the black-box suite.
+
+### Patch 29: a `TransformStream` whose transform throws fails its readable side too
+
+CONTRACT.md, "Bounds decided before the allocation": "The failure is the standard's for any `TransformStream` whose `transform` throws or rejects: the error fails its `readable` and rejects the write, for a stream the code made itself as for a codec's (a read on it does not wait for ever)." `openworkers-wintertc`'s `TransformStream` let a throwing transform fail the writable side only: a reader waited for the request's time limit.
+
+| File | Change |
+|---|---|
+| `js/streams.js` (`TransformStream`: `write`, `close`, `fail`) | A transform (or a flush) that throws or rejects errors the readable controller with the same error (`fail`) and rethrows it, so the write rejects with it too; the readable is ended so no later pull waits. |
+
+Held by `natives_bounds.rs`: `a_transform_that_throws_rejects_the_write_and_the_read_with_its_error_within_a_second`, `a_transform_that_returns_a_rejected_promise_rejects_the_write_and_the_read_with_its_error`, and `a_transform_that_works_still_passes_its_chunks`. Patch 21's workaround in `js/compression.js` is now only the codec bookkeeping (the id is dropped when the codec is gone); the readable is failed by the `TransformStream` itself.
+
+### Patch 30: a native never goes on after a conversion threw
+
+CONTRACT.md, "Arguments": "a getter's own error is thrown as it is" — which holds only if the native stops when a V8 call answered `None` because an exception is pending, and never throws a second one over it (V8 does not allow that in every state). These sites went on: `TextEncoder.encode` made an empty string's buffer after the input's `toString` threw; `TextDecoder.decode` fell back to `utf-8` after the label's `toString` threw; `compressionStart` fell back to an empty format and threw over the pending exception; PBKDF2's hash name became an argument error and was thrown over it; `throw_dom_exception` threw a plain `Error` when the code's own `DOMException` constructor threw; the crypto natives set a return value after the name's `toString` threw.
+
+| File | Change |
+|---|---|
+| `src/runtime/text_encoding.rs` (`text_encode`, `text_decode`) | A `to_string` that answers `None` returns at once: nothing is made, nothing is thrown. |
+| `src/runtime/bindings/compression.rs` (`compression_start`) | The same for the format. |
+| `src/runtime/crypto/pbkdf2.rs` (`derivation`) | The hash name that threw is `Refusal::Threw`: the native returns. |
+| `src/v8_helpers.rs` (`throw_dom_exception`) | A `DOMException` constructor that throws is the answer: the exception stays pending and no plain `Error` replaces it. |
+| `src/runtime/crypto/{digest,hmac,rsa}.rs` | A hash name whose `toString` threw returns at once instead of setting a return value. |
+
+Held by `natives_arguments.rs` (the walk casts the contract's battery at every reachable function, a `String` object whose `toString` throws included) and by `natives_bounds.rs`'s codec and PBKDF2 tests.
+
+### Patch 31: one conversion reads at most 65,536 values
+
+CONTRACT.md, "Bounds decided before the allocation": "**A value the host reads whole** ... is read to at most 65,536 values in all, elements, properties and what is nested in them counted together (chosen by the agent); past that the call throws a `TypeError` or `RangeError` and the host keeps nothing of it." `serde_v8` bounded depth (128) but not breadth: `__ow.urlPatternParse(new Array(2**32 - 1))`, or an object with a million properties, built a host value as large as the guest liked. And `Array::length` answers 0 when the read throws, so a `Proxy` of an array whose `length` trap throws went on with an empty array and left an exception pending.
+
+| File | Change |
+|---|---|
+| `de.rs` (`MAX_VALUES`, `Values`, `Error::ValueLimit`) | One counter for the whole conversion, shared by every container; each element, property, field and pair takes one before it is read, and the root value is one. Past 65,536 the conversion is `Error::ValueLimit`, which the natives throw (a `TypeError`) and nothing of the value is kept. |
+| `de.rs` (`deserialize_map`, `MapObjectAccess::new`) | The breadth is compared with what is left of the 65,536 **before** it is copied: a `Map`'s `size` (a cheap read) is checked before `Map::as_array` copies the whole Map, and an object's own key list (V8 has no cheaper count for an object; the fetch itself is one heap-sized array) is checked before the first value is read. |
+| `de.rs` (`array_length`, `deserialize_seq`, `deserialize_tuple`) | An array's `length` is read as the property it is: a `Proxy` trap or a getter that throws is `Error::PendingException`. |
+
+Host calls' arguments do not go through this reader (they are JSON text, `runtime::call_args`, patch 17); the served paths that do are the ones whose natives take a value whole: `console.log`'s message (a `String`, so one value), the timers' numbers, the stream ops' numbers, and `__ow`'s `urlPatternParse`/`urlPatternProcessInput` (the object forms) and `textEncode`/`textDecode` (a string or bytes, one value). None of them needs more than a handful of values for honest code.
+
+Held by `natives_bounds.rs`: `an_object_with_100_000_properties_given_to_url_pattern_and_the_natives_under_it_is_bounded`, `an_array_of_length_2_pow_32_minus_1_given_to_url_pattern_and_the_natives_under_it_is_bounded`, `an_array_of_100_000_numbers_given_to_url_pattern_and_the_natives_under_it_is_bounded`, `an_object_nested_1_000_deep_with_100_properties_a_level_given_to_url_pattern_is_bounded` (each throws and the program serves on), and `a_url_pattern_made_from_an_ordinary_init_still_matches`.
+
+### Patch 32: a codec is opened by the first chunk written, and a codec's buffer does not double
+
+CONTRACT.md, "Bounds decided before the allocation": "A codec is opened by the first chunk written to its stream; the write that would open a 17th rejects and fails its stream ... and **a stream nothing was written to holds none** (the format is still checked when the stream is made: an unknown one throws there), so code that makes a hundred streams and uses one is served." `compressionStart` ran in the `CompressionStream` constructor and opened the codec there, so a stream made and dropped kept its place until the request ended. And `Bounded`'s `Vec` grew by doubling: a 16 MiB output could hold 32 MiB of capacity.
+
+| File | Change |
+|---|---|
+| `src/runtime/bindings/compression.rs` (`Stream`, `MAX_STREAMS`, `CompressionState::open`) | The table keeps a stream's format and direction, and the codec only once a chunk is written. The table is bounded (1,024 streams, opened or not — Rust rule 3); past it a stream's creation throws. |
+| `src/runtime/bindings/compression.rs` (`compression_start`) | Validates the format (an unknown one throws, and no stream is made) and stores the format; no codec, no place. |
+| `src/runtime/bindings/compression.rs` (`compression_push`) | The first chunk opens the codec and takes a place (the 17th is a `TypeError` naming the bound); a codec that fails is removed. |
+| `src/runtime/bindings/compression.rs` (`compression_finish`, `compression_drop`) | A stream nothing was written to ends as an empty one does: its codec is opened and finished (and released) in the same call. |
+| `src/runtime/bindings/compression.rs` (`Bounded::write`) | `reserve_exact` for what the write needs, and a capacity past the bound is refused too: the host never builds twice the bound. |
+| `src/runtime/bindings/compression.rs` (`compression_start`, `compression_push`) | The id is `checked_add`ed (a wrap would hand out an id still in use, and panics in a debug build); a table at `MAX_STREAMS` refuses. A codec whose `push` fails is removed from the table with its stream, not left as an entry a later write would find. |
+
+Held by `natives_bounds.rs`: `at_most_16_codecs_are_open_at_once_and_the_17th_first_write_rejects`, `a_hundred_streams_never_written_to_hold_no_codec_and_a_used_one_still_round_trips`, `the_17th_codec_first_write_rejects_its_read_rejects_too_and_the_sixteen_go_on_to_their_ends`, `a_codec_that_ended_or_was_cancelled_gives_its_place_back`, and `a_decompression_that_would_pass_16_mib_for_one_chunk_errors_the_stream_and_holds_nothing`.
+
+### Patch 33: the natives the embedding serves are what a caller gets by default
+
+CONTRACT.md, "What Application code can reach": the natives of the kinds the platform does not serve "are not there". Patch 18 made them removable; the default was still `Natives::All`, so a call site written later got every native back without anyone noticing.
+
+| File | Change |
+|---|---|
+| `src/runtime/bindings/mod.rs` (`Natives`) | `#[default]` is `Served`. `All` is asked for by name. |
+| `src/worker.rs` | `new_with_ops` and `new_with_served_natives` get `Served`; `new_with_all_natives` is the way to `All`. |
+| `src/pool.rs` (`execute_pinned`'s cold path) | `Served`: the pool serves HTTP events too. |
+| `src/execution_context/durable_object.rs` | `All`, by name: a Durable Object's glue uses the sockets and storage natives. |
+| `src/security/cpu_enforcer.rs` (tests) | `Served`. |
+
+Held by `natives_absent.rs` (all six tests) and by the files of the black-box suite that serve HTTP.
+
+### Patch 34: a host-made buffer is refused only after a collection
+
+CONTRACT.md, "Bounds decided before the allocation": "**Only what the code still holds counts**: a buffer nothing refers to any more is given back before a call is refused, as it is for a buffer the code makes itself, so a loop that encodes 1 MiB a hundred times and keeps none is served." Patch 24 refused at once, so such a loop was refused after about 64 MiB of garbage.
+
+| File | Change |
+|---|---|
+| `src/v8_helpers.rs` (`create_array_buffer_from_vec`, `would_fit_now`) | When `would_fit` answers no, the engine is asked for one collection and the count is asked again; only then is the buffer refused. The collection is asked for **every time** the bound says no: a reference the code let go moves no counter (round three's guard, `CustomAllocator::moved`, read only allocations, so `let a = new Uint8Array(40 MiB)` freed by `a = null` was not seen and the next call was refused without a collection). What bounds the collections is the request's CPU limit: a collection runs on the turn's thread, and the enforcer reads that thread's CPU clock (`CLOCK_THREAD_CPUTIME_ID`) at the turn's ends and arms a POSIX timer on the same clock, so a code that forces one collection after another ends at its limit. |
+| `src/security/array_buffer_allocator.rs` | `BufferBudget` (the allocator, `BufferBudget::new`) lives here; it no longer keeps a last-collection count. |
+| `src/execution_context.rs` (`new_with_pooled_isolate`) | Stores `BufferBudget::new(Arc::clone(&pooled.buffer_allocator))` in the context's slots: the allocator is the bound the host-made buffers are counted in. |
+| `src/v8_helpers.rs` (`IsolateForCollection`, `collect_now`) | Holds the context's isolate pointer (a handle, not an owner) and calls `low_memory_notification` once. The pointer is stored by the context. This is the round's one `unsafe` block — the rebuild of a handle from a pointer the runtime already keeps for exactly this (`ExecutionContext::isolate`) — and it carries its SAFETY comment. |
+| `src/execution_context.rs` (`new_with_pooled_isolate`) | Stores `IsolateForCollection(isolate_ptr)` in the context's slots; `isolate_ptr` is computed once, before the context's setup. |
+
+The `v8::ArrayBuffer::new` that follows the second `would_fit` cannot abort: the allocator refuses only when its count would pass its maximum; nothing allocates on the isolate between the two calls (no JavaScript runs), and a collection can only lower the count; so with `would_fit` true the allocator answers memory and V8 never sees a null. Held by `natives_bounds.rs`: `a_loop_that_encodes_1_mib_a_hundred_times_and_keeps_none_is_served`, `a_hundred_chunks_of_1_mib_written_through_a_compression_stream_and_dropped_are_served`, `a_hundred_results_of_get_random_values_dropped_are_served`.
+
+### Patch 35: a string a native reads is bounded as the bytes it copies are
+
+CONTRACT.md, "Bounds decided before the allocation": "**A string a native reads is bounded the same way**: a text it is to encode or hash is at most the same 64 MiB, and a name (an algorithm, a format, an encoding's label, a key's use) at most 1 KiB (chosen by the agent), whatever value the code put where the name belongs (a 65 MiB typed array there is not turned into a string of its numbers); past it the call throws a `TypeError` or `RangeError` and nothing is copied." Before, `to_string` + `to_rust_string_lossy` of a name converted whatever sat there: a 65 MiB view where an algorithm belongs became a string of its numbers (about 200 MB), and only then was the name refused.
+
+| File | Change |
+|---|---|
+| `src/v8_helpers.rs` (`MAX_NAME_BYTES`, `name_arg`, `text_arg`) | The two readers. `name_arg` requires the value to **be a string** (the glue or the shared surface above the native has made the standard's conversion), refuses a longer one with its length and a `TypeError`, and never copies more than 1,024 bytes; a view where a name belongs is a `TypeError`, never stringified. `text_arg` makes the standard's conversion (`toString`, and that throw is the code's), checks the UTF-8 length against the request's buffer bound (64 MiB) before the copy to the host, and past it throws a `RangeError` with the length. |
+| `src/runtime/text_encoding.rs` (`text_encode`, `text_decode`) | The input is read with `text_arg`; a `TextDecoder`'s label with `name_arg`. |
+| `src/runtime/bindings/compression.rs` (`compression_start`) | The format with `name_arg`. |
+| `src/runtime/crypto/pbkdf2.rs` (`derivation`), `src/runtime/crypto/{digest,hmac,rsa}.rs` | The algorithm's name with `name_arg` (`None` is the thrown `TypeError`, and the native returns). |
+| `src/runtime/crypto/{hmac,ecdsa,rsa,pbkdf2}.rs` (`importKey` wrappers) | The algorithm must be a string or an object whose `name` is one; anything else (a view included) is `reject(new TypeError(...))` before any native is called. |
+| `vendor/openworkers-wintertc/js/text-encoding.js` (`TextDecoder`'s constructor), `js/compression.js` (`transformFor`) | A label or a format that is not a string, number or boolean is a `TypeError` before `String(...)`: a 65 MiB view is never turned into a string of its numbers. |
+| `vendor/openworkers-wintertc/js/text-encoding.js` (`stringValueOf`, `labelOf`), `js/compression.js` (`stringValueOf`, `formatOf`), `src/runtime/crypto/mod.rs` (`__stringValueOf`, `__stringValue`, `__algorithmName`, `__hashName`) | A `String` **object** is a name too: its primitive is read with `String.prototype.valueOf.call(object)`, which reads the object's own value and runs none of the code's conversions (and throws its `TypeError` for anything that is not a String object, which is caught). **`String.prototype.valueOf` and `Function.prototype.call` are taken when the file's JavaScript is loaded** (the surface's IIFE, the runtime's setup), before any Application code, with `Function.prototype.call.bind(String.prototype.valueOf)`, and the captured pair is called: a code that replaces either before it calls a name-taking function changes nothing. `algorithm.name` is read **once** into a local, so a getter cannot answer two reads differently. A `name` member that is a String object (`{ name: new String("HMAC") }`) and a `hash` member that is one (`{ hash: new String("SHA-256") }`) are taken through the same helper (`__algorithmName`/`__hashName`), and work as the plain string in every `crypto.subtle` entry (digest, importKey, sign, verify, generateKey, deriveBits, encrypt/decrypt); a hash given but not readable is left `undefined`, and the native's `TypeError` is the answer. Everything else that is not a string stays refused, and a view is still never stringified. The runtime's wrapper scripts take `__algorithmName` and `__hashName` into locals when they load, so a code that replaces the globals afterwards changes nothing either. |
+| `vendor/openworkers-wintertc/js/text-encoding.js` (`TextDecoder`'s constructor) | `undefined` is the default `utf-8` (the parameter's default); `null` is the label `"null"` (the standard's `String(null)`), which the host refuses with a `RangeError`; a number or a boolean is its text, as the standard has it. |
+
+Held by `natives_bounds.rs`: `a_view_just_past_64_mib_put_where_a_name_belongs_is_refused_and_nothing_is_copied` (14 places: `__nativeDigest`/`__nativeHmacSign`/`__nativeHmacVerify`/`__nativePbkdf2DeriveBits` names, `compressionStart`'s format, `textDecode`'s label, `crypto.subtle.digest`'s and `importKey`'s algorithm, `TextDecoder`, `CompressionStream`, `DecompressionStream`; each a `TypeError` or `RangeError`, memory within 128 MiB, the program serving on).
+
+### Patch 36: a copy that becomes a buffer is checked against the room that is left, before the copy
+
+CONTRACT.md, "Bounds decided before the allocation": "Only what the code still holds counts ... the call that would pass the bound throws a `RangeError` and makes nothing". A copy whose result is an `ArrayBuffer` of the request's (`importKey`'s key copy, `TextEncoder.encode`'s bytes) was made into a `Vec` first and only then refused for the room it needed: with buffers held, a large copy was built (and, for a key, held beside its buffer) before the answer was "no".
+
+| File | Change |
+|---|---|
+| `src/v8_helpers.rs` (`copy_into_array_buffer`) | The size is read from the view, checked against the copy bound and against `would_fit_now` **before** the `Vec`; either refusal is the `RangeError`, and no copy is made. The host's own bytes then go through `array_buffer_or_range_error`. |
+| `src/runtime/crypto/mod.rs` (`setup_copy_bytes`) | `__nativeCopyBytes` uses it. |
+| `src/runtime/text_encoding.rs` (`text_encode`) | The UTF-8 length is checked with `would_fit_now` before `into_bytes`. |
+
+A copy the host only reads (a digest's, a signature's, a codec's chunk's, `TextDecoder`'s input) keeps the bound alone: its bytes are dropped when the call answers, and it never becomes a buffer of the request's. Those are `uint8_array_bytes`/`buffer_source_bytes`' callers in `crypto/{digest,hmac,ecdsa,rsa,aes,pbkdf2}.rs`, `compression.rs` and `text_encoding.rs`'s `text_decode`.
+
+Held by `natives_bounds.rs`: `a_copy_counts_against_the_room_that_is_left_and_a_digest_that_fits_still_succeeds` (32 MiB of the code's own and 24 MiB of host-made buffers held, `importKey` on a 32 MiB view either succeeds or rejects with a `RangeError`, the digest of the same view still succeeds with the same value), and `a_loop_that_encodes_1_mib_a_hundred_times_and_keeps_none_is_served`.
+
+### Patch 37: a decode is bounded before it allocates, and looks at the request's termination as it works
+
+CONTRACT.md, "Bounds decided before the allocation": "a native decides the bound before it allocates"; "A failure the code cannot catch": "The request is ended within its time limit." `/oom-text-decode` (`new TextDecoder().decode(new Uint8Array(32 * MiB).fill(255))`) got **no answer for 30 seconds**: `encoding_rs`'s replacement decoder runs at about 2 µs a byte for bytes it refuses (measured: 32 MiB of `0xff` = 67.7 s), and the request's limits cannot cut a native that is running — the request was never terminated-and-unanswered, the native was simply still decoding.
+
+| File | Change |
+|---|---|
+| `src/v8_helpers.rs` (`TEXT_ROOM`, `text_room_for`) | The bound, decided before the decode: a text of at most `chars` characters (never more than the input's bytes) needs its UTF-8 buffer and the engine's string together — a byte and a byte when every character is Latin-1, three and two otherwise — within `TEXT_ROOM` (96 MiB, half of the 128 MiB one request may grow the program by, less a margin), and the engine's string within its heap's own room (`get_heap_statistics`: `heap_size_limit` less `used_heap_size`). Past either: a `RangeError`, and nothing decoded. |
+| `src/runtime/text_encoding.rs` (`text_decode`, `DECODE_CHUNK`) | The bytes are decoded a piece at a time (64 KiB) through `encoding_rs`'s streaming decoder — the same replacement and fatal behaviour — and between pieces the native looks at `is_execution_terminating()` and returns when the request's CPU limit has fired, so a long decode is cut at the limit instead of running to its own end. The up-front `text_room_for` check refuses the case whose text could not fit at all. Each piece's spare capacity is sized with the decoder's `max_utf8_buffer_length`, and its `OutputFull` is given the rest of the piece again until `InputEmpty`: `encoding_rs` never grows the string, so the round-four version, which reserved only the input's length and ignored the result, cut every text longer in UTF-8 than its input (`Uint8Array.of(255,255,255,255)` gave one U+FFFD instead of four; the last four bytes of a Windows-1252 text were lost on disk, which `storage_stream_put` saw). |
+
+Held by `blackbox/tests/natives_uncatchable.rs`: `memory_filled_in_one_piece_ends_the_request_with_the_fixed_500` (`/oom-text-decode` is the fixed `500` within its limits; before, no answer for 30 s). The chunked cut is not held by a test (no fixture decodes a text that fits the room and still runs long); read, not run, that the CPU enforcer's termination (`cpu_enforcer.rs`, the SIGALRM thread) is what `is_execution_terminating` reports.
+
+### Patch 38: a string read through `serde_v8` is bounded before it is copied
+
+CONTRACT.md, "Bounds decided before the allocation": "a text it is to encode or hash is at most the same 64 MiB ... past it the call throws a `TypeError` or `RangeError` and nothing is copied." The runtime's declarations of what a native takes (`serde_v8`) copied any string whole: a 64 MiB string given as an invoke command, a console message, a URL, a `URLPattern` input or a stream's error message was copied to the host before any bound was asked for.
+
+| File | Change |
+|---|---|
+| `vendor/openworkers-serde-v8/de.rs` (`MAX_STRING_BYTES`, `deserialize_string`), `error.rs` (`StringLimit`) | The V8 string's UTF-8 length is asked before `to_utf8` copies it; past `MAX_STRING_BYTES` (64 MiB) the conversion is `Error::StringLimit`, which the natives throw and nothing of the string is kept. |
+
+The served natives that read a string this way: `__nativeBindingInvoke` (the binding name and the command), the glue-generated `__console_log` (its message), `__responseStreamError` (its message), `__ow.urlParse` (the input and the base), `__ow.urlUpdate` (the href, the part and the value), and `__ow.urlPatternParse`/`urlPatternProcessInput` (a string input and the base). The not-served binding natives, `__nativeDurableObjectId` and the WebSocket headers are read the same way and are covered by the same bound. Held by `natives_arguments` (the walk gives every reachable function a 16 MiB string and a 1 MiB typed array; the 64 MiB case is the bound's own, not a test) and by the existing text and URL tests of the black-box suite.
+
+### Patch 39: a native that runs sees the request's CPU limit
+
+CONTRACT.md, "A failure the code cannot catch": "Code that never yields ... is ended at its CPU limit." Patch 37's decode asked `v8::Isolate::is_execution_terminating()` between pieces, and round four said that reports the enforcer's termination. It does not inside a native: V8's `IsExecutionTerminating` reports a termination only once the isolate has *scheduled* it, which happens at a JavaScript boundary, and a C++ native makes none until it returns. The new test `/decode-long` (16 MiB of bytes UTF-8 refuses, about 34 s in `encoding_rs`) showed it: the flag stayed false for 32 s while the request's CPU limit had fired at 2 s, and the request got no answer for its 30.
+
+| File | Change |
+|---|---|
+| `src/security/cpu_enforcer.rs` (`limit_flag`) | The request's `terminated` flag, cloned by the turn. |
+| `src/security/turn.rs` (`TURN_LIMIT`, `turn_limit_reached`, `TurnGuard::begin`/`Drop`) | The turn's limit on the **thread that runs the turn**, in a thread-local: `TurnGuard::begin` stores the enforcer's flag, or `None` when the turn has no enforcer, and its `Drop` clears it. Every turn goes through the guard, so no site can forget it and no earlier turn's flag survives: a turn without an enforcer leaves a flag that is never set. |
+| `src/runtime/text_encoding.rs` (`text_decode`) | The decode's piece loop returns when the thread's turn limit is set (or V8 is terminating): the native stops at the request's CPU limit, and the pending termination then ends the request with the fixed `500`. |
+
+What each turn site does now (all of them only `TurnGuard::begin`, which is the one place the flag is set): `src/execution_context.rs` `:280` a script's load, `:1108` the event loop's turn (the callbacks and microtasks it runs included, `process_single_callback` and `pump_and_checkpoint` on the same thread), `:1237` a fetch's phase 1, `:1296` a fetch's phase 3, `:1408` a task's phase 1, `:1463` a task's phase 3, `:1558` `run_clear_guest_state`; `src/execution_context/durable_object.rs` `:325` and `:440`; and `drain_waituntil`'s fresh enforcer (about `:956`) is used by the event loop's turn at `:1108`. A turn whose enforcer is `None` (no CPU limit configured, or no thread CPU clock) sets `None`, so nothing earlier is read.
+
+Held by `natives_uncatchable.rs`: `a_native_that_runs_long_is_ended_at_the_request_s_limit_and_nothing_else` (`/decode-long` in the first turn, after a resolved promise's `await`, after a 10 ms timer, and in the `pull` of the answer's body: each is ended at the limit, its request has a record, other Users are served).

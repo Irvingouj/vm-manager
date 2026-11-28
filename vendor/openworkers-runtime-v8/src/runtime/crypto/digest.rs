@@ -13,21 +13,20 @@ pub(super) fn setup_digest(scope: &mut v8::PinScope, subtle_obj: v8::Local<v8::O
                 return;
             }
 
-            let algo = if let Some(algo_str) = args.get(0).to_string(scope) {
-                algo_str.to_rust_string_lossy(scope)
-            } else {
-                retval.set(v8::undefined(scope).into());
-                return;
+            // A name: a string of at most 1 KiB; a view here is refused,
+            // never turned into a string of its numbers.
+            let algo = match crate::v8_helpers::name_arg(scope, &args, 0) {
+                Some(name) => name,
+                None => return,
             };
 
-            let data = if let Ok(uint8_array) = v8::Local::<v8::Uint8Array>::try_from(args.get(1)) {
-                let len = uint8_array.byte_length();
-                let mut bytes = vec![0u8; len];
-                uint8_array.copy_contents(&mut bytes);
-                bytes
-            } else {
-                retval.set(v8::undefined(scope).into());
-                return;
+            let data = match crate::v8_helpers::uint8_array_bytes(scope, args.get(1)) {
+                Ok(bytes) => bytes,
+                Err(crate::v8_helpers::CopyRefusal::NotBytes(_)) => {
+                    retval.set(v8::undefined(scope).into());
+                    return;
+                }
+                Err(crate::v8_helpers::CopyRefusal::Threw) => return,
             };
 
             let algorithm = match algo.to_uppercase().as_str() {
@@ -44,8 +43,11 @@ pub(super) fn setup_digest(scope: &mut v8::PinScope, subtle_obj: v8::Local<v8::O
             let result = digest::digest(algorithm, &data);
             let result_bytes = result.as_ref();
 
-            let array_buffer =
-                crate::v8_helpers::create_array_buffer_from_vec(scope, result_bytes.to_vec());
+            let Some(array_buffer) =
+                crate::v8_helpers::array_buffer_or_range_error(scope, result_bytes.to_vec())
+            else {
+                return;
+            };
 
             retval.set(array_buffer.into());
         },
@@ -57,6 +59,13 @@ pub(super) fn setup_digest(scope: &mut v8::PinScope, subtle_obj: v8::Local<v8::O
 
     // JS wrapper for digest that returns Promise
     let code = r#"
+        // The helper, taken when this script loads (setup, before any
+        // Application code): the code can replace the global, and the name it
+        // reads must still be read without running a conversion of the code's
+        // (vendor/VENDORED.md, patch 35).
+        const __digestAlgoName = globalThis.__algorithmName;
+        const __digestHashName = globalThis.__hashName;
+
         crypto.subtle.digest = function(algorithm, data) {
             return new Promise((resolve, reject) => {
                 try {
@@ -69,7 +78,7 @@ pub(super) fn setup_digest(scope: &mut v8::PinScope, subtle_obj: v8::Local<v8::O
                         reject(new Error('Data must be ArrayBuffer or Uint8Array'));
                         return;
                     }
-                    const algoName = typeof algorithm === 'string' ? algorithm : algorithm.name;
+                    const algoName = __digestAlgoName(algorithm);
                     const result = crypto.subtle.__nativeDigest(algoName, bytes);
                     if (result) {
                         resolve(result);

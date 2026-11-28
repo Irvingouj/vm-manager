@@ -71,6 +71,23 @@ pub fn memory_of(pid: u32, field: &str) -> u64 {
     panic!("{path} has no {field} line");
 }
 
+/// [`memory_of`] for a process that may be gone (ended by the rig's cap,
+/// say): `None` when the process or the field is not there.
+pub fn try_memory_of(pid: u32, field: &str) -> Option<u64> {
+    let text = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    text.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        if fields.next().and_then(|name| name.strip_suffix(':')) == Some(field) {
+            fields
+                .next()
+                .and_then(|n| n.parse::<u64>().ok())
+                .map(|kb| kb.saturating_mul(1024))
+        } else {
+            None
+        }
+    })
+}
+
 /// A SHA-256 fed piece by piece, for a body too large to hold: the
 /// checksum of a body built from [`pattern_block`] repeated is that block
 /// hashed as many times.
@@ -776,11 +793,15 @@ pub fn sockets_open_on(port: u16) -> usize {
 pub fn peak_rss_during<T>(pid: u32, work: impl FnOnce() -> T) -> (T, u64) {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     let done = AtomicBool::new(false);
-    let peak = AtomicU64::new(memory_of(pid, "VmRSS"));
+    let peak = AtomicU64::new(try_memory_of(pid, "VmRSS").unwrap_or(0));
     std::thread::scope(|scope| {
         let sampling = scope.spawn(|| {
             while !done.load(Ordering::Relaxed) {
-                peak.fetch_max(memory_of(pid, "VmRSS"), Ordering::Relaxed);
+                // The process may be gone (ended by the rig's cap): stop quietly.
+                let Some(now) = try_memory_of(pid, "VmRSS") else {
+                    break;
+                };
+                peak.fetch_max(now, Ordering::Relaxed);
                 std::thread::sleep(Duration::from_millis(20));
             }
         });

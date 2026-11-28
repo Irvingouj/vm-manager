@@ -1,0 +1,24 @@
+[package]
+name = "openworkers-serde-v8"
+version = "152.2.2"
+edition = "2024"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/openworkers/serde-v8"
+description = "Rust to V8 serialization and deserialization for OpenWorkers"
+
+[lib]
+name = "serde_v8"
+path = "lib.rs"
+
+[features]
+default = []
+v8_enable_sandbox = ["v8/v8_enable_sandbox"]
+
+[dependencies]
+v8 = { package = "openworkers-v8", version = "152.2" }
+serde = { version = "1.0", features = ["derive"] }
+bytes = "1"
+num-bigint = "0.5"
+smallvec = { version = "1.14", features = ["union"] }
+thiserror = "2"

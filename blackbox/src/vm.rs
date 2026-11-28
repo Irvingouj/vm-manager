@@ -103,6 +103,11 @@ pub struct VmOptions {
     /// lines of a key the program was given, say. A failure message shows
     /// `<hidden>` in their place.
     hidden: Vec<Hidden>,
+    /// The rig's cap on this program's memory, in MiB, when a test wants one
+    /// tighter than the rig's own ([`crate::memory_cap`]): a test of code
+    /// that allocates without bound gives one, so that while it is red the
+    /// program is ended early and takes little of the machine.
+    memory_cap_mib: Option<u64>,
 }
 
 /// How the harness's clients reach a program that serves TLS itself: the
@@ -151,6 +156,7 @@ impl Default for VmOptions {
             extra_args: Vec::new(),
             env: Vec::new(),
             no_secret_key: false,
+            memory_cap_mib: None,
             tls: None,
             hidden: Vec::new(),
         }
@@ -239,6 +245,14 @@ impl VmOptions {
     /// Starts the program with this environment variable set, in place of
     /// any value given for it before.
     #[must_use]
+    /// Ends this program when it holds more than `mib` MiB (the rig's own
+    /// cap when none is given). For a test of code that allocates without
+    /// bound: say in the test what the program may rightly hold.
+    pub fn memory_cap_mib(mut self, mib: u64) -> Self {
+        self.memory_cap_mib = Some(mib);
+        self
+    }
+
     pub fn env(mut self, name: &str, value: &str) -> Self {
         if name == SECRET_KEY_NAME {
             self.no_secret_key = false;
@@ -369,11 +383,15 @@ impl VmOptions {
     }
 }
 
-/// Ends the process when dropped, also while a test panics.
-struct ProcessGuard(Child);
+/// Ends the process when dropped, also while a test panics. While it
+/// lives, the rig's memory cap watches the process ([`crate::memory_cap`]).
+struct ProcessGuard(Child, Option<crate::memory_cap::Watch>);
 
 impl Drop for ProcessGuard {
     fn drop(&mut self) {
+        // The watch goes first: after the wait the process id may be
+        // another process's.
+        drop(self.1.take());
         drop(self.0.kill());
         drop(self.0.wait());
     }
@@ -572,7 +590,11 @@ impl Vm {
             .spawn()
             .unwrap_or_else(|e| panic!("cannot start `{command_line}`: {e}"));
         let stderr = child.stderr.take().expect("the child's stderr is piped");
-        let mut process = ProcessGuard(child);
+        let watch = match options.memory_cap_mib {
+            Some(mib) => crate::memory_cap::Watch::start_capped(child.id(), mib),
+            None => crate::memory_cap::Watch::start(child.id()),
+        };
+        let mut process = ProcessGuard(child, Some(watch));
         let log = LogCollector::spawn(stderr);
         let found = log.wait_for(within, |lines| {
             lines.iter().enumerate().find_map(|(at, line)| {
