@@ -8,6 +8,13 @@
 //! swap together pass the cap, the rig ends it and says so on standard
 //! error. To the test, the program ended; that is the failure it reports.
 //!
+//! The program runs each Application's code in a child of itself (an engine
+//! process, ADR 0024), and that is where hostile code allocates. So what is
+//! held to the cap is the program together with every process of the same
+//! executable it started, directly or not; when they pass it, all of them
+//! are ended. Other children (the local run's Postgres, a build's `node`)
+//! are not counted: their resident memory is mostly pages they share.
+//!
 //! The cap is [`DEFAULT_CAP_MIB`], or `VIBE_TEST_MEMORY_CAP_MIB`. It reads
 //! `/proc`, so it watches on Linux only; elsewhere it does nothing.
 
@@ -84,22 +91,96 @@ fn watch(pid: u32, started: Option<u64>, cap: u64, stop: &AtomicBool) {
         return;
     }
     while !stop.load(Ordering::Relaxed) {
-        let Some(held) = held_by(pid) else { return };
+        let Some(own) = held_by(pid) else { return };
         // Another process has the id now: the one watched is gone.
         if started_at(pid) != started {
             return;
         }
+        let engines = engines_of(pid);
+        let held = engines
+            .iter()
+            .filter_map(|(engine, _)| held_by(*engine))
+            .fold(own, u64::saturating_add);
         if held > cap {
             eprintln!(
-                "the test rig ended the program (process {pid}): it held {} MiB, past the rig's cap of {} MiB (VIBE_TEST_MEMORY_CAP_MIB)",
+                "the test rig ended the program (process {pid}) and the {} engine processes it started: together they held {} MiB, past the rig's cap of {} MiB (VIBE_TEST_MEMORY_CAP_MIB)",
+                engines.len(),
                 held / (1024 * 1024),
                 cap / (1024 * 1024)
             );
-            drop(Command::new("kill").args(["-9", &pid.to_string()]).status());
+            // The program first, so that it starts nothing more; then what
+            // it had started, each only if it is still the process seen.
+            end(pid);
+            for (engine, engine_started) in engines {
+                if started_at(engine) == engine_started {
+                    end(engine);
+                }
+            }
             return;
         }
         thread::sleep(EVERY);
     }
+}
+
+fn end(pid: u32) {
+    // It may be gone already: then there is nothing to say.
+    drop(
+        Command::new("kill")
+            .args(["-9", &pid.to_string()])
+            .stderr(std::process::Stdio::null())
+            .status(),
+    );
+}
+
+/// The most processes counted with one program: far more than it starts.
+const MOST_ENGINES: usize = 1024;
+
+/// The processes `pid` started, directly or not, that run the same
+/// executable as it does, each with the moment it started. Read from the
+/// kernel's own list of each thread's children, so a process is found
+/// however it was started.
+fn engines_of(pid: u32) -> Vec<(u32, Option<u64>)> {
+    let Ok(executable) = fs::read_link(format!("/proc/{pid}/exe")) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(u32, Option<u64>)> = Vec::new();
+    let mut to_ask = vec![pid];
+    let mut asked = 0usize;
+    while let Some(parent) = to_ask.pop() {
+        asked += 1;
+        if asked > MOST_ENGINES {
+            break;
+        }
+        for child in children_of(parent) {
+            if found.len() >= MOST_ENGINES || found.iter().any(|(known, _)| *known == child) {
+                continue;
+            }
+            // Only the program's own executable: its engine processes, and
+            // what they start in turn.
+            if fs::read_link(format!("/proc/{child}/exe")).is_ok_and(|path| path == executable) {
+                found.push((child, started_at(child)));
+                to_ask.push(child);
+            }
+        }
+    }
+    found
+}
+
+/// The children of every thread of `pid`.
+fn children_of(pid: u32) -> Vec<u32> {
+    let Ok(threads) = fs::read_dir(format!("/proc/{pid}/task")) else {
+        return Vec::new();
+    };
+    threads
+        .filter_map(Result::ok)
+        .filter_map(|thread| fs::read_to_string(thread.path().join("children")).ok())
+        .flat_map(|children| {
+            children
+                .split_whitespace()
+                .filter_map(|child| child.parse::<u32>().ok())
+                .collect::<Vec<_>>()
+        })
+        .collect()
 }
 
 /// Resident memory and swap of `pid` together, in bytes; `None` when the
@@ -198,6 +279,71 @@ mod tests {
         assert!(
             still_running,
             "expected a process holding 96 MiB under a cap of 512 MiB to be left alone"
+        );
+    }
+
+    /// What a program's child of the same executable holds counts against
+    /// the program's cap, and both are ended. The stand-in is a shell that
+    /// starts a shell holding about 100 MB in a variable, and no more.
+    #[test]
+    fn a_child_of_the_same_executable_counts_and_is_ended_with_its_parent() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::time::Instant;
+
+        if !std::path::Path::new("/proc/self/task").exists()
+            || !std::path::Path::new("/bin/bash").exists()
+        {
+            return;
+        }
+        let mut parent = Command::new("/bin/bash")
+            .args([
+                "-c",
+                "/bin/bash -c 'held=$(head -c 100000000 /dev/zero | tr \\\\0 x); sleep 30' & wait",
+            ])
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("bash starts");
+        // The child is there once the parent has started it.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let child = loop {
+            if let Some((child, _)) = engines_of(parent.id()).first() {
+                break Some(*child);
+            }
+            if Instant::now() >= deadline {
+                break None;
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        let watch = Watch::with_cap(parent.id(), 48 * 1024 * 1024);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let ended = loop {
+            if let Some(status) = parent.try_wait().expect("the stand-in can be asked") {
+                break Some(status);
+            }
+            if Instant::now() >= deadline {
+                break None;
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        drop(watch);
+        drop(parent.kill());
+        drop(parent.wait());
+        let child = child.expect("the shell's child of the same executable is found");
+        // Ended by the rig too: gone, or no longer the process it was.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while held_by(child).is_some_and(|held| held > 0) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let child_left = held_by(child).unwrap_or(0);
+        end(child);
+        assert_eq!(
+            ended.and_then(|status| status.signal()),
+            Some(9),
+            "expected the rig to end a shell whose child holds about 100 MB under a cap of 48 MiB, within 15 seconds"
+        );
+        assert_eq!(
+            child_left, 0,
+            "expected the child to be ended with its parent; it still held {child_left} bytes"
         );
     }
 }
