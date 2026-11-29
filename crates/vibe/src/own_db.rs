@@ -99,7 +99,7 @@ use crate::log;
 use crate::migration_text;
 use crate::oplog::WRITE_TIMEOUT;
 use crate::platform_db::{
-    Cause, Connection, DatabaseAddress, DbError, PlatformDatabase, quote_identifier,
+    Cause, Connection, DatabaseAddress, DbError, PlatformDatabase, quote_identifier, quote_literal,
 };
 
 mod history;
@@ -645,7 +645,7 @@ struct Unusable {
     /// When the problem was last written to the program's log: at most once
     /// a minute for each while it lasts. Held only for a check and a
     /// write, never across an await.
-    said: Mutex<Option<Instant>>,
+    said: log::Mention,
 }
 
 impl Unusable {
@@ -655,7 +655,7 @@ impl Unusable {
             problem,
             replacing: tokio::sync::Mutex::new(()),
             attempted: Mutex::new(None),
-            said: Mutex::new(None),
+            said: log::Mention::default(),
         }
     }
 
@@ -663,12 +663,8 @@ impl Unusable {
     /// written less than a minute ago; `force` writes it whatever was
     /// written before (the start's record, for each).
     fn mention(&self, application: &str, force: bool) {
-        {
-            let mut said = self.said.lock().unwrap_or_else(PoisonError::into_inner);
-            if !force && said.is_some_and(|at| at.elapsed() < MENTION_EVERY) {
-                return;
-            }
-            *said = Some(Instant::now());
+        if !self.said.due(force) {
+            return;
         }
         log::record(
             "own-database-unusable",
@@ -676,10 +672,6 @@ impl Unusable {
         );
     }
 }
-
-/// How often, at most, an own database that is not served is written to the
-/// log again while it lasts.
-const MENTION_EVERY: Duration = Duration::from_secs(60);
 
 /// How often, at most, a replacement of an own database's passwords is
 /// tried, after one failed: at later uses, at most once in this time.
@@ -1847,7 +1839,7 @@ impl OwnDatabases {
                         .batch_execute(&format!(
                             "ALTER ROLE {} LOGIN PASSWORD {}",
                             quote_identifier(role),
-                            literal(verifier)
+                            quote_literal(verifier)
                         ))
                         .await
                         .map_err(DbError::from)?;
@@ -2055,8 +2047,14 @@ impl OwnDatabases {
                     .await
                     .map_err(DbError::from)?;
                 for (role, rest) in [
-                    (&names.platform, format!("LOGIN PASSWORD {}", literal(&platform_verifier))),
-                    (&names.runtime, format!("LOGIN PASSWORD {}", literal(&runtime_verifier))),
+                    (
+                        &names.platform,
+                        format!("LOGIN PASSWORD {}", quote_literal(&platform_verifier)),
+                    ),
+                    (
+                        &names.runtime,
+                        format!("LOGIN PASSWORD {}", quote_literal(&runtime_verifier)),
+                    ),
                     (&names.owner, "NOLOGIN PASSWORD NULL".to_owned()),
                 ] {
                     let exists: bool = transaction
@@ -2197,7 +2195,7 @@ impl OwnDatabases {
                      GRANT USAGE, SELECT ON SEQUENCES TO {runtime};
                  ALTER DEFAULT PRIVILEGES FOR ROLE {owner}
                      GRANT USAGE ON SCHEMAS TO {runtime};",
-                comment = literal(&format!("vibe application {application}")),
+                comment = quote_literal(&format!("vibe application {application}")),
             );
             let fail = |e: &tokio_postgres::Error| Problem::postgres(step, e);
             let transaction = connection
@@ -2385,8 +2383,8 @@ impl OwnDatabases {
                          ALTER ROLE {owner} LOGIN PASSWORD {verifier} VALID UNTIL {until};",
                         owner = quote_identifier(&names.owner),
                         database = quote_identifier(&names.database),
-                        verifier = literal(&verifier),
-                        until = literal(&until),
+                        verifier = quote_literal(&verifier),
+                        until = quote_literal(&until),
                     ))
                     .await
                     .map_err(DbError::from)?;
@@ -3428,11 +3426,6 @@ async fn within<T>(
     }
 }
 
-/// `text` as a Postgres string literal.
-fn literal(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "''"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3481,11 +3474,6 @@ mod tests {
         ] {
             assert!(!continues(&earlier, &other), "{other:?}");
         }
-    }
-
-    #[test]
-    fn literals_double_their_quotes() {
-        assert_eq!(literal("it's"), "'it''s'");
     }
 
     #[test]

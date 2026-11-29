@@ -7,11 +7,11 @@
 //! address of the platform's is told to another origin, and a form is sent
 //! with the page's real origin) and a `content-security-policy` that lets
 //! a page run no script, load nothing and be shown inside no other page
-//! ([`POLICY`]): [`own_headers`], which Ingress's own plain answers and
+//! (`theme::OWN_POLICY`): `theme::own_headers`, which Ingress's own plain answers and
 //! the Dashboard's pages (crate::dashboard) carry too. A page has no
 //! script. Everything on a page that is not the platform's own text (an
 //! Application's name, an address, a code of the provider's) is escaped as
-//! HTML ([`escape`]). Nothing of a token, a code or a secret is ever on a
+//! HTML (`theme::escape`). Nothing of a token, a code or a secret is ever on a
 //! page. A page is dressed by the one theme (crate::theme): a card that
 //! says one thing, under a header that links nowhere, so that the links a
 //! page has are exactly those said here.
@@ -19,50 +19,18 @@
 use bytes::Bytes;
 use http_body_util::Full;
 use hyper::header::{
-    CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HeaderValue, LOCATION, REFERRER_POLICY,
-    RETRY_AFTER, SET_COOKIE, X_CONTENT_TYPE_OPTIONS,
+    CONTENT_SECURITY_POLICY, CONTENT_TYPE, HeaderValue, LOCATION, RETRY_AFTER, SET_COOKIE,
 };
-use hyper::{HeaderMap, Response, StatusCode};
+use hyper::{Response, StatusCode};
 
-use crate::theme::{self, Icon, Layout, Mark, Place};
-
-/// The policy of every answer of the platform's own here.
-const POLICY: &str = "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+use crate::theme::{self, Icon, Layout, Mark, Place, escape};
 
 /// What the page of a sign-in of the tool with a port lets its form lead
 /// to besides: the redirect that follows the confirm, to the tool on this
 /// computer (browsers hold the redirects of a form's submission to
 /// `form-action` too).
 fn policy_with_port(port: u16) -> String {
-    format!("{POLICY} http://127.0.0.1:{port}")
-}
-
-/// How long a `503` asks to wait, in seconds.
-pub const RETRY_AFTER_SECONDS: &str = "10";
-
-/// `text` escaped as HTML, for text and for an attribute's value in double
-/// quotes alike.
-pub fn escape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-/// The headers every answer of the platform's own carries.
-pub fn own_headers(headers: &mut HeaderMap) {
-    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    headers.insert(REFERRER_POLICY, HeaderValue::from_static("same-origin"));
-    headers.insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static(POLICY));
+    format!("{} http://127.0.0.1:{port}", theme::OWN_POLICY)
 }
 
 fn own(status: StatusCode, content_type: &'static str, body: Bytes) -> Response<Full<Bytes>> {
@@ -70,9 +38,12 @@ fn own(status: StatusCode, content_type: &'static str, body: Bytes) -> Response<
     *response.status_mut() = status;
     let headers = response.headers_mut();
     headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
-    own_headers(headers);
+    theme::own_headers(headers);
     if status == StatusCode::SERVICE_UNAVAILABLE {
-        headers.insert(RETRY_AFTER, HeaderValue::from_static(RETRY_AFTER_SECONDS));
+        headers.insert(
+            RETRY_AFTER,
+            HeaderValue::from_static(theme::RETRY_AFTER_SECONDS),
+        );
     }
     response
 }

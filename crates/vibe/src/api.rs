@@ -31,7 +31,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Limited};
 use hyper::body::Body;
 use hyper::{Method, StatusCode};
 use serde::de::{self, DeserializeOwned, MapAccess, Visitor};
@@ -626,12 +625,6 @@ const MAX_ENTRIES_A_CHANGE: usize = 100;
 /// The longest a user id, a Group or an email may be, in bytes.
 pub(crate) const MAX_ENTRY_BYTES: usize = 256;
 
-/// Whether `text` can be a user id, a Group or an email in an entry: 1 to
-/// 256 bytes, no control character.
-pub(crate) fn entry_text(text: &str) -> bool {
-    !text.is_empty() && text.len() <= MAX_ENTRY_BYTES && !text.chars().any(char::is_control)
-}
-
 /// One entry of a change: exactly one of `user`, `group`, `everyone` (for
 /// whom it is shared with only, and only `true`) and `email`; other keys
 /// are ignored.
@@ -643,7 +636,7 @@ fn read_entry(value: &RawValue, list: List) -> Result<Asked, String> {
             Some(value) => {
                 let text: String = serde_json::from_str(value.get())
                     .map_err(|_| format!("{key} is not a string"))?;
-                if entry_text(&text) {
+                if resources::fits_text(&text, MAX_ENTRY_BYTES) {
                     Ok(Some(text))
                 } else {
                     Err(format!(
@@ -746,7 +739,7 @@ fn logs_query(query: Option<&str>) -> Option<app_logs::Query> {
         if slot.is_some() {
             return None;
         }
-        *slot = Some(percent_decoded(value)?);
+        *slot = Some(crate::percent::decode(value, false)?);
     }
     let limit = match limit {
         None => 100,
@@ -779,7 +772,7 @@ fn versions_limit(query: Option<&str>) -> Option<u16> {
         if limit.is_some() {
             return None;
         }
-        let given = plain_limit(&percent_decoded(value)?)?;
+        let given = plain_limit(&crate::percent::decode(value, false)?)?;
         limit = Some((given <= MAX_VERSIONS).then_some(given)?);
     }
     Some(limit.unwrap_or(MAX_VERSIONS))
@@ -793,31 +786,6 @@ fn plain_limit(text: &str) -> Option<u16> {
         && text.bytes().all(|b| b.is_ascii_digit());
     let limit: u16 = canonical.then(|| text.parse().ok()).flatten()?;
     (1..=app_logs::MAX_READ).contains(&limit).then_some(limit)
-}
-
-/// A query value with its `%XX` decoded; `None` when an escape is broken
-/// or the result is not UTF-8.
-fn percent_decoded(text: &str) -> Option<String> {
-    fn hex(byte: u8) -> Option<u8> {
-        char::from(byte)
-            .to_digit(16)
-            .and_then(|d| u8::try_from(d).ok())
-    }
-    let bytes = text.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut at = 0;
-    while let Some(&byte) = bytes.get(at) {
-        if byte == b'%' {
-            let high = bytes.get(at + 1).copied().and_then(hex)?;
-            let low = bytes.get(at + 2).copied().and_then(hex)?;
-            decoded.push((high << 4) | low);
-            at += 3;
-        } else {
-            decoded.push(byte);
-            at += 1;
-        }
-    }
-    String::from_utf8(decoded).ok()
 }
 
 /// A JSON object read strictly: an object (never an array standing in for
@@ -1475,24 +1443,25 @@ impl Api {
         } else {
             MAX_BODY_BYTES
         };
-        let read = Limited::new(body, limit).collect();
-        let body = match tokio::time::timeout(BODY_READ_TIMEOUT, read).await {
-            Ok(Ok(collected)) => collected.to_bytes(),
-            Ok(Err(_)) if small || !signed_in => {
+        let body = match crate::body::read(body, limit, BODY_READ_TIMEOUT).await {
+            Ok(body) => body,
+            Err(crate::body::ReadFailure::TooLarge | crate::body::ReadFailure::Unreadable)
+                if small || !signed_in =>
+            {
                 return Answer::error(
                     StatusCode::PAYLOAD_TOO_LARGE,
                     "too-large",
                     "the body is larger than 64 KiB: send what this path takes",
                 );
             }
-            Ok(Err(_)) => {
+            Err(crate::body::ReadFailure::TooLarge | crate::body::ReadFailure::Unreadable) => {
                 return Answer::error(
                     StatusCode::PAYLOAD_TOO_LARGE,
                     "too-large",
                     "the body is larger than 16 MiB: send a smaller bundle",
                 );
             }
-            Err(_) => {
+            Err(crate::body::ReadFailure::TimedOut) => {
                 return Answer::error(
                     StatusCode::REQUEST_TIMEOUT,
                     "timed-out",
@@ -1597,7 +1566,7 @@ impl Api {
         } else {
             return Answer::method_not_allowed(method, "PUT or DELETE");
         };
-        let entry = match percent_decoded(written) {
+        let entry = match crate::percent::decode(written, false) {
             Some(text) => crate::outbound::Entry::parse(&text).map_err(|problem| {
                 Answer::error(
                     StatusCode::BAD_REQUEST,
@@ -3619,7 +3588,7 @@ impl Api {
         }) else {
             return no_resource();
         };
-        let group = match percent_decoded(written) {
+        let group = match crate::percent::decode(written, false) {
             Some(group) if resources::is_group(&group) => group,
             Some(_) => {
                 return Answer::error(
@@ -4897,7 +4866,7 @@ pub(crate) fn query_parameters<'k>(
             continue;
         };
         let spaced = value.replace('+', " ");
-        let Some(decoded) = percent_decoded(&spaced) else {
+        let Some(decoded) = crate::percent::decode(&spaced, false) else {
             return Err(name);
         };
         if found.insert(*name, decoded).is_some() {
@@ -5112,8 +5081,7 @@ impl LogQuery {
             ..Self::default()
         };
         if let Some(user) = found.remove("user") {
-            if user.is_empty() || user.len() > MAX_ENTRY_BYTES || user.chars().any(char::is_control)
-            {
+            if !resources::fits_text(&user, MAX_ENTRY_BYTES) {
                 return Err(LogProblem::Value("user"));
             }
             asked.user = Some(user);

@@ -16,7 +16,7 @@ use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 
 use super::Ending;
-use crate::resources::is_resource_name;
+use crate::resources::{fits_text, is_resource_name};
 
 /// The file's name in the project.
 pub const FILE: &str = "vibe.dev.json";
@@ -242,7 +242,7 @@ fn wrong(what: &str, command: &str) -> Ending {
 /// Whether `text` is 1 to 256 bytes with no control character: a User's id
 /// and a Group, as the API takes them.
 fn is_name(text: &str) -> bool {
-    !text.is_empty() && text.len() <= 256 && !text.chars().any(char::is_control)
+    fits_text(text, 256)
 }
 
 /// The file checked: what is wrong where, else the Users and Grants.

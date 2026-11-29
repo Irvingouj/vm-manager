@@ -5,9 +5,9 @@
 //! **Every answer** carries `cache-control: no-store`,
 //! `x-content-type-options: nosniff` and a `content-security-policy` that
 //! lets a page run no script, load nothing and be shown inside no other
-//! page ([`POLICY`]). A page has no script.
+//! page (`theme::OWN_POLICY`). A page has no script.
 //! Everything of the project's or the Builder's on a page (an id, a name,
-//! a message) is escaped as HTML ([`escape`]), in text and in attributes
+//! a message) is escaped as HTML (`theme::escape`), in text and in attributes
 //! alike; a `Location` holds only bytes from `!` to `~`; what is
 //! percent-encoded keeps only letters, digits, `-`, `.`, `_` and `~` (and
 //! `/` in a path). A page is dressed by the one theme (crate::theme).
@@ -21,10 +21,7 @@ use hyper::header::{
 use hyper::{Response, StatusCode};
 
 use super::super::test_users::{TestUser, TestUsersFile};
-use crate::theme::{self, Icon, Layout, Mark, Place};
-
-/// The policy of every answer of the local run's own.
-const POLICY: &str = "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+use crate::theme::{self, Icon, Layout, Mark, Place, escape};
 
 /// The cookie that holds the chosen test User.
 pub(super) const COOKIE: &str = "vm_test_user";
@@ -32,63 +29,13 @@ pub(super) const COOKIE: &str = "vm_test_user";
 /// The page that chooses the test User.
 pub(super) const CHOOSER: &str = "/_vm/test-user";
 
-/// `text` escaped as HTML, for text and for an attribute's value in
-/// double quotes alike.
-pub(super) fn escape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-/// `value` percent-encoded: every byte but letters, digits, `-`, `.`, `_`
-/// and `~`, and `/` when `path`.
+/// `value` percent-encoded, and `/` left as-is when `path`.
 pub(super) fn percent_encode(value: &str, path: bool) -> String {
-    let mut out = String::with_capacity(value.len());
-    for byte in value.bytes() {
-        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) || (path && byte == b'/') {
-            out.push(char::from(byte));
-        } else {
-            out.push_str(&format!("%{byte:02X}"));
-        }
+    if path {
+        crate::percent::encode_path(value)
+    } else {
+        crate::percent::encode_segment(value)
     }
-    out
-}
-
-/// `value` with each `%XX` taken back, and in a form each `+` as a space;
-/// `None` when that is not UTF-8 or a `%` is not followed by two hex
-/// digits.
-pub(super) fn percent_decode(value: &str, form: bool) -> Option<String> {
-    let bytes = value.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut at = 0;
-    while let Some(&byte) = bytes.get(at) {
-        match byte {
-            b'%' => {
-                let digits = bytes.get(at.saturating_add(1)..at.saturating_add(3))?;
-                let text = std::str::from_utf8(digits).ok()?;
-                out.push(u8::from_str_radix(text, 16).ok()?);
-                at = at.saturating_add(3);
-            }
-            b'+' if form => {
-                out.push(b' ');
-                at = at.saturating_add(1);
-            }
-            other => {
-                out.push(other);
-                at = at.saturating_add(1);
-            }
-        }
-    }
-    String::from_utf8(out).ok()
 }
 
 /// The fields of a form (`application/x-www-form-urlencoded`) or a query.
@@ -97,7 +44,10 @@ pub(super) fn form_fields(text: &str) -> Vec<(String, String)> {
         .filter(|pair| !pair.is_empty())
         .filter_map(|pair| {
             let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
-            Some((percent_decode(name, true)?, percent_decode(value, true)?))
+            Some((
+                crate::percent::decode(name, true)?,
+                crate::percent::decode(value, true)?,
+            ))
         })
         .collect()
 }
@@ -127,7 +77,10 @@ fn own(status: StatusCode, content_type: &'static str, body: String) -> Response
     headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    headers.insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static(POLICY));
+    headers.insert(
+        CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(theme::OWN_POLICY),
+    );
     response
 }
 

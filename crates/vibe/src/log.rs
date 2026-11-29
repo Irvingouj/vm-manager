@@ -22,12 +22,34 @@
 use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
 use std::sync::{Mutex, OnceLock, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value};
 
 /// The most a file of records holds before it is started anew.
 pub const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// How long after a record the same problem is kept from the program's log.
+pub const MENTION_EVERY: Duration = Duration::from_secs(60);
+
+/// Whether a problem may be written to the log now, once per minute unless
+/// forced.
+#[derive(Debug, Default)]
+pub(crate) struct Mention {
+    said: Mutex<Option<tokio::time::Instant>>,
+}
+
+impl Mention {
+    /// Claims the next mention when due, remembering the moment it is made.
+    pub(crate) fn due(&self, force: bool) -> bool {
+        let mut said = self.said.lock().unwrap_or_else(PoisonError::into_inner);
+        if !force && said.is_some_and(|at| at.elapsed() < MENTION_EVERY) {
+            return false;
+        }
+        *said = Some(tokio::time::Instant::now());
+        true
+    }
+}
 
 /// A file records go to, and how much is in it.
 struct Sink {

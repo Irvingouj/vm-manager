@@ -23,10 +23,9 @@ use url::form_urlencoded;
 use super::pages::{self, Person, Viewer, disabled_mark, not_deployed, thousands, when};
 use crate::api::{AdminResourceView, LogQuery};
 use crate::oidc::connection::Stored;
-use crate::oidc::pages::escape;
 use crate::registry::AdminApplication;
 use crate::resources::level_name;
-use crate::theme::{self, CHEVRON, Icon, Layout, Mark};
+use crate::theme::{self, CHEVRON, Icon, Layout, Mark, escape};
 
 type Answer = hyper::Response<http_body_util::Full<bytes::Bytes>>;
 
@@ -1261,7 +1260,7 @@ fn resource_card(out: &mut String, view: &AdminResourceView) {
         out,
         "<li><article class=\"card res-card\" data-vm-resource=\"{name}\" data-vm-kind=\"{kind}\"{unusable}><h2>{}<a class=\"name\" data-vm-details href=\"{RESOURCES_PATH}/{}\"><code>{name}</code></a>{mark}</h2>",
         kind_icon(Some(kind)).svg(),
-        crate::resources::encode_segment(&view.name),
+        crate::percent::encode_segment(&view.name),
     ).ok();
     if !view.description.is_empty() {
         write!(out, "<p class=\"desc\">{}</p>", escape(&view.description)).ok();
@@ -1415,8 +1414,8 @@ fn grant_row(resource_name: &str, grant: &crate::resources::GrantEntry) -> Strin
     format!(
         "<li class=\"grant-row\" data-vm-grant=\"{group}\" data-vm-access=\"{access}\"{attributes}><span class=\"grant-name\">{}<span class=\"g\">{group}</span></span><span class=\"lv-pill\">{access}</span><span class=\"grant-who\">{who}</span><a class=\"btn quiet danger\" data-vm-revoke href=\"{RESOURCES_PATH}/{}/revoke?group={}\" aria-label=\"Revoke {group}\">{}<span>Revoke</span></a></li>",
         theme::icon(Icon::Group, "The Group"),
-        crate::resources::encode_segment(resource_name),
-        crate::resources::encode_segment(&grant.group),
+        crate::percent::encode_segment(resource_name),
+        crate::percent::encode_segment(&grant.group),
         Icon::Cross.svg(),
     )
 }

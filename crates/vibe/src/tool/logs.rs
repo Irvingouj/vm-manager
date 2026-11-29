@@ -219,7 +219,7 @@ async fn read(
         query.push(if query.is_empty() { '?' } else { '&' });
         query.push_str(key);
         query.push('=');
-        query.push_str(&encoded(value));
+        query.push_str(&crate::percent::encode_segment(value));
     };
     if let Some(limit) = limit {
         add("limit", &limit.to_string());
@@ -234,20 +234,6 @@ async fn read(
         kept.at(),
         get_signed_in(kept, &format!("/v1/applications/{name}/logs{query}")).await?,
     )
-}
-
-/// `text` for a URL's query: every byte but letters, digits and `-._~`
-/// written `%XX`.
-fn encoded(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for byte in text.bytes() {
-        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
-            out.push(char::from(byte));
-        } else {
-            write!(out, "%{byte:02X}").ok();
-        }
-    }
-    out
 }
 
 /// An entry as words are made of it.

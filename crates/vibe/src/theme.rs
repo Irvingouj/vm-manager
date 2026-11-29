@@ -14,8 +14,47 @@
 //! `color-scheme` metas, the one `<style>`, the slim header and the main
 //! column or the one centred card.
 //!
-//! Nothing here escapes: whatever a caller passes in is HTML already, with
-//! everything that is not the platform's own text escaped by the caller.
+//! [`escape`] writes text for HTML, and [`own_headers`] gives the platform's
+//! own answers their shared security and caching headers.
+
+use hyper::HeaderMap;
+use hyper::header::{
+    CACHE_CONTROL, CONTENT_SECURITY_POLICY, HeaderValue, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
+};
+
+/// The policy every answer of the platform's own carries.
+pub const OWN_POLICY: &str = "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
+
+/// How long a `503` asks to wait, in seconds.
+pub const RETRY_AFTER_SECONDS: &str = "10";
+
+/// `text` escaped as HTML, for text and for an attribute's value in double
+/// quotes alike.
+pub fn escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// The headers every answer of the platform's own carries.
+pub fn own_headers(headers: &mut HeaderMap) {
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(REFERRER_POLICY, HeaderValue::from_static("same-origin"));
+    headers.insert(
+        CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(OWN_POLICY),
+    );
+}
 
 /// The stylesheet: the tokens of THEME.md for light and for dark, the type
 /// scale, the shell and the components (card, buttons, fields, notices,

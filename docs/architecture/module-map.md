@@ -16,6 +16,8 @@ The package `vibe` (`crates/vibe`) is one crate: the platform program (`vibe ser
 <!-- module-order:begin -->
 - `log`: the program's log, one JSON record per line.
 - `hex`: bytes as lower-case hex, the one encoder.
+- `body`: reading a bounded request body within a time bound.
+- `percent`: percent-encoding and strict percent-decoding of UTF-8 text.
 - `user`: a User, as the platform knows one.
 - `task`: a spawned task and the value that owns it.
 - `statement`: a statement without its values, for the Operation log.
@@ -88,16 +90,26 @@ The first three are three mechanisms on purpose (`task-pool.md`, "Looked at and 
 | Thing | Home |
 |---|---|
 | Lower-case hex | `hex` |
+| Reading a bounded body within the caller's timeout | `body::read` |
+| The largest form body the Dashboard and tool sign-in read | `body::MAX_FORM_BYTES` |
+| Text of 1 to N bytes with no control characters | `resources::fits_text` |
+| Reading the storage cursor key into its sealer | `storage::cursor::Sealer::from_database` |
+| The own-database connection timeout | `own_db::CONNECT_TIMEOUT` |
+| The maximum length of a presented credential, verifier or grant | `tool_credentials::MAX_PRESENTED` |
+| Percent-encoding and strict percent-decoding | `percent` |
 | The owner of a spawned task | `task::OwnedTask` |
 | The names under the domain the platform keeps (`api`, `auth`, `dashboard`, and the reserved ones) | `origin` |
 | An API answer and the error body's shape | `answer::Answer` |
 | The installation's key, sealing, secrets that do not print | `credentials::{key, seal, secret}` |
 | `SET LOCAL` of a statement and lock timeout | `platform_db::statement_timeout` |
 | Quoting an SQL identifier | `platform_db::quote_identifier` |
+| Quoting an SQL string literal | `platform_db::quote_literal` |
+| Reading a typed column from a platform-database row | `platform_db::column` |
 | The line between a migration's statements | `migration_text::BREAKPOINT` |
+| One-minute log mention throttling | `log::MENTION_EVERY` and `log::Mention` |
 | An Application's name and its rule | `registry::check_name` |
 | A Resource's kind, name rule and access level names | `resources` |
 | Taking a connection to the platform database, with its three timeouts | `platform_db::Pool::run` |
 | The tool's transport to the installation | `tool::client` |
 | Running a child process with a time limit | `tool::child` |
-| The pages' stylesheet and shell | `theme` |
+| The pages' stylesheet and shell, HTML escaping, shared own-response headers and policy, `Retry-After` duration | `theme` |

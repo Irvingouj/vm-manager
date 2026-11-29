@@ -34,7 +34,7 @@ use tokio_postgres::Client;
 use super::OwnDatabases;
 use crate::executor::{self, Failure, Held, Label, Level, Limit, Param, Rows, Values};
 use crate::log;
-use crate::platform_db::{DbError, quote_identifier, rfc3339};
+use crate::platform_db::{DbError, quote_identifier, quote_literal, rfc3339};
 
 /// The most bytes of `old` and `new` (as `jsonb` text) a read takes from
 /// the platform database: an answer larger than the operation's byte
@@ -438,7 +438,7 @@ async fn as_captured(
             "SELECT {}",
             CAPTURE_SETTINGS
                 .iter()
-                .map(|(name, _)| format!("pg_catalog.current_setting({})", literal(name)))
+                .map(|(name, _)| format!("pg_catalog.current_setting({})", quote_literal(name)))
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
@@ -463,8 +463,8 @@ async fn as_captured(
             values
                 .map(|(name, value)| format!(
                     "pg_catalog.set_config({}, {}, true)",
-                    literal(name),
-                    literal(value)
+                    quote_literal(name),
+                    quote_literal(value)
                 ))
                 .collect::<Vec<_>>()
                 .join(", ")
@@ -475,7 +475,7 @@ async fn as_captured(
     let built = table
         .key
         .iter()
-        .map(|c| format!("{}, vm_r.{}", literal(c), quote_identifier(c)))
+        .map(|c| format!("{}, vm_r.{}", quote_literal(c), quote_identifier(c)))
         .collect::<Vec<_>>()
         .join(", ");
     let key_text = Value::Object(key.clone()).to_string();
@@ -519,7 +519,7 @@ fn shape_statement(relation: &str, table: &Table) -> String {
                 Some(binary) => format!(
                     "CASE WHEN (vm_u.e OPERATOR(pg_catalog.->) 'z') OPERATOR(pg_catalog.?) {name} \
                      THEN 'null'::pg_catalog.{kind} ELSE vm_r.{column} END AS {column}",
-                    name = literal(name),
+                    name = quote_literal(name),
                     kind = if *binary { "jsonb" } else { "json" },
                 ),
             }
@@ -590,11 +590,6 @@ impl HistoryAnswer {
             changes: u64::try_from(changes).unwrap_or(u64::MAX),
         }
     }
-}
-
-/// `text` as a Postgres string literal.
-fn literal(text: &str) -> String {
-    super::literal(text)
 }
 
 /// The newest `limit` changes of the Change history, newest first, of every

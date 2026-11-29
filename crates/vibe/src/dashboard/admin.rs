@@ -11,15 +11,15 @@
 //! `switch`).
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::Full;
 use hyper::body::Body;
 use hyper::http::request::Parts;
 use hyper::{Method, Response, StatusCode};
 use url::form_urlencoded;
 
+use super::Ingress;
 use super::admin_pages::{self, LogShown, Section, Typed};
 use super::pages::{self, Refusal, Viewer};
-use super::{Ingress, MAX_FORM_BYTES};
 use crate::api::{
     AdminRead, AdminResourceRead, LOG_FILTERS, LogProblem, LogQuery, MAX_ADMIN_PAGE, Which,
     query_parameters, rfc3339_micros,
@@ -194,21 +194,23 @@ impl Ingress {
     {
         match read_form_body(body).await {
             Ok(_) => {}
-            Err(FormProblem::TooLarge) => {
+            Err(crate::body::ReadFailure::TooLarge) => {
                 return pages::refused(
                     viewer,
                     name,
                     &Refusal::Malformed("The form is larger than 4 KiB.".to_owned()),
                 );
             }
-            Err(FormProblem::Unreadable) => {
+            Err(crate::body::ReadFailure::Unreadable) => {
                 return pages::refused(
                     viewer,
                     name,
                     &Refusal::Malformed("The form could not be read: send it again.".to_owned()),
                 );
             }
-            Err(FormProblem::TimedOut) => return pages::refused(viewer, name, &Refusal::TimedOut),
+            Err(crate::body::ReadFailure::TimedOut) => {
+                return pages::refused(viewer, name, &Refusal::TimedOut);
+            }
         }
         match self.api.switch(viewer.user, name, disable).await {
             Ok(Some((_, changed))) => {
@@ -345,7 +347,7 @@ impl Ingress {
         };
         let bytes = match read_form_body(body).await {
             Ok(bytes) => bytes,
-            Err(FormProblem::TooLarge) => {
+            Err(crate::body::ReadFailure::TooLarge) => {
                 return admin_pages::resource_not_taken(
                     viewer,
                     name,
@@ -354,7 +356,7 @@ impl Ingress {
                     "The form is larger than 4 KiB: send it again with less.",
                 );
             }
-            Err(FormProblem::Unreadable) => {
+            Err(crate::body::ReadFailure::Unreadable) => {
                 return admin_pages::resource_not_taken(
                     viewer,
                     name,
@@ -363,7 +365,7 @@ impl Ingress {
                     "The form could not be read: send it again.",
                 );
             }
-            Err(FormProblem::TimedOut) => {
+            Err(crate::body::ReadFailure::TimedOut) => {
                 return admin_pages::resource_not_taken(
                     viewer,
                     name,
@@ -454,7 +456,7 @@ impl Ingress {
                 };
                 pages::see_other(&format!(
                     "/admin/resources/{name}?changed={changed}&group={}",
-                    crate::resources::encode_segment(&group)
+                    crate::percent::encode_segment(&group)
                 ))
             }
             Ok(GrantWritten::TooMany) => admin_pages::resource_not_taken(
@@ -514,7 +516,7 @@ impl Ingress {
         };
         let bytes = match read_form_body(body).await {
             Ok(bytes) => bytes,
-            Err(FormProblem::TooLarge) => {
+            Err(crate::body::ReadFailure::TooLarge) => {
                 return admin_pages::resource_not_taken(
                     viewer,
                     name,
@@ -523,7 +525,7 @@ impl Ingress {
                     "The form is larger than 4 KiB: send it again with less.",
                 );
             }
-            Err(FormProblem::Unreadable) => {
+            Err(crate::body::ReadFailure::Unreadable) => {
                 return admin_pages::resource_not_taken(
                     viewer,
                     name,
@@ -532,7 +534,7 @@ impl Ingress {
                     "The form could not be read: send it again.",
                 );
             }
-            Err(FormProblem::TimedOut) => {
+            Err(crate::body::ReadFailure::TimedOut) => {
                 return admin_pages::resource_not_taken(
                     viewer,
                     name,
@@ -555,7 +557,7 @@ impl Ingress {
             Ok(GrantWritten::Written(change)) => pages::see_other(&format!(
                 "/admin/resources/{name}?changed={}&group={}",
                 if change.changed { "revoked" } else { "nothing" },
-                crate::resources::encode_segment(&group)
+                crate::percent::encode_segment(&group)
             )),
             Ok(GrantWritten::NoSuchResource) => admin_pages::no_resource(viewer, name),
             Ok(GrantWritten::Unknown) => admin_pages::resource_finding_out(viewer, name),
@@ -723,7 +725,7 @@ fn field_error(problem: &LogProblem, typed: &Typed) -> (&'static str, String) {
         if text.is_empty() {
             String::new()
         } else {
-            format!(" \u{201c}{}\u{201d}", crate::oidc::pages::escape(text))
+            format!(" \u{201c}{}\u{201d}", crate::theme::escape(text))
         }
     };
     match problem {
@@ -777,34 +779,13 @@ fn field_error(problem: &LogProblem, typed: &Typed) -> (&'static str, String) {
     }
 }
 
-/// Why a form's body could not be read.
-enum FormProblem {
-    TooLarge,
-    TimedOut,
-    Unreadable,
-}
-
 /// The form's body, at most 4 KiB, whole within 10 seconds.
-async fn read_form_body<B>(body: B) -> Result<Bytes, FormProblem>
+async fn read_form_body<B>(body: B) -> Result<Bytes, crate::body::ReadFailure>
 where
     B: Body<Data = Bytes> + Send,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
-    let read = Limited::new(body, MAX_FORM_BYTES).collect();
-    match tokio::time::timeout(BODY_READ_TIMEOUT, read).await {
-        Ok(Ok(collected)) => Ok(collected.to_bytes()),
-        Ok(Err(error)) => {
-            if error
-                .downcast_ref::<http_body_util::LengthLimitError>()
-                .is_some()
-            {
-                Err(FormProblem::TooLarge)
-            } else {
-                Err(FormProblem::Unreadable)
-            }
-        }
-        Err(_) => Err(FormProblem::TimedOut),
-    }
+    crate::body::read(body, crate::body::MAX_FORM_BYTES, BODY_READ_TIMEOUT).await
 }
 
 /// One field of a form: not given, given once, or given twice.

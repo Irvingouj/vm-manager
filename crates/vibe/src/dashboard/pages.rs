@@ -1,11 +1,11 @@
 //! The Dashboard's pages: HTML of the platform's own, with the headers
-//! every page of the platform's own carries (crate::oidc::pages's
-//! `own_headers`: `no-store`, `nosniff`, `same-origin`, and a policy with
+//! every page of the platform's own carries (`theme::own_headers`:
+//! `no-store`, `nosniff`, `same-origin`, and a policy with
 //! `default-src 'none'`, `frame-ancestors 'none'` and `form-action
 //! 'self'`), the one theme of the platform's pages (crate::theme), no
 //! script, no outside resource.
 //! Everything that is not the platform's own text is escaped as HTML
-//! (crate::oidc::pages's `escape`), in text and in attributes alike.
+//! (`theme::escape`), in text and in attributes alike.
 //!
 //! The `data-vm-...` attributes are what the contract names for a test (and
 //! a Coding agent) to read; the page says the same for a person, by the
@@ -36,10 +36,11 @@ use hyper::header::{ALLOW, CONTENT_TYPE, HeaderValue, LOCATION, RETRY_AFTER};
 use hyper::{Response, StatusCode};
 
 use super::Seen;
-use crate::oidc::pages::{RETRY_AFTER_SECONDS, escape, own_headers};
 use crate::registry::{Declaration, Declared, MAX_SHARED_WITH, Named};
 use crate::resources::level_name;
-use crate::theme::{self, CHEVRON, Icon, Layout, Mark, Place};
+use crate::theme::{
+    self, CHEVRON, Icon, Layout, Mark, Place, RETRY_AFTER_SECONDS, escape, own_headers,
+};
 use crate::user::User;
 
 type Answer = Response<Full<Bytes>>;

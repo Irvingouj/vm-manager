@@ -76,13 +76,12 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
-use tokio_postgres::types::FromSql;
 use tokio_postgres::{Client, GenericClient, Row};
 
 use crate::log;
 use crate::origin::RESERVED_NAMES;
 use crate::own_db::{Migration, NotToTheEnd, OwnDatabases, Problem, Recorded, continues};
-use crate::platform_db::{DbError, PlatformDatabase, rfc3339};
+use crate::platform_db::{DbError, PlatformDatabase, column, rfc3339};
 use crate::resources::ResourceKind;
 use crate::user::User;
 
@@ -804,7 +803,7 @@ impl Registry {
                     .map_err(DbError::from)?;
                 let locked: Vec<i64> = locked
                     .iter()
-                    .map(|row| get::<i64>(row, 0))
+                    .map(|row| column::<i64>(row, 0))
                     .collect::<Result<_, _>>()?;
                 // Statements after the locks: their snapshots are later.
                 let applications = transaction
@@ -835,17 +834,17 @@ impl Registry {
         let mut lists: HashMap<i64, Lists> = HashMap::new();
         for row in &entries {
             lists
-                .entry(get(row, 0)?)
+                .entry(column(row, 0)?)
                 .or_default()
-                .add(&Named::of_stored(get(row, 1)?, get(row, 2)?)?);
+                .add(&Named::of_stored(column(row, 1)?, column(row, 2)?)?);
         }
         let forgotten = AtomicU64::new(0);
         let mut held = HashMap::with_capacity(applications.len());
         let mut unknown = Vec::new();
         for row in &applications {
-            let id: i64 = get(row, 0)?;
-            let name: Arc<str> = Arc::from(get::<&str>(row, 1)?);
-            if !get::<bool>(row, 4)? {
+            let id: i64 = column(row, 0)?;
+            let name: Arc<str> = Arc::from(column::<&str>(row, 1)?);
+            if !column::<bool>(row, 4)? {
                 unknown.push(Arc::clone(&name));
                 let epoch = forgotten.fetch_add(1, Ordering::Relaxed);
                 let seen = Seen::default();
@@ -853,13 +852,13 @@ impl Registry {
                 continue;
             }
             let mut read = lists.remove(&id).unwrap_or_default();
-            read.generation = get(row, 2)?;
+            read.generation = column(row, 2)?;
             let kept = Kept {
                 lists: Arc::new(read),
                 serving: serving_at(&name, row, 5)?.map(Arc::new),
-                serving_generation: get(row, 3)?,
-                disabled: get(row, 8)?,
-                disabled_generation: get(row, 9)?,
+                serving_generation: column(row, 3)?,
+                disabled: column(row, 8)?,
+                disabled_generation: column(row, 9)?,
             };
             held.insert(name, Held::Known(Arc::new(kept)));
         }
@@ -1010,7 +1009,7 @@ impl Registry {
                 let Some(found) = found else {
                     return Ok(None);
                 };
-                let id: i64 = get(&found, 0)?;
+                let id: i64 = column(&found, 0)?;
                 let row = transaction
                     .query_one(
                         "SELECT a.lists_generation, a.serving_generation,
@@ -1034,20 +1033,20 @@ impl Registry {
             .await?;
         let Some(row) = row else { return Ok(None) };
         let mut lists = Lists {
-            generation: get(&row, 0)?,
+            generation: column(&row, 0)?,
             ..Lists::default()
         };
-        let kinds: Vec<&str> = get(&row, 5)?;
-        let names: Vec<String> = get(&row, 6)?;
+        let kinds: Vec<&str> = column(&row, 5)?;
+        let names: Vec<String> = column(&row, 6)?;
         for (kind, named) in kinds.into_iter().zip(names) {
             lists.add(&Named::of_stored(kind, named)?);
         }
         Ok(Some(Kept {
             lists: Arc::new(lists),
             serving: serving_at(name, &row, 2)?.map(Arc::new),
-            serving_generation: get(&row, 1)?,
-            disabled: get(&row, 7)?,
-            disabled_generation: get(&row, 8)?,
+            serving_generation: column(&row, 1)?,
+            disabled: column(&row, 7)?,
+            disabled_generation: column(&row, 8)?,
         }))
     }
 
@@ -1262,7 +1261,7 @@ impl Registry {
             })
             .await?;
         match row {
-            Some(row) => get(&row, 0),
+            Some(row) => column(&row, 0),
             None => Ok(None),
         }
     }
@@ -1312,7 +1311,7 @@ impl Registry {
                     .await
                     .map_err(DbError::from)?;
                 let Some(made) = made else { return Ok(None) };
-                record_of(client, Key::Id(get(&made, 0)?)).await
+                record_of(client, Key::Id(column(&made, 0)?)).await
             })
             .await;
         let created = match created {
@@ -1415,11 +1414,11 @@ impl Registry {
         rows.iter()
             .map(|row| {
                 Ok(ListedApplication {
-                    name: get(row, 0)?,
-                    description: get(row, 1)?,
-                    serving_version: get::<Option<i32>>(row, 2)?.map(number_of).transpose()?,
-                    contributor: get(row, 3)?,
-                    disabled_since: get(row, 4)?,
+                    name: column(row, 0)?,
+                    description: column(row, 1)?,
+                    serving_version: column::<Option<i32>>(row, 2)?.map(number_of).transpose()?,
+                    contributor: column(row, 3)?,
+                    disabled_since: column(row, 4)?,
                 })
             })
             .collect()
@@ -1468,10 +1467,10 @@ impl Registry {
             .await?;
         let mut shown = HashMap::with_capacity(rows.len());
         for row in &rows {
-            let kinds: Vec<&str> = get(row, 3)?;
-            let entries: Vec<String> = get(row, 4)?;
-            let people: Vec<Option<String>> = get(row, 5)?;
-            let emails: Vec<Option<String>> = get(row, 6)?;
+            let kinds: Vec<&str> = column(row, 3)?;
+            let entries: Vec<String> = column(row, 4)?;
+            let people: Vec<Option<String>> = column(row, 5)?;
+            let emails: Vec<Option<String>> = column(row, 6)?;
             let mut contributors = Vec::with_capacity(kinds.len());
             for (((kind, name), person), email) in
                 kinds.into_iter().zip(entries).zip(people).zip(emails)
@@ -1483,12 +1482,12 @@ impl Registry {
                 });
             }
             shown.insert(
-                get::<String>(row, 0)?,
+                column::<String>(row, 0)?,
                 ShownApplication {
-                    declared: get::<Option<Value>>(row, 1)?
+                    declared: column::<Option<Value>>(row, 1)?
                         .map(|stored| declared_of(&stored))
                         .unwrap_or_default(),
-                    contributors_count: get(row, 2)?,
+                    contributors_count: column(row, 2)?,
                     contributors,
                 },
             );
@@ -1520,8 +1519,8 @@ impl Registry {
             .await?;
         row.map(|row| {
             Ok(Standing {
-                contributor: get(&row, 0)?,
-                can_open: get(&row, 1)?,
+                contributor: column(&row, 0)?,
+                can_open: column(&row, 1)?,
             })
         })
         .transpose()
@@ -1557,8 +1556,8 @@ impl Registry {
                 let Some(found) = found else {
                     return Ok(Changed::NoSuchApplication);
                 };
-                let id: i64 = get(&found, 0)?;
-                if !get::<bool>(&found, 1)? {
+                let id: i64 = column(&found, 0)?;
+                if !column::<bool>(&found, 1)? {
                     return Ok(Changed::NotAContributor);
                 }
                 let mut resolved: [Vec<Named>; 2] = [Vec::new(), Vec::new()];
@@ -1596,7 +1595,7 @@ impl Registry {
                     )
                     .await
                     .map_err(DbError::from)?;
-                let count: i64 = get(&counted, 0)?;
+                let count: i64 = column(&counted, 0)?;
                 if contributors && count == 0 {
                     return Ok(Changed::LastContributor(removed));
                 }
@@ -1705,13 +1704,15 @@ impl Registry {
         let Some(found) = found else {
             return Ok(Sent::NoSuchApplication);
         };
-        let id: i64 = get(&found, 0)?;
-        if !get::<bool>(&found, 1)? {
+        let id: i64 = column(&found, 0)?;
+        if !column::<bool>(&found, 1)? {
             return Ok(Sent::NotAContributor);
         }
-        let previous = recorded_of(get::<Option<Value>>(&found, 2)?.as_ref());
+        let previous = recorded_of(column::<Option<Value>>(&found, 2)?.as_ref());
         // For the words of a refusal: the Version serving when it was sent.
-        let serving = get::<Option<i32>>(&found, 3)?.map(number_of).transpose()?;
+        let serving = column::<Option<i32>>(&found, 3)?
+            .map(number_of)
+            .transpose()?;
         if !continues(&previous, &version.migrations) {
             return Ok(Sent::Diverged);
         }
@@ -1800,7 +1801,7 @@ impl Registry {
                     )
                     .await
                     .map_err(DbError::from)?;
-                let previous = recorded_of(get::<Option<Value>>(&found, 0)?.as_ref());
+                let previous = recorded_of(column::<Option<Value>>(&found, 0)?.as_ref());
                 if !continues(&previous, &list) {
                     return Ok(None);
                 }
@@ -1841,20 +1842,20 @@ impl Registry {
                     )
                     .await
                     .map_err(DbError::from)?;
-                let generation: i64 = get(&row, 8)?;
+                let generation: i64 = column(&row, 8)?;
                 transaction.commit().await.map_err(DbError::from)?;
                 Ok(Some((
                     generation,
                     VersionRecord {
                         application: name.to_owned(),
-                        number: number_of(get(&row, 0)?)?,
-                        declared_access: get(&row, 1)?,
-                        git_commit: get(&row, 2)?,
-                        bundle_sha256: get(&row, 3)?,
-                        migrations: get(&row, 4)?,
-                        created_by: get(&row, 5)?,
-                        created_at: get(&row, 6)?,
-                        structures: get(&row, 7)?,
+                        number: number_of(column(&row, 0)?)?,
+                        declared_access: column(&row, 1)?,
+                        git_commit: column(&row, 2)?,
+                        bundle_sha256: column(&row, 3)?,
+                        migrations: column(&row, 4)?,
+                        created_by: column(&row, 5)?,
+                        created_at: column(&row, 6)?,
+                        structures: column(&row, 7)?,
                     },
                 )))
             })
@@ -1928,8 +1929,8 @@ impl Registry {
                     transaction.commit().await.map_err(DbError::from)?;
                     return Ok(None);
                 };
-                let to_list = recorded_of(get::<Option<Value>>(&row, 3)?.as_ref());
-                let latest = recorded_of(get::<Option<Value>>(&row, 4)?.as_ref());
+                let to_list = recorded_of(column::<Option<Value>>(&row, 3)?.as_ref());
+                let latest = recorded_of(column::<Option<Value>>(&row, 4)?.as_ref());
                 let migrations_not_undone: Vec<String> = latest
                     .into_iter()
                     .filter(|m| !to_list.iter().any(|t| t.name == m.name))
@@ -1938,10 +1939,10 @@ impl Registry {
                 let serving = Serving {
                     application: Arc::from(name),
                     version: to,
-                    bundle: Arc::from(get::<&str>(&row, 1)?),
-                    declared: Arc::new(declared_of(&get::<Value>(&row, 2)?)),
+                    bundle: Arc::from(column::<&str>(&row, 1)?),
+                    declared: Arc::new(declared_of(&column::<Value>(&row, 2)?)),
                 };
-                let generation: i64 = get(&row, 0)?;
+                let generation: i64 = column(&row, 0)?;
                 transaction.commit().await.map_err(DbError::from)?;
                 Ok(Some((serving, generation, migrations_not_undone)))
             })
@@ -1981,7 +1982,7 @@ impl Registry {
             })
             .await?;
         let serving = match row {
-            Some(row) => get::<Option<i32>>(&row, 0)?.map(number_of).transpose()?,
+            Some(row) => column::<Option<i32>>(&row, 0)?.map(number_of).transpose()?,
             None => None,
         };
         Ok(if serving == Some(from) {
@@ -2027,7 +2028,7 @@ impl Registry {
         }
         let mut versions = Vec::with_capacity(rows.len());
         for row in &rows {
-            if get::<Option<i32>>(row, 1)?.is_some() {
+            if column::<Option<i32>>(row, 1)?.is_some() {
                 versions.push(version_of(row)?);
             }
         }
@@ -2108,7 +2109,7 @@ impl Registry {
                     .await
             }
             .map_err(DbError::from)?;
-            let generation: Option<i64> = row.as_ref().map(|row| get(row, 0)).transpose()?;
+            let generation: Option<i64> = row.as_ref().map(|row| column(row, 0)).transpose()?;
             let record = record_of(&transaction, Key::Name(name)).await?;
             transaction.commit().await.map_err(DbError::from)?;
             Ok((generation, record))
@@ -2262,12 +2263,12 @@ pub struct AdminApplication {
 }
 
 fn admin_application_of(row: &Row) -> Result<AdminApplication, DbError> {
-    let kinds: Vec<&str> = get(row, 9)?;
-    let names: Vec<String> = get(row, 10)?;
-    let people: Vec<Option<String>> = get(row, 11)?;
-    let emails: Vec<Option<String>> = get(row, 12)?;
-    let added_by: Vec<String> = get(row, 13)?;
-    let added_at: Vec<String> = get(row, 14)?;
+    let kinds: Vec<&str> = column(row, 9)?;
+    let names: Vec<String> = column(row, 10)?;
+    let people: Vec<Option<String>> = column(row, 11)?;
+    let emails: Vec<Option<String>> = column(row, 12)?;
+    let added_by: Vec<String> = column(row, 13)?;
+    let added_at: Vec<String> = column(row, 14)?;
     let mut contributors = Vec::with_capacity(kinds.len());
     for (((((kind, name), person), email), by), at) in kinds
         .into_iter()
@@ -2286,21 +2287,21 @@ fn admin_application_of(row: &Row) -> Result<AdminApplication, DbError> {
         });
     }
     Ok(AdminApplication {
-        name: get(row, 0)?,
-        description: get(row, 1)?,
-        serving_version: get::<Option<i32>>(row, 2)?.map(number_of).transpose()?,
-        created_by: get(row, 3)?,
-        created_at: get(row, 4)?,
-        latest_version: get::<Option<i32>>(row, 5)?.map(number_of).transpose()?,
-        declared_access: get(row, 6)?,
-        disabled: disabled_of(get(row, 7)?, get(row, 8)?),
+        name: column(row, 0)?,
+        description: column(row, 1)?,
+        serving_version: column::<Option<i32>>(row, 2)?.map(number_of).transpose()?,
+        created_by: column(row, 3)?,
+        created_at: column(row, 4)?,
+        latest_version: column::<Option<i32>>(row, 5)?.map(number_of).transpose()?,
+        declared_access: column(row, 6)?,
+        disabled: disabled_of(column(row, 7)?, column(row, 8)?),
         contributors,
-        everyone: get(row, 15)?,
-        groups: get(row, 16)?,
-        people: get(row, 17)?,
-        usage_from: get(row, 18)?,
-        requests: get(row, 19)?,
-        users: get(row, 20)?,
+        everyone: column(row, 15)?,
+        groups: column(row, 16)?,
+        people: column(row, 17)?,
+        usage_from: column(row, 18)?,
+        requests: column(row, 19)?,
+        users: column(row, 20)?,
     })
 }
 
@@ -2345,7 +2346,7 @@ async fn record_of<C: GenericClient>(
     }
     .map_err(DbError::from)?;
     let Some(row) = row else { return Ok(None) };
-    let id: i64 = get(&row, 0)?;
+    let id: i64 = column(&row, 0)?;
     let rows = client
         .query(
             concat!(
@@ -2362,7 +2363,7 @@ async fn record_of<C: GenericClient>(
     let mut contributors = Vec::new();
     let mut shared_with = Vec::new();
     for row in &rows {
-        let list: &str = get(row, 0)?;
+        let list: &str = column(row, 0)?;
         let entry = entry_of(row, 1)?;
         if list == List::Contributors.stored() {
             contributors.push(entry);
@@ -2371,16 +2372,16 @@ async fn record_of<C: GenericClient>(
         }
     }
     Ok(Some(ApplicationRecord {
-        generation: get(&row, 7)?,
-        name: get(&row, 1)?,
-        description: get(&row, 2)?,
+        generation: column(&row, 7)?,
+        name: column(&row, 1)?,
+        description: column(&row, 2)?,
         contributors,
         shared_with,
-        serving_version: get::<Option<i32>>(&row, 3)?.map(number_of).transpose()?,
-        latest_version: get::<Option<i32>>(&row, 6)?.map(number_of).transpose()?,
-        created_by: get(&row, 4)?,
-        created_at: get(&row, 5)?,
-        disabled: disabled_of(get(&row, 8)?, get(&row, 9)?),
+        serving_version: column::<Option<i32>>(&row, 3)?.map(number_of).transpose()?,
+        latest_version: column::<Option<i32>>(&row, 6)?.map(number_of).transpose()?,
+        created_by: column(&row, 4)?,
+        created_at: column(&row, 5)?,
+        disabled: disabled_of(column(&row, 8)?, column(&row, 9)?),
     }))
 }
 
@@ -2395,13 +2396,13 @@ fn disabled_of(since: Option<String>, by: Option<String>) -> Option<Disabled> {
 /// An entry from the columns `kind, name, <person's name>, <person's
 /// email>, added_by, added_at` from `at` on.
 fn entry_of(row: &Row, at: usize) -> Result<Entry, DbError> {
-    let kind: &str = get(row, at)?;
+    let kind: &str = column(row, at)?;
     Ok(Entry {
-        named: Named::of_stored(kind, get(row, at + 1)?)?,
-        name: get(row, at + 2)?,
-        email: get(row, at + 3)?,
-        added_by: get(row, at + 4)?,
-        added_at: get(row, at + 5)?,
+        named: Named::of_stored(kind, column(row, at + 1)?)?,
+        name: column(row, at + 2)?,
+        email: column(row, at + 3)?,
+        added_by: column(row, at + 4)?,
+        added_at: column(row, at + 5)?,
     })
 }
 
@@ -2424,7 +2425,7 @@ async fn person_of<C: GenericClient>(client: &C, email: &str) -> Result<Person, 
         .map_err(DbError::from)?;
     Ok(match rows.as_slice() {
         [] => Person::Nobody,
-        [one] => Person::One(get(one, 0)?),
+        [one] => Person::One(column(one, 0)?),
         _ => Person::Several,
     })
 }
@@ -2509,15 +2510,15 @@ async fn added_to<C: GenericClient>(
 
 fn version_of(row: &Row) -> Result<VersionRecord, DbError> {
     Ok(VersionRecord {
-        application: get(row, 0)?,
-        number: number_of(get(row, 1)?)?,
-        declared_access: get(row, 2)?,
-        git_commit: get(row, 3)?,
-        bundle_sha256: get(row, 4)?,
-        created_by: get(row, 5)?,
-        created_at: get(row, 6)?,
-        migrations: get(row, 7)?,
-        structures: get(row, 8)?,
+        application: column(row, 0)?,
+        number: number_of(column(row, 1)?)?,
+        declared_access: column(row, 2)?,
+        git_commit: column(row, 3)?,
+        bundle_sha256: column(row, 4)?,
+        created_by: column(row, 5)?,
+        created_at: column(row, 6)?,
+        migrations: column(row, 7)?,
+        structures: column(row, 8)?,
     })
 }
 
@@ -2542,20 +2543,16 @@ fn recorded_of(stored: Option<&Value>) -> Vec<Recorded> {
 /// `number, bundle, declared_access` from `at` on; `None` when `number` is
 /// null (no Version serves, or it was not read).
 fn serving_at(name: &str, row: &Row, at: usize) -> Result<Option<Serving>, DbError> {
-    let Some(number) = get::<Option<i32>>(row, at)? else {
+    let Some(number) = column::<Option<i32>>(row, at)? else {
         return Ok(None);
     };
-    let bundle: &str = get(row, at + 1)?;
+    let bundle: &str = column(row, at + 1)?;
     Ok(Some(Serving {
         application: Arc::from(name),
         version: number_of(number)?,
         bundle: Arc::from(bundle),
-        declared: Arc::new(declared_of(&get::<Value>(row, at + 2)?)),
+        declared: Arc::new(declared_of(&column::<Value>(row, at + 2)?)),
     }))
-}
-
-fn get<'a, T: FromSql<'a>>(row: &'a Row, index: usize) -> Result<T, DbError> {
-    row.try_get(index).map_err(DbError::from)
 }
 
 /// A Version number as stored (`integer`, above 0) to what the API shows.

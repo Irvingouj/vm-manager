@@ -23,17 +23,13 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use serde_json::json;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant as Deadline;
 
 use crate::log;
-
-/// How long one refusal for an Application and kind is remembered: the
-/// next writes no record before it has passed.
-pub const MENTION_EVERY: Duration = Duration::from_secs(60);
 
 /// The most (Application, kind) pairs remembered for the one-a-minute
 /// rule; past it nothing is written until one is a minute old.
@@ -142,7 +138,7 @@ impl Mentions {
             return false;
         };
         if let Some(at) = map.get_mut(application) {
-            if now.saturating_duration_since(*at) < MENTION_EVERY {
+            if now.saturating_duration_since(*at) < log::MENTION_EVERY {
                 return false;
             }
             *at = now;
@@ -153,7 +149,7 @@ impl Mentions {
             // while none is, nothing is written.
             let expired = said.by_kind.iter().enumerate().find_map(|(index, map)| {
                 map.iter()
-                    .find(|(_, at)| now.saturating_duration_since(**at) >= MENTION_EVERY)
+                    .find(|(_, at)| now.saturating_duration_since(**at) >= log::MENTION_EVERY)
                     .map(|(key, _)| (index, Arc::clone(key)))
             });
             let Some((index, key)) = expired else {
@@ -433,6 +429,8 @@ impl Bytes {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
 
     fn app(name: &str) -> Arc<str> {

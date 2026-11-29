@@ -24,6 +24,7 @@ use super::credential_file::Kept;
 use super::theirs::Theirs;
 use super::versions::signed_in_for;
 use super::{Done, Ending, Output, installation, not_success, sign_in_expired, unexpected};
+use crate::resources::fits_text;
 
 /// The longest user id, Group or email address taken, in bytes (as the
 /// API's).
@@ -102,11 +103,12 @@ impl<const EVERYONE: bool> ChangeArgs<EVERYONE> {
 /// A user id, Group or email address: 1 to 256 bytes, no control
 /// character.
 fn entry_text(text: &str) -> Result<String, String> {
-    if text.is_empty() || text.len() > MAX_ENTRY_BYTES {
-        return Err(format!("must be 1 to {MAX_ENTRY_BYTES} bytes"));
-    }
-    if text.chars().any(char::is_control) {
-        return Err("must hold no control character".into());
+    if !fits_text(text, MAX_ENTRY_BYTES) {
+        return if text.is_empty() || text.len() > MAX_ENTRY_BYTES {
+            Err(format!("must be 1 to {MAX_ENTRY_BYTES} bytes"))
+        } else {
+            Err("must hold no control character".into())
+        };
     }
     Ok(text.to_owned())
 }

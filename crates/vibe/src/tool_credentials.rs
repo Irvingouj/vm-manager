@@ -31,7 +31,6 @@ use std::time::Duration;
 
 use hyper::HeaderMap;
 use hyper::header::{AUTHORIZATION, Entry, HeaderValue};
-use sha2::{Digest as _, Sha256};
 use tokio_postgres::Client;
 
 use crate::platform_db::{DbError, PlatformDatabase, rfc3339};
@@ -44,9 +43,9 @@ pub const CREDENTIAL_BYTES: usize = 32;
 /// should not be can be recognised.
 pub const PREFIX: &str = "vmtc_";
 
-/// The longest `Authorization` value looked at; anything longer signs
-/// nobody in, without being hashed.
-const MAX_PRESENTED: usize = 512;
+/// The longest presented credential, verifier or grant looked at; anything
+/// longer is not used.
+pub(crate) const MAX_PRESENTED: usize = 512;
 
 /// The most live credentials a User holds: one a machine, as many machines
 /// as anyone uses. Making one more ends the one made longest ago.
@@ -89,7 +88,7 @@ pub struct Digest([u8; 32]);
 
 impl Digest {
     fn of(text: &str) -> Self {
-        Self(Sha256::digest(text.as_bytes()).into())
+        Self(crate::credentials::secret::digest(text))
     }
 
     /// The SHA-256 itself.

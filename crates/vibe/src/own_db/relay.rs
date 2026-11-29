@@ -117,9 +117,6 @@ const CLOSE_WAIT: Duration = Duration::from_secs(1);
 /// made meanwhile.
 const RETRY_AFTER: Duration = Duration::from_secs(1);
 
-/// The longest opening the connection to the own database may take.
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-
 /// The greatest id in the outbox now: the mark a read is given, and
 /// served by once a batch has shipped an id at least as great.
 const MARK: &str = "SELECT pg_catalog.max(b.id) FROM vm.outbox b";
@@ -558,14 +555,15 @@ impl Courier {
             .password(&route.known.platform_password.0)
             .dbname(&route.database)
             .application_name("vibe relay")
-            .connect_timeout(CONNECT_TIMEOUT)
+            .connect_timeout(super::CONNECT_TIMEOUT)
             .options(format!(
                 "-c search_path=pg_catalog,pg_temp -c statement_timeout={ms} -c lock_timeout={ms}"
             ));
-        let (client, connection) = tokio::time::timeout(CONNECT_TIMEOUT, config.connect(NoTls))
-            .await
-            .map_err(|_| DbError::timed_out("opening a connection", CONNECT_TIMEOUT))?
-            .map_err(DbError::from)?;
+        let (client, connection) =
+            tokio::time::timeout(super::CONNECT_TIMEOUT, config.connect(NoTls))
+                .await
+                .map_err(|_| DbError::timed_out("opening a connection", super::CONNECT_TIMEOUT))?
+                .map_err(DbError::from)?;
         // Owned by the Line, ended with it.
         let task = tokio::spawn(async move {
             connection.await.ok();

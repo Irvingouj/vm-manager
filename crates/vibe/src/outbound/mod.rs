@@ -51,7 +51,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_postgres::Client;
 
-use crate::platform_db::{DbError, PlatformDatabase, rfc3339};
+use crate::platform_db::{DbError, PlatformDatabase, column, rfc3339};
 
 /// The most entries the list holds, enforced where it is written.
 pub const MOST: usize = 1000;
@@ -530,8 +530,8 @@ impl Outbound {
                     .await
                     .map_err(DbError::from)?;
                 if let Some(row) = found {
-                    let added_by: String = get(&row, 0)?;
-                    let added_at: String = get(&row, 1)?;
+                    let added_by: String = column(&row, 0)?;
+                    let added_at: String = column(&row, 1)?;
                     transaction.commit().await.map_err(DbError::from)?;
                     return Ok(Found::There { added_by, added_at });
                 }
@@ -539,7 +539,7 @@ impl Outbound {
                     .query_one("SELECT count(*) FROM outbound_hosts", &[])
                     .await
                     .map_err(DbError::from)?;
-                let count: i64 = get(&row, 0)?;
+                let count: i64 = column(&row, 0)?;
                 if usize::try_from(count).unwrap_or(MOST) >= MOST {
                     transaction.rollback().await.map_err(DbError::from)?;
                     return Ok(Found::Full);
@@ -555,8 +555,8 @@ impl Outbound {
                     )
                     .await
                     .map_err(DbError::from)?;
-                let added_by: String = get(&row, 0)?;
-                let added_at: String = get(&row, 1)?;
+                let added_by: String = column(&row, 0)?;
+                let added_at: String = column(&row, 1)?;
                 transaction.commit().await.map_err(DbError::from)?;
                 Ok(Found::Inserted { added_by, added_at })
             })
@@ -642,9 +642,9 @@ async fn read_rows(database: &PlatformDatabase) -> Result<Vec<(String, String, S
             let mut read = Vec::with_capacity(rows.len());
             for row in &rows {
                 read.push((
-                    get::<String>(row, 0)?,
-                    get::<String>(row, 1)?,
-                    get::<String>(row, 2)?,
+                    column::<String>(row, 0)?,
+                    column::<String>(row, 1)?,
+                    column::<String>(row, 2)?,
                 ));
             }
             Ok(read)
@@ -678,13 +678,6 @@ fn log_unreadable(unreadable: usize) {
     if unreadable > 0 {
         crate::log::record("outbound-host-unreadable", serde_json::json!({}));
     }
-}
-
-fn get<'a, T: tokio_postgres::types::FromSql<'a>>(
-    row: &'a tokio_postgres::Row,
-    index: usize,
-) -> Result<T, DbError> {
-    row.try_get(index).map_err(DbError::from)
 }
 
 #[cfg(test)]

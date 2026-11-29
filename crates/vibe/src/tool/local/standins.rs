@@ -40,7 +40,7 @@ use tokio_postgres::Client;
 use super::super::Ending;
 use super::PgFailed;
 use super::postgres::{CONNECT_WAIT, HOST, Secret};
-use crate::platform_db::{Cause, Connection, DatabaseAddress, quote_identifier};
+use crate::platform_db::{Cause, Connection, DatabaseAddress, quote_identifier, quote_literal};
 use crate::resources::{NewReach, NewResource, Resources};
 use crate::storage::directory::{MARKER, STAGING};
 use crate::storage::{Directory, Location, Root, Storage};
@@ -481,7 +481,7 @@ async fn ready_or_stop(
                      CREATE ROLE {role} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
                    END IF;
                  END $$",
-                literal = literal(role),
+                literal = quote_literal(role),
                 role = quoted(role),
             ),
         )
@@ -518,7 +518,7 @@ async fn ready_or_stop(
             &format!(
                 "ALTER ROLE {} LOGIN PASSWORD {}",
                 quoted(role),
-                literal(&secret.verifier())
+                quote_literal(&secret.verifier())
             ),
         )
         .await
@@ -557,7 +557,7 @@ async fn make(
         &format!(
             "ALTER ROLE {} LOGIN PASSWORD {}",
             quoted(owner),
-            literal(&secret.verifier())
+            quote_literal(&secret.verifier())
         ),
     )
     .await
@@ -635,7 +635,7 @@ async fn make(
         &format!(
             "COMMENT ON DATABASE {} IS {}",
             quoted(database),
-            literal(&file.mark)
+            quote_literal(&file.mark)
         ),
     )
     .await
@@ -1063,9 +1063,4 @@ fn empty(
         }
     }
     Ok(true)
-}
-
-/// `text` as an SQL string literal.
-fn literal(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "''"))
 }

@@ -836,7 +836,7 @@ fn application_unknown() -> Response<Full<Bytes>> {
     );
     response.headers_mut().insert(
         RETRY_AFTER,
-        HeaderValue::from_static(crate::oidc::pages::RETRY_AFTER_SECONDS),
+        HeaderValue::from_static(crate::theme::RETRY_AFTER_SECONDS),
     );
     response
 }
@@ -878,7 +878,7 @@ fn unavailable() -> Response<Full<Bytes>> {
     );
     response.headers_mut().insert(
         RETRY_AFTER,
-        HeaderValue::from_static(crate::oidc::pages::RETRY_AFTER_SECONDS),
+        HeaderValue::from_static(crate::theme::RETRY_AFTER_SECONDS),
     );
     response
 }
@@ -895,7 +895,7 @@ fn api_response(answer: Answer) -> Response<Full<Bytes>> {
     if answer.status == StatusCode::SERVICE_UNAVAILABLE {
         response.headers_mut().insert(
             RETRY_AFTER,
-            HeaderValue::from_static(crate::oidc::pages::RETRY_AFTER_SECONDS),
+            HeaderValue::from_static(crate::theme::RETRY_AFTER_SECONDS),
         );
     }
     response
@@ -909,7 +909,7 @@ fn own(status: StatusCode, text: &'static str) -> Response<Full<Bytes>> {
         CONTENT_TYPE,
         HeaderValue::from_static("text/plain; charset=utf-8"),
     );
-    crate::oidc::pages::own_headers(response.headers_mut());
+    crate::theme::own_headers(response.headers_mut());
     response
 }
 

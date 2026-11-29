@@ -19,12 +19,10 @@
 
 use std::time::Duration;
 
+use crate::platform_db::{DbError, PlatformDatabase, column, rfc3339};
 use serde_json::{Map, Value};
-use tokio_postgres::Client;
-use tokio_postgres::types::FromSql;
-
-use crate::platform_db::{DbError, PlatformDatabase, rfc3339};
 use std::sync::Arc;
+use tokio_postgres::Client;
 
 /// The columns [`entry_of`] reads, in its order.
 macro_rules! ENTRY_COLUMNS {
@@ -461,7 +459,7 @@ impl OperationLog {
             Err(_) => return Err(DbError::timed_out("reading the Operation log", limit_time)),
         };
         let matched = match rows.first() {
-            Some(row) => get::<i64>(row, 18)?,
+            Some(row) => column::<i64>(row, 18)?,
             None => 0,
         };
         let limit = usize::try_from(filter.limit).unwrap_or(usize::MAX);
@@ -532,24 +530,30 @@ pub struct Filter<'a> {
 /// One entry as the API answers it, from a row of [`ENTRY_COLUMNS`].
 fn entry_of(row: &tokio_postgres::Row) -> Result<Value, DbError> {
     let mut entry = Map::with_capacity(18);
-    entry.insert("id".into(), get::<i64>(row, 0)?.into());
-    entry.insert("time".into(), get::<String>(row, 1)?.into());
-    entry.insert("request".into(), get::<Option<String>>(row, 2)?.into());
-    entry.insert("user".into(), get::<Option<String>>(row, 3)?.into());
-    entry.insert("application".into(), get::<Option<String>>(row, 4)?.into());
-    entry.insert("version".into(), get::<Option<i32>>(row, 5)?.into());
-    entry.insert("resource".into(), get::<Option<String>>(row, 6)?.into());
-    entry.insert("actor".into(), get::<String>(row, 14)?.into());
-    entry.insert("own_database".into(), get::<bool>(row, 15)?.into());
-    entry.insert("operation".into(), get::<String>(row, 7)?.into());
-    entry.insert("statement".into(), get::<Option<String>>(row, 8)?.into());
-    entry.insert("outcome".into(), get::<String>(row, 9)?.into());
-    entry.insert("reason".into(), get::<Option<String>>(row, 10)?.into());
-    entry.insert("error".into(), get::<Option<String>>(row, 11)?.into());
-    entry.insert("rows".into(), get::<Option<i64>>(row, 12)?.into());
-    entry.insert("duration_ms".into(), get::<Option<i64>>(row, 13)?.into());
-    entry.insert("transaction".into(), get::<Option<String>>(row, 16)?.into());
-    entry.insert("host".into(), get::<Option<String>>(row, 17)?.into());
+    entry.insert("id".into(), column::<i64>(row, 0)?.into());
+    entry.insert("time".into(), column::<String>(row, 1)?.into());
+    entry.insert("request".into(), column::<Option<String>>(row, 2)?.into());
+    entry.insert("user".into(), column::<Option<String>>(row, 3)?.into());
+    entry.insert(
+        "application".into(),
+        column::<Option<String>>(row, 4)?.into(),
+    );
+    entry.insert("version".into(), column::<Option<i32>>(row, 5)?.into());
+    entry.insert("resource".into(), column::<Option<String>>(row, 6)?.into());
+    entry.insert("actor".into(), column::<String>(row, 14)?.into());
+    entry.insert("own_database".into(), column::<bool>(row, 15)?.into());
+    entry.insert("operation".into(), column::<String>(row, 7)?.into());
+    entry.insert("statement".into(), column::<Option<String>>(row, 8)?.into());
+    entry.insert("outcome".into(), column::<String>(row, 9)?.into());
+    entry.insert("reason".into(), column::<Option<String>>(row, 10)?.into());
+    entry.insert("error".into(), column::<Option<String>>(row, 11)?.into());
+    entry.insert("rows".into(), column::<Option<i64>>(row, 12)?.into());
+    entry.insert("duration_ms".into(), column::<Option<i64>>(row, 13)?.into());
+    entry.insert(
+        "transaction".into(),
+        column::<Option<String>>(row, 16)?.into(),
+    );
+    entry.insert("host".into(), column::<Option<String>>(row, 17)?.into());
     Ok(Value::Object(entry))
 }
 
@@ -559,8 +563,4 @@ fn version_of(version: u64) -> Result<i32, DbError> {
 
 fn too_large<E>(_: E) -> DbError {
     DbError::unexpected("a number too large for the Operation log")
-}
-
-fn get<'a, T: FromSql<'a>>(row: &'a tokio_postgres::Row, index: usize) -> Result<T, DbError> {
-    row.try_get(index).map_err(DbError::from)
 }

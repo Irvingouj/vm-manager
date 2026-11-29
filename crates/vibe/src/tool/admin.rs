@@ -385,7 +385,7 @@ fn group_name(text: &str) -> Result<String, String> {
 }
 
 fn user_id(text: &str) -> Result<String, String> {
-    if text.is_empty() || text.len() > MAX_ENTRY_BYTES || text.chars().any(char::is_control) {
+    if !crate::resources::fits_text(text, MAX_ENTRY_BYTES) {
         Err("not a user id: 1 to 256 bytes without control characters".into())
     } else {
         Ok(text.to_owned())
@@ -508,7 +508,7 @@ fn query_of(pairs: &[(&str, Option<String>)]) -> String {
     for (name, value) in pairs {
         if let Some(value) = value {
             query.push(if query.is_empty() { '?' } else { '&' });
-            put!(query, "{name}={}", crate::resources::encode_segment(value));
+            put!(query, "{name}={}", crate::percent::encode_segment(value));
         }
     }
     query
@@ -1713,7 +1713,7 @@ async fn revoke(args: &RevokeArgs) -> Result<Done, Ending> {
         &format!(
             "/v1/resources/{}/grants/{}",
             args.resource,
-            crate::resources::encode_segment(&args.group)
+            crate::percent::encode_segment(&args.group)
         ),
         Value::Null,
     )
@@ -1809,7 +1809,7 @@ async fn grants(args: &GrantsArgs) -> Result<Done, Ending> {
                 &kept,
                 &format!(
                     "/v1/admin/grants?group={}",
-                    crate::resources::encode_segment(group)
+                    crate::percent::encode_segment(group)
                 ),
             )
             .await?;

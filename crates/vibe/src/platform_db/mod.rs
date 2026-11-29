@@ -22,8 +22,9 @@ pub mod steps;
 use std::fmt;
 use std::time::Duration;
 
-use tokio_postgres::Client;
 use tokio_postgres::error::SqlState;
+use tokio_postgres::types::FromSql;
+use tokio_postgres::{Client, Row};
 
 pub use address::{DatabaseAddress, FORM, Password, VARIABLE};
 pub(crate) use pool::Connection;
@@ -537,6 +538,16 @@ pub(crate) fn quote_identifier(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
+/// `text` as a Postgres string literal, with each single quote doubled.
+pub(crate) fn quote_literal(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
+}
+
+/// A `Row`'s column at `index`, with the platform database's error type.
+pub(crate) fn column<'a, T: FromSql<'a>>(row: &'a Row, index: usize) -> Result<T, DbError> {
+    row.try_get(index).map_err(DbError::from)
+}
+
 #[cfg(test)]
 pub(crate) mod testing {
     use super::{DatabaseAddress, PoolLimits};
@@ -568,5 +579,10 @@ mod tests {
     fn identifiers_are_quoted() {
         assert_eq!(quote_identifier("Vm-Platform"), "\"Vm-Platform\"");
         assert_eq!(quote_identifier("a\"b"), "\"a\"\"b\"");
+    }
+
+    #[test]
+    fn literals_double_their_quotes() {
+        assert_eq!(quote_literal("it's"), "'it''s'");
     }
 }

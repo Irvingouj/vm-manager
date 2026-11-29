@@ -43,14 +43,14 @@ use std::sync::Arc;
 
 use authz::AccessLevel;
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::Full;
 use hyper::body::Body;
 use hyper::header::CONTENT_TYPE;
 use hyper::http::request::Parts;
 use hyper::{Method, Response};
 use url::form_urlencoded;
 
-use crate::api::{AdminRead, ListChanged, MAX_ENTRY_BYTES, Which, entry_text};
+use crate::api::{AdminRead, ListChanged, MAX_ENTRY_BYTES, Which};
 use crate::ingress::{BODY_READ_TIMEOUT, Ingress};
 use crate::origin::AUTH_NAME;
 use crate::registry::{Asked, Change, Changed, List, Listing, Named, check_name};
@@ -63,9 +63,6 @@ const PAGE_SIZE: i64 = 100;
 
 /// The highest `?page=`.
 const MAX_PAGE: i64 = 10_000;
-
-/// The largest body of a change of sharing.
-const MAX_FORM_BYTES: usize = 4096;
 
 type Answer = Response<Full<Bytes>>;
 
@@ -387,20 +384,22 @@ impl Ingress {
     {
         // The body is read before anything is decided, bounded; what is
         // wrong with it is told after `not-found` and `not-a-contributor`.
-        let read = Limited::new(body, MAX_FORM_BYTES).collect();
-        let form = match tokio::time::timeout(BODY_READ_TIMEOUT, read).await {
-            Ok(Ok(collected)) => {
-                if is_form(parts) {
-                    read_form(&collected.to_bytes())
-                } else {
-                    Err("The change did not come as the form of this page.".to_owned())
+        let form =
+            match crate::body::read(body, crate::body::MAX_FORM_BYTES, BODY_READ_TIMEOUT).await {
+                Ok(body) => {
+                    if is_form(parts) {
+                        read_form(&body)
+                    } else {
+                        Err("The change did not come as the form of this page.".to_owned())
+                    }
                 }
-            }
-            Ok(Err(_)) => Err("The form is larger than 4 KiB.".to_owned()),
-            Err(_) => {
-                return pages::refused(viewer, name, &Refusal::TimedOut);
-            }
-        };
+                Err(crate::body::ReadFailure::TooLarge | crate::body::ReadFailure::Unreadable) => {
+                    Err("The form is larger than 4 KiB.".to_owned())
+                }
+                Err(crate::body::ReadFailure::TimedOut) => {
+                    return pages::refused(viewer, name, &Refusal::TimedOut);
+                }
+            };
         let share = form.as_ref().map_or(true, |f| f.share);
         let change = form.map(|form| {
             let (add, remove) = if form.share {
@@ -597,7 +596,7 @@ fn read_form(body: &[u8]) -> Result<ShareForm, String> {
         return Err(format!("The form gives no {what}."));
     };
     let value = value.trim();
-    if !entry_text(value) {
+    if !crate::resources::fits_text(value, MAX_ENTRY_BYTES) {
         return Err(format!(
             "The {what} must be 1 to {MAX_ENTRY_BYTES} bytes, without control characters."
         ));

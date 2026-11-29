@@ -190,11 +190,6 @@ struct Asked {
     administrators_group: String,
 }
 
-/// Whether `text` is 1 to `max` bytes without control characters.
-fn fits(text: &str, max: usize) -> bool {
-    !text.is_empty() && text.len() <= max && !text.chars().any(char::is_control)
-}
-
 const FORM: &str = r#"{ "issuer": "<URL>", "client_id": "<id>", "client_secret": "<secret>", "administrators_group": "<Group>", "groups_claim": "<claim>" (optional), "scopes": "<scope> <scope> ..." (optional) }"#;
 
 fn malformed(problem: &str) -> Answer {
@@ -231,22 +226,22 @@ fn read_body(body: &[u8]) -> Result<Asked, Answer> {
     let administrators_group = required("administrators_group")?;
     let groups_claim = optional("groups_claim")?;
     let scopes = optional("scopes")?;
-    if !fits(client_id, MAX_CLIENT_ID) {
+    if !crate::resources::fits_text(client_id, MAX_CLIENT_ID) {
         return Err(malformed(
             "client_id must be 1 to 256 bytes without control characters",
         ));
     }
-    if !fits(client_secret, MAX_CLIENT_SECRET) {
+    if !crate::resources::fits_text(client_secret, MAX_CLIENT_SECRET) {
         return Err(malformed(
             "client_secret must be 1 to 1,024 bytes without control characters",
         ));
     }
-    if !fits(administrators_group, MAX_GROUP) {
+    if !crate::resources::fits_text(administrators_group, MAX_GROUP) {
         return Err(malformed(
             "administrators_group must be a Group: 1 to 256 bytes without control characters",
         ));
     }
-    if groups_claim.is_some_and(|claim| !fits(claim, MAX_GROUP)) {
+    if groups_claim.is_some_and(|claim| !crate::resources::fits_text(claim, MAX_GROUP)) {
         return Err(malformed(
             "groups_claim must be 1 to 256 bytes without control characters",
         ));

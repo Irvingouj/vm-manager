@@ -70,20 +70,6 @@ fn entry(text: &str) -> Result<String, String> {
     }
 }
 
-/// `text` as one path segment: every byte but the unreserved ones written
-/// `%XX` (the same set the API's paths are read with).
-fn path_segment(text: &str) -> String {
-    let mut encoded = String::with_capacity(text.len());
-    for byte in text.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-            encoded.push(char::from(byte));
-        } else {
-            put!(encoded, "%{byte:02X}");
-        }
-    }
-    encoded
-}
-
 /// The day of an RFC 3339 time: its first ten bytes when it has them.
 fn day_of(time: &str) -> &str {
     time.get(..10).unwrap_or(time)
@@ -144,7 +130,7 @@ impl Change {
 /// `vibe admin outbound add <host>` and `remove <host>`.
 pub async fn change(kind: Change, args: &OutboundChangeArgs) -> Result<Done, Ending> {
     let kept = signed_in()?;
-    let path = format!("{LIST}/{}", path_segment(&args.host));
+    let path = format!("{LIST}/{}", crate::percent::encode_segment(&args.host));
     let reply = client::send(
         &super::installation(&kept),
         kind.method(),

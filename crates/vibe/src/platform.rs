@@ -183,7 +183,9 @@ impl Platform {
             let outbound = Outbound::load(Arc::clone(&database))
                 .await
                 .map_err(unreadable)?;
-            let cursors = cursor_sealer(&database).await.map_err(unreadable)?;
+            let cursors = storage::cursor::Sealer::from_database(&database)
+                .await
+                .map_err(unreadable)?;
             Ok::<_, OpenError>((own, registry, resources, outbound, cursors))
         })
         .await;
@@ -240,24 +242,4 @@ impl Platform {
             storage,
         })
     }
-}
-
-/// What seals Storage lists' cursors, made from the key the platform
-/// database keeps (step 17). The key's bytes are read into it and dropped:
-/// they are held nowhere else and never printed.
-async fn cursor_sealer(
-    database: &PlatformDatabase,
-) -> Result<storage::cursor::Sealer, platform_db::DbError> {
-    database
-        .pool()
-        .run(async |client: &mut tokio_postgres::Client| {
-            let row = client
-                .query_one("SELECT key FROM storage_cursor_key", &[])
-                .await
-                .map_err(platform_db::DbError::from)?;
-            row.try_get::<_, &[u8]>(0)
-                .map(storage::cursor::Sealer::new)
-                .map_err(platform_db::DbError::from)
-        })
-        .await
 }

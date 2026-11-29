@@ -20,7 +20,8 @@
 //! [`AWAIT_SECONDS`]; every older one is deleted whenever one is made, so
 //! the table holds at most five for each User who signed in at the
 //! provider in the last ten minutes. [`MAX_WRONG_CODES`] wrong check codes
-//! end a sign-in. The form's body is read up to [`MAX_FORM_BYTES`] within
+//! end a sign-in. The form's body is read up to
+//! [`crate::body::MAX_FORM_BYTES`] within
 //! [`FORM_READ_TIMEOUT`]. `POST /v1/tool-sign-ins` looks at no more than
 //! [`MAX_SAME_CHALLENGE`] sign-ins of one challenge.
 //!
@@ -41,7 +42,7 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::Full;
 use hyper::body::Body;
 use hyper::header::CONTENT_TYPE;
 use hyper::http::request::Parts;
@@ -74,18 +75,11 @@ pub const AWAIT_SECONDS: i64 = 600;
 /// The wrong check codes that end a sign-in.
 pub const MAX_WRONG_CODES: i32 = 5;
 
-/// The largest body of `POST /tool` read.
-pub const MAX_FORM_BYTES: usize = 4096;
-
 /// The longest a browser may take to send the body of `POST /tool`.
 pub const FORM_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The most sign-ins of one challenge looked at by `POST /v1/tool-sign-ins`.
 pub const MAX_SAME_CHALLENGE: i64 = 16;
-
-/// The longest verifier or grant looked at; a longer one is known of
-/// nothing.
-const MAX_PRESENTED: usize = 512;
 
 /// The lowest port a sign-in with a port may name.
 pub const LOWEST_PORT: u16 = 1024;
@@ -420,11 +414,12 @@ impl Oidc {
         if !form {
             return pages::tool_not_a_form(&self.domain);
         }
-        let read = Limited::new(body, MAX_FORM_BYTES).collect();
-        let Ok(Ok(collected)) = tokio::time::timeout(FORM_READ_TIMEOUT, read).await else {
+        let Ok(body) =
+            crate::body::read(body, crate::body::MAX_FORM_BYTES, FORM_READ_TIMEOUT).await
+        else {
             return pages::tool_not_a_form(&self.domain);
         };
-        let Some(posted) = read_form(&collected.to_bytes()) else {
+        let Some(posted) = read_form(&body) else {
             return pages::tool_not_a_form(&self.domain);
         };
         let Some(browser) =
@@ -645,7 +640,10 @@ impl Oidc {
             Ok(read) => read,
             Err(answer) => return answer,
         };
-        if verifier.len() > MAX_PRESENTED || grant.as_ref().is_some_and(|g| g.len() > MAX_PRESENTED)
+        if verifier.len() > crate::tool_credentials::MAX_PRESENTED
+            || grant
+                .as_ref()
+                .is_some_and(|g| g.len() > crate::tool_credentials::MAX_PRESENTED)
         {
             return not_confirmed();
         }

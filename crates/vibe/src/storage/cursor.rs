@@ -15,6 +15,7 @@ use ring::hmac;
 
 use super::Position;
 use super::key::{KEY_BYTES, SEGMENT_BYTES};
+use crate::platform_db::{DbError, PlatformDatabase};
 
 /// The longest position: the last name a list passed, which may be a name
 /// on the disk that is no key (a folder too long to hold one is passed
@@ -24,9 +25,6 @@ const POSITION_BYTES: usize = KEY_BYTES + SEGMENT_BYTES + 1;
 /// The most bytes of a cursor: a position of [`POSITION_BYTES`] and its
 /// flag (1,281 bytes) is 1,708 characters, its seal 43, and the dot.
 pub const CURSOR_BYTES: usize = 2048;
-
-/// The bytes of the key cursors are sealed with.
-pub const KEY_LEN: usize = 32;
 
 /// Seals and opens cursors. Its `Debug` shows nothing of its key.
 pub struct Sealer {
@@ -44,6 +42,24 @@ impl Sealer {
         Self {
             key: hmac::Key::new(hmac::HMAC_SHA256, key),
         }
+    }
+
+    /// What seals Storage lists' cursors, made from the key the platform
+    /// database keeps (step 17). Its bytes are read into the sealer and
+    /// dropped: they are held nowhere else and never printed.
+    pub async fn from_database(database: &PlatformDatabase) -> Result<Self, DbError> {
+        database
+            .pool()
+            .run(async |client: &mut tokio_postgres::Client| {
+                let row = client
+                    .query_one("SELECT key FROM storage_cursor_key", &[])
+                    .await
+                    .map_err(DbError::from)?;
+                row.try_get::<_, &[u8]>(0)
+                    .map(Self::new)
+                    .map_err(DbError::from)
+            })
+            .await
     }
 
     /// The cursor of `position` for a list of `resource` with `prefix` and

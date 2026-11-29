@@ -58,6 +58,8 @@
 //!   request by request, written to the platform database off the
 //!   requests' path, and read through the API.
 //! - [`hex`]: bytes as lower-case hex, the one encoder.
+//! - [`body`]: reading a bounded request body within a time bound.
+//! - [`percent`]: percent-encoding and strict percent-decoding of UTF-8 text.
 //! - [`log`]: the program's log, one JSON record per line.
 //! - [`server`]: the listening socket and the connections.
 //! - [`sent`]: the body a response sends: whole, or a body the host feeds
@@ -73,6 +75,7 @@
 pub mod answer;
 pub mod api;
 pub mod app_logs;
+pub mod body;
 pub mod boundary;
 pub mod check;
 pub mod cookies;
@@ -92,6 +95,7 @@ pub mod origin;
 pub mod outbound;
 pub mod own_db;
 pub mod own_tls;
+pub mod percent;
 pub mod platform;
 pub mod platform_db;
 pub mod registry;

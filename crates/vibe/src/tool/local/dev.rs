@@ -1173,7 +1173,7 @@ impl Front {
                 let (name, value) = (pair.get(..at)?, pair.get(at.saturating_add(1)..)?);
                 (name == TEST_USER_COOKIE.as_bytes()).then_some(value)
             })
-            .find_map(|value| page::percent_decode(std::str::from_utf8(value).ok()?, false))
+            .find_map(|value| crate::percent::decode(std::str::from_utf8(value).ok()?, false))
     }
 
     /// The kind the Manifest declared for each Resource, as the last

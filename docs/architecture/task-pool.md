@@ -15,27 +15,27 @@ Another effort (#100, "Each Application's code runs in a process of its own") is
 | P1 | One hex encoder (`crate::hex`) | done |
 | P2 | Module layers: the back-edges that made 20 modules one cycle are cut; `module-map.md` states the order and `blackbox/tests/structure_modules.rs` holds it (ADR 0025) | done |
 | P2b | The last cycle: `app_logs`, `gateway`, `runner` (`runner::InFlight`) | after #100 |
-| P3 | One percent-encoder of a path segment: `resources::encode_segment`, `tool/outbound.rs::path_segment`, `tool/logs.rs::encoded`, `tool/local/page.rs::percent_encode(_, false)` are the same [A]; `oidc/mod.rs::path_only` and the `form_urlencoded` sites differ on purpose and stay | open |
-| P4 | One strict percent-decoder: `api.rs::percent_decoded` and `tool/local/page.rs::percent_decode`; `platform_db/address.rs::decode` to be compared [A]. The `+` rule stays per call site | open |
-| P5 | HTML `escape` twice (`oidc/pages.rs`, `tool/local/page.rs`), and `own_headers`, `RETRY_AFTER_SECONDS` live in `oidc::pages` though the Dashboard and ingress use them: move to `theme` [A] | open |
+| P3 | One percent-encoder of a path segment: `resources::encode_segment`, `tool/outbound.rs::path_segment`, `tool/logs.rs::encoded`, `tool/local/page.rs::percent_encode(_, false)` are the same [A]; `oidc/mod.rs::path_only` and the `form_urlencoded` sites differ on purpose and stay | done |
+| P4 | One strict percent-decoder: `api.rs::percent_decoded` and `tool/local/page.rs::percent_decode`; `platform_db/address.rs::decode` to be compared [A]. The `+` rule stays per call site | done: one strict decoder (`percent::decode`: two hex digits, nothing else). The two copies were not the same: the local run's pages took `%+f` for a byte (`from_str_radix` reads a sign) and the API refused it; the API's reading is kept for both, so the local run's pages now refuse such an escape. `platform_db/address.rs::decode` stays: its errors are its own |
+| P5 | HTML `escape` twice (`oidc/pages.rs`, `tool/local/page.rs`), and `own_headers`, `RETRY_AFTER_SECONDS` live in `oidc::pages` though the Dashboard and ingress use them: move to `theme` [A] | done |
 | P6 | The platform's own response built in five places (Retry-After on 503 written five times) [A] | open |
-| P7 | Reading a bounded body under a timeout: four copies (`api.rs`, `dashboard/mod.rs`, `dashboard/admin.rs::read_form_body`, `oidc/tool.rs`) [A]; one reader, each site keeps its wording | open |
-| P8 | "1 to N bytes, no control character" written five times (`api::entry_text`, `resources::is_group`, `oidc/connection.rs::fits`, two inline) [A]; `MAX_FORM_BYTES` twice | open |
+| P7 | Reading a bounded body under a timeout: four copies (`api.rs`, `dashboard/mod.rs`, `dashboard/admin.rs::read_form_body`, `oidc/tool.rs`) [A]; one reader, each site keeps its wording | done |
+| P8 | "1 to N bytes, no control character" written across API, Resources, OIDC and tool validation, including inline copies; `MAX_FORM_BYTES` twice | done |
 | P9 | The civil-date arithmetic three times (`api.rs::rfc3339_micros`, `own_tls.rs::rfc3339`, `dashboard/admin.rs::datetime_local`); the tool imports a date function from `api` [A] | open |
-| P10 | Dead code: `Resources::is_registered`, `Resources::structure_pool` [A] | open |
+| P10 | Dead code: `Resources::is_registered`, `Resources::structure_pool` [A] | done; `grep -rw` over `crates/` found only their definitions |
 | P11 | `api.rs` (5444 lines) split by endpoint family into `api/{route,forms,query,applications,resources,admin,credentials,outbound}.rs`, moves only [A] | open |
-| P12 | `platform.rs` reads `storage_cursor_key` with SQL of its own: belongs beside `storage::cursor::Sealer` [A] | open |
+| P12 | `platform.rs` reads `storage_cursor_key` with SQL of its own: belongs beside `storage::cursor::Sealer` [A] | done |
 | P13 | Rule 6 by machine: `tokio::spawn` disallowed outside one owner type; `OwnedTask` (in `sent.rs`) and `ProgramBodyTask` (`runner/host.rs`) are two owners of the same thing [A] | partly after #100 |
-| P15 | SQL string literal quoting: the same `'..'` body in `own_db.rs`, `tool/local/standins.rs`, `own_db/history.rs` (a forward); home beside `platform_db::quote_identifier`. `structure/standin.rs::{ident,literal}` escape differently and stay [A] | open |
-| P16 | `fn get(row, index)` identical in `registry.rs`, `oplog.rs`, `outbound/mod.rs`, `resources.rs` [A] | open |
-| P17 | SHA-256 of a text: `oidc/secret.rs::digest` and `tool_credentials.rs::Digest::of` [A] | open |
-| P18 | "Say at most once a minute": `MENTION_EVERY` defined three times (`shares.rs`, `resources.rs`, `own_db.rs`) and the check written twice [A] | open |
+| P15 | SQL string literal quoting: the same `'..'` body in `own_db.rs`, `tool/local/standins.rs`, `own_db/history.rs` (a forward); home beside `platform_db::quote_identifier`. `structure/standin.rs::{ident,literal}` escape differently and stay [A] | done |
+| P16 | `fn get(row, index)` identical in `registry.rs`, `oplog.rs`, `outbound/mod.rs`, `resources.rs` [A] | done |
+| P17 | SHA-256 of a text: `credentials/secret.rs::digest` and `tool_credentials.rs::Digest::of` [A] | done |
+| P18 | "Say at most once a minute": `MENTION_EVERY` defined three times (`shares.rs`, `resources.rs`, `own_db.rs`) and the check written twice [A] | done |
 | P19 | The abort-on-drop task owner written six times (`usage.rs`, `app_logs.rs`, `own_db/relay.rs`, `platform_db/pool.rs`, `outbound/mod.rs`, `engine/host.rs`, `runner/host.rs`) beside `OwnedTask`; goes with P13 [A] | open |
 | P20 | `.map_err(DbError::from)?` 358 times where `?` converts already [A]; wide and cosmetic, last | open |
 | P21 | The bounded read-only transaction prelude twice (`registry.rs`, `oplog.rs`); `own_db/relay.rs` spells `statement_timeout` out inline [A] | open |
 | P22 | Access level names: `resources::{level_name, level_of}`, `registry::Access`, an inline parse in `gateway/mod.rs` [A] | open |
-| P23 | Dead: `storage/cursor.rs::KEY_LEN` [A] (with P10) | open |
-| P24 | Constants twice: `CONNECT_TIMEOUT` (`own_db.rs`, `own_db/relay.rs`), `MAX_PRESENTED` (`tool_credentials.rs`, `oidc/tool.rs`) [A] | open |
+| P23 | Dead: `storage/cursor.rs::KEY_LEN` [A] (with P10) | done; `grep -rw` over `crates/` found only its definition |
+| P24 | Constants twice: `CONNECT_TIMEOUT` (`own_db.rs`, `own_db/relay.rs`), `MAX_PRESENTED` (`tool_credentials.rs`, `oidc/tool.rs`) [A] | done |
 | T1 | The tool's signed request: after 12 `client::send` sites the same ladder (failed, 401, "its answer is not JSON" 16 times, other status); one `call` in `tool/mod.rs`, each caller keeps its refusal mapper [A] | open |
 | T2 | The API's shapes are written on both sides: `ApplicationView` (server) and two private `Application` structs (`tool/versions.rs`, `tool/deploy.rs`), the error body read at seven sites, `Disabled`, entries, Grants by `Value` chains. One `wire` module of serde types, the tool reading with `serde(default)` and never re-serialising on the `--json` path [A]. Staged: error body, disabled, Application | open |
 | T3 | Tool helpers twice: `day_of` (`admin.rs`, `outbound.rs`), `signed_in` (`admin.rs`, `outbound.rs`), `text_of` an alias of `text`, the Grant line three times in `admin.rs`, the escape loop of `json_line`/`json_line_ordered` [A] | open |

@@ -84,13 +84,12 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::time::Instant;
 use tokio_postgres::error::SqlState;
-use tokio_postgres::types::FromSql;
 use tokio_postgres::{Client, Row};
 
 use crate::credentials::Vault;
 use crate::executor::{self, Level, Levels, Password, Source, Target};
 use crate::log;
-use crate::platform_db::{DbError, PlatformDatabase, rfc3339};
+use crate::platform_db::{DbError, PlatformDatabase, column, rfc3339};
 use crate::storage::directory::HeldPath;
 use crate::storage::{Directory, Files, Location};
 
@@ -424,7 +423,7 @@ enum Database {
 fn unserved(problem: &'static str) -> Reach {
     Reach::Database(RwLock::new(Database::Unserved(Unserved {
         problem,
-        said: std::sync::Mutex::new(None),
+        said: log::Mention::default(),
     })))
 }
 
@@ -436,12 +435,8 @@ struct Unserved {
     /// (blackbox/CONTRACT.md, "Resources and Grants in full: At start").
     problem: &'static str,
     /// Held only for a check and a write, never across an await.
-    said: std::sync::Mutex<Option<Instant>>,
+    said: log::Mention,
 }
-
-/// How often, at most, a Resource that is not served is written to the log
-/// again while it lasts.
-const MENTION_EVERY: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug)]
 struct Granted {
@@ -626,12 +621,8 @@ impl Resource {
             return;
         };
         let problem = unserved.problem;
-        {
-            let mut said = unserved.said.lock().unwrap_or_else(PoisonError::into_inner);
-            if !force && said.is_some_and(|at| at.elapsed() < MENTION_EVERY) {
-                return;
-            }
-            *said = Some(Instant::now());
+        if !unserved.said.due(force) {
+            return;
         }
         drop(state);
         log::record(
@@ -651,14 +642,6 @@ impl Resource {
     /// one.
     pub fn write_pool(&self) -> Option<Arc<executor::Pool>> {
         self.served().and_then(|pools| pools.write)
-    }
-
-    /// The pool the Structure puller reads the catalogs with: the structure
-    /// login's when the Resource has one, else the read login's. Never the
-    /// write login's. `None` for a Resource that is no database.
-    pub fn structure_pool(&self) -> Option<Arc<executor::Pool>> {
-        self.served()
-            .map(|pools| pools.structure.unwrap_or(pools.read))
     }
 
     /// The pools of a Resource that is served now (its read, write and
@@ -1323,22 +1306,12 @@ enum WrittenGrant {
 /// Whether `text` can be a Grant's Group: 1 to 256 bytes, no control
 /// character.
 pub fn is_group(text: &str) -> bool {
-    !text.is_empty() && text.len() <= 256 && !text.chars().any(char::is_control)
+    fits_text(text, 256)
 }
 
-/// `text` as one path segment or one query value: every byte but letters,
-/// digits, `-`, `.`, `_` and `~` written `%XX` (so `/` is `%2F`, a space
-/// `%20` and a plus `%2B`).
-pub fn encode_segment(text: &str) -> String {
-    let mut encoded = String::with_capacity(text.len());
-    for byte in text.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
-            encoded.push(char::from(byte));
-        } else {
-            encoded.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    encoded
+/// Whether `text` is 1 to `max` bytes with no control character.
+pub fn fits_text(text: &str, max: usize) -> bool {
+    !text.is_empty() && text.len() <= max && !text.chars().any(char::is_control)
 }
 
 /// Whether a Resource of `kind` takes `level`: a Storage Resource has
@@ -1457,7 +1430,7 @@ impl Resources {
             .await?;
         let locked: HashSet<i64> = locked
             .iter()
-            .map(|row| get::<i64>(row, 0))
+            .map(|row| column::<i64>(row, 0))
             .collect::<Result<_, _>>()?;
         let this = Self {
             database,
@@ -1472,7 +1445,7 @@ impl Resources {
         };
         let mut read: BTreeMap<i64, BTreeMap<String, Granted>> = BTreeMap::new();
         for row in &grants {
-            let id: i64 = get(row, 0)?;
+            let id: i64 = column(row, 0)?;
             let (group, granted) = granted_of(row, 1)?;
             read.entry(id)
                 .or_default()
@@ -1532,12 +1505,12 @@ impl Resources {
     /// not open, or with no key to open it, is [`Reach::Unserved`] and not
     /// an error: the Resource exists, and is not served.
     fn resource_of(&self, row: &Row) -> Result<Resource, DbError> {
-        let id: i64 = get(row, 0)?;
-        let name: String = get(row, 1)?;
-        let kind: &str = get(row, 8)?;
+        let id: i64 = column(row, 0)?;
+        let name: String = column(row, 1)?;
+        let kind: &str = column(row, 8)?;
         let (kind, reach) = match kind {
             "storage" => {
-                let location = sealed::open_location(get(row, 5)?).ok_or_else(|| {
+                let location = sealed::open_location(column(row, 5)?).ok_or_else(|| {
                     DbError::unexpected("a Storage Resource's stored location cannot be read")
                 })?;
                 let backend = match location {
@@ -1551,7 +1524,7 @@ impl Resources {
                 (ResourceKind::Storage, Reach::Storage(RwLock::new(backend)))
             }
             _ => {
-                let stored: Vec<u8> = get(row, 5)?;
+                let stored: Vec<u8> = column(row, 5)?;
                 let reach = match &self.vault {
                     Some(vault) if !crate::credentials::seal::is_sealed(&stored) => {
                         // The clear form of before, which the sealing at start
@@ -1578,19 +1551,19 @@ impl Resources {
                 (ResourceKind::Postgres, reach)
             }
         };
-        let grants_revision: i64 = get(row, 9)?;
+        let grants_revision: i64 = column(row, 9)?;
         Ok(Resource {
             id,
             kind,
             reach,
             name,
             texts: RwLock::new(Texts {
-                description: Arc::from(get::<String>(row, 2)?),
-                owner: Arc::from(get::<String>(row, 3)?),
-                contact: Arc::from(get::<String>(row, 4)?),
+                description: Arc::from(column::<String>(row, 2)?),
+                owner: Arc::from(column::<String>(row, 3)?),
+                contact: Arc::from(column::<String>(row, 4)?),
             }),
-            created_by: get(row, 6)?,
-            created_at: get(row, 7)?,
+            created_by: column(row, 6)?,
+            created_at: column(row, 7)?,
             grants: RwLock::new(Grants::Known {
                 grants: BTreeMap::new(),
                 revision: grants_revision,
@@ -1767,8 +1740,8 @@ impl Resources {
             Err(error) => return Err(error),
         };
         let resource = Arc::new(Resource {
-            id: get(&row, 0)?,
-            created_at: get(&row, 1)?,
+            id: column(&row, 0)?,
+            created_at: column(&row, 1)?,
             kind,
             reach: match new.reach {
                 NewReach::Database(connection) => {
@@ -2113,16 +2086,6 @@ impl Resources {
         } else {
             None
         }
-    }
-
-    /// Whether memory holds this very Resource now (the same row, not one
-    /// registered under its name since).
-    pub fn is_registered(&self, resource: &Resource) -> bool {
-        self.all
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&resource.name)
-            .is_some_and(|held| held.id == resource.id)
     }
 
     /// Sets `group`'s Grant on `resource` to `level` for the local run,
@@ -2517,7 +2480,7 @@ impl Resources {
                 let Some(found) = found else {
                     return Ok(None);
                 };
-                let id: i64 = get(&found, 0)?;
+                let id: i64 = column(&found, 0)?;
                 let grants = transaction
                     .query(
                         &format!(
@@ -2776,7 +2739,7 @@ impl Resources {
             (!resource.reached_as(Err(problem))).then(|| {
                 Database::Unserved(Unserved {
                     problem,
-                    said: std::sync::Mutex::new(None),
+                    said: log::Mention::default(),
                 })
             })
         };
@@ -2902,12 +2865,12 @@ fn grants_of(rows: &[Row]) -> Result<BTreeMap<String, Granted>, DbError> {
 /// A Grant read from a row: group, access, revision, who and when from
 /// column `at` on.
 fn granted_of(row: &Row, at: usize) -> Result<(&str, Granted), DbError> {
-    let group: &str = get(row, at)?;
-    let level = level_of(get(row, at + 1)?)
+    let group: &str = column(row, at)?;
+    let level = level_of(column(row, at + 1)?)
         .ok_or_else(|| DbError::unexpected("a Grant of an unknown Access level"))?;
-    let revision = get(row, at + 2)?;
-    let granted_by: Option<String> = get(row, at + 3)?;
-    let granted_at: Option<String> = get(row, at + 4)?;
+    let revision = column(row, at + 2)?;
+    let granted_by: Option<String> = column(row, at + 3)?;
+    let granted_at: Option<String> = column(row, at + 4)?;
     Ok((
         group,
         Granted {
@@ -2917,10 +2880,6 @@ fn granted_of(row: &Row, at: usize) -> Result<(&str, Granted), DbError> {
             granted_at: granted_at.map(Arc::from),
         },
     ))
-}
-
-fn get<'a, T: FromSql<'a>>(row: &'a Row, index: usize) -> Result<T, DbError> {
-    row.try_get(index).map_err(DbError::from)
 }
 
 #[cfg(test)]
