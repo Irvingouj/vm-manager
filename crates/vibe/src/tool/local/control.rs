@@ -52,6 +52,7 @@ use tokio::net::TcpStream;
 
 use super::super::project_tools::Who;
 use super::super::{Done, Ending, Exit};
+use super::NoRandomness;
 use super::postgres::Local;
 use super::{Reading, Wanted};
 
@@ -91,9 +92,9 @@ pub(super) struct ControlSecret(String);
 
 impl ControlSecret {
     /// 32 bytes of the system's randomness, as 64 lower-case hex digits.
-    pub(super) fn generate() -> Result<Self, String> {
+    pub(super) fn generate() -> Result<Self, NoRandomness> {
         let mut random = [0u8; 32];
-        getrandom::fill(&mut random).map_err(|e| format!("the system gave no randomness ({e})"))?;
+        getrandom::fill(&mut random).map_err(NoRandomness::System)?;
         Ok(Self(crate::hex::encode(&random)))
     }
 
@@ -133,15 +134,33 @@ impl Found {
     }
 }
 
+/// Why the file that finds `vibe dev` was not written.
+#[derive(Debug, thiserror::Error)]
+pub(super) enum WriteFailed {
+    #[error("{0}")]
+    NoRandomness(NoRandomness),
+    #[error("the file that finds vibe dev cannot be written ({0})")]
+    Io(std::io::Error),
+    /// The thread that writes it was lost.
+    #[error("the file that finds vibe dev could not be written")]
+    Lost,
+}
+
+/// A `vibe dev` that did not answer: it could not be reached, or its answer
+/// could not be read.
+#[derive(Debug, thiserror::Error)]
+#[error("the running vibe dev could not be reached, or its answer could not be read")]
+struct Unreached;
+
 /// Writes the file of the `vibe dev` that holds the project's lock.
 pub(super) fn write(
     local: &Local,
     port: u16,
     application: &str,
     secret: &ControlSecret,
-) -> Result<(), String> {
+) -> Result<(), WriteFailed> {
     let mut random = [0u8; 8];
-    getrandom::fill(&mut random).map_err(|e| format!("the system gave no randomness ({e})"))?;
+    getrandom::fill(&mut random).map_err(|e| WriteFailed::NoRandomness(NoRandomness::System(e)))?;
     let partial = local
         .dir
         .join(format!("{FILE}.{}", crate::hex::encode(&random)));
@@ -158,7 +177,7 @@ pub(super) fn write(
         .and_then(|()| fs::rename(&partial, local.dir.join(FILE)));
     written.map_err(|error| {
         fs::remove_file(&partial).ok();
-        format!("the file that finds vibe dev cannot be written ({error})")
+        WriteFailed::Io(error)
     })
 }
 
@@ -285,7 +304,7 @@ pub(super) fn reading_body(reading: &Reading) -> Value {
 pub(super) async fn forward(found: &Found, sent: &Sent, who: &Who) -> Option<Result<Done, Ending>> {
     match exchange(found, sent).await {
         Ok((StatusCode::OK, body)) => Some(answered(&body, who)),
-        Ok((StatusCode::NOT_FOUND | StatusCode::MISDIRECTED_REQUEST, _)) | Err(()) => None,
+        Ok((StatusCode::NOT_FOUND | StatusCode::MISDIRECTED_REQUEST, _)) | Err(Unreached) => None,
         Ok((status, _)) => Some(Err(not_now(status, who))),
     }
 }
@@ -337,19 +356,19 @@ fn answered(body: &[u8], who: &Who) -> Result<Done, Ending> {
 
 /// One `POST` to the `vibe dev` `found`; its status and body. `Err` when it
 /// could not be reached or its answer could not be read.
-async fn exchange(found: &Found, sent: &Sent) -> Result<(StatusCode, Bytes), ()> {
+async fn exchange(found: &Found, sent: &Sent) -> Result<(StatusCode, Bytes), Unreached> {
     let stream = tokio::time::timeout(
         CONNECT_WAIT,
         TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, found.port)),
     )
     .await
-    .map_err(|_| ())?
-    .map_err(|_| ())?;
+    .map_err(|_| Unreached)?
+    .map_err(|_| Unreached)?;
     let (mut sender, connection) =
         hyper::client::conn::http1::handshake::<_, Full<Bytes>>(TokioIo::new(stream))
             .await
-            .map_err(|_| ())?;
-    let mut secret = HeaderValue::from_str(&found.secret.0).map_err(|_| ())?;
+            .map_err(|_| Unreached)?;
+    let mut secret = HeaderValue::from_str(&found.secret.0).map_err(|_| Unreached)?;
     // Never shown, should the request ever be printed.
     secret.set_sensitive(true);
     let request = Request::builder()
@@ -362,16 +381,16 @@ async fn exchange(found: &Found, sent: &Sent) -> Result<(StatusCode, Bytes), ()>
         .header(SECRET_HEADER, secret)
         .header(CONTENT_TYPE, "application/json")
         .body(Full::new(Bytes::from(sent.body())))
-        .map_err(|_| ())?;
+        .map_err(|_| Unreached)?;
     let exchange = async {
-        let response = sender.send_request(request).await.map_err(|_| ())?;
+        let response = sender.send_request(request).await.map_err(|_| Unreached)?;
         let status = response.status();
         let body = Limited::new(response.into_body(), MAX_ANSWER_BYTES)
             .collect()
             .await
-            .map_err(|_| ())?
+            .map_err(|_| Unreached)?
             .to_bytes();
-        Ok::<_, ()>((status, body))
+        Ok::<_, Unreached>((status, body))
     };
     // The connection is driven here, beside the exchange, and dropped with
     // it: no task of its own.
@@ -384,5 +403,33 @@ async fn exchange(found: &Found, sent: &Sent) -> Result<(StatusCode, Bytes), ()>
             done = &mut exchange => return done,
             _ = &mut connection, if !driven => driven = true,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Unreached, WriteFailed};
+    use crate::tool::local::NoRandomness;
+
+    /// The sentences are those of the HEAD writers (they returned a `String` as the error).
+    #[test]
+    fn the_file_that_finds_vibe_dev_says_what_it_said() {
+        let error = getrandom::Error::UNSUPPORTED;
+        assert_eq!(
+            WriteFailed::NoRandomness(NoRandomness::System(error)).to_string(),
+            format!("the system gave no randomness ({error})")
+        );
+        assert_eq!(
+            WriteFailed::Io(std::io::Error::other("no")).to_string(),
+            "the file that finds vibe dev cannot be written (no)"
+        );
+        assert_eq!(
+            WriteFailed::Lost.to_string(),
+            "the file that finds vibe dev could not be written"
+        );
+        assert_eq!(
+            Unreached.to_string(),
+            "the running vibe dev could not be reached, or its answer could not be read"
+        );
     }
 }

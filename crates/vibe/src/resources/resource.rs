@@ -7,6 +7,7 @@ use authz::AccessLevel;
 use serde::Serialize;
 use tokio::sync::{Semaphore, SemaphorePermit};
 
+use crate::credentials::NotServed;
 use crate::executor;
 use crate::log;
 use crate::storage::{Directory, Location};
@@ -69,7 +70,7 @@ pub(super) enum Database {
 }
 
 /// A database Resource that is not served, for this problem.
-pub(super) fn unserved(problem: &'static str) -> Reach {
+pub(super) fn unserved(problem: NotServed) -> Reach {
     Reach::Database(RwLock::new(Database::Unserved(Unserved {
         problem,
         said: log::Mention::default(),
@@ -82,7 +83,7 @@ pub(super) fn unserved(problem: &'static str) -> Reach {
 pub(super) struct Unserved {
     /// `no-secret-key`, `does-not-open` or `not-sealed`
     /// (blackbox/CONTRACT.md, "Resources and Grants in full: At start").
-    pub(super) problem: &'static str,
+    pub(super) problem: NotServed,
     /// Held only for a check and a write, never across an await.
     pub(super) said: log::Mention,
 }
@@ -250,7 +251,7 @@ impl Resource {
         match &self.reach {
             Reach::Database(state) => {
                 match &*state.read().unwrap_or_else(PoisonError::into_inner) {
-                    Database::Unserved(unserved) => Some(unserved.problem),
+                    Database::Unserved(unserved) => Some(unserved.problem.as_str()),
                     Database::Served { .. } => None,
                 }
             }
@@ -276,7 +277,7 @@ impl Resource {
         drop(state);
         log::record(
             "resource-unusable",
-            serde_json::json!({ "resource": &self.name, "problem": problem }),
+            serde_json::json!({ "resource": &self.name, "problem": problem.as_str() }),
         );
     }
 
@@ -350,7 +351,7 @@ impl Resource {
     /// Whether memory holds what a reading of the row found: the same
     /// connection served (`Ok`), or the same reason for not serving it
     /// (`Err`). Compared where it is held: nothing is copied.
-    pub(super) fn reached_as(&self, read: Result<&Connection, &'static str>) -> bool {
+    pub(super) fn reached_as(&self, read: Result<&Connection, NotServed>) -> bool {
         let Reach::Database(state) = &self.reach else {
             return false;
         };

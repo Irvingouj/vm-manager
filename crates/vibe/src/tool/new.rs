@@ -15,9 +15,10 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 
+use super::argument::{NOT_AN_APPLICATION_NAME, Rejected};
 use super::template;
 use super::theirs::Theirs;
-use super::{Done, Ending, Exit, Output, file_problem, not_an_application_name};
+use super::{Done, Ending, Exit, Output, file_problem, file_problem_said};
 use crate::registry::{NameProblem, check_name};
 
 /// `vibe new`.
@@ -38,14 +39,11 @@ pub struct NewArgs {
 /// What to run in a new project, in order.
 const NEXT: [&str; 2] = ["npm install", "vibe check"];
 
-fn application_name(text: &str) -> Result<String, String> {
+fn application_name(text: &str) -> Result<String, Rejected> {
     match check_name(text) {
         Ok(()) => Ok(text.to_owned()),
-        Err(NameProblem::Invalid) => Err(not_an_application_name()),
-        Err(NameProblem::Reserved) => Err(format!(
-            "that name is one of the platform's own ({}): choose another",
-            crate::origin::reserved_names_text()
-        )),
+        Err(NameProblem::Invalid) => Err(Rejected::Fixed(NOT_AN_APPLICATION_NAME)),
+        Err(NameProblem::Reserved) => Err(Rejected::ReservedApplicationName),
     }
 }
 
@@ -59,7 +57,7 @@ pub(super) fn new(args: &NewArgs) -> Result<Done, Ending> {
     let files = template::files(&args.name);
     for file in &files {
         write_new(&dir.join(&file.path), &file.bytes)
-            .map_err(|(how, error)| file_problem(&file.path, how, &error, "vibe new"))?;
+            .map_err(|problem| file_problem_said(&file.path, &problem, "vibe new"))?;
     }
     let project = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     let project = project.to_string_lossy();
@@ -132,17 +130,59 @@ fn prepare(dir: &Path, shown: &str) -> Result<(), Ending> {
 
 /// Makes the file at `path` with `bytes`, and the folders it is in; never
 /// over a file that is there.
-fn write_new(path: &Path, bytes: &[u8]) -> Result<(), (&'static str, std::io::Error)> {
+fn write_new(path: &Path, bytes: &[u8]) -> Result<(), NotWritten> {
     if let Some(folder) = path.parent() {
-        fs::create_dir_all(folder)
-            .map_err(|e| ("cannot be written (its folder cannot be made)", e))?;
+        fs::create_dir_all(folder).map_err(NotWritten::FolderNotMade)?;
     }
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(path)
-        .map_err(|e| ("cannot be written", e))?;
+        .map_err(NotWritten::Failed)?;
     file.write_all(bytes)
         .and_then(|()| file.sync_all())
-        .map_err(|e| ("cannot be written", e))
+        .map_err(NotWritten::Failed)
+}
+
+/// Why a file of the new project was not written, with the system's reason.
+#[derive(Debug, thiserror::Error)]
+enum NotWritten {
+    #[error("cannot be written (its folder cannot be made) ({0})")]
+    FolderNotMade(std::io::Error),
+    #[error("cannot be written ({0})")]
+    Failed(std::io::Error),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NotWritten, application_name};
+
+    #[test]
+    fn a_file_not_written_says_what_the_ending_said() {
+        let error = || std::io::Error::other("why");
+        assert_eq!(
+            NotWritten::FolderNotMade(error()).to_string(),
+            "cannot be written (its folder cannot be made) (why)"
+        );
+        assert_eq!(
+            NotWritten::Failed(error()).to_string(),
+            "cannot be written (why)"
+        );
+    }
+
+    #[test]
+    fn a_name_is_refused_in_the_words_it_had() {
+        assert_eq!(
+            application_name("-x").map_err(|e| e.to_string()),
+            Err("not an Application's name: 1 to 63 lower-case letters, digits and hyphens, not starting or ending with a hyphen, and not beginning with xn--".to_owned())
+        );
+        let reserved = application_name("api").map_err(|e| e.to_string());
+        assert_eq!(
+            reserved,
+            Err(format!(
+                "that name is one of the platform's own ({}): choose another",
+                crate::origin::reserved_names_text()
+            ))
+        );
+    }
 }

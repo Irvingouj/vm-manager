@@ -505,20 +505,27 @@ mod tests {
             br#"{"name":"devops","kind":"postgres","description":"d","owner":"o","contact":"c",
             "connection":{"host":"secret-host","port":"secret-port","database":"secret-db",
             "read":{"role":"secret-role","password":"secret-password"}}}"#;
-        let problem = read_resource(body).err().unwrap_or_default();
+        let problem = read_resource(body)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
         assert!(
             problem.contains("port") && !problem.contains("secret"),
             "{problem}"
         );
         let problem = read_resource(br#""secret-password""#)
             .err()
+            .map(|e| e.to_string())
             .unwrap_or_default();
         assert!(!problem.contains("secret"), "{problem}");
         let body =
             br#"{"name":"devops","kind":"postgres","description":"d","owner":"o","contact":"c",
             "connection":{"host":"h","port":5432,"database":"d",
             "read":{"role":"r","password":"p"},"write":{"role":"secret-role","password":7}}}"#;
-        let problem = read_resource(body).err().unwrap_or_default();
+        let problem = read_resource(body)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
         assert!(
             problem.contains("connection.write") && !problem.contains("secret"),
             "{problem}"

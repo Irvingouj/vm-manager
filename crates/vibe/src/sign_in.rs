@@ -110,14 +110,14 @@ impl SignIn for StandInSignIn {
         let id = match one_value(headers, STAND_IN_USER_HEADER) {
             Ok(Some(id)) => id,
             Ok(None) => return SignedIn::NotSignedIn,
-            Err(reason) => return SignedIn::Malformed(reason),
+            Err(problem) => return SignedIn::Malformed(problem.words()),
         };
         if id.is_empty() {
             return SignedIn::Malformed("the stand-in User is empty");
         }
         let groups = match one_value(headers, STAND_IN_GROUPS_HEADER) {
             Ok(groups) => groups.unwrap_or_default(),
-            Err(reason) => return SignedIn::Malformed(reason),
+            Err(problem) => return SignedIn::Malformed(problem.words()),
         };
         let mut kept: Vec<String> = Vec::new();
         for group in groups.split(',').map(str::trim) {
@@ -136,26 +136,47 @@ impl SignIn for StandInSignIn {
     }
 }
 
+/// Why a stand-in header's value is refused. The words are what a refused
+/// request is answered with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{}", self.words())]
+enum HeaderProblem {
+    MoreThanOnce,
+    TooLong,
+    NotUtf8,
+    Control,
+}
+
+impl HeaderProblem {
+    fn words(self) -> &'static str {
+        match self {
+            Self::MoreThanOnce => "a stand-in header is given more than once",
+            Self::TooLong => "a stand-in header is too long",
+            Self::NotUtf8 => "a stand-in header is not UTF-8",
+            Self::Control => "a stand-in header holds a control character",
+        }
+    }
+}
+
 /// The one value of a header, checked; `None` when absent.
-fn one_value<'h>(headers: &'h HeaderMap, name: &str) -> Result<Option<&'h str>, &'static str> {
+fn one_value<'h>(headers: &'h HeaderMap, name: &str) -> Result<Option<&'h str>, HeaderProblem> {
     let mut values = headers.get_all(name).iter();
     let Some(value) = values.next() else {
         return Ok(None);
     };
     if values.next().is_some() {
-        return Err("a stand-in header is given more than once");
+        return Err(HeaderProblem::MoreThanOnce);
     }
     checked(value).map(Some)
 }
 
-fn checked(value: &HeaderValue) -> Result<&str, &'static str> {
+fn checked(value: &HeaderValue) -> Result<&str, HeaderProblem> {
     if value.len() > MAX_STAND_IN_VALUE_BYTES {
-        return Err("a stand-in header is too long");
+        return Err(HeaderProblem::TooLong);
     }
-    let text =
-        std::str::from_utf8(value.as_bytes()).map_err(|_| "a stand-in header is not UTF-8")?;
+    let text = std::str::from_utf8(value.as_bytes()).map_err(|_| HeaderProblem::NotUtf8)?;
     if text.chars().any(char::is_control) {
-        return Err("a stand-in header holds a control character");
+        return Err(HeaderProblem::Control);
     }
     Ok(text)
 }
@@ -172,5 +193,58 @@ pub fn remove_reserved_headers(headers: &mut HeaderMap) {
         .collect();
     for name in &reserved {
         headers.remove(name);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hyper::HeaderMap;
+    use hyper::header::HeaderValue;
+
+    use super::{MAX_STAND_IN_VALUE_BYTES, STAND_IN_USER_HEADER, one_value};
+
+    /// The words are those of the HEAD `&'static str` errors.
+    #[test]
+    fn a_refused_header_says_what_it_said() {
+        let mut headers = HeaderMap::new();
+        headers.append(STAND_IN_USER_HEADER, HeaderValue::from_static("a"));
+        headers.append(STAND_IN_USER_HEADER, HeaderValue::from_static("b"));
+        let words = |headers: &HeaderMap| {
+            one_value(headers, STAND_IN_USER_HEADER)
+                .err()
+                .map(|e| e.to_string())
+        };
+        assert_eq!(
+            words(&headers).as_deref(),
+            Some("a stand-in header is given more than once")
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            STAND_IN_USER_HEADER,
+            HeaderValue::from_str(&"a".repeat(MAX_STAND_IN_VALUE_BYTES + 1))
+                .unwrap_or_else(|_| HeaderValue::from_static("")),
+        );
+        assert_eq!(
+            words(&headers).as_deref(),
+            Some("a stand-in header is too long")
+        );
+        headers.insert(
+            STAND_IN_USER_HEADER,
+            HeaderValue::from_bytes(&[0xff]).unwrap_or_else(|_| HeaderValue::from_static("")),
+        );
+        assert_eq!(
+            words(&headers).as_deref(),
+            Some("a stand-in header is not UTF-8")
+        );
+        // U+0085 is a control character whose bytes a header value holds.
+        headers.insert(
+            STAND_IN_USER_HEADER,
+            HeaderValue::from_bytes("a\u{85}".as_bytes())
+                .unwrap_or_else(|_| HeaderValue::from_static("")),
+        );
+        assert_eq!(
+            words(&headers).as_deref(),
+            Some("a stand-in header holds a control character")
+        );
     }
 }

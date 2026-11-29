@@ -213,7 +213,7 @@ pub fn read(project: &Path, command: &str) -> Result<Option<TestUsersFile>, Endi
         .map_err(|error| wrong(&format!("is not JSON ({error})"), command))?;
     checked(whole)
         .map(Some)
-        .map_err(|what| wrong(&what, command))
+        .map_err(|problem| wrong(&problem.to_string(), command))
 }
 
 /// The file's text as a new project has it, read (the template's).
@@ -225,7 +225,7 @@ pub fn as_new() -> Result<TestUsersFile, Ending> {
             "the template's vibe.dev.json is not JSON".to_owned(),
         )
     })?;
-    checked(whole).map_err(|what| Ending::new(Exit::Failed, "tool-failed", what))
+    checked(whole).map_err(|problem| Ending::new(Exit::Failed, "tool-failed", problem.to_string()))
 }
 
 /// `test-users-file`, saying what is wrong.
@@ -245,52 +245,131 @@ fn is_name(text: &str) -> bool {
     fits_text(text, 256)
 }
 
+/// What is wrong with the file's content, and where: the words that follow
+/// the file's name in `test-users-file`.
+#[derive(Debug, thiserror::Error)]
+enum FileProblem {
+    /// A fixed sentence.
+    #[error("{0}")]
+    Fixed(&'static str),
+    #[error("has users[{index}] that is not an object")]
+    UserNotAnObject { index: usize },
+    #[error("has users[{index}] without an `id`")]
+    UserWithoutId { index: usize },
+    #[error("has users[{index}].id that is not 1 to 256 bytes of text without control characters")]
+    UserIdNotAName { index: usize },
+    #[error("has two Users of the id {id}")]
+    TwoUsers { id: String },
+    #[error(
+        "has users[{index}] ({id}) without `groups`: it is required (a list, which may be empty)"
+    )]
+    UserWithoutGroups { index: usize, id: String },
+    #[error("has users[{index}].groups ({id}) that is not a list")]
+    GroupsNotAList { index: usize, id: String },
+    #[error(
+        "has users[{index}].groups[{group}] ({id}) that is not a group: 1 to 256 bytes of text without control characters"
+    )]
+    NotAGroup {
+        index: usize,
+        group: usize,
+        id: String,
+    },
+    #[error("has users[{index}].{key} ({id}) that is not text")]
+    UserFieldNotText {
+        index: usize,
+        key: &'static str,
+        id: String,
+    },
+    #[error("has grants[{index}] that is not an object")]
+    GrantNotAnObject { index: usize },
+    #[error("has grants[{index}] without a `group`")]
+    GrantWithoutGroup { index: usize },
+    #[error(
+        "has grants[{index}].group that is not a group: 1 to 256 bytes of text without control characters"
+    )]
+    GrantGroupNotAGroup { index: usize },
+    #[error("has grants[{index}] without a `resource`")]
+    GrantWithoutResource { index: usize },
+    #[error(
+        "has grants[{index}].resource that is not a Resource's name: 1 to 63 lower-case letters, digits and underscores, starting with a letter"
+    )]
+    GrantResourceNotAName { index: usize },
+    #[error("has grants[{index}] without an `access`")]
+    GrantWithoutAccess { index: usize },
+    #[error("has grants[{index}].access that is not \"structure\", \"read\" or \"write\"")]
+    GrantAccessNotKnown { index: usize },
+    #[error(
+        "has two Grants of the group {group} on the Resource {resource}: a group has at most one Grant on a Resource"
+    )]
+    TwoGrants { group: String, resource: String },
+    #[error("has `outbound.{key}` that is not a list of text")]
+    OutboundNotAList { key: &'static str },
+    #[error("has `outbound.{key}` with more than {most} entries")]
+    OutboundTooMany { key: &'static str, most: usize },
+    #[error("has `outbound.{key}[{index}]` that is not text")]
+    OutboundItemNotText { key: &'static str, index: usize },
+    #[error("has `outbound.hosts[{index}]` that is not a host the list takes ({})", crate::outbound::problem_words(*.problem))]
+    OutboundNotAHost {
+        index: usize,
+        problem: crate::outbound::EntryProblem,
+    },
+    #[error("has `outbound.private` that is not a list of ranges ({0})")]
+    OutboundNotRanges(crate::outbound::PrivateProblem),
+}
+
 /// The file checked: what is wrong where, else the Users and Grants.
-fn checked(whole: Json) -> Result<TestUsersFile, String> {
+fn checked(whole: Json) -> Result<TestUsersFile, FileProblem> {
     if !matches!(whole, Json::Object(_)) {
-        return Err("is not a JSON object".to_owned());
+        return Err(FileProblem::Fixed("is not a JSON object"));
     }
     let users = match whole.get("users") {
-        None => return Err("has no `users`: it is required (a list, which may be empty)".into()),
+        None => {
+            return Err(FileProblem::Fixed(
+                "has no `users`: it is required (a list, which may be empty)",
+            ));
+        }
         Some(Json::Array(users)) => users,
-        Some(_) => return Err("has `users` that is not a list".into()),
+        Some(_) => return Err(FileProblem::Fixed("has `users` that is not a list")),
     };
     let mut read_users = Vec::with_capacity(users.len());
     let mut ids = BTreeSet::new();
     for (index, user) in users.iter().enumerate() {
-        let at = format!("users[{index}]");
         if !matches!(user, Json::Object(_)) {
-            return Err(format!("has {at} that is not an object"));
+            return Err(FileProblem::UserNotAnObject { index });
         }
         let id = match user.get("id") {
-            None => return Err(format!("has {at} without an `id`")),
+            None => return Err(FileProblem::UserWithoutId { index }),
             Some(Json::String(id)) if is_name(id) => id,
-            Some(_) => {
-                return Err(format!(
-                    "has {at}.id that is not 1 to 256 bytes of text without control characters"
-                ));
-            }
+            Some(_) => return Err(FileProblem::UserIdNotAName { index }),
         };
         if !ids.insert(id.as_str()) {
-            return Err(format!("has two Users of the id {id}"));
+            return Err(FileProblem::TwoUsers { id: id.clone() });
         }
         let groups = match user.get("groups") {
             None => {
-                return Err(format!(
-                    "has {at} ({id}) without `groups`: it is required (a list, which may be empty)"
-                ));
+                return Err(FileProblem::UserWithoutGroups {
+                    index,
+                    id: id.clone(),
+                });
             }
             Some(Json::Array(groups)) => groups,
-            Some(_) => return Err(format!("has {at}.groups ({id}) that is not a list")),
+            Some(_) => {
+                return Err(FileProblem::GroupsNotAList {
+                    index,
+                    id: id.clone(),
+                });
+            }
         };
         let mut read_groups = Vec::with_capacity(groups.len());
         for (g, group) in groups.iter().enumerate() {
             match group {
                 Json::String(group) if is_name(group) => read_groups.push(group.clone()),
                 _ => {
-                    return Err(format!(
-                        "has {at}.groups[{g}] ({id}) that is not a group: 1 to 256 bytes of text without control characters"
-                    ));
+                    return Err(FileProblem::NotAGroup {
+                        index,
+                        group: g,
+                        id: id.clone(),
+                    });
                 }
             }
         }
@@ -298,7 +377,11 @@ fn checked(whole: Json) -> Result<TestUsersFile, String> {
             if let Some(value) = user.get(key)
                 && !matches!(value, Json::String(_))
             {
-                return Err(format!("has {at}.{key} ({id}) that is not text"));
+                return Err(FileProblem::UserFieldNotText {
+                    index,
+                    key,
+                    id: id.clone(),
+                });
             }
         }
         let text_of = |key: &str| user.get(key).and_then(Json::as_str).map(str::to_owned);
@@ -312,48 +395,36 @@ fn checked(whole: Json) -> Result<TestUsersFile, String> {
     let grants = match whole.get("grants") {
         None => &Vec::new(),
         Some(Json::Array(grants)) => grants,
-        Some(_) => return Err("has `grants` that is not a list".into()),
+        Some(_) => return Err(FileProblem::Fixed("has `grants` that is not a list")),
     };
     let mut read_grants = Vec::with_capacity(grants.len());
     let mut pairs = BTreeSet::new();
     for (index, grant) in grants.iter().enumerate() {
-        let at = format!("grants[{index}]");
         if !matches!(grant, Json::Object(_)) {
-            return Err(format!("has {at} that is not an object"));
+            return Err(FileProblem::GrantNotAnObject { index });
         }
         let group = match grant.get("group") {
-            None => return Err(format!("has {at} without a `group`")),
+            None => return Err(FileProblem::GrantWithoutGroup { index }),
             Some(Json::String(group)) if is_name(group) => group,
-            Some(_) => {
-                return Err(format!(
-                    "has {at}.group that is not a group: 1 to 256 bytes of text without control characters"
-                ));
-            }
+            Some(_) => return Err(FileProblem::GrantGroupNotAGroup { index }),
         };
         let resource = match grant.get("resource") {
-            None => return Err(format!("has {at} without a `resource`")),
+            None => return Err(FileProblem::GrantWithoutResource { index }),
             Some(Json::String(resource)) if is_resource_name(resource) => resource,
-            Some(_) => {
-                return Err(format!(
-                    "has {at}.resource that is not a Resource's name: 1 to 63 lower-case letters, digits and underscores, starting with a letter"
-                ));
-            }
+            Some(_) => return Err(FileProblem::GrantResourceNotAName { index }),
         };
         let access = match grant.get("access").and_then(Json::as_str) {
             Some(access @ ("structure" | "read" | "write")) => access,
             None if grant.get("access").is_none() => {
-                return Err(format!("has {at} without an `access`"));
+                return Err(FileProblem::GrantWithoutAccess { index });
             }
-            _ => {
-                return Err(format!(
-                    "has {at}.access that is not \"structure\", \"read\" or \"write\""
-                ));
-            }
+            _ => return Err(FileProblem::GrantAccessNotKnown { index }),
         };
         if !pairs.insert((group.as_str(), resource.as_str())) {
-            return Err(format!(
-                "has two Grants of the group {group} on the Resource {resource}: a group has at most one Grant on a Resource"
-            ));
+            return Err(FileProblem::TwoGrants {
+                group: group.clone(),
+                resource: resource.clone(),
+            });
         }
         read_grants.push(TestGrant {
             group: group.clone(),
@@ -375,31 +446,29 @@ fn checked(whole: Json) -> Result<TestUsersFile, String> {
 /// run"): `{ "hosts": [entries], "private": [ranges] }`, both optional, at
 /// most 1,000 entries and 16 ranges, each as the list and the option take
 /// them. What is wrong, where.
-fn outbound_of(value: Option<&Json>) -> Result<(Vec<String>, Vec<String>), String> {
+fn outbound_of(value: Option<&Json>) -> Result<(Vec<String>, Vec<String>), FileProblem> {
     let Some(value) = value else {
         return Ok((Vec::new(), Vec::new()));
     };
     if !matches!(value, Json::Object(_)) {
-        return Err(
-            "has `outbound` that is not an object: { \"hosts\": [...], \"private\": [...] }".into(),
-        );
+        return Err(FileProblem::Fixed(
+            "has `outbound` that is not an object: { \"hosts\": [...], \"private\": [...] }",
+        ));
     }
-    let list = |key: &str, most: usize| -> Result<Vec<String>, String> {
+    let list = |key: &'static str, most: usize| -> Result<Vec<String>, FileProblem> {
         let items = match value.get(key) {
             None => return Ok(Vec::new()),
             Some(Json::Array(items)) => items,
-            Some(_) => return Err(format!("has `outbound.{key}` that is not a list of text")),
+            Some(_) => return Err(FileProblem::OutboundNotAList { key }),
         };
         if items.len() > most {
-            return Err(format!(
-                "has `outbound.{key}` with more than {most} entries"
-            ));
+            return Err(FileProblem::OutboundTooMany { key, most });
         }
         let mut texts = Vec::with_capacity(items.len());
         for (index, item) in items.iter().enumerate() {
             match item {
                 Json::String(text) => texts.push(text.clone()),
-                _ => return Err(format!("has `outbound.{key}[{index}]` that is not text")),
+                _ => return Err(FileProblem::OutboundItemNotText { key, index }),
             }
         }
         Ok(texts)
@@ -407,17 +476,12 @@ fn outbound_of(value: Option<&Json>) -> Result<(Vec<String>, Vec<String>), Strin
     let hosts = list("hosts", crate::outbound::MOST)?;
     for (index, host) in hosts.iter().enumerate() {
         if let Err(problem) = crate::outbound::Entry::parse(host) {
-            return Err(format!(
-                "has `outbound.hosts[{index}]` that is not a host the list takes ({})",
-                crate::outbound::problem_words(problem)
-            ));
+            return Err(FileProblem::OutboundNotAHost { index, problem });
         }
     }
     let private = list("private", 16)?;
     if let Err(problem) = crate::outbound::PrivateRanges::parse(&private) {
-        return Err(format!(
-            "has `outbound.private` that is not a list of ranges ({problem})"
-        ));
+        return Err(FileProblem::OutboundNotRanges(problem));
     }
     Ok((hosts, private))
 }
@@ -504,5 +568,76 @@ impl TestUsersFile {
     /// The User of `id`.
     pub fn user(&self, id: &str) -> Option<&TestUser> {
         self.users.iter().find(|u| u.id == id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Json, checked};
+
+    fn words(text: &str) -> String {
+        let whole: Json = serde_json::from_str(text).unwrap_or(Json::Null);
+        checked(whole)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default()
+    }
+
+    /// Each sentence is the one the HEAD `checked` returned as a `String`.
+    #[test]
+    fn each_problem_is_the_sentence_it_was() {
+        let long = "a".repeat(257);
+        let cases: Vec<(String, String)> = vec![
+            ("[]".into(), "is not a JSON object".into()),
+            ("{}".into(), "has no `users`: it is required (a list, which may be empty)".into()),
+            (r#"{"users":1}"#.into(), "has `users` that is not a list".into()),
+            (r#"{"users":[1]}"#.into(), "has users[0] that is not an object".into()),
+            (r#"{"users":[{}]}"#.into(), "has users[0] without an `id`".into()),
+            (format!(r#"{{"users":[{{"id":"{long}"}}]}}"#), "has users[0].id that is not 1 to 256 bytes of text without control characters".into()),
+            (r#"{"users":[{"id":"a","groups":[]},{"id":"a","groups":[]}]}"#.into(), "has two Users of the id a".into()),
+            (r#"{"users":[{"id":"a"}]}"#.into(), "has users[0] (a) without `groups`: it is required (a list, which may be empty)".into()),
+            (r#"{"users":[{"id":"a","groups":1}]}"#.into(), "has users[0].groups (a) that is not a list".into()),
+            (r#"{"users":[{"id":"a","groups":[1]}]}"#.into(), "has users[0].groups[0] (a) that is not a group: 1 to 256 bytes of text without control characters".into()),
+            (r#"{"users":[{"id":"a","groups":[],"email":1}]}"#.into(), "has users[0].email (a) that is not text".into()),
+            (r#"{"users":[],"grants":1}"#.into(), "has `grants` that is not a list".into()),
+            (r#"{"users":[],"grants":[1]}"#.into(), "has grants[0] that is not an object".into()),
+            (r#"{"users":[],"grants":[{}]}"#.into(), "has grants[0] without a `group`".into()),
+            (r#"{"users":[],"grants":[{"group":1}]}"#.into(), "has grants[0].group that is not a group: 1 to 256 bytes of text without control characters".into()),
+            (r#"{"users":[],"grants":[{"group":"g"}]}"#.into(), "has grants[0] without a `resource`".into()),
+            (r#"{"users":[],"grants":[{"group":"g","resource":"A"}]}"#.into(), "has grants[0].resource that is not a Resource's name: 1 to 63 lower-case letters, digits and underscores, starting with a letter".into()),
+            (r#"{"users":[],"grants":[{"group":"g","resource":"r"}]}"#.into(), "has grants[0] without an `access`".into()),
+            (r#"{"users":[],"grants":[{"group":"g","resource":"r","access":"x"}]}"#.into(), "has grants[0].access that is not \"structure\", \"read\" or \"write\"".into()),
+            (r#"{"users":[],"grants":[{"group":"g","resource":"r","access":"read"},{"group":"g","resource":"r","access":"read"}]}"#.into(), "has two Grants of the group g on the Resource r: a group has at most one Grant on a Resource".into()),
+            (r#"{"users":[],"outbound":1}"#.into(), "has `outbound` that is not an object: { \"hosts\": [...], \"private\": [...] }".into()),
+            (r#"{"users":[],"outbound":{"hosts":1}}"#.into(), "has `outbound.hosts` that is not a list of text".into()),
+            (r#"{"users":[],"outbound":{"private":[1]}}"#.into(), "has `outbound.private[0]` that is not text".into()),
+            (r#"{"users":[],"outbound":{"hosts":["a.example.com:x"]}}"#.into(), "has `outbound.hosts[0]` that is not a host the list takes (the port is not a number from 1 to 65535: an entry is a host — a name such as api.example.com, a name with a port such as api.example.com:8443, a wildcard such as *.example.com, or an address such as 203.0.113.7 or [2001:db8::7], with or without a port)".into()),
+        ];
+        for (text, expected) in cases {
+            assert_eq!(words(&text), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn too_many_outbound_entries_and_a_bad_range_keep_their_words() {
+        let many = vec!["\"a.example.com\""; crate::outbound::MOST + 1].join(",");
+        assert_eq!(
+            words(&format!(
+                r#"{{"users":[],"outbound":{{"hosts":[{many}]}}}}"#
+            )),
+            format!(
+                "has `outbound.hosts` with more than {} entries",
+                crate::outbound::MOST
+            )
+        );
+        let ranges = vec!["\"10.0.0.0/8\""; 17].join(",");
+        assert_eq!(
+            words(&format!(
+                r#"{{"users":[],"outbound":{{"private":[{ranges}]}}}}"#
+            )),
+            "has `outbound.private` with more than 16 entries"
+        );
+        let refused = words(r#"{"users":[],"outbound":{"private":["nope"]}}"#);
+        assert!(refused.starts_with("has `outbound.private` that is not a list of ranges ("));
     }
 }

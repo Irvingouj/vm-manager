@@ -172,7 +172,12 @@ pub struct Found {
 /// Seals the sign-in's refresh token to the credential whose SHA-256 it
 /// is given: the sealed bytes, `None` when there was no refresh token,
 /// `Err` when it cannot be sealed.
-pub type Seal<'a> = dyn Fn(&[u8; 32]) -> Result<Option<Vec<u8>>, ()> + Sync + 'a;
+pub type Seal<'a> = dyn Fn(&[u8; 32]) -> Result<Option<Vec<u8>>, NotSealed> + Sync + 'a;
+
+/// The refresh token could not be sealed (no randomness for the seal).
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+#[error("the refresh token could not be sealed")]
+pub struct NotSealed;
 
 /// What a credential made by a sign-in of the tool keeps besides.
 pub struct FromSignIn<'a> {
@@ -235,7 +240,7 @@ impl ToolCredentials {
         let credential = Credential::new().map_err(|_| MakeError::Randomness)?;
         let digest = Digest::of(credential.expose());
         let sealed = match from {
-            Some(from) => (from.seal)(&digest.0).map_err(|()| MakeError::Randomness)?,
+            Some(from) => (from.seal)(&digest.0).map_err(|NotSealed| MakeError::Randomness)?,
             None => None,
         };
         let sign_in = from.map(|f| f.sign_in);

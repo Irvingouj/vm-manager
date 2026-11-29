@@ -221,6 +221,9 @@ impl OpenError {
     }
 }
 
+/// TRANSITIONAL: `main.rs` answers `Result<(), String>` and is being
+/// rewritten (ADR 0024); this goes when it is retyped
+/// (`blackbox/tests/structure_errors.rs` counts it).
 impl From<OpenError> for String {
     fn from(error: OpenError) -> Self {
         error.message

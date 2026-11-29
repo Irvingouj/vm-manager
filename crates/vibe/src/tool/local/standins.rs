@@ -38,8 +38,8 @@ use sha2::{Digest, Sha256};
 use tokio_postgres::Client;
 
 use super::super::{Ending, Exit, resource_folder, resources_folder};
-use super::PgFailed;
 use super::postgres::{CONNECT_WAIT, HOST, Secret};
+use super::{NoRandomness, PgFailed};
 use crate::platform_db::{Cause, Connection, DatabaseAddress, quote_identifier, quote_literal};
 use crate::resources::{NewReach, NewResource, Resources};
 use crate::storage::directory::{MARKER, STAGING};
@@ -417,7 +417,7 @@ enum Stop {
     #[error(transparent)]
     Pg(#[from] PgFailed),
     #[error("no randomness for a password: {0}")]
-    NoRandomness(String),
+    NoRandomness(NoRandomness),
 }
 
 impl Stop {

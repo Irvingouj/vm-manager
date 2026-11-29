@@ -40,8 +40,8 @@ use serde_json::{Value, json};
 
 use super::super::Exit;
 use super::super::child::{self, Kept};
-use super::PgFailed;
 use super::download::{self, Archive};
+use super::{NoRandomness, PgFailed};
 use crate::platform_db::{Cause, Connection, DatabaseAddress};
 use tokio_postgres::error::SqlState;
 
@@ -124,9 +124,9 @@ pub(super) fn unavailable(what: &str, command: &str) -> super::super::Ending {
 pub(super) struct Secret(String);
 
 impl Secret {
-    pub(super) fn generate() -> Result<Self, String> {
+    pub(super) fn generate() -> Result<Self, NoRandomness> {
         let mut random = [0u8; 32];
-        getrandom::fill(&mut random).map_err(|e| format!("no randomness for a password ({e})"))?;
+        getrandom::fill(&mut random).map_err(NoRandomness::Password)?;
         Ok(Self(crate::hex::encode(&random)))
     }
 
@@ -230,12 +230,10 @@ pub(super) async fn programs(
         download::download(&archive, &base, &folder)
             .await
             .map_err(|failed| match failed {
-                download::Failed::CaFile(message) => {
-                    super::super::Ending::new(Exit::Failed, "ca-file", message)
+                download::Failed::CaFile(why) => {
+                    super::super::Ending::new(Exit::Failed, "ca-file", why.to_string())
                 }
-                download::Failed::Other(why) => {
-                    unavailable(&format!("the download failed: {why}"), command)
-                }
+                why => unavailable(&format!("the download failed: {why}"), command),
             })?;
     }
     let programs = Programs { bin };
@@ -357,8 +355,12 @@ impl Local {
     }
 
     /// Makes `.vibe/local/` (mode `0700`) unless it is there.
-    pub(super) fn make(&self) -> Result<(), String> {
-        let cannot = |e: std::io::Error| format!("{} cannot be made ({e})", self.dir.display());
+    pub(super) fn make(&self) -> Result<(), LocalProblem> {
+        let cannot = |error: std::io::Error| LocalProblem::Io {
+            path: self.dir.clone(),
+            what: "made",
+            error,
+        };
         if let Some(parent) = self.dir.parent() {
             DirBuilder::new()
                 .recursive(true)
@@ -370,7 +372,9 @@ impl Local {
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {
                 match fs::symlink_metadata(&self.dir) {
                     Ok(meta) if meta.is_dir() => Ok(()),
-                    _ => Err(format!("{} is not a folder", self.dir.display())),
+                    _ => Err(LocalProblem::NotAFolder {
+                        dir: self.dir.clone(),
+                    }),
                 }
             }
             Err(error) => Err(cannot(error)),
@@ -380,10 +384,13 @@ impl Local {
     /// Empties the private Postgres's data folder, for a reset: what the
     /// local runs made goes with it. The caller holds the lock and has
     /// stopped the server.
-    pub(super) fn empty_data(&self) -> Result<(), String> {
+    pub(super) fn empty_data(&self) -> Result<(), LocalProblem> {
         let data = self.data();
-        empty_folder(&data)
-            .map_err(|error| format!("{} cannot be emptied ({error})", data.display()))
+        empty_folder(&data).map_err(|error| LocalProblem::Io {
+            path: data,
+            what: "emptied",
+            error,
+        })
     }
 
     /// New passwords, for a reset: the state written anew, whole.
@@ -408,13 +415,11 @@ impl Local {
         &self,
         waiting: impl FnOnce(),
         mut other: impl FnMut() -> Option<T>,
-    ) -> Result<Taken<T>, String> {
+    ) -> Result<Taken<T>, LocalProblem> {
         let path = self.dir.join("lock");
-        let nofollow = super::nofollow().ok_or_else(|| {
-            format!(
-                "{} cannot be opened (the platform's O_NOFOLLOW does not fit an int)",
-                path.display()
-            )
+        let nofollow = super::nofollow().ok_or_else(|| LocalProblem::NoNofollow {
+            path: path.clone(),
+            what: "opened",
         })?;
         let file = OpenOptions::new()
             .read(true)
@@ -425,7 +430,11 @@ impl Local {
             // A link at the lock is not followed, nor its target made.
             .custom_flags(nofollow)
             .open(&path)
-            .map_err(|e| format!("{} cannot be opened ({e})", path.display()))?;
+            .map_err(|error| LocalProblem::Io {
+                path: path.clone(),
+                what: "opened",
+                error,
+            })?;
         let mut waiting = Some(waiting);
         let mut held_before = false;
         loop {
@@ -441,7 +450,7 @@ impl Local {
                     held_before = true;
                     tokio::time::sleep(LOCK_POLL).await;
                 }
-                Err(error) => return Err(format!("{} cannot be locked ({error})", path.display())),
+                Err(error) => return Err(LocalProblem::CannotLock { path, error }),
             }
         }
     }
@@ -482,10 +491,11 @@ impl Local {
                 self.write_state(&state).map_err(StateFailed::State)?;
                 Ok(state)
             }
-            Err(error) => Err(StateFailed::State(format!(
-                "{} cannot be read ({error})",
-                path.display()
-            ))),
+            Err(error) => Err(StateFailed::State(LocalProblem::Io {
+                path,
+                what: "read",
+                error,
+            })),
         }
     }
 
@@ -501,24 +511,18 @@ impl Local {
     ) -> Result<crate::credentials::key::InstallationKey, StateFailed> {
         let path = self.dir.join("secret-key");
         let unreadable = |error: std::io::Error| {
-            StateFailed::State(format!(
-                "{} cannot be read ({error}); if it is a link or not this project's own key file, remove it",
-                path.display()
-            ))
+            StateFailed::State(LocalProblem::KeyUnreadable {
+                path: path.clone(),
+                error,
+            })
         };
         let nofollow = super::nofollow().ok_or_else(|| {
-            StateFailed::State(format!(
-                "{} cannot be read (the platform's O_NOFOLLOW does not fit an int), so no link there is followed",
-                path.display()
-            ))
+            StateFailed::State(LocalProblem::KeyNoNofollow { path: path.clone() })
         })?;
         match super::read_plain_file(&path, STATE_BYTES) {
             Ok(Some(bytes)) => {
                 let text = String::from_utf8(bytes).map_err(|_| {
-                    StateFailed::State(format!(
-                        "{} is not an installation's key: remove it, and the next run makes a new one (the local databases' Resources and own databases get new logins)",
-                        path.display()
-                    ))
+                    StateFailed::State(LocalProblem::KeyNotText { path: path.clone() })
                 })?;
                 crate::credentials::key::InstallationKey::from_base64(&text, || {
                     format!(
@@ -526,15 +530,11 @@ impl Local {
                         path.display()
                     )
                 })
-                .map_err(|problem| StateFailed::State(problem.to_string()))
+                .map_err(|problem| StateFailed::State(LocalProblem::Key(problem)))
             }
             Ok(None) => {
-                let key = crate::credentials::key::InstallationKey::random().ok_or_else(|| {
-                    StateFailed::NoRandomness(
-                        "the operating system gave no randomness for the installation's key"
-                            .to_owned(),
-                    )
-                })?;
+                let key = crate::credentials::key::InstallationKey::random()
+                    .ok_or(StateFailed::NoRandomness(NoRandomness::InstallationKey))?;
                 let written = (|| {
                     let mut file = std::fs::OpenOptions::new()
                         .write(true)
@@ -549,7 +549,11 @@ impl Local {
                     file.sync_all()
                 })();
                 written.map_err(|error| {
-                    StateFailed::State(format!("{} cannot be written ({error})", path.display()))
+                    StateFailed::State(LocalProblem::Io {
+                        path: path.clone(),
+                        what: "written",
+                        error,
+                    })
                 })?;
                 Ok(key)
             }
@@ -557,15 +561,14 @@ impl Local {
         }
     }
 
-    fn broken(&self) -> String {
-        format!(
-            "{} cannot be read: the local databases cannot be opened",
-            self.dir.join("state.json").display()
-        )
+    fn broken(&self) -> LocalProblem {
+        LocalProblem::Broken {
+            path: self.dir.join("state.json"),
+        }
     }
 
     /// Writes the state whole: to a new file of mode `0600`, then renamed.
-    pub(super) fn write_state(&self, state: &State) -> Result<(), String> {
+    pub(super) fn write_state(&self, state: &State) -> Result<(), LocalProblem> {
         let path = self.dir.join("state.json");
         let partial = self.dir.join(".state.json.partial");
         let text = json!({
@@ -574,11 +577,9 @@ impl Local {
             "ready": state.ready,
         })
         .to_string();
-        let nofollow = super::nofollow().ok_or_else(|| {
-            format!(
-                "{} cannot be written (the platform's O_NOFOLLOW does not fit an int)",
-                path.display()
-            )
+        let nofollow = super::nofollow().ok_or_else(|| LocalProblem::NoNofollow {
+            path: path.clone(),
+            what: "written",
         })?;
         let written = (|| {
             fs::remove_file(&partial).ok();
@@ -594,7 +595,11 @@ impl Local {
             file.sync_all()?;
             fs::rename(&partial, &path)
         })();
-        written.map_err(|e| format!("{} cannot be written ({e})", path.display()))
+        written.map_err(|error| LocalProblem::Io {
+            path,
+            what: "written",
+            error,
+        })
     }
 
     /// Makes the data folder with initdb, unless it is there; then makes
@@ -617,8 +622,12 @@ impl Local {
         }
         // A folder left without a cluster (a reset's, or an initdb that
         // failed) is emptied, not removed: initdb takes an empty folder.
-        empty_folder(&data).map_err(|e| {
-            StartFailed::State(format!("{} cannot be made anew ({e})", data.display()))
+        empty_folder(&data).map_err(|error| {
+            StartFailed::State(LocalProblem::Io {
+                path: data.clone(),
+                what: "made anew",
+                error,
+            })
         })?;
         // In the command's own folder (private, in TMPDIR), not the project.
         let password_file = own.join(".initdb-password");
@@ -631,10 +640,11 @@ impl Local {
             .and_then(|mut file| file.write_all(state.superuser.0.as_bytes()));
         if let Err(error) = written {
             fs::remove_file(&password_file).ok();
-            return Err(StartFailed::Own(format!(
-                "{} cannot be written ({error})",
-                password_file.display()
-            )));
+            return Err(StartFailed::Own(LocalProblem::Io {
+                path: password_file,
+                what: "written",
+                error,
+            }));
         }
         let pwfile = format!("--pwfile={}", password_file.display());
         let args: [&OsStr; 11] = [
@@ -685,7 +695,7 @@ impl Local {
             data.join("pg_hba.conf"),
             format!("# Written by vibe: password logins from {HOST} only.\nhost all all {HOST}/32 scram-sha-256\n"),
         )
-        .map_err(|e| failed(StartFailed::State(format!("pg_hba.conf cannot be written ({e})"))))
+        .map_err(|e| failed(StartFailed::State(LocalProblem::HbaNotWritten(e))))
     }
 
     /// The address of `database` as the superuser.
@@ -732,7 +742,7 @@ impl Local {
     /// signalled, the file is removed (Postgres would not start while the
     /// process it names lives), and the run goes on. Nothing when there is
     /// no `postmaster.pid`.
-    pub(super) async fn stop_leftover(&self, state: &State) -> Result<(), String> {
+    pub(super) async fn stop_leftover(&self, state: &State) -> Result<(), LocalProblem> {
         let pid_file = self.data().join("postmaster.pid");
         let not_believed = || {
             fs::remove_file(&pid_file)
@@ -743,7 +753,11 @@ impl Local {
                         Err(e)
                     }
                 })
-                .map_err(|e| format!("{} cannot be removed ({e})", pid_file.display()))
+                .map_err(|error| LocalProblem::Io {
+                    path: pid_file.clone(),
+                    what: "removed",
+                    error,
+                })
         };
         // Only a regular file, no link followed, at most its first 4 KiB,
         // and never a wait on a pipe or a device. Not there: nothing to do.
@@ -788,9 +802,7 @@ impl Local {
                     .and_then(|c| fs::canonicalize(c).ok());
                 let data = fs::canonicalize(self.data()).ok();
                 if cwd.is_some() && cwd == data {
-                    return Err(
-                        "a Postgres of this project's data is running and does not answer as this project's: wait for the command that started it to end and run it again, or stop it".to_owned(),
-                    );
+                    return Err(LocalProblem::RunningAndNotOurs);
                 }
                 return not_believed();
             }
@@ -806,10 +818,9 @@ impl Local {
         if gone(pid, STOP_WAIT).await {
             Ok(())
         } else {
-            Err(format!(
-                "this project's Postgres that a killed run left (process {}) does not stop, even when killed: run the command again in a moment",
-                pid.as_raw_nonzero()
-            ))
+            Err(LocalProblem::DoesNotStop {
+                process: pid.as_raw_nonzero(),
+            })
         }
     }
 
@@ -890,15 +901,74 @@ fn empty_folder(folder: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Why a file or folder of `.vibe/local/`, or of the private Postgres, cannot
+/// be used: the tool's own words, which do not say the fix (the command that
+/// ends with it says that).
+#[derive(Debug, thiserror::Error)]
+pub(super) enum LocalProblem {
+    /// `<path> cannot be <what> (<the system's reason>)`.
+    #[error("{} cannot be {what} ({error})", path.display())]
+    Io {
+        path: PathBuf,
+        what: &'static str,
+        error: std::io::Error,
+    },
+    #[error("{} is not a folder", dir.display())]
+    NotAFolder { dir: PathBuf },
+    #[error("{} cannot be {what} (the platform's O_NOFOLLOW does not fit an int)", path.display())]
+    NoNofollow { path: PathBuf, what: &'static str },
+    #[error("{} cannot be locked ({error})", path.display())]
+    CannotLock {
+        path: PathBuf,
+        error: rustix::io::Errno,
+    },
+    #[error("{} cannot be read: the local databases cannot be opened", path.display())]
+    Broken { path: PathBuf },
+    #[error(
+        "{} cannot be read ({error}); if it is a link or not this project's own key file, remove it",
+        path.display()
+    )]
+    KeyUnreadable {
+        path: PathBuf,
+        error: std::io::Error,
+    },
+    #[error(
+        "{} cannot be read (the platform's O_NOFOLLOW does not fit an int), so no link there is followed",
+        path.display()
+    )]
+    KeyNoNofollow { path: PathBuf },
+    #[error(
+        "{} is not an installation's key: remove it, and the next run makes a new one (the local databases' Resources and own databases get new logins)",
+        path.display()
+    )]
+    KeyNotText { path: PathBuf },
+    #[error("{0}")]
+    Key(crate::credentials::key::KeyProblem),
+    #[error(
+        "a Postgres of this project's data is running and does not answer as this project's: wait for the command that started it to end and run it again, or stop it"
+    )]
+    RunningAndNotOurs,
+    #[error(
+        "this project's Postgres that a killed run left (process {process}) does not stop, even when killed: run the command again in a moment"
+    )]
+    DoesNotStop { process: std::num::NonZeroI32 },
+    #[error("no port is free on {HOST} ({0})")]
+    NoPort(std::io::Error),
+    #[error("pg_hba.conf cannot be written ({0})")]
+    HbaNotWritten(std::io::Error),
+    #[error("{0}")]
+    Control(super::control::WriteFailed),
+}
+
 /// Why the local state could not be had: `.vibe/local/` that cannot be used
 /// (`local-state`), or no randomness for a password or a secret (`failed`:
 /// removing `.vibe/local/` would not help).
 #[derive(Debug, thiserror::Error)]
 pub(super) enum StateFailed {
     #[error("the local state cannot be used: {0}")]
-    State(String),
+    State(LocalProblem),
     #[error("no randomness for a secret: {0}")]
-    NoRandomness(String),
+    NoRandomness(NoRandomness),
 }
 
 impl StateFailed {
@@ -925,9 +995,9 @@ pub(super) enum StartFailed {
     #[error(transparent)]
     Pg(#[from] PgFailed),
     #[error("the local state cannot be used: {0}")]
-    State(String),
+    State(LocalProblem),
     #[error("the private Postgres could not be started: {0}")]
-    Own(String),
+    Own(LocalProblem),
 }
 
 impl StartFailed {
@@ -991,10 +1061,10 @@ impl Server {
         let ended = |said: String| PgFailed::new(STEP, WHAT, Cause::Ended).said(said);
         let log_path = local.dir.join("postgres.log");
         let nofollow = super::nofollow().ok_or_else(|| {
-            StartFailed::State(format!(
-                "{} cannot be written (the platform's O_NOFOLLOW does not fit an int)",
-                log_path.display()
-            ))
+            StartFailed::State(LocalProblem::NoNofollow {
+                path: log_path.clone(),
+                what: "written",
+            })
         })?;
         let mut last = ended(String::new());
         for _ in 0..PORT_ATTEMPTS {
@@ -1016,11 +1086,19 @@ impl Server {
                 .custom_flags(nofollow)
                 .open(&log_path)
                 .and_then(|file| file.set_len(0).map(|()| file))
-                .map_err(|e| {
-                    StartFailed::State(format!("{} cannot be written ({e})", log_path.display()))
+                .map_err(|error| {
+                    StartFailed::State(LocalProblem::Io {
+                        path: log_path.clone(),
+                        what: "written",
+                        error,
+                    })
                 })?;
-            let log_too = log.try_clone().map_err(|e| {
-                StartFailed::State(format!("{} cannot be written ({e})", log_path.display()))
+            let log_too = log.try_clone().map_err(|error| {
+                StartFailed::State(LocalProblem::Io {
+                    path: log_path.clone(),
+                    what: "written",
+                    error,
+                })
             })?;
             let mut command = tokio::process::Command::new(programs.program("postgres"));
             command
@@ -1188,18 +1266,118 @@ pub(super) fn trim_log(local: &Local) {
 }
 
 /// A port free on [`HOST`] at this moment.
-fn free_port() -> Result<u16, String> {
-    let listener = std::net::TcpListener::bind((HOST, 0))
-        .map_err(|e| format!("no port is free on {HOST} ({e})"))?;
+fn free_port() -> Result<u16, LocalProblem> {
+    let listener = std::net::TcpListener::bind((HOST, 0)).map_err(LocalProblem::NoPort)?;
     listener
         .local_addr()
         .map(|a| a.port())
-        .map_err(|e| format!("no port is free on {HOST} ({e})"))
+        .map_err(LocalProblem::NoPort)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The sentences the readers of the local state returned as `String`s
+    /// (HEAD).
+    #[test]
+    fn local_problems_are_the_sentences_they_were() {
+        let path = || PathBuf::from("/p/.vibe/local/state.json");
+        let io = || std::io::Error::other("why");
+        let cases = [
+            (
+                LocalProblem::Io {
+                    path: path(),
+                    what: "made",
+                    error: io(),
+                },
+                "/p/.vibe/local/state.json cannot be made (why)",
+            ),
+            (
+                LocalProblem::Io {
+                    path: path(),
+                    what: "emptied",
+                    error: io(),
+                },
+                "/p/.vibe/local/state.json cannot be emptied (why)",
+            ),
+            (
+                LocalProblem::Io {
+                    path: path(),
+                    what: "made anew",
+                    error: io(),
+                },
+                "/p/.vibe/local/state.json cannot be made anew (why)",
+            ),
+            (
+                LocalProblem::NotAFolder { dir: path() },
+                "/p/.vibe/local/state.json is not a folder",
+            ),
+            (
+                LocalProblem::NoNofollow {
+                    path: path(),
+                    what: "opened",
+                },
+                "/p/.vibe/local/state.json cannot be opened (the platform's O_NOFOLLOW does not fit an int)",
+            ),
+            (
+                LocalProblem::NoNofollow {
+                    path: path(),
+                    what: "written",
+                },
+                "/p/.vibe/local/state.json cannot be written (the platform's O_NOFOLLOW does not fit an int)",
+            ),
+            (
+                LocalProblem::CannotLock {
+                    path: path(),
+                    error: rustix::io::Errno::NOENT,
+                },
+                "/p/.vibe/local/state.json cannot be locked (No such file or directory (os error 2))",
+            ),
+            (
+                LocalProblem::Broken { path: path() },
+                "/p/.vibe/local/state.json cannot be read: the local databases cannot be opened",
+            ),
+            (
+                LocalProblem::KeyUnreadable {
+                    path: path(),
+                    error: io(),
+                },
+                "/p/.vibe/local/state.json cannot be read (why); if it is a link or not this project's own key file, remove it",
+            ),
+            (
+                LocalProblem::KeyNoNofollow { path: path() },
+                "/p/.vibe/local/state.json cannot be read (the platform's O_NOFOLLOW does not fit an int), so no link there is followed",
+            ),
+            (
+                LocalProblem::KeyNotText { path: path() },
+                "/p/.vibe/local/state.json is not an installation's key: remove it, and the next run makes a new one (the local databases' Resources and own databases get new logins)",
+            ),
+            (
+                LocalProblem::RunningAndNotOurs,
+                "a Postgres of this project's data is running and does not answer as this project's: wait for the command that started it to end and run it again, or stop it",
+            ),
+            (
+                LocalProblem::NoPort(io()),
+                "no port is free on 127.0.0.1 (why)",
+            ),
+            (
+                LocalProblem::HbaNotWritten(io()),
+                "pg_hba.conf cannot be written (why)",
+            ),
+        ];
+        for (problem, expected) in cases {
+            assert_eq!(problem.to_string(), expected);
+        }
+        assert_eq!(
+            StateFailed::State(LocalProblem::Broken { path: path() }).to_string(),
+            "the local state cannot be used: /p/.vibe/local/state.json cannot be read: the local databases cannot be opened"
+        );
+        assert_eq!(
+            StateFailed::NoRandomness(NoRandomness::InstallationKey).to_string(),
+            "no randomness for a secret: the operating system gave no randomness for the installation's key"
+        );
+    }
 
     /// The texts the hand-written `Display` gave (HEAD).
     #[test]

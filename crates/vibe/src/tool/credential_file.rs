@@ -138,6 +138,50 @@ pub enum Found {
     Kept(Kept),
 }
 
+/// Why the credential file or its folder cannot be used. Each sentence says
+/// what to do next; none holds the credential.
+#[derive(Debug, thiserror::Error)]
+pub enum Problem {
+    #[error(
+        "neither XDG_CONFIG_HOME nor HOME is an absolute path, so the tool has no folder to keep its credential in: set HOME, then run the command again"
+    )]
+    NoFolder,
+    #[error(
+        "the credential file {} cannot be read ({error}): make it readable by you, or remove it and run `vibe sign-in` again",
+        path.display()
+    )]
+    CannotRead { path: PathBuf, error: io::Error },
+    #[error(
+        "the credential file {} does not hold what `vibe sign-in` wrote there: remove it, then run `vibe sign-in` again",
+        path.display()
+    )]
+    Garbled { path: PathBuf },
+    #[error(
+        "the credential folder {} {what} ({error}): make it a folder you can write, then run `vibe sign-in` again",
+        folder.display()
+    )]
+    Folder {
+        folder: PathBuf,
+        what: &'static str,
+        error: io::Error,
+    },
+    #[error(
+        "the credential folder {} cannot be made: something that is not a folder is there; move it away, then run `vibe sign-in` again",
+        folder.display()
+    )]
+    NotAFolder { folder: PathBuf },
+    #[error(
+        "the credential file {} cannot be written ({error}): make its folder writable by you, then run `vibe sign-in` again",
+        path.display()
+    )]
+    CannotWrite { path: PathBuf, error: io::Error },
+    #[error(
+        "the credential file {} cannot be removed ({error}): make its folder writable by you, then run `vibe sign-out` again",
+        path.display()
+    )]
+    CannotRemove { path: PathBuf, error: io::Error },
+}
+
 /// Where the credential is kept.
 pub struct Place {
     folder: PathBuf,
@@ -145,7 +189,7 @@ pub struct Place {
 
 impl Place {
     /// The folder from the environment; a message when there is none.
-    pub fn from_environment() -> Result<Self, String> {
+    pub fn from_environment() -> Result<Self, Problem> {
         if let Some(config) = std::env::var_os("XDG_CONFIG_HOME") {
             let config = PathBuf::from(config);
             if config.is_absolute() {
@@ -158,10 +202,7 @@ impl Place {
             Some(home) if home.is_absolute() => Ok(Self {
                 folder: home.join(".config").join("vibe"),
             }),
-            _ => Err(
-                "neither XDG_CONFIG_HOME nor HOME is an absolute path, so the tool has no folder to keep its credential in: set HOME, then run the command again"
-                    .to_owned(),
-            ),
+            _ => Err(Problem::NoFolder),
         }
     }
 
@@ -170,7 +211,7 @@ impl Place {
     }
 
     /// Reads what is kept.
-    pub fn read(&self) -> Result<Found, String> {
+    pub fn read(&self) -> Result<Found, Problem> {
         let path = self.file();
         let mut bytes = Vec::new();
         let read = File::open(&path).and_then(|file| {
@@ -182,18 +223,10 @@ impl Place {
             Ok(()) => {}
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Found::Nothing),
             Err(error) => {
-                return Err(format!(
-                    "the credential file {} cannot be read ({error}): make it readable by you, or remove it and run `vibe sign-in` again",
-                    path.display()
-                ));
+                return Err(Problem::CannotRead { path, error });
             }
         }
-        let garbled = || {
-            format!(
-                "the credential file {} does not hold what `vibe sign-in` wrote there: remove it, then run `vibe sign-in` again",
-                path.display()
-            )
-        };
+        let garbled = || Problem::Garbled { path: path.clone() };
         if u64::try_from(bytes.len()).map_or(true, |n| n > MAX_FILE_BYTES) {
             return Err(garbled());
         }
@@ -224,43 +257,39 @@ impl Place {
     }
 
     /// Makes the folder if it is not there; a message naming it otherwise.
-    pub fn prepare(&self) -> Result<(), String> {
+    pub fn prepare(&self) -> Result<(), Problem> {
         let folder = &self.folder;
-        let problem = |what: &str, error: &io::Error| {
-            format!(
-                "the credential folder {} {what} ({error}): make it a folder you can write, then run `vibe sign-in` again",
-                folder.display()
-            )
+        let problem = |what: &'static str, error: io::Error| Problem::Folder {
+            folder: folder.clone(),
+            what,
+            error,
         };
         match fs::metadata(folder) {
             Ok(meta) if meta.is_dir() => Ok(()),
-            Ok(_) => Err(format!(
-                "the credential folder {} cannot be made: something that is not a folder is there; move it away, then run `vibe sign-in` again",
-                folder.display()
-            )),
+            Ok(_) => Err(Problem::NotAFolder {
+                folder: folder.clone(),
+            }),
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 DirBuilder::new()
                     .recursive(true)
                     .mode(0o700)
                     .create(folder)
-                    .map_err(|e| problem("cannot be made", &e))?;
+                    .map_err(|e| problem("cannot be made", e))?;
                 fs::set_permissions(folder, Permissions::from_mode(0o700))
-                    .map_err(|e| problem("cannot be made private", &e))
+                    .map_err(|e| problem("cannot be made private", e))
             }
-            Err(error) => Err(problem("cannot be reached", &error)),
+            Err(error) => Err(problem("cannot be reached", error)),
         }
     }
 
     /// Writes `kept` in place of what was kept, whole or not at all. The
     /// folder must have been prepared.
-    pub fn write(&self, kept: &Kept) -> Result<(), String> {
+    pub fn write(&self, kept: &Kept) -> Result<(), Problem> {
         let path = self.file();
         let temporary = self.folder.join(TEMPORARY_NAME);
-        let problem = |error: &io::Error| {
-            format!(
-                "the credential file {} cannot be written ({error}): make its folder writable by you, then run `vibe sign-in` again",
-                path.display()
-            )
+        let problem = |error: io::Error| Problem::CannotWrite {
+            path: path.clone(),
+            error,
         };
         let mut text = serde_json::to_vec(&Written {
             form: FORM,
@@ -279,13 +308,13 @@ impl Place {
             expires_at: &kept.expires_at,
             through_browser: kept.through_browser,
         })
-        .map_err(|e| problem(&io::Error::other(e.to_string())))?;
+        .map_err(|e| problem(io::Error::other(e.to_string())))?;
         text.push(b'\n');
         // What a crash between writing and renaming left.
         match fs::remove_file(&temporary) {
             Ok(()) => {}
             Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(problem(&error)),
+            Err(error) => return Err(problem(error)),
         }
         let written = OpenOptions::new()
             .write(true)
@@ -300,7 +329,7 @@ impl Place {
             .and_then(|()| fs::rename(&temporary, &path));
         if let Err(error) = written {
             drop(fs::remove_file(&temporary));
-            return Err(problem(&error));
+            return Err(problem(error));
         }
         // The rename itself made lasting; a folder that cannot be synced
         // leaves the file written all the same.
@@ -311,15 +340,74 @@ impl Place {
     }
 
     /// Removes what is kept; `false` when there was nothing.
-    pub fn remove(&self) -> Result<bool, String> {
+    pub fn remove(&self) -> Result<bool, Problem> {
         let path = self.file();
         match fs::remove_file(&path) {
             Ok(()) => Ok(true),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(format!(
-                "the credential file {} cannot be removed ({error}): make its folder writable by you, then run `vibe sign-out` again",
-                path.display()
-            )),
+            Err(error) => Err(Problem::CannotRemove { path, error }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::path::PathBuf;
+
+    use super::Problem;
+
+    /// The sentences are those the HEAD readers returned as `String`s.
+    #[test]
+    fn each_problem_is_the_sentence_it_was() {
+        let path = PathBuf::from("/h/vibe/tool-credential.json");
+        let folder = PathBuf::from("/h/vibe");
+        let io_error = || io::Error::other("disk said no");
+        let cases = [
+            (
+                Problem::NoFolder,
+                "neither XDG_CONFIG_HOME nor HOME is an absolute path, so the tool has no folder to keep its credential in: set HOME, then run the command again",
+            ),
+            (
+                Problem::CannotRead {
+                    path: path.clone(),
+                    error: io_error(),
+                },
+                "the credential file /h/vibe/tool-credential.json cannot be read (disk said no): make it readable by you, or remove it and run `vibe sign-in` again",
+            ),
+            (
+                Problem::Garbled { path: path.clone() },
+                "the credential file /h/vibe/tool-credential.json does not hold what `vibe sign-in` wrote there: remove it, then run `vibe sign-in` again",
+            ),
+            (
+                Problem::Folder {
+                    folder: folder.clone(),
+                    what: "cannot be made",
+                    error: io_error(),
+                },
+                "the credential folder /h/vibe cannot be made (disk said no): make it a folder you can write, then run `vibe sign-in` again",
+            ),
+            (
+                Problem::NotAFolder { folder },
+                "the credential folder /h/vibe cannot be made: something that is not a folder is there; move it away, then run `vibe sign-in` again",
+            ),
+            (
+                Problem::CannotWrite {
+                    path: path.clone(),
+                    error: io_error(),
+                },
+                "the credential file /h/vibe/tool-credential.json cannot be written (disk said no): make its folder writable by you, then run `vibe sign-in` again",
+            ),
+            (
+                Problem::CannotRemove {
+                    path,
+                    error: io_error(),
+                },
+                "the credential file /h/vibe/tool-credential.json cannot be removed (disk said no): make its folder writable by you, then run `vibe sign-out` again",
+            ),
+        ];
+        for (problem, expected) in cases {
+            assert_eq!(problem.to_string(), expected);
         }
     }
 }

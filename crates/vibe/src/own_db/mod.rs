@@ -88,7 +88,8 @@ use tokio::task::JoinSet;
 use tokio_postgres::{Client, GenericClient, Row};
 
 use crate::credentials::{
-    Password as WhichPassword, Vault, is_sealed_own_password, open_own_password, seal_own_password,
+    NotServed, Password as WhichPassword, Vault, is_sealed_own_password, open_own_password,
+    seal_own_password,
 };
 use crate::executor::{self, IdentityKey, Levels, Password, Source, Target};
 use crate::log;
@@ -390,13 +391,22 @@ impl OwnDatabases {
                     );
                 }
                 Opened::NoKey => {
-                    unusable.insert(Arc::from(name), unusable_of(name, number, "no-secret-key"));
+                    unusable.insert(
+                        Arc::from(name),
+                        unusable_of(name, number, NotServed::NoSecretKey),
+                    );
                 }
                 Opened::Clear => {
-                    unusable.insert(Arc::from(name), unusable_of(name, number, "not-sealed"));
+                    unusable.insert(
+                        Arc::from(name),
+                        unusable_of(name, number, NotServed::NotSealed),
+                    );
                 }
                 Opened::DoesNotOpen => {
-                    unusable.insert(Arc::from(name), unusable_of(name, number, "does-not-open"));
+                    unusable.insert(
+                        Arc::from(name),
+                        unusable_of(name, number, NotServed::DoesNotOpen),
+                    );
                 }
             }
         }
@@ -540,7 +550,7 @@ enum Opened {
 }
 
 /// An own database held as not served, its record written at start.
-fn unusable_of(name: &str, number: i64, problem: &'static str) -> Arc<Unusable> {
+fn unusable_of(name: &str, number: i64, problem: NotServed) -> Arc<Unusable> {
     let held = Arc::new(Unusable::new(number, problem));
     held.mention(name, true);
     held

@@ -302,7 +302,7 @@ impl Api {
         }
         let new = match read_resource(body) {
             Ok(new) => new,
-            Err(problem) => return Ok(Answer::malformed(problem, RESOURCE_FORM)),
+            Err(problem) => return Ok(Answer::malformed(&problem.message(), RESOURCE_FORM)),
         };
         let name = match &new {
             ToRegister::Database(new) => &new.name,
@@ -696,7 +696,7 @@ impl Api {
     ) -> Result<Answer, DbError> {
         let change = match read_text_change(body) {
             Ok(change) => change,
-            Err(problem) => return Ok(Answer::malformed(problem, PATCH_FORM)),
+            Err(problem) => return Ok(Answer::malformed(&problem.message(), PATCH_FORM)),
         };
         // One write of this Resource at a time, from before the row's
         // transaction to memory; a future given up here forgets what memory
@@ -799,7 +799,7 @@ impl Api {
     ) -> Result<Answer, DbError> {
         let change = match read_logins_change(body) {
             Ok(change) => change,
-            Err(problem) => return Ok(Answer::malformed(problem, LOGINS_FORM)),
+            Err(problem) => return Ok(Answer::malformed(&problem.message(), LOGINS_FORM)),
         };
         if !self.resources.has_vault() {
             return Ok(Answer::error(
@@ -1109,7 +1109,7 @@ impl Api {
         }
         let directory = match read_location(body) {
             Ok(directory) => directory,
-            Err(problem) => return Ok(Answer::malformed(problem, LOCATION_FORM)),
+            Err(problem) => return Ok(Answer::malformed(&problem.message(), LOCATION_FORM)),
         };
         let Some(root) = &self.storage.root else {
             return Ok(storage_refused(storage::directory::Refused::NotConfigured));
@@ -1377,7 +1377,7 @@ impl Api {
         }
         let (group, level) = match read_grant(body) {
             Ok(grant) => grant,
-            Err(problem) => return Ok(Answer::malformed(&problem.to_string(), GRANT_FORM)),
+            Err(problem) => return Ok(Answer::malformed(&problem.message(), GRANT_FORM)),
         };
         if !resources::level_allowed(resource.kind, level) {
             return Ok(Answer::malformed(

@@ -82,7 +82,7 @@ struct GoneBack {
 /// The kept sign-in and the Application's name, checked: a name no
 /// Application can have is one the installation does not have.
 pub(super) fn signed_in_for(name: &str) -> Result<Kept, Ending> {
-    let place = Place::from_environment().map_err(Ending::credential_file)?;
+    let place = Place::from_environment().map_err(|problem| Ending::credential_file(&problem))?;
     let kept = read_kept(&place)?;
     if check_name(name).is_err() {
         return Err(Ending::new(

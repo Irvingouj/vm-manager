@@ -74,7 +74,7 @@ use super::super::theirs::Theirs;
 use super::super::{Done, Ending, Exit, json_line};
 use super::control::{self, ControlSecret};
 use super::page::{self, COOKIE as TEST_USER_COOKIE};
-use super::postgres::{self, Local, Programs, StateFailed};
+use super::postgres::{self, Local, LocalProblem, Programs, StateFailed};
 use super::run::{self, Base, Brought, Held, Live, Pg, Size};
 use super::walk::{self, Look};
 use super::{
@@ -368,7 +368,7 @@ async fn write_control(
     let secret = Arc::new(ControlSecret::generate().map_err(StateFailed::NoRandomness)?);
     rewrite_control(project, port, application, &secret)
         .await
-        .map_err(StateFailed::State)?;
+        .map_err(|failed| StateFailed::State(LocalProblem::Control(failed)))?;
     Ok(secret)
 }
 
@@ -378,7 +378,7 @@ async fn rewrite_control(
     port: u16,
     application: &str,
     secret: &Arc<ControlSecret>,
-) -> Result<(), String> {
+) -> Result<(), control::WriteFailed> {
     // Copied: the write owns what it writes on its own thread; once a
     // start or a rename.
     let project = project.to_path_buf();
@@ -386,7 +386,7 @@ async fn rewrite_control(
     let secret = Arc::clone(secret);
     run::off_thread(move || control::write(&Local::of(&project), port, &application, &secret))
         .await
-        .unwrap_or_else(|| Err("the file that finds vibe dev could not be written".to_owned()))
+        .unwrap_or(Err(control::WriteFailed::Lost))
 }
 
 /// `already-running`: another `vibe dev` serves this project at `address`.
@@ -515,11 +515,17 @@ async fn stopper(signals: &mut Signals, stop: &watch::Sender<Option<Why>>) {
     }
 }
 
+/// Standard output takes no more: it is closed, or it took nothing within
+/// [`OUTPUT_WAIT`].
+#[derive(Debug, thiserror::Error)]
+#[error("standard output takes no more")]
+struct OutputClosed;
+
 /// Writes `text` on standard output, off the async workers, within
 /// [`OUTPUT_WAIT`]: an output that takes no more for that long counts as
 /// closed. (Its writing thread is then left to the runtime's end, which
 /// waits a bounded time for it: see `tool::run`.)
-async fn write_out(text: String) -> Result<(), ()> {
+async fn write_out(text: String) -> Result<(), OutputClosed> {
     let written = tokio::time::timeout(
         OUTPUT_WAIT,
         run::off_thread(move || {
@@ -530,7 +536,7 @@ async fn write_out(text: String) -> Result<(), ()> {
     .await;
     match written {
         Ok(Some(Ok(()))) => Ok(()),
-        _ => Err(()),
+        _ => Err(OutputClosed),
     }
 }
 

@@ -362,7 +362,7 @@ pub async fn run(courier: Arc<Courier>, route: Route) {
                 marks.seen_asked = marks.seen_asked.max(asked_before);
                 log::record(
                     "history-not-shipped",
-                    serde_json::json!({ "application": &*route.application, "problem": step }),
+                    serde_json::json!({ "application": &*route.application, "problem": step.as_str() }),
                 );
                 let failed = marks.seen_reads;
                 shipping
@@ -401,6 +401,19 @@ pub async fn run(courier: Arc<Courier>, route: Route) {
     }
 }
 
+/// The step a shipment stopped at, in words: what the program's log says
+/// (`history-not-shipped`, `problem`).
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+#[error("{}", self.as_str())]
+pub(super) struct Stopped(&'static str);
+
+impl Stopped {
+    /// The log's word.
+    fn as_str(self) -> &'static str {
+        self.0
+    }
+}
+
 /// What a task has seen asked, and the reads it has given a mark and not
 /// yet served.
 #[derive(Default)]
@@ -420,18 +433,18 @@ impl Courier {
     /// when everything asked is shipped; or the step that failed. The
     /// connection is put back in the cache after a step that did not fail,
     /// and closed after one that did.
-    async fn step(&self, route: &Route, marks: &mut Marks) -> Result<bool, &'static str> {
+    async fn step(&self, route: &Route, marks: &mut Marks) -> Result<bool, Stopped> {
         let shipping = &route.known.shipping;
         if !route.known.in_form.load(Ordering::Acquire) {
-            return Err("the own database is not in this program's form");
+            return Err(Stopped("the own database is not in this program's form"));
         }
         if shipping.asked.load(Ordering::SeqCst) == marks.seen_asked && marks.waiting.is_empty() {
             return Ok(false);
         }
         let turn = tokio::time::timeout(TURN_WAIT, self.turns.acquire())
             .await
-            .map_err(|_| "waiting for a turn to ship: none came")?
-            .map_err(|_| "waiting for a turn to ship: the program is stopping")?;
+            .map_err(|_| Stopped("waiting for a turn to ship: none came"))?
+            .map_err(|_| Stopped("waiting for a turn to ship: the program is stopping"))?;
         let line = self.line(route).await?;
         let done = self.batch(route, &line, marks).await;
         drop(turn);
@@ -450,7 +463,7 @@ impl Courier {
     /// [`AT_ONCE`] are in use, and with [`LINES`] places there is one to
     /// take unless sessions are being closed by tasks that end: then it is
     /// waited for, at most [`TURN_WAIT`].
-    async fn line(&self, route: &Route) -> Result<Line, &'static str> {
+    async fn line(&self, route: &Route) -> Result<Line, Stopped> {
         let open = "connecting to the own database as its platform role";
         let mut permit = None;
         if let Some(line) = self.take(&route.application) {
@@ -472,23 +485,20 @@ impl Courier {
             Some(permit) => permit,
             None => tokio::time::timeout(TURN_WAIT, Arc::clone(&self.lines).acquire_owned())
                 .await
-                .map_err(|_| "waiting for a connection to ship: none came")?
-                .map_err(|_| "waiting for a connection to ship: the program is stopping")?,
+                .map_err(|_| Stopped("waiting for a connection to ship: none came"))?
+                .map_err(|_| {
+                    Stopped("waiting for a connection to ship: the program is stopping")
+                })?,
         };
-        self.connect(route, permit).await.map_err(|_| open)
+        self.connect(route, permit).await.map_err(|_| Stopped(open))
     }
 
     /// One batch, on `line`.
-    async fn batch(
-        &self,
-        route: &Route,
-        line: &Line,
-        marks: &mut Marks,
-    ) -> Result<bool, &'static str> {
+    async fn batch(&self, route: &Route, line: &Line, marks: &mut Marks) -> Result<bool, Stopped> {
         let shipping = &route.known.shipping;
-        let client = line
-            .client()
-            .ok_or("connecting to the own database as its platform role")?;
+        let client = line.client().ok_or(Stopped(
+            "connecting to the own database as its platform role",
+        ))?;
         // `asked` before `reads`: every read counted in the one is counted
         // in the other (`Shipping::ask`). Both before the looks below.
         let asked = shipping.asked.load(Ordering::SeqCst);
@@ -634,9 +644,23 @@ async fn delete_batch(client: &Client, ids: &[i64]) -> Result<(), DbError> {
 async fn within<T>(
     step: &'static str,
     work: impl Future<Output = Result<T, DbError>>,
-) -> Result<T, &'static str> {
+) -> Result<T, Stopped> {
     match tokio::time::timeout(STEP_TIMEOUT + Duration::from_secs(1), work).await {
         Ok(Ok(done)) => Ok(done),
-        Ok(Err(_)) | Err(_) => Err(step),
+        Ok(Err(_)) | Err(_) => Err(Stopped(step)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Stopped;
+
+    /// The log's `problem` is the step's words, unchanged.
+    #[test]
+    fn a_stopped_shipment_is_its_step_in_words() {
+        assert_eq!(
+            Stopped("reading the outbox").to_string(),
+            "reading the outbox"
+        );
     }
 }

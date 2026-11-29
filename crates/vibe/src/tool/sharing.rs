@@ -19,6 +19,7 @@ use clap::{Arg, ArgAction, ArgGroup, ArgMatches, FromArgMatches};
 use hyper::{Method, StatusCode};
 use serde_json::{Value, json};
 
+use super::argument::Rejected;
 use super::client::Reply;
 use super::credential_file::Kept;
 use super::theirs::Theirs;
@@ -102,12 +103,14 @@ impl<const EVERYONE: bool> ChangeArgs<EVERYONE> {
 
 /// A user id, Group or email address: 1 to 256 bytes, no control
 /// character.
-fn entry_text(text: &str) -> Result<String, String> {
+fn entry_text(text: &str) -> Result<String, Rejected> {
     if !fits_text(text, MAX_ENTRY_BYTES) {
         return if text.is_empty() || text.len() > MAX_ENTRY_BYTES {
-            Err(format!("must be 1 to {MAX_ENTRY_BYTES} bytes"))
+            Err(Rejected::EntryLength {
+                most: MAX_ENTRY_BYTES,
+            })
         } else {
-            Err("must hold no control character".into())
+            Err(Rejected::Fixed("must hold no control character"))
         };
     }
     Ok(text.to_owned())
@@ -490,4 +493,25 @@ pub(super) fn visible_to_words(
         writeln!(text, "  Shared with: {}", named(shared_with)).ok();
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::entry_text;
+
+    #[test]
+    fn an_entry_is_refused_in_the_words_it_had() {
+        assert_eq!(
+            entry_text("").map_err(|e| e.to_string()),
+            Err("must be 1 to 256 bytes".to_owned())
+        );
+        assert_eq!(
+            entry_text(&"a".repeat(257)).map_err(|e| e.to_string()),
+            Err("must be 1 to 256 bytes".to_owned())
+        );
+        assert_eq!(
+            entry_text("a\nb").map_err(|e| e.to_string()),
+            Err("must hold no control character".to_owned())
+        );
+    }
 }

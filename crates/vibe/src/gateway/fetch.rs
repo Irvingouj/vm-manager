@@ -555,6 +555,56 @@ fn failed_ending(error: &str, duration_ms: Option<u64>) -> Ending<'_> {
     }
 }
 
+/// Why a call has no places to be made in: the word is the Operation log
+/// entry's `error`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{}", self.as_str())]
+enum NotPlaced {
+    /// Its turn or its place did not come (the gateway is closing).
+    Unavailable,
+    /// The request's Application was disabled while it waited.
+    ApplicationDisabled,
+    /// The request ended while it waited.
+    RequestEnded,
+}
+
+impl NotPlaced {
+    /// Why the request ended: its Application stopped, or it ended.
+    fn ended(in_flight: &InFlight) -> Self {
+        if in_flight.stop.is_stopped() {
+            Self::ApplicationDisabled
+        } else {
+            Self::RequestEnded
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Unavailable => "unavailable",
+            Self::ApplicationDisabled => super::APPLICATION_DISABLED,
+            Self::RequestEnded => super::transaction::REQUEST_ENDED,
+        }
+    }
+}
+
+/// A wait on whoever takes the body ended without them.
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+#[error("nothing was taken in time")]
+struct HeldUp;
+
+/// Why an answer's body stopped short of its end, in words: the stream
+/// gives them to whoever reads it.
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+#[error("{}", self.words())]
+struct BodyFailed(&'static str);
+
+impl BodyFailed {
+    /// What the stream's reader is given.
+    fn words(self) -> &'static str {
+        self.0
+    }
+}
+
 /// How a hop ended, before its entry is completed.
 enum Hop {
     /// The request ended, or its Application was disabled.
@@ -644,8 +694,9 @@ impl Work {
                 match self.take_places().await {
                     Ok(places) => holding = Some(places),
                     Err(error) => {
-                        self.finish(id, &failed_ending(error, elapsed())).await;
-                        return if error == "unavailable" {
+                        self.finish(id, &failed_ending(error.as_str(), elapsed()))
+                            .await;
+                        return if matches!(error, NotPlaced::Unavailable) {
                             unavailable()
                         } else {
                             self.ended_answer().await
@@ -768,27 +819,27 @@ impl Work {
     }
 
     /// Its turn among its request's, then its place among the program's.
-    async fn take_places(&mut self) -> Result<Holding, &'static str> {
+    async fn take_places(&mut self) -> Result<Holding, NotPlaced> {
         let Some(admitted) = self.admitted.take() else {
-            return Err("unavailable");
+            return Err(NotPlaced::Unavailable);
         };
         let enrolled = &admitted.enrolled;
         let bodies = Arc::clone(&self.in_flight.bodies);
         let turn = tokio::select! {
             biased;
-            () = bodies.ended() => return Err(ended_why(&self.in_flight)),
+            () = bodies.ended() => return Err(NotPlaced::ended(&self.in_flight)),
             turn = enrolled.turn() => turn,
         };
         let Some(turn) = turn else {
-            return Err("unavailable");
+            return Err(NotPlaced::Unavailable);
         };
         let place = tokio::select! {
             biased;
-            () = bodies.ended() => return Err(ended_why(&self.in_flight)),
+            () = bodies.ended() => return Err(NotPlaced::ended(&self.in_flight)),
             place = self.calls.program.place(&self.in_flight.application) => place,
         };
         let Some(place) = place else {
-            return Err("unavailable");
+            return Err(NotPlaced::Unavailable);
         };
         Ok(Holding {
             _turn: turn,
@@ -1017,19 +1068,19 @@ async fn cut_at(cap: Option<Instant>, bodies: &Bodies, id: StreamId) {
 }
 
 /// A wait of the pump on whoever takes the body, bounded as every wait is:
-/// `Err(())` when `wait` has not come in [`wire::STALL`] or the request's
+/// [`HeldUp`] when `wait` has not come in [`wire::STALL`] or the request's
 /// end drew near.
 async fn held_up<T>(
     wait: impl Future<Output = T>,
     cap: Option<Instant>,
     bodies: &Bodies,
     id: StreamId,
-) -> Result<T, ()> {
+) -> Result<T, HeldUp> {
     tokio::select! {
         biased;
         done = wait => Ok(done),
-        () = tokio::time::sleep(wire::STALL) => Err(()),
-        () = cut_at(cap, bodies, id) => Err(()),
+        () = tokio::time::sleep(wire::STALL) => Err(HeldUp),
+        () = cut_at(cap, bodies, id) => Err(HeldUp),
     }
 }
 
@@ -1050,7 +1101,7 @@ async fn drained(streams: &StreamManager, id: StreamId, bodies: &Bodies) {
         match held_up(sender.reserve_many(wanted), None, bodies, id).await {
             Ok(Ok(_)) => {}
             // Closed (the taker went), or nothing taken in 30 seconds.
-            Ok(Err(_)) | Err(()) => return,
+            Ok(Err(_)) | Err(HeldUp) => return,
         }
     }
 }
@@ -1076,7 +1127,7 @@ fn pump(
     OwnedTask::spawn(async move {
         let mut total: u64 = 0;
         let mut over = false;
-        let outcome: Result<(), &'static str> = 'read: loop {
+        let outcome: Result<(), BodyFailed> = 'read: loop {
             // No byte for 30 seconds fails the body; so does the request's
             // own end drawing near while the code is reading it (a body
             // being sent after the request ended is not cut by it).
@@ -1095,9 +1146,11 @@ fn pump(
                 () = cut => None,
             };
             match frame {
-                None => break Err("no byte of the answer's body for 30 seconds"),
+                None => break Err(BodyFailed("no byte of the answer's body for 30 seconds")),
                 Some(None) => break Ok(()),
-                Some(Some(Err(_))) => break Err("the answer's body ended before its end"),
+                Some(Some(Err(_))) => {
+                    break Err(BodyFailed("the answer's body ended before its end"));
+                }
                 Some(Some(Ok(frame))) => {
                     let Ok(data) = frame.into_data() else {
                         // Trailers are nothing the code is given.
@@ -1109,7 +1162,9 @@ fn pump(
                         let piece = data.slice(at..end);
                         total = total.saturating_add(u64::try_from(piece.len()).unwrap_or(0));
                         if total > wire::MOST_BODY_BYTES {
-                            break 'read Err("limit bytes: the answer's body is larger than 5 GiB");
+                            break 'read Err(BodyFailed(
+                                "limit bytes: the answer's body is larger than 5 GiB",
+                            ));
                         }
                         // Whoever takes the body (the code, or the client it is
                         // sent to) has 30 seconds for each piece: a body on
@@ -1125,10 +1180,10 @@ fn pump(
                             Ok(Ok(())) => {}
                             // Cancelled, or the request over.
                             Ok(Err(_)) => break 'read Ok(()),
-                            Err(()) => {
-                                break 'read Err(
+                            Err(HeldUp) => {
+                                break 'read Err(BodyFailed(
                                     "no byte of the answer's body taken for 30 seconds",
-                                );
+                                ));
                             }
                         }
                         at = end;
@@ -1157,7 +1212,7 @@ fn pump(
                 // gives the failure (`SentStream` is pending once first).
                 drop(
                     held_up(
-                        streams.write_chunk(id, StreamChunk::Error(reason.to_owned())),
+                        streams.write_chunk(id, StreamChunk::Error(reason.words().to_owned())),
                         None,
                         &bodies,
                         id,
@@ -1177,4 +1232,26 @@ fn pump(
         bodies.release(id);
         drop(holding);
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BodyFailed, NotPlaced};
+
+    /// The words of the Operation log's `error` and of the body's failure
+    /// are those of the HEAD `&'static str`s.
+    #[test]
+    fn the_words_are_the_ones_they_were() {
+        assert_eq!(NotPlaced::Unavailable.to_string(), "unavailable");
+        assert_eq!(NotPlaced::Unavailable.as_str(), "unavailable");
+        assert_eq!(NotPlaced::RequestEnded.as_str(), "request-ended");
+        assert_eq!(
+            NotPlaced::ApplicationDisabled.as_str(),
+            "application-disabled"
+        );
+        assert_eq!(
+            BodyFailed("no byte of the answer's body for 30 seconds").words(),
+            "no byte of the answer's body for 30 seconds"
+        );
+    }
 }

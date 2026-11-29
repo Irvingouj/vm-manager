@@ -63,7 +63,7 @@ use crate::cookies;
 use crate::credentials::secret::{Secret, digest, same};
 use crate::log;
 use crate::platform_db::DbError;
-use crate::tool_credentials::{FromSignIn, MakeError};
+use crate::tool_credentials::{FromSignIn, MakeError, NotSealed};
 use crate::user::User;
 
 /// The most sign-ins of the tool awaiting an answer for one User.
@@ -675,13 +675,13 @@ impl Oidc {
             .refresh_token
             .as_deref()
             .and_then(|sealed| self.sessions.open_token(sealed, &taken.digest));
-        let seal = |credential: &[u8; 32]| -> Result<Option<Vec<u8>>, ()> {
+        let seal = |credential: &[u8; 32]| -> Result<Option<Vec<u8>>, NotSealed> {
             match &refresh {
                 Some(token) => self
                     .sessions
                     .seal_token(token, credential)
                     .map(Some)
-                    .ok_or(()),
+                    .ok_or(NotSealed),
                 None => Ok(None),
             }
         };

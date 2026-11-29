@@ -6,6 +6,7 @@ use tokio::time::Instant;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::{Client, Row};
 
+use crate::credentials::NotServed;
 use crate::log;
 use crate::platform_db::{DbError, column, rfc3339};
 use crate::storage::{Directory, Location};
@@ -317,7 +318,7 @@ impl Resources {
         if row.kind != ResourceKind::Postgres.name() {
             return None;
         }
-        let unserved = |problem: &'static str| {
+        let unserved = |problem: NotServed| {
             (!resource.reached_as(Err(problem))).then(|| {
                 Database::Unserved(Unserved {
                     problem,
@@ -326,10 +327,10 @@ impl Resources {
             })
         };
         let Some(vault) = &self.vault else {
-            return Some(ReachRead::Database(unserved("no-secret-key")?));
+            return Some(ReachRead::Database(unserved(NotServed::NoSecretKey)?));
         };
         if !crate::credentials::seal::is_sealed(&row.connection) {
-            return Some(ReachRead::Database(unserved("not-sealed")?));
+            return Some(ReachRead::Database(unserved(NotServed::NotSealed)?));
         }
         match sealed::open(&row.connection, vault, resource.id, &resource.name) {
             Some(connection) => {
@@ -340,7 +341,7 @@ impl Resources {
                 let pools = connection.clone().into_pools(&resource.name, &self.limits);
                 Some(ReachRead::Database(Database::Served { pools, connection }))
             }
-            None => Some(ReachRead::Database(unserved("does-not-open")?)),
+            None => Some(ReachRead::Database(unserved(NotServed::DoesNotOpen)?)),
         }
     }
 

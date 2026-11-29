@@ -78,6 +78,11 @@ pub(crate) enum FormProblem {
 }
 
 impl FormProblem {
+    /// The sentence the answer's `message` carries.
+    pub(crate) fn message(&self) -> String {
+        self.to_string()
+    }
+
     /// What the JSON parser said of the value of `key`.
     fn under(key: &str, said: serde_json::Error) -> Self {
         Self::Under {
@@ -250,22 +255,24 @@ pub(super) const LOCATION_FORM: &str =
 
 /// The directory of a change of location. Its problems are fixed words that
 /// never name what was sent.
-pub(super) fn read_location(body: &[u8]) -> Result<String, &'static str> {
+pub(super) fn read_location(body: &[u8]) -> Result<String, FormProblem> {
     const LOCATION: &str = "the body is not an object { backend: \"directory\", directory: <a string> } with each key once";
-    let object = Object::read(body).map_err(|_| LOCATION)?;
+    let object = Object::read(body).map_err(|_| FormProblem::Fixed(LOCATION))?;
     let backend: String = object.fixed("backend", LOCATION)?;
     if backend != "directory" {
-        return Err("backend is not \"directory\", the one backend there is");
+        return Err(FormProblem::Fixed(
+            "backend is not \"directory\", the one backend there is",
+        ));
     }
     object.fixed("directory", LOCATION)
 }
 
 /// Reads a Resource to register. Its problems are told in fixed words that
 /// name a field, never anything the body holds.
-pub(super) fn read_resource(body: &[u8]) -> Result<ToRegister, &'static str> {
+pub(super) fn read_resource(body: &[u8]) -> Result<ToRegister, FormProblem> {
     const PORT: &str = "connection.port is missing or not a number from 1 to 65535";
-    let object =
-        Object::read(body).map_err(|_| "the body is not a JSON object with each key once")?;
+    let object = Object::read(body)
+        .map_err(|_| FormProblem::Fixed("the body is not a JSON object with each key once"))?;
     let kind: String = object.fixed("kind", "kind is missing or not a string")?;
     let name = object.fixed("name", "name is missing or not a string")?;
     let description: String =
@@ -280,27 +287,27 @@ pub(super) fn read_resource(body: &[u8]) -> Result<ToRegister, &'static str> {
         max: usize,
         line_ends: bool,
         field: &'static str,
-    ) -> Result<(), &'static str> {
+    ) -> Result<(), FormProblem> {
         const SIZE: &str = " is not within its bounds";
         const CONTROL: &str = " has a control character it may not have";
         if value.len() < min || value.len() > max || value.contains('\0') {
-            return Err(match field {
+            return Err(FormProblem::Fixed(match field {
                 "description" => "description is 2,048 bytes at most, with no NUL",
                 "owner" => "owner is 1 to 256 bytes, with no NUL",
                 "contact" => "contact is 1 to 256 bytes, with no NUL",
                 _ => SIZE,
-            });
+            }));
         }
         if value
             .chars()
             .any(|c| c.is_control() && !(line_ends && (c == '\n' || c == '\r')))
         {
-            return Err(match field {
+            return Err(FormProblem::Fixed(match field {
                 "description" => "description has a control character other than a line end",
                 "owner" => "owner has a control character",
                 "contact" => "contact has a control character",
                 _ => CONTROL,
-            });
+            }));
         }
         Ok(())
     }
@@ -310,18 +317,26 @@ pub(super) fn read_resource(body: &[u8]) -> Result<ToRegister, &'static str> {
     match ResourceKind::of(&kind) {
         Some(ResourceKind::Postgres) => {
             if object.0.contains_key("location") {
-                return Err("a postgres Resource has connection and no location");
+                return Err(FormProblem::Fixed(
+                    "a postgres Resource has connection and no location",
+                ));
             }
         }
         Some(ResourceKind::Storage) => {
             if object.0.contains_key("connection") {
-                return Err("a storage Resource has location and no connection");
+                return Err(FormProblem::Fixed(
+                    "a storage Resource has location and no connection",
+                ));
             }
             const LOCATION: &str = "location is missing or not an object { backend: \"directory\", directory: <a string> } with each key once";
-            let location = object.object("location").map_err(|_| LOCATION)?;
+            let location = object
+                .object("location")
+                .map_err(|_| FormProblem::Fixed(LOCATION))?;
             let backend: String = location.fixed("backend", LOCATION)?;
             if backend != "directory" {
-                return Err("location.backend is not \"directory\", the one backend there is");
+                return Err(FormProblem::Fixed(
+                    "location.backend is not \"directory\", the one backend there is",
+                ));
             }
             let directory = location.fixed("directory", LOCATION)?;
             return Ok(ToRegister::Storage {
@@ -332,11 +347,15 @@ pub(super) fn read_resource(body: &[u8]) -> Result<ToRegister, &'static str> {
                 directory,
             });
         }
-        None => return Err("kind is not \"postgres\" or \"storage\""),
+        None => {
+            return Err(FormProblem::Fixed(
+                "kind is not \"postgres\" or \"storage\"",
+            ));
+        }
     }
-    let connection = object
-        .object("connection")
-        .map_err(|_| "connection is missing or not an object with each key once")?;
+    let connection = object.object("connection").map_err(|_| {
+        FormProblem::Fixed("connection is missing or not an object with each key once")
+    })?;
     let host: String = connection.fixed("host", "connection.host is missing or not a string")?;
     let port: u16 = connection.fixed("port", PORT)?;
     let database: String =
@@ -347,14 +366,14 @@ pub(super) fn read_resource(body: &[u8]) -> Result<ToRegister, &'static str> {
     const PASSWORD: &str = "a login's password is 1 to 1,024 bytes, with no NUL";
     let bounded = |value: &str, min: usize, max: usize, message: &'static str| {
         if value.len() < min || value.len() > max || value.contains('\0') {
-            Err(message)
+            Err(FormProblem::Fixed(message))
         } else {
             Ok(())
         }
     };
-    let read = connection
-        .object("read")
-        .map_err(|_| "connection.read is missing or not an object with each key once")?;
+    let read = connection.object("read").map_err(|_| {
+        FormProblem::Fixed("connection.read is missing or not an object with each key once")
+    })?;
     let role: String = read.fixed("role", "connection.read.role is missing or not a string")?;
     let password: String = read.fixed(
         "password",
@@ -366,7 +385,7 @@ pub(super) fn read_resource(body: &[u8]) -> Result<ToRegister, &'static str> {
         Some(value) if value.get() == "null" => None,
         Some(value) => {
             const WRITE: &str = "connection.write is not an object with each key once, holding role and password as strings";
-            let write = Object::read_value(value).map_err(|_| WRITE)?;
+            let write = Object::read_value(value).map_err(|_| FormProblem::Fixed(WRITE))?;
             Some(Login::new(
                 write.fixed("role", WRITE)?,
                 write.fixed("password", WRITE)?,
@@ -379,7 +398,7 @@ pub(super) fn read_resource(body: &[u8]) -> Result<ToRegister, &'static str> {
         Some(value) if value.get() == "null" => None,
         Some(value) => {
             const STRUCTURE: &str = "connection.structure is not an object with each key once, holding role and password as strings";
-            let structure = Object::read_value(value).map_err(|_| STRUCTURE)?;
+            let structure = Object::read_value(value).map_err(|_| FormProblem::Fixed(STRUCTURE))?;
             Some(Login::new(
                 structure.fixed("role", STRUCTURE)?,
                 structure.fixed("password", STRUCTURE)?,
@@ -395,7 +414,7 @@ pub(super) fn read_resource(body: &[u8]) -> Result<ToRegister, &'static str> {
         bounded(login.password(), 1, 1_024, PASSWORD)?;
     }
     if port == 0 {
-        return Err(PORT);
+        return Err(FormProblem::Fixed(PORT));
     }
     Ok(ToRegister::Database(NewResource {
         name,
@@ -625,8 +644,8 @@ impl<'a> Object<'a> {
         &self,
         key: &str,
         problem: &'static str,
-    ) -> Result<T, &'static str> {
-        self.required(key).map_err(|_| problem)
+    ) -> Result<T, FormProblem> {
+        self.required(key).map_err(|_| FormProblem::Fixed(problem))
     }
 
     fn object(&self, key: &str) -> Result<Object<'a>, FormProblem> {
@@ -682,23 +701,24 @@ pub(super) struct LoginsChange {
     pub(super) members: Vec<&'static str>,
 }
 
-pub(super) fn read_logins_change(body: &[u8]) -> Result<LoginsChange, &'static str> {
+pub(super) fn read_logins_change(body: &[u8]) -> Result<LoginsChange, FormProblem> {
     const HOST: &str = "host is 1 to 253 bytes, with no NUL";
     const DATABASE: &str = "database is 1 to 63 bytes, with no NUL";
     const ROLE: &str = "a login's role is 1 to 63 bytes, with no NUL";
     const PASSWORD: &str = "a login's password is 1 to 1,024 bytes, with no NUL";
-    let object =
-        Object::read(body).map_err(|_| "the body is not a JSON object with each key once")?;
+    let object = Object::read(body)
+        .map_err(|_| FormProblem::Fixed("the body is not a JSON object with each key once"))?;
     let bounded = |value: &str, min: usize, max: usize, message: &'static str| {
         if value.len() < min || value.len() > max || value.contains('\0') {
-            Err(message)
+            Err(FormProblem::Fixed(message))
         } else {
             Ok(())
         }
     };
-    let login = |value: &RawValue| -> Result<resources::Login, &'static str> {
-        let login = Object::read_value(value)
-            .map_err(|_| "a login is not an object { role, password } with each key once")?;
+    let login = |value: &RawValue| -> Result<resources::Login, FormProblem> {
+        let login = Object::read_value(value).map_err(|_| {
+            FormProblem::Fixed("a login is not an object { role, password } with each key once")
+        })?;
         let role: String = login.fixed("role", "a login's role is missing or not a string")?;
         let password: String =
             login.fixed("password", "a login's password is missing or not a string")?;
@@ -708,30 +728,33 @@ pub(super) fn read_logins_change(body: &[u8]) -> Result<LoginsChange, &'static s
     };
     let mut change = LoginsChange::default();
     if let Some(value) = object.0.get("host") {
-        let host: String = serde_json::from_str(value.get()).map_err(|_| "host is not a string")?;
+        let host: String = serde_json::from_str(value.get())
+            .map_err(|_| FormProblem::Fixed("host is not a string"))?;
         bounded(&host, 1, 253, HOST)?;
         change.host = Some(host);
         change.members.push("host");
     }
     if let Some(value) = object.0.get("port") {
         let port: u16 = serde_json::from_str(value.get())
-            .map_err(|_| "port is not a number from 1 to 65535")?;
+            .map_err(|_| FormProblem::Fixed("port is not a number from 1 to 65535"))?;
         if port == 0 {
-            return Err("port is not a number from 1 to 65535");
+            return Err(FormProblem::Fixed("port is not a number from 1 to 65535"));
         }
         change.port = Some(port);
         change.members.push("port");
     }
     if let Some(value) = object.0.get("database") {
-        let database: String =
-            serde_json::from_str(value.get()).map_err(|_| "database is not a string")?;
+        let database: String = serde_json::from_str(value.get())
+            .map_err(|_| FormProblem::Fixed("database is not a string"))?;
         bounded(&database, 1, IDENTIFIER_BYTES, DATABASE)?;
         change.database = Some(database);
         change.members.push("database");
     }
     if let Some(value) = object.0.get("read") {
         if value.get() == "null" {
-            return Err("read cannot be removed: a Resource always has its read login");
+            return Err(FormProblem::Fixed(
+                "read cannot be removed: a Resource always has its read login",
+            ));
         }
         change.read = Some(login(value)?);
         change.members.push("read");
@@ -751,14 +774,16 @@ pub(super) fn read_logins_change(body: &[u8]) -> Result<LoginsChange, &'static s
         change.members.push(member);
     }
     if change.members.is_empty() {
-        return Err("at least one member of the connection must be given");
+        return Err(FormProblem::Fixed(
+            "at least one member of the connection must be given",
+        ));
     }
     Ok(change)
 }
 
-pub(super) fn read_text_change(body: &[u8]) -> Result<TextChange, &'static str> {
-    let object =
-        Object::read(body).map_err(|_| "the body is not a JSON object with each key once")?;
+pub(super) fn read_text_change(body: &[u8]) -> Result<TextChange, FormProblem> {
+    let object = Object::read(body)
+        .map_err(|_| FormProblem::Fixed("the body is not a JSON object with each key once"))?;
     let mut change = TextChange {
         description: None,
         owner: None,
@@ -772,36 +797,40 @@ pub(super) fn read_text_change(body: &[u8]) -> Result<TextChange, &'static str> 
         let Some(value) = object.0.get(field) else {
             continue;
         };
-        let text: String = serde_json::from_str(value.get()).map_err(|_| match field {
-            "description" => "description is not a string",
-            "owner" => "owner is not a string",
-            _ => "contact is not a string",
+        let text: String = serde_json::from_str(value.get()).map_err(|_| {
+            FormProblem::Fixed(match field {
+                "description" => "description is not a string",
+                "owner" => "owner is not a string",
+                _ => "contact is not a string",
+            })
         })?;
         let (min, max, line_ends) = match field {
             "description" => (0, 2_048, true),
             _ => (1, 256, false),
         };
         if text.len() < min || text.len() > max || text.contains('\0') {
-            return Err(match field {
+            return Err(FormProblem::Fixed(match field {
                 "description" => "description is 2,048 bytes at most, with no NUL",
                 "owner" => "owner is 1 to 256 bytes, with no NUL",
                 _ => "contact is 1 to 256 bytes, with no NUL",
-            });
+            }));
         }
         if text
             .chars()
             .any(|c| c.is_control() && !(line_ends && (c == '\n' || c == '\r')))
         {
-            return Err(match field {
+            return Err(FormProblem::Fixed(match field {
                 "description" => "description has a control character other than a line end",
                 "owner" => "owner has a control character",
                 _ => "contact has a control character",
-            });
+            }));
         }
         *slot = Some(text);
     }
     if change.description.is_none() && change.owner.is_none() && change.contact.is_none() {
-        return Err("at least one of description, owner or contact is needed");
+        return Err(FormProblem::Fixed(
+            "at least one of description, owner or contact is needed",
+        ));
     }
     Ok(change)
 }
@@ -1076,5 +1105,38 @@ mod tests {
                 .map(|e| e.to_string())
                 .unwrap_or_default()
         );
+    }
+
+    /// The fixed words of the seven readers that returned `&'static str`
+    /// (HEAD), one input for each distinct sentence the paths here reach.
+    #[test]
+    fn the_fixed_readers_say_what_they_said() {
+        let cases: Vec<(String, String)> = vec![
+            (said(read_location(b"x")), "the body is not an object { backend: \"directory\", directory: <a string> } with each key once".into()),
+            (said(read_location(br#"{"backend":"s3","directory":"/a"}"#)), "backend is not \"directory\", the one backend there is".into()),
+            (said(read_resource(b"x")), "the body is not a JSON object with each key once".into()),
+            (said(read_resource(br#"{}"#)), "kind is missing or not a string".into()),
+            (said(read_logins_change(b"x")), "the body is not a JSON object with each key once".into()),
+            (said(read_logins_change(b"{}")), "at least one member of the connection must be given".into()),
+            (said(read_logins_change(br#"{"host":1}"#)), "host is not a string".into()),
+            (said(read_logins_change(br#"{"port":0}"#)), "port is not a number from 1 to 65535".into()),
+            (said(read_logins_change(br#"{"port":"x"}"#)), "port is not a number from 1 to 65535".into()),
+            (said(read_logins_change(br#"{"database":1}"#)), "database is not a string".into()),
+            (said(read_logins_change(br#"{"host":""}"#)), "host is 1 to 253 bytes, with no NUL".into()),
+            (said(read_logins_change(br#"{"read":null}"#)), "read cannot be removed: a Resource always has its read login".into()),
+            (said(read_logins_change(br#"{"read":1}"#)), "a login is not an object { role, password } with each key once".into()),
+            (said(read_logins_change(br#"{"read":{}}"#)), "a login's role is missing or not a string".into()),
+            (said(read_logins_change(br#"{"read":{"role":"r"}}"#)), "a login's password is missing or not a string".into()),
+            (said(read_logins_change(br#"{"read":{"role":"","password":"p"}}"#)), "a login's role is 1 to 63 bytes, with no NUL".into()),
+            (said(read_text_change(b"x")), "the body is not a JSON object with each key once".into()),
+            (said(read_text_change(b"{}")), "at least one of description, owner or contact is needed".into()),
+            (said(read_text_change(br#"{"owner":1}"#)), "owner is not a string".into()),
+            (said(read_text_change(br#"{"contact":""}"#)), "contact is 1 to 256 bytes, with no NUL".into()),
+            (said(read_text_change(br#"{"owner":"a\u0001"}"#)), "owner has a control character".into()),
+            (said(read_text_change(br#"{"description":"a\u0001"}"#)), "description has a control character other than a line end".into()),
+        ];
+        for (got, expected) in cases {
+            assert_eq!(got, expected);
+        }
     }
 }

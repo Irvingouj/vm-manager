@@ -70,6 +70,7 @@ use hyper::header::{HeaderName, HeaderValue};
 use hyper::{Method, Uri};
 use serde_json::{Map, Value, json};
 
+use super::argument::Rejected;
 use super::check::Packages;
 use super::project_tools::{Bounded, DEFAULT_TIMEOUT, Scratch, Signals, Who, own_folder_failed};
 use super::test_users::TestUsersFile;
@@ -260,61 +261,65 @@ pub struct ResetArgs {
 
 // The command line's own checks: each failure is exit code 2, by clap.
 
-fn request_path(text: &str) -> Result<String, String> {
+fn request_path(text: &str) -> Result<String, Rejected> {
     if !text.starts_with('/') {
-        return Err("the path begins with /, such as /incidents or /incidents?open=true".into());
+        return Err(Rejected::Fixed(
+            "the path begins with /, such as /incidents or /incidents?open=true",
+        ));
     }
     text.parse::<Uri>()
-        .map_err(|_| "not a path and query a request can have".to_owned())?;
+        .map_err(|_| Rejected::Fixed("not a path and query a request can have"))?;
     Ok(text.to_owned())
 }
 
-fn method(text: &str) -> Result<Method, String> {
+fn method(text: &str) -> Result<Method, Rejected> {
     Method::from_bytes(text.as_bytes())
-        .map_err(|_| "not a method: a token such as GET, POST or PATCH".to_owned())
+        .map_err(|_| Rejected::Fixed("not a method: a token such as GET, POST or PATCH"))
 }
 
-fn header(text: &str) -> Result<(HeaderName, HeaderValue), String> {
+fn header(text: &str) -> Result<(HeaderName, HeaderValue), Rejected> {
     let Some((name, value)) = text.split_once(':') else {
-        return Err("a header is \"<name>: <value>\"".into());
+        return Err(Rejected::Fixed("a header is \"<name>: <value>\""));
     };
     let name = HeaderName::from_bytes(name.trim().as_bytes())
-        .map_err(|_| "not a header's name".to_owned())?;
+        .map_err(|_| Rejected::Fixed("not a header's name"))?;
     let lower = name.as_str();
     if lower == "host" || lower == "content-length" || lower.starts_with(RESERVED_HEADER_PREFIX) {
-        return Err(format!(
-            "{lower} is the tool's own: Host, Content-Length and every x-vm- header are set by vibe request"
-        ));
+        return Err(Rejected::HeaderIsTheTools {
+            name: lower.to_owned(),
+        });
     }
     let value =
-        HeaderValue::from_str(value.trim()).map_err(|_| "not a header's value".to_owned())?;
+        HeaderValue::from_str(value.trim()).map_err(|_| Rejected::Fixed("not a header's value"))?;
     Ok((name, value))
 }
 
-fn data_text(text: &str) -> Result<String, String> {
+fn data_text(text: &str) -> Result<String, Rejected> {
     if text.len() > MAX_BODY_BYTES {
-        return Err("a body is at most 1 MiB".into());
+        return Err(Rejected::Fixed("a body is at most 1 MiB"));
     }
     Ok(text.to_owned())
 }
 
-fn data_file(text: &str) -> Result<PathBuf, String> {
+fn data_file(text: &str) -> Result<PathBuf, Rejected> {
     let path = PathBuf::from(text);
     if let Ok(meta) = fs::metadata(&path)
         && meta.len() > u64::try_from(MAX_BODY_BYTES).unwrap_or(u64::MAX)
     {
-        return Err("a body is at most 1 MiB, and this file is larger".into());
+        return Err(Rejected::Fixed(
+            "a body is at most 1 MiB, and this file is larger",
+        ));
     }
     Ok(path)
 }
 
-fn table(text: &str) -> Result<(String, String), String> {
+fn table(text: &str) -> Result<(String, String), Rejected> {
     let (schema, name) = match text.split_once('.') {
         Some((schema, name)) => (schema, name),
         None => ("public", text),
     };
     if schema.is_empty() || name.is_empty() || name.contains('.') {
-        return Err("a table is <table> or <schema>.<table>".into());
+        return Err(Rejected::Fixed("a table is <table> or <schema>.<table>"));
     }
     Ok((schema.to_owned(), name.to_owned()))
 }
@@ -470,9 +475,21 @@ fn project_path(given: Option<&Path>, command: &str) -> Result<PathBuf, Ending> 
     })
 }
 
+/// Why the system's randomness could not be had: for a password, a key or a
+/// secret of the local run.
+#[derive(Debug, thiserror::Error)]
+pub(super) enum NoRandomness {
+    #[error("no randomness for a password ({0})")]
+    Password(getrandom::Error),
+    #[error("the system gave no randomness ({0})")]
+    System(getrandom::Error),
+    #[error("the operating system gave no randomness for the installation's key")]
+    InstallationKey,
+}
+
 /// `local-state`: `.vibe/local/` cannot be used (`why`, the tool's own
 /// words, which do not say the fix: this says it, for every caller).
-fn local_state_failed(why: &str, command: &str) -> Ending {
+fn local_state_failed(why: &(impl std::fmt::Display + ?Sized), command: &str) -> Ending {
     Ending::new(
         Exit::Failed,
         "local-state",
@@ -1639,4 +1656,72 @@ fn operation_line(entry: &Value) -> String {
         put!(line, ": {}", Theirs::from(error));
     }
     line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NoRandomness, data_file, data_text, header, method, request_path, table};
+
+    fn words<T>(result: Result<T, super::Rejected>) -> Option<String> {
+        result.err().map(|e| e.to_string())
+    }
+
+    /// The sentences are those of the HEAD parsers (they returned a `String` as the error).
+    #[test]
+    fn the_parsers_refuse_in_the_words_they_had() {
+        let tool_own = "is the tool's own: Host, Content-Length and every x-vm- header are set by vibe request";
+        let cases = [
+            (
+                words(request_path("x")),
+                "the path begins with /, such as /incidents or /incidents?open=true",
+            ),
+            (
+                words(request_path("/a b")),
+                "not a path and query a request can have",
+            ),
+            (
+                words(method("GE T")),
+                "not a method: a token such as GET, POST or PATCH",
+            ),
+            (words(header("nocolon")), "a header is \"<name>: <value>\""),
+            (words(header("bad name: v")), "not a header's name"),
+            (words(header("Host: x")), &format!("host {tool_own}")),
+            (words(header("X-Vm-Y: x")), &format!("x-vm-y {tool_own}")),
+            (words(header("a: \u{1}")), "not a header's value"),
+            (
+                words(data_text(&"a".repeat(1024 * 1024 + 1))),
+                "a body is at most 1 MiB",
+            ),
+            (words(data_file("/nonexistent-file-for-test")), ""),
+            (
+                words(table("a.b.c")),
+                "a table is <table> or <schema>.<table>",
+            ),
+            (words(table(".b")), "a table is <table> or <schema>.<table>"),
+        ];
+        for (got, expected) in cases {
+            if expected.is_empty() {
+                assert_eq!(got, None);
+            } else {
+                assert_eq!(got.as_deref(), Some(expected));
+            }
+        }
+    }
+
+    #[test]
+    fn no_randomness_says_what_it_said() {
+        let error = || getrandom::Error::UNSUPPORTED;
+        assert_eq!(
+            NoRandomness::Password(error()).to_string(),
+            format!("no randomness for a password ({})", error())
+        );
+        assert_eq!(
+            NoRandomness::System(error()).to_string(),
+            format!("the system gave no randomness ({})", error())
+        );
+        assert_eq!(
+            NoRandomness::InstallationKey.to_string(),
+            "the operating system gave no randomness for the installation's key"
+        );
+    }
 }

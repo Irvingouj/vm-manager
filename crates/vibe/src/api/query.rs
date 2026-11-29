@@ -103,6 +103,13 @@ pub(crate) enum QueryProblem {
     AfterApplication,
 }
 
+impl QueryProblem {
+    /// The sentence the answer's `message` carries.
+    pub(crate) fn message(&self) -> String {
+        self.to_string()
+    }
+}
+
 /// `?after` and `?limit` of `GET /v1/admin/resources`.
 pub(super) fn resource_list_query(
     query: Option<&str>,

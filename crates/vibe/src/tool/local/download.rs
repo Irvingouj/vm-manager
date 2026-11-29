@@ -229,7 +229,8 @@ fn remove_stale(folder: &Path) {
     }
 }
 
-/// Why a download failed.
+/// Why a download failed. Each variant is one sentence of the tool's own
+/// words, with the parts it names.
 #[derive(Debug, thiserror::Error)]
 pub(super) enum Failed {
     /// `VIBE_CA_FILE` cannot be used (crate::trust's message): found when
@@ -237,16 +238,119 @@ pub(super) enum Failed {
     /// address is one (in any letter case: `HTTPS://` is `https` to the URI
     /// parser) or an `http` mirror redirects to one; nothing was asked.
     #[error("VIBE_CA_FILE cannot be used: {0}")]
-    CaFile(String),
-    /// Anything else, in words.
-    #[error("{0}")]
-    Other(String),
+    CaFile(crate::trust::ConfigError),
+    /// `<path> cannot be <what> (<the system's reason>)`.
+    #[error("{} cannot be {what} ({error})", path.display())]
+    Io {
+        path: PathBuf,
+        what: &'static str,
+        error: std::io::Error,
+    },
+    #[error("no randomness for a file name ({0})")]
+    NoRandomness(getrandom::Error),
+    #[error("the download from {url} did not end within {minutes} minutes")]
+    DownloadTimeout { url: String, minutes: u64 },
+    #[error(
+        "what {url} sent has the SHA-256 {fetched}, not the {expected} this program carries for it: it is not the archive this program runs, and nothing of it was unpacked"
+    )]
+    WrongArchive {
+        url: String,
+        fetched: String,
+        expected: String,
+    },
+    #[error("the archive could not be unpacked (the unpacking stopped)")]
+    UnpackingLost,
+    #[error("the archive from {url} has no bin/{program}: it is not a build of Postgres")]
+    NoProgram { url: String, program: &'static str },
+    #[error("{} cannot be made", home.display())]
+    HomeNotMade { home: PathBuf },
+    #[error("{url} is not an address the tool can download from")]
+    NotAnAddress { url: String },
+    #[error("{url} is neither http:// nor https://")]
+    NotHttp { url: String },
+    #[error("{at} redirects to an address that cannot be read")]
+    RedirectUnreadable { at: String },
+    #[error("{at} redirects to {next}, which is neither https:// nor the mirror's own scheme")]
+    RedirectScheme { at: String, next: String },
+    #[error("{url} redirects more than {MAX_REDIRECTS} times")]
+    TooManyRedirects { url: String },
+    #[error("{uri} names no host")]
+    NoHost { uri: String },
+    #[error("{uri} did not accept a connection within {} s", CONNECT_TIMEOUT.as_secs())]
+    ConnectTimeout { uri: String },
+    #[error("{uri} cannot be reached ({error})")]
+    Unreachable { uri: String, error: std::io::Error },
+    #[error("{uri} cannot be asked for")]
+    NotAskable { uri: String },
+    #[error("{uri}: the TLS handshake did not end within {} s", CONNECT_TIMEOUT.as_secs())]
+    HandshakeTimeout { uri: String },
+    #[error("{host} is not a name TLS can check")]
+    BadHost { host: String },
+    #[error(
+        "the certificate of {host} is issued by a certificate authority this program does not trust: if the mirror's certificate is issued by your company's own authority, put that authority's certificate (PEM) in a file and name it with {}",
+        crate::trust::VARIABLE
+    )]
+    UnknownAuthority { host: String },
+    #[error("the certificate of {host} is for another name, not for {host}")]
+    OtherName { host: String },
+    #[error("the certificate of {host} has expired")]
+    Expired { host: String },
+    #[error("the certificate of {host} is not valid yet (check this machine's clock)")]
+    NotValidYet { host: String },
+    #[error("the TLS handshake with {host} failed ({error})")]
+    Handshake { host: String, error: std::io::Error },
+    #[error("the download from {uri} failed ({error})")]
+    Http { uri: String, error: hyper::Error },
+    #[error("{uri} did not answer within {} s", READ_TIMEOUT.as_secs())]
+    NoAnswer { uri: String },
+    #[error("{uri} answered {status} without a Location")]
+    NoLocation { uri: String, status: StatusCode },
+    #[error("{uri} answered {status}")]
+    Status { uri: String, status: StatusCode },
+    #[error("{uri} sent nothing for {} s", READ_TIMEOUT.as_secs())]
+    Silent { uri: String },
+    #[error("the download from {uri} was cut short ({error})")]
+    CutShortBy { uri: String, error: hyper::Error },
+    #[error("the download from {uri} was cut short")]
+    CutShort { uri: String },
+    #[error("{uri} sends more than the {} MiB an archive of Postgres may be", MAX_ARCHIVE_BYTES / (1024 * 1024))]
+    TooBig { uri: String },
+    #[error("the unpacking was stopped")]
+    Stopped,
+    #[error("the unpacking did not end within {} minutes", UNPACK_TIMEOUT.as_secs() / 60)]
+    UnpackTimeout,
+    #[error("the archive is refused: {0}")]
+    Refused(Refused),
 }
 
-impl From<String> for Failed {
-    fn from(words: String) -> Self {
-        Self::Other(words)
-    }
+/// What is wrong with an archive, as it is unpacked.
+#[derive(Debug, thiserror::Error)]
+pub(super) enum Refused {
+    #[error("it is not a jar ({0})")]
+    NotAJar(zip::result::ZipError),
+    #[error("it holds no .txz")]
+    NoTxz,
+    #[error("{name} cannot be read ({error})")]
+    TxzUnreadable {
+        name: String,
+        error: zip::result::ZipError,
+    },
+    #[error("its tar cannot be read ({0})")]
+    TarUnreadable(std::io::Error),
+    #[error("it unpacks to more than this program takes")]
+    TooMuch,
+    #[error("an entry's name cannot be read ({0})")]
+    NameUnreadable(std::io::Error),
+    #[error("{} leaves the folder", path.display())]
+    LeavesFolder { path: PathBuf },
+    #[error("a link cannot be read ({0})")]
+    LinkUnreadable(std::io::Error),
+    #[error("a link without a target")]
+    NoTarget,
+    #[error("the link {} points outside the folder", path.display())]
+    LinkOutside { path: PathBuf },
+    #[error("{} is neither a file, a folder nor a link", path.display())]
+    NotFileFolderLink { path: PathBuf },
 }
 
 /// Downloads `archive` from `base` (a repository's base address) into
@@ -261,9 +365,13 @@ pub(super) async fn download(
         .recursive(true)
         .mode(0o700)
         .create(folder)
-        .map_err(|e| format!("{} cannot be made ({e})", folder.display()))?;
+        .map_err(|error| Failed::Io {
+            path: folder.to_path_buf(),
+            what: "made",
+            error,
+        })?;
     let mut random = [0u8; 8];
-    getrandom::fill(&mut random).map_err(|e| format!("no randomness for a file name ({e})"))?;
+    getrandom::fill(&mut random).map_err(Failed::NoRandomness)?;
     let tag = crate::hex::encode(&random);
     let jar = folder.join(format!(".download-{tag}.jar"));
     let unpacking = folder.join(format!(".unpacking-{tag}"));
@@ -283,17 +391,16 @@ pub(super) async fn download(
     let url = format!("{}/{}", base.trim_end_matches('/'), archive.maven_path());
     let fetched = tokio::time::timeout(DOWNLOAD_TIMEOUT, fetch(&url, &jar))
         .await
-        .map_err(|_| {
-            format!(
-                "the download from {url} did not end within {} minutes",
-                DOWNLOAD_TIMEOUT.as_secs() / 60
-            )
+        .map_err(|_| Failed::DownloadTimeout {
+            url: url.clone(),
+            minutes: DOWNLOAD_TIMEOUT.as_secs() / 60,
         })??;
     if fetched != archive.sha256 {
-        return Err(Failed::Other(format!(
-            "what {url} sent has the SHA-256 {fetched}, not the {} this program carries for it: it is not the archive this program runs, and nothing of it was unpacked",
-            archive.sha256
-        )));
+        return Err(Failed::WrongArchive {
+            url,
+            fetched,
+            expected: archive.sha256.to_owned(),
+        });
     }
     let from = jar.clone();
     let thread = Arc::clone(&shared);
@@ -308,18 +415,16 @@ pub(super) async fn download(
         unpacked
     })
     .await
-    .map_err(|_| "the archive could not be unpacked (the unpacking stopped)".to_owned())??;
+    .map_err(|_| Failed::UnpackingLost)??;
     let bin = unpacking.join("bin");
     for program in ["postgres", "initdb", "pg_ctl"] {
         if !bin.join(program).is_file() {
-            return Err(Failed::Other(format!(
-                "the archive from {url} has no bin/{program}: it is not a build of Postgres"
-            )));
+            return Err(Failed::NoProgram { url, program });
         }
     }
     let home = folder.join(archive.folder_name());
     if fs::rename(&unpacking, &home).is_err() && !home.join("bin").join("postgres").is_file() {
-        return Err(Failed::Other(format!("{} cannot be made", home.display())));
+        return Err(Failed::HomeNotMade { home });
     }
     // Another run that unpacked it first left its own, as good as this
     // one's; this one's is removed with the leftovers.
@@ -329,14 +434,14 @@ pub(super) async fn download(
 /// Fetches `url` (following redirects) into the file `into`, and answers
 /// the SHA-256 of what came, in lower-case hex.
 async fn fetch(url: &str, into: &Path) -> Result<String, Failed> {
-    let first: Uri = url
-        .parse()
-        .map_err(|_| format!("{url} is not an address the tool can download from"))?;
+    let first: Uri = url.parse().map_err(|_| Failed::NotAnAddress {
+        url: url.to_owned(),
+    })?;
     let scheme = first.scheme_str().unwrap_or_default().to_owned();
     if scheme != "https" && scheme != "http" {
-        return Err(Failed::Other(format!(
-            "{url} is neither http:// nor https://"
-        )));
+        return Err(Failed::NotHttp {
+            url: url.to_owned(),
+        });
     }
     let mut at = first;
     for _ in 0..=MAX_REDIRECTS {
@@ -344,20 +449,21 @@ async fn fetch(url: &str, into: &Path) -> Result<String, Failed> {
             Got::Body(sha256) => return Ok(sha256),
             Got::Redirect(location) => {
                 let next = resolve(&at, &location)
-                    .ok_or_else(|| format!("{at} redirects to an address that cannot be read"))?;
+                    .ok_or_else(|| Failed::RedirectUnreadable { at: at.to_string() })?;
                 let to = next.scheme_str().unwrap_or_default();
                 if to != "https" && to != scheme {
-                    return Err(Failed::Other(format!(
-                        "{at} redirects to {next}, which is neither https:// nor the mirror's own scheme"
-                    )));
+                    return Err(Failed::RedirectScheme {
+                        at: at.to_string(),
+                        next: next.to_string(),
+                    });
                 }
                 at = next;
             }
         }
     }
-    Err(Failed::Other(format!(
-        "{url} redirects more than {MAX_REDIRECTS} times"
-    )))
+    Err(Failed::TooManyRedirects {
+        url: url.to_owned(),
+    })
 }
 
 /// What one `GET` came to.
@@ -383,7 +489,9 @@ fn resolve(from: &Uri, location: &str) -> Option<Uri> {
 async fn get(uri: &Uri, into: &Path) -> Result<Got, Failed> {
     let host = uri
         .host()
-        .ok_or_else(|| format!("{uri} names no host"))?
+        .ok_or_else(|| Failed::NoHost {
+            uri: uri.to_string(),
+        })?
         .trim_start_matches('[')
         .trim_end_matches(']')
         .to_owned();
@@ -392,35 +500,34 @@ async fn get(uri: &Uri, into: &Path) -> Result<Got, Failed> {
     // The authorities before connecting: a VIBE_CA_FILE that cannot be
     // used ends the download, as its own cause, before anything is asked.
     let config = if tls {
-        Some(crate::trust::client_config().map_err(|e| Failed::CaFile(e.to_string()))?)
+        Some(crate::trust::client_config().map_err(Failed::CaFile)?)
     } else {
         None
     };
     let connected =
         tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((host.as_str(), port)))
             .await
-            .map_err(|_| {
-                format!(
-                    "{uri} did not accept a connection within {} s",
-                    CONNECT_TIMEOUT.as_secs()
-                )
+            .map_err(|_| Failed::ConnectTimeout {
+                uri: uri.to_string(),
             })?
-            .map_err(|e| format!("{uri} cannot be reached ({e})"))?;
+            .map_err(|error| Failed::Unreachable {
+                uri: uri.to_string(),
+                error,
+            })?;
     let path = uri.path_and_query().map_or("/", |p| p.as_str());
     let authority = uri.authority().map_or(host.as_str(), |a| a.as_str());
     let request = Request::get(path)
         .header(HOST, authority)
         .header(USER_AGENT, "vibe")
         .body(Empty::<Bytes>::new())
-        .map_err(|_| format!("{uri} cannot be asked for"))?;
+        .map_err(|_| Failed::NotAskable {
+            uri: uri.to_string(),
+        })?;
     if let Some(config) = config {
         let stream = tokio::time::timeout(CONNECT_TIMEOUT, tls_connect(config, &host, connected))
             .await
-            .map_err(|_| {
-                format!(
-                    "{uri}: the TLS handshake did not end within {} s",
-                    CONNECT_TIMEOUT.as_secs()
-                )
+            .map_err(|_| Failed::HandshakeTimeout {
+                uri: uri.to_string(),
             })??;
         Ok(exchange(TokioIo::new(stream), request, uri, into).await?)
     } else {
@@ -434,34 +541,29 @@ async fn tls_connect(
     config: Arc<rustls::ClientConfig>,
     host: &str,
     stream: TcpStream,
-) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
-    let name = rustls::pki_types::ServerName::try_from(host.to_owned())
-        .map_err(|_| format!("{host} is not a name TLS can check"))?;
+) -> Result<tokio_rustls::client::TlsStream<TcpStream>, Failed> {
+    let name =
+        rustls::pki_types::ServerName::try_from(host.to_owned()).map_err(|_| Failed::BadHost {
+            host: host.to_owned(),
+        })?;
     tokio_rustls::TlsConnector::from(config)
         .connect(name, stream)
         .await
-        .map_err(|error| handshake_failed(host, &error))
+        .map_err(|error| handshake_failed(host, error))
 }
 
-/// A failed handshake with the mirror `host`, in words: which way its
-/// certificate was not taken, read from rustls's error by its type
-/// (crate::trust::refusal), else the handshake's own words.
-fn handshake_failed(host: &str, error: &std::io::Error) -> String {
-    use crate::trust::{Refusal, VARIABLE};
-    match crate::trust::refusal(error) {
-        Some(Refusal::UnknownAuthority) => format!(
-            "the certificate of {host} is issued by a certificate authority this program does not trust: if the mirror's certificate is issued by your company's own authority, put that authority's certificate (PEM) in a file and name it with {VARIABLE}"
-        ),
-        Some(Refusal::OtherName) => {
-            format!("the certificate of {host} is for another name, not for {host}")
-        }
-        Some(Refusal::Expired) => format!("the certificate of {host} has expired"),
-        Some(Refusal::NotValidYet) => {
-            format!("the certificate of {host} is not valid yet (check this machine's clock)")
-        }
-        Some(Refusal::Other) | None => {
-            format!("the TLS handshake with {host} failed ({error})")
-        }
+/// A failed handshake with the mirror `host`: which way its certificate was
+/// not taken, read from rustls's error by its type (crate::trust::refusal),
+/// else the handshake's own words.
+fn handshake_failed(host: &str, error: std::io::Error) -> Failed {
+    use crate::trust::Refusal;
+    let host = host.to_owned();
+    match crate::trust::refusal(&error) {
+        Some(Refusal::UnknownAuthority) => Failed::UnknownAuthority { host },
+        Some(Refusal::OtherName) => Failed::OtherName { host },
+        Some(Refusal::Expired) => Failed::Expired { host },
+        Some(Refusal::NotValidYet) => Failed::NotValidYet { host },
+        Some(Refusal::Other) | None => Failed::Handshake { host, error },
     }
 }
 
@@ -471,18 +573,23 @@ async fn exchange<T>(
     request: Request<Empty<Bytes>>,
     uri: &Uri,
     into: &Path,
-) -> Result<Got, String>
+) -> Result<Got, Failed>
 where
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let failed = |e: hyper::Error| format!("the download from {uri} failed ({e})");
+    let failed = |error: hyper::Error| Failed::Http {
+        uri: uri.to_string(),
+        error,
+    };
     let (mut sender, connection) = hyper::client::conn::http1::handshake(io)
         .await
         .map_err(failed)?;
     let answer = async {
         let response = tokio::time::timeout(READ_TIMEOUT, sender.send_request(request))
             .await
-            .map_err(|_| format!("{uri} did not answer within {} s", READ_TIMEOUT.as_secs()))?
+            .map_err(|_| Failed::NoAnswer {
+                uri: uri.to_string(),
+            })?
             .map_err(failed)?;
         let status = response.status();
         if status.is_redirection() {
@@ -490,11 +597,17 @@ where
                 .headers()
                 .get(LOCATION)
                 .and_then(|v| v.to_str().ok())
-                .ok_or_else(|| format!("{uri} answered {status} without a Location"))?;
+                .ok_or_else(|| Failed::NoLocation {
+                    uri: uri.to_string(),
+                    status,
+                })?;
             return Ok(Got::Redirect(location.to_owned()));
         }
         if status != StatusCode::OK {
-            return Err(format!("{uri} answered {status}"));
+            return Err(Failed::Status {
+                uri: uri.to_string(),
+                status,
+            });
         }
         let announced = response
             .headers()
@@ -504,36 +617,49 @@ where
         let mut body = response.into_body();
         let mut file = tokio::fs::File::create(into)
             .await
-            .map_err(|e| format!("{} cannot be written ({e})", into.display()))?;
+            .map_err(|error| Failed::Io {
+                path: into.to_path_buf(),
+                what: "written",
+                error,
+            })?;
         let mut hash = Sha256::new();
         let mut total: u64 = 0;
         loop {
             let frame = tokio::time::timeout(READ_TIMEOUT, body.frame())
                 .await
-                .map_err(|_| format!("{uri} sent nothing for {} s", READ_TIMEOUT.as_secs()))?;
+                .map_err(|_| Failed::Silent {
+                    uri: uri.to_string(),
+                })?;
             let Some(frame) = frame else { break };
-            let frame =
-                frame.map_err(|e| format!("the download from {uri} was cut short ({e})"))?;
+            let frame = frame.map_err(|error| Failed::CutShortBy {
+                uri: uri.to_string(),
+                error,
+            })?;
             let Ok(data) = frame.into_data() else {
                 continue;
             };
             total = total.saturating_add(u64::try_from(data.len()).unwrap_or(u64::MAX));
             if total > MAX_ARCHIVE_BYTES {
-                return Err(format!(
-                    "{uri} sends more than the {} MiB an archive of Postgres may be",
-                    MAX_ARCHIVE_BYTES / (1024 * 1024)
-                ));
+                return Err(Failed::TooBig {
+                    uri: uri.to_string(),
+                });
             }
             hash.update(&data);
-            file.write_all(&data)
-                .await
-                .map_err(|e| format!("{} cannot be written ({e})", into.display()))?;
+            file.write_all(&data).await.map_err(|error| Failed::Io {
+                path: into.to_path_buf(),
+                what: "written",
+                error,
+            })?;
         }
-        file.flush()
-            .await
-            .map_err(|e| format!("{} cannot be written ({e})", into.display()))?;
+        file.flush().await.map_err(|error| Failed::Io {
+            path: into.to_path_buf(),
+            what: "written",
+            error,
+        })?;
         if announced.is_some_and(|n| n != total) {
-            return Err(format!("the download from {uri} was cut short"));
+            return Err(Failed::CutShort {
+                uri: uri.to_string(),
+            });
         }
         Ok(Got::Body(crate::hex::encode(&hash.finalize())))
     };
@@ -546,61 +672,68 @@ fn unpack(
     into: &Path,
     stop: &AtomicBool,
     deadline: std::time::Instant,
-) -> Result<(), String> {
-    let refused = |why: &str| format!("the archive is refused: {why}");
-    let file = File::open(jar).map_err(|e| format!("{} cannot be read ({e})", jar.display()))?;
-    let mut zip =
-        zip::ZipArchive::new(file).map_err(|e| refused(&format!("it is not a jar ({e})")))?;
+) -> Result<(), Failed> {
+    let refused = |why: Refused| Failed::Refused(why);
+    let file = File::open(jar).map_err(|error| Failed::Io {
+        path: jar.to_path_buf(),
+        what: "read",
+        error,
+    })?;
+    let mut zip = zip::ZipArchive::new(file).map_err(|e| refused(Refused::NotAJar(e)))?;
     let name = zip
         .file_names()
         .filter_map(Result::ok)
         .find(|n| n.ends_with(".txz"))
         .map(|n| n.into_owned())
-        .ok_or_else(|| refused("it holds no .txz"))?;
-    let txz = zip
-        .by_name(&name)
-        .map_err(|e| refused(&format!("{name} cannot be read ({e})")))?;
+        .ok_or_else(|| refused(Refused::NoTxz))?;
+    let txz = zip.by_name(&name).map_err(|error| {
+        refused(Refused::TxzUnreadable {
+            name: name.clone(),
+            error,
+        })
+    })?;
     DirBuilder::new()
         .mode(0o700)
         .create(into)
-        .map_err(|e| format!("{} cannot be made ({e})", into.display()))?;
+        .map_err(|error| Failed::Io {
+            path: into.to_path_buf(),
+            what: "made",
+            error,
+        })?;
     // Bounds the bytes that come out of xz, whatever the headers say.
     let xz = liblzma::read::XzDecoder::new(txz).take(MAX_UNPACKED_BYTES);
     let mut tar = tar::Archive::new(xz);
     let entries = tar
         .entries()
-        .map_err(|e| refused(&format!("its tar cannot be read ({e})")))?;
+        .map_err(|e| refused(Refused::TarUnreadable(e)))?;
     let mut count = 0usize;
     let mut total: u64 = 0;
     for entry in entries {
         if stop.load(Ordering::SeqCst) {
-            return Err("the unpacking was stopped".to_owned());
+            return Err(Failed::Stopped);
         }
         if std::time::Instant::now() >= deadline {
-            return Err(format!(
-                "the unpacking did not end within {} minutes",
-                UNPACK_TIMEOUT.as_secs() / 60
-            ));
+            return Err(Failed::UnpackTimeout);
         }
-        let mut entry = entry.map_err(|e| refused(&format!("its tar cannot be read ({e})")))?;
+        let mut entry = entry.map_err(|e| refused(Refused::TarUnreadable(e)))?;
         count = count.saturating_add(1);
         total = total.saturating_add(entry.header().size().unwrap_or(u64::MAX));
         if count > MAX_ENTRIES || total > MAX_UNPACKED_BYTES {
-            return Err(refused("it unpacks to more than this program takes"));
+            return Err(refused(Refused::TooMuch));
         }
         let path = entry
             .path()
-            .map_err(|e| refused(&format!("an entry's name cannot be read ({e})")))?
+            .map_err(|e| refused(Refused::NameUnreadable(e)))?
             .into_owned();
         let Some(depth) = depth_of(&path) else {
-            return Err(refused(&format!("{} leaves the folder", path.display())));
+            return Err(refused(Refused::LeavesFolder { path }));
         };
         let kind = entry.header().entry_type();
         if kind.is_symlink() || kind.is_hard_link() {
             let target = entry
                 .link_name()
-                .map_err(|e| refused(&format!("a link cannot be read ({e})")))?
-                .ok_or_else(|| refused("a link without a target"))?
+                .map_err(|e| refused(Refused::LinkUnreadable(e)))?
+                .ok_or_else(|| refused(Refused::NoTarget))?
                 .into_owned();
             // A symbolic link is read from its own folder; a hard link
             // names an entry of the archive.
@@ -610,20 +743,16 @@ fn unpack(
                 depth_of(&target).is_some()
             };
             if !inside {
-                return Err(refused(&format!(
-                    "the link {} points outside the folder",
-                    path.display()
-                )));
+                return Err(refused(Refused::LinkOutside { path }));
             }
         } else if !kind.is_file() && !kind.is_dir() {
-            return Err(refused(&format!(
-                "{} is neither a file, a folder nor a link",
-                path.display()
-            )));
+            return Err(refused(Refused::NotFileFolderLink { path }));
         }
-        entry
-            .unpack_in(into)
-            .map_err(|e| format!("{} cannot be unpacked ({e})", path.display()))?;
+        entry.unpack_in(into).map_err(|error| Failed::Io {
+            path,
+            what: "unpacked",
+            error,
+        })?;
     }
     Ok(())
 }
@@ -656,4 +785,79 @@ fn stays_inside(depth: usize, target: &Path) -> bool {
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use hyper::StatusCode;
+
+    use super::*;
+
+    fn uri() -> String {
+        "https://m.example/a".to_owned()
+    }
+
+    fn io() -> std::io::Error {
+        std::io::Error::other("why")
+    }
+
+    /// The sentences are those of the HEAD `format!`s, with the same parts
+    /// in the same order. The two that wrap a `hyper::Error` are not
+    /// built here (one cannot be made by hand).
+    #[test]
+    fn each_failure_is_the_sentence_it_was() {
+        let u = "https://m.example/a";
+        let cases: Vec<(Failed, String)> = vec![
+            (Failed::Io { path: PathBuf::from("/f"), what: "made", error: io() }, "/f cannot be made (why)".into()),
+            (Failed::Io { path: PathBuf::from("/f"), what: "written", error: io() }, "/f cannot be written (why)".into()),
+            (Failed::Io { path: PathBuf::from("/f"), what: "read", error: io() }, "/f cannot be read (why)".into()),
+            (Failed::Io { path: PathBuf::from("/f"), what: "unpacked", error: io() }, "/f cannot be unpacked (why)".into()),
+            (Failed::NoRandomness(getrandom::Error::UNSUPPORTED), format!("no randomness for a file name ({})", getrandom::Error::UNSUPPORTED)),
+            (Failed::DownloadTimeout { url: "u".into(), minutes: 5 }, "the download from u did not end within 5 minutes".into()),
+            (Failed::WrongArchive { url: "u".into(), fetched: "aa".into(), expected: "bb".into() }, "what u sent has the SHA-256 aa, not the bb this program carries for it: it is not the archive this program runs, and nothing of it was unpacked".into()),
+            (Failed::UnpackingLost, "the archive could not be unpacked (the unpacking stopped)".into()),
+            (Failed::NoProgram { url: "u".into(), program: "initdb" }, "the archive from u has no bin/initdb: it is not a build of Postgres".into()),
+            (Failed::HomeNotMade { home: PathBuf::from("/h") }, "/h cannot be made".into()),
+            (Failed::NotAnAddress { url: "u".into() }, "u is not an address the tool can download from".into()),
+            (Failed::NotHttp { url: "u".into() }, "u is neither http:// nor https://".into()),
+            (Failed::RedirectUnreadable { at: uri() }, format!("{u} redirects to an address that cannot be read")),
+            (Failed::RedirectScheme { at: uri(), next: "ftp://x/".to_owned() }, format!("{u} redirects to ftp://x/, which is neither https:// nor the mirror's own scheme")),
+            (Failed::TooManyRedirects { url: "u".into() }, format!("u redirects more than {MAX_REDIRECTS} times")),
+            (Failed::NoHost { uri: uri() }, format!("{u} names no host")),
+            (Failed::ConnectTimeout { uri: uri() }, format!("{u} did not accept a connection within {} s", CONNECT_TIMEOUT.as_secs())),
+            (Failed::Unreachable { uri: uri(), error: io() }, format!("{u} cannot be reached (why)")),
+            (Failed::NotAskable { uri: uri() }, format!("{u} cannot be asked for")),
+            (Failed::HandshakeTimeout { uri: uri() }, format!("{u}: the TLS handshake did not end within {} s", CONNECT_TIMEOUT.as_secs())),
+            (Failed::BadHost { host: "h".into() }, "h is not a name TLS can check".into()),
+            (Failed::UnknownAuthority { host: "h".into() }, format!("the certificate of h is issued by a certificate authority this program does not trust: if the mirror's certificate is issued by your company's own authority, put that authority's certificate (PEM) in a file and name it with {}", crate::trust::VARIABLE)),
+            (Failed::OtherName { host: "h".into() }, "the certificate of h is for another name, not for h".into()),
+            (Failed::Expired { host: "h".into() }, "the certificate of h has expired".into()),
+            (Failed::NotValidYet { host: "h".into() }, "the certificate of h is not valid yet (check this machine's clock)".into()),
+            (Failed::Handshake { host: "h".into(), error: io() }, "the TLS handshake with h failed (why)".into()),
+            (Failed::NoAnswer { uri: uri() }, format!("{u} did not answer within {} s", READ_TIMEOUT.as_secs())),
+            (Failed::NoLocation { uri: uri(), status: StatusCode::FOUND }, format!("{u} answered 302 Found without a Location")),
+            (Failed::Status { uri: uri(), status: StatusCode::NOT_FOUND }, format!("{u} answered 404 Not Found")),
+            (Failed::Silent { uri: uri() }, format!("{u} sent nothing for {} s", READ_TIMEOUT.as_secs())),
+            (Failed::CutShort { uri: uri() }, format!("the download from {u} was cut short")),
+            (Failed::TooBig { uri: uri() }, format!("{u} sends more than the {} MiB an archive of Postgres may be", MAX_ARCHIVE_BYTES / (1024 * 1024))),
+            (Failed::Stopped, "the unpacking was stopped".into()),
+            (Failed::UnpackTimeout, format!("the unpacking did not end within {} minutes", UNPACK_TIMEOUT.as_secs() / 60)),
+            (Failed::Refused(Refused::NotAJar(zip::result::ZipError::FileNotFound)), format!("the archive is refused: it is not a jar ({})", zip::result::ZipError::FileNotFound)),
+            (Failed::Refused(Refused::NoTxz), "the archive is refused: it holds no .txz".into()),
+            (Failed::Refused(Refused::TxzUnreadable { name: "n".into(), error: zip::result::ZipError::FileNotFound }), format!("the archive is refused: n cannot be read ({})", zip::result::ZipError::FileNotFound)),
+            (Failed::Refused(Refused::TarUnreadable(io())), "the archive is refused: its tar cannot be read (why)".into()),
+            (Failed::Refused(Refused::TooMuch), "the archive is refused: it unpacks to more than this program takes".into()),
+            (Failed::Refused(Refused::NameUnreadable(io())), "the archive is refused: an entry's name cannot be read (why)".into()),
+            (Failed::Refused(Refused::LeavesFolder { path: PathBuf::from("../x") }), "the archive is refused: ../x leaves the folder".into()),
+            (Failed::Refused(Refused::LinkUnreadable(io())), "the archive is refused: a link cannot be read (why)".into()),
+            (Failed::Refused(Refused::NoTarget), "the archive is refused: a link without a target".into()),
+            (Failed::Refused(Refused::LinkOutside { path: PathBuf::from("l") }), "the archive is refused: the link l points outside the folder".into()),
+            (Failed::Refused(Refused::NotFileFolderLink { path: PathBuf::from("p") }), "the archive is refused: p is neither a file, a folder nor a link".into()),
+        ];
+        for (failed, expected) in cases {
+            assert_eq!(failed.to_string(), expected);
+        }
+    }
 }

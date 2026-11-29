@@ -161,7 +161,7 @@ impl Api {
         if !body.iter().all(u8::is_ascii_whitespace)
             && let Err(problem) = Object::read(body)
         {
-            return Answer::malformed(&problem.to_string(), "an empty body, or {}");
+            return Answer::malformed(&problem.message(), "an empty body, or {}");
         }
         let made = match self.credentials.make(user).await {
             Ok(made) => made,

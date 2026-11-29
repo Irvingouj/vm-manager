@@ -367,6 +367,19 @@ fn refused_to_wire(refused: &check::Refused) -> Value {
     }))
 }
 
+/// Why the arguments of an operation cannot be read: a fixed sentence that
+/// never names what was sent (the answer's `message`).
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+#[error("{}", self.words())]
+struct Malformed(&'static str);
+
+impl Malformed {
+    /// The sentence the answer's `message` carries.
+    fn words(self) -> &'static str {
+        self.0
+    }
+}
+
 /// Arguments that cannot be read: `{ error: { kind: "malformed", message } }`,
 /// nothing logged or sent; the `host-call` record says `malformed`.
 fn malformed(problem: &str) -> Decision {
@@ -607,7 +620,7 @@ impl PlatformGateway {
             Ok(call) => call,
             // With no request in flight nothing is answered but that.
             Err(_) if !active => return Decision::refused(&Refusal::no_request()),
-            Err(problem) => return malformed(problem),
+            Err(problem) => return malformed(problem.words()),
         };
         let target = match call.target {
             Target::Tx(id) => return self.in_transaction(kind, in_flight, active, id, call, held),
@@ -697,7 +710,7 @@ impl PlatformGateway {
         let begin = match Begin::read(args) {
             Ok(begin) => begin,
             Err(_) if !active => return Decision::refused(&Refusal::no_request()),
-            Err(problem) => return malformed(problem),
+            Err(problem) => return malformed(problem.words()),
         };
         let (on, refusal) = self.decide(begin.access, begin.actor, begin.target, in_flight, active);
         let work = Work {
@@ -815,7 +828,7 @@ impl PlatformGateway {
         let (actor, read) = match read_history(args) {
             Ok(read) => read,
             Err(_) if !active => return Decision::refused(&Refusal::no_request()),
-            Err(problem) => return malformed(problem),
+            Err(problem) => return malformed(problem.words()),
         };
         let (on, refusal) = self.decide(AccessLevel::Read, actor, Target::Own, in_flight, active);
         let statement = format!("history \"{}\".\"{}\"", read.schema, read.table);
@@ -1239,30 +1252,38 @@ enum Target<'a> {
 
 /// The `as` argument of a call: who the statement runs as. `"user"` is the
 /// default.
-fn read_actor(args: &Map<String, Value>) -> Result<authz::Actor, &'static str> {
+fn read_actor(args: &Map<String, Value>) -> Result<authz::Actor, Malformed> {
     match args.get("as") {
         None => Ok(authz::Actor::User),
         Some(Value::String(actor)) if actor == "user" => Ok(authz::Actor::User),
         Some(Value::String(actor)) if actor == "application" => Ok(authz::Actor::Application),
-        Some(_) => Err("`as` must be \"user\" (the default) or \"application\""),
+        Some(_) => Err(Malformed(
+            "`as` must be \"user\" (the default) or \"application\"",
+        )),
     }
 }
 
 /// What a call's arguments name: `own: true` or `resource`, and `as`.
-fn read_target(args: &Map<String, Value>) -> Result<(Target<'_>, authz::Actor), &'static str> {
+fn read_target(args: &Map<String, Value>) -> Result<(Target<'_>, authz::Actor), Malformed> {
     const TARGET: &str = "name exactly one target: `own: true` for the Application's own database, or `resource` with the name of a Resource";
     let own = match args.get("own") {
         None => false,
         Some(Value::Bool(true)) => true,
-        Some(_) => return Err("`own` must be exactly true, and then no `resource` is given"),
+        Some(_) => {
+            return Err(Malformed(
+                "`own` must be exactly true, and then no `resource` is given",
+            ));
+        }
     };
     let target = match (own, args.get("resource")) {
         (true, None) => Target::Own,
         (false, Some(Value::String(name))) => Target::Resource(name),
         (false, Some(_)) => {
-            return Err("`resource` must be the name of a Resource, as a string");
+            return Err(Malformed(
+                "`resource` must be the name of a Resource, as a string",
+            ));
         }
-        (true, Some(_)) | (false, None) => return Err(TARGET),
+        (true, Some(_)) | (false, None) => return Err(Malformed(TARGET)),
     };
     let actor = read_actor(args)?;
     Ok((target, actor))
@@ -1279,11 +1300,11 @@ struct Begin<'a> {
 }
 
 impl<'a> Begin<'a> {
-    fn read(args: &'a Value) -> Result<Self, &'static str> {
+    fn read(args: &'a Value) -> Result<Self, Malformed> {
         let Some(args) = args.as_object() else {
-            return Err(
+            return Err(Malformed(
                 "the arguments must be an object: { own: true, as, access, isolation } or { resource, as, access, isolation }",
-            );
+            ));
         };
         let (target, actor) = read_target(args)?;
         let access = match args
@@ -1292,12 +1313,12 @@ impl<'a> Begin<'a> {
             .and_then(level_of)
         {
             Some(level @ (AccessLevel::Read | AccessLevel::Write)) => level,
-            _ => return Err("`access` must be \"read\" or \"write\""),
+            _ => return Err(Malformed("`access` must be \"read\" or \"write\"")),
         };
         let isolation = match args.get("isolation") {
             None => None,
-            Some(Value::String(name)) => Some(Isolation::of(name).ok_or(ISOLATION)?),
-            Some(_) => return Err(ISOLATION),
+            Some(Value::String(name)) => Some(Isolation::of(name).ok_or(Malformed(ISOLATION))?),
+            Some(_) => return Err(Malformed(ISOLATION)),
         };
         Ok(Self {
             target,
@@ -1326,11 +1347,11 @@ struct Call<'a> {
 }
 
 impl<'a> Call<'a> {
-    fn read(args: &'a Value) -> Result<Self, &'static str> {
+    fn read(args: &'a Value) -> Result<Self, Malformed> {
         let Some(args) = args.as_object() else {
-            return Err(
+            return Err(Malformed(
                 "the arguments must be an object: { own: true, as, sql, params }, { resource, as, sql, params } or { tx, sql, params }",
-            );
+            ));
         };
         let (target, actor) = match args.get("tx") {
             Some(Value::String(id)) => {
@@ -1338,26 +1359,30 @@ impl<'a> Call<'a> {
                     .iter()
                     .any(|key| args.contains_key(*key))
                 {
-                    return Err(
+                    return Err(Malformed(
                         "`tx` names the transaction, and with it the target and the actor: give no `resource`, `own` or `as` beside it",
-                    );
+                    ));
                 }
                 // The transaction's own actor is used, not this.
                 (Target::Tx(id), authz::Actor::User)
             }
-            Some(_) => return Err("`tx` must be the id of a transaction, as a string"),
+            Some(_) => {
+                return Err(Malformed(
+                    "`tx` must be the id of a transaction, as a string",
+                ));
+            }
             None => read_target(args)?,
         };
         let values = match args.get("values") {
             None => Values::Typed,
             Some(Value::String(values)) if values == "text" => Values::Text,
-            Some(_) => return Err("`values` must be \"text\", or not given"),
+            Some(_) => return Err(Malformed("`values` must be \"text\", or not given")),
         };
         let Some(sql) = args.get("sql").and_then(Value::as_str) else {
-            return Err("`sql` must be one statement, as a string");
+            return Err(Malformed("`sql` must be one statement, as a string"));
         };
         if sql.contains('\0') {
-            return Err("`sql` must not hold a NUL character");
+            return Err(Malformed("`sql` must not hold a NUL character"));
         }
         let params = match args.get("params") {
             None | Some(Value::Null) => Vec::new(),
@@ -1370,12 +1395,12 @@ impl<'a> Call<'a> {
                     Value::Number(number) => Ok(Param::Text(number.to_string())),
                     Value::Bool(true) => Ok(Param::Text("true".into())),
                     Value::Bool(false) => Ok(Param::Text("false".into())),
-                    Value::Array(_) | Value::Object(_) => {
-                        Err("each of `params` must be null, a string, a number or a boolean")
-                    }
+                    Value::Array(_) | Value::Object(_) => Err(Malformed(
+                        "each of `params` must be null, a string, a number or a boolean",
+                    )),
                 })
                 .collect::<Result<_, _>>()?,
-            Some(_) => return Err("`params` must be an array"),
+            Some(_) => return Err(Malformed("`params` must be an array")),
         };
         Ok(Self {
             target,
@@ -1402,32 +1427,36 @@ const HISTORY_NAME_BYTES: usize = crate::platform_db::IDENTIFIER_BYTES;
 /// integer from 1 to 1000; `before` a string of decimal digits; `values` as
 /// for `query`. Arguments it does not have are ignored (`resource`, `tx`,
 /// `sql`, ...).
-fn read_history(args: &Value) -> Result<(authz::Actor, HistoryRead), &'static str> {
+fn read_history(args: &Value) -> Result<(authz::Actor, HistoryRead), Malformed> {
     let Some(args) = args.as_object() else {
-        return Err(
+        return Err(Malformed(
             "the arguments must be an object: { own: true, as, schema, table, key, limit, before, values }",
-        );
+        ));
     };
     if args.get("own") != Some(&Value::Bool(true)) {
-        return Err(
+        return Err(Malformed(
             "`own` must be exactly true: the Change history is kept only for the own database",
-        );
+        ));
     }
     let actor = read_actor(args)?;
     let Some(Value::String(table)) = args.get("table") else {
-        return Err("`table` must be the table's name, as a string");
+        return Err(Malformed("`table` must be the table's name, as a string"));
     };
     let schema = match args.get("schema") {
         None => "public",
         Some(Value::String(schema)) => schema.as_str(),
         Some(_) => {
-            return Err("`schema` must be the schema's name, as a string (public when not given)");
+            return Err(Malformed(
+                "`schema` must be the schema's name, as a string (public when not given)",
+            ));
         }
     };
     // No name in Postgres is longer (NAMEDATALEN - 1); this also bounds
     // what of the caller's goes into the entry's `statement`.
     if table.len() > HISTORY_NAME_BYTES || schema.len() > HISTORY_NAME_BYTES {
-        return Err("`schema` and `table` are names of at most 63 bytes");
+        return Err(Malformed(
+            "`schema` and `table` are names of at most 63 bytes",
+        ));
     }
     let key = match args.get("key") {
         None => None,
@@ -1443,18 +1472,26 @@ fn read_history(args: &Value) -> Result<(authz::Actor, HistoryRead), &'static st
             Some(key.clone())
         }
         Some(_) => {
-            return Err(
+            return Err(Malformed(
                 "`key` must be an object naming the row by its primary key's columns, each value null, a string, a number or a boolean",
-            );
+            ));
         }
     };
     let limit = match args.get("limit") {
         None => HISTORY_DEFAULT_LIMIT,
         Some(Value::Number(n)) => match n.as_i64() {
             Some(limit) if (1..=HISTORY_LIMIT).contains(&limit) => limit,
-            _ => return Err("`limit` must be an integer from 1 to 1000 (100 when not given)"),
+            _ => {
+                return Err(Malformed(
+                    "`limit` must be an integer from 1 to 1000 (100 when not given)",
+                ));
+            }
         },
-        Some(_) => return Err("`limit` must be an integer from 1 to 1000 (100 when not given)"),
+        Some(_) => {
+            return Err(Malformed(
+                "`limit` must be an integer from 1 to 1000 (100 when not given)",
+            ));
+        }
     };
     let before = match args.get("before") {
         None => i64::MAX,
@@ -1462,12 +1499,16 @@ fn read_history(args: &Value) -> Result<(authz::Actor, HistoryRead), &'static st
             // An id past the greatest there can be leaves nothing out.
             id.parse::<i64>().unwrap_or(i64::MAX)
         }
-        Some(_) => return Err("`before` must be a change's id: a string of decimal digits"),
+        Some(_) => {
+            return Err(Malformed(
+                "`before` must be a change's id: a string of decimal digits",
+            ));
+        }
     };
     let values = match args.get("values") {
         None => Values::Typed,
         Some(Value::String(values)) if values == "text" => Values::Text,
-        Some(_) => return Err("`values` must be \"text\", or not given"),
+        Some(_) => return Err(Malformed("`values` must be \"text\", or not given")),
     };
     Ok((
         actor,
@@ -1923,6 +1964,146 @@ impl Work {
                 "own_database": self.resource_name().is_none(),
                 "error": error.to_string(),
             }),
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::{Begin, Call, read_actor, read_history, read_target};
+
+    fn said<T>(result: Result<T, super::Malformed>) -> String {
+        result.err().map(|e| e.to_string()).unwrap_or_default()
+    }
+
+    fn object(value: &Value) -> serde_json::Map<String, Value> {
+        value.as_object().cloned().unwrap_or_default()
+    }
+
+    /// The sentences are the literals of the HEAD readers
+    /// (they returned a fixed sentence as the error), one input for each.
+    #[test]
+    fn the_readers_of_arguments_say_what_they_said() {
+        let actor = "`as` must be \"user\" (the default) or \"application\"";
+        let target = "name exactly one target: `own: true` for the Application's own database, or `resource` with the name of a Resource";
+        let isolation = "`isolation` must be \"read committed\", \"repeatable read\" or \"serializable\", or not given";
+        assert_eq!(said(read_actor(&object(&json!({"as": 1})))), actor);
+        assert_eq!(
+            said(read_target(&object(&json!({"own": 1})))),
+            "`own` must be exactly true, and then no `resource` is given"
+        );
+        assert_eq!(
+            said(read_target(&object(&json!({"resource": 1})))),
+            "`resource` must be the name of a Resource, as a string"
+        );
+        assert_eq!(said(read_target(&object(&json!({})))), target);
+        assert_eq!(
+            said(Begin::read(&json!(1))),
+            "the arguments must be an object: { own: true, as, access, isolation } or { resource, as, access, isolation }"
+        );
+        assert_eq!(
+            said(Begin::read(&json!({"own": true, "access": "x"}))),
+            "`access` must be \"read\" or \"write\""
+        );
+        assert_eq!(
+            said(Begin::read(
+                &json!({"own": true, "access": "read", "isolation": "x"})
+            )),
+            isolation
+        );
+        assert_eq!(
+            said(Begin::read(
+                &json!({"own": true, "access": "read", "isolation": 1})
+            )),
+            isolation
+        );
+        assert_eq!(
+            said(Call::read(&json!(1))),
+            "the arguments must be an object: { own: true, as, sql, params }, { resource, as, sql, params } or { tx, sql, params }"
+        );
+        assert_eq!(
+            said(Call::read(&json!({"tx": "t", "own": true}))),
+            "`tx` names the transaction, and with it the target and the actor: give no `resource`, `own` or `as` beside it"
+        );
+        assert_eq!(
+            said(Call::read(&json!({"tx": 1}))),
+            "`tx` must be the id of a transaction, as a string"
+        );
+        assert_eq!(
+            said(Call::read(&json!({"own": true, "values": 1}))),
+            "`values` must be \"text\", or not given"
+        );
+        assert_eq!(
+            said(Call::read(&json!({"own": true}))),
+            "`sql` must be one statement, as a string"
+        );
+        assert_eq!(
+            said(Call::read(&json!({"own": true, "sql": "a\u{0}"}))),
+            "`sql` must not hold a NUL character"
+        );
+        assert_eq!(
+            said(Call::read(
+                &json!({"own": true, "sql": "a", "params": [[]]})
+            )),
+            "each of `params` must be null, a string, a number or a boolean"
+        );
+        assert_eq!(
+            said(Call::read(&json!({"own": true, "sql": "a", "params": 1}))),
+            "`params` must be an array"
+        );
+        assert_eq!(
+            said(read_history(&json!(1))),
+            "the arguments must be an object: { own: true, as, schema, table, key, limit, before, values }"
+        );
+        assert_eq!(
+            said(read_history(&json!({}))),
+            "`own` must be exactly true: the Change history is kept only for the own database"
+        );
+        assert_eq!(
+            said(read_history(&json!({"own": true}))),
+            "`table` must be the table's name, as a string"
+        );
+        assert_eq!(
+            said(read_history(
+                &json!({"own": true, "table": "t", "schema": 1})
+            )),
+            "`schema` must be the schema's name, as a string (public when not given)"
+        );
+        let long = "a".repeat(64);
+        assert_eq!(
+            said(read_history(&json!({"own": true, "table": long}))),
+            "`schema` and `table` are names of at most 63 bytes"
+        );
+        assert_eq!(
+            said(read_history(&json!({"own": true, "table": "t", "key": 1}))),
+            "`key` must be an object naming the row by its primary key's columns, each value null, a string, a number or a boolean"
+        );
+        let limit = "`limit` must be an integer from 1 to 1000 (100 when not given)";
+        assert_eq!(
+            said(read_history(
+                &json!({"own": true, "table": "t", "limit": 0})
+            )),
+            limit
+        );
+        assert_eq!(
+            said(read_history(
+                &json!({"own": true, "table": "t", "limit": "1"})
+            )),
+            limit
+        );
+        assert_eq!(
+            said(read_history(
+                &json!({"own": true, "table": "t", "before": "x"})
+            )),
+            "`before` must be a change's id: a string of decimal digits"
+        );
+        assert_eq!(
+            said(read_history(
+                &json!({"own": true, "table": "t", "values": 1})
+            )),
+            "`values` must be \"text\", or not given"
         );
     }
 }

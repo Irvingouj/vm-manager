@@ -83,7 +83,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 use tokio_postgres::{Client, Row};
 
-use crate::credentials::Vault;
+use crate::credentials::{NotServed, Vault};
 use crate::executor;
 use crate::log;
 use crate::platform_db::{DbError, PlatformDatabase, column, rfc3339};
@@ -501,7 +501,7 @@ impl Resources {
                         // did not reach in time: not served until a later
                         // start seals it (blackbox/CONTRACT.md, "Resources
                         // and Grants in full: At start").
-                        unserved("not-sealed")
+                        unserved(NotServed::NotSealed)
                     }
                     Some(vault) => match sealed::open(&stored, vault, id, &name) {
                         Some(connection) => {
@@ -514,9 +514,9 @@ impl Resources {
                                 connection: kept,
                             }))
                         }
-                        None => unserved("does-not-open"),
+                        None => unserved(NotServed::DoesNotOpen),
                     },
-                    None => unserved("no-secret-key"),
+                    None => unserved(NotServed::NoSecretKey),
                 };
                 (ResourceKind::Postgres, reach)
             }

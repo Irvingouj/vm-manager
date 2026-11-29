@@ -54,8 +54,8 @@ use tokio::sync::{mpsc, oneshot};
 use super::Guard as CallGuard;
 use super::transaction::ended_why;
 use super::{
-    APPLICATION_DISABLED, Decision, Dispatched, On, PlatformGateway, Refusal, Target, actor_name,
-    error_to_wire, malformed, ok_to_wire, read_actor,
+    APPLICATION_DISABLED, Decision, Dispatched, Malformed, On, PlatformGateway, Refusal, Target,
+    actor_name, error_to_wire, malformed, ok_to_wire, read_actor,
 };
 use crate::calendar::rfc3339;
 use crate::log;
@@ -180,20 +180,42 @@ const BODY_KINDS: &str = "`body` must be a ReadableStream, a string, an ArrayBuf
 const LOCKED: &str = "`body` is a ReadableStream that is locked: a put takes the stream itself, not a stream another reader holds";
 const ALREADY_READ: &str = "`body` is a ReadableStream that has already been read: a put takes a stream nobody has read from";
 
+/// A storage operation refused before anything was touched: the word of
+/// its Operation log entry's `error`, and the answer given to Application
+/// code. A normal outcome, not an error: it is matched where `check` is
+/// called, never passed up.
+#[derive(Debug)]
+struct NotChecked {
+    error: &'static str,
+    answer: Value,
+}
+
+impl NotChecked {
+    fn new(error: &'static str, answer: Value) -> Self {
+        Self { error, answer }
+    }
+}
+
 /// Reads the arguments of `op`, strictly; those it does not have are
 /// ignored.
-fn read_args(op: Op, args: Value, cursors: &Sealer) -> Result<ReadArgs, &'static str> {
+fn read_args(op: Op, args: Value, cursors: &Sealer) -> Result<ReadArgs, Malformed> {
     let Value::Object(mut args) = args else {
-        return Err(
+        return Err(Malformed(
             "the arguments must be an object: { resource, as, key, body, content_type } or, for storage.list, { resource, as, prefix, delimiter, limit, cursor }",
-        );
+        ));
     };
     let resource = match args.remove("resource") {
         Some(Value::String(resource)) => resource,
-        _ => return Err("`resource` must be the name of a Storage Resource, as a string"),
+        _ => {
+            return Err(Malformed(
+                "`resource` must be the name of a Storage Resource, as a string",
+            ));
+        }
     };
     if args.contains_key("own") {
-        return Err("`own` is not taken here: Storage is a Resource, named by `resource`");
+        return Err(Malformed(
+            "`own` is not taken here: Storage is a Resource, named by `resource`",
+        ));
     }
     let actor = read_actor(&args)?;
     let asked = match op {
@@ -201,7 +223,11 @@ fn read_args(op: Op, args: Value, cursors: &Sealer) -> Result<ReadArgs, &'static
         Op::Put => {
             let key = key_of(&mut args)?;
             let body = match args.remove("body") {
-                None => return Err("`body` must be given, or `null` for an empty file"),
+                None => {
+                    return Err(Malformed(
+                        "`body` must be given, or `null` for an empty file",
+                    ));
+                }
                 Some(Value::Null) => PutBody::Empty,
                 Some(Value::String(text)) => PutBody::Text(text),
                 Some(Value::Object(mut marker)) => {
@@ -212,45 +238,45 @@ fn read_args(op: Op, args: Value, cursors: &Sealer) -> Result<ReadArgs, &'static
                     match (marker.remove("$native"), marker.remove("$pumped")) {
                         (Some(Value::Number(id)), None) => match id.as_u64() {
                             Some(id) => PutBody::Native(id),
-                            None => return Err(BODY_KINDS),
+                            None => return Err(Malformed(BODY_KINDS)),
                         },
                         (None, Some(Value::Number(id))) => match id.as_u64() {
                             Some(id) => PutBody::Pumped {
                                 id,
                                 length: marker.remove("$length").and_then(|n| n.as_u64()),
                             },
-                            None => return Err(BODY_KINDS),
+                            None => return Err(Malformed(BODY_KINDS)),
                         },
                         _ => {
                             if marker.remove("$locked") == Some(Value::Bool(true))
                                 && marker.is_empty()
                             {
-                                return Err(LOCKED);
+                                return Err(Malformed(LOCKED));
                             }
                             if marker.remove("$closed") == Some(Value::Bool(true))
                                 && marker.is_empty()
                             {
-                                return Err(ALREADY_READ);
+                                return Err(Malformed(ALREADY_READ));
                             }
                             if marker.remove("$busy") == Some(Value::Bool(true))
                                 && marker.is_empty()
                             {
                                 PutBody::Busy
                             } else {
-                                return Err(BODY_KINDS);
+                                return Err(Malformed(BODY_KINDS));
                             }
                         }
                     }
                 }
-                Some(_) => return Err(BODY_KINDS),
+                Some(_) => return Err(Malformed(BODY_KINDS)),
             };
             let content_type = match args.remove("content_type") {
                 None => None,
                 Some(Value::String(given)) if is_content_type(&given) => Some(given),
                 Some(_) => {
-                    return Err(
+                    return Err(Malformed(
                         "`content_type` must be 1 to 255 bytes of printable ASCII holding a /, or not given",
-                    );
+                    ));
                 }
             };
             Asked::Put {
@@ -263,31 +289,31 @@ fn read_args(op: Op, args: Value, cursors: &Sealer) -> Result<ReadArgs, &'static
             let prefix = match args.remove("prefix") {
                 None => String::new(),
                 Some(Value::String(prefix)) => prefix,
-                Some(_) => return Err("`prefix` must be a string, or not given"),
+                Some(_) => return Err(Malformed("`prefix` must be a string, or not given")),
             };
             let delimiter = match args.get("delimiter") {
                 None => false,
                 Some(Value::String(d)) if d == "/" => true,
-                Some(_) => return Err("`delimiter` must be \"/\", or not given"),
+                Some(_) => return Err(Malformed("`delimiter` must be \"/\", or not given")),
             };
             let limit = match args.get("limit") {
                 None => DEFAULT_PAGE,
                 Some(Value::Number(n)) => match n.as_u64().and_then(|n| usize::try_from(n).ok()) {
                     Some(limit) if (1..=PAGE).contains(&limit) => limit,
-                    _ => return Err(LIMIT),
+                    _ => return Err(Malformed(LIMIT)),
                 },
-                Some(_) => return Err(LIMIT),
+                Some(_) => return Err(Malformed(LIMIT)),
             };
             let after = match args.get("cursor") {
                 None => None,
                 Some(Value::String(cursor)) => Some(
                     cursors
                         .open(&resource, &prefix, delimiter, cursor)
-                        .ok_or(
+                        .ok_or(Malformed(
                             "`cursor` must be a cursor a list of this Resource with this prefix and delimiter answered",
-                        )?,
+                        ))?,
                 ),
-                Some(_) => return Err("`cursor` must be a cursor a list answered, as a string"),
+                Some(_) => return Err(Malformed("`cursor` must be a cursor a list answered, as a string")),
             };
             Asked::List {
                 prefix,
@@ -304,10 +330,10 @@ fn read_args(op: Op, args: Value, cursors: &Sealer) -> Result<ReadArgs, &'static
     })
 }
 
-fn key_of(args: &mut Map<String, Value>) -> Result<String, &'static str> {
+fn key_of(args: &mut Map<String, Value>) -> Result<String, Malformed> {
     match args.remove("key") {
         Some(Value::String(key)) => Ok(key),
-        _ => Err(KEY),
+        _ => Err(Malformed(KEY)),
     }
 }
 
@@ -346,7 +372,7 @@ impl PlatformGateway {
             Ok(read) => read,
             // With no request in flight nothing is answered but that.
             Err(_) if !active => return Decision::refused(&Refusal::no_request()),
-            Err(problem) => return malformed(problem),
+            Err(problem) => return malformed(problem.words()),
         };
         // A stream the arguments name must be one of this request's — a
         // host-fed stream, or one the glue made — and a name that is not
@@ -622,7 +648,7 @@ impl StorageWork {
         // entry is begun, with nothing touched.
         let checked = match self.check(asked) {
             Ok(checked) => checked,
-            Err((error, answer)) => return self.failed_unsent(error, answer).await,
+            Err(NotChecked { error, answer }) => return self.failed_unsent(error, answer).await,
         };
         let id = match self.log.begin(&self.entry()).await {
             Ok(id) => id,
@@ -683,9 +709,9 @@ impl StorageWork {
 
     /// The key's rules and a put's bound: `Err` is a failure before
     /// anything is touched, with its entry's `error` and its answer.
-    fn check(&mut self, asked: Asked) -> Result<Checked, (&'static str, Value)> {
+    fn check(&mut self, asked: Asked) -> Result<Checked, NotChecked> {
         let invalid = |rule: keys::Rule| {
-            (
+            NotChecked::new(
                 "invalid-key",
                 error_to_wire(json!({
                     "kind": "invalid-key",
@@ -717,7 +743,7 @@ impl StorageWork {
                     // could hand over, and one that could not make the
                     // stream it pumps into.
                     let (known, source) = match body {
-                        PutBody::Busy => return Err(("unavailable", unavailable())),
+                        PutBody::Busy => return Err(NotChecked::new("unavailable", unavailable())),
                         PutBody::Empty => (None, Source::Whole(Bytes::new())),
                         PutBody::Text(text) => {
                             let known = u64::try_from(text.len()).unwrap_or(u64::MAX);
@@ -731,7 +757,7 @@ impl StorageWork {
                             // refused to).
                             let known = self.request_body_length(id);
                             let Some(chunks) = self.taken.take() else {
-                                return Err(("unavailable", unavailable()));
+                                return Err(NotChecked::new("unavailable", unavailable()));
                             };
                             (
                                 known,
@@ -743,7 +769,7 @@ impl StorageWork {
                         }
                         PutBody::Pumped { id: _, length } => {
                             let Some(chunks) = self.taken.take() else {
-                                return Err(("unavailable", unavailable()));
+                                return Err(NotChecked::new("unavailable", unavailable()));
                             };
                             (length, Source::Stream { chunks, length })
                         }
@@ -751,7 +777,7 @@ impl StorageWork {
                     // The file bound, before a byte is read, for a body
                     // whose length is known.
                     if known.is_some_and(|known| known > FILE_BYTES) {
-                        return Err(("bytes", limit("bytes")));
+                        return Err(NotChecked::new("bytes", limit("bytes")));
                     }
                     Ok(Checked::Put(PutWork {
                         key,
@@ -1221,5 +1247,93 @@ fn failed(failure: Failure) -> (&'static str, Value) {
             })),
         ),
         Failure::Unavailable | Failure::Stopped => ("unavailable", unavailable()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::{Op, Sealer, read_args};
+
+    fn said(op: Op, args: Value) -> String {
+        let sealer = Sealer::new(&[0; 32]);
+        read_args(op, args, &sealer)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default()
+    }
+
+    /// The sentences are the literals of the HEAD reader
+    /// (they returned a fixed sentence as the error), one input for each.
+    #[test]
+    fn the_reader_of_storage_arguments_says_what_it_said() {
+        let r = json!("r");
+        assert_eq!(
+            said(Op::Get, json!(1)),
+            "the arguments must be an object: { resource, as, key, body, content_type } or, for storage.list, { resource, as, prefix, delimiter, limit, cursor }"
+        );
+        assert_eq!(
+            said(Op::Get, json!({})),
+            "`resource` must be the name of a Storage Resource, as a string"
+        );
+        assert_eq!(
+            said(Op::Get, json!({"resource": r, "own": true})),
+            "`own` is not taken here: Storage is a Resource, named by `resource`"
+        );
+        assert_eq!(
+            said(Op::Get, json!({"resource": r})),
+            "`key` must be the file's key, as a string"
+        );
+        assert_eq!(
+            said(Op::Put, json!({"resource": r, "key": "k"})),
+            "`body` must be given, or `null` for an empty file"
+        );
+        let kinds = "`body` must be a ReadableStream, a string, an ArrayBuffer, an ArrayBufferView, or null (an empty file)";
+        assert_eq!(
+            said(Op::Put, json!({"resource": r, "key": "k", "body": 1})),
+            kinds
+        );
+        assert_eq!(
+            said(
+                Op::Put,
+                json!({"resource": r, "key": "k", "body": {"$locked": true}})
+            ),
+            "`body` is a ReadableStream that is locked: a put takes the stream itself, not a stream another reader holds"
+        );
+        assert_eq!(
+            said(
+                Op::Put,
+                json!({"resource": r, "key": "k", "body": {"$closed": true}})
+            ),
+            "`body` is a ReadableStream that has already been read: a put takes a stream nobody has read from"
+        );
+        assert_eq!(
+            said(
+                Op::Put,
+                json!({"resource": r, "key": "k", "body": null, "content_type": 1})
+            ),
+            "`content_type` must be 1 to 255 bytes of printable ASCII holding a /, or not given"
+        );
+        assert_eq!(
+            said(Op::List, json!({"resource": r, "prefix": 1})),
+            "`prefix` must be a string, or not given"
+        );
+        assert_eq!(
+            said(Op::List, json!({"resource": r, "delimiter": "x"})),
+            "`delimiter` must be \"/\", or not given"
+        );
+        assert_eq!(
+            said(Op::List, json!({"resource": r, "limit": 0})),
+            "`limit` must be an integer from 1 to 1000 (100 when not given)"
+        );
+        assert_eq!(
+            said(Op::List, json!({"resource": r, "cursor": 1})),
+            "`cursor` must be a cursor a list answered, as a string"
+        );
+        assert_eq!(
+            said(Op::List, json!({"resource": r, "cursor": "nope"})),
+            "`cursor` must be a cursor a list of this Resource with this prefix and delimiter answered"
+        );
     }
 }
