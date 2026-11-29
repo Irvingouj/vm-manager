@@ -1,0 +1,741 @@
+use hyper::{Method, StatusCode};
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use super::applications::{DisabledView, EntryView};
+use super::query::{LogQuery, admin_list_query, query_parameters, resource_list_query};
+use super::resources::grants_unknown;
+use super::{ADMIN_READ_TIME, Api, MAX_GRANTS_LISTED, no_resource, readings_busy, took_too_long};
+use crate::answer::Answer;
+use crate::log;
+use crate::platform_db::DbError;
+use crate::registry::AdminApplication;
+use crate::resources::{self, ResourceKind};
+
+/// The most Grants a Resource's administrator view shows.
+const MAX_GRANTS_SHOWN: usize = 200;
+
+/// The most one page of `GET /v1/admin/resources` may hold.
+const MAX_ADMIN_LIST_BYTES: usize = 4 * 1024 * 1024;
+
+const ADMIN_RESOURCES_FORM: &str = "?limit=<1 to 100>&after=<a Resource's name>";
+
+#[derive(Serialize)]
+pub(crate) struct AdminResourcesView {
+    pub(crate) resources: Vec<AdminResourceView>,
+    pub(crate) next: Option<String>,
+}
+
+/// One Resource's page: what `GET /v1/admin/resources/<name>` answers of
+/// it, and every Grant `GET /v1/resources/<name>/grants` answers (up to
+/// 1,000), for the Dashboard's page of it.
+pub(crate) struct AdminResourcePage {
+    pub name: String,
+    pub kind: &'static str,
+    pub description: String,
+    pub owner: String,
+    pub contact: String,
+    pub created_by: String,
+    pub created_at: String,
+    pub usable: bool,
+    pub problem: Option<&'static str>,
+    pub logins: Option<resources::Logins>,
+    pub location: Option<AdminLocation>,
+    pub grants: Vec<resources::GrantEntry>,
+    pub grants_more: usize,
+}
+
+impl AdminResourcePage {
+    /// What `GET /v1/admin/resources/<name>` answers of it: the first 200
+    /// Grants, and how many more.
+    fn view(&self) -> AdminResourceView {
+        let shown = self.grants.len().min(MAX_GRANTS_SHOWN);
+        let entries = self.grants.get(..shown).unwrap_or(self.grants.as_slice());
+        AdminResourceView {
+            name: self.name.clone(),
+            kind: self.kind,
+            description: self.description.clone(),
+            owner: self.owner.clone(),
+            contact: self.contact.clone(),
+            created_by: self.created_by.clone(),
+            created_at: self.created_at.clone(),
+            usable: self.usable,
+            problem: self.problem,
+            logins: self.logins,
+            location: self.location.as_ref().map(|location| AdminLocation {
+                backend: location.backend,
+                directory: location.directory.clone(),
+            }),
+            grants: entries
+                .iter()
+                .map(|entry| AdminGrant {
+                    group: entry.group.clone(),
+                    access: resources::level_name(entry.level),
+                    granted_by: entry.granted_by.as_deref().map(str::to_owned),
+                    granted_at: entry.granted_at.as_deref().map(str::to_owned),
+                })
+                .collect(),
+            grants_more: self.grants_more + (self.grants.len() - shown),
+        }
+    }
+}
+
+/// Why a Resource's page or the list of them answered nothing.
+pub(crate) enum AdminResourceRead {
+    Found(Box<AdminResourcePage>),
+    NoSuchResource,
+    /// The Grants on this Resource cannot be told now.
+    Unknown(String),
+    Failed(DbError),
+}
+
+#[derive(Serialize)]
+pub(crate) struct AdminResourceView {
+    pub(crate) name: String,
+    pub(crate) kind: &'static str,
+    pub(crate) description: String,
+    pub(crate) owner: String,
+    pub(crate) contact: String,
+    pub(crate) created_by: String,
+    pub(crate) created_at: String,
+    pub(crate) usable: bool,
+    pub(crate) problem: Option<&'static str>,
+    pub(crate) logins: Option<resources::Logins>,
+    pub(crate) location: Option<AdminLocation>,
+    pub(crate) grants: Vec<AdminGrant>,
+    pub(crate) grants_more: usize,
+}
+
+#[derive(Serialize)]
+pub(crate) struct AdminLocation {
+    pub(crate) backend: &'static str,
+    pub(crate) directory: String,
+}
+
+#[derive(Serialize)]
+pub(crate) struct AdminGrant {
+    pub(crate) group: String,
+    pub(crate) access: &'static str,
+    pub(crate) granted_by: Option<String>,
+    pub(crate) granted_at: Option<String>,
+}
+
+/// A Storage Resource's problem as "Storage: When the directory cannot be
+/// used" names it in an administrator's answer.
+fn directory_problem_word(problem: &'static str) -> &'static str {
+    match problem {
+        "missing" => "directory-missing",
+        "link" => "directory-link",
+        "outside-storage-root" => "outside-storage-root",
+        "not-a-directory" => "not-a-directory",
+        "not-marked" | "marked-for-another" => "directory-in-use",
+        _ => "directory-unusable",
+    }
+}
+
+/// The largest answer of `GET /v1/operation-log`: 4 MiB.
+const MAX_LOG_ANSWER_BYTES: usize = 4 * 1024 * 1024;
+
+/// The most Resources of an Application's Declared access the list of
+/// every Application shows.
+const MAX_DECLARED_LISTED: usize = 200;
+
+/// The most Applications to a page of the list of every Application.
+pub(crate) const MAX_ADMIN_PAGE: u8 = 100;
+
+/// One Grant in `GET /v1/admin/grants`.
+#[derive(Serialize)]
+struct GroupGrantView {
+    resource: String,
+    kind: &'static str,
+    access: &'static str,
+    granted_by: Option<String>,
+    granted_at: Option<String>,
+}
+
+#[derive(Serialize)]
+struct GroupGrantsView<'a> {
+    group: &'a str,
+    grants: Vec<GroupGrantView>,
+}
+
+#[derive(Serialize)]
+struct EntriesView {
+    entries: Vec<Value>,
+    /// The `id` of the first entry answered when an older one matches.
+    earlier: Option<i64>,
+}
+
+/// One Application of Platform administrators' list of every Application.
+#[derive(Serialize)]
+struct AdminApplicationView<'a> {
+    name: &'a str,
+    description: Option<&'a str>,
+    address: String,
+    created_by: &'a str,
+    created_at: &'a str,
+    serving_version: Option<u64>,
+    latest_version: Option<u64>,
+    /// At most [`MAX_DECLARED_LISTED`] Resources, by name.
+    declared_access: Option<&'a Value>,
+    declared_more: usize,
+    contributors: Vec<EntryView<'a>>,
+    shared_with: SharedCountsView,
+    disabled: Option<DisabledView<'a>>,
+    usage: UsageView<'a>,
+}
+
+#[derive(Serialize)]
+struct SharedCountsView {
+    everyone: bool,
+    groups: i64,
+    people: i64,
+}
+
+#[derive(Serialize)]
+struct UsageView<'a> {
+    days: u8,
+    from: &'a str,
+    requests: i64,
+    users: i64,
+}
+
+#[derive(Serialize)]
+struct AdminApplicationsView<'a> {
+    applications: Vec<AdminApplicationView<'a>>,
+    next: Option<&'a str>,
+}
+
+/// A Declared access as stored, cut to its first [`MAX_DECLARED_LISTED`]
+/// Resources by name (byte order, as the map keeps them), and how many more
+/// it declares.
+fn cut_declared(stored: Option<Value>) -> (Option<Value>, usize) {
+    let mut more = 0;
+    let cut = stored.map(|mut stored| {
+        if let Some(Value::Object(resources)) = stored.get_mut("resources")
+            && resources.len() > MAX_DECLARED_LISTED
+        {
+            more = resources.len() - MAX_DECLARED_LISTED;
+            let kept: serde_json::Map<String, Value> = std::mem::take(resources)
+                .into_iter()
+                .take(MAX_DECLARED_LISTED)
+                .collect();
+            *resources = kept;
+        }
+        stored
+    });
+    (cut, more)
+}
+
+/// Why a reading for Platform administrators answered nothing.
+pub(crate) enum AdminRead {
+    /// [`ADMIN_READINGS`] readings run already: answered at once.
+    Busy,
+    /// It passed its [`ADMIN_READ_TIME`] in the platform database and was
+    /// ended.
+    TooLong(DbError),
+    /// The platform database could not be read.
+    Failed(DbError),
+}
+
+/// Which Applications a reading of every Application reads.
+#[derive(Clone, Copy)]
+pub(crate) enum Which<'a> {
+    /// A page: those whose name comes after this one (from the first
+    /// without it).
+    After(Option<&'a str>),
+    /// The one Application of this name.
+    Named(&'a str),
+}
+
+/// A page of every Application, as read: its Applications by name, each
+/// one's Declared access cut and how many more it declares, and whether
+/// more Applications come after them.
+pub(crate) struct EveryApplication {
+    pub rows: Vec<AdminApplication>,
+    pub declared: Vec<(Option<Value>, usize)>,
+    pub more: bool,
+}
+
+impl EveryApplication {
+    /// The API's `next`: the last Application's name when more come after
+    /// it.
+    pub fn next(&self) -> Option<&str> {
+        if self.more {
+            self.rows.last().map(|a| a.name.as_str())
+        } else {
+            None
+        }
+    }
+}
+
+impl Api {
+    /// `GET /v1/admin/resources` (blackbox/CONTRACT.md, "Resources and
+    /// Grants in full: Listing, for administrators").
+    pub(super) async fn admin_resources(&self, method: &Method, query: Option<&str>) -> Answer {
+        if *method != Method::GET {
+            return Answer::method_not_allowed(method, "GET");
+        }
+        let (after, limit) = match resource_list_query(query) {
+            Ok(query) => query,
+            Err(problem) => return Answer::malformed(&problem, ADMIN_RESOURCES_FORM),
+        };
+        match self.read_admin_resources(after.as_deref(), limit).await {
+            Ok(read) => Answer::json(StatusCode::OK, &read),
+            Err(AdminResourceRead::Unknown(name)) => grants_unknown(&name),
+            Err(AdminResourceRead::Failed(error)) => Answer::unavailable(&error),
+            Err(AdminResourceRead::NoSuchResource | AdminResourceRead::Found(_)) => {
+                Answer::unavailable(&DbError::unexpected(
+                    "a list of Resources is not one Resource",
+                ))
+            }
+        }
+    }
+
+    /// One page of every Resource, as `GET /v1/admin/resources` answers it,
+    /// from the same reading the Dashboard's list shows: Grants memory does
+    /// not know are read back first, within the request's bound.
+    pub(crate) async fn read_admin_resources(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<AdminResourcesView, AdminResourceRead> {
+        let all: Vec<_> = self
+            .resources
+            .list()
+            .into_iter()
+            .filter(|r| after.is_none_or(|after| r.name.as_str() > after))
+            .collect();
+        let deadline = tokio::time::Instant::now() + resources::READ_BACK_WAIT;
+        let mut remaining = all.into_iter().peekable();
+        let mut views: Vec<AdminResourceView> = Vec::new();
+        // The envelope's own bytes, and one comma between Resources.
+        let budget = MAX_ADMIN_LIST_BYTES.saturating_sub(256);
+        let mut used = 0usize;
+        let mut stopped_early = false;
+        while views.len() < limit {
+            let Some(resource) = remaining.next() else {
+                break;
+            };
+            match self.resources.read_back(&resource, deadline).await {
+                resources::ReadBack::Known => {}
+                resources::ReadBack::Removed => continue,
+                resources::ReadBack::Unknown => {
+                    return Err(AdminResourceRead::Unknown(resource.name.clone()));
+                }
+            }
+            let Some(view) = self.admin_resource_view(&resource) else {
+                return Err(AdminResourceRead::Unknown(resource.name.clone()));
+            };
+            // Measured once here, and dropped from the end by that size.
+            let size = serde_json::to_vec(&view).map_or(0, |body| body.len()) + 1;
+            if !views.is_empty() && used.saturating_add(size) > budget {
+                stopped_early = true;
+                break;
+            }
+            used = used.saturating_add(size);
+            views.push(view);
+        }
+        let next = if stopped_early || remaining.peek().is_some() {
+            views.last().map(|view| view.name.clone())
+        } else {
+            None
+        };
+        Ok(AdminResourcesView {
+            resources: views,
+            next,
+        })
+    }
+
+    /// `GET /v1/admin/resources/<name>`.
+    pub(super) async fn admin_resource(
+        &self,
+        method: &Method,
+        name: &str,
+    ) -> Result<Answer, DbError> {
+        if *method != Method::GET {
+            return Ok(Answer::method_not_allowed(method, "GET"));
+        }
+        Ok(match self.read_admin_resource(name).await {
+            AdminResourceRead::Found(read) => Answer::json(StatusCode::OK, &read.view()),
+            AdminResourceRead::NoSuchResource => no_resource(),
+            AdminResourceRead::Unknown(name) => grants_unknown(&name),
+            AdminResourceRead::Failed(error) => Answer::unavailable(&error),
+        })
+    }
+
+    /// One Resource as `GET /v1/admin/resources/<name>` answers it and
+    /// every Grant `GET /v1/resources/<name>/grants` answers, from the same
+    /// readings the API makes; the Dashboard's page of it.
+    pub(crate) async fn read_admin_resource(&self, name: &str) -> AdminResourceRead {
+        let resource = match self.resources.find(name).await {
+            Ok(Some(resource)) => resource,
+            Ok(None) => return AdminResourceRead::NoSuchResource,
+            Err(error) => return AdminResourceRead::Failed(error),
+        };
+        match self
+            .resources
+            .read_back(
+                &resource,
+                tokio::time::Instant::now() + resources::READ_BACK_WAIT,
+            )
+            .await
+        {
+            resources::ReadBack::Known => {}
+            resources::ReadBack::Removed => return AdminResourceRead::NoSuchResource,
+            resources::ReadBack::Unknown => {
+                return AdminResourceRead::Unknown(resource.name.clone());
+            }
+        }
+        // One reading of the Grants: the page shows the 1,000, and the
+        // API's view it (when the API asks) takes the first 200 of them.
+        let Some((grants, grants_more)) = resource.grants_page(MAX_GRANTS_LISTED) else {
+            return AdminResourceRead::Unknown(resource.name.clone());
+        };
+        let (usable, problem) = match resource.kind {
+            ResourceKind::Storage => {
+                let problem = resource
+                    .storage()
+                    .and_then(|directory| directory.problem())
+                    .map(directory_problem_word);
+                (problem.is_none(), problem)
+            }
+            ResourceKind::Postgres => (resource.unserved().is_none(), resource.unserved()),
+        };
+        let location = resource.storage().map(|directory| AdminLocation {
+            backend: "directory",
+            directory: directory.path().to_string_lossy().into_owned(),
+        });
+        AdminResourceRead::Found(Box::new(AdminResourcePage {
+            name: resource.name.clone(),
+            kind: resource.kind.name(),
+            description: resource.description().to_string(),
+            owner: resource.owner().to_string(),
+            contact: resource.contact().to_string(),
+            created_by: resource.created_by.clone(),
+            created_at: resource.created_at.clone(),
+            usable,
+            problem,
+            logins: resource.logins(),
+            location,
+            grants,
+            grants_more,
+        }))
+    }
+
+    /// A Resource as a Platform administrator sees it; `None` while its
+    /// Grants are not known.
+    pub(super) fn admin_resource_view(
+        &self,
+        resource: &resources::Resource,
+    ) -> Option<AdminResourceView> {
+        let (grants, grants_more) = resource.grants_page(MAX_GRANTS_SHOWN)?;
+        Some(self.admin_resource_view_with(resource, &grants, grants_more))
+    }
+
+    /// A Resource as a Platform administrator sees it, from Grants already
+    /// read: the first 200 of `entries`, and `grants_more` beyond them.
+    fn admin_resource_view_with(
+        &self,
+        resource: &resources::Resource,
+        entries: &[resources::GrantEntry],
+        grants_more: usize,
+    ) -> AdminResourceView {
+        let (usable, problem) = match resource.kind {
+            ResourceKind::Storage => {
+                let problem = resource
+                    .storage()
+                    .and_then(|directory| directory.problem())
+                    .map(directory_problem_word);
+                (problem.is_none(), problem)
+            }
+            ResourceKind::Postgres => (resource.unserved().is_none(), resource.unserved()),
+        };
+        let location = resource.storage().map(|directory| AdminLocation {
+            backend: "directory",
+            directory: directory.path().to_string_lossy().into_owned(),
+        });
+        // Copied once per entry the view shows (at most 200): the view is
+        // owned by its answer, the page by its own.
+        let grants = entries
+            .iter()
+            .map(|entry| AdminGrant {
+                group: entry.group.clone(),
+                access: resources::level_name(entry.level),
+                granted_by: entry.granted_by.as_deref().map(str::to_owned),
+                granted_at: entry.granted_at.as_deref().map(str::to_owned),
+            })
+            .collect();
+        AdminResourceView {
+            name: resource.name.clone(),
+            kind: resource.kind.name(),
+            description: resource.description().to_string(),
+            owner: resource.owner().to_string(),
+            contact: resource.contact().to_string(),
+            created_by: resource.created_by.clone(),
+            created_at: resource.created_at.clone(),
+            usable,
+            problem,
+            logins: resource.logins(),
+            location,
+            grants,
+            grants_more,
+        }
+    }
+
+    /// `GET /v1/admin/grants?group=<group>` (blackbox/CONTRACT.md,
+    /// "Resources and Grants in full: The Grants of a Group"): every Grant
+    /// the Group holds, by Resource's name, from memory; a Resource whose
+    /// Grants are not known is read back, and `503` while it still is not.
+    pub(super) async fn admin_grants(&self, method: &Method, query: Option<&str>) -> Answer {
+        if *method != Method::GET {
+            return Answer::method_not_allowed(method, "GET");
+        }
+        let named = match query_parameters(query, &["group"]) {
+            Ok(found) => found,
+            Err(_) => {
+                return Answer::error(
+                    StatusCode::BAD_REQUEST,
+                    "malformed",
+                    "?group is given twice or is not percent-encoded: send one Group, percent-encoded",
+                );
+            }
+        };
+        let Some(group) = named.get("group") else {
+            return Answer::error(
+                StatusCode::BAD_REQUEST,
+                "malformed",
+                "?group is missing: give one Group, percent-encoded",
+            );
+        };
+        if !resources::is_group(group) {
+            return Answer::error(
+                StatusCode::BAD_REQUEST,
+                "malformed",
+                "?group is not 1 to 256 bytes of UTF-8 without a control character: give one Group",
+            );
+        }
+        let deadline = tokio::time::Instant::now() + resources::READ_BACK_WAIT;
+        let mut grants = Vec::new();
+        for resource in self.resources.list() {
+            match self.resources.read_back(&resource, deadline).await {
+                resources::ReadBack::Known => {}
+                resources::ReadBack::Removed => continue,
+                resources::ReadBack::Unknown => return grants_unknown(&resource.name),
+            }
+            let Some(entry) = resource.grant_named(group) else {
+                return grants_unknown(&resource.name);
+            };
+            if let Some(entry) = entry {
+                grants.push(GroupGrantView {
+                    resource: resource.name.clone(),
+                    kind: resource.kind.name(),
+                    access: resources::level_name(entry.level),
+                    granted_by: entry.granted_by.map(|who| who.to_string()),
+                    granted_at: entry.granted_at.map(|when| when.to_string()),
+                });
+            }
+        }
+        Answer::json(StatusCode::OK, &GroupGrantsView { group, grants })
+    }
+
+    /// `GET /v1/operation-log`, by a Platform administrator, with its
+    /// filters (blackbox/CONTRACT.md, "What Platform administrators see and
+    /// stop: Reading the Operation log").
+    pub(super) async fn operation_log(&self, method: &Method, query: Option<&str>) -> Answer {
+        if method != Method::GET {
+            return Answer::method_not_allowed(method, "GET");
+        }
+        let asked = match LogQuery::read(query) {
+            Ok(asked) => asked,
+            Err(problem) => {
+                return Answer::error(StatusCode::BAD_REQUEST, "malformed", &problem.message());
+            }
+        };
+        match self.read_operation_log(&asked).await {
+            Ok((entries, earlier)) => {
+                Answer::json(StatusCode::OK, &EntriesView { entries, earlier })
+            }
+            Err(AdminRead::Busy) => readings_busy(),
+            Err(AdminRead::TooLong(_)) => Answer::error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "the reading took too long (more than 10 seconds in the platform database) and was ended: narrow it, with since and until or another filter, and read again",
+            ),
+            Err(AdminRead::Failed(error)) => Answer::unavailable(&error),
+        }
+    }
+
+    /// One reading of the Operation log for Platform administrators, as
+    /// `GET /v1/operation-log` answers it and the Dashboard's page shows
+    /// it: one of the [`ADMIN_READINGS`] at once, within
+    /// [`ADMIN_READ_TIME`], at most 4 MiB written as the API writes it.
+    /// The entries (oldest first) and `earlier`.
+    pub(crate) async fn read_operation_log(
+        &self,
+        asked: &LogQuery,
+    ) -> Result<(Vec<Value>, Option<i64>), AdminRead> {
+        let Some(_permit) = self.reading() else {
+            return Err(AdminRead::Busy);
+        };
+        let filter = asked.filter();
+        // What the answer holds besides its entries: `{"entries":[],
+        // "earlier":<id>}`, the id at most 20 digits.
+        let envelope = 64;
+        let max_bytes = MAX_LOG_ANSWER_BYTES - envelope;
+        match self.log.filtered(&filter, max_bytes, ADMIN_READ_TIME).await {
+            Ok((entries, more)) => {
+                let earlier = if more {
+                    entries
+                        .first()
+                        .and_then(|e| e.get("id"))
+                        .and_then(Value::as_i64)
+                } else {
+                    None
+                };
+                Ok((entries, earlier))
+            }
+            Err(error) => {
+                log::record(
+                    "platform-database-failed",
+                    json!({ "error": error.to_string() }),
+                );
+                if took_too_long(&error) {
+                    Err(AdminRead::TooLong(error))
+                } else {
+                    Err(AdminRead::Failed(error))
+                }
+            }
+        }
+    }
+
+    /// One of the [`ADMIN_READINGS`] readings for Platform administrators
+    /// at once, if one is free.
+    fn reading(&self) -> Option<tokio::sync::SemaphorePermit<'_>> {
+        self.readings.try_acquire().ok()
+    }
+
+    /// `GET /v1/admin/applications`, by a Platform administrator
+    /// (blackbox/CONTRACT.md, "Every Application, on the platform's API").
+    pub(super) async fn every_application(&self, method: &Method, query: Option<&str>) -> Answer {
+        if method != Method::GET {
+            return Answer::method_not_allowed(method, "GET");
+        }
+        let (after, limit) = match admin_list_query(query) {
+            Ok(asked) => asked,
+            Err(problem) => {
+                return Answer::error(StatusCode::BAD_REQUEST, "malformed", &problem);
+            }
+        };
+        let read = match self
+            .read_every_application(Which::After(after.as_deref()), limit)
+            .await
+        {
+            Ok(read) => read,
+            Err(AdminRead::Busy) => return readings_busy(),
+            Err(AdminRead::TooLong(error) | AdminRead::Failed(error)) => {
+                return Answer::unavailable(&error);
+            }
+        };
+        let applications = read
+            .rows
+            .iter()
+            .zip(read.declared.iter())
+            .map(|(application, (declared_access, declared_more))| {
+                self.admin_view(application, declared_access.as_ref(), *declared_more)
+            })
+            .collect();
+        Answer::json(
+            StatusCode::OK,
+            &AdminApplicationsView {
+                applications,
+                next: read.next(),
+            },
+        )
+    }
+
+    /// One reading of every Application for Platform administrators, as
+    /// `GET /v1/admin/applications` answers it and the Dashboard's pages
+    /// show it (`which`: a page after a name, or the one Application of a
+    /// name): one of the [`ADMIN_READINGS`] at once, within
+    /// [`ADMIN_READ_TIME`], each Declared access cut ([`cut_declared`]).
+    pub(crate) async fn read_every_application(
+        &self,
+        which: Which<'_>,
+        limit: u8,
+    ) -> Result<EveryApplication, AdminRead> {
+        let Some(_permit) = self.reading() else {
+            return Err(AdminRead::Busy);
+        };
+        let fetched = i64::from(limit).saturating_add(1);
+        let (after, only) = match which {
+            Which::After(after) => (after, None),
+            Which::Named(name) => (None, Some(name)),
+        };
+        let mut rows = match self
+            .registry
+            .every_application(after, only, fetched, ADMIN_READ_TIME)
+            .await
+        {
+            Ok(rows) => rows,
+            Err(error) => {
+                log::record(
+                    "platform-database-failed",
+                    json!({ "error": error.to_string() }),
+                );
+                return Err(if took_too_long(&error) {
+                    AdminRead::TooLong(error)
+                } else {
+                    AdminRead::Failed(error)
+                });
+            }
+        };
+        let limit = usize::from(limit);
+        let more = rows.len() > limit;
+        rows.truncate(limit);
+        // Taken out of what was read, not copied.
+        let declared: Vec<(Option<Value>, usize)> = rows
+            .iter_mut()
+            .map(|application| cut_declared(application.declared_access.take()))
+            .collect();
+        Ok(EveryApplication {
+            rows,
+            declared,
+            more,
+        })
+    }
+
+    /// An Application of the list of every Application, its Declared
+    /// access already cut ([`cut_declared`]).
+    fn admin_view<'a>(
+        &self,
+        application: &'a AdminApplication,
+        declared_access: Option<&'a Value>,
+        declared_more: usize,
+    ) -> AdminApplicationView<'a> {
+        AdminApplicationView {
+            name: &application.name,
+            description: application.description.as_deref(),
+            address: format!("{}.{}", application.name, self.domain),
+            created_by: &application.created_by,
+            created_at: &application.created_at,
+            serving_version: application.serving_version,
+            latest_version: application.latest_version,
+            declared_access,
+            declared_more,
+            contributors: application.contributors.iter().map(EntryView::of).collect(),
+            shared_with: SharedCountsView {
+                everyone: application.everyone,
+                groups: application.groups,
+                people: application.people,
+            },
+            disabled: application.disabled.as_ref().map(DisabledView::of),
+            usage: UsageView {
+                days: 30,
+                from: &application.usage_from,
+                requests: application.requests,
+                users: application.users,
+            },
+        }
+    }
+}
