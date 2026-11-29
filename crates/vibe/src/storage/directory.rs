@@ -69,7 +69,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
-use rustix::fs::{AtFlags, CWD, Dir, FileType, Mode, OFlags, Stat, XattrFlags};
+use rustix::fs::{AtFlags, CWD, Dev, Dir, FileType, Mode, OFlags, RawMode, Stat, XattrFlags};
 use rustix::io::Errno;
 use serde_json::json;
 
@@ -105,15 +105,18 @@ pub const PUT_TRIES: usize = 4;
 /// The most bytes of a marker read.
 const MARKER_BYTES: u64 = 4096;
 
-/// The mode of a file a put writes, and of a folder it makes.
-const FILE_MODE: u32 = 0o640;
-const FOLDER_MODE: u32 = 0o750;
+/// The mode of a file a put writes, and of a folder it makes. The types of a
+/// mode and of a filesystem's number (`st_dev`) are the system's (`RawMode`,
+/// `Dev`): 32 and 64 bits on Linux, 16 and 32 on macOS, where the tool's
+/// local run uses this code.
+const FILE_MODE: RawMode = 0o640;
+const FOLDER_MODE: RawMode = 0o750;
 
 /// The directory of a Resource, opened.
 #[derive(Debug)]
 pub struct Opened {
     fd: OwnedFd,
-    dev: u64,
+    dev: Dev,
     ino: u64,
 }
 
@@ -749,7 +752,7 @@ enum Step {
 /// `name` in `dir` opened as a folder on the file system `dev`, without
 /// following a link. A link is `not-reachable` `link`, a folder on another
 /// file system `other-filesystem`.
-fn open_folder(dir: BorrowedFd<'_>, name: &str, dev: u64) -> Result<Step, Failure> {
+fn open_folder(dir: BorrowedFd<'_>, name: &str, dev: Dev) -> Result<Step, Failure> {
     match rustix::fs::openat(
         dir,
         name,
@@ -824,7 +827,7 @@ fn folders_of<'k>(
 fn open_file(
     dir: BorrowedFd<'_>,
     name: &str,
-    dev: u64,
+    dev: Dev,
 ) -> Result<Option<(OwnedFd, Stat)>, Failure> {
     match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(stat) => match FileType::from_raw_mode(stat.st_mode) {
@@ -1675,7 +1678,7 @@ impl From {
 struct Lister<'q> {
     query: &'q ListQuery,
     until: &'q Until,
-    dev: u64,
+    dev: Dev,
     page: Page,
     /// The last name passed, answered or not (a folder passed whole is
     /// `folder: true`): where the next page starts.
@@ -1938,7 +1941,7 @@ impl Lister<'_> {
 fn holds_a_file(
     dir: BorrowedFd<'_>,
     base: &str,
-    dev: u64,
+    dev: Dev,
     until: &Until,
     depth: usize,
 ) -> Result<bool, Failure> {
@@ -2054,7 +2057,7 @@ impl Refused {
 struct Claim {
     id: u64,
     segments: Vec<String>,
-    dev: u64,
+    dev: Dev,
     ino: u64,
 }
 
@@ -2189,7 +2192,7 @@ pub struct Taken {
 }
 
 impl Taken {
-    fn identity(&self) -> Option<(u64, u64)> {
+    fn identity(&self) -> Option<(Dev, u64)> {
         self.opened.as_ref().map(|o| (o.dev, o.ino))
     }
 }
@@ -2234,7 +2237,7 @@ enum Walk {
 /// marker.
 struct Walked {
     opened: Opened,
-    ancestors: Vec<(u64, u64)>,
+    ancestors: Vec<(Dev, u64)>,
     marked_above: bool,
 }
 
@@ -2573,7 +2576,7 @@ impl Root {
             Err(_) => return Err(Walk::Missing),
         };
         let mut current = root;
-        let mut ancestors: Vec<(u64, u64)> = vec![(current.dev, current.ino)];
+        let mut ancestors: Vec<(Dev, u64)> = vec![(current.dev, current.ino)];
         let mut marked_above = false;
         for (index, segment) in beneath.iter().enumerate() {
             match rustix::fs::statat(&current.fd, segment.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
@@ -2636,7 +2639,7 @@ impl Root {
 /// Resource's, held open): walking up from `other` through `..`, at most
 /// [`SEGMENTS`] levels beneath the storage root, stopping at the root
 /// (`root`) or at `/`.
-fn holds(opened: &Opened, other: &Opened, root: (u64, u64)) -> bool {
+fn holds(opened: &Opened, other: &Opened, root: (Dev, u64)) -> bool {
     let target = (opened.dev, opened.ino);
     let Ok(mut current) = rustix::fs::openat(
         &other.fd,
