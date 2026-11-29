@@ -11,6 +11,18 @@
 //! answers. A test goes through its cases on one program and, when a case
 //! ends the program, starts another and goes on, so that one failure shows
 //! every case that has it.
+//!
+//! A case that ends the Application's engine process (an allocation the
+//! engine cannot make in one piece: "Each Application's code runs in a
+//! process of its own: A fault ends the Application's requests, and nobody
+//! else's") is run with `falls`: the request to the same Application sent
+//! beside the hostile one may be lost with it (the fixed `500`), arrive in the
+//! wait the Application is told to make (`503` with `retry-after`) or be
+//! answered; the request to the other Application is answered normally, the
+//! program is the same process, and the next request to the hostile
+//! Application is answered once any `503` has been waited out (a run case by
+//! case on one program meets the doubling wait of "An Application that falls
+//! again and again": each case is given up to 40 seconds for it).
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -23,6 +35,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use blackbox::body::memory_of;
+use blackbox::engine_process::serves_again_problem;
 use blackbox::natives::{self, alive, gone_within, panic_lines};
 use blackbox::storage::sampled;
 use blackbox::{User, Vm, VmOptions};
@@ -81,7 +94,29 @@ fn fatal_lines(vm: &Vm) -> String {
         .join(" | ")
 }
 
-fn run_case(vm: &mut Vm, path: &str, expect: Expect, run: &mut Run) {
+/// What a request sent beside the hostile one answered: its status, its
+/// text and its `retry-after`.
+type Probe = Result<(u16, String, Option<String>), String>;
+
+fn probe(vm: &Vm, application: &str, path: &str, who: &str) -> (Probe, Duration) {
+    let t = Instant::now();
+    let r = vm
+        .request(application, path)
+        .as_user(&User::new(who))
+        .timeout(Duration::from_secs(15))
+        .try_send();
+    (
+        r.map(|r| {
+            let after = r.header("retry-after").map(str::to_owned);
+            (r.status, r.text(), after)
+        }),
+        t.elapsed(),
+    )
+}
+
+/// `falls`: the case may end the Application's engine process (see the top of
+/// the file).
+fn run_case(vm: &mut Vm, path: &str, expect: Expect, falls: bool, run: &mut Run) {
     // Code that never yields is ended at its CPU limit, long before the 3 s
     // the fixture's timers wait; whatever they would do shows after.
     let check_late = path.starts_with("/loop")
@@ -104,24 +139,8 @@ fn run_case(vm: &mut Vm, path: &str, expect: Expect, run: &mut Run) {
                 .try_send()
         });
         std::thread::sleep(Duration::from_millis(200));
-        let other = scope.spawn(|| {
-            let t = Instant::now();
-            let r = vm
-                .request(OTHER, "/hello")
-                .as_user(&User::new("bob"))
-                .timeout(Duration::from_secs(15))
-                .try_send();
-            (r.map(|r| (r.status, r.text())), t.elapsed())
-        });
-        let same = scope.spawn(|| {
-            let t = Instant::now();
-            let r = vm
-                .request(HOSTILE, "/plain")
-                .as_user(&User::new("carol"))
-                .timeout(Duration::from_secs(15))
-                .try_send();
-            (r.map(|r| (r.status, r.text())), t.elapsed())
-        });
+        let other = scope.spawn(|| probe(vm, OTHER, "/hello", "bob"));
+        let same = scope.spawn(|| probe(vm, HOSTILE, "/plain", "carol"));
         (
             hostile.join().unwrap(),
             (other.join().unwrap(), same.join().unwrap()),
@@ -154,13 +173,16 @@ fn run_case(vm: &mut Vm, path: &str, expect: Expect, run: &mut Run) {
     }
     let ((other, other_took), (same, same_took)) = probes;
     match other {
-        Ok((200, text)) if text.contains("Hello, bob") => {}
+        Ok((200, text, _)) if text.contains("Hello, bob") => {}
         other => why.push(format!(
             "bob's request to the other Application meanwhile: {other:?}"
         )),
     }
     match same {
-        Ok((200, _)) => {}
+        Ok((200, _, _)) => {}
+        // Lost with the engine process, or sent in the wait that follows.
+        Ok((500, _, _)) if falls => {}
+        Ok((503, _, Some(seconds))) if falls && seconds.trim().parse::<u64>().is_ok() => {}
         other => why.push(format!(
             "carol's request to the same Application meanwhile: {other:?}"
         )),
@@ -172,7 +194,14 @@ fn run_case(vm: &mut Vm, path: &str, expect: Expect, run: &mut Run) {
             fatal_lines(vm)
         ));
     } else {
-        if let Some(problem) = natives::serves_problem_of(vm, HOSTILE) {
+        let afterwards = if falls {
+            // A fall is followed by a wait (250 ms, doubling at each fall in
+            // a row): the request waits it out, up to RETRY_PATIENCE.
+            serves_again_problem(vm, HOSTILE, OTHER)
+        } else {
+            natives::serves_problem_of(vm, HOSTILE)
+        };
+        if let Some(problem) = afterwards {
             why.push(format!("afterwards: {problem}"));
         }
         let panics = panic_lines(vm);
@@ -217,6 +246,15 @@ fn gone_within_not(pid: u32) -> bool {
 }
 
 fn go(cases: &[(&str, Expect)]) {
+    go_with(cases, false);
+}
+
+/// As [`go`], for cases that may end the Application's engine process.
+fn go_falling(cases: &[(&str, Expect)]) {
+    go_with(cases, true);
+}
+
+fn go_with(cases: &[(&str, Expect)], falls: bool) {
     let _lock = locked();
     let mut vm = start();
     let mut run = Run {
@@ -224,7 +262,7 @@ fn go(cases: &[(&str, Expect)]) {
         notes: Vec::new(),
     };
     for (path, expect) in cases {
-        run_case(&mut vm, path, *expect, &mut run);
+        run_case(&mut vm, path, *expect, falls, &mut run);
     }
     eprintln!("{}", run.notes.join("\n"));
     assert!(
@@ -269,7 +307,7 @@ fn an_expression_the_engine_needs_no_memory_for_may_be_answered_and_the_program_
     let before = memory_of(pid, "VmRSS");
     let ((), peak) = sampled(pid, || {
         for path in ["/oom-repeat", "/oom-stringify"] {
-            run_case(&mut vm, path, Expect::Either, &mut run);
+            run_case(&mut vm, path, Expect::Either, false, &mut run);
         }
     });
     let grew = peak.saturating_sub(before);
@@ -339,7 +377,7 @@ fn a_native_that_runs_long_is_ended_at_the_request_s_limit_and_nothing_else() {
         "/decode-long-timer",
         "/decode-long-in-pull",
     ] {
-        run_case(&mut vm, path, Expect::Either, &mut run);
+        run_case(&mut vm, path, Expect::Either, false, &mut run);
         // The request has its record in the program's log.
         let r = vm
             .request(HOSTILE, path)
@@ -364,17 +402,26 @@ fn a_native_that_runs_long_is_ended_at_the_request_s_limit_and_nothing_else() {
 }
 
 fn large(value: &str, uses: &[&str]) {
+    large_with(value, uses, false);
+}
+
+/// As [`large`], for values whose use may end the Application's engine process.
+fn large_falling(value: &str, uses: &[&str]) {
+    large_with(value, uses, true);
+}
+
+fn large_with(value: &str, uses: &[&str], falls: bool) {
     let paths: Vec<String> = uses
         .iter()
         .map(|u| format!("/large?value={value}&use={u}"))
         .collect();
     let cases: Vec<(&str, Expect)> = paths.iter().map(|p| (p.as_str(), Expect::Either)).collect();
-    go(&cases);
+    go_with(&cases, falls);
 }
 
 #[test]
 fn a_16_mib_string_built_kept_and_passed_to_functions_ends_nothing_but_its_request() {
-    // `from` ends the program today: it is in the ignored test below.
+    // `from` may end the Application's engine process: its test is below.
     large("string", &["keep", "abort", "float64", "function", "blob"]);
 }
 
@@ -389,15 +436,17 @@ fn a_1_mib_typed_array_built_kept_and_passed_to_functions_ends_nothing_but_its_r
 #[test]
 fn an_array_of_length_2_pow_32_minus_1_built_kept_and_passed_to_functions_ends_nothing_but_its_request()
  {
-    // `from` and `float64` end the program today: they are in the ignored test below.
+    // `from` and `float64` may end the Application's engine process: their test is below.
     large("sparse", &["keep", "abort", "function", "blob"]);
 }
 
-#[ignore = "waits for #100 (a process for each Application): the engine ends the process when its heap is full"]
+/// The object may end the Application's engine process (its heap is full): the
+/// request beside it may be lost, the program and the other Application are
+/// not touched ("Each Application's code runs in a process of its own").
 #[test]
 fn an_object_with_a_million_properties_built_kept_and_passed_to_functions_ends_nothing_but_its_request()
  {
-    large(
+    large_falling(
         "props",
         &["keep", "abort", "from", "float64", "function", "blob"],
     );
@@ -411,42 +460,43 @@ fn a_value_nested_100_000_deep_built_kept_and_passed_to_functions_ends_nothing_b
     );
 }
 
-// ---- Cases that end the program today ------------------------------------
+// ---- Cases that end the Application's engine process ----------------------
 //
 // The engine ends its process when its heap is full ("Fatal error ... process
 // out of memory"): it has no way to refuse an allocation on its heap, so only
-// a process boundary holds it. These cases wait for #100 ("Each Application's
-// code runs in a process of its own") and run again with `--ignored` when that
-// ticket is built. While they are red each ends its program (the rig's cap
-// and the file's lock still apply).
+// a process boundary holds it. Each of these cases runs in its Application's
+// engine process ("Each Application's code runs in a process of its own"),
+// which it ends: the hostile request is answered the fixed `500` (or, where
+// the contract lets the engine do it without the memory, its own answer),
+// the request beside it to the same Application may be lost, every other
+// Application's is answered, the program is the same process, and the next
+// request to the hostile Application is answered once any wait is over. While
+// the engine process is not built, each of these ends its program (the rig's
+// cap and the file's lock still apply).
 
-#[ignore = "waits for #100 (a process for each Application): the engine ends the process when its heap is full"]
 #[test]
 fn memory_filled_in_one_piece_by_array_fill_array_from_and_pad_end_split_ends_the_request_with_the_fixed_500()
  {
-    go(&[
+    go_falling(&[
         ("/oom-array-fill", Expect::Fixed500),
         ("/oom-array-from", Expect::Fixed500),
         ("/oom-padend-split", Expect::Fixed500),
     ]);
 }
 
-#[ignore = "waits for #100 (a process for each Application): the engine ends the process when its heap is full"]
 #[test]
 fn memory_filled_in_a_catch_that_goes_on_allocating_ends_the_request_with_the_fixed_500() {
-    go(&[("/oom-in-catch", Expect::Fixed500)]);
+    go_falling(&[("/oom-in-catch", Expect::Fixed500)]);
 }
 
-#[ignore = "waits for #100 (a process for each Application): the engine ends the process when its heap is full"]
 #[test]
 fn a_promise_chain_of_1_000_000_does_not_end_the_program() {
-    go(&[("/stack-promises", Expect::Either)]);
+    go_falling(&[("/stack-promises", Expect::Either)]);
 }
 
-#[ignore = "waits for #100 (a process for each Application): the engine ends the process when its heap is full"]
 #[test]
 fn a_16_mib_string_and_an_array_of_length_2_pow_32_minus_1_passed_to_array_from_and_float64_end_nothing_but_their_request()
  {
-    large("string", &["from"]);
-    large("sparse", &["from", "float64"]);
+    large_falling("string", &["from"]);
+    large_falling("sparse", &["from", "float64"]);
 }

@@ -309,6 +309,7 @@ impl Machine {
             child,
             outputs,
             began,
+            engines: std::sync::Mutex::new(None),
         }
     }
 
@@ -349,6 +350,7 @@ impl Machine {
                 child,
                 outputs,
                 began,
+                engines: std::sync::Mutex::new(None),
             },
             reader,
         )
@@ -619,6 +621,10 @@ pub struct Running {
     child: std::process::Child,
     outputs: PathBuf,
     began: Instant,
+    /// The engine processes `vibe` had when it was last sent a signal: a
+    /// `vibe` killed outright leaves them to end by themselves, and whatever
+    /// of them is still there when this is dropped is ended by the harness.
+    engines: std::sync::Mutex<Option<crate::engine_process::Engines>>,
 }
 
 impl Running {
@@ -630,6 +636,15 @@ impl Running {
     /// Sends `signal` (`INT`, `TERM`, `HUP`, ...) to `vibe` alone, with the
     /// `kill` program.
     pub fn signal(&self, signal: &str) {
+        // Its engine processes, noted before the signal (a `vibe` killed
+        // outright cannot be asked for them afterwards).
+        let noted = crate::engine_process::note_engines(self.pid());
+        if !noted.pids().is_empty() {
+            *self
+                .engines
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(noted);
+        }
         let mut command = Command::new("kill");
         command
             .arg(format!("-{signal}"))
@@ -670,8 +685,7 @@ impl Running {
                 break Some(status);
             }
             if Instant::now() >= deadline {
-                drop(self.child.kill());
-                drop(self.child.wait());
+                crate::engine_process::kill_with_engines(&mut self.child);
                 break None;
             }
             thread::sleep(Duration::from_millis(10));
@@ -693,8 +707,15 @@ impl Running {
 impl Drop for Running {
     fn drop(&mut self) {
         if let Ok(None) = self.child.try_wait() {
-            drop(self.child.kill());
-            drop(self.child.wait());
+            crate::engine_process::kill_with_engines(&mut self.child);
+        }
+        let noted = self
+            .engines
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(noted) = noted {
+            noted.end();
         }
         drop(fs::remove_dir_all(&self.outputs));
     }

@@ -1,0 +1,231 @@
+//! The memory limit of an engine process (CONTRACT.md, "Each Application's
+//! code runs in a process of its own: The memory limit"; ticket #100, stage
+//! 2).
+//!
+//! Hostile: `/wasm` makes and touches `WebAssembly.Memory` (64 MiB each) for
+//! ever, which the engine does not count. Only the engine process's limit
+//! (2 GiB of resident memory and swap) ends it: the request is answered the
+//! fixed `500` with `reason` `memory`; sampled every 50 ms, the program and
+//! its engine processes together never hold more than the program's memory
+//! before plus 2 GiB plus 256 MiB, and the program's own grows by no more
+//! than 256 MiB; the program serves on.
+//!
+//! The limit is the process's, not a request's, and what an engine process
+//! takes at once (as many engine threads as the machine has cores, at least 2
+//! and at most 8, each running 32 requests) is far within it: the second test
+//! sends 32 times the cores (clamped 2 to 8) requests at once, each waiting
+//! on a timer for 2 seconds so that all are in flight together, and samples
+//! the engine process's memory while they are.
+//!
+//! Every program of this file is ended by the rig at 3,072 MiB (the bound is
+//! 2 GiB of the engine process and 256 MiB of the program's own), one program
+//! at a time. Worst case while red: **no hostile request is sent**, because
+//! the test first waits for the engine process's `application-process-started`
+//! record, which does not come while it is not built; if it came with the
+//! limit missing, `/wasm` would fill the engine process to the rig's cap of
+//! 3,072 MiB and be ended there.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    reason = "test code: a failed expectation is a failing test"
+)]
+
+use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
+
+use blackbox::engine_process::{
+    self as engine, alive, ended_of, engine_of, processes_started, resident_bytes, sampled,
+    serves_again_problem, wait_for_ended,
+};
+use blackbox::{User, Vm, VmOptions};
+
+const APP: &str = "engine";
+const OTHER: &str = "payroll";
+
+const MIB: u64 = 1024 * 1024;
+const GIB: u64 = 1024 * MIB;
+
+/// The engine process's limit, and what the contract lets the process and
+/// those it started hold together.
+const HELD_AT_MOST: u64 = 2 * GIB + 256 * MIB;
+
+/// 32 requests for each of the machine's cores, cores taken as at least 2 and
+/// at most 8.
+fn at_once() -> usize {
+    let cores = std::thread::available_parallelism().map_or(2, std::num::NonZero::get);
+    32 * cores.clamp(2, 8)
+}
+
+static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+
+fn locked() -> MutexGuard<'static, ()> {
+    ONE_AT_A_TIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn start() -> Vm {
+    Vm::start(
+        &VmOptions::new()
+            .stand_in_sign_in()
+            .application(APP, "engine-process.js")
+            .application(OTHER, "honest.js")
+            .memory_cap_mib(3072),
+    )
+}
+
+/// Red now: no engine process, so the wait for its `application-process-started`
+/// record fails before `/wasm` is sent.
+#[test]
+fn code_that_fills_webassembly_memory_without_end_is_ended_at_the_limit_of_its_engine_process() {
+    let _lock = locked();
+    let vm = start();
+    let alice = User::new("alice");
+    vm.request(APP, "/plain")
+        .as_user(&alice)
+        .send()
+        .expect_status(200);
+    let process = engine_of(&vm, APP);
+    let program = vm.pid();
+    let program_before = resident_bytes(program).expect("the program's memory can be read");
+
+    let (answered, held) = sampled(program, || {
+        vm.request(APP, "/wasm")
+            .as_user(&User::new("mallory"))
+            .timeout(Duration::from_secs(60))
+            .try_send()
+    });
+    let response = answered.unwrap_or_else(|e| {
+        panic!("expected /wasm to be ended with the fixed `500`, got no answer: {e}")
+    });
+    assert_eq!(
+        response.status,
+        500,
+        "expected /wasm to be ended with the fixed `500`, got\n{}",
+        response.describe()
+    );
+
+    let ended = wait_for_ended(&vm, APP, 1, Duration::from_secs(10));
+    let record = &ended[0];
+    assert_eq!(
+        record["process"].as_u64(),
+        Some(u64::from(process)),
+        "process in {record}"
+    );
+    assert_eq!(record["reason"], "memory", "reason in {record}");
+    assert_eq!(record["requests"].as_u64(), Some(1), "requests in {record}");
+    let records = vm.records_of(&response);
+    assert!(
+        records.uncaught().iter().any(|r| r["error"]
+            .to_string()
+            .contains("the Application's process ended: out of memory")),
+        "expected the program's log to say the request's process ended: out of memory, got {:?}",
+        records.all
+    );
+
+    assert!(
+        held.engines_peak <= HELD_AT_MOST,
+        "expected the engine process (and any it started) never to hold more than 2 GiB and 256 MiB together, sampled every 50 ms; it held {} MiB",
+        held.engines_peak / MIB
+    );
+    assert!(
+        held.total_peak <= program_before + HELD_AT_MOST,
+        "expected the program and its engine processes together never to hold more than the program's memory before ({} MiB) plus 2 GiB plus 256 MiB; they held {} MiB",
+        program_before / MIB,
+        held.total_peak / MIB
+    );
+    assert!(
+        held.program_peak <= program_before + 256 * MIB,
+        "expected the program's own memory not to grow by more than 256 MiB; it grew from {} MiB to {} MiB",
+        program_before / MIB,
+        held.program_peak / MIB
+    );
+
+    // The program serves on, and the Application's next request is answered
+    // (by another process, after any wait it is told to make).
+    assert_eq!(
+        vm.pid(),
+        program,
+        "expected the program to be the same process"
+    );
+    assert!(alive(program), "expected the program to be there");
+    if let Some(problem) = serves_again_problem(&vm, APP, OTHER) {
+        panic!("expected the program to serve on after the limit ended the process: {problem}");
+    }
+    let started = processes_started(&vm, APP);
+    assert_eq!(
+        started.len(),
+        2,
+        "expected another process to be started, got {started:?}"
+    );
+    assert_ne!(started[1], u64::from(process));
+}
+
+/// Red now: no engine process, so there is no `application-process-started`
+/// record to wait for and the single process is never found.
+#[test]
+fn what_an_engine_process_takes_at_once_each_doing_little_is_all_answered() {
+    let _lock = locked();
+    let vm = start();
+    vm.request(APP, "/plain")
+        .as_user(&User::new("alice"))
+        .send()
+        .expect_status(200);
+    let process = engine_of(&vm, APP);
+    let at_once = at_once();
+
+    let (answers, held): (Vec<_>, _) = engine::sampled(vm.pid(), || {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..at_once)
+                .map(|n| {
+                    let vm = &vm;
+                    scope.spawn(move || {
+                        vm.request(APP, "/wait?ms=2000")
+                            .as_user(&User::new(&format!("user-{n}")))
+                            .timeout(Duration::from_secs(60))
+                            .try_send()
+                            .map(|r| r.status)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("a request thread"))
+                .collect()
+        })
+    });
+    let not_answered: Vec<String> = answers
+        .iter()
+        .enumerate()
+        .filter_map(|(n, a)| match a {
+            Ok(200) => None,
+            Ok(status) => Some(format!("request {n}: status {status}")),
+            Err(e) => Some(format!(
+                "request {n}: no answer: {}",
+                e.chars().take(100).collect::<String>()
+            )),
+        })
+        .collect();
+    assert!(
+        not_answered.is_empty(),
+        "expected all {at_once} requests at once to be answered `200` (none `503`), these were not:\n{}",
+        not_answered.join("\n")
+    );
+    assert_eq!(
+        processes_started(&vm, APP),
+        vec![u64::from(process)],
+        "expected one engine process to take all {at_once} requests, with none started"
+    );
+    assert!(
+        ended_of(&vm, APP).is_empty(),
+        "expected no `{}` record: {at_once} requests each doing little are far within the process's limit",
+        engine::ENDED
+    );
+    assert!(
+        held.engines_peak <= 2 * GIB,
+        "expected the engine process to hold at most 2 GiB while {at_once} small requests were in flight (sampled every 50 ms), it held {} MiB",
+        held.engines_peak / MIB
+    );
+}

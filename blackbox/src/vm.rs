@@ -385,15 +385,31 @@ impl VmOptions {
 
 /// Ends the process when dropped, also while a test panics. While it
 /// lives, the rig's memory cap watches the process ([`crate::memory_cap`]).
-struct ProcessGuard(Child, Option<crate::memory_cap::Watch>);
+///
+/// It also ends the program's engine processes (ADR 0024), so that a red or
+/// broken program leaves none behind: they are found with the program
+/// stopped (so that it starts no more) and ended after it is gone, each only
+/// while it is still the process found. [`Vm::without_engine_cleanup`] turns
+/// that off, for a test that ends the program itself and looks at what its
+/// engine processes do on their own.
+struct ProcessGuard(Child, Option<crate::memory_cap::Watch>, bool);
 
 impl Drop for ProcessGuard {
     fn drop(&mut self) {
         // The watch goes first: after the wait the process id may be
         // another process's.
         drop(self.1.take());
+        let engines = if self.2 {
+            crate::engine_process::signal(self.0.id(), "STOP");
+            Some(crate::engine_process::note_engines(self.0.id()))
+        } else {
+            None
+        };
         drop(self.0.kill());
         drop(self.0.wait());
+        if let Some(engines) = engines {
+            engines.end();
+        }
     }
 }
 
@@ -594,7 +610,7 @@ impl Vm {
             Some(mib) => crate::memory_cap::Watch::start_capped(child.id(), mib),
             None => crate::memory_cap::Watch::start(child.id()),
         };
-        let mut process = ProcessGuard(child, Some(watch));
+        let mut process = ProcessGuard(child, Some(watch), true);
         let log = LogCollector::spawn(stderr);
         let found = log.wait_for(within, |lines| {
             lines.iter().enumerate().find_map(|(at, line)| {
@@ -703,6 +719,14 @@ impl Vm {
     /// The program's process id.
     pub fn pid(&self) -> u32 {
         self.process.0.id()
+    }
+
+    /// From now on, ending this handle (dropping it, or a test ending the
+    /// program) does not end the program's engine processes: the test that
+    /// ended the program itself (`kill -9`) looks at what they do on their
+    /// own, and ends any that stay ([`crate::engine_process::Engines::end`]).
+    pub fn without_engine_cleanup(&mut self) {
+        self.process.2 = false;
     }
 
     /// The `listening` record.
