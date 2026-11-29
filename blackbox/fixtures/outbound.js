@@ -46,6 +46,8 @@
 //   POST /refused-then?spec={ source, state, refuse, then, resource, url, bad }
 //       a stream given the ordinary way to a call refused for a reason of
 //       its own, then read by the code or given to a valid call
+//   POST /give-and-read?spec={ source, state, resource, url }
+//       a call started and not awaited, the same stream read at once
 //   POST /order { url, resource, kind, marker }
 //       one `PUT <url>/x` whose body is a string, a stored file's body
 //       drained or cancelled first, or `marker` written by hand: { answer }
@@ -355,6 +357,35 @@ async function beginOnce(stream) {
   reader.releaseLock();
 }
 
+
+// Starts reading the stream to its end at once (in the turn it is called):
+// each chunk's length and first byte, at most 64 chunks, whatever is thrown.
+function readAtOnce(stream, out) {
+  return (async () => {
+    try {
+      const reader = stream.getReader();
+      for (let i = 0; i < 64; i++) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        out.bytes += value.length;
+        out.chunks += 1;
+        out.firstByteOfEach.push(value[0]);
+      }
+      reader.releaseLock();
+    } catch (e) {
+      out.error = message(e);
+    }
+  })();
+}
+
+// One chunk read, the lock let go: its length.
+async function beginLength(stream) {
+  const reader = stream.getReader();
+  const { value } = await reader.read();
+  reader.releaseLock();
+  return value ? value.length : 0;
+}
+
 globalThis.default = {
   async fetch(request, ctx) {
     const url = new URL(request.url);
@@ -523,6 +554,25 @@ globalThis.default = {
           second = { rejected: rejection(e) };
         }
         return json({ refusedAnswer, lockedAfter, second });
+      }
+      case "/give-and-read": {
+        // { source, state, resource, url }: a `fetch` started and not
+        // awaited, the same stream read at once, in the same turn.
+        const spec = JSON.parse(q("spec") || "{}");
+        const made = await streamFor(spec.source, spec.resource, request);
+        if (made.error) return json({ error: "no file a", got: made.error }, 500);
+        const body = made.body;
+        const begun = spec.state === "begun" ? await beginLength(body) : 0;
+        const out = { bytes: 0, chunks: 0, firstByteOfEach: [], error: null };
+        const pending = fetch(spec.url + "/give", { method: "POST", body }).then(
+          async (a) => ({ status: a.status, text: await a.text() }),
+          (e) => ({ rejected: rejection(e) }),
+        );
+        const reading = readAtOnce(body, out);
+        const answer = await pending;
+        const finished = await Promise.race([reading.then(() => true), sleep(10000).then(() => false)]);
+        if (!finished) out.error = out.error || "the read did not end within 10 seconds";
+        return json({ call: answer, read: out, begun, lockedAfter: body.locked });
       }
       case "/order": {
         // { url, resource, kind, marker }: one `PUT <url>/x`, its body

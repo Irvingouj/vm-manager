@@ -72,6 +72,10 @@
 //       reason of its own, then read to its end by the code or given to a
 //       valid put: { refusedAnswer, afterwards } or { refusedAnswer,
 //       lockedAfter, second }
+//   /give-and-read?spec={ source, state, resource, key }
+//       a put started and not awaited, the same stream read at once, in the
+//       same turn: { call, read: { bytes, chunks, firstByteOfEach, error },
+//       begun (the length of the chunk read first), lockedAfter }
 //   /hand-markers { resource, count }
 //       `b` is got and held unread; then for each n from 0 to `count`,
 //       put `hand-native-<n>` with the body `{ $native: n }` and
@@ -256,6 +260,35 @@ async function beginOnce(stream) {
   reader.releaseLock();
 }
 
+
+// Starts reading the stream to its end at once (in the turn it is called):
+// each chunk's length and first byte, at most 64 chunks, whatever is thrown.
+function readAtOnce(stream, out) {
+  return (async () => {
+    try {
+      const reader = stream.getReader();
+      for (let i = 0; i < 64; i++) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        out.bytes += value.length;
+        out.chunks += 1;
+        out.firstByteOfEach.push(value[0]);
+      }
+      reader.releaseLock();
+    } catch (e) {
+      out.error = message(e);
+    }
+  })();
+}
+
+// One chunk read, the lock let go: its length.
+async function beginLength(stream) {
+  const reader = stream.getReader();
+  const { value } = await reader.read();
+  reader.releaseLock();
+  return value ? value.length : 0;
+}
+
 globalThis.default = {
   async fetch(request) {
     const url = new URL(request.url);
@@ -332,6 +365,23 @@ globalThis.default = {
       const lockedAfter = body.locked;
       const second = await call("storage.put", { resource: spec.resource, key: spec.second, body });
       return json({ refusedAnswer, lockedAfter, second });
+    }
+    if (url.pathname === "/give-and-read") {
+      // { source, state, resource, key }: the put is started and not awaited;
+      // in the same turn the code reads the same stream. { call, read,
+      // begun, lockedAfter }
+      const spec = JSON.parse(url.searchParams.get("spec") || "{}");
+      const made = await streamFor(spec.source, spec.resource, request);
+      if (made.error) return json({ error: "no file a", got: made.error }, 500);
+      const body = made.body;
+      const begun = spec.state === "begun" ? await beginLength(body) : 0;
+      const out = { bytes: 0, chunks: 0, firstByteOfEach: [], error: null };
+      const pending = call("storage.put", { resource: spec.resource, key: spec.key, body });
+      const reading = readAtOnce(body, out);
+      const answer = await pending;
+      const finished = await Promise.race([reading.then(() => true), sleep(10000).then(() => false)]);
+      if (!finished) out.error = out.error || "the read did not end within 10 seconds";
+      return json({ call: answer, read: out, begun, lockedAfter: body.locked });
     }
     const b = await request.json().catch(() => ({}));
     switch (url.pathname) {

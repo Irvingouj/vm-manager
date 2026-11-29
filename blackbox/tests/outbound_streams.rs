@@ -975,3 +975,137 @@ fn a_refused_call_leaves_the_body_it_was_given_as_it_was() {
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
+
+// ---- A body given onward and read at once -----------------------------------
+//
+// The code starts a call and does not await it; in the same turn it reads the
+// same stream. What the program does today, which the split must keep: the
+// call takes the stream at once, so the code's read gets no byte and an error
+// ("not found or already being read") and the stream is locked afterwards;
+// an unread body is sent whole and answered 200; a body begun is rejected
+// (`unreachable`, `why` `protocol`) and nothing reaches the upstream.
+// Whatever else, a call answered 200 sent exactly the rest of the body and no
+// byte was both read by the code and sent. Worst case: a file and a request
+// of 300 KiB, 80 requests of one call.
+
+#[test]
+fn a_body_given_to_a_call_and_read_at_once_is_sent_whole_or_rejected_and_the_read_gets_nothing() {
+    const BIG: usize = 300 * 1024;
+    let w = with_storage();
+    let body = pattern_of(BIG);
+    std::fs::write(w.s.dir(MARKETING).join("a"), &body).unwrap();
+    w.origin.always(Reply::ok(b"received"));
+    let mut problems = Vec::new();
+    for source in ["request", "file"] {
+        for state in ["unread", "begun"] {
+            for run in 0..20 {
+                let case = format!("call {source}/{state}/run {run}");
+                let before = w.origin.requests().len();
+                let spec = json!({
+                    "source": source, "state": state, "resource": MARKETING,
+                    "url": w.origin.url(""),
+                });
+                let response =
+                    w.s.vm
+                        .request(APP, &spec_path("/give-and-read", &spec))
+                        .as_user(&wanda())
+                        .method("POST")
+                        .body(&body)
+                        .timeout(Duration::from_secs(45))
+                        .send();
+                if response.status != 200 {
+                    problems.push(format!(
+                        "{case}: expected the request answered 200, got {}",
+                        response.describe()
+                    ));
+                    continue;
+                }
+                let report = response.json();
+                let begun = usize::try_from(report["begun"].as_u64().unwrap_or(0)).unwrap();
+                let expected = &body[begun..];
+                let seen: Vec<_> = w.origin.requests().into_iter().skip(before).collect();
+                let read = &report["read"];
+                let ok = report["call"]["status"] == 200;
+                let exact = seen.len() == 1
+                    && seen[0].body_len == u64::try_from(expected.len()).unwrap()
+                    && seen[0].body_sha256 == blackbox::outbound::sha256(expected);
+                if ok && !exact {
+                    problems.push(format!(
+                        "{case}: the call answered 200, expected exactly the {} bytes from byte {begun} received, got {:?} (the read got {} bytes in {} chunks)",
+                        expected.len(),
+                        seen.iter().map(|r| r.body_len).collect::<Vec<_>>(),
+                        read["bytes"],
+                        read["chunks"]
+                    ));
+                }
+                if ok && read["bytes"].as_u64().unwrap_or(0) > 0 {
+                    problems.push(format!(
+                        "{case}: expected no byte both read by the code and sent, the read got {} bytes",
+                        read["bytes"]
+                    ));
+                }
+                // What main does.
+                expect_eq(
+                    &case,
+                    "bytes the read got",
+                    &json!(0),
+                    &read["bytes"],
+                    &mut problems,
+                );
+                expect_eq(
+                    &case,
+                    "chunks the read got",
+                    &json!(0),
+                    &read["chunks"],
+                    &mut problems,
+                );
+                expect_words(
+                    &case,
+                    "the read's error",
+                    "not found or already being read",
+                    &read["error"],
+                    &mut problems,
+                );
+                expect_eq(
+                    &case,
+                    "locked after",
+                    &json!(true),
+                    &report["lockedAfter"],
+                    &mut problems,
+                );
+                if state == "unread" {
+                    if !ok || !exact {
+                        problems.push(format!(
+                            "{case}: expected 200 and the whole {BIG} bytes received, got {} and {:?}",
+                            report["call"],
+                            seen.iter().map(|r| r.body_len).collect::<Vec<_>>()
+                        ));
+                    }
+                } else {
+                    let failure = &report["call"]["rejected"]["failure"];
+                    expect_eq(
+                        &case,
+                        "failure kind",
+                        &json!("unreachable"),
+                        &failure["kind"],
+                        &mut problems,
+                    );
+                    expect_eq(
+                        &case,
+                        "failure why",
+                        &json!("protocol"),
+                        &failure["why"],
+                        &mut problems,
+                    );
+                    if !seen.is_empty() {
+                        problems.push(format!(
+                            "{case}: expected nothing to reach the upstream, got {:?}",
+                            seen.iter().map(|r| r.body_len).collect::<Vec<_>>()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}

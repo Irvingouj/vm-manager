@@ -1653,3 +1653,126 @@ fn a_refused_put_leaves_the_body_it_was_given_as_it_was() {
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
+
+// ---- A body given onward and read at once -----------------------------------
+//
+// The code starts a put and does not await it; in the same turn it reads the
+// same stream. What the program does today, which the split must keep: the
+// put takes the stream at once, so the code's read gets no byte and an error
+// ("not found or already being read"), the stream is locked afterwards, and
+// the put answers `ok` and writes exactly the rest of the body, from where it
+// was to its end. Whatever else, a put that answered `ok` never wrote it short
+// and no byte was both read by the code and written. Worst case: a file and a
+// request of 300 KiB, 80 requests of one put.
+
+#[test]
+fn a_body_given_to_a_put_and_read_at_once_is_written_whole_and_the_read_gets_nothing() {
+    const BIG: usize = 300 * 1024;
+    let s = Storage::ready_streams();
+    blackbox::storage::place(&s.dir(MARKETING).join("a"), &pattern_of(BIG));
+    let body = pattern_of(BIG);
+    let mut problems = Vec::new();
+    for source in ["request", "file"] {
+        for state in ["unread", "begun"] {
+            for run in 0..20 {
+                let case = format!("put {source}/{state}/run {run}");
+                let key = format!("give-{source}-{state}-{run}");
+                let spec = json!({
+                    "source": source, "state": state, "resource": MARKETING, "key": key,
+                });
+                let response =
+                    s.vm.request(STREAM_PUT, &query_path("/give-and-read", &spec))
+                        .as_user(&wanda())
+                        .method("POST")
+                        .body(&body)
+                        .timeout(Duration::from_secs(45))
+                        .send();
+                if response.status != 200 {
+                    problems.push(format!(
+                        "{case}: expected the request answered 200, got {}",
+                        response.describe()
+                    ));
+                    continue;
+                }
+                let report = response.json();
+                let begun = usize::try_from(report["begun"].as_u64().unwrap_or(0)).unwrap();
+                let expected = &body[begun..];
+                let stored = std::fs::read(s.dir(MARKETING).join(&key)).ok();
+                let read = &report["read"];
+                let ok = report["call"]["ok"].is_object();
+                if ok && stored.as_deref() != Some(expected) {
+                    problems.push(format!(
+                        "{case}: the put answered ok, expected exactly the {} bytes from byte {begun} written, got {:?} bytes (the read got {} bytes in {} chunks)",
+                        expected.len(),
+                        stored.as_ref().map(Vec::len),
+                        read["bytes"],
+                        read["chunks"]
+                    ));
+                }
+                if ok && read["bytes"].as_u64().unwrap_or(0) > 0 {
+                    problems.push(format!(
+                        "{case}: expected no byte both read by the code and written, the read got {} bytes",
+                        read["bytes"]
+                    ));
+                }
+                // What main does.
+                if !ok {
+                    problems.push(format!(
+                        "{case}: expected the put to answer ok, got {}",
+                        report["call"]
+                    ));
+                }
+                expect_eq(
+                    &case,
+                    "bytes the read got",
+                    &json!(0),
+                    &read["bytes"],
+                    &mut problems,
+                );
+                expect_eq(
+                    &case,
+                    "chunks the read got",
+                    &json!(0),
+                    &read["chunks"],
+                    &mut problems,
+                );
+                expect_words(
+                    &case,
+                    "the read's error",
+                    "not found or already being read",
+                    &read["error"],
+                    &mut problems,
+                );
+                expect_eq(
+                    &case,
+                    "locked after",
+                    &json!(true),
+                    &report["lockedAfter"],
+                    &mut problems,
+                );
+                let wanted_len = match (source, state) {
+                    (_, "unread") => Some(BIG),
+                    ("file", _) => Some(241_664),
+                    _ => None,
+                };
+                if let Some(len) = wanted_len
+                    && stored.as_ref().map(Vec::len) != Some(len)
+                {
+                    problems.push(format!(
+                        "{case}: expected {len} bytes written, got {:?}",
+                        stored.as_ref().map(Vec::len)
+                    ));
+                }
+                if state == "begun"
+                    && (begun == 0 || stored.as_ref().is_none_or(|b| b.len() >= BIG))
+                {
+                    problems.push(format!(
+                        "{case}: expected the first chunk (got {begun} bytes) left out of what was written, got {:?} bytes",
+                        stored.as_ref().map(Vec::len)
+                    ));
+                }
+            }
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
