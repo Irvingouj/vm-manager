@@ -67,10 +67,12 @@
 
 pub mod api;
 pub mod app_logs;
+pub mod boundary;
 pub mod check;
 pub mod cookies;
 pub mod credentials;
 pub mod dashboard;
+pub mod engine;
 pub mod executor;
 pub mod gateway;
 pub mod ingress;

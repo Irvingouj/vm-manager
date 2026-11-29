@@ -48,17 +48,30 @@ pub enum Call {
     /// The call is within its bound. Its arguments are of this many bytes
     /// — the JSON text's UTF-8 length, or [`BYTES_A_VALUE`] a value when
     /// that is more — for the request's and the program's bounds, which
-    /// the host decides.
-    Size(u64),
+    /// the host decides. A reservation token identifies this exact call.
+    Size {
+        size: u64,
+        reservation: Option<u64>,
+    },
 }
 
-/// What the host installs to be asked before a call's arguments are
-/// copied or parsed: the call's binding name and the UTF-8 length of its
-/// JSON text — always within the call's own bound. The host's word for
-/// the bound that would refuse the call, or `None` when none would (or
-/// may, or the call is not one the host bounds at all): the word is the
-/// host's alone, and so is deciding what it means.
+/// What the host installs to check the request's bounds before the call's
+/// text is copied. It receives the binding name and UTF-8 text length. The
+/// host's word for the bound that would refuse the call, or `None` when
+/// none would (or may, or the call is not one the host bounds at all).
 pub type Precheck = std::sync::Arc<dyn Fn(&str, u64) -> Option<&'static str> + Send + Sync>;
+
+/// What the host installs to reserve the exact size after scanning the
+/// bounded text, but before parsing it into a `Value`. `Err` refuses the
+/// call by its word; `Ok(Some(token))` reserves it and gives the native an
+/// identity to carry to the handler; `Ok(None)` means this binding has no
+/// request reservation.
+pub type Reservation =
+    std::sync::Arc<dyn Fn(&str, u64) -> Result<Option<u64>, &'static str> + Send + Sync>;
+
+/// Releases a reservation when the native's inline poll did not reach the
+/// host handler that normally takes it.
+pub type CancelReservation = std::sync::Arc<dyn Fn(u64) + Send + Sync>;
 
 thread_local! {
     /// What the call being made on this thread decided. Set by
@@ -79,11 +92,11 @@ pub fn take() -> Option<Call> {
     DECIDED.with(|cell| cell.take())
 }
 
-/// Forgets what the last call decided. The native calls this after the
-/// call's first poll, whatever came of it, so that nothing of one call is
-/// read for another.
-pub fn clear() {
-    DECIDED.with(|cell| cell.set(None));
+/// Takes any decision the host did not consume. The native releases an
+/// unclaimed reservation after the first poll, whatever came of it, so that
+/// neither its hold nor its token leaks into later calls.
+pub fn clear() -> Option<Call> {
+    DECIDED.with(Cell::take)
 }
 
 /// Counts the values in the JSON text `text`: each string, number,

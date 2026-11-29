@@ -869,7 +869,13 @@ async fn answer_binding_request(
         headers: response.headers.into_iter().collect(),
     };
 
-    let stream_id = manager.create_stream("binding_request".to_string());
+    let Some(stream_id) = manager.create_stream("binding_request".to_string()) else {
+        let _ = callback_tx.send(CallbackMessage::FetchError(
+            callback_id,
+            "no stream IDs remain for this request".into(),
+        ));
+        return;
+    };
 
     match response.body {
         ResponseBody::None => {
@@ -994,7 +1000,9 @@ async fn convert_fetch_result_to_stream(
         headers: response.headers.into_iter().collect(),
     };
 
-    let stream_id = stream_manager.create_stream("ops_fetch".to_string());
+    let Some(stream_id) = stream_manager.create_stream("ops_fetch".to_string()) else {
+        return Err("no stream IDs remain for this request".to_owned());
+    };
 
     match response.body {
         ResponseBody::None => {

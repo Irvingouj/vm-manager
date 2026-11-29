@@ -66,6 +66,11 @@ pub struct StreamManager {
     /// Streams the host feeds (a request's body; later a file's): their ids
     /// and whether the guest has read from them.
     host_fed: Arc<Mutex<HashMap<StreamId, bool>>>,
+    /// One-shot notifications installed by the engine for streams it feeds
+    /// across the program boundary. A watcher cannot miss a read that began
+    /// before it was installed: `watch_host_fed_read` returns an already-set
+    /// watch in that case.
+    first_reads: Arc<Mutex<HashMap<StreamId, watch::Sender<bool>>>>,
     /// The response's body, when it was a host-fed stream: see [`HostResponse`].
     host_response: Arc<Mutex<Option<HostResponse>>>,
     /// Streams of the guest's own made towards the host in this context
@@ -76,14 +81,29 @@ pub struct StreamManager {
     /// 17): never more than [`MAX_GUEST_STREAMS`], so counting the open ones
     /// does not walk every stream the request ever made.
     guest_open: Arc<Mutex<Vec<StreamId>>>,
+    /// Host-fed streams claimed by a binding call until the program says
+    /// whether the Gateway took the body. Reads wait on the bounded set of
+    /// in-flight calls rather than racing a deferred handoff.
+    call_claims: Arc<Mutex<HashMap<StreamId, Arc<Mutex<StreamClaimState>>>>>,
     /// Host-fed streams the response took to send (patch 11): their sending
     /// goes on after the event, so they are not closed with the request.
     taken: Arc<Mutex<HashSet<StreamId>>>,
+    /// Host-fed streams whose terminal chunk the guest has read.
+    host_fed_ended: Arc<Mutex<HashSet<StreamId>>>,
+    /// Host-fed streams with a read temporarily holding the receiver outside
+    /// the table. Protected with `engine_handoffs` for source-end cleanup.
+    reads_in_flight: Arc<Mutex<HashSet<StreamId>>>,
+    /// Host-fed streams whose receiver is being read through the engine
+    /// boundary and may later be handed to a Gateway call. Bounded by the
+    /// request's 1,024-call limit plus its one request-body stream.
+    engine_handoffs: Arc<Mutex<HashSet<StreamId>>>,
     /// The request's own body's stream, when it has one: the only stream
     /// whose reads (or the response taking it, or a put) tell the host to
     /// read the body from the client (patch 15). A file's body the host
     /// feeds is not it — reading one asks for nothing.
     request_body: Arc<Mutex<Option<StreamId>>>,
+    /// Wakes the engine when the request's stream is made by the runtime.
+    request_body_changed: watch::Sender<Option<StreamId>>,
     /// Whether the guest (or the response) has asked for the host-fed body:
     /// the host reads it only then (patch 9). The channel says once, and
     /// stays said.
@@ -95,6 +115,11 @@ pub struct StreamManager {
     /// work. The host attaches one per request, like `asked`; `clear()`
     /// leaves it, for the same reason.
     call_precheck: Arc<Mutex<Option<call_args::Precheck>>>,
+    /// Reserves the exact call size after the pre-copy bound check.
+    call_reservation: Arc<Mutex<Option<call_args::Reservation>>>,
+    /// Releases a reservation when a native call fails before the inline
+    /// host handler can take it.
+    call_reservation_cancel: Arc<Mutex<Option<call_args::CancelReservation>>>,
     /// Next stream ID to allocate
     next_id: Arc<Mutex<StreamId>>,
     /// High water mark for new streams
@@ -105,25 +130,160 @@ pub struct StreamManager {
     waker: Arc<AtomicWaker>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamClaimOutcome {
+    Taken,
+    Released,
+    Closed,
+}
+
+struct StreamClaimState {
+    owners: usize,
+    outcome: Option<StreamClaimOutcome>,
+    changed: watch::Sender<Option<StreamClaimOutcome>>,
+}
+
+enum ReadStart {
+    Claimed(watch::Receiver<Option<StreamClaimOutcome>>),
+    Reading(mpsc::Receiver<StreamChunk>, bool),
+    Missing,
+}
+
+/// An engine-side claim on a host-fed stream. Dropping an unsettled claim
+/// releases it so an aborted call cannot leave guest reads waiting.
+pub struct StreamClaim {
+    manager: StreamManager,
+    stream_id: StreamId,
+    state: Arc<Mutex<StreamClaimState>>,
+    settled: bool,
+}
+
+impl StreamClaim {
+    /// The Gateway took the program-side stream; reads now fail as they do
+    /// after the stream has been handed away.
+    pub fn taken(mut self) {
+        self.settle(StreamClaimOutcome::Taken);
+    }
+
+    /// The Gateway did not take the stream; reads may continue from it.
+    pub fn release(mut self) {
+        self.settle(StreamClaimOutcome::Released);
+    }
+
+    fn settle(&mut self, outcome: StreamClaimOutcome) {
+        if !self.settled {
+            self.manager
+                .settle_call_claim(self.stream_id, &self.state, outcome);
+            self.settled = true;
+        }
+    }
+}
+
+impl Drop for StreamClaim {
+    fn drop(&mut self) {
+        self.settle(StreamClaimOutcome::Released);
+    }
+}
+
 impl StreamManager {
+    fn start_read(&self, stream_id: StreamId) -> ReadStart {
+        // Claims, receiver removal and source completion share this lock:
+        // a call claim prevents a later read from taking its stand-in.
+        let _state = self
+            .engine_handoffs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let claim = self
+            .call_claims
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&stream_id)
+            .map(Arc::clone);
+        if let Some(claim) = claim {
+            let claim = claim
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            return ReadStart::Claimed(claim.changed.subscribe());
+        }
+        if self
+            .taken
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&stream_id)
+        {
+            return ReadStart::Missing;
+        }
+        let Some(rx) = self
+            .receivers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&stream_id)
+        else {
+            return ReadStart::Missing;
+        };
+
+        // A read of the request's own body is the guest asking for it,
+        // which the host reads only then (patch 9). Only that one marks it
+        // (patch 15); reading a file asks for nothing.
+        let is_host_fed = {
+            let mut host_fed = self
+                .host_fed
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match host_fed.get_mut(&stream_id) {
+                Some(read) => {
+                    if !*read {
+                        *read = true;
+                        if let Some(first_read) = self
+                            .first_reads
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remove(&stream_id)
+                        {
+                            first_read.send_replace(true);
+                        }
+                    }
+                    true
+                }
+                None => false,
+            }
+        };
+        if is_host_fed {
+            self.reads_in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(stream_id);
+        }
+        ReadStart::Reading(rx, is_host_fed)
+    }
+
     pub fn new() -> Self {
         Self::with_high_water_mark(DEFAULT_HIGH_WATER_MARK)
     }
 
     /// Create a StreamManager with a custom high water mark
     pub fn with_high_water_mark(high_water_mark: usize) -> Self {
+        let (request_body_changed, _) = watch::channel(None);
         Self {
             senders: Arc::new(Mutex::new(HashMap::new())),
             receivers: Arc::new(Mutex::new(HashMap::new())),
             metadata: Arc::new(Mutex::new(HashMap::new())),
             host_fed: Arc::new(Mutex::new(HashMap::new())),
+            first_reads: Arc::new(Mutex::new(HashMap::new())),
             host_response: Arc::new(Mutex::new(None)),
             guest_streams: Arc::new(Mutex::new(HashSet::new())),
             guest_open: Arc::new(Mutex::new(Vec::new())),
+            call_claims: Arc::new(Mutex::new(HashMap::new())),
             taken: Arc::new(Mutex::new(HashSet::new())),
+            host_fed_ended: Arc::new(Mutex::new(HashSet::new())),
+            reads_in_flight: Arc::new(Mutex::new(HashSet::new())),
+            engine_handoffs: Arc::new(Mutex::new(HashSet::new())),
             request_body: Arc::new(Mutex::new(None)),
+            request_body_changed,
             asked: Arc::new(Mutex::new(None)),
             call_precheck: Arc::new(Mutex::new(None)),
+            call_reservation: Arc::new(Mutex::new(None)),
+            call_reservation_cancel: Arc::new(Mutex::new(None)),
             next_id: Arc::new(Mutex::new(1)),
             high_water_mark,
             waker: Arc::new(AtomicWaker::new()),
@@ -136,25 +296,29 @@ impl StreamManager {
         self.waker.register(waker);
     }
 
-    /// Create a new stream and return its ID
+    /// Create a new stream and return its ID, or refuse when no ID remains.
+    /// Advancing first means the final integer is never issued as a stream
+    /// number and can name no stream at the program boundary.
     /// The receiver is stored internally and can be read via `read_chunk`
     /// Uses bounded channel with high_water_mark capacity for backpressure
     ///
     /// The channel holds one slot more than the high water mark, reserved for
     /// the terminal marker: a stream has a single producer, and a `Done` that
     /// does not fit is a consumer waiting forever for a body that ended.
-    pub fn create_stream(&self, url: String) -> StreamId {
+    pub fn create_stream(&self, url: String) -> Option<StreamId> {
+        let id = {
+            let mut next_id = self.next_id.lock().unwrap();
+            let id = *next_id;
+            *next_id = id.checked_add(1)?;
+            id
+        };
         let (tx, rx) = mpsc::channel(self.high_water_mark + 1);
-
-        let mut next_id = self.next_id.lock().unwrap();
-        let id = *next_id;
-        *next_id += 1;
 
         self.senders.lock().unwrap().insert(id, tx);
         self.receivers.lock().unwrap().insert(id, rx);
         self.metadata.lock().unwrap().insert(id, url);
 
-        id
+        Some(id)
     }
 
     /// Write a chunk to a stream (async - waits if buffer is full for backpressure)
@@ -224,32 +388,47 @@ impl StreamManager {
         // read that can read nothing neither marks the body read nor asks
         // for it (patch 12: a read after a cancel does not ask the client
         // for the body).
-        let rx = {
-            let mut receivers = self.receivers.lock().unwrap();
-            receivers.remove(&stream_id)
-        };
-        let Some(mut rx) = rx else {
-            return Err(format!(
-                "Stream {} not found or already being read",
-                stream_id
-            ));
-        };
-
-        // A read of the request's own body is the guest asking for it,
-        // which the host reads only then (patch 9). Only that one marks
-        // it (patch 15): a file's body the host feeds is not the
-        // request's, and reading it asks for nothing.
-        let is_request_body = {
-            let mut host_fed = self.host_fed.lock().unwrap();
-            match host_fed.get_mut(&stream_id) {
-                Some(read) => {
-                    *read = true;
-                    true
+        // Source completion uses the same lock: it cannot erase a stream
+        // between removing its receiver and recording this read in flight.
+        let (mut rx, is_host_fed) = loop {
+            match self.start_read(stream_id) {
+                ReadStart::Reading(rx, is_host_fed) => break (rx, is_host_fed),
+                ReadStart::Missing => {
+                    return Err(format!(
+                        "Stream {} not found or already being read",
+                        stream_id
+                    ));
                 }
-                None => false,
+                ReadStart::Claimed(mut changed) => loop {
+                    let outcome = *changed.borrow_and_update();
+                    match outcome {
+                        Some(StreamClaimOutcome::Taken) => {
+                            return Err(format!(
+                                "Stream {} not found or already being read",
+                                stream_id
+                            ));
+                        }
+                        Some(StreamClaimOutcome::Released) => break,
+                        Some(StreamClaimOutcome::Closed) => {
+                            return Err("Stream closed unexpectedly".to_string());
+                        }
+                        None => {
+                            // Waits for the program's word on the call that
+                            // claimed this stream. It has no timer of its
+                            // own: the claim is settled with the call's
+                            // decision, released when the call's task is
+                            // dropped, and closed with the stream at the
+                            // request's end, which the request's own time
+                            // bounds (vendor/VENDORED.md, patch 48).
+                            if changed.changed().await.is_err() {
+                                return Err("Stream closed unexpectedly".to_string());
+                            }
+                        }
+                    }
+                },
             }
         };
-        if is_request_body && self.request_body() == Some(stream_id) {
+        if is_host_fed && self.request_body() == Some(stream_id) {
             self.mark_asked();
         }
 
@@ -283,6 +462,27 @@ impl StreamManager {
                     }
                 }
             }
+            if is_host_fed {
+                let _state = self
+                    .engine_handoffs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                self.reads_in_flight
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .remove(&stream_id);
+                let ended = result.as_ref().is_some_and(|chunk| {
+                    matches!(chunk, StreamChunk::Done | StreamChunk::Error(_))
+                });
+                if ended {
+                    let was_taken = self
+                        .taken
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .contains(&stream_id);
+                    self.forget_engine_host_fed_payload(stream_id, true, was_taken);
+                }
+            }
 
             result.ok_or_else(|| "Stream closed unexpectedly".to_string())
         }
@@ -291,6 +491,10 @@ impl StreamManager {
     /// Take the receiver from a stream (for passing to HttpBody::Stream)
     /// The sender remains active for writing chunks
     pub fn take_receiver(&self, stream_id: StreamId) -> Option<mpsc::Receiver<StreamChunk>> {
+        let _state = self
+            .engine_handoffs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let receiver = self
             .receivers
             .lock()
@@ -314,6 +518,317 @@ impl StreamManager {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(stream_id);
         Some(receiver)
+    }
+
+    /// Whether a stream's receiver is in the manager, not held by a read or
+    /// another owner.
+    pub fn has_receiver(&self, stream_id: StreamId) -> bool {
+        self.receivers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&stream_id)
+    }
+
+    /// Claims a host-fed stand-in synchronously with a call. A read that
+    /// arrives while the Gateway decides whether it takes the program stream
+    /// waits until the claim is taken, released, or the request ends.
+    pub fn claim_host_fed_for_call(&self, stream_id: StreamId) -> Option<StreamClaim> {
+        let _state = self
+            .engine_handoffs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self
+            .host_fed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&stream_id)
+            || self
+                .taken
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(&stream_id)
+        {
+            return None;
+        }
+        let state = {
+            let mut claims = self
+                .call_claims
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Arc::clone(claims.entry(stream_id).or_insert_with(|| {
+                let (changed, _receiver) = watch::channel(None);
+                Arc::new(Mutex::new(StreamClaimState {
+                    owners: 0,
+                    outcome: None,
+                    changed,
+                }))
+            }))
+        };
+        let mut claim = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let owners = claim.owners.checked_add(1)?;
+        if claim.outcome.is_some() {
+            return None;
+        }
+        claim.owners = owners;
+        drop(claim);
+        Some(StreamClaim {
+            manager: self.clone(),
+            stream_id,
+            state,
+            settled: false,
+        })
+    }
+
+    fn settle_call_claim(
+        &self,
+        stream_id: StreamId,
+        state: &Arc<Mutex<StreamClaimState>>,
+        outcome: StreamClaimOutcome,
+    ) {
+        let _handoffs = self
+            .engine_handoffs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut claims = self
+            .call_claims
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(current) = claims.get(&stream_id).map(Arc::clone) else {
+            return;
+        };
+        if !Arc::ptr_eq(&current, state) {
+            return;
+        }
+        let mut claim = state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if claim.outcome.is_some() {
+            return;
+        }
+        if outcome == StreamClaimOutcome::Taken {
+            self.taken
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(stream_id);
+            claim.outcome = Some(outcome);
+            claim.changed.send_replace(Some(outcome));
+            claims.remove(&stream_id);
+        } else {
+            claim.owners = claim.owners.saturating_sub(1);
+            if claim.owners == 0 {
+                claim.outcome = Some(outcome);
+                claim.changed.send_replace(Some(outcome));
+                claims.remove(&stream_id);
+            }
+        }
+    }
+
+    fn close_call_claim(&self, stream_id: StreamId) {
+        let state = self
+            .call_claims
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&stream_id);
+        if let Some(state) = state {
+            let mut claim = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            claim.outcome = Some(StreamClaimOutcome::Closed);
+            claim.changed.send_replace(Some(StreamClaimOutcome::Closed));
+        }
+    }
+
+    fn close_call_claims(&self, keep: impl Fn(&StreamId) -> bool) {
+        let claims = {
+            let mut claims = self
+                .call_claims
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let ids = claims.keys().filter(|id| !keep(id)).copied().collect::<Vec<_>>();
+            ids.into_iter()
+                .filter_map(|id| claims.remove(&id))
+                .collect::<Vec<_>>()
+        };
+        for state in claims {
+            let mut claim = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            claim.outcome = Some(StreamClaimOutcome::Closed);
+            claim.changed.send_replace(Some(StreamClaimOutcome::Closed));
+        }
+    }
+
+    /// Takes a host-fed receiver for the engine's bridge, without marking the
+    /// body as handed to a Gateway operation. A request body still tells the
+    /// host to read from the client when its receiver is taken.
+    pub fn take_receiver_for_engine(
+        &self,
+        stream_id: StreamId,
+    ) -> Option<mpsc::Receiver<StreamChunk>> {
+        let mut engine_handoffs = self
+            .engine_handoffs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let receiver = self
+            .receivers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&stream_id)?;
+        if self
+            .host_fed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&stream_id)
+        {
+            engine_handoffs.insert(stream_id);
+        }
+        if self.request_body() == Some(stream_id) {
+            self.mark_asked();
+        }
+        Some(receiver)
+    }
+
+    /// Installs the unread remainder of a host-fed stream after its engine
+    /// stand-in has been read. Its marker stays `$native`, so a Gateway takes
+    /// this receiver under the original program-side stream id.
+    pub fn replace_host_fed_receiver(
+        &self,
+        stream_id: StreamId,
+        receiver: mpsc::Receiver<StreamChunk>,
+    ) -> bool {
+        let engine_handoffs = self
+            .engine_handoffs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !engine_handoffs.contains(&stream_id) {
+            return false;
+        }
+        let has_sender = self
+            .senders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&stream_id);
+        let is_host_fed = self
+            .host_fed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&stream_id);
+        let was_taken = self
+            .taken
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&stream_id);
+        if !has_sender || !is_host_fed || was_taken {
+            return false;
+        }
+        let mut receivers = self
+            .receivers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if receivers.contains_key(&stream_id) {
+            return false;
+        }
+        receivers.insert(stream_id, receiver);
+        true
+    }
+
+    /// Drops a temporary engine-handoff receiver after a Gateway refusal.
+    /// The original host-fed stream and its engine-owned remainder stay
+    /// available to the guest.
+    pub fn remove_deferred_host_fed_receiver(&self, stream_id: StreamId) -> bool {
+        let _state = self
+            .engine_handoffs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self
+            .taken
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&stream_id)
+        {
+            return false;
+        }
+        self.receivers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&stream_id)
+            .is_some()
+    }
+
+    /// Ends a host-fed source pump. A body read through the engine bridge
+    /// remains represented until the Gateway takes the returned remainder
+    /// or the request ends, so a body put after a partial read still names
+    /// the same host-fed stream.
+    pub fn finish_host_fed_source(&self, stream_id: StreamId) {
+        let engine_handoffs = self
+            .engine_handoffs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !engine_handoffs.contains(&stream_id) {
+            self.close_stream_contents(stream_id);
+        }
+    }
+
+    /// Finishes an engine-side host-fed source. Once its terminal chunk is
+    /// consumed, only the small ended/taken marks remain for duplicate-use
+    /// decisions; the bounded channel and its metadata are released.
+    pub fn finish_engine_host_fed_source(&self, stream_id: StreamId) {
+        let _state = self
+            .engine_handoffs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let was_taken = self
+            .taken
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&stream_id);
+        let was_ended = self
+            .host_fed_ended
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&stream_id);
+        let read_in_flight = self
+            .reads_in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&stream_id);
+        if !read_in_flight {
+            self.forget_engine_host_fed_payload(stream_id, was_ended, was_taken);
+        }
+    }
+
+    fn forget_engine_host_fed_payload(&self, stream_id: StreamId, ended: bool, taken: bool) {
+        self.close_stream_contents(stream_id);
+        if ended {
+            self.host_fed_ended
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(stream_id);
+        }
+        if taken {
+            self.taken
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(stream_id);
+        }
+    }
+
+    /// Whether the guest consumed the host-fed stream's terminal chunk.
+    pub fn host_fed_ended(&self, stream_id: StreamId) -> bool {
+        self.host_fed_ended
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&stream_id)
+    }
+
+    /// Whether a host-fed receiver was already handed away from this manager.
+    pub fn was_taken(&self, stream_id: StreamId) -> bool {
+        self.taken
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(&stream_id)
     }
 
     /// A guest cancelled a stream (patch 12). A host-fed stream the response
@@ -343,6 +858,18 @@ impl StreamManager {
         {
             *read = true;
         }
+        // A canceled file stand-in must wake the engine's lazy filler so it
+        // can release the corresponding program-side body. The request body
+        // remains unasked when canceled.
+        if self.request_body() != Some(stream_id)
+            && let Some(first_read) = self
+                .first_reads
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&stream_id)
+        {
+            first_read.send_replace(true);
+        }
         self.close_stream(stream_id);
     }
 
@@ -365,6 +892,16 @@ impl StreamManager {
     /// that gets a small file and reads it a thousand times holds a
     /// thousand ids' worth of nothing.
     pub fn close_stream(&self, stream_id: StreamId) {
+        let mut engine_handoffs = self
+            .engine_handoffs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.close_stream_contents(stream_id);
+        engine_handoffs.remove(&stream_id);
+    }
+
+    fn close_stream_contents(&self, stream_id: StreamId) {
+        self.close_call_claim(stream_id);
         let mut senders = self
             .senders
             .lock()
@@ -383,7 +920,19 @@ impl StreamManager {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&stream_id);
+        self.first_reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&stream_id);
         self.taken
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&stream_id);
+        self.host_fed_ended
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&stream_id);
+        self.reads_in_flight
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&stream_id);
@@ -398,17 +947,36 @@ impl StreamManager {
 
     /// Clear all streams (used for context reuse between requests)
     pub fn clear(&self) {
+        let mut engine_handoffs = self
+            .engine_handoffs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        engine_handoffs.clear();
+        self.close_call_claims(|_| false);
         self.senders.lock().unwrap().clear();
         self.receivers.lock().unwrap().clear();
         self.metadata.lock().unwrap().clear();
         self.host_fed.lock().unwrap().clear();
+        self.first_reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
         *self.host_response.lock().unwrap() = None;
         self.guest_streams.lock().unwrap().clear();
         self.guest_open.lock().unwrap().clear();
         self.taken.lock().unwrap().clear();
+        self.host_fed_ended
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.reads_in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
         // The request's body went with its streams; a reused context has
         // none until the host pumps the next request's (patch 15).
         *self.request_body.lock().unwrap() = None;
+        self.request_body_changed.send_replace(None);
         // `asked` is not cleared here: it belongs to the request the host is
         // running (the host attaches one per request), and dropping it at a
         // reset would tell the host's body pump that nobody asked.
@@ -436,6 +1004,36 @@ impl StreamManager {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(precheck);
     }
 
+    /// Installs the exact-size reservation made after the pre-copy check.
+    pub fn set_call_reservation(&self, reservation: call_args::Reservation) {
+        *self
+            .call_reservation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(reservation);
+    }
+
+    /// Installs the handler for a reservation the native could not hand to
+    /// the host before its inline poll ended.
+    pub fn set_call_reservation_cancel(&self, cancel: call_args::CancelReservation) {
+        *self
+            .call_reservation_cancel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cancel);
+    }
+
+    /// Releases an exact-size reservation left in the native after a call's
+    /// inline poll did not reach the host handler.
+    pub fn cancel_call_reservation(&self, token: u64) {
+        let cancel = self
+            .call_reservation_cancel
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(cancel) = cancel {
+            cancel(token);
+        }
+    }
+
     /// What the host's precheck says about a call of `utf8` bytes on the
     /// binding `binding`, or `None` when it says nothing (there is no
     /// request, no precheck, or the call may be held).
@@ -449,6 +1047,29 @@ impl StreamManager {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()?;
         precheck(binding, utf8)
+    }
+
+    /// Reserves the exact size of a call after it passed the pre-copy check.
+    pub fn call_reservation(
+        &self,
+        binding: &str,
+        size: u64,
+    ) -> Result<Option<u64>, &'static str> {
+        let reservation = self
+            .call_reservation
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let Some(reservation) = reservation else {
+            return Ok(None);
+        };
+        reservation(binding, size)
+    }
+
+    /// Watches for the request body's stream to be created by the runtime.
+    /// The current value is included, so a prior creation cannot be missed.
+    pub fn watch_request_body(&self) -> watch::Receiver<Option<StreamId>> {
+        self.request_body_changed.subscribe()
     }
 
     /// Says that the host-fed body was asked for. Once set it stays set.
@@ -485,6 +1106,69 @@ impl StreamManager {
                 self.close_stream(id);
             }
         }
+    }
+
+    /// Ends the request's streams, except the one already taken to send as
+    /// its response body. That stream's sender remains available until the
+    /// response pump closes it.
+    pub fn end_except(&self, response_stream: Option<StreamId>) {
+        let keep = |stream: &StreamId| Some(*stream) == response_stream;
+        let mut engine_handoffs = self
+            .engine_handoffs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        engine_handoffs.retain(keep);
+        self.close_call_claims(keep);
+        self.senders
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|stream, _| keep(stream));
+        self.receivers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|stream, _| keep(stream));
+        self.metadata
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|stream, _| keep(stream));
+        self.host_fed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|stream, _| keep(stream));
+        self.first_reads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|stream, _| keep(stream));
+        self.taken
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|stream| keep(stream));
+        self.host_fed_ended
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(keep);
+        self.reads_in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(keep);
+        self.guest_streams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.guest_open
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        *self
+            .host_response
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self
+            .request_body
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.request_body_changed.send_replace(None);
+        self.waker.wake();
     }
 
     /// Refuses the stream past `most` of the guest's own open in this
@@ -555,6 +1239,29 @@ impl StreamManager {
         self.host_fed.lock().unwrap().get(&stream_id).copied()
     }
 
+    /// Watches for the first guest read of one host-fed stream. Taking a
+    /// stream for the response or a host call does not signal this. Canceling
+    /// a non-request stream wakes the watcher so the engine can release its
+    /// program-side body without pulling it.
+    pub fn watch_host_fed_read(
+        &self,
+        stream_id: StreamId,
+    ) -> Option<watch::Receiver<bool>> {
+        let host_fed = self
+            .host_fed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let read = *host_fed.get(&stream_id)?;
+        let (sender, receiver) = watch::channel(read);
+        if !read {
+            self.first_reads
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(stream_id, sender);
+        }
+        Some(receiver)
+    }
+
     /// Says that the response's body is `stream_id`, when it is a host-fed
     /// stream: the host reads [`StreamManager::host_response`] after the
     /// event. Any other body leaves it `None`.
@@ -592,14 +1299,15 @@ impl StreamManager {
     pub fn pump_request_body(
         self: &std::sync::Arc<Self>,
         rx: tokio::sync::mpsc::Receiver<Result<bytes::Bytes, String>>,
-    ) -> StreamId {
-        let stream_id = self.create_stream("request_body".to_string());
+    ) -> Option<StreamId> {
+        let stream_id = self.create_stream("request_body".to_string())?;
         // The request's body is the host's, not the guest's: a response that
         // gives it back unread is the host's to send (patch 6), and it is
         // the one stream whose reads and takings tell the host to read the
         // body from the client (patch 15).
         self.mark_host_fed(stream_id);
         *self.request_body.lock().unwrap() = Some(stream_id);
+        self.request_body_changed.send_replace(Some(stream_id));
         let stream_manager = self.clone();
 
         tokio::spawn(async move {
@@ -632,7 +1340,7 @@ impl StreamManager {
                 .await;
         });
 
-        stream_id
+        Some(stream_id)
     }
 }
 
@@ -649,7 +1357,9 @@ mod tests {
     #[tokio::test]
     async fn test_stream_manager_create() {
         let manager = StreamManager::new();
-        let id = manager.create_stream("https://example.com".to_string());
+        let id = manager
+            .create_stream("https://example.com".to_string())
+            .expect("stream id available");
 
         assert_eq!(id, 1);
         assert_eq!(manager.active_count(), 1);
@@ -671,7 +1381,9 @@ mod tests {
     #[tokio::test]
     async fn test_stream_manager_multiple_chunks() {
         let manager = StreamManager::new();
-        let id = manager.create_stream("https://example.com".to_string());
+        let id = manager
+            .create_stream("https://example.com".to_string())
+            .expect("stream id available");
 
         // Write multiple chunks (now async)
         manager
@@ -701,7 +1413,9 @@ mod tests {
     #[tokio::test]
     async fn test_stream_manager_close() {
         let manager = StreamManager::new();
-        let id = manager.create_stream("https://example.com".to_string());
+        let id = manager
+            .create_stream("https://example.com".to_string())
+            .expect("stream id available");
 
         assert_eq!(manager.active_count(), 1);
 
@@ -713,7 +1427,9 @@ mod tests {
     #[tokio::test]
     async fn test_stream_info() {
         let manager = StreamManager::new();
-        let id = manager.create_stream("https://api.example.com/data".to_string());
+        let id = manager
+            .create_stream("https://api.example.com/data".to_string())
+            .expect("stream id available");
 
         assert_eq!(
             manager.get_stream_info(id),
@@ -725,7 +1441,9 @@ mod tests {
     async fn test_backpressure() {
         // Create manager with small buffer to test backpressure
         let manager = StreamManager::with_high_water_mark(2);
-        let id = manager.create_stream("https://example.com".to_string());
+        let id = manager
+            .create_stream("https://example.com".to_string())
+            .expect("stream id available");
 
         // Fill the buffer
         manager
@@ -753,7 +1471,9 @@ mod tests {
     #[tokio::test]
     async fn test_stream_ends_on_a_full_buffer() {
         let manager = StreamManager::with_high_water_mark(2);
-        let id = manager.create_stream("https://example.com".to_string());
+        let id = manager
+            .create_stream("https://example.com".to_string())
+            .expect("stream id available");
 
         manager
             .try_write_chunk(id, StreamChunk::Data(Bytes::from("1")))
@@ -787,7 +1507,9 @@ mod tests {
     #[tokio::test]
     async fn test_stream_errors_on_a_full_buffer() {
         let manager = StreamManager::with_high_water_mark(1);
-        let id = manager.create_stream("https://example.com".to_string());
+        let id = manager
+            .create_stream("https://example.com".to_string())
+            .expect("stream id available");
 
         manager
             .try_write_chunk(id, StreamChunk::Data(Bytes::from("1")))

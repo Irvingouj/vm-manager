@@ -946,7 +946,9 @@ impl Work {
             let Some(streams) = self.in_flight.streams.get() else {
                 return unavailable();
             };
-            let id = streams.create_stream("fetch".to_owned());
+            let Some(id) = streams.create_stream("fetch".to_owned()) else {
+                return unavailable();
+            };
             streams.mark_host_fed(id);
             let pump = pump(
                 Arc::clone(streams),
@@ -1171,7 +1173,7 @@ fn pump(
         // once when the stream is closed here (cancelled, or the request
         // over); a body being sent empties as the client takes it.
         drained(&streams, id, &bodies).await;
-        streams.close_stream(id);
+        streams.finish_host_fed_source(id);
         bodies.release(id);
         drop(holding);
     }))

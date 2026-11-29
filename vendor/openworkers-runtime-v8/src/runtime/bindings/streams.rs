@@ -163,7 +163,10 @@ fn response_stream_create(
     state
         .manager
         .check_guest_stream(stream_manager::MAX_GUEST_STREAMS)?;
-    let stream_id = state.manager.create_stream("response".to_string());
+    let stream_id = state
+        .manager
+        .create_stream("response".to_string())
+        .ok_or_else(|| "no stream IDs remain for this request".to_owned())?;
     state.manager.mark_guest_stream(stream_id);
     Ok(stream_id)
 }

@@ -270,7 +270,24 @@ pub fn populate_storage_result(
 
                 openworkers_core::ResponseBody::Stream(rx) => {
                     // Create a native stream and pump chunks into it
-                    let stream_id = stream_manager.create_stream("storage_fetch".to_string());
+                    let Some(stream_id) =
+                        stream_manager.create_stream("storage_fetch".to_string())
+                    else {
+                        let success_key = v8::String::new(scope, "success").unwrap();
+                        result_obj.set(
+                            scope,
+                            success_key.into(),
+                            v8::Boolean::new(scope, false).into(),
+                        );
+                        let error_key = v8::String::new(scope, "error").unwrap();
+                        let error = v8::String::new(
+                            scope,
+                            "no stream IDs remain for this request",
+                        )
+                        .unwrap();
+                        result_obj.set(scope, error_key.into(), error.into());
+                        return;
+                    };
                     let manager = stream_manager.clone();
 
                     tokio::spawn(async move {

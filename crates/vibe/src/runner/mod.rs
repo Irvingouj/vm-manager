@@ -1,52 +1,34 @@
-//! The Request runner: runs one request of one Application in a context of
-//! its own, and answers what the Application answered, or that it failed.
+//! The program side of one Application request.
 //!
-//! Interface: [`RequestRunner::start`] once, then [`RequestRunner::run`]
-//! per request with the request in flight ([`InFlight`]: whose request,
-//! for which Application and Version), the serving Version to run
-//! ([`Serving`], shared with the Application registry), and the request as
-//! the Application should see it. It answers an [`Outcome`].
-//!
-//! Every request gets a new V8 isolate and context: the Application's
-//! script runs from its top level for that request, and everything the
-//! context holds is dropped with it when the request is over. Nothing
-//! survives from one request to the next.
-//!
-//! Contexts run on a fixed set of engine threads. Each thread runs many
-//! requests at once, interleaved on its event loop: a request waiting (a
-//! timer, a host call) gives the thread to the others, as the runtime takes
-//! the isolate's lock per turn and lets it go before it waits. So requests
-//! for different Users are served at the same time, on one thread and
-//! across threads.
+//! It owns the request, the Gateway calls, logs, transactions, bodies and
+//! cancellation. The engine knows only the messages in `boundary`.
 
-mod glue;
 mod host;
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::thread::JoinHandle;
 use std::time::Duration;
 
-use bytes::{Bytes, BytesMut};
-use openworkers_core::{
-    BindingInfo, Event, HttpRequest, HttpResponse, OperationsHandle, ResponseBody, RuntimeLimits,
-    Script, TerminationReason,
-};
-use openworkers_runtime_v8::Worker;
+use bytes::Bytes;
+use openworkers_core::{HttpRequest, RequestBody};
 use openworkers_runtime_v8::runtime::stream_manager::StreamManager;
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
-use tokio::task::JoinSet;
 
 use crate::app_logs::Collected;
+use crate::boundary::{
+    self, EngineAnswerBody, EngineEnd, EngineLimits, EngineMessage, EngineRequest, PrintPhase,
+    RequestBody as BoundaryBody, RequestHead, SubmitError, VersionCode, VersionKey,
+};
+use crate::engine::{LocalEngine, PoolLimits};
 use crate::gateway::{Gateway, Transactions};
+use crate::log;
 use crate::registry::{Declared, Serving, Stop};
 use crate::storage::bodies::Bodies;
 use crate::user::User;
-use host::{APPLICATION_BINDING, HostOps};
+use host::RequestProgram;
 
 /// Whose request is in flight, for which Application. Fixed when the
-/// request's context is made; the host speaks for it, and for nothing else.
+/// request starts; the program speaks for it, and for nothing else.
 pub struct InFlight {
     /// The request's id, as in `x-vm-request-id` and the log.
     pub request: Arc<str>,
@@ -59,45 +41,29 @@ pub struct InFlight {
     /// The transactions it holds open (blackbox/CONTRACT.md,
     /// "Transactions"): they belong to it, and are rolled back when it ends.
     pub transactions: Transactions,
-    /// What its context printed and did not catch, for its log entry
-    /// (crate::app_logs).
+    /// What its context printed and did not catch, for its log entry.
     pub collected: Collected,
-    /// The bodies this request holds open (blackbox/CONTRACT.md,
-    /// "Storage: Bounds"): their places, the pumps and put tasks that feed
-    /// them, and the signal of the request's end, on which a put still
-    /// running is given up.
+    /// The bodies this request holds open: their places, pumps and put tasks,
+    /// and the signal of the request's end.
     pub bodies: Arc<Bodies>,
-    /// The host calls not yet answered of this request
-    /// (blackbox/CONTRACT.md, "A host call's arguments are bounded"):
-    /// their places, 16 MiB and 1,024 calls, against the program's
-    /// 256 MiB.
+    /// The host calls not yet answered of this request.
     pub calls: Arc<crate::gateway::RequestCalls>,
-    /// The request's stated `content-length`, when there was one: a put
-    /// of the request's own body checks the file's bound against it
-    /// before a byte is read.
+    /// The request's stated `content-length`, when there was one.
     pub content_length: Option<u64>,
-    /// The streams of this request's context, filled once the context
-    /// exists ([`Engine::serve_in`]). A storage get answers a body as a
-    /// stream the host feeds through it; a put takes one.
+    /// The program-side stream manager. Gateway operations and request bodies
+    /// live here; the engine has only stand-ins for streams it reads.
     pub streams: std::sync::OnceLock<Arc<StreamManager>>,
-    /// Fired when a Platform administrator disables the Application
-    /// (blackbox/CONTRACT.md, "What Platform administrators see and stop:
-    /// Requests in flight"): the request is answered so at once, its code
-    /// stopped, and its operations refused.
+    /// Fired when an administrator disables the Application.
     pub stop: Arc<Stop>,
-    /// The outbound calls of this request: its 8 turns and its count of
-    /// calls waiting (blackbox/CONTRACT.md, "Outbound calls: Bounds").
+    /// The outbound calls of this request.
     pub fetches: crate::outbound::Turns,
-    /// When the request's own time ends, set when the engine starts it: an
-    /// outbound call that would outlast it ends a little before, so that
-    /// the code is told what happened (`limit` `time`).
+    /// When the request's own time ends, set from the remaining time on the
+    /// engine's clock when the program first handles a call or body request.
     pub ends: std::sync::OnceLock<tokio::time::Instant>,
 }
 
 impl std::fmt::Debug for InFlight {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Nothing below names a body or a stream: what they hold is the
-        // request's own.
         f.debug_struct("InFlight")
             .field("request", &self.request)
             .field("user", &self.user)
@@ -119,25 +85,14 @@ pub struct Answer {
 /// The answer's body.
 #[derive(Debug)]
 pub enum AnswerBody {
-    /// The whole body, at most `Limits::max_body_bytes`: every body the code
-    /// made, and one it began to read before giving back.
+    /// The whole body, at most `Limits::max_body_bytes`.
     Whole(Bytes),
-    /// A body the host itself feeds, given back unread: a stream the host
-    /// sends itself, after the code has ended if need be
-    /// (blackbox/CONTRACT.md, "What an Application is handed"). Never
-    /// collected here; at most 16 chunks of 64 KiB are in flight in the
-    /// runtime's channel, and the platform sets `content-length`.
+    /// A body the host itself feeds, given back unread.
     Streamed {
         chunks: mpsc::Receiver<Result<Bytes, String>>,
-        /// What feeds the body and must outlive the request's code: the
-        /// pump of a Storage file's body, taken over from the request's
-        /// open bodies. The request's own body given back holds nothing
-        /// here (the connection owns its pump).
+        /// What feeds the body and must outlive the request's code.
         held: Vec<crate::sent::OwnedTask>,
-        /// The length the platform states, when it knows one: a file's
-        /// size; `None` for the request's own body given back, whose
-        /// `content-length` the request stated (or none, and the body is
-        /// sent chunked).
+        /// The length the platform states, when it knows one.
         length: Option<u64>,
     },
 }
@@ -146,22 +101,12 @@ pub enum AnswerBody {
 #[derive(Debug)]
 pub enum Outcome {
     Answered(Answer),
-    /// The Application failed to load, threw, rejected, answered with
-    /// something that is not a Response, or ran out of time or memory. The
-    /// reason is in the log; the User gets the platform's fixed 500.
     Failed,
-    /// Every engine thread's queue is full. Nothing of the Application ran.
     Busy,
-    /// The Application was disabled while the request was in flight: its
-    /// code was stopped, or (`given` false) never given it.
-    Stopped {
-        given: bool,
-    },
+    Stopped { given: bool },
 }
 
-/// How long a request stopped while its code runs waits for the engine to
-/// say it has stopped it, before it is answered anyway (code that holds its
-/// thread is ended by its CPU limit).
+/// How long a stopped request waits for the engine to report that it stopped.
 const STOPPED_WAIT: Duration = Duration::from_millis(500);
 
 /// The limits of the runner. Each is a bound on memory or time.
@@ -169,10 +114,9 @@ const STOPPED_WAIT: Duration = Duration::from_millis(500);
 pub struct Limits {
     /// Engine threads.
     pub threads: NonZeroUsize,
-    /// Requests one engine thread runs at once. Each holds an isolate.
+    /// Requests one engine thread runs at once.
     pub requests_per_thread: usize,
-    /// Requests waiting for an engine thread, per thread. When every queue
-    /// is full, a request is answered [`Outcome::Busy`] at once.
+    /// Requests waiting for an engine thread, per thread.
     pub queue_per_thread: usize,
     /// The longest a request may take, waitUntil work included.
     pub deadline: Duration,
@@ -193,8 +137,6 @@ impl Default for Limits {
             threads: NonZeroUsize::new(threads).unwrap_or(NonZeroUsize::MIN),
             requests_per_thread: 32,
             queue_per_thread: 64,
-            // Longer than a query may run (10 s, crate::executor) and be
-            // logged, so that an Application waiting on one gets its answer.
             deadline: Duration::from_secs(30),
             cpu_ms: 2_000,
             heap_max_mb: 64,
@@ -203,84 +145,69 @@ impl Default for Limits {
     }
 }
 
-/// One request handed to an engine thread.
-struct Job {
-    in_flight: Arc<InFlight>,
-    serving: Arc<Serving>,
-    request: HttpRequest,
-    /// Says that the request's body has been asked for: the runtime sets it
-    /// when the code first reads the body, or the response takes it to send
-    /// (vendor/VENDORED.md, patch 9). Its sender gone means nobody was ever
-    /// given the request.
-    asked: watch::Sender<bool>,
-    reply: oneshot::Sender<Outcome>,
-    /// Set by whichever comes first: the engine taking the job, or the
-    /// request being stopped while it waits (then the engine drops it).
-    taken: Arc<AtomicBool>,
-}
-
 pub struct RequestRunner {
-    lanes: Vec<mpsc::Sender<Job>>,
-    next: AtomicUsize,
-    deadline: Duration,
-    /// The engine threads, kept rather than detached. `vibe serve` runs them
-    /// until the program is killed (blackbox/CONTRACT.md); the local run
-    /// ends them with [`RequestRunner::stop`].
-    threads: Vec<JoinHandle<()>>,
+    engine: Arc<dyn boundary::Engine>,
+    limits: Limits,
+    gateway: Arc<dyn Gateway>,
+    program_slots: Arc<Semaphore>,
+    program_tasks: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 impl RequestRunner {
     /// Starts the engine threads.
     pub fn start(limits: &Limits, gateway: &Arc<dyn Gateway>) -> std::io::Result<Self> {
-        let mut lanes = Vec::with_capacity(limits.threads.get());
-        let mut threads = Vec::with_capacity(limits.threads.get());
-        for index in 0..limits.threads.get() {
-            // Bound: `queue_per_thread` requests waiting for this thread.
-            // When full, `run` tries the next thread, and answers Busy when
-            // every thread's queue is full.
-            let (sender, receiver) = mpsc::channel(limits.queue_per_thread.max(1));
-            let engine = Engine {
-                limits: limits.clone(),
-                gateway: Arc::clone(gateway),
-            };
-            let thread = std::thread::Builder::new()
-                .name(format!("vibe-engine-{index}"))
-                .spawn(move || engine.run(receiver))?;
-            lanes.push(sender);
-            threads.push(thread);
-        }
+        let engine = LocalEngine::start(PoolLimits {
+            threads: limits.threads,
+            requests_per_thread: limits.requests_per_thread,
+            queue_per_thread: limits.queue_per_thread,
+        })?;
+        let lane_capacity = limits
+            .queue_per_thread
+            .max(1)
+            .saturating_add(limits.requests_per_thread.max(1))
+            .saturating_add(1);
+        let program_capacity = lane_capacity
+            .saturating_mul(limits.threads.get())
+            .clamp(1, Semaphore::MAX_PERMITS);
         Ok(Self {
-            lanes,
-            next: AtomicUsize::new(0),
-            deadline: limits.deadline,
-            threads,
+            engine: Arc::new(engine),
+            limits: limits.clone(),
+            gateway: Arc::clone(gateway),
+            program_slots: Arc::new(Semaphore::new(program_capacity)),
+            program_tasks: std::sync::Mutex::new(Vec::new()),
         })
     }
 
-    /// Stops the engine threads: no request is taken any more, and each
-    /// thread ends once the requests it runs have ended (each within its
-    /// deadline). Waits up to `limit`, polling, and answers whether every
-    /// thread ended; a thread still running then is left to end by itself.
-    /// For a caller that must know the threads have let go of the gateway
-    /// (the local run, before it stops its Postgres).
+    /// Stops the engine threads. A thread still running at the limit ends by
+    /// itself when its request ends.
     pub async fn stop(self, limit: Duration) -> bool {
-        let Self { lanes, threads, .. } = self;
-        // Closing every lane ends each thread's loop once it is idle.
-        drop(lanes);
-        let deadline = tokio::time::Instant::now() + limit;
-        loop {
-            if threads.iter().all(JoinHandle::is_finished) {
-                return true;
+        let now = tokio::time::Instant::now();
+        let deadline = now.checked_add(limit).unwrap_or(now);
+        let engine_stopped = self.engine.stop(limit).await;
+        let tasks = {
+            let mut tasks = self
+                .program_tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut *tasks)
+        };
+        let mut tasks_stopped = true;
+        for mut task in tasks {
+            match tokio::time::timeout_at(deadline, &mut task).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => tasks_stopped = false,
+                Err(_) => {
+                    tasks_stopped = false;
+                    task.abort();
+                    let _joined = task.await;
+                }
             }
-            if tokio::time::Instant::now() >= deadline {
-                return false;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        engine_stopped && tasks_stopped
     }
 
     /// Runs one request to its end. `asked` says when its body is first
-    /// asked for (see [`Job::asked`]).
+    /// asked for.
     pub async fn run(
         &self,
         in_flight: Arc<InFlight>,
@@ -288,346 +215,426 @@ impl RequestRunner {
         request: HttpRequest,
         asked: watch::Sender<bool>,
     ) -> Outcome {
-        let (reply, mut answer) = oneshot::channel();
-        let taken = Arc::new(AtomicBool::new(false));
-        let stop = Arc::clone(&in_flight.stop);
-        let stop_transactions = Arc::clone(&in_flight);
-        let mut job = Job {
-            in_flight,
-            serving,
-            request,
-            asked,
-            reply,
-            taken: Arc::clone(&taken),
-        };
-        let first = self.next.fetch_add(1, Ordering::Relaxed);
-        let mut queued = false;
-        for offset in 0..self.lanes.len() {
-            let Some(lane) = self
-                .lanes
-                .get(first.wrapping_add(offset) % self.lanes.len())
-            else {
-                continue;
-            };
-            match lane.try_send(job) {
-                Ok(()) => {
-                    queued = true;
-                    break;
-                }
-                Err(
-                    mpsc::error::TrySendError::Full(back) | mpsc::error::TrySendError::Closed(back),
-                ) => job = back,
-            }
-        }
-        if !queued {
-            return Outcome::Busy;
-        }
-        // The engine enforces the deadline itself; this wait is the
-        // backstop, with time for the engine to report.
-        let backstop = tokio::time::sleep(self.deadline + Duration::from_secs(1));
-        tokio::select! {
-            biased;
-            outcome = &mut answer => return outcome.unwrap_or(Outcome::Failed),
-            () = backstop => return Outcome::Failed,
-            () = stop.stopped() => {}
-        }
-        // Disabled while it waited or ran.
-        if !taken.swap(true, Ordering::AcqRel) {
-            // Never given to an engine: it never will be.
-            return Outcome::Stopped { given: false };
-        }
-        // Its transactions are rolled back now, whatever its code is doing
-        // (the engine ends them too once it has stopped the code).
-        stop_transactions.transactions.end();
-        match tokio::time::timeout(STOPPED_WAIT, answer).await {
-            Ok(Ok(outcome @ Outcome::Stopped { .. })) => outcome,
-            _ => Outcome::Stopped { given: true },
-        }
-    }
-}
-
-/// One engine thread.
-struct Engine {
-    limits: Limits,
-    gateway: Arc<dyn Gateway>,
-}
-
-impl Engine {
-    fn run(self, mut jobs: mpsc::Receiver<Job>) {
-        let runtime = match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(runtime) => runtime,
-            Err(error) => {
-                crate::log::record(
-                    "engine-failed",
-                    serde_json::json!({ "error": error.to_string() }),
-                );
-                return;
-            }
-        };
-        let local = tokio::task::LocalSet::new();
-        let engine = Arc::new(self);
-        local.block_on(&runtime, async move {
-            // Bound: `requests_per_thread` requests run at once on this
-            // thread. When all are taken, the thread stops taking jobs and
-            // they wait in its queue.
-            let permits = Arc::new(Semaphore::new(engine.limits.requests_per_thread.max(1)));
-            // Every running request is owned here; finished ones are
-            // reaped as they end.
-            let mut running = JoinSet::new();
-            loop {
-                tokio::select! {
-                    Some(_) = running.join_next(), if !running.is_empty() => {}
-                    job = jobs.recv() => {
-                        let Some(job) = job else { break };
-                        let Ok(permit) = Arc::clone(&permits).acquire_owned().await else { break };
-                        // Stopped while it waited: never given to the code.
-                        if job.taken.swap(true, Ordering::AcqRel) {
-                            continue;
-                        }
-                        let engine = Arc::clone(&engine);
-                        running.spawn_local(async move {
-                            let outcome = engine
-                                .serve(job.in_flight, &job.serving, job.request, job.asked)
-                                .await;
-                            // The waiter may have given up; then nobody needs it.
-                            job.reply.send(outcome).ok();
-                            drop(permit);
-                        });
-                    }
-                }
-            }
-            while running.join_next().await.is_some() {}
-        });
-    }
-
-    async fn serve(
-        &self,
-        in_flight: Arc<InFlight>,
-        serving: &Serving,
-        request: HttpRequest,
-        asked: watch::Sender<bool>,
-    ) -> Outcome {
         if in_flight.stop.is_stopped() {
+            end_request(&in_flight);
             return Outcome::Stopped { given: false };
         }
-        let stop = Arc::clone(&in_flight.stop);
-        let host = Arc::new(HostOps::new(
-            Arc::clone(&in_flight),
-            Arc::clone(&self.gateway),
-        ));
-        let deadline = self.limits.deadline;
-        in_flight
-            .ends
-            .set(tokio::time::Instant::now() + deadline)
-            .ok();
-        let served = tokio::select! {
-            biased;
-            // Disabled: the context, and all it holds, goes with the
-            // future; its transactions are rolled back.
-            () = stop.stopped() => {
-                host.end();
-                return Outcome::Stopped { given: true };
-            }
-            served = tokio::time::timeout(deadline, self.serve_in(&host, serving, request, asked)) => served,
-        };
-        match served {
-            Ok(outcome) => {
-                host.end();
-                outcome
-            }
+        let permit = match Arc::clone(&self.program_slots).try_acquire_owned() {
+            Ok(permit) => permit,
             Err(_) => {
-                host.end();
-                host.uncaught(&format!(
-                    "the request did not finish within {} ms",
-                    deadline.as_millis()
-                ));
-                Outcome::Failed
+                end_request(&in_flight);
+                return Outcome::Busy;
             }
-        }
-    }
-
-    async fn serve_in(
-        &self,
-        host: &Arc<HostOps>,
-        serving: &Serving,
-        request: HttpRequest,
-        asked: watch::Sender<bool>,
-    ) -> Outcome {
-        let script = Script::with_bindings(
-            glue::script(&serving.bundle),
-            None,
-            vec![BindingInfo::invoke(APPLICATION_BINDING)],
-        );
-        let limits = RuntimeLimits {
-            heap_max_mb: self.limits.heap_max_mb,
-            max_cpu_time_ms: self.limits.cpu_ms,
-            max_wall_clock_time_ms: u64::try_from(self.limits.deadline.as_millis())
-                .unwrap_or(u64::MAX),
-            ..RuntimeLimits::default()
         };
-        let ops: OperationsHandle = Arc::clone(host) as OperationsHandle;
-        // The context is made, and the script's top level runs, with no
-        // request in flight.
-        let mut worker = match Worker::new_with_served_natives(script, Some(limits), ops).await {
-            Ok(worker) => worker,
-            Err(reason) => {
-                host.uncaught(&describe(&reason));
+        let version = VersionKey {
+            application: serving.application.to_string(),
+            version: serving.version,
+        };
+
+        let streams = Arc::new(StreamManager::new());
+        streams.watch_asked(asked);
+        let (request, request_body) = match split_request(request, &streams) {
+            Ok(request) => request,
+            Err(()) => {
+                end_request(&in_flight);
                 return Outcome::Failed;
             }
         };
-        // The runtime's streams, read after the event for the one thing the
-        // host needs to know of them: which host-fed stream became the
-        // response's body, and whether the code read it
-        // (vendor/VENDORED.md, patch 6). Named for the host's operations
-        // (a storage get answers a body as a stream through them, a put
-        // takes one) before the event, so a call made in it finds them.
-        let stream_manager = worker.stream_manager();
-        drop(host.in_flight.streams.set(Arc::clone(&stream_manager)));
-        // The request's precheck of a call's arguments
-        // (vendor/VENDORED.md, patch 17), attached before the event like
-        // the `asked` sender: asked by the invoke native with the call's
-        // binding and the UTF-8 length of its JSON text, within the call's
-        // own bound, before anything of the call is copied or parsed. The
-        // words it answers are the host's (crate::gateway::calls), read
-        // again by the host inside the call. Calls on the glue's own
-        // binding it says nothing of: the host answers them at once and
-        // keeps nothing of them, whoever made them (code that names that
-        // binding itself is held to the call's own bound by the native,
-        // as every call is).
-        {
-            let calls = Arc::clone(&host.in_flight.calls);
-            let program = self.gateway.held_calls();
-            let application = Arc::clone(&host.in_flight.application);
-            stream_manager.set_call_precheck(Arc::new(move |binding, size| {
-                if binding == crate::runner::host::PLATFORM_BINDING
-                    || binding == crate::runner::host::FETCH_BINDING
-                {
-                    return None;
+        drop(in_flight.streams.set(Arc::clone(&streams)));
+        // These copies are the owned fields the engine receives; the program
+        // keeps the original request identity and the rest of InFlight.
+        // A process transport needs these independent, serializable values.
+        let head = RequestHead {
+            request: in_flight.request.to_string(),
+            version: version.clone(),
+            user_id: in_flight.user.id.clone(),
+            groups: in_flight.user.groups.clone(),
+            method: request.method,
+            url: request.url,
+            headers: request.headers,
+            has_body: !matches!(&request_body, BoundaryBody::None),
+            content_length: in_flight.content_length,
+            limits: EngineLimits {
+                deadline_ms: u64::try_from(self.limits.deadline.as_millis()).unwrap_or(u64::MAX),
+                cpu_ms: self.limits.cpu_ms,
+                heap_max_mb: self.limits.heap_max_mb,
+                max_body_bytes: self.limits.max_body_bytes,
+            },
+        };
+        let engine_request = EngineRequest {
+            head,
+            body: request_body,
+        };
+        let program = Arc::new(RequestProgram::new(
+            Arc::clone(&in_flight),
+            Arc::clone(&self.gateway),
+        ));
+        let (answer, reply) = oneshot::channel();
+        let engine = Arc::clone(&self.engine);
+        let limits = self.limits.clone();
+        let in_flight_task = Arc::clone(&in_flight);
+        let serving_task = Arc::clone(&serving);
+        let program_task = Arc::clone(&program);
+        let end_guard = RequestEndGuard::new(Arc::clone(&in_flight_task));
+        let task = tokio::spawn(async move {
+            let result = RequestTask {
+                engine,
+                limits,
+                in_flight: in_flight_task,
+                serving: serving_task,
+                version,
+                request: engine_request,
+                program: program_task,
+                permit,
+                end_guard,
+            }
+            .run()
+            .await;
+            let _sent = answer.send(result);
+        });
+        self.own_program_task(task);
+        reply.await.unwrap_or(Outcome::Failed)
+    }
+
+    fn own_program_task(&self, task: tokio::task::JoinHandle<()>) {
+        let mut tasks = self
+            .program_tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        tasks.retain(|task| !task.is_finished());
+        tasks.push(task);
+    }
+}
+
+struct RequestTask {
+    engine: Arc<dyn boundary::Engine>,
+    limits: Limits,
+    in_flight: Arc<InFlight>,
+    serving: Arc<Serving>,
+    version: VersionKey,
+    request: EngineRequest,
+    program: Arc<RequestProgram>,
+    permit: tokio::sync::OwnedSemaphorePermit,
+    end_guard: RequestEndGuard,
+}
+
+struct RequestEndGuard {
+    in_flight: Arc<InFlight>,
+    active: bool,
+}
+
+impl RequestEndGuard {
+    fn new(in_flight: Arc<InFlight>) -> Self {
+        Self {
+            in_flight,
+            active: true,
+        }
+    }
+
+    fn finish(&mut self, response_stream: Option<u64>) {
+        if self.active {
+            self.active = false;
+            end_request_with_response_stream(&self.in_flight, response_stream);
+        }
+    }
+
+    fn end_transactions(&self) {
+        self.in_flight.transactions.end();
+    }
+}
+
+impl Drop for RequestEndGuard {
+    fn drop(&mut self) {
+        self.finish(None);
+    }
+}
+
+impl RequestTask {
+    async fn run(self) -> Outcome {
+        let Self {
+            engine,
+            limits,
+            in_flight,
+            serving,
+            version,
+            request,
+            program,
+            permit,
+            mut end_guard,
+        } = self;
+        if in_flight.stop.is_stopped() {
+            end_guard.finish(None);
+            return Outcome::Stopped { given: false };
+        }
+        let request_id = request.head.request.clone();
+        let program_for_engine = Arc::clone(&program);
+        let engine_program: Arc<dyn boundary::Program> = program_for_engine;
+        let events = match engine.run(request, Arc::clone(&engine_program)).await {
+            Ok(events) => events,
+            Err(failure) => match failure.reason {
+                SubmitError::NotLoaded => {
+                    let retry_request = failure.request;
+                    if in_flight.stop.is_stopped() {
+                        end_guard.finish(None);
+                        return Outcome::Stopped { given: false };
+                    }
+                    let code = VersionCode {
+                        key: version,
+                        code: serving.bundle.to_string(),
+                    };
+                    if engine.load_version(code).await.is_err() {
+                        log_engine_failure(&serving);
+                        end_guard.finish(None);
+                        return Outcome::Failed;
+                    }
+                    if in_flight.stop.is_stopped() {
+                        end_guard.finish(None);
+                        return Outcome::Stopped { given: false };
+                    }
+                    match engine.run(retry_request, engine_program).await {
+                        Ok(events) => events,
+                        Err(failure) if failure.reason == SubmitError::Busy => {
+                            end_guard.finish(None);
+                            return Outcome::Busy;
+                        }
+                        Err(_) => {
+                            if in_flight.stop.is_stopped() {
+                                end_guard.finish(None);
+                                return Outcome::Stopped { given: false };
+                            }
+                            log_engine_failure(&serving);
+                            end_guard.finish(None);
+                            return Outcome::Failed;
+                        }
+                    }
                 }
-                calls.would_refuse(program.as_ref(), &application, size)
-            }));
-        }
-        // The request's body is read only when the code (or the response)
-        // asks for it (vendor/VENDORED.md, patch 9). Attached before the
-        // event: a body asked for at its first read is seen.
-        stream_manager.watch_asked(asked);
-        let (event, response) = Event::fetch(request);
-        host.begin();
-        let in_flight = Arc::clone(&host.in_flight);
-        let (ran, answer) = tokio::join!(
-            worker.exec(event),
-            collect(
-                &in_flight,
-                stream_manager,
-                response,
-                self.limits.max_body_bytes
-            )
-        );
-        host.end();
-        // The context, and all it holds, goes now.
-        drop(worker);
-        if host.failed() {
-            return Outcome::Failed;
-        }
-        match (ran, answer) {
-            (_, Ok(answer)) => Outcome::Answered(answer),
-            (Err(reason), Err(_)) => {
-                host.uncaught(&describe(&reason));
-                Outcome::Failed
-            }
-            (Ok(()), Err(error)) => {
-                host.uncaught(&error);
-                Outcome::Failed
-            }
-        }
-    }
-}
+                SubmitError::Busy => {
+                    end_guard.finish(None);
+                    return Outcome::Busy;
+                }
+                SubmitError::Stopped => {
+                    end_guard.finish(None);
+                    return Outcome::Failed;
+                }
+            },
+        };
 
-fn describe(reason: &TerminationReason) -> String {
-    match reason {
-        TerminationReason::Exception(message) => message.clone(),
-        TerminationReason::CpuTimeLimit => "the request used more CPU time than it may".to_owned(),
-        TerminationReason::WallClockTimeout => "the request took longer than it may".to_owned(),
-        TerminationReason::MemoryLimit => "the request used more memory than it may".to_owned(),
-        other => format!("the request could not run: {other:?}"),
-    }
-}
-
-/// The Application's response, its body read whole up to `max_body_bytes`.
-///
-/// The one body not read here is a stream the runtime says the host itself
-/// feeds and the Application's code did not read (the request's own body
-/// given back, a Storage file's): it is handed on as it is, to be sent by
-/// the connection. A body the code began to read is no longer the host's
-/// to vouch for, and is read whole as every other body is
-/// (blackbox/CONTRACT.md, "What an Application is handed").
-async fn collect(
-    in_flight: &Arc<InFlight>,
-    stream_manager: Arc<StreamManager>,
-    response: oneshot::Receiver<HttpResponse>,
-    max_body_bytes: usize,
-) -> Result<Answer, String> {
-    let response = response
-        .await
-        .map_err(|_| "the Application gave no response".to_owned())?;
-    // Told by the runtime before the response was sent (vendor/VENDORED.md,
-    // patch 6): `Some(read)` when the response's body is a host-fed
-    // stream, and whether the code had read from it.
-    let host_fed = stream_manager.host_response();
-    let body = match response.body {
-        ResponseBody::None => AnswerBody::Whole(Bytes::new()),
-        ResponseBody::Bytes(bytes) => {
-            if bytes.len() > max_body_bytes {
-                return Err(format!(
-                    "the response body is larger than {max_body_bytes} bytes"
-                ));
-            }
-            AnswerBody::Whole(bytes)
-        }
-        ResponseBody::Stream(chunks) => {
-            if let Some(host_fed) = host_fed
-                && !host_fed.read
-            {
-                // A body the host sends itself. A Storage file's body is
-                // fed by the request's own pump: the sending goes on
-                // after the code has ended, so the answer takes the pump
-                // over (with the file's size, the `content-length` the
-                // platform states); the request's own body given back is
-                // fed by the connection's own pump.
-                let (held, length) = match in_flight.bodies.take_for_sending(host_fed.id) {
-                    Some((pump, length)) => (vec![pump], length),
-                    None => (Vec::new(), None),
+        let backstop = tokio::time::Instant::now()
+            .checked_add(limits.deadline)
+            .and_then(|deadline| deadline.checked_add(Duration::from_secs(1)))
+            .unwrap_or_else(tokio::time::Instant::now);
+        let mut stop_deadline = None;
+        let mut given = false;
+        let mut events = events;
+        loop {
+            let next = tokio::select! {
+                biased;
+                event = events.recv() => Some(event),
+                () = in_flight.stop.stopped(), if stop_deadline.is_none() => {
+                    engine.end(request_id.clone());
+                    end_guard.end_transactions();
+                    stop_deadline = Some(
+                        tokio::time::Instant::now()
+                            .checked_add(STOPPED_WAIT)
+                            .unwrap_or_else(tokio::time::Instant::now),
+                    );
+                    None
+                }
+                () = tokio::time::sleep_until(backstop), if stop_deadline.is_none() => {
+                    engine.end(request_id.clone());
+                    drop(permit);
+                    end_guard.finish(None);
+                    return Outcome::Failed;
+                }
+                () = async {
+                    if let Some(deadline) = stop_deadline {
+                        tokio::time::sleep_until(deadline).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    drop(permit);
+                    end_guard.finish(None);
+                    return Outcome::Stopped { given };
+                }
+            };
+            let Some(event) = next else {
+                continue;
+            };
+            let Some(event) = event else {
+                drop(permit);
+                end_guard.finish(None);
+                return if stop_deadline.is_some() {
+                    Outcome::Stopped { given }
+                } else {
+                    Outcome::Failed
                 };
-                return Ok(Answer {
-                    status: response.status,
-                    headers: response.headers,
-                    body: AnswerBody::Streamed {
-                        chunks,
-                        held,
-                        length,
-                    },
-                });
-            }
-            let mut body = BytesMut::new();
-            let mut chunks = chunks;
-            while let Some(chunk) = chunks.recv().await {
-                let chunk = chunk.map_err(|e| format!("the response body failed: {e}"))?;
-                if body.len() + chunk.len() > max_body_bytes {
-                    return Err(format!(
-                        "the response body is larger than {max_body_bytes} bytes"
-                    ));
+            };
+            match event {
+                EngineMessage::Given => {
+                    given = true;
                 }
-                body.extend_from_slice(&chunk);
+                EngineMessage::Printed {
+                    level,
+                    message,
+                    phase,
+                } => record_printed(&in_flight, &level, message, phase),
+                EngineMessage::Uncaught { reason } => record_uncaught(&in_flight, &reason),
+                EngineMessage::Ended(ended) => {
+                    drop(permit);
+                    if stop_deadline.is_some() {
+                        let stopped_given = match ended {
+                            EngineEnd::Stopped { given } => given,
+                            EngineEnd::Answered(_) | EngineEnd::Failed => true,
+                        };
+                        end_guard.finish(None);
+                        return Outcome::Stopped {
+                            given: stopped_given,
+                        };
+                    }
+                    let (outcome, response_stream) = outcome(ended, &in_flight, &program);
+                    end_guard.finish(response_stream);
+                    return outcome;
+                }
             }
-            AnswerBody::Whole(body.freeze())
+        }
+    }
+}
+
+fn log_engine_failure(serving: &Serving) {
+    log::record(
+        "engine-failed",
+        serde_json::json!({ "application": &*serving.application }),
+    );
+}
+
+struct SplitRequest {
+    method: String,
+    url: String,
+    headers: Vec<(String, String)>,
+}
+
+fn split_request(
+    request: HttpRequest,
+    streams: &Arc<StreamManager>,
+) -> Result<(SplitRequest, BoundaryBody), ()> {
+    let HttpRequest {
+        method,
+        url,
+        headers,
+        body,
+    } = request;
+    let body = match body {
+        RequestBody::None => BoundaryBody::None,
+        RequestBody::Bytes(bytes) => BoundaryBody::Bytes(bytes),
+        RequestBody::Stream(chunks) => {
+            BoundaryBody::ProgramStream(streams.pump_request_body(chunks).ok_or(())?)
         }
     };
-    Ok(Answer {
-        status: response.status,
-        headers: response.headers,
+    Ok((
+        SplitRequest {
+            method: method.to_string(),
+            url,
+            headers: headers.into_iter().collect(),
+        },
         body,
-    })
+    ))
+}
+
+fn record_printed(in_flight: &InFlight, level: &str, message: String, phase: PrintPhase) {
+    let in_request = matches!(phase, PrintPhase::Request);
+    let kept_level = match level {
+        "error" => "error",
+        "warn" => "warn",
+        "info" => "info",
+        "log" => "log",
+        "debug" => "debug",
+        "trace" => "trace",
+        _ => "log",
+    };
+    log::record(
+        "printed",
+        serde_json::json!({
+            "request": in_request.then_some(&*in_flight.request),
+            "application": &*in_flight.application,
+            "user": in_request.then_some(in_flight.user.id.as_str()),
+            "level": level,
+            "message": &message,
+        }),
+    );
+    match phase {
+        PrintPhase::Request => in_flight.collected.printed(kept_level, message, false),
+        PrintPhase::Loading => in_flight.collected.printed(kept_level, message, true),
+        PrintPhase::Ended => {}
+    }
+}
+
+fn record_uncaught(in_flight: &InFlight, reason: &str) {
+    log::record(
+        "uncaught",
+        serde_json::json!({
+            "request": &*in_flight.request,
+            "application": &*in_flight.application,
+            "user": &in_flight.user.id,
+            "error": reason,
+        }),
+    );
+    in_flight.collected.uncaught(reason);
+}
+
+fn end_request(in_flight: &InFlight) {
+    end_request_with_response_stream(in_flight, None);
+}
+
+fn end_request_with_response_stream(in_flight: &InFlight, response_stream: Option<u64>) {
+    in_flight.transactions.end();
+    in_flight.bodies.end();
+    if let Some(streams) = in_flight.streams.get() {
+        streams.end_except(response_stream);
+    }
+}
+
+fn outcome(
+    ended: EngineEnd,
+    in_flight: &InFlight,
+    program: &RequestProgram,
+) -> (Outcome, Option<u64>) {
+    match ended {
+        EngineEnd::Answered(answer) => {
+            let body = match answer.body {
+                EngineAnswerBody::Whole(bytes) => (AnswerBody::Whole(bytes), None),
+                EngineAnswerBody::Unread { stream } => {
+                    let Some((chunks, pump)) = program.take_stream(stream) else {
+                        return (Outcome::Failed, None);
+                    };
+                    let mut held = vec![pump];
+                    let length =
+                        if let Some((pump, length)) = in_flight.bodies.take_for_sending(stream) {
+                            held.push(pump);
+                            length
+                        } else {
+                            None
+                        };
+                    (
+                        AnswerBody::Streamed {
+                            chunks,
+                            held,
+                            length,
+                        },
+                        Some(stream),
+                    )
+                }
+            };
+            (
+                Outcome::Answered(Answer {
+                    status: answer.status,
+                    headers: answer.headers,
+                    body: body.0,
+                }),
+                body.1,
+            )
+        }
+        EngineEnd::Failed => (Outcome::Failed, None),
+        EngineEnd::Stopped { given } => (Outcome::Stopped { given }, None),
+    }
 }

@@ -129,6 +129,50 @@ impl ExecutionContext {
         ops: OperationsHandle,
         natives: Natives,
     ) -> Result<Self, TerminationReason> {
+        Self::new_with_optional_stream_manager(
+            isolate, pooled, use_snapshot, platform, limits, script, ops, natives, None,
+        )
+    }
+
+    /// The same constructor with a host-configured stream manager, installed
+    /// before the Application's top-level code is evaluated.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_pooled_isolate_and_stream_manager(
+        isolate: &mut v8::Isolate,
+        pooled: Arc<LockerManagedIsolate>,
+        use_snapshot: bool,
+        platform: &'static v8::SharedRef<v8::Platform>,
+        limits: RuntimeLimits,
+        script: Script,
+        ops: OperationsHandle,
+        natives: Natives,
+        stream_manager: Arc<stream_manager::StreamManager>,
+    ) -> Result<Self, TerminationReason> {
+        Self::new_with_optional_stream_manager(
+            isolate,
+            pooled,
+            use_snapshot,
+            platform,
+            limits,
+            script,
+            ops,
+            natives,
+            Some(stream_manager),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_optional_stream_manager(
+        isolate: &mut v8::Isolate,
+        pooled: Arc<LockerManagedIsolate>,
+        use_snapshot: bool,
+        platform: &'static v8::SharedRef<v8::Platform>,
+        limits: RuntimeLimits,
+        script: Script,
+        ops: OperationsHandle,
+        natives: Natives,
+        stream_manager: Option<Arc<stream_manager::StreamManager>>,
+    ) -> Result<Self, TerminationReason> {
         // Create channels for this context
         let (scheduler_tx, scheduler_rx) = mpsc::unbounded_channel();
         let (callback_tx, callback_rx) = mpsc::unbounded_channel();
@@ -142,7 +186,8 @@ impl ExecutionContext {
         #[cfg(feature = "invoke")]
         let inline_calls = Rc::new(std::cell::Cell::new(0));
         let fetch_response_tx = Rc::new(RefCell::new(None));
-        let stream_manager = Arc::new(stream_manager::StreamManager::new());
+        let stream_manager =
+            stream_manager.unwrap_or_else(|| Arc::new(stream_manager::StreamManager::new()));
 
         // Create log callback that bypasses scheduler (calls ops.handle_log directly)
         let log_callback = bindings::log_callback_from_ops(&ops);
@@ -1213,7 +1258,10 @@ impl ExecutionContext {
             let RequestBody::Stream(rx) = std::mem::take(&mut req.body) else {
                 unreachable!()
             };
-            Some(self.request.stream_manager.pump_request_body(rx))
+            let Some(stream_id) = self.request.stream_manager.pump_request_body(rx) else {
+                return Err("no stream IDs remain for this request".to_owned());
+            };
+            Some(stream_id)
         } else {
             None
         };

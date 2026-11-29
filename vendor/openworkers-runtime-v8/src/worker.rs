@@ -3,6 +3,7 @@
 
 use crate::execution_context::ExecutionContext;
 use crate::locker_managed_isolate::LockerManagedIsolate;
+use crate::runtime::stream_manager::StreamManager;
 use crate::Natives;
 use openworkers_core::{
     Event, OperationsHandle, RuntimeLimits, Script, TerminationReason, WorkerCode,
@@ -120,6 +121,24 @@ impl Worker {
         Self::new_with_natives(script, limits, ops, Natives::Served).await
     }
 
+    /// Create a worker with a stream manager configured before guest code
+    /// loads. Hosts that install per-request native checks use this constructor.
+    pub async fn new_with_served_natives_and_stream_manager(
+        script: Script,
+        limits: Option<RuntimeLimits>,
+        ops: OperationsHandle,
+        stream_manager: Arc<StreamManager>,
+    ) -> Result<Self, TerminationReason> {
+        Self::new_with_natives_and_stream_manager(
+            script,
+            limits,
+            ops,
+            Natives::Served,
+            Some(stream_manager),
+        )
+        .await
+    }
+
     /// A worker with every native the runtime has, asked for by name: for a
     /// host that serves the KV, storage, database, D1, worker, Durable Object
     /// and WebSocket operations too (see [`Natives::All`]).
@@ -137,22 +156,47 @@ impl Worker {
         ops: OperationsHandle,
         natives: Natives,
     ) -> Result<Self, TerminationReason> {
+        Self::new_with_natives_and_stream_manager(script, limits, ops, natives, None).await
+    }
+
+    async fn new_with_natives_and_stream_manager(
+        script: Script,
+        limits: Option<RuntimeLimits>,
+        ops: OperationsHandle,
+        natives: Natives,
+        stream_manager: Option<Arc<StreamManager>>,
+    ) -> Result<Self, TerminationReason> {
         let limits = limits.unwrap_or_default();
         let isolate = Arc::new(LockerManagedIsolate::new(limits.clone()));
 
         let context = {
             let (mut locker, _js_lock) = isolate.lock();
 
-            ExecutionContext::new_with_pooled_isolate(
-                &mut locker,
-                Arc::clone(&isolate),
-                isolate.use_snapshot,
-                isolate.platform,
-                limits,
-                script,
-                ops,
-                natives,
-            )?
+            match stream_manager {
+                Some(stream_manager) => {
+                    ExecutionContext::new_with_pooled_isolate_and_stream_manager(
+                        &mut locker,
+                        Arc::clone(&isolate),
+                        isolate.use_snapshot,
+                        isolate.platform,
+                        limits,
+                        script,
+                        ops,
+                        natives,
+                        stream_manager,
+                    )?
+                }
+                None => ExecutionContext::new_with_pooled_isolate(
+                    &mut locker,
+                    Arc::clone(&isolate),
+                    isolate.use_snapshot,
+                    isolate.platform,
+                    limits,
+                    script,
+                    ops,
+                    natives,
+                )?,
+            }
         };
 
         Ok(Self {

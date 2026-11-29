@@ -113,7 +113,7 @@ pub struct Refusal {
 }
 
 /// A call with no request in flight.
-pub const NO_REQUEST: &str = "no-request";
+pub const NO_REQUEST: &str = crate::boundary::NO_REQUEST_REASON;
 /// An operation the host does not know.
 pub const UNKNOWN_OPERATION: &str = "unknown-operation";
 /// In place of the check of the Grant: memory does not know the Grants on
@@ -149,10 +149,7 @@ impl Refusal {
     }
 
     pub fn no_request() -> Self {
-        Self::new(
-            NO_REQUEST,
-            "no request in flight: call the platform while handling a request, not at the top level of the script, and not from a timer or a reference kept after the request is over".into(),
-        )
+        Self::new(NO_REQUEST, crate::boundary::NO_REQUEST_FIX.into())
     }
 
     pub fn unknown_operation(operation: &str) -> Self {
@@ -367,19 +364,6 @@ fn malformed(problem: &str) -> Decision {
         refused: Some(MALFORMED),
         answer: Box::pin(std::future::ready(error_to_wire(
             json!({ "kind": "malformed", "message": problem }),
-        ))),
-    }
-}
-
-/// A call that would pass one of its request's bounds
-/// (blackbox/CONTRACT.md, "A host call's arguments are bounded"):
-/// `{ error: { kind: "limit", limit: which } }`, answered at once, with
-/// no Operation log entry; the `host-call` record says `limit`.
-fn call_limit(which: &'static str) -> Decision {
-    Decision {
-        refused: Some(LIMIT),
-        answer: Box::pin(std::future::ready(error_to_wire(
-            json!({ "kind": "limit", "limit": which }),
         ))),
     }
 }
@@ -1137,15 +1121,10 @@ impl Gateway for PlatformGateway {
         args: Value,
         size: u64,
     ) -> Decision {
-        // The bounds on what the request and the program hold of calls not
-        // yet answered (blackbox/CONTRACT.md, "A host call's arguments are
-        // bounded"), decided first, before anything else about the call:
-        // whatever the operation's name, known to the host or not. The
-        // call's own bound the native decided before anything of it was
-        // copied (vendor/VENDORED.md, patch 17). With no request in flight
-        // too: code that runs while its script loads can make as many calls
-        // as code in a request can, and a refusal that has an Operation log
-        // entry keeps its arguments until the entry is written.
+        // The engine has already decided this request's limits before it
+        // copied or parsed the arguments (vendor/VENDORED.md, patch 17).
+        // Here the Gateway decides the Application's share and the
+        // program's held bytes, before anything else about the operation.
         let held = match in_flight
             .calls
             .take(&self.held, &in_flight.application, size)
@@ -1156,8 +1135,6 @@ impl Gateway for PlatformGateway {
             // that ended. A call answered at once drops it here, holding
             // nothing after it returns.
             Took::Taken(guard) => Some(guard),
-            Took::Calls => return call_limit("calls"),
-            Took::Bytes => return call_limit("arguments"),
             // The Application's share is answered as the program's bound
             // is; the share wrote its own `share-full` record when it
             // refused.

@@ -203,15 +203,15 @@ CONTRACT.md, "A host call's arguments are bounded": the host takes a copy of a c
 
 | File | Change |
 |---|---|
-| `src/runtime/call_args.rs` (new) | The bound and how the host learns of it. `TEXT_BYTES` (8,388,608) is the most bytes of JSON text one call's arguments may be; `BYTES_A_VALUE` (32) what each value counts for, `VALUES` (262,144) the most values. `count_values(text)` scans the JSON text for its values — each string, number, boolean, `null`, array and object, and each key of an object — as a scan that knows a string and its escapes, iterative, never recursive (this runs inside a V8 callback, where a stack overflow cannot unwind); a string holding `[`, `{`, `,` or an escaped quote is one value, and a string's contents are stepped with `memchr` (`memchr2` for the quote and the backslash), so the scan costs what the structure costs, not what the strings hold. `Call` is what one call decided: `Refused` (past its own bound), `WouldRefuse(word)` (the host's precheck says its own bounds would refuse it, by the host's word) or `Size(n)` (within every bound, of n bytes — the text's UTF-8 length, or 32 a value when that is more). `Precheck` is what the host installs to be asked before a call's arguments are copied or parsed. `set`/`take`/`clear` keep what was decided in a thread-local for the duration of one call. |
+| `src/runtime/call_args.rs` (new) | The bound and how the host learns of it. `TEXT_BYTES` (8,388,608) is the most bytes of JSON text one call's arguments may be; `BYTES_A_VALUE` (32) what each value counts for, `VALUES` (262,144) the most values. `count_values(text)` scans the JSON text for its values — each string, number, boolean, `null`, array and object, and each key of an object — as a scan that knows a string and its escapes, iterative, never recursive (this runs inside a V8 callback, where a stack overflow cannot unwind); a string holding `[`, `{`, `,` or an escaped quote is one value, and a string's contents are stepped with `memchr` (`memchr2` for the quote and the backslash), so the scan costs what the structure costs, not what the strings hold. `Call` is what one call decided: `Refused` (past its own bound), `WouldRefuse(word)` (an engine-side check or reservation says its bounds would refuse it, by the engine's word) or `Size(n)` (within every bound, of n bytes — the text's UTF-8 length, or 32 a value when that is more). `Precheck` checks the request's count and text-byte bounds before the V8 string is copied; `Reservation` reserves the exact scanned size before a `serde_json::Value` is parsed. `set`/`take`/`clear` keep what was decided in a thread-local for the duration of one call. |
 | `src/runtime/mod.rs` | `pub mod call_args;`: the host reads the decision and the bounds from it. |
 | `Cargo.toml` | `memchr` 2.8, already in the host's tree, for the scan's string skipping: a request giving one string of 1 MiB to four hundred calls that wait is close to its CPU limit already, and the scan of a call's text is on that budget. |
-| `src/runtime/stream_manager.rs` | A `call_precheck` slot, which the host fills per request (`set_call_precheck`, before the event, like `watch_asked` of patch 9) and the invoke native asks (`call_precheck`) with the call's binding and the UTF-8 length of its JSON text. Per context, not per thread: many requests interleave on one engine thread, and each call must be asked of its own request's. `clear()` leaves it, as it leaves `asked`. |
-| `src/runtime/bindings/fetch.rs` (`setup_invoke`) | A call's bounds are decided in this order, before anything of it is copied: its own bound first — the JSON text's UTF-8 length is asked of the V8 string (`utf8_length`) without copying it, and a text past it is not copied at all, the arguments become `null` and the host is told `Refused`; then the host's precheck — a call that cannot be held, because its request or the program already holds too much, is not copied, scanned or parsed either, and the host is told `WouldRefuse` with its word; then the text is copied once and scanned with `count_values` **before** a `serde_json::Value` is built (arguments of two million `0`s are refused without being built), and only then parsed as before. What was decided is `set` just before the call's future is first polled and `clear`ed after that poll, whatever came of it: the host is entered inside the call (patch 2), so it reads the decision on the same thread, and by nothing else. The platform binding's own calls are bounded by the call's own bound, but the host's precheck says nothing of them (the host decides which calls are its own), so an `uncaught` report reaches the host unbounded by its request as ever. |
+| `src/runtime/stream_manager.rs` | A `call_precheck` slot, which the engine fills per request before the script is evaluated, and a `call_reservation` slot, which reserves the exact size after scanning. Both are per context, not per thread: many requests interleave on one engine thread, and each call must be checked by its own request. `clear()` leaves both, as it leaves `asked`. |
+| `src/runtime/bindings/fetch.rs` (`setup_invoke`) | A call's bounds are decided before its `serde_json::Value` is built: the call's own UTF-8 text bound is checked without copying; then the request precheck sees that text length and may refuse it before the copy; otherwise the text is copied once and scanned, and too many values are refused without being built; finally the exact size (text length or 32 per value, whichever is larger) is reserved, so a call past the request's count or byte bound is not parsed and the host is told `WouldRefuse` with its word. Only then is the text parsed as before. The resolve/reject callbacks are checked before reserving a request place, so an invalid native call cannot leak a reservation. What was decided is `set` just before the call's future is first polled and `clear`ed after that poll, whatever came of it: the host is entered inside the call (patch 2), so it reads the decision on the same thread, and by nothing else. The platform binding's own calls are bounded by the call's own bound, but the engine precheck and reservation say nothing of them (the engine decides which calls are its own), so an `uncaught` report reaches the host unbounded by its request as ever. |
 | `src/runtime/stream_manager.rs` (`check_guest_stream`) | A stream of the guest's own counts against the 16 while it is open: its sender is in the manager's map and its receiver has not been dropped. One closed (the platform's glue closes the stream of a put when the put is answered, whether or not the host took it) or whose reader has gone stops counting, though its id stays the guest's own for the rest of the request (patch 12's refusals are unchanged). Before, every stream the guest made counted until the request ended, so twenty puts refused before their body was taken left no stream for the next. One the guest ended that nobody read still counts: what was written to it is held. The open ones are kept in a list of their own (`guest_open`, at most 16, pruned at each check), so a check does not walk every stream the request made. And since closed streams no longer hold a place, the set of ids (kept for the request, patch 12) is bounded by `MAX_GUEST_STREAMS_MADE` (16,384): the stream past it is refused as the 17th open one is, with an error thrown to the guest. |
 | `src/js/env.js` (`invoke`) | Arguments not given are passed as they are (`undefined`), no longer turned into `null` before the native: the host counts them as size 0 (blackbox/CONTRACT.md, "A host call's arguments are bounded"), and the native makes them `null` on the host's side, exactly as the rewrite did. |
 
-The host answers a refused call `{ error: { kind: "limit", limit: "arguments" } }` and writes its `host-call` record (`crates/vibe/src/runner/host.rs`); a call within the bound is held against its request's and the program's bounds by the size it is handed (`crates/vibe/src/gateway/calls.rs`), so what the program holds for a request's calls is what is counted, not a multiple of it. Measured with `blackbox/tests/host_call_memory.rs`: before the patch, one request giving one string of 1 MiB to 400 calls that wait rose the program's resident memory by 418 MiB, and 4 requests of calls of 20 MiB by 1052 MiB; after it, the same shapes rise by no more than the tests' own bounds (the calls are refused before anything of them is copied). The scan is pinned by unit tests against a walk of the parsed `Value` (`crates/vibe/src/runner/host.rs`), which run with the host's own tests: the vendored crate is excluded from the workspace, and its own test target cannot be built on a machine without the network.
+The host answers a refused call `{ error: { kind: "limit", limit: "arguments" } }` and writes its `host-call` record (`crates/vibe/src/runner/host.rs`). The engine holds each request's call count and exact argument bytes until its answer; the program holds only its own and each Application's bytes (`crates/vibe/src/engine/mod.rs`, `crates/vibe/src/gateway/calls.rs`). Measured with `blackbox/tests/host_call_memory.rs`: before the patch, one request giving one string of 1 MiB to 400 calls that wait rose the program's resident memory by 418 MiB, and 4 requests of calls of 20 MiB by 1052 MiB; after it, the same shapes rise by no more than the tests' own bounds (a call past the per-call text or value bound is refused before a `Value` is built; a call past a held bound is refused before it is parsed). The scan is pinned by unit tests against a walk of the parsed `Value` (`crates/vibe/src/runner/host.rs`), which run with the host's own tests: the vendored crate is excluded from the workspace, and its own test target cannot be built on a machine without the network.
 
 ### Patch 18: the natives of the kinds the platform does not serve are never put into a context
 
@@ -502,3 +502,169 @@ CONTRACT.md, "A failure the code cannot catch": "Code that never yields ... is e
 What each turn site does now (all of them only `TurnGuard::begin`, which is the one place the flag is set): `src/execution_context.rs` `:280` a script's load, `:1108` the event loop's turn (the callbacks and microtasks it runs included, `process_single_callback` and `pump_and_checkpoint` on the same thread), `:1237` a fetch's phase 1, `:1296` a fetch's phase 3, `:1408` a task's phase 1, `:1463` a task's phase 3, `:1558` `run_clear_guest_state`; `src/execution_context/durable_object.rs` `:325` and `:440`; and `drain_waituntil`'s fresh enforcer (about `:956`) is used by the event loop's turn at `:1108`. A turn whose enforcer is `None` (no CPU limit configured, or no thread CPU clock) sets `None`, so nothing earlier is read.
 
 Held by `natives_uncatchable.rs`: `a_native_that_runs_long_is_ended_at_the_request_s_limit_and_nothing_else` (`/decode-long` in the first turn, after a resolved promise's `await`, after a 10 ms timer, and in the `pull` of the answer's body: each is ended at the limit, its request has a record, other Users are served).
+
+### Patch 40: the engine can wait for a host-fed stream's first read
+
+ADR 0024, "The seam": a program-fed body belongs to the program side, while
+the engine's context has a stand-in. The engine must not pull the program's
+body just because it was handed to the context: returning an unread request
+body as the answer must leave the program-side stream available for the
+connection to send. The manager knew whether a host-fed body had been read
+only after the event, which was too late to start a lazy byte bridge while
+the event ran.
+
+| File | Change |
+|---|---|
+| `src/runtime/stream_manager.rs` (`first_reads`, `watch_host_fed_read`, `read_chunk`, `cancel_stream`, `close_stream`, `clear`) | A host-fed stream can be watched before or after its first guest read. `read_chunk` signals once; `take_receiver` does not, so an unread body taken for the response or a host call remains on the program side. Canceling a non-request host-fed stand-in also wakes its watcher, allowing the engine to release the matching program-side body; canceling the request body still does not ask for its bytes. Closed and cleared streams release their watcher. |
+
+Held by `blackbox/tests/body_request.rs` (the request body is still lazy and
+its first read reaches the connection), `body_response.rs` (an unread body
+returned as the answer still streams), `body_ends.rs` (ending a request does
+not leave a filler waiting for its body), `storage_stream_get.rs` (a
+program-fed file is pulled on its first read and every chunk arrives), and
+`share_storage_bodies.rs` (canceling a program-fed file gives its body place
+back at once).
+
+### Patch 41: the engine can wait for the request-body stream to exist
+
+ADR 0024, "The seam": the engine makes a request-body stand-in in its own
+stream manager, but the runtime creates that stream only when it starts the
+fetch event. The filler must learn its local stream id without polling, then
+wait for the first read before it pulls the program-side request body.
+
+| File | Change |
+|---|---|
+| `src/runtime/stream_manager.rs` (`request_body_changed`, `watch_request_body`, `pump_request_body`, `clear`) | A watch channel publishes the request-body stream id when the runtime creates it and publishes `None` when the manager is cleared. A subscriber receives the current value, so the filler can wait without polling and cannot miss creation before it subscribes. |
+
+Held by `blackbox/tests/body_request.rs` (the request body is not pulled
+before the Application reads it) and `body_ends.rs` (a request that never
+creates or reads the body leaves no polling task behind).
+
+### Patch 42: a Worker can receive a stream manager before guest code loads
+
+ADR 0024, "The seam": request call bounds belong to the engine's per-request
+state and must apply to top-level Application code as well as event handlers.
+`ExecutionContext` evaluates that code during construction, before the
+ordinary `Worker::new_*` call returns its stream manager.
+
+| File | Change |
+|---|---|
+| `src/worker.rs` (`new_with_served_natives_and_stream_manager`) | Adds a served-natives constructor that accepts the host's already-configured `StreamManager`; the original constructors remain unchanged. |
+| `src/execution_context.rs` (`new_with_pooled_isolate_and_stream_manager`) | Adds the matching constructor and installs the supplied manager before setup and top-level script evaluation. The original constructor still creates its own manager. |
+
+Held by `blackbox/tests/host_call_bounds.rs` and
+`blackbox/tests/host_call_held.rs` (top-level calls remain within the engine's
+request bounds).
+
+### Patch 43: a request ends every stream except its response body
+
+ADR 0024, "The seam": the program-side stream manager now outlives the
+Application context long enough to send an unread response body. Ending the
+request must close every other stream and discard the request's guest-stream
+indexes, while leaving that one response sender open until its pump finishes.
+
+| File | Change |
+|---|---|
+| `src/runtime/stream_manager.rs` (`end_except`) | Retains only the optional response stream in the channel/metadata tables, clears request-only guest indexes and response/request markers, and wakes readers. The response pump later calls `close_stream` as usual. |
+
+Held by `blackbox/tests/body_response.rs` (an unread response continues
+streaming after the request ends) and `body_ends.rs` (other request streams
+stop at request end).
+
+### Patch 44: a call holds only the reservation it made
+
+`__nativeBindingInvoke` reserves a call's exact size before parsing the
+arguments, then enters the host inline. Associating a reservation by its size
+lets an unclaimed reservation be mistaken for another call of the same size.
+The native now carries an identity for each reservation to the host alongside
+the measured size.
+
+| File | Change |
+|---|---|
+| `src/runtime/call_args.rs` (`Call::Size`, `Reservation`) | The reservation callback returns either a refusal word, no reservation for this binding, or a unique token; `Call::Size` carries that token with the exact size until the inline host reads it. |
+| `src/runtime/stream_manager.rs` (`call_reservation`) | Returns the callback's token or refusal without collapsing a missing callback into a refusal. |
+| `src/runtime/bindings/fetch.rs` (`native_binding_invoke`) | Carries the token from the exact-size reservation into `call_args::Call::Size`; the host can release only that call's hold, never another equal-sized call's. |
+
+Held by `host_call_bounds.rs` and `host_call_held.rs` (the request's call and
+byte bounds remain enforced while answers are pending). The reservation
+identity also keeps an unclaimed reservation from being transferred to a
+later equal-sized call.
+
+### Patch 45: a body keeps its kind across the engine boundary
+
+ADR 0024, "The seam": the Gateway must see the same body marker kinds it
+would have seen before the runner was split. A host-fed stream read by the
+engine is still `$native` to the Gateway; its unread remainder is carried
+beside the call and installed under the original program-side stream number.
+Taking a body for the engine is not the same as giving it to a Gateway call.
+The stream number reserved for "no such stream" must not be allocated.
+
+| File | Change |
+|---|---|
+| `src/runtime/stream_manager.rs` (`create_stream`, `read_chunk`, `take_receiver`, `take_receiver_for_engine`, `replace_host_fed_receiver`, `finish_host_fed_source`, `finish_engine_host_fed_source`, `close_stream`, `clear`, `end_except`, `pump_request_body`) | Stream allocation refuses the terminal integer by requiring a representable next id. Taking a host-fed receiver for the engine marks a handoff; source completion cannot erase it between the guest removing a receiver and registering its read, or before its unread remainder reaches a Gateway call. Once a terminal chunk is consumed, the bounded channel and metadata are released while compact ended/taken marks remain for duplicate-use answers; request cleanup clears those marks. |
+| `src/execution_context.rs`, `src/execution_context/durable_object.rs` (`pump_request_body`) | Return a request failure if the manager cannot allocate a body stream. |
+| `src/runtime/bindings/streams.rs` (`response_stream_create`) | Refuses stream creation to the guest when no id remains. |
+| `src/runtime/scheduler.rs` (`answer_binding_request`, `convert_fetch_result_to_stream`) | Fails the binding fetch instead of returning an unallocated stream number. |
+| `src/runtime/callback_handlers.rs` (Storage response-body handling) | Returns a failed result rather than a stream marker when allocation is exhausted. |
+
+Held by `blackbox/tests/storage_stream_put.rs` (native bodies keep their
+validation, length and already-given answers), `blackbox/tests/storage_stream_ends.rs`
+(completed bodies release their channel memory), and
+`blackbox/tests/outbound_streams.rs` (native bodies keep their type and
+already-given answers). The stream-number exhaustion branch is not reachable
+in a black-box request; the allocator's checked advance is the construction
+that reserves it.
+
+### Patch 46: an unclaimed call reservation is released
+
+Patch 44 carries an exact-size reservation into the inline host handler. The
+native clears the thread-local decision after its first poll; if a panic or
+an early return kept that poll from reaching the handler, the reservation
+must be canceled rather than held until request end.
+
+| File | Change |
+|---|---|
+| `src/runtime/call_args.rs` (`clear`) | Returns the decision the handler did not take. |
+| `src/runtime/stream_manager.rs` (`set_call_reservation_cancel`, `cancel_call_reservation`) | Routes an unclaimed reservation token back to the request's bound counter. |
+| `src/runtime/bindings/fetch.rs` (`native_binding_invoke`) | Cancels the returned token after the inline poll when the handler did not consume it. |
+
+`host_call_bounds.rs` and `host_call_held.rs` hold the normal reservation and
+release behavior; no black-box fixture can force the engine's handler to be
+skipped after a reservation.
+
+### Patch 47: a refused Gateway call leaves its body stream alone
+
+ADR 0024, "The seam": the engine must not take a stand-in receiver or close
+an unread stand-in until the program-side Gateway has actually taken the
+corresponding body. A Gateway refusal can happen before it takes the body,
+and the Application must still be able to read that stream or give it to a
+later call.
+
+| File | Change |
+|---|---|
+| `src/runtime/stream_manager.rs` (`has_receiver`) | Lets the engine distinguish an available remainder from a receiver currently held by a guest read without taking either. |
+| `src/runtime/stream_manager.rs` (`remove_deferred_host_fed_receiver`) | Removes only a temporary host-fed receiver after the Gateway refuses; keeps the stream's sender, metadata and engine-handoff mark so its existing engine-side read can continue. |
+
+Held by `blackbox/tests/storage_stream_put.rs`
+(`a_refused_put_leaves_the_body_it_was_given_as_it_was`) and
+`blackbox/tests/outbound_streams.rs`
+(`a_refused_call_leaves_the_body_it_was_given_as_it_was`): each source is
+read or given to a second call after refusal, unread and begun.
+
+### Patch 48: a call claim keeps reads from racing a body handoff
+
+ADR 0024, "What crosses it": a read started after a body is given to a call
+must not take a chunk before the program says whether the Gateway took that
+body. A refusal releases the read unchanged; a take makes it fail as it did
+when the Gateway took the stream synchronously.
+
+| File | Change |
+|---|---|
+| `src/runtime/stream_manager.rs` (`call_claims`, `claim_host_fed_for_call`, `read_chunk`, `close_stream_contents`, `clear`, `end_except`) | A synchronous per-stream claim makes later reads wait on a bounded watch. `Taken` marks the stream unavailable to reads, `Released` retries the read, and stream/request cleanup wakes it as closed. `StreamClaim` releases an unsettled claim on drop. |
+
+Held by `blackbox/tests/storage_stream_put.rs`
+(`a_body_given_to_a_put_and_read_at_once_is_written_whole_and_the_read_gets_nothing`)
+and `blackbox/tests/outbound_streams.rs`
+(`a_body_given_to_a_call_and_read_at_once_is_sent_whole_or_rejected_and_the_read_gets_nothing`).
+The outbound test's expectation for a body begun before the call is disputed:
+the pre-split Gateway takes and uploads that stream's remaining receiver.

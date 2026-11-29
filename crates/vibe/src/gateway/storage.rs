@@ -3,7 +3,7 @@
 //!
 //! 1. the arguments are read ([`read`]): malformed is answered so, with
 //!    nothing logged or touched. A put's `body` is one of the kinds the
-//!    raw interface takes, as the platform's glue (crate::runner's
+//!    raw interface takes, as the platform's glue (crate::engine's
 //!    `prelude.js`) hands it: a string, `null` (an empty file), or a
 //!    marker naming a stream — one the host itself feeds (the request's
 //!    own body, another file's) by its id, or one the glue pumps into
@@ -210,12 +210,10 @@ fn read_args(op: Op, args: Value, cursors: &Sealer) -> Result<ReadArgs, &'static
                 Some(Value::Null) => PutBody::Empty,
                 Some(Value::String(text)) => PutBody::Text(text),
                 Some(Value::Object(mut marker)) => {
-                    // What the glue hands over in place of what JSON
-                    // cannot carry: a stream by its id, or a note that
-                    // the body was none of the kinds a put takes. A
-                    // marker the code wrote itself is answered as the
-                    // note it imitates, or refused below when it names
-                    // no stream of this request.
+                    // What the glue hands over in place of what JSON cannot
+                    // carry: a stream by its id, or a note it knows how to
+                    // make. Application arguments cannot create a private
+                    // marker for an unmapped engine stream.
                     match (marker.remove("$native"), marker.remove("$pumped")) {
                         (Some(Value::Number(id)), None) => match id.as_u64() {
                             Some(id) => PutBody::Native(id),
@@ -904,7 +902,7 @@ impl StorageWork {
         guard: Arc<Guard>,
     ) -> Option<Value> {
         let streams = self.in_flight.streams.get()?;
-        let id = streams.create_stream("storage get".to_owned());
+        let id = streams.create_stream("storage get".to_owned())?;
         streams.mark_host_fed(id);
         let pump = body_pump(
             reader,
@@ -1186,11 +1184,11 @@ fn body_pump(
         if let Some(sender) = streams.sender(id) {
             drop(sender.reserve_many(sender.max_capacity()).await);
         }
-        // The stream is over for good: its sender, its end, its marks and
-        // its metadata go (a request that gets a thousand small files
-        // holds nothing in the runtime for the thousand it finished), and
-        // its entry goes from the request's registry.
-        streams.close_stream(id);
+        // The source is finished. Unless the engine took it for a possible
+        // handoff to another Gateway call, the stream state is now removed;
+        // any engine handoff is bounded by the request's call limit and is
+        // cleared at request end.
+        streams.finish_host_fed_source(id);
         bodies.release(id);
         // The place the body holds is given back with this task's end.
         drop(guard);

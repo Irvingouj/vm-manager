@@ -795,7 +795,12 @@ impl ExecutionContext {
         } = init;
 
         let body_stream_id = match std::mem::take(&mut req.body) {
-            RequestBody::Stream(rx) => Some(self.request.stream_manager.pump_request_body(rx)),
+            RequestBody::Stream(rx) => Some(
+                self.request
+                    .stream_manager
+                    .pump_request_body(rx)
+                    .ok_or_else(|| "no stream IDs remain for this request".to_owned())?,
+            ),
             body => {
                 req.body = body;
                 None

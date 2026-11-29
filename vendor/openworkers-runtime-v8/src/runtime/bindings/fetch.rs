@@ -790,6 +790,11 @@ fn setup_invoke(scope: &mut v8::PinScope) {
                 }
             };
 
+            let Some((resolve_fn, reject_fn)) = resolve_reject(scope, args.get(3), args.get(4))
+            else {
+                return;
+            };
+
             // Patched (vendor/VENDORED.md, patch 5): the arguments are read as
             // JSON.stringify reads them. serde_v8 unwraps a property read
             // that throws (a getter, a Proxy trap), and a panic inside this
@@ -799,19 +804,41 @@ fn setup_invoke(scope: &mut v8::PinScope) {
             // Patched (vendor/VENDORED.md, patch 17): the call's own bound
             // is decided before anything of it is copied. The JSON text's
             // UTF-8 length is asked of the V8 string without copying it, so
-            // a call past the bound is refused with nothing copied at all;
-            // the host's precheck — attached per request — is asked next,
-            // so a call the host would refuse for what its request or the
-            // program holds is refused without being copied or parsed; a
-            // text within every bound is scanned for its values before a
-            // `serde_json::Value` is built, so arguments of many small
-            // values are refused without being built. What was decided is
-            // set for the host (`crate::runtime::call_args`), which is
-            // entered inside this call (patch 2) and reads it there.
+            // the request's bound can refuse the call before the copy. A
+            // text within it is copied once and scanned for its values;
+            // arguments of many small values are refused without being
+            // built. The exact size is then reserved before parsing a
+            // `serde_json::Value`. What was decided is set for the host
+            // (`crate::runtime::call_args`), which is entered inside this
+            // call (patch 2) and reads it there.
             let (call_args, decided) = {
                 let value = args.get(2);
                 if value.is_undefined() {
-                    (serde_json::Value::Null, call_args::Call::Size(0))
+                    let precheck = get_state!(scope, super::state::StreamState)
+                        .and_then(|streams| streams.manager.call_precheck(&binding, 0));
+                    if let Some(word) = precheck {
+                        (
+                            serde_json::Value::Null,
+                            call_args::Call::WouldRefuse(word),
+                        )
+                    } else {
+                        let reservation = get_state!(scope, super::state::StreamState)
+                            .map(|streams| streams.manager.call_reservation(&binding, 0))
+                            .unwrap_or(Ok(None));
+                        match reservation {
+                            Err(word) => (
+                                serde_json::Value::Null,
+                                call_args::Call::WouldRefuse(word),
+                            ),
+                            Ok(reservation) => (
+                                serde_json::Value::Null,
+                                call_args::Call::Size {
+                                    size: 0,
+                                    reservation,
+                                },
+                            ),
+                        }
+                    }
                 } else {
                     let Some(text) = v8::json::stringify(scope, value) else {
                         return;
@@ -819,37 +846,54 @@ fn setup_invoke(scope: &mut v8::PinScope) {
                     let utf8 = text.utf8_length(scope);
                     if utf8 > call_args::TEXT_BYTES {
                         (serde_json::Value::Null, call_args::Call::Refused)
-                    } else if let Some(streams) = get_state!(scope, super::state::StreamState)
-                        && let Some(word) = streams.manager.call_precheck(
-                            &binding,
-                            u64::try_from(utf8).unwrap_or(u64::MAX),
-                        )
-                    {
-                        (serde_json::Value::Null, call_args::Call::WouldRefuse(word))
                     } else {
-                        let text = text.to_rust_string_lossy(scope);
-                        let values = call_args::count_values(&text);
-                        if values > call_args::VALUES {
-                            (serde_json::Value::Null, call_args::Call::Refused)
+                        let text_size = u64::try_from(utf8).unwrap_or(u64::MAX);
+                        let precheck = get_state!(scope, super::state::StreamState)
+                            .and_then(|streams| {
+                                streams.manager.call_precheck(&binding, text_size)
+                            });
+                        if let Some(word) = precheck {
+                            (
+                                serde_json::Value::Null,
+                                call_args::Call::WouldRefuse(word),
+                            )
                         } else {
-                            let size = u64::try_from(utf8)
-                                .unwrap_or(u64::MAX)
-                                .max(values * call_args::BYTES_A_VALUE);
-                            let parsed = match serde_json::from_str(&text) {
-                                Ok(call_args) => call_args,
-                                // What JSON cannot hold (too deep, say)
-                                // becomes `null`, as before.
-                                Err(_) => serde_json::Value::Null,
-                            };
-                            (parsed, call_args::Call::Size(size))
+                            let text = text.to_rust_string_lossy(scope);
+                            let values = call_args::count_values(&text);
+                            if values > call_args::VALUES {
+                                (serde_json::Value::Null, call_args::Call::Refused)
+                            } else {
+                                let size = text_size.max(values * call_args::BYTES_A_VALUE);
+                                let reservation = get_state!(
+                                    scope,
+                                    super::state::StreamState
+                                )
+                                .map(|streams| {
+                                    streams.manager.call_reservation(&binding, size)
+                                })
+                                .unwrap_or(Ok(None));
+                                match reservation {
+                                    Err(word) => (
+                                        serde_json::Value::Null,
+                                        call_args::Call::WouldRefuse(word),
+                                    ),
+                                    Ok(reservation) => {
+                                        let parsed = match serde_json::from_str(&text) {
+                                            Ok(call_args) => call_args,
+                                            // What JSON cannot hold (too deep, say)
+                                            // becomes `null`, as before.
+                                            Err(_) => serde_json::Value::Null,
+                                        };
+                                        (
+                                            parsed,
+                                            call_args::Call::Size { size, reservation },
+                                        )
+                                    }
+                                }
+                            }
                         }
                     }
                 }
-            };
-
-            let Some((resolve_fn, reject_fn)) = resolve_reject(scope, args.get(3), args.get(4))
-            else {
-                return;
             };
 
             let callback_id = register_callbacks_with_error(&state, scope, resolve_fn, reject_fn);
@@ -878,7 +922,14 @@ fn setup_invoke(scope: &mut v8::PinScope) {
             let polled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 call.as_mut().poll(&mut context)
             }));
-            call_args::clear();
+            if let Some(call_args::Call::Size {
+                reservation: Some(token),
+                ..
+            }) = call_args::clear()
+                && let Some(streams) = get_state!(scope, super::state::StreamState)
+            {
+                streams.manager.cancel_call_reservation(token);
+            }
 
             let result = match polled {
                 Ok(std::task::Poll::Ready(result)) if state.inline_calls.get() >= MAX_INLINE_CALLS => {
