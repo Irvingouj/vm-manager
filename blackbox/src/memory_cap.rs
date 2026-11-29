@@ -122,7 +122,7 @@ fn watch(pid: u32, started: Option<u64>, cap: u64, stop: &AtomicBool) {
     }
 }
 
-fn end(pid: u32) {
+pub fn end(pid: u32) {
     // It may be gone already: then there is nothing to say.
     drop(
         Command::new("kill")
@@ -139,7 +139,7 @@ const MOST_ENGINES: usize = 1024;
 /// executable as it does, each with the moment it started. Read from the
 /// kernel's own list of each thread's children, so a process is found
 /// however it was started.
-fn engines_of(pid: u32) -> Vec<(u32, Option<u64>)> {
+pub fn engines_of(pid: u32) -> Vec<(u32, Option<u64>)> {
     let Ok(executable) = fs::read_link(format!("/proc/{pid}/exe")) else {
         return Vec::new();
     };
@@ -186,7 +186,7 @@ fn children_of(pid: u32) -> Vec<u32> {
 /// Resident memory and swap of `pid` together, in bytes; `None` when the
 /// process's status cannot be read. A process that has ended and was not
 /// yet waited for holds nothing.
-fn held_by(pid: u32) -> Option<u64> {
+pub fn held_by(pid: u32) -> Option<u64> {
     let text = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
     let field = |name: &str| {
         text.lines()
@@ -201,7 +201,7 @@ fn held_by(pid: u32) -> Option<u64> {
 /// When `pid` started, in the kernel's clock ticks since boot (the 22nd
 /// field of `/proc/<pid>/stat`, counted after the command's name, which may
 /// itself hold spaces and brackets).
-fn started_at(pid: u32) -> Option<u64> {
+pub fn started_at(pid: u32) -> Option<u64> {
     let text = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let (_, after_name) = text.rsplit_once(')')?;
     after_name.split_whitespace().nth(19)?.parse().ok()

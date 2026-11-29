@@ -16,6 +16,8 @@ An Application never acts as itself on a shared Resource. The only thing it reac
 
 ## Who holds what
 
+_Amended by ADR 0025 (2026-11-29): a Grant is given to a person, a Group or everyone; a Group is the platform's own, with a source (the directory, or the platform); the Platform administrators are a list of people and Groups. The first three bullets below are as they were decided then._
+
 - A Grant names a Group, never a single User. The directory stays the one place that answers who can reach a Resource; giving one person access means adding them to a Group there.
 - A Grant covers the whole Resource. To open only part of a database, a narrower Resource is registered, or an Integration is used.
 - Platform administrators are the members of one directory Group named when the platform is installed. They register Resources, write Grants and can disable any Application. The platform keeps no administrator accounts of its own.

@@ -68,6 +68,13 @@
 //!   a hostile Application that calls every function it can reach, the
 //!   walk of the battery of arguments over programs of its own, and what
 //!   ended a request or the program;
+//! - [`engine_process`] is what the tests of "Each Application's code runs
+//!   in a process of its own" share: the program's engine processes found
+//!   in `/proc`, the program's `application-process-*` records, what an
+//!   engine process holds (its environment, command line, open files,
+//!   resident memory, a search of its memory), a signal sent to one, a
+//!   request that waits out a `503`'s `retry-after`, and a sampler of the
+//!   memory of the program and its engine processes together;
 //! - [`oidc`] is the harness's own identity provider, [`browser`] a small
 //!   browser with a cookie jar that follows redirects a step at a time, and
 //!   [`sessions`] what the tests of sign-in and sessions share;
@@ -173,6 +180,7 @@ pub mod connection;
 pub mod dashboard;
 pub mod deploy;
 pub mod dev;
+pub mod engine_process;
 pub mod expect;
 pub mod firefox;
 pub mod generate;
