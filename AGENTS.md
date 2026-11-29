@@ -95,8 +95,11 @@ One Cargo workspace at the repository root. Lints are set once in the workspace 
 8. **No `as` cast that can truncate or change sign.** Use `try_from`.
 9. **A credential or secret is a type that does not print**: no `Debug` or `Display` that shows the value, and it never enters a log or an error message.
 10. **No `#[allow]` without a reason.** Use `#[expect(..., reason = "...")]`.
+11. **An error is a `thiserror` type; never `anyhow`, never a bare string.** An enum or struct with `#[derive(Debug, thiserror::Error)]` and an `#[error("...")]` for each variant, converted with `#[from]`. No `Result<_, String>`, `Result<_, &str>` or `Result<_, ()>`, no `Box<dyn Error>` of our own, no `impl std::error::Error` written by hand. A text with no structure is a variant that holds the text (`#[error("{0}")]`), not a `String` in the `Err`.
+12. **A word an outsider reads is a method, not `Display`.** A refusal's `reason`, a log record's `error`, an exit code are a method of the type matched exhaustively; `Display` is for a person, and nobody compares an error's text. A refusal that is a normal outcome (what the gateway answers Application code, the Authorization decision, a page, the tool's `Ending`) is not an error and does not implement `Error`.
+13. **A known library does a known job.** Where a crate is the de facto answer and behaves the same for every input the program handles, use it, inside the module that is that thing's one home. Where it behaves differently (it accepts what we refuse, it writes other bytes), keep ours and say why beside it. A framework is not swapped inside a refactor.
 
-Rules 1 to 3 are the product owner's; 4 to 10 were added by the agent in the same spirit and are open to change.
+Rules 1 to 3 are the product owner's, and so is what rules 11 to 13 decide (`thiserror` and never `anyhow`, one way of handling errors, the de facto library where it applies: ADR 0027); 4 to 10 and the wording of 11 to 13 were added by the agent in the same spirit and are open to change. An error's `Display` never shows a secret (rule 9).
 
 ### Where things live
 
