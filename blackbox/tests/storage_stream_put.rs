@@ -1099,3 +1099,60 @@ fn a_marker_written_by_hand_never_names_the_body_of_another_stream() {
     );
     assert!(answer["answer"]["ok"].is_object(), "{answer}");
 }
+
+/// One request of `/put-order`: the answer of the put (the whole value).
+fn put_order(s: &Storage, spec: &Value) -> Option<Value> {
+    let response =
+        s.vm.request(STREAM_PUT, "/put-order")
+            .as_user(&wanda())
+            .method("POST")
+            .json(spec)
+            .timeout(Duration::from_secs(45))
+            .send();
+    if response.status != 200 {
+        println!("MEASURED put-order {spec}: {}", response.describe());
+        return None;
+    }
+    let answer = response.json()["answer"].clone();
+    println!("MEASURED put-order {spec}: answer {answer}");
+    Some(answer)
+}
+
+#[test]
+fn which_fault_a_put_reports_does_not_depend_on_its_body_being_unusable() {
+    // Worst case: one file of 100 KiB, four requests of one put each.
+    let (s, _, _) = with_a_and_b();
+    let bad = "no-slash";
+    let spec = |mode: &str, content_type: &str, key: &str| {
+        json!({
+            "resource": MARKETING, "key": key, "mode": mode, "text": "hello",
+            "marker": { "$native": 9999 }, "content_type": content_type,
+        })
+    };
+    let string_bad = put_order(&s, &spec("string", bad, "order-string-bad"));
+    let drained_bad = put_order(&s, &spec("drained", bad, "order-drained-bad"));
+    let drained_ok = put_order(&s, &spec("drained", "text/plain", "order-drained-ok"));
+    let hand_ok = put_order(&s, &spec("hand", "text/plain", "order-hand-ok"));
+    let mut problems = Vec::new();
+    for (name, got) in [
+        ("string, invalid type", &string_bad),
+        ("drained, invalid type", &drained_bad),
+        ("drained, valid type", &drained_ok),
+        ("hand-written 9999, valid type", &hand_ok),
+    ] {
+        if got.is_none() {
+            problems.push(format!("{name}: expected the request answered 200"));
+        }
+    }
+    if drained_bad != string_bad {
+        problems.push(format!(
+            "expected an invalid `content_type` to be reported alike with a body read to its end ({drained_bad:?}) and with a string ({string_bad:?})"
+        ));
+    }
+    if drained_ok != hand_ok {
+        problems.push(format!(
+            "expected a body read to its end ({drained_ok:?}) to be answered as a hand-written marker that names nothing ({hand_ok:?}) is"
+        ));
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}

@@ -38,6 +38,9 @@
 //       `fetch(<url>/upload, { method: "PUT", body })`; then `b`'s body is
 //       read: { sent: { status } | { rejected }, bRead: { length, bs,
 //       others } | { threw } }
+//   POST /order { url, resource, kind, marker }
+//       one `PUT <url>/x` whose body is a string, a stored file's body
+//       drained or cancelled first, or `marker` written by hand: { answer }
 //   POST /put-answer { url, resource, key }
 //       the answer's body put into Storage as it is.
 //   GET /text?url=         the answer read with text(); { status, text }.
@@ -340,6 +343,63 @@ globalThis.default = {
           bRead = { threw: message(e) };
         }
         return json({ sent, bRead });
+      }
+      case "/order": {
+        // { url, resource, kind, marker }: one `PUT <url>/x`, its body
+        // being: "string"; "drained" (the stored file `a`'s body read to
+        // its end); "cancelled" (the same, cancelled); or "hand" (`marker`,
+        // written by hand, through the native binding). { answer }: for a
+        // plain `fetch` { status, text } or { rejected }; for "hand" the
+        // binding's own answer as it came.
+        const b = await request.json();
+        let out;
+        try {
+          if (b.kind === "hand") {
+            out = await new Promise((resolve) => {
+              const timer = setTimeout(() => resolve({ timeout: true }), 12000);
+              try {
+                globalThis.__nativeBindingInvoke(
+                  "__vm_fetch",
+                  "fetch",
+                  { url: b.url + "/x", method: "PUT", headers: [], body: b.marker },
+                  (v) => {
+                    clearTimeout(timer);
+                    resolve({ resolved: v });
+                  },
+                  (e) => {
+                    clearTimeout(timer);
+                    resolve({ rejected: message(e) });
+                  },
+                );
+              } catch (e) {
+                clearTimeout(timer);
+                resolve({ threw: message(e) });
+              }
+            });
+          } else {
+            let body = "hello";
+            if (b.kind !== "string") {
+              const got = await env.VM.invoke("storage.get", { resource: b.resource, key: "a" });
+              if (!got || !got.ok) return json({ storage: got }, 500);
+              body = got.ok.body;
+              if (b.kind === "cancelled") {
+                await body.cancel();
+              } else {
+                const reader = body.getReader();
+                for (;;) {
+                  const { done } = await reader.read();
+                  if (done) break;
+                }
+                reader.releaseLock();
+              }
+            }
+            const answer = await fetch(b.url + "/x", { method: "PUT", body });
+            out = { status: answer.status, text: await answer.text() };
+          }
+        } catch (e) {
+          out = { rejected: rejection(e) };
+        }
+        return json({ answer: out });
       }
       case "/put-answer": {
         const b = await request.json();

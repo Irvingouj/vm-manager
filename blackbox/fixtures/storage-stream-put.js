@@ -50,6 +50,11 @@
 //       afterwards: { ownPuts, drained, put, bRead } where a read is
 //       { length, as, bs, others } (counts of the bytes `A`, `B` and the
 //       rest) or { threw }
+//   /put-order { resource, key, mode, text, marker, content_type }
+//       one put whose body is `text` (mode "string"), the body of the file
+//       `a` read to its end (mode "drained"), or `marker` written by hand
+//       (mode "hand"); `content_type` is given as it is when present:
+//       { answer }
 //   /hand-markers { resource, count }
 //       `b` is got and held unread; then for each n from 0 to `count`,
 //       put `hand-native-<n>` with the body `{ $native: n }` and
@@ -287,6 +292,28 @@ globalThis.default = {
         const put = await call("storage.put", { resource: b.resource, key: b.key, body: aBody });
         const bRead = await readAll(got.b.ok.body);
         return json({ ownPuts, drained, put, bRead });
+      }
+      case "/put-order": {
+        // `mode` names the body: "string" (`text`), "drained" (the body of
+        // the file `a`, read to its end first) or "hand" (`marker`, written
+        // by hand); `content_type` is given as it is when present.
+        let body;
+        if (b.mode === "string") body = b.text;
+        else if (b.mode === "hand") body = b.marker;
+        else {
+          const got = await call("storage.get", { resource: b.resource, key: "a" });
+          if (!got || !got.ok) return json({ error: "no file a", got });
+          const reader = got.ok.body.getReader();
+          for (;;) {
+            const { done } = await reader.read();
+            if (done) break;
+          }
+          reader.releaseLock();
+          body = got.ok.body;
+        }
+        const args = { resource: b.resource, key: b.key, body };
+        if (b.content_type !== undefined) args.content_type = b.content_type;
+        return json({ answer: await call("storage.put", args) });
       }
       case "/hand-markers": {
         const held = await call("storage.get", { resource: b.resource, key: "b" });

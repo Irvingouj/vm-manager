@@ -22,10 +22,10 @@ use blackbox::body::{
 };
 use blackbox::outbound::{
     APP, OPEN_LOOPBACK, Origin, Outbound, Reply, Setup, allow_on, assert_resolved, bob,
-    pattern_sha256,
+    host_call_records, pattern_sha256,
 };
 use blackbox::storage::{FILE_WRITERS, MARKETING, Place, Storage, wanda};
-use serde_json::json;
+use serde_json::{Value, json};
 
 /// 64 MiB, the size of the bodies that pass.
 const BIG: u64 = 64 * MIB;
@@ -377,4 +377,183 @@ fn a_body_read_to_its_end_and_named_to_a_call_again_sends_nothing_of_another_bod
             "{source}: expected `b`'s body, held unread beside, to read whole afterwards, got {report}"
         );
     }
+}
+
+/// One request of `/order`: the answer the code got and the `host-call`
+/// record's `operation`, `outcome`, `reason` and `host` (null when there is
+/// none). Pushes a problem and answers nulls when the request is not 200.
+fn order(
+    w: &WithStorage,
+    host: &Origin,
+    kind: &str,
+    marker: &Value,
+    case: &str,
+    problems: &mut Vec<String>,
+) -> (Value, Value) {
+    let response =
+        w.s.vm
+            .request(APP, "/order")
+            .as_user(&wanda())
+            .method("POST")
+            .json(&json!({
+                "url": host.url(""), "resource": MARKETING, "kind": kind, "marker": marker,
+            }))
+            .timeout(Duration::from_secs(45))
+            .send();
+    if response.status != 200 {
+        problems.push(format!(
+            "{case}: expected the request answered 200, got {}",
+            response.describe()
+        ));
+        return (Value::Null, Value::Null);
+    }
+    let answer = response.json()["answer"].clone();
+    let records = host_call_records(&w.s.vm, &response);
+    let record = records.first().map_or(Value::Null, |r| {
+        json!({
+            "operation": r["operation"], "outcome": r["outcome"],
+            "reason": r["reason"], "host": r["host"],
+        })
+    });
+    println!(
+        "MEASURED {case}: answer {answer}; record {record} ({} record(s))",
+        records.len()
+    );
+    (answer, record)
+}
+
+/// Pushes a problem unless the two cases were answered alike.
+fn same(
+    case: &str,
+    reference: &str,
+    got: &(Value, Value),
+    want: &(Value, Value),
+    problems: &mut Vec<String>,
+) {
+    if got != want {
+        problems.push(format!(
+            "{case}: expected the answer and the record of {reference}\n  want {} / {}\n  got  {} / {}",
+            want.0, want.1, got.0, got.1
+        ));
+    }
+}
+
+#[test]
+fn what_a_call_answers_does_not_depend_on_a_body_that_cannot_be_sent() {
+    // Worst case: one file of 1 KiB, two origins, 14 requests of one small
+    // call each.
+    let w = with_storage();
+    std::fs::write(w.s.dir(MARKETING).join("a"), vec![b'A'; 1024]).unwrap();
+    let unlisted = Origin::start(w._setup.cert().wire());
+    unlisted.always(Reply::ok(b"unlisted"));
+    w.origin.always(Reply::ok(b"received"));
+    let mut problems = Vec::new();
+    let none = Value::Null;
+
+    // A host that is not on the list: the refusal comes before the body.
+    let reference = order(
+        &w,
+        &unlisted,
+        "string",
+        &none,
+        "refused, string",
+        &mut problems,
+    );
+    for kind in ["drained", "cancelled"] {
+        let case = format!("refused, body {kind}");
+        let got = order(&w, &unlisted, kind, &none, &case, &mut problems);
+        same(&case, "a string body", &got, &reference, &mut problems);
+    }
+    for marker in [
+        json!({ "$native": 7 }),
+        json!({ "$pumped": 7 }),
+        json!({ "$unknown": true }),
+        json!({ "$unknown": 7 }),
+    ] {
+        // Measured, not compared: the binding answers in its own shape.
+        order(
+            &w,
+            &unlisted,
+            "hand",
+            &marker,
+            &format!("refused, hand {marker}"),
+            &mut problems,
+        );
+    }
+
+    // A host on the list: an unusable body is one answer, however it became so.
+    let a1 = order(
+        &w,
+        &w.origin,
+        "hand",
+        &json!({ "$native": 9999 }),
+        "allowed, hand $native 9999",
+        &mut problems,
+    );
+    let drained = order(
+        &w,
+        &w.origin,
+        "drained",
+        &none,
+        "allowed, body drained",
+        &mut problems,
+    );
+    println!(
+        "MEASURED allowed: hand-written {} / {}; drained {} / {}",
+        a1.0, a1.1, drained.0, drained.1
+    );
+    for part in ["outcome", "reason", "host"] {
+        if drained.1[part] != a1.1[part] {
+            problems.push(format!(
+                "allowed, body drained: expected the record's `{part}` of the hand-written marker's ({}), got {}",
+                a1.1[part], drained.1[part]
+            ));
+        }
+    }
+    // The fault itself: the binding's raw `resolved.error` against `fetch`'s
+    // `rejected.failure`; both are { kind, message }.
+    let fault_hand = &a1.0["resolved"]["error"];
+    let fault_drained = &drained.0["rejected"]["failure"];
+    let (kind, message) = (&fault_drained["kind"], &fault_drained["message"]);
+    if fault_hand != fault_drained {
+        problems.push(format!(
+            "allowed, body drained: expected the fault of the hand-written marker's ({fault_hand}), got {fault_drained}"
+        ));
+    }
+    if kind != "malformed" || message != "`body` names a stream that is not one of this request's" {
+        problems.push(format!(
+            "allowed, body drained: expected kind `malformed` and the message \"`body` names a stream that is not one of this request's\", got {fault_drained}"
+        ));
+    }
+    for marker in [json!({ "$unknown": true }), json!({ "$unknown": 7 })] {
+        order(
+            &w,
+            &w.origin,
+            "hand",
+            &marker,
+            &format!("allowed, hand {marker}"),
+            &mut problems,
+        );
+    }
+
+    // Nothing reached the unlisted host, and nothing of the file went anywhere.
+    if !unlisted.requests().is_empty() {
+        problems.push(format!(
+            "expected nothing to reach the unlisted host, got {:?}",
+            unlisted
+                .requests()
+                .iter()
+                .map(|r| r.describe())
+                .collect::<Vec<_>>()
+        ));
+    }
+    for seen in w.origin.requests() {
+        if seen.body_head.contains(&b'A') {
+            problems.push(format!(
+                "expected no byte of the file to reach the listed host, got {}",
+                seen.describe()
+            ));
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
