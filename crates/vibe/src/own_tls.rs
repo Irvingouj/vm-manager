@@ -564,7 +564,13 @@ fn curve_kind(oid: &[u8]) -> KeyKind {
 }
 
 /// A reader of DER elements, one after the other, with no recursion: each
-/// caller goes one level down by hand. It never indexes; a length past the
+/// caller goes one level down by hand. Ours, and not `der-parser`'s
+/// `parse_der` (der-parser 10.0.0 and asn1-rs 0.7.2 were looked at): the
+/// crate reads a length of up to eight bytes (`asn1-rs` `header.rs`,
+/// `Header::from_der`, `bytes_to_u64`), where this refuses one of more than
+/// four, and the structure that is then `Unreadable` would be read as a key
+/// of a kind, so the words an operator reads for a damaged key would change
+/// (`own_tls::tests::a_five_byte_length_is_read_by_der_parser_and_not_by_the_hand_reader`). It never indexes; a length past the
 /// end, or a form DER does not allow, is `None`.
 struct Der<'a> {
     rest: &'a [u8],
@@ -752,5 +758,43 @@ pub async fn watch(files: Files, domain: Arc<str>, in_use: Arc<InUse>, first: [u
                 log::record("tls-certificate-refused", json!({ "reason": reason }));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Der, KeyKind, SEQUENCE, key_kind};
+    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+
+    /// SEQUENCE of length zero, the length written in five bytes.
+    const FIVE_BYTE_LENGTH: &[u8] = &[0x30, 0x85, 0, 0, 0, 0, 0];
+
+    #[test]
+    fn a_five_byte_length_is_read_by_der_parser_and_not_by_the_hand_reader() {
+        assert!(x509_parser::der_parser::der::parse_der(FIVE_BYTE_LENGTH).is_ok());
+        assert!(Der::whole(FIVE_BYTE_LENGTH, SEQUENCE).is_none());
+    }
+
+    #[test]
+    fn a_pkcs8_key_that_is_not_a_structure_is_unreadable() {
+        for bytes in [
+            &[][..],
+            &[0x30][..],
+            &[0x30, 0x03, 0x02, 0x01][..],
+            FIVE_BYTE_LENGTH,
+        ] {
+            let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(bytes.to_vec()));
+            assert!(matches!(key_kind(&key), KeyKind::Unreadable), "{bytes:?}");
+        }
+    }
+
+    #[test]
+    fn an_ed448_pkcs8_key_is_a_kind_not_taken() {
+        // SEQUENCE { INTEGER 0, SEQUENCE { OID 1.3.101.113 }, OCTET STRING {} }.
+        let der = [
+            0x30, 0x0c, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x71, 0x04, 0x00,
+        ];
+        let key = PrivateKeyDer::from(PrivatePkcs8KeyDer::from(der.to_vec()));
+        assert!(matches!(key_kind(&key), KeyKind::NotTaken("an Ed448 key")));
     }
 }

@@ -53,6 +53,15 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 }
 
 /// Seconds since the Unix epoch as RFC 3339 in UTC (`2026-11-19T10:00:00Z`).
+///
+/// Ours, and not `time`'s `OffsetDateTime::from_unix_timestamp` with its
+/// `Rfc3339` format (time 0.3.55 was looked at): `time` refuses a year
+/// outside -9999 to 9999 (`MIN_YEAR`, `MAX_YEAR` in `date.rs`, no
+/// `large-dates`), where this writes any `i64` of seconds, and a caller's
+/// seconds are not bounded: a Storage file's modification time is the
+/// filesystem's `st_mtime` (`storage/directory.rs`). To keep that text, a path
+/// of our own for the years outside would stay beside the crate's, longer
+/// than the code it replaces.
 pub(crate) fn rfc3339(seconds: i64) -> String {
     let Civil {
         year,

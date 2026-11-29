@@ -116,3 +116,9 @@ Written by a delegated model from a brief (part of it with a script); every conv
 - `Ingress::handle` serves each request inside a `tracing` span that holds the request's id, carried across awaits with `Instrument`; the layer adds `request` to a record made inside it, and a record that names its own keeps it.
 - Run by the driving session: `~/vm-work/v/summary-t2g.txt` (fmt, clippy, unit tests, the five red files and 13 neighbours) and `summary-t2h.txt` (8 more files that read the log): every line `exit=0`.
 - Left for after #100: records made on the engine's threads (L5 of the task pool).
+
+## Round 13: a known library does a known job
+
+- Behind their home modules, each with a unit test that holds the new body to the old one on a table of hard inputs: comparing secrets in constant time (`subtle`; one home, the tool's second comparer gone), quoting an SQL identifier (`postgres-protocol`), percent-encoding's writing half (`percent-encoding`), lower-case hex (`data-encoding`). All four crates were in the build already.
+- `platform_db/address.rs` lost its own `%XX` decoder to `percent::decode_checked`.
+- Kept, with the reason beside the code: the calendar's writing (the `time` crate stops at the year 9999), the DER reader of `own_tls.rs` (`der-parser` reads a length ours refuses), the strict percent-decoding, `quote_literal`.

@@ -100,14 +100,7 @@ impl ControlSecret {
     /// Whether `given` is the secret, in a time that does not depend on
     /// where they differ.
     pub(super) fn matches(&self, given: &[u8]) -> bool {
-        let ours = self.0.as_bytes();
-        if given.len() != ours.len() {
-            return false;
-        }
-        ours.iter()
-            .zip(given)
-            .fold(0u8, |differ, (a, b)| differ | (a ^ b))
-            == 0
+        crate::credentials::secret::same(self.0.as_bytes(), given)
     }
 }
 

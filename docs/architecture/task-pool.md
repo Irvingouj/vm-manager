@@ -118,13 +118,13 @@ Read by an audit on 2026-11-29 [A]; each is checked, and proved the same on ever
 
 | # | Task | State |
 |---|---|---|
-| K1 | Comparing in constant time: `ring::constant_time` inside the one home | open |
-| K2 | Quoting an SQL identifier: `postgres_protocol::escape::escape_identifier` | open |
-| K3 | Percent-encoding (the writing half): `percent-encoding` inside `percent.rs` | open |
-| K4 | Lower-case hex: `data-encoding`'s `HEXLOWER` inside `hex.rs` | open |
-| K5 | `platform_db/address.rs` decodes `%XX` by itself beside `percent::decode` | open |
-| K6 | The calendar's writing half on `time`, if the years the program writes are within 0000 to 9999 | open |
-| K7 | `own_tls.rs` reads DER by hand beside `der-parser`, which is in the build; a corpus test first | open |
+| K1 | Comparing in constant time: one home (`credentials::secret::same`) on `subtle`; `ring::constant_time` is deprecated in the ring that is locked. The tool's control secret had a second comparer [V] | done |
+| K2 | Quoting an SQL identifier: `postgres_protocol::escape::escape_identifier` [V] | done; `quote_literal` stays ours (the crate writes ` E'..'` for a backslash) |
+| K3 | Percent-encoding (the writing half): `percent-encoding` inside `percent.rs` [V] | done; the reading half stays ours (the crate passes a broken `%` through) |
+| K4 | Lower-case hex: `data-encoding`'s `HEXLOWER` inside `hex.rs` [V] | done |
+| K5 | `platform_db/address.rs` decodes `%XX` by itself beside `percent::decode` [V] | done: `percent::decode_checked` says which of the two refusals it was |
+| K6 | The calendar's writing half on `time`, if the years the program writes are within 0000 to 9999 | kept ours: a Storage file's time is any `i64` and `time` refuses a year past 9999; the reason is beside `calendar::rfc3339` [reported by the implementer, read from `time` 0.3.55] |
+| K7 | `own_tls.rs` reads DER by hand beside `der-parser`, which is in the build; a corpus test first | kept ours: `der-parser` reads a five-byte length that ours refuses, so an operator's words would change; a unit test pins the difference |
 
 Kept as the program's own, because the crate answers differently where an outsider would see it (ADR 0027 names each): strict percent-decoding and the reading of a query, the reading of an RFC 3339 time, the quoting of an SQL literal, HTML escaping, cookies. Kept because nothing of the kind is in the build and the program's own is small and pinned by tests: the JWT and OIDC checks on `ring`, the sealing of secrets, the pools, the migrations.
 

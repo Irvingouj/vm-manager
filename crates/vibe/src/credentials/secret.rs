@@ -9,6 +9,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ring::rand::{SecureRandom, SystemRandom};
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 
 /// How many random bytes a value the platform makes holds: 256 bits.
 const RANDOM_BYTES: usize = 32;
@@ -66,13 +67,11 @@ pub fn digest(text: &str) -> [u8; 32] {
 }
 
 /// Whether two byte strings are equal, in a time that does not depend on
-/// where they differ (their lengths are not secret).
+/// where they differ (their lengths are not secret). The one comparison of
+/// secrets in the program: `subtle`'s `ConstantTimeEq`, because
+/// `ring::constant_time` is deprecated in the locked ring.
 pub fn same(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let differ = a.iter().zip(b).fold(0_u8, |acc, (x, y)| acc | (x ^ y));
-    std::hint::black_box(differ) == 0
+    bool::from(a.ct_eq(b))
 }
 
 /// Whether `text` is a value the platform could have made: 43 characters of
@@ -87,4 +86,68 @@ pub fn looks_random(text: &str) -> bool {
 /// `BASE64URL(SHA-256(verifier))`: the PKCE `S256` challenge.
 pub fn s256(verifier: &Secret) -> String {
     URL_SAFE_NO_PAD.encode(verifier.digest())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same;
+
+    /// The hand-written comparison `same` had before it called `subtle`.
+    fn old_same(a: &[u8], b: &[u8]) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        let differ = a.iter().zip(b).fold(0_u8, |acc, (x, y)| acc | (x ^ y));
+        std::hint::black_box(differ) == 0
+    }
+
+    fn table() -> Vec<Vec<u8>> {
+        let mut all: Vec<Vec<u8>> = vec![
+            Vec::new(),
+            b"a".to_vec(),
+            b"ab".to_vec(),
+            b"abc".to_vec(),
+            "héllo wörld, 日本語".as_bytes().to_vec(),
+            "héllo wörld, 日本誤".as_bytes().to_vec(),
+            vec![0; 43],
+            vec![0xff; 43],
+            vec![0; 64],
+            vec![0; 65],
+        ];
+        for byte in 0..=u8::MAX {
+            all.push(vec![byte]);
+            all.push(vec![byte, 0]);
+            all.push(vec![0, byte]);
+        }
+        let mut long = vec![7_u8; 4096];
+        all.push(long.clone());
+        if let Some(last) = long.last_mut() {
+            *last = 8;
+        }
+        all.push(long.clone());
+        if let Some(first) = long.first_mut() {
+            *first = 9;
+        }
+        all.push(long);
+        all
+    }
+
+    #[test]
+    fn same_answers_as_the_hand_written_comparison_on_every_pair() {
+        let all = table();
+        for a in &all {
+            for b in &all {
+                assert_eq!(same(a, b), old_same(a, b), "{a:?} against {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn same_is_equal_for_equal_bytes_and_false_for_another_length() {
+        assert!(same(b"", b""));
+        assert!(same(b"abc", b"abc"));
+        assert!(!same(b"abc", b"abd"));
+        assert!(!same(b"abc", b"ab"));
+        assert!(!same(b"", b"a"));
+    }
 }

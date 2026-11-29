@@ -85,6 +85,15 @@ liblzma = { version = "0.4", default-features = false, features = ["static"] }
 ring = "0.17"
 base64 = "0.22"
 url = "2"
+# Comparing two secrets in a time that does not depend on where they differ
+# (crates/vibe/src/credentials/secret.rs): `ring::constant_time` is
+# deprecated in the locked ring 0.17.14. Already in the tree through rustls.
+subtle = { version = "2", default-features = false }
+# Percent-encoding's writing half (crates/vibe/src/percent.rs), and lower-case
+# hex (crates/vibe/src/hex.rs). Both already in the tree: percent-encoding
+# through url and tokio-postgres, data-encoding through x509-parser.
+percent-encoding = "2"
+data-encoding = "2"
 # The program serving TLS itself (crates/vibe/src/own_tls.rs): the
 # certificate's DNS names (subject alternative names) and its validity, read
 # from its DER. rustls and rustls-webpki do not expose them. Already in the

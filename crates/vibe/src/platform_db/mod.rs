@@ -535,12 +535,19 @@ fn cannot_connect_words(address: &DatabaseAddress, error: &DbError) -> String {
 /// may be, in bytes: Postgres cuts longer ones.
 pub(crate) const IDENTIFIER_BYTES: usize = 63;
 
-/// `name` as a Postgres identifier in double quotes.
+/// `name` as a Postgres identifier in double quotes: the crate's own
+/// `escape_identifier` (libpq's `PQescapeInternal`), which doubles each `"`
+/// and leaves a backslash and a NUL as they are (read from
+/// postgres-protocol 0.6.12, `escape/mod.rs`).
 pub(crate) fn quote_identifier(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
+    postgres_protocol::escape::escape_identifier(name)
 }
 
 /// `text` as a Postgres string literal, with each single quote doubled.
+/// Ours, and not the crate's `escape_literal`, which for a text holding a
+/// backslash writes ` E'..'` (a leading space, `E`, and each backslash
+/// doubled) where this writes `'..'` (read from postgres-protocol 0.6.12,
+/// `escape/mod.rs`): the statement's bytes would change.
 pub(crate) fn quote_literal(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
 }
@@ -589,6 +596,52 @@ pub(crate) async fn read_only_within<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What `quote_identifier` was before it called the crate.
+    fn old_quote_identifier(name: &str) -> String {
+        format!("\"{}\"", name.replace('"', "\"\""))
+    }
+
+    #[test]
+    fn quote_identifier_writes_what_the_hand_written_one_did() {
+        let mut names: Vec<String> = [
+            "",
+            "a",
+            "\"",
+            "\"\"",
+            "a\"b\"c",
+            "back\\slash",
+            "\\\"",
+            "nul\0inside",
+            "\0",
+            "'single'",
+            "ünï-日本語-🦀",
+            "\"é\"日\"",
+            "Vm-Platform",
+            "with space and ; -- /* */",
+        ]
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect();
+        for byte in 0..=u8::MAX {
+            names.push(char::from(byte).to_string());
+            names.push(format!("a{}\"{}", char::from(byte), char::from(byte)));
+        }
+        names.push("x".repeat(63));
+        names.push("\"".repeat(63));
+        for name in &names {
+            assert_eq!(
+                quote_identifier(name),
+                old_quote_identifier(name),
+                "{name:?}"
+            );
+            assert_eq!(
+                postgres_protocol::escape::escape_identifier(name),
+                old_quote_identifier(name),
+                "the crate, {name:?}"
+            );
+        }
+    }
 
     #[test]
     fn identifiers_are_quoted() {

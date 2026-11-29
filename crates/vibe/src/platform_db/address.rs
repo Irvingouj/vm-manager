@@ -6,6 +6,8 @@
 use std::fmt;
 use std::time::Duration;
 
+use crate::percent::Refused;
+
 /// The environment variable that names the platform database.
 pub const VARIABLE: &str = "VIBE_DATABASE_URL";
 
@@ -197,31 +199,13 @@ fn split_host_port(hostport: &str) -> Result<(String, u16), String> {
     Ok((host.to_owned(), port))
 }
 
-/// Percent-decodes one part of the address into UTF-8.
+/// Percent-decodes one part of the address into UTF-8, with the words of
+/// each refusal (which never repeat the part, which may hold the password).
 fn decode(part: &str, what: &str) -> Result<String, String> {
-    let mut bytes = Vec::with_capacity(part.len());
-    let mut rest = part.bytes();
-    while let Some(byte) = rest.next() {
-        if byte == b'%' {
-            let high = rest.next().and_then(hex_value);
-            let low = rest.next().and_then(hex_value);
-            let (Some(high), Some(low)) = (high, low) else {
-                return Err(format!(
-                    "{what} holds a % that is not followed by two hex digits"
-                ));
-            };
-            bytes.push(high * 16 + low);
-        } else {
-            bytes.push(byte);
-        }
-    }
-    String::from_utf8(bytes).map_err(|_| format!("{what} is not UTF-8 once decoded"))
-}
-
-fn hex_value(byte: u8) -> Option<u8> {
-    char::from(byte)
-        .to_digit(16)
-        .and_then(|d| u8::try_from(d).ok())
+    crate::percent::decode_checked(part, false).map_err(|refused| match refused {
+        Refused::BrokenEscape => format!("{what} holds a % that is not followed by two hex digits"),
+        Refused::NotUtf8 => format!("{what} is not UTF-8 once decoded"),
+    })
 }
 
 #[cfg(test)]
@@ -229,6 +213,78 @@ mod tests {
     use super::*;
 
     const SECRET: &str = "s3cr%40t-Pw";
+
+    /// What `decode` was before it called `percent`.
+    fn old_decode(part: &str, what: &str) -> Result<String, String> {
+        let hex_value = |byte: u8| {
+            char::from(byte)
+                .to_digit(16)
+                .and_then(|d| u8::try_from(d).ok())
+        };
+        let mut bytes = Vec::with_capacity(part.len());
+        let mut rest = part.bytes();
+        while let Some(byte) = rest.next() {
+            if byte == b'%' {
+                let high = rest.next().and_then(hex_value);
+                let low = rest.next().and_then(hex_value);
+                let (Some(high), Some(low)) = (high, low) else {
+                    return Err(format!(
+                        "{what} holds a % that is not followed by two hex digits"
+                    ));
+                };
+                bytes.push(high * 16 + low);
+            } else {
+                bytes.push(byte);
+            }
+        }
+        String::from_utf8(bytes).map_err(|_| format!("{what} is not UTF-8 once decoded"))
+    }
+
+    #[test]
+    fn decode_accepts_and_refuses_what_the_private_decoder_did_in_the_same_words() {
+        let mut parts: Vec<String> = [
+            "",
+            "%",
+            "%4",
+            "%40",
+            "%4G",
+            "%+1",
+            "%-1",
+            "%FF",
+            "%C3%A9",
+            "%c3%a9",
+            "a%2",
+            "%%41",
+            "100%25",
+            "+",
+            "a+b",
+            "é",
+            "日本語%E6%97%A5",
+            "%E6%97",
+            "%80",
+            "%00",
+            "ünï%",
+            "p%40ss%",
+        ]
+        .iter()
+        .map(|part| (*part).to_owned())
+        .collect();
+        for byte in 0..=u8::MAX {
+            let c = char::from(byte);
+            parts.push(format!("%{byte:02X}"));
+            parts.push(format!("%{byte:02x}"));
+            parts.push(format!("%{c}"));
+            parts.push(format!("%1{c}"));
+            parts.push(format!("%{c}1"));
+        }
+        for part in &parts {
+            assert_eq!(
+                decode(part, "the password"),
+                old_decode(part, "the password"),
+                "{part:?}"
+            );
+        }
+    }
 
     #[test]
     fn a_full_address_is_read_and_decoded() {

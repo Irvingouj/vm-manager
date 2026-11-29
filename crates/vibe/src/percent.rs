@@ -1,28 +1,69 @@
 //! Percent-encoding and strict percent-decoding of UTF-8 text.
 
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+
+/// What a segment leaves as it is: letters, digits, `-`, `.`, `_` and `~`.
+/// Every other byte, and every byte that is not ASCII, is written `%XX` in
+/// upper case.
+const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~');
+
+/// What a path leaves as it is: the segment's set and `/`.
+const PATH: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~')
+    .remove(b'/');
+
 /// `text` as one path segment: every byte but letters, digits, `-`, `.`, `_`
-/// and `~` written `%XX`.
+/// and `~` written `%XX`. The `percent-encoding` crate does the writing.
 pub fn encode_segment(text: &str) -> String {
-    encode(text, false)
+    utf8_percent_encode(text, SEGMENT).collect()
 }
 
 /// `text` with `/` left unencoded, for a path which may contain segments.
 pub fn encode_path(text: &str) -> String {
-    encode(text, true)
+    utf8_percent_encode(text, PATH).collect()
+}
+
+/// Why [`decode_checked`] refused a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    /// A `%` not followed by two hex digits.
+    BrokenEscape,
+    /// The bytes, once decoded, are not UTF-8.
+    NotUtf8,
 }
 
 /// Decodes `%XX` escapes (two hex digits, nothing else) as UTF-8. In a form, `+` represents a space;
 /// elsewhere it is kept as-is. Returns `None` for a broken escape or a
 /// result that is not UTF-8.
+///
+/// Ours, and not `percent_decode_str` or `form_urlencoded::parse`
+/// (percent-encoding 2.3.2 and form_urlencoded 1.2.2 were looked at): they
+/// pass a `%` without two hex digits through unchanged, and read non-UTF-8
+/// lossily, where the API refuses such a value.
 pub fn decode(value: &str, form: bool) -> Option<String> {
+    decode_checked(value, form).ok()
+}
+
+/// [`decode`], saying why a value was refused.
+pub fn decode_checked(value: &str, form: bool) -> Result<String, Refused> {
     let bytes = value.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut at = 0;
     while let Some(&byte) = bytes.get(at) {
         match byte {
             b'%' => {
-                let high = bytes.get(at.saturating_add(1)).copied().and_then(digit)?;
-                let low = bytes.get(at.saturating_add(2)).copied().and_then(digit)?;
+                let high = bytes.get(at.saturating_add(1)).copied().and_then(digit);
+                let low = bytes.get(at.saturating_add(2)).copied().and_then(digit);
+                let (Some(high), Some(low)) = (high, low) else {
+                    return Err(Refused::BrokenEscape);
+                };
                 decoded.push((high << 4) | low);
                 at = at.saturating_add(3);
             }
@@ -36,7 +77,7 @@ pub fn decode(value: &str, form: bool) -> Option<String> {
             }
         }
     }
-    String::from_utf8(decoded).ok()
+    String::from_utf8(decoded).map_err(|_| Refused::NotUtf8)
 }
 
 /// The value of one hex digit; nothing else counts (a sign does not).
@@ -46,24 +87,71 @@ fn digit(byte: u8) -> Option<u8> {
         .and_then(|digit| u8::try_from(digit).ok())
 }
 
-fn encode(text: &str, keep_slash: bool) -> String {
-    let mut encoded = String::with_capacity(text.len());
-    for byte in text.bytes() {
-        if byte.is_ascii_alphanumeric()
-            || matches!(byte, b'-' | b'.' | b'_' | b'~')
-            || (keep_slash && byte == b'/')
-        {
-            encoded.push(char::from(byte));
-        } else {
-            encoded.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    encoded
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{decode, encode_path, encode_segment};
+    use super::{Refused, decode, decode_checked, encode_path, encode_segment};
+
+    /// What `encode_segment` and `encode_path` were before they called the
+    /// crate.
+    fn old_encode(text: &str, keep_slash: bool) -> String {
+        let mut encoded = String::with_capacity(text.len());
+        for byte in text.bytes() {
+            if byte.is_ascii_alphanumeric()
+                || matches!(byte, b'-' | b'.' | b'_' | b'~')
+                || (keep_slash && byte == b'/')
+            {
+                encoded.push(char::from(byte));
+            } else {
+                encoded.push_str(&format!("%{byte:02X}"));
+            }
+        }
+        encoded
+    }
+
+    #[test]
+    fn encoding_writes_what_the_hand_written_one_did() {
+        let mut texts: Vec<String> = [
+            "",
+            "plain",
+            "AZaz09-._~",
+            "a /+é",
+            "/a b/",
+            "//",
+            "ünï-日本語-🦀",
+            "100%",
+            "%41",
+            "a\u{0}b",
+            "a\u{7f}b",
+        ]
+        .iter()
+        .map(|text| (*text).to_owned())
+        .collect();
+        // Every ASCII byte alone, between letters and in a pair; every
+        // character from U+0080 up to the first plane's end in steps.
+        for byte in 0..=0x7f_u8 {
+            let c = char::from(byte);
+            texts.push(c.to_string());
+            texts.push(format!("a{c}b"));
+            texts.push(format!("{c}{c}"));
+        }
+        for scalar in (0x80..=0x10_ffff_u32).step_by(0x3f1) {
+            if let Some(c) = char::from_u32(scalar) {
+                texts.push(c.to_string());
+            }
+        }
+        for text in &texts {
+            assert_eq!(encode_segment(text), old_encode(text, false), "{text:?}");
+            assert_eq!(encode_path(text), old_encode(text, true), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn decode_checked_says_why() {
+        assert_eq!(decode_checked("a%2", false), Err(Refused::BrokenEscape));
+        assert_eq!(decode_checked("%+1", true), Err(Refused::BrokenEscape));
+        assert_eq!(decode_checked("%FF", false), Err(Refused::NotUtf8));
+        assert_eq!(decode_checked("a%20b", false).as_deref(), Ok("a b"));
+    }
 
     #[test]
     fn encode_segment_keeps_only_unreserved_bytes() {
