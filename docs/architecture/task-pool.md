@@ -131,7 +131,7 @@ Kept as the program's own, because the crate answers differently where an outsid
 
 ## Waiting for a decision (not begun)
 
-- The names `vm` / `vibe` (`@vm/sdk`, `x-vm-` headers, the schema `vm`, the repository `vm-manager`): which are settled and which are drift. A rename is a breaking migration.
+- The names `vm` / `vibe` (`@vm/sdk`, `x-vm-` headers, the schema `vm`, the repository `vm-manager`): which are settled and which are drift. A rename is a breaking migration. Filed for the product owner as issue #102.
 - "Is this a form" is decided two ways (`dashboard/mod.rs::is_form` strict, `oidc/tool.rs` by prefix): one rule changes an answer for a malformed header.
 - `scripts/gate.sh` finds Firefox in 115 lines of bash that repeat `blackbox/src/firefox.rs`: removing the bash loses "stops before anything is built".
 - Limits and refusal reasons written in both the SDK (JS) and the host (Rust) with no check that they agree; the prelude is #100's.
