@@ -983,7 +983,9 @@ fn a_refused_call_leaves_the_body_it_was_given_as_it_was() {
 // call takes the stream at once, so the code's read gets no byte and an error
 // ("not found or already being read") and the stream is locked afterwards;
 // an unread body is sent whole and answered 200; a body begun is rejected
-// (`unreachable`, `why` `protocol`) and nothing reaches the upstream.
+// (`unreachable`, `why` `protocol`) and the upstream never has a complete
+// request for it (a cut one may be there: what was written before the
+// shortfall was found).
 // Whatever else, a call answered 200 sent exactly the rest of the body and no
 // byte was both read by the code and sent. Worst case: a file and a request
 // of 300 KiB, 80 requests of one call.
@@ -1097,14 +1099,76 @@ fn a_body_given_to_a_call_and_read_at_once_is_sent_whole_or_rejected_and_the_rea
                         &failure["why"],
                         &mut problems,
                     );
-                    if !seen.is_empty() {
+                    // A request the upstream has may be cut, never whole.
+                    if seen.iter().any(|r| r.body_complete) {
                         problems.push(format!(
-                            "{case}: expected nothing to reach the upstream, got {:?}",
-                            seen.iter().map(|r| r.body_len).collect::<Vec<_>>()
+                            "{case}: expected the upstream to have no complete request, got {:?}",
+                            seen.iter()
+                                .map(|r| (r.body_len, r.body_complete))
+                                .collect::<Vec<_>>()
                         ));
                     }
                 }
             }
+        }
+    }
+    // A stored file of 2 MiB, begun: some of the request may be written
+    // before the shortfall is found, so the upstream may hold a cut request.
+    // The line printed for each run (to standard error, in passing runs too)
+    // lets the driving session see with `--nocapture` whether main writes one.
+    let big = pattern_of(2 * 1024 * 1024);
+    std::fs::write(w.s.dir(MARKETING).join("a"), &big).unwrap();
+    for run in 0..5 {
+        let case = format!("call file-2mib/begun/run {run}");
+        let before = w.origin.requests().len();
+        let spec = json!({
+            "source": "file", "state": "begun", "resource": MARKETING, "url": w.origin.url(""),
+        });
+        let response =
+            w.s.vm
+                .request(APP, &spec_path("/give-and-read", &spec))
+                .as_user(&wanda())
+                .method("POST")
+                .body(&body)
+                .timeout(Duration::from_secs(45))
+                .send();
+        if response.status != 200 {
+            problems.push(format!(
+                "{case}: expected the request answered 200, got {}",
+                response.describe()
+            ));
+            continue;
+        }
+        let report = response.json();
+        let seen: Vec<_> = w.origin.requests().into_iter().skip(before).collect();
+        eprintln!(
+            "MEASURED call file-2mib/begun/run {run}: recorded {:?}",
+            seen.iter()
+                .map(|r| format!("{} bytes complete={}", r.body_len, r.body_complete))
+                .collect::<Vec<_>>()
+        );
+        let failure = &report["call"]["rejected"]["failure"];
+        expect_eq(
+            &case,
+            "failure kind",
+            &json!("unreachable"),
+            &failure["kind"],
+            &mut problems,
+        );
+        expect_eq(
+            &case,
+            "failure why",
+            &json!("protocol"),
+            &failure["why"],
+            &mut problems,
+        );
+        if seen.iter().any(|r| r.body_complete) {
+            problems.push(format!(
+                "{case}: expected the upstream to have no complete request, got {:?}",
+                seen.iter()
+                    .map(|r| (r.body_len, r.body_complete))
+                    .collect::<Vec<_>>()
+            ));
         }
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
