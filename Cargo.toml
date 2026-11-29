@@ -27,6 +27,14 @@ hyper = { version = "1", features = ["server", "client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# The one logging facade: the program's log is tracing events written by one
+# layer (crates/vibe/src/log.rs). Already in the lock through the runtime. No
+# `max_level_*` feature: it would compile out levels a filter promises.
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+# The registry and the `Layer` trait that layer is built on. No `fmt` (a line
+# that is not a JSON record must never reach standard error), no `env-filter`
+# (it pulls a regex engine), no `ansi`.
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
 sha2 = "0.10"
 # The operating system's randomness, for tool credentials. Already in the
 # tree through uuid.

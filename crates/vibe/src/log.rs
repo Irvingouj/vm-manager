@@ -19,12 +19,19 @@
 //! [`MAX_FILE_BYTES`], it is emptied and written again from its start
 //! (`vibe dev` runs for days).
 
+use std::cell::RefCell;
 use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use serde::Serialize;
+use serde::ser::{SerializeMap, Serializer};
 use serde_json::{Map, Value};
+use tracing::field::{Field, Visit};
+use tracing::{Event, Level, Metadata, Subscriber};
+use tracing_subscriber::layer::{Context, SubscriberExt};
+use tracing_subscriber::{Layer, Registry};
 
 /// The most a file of records holds before it is started anew.
 pub const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -89,10 +96,24 @@ pub fn to_file(file: File) -> bool {
     SINK.set(Mutex::new(Sink { file, written })).is_ok()
 }
 
+/// The target of the events [`record`] emits: the one the layer writes.
+const TARGET: &str = "vibe::record";
+
 /// Writes one record. `fields` should be a JSON object; anything else is
 /// written under `value`.
+///
+/// The record is one `tracing` event of target [`TARGET`] carrying the event's
+/// name, `time_ms` (taken here, at the call) and the fields as JSON text. The
+/// program's one layer ([`Records`]) writes it, synchronously, before this
+/// returns. If another global subscriber was installed first, the line is
+/// written directly, the same bytes.
 pub fn record(event: &str, fields: Value) {
-    let mut object = match fields {
+    record_at(event, fields, now_ms());
+}
+
+/// [`record`] with the moment given.
+fn record_at(event: &str, fields: Value, time_ms: u64) {
+    let object = match fields {
         Value::Object(object) => object,
         other => {
             let mut object = Map::new();
@@ -100,19 +121,258 @@ pub fn record(event: &str, fields: Value) {
             object
         }
     };
-    object.insert("event".into(), event.into());
-    object.insert("time_ms".into(), now_ms().into());
-    let line = Value::Object(object).to_string();
+    let mut holder = Some(object);
+    if install() {
+        // The map goes to the layer through this thread's slot, not as text:
+        // the layer runs on this thread before `emit` returns. A slot that is
+        // taken (a record made from inside the writer) is not used.
+        FIELDS
+            .try_with(|slot| {
+                if let Ok(mut slot) = slot.try_borrow_mut()
+                    && slot.is_none()
+                {
+                    *slot = holder.take();
+                }
+            })
+            .ok();
+        if holder.is_none() {
+            emit(level_of(event), event, time_ms);
+            // Whatever the layer did not take (another thread-local
+            // subscriber was in charge) does not stay for the next record.
+            FIELDS
+                .try_with(|slot| slot.try_borrow_mut().map(|mut s| s.take()).ok())
+                .ok();
+            return;
+        }
+    }
+    if let Some(object) = holder {
+        write_direct(event, time_ms, &object);
+    }
+}
+
+fn write_direct(event: &str, time_ms: u64, object: &Map<String, Value>) {
+    if let Some(line) = assemble(event, time_ms, object) {
+        write_line(&line);
+    }
+}
+
+thread_local! {
+    /// The fields of the record being made on this thread, for the layer.
+    static FIELDS: RefCell<Option<Map<String, Value>>> = const { RefCell::new(None) };
+}
+
+/// Installs the program's subscriber as the process's global default, once.
+/// `false` when another global default was there first; records are then
+/// written directly. Called by the first [`record`]; a tool process, which
+/// writes records only before (and not at all after) it sets a file, gets the
+/// same output as before.
+pub fn install() -> bool {
+    static INSTALLED: OnceLock<bool> = OnceLock::new();
+    *INSTALLED.get_or_init(|| {
+        let subscriber = Registry::default().with(Records(write_line));
+        tracing::subscriber::set_global_default(subscriber).is_ok()
+    })
+}
+
+/// The level of a record, from its event name: one table. A name not in it
+/// is INFO, so that a forgotten row never hides a record.
+fn level_of(event: &str) -> Level {
+    match event {
+        "engine-failed"
+        | "platform-database-failed"
+        | "operation-log-failed"
+        | "operation-log-unwritten"
+        | "own-database-failed"
+        | "randomness-failed"
+        | "history-not-shipped"
+        | "own-database-structure-not-kept"
+        | "own-database-migration-role-not-closed"
+        | "capture-changed-outside"
+        | "usage-write-failed"
+        | "uncaught"
+        | "log-entries-unwritten"
+        | "sessions-unavailable"
+        | "storage-unavailable"
+        | "structure-unreadable"
+        | "credentials-sealing-incomplete" => Level::ERROR,
+        "accept-failed"
+        | "open-files-limit-low"
+        | "operations-busy"
+        | "share-full"
+        | "usage-dropped"
+        | "set-cookie-dropped"
+        | "resource-login-failed"
+        | "resource-login-warning"
+        | "grants-unknown"
+        | "grant-unsettled"
+        | "resource-unusable"
+        | "own-database-unusable"
+        | "identity-provider-refused"
+        | "identity-provider-unanswered"
+        | "session-ended"
+        | "tls-certificate-refused"
+        | "postgres-version-unsupported"
+        | "storage-root-unusable"
+        | "oidc-connection-unusable"
+        | "oidc-connect-failed"
+        | "application-unknown"
+        | "shared-database-unavailable"
+        | "own-database-unavailable"
+        | "own-database-not-compared"
+        | "own-databases-not-checked"
+        | "own-database-not-in-form"
+        | "history-not-read"
+        | "storage-busy"
+        | "storage-threads-left"
+        | "platform-database-connection-ended"
+        | "outbound-host-unreadable" => Level::WARN,
+        other if other.ends_with("-unavailable") || other.ends_with("-unreadable") => Level::WARN,
+        "project-looked-at" => Level::DEBUG,
+        _ => Level::INFO,
+    }
+}
+
+/// Emits one record as a `tracing` event. The macro needs a constant level,
+/// hence one call per level.
+fn emit(level: Level, event: &str, time_ms: u64) {
+    macro_rules! at {
+        ($level:expr) => {
+            tracing::event!(target: TARGET, $level, time_ms, event)
+        };
+    }
+    match level {
+        Level::ERROR => at!(Level::ERROR),
+        Level::WARN => at!(Level::WARN),
+        Level::INFO => at!(Level::INFO),
+        Level::DEBUG => at!(Level::DEBUG),
+        Level::TRACE => at!(Level::TRACE),
+    }
+}
+
+/// The parts of a record's line: `fields` is the object, sorted; `event` and `time_ms` are put in their
+/// place among the keys, replacing keys of the same name.
+struct Line<'a> {
+    event: &'a str,
+    time_ms: u64,
+    fields: &'a Map<String, Value>,
+}
+
+impl Serialize for Line<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let own = |key: &str| key == "event" || key == "time_ms";
+        let count = self.fields.keys().filter(|key| !own(key)).count() + 2;
+        let mut map = serializer.serialize_map(Some(count))?;
+        let mut event_due = true;
+        let mut time_due = true;
+        for (key, value) in self.fields.iter().filter(|(key, _)| !own(key)) {
+            if event_due && "event" < key.as_str() {
+                map.serialize_entry("event", self.event)?;
+                event_due = false;
+            }
+            if time_due && "time_ms" < key.as_str() {
+                map.serialize_entry("time_ms", &self.time_ms)?;
+                time_due = false;
+            }
+            map.serialize_entry(key, value)?;
+        }
+        if event_due {
+            map.serialize_entry("event", self.event)?;
+        }
+        if time_due {
+            map.serialize_entry("time_ms", &self.time_ms)?;
+        }
+        map.end()
+    }
+}
+
+/// The line of a record: the fields' object with `event` and `time_ms`, keys
+/// in byte order, written in one pass.
+fn assemble(event: &str, time_ms: u64, fields: &Map<String, Value>) -> Option<String> {
+    serde_json::to_string(&Line {
+        event,
+        time_ms,
+        fields,
+    })
+    .ok()
+}
+
+/// Writes one line: to the file when there is one, else to standard error,
+/// whole and flushed under its lock.
+fn write_line(line: &str) {
     if let Some(file) = SINK.get() {
         // Held for this one write, never across an await.
         file.lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .write(&line);
+            .write(line);
         return;
     }
     let mut err = std::io::stderr().lock();
     // A log that cannot be written is not worth stopping the program for.
     writeln!(err, "{line}").and_then(|()| err.flush()).ok();
+}
+
+/// Reads a `vibe::record` event: `time_ms` comes first, then `event`, the
+/// order [`emit`] writes them in, so the line is assembled when the name is
+/// seen, without copying it.
+#[derive(Default)]
+struct Taken {
+    time_ms: Option<u64>,
+    line: Option<String>,
+}
+
+impl Visit for Taken {
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        if field.name() == "time_ms" {
+            self.time_ms = Some(value);
+        }
+    }
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        if field.name() != "event" {
+            return;
+        }
+        let Some(time_ms) = self.time_ms else {
+            return;
+        };
+        // The fields `record` left for this event, if any. An event made some
+        // other way is written from its tracing fields alone.
+        let fields = FIELDS
+            .try_with(|slot| slot.try_borrow_mut().ok().and_then(|mut s| s.take()))
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        self.line = assemble(value, time_ms, &fields);
+    }
+
+    fn record_debug(&mut self, _field: &Field, _value: &dyn std::fmt::Debug) {}
+}
+
+/// The program's one layer. For an event of target [`TARGET`] it assembles
+/// the record's line and hands it to `write`, on the emitting thread, before
+/// the event returns: no queue, no thread, no record dropped.
+struct Records<W>(W);
+
+impl<S, W> Layer<S> for Records<W>
+where
+    S: Subscriber,
+    W: Fn(&str) + 'static,
+{
+    fn enabled(&self, metadata: &Metadata<'_>, _cx: Context<'_, S>) -> bool {
+        // Nothing but our own records is written in this batch.
+        metadata.target() == TARGET
+    }
+
+    fn on_event(&self, event: &Event<'_>, _cx: Context<'_, S>) {
+        if event.metadata().target() != TARGET {
+            // Where a later batch formats the events of dependencies.
+            return;
+        }
+        let mut taken = Taken::default();
+        event.record(&mut taken);
+        if let Some(line) = taken.line {
+            (self.0)(&line);
+        }
+    }
 }
 
 /// Milliseconds since the Unix epoch.
@@ -122,4 +382,272 @@ fn now_ms() -> u64 {
         .ok()
         .and_then(|d| u64::try_from(d.as_millis()).ok())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use serde_json::json;
+
+    use super::*;
+
+    /// The line as it was built before the log moved onto `tracing`
+    /// (`git show HEAD:crates/vibe/src/log.rs`), with the moment given.
+    fn old_line(event: &str, fields: Value, time_ms: u64) -> String {
+        let mut object = match fields {
+            Value::Object(object) => object,
+            other => {
+                let mut object = Map::new();
+                object.insert("value".into(), other);
+                object
+            }
+        };
+        object.insert("event".into(), event.into());
+        object.insert("time_ms".into(), time_ms.into());
+        Value::Object(object).to_string()
+    }
+
+    type Lines = Arc<Mutex<Vec<String>>>;
+
+    /// Runs `body` with a subscriber of the program's layer writing into
+    /// the returned lines, for this thread only.
+    fn captured(body: impl FnOnce()) -> Vec<String> {
+        let lines: Lines = Arc::default();
+        let into = Arc::clone(&lines);
+        let subscriber = Registry::default().with(Records(move |line: &str| {
+            into.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(line.to_owned());
+        }));
+        tracing::subscriber::with_default(subscriber, body);
+        let taken = lines.lock().unwrap_or_else(PoisonError::into_inner);
+        taken.clone()
+    }
+
+    fn samples() -> Vec<(&'static str, Value)> {
+        vec![
+            (
+                "listening",
+                json!({ "address": "127.0.0.1:8080", "stand_in_sign_in": false }),
+            ),
+            (
+                "request",
+                json!({
+                    "request": "6f1c0a52-1f5e-4a86-8a0d-6a0b6a1d3a11",
+                    "application": "shop", "version": 3, "user": null,
+                    "method": "GET", "path": "/a/b?c=d", "status": 200, "micros": 1534,
+                }),
+            ),
+            (
+                "contributors-changed",
+                json!({
+                    "application": "shop", "by": "u1",
+                    "added": [{ "user": "u2", "access": "write" }, { "user": "u3", "access": "read" }],
+                    "removed": [],
+                }),
+            ),
+            (
+                "printed",
+                json!({ "message": "line one\nline \"two\"\t\\ \u{1}\u{1f}", "request": "r" }),
+            ),
+            (
+                "printed",
+                json!({ "message": "héllo wörld 日本語 \u{1f600} \u{2028}" }),
+            ),
+            ("empty", json!({})),
+            (
+                "big",
+                json!({ "a": u64::MAX, "b": i64::MIN, "c": 9_007_199_254_740_993_u64 }),
+            ),
+            (
+                "floats",
+                json!({ "a": 1.5, "b": -0.0, "c": 1e300, "d": 0.1, "e": 123_456_789.123_456_79_f64 }),
+            ),
+            (
+                "capture-changed-outside",
+                json!({ "tables": ["b", "a", "c"], "nested": { "z": 1, "a": { "y": [1, { "q": 2, "p": 3 }] } } }),
+            ),
+            (
+                "keys-sorted",
+                json!({ "zeta": 1, "alpha": 2, "Mid": 3, "_u": 4, "é": 5, "~": 6 }),
+            ),
+            (
+                "own-keys-replaced",
+                json!({ "event": "other", "time_ms": "no", "a": 1 }),
+            ),
+            (
+                "own-keys-between",
+                json!({ "a": 1, "event_": 2, "time": 3, "time_ms_": 4, "zz": 5 }),
+            ),
+            (
+                "key-with-escapes",
+                json!({ "a\"b": 1, "c\\d": 2, "e\nf": 3 }),
+            ),
+            ("not-an-object-string", json!("just text")),
+            ("not-an-object-array", json!([1, 2, { "a": 3 }])),
+            (
+                "host-call",
+                json!({ "request": "r", "host": "db.internal", "reason": null, "bool": true }),
+            ),
+        ]
+    }
+
+    #[test]
+    fn the_layer_writes_the_bytes_the_old_record_built() {
+        for time_ms in [0, 1_700_000_000_123, u64::MAX] {
+            for (event, fields) in samples() {
+                let expected = old_line(event, fields.clone(), time_ms);
+                let got = captured(|| record_at(event, fields, time_ms));
+                assert_eq!(got, vec![expected], "record {event}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_direct_path_writes_the_same_bytes() {
+        for (event, fields) in samples() {
+            let expected = old_line(event, fields.clone(), 42);
+            let fields = match fields {
+                Value::Object(object) => object,
+                other => Map::from_iter([("value".to_owned(), other)]),
+            };
+            assert_eq!(assemble(event, 42, &fields), Some(expected), "{event}");
+        }
+    }
+
+    #[test]
+    fn two_threads_make_whole_lines() {
+        let lines: Lines = Arc::default();
+        let dispatch = |lines: &Lines| {
+            let into = Arc::clone(lines);
+            tracing::Dispatch::new(Registry::default().with(Records(move |line: &str| {
+                into.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(line.to_owned());
+            })))
+        };
+        let threads: Vec<_> = (0..2_u64)
+            .map(|thread| {
+                let dispatch = dispatch(&lines);
+                std::thread::spawn(move || {
+                    tracing::dispatcher::with_default(&dispatch, || {
+                        for n in 0..1_000_u64 {
+                            record_at(
+                                "request",
+                                json!({ "thread": thread, "n": n, "path": "/a\"b" }),
+                                n,
+                            );
+                        }
+                    });
+                })
+            })
+            .collect();
+        for handle in threads {
+            assert!(handle.join().is_ok());
+        }
+        let mut got = lines.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let mut expected: Vec<String> = (0..2_u64)
+            .flat_map(|thread| {
+                (0..1_000_u64).map(move |n| {
+                    old_line(
+                        "request",
+                        json!({ "thread": thread, "n": n, "path": "/a\"b" }),
+                        n,
+                    )
+                })
+            })
+            .collect();
+        got.sort();
+        expected.sort();
+        assert_eq!(got.len(), 2_000);
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn an_event_without_fields_is_written_from_its_own() {
+        let got = captured(|| {
+            tracing::info!(target: "vibe::record", time_ms = 5_u64, event = "bare");
+        });
+        assert_eq!(got, vec![old_line("bare", json!({}), 5)]);
+    }
+
+    #[test]
+    fn an_event_of_another_target_writes_nothing() {
+        let got = captured(|| {
+            tracing::warn!(target: "rustls", "something");
+            tracing::error!(target: "vibe::elsewhere", line = "{}", "x");
+            tracing::info!("no target of ours");
+        });
+        assert!(got.is_empty(), "{got:?}");
+    }
+
+    #[test]
+    fn records_come_out_in_the_order_they_were_made() {
+        let got = captured(|| {
+            for n in 0..200 {
+                let level_event = [
+                    "uncaught",
+                    "operations-busy",
+                    "request",
+                    "project-looked-at",
+                ][n % 4];
+                record_at(level_event, json!({ "n": n }), 7);
+            }
+        });
+        let numbers: Vec<u64> = got
+            .iter()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok()?["n"].as_u64())
+            .collect();
+        assert_eq!(numbers, (0..200).collect::<Vec<u64>>());
+    }
+
+    #[test]
+    fn each_event_has_its_table_level() {
+        assert_eq!(level_of("uncaught"), Level::ERROR);
+        assert_eq!(level_of("operations-busy"), Level::WARN);
+        assert_eq!(level_of("structure-unavailable"), Level::WARN);
+        assert_eq!(level_of("storage-unavailable"), Level::ERROR);
+        assert_eq!(level_of("listening"), Level::INFO);
+        assert_eq!(level_of("a-name-nobody-listed"), Level::INFO);
+        assert_eq!(level_of("project-looked-at"), Level::DEBUG);
+    }
+
+    /// Cost of a record, old path against new, into a sink that discards:
+    /// `cargo test -p vibe --lib --release -- --ignored cost --nocapture`.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn cost_of_a_record_old_and_new() {
+        const N: u32 = 200_000;
+        let discard = |line: &str| {
+            std::hint::black_box(line.len());
+        };
+        let fields = || {
+            json!({
+                "request": "6f1c0a52-1f5e-4a86-8a0d-6a0b6a1d3a11", "application": "shop",
+                "version": 3, "user": "u1", "method": "GET", "path": "/a/b", "status": 200,
+            })
+        };
+        for round in 0..2 {
+            let started = Instant::now();
+            for _ in 0..N {
+                discard(&old_line("request", fields(), now_ms()));
+            }
+            let old = started.elapsed();
+            let started = Instant::now();
+            tracing::subscriber::with_default(Registry::default().with(Records(discard)), || {
+                for _ in 0..N {
+                    record_at("request", fields(), now_ms());
+                }
+            });
+            let new = started.elapsed();
+            let per = |d: Duration| d.as_nanos() / u128::from(N);
+            println!(
+                "round {round}: old {} ns/record, new {} ns/record",
+                per(old),
+                per(new)
+            );
+        }
+    }
 }

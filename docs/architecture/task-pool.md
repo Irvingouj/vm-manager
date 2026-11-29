@@ -91,6 +91,42 @@ Another effort (#100, "Each Application's code runs in a process of its own") is
 | R9 | SDK exports nothing outside their file uses (`BUILD`, `structuredResources`, `entrySource`, `mainVerb`, `arrayLiteral`, `decodeValue`, `parseArray`); removing `export` changes the packed SDK's bytes, not its behaviour [A] | open, low value |
 | R10 | The release workflow's target list beside `release-check.sh`'s: no check [A] | open |
 
+## Errors (ADR 0027), on the branch `entropy/errors` until merged
+
+| # | Task | State |
+|---|---|---|
+| E1 | `thiserror` a direct dependency; every type that is an error derives `Error` and its words are its `#[error]`; the hand-written `Display` and `From` impls go [V] | done (batches 1 and 2) |
+| E2 | The low-level readers and the API's and the Dashboard's forms answer a typed error instead of a `String` (47 functions) [V] | done (batches 3 and 4) |
+| E3 | The tool: clap's value parsers and the tool's `Result<_, String>` readers | begun (batch 5) |
+| E4 | Every remaining `&'static str`, `()` and tuple error; the three places that compare an error's text | begun (batch 6) |
+| E5 | `blackbox/tests/structure_errors.rs`: the forbidden forms, with the exceptions that remain named and counted | open, after E4 |
+| E6 | `From<..> for String` marked `TRANSITIONAL` beside four types, for `main.rs`'s `Result<(), String>` | after #100 |
+
+## The program's log (ADR 0028)
+
+| # | Task | State |
+|---|---|---|
+| L1 | `log::record` makes a `tracing` event and one layer writes the line; every record's bytes as before [V] | done |
+| L2 | `VIBE_LOG` chooses the least level written; a record made while a request is served carries its `request` (contract first, red tests, then the code) | begun |
+| L3 | A structure test: nothing on the program's side writes to standard error but the layer, and there is no second logging front door | open, after L2 |
+| L4 | What a dependency says through `tracing` or `log` (the vendored runtime, hyper, rustls) written as a `dependency` record | after #100 (the runtime's events come from the engine's side) |
+
+## A known library does a known job (ADR 0027)
+
+Read by an audit on 2026-11-29 [A]; each is checked, and proved the same on every input the program handles, before it is begun. The module that is the thing's home stays; its inside changes.
+
+| # | Task | State |
+|---|---|---|
+| K1 | Comparing in constant time: `ring::constant_time` inside the one home | open |
+| K2 | Quoting an SQL identifier: `postgres_protocol::escape::escape_identifier` | open |
+| K3 | Percent-encoding (the writing half): `percent-encoding` inside `percent.rs` | open |
+| K4 | Lower-case hex: `data-encoding`'s `HEXLOWER` inside `hex.rs` | open |
+| K5 | `platform_db/address.rs` decodes `%XX` by itself beside `percent::decode` | open |
+| K6 | The calendar's writing half on `time`, if the years the program writes are within 0000 to 9999 | open |
+| K7 | `own_tls.rs` reads DER by hand beside `der-parser`, which is in the build; a corpus test first | open |
+
+Kept as the program's own, because the crate answers differently where an outsider would see it (ADR 0027 names each): strict percent-decoding and the reading of a query, the reading of an RFC 3339 time, the quoting of an SQL literal, HTML escaping, cookies. Kept because nothing of the kind is in the build and the program's own is small and pinned by tests: the JWT and OIDC checks on `ring`, the sealing of secrets, the pools, the migrations.
+
 ## Waiting for a decision (not begun)
 
 - The names `vm` / `vibe` (`@vm/sdk`, `x-vm-` headers, the schema `vm`, the repository `vm-manager`): which are settled and which are drift. A rename is a breaking migration.
@@ -100,12 +136,16 @@ Another effort (#100, "Each Application's code runs in a process of its own") is
 - `blackbox/CONTRACT.md` is ordered by ticket, not by topic.
 - Environment variables are read by seven hand-written "set, not empty, UTF-8" idioms with three behaviours on an empty value (`VIBE_SECRET_KEY`: an error; others: unset). One reader is possible only if each keeps its rule; `main.rs` is #100's.
 - `own_db/relay.rs` connects by hand instead of `Connection::open`: going through it adds a log record and a timeout mapping (a small change of behaviour).
+- The pages are `format!` strings with an `escape(` call at each value (about 4,000 lines): a template engine (`maud`, `askama`) escapes by construction, and cannot be shown to write the same bytes without rewriting every page.
+- The routing is matched by hand on hyper: `axum` and `tower` would change the shape of the whole serving path.
+- Three HTTP clients (the tool's, the download's, the OIDC connection's): one shared client changes timeouts and wording.
+- Storage's directory walks paths with its own checks: `cap-std` is the known answer and changes which system calls are made.
+- The SDK reads a Postgres array by hand beside npm's `postgres-array`: a new dependency of every Application.
 - Atomic file writes in four variants (`tool/mod.rs::write_whole`, `credential_file.rs`, `local/control.rs`, `local/postgres.rs`) that differ in mode, symlink refusal and folder sync.
 
 ## Looked at and left as they are
 
 - The Registry's and the Resources' memory (`Known | Unknown{seen, epoch}`): the same protocol in outline, different merges (three generations against one revision, `LetGo`, the stop). One generic would force two state machines of a security-sensitive race into one. Outbound's reload is a third, simpler mechanism.
-- The error enums (about 16): different domains, no matching of messages by text.
 - `tool/child.rs`, `project_of`, `build.rs`: each already the one implementation.
 - `tool/local/download.rs`'s own client: streams to a file and follows redirects; its wording differs from `tool/client.rs`.
 - No fixture Application is a trivial copy of another.
