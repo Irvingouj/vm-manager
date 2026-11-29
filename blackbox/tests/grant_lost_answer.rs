@@ -251,7 +251,7 @@ fn assert_unsettled(vm: &Vm, group: &str, asked: &str, access: &Value, by: &str,
     assert_eq!(
         member_names(record),
         [
-            "access", "asked", "by", "event", "group", "resource", "time_ms"
+            "access", "asked", "by", "event", "group", "request", "resource", "time_ms"
         ],
         "{what}: {record}"
     );

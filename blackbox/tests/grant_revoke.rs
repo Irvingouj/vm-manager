@@ -367,7 +367,9 @@ fn the_log_has_grant_revoked_when_something_changed_and_nothing_when_nothing_did
     let record = &records[0];
     assert_eq!(
         member_names(record),
-        ["by", "event", "group", "resource", "time_ms", "was"],
+        [
+            "by", "event", "group", "request", "resource", "time_ms", "was"
+        ],
         "{record}"
     );
     assert_eq!(record["resource"], json!(RESOURCE));

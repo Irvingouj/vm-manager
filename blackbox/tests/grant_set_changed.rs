@@ -317,7 +317,7 @@ fn the_log_has_grant_set_with_was_and_by_when_something_changed_and_only_then() 
         assert_eq!(
             keys(record),
             [
-                "access", "by", "event", "group", "resource", "time_ms", "was"
+                "access", "by", "event", "group", "request", "resource", "time_ms", "was"
             ],
             "{record}"
         );
