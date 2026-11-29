@@ -13,7 +13,7 @@ Another effort (#100, "Each Application's code runs in a process of its own") is
 | # | Task | State |
 |---|---|---|
 | P1 | One hex encoder (`crate::hex`) | done |
-| P2 | Module layers: the back-edges that made 20 modules one cycle are cut; `module-map.md` states the order and `blackbox/tests/structure_modules.rs` holds it (ADR 0025) | done |
+| P2 | Module layers: the back-edges that made 20 modules one cycle are cut; `module-map.md` states the order and `blackbox/tests/structure_modules.rs` holds it (ADR 0026) | done |
 | P2b | The last cycle: `app_logs`, `gateway`, `runner` (`runner::InFlight`) | after #100 |
 | P3 | One percent-encoder of a path segment: `resources::encode_segment`, `tool/outbound.rs::path_segment`, `tool/logs.rs::encoded`, `tool/local/page.rs::percent_encode(_, false)` are the same [A]; `oidc/mod.rs::path_only` and the `form_urlencoded` sites differ on purpose and stay | done |
 | P4 | One strict percent-decoder: `api.rs::percent_decoded` and `tool/local/page.rs::percent_decode`; `platform_db/address.rs::decode` to be compared [A]. The `+` rule stays per call site | done: one strict decoder (`percent::decode`: two hex digits, nothing else). The two copies were not the same: the local run's pages took `%+f` for a byte (`from_str_radix` reads a sign) and the API refused it; the API's reading is kept for both, so the local run's pages now refuse such an escape. `platform_db/address.rs::decode` stays: its errors are its own |

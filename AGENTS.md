@@ -100,6 +100,6 @@ Rules 1 to 3 are the product owner's; 4 to 10 were added by the agent in the sam
 
 ### Where things live
 
-The modules of the package `vibe` depend one way only: `docs/architecture/module-map.md` lists them in order, says what each is and where the things many modules need have their one home, and `blackbox/tests/structure_modules.rs` fails on a dependence against it (ADR 0025). Before writing a helper, look there for its home; a new module goes into the list. A second copy of something that has a home is a review finding.
+The modules of the package `vibe` depend one way only: `docs/architecture/module-map.md` lists them in order, says what each is and where the things many modules need have their one home, and `blackbox/tests/structure_modules.rs` fails on a dependence against it (ADR 0026). Before writing a helper, look there for its home; a new module goes into the list. A second copy of something that has a home is a review finding.
 
 A fact that must be written in two files no build ties together (a name the program and the SDK both refuse, a version, the image's name, a file the fixture projects copy from the template) is held by a structure test: `blackbox/tests/structure_facts.rs` and `structure_versions.rs`. Add the pair there when you add such a fact. A large module is a folder with one file a family (`api/`, `registry/`, `resources/`, `own_db/`), `mod.rs` the file to start reading.

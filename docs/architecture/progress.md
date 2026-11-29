@@ -13,7 +13,7 @@ One entry a round, newest last. What is open is in `task-pool.md`. Every "run" n
 - **One hex encoder** (`crate::hex`): four functions and seven inline copies gone.
 - **Back-edges cut**, each by giving a misplaced thing its home: `statement_timeout` to `platform_db` (and the copy spelled out in `own_db/relay.rs` uses it), `BREAKPOINT` to `migration_text`, `OwnedTask` to a module `task`, the installation's key, sealing and secrets from `oidc` to `credentials`, the platform's own names under the domain to `origin` (they were in `ingress`, `oidc`, `dashboard` and, as bare strings, in `registry`), `Answer` to a module `answer`, `ResourceKind` to `resources`; `MAX_RENEWALS` is a number again and `server` checks at compile time that it is a quarter of the connections.
 - **Result**: one cycle of three modules is left (`app_logs`, `gateway`, `runner`), named as an exception because the runner is being split by ADR 0024.
-- **Held**: `docs/architecture/module-map.md` states the order; `blackbox/tests/structure_modules.rs` fails on a dependence against it. Seen red with a planted `log -> server`, green without. ADR 0025.
+- **Held**: `docs/architecture/module-map.md` states the order; `blackbox/tests/structure_modules.rs` fails on a dependence against it. Seen red with a planted `log -> server`, green without. ADR 0026.
 - **Run**: fmt, clippy, the package's unit tests (134 passed) and the black-box files `api_applications` (15), `sealed_bound` (6), `oidc_connection` (25): `~/vm-work/v/summary-e1.txt`. `structure_modules` (3) by `scripts/test-capped.sh`.
 
 ## Round 2: small things written several times have one home
