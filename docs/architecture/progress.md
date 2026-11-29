@@ -43,3 +43,9 @@ Written by a delegated model from a brief; read by an independent read-only revi
 - **Small helpers once**: `day_of`, `signed_in`, `escaped_line`, `resource_folder`, `resources_folder`; `installation(kept)` and `admin::text_of` are gone.
 - **Left**: the two `Application` structs of the tool (they read different fields); the lint against `tokio::spawn` (after #100, P13).
 - **Run**: fmt, clippy, unit tests (138 passed, `~/vm-work/v/e3-unit.log`), `structure_modules` (3); black-box `admin_usage` (3), `logs_api` (25), `logs_kept` (1), `history_shipping` (18), `outbound_tool` (11), `versions_tool` (17), `admin_tool` (12), `admin_grants_tool` (17), `admin_resources_tool` (14), `deploy_needs` (8), `pull_tool` (14), `tool_sign_in` (16): `~/vm-work/v/summary-e3.txt`.
+
+## Round 4: the API's module is a folder
+
+- `api.rs` (5346 lines) is `api/{mod,route,forms,query,applications,resources,admin,credentials,outbound}.rs`, by moves only (a delegated model, in a worktree of its own, merged). Items a sibling needs are `pub(super)`; the paths other modules use are unchanged.
+- **Checked** by the driving session with a script (`~/vm-work/entropy/verify-move.py`: the old file's code lines against the new files', without `use`, `mod` and visibility): the only differences are seven signatures rustfmt broke over several lines and one path (`crate::resources::MAX_GRANTS`).
+- **Run** on the merged tree: fmt, clippy, unit tests (138 passed, `~/vm-work/v/e4-unit.log`), `structure_modules` (3), `api_applications` (15), `api_resources` (14), `api_structure` (14), `admin_operation_log` (9), `logs_api` (25), `outbound_tool` (11), `admin_oidc` (3): `~/vm-work/v/summary-e4.txt`.
