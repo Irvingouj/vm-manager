@@ -32,6 +32,7 @@ use crate::outbound_surface::DbProxy;
 use crate::postgres::{Platform, PrivatePostgres};
 use crate::records::{event, user_of};
 use crate::sql::Sql;
+use crate::storage::poll_until;
 use crate::vm::Vm;
 
 /// How long the program may take to answer while the platform database
@@ -105,35 +106,31 @@ impl HeldPostgres {
     /// Waits until at least `at_least` commits are waiting; the harness's
     /// own check fails otherwise.
     pub fn wait_for_waiting(&self, at_least: usize, context: &str) {
-        let deadline = Instant::now() + SEEN_WITHIN;
-        loop {
-            let now = self.waiting();
-            if now >= at_least {
-                return;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "the harness's own check, {context}: expected {at_least} commits waiting at the test Postgres within {SEEN_WITHIN:?}, {now} are"
-            );
-            thread::sleep(Duration::from_millis(20));
-        }
+        let now = poll_until(
+            SEEN_WITHIN,
+            Duration::from_millis(20),
+            || self.waiting(),
+            |now| *now >= at_least,
+        );
+        assert!(
+            now >= at_least,
+            "the harness's own check, {context}: expected {at_least} commits waiting at the test Postgres within {SEEN_WITHIN:?}, {now} are"
+        );
     }
 
     /// Waits until no commit is waiting any more: every write that was on
     /// its way has landed. The harness's own check fails otherwise.
     pub fn wait_until_none_waiting(&self, context: &str) {
-        let deadline = Instant::now() + SEEN_WITHIN;
-        loop {
-            let now = self.waiting();
-            if now == 0 {
-                return;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "the harness's own check, {context}: expected no commit waiting at the test Postgres within {SEEN_WITHIN:?} once commits go through, {now} are"
-            );
-            thread::sleep(Duration::from_millis(20));
-        }
+        let now = poll_until(
+            SEEN_WITHIN,
+            Duration::from_millis(20),
+            || self.waiting(),
+            |now| *now == 0,
+        );
+        assert!(
+            now == 0,
+            "the harness's own check, {context}: expected no commit waiting at the test Postgres within {SEEN_WITHIN:?} once commits go through, {now} are"
+        );
     }
 
     /// Fails (as the harness's own check) unless at least `at_least`
@@ -169,15 +166,17 @@ impl HeldPostgres {
             None => sql.batch("ALTER SYSTEM RESET synchronous_standby_names"),
         };
         sql.batch("SELECT pg_reload_conf()");
-        let deadline = Instant::now() + SEEN_WITHIN;
-        while self.reloads_seen() == before {
-            assert!(
-                Instant::now() < deadline,
-                "the harness's own check: expected the test Postgres to take the new configuration\n{}",
-                self.postgres.server_log()
-            );
-            thread::sleep(Duration::from_millis(20));
-        }
+        let seen = poll_until(
+            SEEN_WITHIN,
+            Duration::from_millis(20),
+            || self.reloads_seen(),
+            |seen| *seen != before,
+        );
+        assert!(
+            seen != before,
+            "the harness's own check: expected the test Postgres to take the new configuration\n{}",
+            self.postgres.server_log()
+        );
         thread::sleep(Duration::from_millis(300));
     }
 }
@@ -212,17 +211,16 @@ pub fn assert_503_retry(response: &Response, context: &str) {
 /// seconds; `None` when none is written by then. (Each call a test makes
 /// while commits are held is made by a User of its own.)
 pub fn host_call_of(vm: &Vm, user: &str) -> Option<Value> {
-    let deadline = Instant::now() + SEEN_WITHIN;
-    loop {
-        let found = vm
-            .records()
-            .into_iter()
-            .find(|r| event(r) == "host-call" && user_of(r) == Some(user));
-        if found.is_some() || Instant::now() >= deadline {
-            return found;
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
+    poll_until(
+        SEEN_WITHIN,
+        Duration::from_millis(20),
+        || {
+            vm.records()
+                .into_iter()
+                .find(|r| event(r) == "host-call" && user_of(r) == Some(user))
+        },
+        Option::is_some,
+    )
 }
 
 /// `Ok` when the `host-call` record of this User's call says the host

@@ -17,7 +17,7 @@
 //!   harness's superuser connection: which of a login's sessions are still
 //!   in a transaction.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
@@ -27,6 +27,7 @@ use crate::own_database::{Migration, OwnDatabase, literal, version_body_with_mig
 use crate::scenario::{READERS, RESOURCE, Scenario, WRITERS, lines};
 use crate::shared_database::SharedDatabase;
 use crate::sql::Sql;
+use crate::storage::poll_until;
 use crate::vm::{INSTALLER, Vm, fixture_bundle};
 
 /// The fixture every raw transaction test runs.
@@ -322,28 +323,24 @@ impl Txs {
     /// host makes when the request ends may be written just after the
     /// answer).
     pub fn entries_eventually(&self, response: &Response, at_least: usize) -> Vec<Value> {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let entries = self.entries_of(response);
-            if entries.len() >= at_least || Instant::now() >= deadline {
-                return entries;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
+        poll_until(
+            Duration::from_secs(5),
+            Duration::from_millis(100),
+            || self.entries_of(response),
+            |entries| entries.len() >= at_least,
+        )
     }
 
     /// The value the own database's `stash` holds under `key`, waiting up
     /// to `timeout` for it.
     pub fn stashed(&self, key: &str, timeout: Duration) -> Option<String> {
-        let deadline = Instant::now() + timeout;
         let sql = self.own.superuser();
-        loop {
-            let found = sql.value(&format!("SELECT v FROM stash WHERE k = {}", literal(key)));
-            if found.is_some() || Instant::now() >= deadline {
-                return found;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        poll_until(
+            timeout,
+            Duration::from_millis(50),
+            || sql.value(&format!("SELECT v FROM stash WHERE k = {}", literal(key))),
+            Option::is_some,
+        )
     }
 
     /// How many rows of `notes` in the shared database hold `marker` in
@@ -498,14 +495,7 @@ pub fn in_transaction(sql: &Sql, database: &str, roles: &[String]) -> Vec<String
 /// Calls `look` until it gives nothing or `timeout` has passed; returns
 /// its last answer.
 pub fn wait_for_none(timeout: Duration, look: impl Fn() -> Vec<String>) -> Vec<String> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        let found = look();
-        if found.is_empty() || Instant::now() >= deadline {
-            return found;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    poll_until(timeout, Duration::from_millis(100), look, Vec::is_empty)
 }
 
 /// Fails if the server log of `db` shows `text` in anything a login other

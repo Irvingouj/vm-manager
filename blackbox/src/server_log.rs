@@ -5,11 +5,12 @@
 //! user=%u: `), and taking out the statements one role sent to one
 //! database, with their parameters, so that a test can send them again.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::own_database::literal;
 use crate::postgres::PrivatePostgres;
 use crate::sql::Sql;
+use crate::storage::poll_until;
 
 /// One entry of the server log: one prefixed line and the lines that
 /// continue it.
@@ -41,23 +42,23 @@ pub fn log_everything(postgres: &PrivatePostgres) {
     ] {
         superuser.batch(setting);
     }
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let fresh = Sql::connect(&postgres.url("postgres"))
-            .unwrap_or_else(|e| panic!("cannot reach the test Postgres: {e}"));
-        let seen = fresh.value(
-            "SELECT current_setting('log_statement') || ' ' || current_setting('log_min_duration_statement')
+    let seen = poll_until(
+        Duration::from_secs(10),
+        Duration::from_millis(50),
+        || {
+            let fresh = Sql::connect(&postgres.url("postgres"))
+                .unwrap_or_else(|e| panic!("cannot reach the test Postgres: {e}"));
+            fresh.value(
+                "SELECT current_setting('log_statement') || ' ' || current_setting('log_min_duration_statement')
                     || ' ' || current_setting('log_parameter_max_length')",
-        );
-        if seen.as_deref() == Some("all 0 -1") {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the harness's own check: statement logging did not come on within 10 s (seen {seen:?})"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+            )
+        },
+        |seen| seen.as_deref() == Some("all 0 -1"),
+    );
+    assert!(
+        seen.as_deref() == Some("all 0 -1"),
+        "the harness's own check: statement logging did not come on within 10 s (seen {seen:?})"
+    );
 }
 
 /// The server log of `postgres` as entries, in order.

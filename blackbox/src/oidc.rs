@@ -938,7 +938,7 @@ fn read_request(stream: &mut TcpStream) -> Option<Incoming> {
         .is_some_and(|te| te.to_ascii_lowercase().contains("chunked"));
     if chunked {
         loop {
-            if let Some(decoded) = decode_chunked(&body) {
+            if let Ok(decoded) = crate::http::decode_chunked(&body) {
                 body = decoded;
                 break;
             }
@@ -969,22 +969,6 @@ fn read_request(stream: &mut TcpStream) -> Option<Incoming> {
         headers,
         body,
     })
-}
-
-/// A complete chunked body decoded, or `None` while it is incomplete.
-fn decode_chunked(mut rest: &[u8]) -> Option<Vec<u8>> {
-    let mut body = Vec::new();
-    loop {
-        let line_end = position(rest, b"\r\n")?;
-        let size_line = String::from_utf8_lossy(rest.get(..line_end)?).into_owned();
-        let size = usize::from_str_radix(size_line.split(';').next()?.trim(), 16).ok()?;
-        rest = rest.get(line_end + 2..)?;
-        if size == 0 {
-            return Some(body);
-        }
-        body.extend_from_slice(rest.get(..size)?);
-        rest = rest.get(size + 2..)?;
-    }
 }
 
 fn position(haystack: &[u8], needle: &[u8]) -> Option<usize> {

@@ -30,6 +30,7 @@ use blackbox::local::{Local, local_project};
 use blackbox::oidc::Person;
 use blackbox::scenario::ADMINISTRATORS;
 use blackbox::sessions::{ADA, GRACE, ada, grace};
+use blackbox::storage::poll_until;
 use blackbox::tool::Machine;
 use blackbox::tool_sign_ins::{OPEN_TIMEOUT, tool_address_in};
 use blackbox::walks::{
@@ -128,13 +129,14 @@ fn the_platforms_pages_are_no_wider_than_a_window_320_css_pixels_wide() {
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let (ca_name, ca_value) = site.ca_env();
     let running = machine.spawn_into_files(&machine.cwd(), &refs, &[(ca_name, ca_value.as_str())]);
-    let started = std::time::Instant::now();
-    let address = loop {
-        if let Some(address) = tool_address_in(&running.stderr_so_far(), &site.origin("auth")) {
-            break address;
-        }
-        assert!(started.elapsed() < OPEN_TIMEOUT, "no address from the tool");
-        std::thread::sleep(std::time::Duration::from_millis(50));
+    let address = poll_until(
+        OPEN_TIMEOUT,
+        std::time::Duration::from_millis(50),
+        || tool_address_in(&running.stderr_so_far(), &site.origin("auth")),
+        Option::is_some,
+    );
+    let Some(address) = address else {
+        panic!("no address from the tool");
     };
     browser.navigate(address.as_str());
     choose_at_provider(&mut browser, site.provider(), ADA);

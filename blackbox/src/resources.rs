@@ -22,6 +22,7 @@ use crate::scenario::{CONTACT, Scenario};
 use crate::server_log::{self, Sent};
 use crate::shared_database::{Login, SharedDatabase, token};
 use crate::sql::Sql;
+use crate::storage::poll_until;
 
 /// The description the bodies here carry.
 pub const DESCRIPTION: &str = "Incidents of the DevOps team";
@@ -508,21 +509,20 @@ pub fn not_served(problem: &str) -> crate::sealed::Sealed {
 /// fails. With `expected` 0 it waits half a second and then reads, so that
 /// a record that is late is still seen.
 pub fn records_waited(vm: &crate::vm::Vm, event: &str, expected: usize) -> Vec<Value> {
-    let deadline = Instant::now() + Duration::from_secs(5);
     if expected == 0 {
         std::thread::sleep(Duration::from_millis(500));
     }
-    loop {
-        let found: Vec<Value> = vm
-            .records()
-            .into_iter()
-            .filter(|r| r["event"] == event)
-            .collect();
-        if found.len() >= expected || Instant::now() >= deadline {
-            return found;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    poll_until(
+        Duration::from_secs(5),
+        Duration::from_millis(50),
+        || {
+            vm.records()
+                .into_iter()
+                .filter(|r| r["event"] == event)
+                .collect::<Vec<Value>>()
+        },
+        |found| found.len() >= expected,
+    )
 }
 
 /// Reshapes a fresh shared database for the tests of "A login limited to

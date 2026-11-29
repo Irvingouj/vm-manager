@@ -29,6 +29,7 @@ use crate::own_database::{Migration, Own, OwnDatabase, helpers, ident, literal};
 use crate::postgres::shared;
 use crate::scenario::op;
 use crate::sql::{DbError, Sql};
+use crate::storage::poll_until;
 
 /// The Application the history tests install.
 pub const APP: &str = "board";
@@ -215,18 +216,18 @@ pub fn wait_shipped(db: &OwnDatabase) {
 /// long it took.
 pub fn wait_shipped_within(db: &OwnDatabase, timeout: Duration) -> Duration {
     let start = Instant::now();
-    loop {
-        let left = outbox_count(db);
-        if left == 0 {
-            return start.elapsed();
-        }
-        assert!(
-            start.elapsed() < timeout,
-            "expected vm.outbox of {} empty (everything committed shipped) within {timeout:?}; {left} row(s) left",
-            db.application
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    let left = poll_until(
+        timeout,
+        Duration::from_millis(50),
+        || outbox_count(db),
+        |left| *left == 0,
+    );
+    assert!(
+        left == 0,
+        "expected vm.outbox of {} empty (everything committed shipped) within {timeout:?}; {left} row(s) left",
+        db.application
+    );
+    start.elapsed()
 }
 
 /// Forces a shipment of `application`'s changes and waits for it: a read

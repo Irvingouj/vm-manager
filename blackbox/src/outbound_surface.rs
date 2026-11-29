@@ -8,7 +8,7 @@
 //! log's entries) is the core's tests' (`outbound_*` with `src/outbound.rs`).
 
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -16,6 +16,7 @@ use crate::admin::{self, administrator, logged};
 use crate::api::{assert_json_content_type, assert_recent_rfc3339};
 use crate::http::{Request, Response, User};
 use crate::logs::encode;
+use crate::storage::poll_until;
 use crate::tool::Machine;
 use crate::vm::Vm;
 
@@ -224,20 +225,19 @@ pub fn records_of(vm: &Vm, event: &str, host: &str) -> Vec<Value> {
 /// event for this host, at most five seconds; fails the test otherwise.
 /// Returns them.
 pub fn wait_for_records(vm: &Vm, event: &str, host: &str, count: usize) -> Vec<Value> {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let found = records_of(vm, event, host);
-        if found.len() >= count {
-            return found;
-        }
-        if Instant::now() >= deadline {
-            vm.fail(&format!(
-                "expected {count} `{event}` record(s) for {host:?} in the program's log within 5 seconds, found {}",
-                found.len()
-            ));
-        }
-        thread::sleep(Duration::from_millis(20));
+    let found = poll_until(
+        Duration::from_secs(5),
+        Duration::from_millis(20),
+        || records_of(vm, event, host),
+        |found| found.len() >= count,
+    );
+    if found.len() < count {
+        vm.fail(&format!(
+            "expected {count} `{event}` record(s) for {host:?} in the program's log within 5 seconds, found {}",
+            found.len()
+        ));
     }
+    found
 }
 
 /// How many records of `outbound-host-added` and `outbound-host-removed`

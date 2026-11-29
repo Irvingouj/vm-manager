@@ -58,6 +58,7 @@ use crate::http::{Request, Response};
 use crate::oidc::{Person, Provider};
 use crate::program::run_to_exit;
 use crate::shared_database::token;
+use crate::storage::poll_until;
 use crate::tls::{Authority, Bound, Front, Identity};
 use crate::tool::{Machine, Run};
 use crate::tool_sign_ins::{BrowserCommand, Decision, OPEN_TIMEOUT, forms};
@@ -1333,20 +1334,22 @@ impl Reach {
     /// at most [`READY_WAIT`]; returns its JSON. Fails with the containers'
     /// logs when it does not.
     pub fn wait_ready(&self, install: &Install) -> Value {
-        let deadline = Instant::now() + READY_WAIT;
-        loop {
-            let last = match self.installation() {
-                Ok(answer) if answer.status == 200 => return answer.json(),
-                Ok(answer) => answer.describe(),
-                Err(problem) => problem,
-            };
-            if Instant::now() >= deadline {
-                install.fail(&format!(
-                    "expected https://api.{DOMAIN}:{}/v1/installation to answer 200 through the proxy within {READY_WAIT:?}; the last try: {last}",
-                    self.port
-                ));
-            }
-            thread::sleep(Duration::from_millis(500));
+        let tried = poll_until(
+            READY_WAIT,
+            Duration::from_millis(500),
+            || match self.installation() {
+                Ok(answer) if answer.status == 200 => Ok(answer.json()),
+                Ok(answer) => Err(answer.describe()),
+                Err(problem) => Err(problem),
+            },
+            Result::is_ok,
+        );
+        match tried {
+            Ok(answer) => answer,
+            Err(last) => install.fail(&format!(
+                "expected https://api.{DOMAIN}:{}/v1/installation to answer 200 through the proxy within {READY_WAIT:?}; the last try: {last}",
+                self.port
+            )),
         }
     }
 

@@ -23,7 +23,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
@@ -33,6 +33,7 @@ use crate::project::{
     CHECK_TIMEOUT, Tree, checked_project, generate_migrations, pids_in, sql_files,
 };
 use crate::sdk::{TOOLING_TIMEOUT, TempProject, Tooled, repository_root};
+use crate::storage::poll_until;
 use crate::tool::{Machine, Run};
 
 /// How long a `vibe generate` may take before the harness gives up: as for
@@ -776,14 +777,12 @@ pub fn listed(dir: &Path) -> Vec<String> {
 /// Waits until the file `pids` holds at least `n` process ids, at most
 /// `limit`; returns them.
 pub fn wait_for_pids(pids: &Path, n: usize, limit: Duration) -> Vec<u32> {
-    let deadline = Instant::now() + limit;
-    loop {
-        let found = pids_in(pids);
-        if found.len() >= n || Instant::now() >= deadline {
-            return found;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    poll_until(
+        limit,
+        Duration::from_millis(50),
+        || pids_in(pids),
+        |found| found.len() >= n,
+    )
 }
 
 #[cfg(test)]

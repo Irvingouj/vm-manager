@@ -522,7 +522,10 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-fn decode_chunked(mut rest: &[u8]) -> Result<Vec<u8>, String> {
+/// A chunked body decoded, or why it is not whole: `Err` for a size that is
+/// not hex or a chunk that is cut short (a reader that waits for more bytes
+/// takes `.ok()` as "incomplete").
+pub fn decode_chunked(mut rest: &[u8]) -> Result<Vec<u8>, String> {
     let mut body = Vec::new();
     loop {
         let line_end = find(rest, b"\r\n").ok_or("a chunk has no size line")?;
@@ -538,6 +541,22 @@ fn decode_chunked(mut rest: &[u8]) -> Result<Vec<u8>, String> {
         body.extend_from_slice(rest.get(..size).ok_or("a chunk is cut short")?);
         rest = rest.get(size + 2..).unwrap_or_default();
     }
+}
+
+/// What a stand-in server reads of a request: bytes from `stream` until they
+/// hold an empty line or 64 KiB, or the stream ends or fails (the bytes so
+/// far are returned, never an error). What follows the head in the last read
+/// stays in the result.
+pub fn read_head_lossy(stream: &mut impl Read) -> Vec<u8> {
+    let mut head = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    while !head.windows(4).any(|w| w == b"\r\n\r\n") && head.len() < 64 * 1024 {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => head.extend_from_slice(chunk.get(..n).unwrap_or_default()),
+        }
+    }
+    head
 }
 
 /// The names whose values a failure message never shows in full: as a

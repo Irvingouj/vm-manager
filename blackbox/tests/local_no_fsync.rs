@@ -32,6 +32,7 @@ use blackbox::local::{
 use blackbox::project::{NOTES_SCHEMA_TS, is_running, stand_ins};
 use blackbox::sdk::TempProject;
 use blackbox::sql::Sql;
+use blackbox::storage::poll_until;
 
 /// How long a test waits for a run's Postgres to listen: a first run makes
 /// its data folder first.
@@ -219,10 +220,12 @@ fn rows_written_are_there_after_vm_dev_and_its_postgres_are_killed_outright() {
     assert!(killed.success(), "the harness's own check: kill -KILL");
     let run = dev.kill();
     assert_eq!(run.code, None, "the harness's own check: killed outright");
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while is_running(postgres.pid) && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    poll_until(
+        Duration::from_secs(10),
+        Duration::from_millis(50),
+        || is_running(postgres.pid),
+        |running| !*running,
+    );
     assert!(
         !is_running(postgres.pid),
         "the harness's own check: Postgres killed"

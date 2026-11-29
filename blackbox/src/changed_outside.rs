@@ -6,7 +6,7 @@
 //! reached as the harness's superuser, and a stop and a start of the
 //! program on the same platform database.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -14,6 +14,7 @@ use crate::out_of_reach::{ON_UPDATE, capture_triggers};
 use crate::own_database::{Own, OwnDatabase, ident, literal};
 use crate::postgres::{Platform, shared};
 use crate::sql::Sql;
+use crate::storage::poll_until;
 use crate::vm::{Vm, VmOptions};
 
 /// The `capture-check` entries of the Operation log for `application`.
@@ -26,14 +27,12 @@ pub fn capture_checks(own: &Own, application: &str) -> Vec<Value> {
 
 /// The `capture-check` entries, waiting up to 5 s for there to be one.
 pub fn capture_checks_eventually(own: &Own, application: &str) -> Vec<Value> {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let found = capture_checks(own, application);
-        if !found.is_empty() || Instant::now() >= deadline {
-            return found;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    poll_until(
+        Duration::from_secs(5),
+        Duration::from_millis(100),
+        || capture_checks(own, application),
+        |found| !found.is_empty(),
+    )
 }
 
 /// Fails unless `entry` has the fields CONTRACT.md gives a `capture-check`
@@ -131,19 +130,18 @@ pub fn stop(own: Own) -> Stopped {
 pub fn wait_for_session(database: &str, condition: &str, timeout: Duration) -> bool {
     let sql = Sql::connect(&shared().url("postgres"))
         .unwrap_or_else(|e| panic!("the harness's own connection to `postgres`: {e}"));
-    let deadline = Instant::now() + timeout;
-    loop {
-        let found = sql.value(&format!(
-            "SELECT count(*)::text FROM pg_stat_activity
+    poll_until(
+        timeout,
+        Duration::from_millis(50),
+        || {
+            sql.value(&format!(
+                "SELECT count(*)::text FROM pg_stat_activity
               WHERE datname = {} AND pid <> pg_backend_pid() AND ({condition})",
-            literal(database)
-        ));
-        if found.as_deref().is_some_and(|n| n != "0") {
-            return true;
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+                literal(database)
+            ))
+        },
+        |found| found.as_deref().is_some_and(|n| n != "0"),
+    )
+    .as_deref()
+    .is_some_and(|n| n != "0")
 }

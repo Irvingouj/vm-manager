@@ -25,6 +25,7 @@ use serde_json::Value;
 
 use crate::http::{Request, Response};
 use crate::local::{LOCAL_TIMEOUT, Local, Postmaster, postmaster_of};
+use crate::storage::poll_until;
 use crate::tool::{Run, Running};
 
 /// How long the harness gives one request to `vibe dev`: a request that finds
@@ -507,18 +508,19 @@ impl<'a> Dev<'a> {
         limit: Duration,
         matches: impl Fn(&Value) -> bool,
     ) -> Value {
-        let deadline = Instant::now() + limit;
-        loop {
-            if let Some(found) = self.lines().into_iter().find(|l| matches(l)) {
-                return found;
-            }
-            assert!(
-                Instant::now() < deadline,
+        let found = poll_until(
+            limit,
+            Duration::from_millis(50),
+            || self.lines().into_iter().find(|l| matches(l)),
+            Option::is_some,
+        );
+        let Some(found) = found else {
+            panic!(
                 "expected `vibe dev` to print {what} within {limit:?}, it printed:\n{}",
                 self.stdout()
             );
-            thread::sleep(Duration::from_millis(50));
-        }
+        };
+        found
     }
 
     /// `127.0.0.1:<port>`.

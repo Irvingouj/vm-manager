@@ -18,12 +18,13 @@
 //! log what this database received, and show that a statement was not sent.
 
 use std::fmt;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
 use crate::postgres::{self, DISTINCT_LOOPBACK, PrivatePostgres};
 use crate::sql::Sql;
+use crate::storage::poll_until;
 
 /// A random lower-case hex token, different on every call.
 pub fn token() -> String {
@@ -512,16 +513,12 @@ impl SharedDatabase {
     /// The server writes the line when the statement starts, so a short
     /// wait suffices.
     pub fn wait_until_received(&self, text: &str, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
-        loop {
-            if self.received(text) {
-                return true;
-            }
-            if Instant::now() >= deadline {
-                return false;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        poll_until(
+            timeout,
+            Duration::from_millis(20),
+            || self.received(text),
+            |received| *received,
+        )
     }
 
     /// Fails unless the server's log shows `text` received: the check that

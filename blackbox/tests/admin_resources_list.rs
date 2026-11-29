@@ -29,7 +29,7 @@ use blackbox::resources::{
 use blackbox::scenario::{READERS, Scenario, WRITERS, administrator};
 use blackbox::sealed::{DEVOPS, Sealed, Stored};
 use blackbox::shared_database::{SharedDatabase, find_port, token};
-use blackbox::storage::{FILES, MARKETING, Storage, get, wanda};
+use blackbox::storage::{FILES, MARKETING, Storage, get, poll_until, wanda};
 use blackbox::{Response, User, VmOptions};
 use serde_json::{Value, json};
 
@@ -348,19 +348,18 @@ fn a_hundred_to_a_page_and_a_thousand_resources_at_most() {
 fn a_resource_that_is_not_served_says_why_in_the_list() {
     for problem in ["no-secret-key", "does-not-open", "not-sealed"] {
         let s = not_served(problem);
-        let started = Instant::now();
-        let one = loop {
-            let answer = admin_resource(&s.admin(), DEVOPS);
-            if answer.status == 200 {
-                break answer.json();
-            }
-            assert!(
-                started.elapsed() < Duration::from_secs(20),
-                "{problem}: expected the Resource to be listed once its Grants are known, got {}",
-                answer.describe()
-            );
-            std::thread::sleep(Duration::from_millis(500));
-        };
+        let answer = poll_until(
+            Duration::from_secs(20),
+            Duration::from_millis(500),
+            || admin_resource(&s.admin(), DEVOPS),
+            |answer| answer.status == 200,
+        );
+        assert!(
+            answer.status == 200,
+            "{problem}: expected the Resource to be listed once its Grants are known, got {}",
+            answer.describe()
+        );
+        let one = answer.json();
         assert_eq!(one["usable"], json!(false), "{problem}: {one}");
         assert_eq!(one["problem"], problem, "{one}");
         assert_eq!(

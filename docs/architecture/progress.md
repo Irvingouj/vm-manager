@@ -93,3 +93,11 @@ Written by a delegated model from a brief; checked by the driving session with a
 - **283 `.map_err(DbError::from)?` are `?`**: `DbError` is the one type with `From<tokio_postgres::Error>`, so the conversion is the same. The 72 left are values returned or passed on.
 - **`open_alone`**: the nine lines `vibe request` and `vibe local reset` began with. `vibe dev`'s beginning waits for the lock and is left.
 - **Run**: fmt, clippy, unit tests (147 passed, `~/vm-work/v/e9-unit.log`), `structure_modules` (3) and 25 black-box files, all `ok`: `~/vm-work/v/summary-e9.txt`.
+
+## Round 10: the rig's waits and its stand-in servers' reading
+
+Written by a delegated model from a brief (part of it with a script); every converted site read by an independent read-only reviewer against the old loop, looking for a wait made weaker: none found.
+
+- **`poll_until(within, every, probe, done)`** (`blackbox/src/storage.rs`, beside `eventually`, which calls it now; the rig's `lib.rs` is not ours to edit now, so no module of its own yet): some 45 loops of the rig and eight in test files are calls of it, each keeping its limit, its interval and the words of its failure. Left: loops that do work between tries, measure from an earlier instant, or build their message from the loop's state (about a hundred in test files, listed in `~/vm-work/entropy/r10-sites.txt`).
+- **`http::decode_chunked`** is the one decoder of a chunked body (the OIDC stand-in had a copy); **`http::read_head_lossy`** the one reading of a request's head by four stand-in servers. The reviewer found that one of them had read 4096 bytes at a time and now read 1024; all read 4096 now.
+- **Run**: fmt, clippy and 32 black-box files, all `ok`: `~/vm-work/v/summary-e10.txt`; after the read size, `harness_downloads` (8), `local_reset` (5), `local_request` (14): `summary-e10b.txt`. `browser_harness` failed one test ("expected the browser running before the kill") in two runs made while another build loaded the machine, and passed six times of six run alone afterwards, as did the rig before this round five times of five; taken as load, and written here so that it is known.

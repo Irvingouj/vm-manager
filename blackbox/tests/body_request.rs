@@ -40,6 +40,7 @@ use blackbox::dev::Dev;
 use blackbox::local::{Local, OUTSIDER, local_project};
 use blackbox::logs::{page, wait_for_entry};
 use blackbox::records::is_from_application_code;
+use blackbox::storage::poll_until;
 use blackbox::{INSTALLER, Vm, fixture_bundle};
 use serde_json::Value;
 
@@ -413,10 +414,12 @@ fn a_body_given_back_unread_is_cut_once_the_request_has_passed_the_bound() {
             None
         };
         // The writer sees the connection go by itself; give it time to.
-        let waited = Instant::now();
-        while !writer_ended.load(Ordering::Relaxed) && waited.elapsed() < Duration::from_secs(12) {
-            thread::sleep(Duration::from_millis(50));
-        }
+        poll_until(
+            Duration::from_secs(12),
+            Duration::from_millis(50),
+            || writer_ended.load(Ordering::Relaxed),
+            |ended| *ended,
+        );
         let at_end = written.load(Ordering::Relaxed);
         stop.store(true, Ordering::Relaxed);
         raw.go_away();
@@ -742,19 +745,21 @@ fn the_same_bound_of_a_requests_body_holds_in_the_local_run_under_vibe_dev() {
     // Lines come in order, so the first request's line, had there been one,
     // is there by then: the second's is the only one.
     let exact_id = serde_json::json!(exact.request_id());
-    let began = Instant::now();
-    while !dev
-        .events("request")
-        .iter()
-        .any(|line| line["request_id"] == exact_id)
-    {
-        assert!(
-            began.elapsed() < Duration::from_secs(10),
-            "expected a `request` line for the request the code was given within 10 s\n{}",
-            dev.stdout()
-        );
-        thread::sleep(Duration::from_millis(100));
-    }
+    let came = poll_until(
+        Duration::from_secs(10),
+        Duration::from_millis(100),
+        || {
+            dev.events("request")
+                .iter()
+                .any(|line| line["request_id"] == exact_id)
+        },
+        |came| *came,
+    );
+    assert!(
+        came,
+        "expected a `request` line for the request the code was given within 10 s\n{}",
+        dev.stdout()
+    );
     let lines = dev.events("request");
     assert_eq!(
         lines.len(),

@@ -31,6 +31,7 @@ use crate::history::{history_standard, platform_sql};
 use crate::http::{Response, User};
 use crate::own_database::{Own, OwnDatabase, literal, version_body_with_migrations};
 use crate::sql::Sql;
+use crate::storage::poll_until;
 use crate::vm::{Vm, fixture_bundle};
 
 /// The most changes one batch may hold (CONTRACT.md, "Bounded").
@@ -80,13 +81,13 @@ pub fn wait_count(
 ) -> (i64, Duration) {
     let sql = platform_sql(db);
     let start = Instant::now();
-    loop {
-        let n = count_with(&sql, &db.application, condition);
-        if n >= want || start.elapsed() >= timeout {
-            return (n, start.elapsed());
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let n = poll_until(
+        timeout,
+        Duration::from_millis(20),
+        || count_with(&sql, &db.application, condition),
+        |n| *n >= want,
+    );
+    (n, start.elapsed())
 }
 
 /// The condition on a row `h` of `change_history` that it is the insert of
@@ -301,16 +302,12 @@ pub fn wait_for_record_within(
     timeout: Duration,
     matches: impl Fn(&Value) -> bool,
 ) -> Option<Value> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if let Some(found) = vm.records().into_iter().find(|r| matches(r)) {
-            return Some(found);
-        }
-        if Instant::now() >= deadline {
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    poll_until(
+        timeout,
+        Duration::from_millis(50),
+        || vm.records().into_iter().find(|r| matches(r)),
+        Option::is_some,
+    )
 }
 
 /// Every line of the program's standard error (its log records and

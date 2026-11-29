@@ -28,12 +28,13 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
 
 use crate::program::run_to_exit;
 use crate::sdk::{TSCONFIG, TempProject, Tooled, repository_root};
+use crate::storage::poll_until;
 use crate::tool::{Machine, Run};
 
 /// How long a `vibe check` may take before the harness gives up: below the
@@ -665,14 +666,12 @@ pub fn is_running(pid: u32) -> bool {
 /// Those of `pids` still running after waiting up to `grace` for them to
 /// end.
 pub fn still_running_after(pids: &[u32], grace: Duration) -> Vec<u32> {
-    let deadline = Instant::now() + grace;
-    loop {
-        let running: Vec<u32> = pids.iter().copied().filter(|p| is_running(*p)).collect();
-        if running.is_empty() || Instant::now() >= deadline {
-            return running;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    poll_until(
+        grace,
+        Duration::from_millis(20),
+        || pids.iter().copied().filter(|p| is_running(*p)).collect(),
+        Vec::is_empty,
+    )
 }
 
 /// The process ids written one a line in `file`; none when it is not there.

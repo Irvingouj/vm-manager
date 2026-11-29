@@ -34,6 +34,7 @@ use serde_json::Value;
 use crate::http::{Response, User};
 use crate::memory_cap;
 use crate::records::{application_of, event};
+use crate::storage::poll_until;
 use crate::vm::Vm;
 
 /// The program's record of an engine process that started.
@@ -196,40 +197,38 @@ pub fn ended_of(vm: &Vm, application: &str) -> Vec<Value> {
 /// returns their `process` ids. Fails the test, saying what it waited for,
 /// when there are fewer after [`RECORD_WAIT`].
 pub fn wait_for_started(vm: &Vm, application: &str, count: usize) -> Vec<u64> {
-    let until = Instant::now() + RECORD_WAIT;
-    loop {
-        let found = processes_started(vm, application);
-        if found.len() >= count {
-            return found;
-        }
-        if Instant::now() >= until {
-            vm.fail(&format!(
-                "expected {count} `{STARTED}` record(s) for {application:?} within {RECORD_WAIT:?}, found {}",
-                found.len()
-            ));
-        }
-        thread::sleep(POLL);
+    let found = poll_until(
+        RECORD_WAIT,
+        POLL,
+        || processes_started(vm, application),
+        |found| found.len() >= count,
+    );
+    if found.len() < count {
+        vm.fail(&format!(
+            "expected {count} `{STARTED}` record(s) for {application:?} within {RECORD_WAIT:?}, found {}",
+            found.len()
+        ));
     }
+    found
 }
 
 /// Waits until `application` has had at least `count` `application-process-ended`
 /// records; returns them. Fails the test, saying what it waited for, when
 /// there are fewer after `within`.
 pub fn wait_for_ended(vm: &Vm, application: &str, count: usize, within: Duration) -> Vec<Value> {
-    let until = Instant::now() + within;
-    loop {
-        let found = ended_of(vm, application);
-        if found.len() >= count {
-            return found;
-        }
-        if Instant::now() >= until {
-            vm.fail(&format!(
-                "expected {count} `{ENDED}` record(s) for {application:?} within {within:?}, found {}",
-                found.len()
-            ));
-        }
-        thread::sleep(POLL);
+    let found = poll_until(
+        within,
+        POLL,
+        || ended_of(vm, application),
+        |found| found.len() >= count,
+    );
+    if found.len() < count {
+        vm.fail(&format!(
+            "expected {count} `{ENDED}` record(s) for {application:?} within {within:?}, found {}",
+            found.len()
+        ));
     }
+    found
 }
 
 /// The process id of the engine process `application` has now: the last

@@ -16,11 +16,12 @@
 //! `Canvas` colour.
 
 use std::fmt;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::Value;
 
 use crate::firefox::{Firefox, TAB};
+use crate::storage::poll_until;
 
 /// A colour in sRGB, its channels 0 to 255 and its alpha 0 to 1.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -533,16 +534,15 @@ return summaries + timed * 6;"
 /// no wider ([`crate::firefox::no_wider_than`]).
 pub fn narrowed(firefox: &mut Firefox, width: u32) -> Result<(), String> {
     firefox.narrow(width);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let result = crate::firefox::no_wider_than(firefox, u64::from(width));
-        let seen = result
-            .as_ref()
-            .err()
-            .is_none_or(|e| !e.contains("window.innerWidth"));
-        if seen || Instant::now() >= deadline {
-            return result;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    poll_until(
+        Duration::from_secs(5),
+        Duration::from_millis(100),
+        || crate::firefox::no_wider_than(firefox, u64::from(width)),
+        |result| {
+            result
+                .as_ref()
+                .err()
+                .is_none_or(|e| !e.contains("window.innerWidth"))
+        },
+    )
 }

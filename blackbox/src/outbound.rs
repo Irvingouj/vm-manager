@@ -45,6 +45,7 @@ use sha2::{Digest, Sha256};
 use crate::admin::administrator;
 use crate::body::{CHUNK, pattern_block};
 use crate::http::{Response, User};
+use crate::storage::poll_until;
 use crate::tls::{Authority, Files, Identity};
 use crate::vm::{START_TIMEOUT, Vm, VmOptions, fixture_bundle};
 
@@ -567,20 +568,19 @@ impl Origin {
 
     /// Waits until at least `n` requests were received, and returns them.
     pub fn wait_requests(&self, n: usize, within: Duration) -> Vec<Seen> {
-        let deadline = Instant::now() + within;
-        loop {
-            let seen = self.requests();
-            if seen.len() >= n {
-                return seen;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "expected {n} request(s) at the origin within {within:?}, got {} ({:?})",
-                seen.len(),
-                seen.iter().map(Seen::describe).collect::<Vec<_>>()
-            );
-            thread::sleep(Duration::from_millis(20));
-        }
+        let seen = poll_until(
+            within,
+            Duration::from_millis(20),
+            || self.requests(),
+            |seen| seen.len() >= n,
+        );
+        assert!(
+            seen.len() >= n,
+            "expected {n} request(s) at the origin within {within:?}, got {} ({:?})",
+            seen.len(),
+            seen.iter().map(Seen::describe).collect::<Vec<_>>()
+        );
+        seen
     }
 
     /// The only request received, after waiting for it.
@@ -614,21 +614,18 @@ impl Origin {
     /// Waits for a connection whose other end went away; how long after
     /// `since` it was seen, or `None` when none was within `within`.
     pub fn wait_peer_closed(&self, since: Instant, within: Duration) -> Option<Duration> {
-        let deadline = Instant::now() + within;
-        loop {
-            if let Some(at) = self
-                .connections()
-                .iter()
-                .filter_map(|c| c.peer_closed_at)
-                .min()
-            {
-                return Some(at.saturating_duration_since(since));
-            }
-            if Instant::now() >= deadline {
-                return None;
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
+        poll_until(
+            within,
+            Duration::from_millis(20),
+            || {
+                self.connections()
+                    .iter()
+                    .filter_map(|c| c.peer_closed_at)
+                    .min()
+            },
+            Option::is_some,
+        )
+        .map(|at| at.saturating_duration_since(since))
     }
 
     /// Fails unless nothing at all connected, with what did in the message.

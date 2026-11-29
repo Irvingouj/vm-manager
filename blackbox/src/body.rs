@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 
 use crate::http::User;
+use crate::storage::poll_until;
 
 /// The most a request's body may state, under `vibe serve` and in the local
 /// run alike (CONTRACT.md, "What an Application is handed"): 5 GiB and
@@ -519,15 +520,13 @@ impl Raw {
     /// `within` passed with it still open.
     pub fn wait_closed_without_taking(&mut self, within: Duration) -> Option<Duration> {
         let began = Instant::now();
-        loop {
-            if self.peer_closed() {
-                return Some(began.elapsed());
-            }
-            if began.elapsed() >= within {
-                return None;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        poll_until(
+            within,
+            Duration::from_millis(50),
+            || self.peer_closed(),
+            |closed| *closed,
+        )
+        .then(|| began.elapsed())
     }
 
     /// One whole exchange on this connection: the head (with a stated

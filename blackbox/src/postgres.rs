@@ -45,6 +45,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use sha2::{Digest, Sha256};
 
 use crate::program::run_to_exit;
+use crate::storage::poll_until;
 
 /// The Postgres major version the harness runs: the one the platform
 /// supports.
@@ -735,12 +736,14 @@ impl Guardian {
     /// Tells the guardian to clean up now, and waits for it a bounded time.
     fn release(&mut self) {
         drop(self.stdin.take());
-        let deadline = Instant::now() + STOP_TIMEOUT;
-        while Instant::now() < deadline {
-            if let Ok(Some(_)) = self.child.try_wait() {
-                return;
-            }
-            thread::sleep(Duration::from_millis(10));
+        let ended = poll_until(
+            STOP_TIMEOUT,
+            Duration::from_millis(10),
+            || matches!(self.child.try_wait(), Ok(Some(_))),
+            |ended| *ended,
+        );
+        if ended {
+            return;
         }
         drop(self.child.kill());
         drop(self.child.wait());
@@ -1000,12 +1003,14 @@ impl PrivatePostgres {
             .arg(&self.data)
             .args(["-m", "immediate", "-w", "-t", "15"]);
         drop(run_to_exit(command, STOP_TIMEOUT));
-        let deadline = Instant::now() + STOP_TIMEOUT;
-        while Instant::now() < deadline {
-            if let Ok(Some(_)) = server.try_wait() {
-                return;
-            }
-            thread::sleep(Duration::from_millis(10));
+        let ended = poll_until(
+            STOP_TIMEOUT,
+            Duration::from_millis(10),
+            || matches!(server.try_wait(), Ok(Some(_))),
+            |ended| *ended,
+        );
+        if ended {
+            return;
         }
         drop(server.kill());
         drop(server.wait());

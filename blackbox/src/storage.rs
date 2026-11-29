@@ -353,23 +353,24 @@ impl Storage {
     /// until its next try, at most 10 seconds later; a test that is not
     /// about that waits that out here, through [`STREAM_READ`]'s `/get-unread`.
     fn wait_until_usable(&self) {
-        let began = Instant::now();
-        loop {
-            let (_, answer) = self.post(
-                &wanda(),
-                STREAM_READ,
-                "/get-unread",
-                &json!({ "resource": MARKETING, "key": "ready-probe" }),
-            );
-            if answer["answer"]["error"]["kind"].as_str() != Some("unavailable") {
-                return;
-            }
-            if began.elapsed() > Duration::from_secs(30) {
-                self.vm.fail(&format!(
-                    "expected {MARKETING} to answer within 30 s of being installed, it still says {answer}"
-                ));
-            }
-            std::thread::sleep(Duration::from_millis(500));
+        let answer = poll_until(
+            Duration::from_secs(30),
+            Duration::from_millis(500),
+            || {
+                self.post(
+                    &wanda(),
+                    STREAM_READ,
+                    "/get-unread",
+                    &json!({ "resource": MARKETING, "key": "ready-probe" }),
+                )
+                .1
+            },
+            |answer| answer["answer"]["error"]["kind"].as_str() != Some("unavailable"),
+        );
+        if answer["answer"]["error"]["kind"].as_str() == Some("unavailable") {
+            self.vm.fail(&format!(
+                "expected {MARKETING} to answer within 30 s of being installed, it still says {answer}"
+            ));
         }
     }
 
@@ -645,16 +646,14 @@ impl Storage {
     /// The entries of the request this answers, waiting up to 5 seconds
     /// until there are `count` of them and none is `unfinished`.
     pub fn entries_eventually(&self, response: &Response, count: usize) -> Vec<Value> {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let entries = self.entries_of(response);
-            let done =
-                entries.len() >= count && entries.iter().all(|e| e["outcome"] != "unfinished");
-            if done || Instant::now() > deadline {
-                return entries;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
+        poll_until(
+            Duration::from_secs(5),
+            Duration::from_millis(100),
+            || self.entries_of(response),
+            |entries| {
+                entries.len() >= count && entries.iter().all(|e| e["outcome"] != "unfinished")
+            },
+        )
     }
 
     /// The one entry of the request this answers.
@@ -1066,10 +1065,12 @@ pub fn terminate(vm: Vm) -> Stopped {
     let mut command = Command::new("kill");
     command.arg("-TERM").arg(pid.to_string());
     drop(run_to_exit(command, Duration::from_secs(5)));
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while Instant::now() < deadline && alive(pid) {
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    poll_until(
+        Duration::from_secs(15),
+        Duration::from_millis(50),
+        || alive(pid),
+        |still| !*still,
+    );
     drop(vm);
     Stopped { options }
 }
@@ -1148,18 +1149,32 @@ pub fn assert_nowhere(vm: &Vm, texts: &[String], needle: &str, what: &str, conte
     }
 }
 
-/// Waits up to `within` for `condition`, checking every 100 ms.
-pub fn eventually(within: Duration, mut condition: impl FnMut() -> bool) -> bool {
+/// The rig's one polling loop: calls `probe` until `done` holds for what it
+/// gave, or until `within` has passed since the first call, sleeping `every`
+/// between tries. Returns what the last probe gave, done or not: the caller
+/// says what to do (and what to say) when it is not. `probe` is called at
+/// least once, so a `within` of zero is one look.
+pub fn poll_until<T>(
+    within: Duration,
+    every: Duration,
+    mut probe: impl FnMut() -> T,
+    done: impl Fn(&T) -> bool,
+) -> T {
     let deadline = Instant::now() + within;
     loop {
-        if condition() {
-            return true;
+        let seen = probe();
+        if done(&seen) || Instant::now() >= deadline {
+            return seen;
         }
-        if Instant::now() > deadline {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(every);
     }
+}
+
+/// Waits up to `within` for `condition`, checking every 100 ms.
+pub fn eventually(within: Duration, mut condition: impl FnMut() -> bool) -> bool {
+    poll_until(within, Duration::from_millis(100), &mut condition, |held| {
+        *held
+    })
 }
 
 /// Makes a sparse file of `size` bytes at `path`: zeros, but every

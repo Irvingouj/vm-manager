@@ -19,7 +19,7 @@
     reason = "test code: a failed expectation is a failing test"
 )]
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -142,14 +142,7 @@ fn answer_one(mut stream: TcpStream, choose: impl FnOnce(&str) -> Answer) {
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
-    let mut seen = Vec::new();
-    let mut buffer = [0_u8; 1024];
-    while !seen.windows(4).any(|w| w == b"\r\n\r\n") && seen.len() < 65536 {
-        match stream.read(&mut buffer) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => seen.extend_from_slice(&buffer[..n]),
-        }
-    }
+    let seen = blackbox::http::read_head_lossy(&mut stream);
     let head = String::from_utf8_lossy(&seen);
     let path = head.split_whitespace().nth(1).unwrap_or_default();
     match &choose(path) {

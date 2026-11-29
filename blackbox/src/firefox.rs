@@ -68,6 +68,7 @@ use base64::Engine;
 use serde_json::{Value, json};
 
 use crate::program::run_to_exit;
+use crate::storage::poll_until;
 
 /// The environment variable that names the browser.
 pub const ENV: &str = "VIBE_TEST_BROWSER";
@@ -600,12 +601,14 @@ impl Guardian {
     /// Whether it ended in that time.
     fn release(&mut self, within: Duration) -> bool {
         drop(self.stdin.take());
-        let deadline = Instant::now() + within;
-        while Instant::now() < deadline {
-            if let Ok(Some(_)) = self.child.try_wait() {
-                return true;
-            }
-            thread::sleep(Duration::from_millis(20));
+        let ended = poll_until(
+            within,
+            Duration::from_millis(20),
+            || matches!(self.child.try_wait(), Ok(Some(_))),
+            |ended| *ended,
+        );
+        if ended {
+            return true;
         }
         drop(self.child.kill());
         drop(self.child.wait());
@@ -1353,17 +1356,16 @@ impl Firefox {
         within: Duration,
         mut ready: impl FnMut(&mut Self) -> Option<T>,
     ) -> T {
-        let deadline = Instant::now() + within;
-        loop {
-            if let Some(value) = ready(self) {
-                return value;
-            }
-            if Instant::now() >= deadline {
-                let page = self.describe();
-                panic!("waited {within:?} for {what}, in vain\n{page}");
-            }
-            thread::sleep(Duration::from_millis(100));
+        if let Some(value) = poll_until(
+            within,
+            Duration::from_millis(100),
+            || ready(self),
+            Option::is_some,
+        ) {
+            return value;
         }
+        let page = self.describe();
+        panic!("waited {within:?} for {what}, in vain\n{page}");
     }
 
     /// Waits until the page shown is one whose address `matches` and that
@@ -1422,13 +1424,12 @@ impl Firefox {
             drop(self.command("Marionette:Quit", &json!({ "flags": ["eForceQuit"] })));
             self.stream = None;
         }
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline {
-            if let Ok(Some(_)) = self.child.try_wait() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(20));
-        }
+        poll_until(
+            Duration::from_secs(10),
+            Duration::from_millis(20),
+            || matches!(self.child.try_wait(), Ok(Some(_))),
+            |ended| *ended,
+        );
         let ended = self
             .guardian
             .take()

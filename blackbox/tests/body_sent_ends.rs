@@ -38,6 +38,7 @@ use blackbox::body::{
     BodyEnd, CHUNK, Checksum, Framing, MIB, Peeked, Raw, pattern_block, sockets_open_on,
 };
 use blackbox::logs::wait_for_entry;
+use blackbox::storage::poll_until;
 use blackbox::{INSTALLER, Vm, fixture_bundle};
 
 /// The fixture Application of this file.
@@ -68,14 +69,16 @@ fn checksum_of_blocks(block: &[u8], blocks: usize) -> String {
 
 /// Waits until the connection has bytes buffered, taking none.
 fn wait_for_buffered(raw: &mut Raw, within: Duration) {
-    let began = Instant::now();
-    while raw.peek() != Peeked::Data {
-        assert!(
-            began.elapsed() < within,
-            "expected bytes of the body in the socket within {within:?} while the client took none"
-        );
-        thread::sleep(Duration::from_millis(50));
-    }
+    let peeked = poll_until(
+        within,
+        Duration::from_millis(50),
+        || raw.peek(),
+        |peeked| *peeked == Peeked::Data,
+    );
+    assert!(
+        peeked == Peeked::Data,
+        "expected bytes of the body in the socket within {within:?} while the client took none"
+    );
 }
 
 #[test]
@@ -393,15 +396,17 @@ fn a_client_that_goes_away_ends_the_sending_and_the_program_closes_its_connectio
         head.request_id()
     });
 
-    let began = Instant::now();
-    while sockets_open_on(port) > before {
-        assert!(
-            began.elapsed() < Duration::from_secs(10),
-            "expected the program to close the connection of a client that went away within 10 s ({} sockets, {before} before)",
-            sockets_open_on(port)
-        );
-        thread::sleep(Duration::from_millis(100));
-    }
+    let open = poll_until(
+        Duration::from_secs(10),
+        Duration::from_millis(100),
+        || sockets_open_on(port),
+        |open| *open <= before,
+    );
+    assert!(
+        open <= before,
+        "expected the program to close the connection of a client that went away within 10 s ({} sockets, {before} before)",
+        sockets_open_on(port)
+    );
 
     // Its request was recorded when the head was decided, and the program
     // serves the next request.

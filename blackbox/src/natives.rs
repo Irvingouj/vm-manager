@@ -34,6 +34,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use crate::storage::poll_until;
 use crate::{User, Vm};
 
 /// The hostile Application that walks.
@@ -70,14 +71,12 @@ pub fn alive(pid: u32) -> bool {
 
 /// Waits until the process is gone (it was ended by what it was sent).
 pub fn gone_within(pid: u32, wait: Duration) -> bool {
-    let until = Instant::now() + wait;
-    while Instant::now() < until {
-        if !alive(pid) {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    !alive(pid)
+    poll_until(
+        wait,
+        Duration::from_millis(50),
+        || !alive(pid),
+        |gone| *gone,
+    )
 }
 
 /// The panic or abort lines of the program's log, if it has any.

@@ -18,6 +18,7 @@ use crate::dashboard::{Dashboard, Page, host};
 use crate::http::Response;
 use crate::page::Element;
 use crate::sql::Sql;
+use crate::storage::poll_until;
 use crate::vm::Vm;
 use crate::walks::Site;
 
@@ -573,18 +574,16 @@ pub fn waiting_on_locks(vm: &Vm) -> usize {
 /// Waits until at least `at_least` sessions wait on a lock, at most 10
 /// seconds; the harness's own check fails otherwise.
 pub fn wait_for_lock_waiters(vm: &Vm, at_least: usize, context: &str) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let now = waiting_on_locks(vm);
-        if now >= at_least {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the harness's own check, {context}: expected {at_least} readings waiting on the lock within 10 s, {now} are"
-        );
-        thread::sleep(Duration::from_millis(20));
-    }
+    let now = poll_until(
+        Duration::from_secs(10),
+        Duration::from_millis(20),
+        || waiting_on_locks(vm),
+        |now| *now >= at_least,
+    );
+    assert!(
+        now >= at_least,
+        "the harness's own check, {context}: expected {at_least} readings waiting on the lock within 10 s, {now} are"
+    );
 }
 
 /// The Resource [`prepare_site`] registers over a real shared database.

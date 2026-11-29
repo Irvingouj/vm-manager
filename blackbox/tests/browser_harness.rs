@@ -569,7 +569,7 @@ const STAND_IN_CONNECTIONS: usize = 32;
 
 impl StandIn {
     fn start() -> Self {
-        use std::io::{Read, Write};
+        use std::io::Write;
         use std::sync::atomic::Ordering;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -586,14 +586,7 @@ impl StandIn {
                 served += 1;
                 drop(stream.set_nonblocking(false));
                 drop(stream.set_read_timeout(Some(Duration::from_secs(10))));
-                let mut head = Vec::new();
-                let mut chunk = [0_u8; 4096];
-                while !head.windows(4).any(|w| w == b"\r\n\r\n") && head.len() < 65_536 {
-                    match stream.read(&mut chunk) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => head.extend_from_slice(&chunk[..n]),
-                    }
-                }
+                let head = blackbox::http::read_head_lossy(&mut stream);
                 let text = String::from_utf8_lossy(&head).into_owned();
                 let (body, cookie) = if text.starts_with("POST /sent ") {
                     (

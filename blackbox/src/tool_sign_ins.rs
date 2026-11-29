@@ -17,8 +17,7 @@
 use std::cell::Cell;
 use std::fs;
 use std::path::PathBuf;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -27,6 +26,7 @@ use sha2::{Digest, Sha256};
 use url::Url;
 
 use crate::oidc::s256;
+use crate::storage::poll_until;
 use crate::tool::Machine;
 
 /// How long a test waits for the tool to open the browser.
@@ -415,18 +415,17 @@ impl BrowserCommand {
     /// was made; returns the newest of those, or `None`. So each sign-in on
     /// the machine is answered with its own address.
     pub fn wait_opened(&self, timeout: Duration) -> Option<String> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            let opened = self.opened();
-            if opened.len() > self.taken.get() {
-                self.taken.set(opened.len());
-                return opened.last().cloned();
-            }
-            if Instant::now() >= deadline {
-                return None;
-            }
-            thread::sleep(Duration::from_millis(50));
+        let opened = poll_until(
+            timeout,
+            Duration::from_millis(50),
+            || self.opened(),
+            |opened| opened.len() > self.taken.get(),
+        );
+        if opened.len() > self.taken.get() {
+            self.taken.set(opened.len());
+            return opened.last().cloned();
         }
+        None
     }
 }
 

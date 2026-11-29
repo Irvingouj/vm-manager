@@ -34,7 +34,6 @@
 )]
 
 use std::collections::BTreeSet;
-use std::time::Instant;
 
 use serde_json::{Value, json};
 
@@ -47,6 +46,7 @@ use blackbox::history_earlier::{
 use blackbox::history_op::{changes_of, history_call};
 use blackbox::out_of_reach::{WRITER, base_and, install_seeded, platform_role, start};
 use blackbox::own_database::{Migration, Own, OwnDatabase, own_execute};
+use blackbox::storage::poll_until;
 use blackbox::vm::{INSTALLER, VmOptions};
 
 /// The Version 2 migration the earlier program runs: it changes rows.
@@ -207,12 +207,12 @@ fn an_own_database_from_before_the_ticket_has_its_history_in_change_history_once
             }
             // "By the shipment at start": vm.outbox empty within 10 s of the
             // start, with no request.
-            let deadline = Instant::now() + SHIPPED_WITHIN;
-            let mut left = outbox_rows(&db);
-            while !matches!(left, Ok(0)) && Instant::now() < deadline {
-                std::thread::sleep(std::time::Duration::from_millis(50));
-                left = outbox_rows(&db);
-            }
+            let left = poll_until(
+                SHIPPED_WITHIN,
+                std::time::Duration::from_millis(50),
+                || outbox_rows(&db),
+                |left| matches!(left, Ok(0)),
+            );
             if !matches!(left, Ok(0)) {
                 failures.push(format!(
                     "expected vm.outbox empty within {SHIPPED_WITHIN:?} of the start, what vm.history held shipped by the shipment at start; got {left:?}"

@@ -8,7 +8,6 @@
 //! fixture that holds a request in its code as long as it is asked
 //! (`fixtures/waits.js`).
 
-use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -18,6 +17,7 @@ use crate::http::{Response, User};
 use crate::logs::encode;
 use crate::records::event;
 use crate::sql::Sql;
+use crate::storage::poll_until;
 use crate::vm::{Vm, VmOptions};
 
 /// The list of every Application.
@@ -252,18 +252,21 @@ pub fn usage_of(vm: &Vm, name: &str) -> Value {
 /// last usage read, when it never comes.
 pub fn wait_for_usage(vm: &Vm, name: &str, requests: u64, users: u64) -> (Value, Duration) {
     let began = Instant::now();
-    loop {
-        let usage = usage_of(vm, name);
-        if usage["requests"].as_u64() == Some(requests) && usage["users"].as_u64() == Some(users) {
-            return (usage, began.elapsed());
-        }
-        if began.elapsed() > USAGE_WAIT {
-            vm.fail(&format!(
-                "expected the usage of {name:?} to be {requests} requests by {users} Users within {USAGE_WAIT:?} (the contract promises {USAGE_PROMISED:?}), it is {usage}"
-            ));
-        }
-        thread::sleep(Duration::from_millis(250));
+    let is_these = |usage: &Value| {
+        usage["requests"].as_u64() == Some(requests) && usage["users"].as_u64() == Some(users)
+    };
+    let usage = poll_until(
+        USAGE_WAIT,
+        Duration::from_millis(250),
+        || usage_of(vm, name),
+        is_these,
+    );
+    if !is_these(&usage) {
+        vm.fail(&format!(
+            "expected the usage of {name:?} to be {requests} requests by {users} Users within {USAGE_WAIT:?} (the contract promises {USAGE_PROMISED:?}), it is {usage}"
+        ));
     }
+    (usage, began.elapsed())
 }
 
 /// The harness's superuser on this program's platform database.
@@ -622,22 +625,22 @@ pub fn request_records(vm: &Vm) -> usize {
 /// Waits until the program's log has a `printed` record of request `id`
 /// whose message holds `text`, at most `within`.
 pub fn wait_for_printed(vm: &Vm, id: &str, text: &str, within: Duration) {
-    let deadline = Instant::now() + within;
-    loop {
-        let found = vm.records().into_iter().any(|r| {
-            event(&r) == "printed"
-                && r["request"].as_str() == Some(id)
-                && r["message"].as_str().is_some_and(|m| m.contains(text))
-        });
-        if found {
-            return;
-        }
-        if Instant::now() >= deadline {
-            vm.fail(&format!(
-                "expected a `printed` record of request {id:?} holding {text:?} within {within:?}"
-            ));
-        }
-        thread::sleep(Duration::from_millis(20));
+    let found = poll_until(
+        within,
+        Duration::from_millis(20),
+        || {
+            vm.records().into_iter().any(|r| {
+                event(&r) == "printed"
+                    && r["request"].as_str() == Some(id)
+                    && r["message"].as_str().is_some_and(|m| m.contains(text))
+            })
+        },
+        |found| *found,
+    );
+    if !found {
+        vm.fail(&format!(
+            "expected a `printed` record of request {id:?} holding {text:?} within {within:?}"
+        ));
     }
 }
 

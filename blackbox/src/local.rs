@@ -26,7 +26,7 @@
 //! - a search of every file under a folder for bytes ([`files_holding`]).
 
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -39,6 +39,7 @@ use serde_json::{Value, json};
 use crate::project::{kill_all, manifest_ts, new_project_in_repository};
 use crate::sdk::TempProject;
 use crate::shared_database::token;
+use crate::storage::poll_until;
 use crate::tool::{Machine, Run, Running};
 
 /// How long one local command may take before the harness gives up: below
@@ -411,14 +412,12 @@ impl Local {
     /// The processes of [`Local::processes`] still running after waiting up
     /// to `grace` for them to end.
     pub fn processes_after(&self, grace: Duration) -> Vec<Process> {
-        let deadline = Instant::now() + grace;
-        loop {
-            let found = self.processes();
-            if found.is_empty() || Instant::now() >= deadline {
-                return found;
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
+        poll_until(
+            grace,
+            Duration::from_millis(50),
+            || self.processes(),
+            Vec::is_empty,
+        )
     }
 }
 
@@ -895,14 +894,7 @@ fn serve(mut stream: TcpStream, serving: Serving, seen: &Mutex<Vec<String>>) {
     drop(stream.set_nonblocking(false));
     drop(stream.set_read_timeout(Some(Duration::from_secs(5))));
     drop(stream.set_write_timeout(Some(Duration::from_secs(30))));
-    let mut head = Vec::new();
-    let mut chunk = [0_u8; 1024];
-    while !head.windows(4).any(|w| w == b"\r\n\r\n") && head.len() < 64 * 1024 {
-        match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => head.extend_from_slice(chunk.get(..n).unwrap_or_default()),
-        }
-    }
+    let head = crate::http::read_head_lossy(&mut stream);
     let text = String::from_utf8_lossy(&head);
     let path = text
         .lines()
@@ -1024,14 +1016,7 @@ fn redirect(mut stream: TcpStream, to_base: &str, seen: &Mutex<Vec<String>>) {
     drop(stream.set_nonblocking(false));
     drop(stream.set_read_timeout(Some(Duration::from_secs(5))));
     drop(stream.set_write_timeout(Some(Duration::from_secs(5))));
-    let mut head = Vec::new();
-    let mut chunk = [0_u8; 1024];
-    while !head.windows(4).any(|w| w == b"\r\n\r\n") && head.len() < 64 * 1024 {
-        match stream.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => head.extend_from_slice(chunk.get(..n).unwrap_or_default()),
-        }
-    }
+    let head = crate::http::read_head_lossy(&mut stream);
     let text = String::from_utf8_lossy(&head);
     let path = text
         .lines()
