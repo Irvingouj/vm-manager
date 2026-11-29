@@ -17,7 +17,7 @@ use serde_json::json;
 
 use super::template;
 use super::theirs::Theirs;
-use super::{Done, Ending, Output, file_problem};
+use super::{Done, Ending, Output, file_problem, not_an_application_name};
 use crate::registry::{NameProblem, check_name};
 
 /// `vibe new`.
@@ -41,8 +41,11 @@ const NEXT: [&str; 2] = ["npm install", "vibe check"];
 fn application_name(text: &str) -> Result<String, String> {
     match check_name(text) {
         Ok(()) => Ok(text.to_owned()),
-        Err(NameProblem::Invalid) => Err("not an Application's name: 1 to 63 lower-case letters, digits and hyphens, not starting or ending with a hyphen, and not beginning with xn--".into()),
-        Err(NameProblem::Reserved) => Err("that name is one of the platform's own (api, auth, dashboard, git, admin, www): choose another".into()),
+        Err(NameProblem::Invalid) => Err(not_an_application_name()),
+        Err(NameProblem::Reserved) => Err(format!(
+            "that name is one of the platform's own ({}): choose another",
+            crate::origin::reserved_names_text()
+        )),
     }
 }
 

@@ -279,7 +279,10 @@ impl Api {
                 return Ok(Answer::error(
                     StatusCode::BAD_REQUEST,
                     "reserved-name",
-                    "this name is one of the platform's own (api, auth, dashboard, git, admin, www): choose another",
+                    &format!(
+                        "this name is one of the platform's own ({}): choose another",
+                        crate::origin::reserved_names_text()
+                    ),
                 ));
             }
         }

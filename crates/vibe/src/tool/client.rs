@@ -358,17 +358,7 @@ where
             json,
         })
     };
-    tokio::pin!(connection);
-    tokio::pin!(answer);
-    let mut connection_over = false;
-    loop {
-        tokio::select! {
-            answered = &mut answer => return answered,
-            // The connection ending first ends the answer too, with its
-            // own error; until then both are driven here.
-            _ = &mut connection, if !connection_over => connection_over = true,
-        }
-    }
+    crate::http_drive::until_answered(connection, answer).await
 }
 
 fn failure(error: &hyper::Error) -> Failure {

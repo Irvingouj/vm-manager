@@ -40,17 +40,17 @@ use super::credential_file::{Kept, Place};
 use super::test_users::{self, TestUsersFile};
 use super::theirs::Theirs;
 use super::{
-    Done, Ending, Output, file_problem as project_file, get_signed_in, project_of, read_kept,
-    resource_folder, shaped, unexpected, write_whole,
+    Done, Ending, Output, a_resource_name, file_problem as project_file, get_signed_in, project_of,
+    read_kept, resource_folder, shaped, unexpected, write_whole,
 };
-use crate::resources::is_resource_name;
+use crate::resources::ResourceKind;
 use crate::structure::{FIRST_LINE as SCHEMA_FIRST_LINE, is_fingerprint};
 
 /// `vibe pull`.
 #[derive(clap::Args)]
 pub struct PullArgs {
     /// The Resource whose structure to pull.
-    #[arg(value_parser = resource_name)]
+    #[arg(value_parser = a_resource_name)]
     pub resource: String,
     /// The project to write into; without it, the current directory.
     #[arg(long)]
@@ -77,14 +77,6 @@ const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 /// (blackbox/CONTRACT.md, "Pulling a Storage Resource, checking and
 /// deploying").
 pub(super) const STORAGE_FILE_BYTES: u64 = 64 * 1024;
-
-fn resource_name(text: &str) -> Result<String, String> {
-    if is_resource_name(text) {
-        Ok(text.to_owned())
-    } else {
-        Err("not a Resource's name: 1 to 63 lower-case letters, digits and underscores, starting with a letter".into())
-    }
-}
 
 /// What `GET /v1/resources/<name>/structure` answers: a database's
 /// structure, or a Storage Resource's name and kind alone.
@@ -266,10 +258,10 @@ impl<'a> Pull<'a> {
                 "its answer is not the structure of the Resource asked for",
             ));
         }
-        match answered.kind.as_str() {
-            "postgres" => self.fetch_database(answered, kept).await,
-            "storage" => self.fetch_storage(answered, kept).await,
-            _ => Err(unexpected(
+        match ResourceKind::of(&answered.kind) {
+            Some(ResourceKind::Postgres) => self.fetch_database(answered, kept).await,
+            Some(ResourceKind::Storage) => self.fetch_storage(answered, kept).await,
+            None => Err(unexpected(
                 kept.at(),
                 "its answer's kind is not one of postgres and storage",
             )),

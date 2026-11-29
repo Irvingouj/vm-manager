@@ -357,6 +357,16 @@ fn error_to_wire(error: Value) -> Value {
     Value::Object(wire)
 }
 
+/// What Application code receives for a statement the check refused:
+/// `{ error: { kind: "statement", reason, message } }`.
+fn refused_to_wire(refused: &check::Refused) -> Value {
+    error_to_wire(json!({
+        "kind": "statement",
+        "reason": refused.reason.name(),
+        "message": refused.message,
+    }))
+}
+
 /// Arguments that cannot be read: `{ error: { kind: "malformed", message } }`,
 /// nothing logged or sent; the `host-call` record says `malformed`.
 fn malformed(problem: &str) -> Decision {
@@ -1227,6 +1237,17 @@ enum Target<'a> {
     Tx(&'a str),
 }
 
+/// The `as` argument of a call: who the statement runs as. `"user"` is the
+/// default.
+fn read_actor(args: &Map<String, Value>) -> Result<authz::Actor, &'static str> {
+    match args.get("as") {
+        None => Ok(authz::Actor::User),
+        Some(Value::String(actor)) if actor == "user" => Ok(authz::Actor::User),
+        Some(Value::String(actor)) if actor == "application" => Ok(authz::Actor::Application),
+        Some(_) => Err("`as` must be \"user\" (the default) or \"application\""),
+    }
+}
+
 /// What a call's arguments name: `own: true` or `resource`, and `as`.
 fn read_target(args: &Map<String, Value>) -> Result<(Target<'_>, authz::Actor), &'static str> {
     const TARGET: &str = "name exactly one target: `own: true` for the Application's own database, or `resource` with the name of a Resource";
@@ -1243,12 +1264,7 @@ fn read_target(args: &Map<String, Value>) -> Result<(Target<'_>, authz::Actor), 
         }
         (true, Some(_)) | (false, None) => return Err(TARGET),
     };
-    let actor = match args.get("as") {
-        None => authz::Actor::User,
-        Some(Value::String(actor)) if actor == "user" => authz::Actor::User,
-        Some(Value::String(actor)) if actor == "application" => authz::Actor::Application,
-        Some(_) => return Err("`as` must be \"user\" (the default) or \"application\""),
-    };
+    let actor = read_actor(args)?;
     Ok((target, actor))
 }
 
@@ -1377,7 +1393,7 @@ const HISTORY_LIMIT: i64 = 1000;
 const HISTORY_DEFAULT_LIMIT: i64 = 100;
 
 /// The longest name of a schema or table `history` takes, in bytes.
-const HISTORY_NAME_BYTES: usize = 63;
+const HISTORY_NAME_BYTES: usize = crate::platform_db::IDENTIFIER_BYTES;
 
 /// The arguments of `history`, read strictly: `own` exactly `true`; `as`
 /// as for `query`; `table` a string; `schema` a string, `public` when not
@@ -1397,12 +1413,7 @@ fn read_history(args: &Value) -> Result<(authz::Actor, HistoryRead), &'static st
             "`own` must be exactly true: the Change history is kept only for the own database",
         );
     }
-    let actor = match args.get("as") {
-        None => authz::Actor::User,
-        Some(Value::String(actor)) if actor == "user" => authz::Actor::User,
-        Some(Value::String(actor)) if actor == "application" => authz::Actor::Application,
-        Some(_) => return Err("`as` must be \"user\" (the default) or \"application\""),
-    };
+    let actor = read_actor(args)?;
     let Some(Value::String(table)) = args.get("table") else {
         return Err("`table` must be the table's name, as a string");
     };
@@ -1631,11 +1642,7 @@ impl Work {
             return self.read_history(&pool, read).await;
         }
         if let Err(refused) = check::check(&self.sql) {
-            let answer = error_to_wire(json!({
-                "kind": "statement",
-                "reason": refused.reason.name(),
-                "message": refused.message,
-            }));
+            let answer = refused_to_wire(&refused);
             return self.failed_unsent("statement", answer).await;
         }
         let id = match self.log.begin(&self.entry()).await {
@@ -1766,11 +1773,7 @@ impl Work {
         alive: &mut oneshot::Receiver<()>,
     ) -> (Value, transaction::After) {
         if let Err(refused) = check::check(&self.sql) {
-            let answer = error_to_wire(json!({
-                "kind": "statement",
-                "reason": refused.reason.name(),
-                "message": refused.message,
-            }));
+            let answer = refused_to_wire(&refused);
             let answer = self.failed_unsent("statement", answer).await;
             return (answer, transaction::After::Open);
         }

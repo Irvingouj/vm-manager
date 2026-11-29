@@ -1183,17 +1183,7 @@ async fn in_time<T: Send + 'static>(
     job: impl FnOnce() -> Result<T, Failure> + Send + 'static,
     application: Option<&Arc<str>>,
 ) -> Result<T, Failure> {
-    let placed = tokio::time::timeout(OPERATION_TIME, files.run(job, application)).await;
-    let answer = match placed {
-        Err(_) => return Err(Failure::Time),
-        Ok(None) => return Err(Failure::Unavailable),
-        Ok(Some(answer)) => answer,
-    };
-    match tokio::time::timeout(OPERATION_TIME, answer).await {
-        Ok(Ok(answer)) => answer,
-        Ok(Err(_)) => Err(Failure::Unavailable),
-        Err(_) => Err(Failure::Time),
-    }
+    in_time_setting(files, job, application, None).await
 }
 
 /// [`in_time`] for a job that must know when it is answered `limit`
@@ -1205,7 +1195,19 @@ async fn in_time_until<T: Send + 'static>(
     job: impl FnOnce() -> Result<T, Failure> + Send + 'static,
     application: &Arc<str>,
 ) -> Result<T, Failure> {
-    let placed = tokio::time::timeout(OPERATION_TIME, files.run(job, Some(application))).await;
+    in_time_setting(files, job, Some(application), Some(timed_out)).await
+}
+
+/// The body of [`in_time`] and [`in_time_until`]: `timed_out`, when given,
+/// is set when the job's answer did not come within its time (not when the
+/// job was not placed within it: it has not started then).
+async fn in_time_setting<T: Send + 'static>(
+    files: &Files,
+    job: impl FnOnce() -> Result<T, Failure> + Send + 'static,
+    application: Option<&Arc<str>>,
+    timed_out: Option<&AtomicBool>,
+) -> Result<T, Failure> {
+    let placed = tokio::time::timeout(OPERATION_TIME, files.run(job, application)).await;
     let answer = match placed {
         Err(_) => return Err(Failure::Time),
         Ok(None) => return Err(Failure::Unavailable),
@@ -1215,7 +1217,9 @@ async fn in_time_until<T: Send + 'static>(
         Ok(Ok(answer)) => answer,
         Ok(Err(_)) => Err(Failure::Unavailable),
         Err(_) => {
-            timed_out.store(true, Ordering::SeqCst);
+            if let Some(timed_out) = timed_out {
+                timed_out.store(true, Ordering::SeqCst);
+            }
             Err(Failure::Time)
         }
     }

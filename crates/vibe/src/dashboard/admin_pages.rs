@@ -24,7 +24,7 @@ use super::pages::{self, Person, Viewer, disabled_mark, not_deployed, thousands,
 use crate::api::{AdminResourceView, LogQuery};
 use crate::oidc::connection::Stored;
 use crate::registry::AdminApplication;
-use crate::resources::level_name;
+use crate::resources::{ResourceKind, level_name};
 use crate::theme::{self, CHEVRON, Icon, Layout, Mark, escape};
 
 type Answer = hyper::Response<http_body_util::Full<bytes::Bytes>>;
@@ -36,16 +36,16 @@ const RESOURCES_PATH: &str = "/admin/resources";
 /// database's a cylinder (blackbox/CONTRACT.md, "The tool and the
 /// Dashboard": a Storage Resource is never marked to be a database).
 fn kind_icon(kind: Option<&str>) -> Icon {
-    match kind {
-        Some("storage") => Icon::File,
+    match kind.and_then(ResourceKind::of) {
+        Some(ResourceKind::Storage) => Icon::File,
         _ => Icon::Database,
     }
 }
 
 /// A Resource's kind in words, where a page says it.
 fn kind_words(kind: Option<&str>) -> &'static str {
-    match kind {
-        Some("storage") => "Storage",
+    match kind.and_then(ResourceKind::of) {
+        Some(ResourceKind::Storage) => "Storage",
         _ => "Postgres",
     }
 }
@@ -163,12 +163,16 @@ pub(crate) fn busy(viewer: &Viewer<'_>, section: Section, title: &str) -> Answer
     )
 }
 
+/// The sentence of a reading refused while two run.
+const BUSY_WORDS: &str =
+    "Other readings for Platform administrators are running just now: try again shortly.";
+
 /// The words of a reading refused while two run.
 fn busy_notice() -> String {
     theme::notice(
         Mark::Warn,
         "data-vm-error=\"unavailable\" role=\"alert\"",
-        "Other readings for Platform administrators are running just now: try again shortly.",
+        BUSY_WORDS,
     )
 }
 
@@ -181,7 +185,7 @@ pub(crate) fn busy_card(viewer: &Viewer<'_>) -> Answer {
         "Try again shortly",
         Layout::Card,
         &format!(
-            "{}<p data-vm-error=\"unavailable\">Other readings for Platform administrators are running just now: try again shortly.</p>",
+            "{}<p data-vm-error=\"unavailable\">{BUSY_WORDS}</p>",
             theme::state_title(Mark::Warn, Icon::Later, "Try again shortly")
         ),
     )
@@ -1623,6 +1627,27 @@ pub(crate) fn confirm_revoke(
     pages::page(StatusCode::OK, viewer, &title, Layout::Card, &main)
 }
 
+/// The card of a setting or a revoke that did not go through: a state
+/// title (also the page's title), `paragraph` (HTML, with the error's
+/// `reason`) and the way back to the Resource's page. `name` is escaped.
+fn write_card(
+    viewer: &Viewer<'_>,
+    status: StatusCode,
+    state: (Mark, Icon, &str),
+    reason: &str,
+    paragraph: &str,
+    name: &str,
+) -> Answer {
+    let (mark, icon, title) = state;
+    let main = format!(
+        "{}<p data-vm-error=\"{reason}\" role=\"alert\">{paragraph}</p>\
+         <div class=\"actions\"><a class=\"btn primary\" data-vm-back href=\"{RESOURCES_PATH}/{name}\">{}<span class=\"vh\">Back to </span>{name}</a></div>",
+        theme::state_title(mark, icon, title),
+        Icon::Back.svg()
+    );
+    pages::page(status, viewer, title, Layout::Card, &main)
+}
+
 /// A setting or a revoke the form did not take: the status, an error in
 /// words, the way back to the Resource's page.
 pub(crate) fn resource_not_taken(
@@ -1632,33 +1657,26 @@ pub(crate) fn resource_not_taken(
     reason: &str,
     words: &str,
 ) -> Answer {
-    let name = escape(name);
-    let main = format!(
-        "{}<p data-vm-error=\"{reason}\" role=\"alert\">{}</p>\
-         <div class=\"actions\"><a class=\"btn primary\" data-vm-back href=\"{RESOURCES_PATH}/{name}\">{}<span class=\"vh\">Back to </span>{name}</a></div>",
-        theme::state_title(Mark::Error, Icon::Cross, "Not changed"),
-        escape(words),
-        Icon::Back.svg()
-    );
-    pages::page(status, viewer, "Not changed", Layout::Card, &main)
+    write_card(
+        viewer,
+        status,
+        (Mark::Error, Icon::Cross, "Not changed"),
+        reason,
+        &escape(words),
+        &escape(name),
+    )
 }
 
 /// A setting or a revoke that waited out another change of the Resource:
 /// nothing was sent, so nothing can have changed.
 pub(crate) fn resource_busy(viewer: &Viewer<'_>, name: &str) -> Answer {
-    let name = escape(name);
-    let main = format!(
-        "{}<p data-vm-error=\"unavailable\" role=\"alert\">Another change of this Resource is running now: nothing was changed. Try again shortly.</p>\
-         <div class=\"actions\"><a class=\"btn primary\" data-vm-back href=\"{RESOURCES_PATH}/{name}\">{}<span class=\"vh\">Back to </span>{name}</a></div>",
-        theme::state_title(Mark::Warn, Icon::Later, "Try again shortly"),
-        Icon::Back.svg()
-    );
-    pages::page(
-        StatusCode::SERVICE_UNAVAILABLE,
+    write_card(
         viewer,
-        "Try again shortly",
-        Layout::Card,
-        &main,
+        StatusCode::SERVICE_UNAVAILABLE,
+        (Mark::Warn, Icon::Later, "Try again shortly"),
+        "unavailable",
+        "Another change of this Resource is running now: nothing was changed. Try again shortly.",
+        &escape(name),
     )
 }
 
@@ -1666,56 +1684,41 @@ pub(crate) fn resource_busy(viewer: &Viewer<'_>, name: &str) -> Answer {
 /// finding out: nothing was sent, so nothing can have changed.
 pub(crate) fn resource_finding_out(viewer: &Viewer<'_>, name: &str) -> Answer {
     let name = escape(name);
-    let main = format!(
-        "{}<p data-vm-error=\"unavailable\" role=\"alert\">The platform is finding out the Grants on the Resource <code>{name}</code> after a change whose answer was lost: nothing was changed. Try again shortly.</p>\
-         <div class=\"actions\"><a class=\"btn primary\" data-vm-back href=\"{RESOURCES_PATH}/{name}\">{}<span class=\"vh\">Back to </span>{name}</a></div>",
-        theme::state_title(Mark::Warn, Icon::Later, "Try again shortly"),
-        Icon::Back.svg()
-    );
-    pages::page(
-        StatusCode::SERVICE_UNAVAILABLE,
+    write_card(
         viewer,
-        "Try again shortly",
-        Layout::Card,
-        &main,
+        StatusCode::SERVICE_UNAVAILABLE,
+        (Mark::Warn, Icon::Later, "Try again shortly"),
+        "unavailable",
+        &format!(
+            "The platform is finding out the Grants on the Resource <code>{name}</code> after a change whose answer was lost: nothing was changed. Try again shortly."
+        ),
+        &name,
     )
 }
 
 /// A setting or a revoke whose answer was lost: it cannot be told whether
 /// it was made; the Resource's page says what holds once found out.
 pub(crate) fn write_unavailable(viewer: &Viewer<'_>, name: &str) -> Answer {
-    let name = escape(name);
-    let main = format!(
-        "{}<p data-vm-error=\"unavailable\" role=\"alert\">The platform cannot tell yet whether this change was made. Look at the Resource's page again shortly: it says what holds once the program has found out.</p>\
-         <div class=\"actions\"><a class=\"btn primary\" data-vm-back href=\"{RESOURCES_PATH}/{name}\">{}<span class=\"vh\">Back to </span>{name}</a></div>",
-        theme::state_title(Mark::Error, Icon::Later, "Try again shortly"),
-        Icon::Back.svg()
-    );
-    pages::page(
-        StatusCode::SERVICE_UNAVAILABLE,
+    write_card(
         viewer,
-        "Try again shortly",
-        Layout::Card,
-        &main,
+        StatusCode::SERVICE_UNAVAILABLE,
+        (Mark::Error, Icon::Later, "Try again shortly"),
+        "unavailable",
+        "The platform cannot tell yet whether this change was made. Look at the Resource's page again shortly: it says what holds once the program has found out.",
+        &escape(name),
     )
 }
 
 /// `400` of the page that confirms a revoke: no Group, one twice, or one
 /// that is none.
 pub(crate) fn revoke_malformed(viewer: &Viewer<'_>, name: &str) -> Answer {
-    let name = escape(name);
-    let main = format!(
-        "{}<p data-vm-error=\"malformed\" role=\"alert\">This address does not name the Group whose Grant is revoked: give one Group, 1 to 256 bytes of UTF-8 without a control character.</p>\
-         <div class=\"actions\"><a class=\"btn primary\" data-vm-back href=\"{RESOURCES_PATH}/{name}\">{}<span class=\"vh\">Back to </span>{name}</a></div>",
-        theme::state_title(Mark::Error, Icon::Cross, "Not changed"),
-        Icon::Back.svg()
-    );
-    pages::page(
-        StatusCode::BAD_REQUEST,
+    write_card(
         viewer,
-        "Not changed",
-        Layout::Card,
-        &main,
+        StatusCode::BAD_REQUEST,
+        (Mark::Error, Icon::Cross, "Not changed"),
+        "malformed",
+        "This address does not name the Group whose Grant is revoked: give one Group, 1 to 256 bytes of UTF-8 without a control character.",
+        &escape(name),
     )
 }
 

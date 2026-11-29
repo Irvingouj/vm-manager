@@ -86,6 +86,7 @@ pub mod engine;
 pub mod executor;
 pub mod gateway;
 pub mod hex;
+pub mod http_drive;
 pub mod ingress;
 pub mod log;
 pub mod migration_text;

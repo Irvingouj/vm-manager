@@ -102,6 +102,15 @@ pub enum ResourceKind {
 }
 
 impl ResourceKind {
+    /// The kind named `name`, exactly as [`ResourceKind::name`] writes it.
+    pub fn of(name: &str) -> Option<Self> {
+        match name {
+            "postgres" => Some(Self::Postgres),
+            "storage" => Some(Self::Storage),
+            _ => None,
+        }
+    }
+
     /// Its name, as the manifest, the API and refusals write it.
     pub fn name(self) -> &'static str {
         match self {
@@ -135,7 +144,7 @@ pub fn level_of(name: &str) -> Option<AccessLevel> {
 pub fn is_resource_name(name: &str) -> bool {
     let mut bytes = name.bytes();
     bytes.next().is_some_and(|b| b.is_ascii_lowercase())
-        && name.len() <= 63
+        && name.len() <= crate::platform_db::IDENTIFIER_BYTES
         && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
@@ -2885,6 +2894,16 @@ fn granted_of(row: &Row, at: usize) -> Result<(&str, Granted), DbError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_kind_is_read_from_the_name_it_writes_and_from_no_other() {
+        for kind in [ResourceKind::Postgres, ResourceKind::Storage] {
+            assert_eq!(ResourceKind::of(kind.name()), Some(kind));
+        }
+        for other in ["", "Postgres", "STORAGE", "postgres ", "directory"] {
+            assert_eq!(ResourceKind::of(other), None, "{other:?}");
+        }
+    }
 
     #[test]
     fn resource_names_are_lower_case_letters_digits_and_underscores_from_a_letter() {

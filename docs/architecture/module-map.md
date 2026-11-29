@@ -16,6 +16,7 @@ The package `vibe` (`crates/vibe`) is one crate: the platform program (`vibe ser
 <!-- module-order:begin -->
 - `log`: the program's log, one JSON record per line.
 - `hex`: bytes as lower-case hex, the one encoder.
+- `http_drive`: driving a hyper client connection beside the answer read from it.
 - `calendar`: dates: seconds to a civil date and back, RFC 3339 written and read.
 - `body`: reading a bounded request body within a time bound.
 - `percent`: percent-encoding and strict percent-decoding of UTF-8 text.
@@ -91,6 +92,11 @@ The first three are three mechanisms on purpose (`task-pool.md`, "Looked at and 
 | Thing | Home |
 |---|---|
 | Lower-case hex | `hex` |
+| Driving a hyper client connection beside its answer | `http_drive::until_answered` |
+| Postgres's identifier limit, 63 bytes | `platform_db::IDENTIFIER_BYTES` |
+| A Resource's kind read from its name | `resources::ResourceKind::of` |
+| The reserved names as a refusal says them | `origin::reserved_names_text` |
+| The `as` argument of a gateway call | `gateway::read_actor` |
 | Calendar arithmetic (civil date of seconds, RFC 3339 written and read) | `calendar::{civil, rfc3339, rfc3339_micros}` |
 | Reading a bounded body within the caller's timeout | `body::read` |
 | The largest form body the Dashboard and tool sign-in read | `body::MAX_FORM_BYTES` |

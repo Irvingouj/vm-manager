@@ -55,7 +55,7 @@ use super::Guard as CallGuard;
 use super::transaction::ended_why;
 use super::{
     APPLICATION_DISABLED, Decision, Dispatched, On, PlatformGateway, Refusal, Target, actor_name,
-    error_to_wire, malformed, ok_to_wire,
+    error_to_wire, malformed, ok_to_wire, read_actor,
 };
 use crate::calendar::rfc3339;
 use crate::log;
@@ -195,12 +195,7 @@ fn read_args(op: Op, args: Value, cursors: &Sealer) -> Result<ReadArgs, &'static
     if args.contains_key("own") {
         return Err("`own` is not taken here: Storage is a Resource, named by `resource`");
     }
-    let actor = match args.get("as") {
-        None => authz::Actor::User,
-        Some(Value::String(actor)) if actor == "user" => authz::Actor::User,
-        Some(Value::String(actor)) if actor == "application" => authz::Actor::Application,
-        Some(_) => return Err("`as` must be \"user\" (the default) or \"application\""),
-    };
+    let actor = read_actor(&args)?;
     let asked = match op {
         Op::Head | Op::Get | Op::Delete => Asked::Key(key_of(&mut args)?),
         Op::Put => {

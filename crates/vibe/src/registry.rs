@@ -672,9 +672,8 @@ pub(crate) fn declared_of(stored: &Value) -> Declared {
         for (name, resource) in resources {
             let access = resource.get("access").and_then(Value::as_str);
             let kind = match resource.get("kind").and_then(Value::as_str) {
-                None | Some("postgres") => Some(ResourceKind::Postgres),
-                Some("storage") => Some(ResourceKind::Storage),
-                Some(_) => None,
+                None => Some(ResourceKind::Postgres),
+                Some(kind) => ResourceKind::of(kind),
             };
             if let Some(level) = access.and_then(crate::resources::level_of)
                 && let Some(kind) = kind

@@ -6,6 +6,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 
 use crate::own_db::Migration;
+use crate::platform_db::IDENTIFIER_BYTES;
 use crate::registry::{Access, Asked, Change, DeclaredAccess, List, Named, NewVersion, Resource};
 use crate::resources::{self, Connection, Login, NewReach, NewResource, ResourceKind, level_of};
 use crate::structure;
@@ -226,13 +227,13 @@ pub(super) fn read_resource(body: &[u8]) -> Result<ToRegister, &'static str> {
     text_bounds(&description, 0, 2_048, true, "description")?;
     text_bounds(&owner, 1, 256, false, "owner")?;
     text_bounds(&contact, 1, 256, false, "contact")?;
-    match kind.as_str() {
-        "postgres" => {
+    match ResourceKind::of(&kind) {
+        Some(ResourceKind::Postgres) => {
             if object.0.contains_key("location") {
                 return Err("a postgres Resource has connection and no location");
             }
         }
-        "storage" => {
+        Some(ResourceKind::Storage) => {
             if object.0.contains_key("connection") {
                 return Err("a storage Resource has location and no connection");
             }
@@ -251,7 +252,7 @@ pub(super) fn read_resource(body: &[u8]) -> Result<ToRegister, &'static str> {
                 directory,
             });
         }
-        _ => return Err("kind is not \"postgres\" or \"storage\""),
+        None => return Err("kind is not \"postgres\" or \"storage\""),
     }
     let connection = object
         .object("connection")
@@ -306,11 +307,11 @@ pub(super) fn read_resource(body: &[u8]) -> Result<ToRegister, &'static str> {
         }
     };
     bounded(&host, 1, 253, HOST)?;
-    bounded(&database, 1, 63, DATABASE)?;
-    bounded(&role, 1, 63, ROLE)?;
+    bounded(&database, 1, IDENTIFIER_BYTES, DATABASE)?;
+    bounded(&role, 1, IDENTIFIER_BYTES, ROLE)?;
     bounded(&password, 1, 1_024, PASSWORD)?;
     for login in [write.as_ref(), structure.as_ref()].into_iter().flatten() {
-        bounded(login.role(), 1, 63, ROLE)?;
+        bounded(login.role(), 1, IDENTIFIER_BYTES, ROLE)?;
         bounded(login.password(), 1, 1_024, PASSWORD)?;
     }
     if port == 0 {
@@ -604,7 +605,7 @@ pub(super) fn read_logins_change(body: &[u8]) -> Result<LoginsChange, &'static s
         let role: String = login.fixed("role", "a login's role is missing or not a string")?;
         let password: String =
             login.fixed("password", "a login's password is missing or not a string")?;
-        bounded(&role, 1, 63, ROLE)?;
+        bounded(&role, 1, IDENTIFIER_BYTES, ROLE)?;
         bounded(&password, 1, 1_024, PASSWORD)?;
         Ok(resources::Login::new(role, password))
     };
@@ -627,7 +628,7 @@ pub(super) fn read_logins_change(body: &[u8]) -> Result<LoginsChange, &'static s
     if let Some(value) = object.0.get("database") {
         let database: String =
             serde_json::from_str(value.get()).map_err(|_| "database is not a string")?;
-        bounded(&database, 1, 63, DATABASE)?;
+        bounded(&database, 1, IDENTIFIER_BYTES, DATABASE)?;
         change.database = Some(database);
         change.members.push("database");
     }

@@ -29,6 +29,12 @@ pub const DASHBOARD_NAME: &str = "dashboard";
 /// its three addresses, and three kept for what may come.
 pub const RESERVED_NAMES: [&str; 6] = [API_NAME, AUTH_NAME, DASHBOARD_NAME, "git", "admin", "www"];
 
+/// [`RESERVED_NAMES`] as text, in their order, as a refusal says them:
+/// `api, auth, dashboard, git, admin, www`.
+pub fn reserved_names_text() -> String {
+    RESERVED_NAMES.join(", ")
+}
+
 /// `https` or `http`, as `--public-scheme` says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 pub enum Scheme {
@@ -191,5 +197,18 @@ pub fn from_another_origin(method: &Method, headers: &HeaderMap, own: &str) -> b
     match site {
         Some(_) => !(is(site, "same-origin") || is(site, "none")),
         None => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_reserved_names_are_said_in_their_order() {
+        assert_eq!(
+            reserved_names_text(),
+            "api, auth, dashboard, git, admin, www"
+        );
     }
 }

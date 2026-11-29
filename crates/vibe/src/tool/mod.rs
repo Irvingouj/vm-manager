@@ -807,6 +807,21 @@ fn signed_in() -> Result<Kept, Ending> {
     read_kept(&place)
 }
 
+/// A command-line argument that names a Resource, or the words that refuse
+/// it.
+fn a_resource_name(text: &str) -> Result<String, String> {
+    if crate::resources::is_resource_name(text) {
+        Ok(text.to_owned())
+    } else {
+        Err("not a Resource's name: 1 to 63 lower-case letters, digits and underscores, starting with a letter".into())
+    }
+}
+
+/// The words that refuse a text that is not an Application's name.
+fn not_an_application_name() -> String {
+    "not an Application's name: 1 to 63 lower-case letters, digits and hyphens, not starting or ending with a hyphen, and not beginning with xn--".into()
+}
+
 /// The day of an RFC 3339 time: its first ten bytes when it has them.
 fn day_of(time: &str) -> &str {
     time.get(..10).unwrap_or(time)

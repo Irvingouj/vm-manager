@@ -38,12 +38,30 @@ Another effort (#100, "Each Application's code runs in a process of its own") is
 | P24 | Constants twice: `CONNECT_TIMEOUT` (`own_db.rs`, `own_db/relay.rs`), `MAX_PRESENTED` (`tool_credentials.rs`, `oidc/tool.rs`) [A] | done |
 | T1 | The tool's signed request: after 12 `client::send` sites the same ladder (failed, 401, "its answer is not JSON" 16 times, other status); one `call` in `tool/mod.rs`, each caller keeps its refusal mapper [A] | done: `tool::call`; left on purpose: `browser.rs`, the sign-in, `setup-credential-refused`, deploy's version send (`maybe_live`), `end_at` |
 | T2 | The API's shapes are written on both sides: `ApplicationView` (server) and two private `Application` structs (`tool/versions.rs`, `tool/deploy.rs`), the error body read at seven sites, `Disabled`, entries, Grants by `Value` chains. One `wire` module of serde types, the tool reading with `serde(default)` and never re-serialising on the `--json` path [A]. Staged: error body, disabled, Application | partly: the error body is read by `tool::error_words` (not `local/dev.rs`, which reads a report, nor `deploy::refused`, which reads more fields); the two `Application` structs stay (address is `Theirs` in one, `String` in the other, and one needs `contributor`) |
-| T3 | Tool helpers twice: `day_of` (`admin.rs`, `outbound.rs`), `signed_in` (`admin.rs`, `outbound.rs`), `text_of` an alias of `text`, the Grant line three times in `admin.rs`, the escape loop of `json_line`/`json_line_ordered` [A] | done, but for the Grant line in `admin.rs` (not in this round) |
+| T3 | Tool helpers twice: `day_of` (`admin.rs`, `outbound.rs`), `signed_in` (`admin.rs`, `outbound.rs`), `text_of` an alias of `text`, the Grant line three times in `admin.rs`, the escape loop of `json_line`/`json_line_ordered` [A] | done (the Grant line of `vibe admin grants --group` in round 6, P30) |
 | T4 | Exit codes are bare digits at about 100 `Ending::new(<digit>, ..)` sites; named constructors [A] | open |
 | T5 | `tool/mod.rs::installation(kept)` only forwards to `kept.at()` (14 sites beside 59 direct) [A] | done |
 | T6 | The template's file list (`tool/template.rs`) is kept by hand against `crates/vibe/template/`: a file added there is silently absent from `vibe new`; `build.rs` can walk it, or a test compares [A] | done: unit tests in `tool/template.rs` compare the folder with `TEXT_FILES` |
 | T7 | `project.join("resources").join(name)` at seven sites [A] | done: `tool::resource_folder`, `tool::resources_folder` |
 | P14 | The inline hex in `tool/project_tools.rs:146` | after #100 |
+| P25 | The hyper loop "drive the connection beside the answer" in `tool/client.rs`, `oidc/http.rs`, `tool/local/download.rs` | done: `http_drive::until_answered` (a new leaf module); timeouts stay around the call |
+| P26 | A Resource's name parser (`tool/admin.rs::a_resource_name`, `tool/pull.rs::resource_name`) and the Application-name refusal's `Invalid` words (`tool/admin.rs`, `tool/new.rs`) | done: `tool::{a_resource_name, not_an_application_name}`; the `Reserved` arm stays per site (different words) |
+| P27 | The `as` argument parsed three times (`gateway/mod.rs` twice, `gateway/storage.rs`) | done: `gateway::read_actor` |
+| P28 | The JSON of a statement the check refused, built twice in `gateway/mod.rs` | done: `refused_to_wire` |
+| P29 | `storage/directory.rs`: `in_time` and `in_time_until` | done: one body, `in_time_setting`. `clean`/`undo_made` and `head`/`get` stay: they share a tail, not a body, and a helper would not be simpler |
+| P30 | `tool/admin.rs`: the `grants` array with "and {more} more" twice | done: `grants_listed`. The Group branch of `vibe admin grants` now goes through `grant_line` (T3's Grant line): the Resource and its kind stand where the Group does, the output is byte-identical (a second pass of `Theirs` leaves an escape as it is) |
+| P31 | `dashboard/admin_pages.rs`: five cards that did not go through, and the busy sentence twice | done: `write_card`, `BUSY_WORDS`; the HTML is as it was |
+| P32 | The names the platform keeps typed by hand in `tool/new.rs` and `api/applications.rs` | done: `origin::reserved_names_text` (its order is the typed one; a unit test says it) |
+| P33 | A Resource's kind parsed by hand | done on the server (`api/forms.rs`, `registry.rs::declared_of`, `dashboard/admin_pages.rs`) and in the tool where it is a plain parse (`tool/pull.rs`, `tool/admin.rs::kind`): `ResourceKind::of`. Left: `resources.rs::resource_of` (any other text is a database there, not a refusal), the tool's matches on a kind string that fall back or compare (`tool/admin.rs`, `tool/check.rs`, `tool/deploy.rs`, `tool/local/standins.rs`, `tool/local/page.rs`, `dashboard/admin_pages.rs::grant_form`) |
+| P34 | Postgres's identifier limit (63 bytes) as a bare literal in five places | done: `platform_db::IDENTIFIER_BYTES`; every module that had the literal is listed after `platform_db`. `registry`'s DNS-label 63 and the message texts that say 63 stay |
+| P35 | `own_db::FORM` is raised by hand when the schema or the grants change, and nothing checked it | done: a unit test hashes `own_db_schema.sql` and the grants and names the new hash |
+| P36 | `own_db::vm_grants` lists `vm.*` functions by hand against the schema | done: a unit test requires each function of `vm` to be granted or in a list of the ungranted ones (eight today) |
+| P37 | The gateway's three `Work` types (`gateway/mod.rs`, `storage.rs`, `transaction.rs`) repeat `resource_name`, `failed_unsent`, the `Label` and the "log.begin, else unlogged" ladder [A]; the audit path: moves of identical code only | open |
+| P38 | `resources.rs`: the row-lock prelude (`SELECT .. FOR NO KEY UPDATE`) six times with different columns; `set_grant` and `revoke_grant` share twelve lines [A] | open |
+| P39 | The Registry's `Kept` is built from two column lists with positions kept by hand (`registry.rs` loader and `kept_of`) [A] | open |
+| P40 | `registry.rs`, `resources.rs`, `own_db.rs` (2600 to 3500 lines each) as folders, by moves only, as `api/` | open |
+| T8 | `--timeout` written eight times in the tool with `300` and `1 to 3600` in the help by hand; the help's words differ by command [A] | open |
+| T9 | `tool/local/mod.rs`: `request_alone` and `reset_alone` share their first ten lines [A] | open |
 
 ## Black-box harness (`blackbox`)
 

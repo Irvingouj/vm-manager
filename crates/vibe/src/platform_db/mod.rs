@@ -533,6 +533,10 @@ fn cannot_connect_words(address: &DatabaseAddress, error: &DbError) -> String {
     }
 }
 
+/// The longest a Postgres identifier (a role, a database, a schema, a table)
+/// may be, in bytes: Postgres cuts longer ones.
+pub(crate) const IDENTIFIER_BYTES: usize = 63;
+
 /// `name` as a Postgres identifier in double quotes.
 pub(crate) fn quote_identifier(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))

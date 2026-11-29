@@ -23,14 +23,15 @@ use super::client::{self, Installation, Sign};
 use super::credential_file::{Kept, Place, Secret};
 use super::theirs::Theirs;
 use super::{
-    Done, Ending, Output, Reach, call, day_of, domain, error_words, failed, get_signed_in, json_of,
-    not_success, read_kept, shell_word, sign_in_expired, signed_in, unexpected,
+    Done, Ending, Output, Reach, a_resource_name, call, day_of, domain, error_words, failed,
+    get_signed_in, json_of, not_an_application_name, not_success, read_kept, shell_word,
+    sign_in_expired, signed_in, unexpected,
 };
 use crate::api::MAX_ENTRY_BYTES;
 use crate::calendar::rfc3339_micros;
 use crate::credentials::secret::ClientSecret;
 use crate::registry::{NameProblem, check_name};
-use crate::resources::{is_group, is_resource_name};
+use crate::resources::{ResourceKind, is_group};
 
 /// The variable that holds the client secret.
 const CLIENT_SECRET_VARIABLE: &str = "VIBE_OIDC_CLIENT_SECRET";
@@ -364,16 +365,8 @@ pub struct OperationLogArgs {
 /// Application, which the installation says).
 fn any_application_name(text: &str) -> Result<String, String> {
     match check_name(text) {
-        Err(NameProblem::Invalid) => Err("not an Application's name: 1 to 63 lower-case letters, digits and hyphens, not starting or ending with a hyphen, and not beginning with xn--".into()),
+        Err(NameProblem::Invalid) => Err(not_an_application_name()),
         Ok(()) | Err(NameProblem::Reserved) => Ok(text.to_owned()),
-    }
-}
-
-fn a_resource_name(text: &str) -> Result<String, String> {
-    if is_resource_name(text) {
-        Ok(text.to_owned())
-    } else {
-        Err("not a Resource's name: 1 to 63 lower-case letters, digits and underscores, starting with a letter".into())
     }
 }
 
@@ -1023,9 +1016,9 @@ async fn connect_oidc(args: &ConnectOidcArgs) -> Result<Done, Ending> {
 
 /// `--kind`: the two kinds of Resource.
 fn kind(text: &str) -> Result<String, String> {
-    match text {
-        "postgres" | "storage" => Ok(text.to_owned()),
-        _ => Err("a Resource's kind is `postgres` or `storage`".to_owned()),
+    match ResourceKind::of(text) {
+        Some(_) => Ok(text.to_owned()),
+        None => Err("a Resource's kind is `postgres` or `storage`".to_owned()),
     }
 }
 
@@ -1232,15 +1225,11 @@ fn resource_block(words: &mut String, resource: &Value) {
         };
         say!(words, "  what to do: {remedy}");
     }
-    let grants = resource
-        .get("grants")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    let (grants, more) = grants_listed(resource);
     if grants.is_empty() {
         say!(words, "  no Group holds a Grant");
     } else {
-        for grant in &grants {
+        for grant in grants {
             say!(
                 words,
                 "  {}  {}",
@@ -1248,14 +1237,23 @@ fn resource_block(words: &mut String, resource: &Value) {
                 text(grant, "access")
             );
         }
-        let more = resource
-            .get("grants_more")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
         if more > 0 {
             say!(words, "  and {more} more");
         }
     }
+}
+
+/// The `grants` an answer lists, and the `grants_more` it did not list.
+fn grants_listed(answer: &Value) -> (&[Value], u64) {
+    let listed = answer
+        .get("grants")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let more = answer
+        .get("grants_more")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    (listed, more)
 }
 
 /// `vibe admin resource register`.
@@ -1738,18 +1736,14 @@ async fn grants(args: &GrantsArgs) -> Result<Done, Ending> {
     let answer = match asked {
         Either::Resource(resource) => {
             let answer = get_signed_in(&kept, &format!("/v1/resources/{resource}/grants")).await?;
-            let listed = answer
-                .get("grants")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
+            let (listed, more) = grants_listed(&answer);
             if listed.is_empty() {
                 say!(
                     words,
                     "No Group holds a Grant on {resource}: a Platform administrator gives one with vibe admin grant {resource} --group <group> --access <level>."
                 );
             } else {
-                for grant in &listed {
+                for grant in listed {
                     grant_line(
                         &mut words,
                         &text(grant, "group"),
@@ -1757,10 +1751,6 @@ async fn grants(args: &GrantsArgs) -> Result<Done, Ending> {
                         grant,
                     );
                 }
-                let more = answer
-                    .get("grants_more")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0);
                 if more > 0 {
                     say!(words, "  and {more} more");
                 }
@@ -1776,11 +1766,7 @@ async fn grants(args: &GrantsArgs) -> Result<Done, Ending> {
                 ),
             )
             .await?;
-            let listed = answer
-                .get("grants")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
+            let (listed, _) = grants_listed(&answer);
             if listed.is_empty() {
                 say!(
                     words,
@@ -1789,21 +1775,19 @@ async fn grants(args: &GrantsArgs) -> Result<Done, Ending> {
                     Theirs::from(group)
                 );
             } else {
-                for grant in &listed {
+                for grant in listed {
+                    // The Resource and its kind stand where the Group does:
+                    // their escapes are already words, which a second pass
+                    // leaves as they are.
                     let resource = text(grant, "resource");
                     let kind = text(grant, "kind");
-                    let access = text(grant, "access");
-                    let by = grant.get("granted_by").and_then(Value::as_str);
-                    let at = grant.get("granted_at").and_then(Value::as_str);
-                    match (by, at) {
-                        (Some(by), Some(at)) => say!(
-                            words,
-                            "  {resource} ({kind})  {access}  set by {} on {}",
-                            Theirs::from(by),
-                            Theirs::from(day_of(at))
-                        ),
-                        _ => say!(words, "  {resource} ({kind})  {access}  not recorded"),
-                    }
+                    let what = format!("{resource} ({kind})");
+                    grant_line(
+                        &mut words,
+                        &Theirs::from(what.as_str()),
+                        &text(grant, "access"),
+                        grant,
+                    );
                 }
             }
             answer

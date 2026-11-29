@@ -114,6 +114,13 @@ pub use history::{HistoryAnswer, HistoryRead, recorded as recorded_changes};
 /// every own database is brought to the new form at the next start.
 pub const FORM: i32 = 4;
 
+/// The SHA-256 (hex) of `own_db_schema.sql` followed by [`vm_grants`] of two
+/// fixed names, as it was when [`FORM`] was last raised. A unit test holds
+/// the two together: it fails when the schema or the grants change, which
+/// is when `FORM` must be raised.
+#[cfg(test)]
+const FORM_FINGERPRINT: &str = "8677f07a7a0934d58776c6d64c92efae9475e4a77b91b19c365308286715d79c";
+
 /// The longest opening a connection to an own database may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -173,7 +180,7 @@ const PREPARING: usize = 8;
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(58);
 
 /// The longest a role or database name may be: Postgres cuts longer ones.
-const MAX_IDENTIFIER: usize = 63;
+const MAX_IDENTIFIER: usize = crate::platform_db::IDENTIFIER_BYTES;
 
 /// The advisory lock every migration transaction, and every setting up of
 /// the platform's part, takes in its own database: "vmmigrat".
@@ -3429,6 +3436,66 @@ async fn within<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The functions `own_db_schema.sql` creates in `vm`, by name.
+    fn schema_functions() -> Vec<&'static str> {
+        PLATFORM_SCHEMA
+            .lines()
+            .filter_map(|line| {
+                let line = line.trim_start();
+                let rest = line
+                    .strip_prefix("CREATE OR REPLACE FUNCTION vm.")
+                    .or_else(|| line.strip_prefix("CREATE FUNCTION vm."))?;
+                rest.split('(').next()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn form_is_raised_when_the_schema_or_the_grants_change() {
+        let text = format!("{PLATFORM_SCHEMA}{}", vm_grants("\"owner\"", "\"runtime\""));
+        let now = crate::hex::encode(&crate::credentials::secret::digest(&text));
+        assert_eq!(
+            now, FORM_FINGERPRINT,
+            "own_db_schema.sql or the grants changed: raise FORM, then set FORM_FINGERPRINT to the new hash {now}"
+        );
+    }
+
+    #[test]
+    fn every_function_of_vm_is_granted_or_not_granted_on_purpose() {
+        /// Functions of `vm` that no role is granted: the capture's own
+        /// (reached through its triggers, which Postgres runs as their
+        /// owner), and what only another function of `vm` calls.
+        const NOT_GRANTED_ON_PURPOSE: [&str; 8] = [
+            "attached",
+            "capture",
+            "json_nulls",
+            "capture_truncate",
+            "capture_whole",
+            "restore_capture",
+            "rewrite_who",
+            "rewrite_inherits",
+        ];
+        let grants = vm_grants("\"owner\"", "\"runtime\"");
+        let functions = schema_functions();
+        assert!(functions.len() > 20, "the schema's functions were not read");
+        for name in &functions {
+            let granted = grants.contains(&format!("vm.{name}("));
+            let left = NOT_GRANTED_ON_PURPOSE.contains(name);
+            assert!(
+                granted != left,
+                "vm.{name} is {}: grant it in vm_grants, or list it as not granted on purpose",
+                if granted {
+                    "granted and also listed as not granted on purpose"
+                } else {
+                    "neither granted nor listed as not granted on purpose"
+                }
+            );
+        }
+        for name in NOT_GRANTED_ON_PURPOSE {
+            assert!(functions.contains(&name), "{name} is not in the schema");
+        }
+    }
 
     #[test]
     fn a_secret_never_prints_and_is_sent_as_a_verifier() {

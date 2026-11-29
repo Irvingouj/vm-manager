@@ -534,15 +534,7 @@ where
         }
         Ok(Got::Body(crate::hex::encode(&hash.finalize())))
     };
-    tokio::pin!(connection);
-    tokio::pin!(answer);
-    let mut connection_over = false;
-    loop {
-        tokio::select! {
-            got = &mut answer => return got,
-            _ = &mut connection, if !connection_over => connection_over = true,
-        }
-    }
+    crate::http_drive::until_answered(connection, answer).await
 }
 
 /// Unpacks the jar `jar` into `into` (see the module's text).

@@ -197,13 +197,5 @@ where
     };
     // The connection is driven here, beside the answer, and dropped with
     // this future: nothing is spawned.
-    tokio::pin!(connection);
-    tokio::pin!(answer);
-    let mut connection_over = false;
-    loop {
-        tokio::select! {
-            got = &mut answer => return got,
-            _ = &mut connection, if !connection_over => connection_over = true,
-        }
-    }
+    crate::http_drive::until_answered(connection, answer).await
 }

@@ -23,7 +23,7 @@ use super::{Action, Generated, Identity, Relation, Scalar, Structure};
 const FIRST_NORMAL_OID: u32 = 16384;
 
 /// The longest name Postgres keeps, in bytes.
-const NAME_BYTES: usize = 63;
+const NAME_BYTES: usize = crate::platform_db::IDENTIFIER_BYTES;
 
 /// The stand-in's statements of `structure`.
 pub(super) fn statements(structure: &Structure) -> Vec<String> {
