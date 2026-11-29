@@ -128,16 +128,6 @@ if [ "$((10#$browser_major))" -lt "$min_firefox" ]; then
 fi
 echo "browser: $browser, $(head -n 1 <<<"$browser_said") (looked for $looked_for)"
 
-echo "== blackbox depends on no product crate"
-products=$(cargo tree --workspace --locked --depth 0 --prefix none | awk 'NF {print $1}' | grep -vx blackbox || true)
-deps=$(cargo tree -p blackbox --locked -e normal,dev,build --prefix none | awk 'NF {print $1}' | sort -u)
-for p in $products; do
-  if grep -qx "$p" <<<"$deps"; then
-    echo "blackbox depends on the product crate $p" >&2
-    exit 1
-  fi
-done
-
 echo "== cargo fmt"
 cargo fmt --all --check
 echo "== cargo clippy"

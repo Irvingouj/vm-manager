@@ -62,7 +62,7 @@ That pipeline is `.github/workflows/release.yml`. A release is made from a commi
 
 Since 2026-11-21 the gate is run when the product owner asks for it, not for every ticket ("The loop for every ticket", step 6). This section says what it is when it is run.
 
-`scripts/gate.sh` first looks for the browser the browser tests drive: Firefox 128 or later, the program `VIBE_TEST_BROWSER` names (an absolute path, or a name on the `PATH`), else `firefox` on the `PATH`. Without one it stops at once, before anything is built, in the same words as the browser tests' own failure; with one it says in one line which it found and its version. It then checks that `blackbox` depends on no product crate, and runs:
+`scripts/gate.sh` first looks for the browser the browser tests drive: Firefox 128 or later, the program `VIBE_TEST_BROWSER` names (an absolute path, or a name on the `PATH`), else `firefox` on the `PATH`. Without one it stops at once, before anything is built, in the same words as the browser tests' own failure; with one it says in one line which it found and its version. It then runs:
 
 ```
 cargo fmt --all --check
@@ -70,6 +70,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 npm ci && npm test          # once the root npm workspace exists; needs Node 22 or later
 cargo test --workspace
 ```
+
+That `blackbox` depends on no product crate and that the modules of `vibe` depend one way are tests too (`blackbox/tests/structure_*.rs`): they read files only, take a second, and are run with any ticket that adds a dependency or a module.
 
 The browser walks (`blackbox/tests/browser_*.rs`) are part of `cargo test --workspace`: they start that Firefox, headless, against the real program.
 
