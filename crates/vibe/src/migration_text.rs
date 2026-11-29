@@ -39,7 +39,8 @@ use std::ops::Range;
 use pg_query::NodeEnum;
 use pg_query::protobuf::{Token, TransactionStmtKind};
 
-use crate::own_db::BREAKPOINT;
+/// The line `drizzle-kit` puts between the statements of a migration.
+pub const BREAKPOINT: &str = "--> statement-breakpoint";
 
 /// The longest excerpt of a statement a message quotes, in characters.
 const EXCERPT: usize = 80;

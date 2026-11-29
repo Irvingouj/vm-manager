@@ -61,20 +61,21 @@ use serde_json::json;
 use tokio::sync::{mpsc, watch};
 use tokio_postgres::error::SqlState;
 
-use crate::api::{Answer, Api, Caller, SignedInWith};
+use crate::answer::Answer;
+use crate::api::{Api, Caller, SignedInWith};
 use crate::app_logs::{Collected, Logs};
 use crate::cookies;
-use crate::dashboard::DASHBOARD_NAME;
 use crate::gateway::Transactions;
 use crate::log;
 use crate::oidc::sessions::{Current, Outcome as Renewed};
-use crate::oidc::{AUTH_NAME, Oidc, SESSION_PATH, asks_for_a_page, pages, signs_in_to};
-use crate::origin::{Public, from_another_origin};
+use crate::oidc::{Oidc, SESSION_PATH, asks_for_a_page, pages, signs_in_to};
+use crate::origin::{API_NAME, AUTH_NAME, DASHBOARD_NAME, Public, from_another_origin};
 use crate::registry::{Found, Registry, check_name};
 use crate::resources::{READ_BACK_WAIT, Resources};
 use crate::runner::{AnswerBody, InFlight, Outcome, RequestRunner};
-use crate::sent::{OwnedTask, Sent, SentControl, SentStream};
+use crate::sent::{Sent, SentControl, SentStream};
 use crate::sign_in::{RESERVED_HEADER_PREFIX, SignIn, SignedIn, remove_reserved_headers};
+use crate::task::OwnedTask;
 use crate::tool_credentials::{self, Digest, Presented, ToolCredentials};
 use crate::user::User;
 
@@ -86,9 +87,6 @@ pub const REQUEST_ID_HEADER: &str = "x-vm-request-id";
 /// served (crate::tool's `local`).
 #[derive(Clone, Copy, Debug)]
 pub struct GivenToCode;
-
-/// The name under the domain where the platform's API is.
-const API_NAME: &str = "api";
 
 /// The longest a disabled Application's page waits for the person's name
 /// (see [`Ingress::disabled_answer`] for the budget it fits in).

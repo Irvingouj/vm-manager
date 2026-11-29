@@ -39,6 +39,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 
+use crate::answer::Answer;
 use crate::app_logs::{self, Logs};
 use crate::log;
 use crate::oidc::Oidc;
@@ -51,12 +52,11 @@ use crate::platform_db::PlatformDatabase;
 use crate::registry::{
     Access, AdminApplication, ApplicationRecord, Asked, Change, Changed, Created, DeclaredAccess,
     Disabled, Entry, List, Listing, MAX_CONTRIBUTORS, MAX_SHARED_WITH, NameProblem, Named,
-    NewVersion, Registry, Resource, ResourceKind, Sent, Standing, VersionRecord, WentBack,
-    check_name,
+    NewVersion, Registry, Resource, Sent, Standing, VersionRecord, WentBack, check_name,
 };
 use crate::resources::{
-    self, Connection, GrantWritten, Login, NewReach, NewResource, Registered, Resources,
-    WRITE_ROW_WAIT, is_resource_name, level_of,
+    self, Connection, GrantWritten, Login, NewReach, NewResource, Registered, ResourceKind,
+    Resources, WRITE_ROW_WAIT, is_resource_name, level_of,
 };
 use crate::setup;
 use crate::storage::{self, Storage};
@@ -109,71 +109,6 @@ pub const MAX_BODY_BYTES_NOT_SIGNED_IN: usize = 64 * 1024;
 
 /// The longest a client may take to send a request's body.
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// An answer of the API: a status and a JSON body.
-pub struct Answer {
-    pub status: StatusCode,
-    pub body: Bytes,
-}
-
-impl Answer {
-    /// `value` as JSON, written straight from what it borrows.
-    pub(crate) fn json(status: StatusCode, value: &impl Serialize) -> Self {
-        match serde_json::to_vec(value) {
-            Ok(body) => Self {
-                status,
-                body: Bytes::from(body),
-            },
-            // Only a map with keys that are not strings fails, and the
-            // views below have none.
-            Err(_) => Self {
-                status: StatusCode::INTERNAL_SERVER_ERROR,
-                body: Bytes::from_static(
-                    br#"{"error":{"reason":"internal","message":"the answer could not be written"}}"#,
-                ),
-            },
-        }
-    }
-
-    pub(crate) fn error(status: StatusCode, reason: &str, message: &str) -> Self {
-        Self::json(
-            status,
-            &json!({ "error": { "reason": reason, "message": message } }),
-        )
-    }
-
-    fn not_found(message: &str) -> Self {
-        Self::error(StatusCode::NOT_FOUND, "not-found", message)
-    }
-
-    fn method_not_allowed(method: &Method, allowed: &str) -> Self {
-        Self::error(
-            StatusCode::METHOD_NOT_ALLOWED,
-            "method-not-allowed",
-            &format!("this path does not take {method}: use {allowed}"),
-        )
-    }
-
-    fn malformed(problem: &str, form: &str) -> Self {
-        Self::error(
-            StatusCode::BAD_REQUEST,
-            "malformed",
-            &format!("the body is not the JSON asked for ({problem}): send {form}"),
-        )
-    }
-
-    pub(crate) fn unavailable(error: &DbError) -> Self {
-        log::record(
-            "platform-database-failed",
-            json!({ "error": error.to_string() }),
-        );
-        Self::error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "unavailable",
-            "the platform could not reach its database: try again shortly",
-        )
-    }
-}
 
 /// The paths the API has.
 enum Route<'a> {
@@ -4354,11 +4289,10 @@ impl Api {
         let (sign_in, address) = match connected {
             Some(_) => (
                 "oidc",
-                Some(
-                    self.signing
-                        .public
-                        .origin(&format!("{}.{}", crate::oidc::AUTH_NAME, self.domain), None),
-                ),
+                Some(self.signing.public.origin(
+                    &format!("{}.{}", crate::origin::AUTH_NAME, self.domain),
+                    None,
+                )),
             ),
             None if self.signing.stand_in => ("stand-in", None),
             None => ("none", None),

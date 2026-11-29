@@ -3,7 +3,8 @@
 //! API, and serves each Application's serving Version on its own subdomain
 //! (ADR 0011) to signed-in Users.
 //!
-//! The parts, each behind a small interface:
+//! The parts, each behind a small interface. Which may depend on which is
+//! `docs/architecture/module-map.md`, and a test holds the code to it:
 //!
 //! - [`ingress`]: from an HTTP request to an Application and a User, and
 //!   from the Application's answer back to an HTTP response.
@@ -21,9 +22,9 @@
 //!   host, and is decided.
 //! - [`resources`]: the Resources (shared databases) and their Grants,
 //!   held in memory in step with the platform database.
-//! - [`credentials`]: what the installation's key seals besides OIDC: a
-//!   database Resource's connection and an own database's role passwords,
-//!   and sealing a platform database from before this ticket at start.
+//! - [`credentials`]: the installation's key, sealing under it, and secrets
+//!   that do not print; and what it seals besides OIDC: a database
+//!   Resource's connection and an own database's role passwords.
 //! - [`outbound`]: the one list of hosts Applications may call, held in
 //!   memory in step with the platform database, and the ranges the
 //!   operator of the machine may open for those calls.
@@ -48,6 +49,8 @@
 //!   person's Applications and the sharing of each, pages with no script.
 //! - [`api`]: the platform's API at `api.<domain>`: HTTP in, registry
 //!   calls, JSON out.
+//! - [`answer`]: an answer of the API, and the one shape of an error's
+//!   body.
 //! - [`tool_credentials`]: the credentials the Builder's tool signs in to
 //!   the API with, kept in the platform database as digests.
 //! - [`tool`]: the same program run as the Builder's command-line tool.
@@ -59,6 +62,7 @@
 //! - [`server`]: the listening socket and the connections.
 //! - [`sent`]: the body a response sends: whole, or a body the host feeds
 //!   streamed to the client and ended early when it must be.
+//! - [`task`]: a spawned task and the value that owns it.
 //! - [`own_tls`]: the program serving HTTPS itself: its certificate and
 //!   key, checked at start and looked at again when they change.
 //! - [`theme`]: the one theme of every page of the platform's own: its
@@ -66,6 +70,7 @@
 //! - [`platform`]: the parts above put together, for `vibe serve` and for
 //!   the local run alike.
 
+pub mod answer;
 pub mod api;
 pub mod app_logs;
 pub mod boundary;
@@ -100,6 +105,7 @@ pub mod sign_in;
 pub mod statement;
 pub mod storage;
 pub mod structure;
+pub mod task;
 pub mod theme;
 pub mod tool;
 pub mod tool_credentials;

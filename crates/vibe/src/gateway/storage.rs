@@ -60,9 +60,8 @@ use super::{
 use crate::log;
 use crate::oplog::{Ending, Entry, OperationLog};
 use crate::own_tls::rfc3339;
-use crate::registry::ResourceKind;
+use crate::resources::ResourceKind;
 use crate::runner::InFlight;
-use crate::sent::OwnedTask;
 use crate::storage::bodies::Place;
 use crate::storage::cursor::Sealer;
 use crate::storage::{
@@ -70,6 +69,7 @@ use crate::storage::{
     OPERATION_TIME, Opened, PAGE, Page, Position, Read, Source, Storage, Until, is_content_type,
     key as keys,
 };
+use crate::task::OwnedTask;
 
 /// One of the five operations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -969,7 +969,7 @@ impl StorageWork {
         let Some(put_id) = self
             .in_flight
             .bodies
-            .own_put(crate::sent::OwnedTask::new(task))
+            .own_put(crate::task::OwnedTask::new(task))
         else {
             // The request was over before the put started: it never does.
             let error = ended_why(&self.in_flight);

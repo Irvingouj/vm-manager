@@ -17,7 +17,7 @@ use crate::boundary::{
 };
 use crate::gateway::{Decision, FetchDecision, Gateway, LIMIT, Refusal};
 use crate::log;
-use crate::sent::OwnedTask;
+use crate::task::OwnedTask;
 
 use super::InFlight;
 

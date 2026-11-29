@@ -80,12 +80,11 @@ use tokio_postgres::types::FromSql;
 use tokio_postgres::{Client, GenericClient, Row};
 
 use crate::log;
+use crate::origin::RESERVED_NAMES;
 use crate::own_db::{Migration, NotToTheEnd, OwnDatabases, Problem, Recorded, continues};
 use crate::platform_db::{DbError, PlatformDatabase, rfc3339};
+use crate::resources::ResourceKind;
 use crate::user::User;
-
-/// Names that are the platform's own and can never be an Application's.
-pub const RESERVED_NAMES: [&str; 6] = ["api", "auth", "dashboard", "git", "admin", "www"];
 
 /// Why a name cannot be an Application's.
 #[derive(Debug, PartialEq, Eq)]
@@ -626,23 +625,6 @@ pub struct DeclaredAccess {
 pub struct Resource {
     pub kind: ResourceKind,
     pub access: Access,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ResourceKind {
-    Postgres,
-    Storage,
-}
-
-impl ResourceKind {
-    /// Its name, as the manifest, the API and refusals write it.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Postgres => "postgres",
-            Self::Storage => "storage",
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -2177,7 +2159,7 @@ impl Registry {
         limit: i64,
         limit_time: std::time::Duration,
     ) -> Result<Vec<AdminApplication>, DbError> {
-        let timeout = statement_timeout(limit_time);
+        let timeout = crate::platform_db::statement_timeout(limit_time);
         let read = self.database.pool().run(async |client: &mut Client| {
             let transaction = client
                 .build_transaction()
@@ -2251,13 +2233,6 @@ impl Registry {
         };
         rows.iter().map(admin_application_of).collect()
     }
-}
-
-/// `SET LOCAL` of a statement and a lock timeout of `limit`, for a
-/// transaction whose statements Postgres must end then.
-pub(crate) fn statement_timeout(limit: std::time::Duration) -> String {
-    let ms = limit.as_millis();
-    format!("SET LOCAL statement_timeout = {ms}; SET LOCAL lock_timeout = {ms}")
 }
 
 /// An Application as Platform administrators' list of every Application

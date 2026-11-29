@@ -13,7 +13,7 @@
 
 use tokio_postgres::Client;
 
-use crate::oidc::secret::Secret;
+use crate::credentials::secret::Secret;
 use crate::platform_db::{DbError, PlatformDatabase, rfc3339};
 use crate::tool_credentials::SETUP_PREFIX;
 

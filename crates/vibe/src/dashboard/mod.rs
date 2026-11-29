@@ -52,15 +52,11 @@ use url::form_urlencoded;
 
 use crate::api::{AdminRead, ListChanged, MAX_ENTRY_BYTES, Which, entry_text};
 use crate::ingress::{BODY_READ_TIMEOUT, Ingress};
-use crate::oidc::AUTH_NAME;
+use crate::origin::AUTH_NAME;
 use crate::registry::{Asked, Change, Changed, List, Listing, Named, check_name};
 use crate::resources::{READ_BACK_WAIT, Resource};
 use crate::user::User;
 use pages::{Notice, Refusal, Viewer};
-
-/// The name under the domain where the Dashboard is. One of the names no
-/// Application can have (crate::registry::RESERVED_NAMES).
-pub const DASHBOARD_NAME: &str = "dashboard";
 
 /// How many Applications a page of the list holds.
 const PAGE_SIZE: i64 = 100;

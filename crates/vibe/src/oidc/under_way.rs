@@ -15,7 +15,7 @@
 //!
 //! In a fixed layout, no field names: `began (8, big-endian) || seed (32)
 //! || length (1) || state || length (1) || name || next`. It is sealed
-//! (crate::oidc::seal, the key of [`Use::SignInState`], made from the
+//! (crate::credentials::seal, the key of [`Use::SignInState`], made from the
 //! installation's key with its own HKDF salt) with the SHA-256 of the sign-in
 //! address's cookie as the associated data, so it opens only in the
 //! browser that began it, and nobody without the key can read one or make
@@ -41,9 +41,9 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ring::rand::{SecureRandom, SystemRandom};
 use sha2::{Digest, Sha256};
 
-use super::key::InstallationKey;
-use super::seal::{Sealer, Use};
-use super::secret::Secret;
+use crate::credentials::key::InstallationKey;
+use crate::credentials::seal::{Sealer, Use};
+use crate::credentials::secret::Secret;
 
 /// The longest `state` of step 1 taken, in bytes.
 pub const MAX_STEP_ONE_STATE: usize = 128;

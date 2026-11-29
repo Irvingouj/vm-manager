@@ -1,7 +1,7 @@
 //! The OIDC connection (blackbox/CONTRACT.md, "Connecting OIDC"; ADR 0018):
 //! the platform's registration at the identity provider, kept in the
 //! platform database, its client secret sealed under the installation's key
-//! (crate::oidc::seal, [`Use::ClientSecret`](super::seal::Use)).
+//! (crate::credentials::seal, [`Use::ClientSecret`](super::seal::Use)).
 //!
 //! **Live.** The running program holds the connection in use in [`Live`]: a
 //! `std` lock held only to clone or replace an `Arc`, never across an
@@ -29,9 +29,9 @@ use tokio_postgres::Client;
 
 use super::Oidc;
 use super::provider::Provider;
-use super::secret::ClientSecret;
 use super::settings::{self, DEFAULT_GROUPS_CLAIM, Settings};
-use crate::api::Answer;
+use crate::answer::Answer;
+use crate::credentials::secret::ClientSecret;
 use crate::log;
 use crate::platform_db::{DbError, PlatformDatabase, rfc3339};
 

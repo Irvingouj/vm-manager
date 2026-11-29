@@ -396,11 +396,14 @@ impl Ingress {
         };
         let access_error = match level {
             Some(level) if crate::resources::level_allowed(resource.kind, level) => None,
-            _ => Some(if resource.kind == crate::registry::ResourceKind::Storage {
-                "A Storage Resource has two levels, read and write: choose one of them.".to_owned()
-            } else {
-                "Access is Structure, Read or Write: choose one of those.".to_owned()
-            }),
+            _ => Some(
+                if resource.kind == crate::resources::ResourceKind::Storage {
+                    "A Storage Resource has two levels, read and write: choose one of them."
+                        .to_owned()
+                } else {
+                    "Access is Structure, Read or Write: choose one of those.".to_owned()
+                },
+            ),
         };
         if group_error.is_some() || access_error.is_some() {
             let read = match self.api.read_admin_resource(&resource.name).await {

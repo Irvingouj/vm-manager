@@ -22,9 +22,9 @@ use serde_json::json;
 use tokio::net::TcpListener;
 
 use vibe::api::{Api, Signing};
+use vibe::credentials::key::InstallationKey;
 use vibe::executor;
 use vibe::ingress::Ingress;
-use vibe::oidc::key::InstallationKey;
 use vibe::oidc::{Oidc, OidcParts, connection};
 use vibe::origin::{Public, Scheme};
 use vibe::platform::{Limits, Platform};

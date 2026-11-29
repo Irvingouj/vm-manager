@@ -611,7 +611,7 @@ enum Found {
 fn table_lock(limit: Duration) -> String {
     format!(
         "{}; LOCK TABLE outbound_hosts IN EXCLUSIVE MODE",
-        crate::registry::statement_timeout(limit)
+        crate::platform_db::statement_timeout(limit)
     )
 }
 

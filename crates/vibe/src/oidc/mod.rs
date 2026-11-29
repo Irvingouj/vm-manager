@@ -32,19 +32,16 @@
 //! use when it begins. The tool signs in through the browser at `/tool`
 //! ([`tool`]), with an authorization of its own.
 //!
-//! The parts: [`key`] (the installation's key), [`connection`] (the
-//! connection and its settings, [`settings`]), [`secret`] (values that
+//! The parts: [`crate::credentials::key`] (the installation's key), [`connection`] (the
+//! connection and its settings, [`settings`]), [`crate::credentials::secret`] (values that
 //! never print), [`http`] and [`provider`] (the calls to the identity
-//! provider, bounded), [`token`], [`seal`] (what is kept secret, at rest
+//! provider, bounded), [`token`], [`crate::credentials::seal`] (what is kept secret, at rest
 //! and in `state`), [`under_way`], [`sessions`], [`tool`], [`pages`].
 
 pub mod connection;
 pub mod http;
-pub mod key;
 pub mod pages;
 pub mod provider;
-pub mod seal;
-pub mod secret;
 pub mod sessions;
 pub mod settings;
 pub mod token;
@@ -63,16 +60,15 @@ use hyper::{Method, Response, StatusCode};
 use url::{Url, form_urlencoded};
 
 use crate::cookies;
-use crate::dashboard::DASHBOARD_NAME;
-use crate::origin::{Public, from_another_origin};
+use crate::credentials::key::InstallationKey;
+use crate::credentials::seal::{Sealer, Use};
+use crate::credentials::secret::{Secret, digest, looks_random, s256, same};
+use crate::origin::{AUTH_NAME, DASHBOARD_NAME, Public, from_another_origin};
 use crate::platform_db::PlatformDatabase;
 use crate::registry::{Registry, check_name};
 use crate::tool_credentials::ToolCredentials;
 use connection::{Connected, Live};
-use key::InstallationKey;
 use provider::{Configuration, Problem, Tokens};
-use seal::{Sealer, Use};
-use secret::{Secret, digest, looks_random, s256, same};
 use sessions::{Current, Outcome, Sessions, log_database};
 use under_way::{Begun, MAX_NEXT, MAX_STEP_ONE_STATE, NotTaken, Opened, States};
 
@@ -81,9 +77,6 @@ pub const SIGN_IN_COOKIE_SECONDS: u64 = 600;
 
 /// The longest `next`, `state` or `application` taken, in bytes.
 const MAX_PARAMETER_BYTES: usize = 4096;
-
-/// The name of the sign-in address under the domain.
-pub const AUTH_NAME: &str = "auth";
 
 /// The path of step 4 on every Application's address.
 pub const SESSION_PATH: &str = "/_vm/session";

@@ -27,7 +27,7 @@ use super::{
     sign_in_expired, unexpected,
 };
 use crate::api::{MAX_ENTRY_BYTES, rfc3339_micros};
-use crate::oidc::secret::ClientSecret;
+use crate::credentials::secret::ClientSecret;
 use crate::registry::{NameProblem, check_name};
 use crate::resources::{is_group, is_resource_name};
 

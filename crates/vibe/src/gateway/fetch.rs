@@ -41,8 +41,8 @@ use crate::outbound::target::{self, Target};
 use crate::outbound::wire::{self, Failed, NotConnected, Payload};
 use crate::outbound::{Itself, Outbound, PrivateRanges, Program};
 use crate::runner::InFlight;
-use crate::sent::OwnedTask;
 use crate::storage::bodies::Bodies;
+use crate::task::OwnedTask;
 
 /// The refusal reasons of a call.
 const NOT_HTTPS: &str = "not-https";

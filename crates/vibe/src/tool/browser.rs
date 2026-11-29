@@ -45,7 +45,7 @@ use url::{Url, form_urlencoded};
 
 use super::client::{self, Installation, Reply, Sign};
 use super::{Ending, failed, not_success, unexpected};
-use crate::oidc::secret::Secret;
+use crate::credentials::secret::Secret;
 use crate::oidc::tool::{check_code, shown_code};
 use crate::theme::{self, Icon, Layout, Mark, Place};
 

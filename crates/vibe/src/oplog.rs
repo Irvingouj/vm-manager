@@ -435,7 +435,7 @@ impl OperationLog {
             limit_at = limit_at,
             budget_at = budget_at,
         );
-        let timeout = crate::registry::statement_timeout(limit_time);
+        let timeout = crate::platform_db::statement_timeout(limit_time);
         let read = self.database.pool().run(async |client: &mut Client| {
             let transaction = client
                 .build_transaction()

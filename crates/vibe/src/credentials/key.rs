@@ -1,7 +1,7 @@
 //! The installation's key (blackbox/CONTRACT.md, "The installation's key";
 //! ADR 0018): `VIBE_SECRET_KEY`, 32 random bytes in base64, in the
 //! environment of `vibe serve` only. Every key that seals something is made
-//! from it, one for each use (crate::oidc::seal).
+//! from it, one for each use (crate::credentials::seal).
 //!
 //! The local run has a key of its own, made at its first run and kept in
 //! `.vibe/local/secret-key` (crate::tool::local; blackbox/CONTRACT.md,

@@ -35,8 +35,8 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
-use crate::sent::OwnedTask;
 use crate::shares::{Kind, Mentions, Place as Shared};
+use crate::task::OwnedTask;
 
 /// Bodies one request may hold open at once.
 pub const PER_REQUEST: usize = 16;

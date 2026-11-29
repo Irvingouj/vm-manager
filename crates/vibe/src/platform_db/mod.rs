@@ -553,6 +553,13 @@ pub(crate) mod testing {
     }
 }
 
+/// `SET LOCAL` of a statement and a lock timeout of `limit`, for a
+/// transaction whose statements Postgres must end then.
+pub(crate) fn statement_timeout(limit: Duration) -> String {
+    let ms = limit.as_millis();
+    format!("SET LOCAL statement_timeout = {ms}; SET LOCAL lock_timeout = {ms}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

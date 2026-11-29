@@ -504,7 +504,9 @@ impl Local {
     /// `vibe local reset` leaves it in place. A link there is not followed:
     /// the caller's check of the local state has named it already, and this
     /// refuses it too.
-    pub(super) fn secret_key(&self) -> Result<crate::oidc::key::InstallationKey, StateFailed> {
+    pub(super) fn secret_key(
+        &self,
+    ) -> Result<crate::credentials::key::InstallationKey, StateFailed> {
         let path = self.dir.join("secret-key");
         let unreadable = |error: std::io::Error| {
             StateFailed::State(format!(
@@ -526,7 +528,7 @@ impl Local {
                         path.display()
                     ))
                 })?;
-                crate::oidc::key::InstallationKey::from_base64(&text, || {
+                crate::credentials::key::InstallationKey::from_base64(&text, || {
                     format!(
                         "{} is not an installation's key: it must be 32 random bytes in base64. Remove it, and the next run makes a new one (the local databases' Resources and own databases get new logins)",
                         path.display()
@@ -535,7 +537,7 @@ impl Local {
                 .map_err(StateFailed::State)
             }
             Ok(None) => {
-                let key = crate::oidc::key::InstallationKey::random().ok_or_else(|| {
+                let key = crate::credentials::key::InstallationKey::random().ok_or_else(|| {
                     StateFailed::NoRandomness(
                         "the operating system gave no randomness for the installation's key"
                             .to_owned(),

@@ -66,9 +66,14 @@ pub struct Limits {
 
 /// The connections `vibe serve` serves at once ([`Limits::connections`] by
 /// default). The bound on sessions renewed at once
-/// (crate::oidc::sessions::MAX_RENEWALS) is a quarter of it, derived from
-/// it: raising one moves the other.
+/// (crate::oidc::sessions::MAX_RENEWALS) is a quarter of it: the check below
+/// holds the two together.
 pub const CONNECTIONS: usize = 1024;
+
+const _: () = assert!(
+    CONNECTIONS == 4 * crate::oidc::sessions::MAX_RENEWALS,
+    "the sessions renewed at once are a quarter of the connections"
+);
 
 impl Default for Limits {
     fn default() -> Self {

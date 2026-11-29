@@ -36,9 +36,9 @@ use url::Url;
 use url::form_urlencoded::{Serializer, byte_serialize};
 
 use super::http::{Client, Failure};
-use super::secret::Secret;
 use super::settings::Settings;
 use super::token::{self, Claims, Expected, Keys, Refused};
+use crate::credentials::secret::Secret;
 use crate::log;
 use crate::trust::Refusal;
 

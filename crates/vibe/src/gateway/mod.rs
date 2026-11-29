@@ -95,7 +95,7 @@ use crate::executor::{Failure, Held, Isolation, Label, Level, Outcome, Param, Po
 use crate::log;
 use crate::oplog::{Ending, Entry, OperationLog};
 use crate::own_db::{HistoryRead, OwnDatabases};
-use crate::registry::ResourceKind;
+use crate::resources::ResourceKind;
 use crate::resources::{READ_BACK_WAIT, Resource, Resources, level_name};
 use crate::runner::InFlight;
 use crate::statement;

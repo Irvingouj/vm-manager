@@ -91,7 +91,7 @@ pub enum AnswerBody {
     Streamed {
         chunks: mpsc::Receiver<Result<Bytes, String>>,
         /// What feeds the body and must outlive the request's code.
-        held: Vec<crate::sent::OwnedTask>,
+        held: Vec<crate::task::OwnedTask>,
         /// The length the platform states, when it knows one.
         length: Option<u64>,
     },

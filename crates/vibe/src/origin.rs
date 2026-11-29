@@ -9,9 +9,25 @@
 //! the rule, the same whatever the sign-in: an Application's page cannot
 //! call another Application as the same User, post a form to it, or show
 //! it in a frame.
+//!
+//! The names under the domain that are the platform's own are here too
+//! ([`RESERVED_NAMES`]): the one place that says them.
 
 use hyper::header::{HeaderName, ORIGIN};
 use hyper::{HeaderMap, Method};
+
+/// The name under the domain where the platform's API is.
+pub const API_NAME: &str = "api";
+
+/// The name of the sign-in address under the domain.
+pub const AUTH_NAME: &str = "auth";
+
+/// The name under the domain where the Dashboard is.
+pub const DASHBOARD_NAME: &str = "dashboard";
+
+/// Names that are the platform's own and can never be an Application's:
+/// its three addresses, and three kept for what may come.
+pub const RESERVED_NAMES: [&str; 6] = [API_NAME, AUTH_NAME, DASHBOARD_NAME, "git", "admin", "www"];
 
 /// `https` or `http`, as `--public-scheme` says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]

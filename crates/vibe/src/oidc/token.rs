@@ -16,7 +16,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ring::signature::{self, RsaPublicKeyComponents, UnparsedPublicKey};
 use serde_json::{Map, Value};
 
-use super::secret::{Secret, same};
+use crate::credentials::secret::{Secret, same};
 
 /// The clock difference allowed on `exp`, `nbf` and `iat`, in seconds.
 pub const CLOCK_SKEW: i64 = 30;

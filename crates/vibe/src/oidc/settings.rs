@@ -5,7 +5,7 @@ use std::net::IpAddr;
 
 use url::{Host, Url};
 
-use super::secret::ClientSecret;
+use crate::credentials::secret::ClientSecret;
 
 /// The scopes asked for when the connection names none.
 pub const DEFAULT_SCOPES: &str = "openid profile email offline_access";

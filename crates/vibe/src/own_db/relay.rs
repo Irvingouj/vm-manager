@@ -580,8 +580,7 @@ impl Courier {
     /// One batch in one transaction of the platform database, with no
     /// savepoint: its rows share one `xmin`.
     async fn write_batch(&self, application: &str, rows: &str) -> Result<(), DbError> {
-        let ms = STEP_TIMEOUT.as_millis();
-        let settings = format!("SET LOCAL statement_timeout = {ms}; SET LOCAL lock_timeout = {ms}");
+        let settings = crate::platform_db::statement_timeout(STEP_TIMEOUT);
         self.platform
             .pool()
             .run(async |client: &mut Client| {

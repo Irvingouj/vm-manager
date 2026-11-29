@@ -5,7 +5,7 @@
 //!
 //! **What is stored.** Only the SHA-256 of a cookie value or a code: what
 //! is here signs nobody in. A session's refresh token is sealed
-//! (crate::oidc::seal). Every time is the platform database's clock
+//! (crate::credentials::seal). Every time is the platform database's clock
 //! (`now()`), so a session ends at its time whatever the program holds.
 //!
 //! **What bounds the tables.** A User holds at most [`MAX_SESSIONS`]
@@ -69,12 +69,12 @@ use tokio_postgres::{Client, Row};
 
 use super::connection::Live;
 use super::provider::Problem;
-use super::seal::Sealer;
-use super::secret::Secret;
 use super::token::Claims;
+use crate::credentials::seal::Sealer;
+use crate::credentials::secret::Secret;
+use crate::log;
 use crate::platform_db::{DbError, PlatformDatabase, rfc3339};
 use crate::user::User;
-use crate::{log, server};
 
 /// The most sessions a User holds.
 pub const MAX_SESSIONS: i64 = 20;
@@ -95,12 +95,13 @@ pub const RENEWAL_WAIT: Duration = Duration::from_secs(11);
 /// The most sessions being renewed at once.
 ///
 /// A quarter of the connections `vibe serve` serves at once
-/// ([`server::CONNECTIONS`], from which it is derived). Each request
+/// (crate::server::CONNECTIONS, which is checked against it where it is
+/// defined: changing one without the other does not compile). Each request
 /// waiting for a renewal holds its connection for up to [`RENEWAL_WAIT`];
 /// with a provider that does not answer, as many waiting requests as
 /// connections would leave none for anyone else, the signed-out included.
 /// A quarter leaves three quarters answered at once meanwhile.
-pub const MAX_RENEWALS: usize = server::CONNECTIONS / 4;
+pub const MAX_RENEWALS: usize = 256;
 
 /// A session found by a cookie.
 pub struct Found {

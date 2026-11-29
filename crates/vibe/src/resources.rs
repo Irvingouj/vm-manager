@@ -91,9 +91,26 @@ use crate::credentials::Vault;
 use crate::executor::{self, Level, Levels, Password, Source, Target};
 use crate::log;
 use crate::platform_db::{DbError, PlatformDatabase, rfc3339};
-use crate::registry::ResourceKind;
 use crate::storage::directory::HeldPath;
 use crate::storage::{Directory, Files, Location};
+
+/// The kinds of Resource there are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ResourceKind {
+    Postgres,
+    Storage,
+}
+
+impl ResourceKind {
+    /// Its name, as the manifest, the API and refusals write it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Postgres => "postgres",
+            Self::Storage => "storage",
+        }
+    }
+}
 
 /// The name of an Access level, as the API and the Operation log write it.
 pub fn level_name(level: AccessLevel) -> &'static str {
@@ -306,7 +323,7 @@ struct HeldPools {
 /// The stored form of a [`Connection`] (and of a Storage Resource's
 /// location): the one place that writes and reads it.
 ///
-/// A connection is the sealed form of crate::oidc::seal (`1 || nonce ||
+/// A connection is the sealed form of crate::credentials::seal (`1 || nonce ||
 /// ciphertext || tag`), sealed under the key of its use with the Resource's
 /// id and name as the associated data (crate::credentials). The form of
 /// before this ticket is the connection as JSON, which begins with `{`; it
@@ -1536,7 +1553,7 @@ impl Resources {
             _ => {
                 let stored: Vec<u8> = get(row, 5)?;
                 let reach = match &self.vault {
-                    Some(vault) if !crate::oidc::seal::is_sealed(&stored) => {
+                    Some(vault) if !crate::credentials::seal::is_sealed(&stored) => {
                         // The clear form of before, which the sealing at start
                         // did not reach in time: not served until a later
                         // start seals it (blackbox/CONTRACT.md, "Resources
@@ -2766,7 +2783,7 @@ impl Resources {
         let Some(vault) = &self.vault else {
             return Some(ReachRead::Database(unserved("no-secret-key")?));
         };
-        if !crate::oidc::seal::is_sealed(&row.connection) {
+        if !crate::credentials::seal::is_sealed(&row.connection) {
             return Some(ReachRead::Database(unserved("not-sealed")?));
         }
         match sealed::open(&row.connection, vault, resource.id, &resource.name) {
@@ -2963,7 +2980,7 @@ mod tests {
             )),
         );
         assert_eq!(format!("{connection:?}"), "Connection(<hidden>)");
-        let key = crate::oidc::key::InstallationKey::random().unwrap();
+        let key = crate::credentials::key::InstallationKey::random().unwrap();
         let vault = Vault::new(&key).unwrap();
         let stored = sealed::seal(&connection, &vault, 7, "devops").unwrap();
         let opened = sealed::open(&stored, &vault, 7, "devops").unwrap();

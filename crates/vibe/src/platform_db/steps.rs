@@ -354,7 +354,7 @@ pub const STEPS: &[Step] = &[
         );
         -- A platform session, kept only as the SHA-256 of its cookie's
         -- value; its Groups as last read; its refresh token sealed
-        -- (crate::oidc::seal), null when the sign-in brought none. At most
+        -- (crate::credentials::seal), null when the sign-in brought none. At most
         -- 20 a User (crate::oidc::sessions).
         CREATE TABLE sessions (
             id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,

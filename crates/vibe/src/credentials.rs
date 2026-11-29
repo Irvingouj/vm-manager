@@ -5,7 +5,7 @@
 //! database.
 //!
 //! [`Vault`] holds the two keys of the installation's key, one for each use
-//! (crate::oidc::seal): [`Use::ResourceConnection`] and
+//! (crate::credentials::seal): [`Use::ResourceConnection`] and
 //! [`Use::OwnDatabasePassword`]. Nothing here has a `Debug` or a `Display`:
 //! a connection, a password and the key are values that do not print.
 //!
@@ -17,7 +17,7 @@
 //! whose id or name was changed, does not open.
 //!
 //! **Two forms, told apart without a key.** The stored form of a Resource's
-//! connection is [`crate::oidc::seal::FORM`] first (a `bytea`); the form of
+//! connection is [`seal::FORM`] first (a `bytea`); the form of
 //! before this ticket is the connection's JSON, beginning with `{`. An own
 //! database's password is stored in its `text` column as
 //! [`OWN_FORM_PREFIX`] followed by the sealed bytes in base64; the form of
@@ -50,10 +50,14 @@ use tokio_postgres::Client;
 use tokio_postgres::error::SqlState;
 
 use crate::log;
-use crate::oidc::key::InstallationKey;
-use crate::oidc::seal::{self, Sealer, Use};
-use crate::oidc::secret::digest;
 use crate::platform_db::{DbError, PlatformDatabase};
+use key::InstallationKey;
+use seal::{Sealer, Use};
+use secret::digest;
+
+pub mod key;
+pub mod seal;
+pub mod secret;
 
 /// The longest sealing a platform database from before may take: before
 /// `listening`, for 1,000 Resources and 1,000 own databases, finding the
