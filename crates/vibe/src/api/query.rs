@@ -186,7 +186,8 @@ pub(crate) const LOG_FILTERS: [&str; 8] = [
 ];
 
 /// What is wrong with the filters of a reading of the Operation log.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{}", self.message())]
 pub(crate) enum LogProblem {
     /// A parameter given twice, or whose value is not percent-encoded.
     Repeated(&'static str),

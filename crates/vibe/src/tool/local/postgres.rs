@@ -253,23 +253,14 @@ pub(super) async fn programs(
 const MAJOR: u32 = crate::platform_db::POSTGRES_MAJOR;
 
 /// Why a folder's programs are not taken.
+#[derive(Debug, thiserror::Error)]
 enum Unchecked {
     /// Its `postgres` is of another major version: the version it says.
+    #[error("holds Postgres {0}, and the local run needs Postgres {MAJOR}")]
     Version(String),
     /// Anything else, in words.
+    #[error("{0}")]
     Other(String),
-}
-
-impl std::fmt::Display for Unchecked {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Version(found) => write!(
-                f,
-                "holds Postgres {found}, and the local run needs Postgres {MAJOR}"
-            ),
-            Self::Other(why) => f.write_str(why),
-        }
-    }
 }
 
 /// That `programs` holds `postgres`, `initdb` and `pg_ctl`, and that
@@ -902,8 +893,11 @@ fn empty_folder(folder: &Path) -> std::io::Result<()> {
 /// Why the local state could not be had: `.vibe/local/` that cannot be used
 /// (`local-state`), or no randomness for a password or a secret (`failed`:
 /// removing `.vibe/local/` would not help).
+#[derive(Debug, thiserror::Error)]
 pub(super) enum StateFailed {
+    #[error("the local state cannot be used: {0}")]
     State(String),
+    #[error("no randomness for a secret: {0}")]
     NoRandomness(String),
 }
 
@@ -926,16 +920,14 @@ impl StateFailed {
 /// failure (`postgres-failed`); `.vibe/local/` that cannot be written
 /// (`local-state`); or something of the program's own that is not
 /// Postgres's, the command's own folder or a free port (`failed`).
+#[derive(Debug, thiserror::Error)]
 pub(super) enum StartFailed {
-    Pg(PgFailed),
+    #[error(transparent)]
+    Pg(#[from] PgFailed),
+    #[error("the local state cannot be used: {0}")]
     State(String),
+    #[error("the private Postgres could not be started: {0}")]
     Own(String),
-}
-
-impl From<PgFailed> for StartFailed {
-    fn from(failed: PgFailed) -> Self {
-        Self::Pg(failed)
-    }
 }
 
 impl StartFailed {
@@ -1203,4 +1195,22 @@ fn free_port() -> Result<u16, String> {
         .local_addr()
         .map(|a| a.port())
         .map_err(|e| format!("no port is free on {HOST} ({e})"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The texts the hand-written `Display` gave (HEAD).
+    #[test]
+    fn unchecked_prints_what_it_printed() {
+        assert_eq!(
+            Unchecked::Version("17.2".to_owned()).to_string(),
+            "holds Postgres 17.2, and the local run needs Postgres 18"
+        );
+        assert_eq!(
+            Unchecked::Other("has no initdb".to_owned()).to_string(),
+            "has no initdb"
+        );
+    }
 }

@@ -19,7 +19,6 @@ mod address;
 mod pool;
 pub mod steps;
 
-use std::fmt;
 use std::time::Duration;
 
 use tokio_postgres::error::SqlState;
@@ -123,7 +122,8 @@ pub fn seconds_text(limit: Duration) -> String {
 
 /// What went wrong talking to Postgres. Its text comes from Postgres's
 /// own message or from this program; it never holds the password.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
 pub struct DbError {
     cause: Cause,
     message: String,
@@ -192,17 +192,12 @@ impl From<tokio_postgres::Error> for DbError {
     }
 }
 
-impl fmt::Display for DbError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.message)
-    }
-}
-
 /// Why the platform database (or the parts on it) could not be opened: a
 /// message for the operator, and its cause when it is Postgres's (`None`:
 /// something else of the program's, the platform database's structure
 /// written by a newer program, the engine threads).
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
 pub struct OpenError {
     pub cause: Option<Cause>,
     pub message: String,
@@ -223,12 +218,6 @@ impl OpenError {
     /// `message`, with the cause of `error`.
     pub fn of(error: &DbError, message: String) -> Self {
         Self::new(Some(error.cause().clone()), message)
-    }
-}
-
-impl fmt::Display for OpenError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.message)
     }
 }
 
@@ -589,6 +578,28 @@ pub(crate) async fn read_only_within<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The texts the hand-written `Display`s gave (HEAD): the message.
+    #[test]
+    fn db_error_and_open_error_print_their_message() {
+        assert_eq!(DbError::closed().to_string(), "the pool is closed");
+        assert_eq!(
+            DbError::closed().context("reading").to_string(),
+            "reading: the pool is closed"
+        );
+        assert_eq!(
+            DbError::unexpected("no row").to_string(),
+            "unexpected answer from the platform database: no row"
+        );
+        assert_eq!(
+            DbError::timed_out("the read", Duration::from_secs(2)).to_string(),
+            "the read did not end within 2 s"
+        );
+        assert_eq!(
+            OpenError::new(None, "the database cannot be opened".to_owned()).to_string(),
+            "the database cannot be opened"
+        );
+    }
 
     #[test]
     fn identifiers_are_quoted() {

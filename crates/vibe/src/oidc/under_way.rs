@@ -105,11 +105,14 @@ pub struct UnderWay {
 }
 
 /// Why a `state` was not taken.
+#[derive(Debug, thiserror::Error)]
 pub enum NotTaken {
     /// It does not open in this browser: another browser's, changed, not
     /// one of the platform's.
+    #[error("it does not open in this browser")]
     Unreadable,
     /// It opened, and was begun more than 10 minutes ago.
+    #[error("it was begun more than 10 minutes ago")]
     TooOld,
 }
 

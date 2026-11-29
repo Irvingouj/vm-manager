@@ -133,7 +133,8 @@ impl Opened {
 
 /// Why a Resource's directory cannot be used: the `problem` of
 /// `storage-unavailable`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{}", self.name())]
 pub enum Problem {
     OutsideStorageRoot,
     Link,
@@ -1995,7 +1996,8 @@ fn holds_a_file(
 /// Why a directory cannot be registered (blackbox/CONTRACT.md,
 /// "Registering a Storage Resource"), in the table's order. No message
 /// holds the directory's path.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{}", self.message())]
 pub enum Refused {
     NotConfigured,
     Outside,

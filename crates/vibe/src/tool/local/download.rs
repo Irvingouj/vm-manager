@@ -230,13 +230,16 @@ fn remove_stale(folder: &Path) {
 }
 
 /// Why a download failed.
+#[derive(Debug, thiserror::Error)]
 pub(super) enum Failed {
     /// `VIBE_CA_FILE` cannot be used (crate::trust's message): found when
     /// a connection is about to be made over `https`, whether the base
     /// address is one (in any letter case: `HTTPS://` is `https` to the URI
     /// parser) or an `http` mirror redirects to one; nothing was asked.
+    #[error("VIBE_CA_FILE cannot be used: {0}")]
     CaFile(String),
     /// Anything else, in words.
+    #[error("{0}")]
     Other(String),
 }
 

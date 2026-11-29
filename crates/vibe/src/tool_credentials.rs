@@ -112,17 +112,13 @@ pub struct Made {
 }
 
 /// Why a credential could not be made.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum MakeError {
     /// The operating system gave no randomness.
+    #[error("the operating system gave no randomness")]
     Randomness,
-    Database(DbError),
-}
-
-impl From<DbError> for MakeError {
-    fn from(error: DbError) -> Self {
-        Self::Database(error)
-    }
+    #[error("the platform database could not be used")]
+    Database(#[from] DbError),
 }
 
 /// What the `Authorization` header of a request says.

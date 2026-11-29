@@ -108,17 +108,22 @@ fn read_certificates(path: &Path) -> Result<Vec<CertificateDer<'static>>, String
 }
 
 /// Why a server's certificate was not taken.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Refusal {
     /// It is not for the name asked for.
+    #[error("the certificate is not for the name asked for")]
     OtherName,
     /// Its authority is none the program trusts.
+    #[error("the certificate's authority is none the program trusts")]
     UnknownAuthority,
     /// Its time is over.
+    #[error("the certificate's time is over")]
     Expired,
     /// Its time has not begun.
+    #[error("the certificate's time has not begun")]
     NotValidYet,
     /// Anything else about the certificate.
+    #[error("the certificate was not taken")]
     Other,
 }
 

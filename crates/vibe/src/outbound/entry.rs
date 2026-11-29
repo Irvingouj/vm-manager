@@ -10,7 +10,6 @@
 //! brackets. [`Entry::at`] reads the host of a call the same way, so that a
 //! decision compares what one reading produced with what the other did.
 
-use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// The most bytes a name has.
@@ -28,7 +27,8 @@ const HTTPS_PORT: u16 = 443;
 pub const MAX_FILTER_BYTES: usize = 260;
 
 /// Why a text is not an entry (or not a host).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{}", self.words())]
 pub enum EntryProblem {
     /// Nothing was given (and an empty entry is `/v1/outbound-hosts/`).
     Empty,
@@ -72,12 +72,6 @@ impl EntryProblem {
                 "a name's last label is not a number (digits, or 0x and hexadecimal digits): a resolver may read it as an address"
             }
         }
-    }
-}
-
-impl fmt::Display for EntryProblem {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.words())
     }
 }
 
@@ -352,6 +346,41 @@ fn text_of(host: &Host, port: u16) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The texts the hand-written `Display` gave (HEAD): `words()`.
+    #[test]
+    fn entry_problem_prints_its_words() {
+        let all = [
+            (EntryProblem::Empty, "the entry is empty"),
+            (
+                EntryProblem::NotAnEntry,
+                "the entry holds a character a host does not: no scheme, path, query, user or space",
+            ),
+            (
+                EntryProblem::Port,
+                "the port is not a number from 1 to 65535",
+            ),
+            (
+                EntryProblem::Name,
+                "a name is 1 to 253 bytes of labels of 1 to 63 letters, digits and hyphens, a label not starting or ending with a hyphen",
+            ),
+            (
+                EntryProblem::Wildcard,
+                "a wildcard is `*.` before a name of at least two labels, and nothing else in the entry is a `*`",
+            ),
+            (
+                EntryProblem::Address,
+                "an address is written as 203.0.113.7, or as an IPv6 address in brackets such as [2001:db8::7], with its port after it",
+            ),
+            (
+                EntryProblem::Number,
+                "a name's last label is not a number (digits, or 0x and hexadecimal digits): a resolver may read it as an address",
+            ),
+        ];
+        for (problem, text) in all {
+            assert_eq!(problem.to_string(), text);
+        }
+    }
 
     /// Each: what is given, what is kept.
     const KEPT: [(&str, &str); 16] = [

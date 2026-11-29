@@ -210,11 +210,13 @@ impl Lookups {
 }
 
 /// Why a name was not resolved.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum NotResolved {
     /// No room among the 64 lookups, or no answer, by the time given.
+    #[error("no room among the lookups, or no answer, by the time given")]
     Time,
     /// The system's resolver found no address.
+    #[error("the system's resolver found no address")]
     Failed,
 }
 

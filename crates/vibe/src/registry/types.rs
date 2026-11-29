@@ -12,11 +12,13 @@ use crate::resources::ResourceKind;
 use crate::user::User;
 
 /// Why a name cannot be an Application's.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum NameProblem {
     /// Not a lower-case DNS label of 1 to 63 characters, or `xn--...`.
+    #[error("not a lower-case DNS label of 1 to 63 characters, and not xn--")]
     Invalid,
     /// One of [`RESERVED_NAMES`].
+    #[error("one of the platform's own names")]
     Reserved,
 }
 

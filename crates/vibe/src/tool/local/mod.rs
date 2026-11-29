@@ -746,11 +746,24 @@ fn folder_too_full(project: &Path, folder: &Path, command: &str) -> Ending {
 /// and what the program or Postgres said of it. Nothing of it holds a
 /// password or a connection string: the words are the program's own, or
 /// Postgres's message, which names roles and databases only.
+#[derive(thiserror::Error)]
+#[error("the private Postgres failed at step {step}")]
 pub(super) struct PgFailed {
     step: &'static str,
     what: String,
     cause: Cause,
     said: Option<String>,
+}
+
+/// `what` and `said` hold Postgres's and the program's own words, which
+/// can name a role: a debug print shows the step and the cause only.
+impl std::fmt::Debug for PgFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PgFailed")
+            .field("step", &self.step)
+            .field("cause", &self.cause)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PgFailed {

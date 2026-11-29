@@ -55,7 +55,8 @@ const MAX_ADDRESS_BYTES: usize = 2048;
 const MAX_REFRESH_TOKEN_BYTES: usize = 16 * 1024;
 
 /// What went wrong with the provider.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{}", self.reason())]
 pub enum Problem {
     /// It could not be reached, did not answer in time, or answered what
     /// cannot be read (larger than the bound, not JSON, an error of its

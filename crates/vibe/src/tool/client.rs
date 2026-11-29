@@ -144,17 +144,22 @@ pub struct Reply {
 }
 
 /// Why there is no answer.
+#[derive(Debug, thiserror::Error)]
 pub enum Failure {
     /// Nothing could be asked, or nothing came back in time: why, in a few
     /// words.
+    #[error("it could not be reached: {0}")]
     Unreachable(String),
     /// Something answered, but not in HTTP the tool understands.
+    #[error("{0}")]
     Unexpected(String),
     /// The TLS handshake failed, on the certificate or otherwise: what it
     /// was, in words. Nothing of the request was sent.
+    #[error("{0}")]
     Certificate(String),
     /// `VIBE_CA_FILE` cannot be used: crate::trust's message. Nothing was
     /// sent.
+    #[error("VIBE_CA_FILE cannot be used: {0}")]
     CaFile(String),
 }
 

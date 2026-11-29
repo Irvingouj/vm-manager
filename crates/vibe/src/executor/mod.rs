@@ -295,14 +295,17 @@ impl Limit {
 }
 
 /// Why a statement gave no rows.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum Failure {
     /// Postgres refused or failed it: its SQLSTATE and primary message.
+    #[error("the database refused the statement ({code})")]
     Database { code: String, message: String },
     /// A limit ended it.
+    #[error("a limit ended it ({})", .0.name())]
     Limit(Limit),
     /// The database could not be reached, refused the login, or the
     /// connection failed. Nothing about the connection is said.
+    #[error("the database could not be reached")]
     Unavailable,
 }
 
@@ -896,7 +899,8 @@ const CATALOG_PATH: &str = "SET LOCAL search_path = pg_catalog, pg_temp";
 
 /// Why a check of a Resource's login could not use it (blackbox/CONTRACT.md,
 /// "Resources and Grants in full: Registering a database, checked").
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{}", self.why())]
 pub enum ProbeFailure {
     /// The name does not resolve, nothing answers, the connection is refused
     /// or cut, or the server answered in another way.

@@ -348,9 +348,21 @@ fn database_of(resource: &str) -> String {
 
 /// Why a statement of the superuser's or the owner's did not run: its
 /// cause, and the database's own message when it gave one.
+#[derive(thiserror::Error)]
+#[error("{}", self.words())]
 struct Refused {
     cause: Cause,
     said: Option<String>,
+}
+
+/// `said` is the database's own message, which can name a role: a debug
+/// print shows the cause only.
+impl std::fmt::Debug for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Refused")
+            .field("cause", &self.cause)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Refused {
@@ -400,15 +412,12 @@ async fn run(client: &Client, statement: &str) -> Result<(), Refused> {
 
 /// Why a stand-in could not be made: the private Postgres's failure, or no
 /// randomness for a password.
+#[derive(Debug, thiserror::Error)]
 enum Stop {
-    Pg(PgFailed),
+    #[error(transparent)]
+    Pg(#[from] PgFailed),
+    #[error("no randomness for a password: {0}")]
     NoRandomness(String),
-}
-
-impl From<PgFailed> for Stop {
-    fn from(failed: PgFailed) -> Self {
-        Self::Pg(failed)
-    }
 }
 
 impl Stop {

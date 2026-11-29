@@ -962,11 +962,13 @@ impl OwnDatabases {
 }
 
 /// Why [`OwnDatabases::to_the_end`] answered nothing of the work's.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, thiserror::Error)]
 pub enum NotToTheEnd {
     /// [`PREPARING`] are already being sent: nothing of it was begun.
+    #[error("the most preparations are already being sent")]
     Busy,
     /// Begun, but no answer came: a fixed description.
+    #[error("{0}")]
     Failed(&'static str),
 }
 

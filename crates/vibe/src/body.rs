@@ -10,10 +10,13 @@ use hyper::body::Body;
 pub const MAX_FORM_BYTES: usize = 4096;
 
 /// Why a bounded body could not be read.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum ReadFailure {
+    #[error("the body is larger than the bound")]
     TooLarge,
+    #[error("the body was not read within its time")]
     TimedOut,
+    #[error("the body could not be read")]
     Unreadable,
 }
 

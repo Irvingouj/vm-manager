@@ -12,8 +12,6 @@
 //! Adding a table later is adding a step at the end of [`STEPS`]. A step
 //! once released is never changed.
 
-use std::fmt;
-
 use tokio_postgres::Client;
 
 use super::{DbError, Pool};
@@ -608,34 +606,15 @@ pub const STEPS: &[Step] = &[
 const LOCK: i64 = 0x766d_5f73_7465_7073;
 
 /// Why the structure could not be brought up to date.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum StepsError {
     /// The database records a step this program does not know.
-    Newer {
-        database: i32,
-        program: i32,
-    },
-    Database(DbError),
-}
-
-impl fmt::Display for StepsError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Newer { database, program } => write!(
-                f,
-                "it was written by a newer program (its structure is at step {database}; this program knows steps up to {program}): run that newer program, or this one against another platform database"
-            ),
-            Self::Database(error) => {
-                write!(f, "its structure could not be brought up to date: {error}")
-            }
-        }
-    }
-}
-
-impl From<DbError> for StepsError {
-    fn from(error: DbError) -> Self {
-        Self::Database(error)
-    }
+    #[error(
+        "it was written by a newer program (its structure is at step {database}; this program knows steps up to {program}): run that newer program, or this one against another platform database"
+    )]
+    Newer { database: i32, program: i32 },
+    #[error("its structure could not be brought up to date: {0}")]
+    Database(#[from] DbError),
 }
 
 /// Applies the steps of `steps` the database has not had, each in its own
@@ -712,6 +691,23 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
+
+    /// The texts the hand-written `Display` gave (HEAD).
+    #[test]
+    fn steps_error_prints_what_it_printed() {
+        assert_eq!(
+            StepsError::Newer {
+                database: 9,
+                program: 7
+            }
+            .to_string(),
+            "it was written by a newer program (its structure is at step 9; this program knows steps up to 7): run that newer program, or this one against another platform database"
+        );
+        assert_eq!(
+            StepsError::from(DbError::closed()).to_string(),
+            "its structure could not be brought up to date: the pool is closed"
+        );
+    }
     use crate::platform_db::{PlatformDatabase, testing};
 
     #[test]

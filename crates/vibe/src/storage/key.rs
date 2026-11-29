@@ -36,7 +36,8 @@ fn is_reserved(segment: &str) -> bool {
 
 /// A rule of "Keys", in the table's order: when several are broken, the
 /// first is named.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{}", self.message())]
 pub enum Rule {
     Empty,
     TooLong,

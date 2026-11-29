@@ -36,7 +36,8 @@ pub const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 pub const MAX_BODY_BYTES: usize = 1024 * 1024;
 
 /// Why a call brought no answer that can be read.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{}", self.as_str())]
 pub enum Failure {
     /// It could not be connected to, or the connection failed.
     Unreachable,
