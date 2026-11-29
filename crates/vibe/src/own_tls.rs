@@ -316,8 +316,8 @@ fn check(files: &Files, domain: &str, read: &Contents) -> Result<Loaded, String>
         .unwrap_or(0);
     let record = json!({
         "names": names,
-        "not_before": rfc3339(not_before),
-        "not_after": rfc3339(not_after),
+        "not_before": crate::calendar::rfc3339(not_before),
+        "not_after": crate::calendar::rfc3339(not_after),
         "fingerprint_sha256": fingerprint,
         "valid_now": not_before <= now && now <= not_after,
     });
@@ -622,28 +622,6 @@ fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
-/// Seconds since the Unix epoch as RFC 3339 in UTC (`2026-11-19T10:00:00Z`).
-pub(crate) fn rfc3339(seconds: i64) -> String {
-    let days = seconds.div_euclid(86_400);
-    let of_day = seconds.rem_euclid(86_400);
-    // Howard Hinnant's civil_from_days.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
-        of_day / 3600,
-        of_day % 3600 / 60,
-        of_day % 60
-    )
-}
-
 /// The pair new connections are given. The lock is taken only to clone or
 /// to replace the `Arc`, never across an await.
 pub struct InUse {
@@ -774,18 +752,5 @@ pub async fn watch(files: Files, domain: Arc<str>, in_use: Arc<InUse>, first: [u
                 log::record("tls-certificate-refused", json!({ "reason": reason }));
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::rfc3339;
-
-    #[test]
-    fn rfc3339_of_known_instants() {
-        assert_eq!(rfc3339(0), "1970-01-01T00:00:00Z");
-        assert_eq!(rfc3339(951_782_400), "2000-02-29T00:00:00Z");
-        assert_eq!(rfc3339(1_795_000_000), "2026-11-18T11:06:40Z");
-        assert_eq!(rfc3339(-1), "1969-12-31T23:59:59Z");
     }
 }

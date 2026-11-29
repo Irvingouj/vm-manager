@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use super::admin::MAX_ADMIN_PAGE;
 use super::forms::MAX_ENTRY_BYTES;
 use crate::app_logs::{self};
+use crate::calendar::rfc3339_micros;
 use crate::oplog::{self};
 use crate::registry::{NameProblem, check_name};
 use crate::resources::{self, is_resource_name};
@@ -155,90 +156,6 @@ pub(crate) fn plain_number(text: &str) -> Option<i64> {
         && text.len() <= 18
         && text.bytes().all(|b| b.is_ascii_digit());
     canonical.then(|| text.parse().ok()).flatten()
-}
-
-/// Whether `text` is RFC 3339 with a date, a time, up to six digits of a
-/// second's fraction, and an offset (`Z` or `±hh:mm`), each part in its
-/// range; answers it as microseconds since 1970 (for comparing `since` with
-/// `until`).
-pub(crate) fn rfc3339_micros(text: &str) -> Option<i64> {
-    fn digits(text: &str) -> Option<i64> {
-        (!text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()))
-            .then(|| text.parse().ok())
-            .flatten()
-    }
-    let date = text.get(..10)?;
-    let rest = text.get(10..)?;
-    let (year, month, day) = (
-        digits(date.get(..4)?)?,
-        digits(date.get(5..7)?)?,
-        digits(date.get(8..10)?)?,
-    );
-    if date.get(4..5)? != "-" || date.get(7..8)? != "-" {
-        return None;
-    }
-    let rest = rest.strip_prefix(['T', 't'])?;
-    let (hour, minute, second) = (
-        digits(rest.get(..2)?)?,
-        digits(rest.get(3..5)?)?,
-        digits(rest.get(6..8)?)?,
-    );
-    if rest.get(2..3)? != ":" || rest.get(5..6)? != ":" {
-        return None;
-    }
-    let mut rest = rest.get(8..)?;
-    let mut micros = 0;
-    if let Some(fraction) = rest.strip_prefix('.') {
-        let length = fraction.bytes().take_while(u8::is_ascii_digit).count();
-        if length == 0 || length > 6 {
-            return None;
-        }
-        let padded = format!("{:0<6}", fraction.get(..length)?);
-        micros = digits(&padded)?;
-        rest = fraction.get(length..)?;
-    }
-    let offset = match rest {
-        "Z" | "z" => 0,
-        _ => {
-            let sign = match rest.get(..1)? {
-                "+" => 1,
-                "-" => -1,
-                _ => return None,
-            };
-            if rest.len() != 6 || rest.get(3..4)? != ":" {
-                return None;
-            }
-            let (h, m) = (digits(rest.get(1..3)?)?, digits(rest.get(4..6)?)?);
-            if h > 23 || m > 59 {
-                return None;
-            }
-            sign * (h * 60 + m)
-        }
-    };
-    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
-    let days_in_month = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if leap => 29,
-        2 => 28,
-        _ => return None,
-    };
-    if year < 1 || day < 1 || day > days_in_month || hour > 23 || minute > 59 || second > 59 {
-        return None;
-    }
-    // Days since 1970-01-01 (the civil-from-days inverse).
-    let (y, m) = if month <= 2 {
-        (year - 1, month + 9)
-    } else {
-        (year, month - 3)
-    };
-    let era = y.div_euclid(400);
-    let year_of_era = y - era * 400;
-    let day_of_year = (153 * m + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    let days = era * 146_097 + day_of_era - 719_468;
-    let seconds = days * 86_400 + hour * 3600 + minute * 60 + second - offset * 60;
-    Some(seconds * 1_000_000 + micros)
 }
 
 /// The filters of `GET /v1/operation-log`, read and checked.

@@ -60,7 +60,7 @@ pub(crate) use admin::{
 };
 pub(crate) use applications::ListChanged;
 pub(crate) use forms::{MAX_ENTRY_BYTES, read_version};
-pub(crate) use query::{LOG_FILTERS, LogProblem, LogQuery, query_parameters, rfc3339_micros};
+pub(crate) use query::{LOG_FILTERS, LogProblem, LogQuery, query_parameters};
 use route::Route;
 
 /// Who a request is from.

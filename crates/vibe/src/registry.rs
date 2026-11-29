@@ -2160,18 +2160,8 @@ impl Registry {
         limit: i64,
         limit_time: std::time::Duration,
     ) -> Result<Vec<AdminApplication>, DbError> {
-        let timeout = crate::platform_db::statement_timeout(limit_time);
         let read = self.database.pool().run(async |client: &mut Client| {
-            let transaction = client
-                .build_transaction()
-                .read_only(true)
-                .start()
-                .await
-                .map_err(DbError::from)?;
-            transaction
-                .batch_execute(&timeout)
-                .await
-                .map_err(DbError::from)?;
+            let transaction = crate::platform_db::read_only_within(client, limit_time).await?;
             let rows = transaction
                 .query(
                     concat!(

@@ -49,3 +49,14 @@ Written by a delegated model from a brief; read by an independent read-only revi
 - `api.rs` (5346 lines) is `api/{mod,route,forms,query,applications,resources,admin,credentials,outbound}.rs`, by moves only (a delegated model, in a worktree of its own, merged). Items a sibling needs are `pub(super)`; the paths other modules use are unchanged.
 - **Checked** by the driving session with a script (`~/vm-work/entropy/verify-move.py`: the old file's code lines against the new files', without `use`, `mod` and visibility): the only differences are seven signatures rustfmt broke over several lines and one path (`crate::resources::MAX_GRANTS`).
 - **Run** on the merged tree: fmt, clippy, unit tests (138 passed, `~/vm-work/v/e4-unit.log`), `structure_modules` (3), `api_applications` (15), `api_resources` (14), `api_structure` (14), `admin_operation_log` (9), `logs_api` (25), `outbound_tool` (11), `admin_oidc` (3): `~/vm-work/v/summary-e4.txt`.
+
+## Round 5: dates, the 503's header, a bounded reading, the template's list
+
+Written by a delegated model from a brief; the diff read whole by the driving session (the old bodies against the new).
+
+- **`calendar`**, a new leaf module: the civil-from-days arithmetic was in `own_tls.rs` and `dashboard/admin.rs`, its inverse inside the API's parser of a time; `rfc3339` and `rfc3339_micros` live there now, and the gateway no longer asks TLS for a date nor the tool the API.
+- **`theme::retry_after`**: the five places that set `Retry-After` call it. No whole 503 was merged: no two are the same response.
+- **`platform_db::read_only_within`**: a read-only transaction with its time bound, written out in `registry.rs` and `oplog.rs`.
+- **`resources::level_of`** reads the access of a transaction begun (it was an inline match in the gateway). `registry::Access` is left: serde reads it and its refusal's words reach the API's answer.
+- **Held**: two unit tests in `tool/template.rs` compare the folder `crates/vibe/template/` with the list `vibe new` writes, both ways.
+- **Run**: fmt, clippy, unit tests (142 passed, `~/vm-work/v/e5-unit.log`), `structure_modules` (3); black-box `dashboard_admin_operation_log` (13), `admin_operation_log` (9), `admin_applications` (7), `own_tls_start` (41), `own_tls_reload` (7), `storage_raw` (17), `tx_raw_refusals` (4), `tx_raw_basics` (11), `lost_answer` (4), `dashboard_pages` (8), `oidc_renewal`: `~/vm-work/v/summary-e5.txt`.

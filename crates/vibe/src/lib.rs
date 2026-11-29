@@ -77,6 +77,7 @@ pub mod api;
 pub mod app_logs;
 pub mod body;
 pub mod boundary;
+pub mod calendar;
 pub mod check;
 pub mod cookies;
 pub mod credentials;

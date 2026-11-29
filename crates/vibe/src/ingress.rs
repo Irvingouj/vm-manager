@@ -52,8 +52,7 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::Body;
 use hyper::header::{
-    CONTENT_LENGTH, CONTENT_TYPE, HOST, HeaderName, HeaderValue, RETRY_AFTER, SET_COOKIE,
-    TRANSFER_ENCODING,
+    CONTENT_LENGTH, CONTENT_TYPE, HOST, HeaderName, HeaderValue, SET_COOKIE, TRANSFER_ENCODING,
 };
 use hyper::{HeaderMap, Method, Request, Response, StatusCode};
 use openworkers_core::{HttpMethod, HttpRequest, RequestBody};
@@ -834,10 +833,7 @@ fn application_unknown() -> Response<Full<Bytes>> {
         StatusCode::SERVICE_UNAVAILABLE,
         "Unavailable: this Application cannot be served just now. Try again shortly.\n",
     );
-    response.headers_mut().insert(
-        RETRY_AFTER,
-        HeaderValue::from_static(crate::theme::RETRY_AFTER_SECONDS),
-    );
+    crate::theme::retry_after(response.headers_mut());
     response
 }
 
@@ -876,10 +872,7 @@ fn unavailable() -> Response<Full<Bytes>> {
         StatusCode::SERVICE_UNAVAILABLE,
         "Unavailable: the sign-in cannot be checked just now. Try again shortly.\n",
     );
-    response.headers_mut().insert(
-        RETRY_AFTER,
-        HeaderValue::from_static(crate::theme::RETRY_AFTER_SECONDS),
-    );
+    crate::theme::retry_after(response.headers_mut());
     response
 }
 
@@ -893,10 +886,7 @@ fn api_response(answer: Answer) -> Response<Full<Bytes>> {
             .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     }
     if answer.status == StatusCode::SERVICE_UNAVAILABLE {
-        response.headers_mut().insert(
-            RETRY_AFTER,
-            HeaderValue::from_static(crate::theme::RETRY_AFTER_SECONDS),
-        );
+        crate::theme::retry_after(response.headers_mut());
     }
     response
 }

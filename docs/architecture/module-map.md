@@ -16,6 +16,7 @@ The package `vibe` (`crates/vibe`) is one crate: the platform program (`vibe ser
 <!-- module-order:begin -->
 - `log`: the program's log, one JSON record per line.
 - `hex`: bytes as lower-case hex, the one encoder.
+- `calendar`: dates: seconds to a civil date and back, RFC 3339 written and read.
 - `body`: reading a bounded request body within a time bound.
 - `percent`: percent-encoding and strict percent-decoding of UTF-8 text.
 - `user`: a User, as the platform knows one.
@@ -90,6 +91,7 @@ The first three are three mechanisms on purpose (`task-pool.md`, "Looked at and 
 | Thing | Home |
 |---|---|
 | Lower-case hex | `hex` |
+| Calendar arithmetic (civil date of seconds, RFC 3339 written and read) | `calendar::{civil, rfc3339, rfc3339_micros}` |
 | Reading a bounded body within the caller's timeout | `body::read` |
 | The largest form body the Dashboard and tool sign-in read | `body::MAX_FORM_BYTES` |
 | Text of 1 to N bytes with no control characters | `resources::fits_text` |
@@ -104,6 +106,7 @@ The first three are three mechanisms on purpose (`task-pool.md`, "Looked at and 
 | An API answer and the error body's shape | `answer::Answer` |
 | The installation's key, sealing, secrets that do not print | `credentials::{key, seal, secret}` |
 | `SET LOCAL` of a statement and lock timeout | `platform_db::statement_timeout` |
+| A read-only transaction with a statement and lock timeout | `platform_db::read_only_within` |
 | Quoting an SQL identifier | `platform_db::quote_identifier` |
 | Quoting an SQL string literal | `platform_db::quote_literal` |
 | Reading a typed column from a platform-database row | `platform_db::column` |
@@ -114,4 +117,4 @@ The first three are three mechanisms on purpose (`task-pool.md`, "Looked at and 
 | Taking a connection to the platform database, with its three timeouts | `platform_db::Pool::run` |
 | The tool's transport to the installation | `tool::client` |
 | Running a child process with a time limit | `tool::child` |
-| The pages' stylesheet and shell, HTML escaping, shared own-response headers and policy, `Retry-After` duration | `theme` |
+| The pages' stylesheet and shell, HTML escaping, shared own-response headers and policy, `Retry-After` of a 503 (`theme::retry_after`) | `theme` |

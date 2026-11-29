@@ -571,6 +571,27 @@ pub(crate) fn statement_timeout(limit: Duration) -> String {
     format!("SET LOCAL statement_timeout = {ms}; SET LOCAL lock_timeout = {ms}")
 }
 
+/// A read-only transaction on `client` whose statements and lock waits
+/// Postgres ends after `limit` (`statement_timeout`): the one way the
+/// platform database is read within a bound set by the caller. The caller
+/// reads, then commits.
+pub(crate) async fn read_only_within<'a>(
+    client: &'a mut Client,
+    limit: Duration,
+) -> Result<tokio_postgres::Transaction<'a>, DbError> {
+    let transaction = client
+        .build_transaction()
+        .read_only(true)
+        .start()
+        .await
+        .map_err(DbError::from)?;
+    transaction
+        .batch_execute(&statement_timeout(limit))
+        .await
+        .map_err(DbError::from)?;
+    Ok(transaction)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

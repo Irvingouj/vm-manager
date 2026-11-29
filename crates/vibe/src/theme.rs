@@ -19,14 +19,15 @@
 
 use hyper::HeaderMap;
 use hyper::header::{
-    CACHE_CONTROL, CONTENT_SECURITY_POLICY, HeaderValue, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
+    CACHE_CONTROL, CONTENT_SECURITY_POLICY, HeaderValue, REFERRER_POLICY, RETRY_AFTER,
+    X_CONTENT_TYPE_OPTIONS,
 };
 
 /// The policy every answer of the platform's own carries.
 pub const OWN_POLICY: &str = "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
 /// How long a `503` asks to wait, in seconds.
-pub const RETRY_AFTER_SECONDS: &str = "10";
+const RETRY_AFTER_SECONDS: &str = "10";
 
 /// `text` escaped as HTML, for text and for an attribute's value in double
 /// quotes alike.
@@ -54,6 +55,12 @@ pub fn own_headers(headers: &mut HeaderMap) {
         CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(OWN_POLICY),
     );
+}
+
+/// A `503` asks to try again: the one `retry-after` of the program's own
+/// answers.
+pub fn retry_after(headers: &mut HeaderMap) {
+    headers.insert(RETRY_AFTER, HeaderValue::from_static(RETRY_AFTER_SECONDS));
 }
 
 /// The stylesheet: the tokens of THEME.md for light and for dark, the type

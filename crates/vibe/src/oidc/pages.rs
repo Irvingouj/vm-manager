@@ -40,10 +40,7 @@ fn own(status: StatusCode, content_type: &'static str, body: Bytes) -> Response<
     headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
     theme::own_headers(headers);
     if status == StatusCode::SERVICE_UNAVAILABLE {
-        headers.insert(
-            RETRY_AFTER,
-            HeaderValue::from_static(theme::RETRY_AFTER_SECONDS),
-        );
+        theme::retry_after(headers);
     }
     response
 }

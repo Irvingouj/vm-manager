@@ -18,10 +18,10 @@ Another effort (#100, "Each Application's code runs in a process of its own") is
 | P3 | One percent-encoder of a path segment: `resources::encode_segment`, `tool/outbound.rs::path_segment`, `tool/logs.rs::encoded`, `tool/local/page.rs::percent_encode(_, false)` are the same [A]; `oidc/mod.rs::path_only` and the `form_urlencoded` sites differ on purpose and stay | done |
 | P4 | One strict percent-decoder: `api.rs::percent_decoded` and `tool/local/page.rs::percent_decode`; `platform_db/address.rs::decode` to be compared [A]. The `+` rule stays per call site | done: one strict decoder (`percent::decode`: two hex digits, nothing else). The two copies were not the same: the local run's pages took `%+f` for a byte (`from_str_radix` reads a sign) and the API refused it; the API's reading is kept for both, so the local run's pages now refuse such an escape. `platform_db/address.rs::decode` stays: its errors are its own |
 | P5 | HTML `escape` twice (`oidc/pages.rs`, `tool/local/page.rs`), and `own_headers`, `RETRY_AFTER_SECONDS` live in `oidc::pages` though the Dashboard and ingress use them: move to `theme` [A] | done |
-| P6 | The platform's own response built in five places (Retry-After on 503 written five times) [A] | open |
+| P6 | The platform's own response built in five places (Retry-After on 503 written five times) [A] | done: `theme::retry_after` sets the one `retry-after` of the five places; the 503 bodies differ by site and stay |
 | P7 | Reading a bounded body under a timeout: four copies (`api.rs`, `dashboard/mod.rs`, `dashboard/admin.rs::read_form_body`, `oidc/tool.rs`) [A]; one reader, each site keeps its wording | done |
 | P8 | "1 to N bytes, no control character" written across API, Resources, OIDC and tool validation, including inline copies; `MAX_FORM_BYTES` twice | done |
-| P9 | The civil-date arithmetic three times (`api.rs::rfc3339_micros`, `own_tls.rs::rfc3339`, `dashboard/admin.rs::datetime_local`); the tool imports a date function from `api` [A] | open |
+| P9 | The civil-date arithmetic three times (`api.rs::rfc3339_micros`, `own_tls.rs::rfc3339`, `dashboard/admin.rs::datetime_local`); the tool imports a date function from `api` [A] | done: `calendar` (`civil`, `rfc3339`, `rfc3339_micros`); the Dashboard keeps only its `datetime-local` format |
 | P10 | Dead code: `Resources::is_registered`, `Resources::structure_pool` [A] | done; `grep -rw` over `crates/` found only their definitions |
 | P11 | `api.rs` (5444 lines) split by endpoint family into `api/{route,forms,query,applications,resources,admin,credentials,outbound}.rs`, moves only [A] | done: every body parser in `forms.rs`, every query parser in `query.rs`, a file a family of handlers; `mod.rs` keeps the dispatch, what the families share, and the tests |
 | P12 | `platform.rs` reads `storage_cursor_key` with SQL of its own: belongs beside `storage::cursor::Sealer` [A] | done |
@@ -32,8 +32,8 @@ Another effort (#100, "Each Application's code runs in a process of its own") is
 | P18 | "Say at most once a minute": `MENTION_EVERY` defined three times (`shares.rs`, `resources.rs`, `own_db.rs`) and the check written twice [A] | done |
 | P19 | The abort-on-drop task owner written six times (`usage.rs`, `app_logs.rs`, `own_db/relay.rs`, `platform_db/pool.rs`, `outbound/mod.rs`, `engine/host.rs`, `runner/host.rs`) beside `OwnedTask`; goes with P13 [A] | done outside `engine/` and `runner/` (`usage.rs`, `app_logs.rs`, `own_db/relay.rs`, `platform_db/pool.rs`, `outbound/mod.rs`); `engine/host.rs` and `runner/host.rs` open |
 | P20 | `.map_err(DbError::from)?` 358 times where `?` converts already [A]; wide and cosmetic, last | open |
-| P21 | The bounded read-only transaction prelude twice (`registry.rs`, `oplog.rs`); `own_db/relay.rs` spells `statement_timeout` out inline [A] | open |
-| P22 | Access level names: `resources::{level_name, level_of}`, `registry::Access`, an inline parse in `gateway/mod.rs` [A] | open |
+| P21 | The bounded read-only transaction prelude twice (`registry.rs`, `oplog.rs`); `own_db/relay.rs` spells `statement_timeout` out inline [A] | done: `platform_db::read_only_within` (registry, oplog); `own_db/relay.rs` sends connection options, not `SET LOCAL`, and stays |
+| P22 | Access level names: `resources::{level_name, level_of}`, `registry::Access`, an inline parse in `gateway/mod.rs` [A] | done in part: `gateway` `tx.begin` parses with `resources::level_of`; `registry::Access` stays (serde text is an API message), `resources::check::Which` and `tool/pull.rs` stay |
 | P23 | Dead: `storage/cursor.rs::KEY_LEN` [A] (with P10) | done; `grep -rw` over `crates/` found only its definition |
 | P24 | Constants twice: `CONNECT_TIMEOUT` (`own_db.rs`, `own_db/relay.rs`), `MAX_PRESENTED` (`tool_credentials.rs`, `oidc/tool.rs`) [A] | done |
 | T1 | The tool's signed request: after 12 `client::send` sites the same ladder (failed, 401, "its answer is not JSON" 16 times, other status); one `call` in `tool/mod.rs`, each caller keeps its refusal mapper [A] | done: `tool::call`; left on purpose: `browser.rs`, the sign-in, `setup-credential-refused`, deploy's version send (`maybe_live`), `end_at` |
@@ -41,7 +41,7 @@ Another effort (#100, "Each Application's code runs in a process of its own") is
 | T3 | Tool helpers twice: `day_of` (`admin.rs`, `outbound.rs`), `signed_in` (`admin.rs`, `outbound.rs`), `text_of` an alias of `text`, the Grant line three times in `admin.rs`, the escape loop of `json_line`/`json_line_ordered` [A] | done, but for the Grant line in `admin.rs` (not in this round) |
 | T4 | Exit codes are bare digits at about 100 `Ending::new(<digit>, ..)` sites; named constructors [A] | open |
 | T5 | `tool/mod.rs::installation(kept)` only forwards to `kept.at()` (14 sites beside 59 direct) [A] | done |
-| T6 | The template's file list (`tool/template.rs`) is kept by hand against `crates/vibe/template/`: a file added there is silently absent from `vibe new`; `build.rs` can walk it, or a test compares [A] | open |
+| T6 | The template's file list (`tool/template.rs`) is kept by hand against `crates/vibe/template/`: a file added there is silently absent from `vibe new`; `build.rs` can walk it, or a test compares [A] | done: unit tests in `tool/template.rs` compare the folder with `TEXT_FILES` |
 | T7 | `project.join("resources").join(name)` at seven sites [A] | done: `tool::resource_folder`, `tool::resources_folder` |
 | P14 | The inline hex in `tool/project_tools.rs:146` | after #100 |
 

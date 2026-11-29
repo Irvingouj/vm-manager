@@ -32,15 +32,13 @@ use std::collections::BTreeMap;
 use authz::AccessLevel;
 use bytes::Bytes;
 use http_body_util::Full;
-use hyper::header::{ALLOW, CONTENT_TYPE, HeaderValue, LOCATION, RETRY_AFTER};
+use hyper::header::{ALLOW, CONTENT_TYPE, HeaderValue, LOCATION};
 use hyper::{Response, StatusCode};
 
 use super::Seen;
 use crate::registry::{Declaration, Declared, MAX_SHARED_WITH, Named};
 use crate::resources::level_name;
-use crate::theme::{
-    self, CHEVRON, Icon, Layout, Mark, Place, RETRY_AFTER_SECONDS, escape, own_headers,
-};
+use crate::theme::{self, CHEVRON, Icon, Layout, Mark, Place, escape, own_headers, retry_after};
 use crate::user::User;
 
 type Answer = Response<Full<Bytes>>;
@@ -287,7 +285,7 @@ pub(super) fn page(
     );
     own_headers(headers);
     if status == StatusCode::SERVICE_UNAVAILABLE {
-        headers.insert(RETRY_AFTER, HeaderValue::from_static(RETRY_AFTER_SECONDS));
+        retry_after(headers);
     }
     response
 }

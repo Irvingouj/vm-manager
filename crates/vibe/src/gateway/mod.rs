@@ -96,7 +96,7 @@ use crate::log;
 use crate::oplog::{Ending, Entry, OperationLog};
 use crate::own_db::{HistoryRead, OwnDatabases};
 use crate::resources::ResourceKind;
-use crate::resources::{READ_BACK_WAIT, Resource, Resources, level_name};
+use crate::resources::{READ_BACK_WAIT, Resource, Resources, level_name, level_of};
 use crate::runner::InFlight;
 use crate::statement;
 
@@ -1270,9 +1270,12 @@ impl<'a> Begin<'a> {
             );
         };
         let (target, actor) = read_target(args)?;
-        let access = match args.get("access") {
-            Some(Value::String(access)) if access == "read" => AccessLevel::Read,
-            Some(Value::String(access)) if access == "write" => AccessLevel::Write,
+        let access = match args
+            .get("access")
+            .and_then(Value::as_str)
+            .and_then(level_of)
+        {
+            Some(level @ (AccessLevel::Read | AccessLevel::Write)) => level,
             _ => return Err("`access` must be \"read\" or \"write\""),
         };
         let isolation = match args.get("isolation") {

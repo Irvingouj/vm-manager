@@ -26,7 +26,8 @@ use super::{
     Done, Ending, Output, Reach, call, day_of, domain, error_words, failed, get_signed_in, json_of,
     not_success, read_kept, shell_word, sign_in_expired, signed_in, unexpected,
 };
-use crate::api::{MAX_ENTRY_BYTES, rfc3339_micros};
+use crate::api::MAX_ENTRY_BYTES;
+use crate::calendar::rfc3339_micros;
 use crate::credentials::secret::ClientSecret;
 use crate::registry::{NameProblem, check_name};
 use crate::resources::{is_group, is_resource_name};
