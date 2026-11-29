@@ -1,0 +1,550 @@
+//! The platform's API, at `api.<domain>` (blackbox/CONTRACT.md, "The
+//! platform's API"): HTTP in, calls on the Application registry, JSON out.
+//!
+//! Interface: [`Api::handle`], for a request whose caller Ingress has
+//! already signed in. It reads the body (up to [`MAX_BODY_BYTES`]), finds
+//! the route, and answers. Refusals are decided in the contract's order:
+//! `too-large`, `not-an-administrator`, `not-found`, `method-not-allowed`,
+//! `not-a-contributor`, `malformed`, then the rest. Adding an endpoint is a
+//! [`Route`] and a handler.
+//!
+//! Tool credentials are made and ended here, and `GET /v1/me` says who is
+//! signed in; whether a request was signed in with a tool credential comes
+//! from Ingress ([`SignedInWith`]).
+//!
+//! Resources, Grants and the Operation log are here too. A Platform
+//! administrator is a member of the Group the OIDC connection in use names
+//! (crate::oidc::connection), or with the stand-in of the Group named at
+//! start (`--administrators-group`); without one, no one is.
+//!
+//! Connecting OIDC (`PUT /v1/oidc`, by a Platform administrator or with the
+//! setup credential, [`Caller::Setup`]), `GET /v1/oidc`, `GET
+//! /v1/installation` and `POST /v1/tool-sign-ins` (by anyone,
+//! [`Caller::Anyone`]) are here too; the work of the two that change
+//! anything is crate::oidc's. A body that registers
+//! a Resource holds a password, so no message about it repeats anything
+//! from it: its problems are told in fixed words.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::Bytes;
+use hyper::body::Body;
+use hyper::{Method, StatusCode};
+
+use crate::answer::Answer;
+use crate::app_logs::Logs;
+use crate::oidc::Oidc;
+use crate::oidc::connection::{self as oidc_connection};
+use crate::oplog::OperationLog;
+use crate::origin::Public;
+use crate::platform_db::DbError;
+use crate::platform_db::PlatformDatabase;
+use crate::registry::{List, Registry};
+use crate::resources::Resources;
+use crate::storage::Storage;
+use crate::tool_credentials::{Digest, ToolCredentials};
+use crate::user::User;
+mod admin;
+mod applications;
+mod credentials;
+mod forms;
+mod outbound;
+mod query;
+mod resources;
+mod route;
+pub(crate) use admin::{
+    AdminRead, AdminResourcePage, AdminResourceRead, AdminResourceView, AdminResourcesView,
+    MAX_ADMIN_PAGE, Which,
+};
+pub(crate) use applications::ListChanged;
+pub(crate) use forms::{MAX_ENTRY_BYTES, read_version};
+pub(crate) use query::{LOG_FILTERS, LogProblem, LogQuery, query_parameters, rfc3339_micros};
+use route::Route;
+
+/// Who a request is from.
+#[derive(Clone, Copy)]
+pub enum Caller<'a> {
+    /// A User, signed in so.
+    User(&'a User, SignedInWith),
+    /// Someone with a setup credential, by its SHA-256: only `PUT
+    /// /v1/oidc` takes it.
+    Setup(Digest),
+    /// Anyone: only `GET /v1/installation` and `POST /v1/tool-sign-ins`.
+    Anyone,
+}
+
+/// How the installation signs people in, as the API needs it.
+pub struct Signing {
+    /// The stand-in sign-in is on.
+    pub stand_in: bool,
+    /// With the stand-in, the Group whose members are Platform
+    /// administrators (`--administrators-group`).
+    pub administrators: Option<Arc<str>>,
+    /// OIDC, when the program has an installation's key and no stand-in.
+    pub oidc: Option<Arc<Oidc>>,
+    /// Where the setup credential and the connection are kept.
+    pub database: Arc<PlatformDatabase>,
+    /// How a browser reaches the installation.
+    pub public: Public,
+}
+
+/// How the request's User was signed in.
+#[derive(Clone, Copy, Debug)]
+pub enum SignedInWith {
+    /// With a tool credential, named by its digest.
+    ToolCredential(Digest),
+    /// Otherwise (for now: the stand-in).
+    Otherwise,
+}
+
+/// The largest request body the API reads; past it the answer is `413`.
+pub const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+/// The largest body read of a request not signed in as a User (the setup
+/// credential's, and anyone's).
+pub const MAX_BODY_BYTES_NOT_SIGNED_IN: usize = 64 * 1024;
+
+/// The longest a client may take to send a request's body.
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub struct Api {
+    registry: Arc<Registry>,
+    resources: Arc<Resources>,
+    /// The one list of hosts Applications may call, from memory.
+    outbound: Arc<crate::outbound::Outbound>,
+    /// The storage root and the file threads, for registering a Storage
+    /// Resource.
+    storage: Arc<Storage>,
+    log: Arc<OperationLog>,
+    /// Applications' log entries, read here.
+    logs: Arc<Logs>,
+    credentials: Arc<ToolCredentials>,
+    domain: Arc<str>,
+    signing: Signing,
+    /// The readings for Platform administrators running at once (`GET
+    /// /v1/admin/applications`, `GET /v1/operation-log`): at most
+    /// [`ADMIN_READINGS`]; one more is answered `503` at once.
+    readings: tokio::sync::Semaphore,
+    /// The checks of logins running now: at most [`CHECKS_AT_ONCE`].
+    checks: tokio::sync::Semaphore,
+}
+
+/// At most this many checks of logins run at once in the program; a third
+/// registration or replacement is `503 busy` at once.
+pub const CHECKS_AT_ONCE: usize = 2;
+
+/// Readings for Platform administrators at once in the program.
+const ADMIN_READINGS: usize = 2;
+
+/// The most Grants `GET /v1/resources/<name>/grants` answers.
+const MAX_GRANTS_LISTED: usize = crate::resources::MAX_GRANTS;
+
+/// The longest a request for Platform administrators reads or writes the
+/// platform database (blackbox/CONTRACT.md, "What Platform administrators
+/// see and stop: Bounds and costs").
+const ADMIN_READ_TIME: Duration = Duration::from_secs(10);
+
+/// The User's Groups as the Authorization decision takes them: borrowed,
+/// not copied.
+fn groups_of(user: &User) -> Vec<&str> {
+    user.groups.iter().map(String::as_str).collect()
+}
+
+/// `503`: [`ADMIN_READINGS`] readings for Platform administrators run.
+fn readings_busy() -> Answer {
+    Answer::error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "unavailable",
+        "readings for Platform administrators are running: try again shortly",
+    )
+}
+
+/// Whether a reading failed because it passed its time.
+fn took_too_long(error: &DbError) -> bool {
+    use tokio_postgres::error::SqlState;
+    error.is_timeout()
+        || matches!(
+            error.code(),
+            Some(&SqlState::QUERY_CANCELED | &SqlState::LOCK_NOT_AVAILABLE)
+        )
+}
+
+/// `401`: not signed in, or with a credential that signs nobody in.
+fn not_signed_in() -> Answer {
+    Answer::error(
+        StatusCode::UNAUTHORIZED,
+        "not-signed-in",
+        "not signed in: sign in with `vibe sign-in`, then ask again",
+    )
+}
+
+fn no_resource() -> Answer {
+    Answer::not_found("no such Resource: list them at /v1/resources")
+}
+
+fn no_application() -> Answer {
+    Answer::not_found("no such Application: create it with POST /v1/applications")
+}
+
+/// `403` `not-shared`: the asker can neither open the Application nor is
+/// a Platform administrator. Names no Contributor.
+fn not_shared() -> Answer {
+    Answer::error(
+        StatusCode::FORBIDDEN,
+        "not-shared",
+        "this Application is not shared with you: ask one of its Contributors to share it with you",
+    )
+}
+
+/// `403` `not-a-contributor` on a list of the Application's.
+fn not_a_contributor_of_lists() -> Answer {
+    Answer::error(
+        StatusCode::FORBIDDEN,
+        "not-a-contributor",
+        "you are not a Contributor of this Application, and only its Contributors may change its Contributors and whom it is shared with: ask one of them",
+    )
+}
+
+/// `403` `not-a-contributor` on reading Versions.
+fn not_a_reader_of_versions() -> Answer {
+    Answer::error(
+        StatusCode::FORBIDDEN,
+        "not-a-contributor",
+        "you are not a Contributor of this Application, and only its Contributors (and Platform administrators) read its Versions: ask one of them",
+    )
+}
+
+fn not_a_contributor() -> Answer {
+    Answer::error(
+        StatusCode::FORBIDDEN,
+        "not-a-contributor",
+        "you are not a Contributor of this Application: ask one of its Contributors to send the Version, or to add you",
+    )
+}
+
+impl Api {
+    /// Each registered Resource's kind, by name: for the pages that show a
+    /// Resource's mark. From memory.
+    pub(crate) fn resource_kinds(&self) -> BTreeMap<String, &'static str> {
+        self.resources
+            .list()
+            .into_iter()
+            .map(|resource| (resource.name.clone(), resource.kind.name()))
+            .collect()
+    }
+
+    /// Every entry of the outbound list, in the byte order of `host`, as
+    /// the Dashboard's page of it shows them: from memory, as the API
+    /// answers them.
+    pub(crate) fn outbound_entries(&self) -> Vec<crate::outbound::Kept> {
+        self.outbound.entries()
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the parts the API answers from, each named, made once at start"
+    )]
+    pub fn new(
+        registry: Arc<Registry>,
+        resources: Arc<Resources>,
+        outbound: Arc<crate::outbound::Outbound>,
+        storage: Arc<Storage>,
+        log: Arc<OperationLog>,
+        logs: Arc<Logs>,
+        credentials: Arc<ToolCredentials>,
+        domain: Arc<str>,
+        signing: Signing,
+    ) -> Self {
+        Self {
+            registry,
+            resources,
+            outbound,
+            storage,
+            log,
+            logs,
+            credentials,
+            domain,
+            signing,
+            readings: tokio::sync::Semaphore::new(ADMIN_READINGS),
+            checks: tokio::sync::Semaphore::new(CHECKS_AT_ONCE),
+        }
+    }
+
+    /// The Group whose members are Platform administrators now: the
+    /// connection's in use, else the stand-in's.
+    fn administrators(&self) -> Option<Arc<str>> {
+        match self.signing.oidc.as_ref().and_then(|o| o.connected()) {
+            Some(connected) => Some(Arc::clone(&connected.administrators)),
+            None => self.signing.administrators.as_ref().map(Arc::clone),
+        }
+    }
+
+    pub(crate) fn is_administrator(&self, user: &User) -> bool {
+        self.administrators()
+            .is_some_and(|group| user.groups.iter().any(|g| *g == *group))
+    }
+
+    /// Answers one request of `caller`; `request` is its id.
+    pub async fn handle<B>(
+        &self,
+        caller: Caller<'_>,
+        request: &str,
+        method: &Method,
+        path: &str,
+        query: Option<&str>,
+        body: B,
+    ) -> Answer
+    where
+        B: Body<Data = Bytes> + Send,
+        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        let route = Route::of(path);
+        // A setup credential is good for one thing only: nothing else is
+        // read of a request made with it.
+        if let Caller::Setup(_) = caller
+            && !(matches!(route, Some(Route::Oidc)) && method == Method::PUT)
+        {
+            return oidc_connection::setup_refused();
+        }
+        // Someone not signed in sends a short body, or none. The requests of
+        // "Resources and Grants in full" take 64 KiB whoever sends them,
+        // which is checked before the administrators' (CONTRACT.md, "Who
+        // may"), so it comes before the caller is known too.
+        let signed_in = matches!(caller, Caller::User(..));
+        let small = matches!(
+            route,
+            Some(
+                Route::Resources
+                    | Route::Resource(_)
+                    | Route::Connection(_)
+                    | Route::Location(_)
+                    | Route::Grants(_)
+                    | Route::GrantRevoke(..)
+                    | Route::AdminGrants
+                    | Route::AdminResources
+                    | Route::AdminResource(_)
+            )
+        );
+        let limit = if small || !signed_in {
+            MAX_BODY_BYTES_NOT_SIGNED_IN
+        } else {
+            MAX_BODY_BYTES
+        };
+        let body = match crate::body::read(body, limit, BODY_READ_TIMEOUT).await {
+            Ok(body) => body,
+            Err(crate::body::ReadFailure::TooLarge | crate::body::ReadFailure::Unreadable)
+                if small || !signed_in =>
+            {
+                return Answer::error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "too-large",
+                    "the body is larger than 64 KiB: send what this path takes",
+                );
+            }
+            Err(crate::body::ReadFailure::TooLarge | crate::body::ReadFailure::Unreadable) => {
+                return Answer::error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "too-large",
+                    "the body is larger than 16 MiB: send a smaller bundle",
+                );
+            }
+            Err(crate::body::ReadFailure::TimedOut) => {
+                return Answer::error(
+                    StatusCode::REQUEST_TIMEOUT,
+                    "timed-out",
+                    "the body did not arrive in time: send it again",
+                );
+            }
+        };
+        let Some(route) = route else {
+            return Answer::not_found(
+                "the API has no such path: its paths are /v1/me, /v1/installation, /v1/tool-credentials, /v1/tool-credentials/current, /v1/tool-sign-ins, /v1/oidc, /v1/applications, /v1/applications/<name>, /v1/applications/<name>/versions, /v1/applications/<name>/versions/<number>, /v1/applications/<name>/go-back, /v1/applications/<name>/logs, /v1/applications/<name>/contributors, /v1/applications/<name>/sharing, /v1/applications/<name>/disable, /v1/applications/<name>/enable, /v1/admin/applications, /v1/admin/resources, /v1/admin/resources/<name>, /v1/resources, /v1/resources/<name>, /v1/resources/<name>/grants, /v1/resources/<name>/grants/<group>, /v1/admin/grants, /v1/resources/<name>/structure, /v1/resources/<name>/connection, /v1/outbound-hosts, /v1/outbound-hosts/<entry> and /v1/operation-log",
+            );
+        };
+        match route {
+            Route::Installation => return self.installation(method),
+            Route::ToolSignIns => return self.tool_sign_ins(method, &body).await,
+            _ => {}
+        }
+        let (user, with) = match caller {
+            Caller::User(user, with) => (user, with),
+            Caller::Setup(digest) => return self.connect_with_setup(digest, &body).await,
+            Caller::Anyone => return not_signed_in(),
+        };
+        if route.for_administrators(method) && !self.is_administrator(user) {
+            return Answer::error(
+                StatusCode::FORBIDDEN,
+                "not-an-administrator",
+                "only Platform administrators may do this: ask one",
+            );
+        }
+        let answer = match route {
+            Route::Resources => self.resources_route(user, method, &body).await,
+            Route::Resource(name) => self.resource(user, method, name, &body).await,
+            Route::Connection(name) => self.connection(user, method, name, &body).await,
+            Route::Location(name) => self.location(user, method, name, &body).await,
+            Route::AdminResources => Ok(self.admin_resources(method, query).await),
+            Route::AdminResource(name) => self.admin_resource(method, name).await,
+            Route::AdminGrants => Ok(self.admin_grants(method, query).await),
+            Route::OutboundHosts => Ok(self.outbound_hosts(method)),
+            Route::OutboundEntry(entry) => Ok(self.outbound_entry(user, method, entry).await),
+            Route::Me => Ok(self.me(user, method)),
+            Route::ToolCredentials => Ok(self.make_credential(user, with, method, &body).await),
+            Route::CurrentToolCredential => self.end_credential(with, method).await,
+            Route::Grants(name) => self.grants(user, method, name, &body).await,
+            Route::GrantRevoke(name, group) => {
+                Ok(self.revoke_grant(user, method, name, group, &body).await)
+            }
+            Route::Structure(name) => Ok(self.structure(user, request, method, name).await),
+            Route::OperationLog => Ok(self.operation_log(method, query).await),
+            Route::AdminApplications => Ok(self.every_application(method, query).await),
+            Route::Disable(name, disable) => {
+                Ok(self.disable(user, method, name, disable, &body).await)
+            }
+            Route::Applications => self.applications(user, method, &body).await,
+            Route::Application(name) => self.application(user, method, name).await,
+            Route::Versions(name) => self.versions(user, method, name, query, &body).await,
+            Route::Version(name, number) => self.version(user, method, name, number).await,
+            Route::GoBack(name) => self.go_back(user, method, name, &body).await,
+            Route::Logs(name) => self.logs(user, method, name, query).await,
+            Route::Contributors(name) => {
+                self.change_list(user, method, name, List::Contributors, &body)
+                    .await
+            }
+            Route::Sharing(name) => {
+                self.change_list(user, method, name, List::SharedWith, &body)
+                    .await
+            }
+            Route::Oidc => self.oidc(user, method, &body).await,
+            Route::Installation | Route::ToolSignIns => Ok(not_signed_in()),
+        };
+        answer.unwrap_or_else(|error| Answer::unavailable(&error))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::forms::{CreateApplication, read_resource, read_version};
+    use super::query::LogQuery;
+    use super::route::version_number;
+    use super::*;
+
+    #[test]
+    fn version_numbers_in_paths_are_canonical_decimals_above_zero() {
+        assert_eq!(version_number("1"), Some(1));
+        assert_eq!(version_number("42"), Some(42));
+        for text in [
+            "",
+            "0",
+            "01",
+            "-1",
+            "+1",
+            "1.5",
+            "1e0",
+            "%31",
+            "18446744073709551616",
+        ] {
+            assert_eq!(version_number(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn bodies_are_objects_with_each_key_once() {
+        assert!(CreateApplication::read(br#"{"name":"a","other":[1]}"#).is_ok());
+        for body in [
+            &br#"["a"]"#[..],
+            br#"{"name":"a","name":"b"}"#,
+            br#"{"name":5}"#,
+            br#"{}"#,
+            b"{\"name\":\"\xff\"}",
+        ] {
+            assert!(
+                CreateApplication::read(body).is_err(),
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+        }
+        let good = br#"{"bundle":"x","declared_access":{"resources":{"r":{"kind":"postgres","access":"read"}}},"git_commit":"0123456789abcdef0123456789abcdef01234567"}"#;
+        assert!(read_version(good).is_ok());
+        for body in [
+            r#"{"bundle":"x","declared_access":[{"resources":{}}],"git_commit":"0123456789abcdef0123456789abcdef01234567"}"#,
+            r#"{"bundle":"x","declared_access":{"resources":{"r":["postgres","read"]}},"git_commit":"0123456789abcdef0123456789abcdef01234567"}"#,
+            r#"{"bundle":"x","declared_access":{"resources":{"r":{"kind":"postgres","access":"read"},"r":{"kind":"postgres","access":"write"}}},"git_commit":"0123456789abcdef0123456789abcdef01234567"}"#,
+            r#"{"bundle":"x","declared_access":{"resources":{}},"git_commit":"0123456789abcdef0123456789abcdef0123456"}"#,
+        ] {
+            assert!(read_version(body.as_bytes()).is_err(), "{body}");
+        }
+    }
+
+    #[test]
+    fn operation_log_limits_are_plain_numbers_from_1_to_1000() {
+        let limit = |query: Option<&str>| LogQuery::read(query).ok().map(|asked| asked.limit);
+        assert_eq!(limit(None), Some(100));
+        assert_eq!(limit(Some("")), Some(100));
+        assert_eq!(limit(Some("limit=1")), Some(1));
+        assert_eq!(limit(Some("limit=1000")), Some(1000));
+        for query in [
+            "limit=0",
+            "limit=1001",
+            "limit=-1",
+            "limit=abc",
+            "limit=",
+            "limit",
+            "limit=01",
+            "limit=5&limit=6",
+        ] {
+            assert_eq!(limit(Some(query)), None, "{query}");
+        }
+    }
+
+    #[test]
+    fn a_resource_body_problem_never_repeats_the_body() {
+        let body =
+            br#"{"name":"devops","kind":"postgres","description":"d","owner":"o","contact":"c",
+            "connection":{"host":"secret-host","port":"secret-port","database":"secret-db",
+            "read":{"role":"secret-role","password":"secret-password"}}}"#;
+        let problem = read_resource(body).err().unwrap_or_default();
+        assert!(
+            problem.contains("port") && !problem.contains("secret"),
+            "{problem}"
+        );
+        let problem = read_resource(br#""secret-password""#)
+            .err()
+            .unwrap_or_default();
+        assert!(!problem.contains("secret"), "{problem}");
+        let body =
+            br#"{"name":"devops","kind":"postgres","description":"d","owner":"o","contact":"c",
+            "connection":{"host":"h","port":5432,"database":"d",
+            "read":{"role":"r","password":"p"},"write":{"role":"secret-role","password":7}}}"#;
+        let problem = read_resource(body).err().unwrap_or_default();
+        assert!(
+            problem.contains("connection.write") && !problem.contains("secret"),
+            "{problem}"
+        );
+    }
+
+    #[test]
+    fn paths_are_matched_as_sent() {
+        assert!(matches!(
+            Route::of("/v1/applications"),
+            Some(Route::Applications)
+        ));
+        assert!(matches!(
+            Route::of("/v1/applications/a/versions"),
+            Some(Route::Versions("a"))
+        ));
+        for path in [
+            "/",
+            "/v1",
+            "/v1/",
+            "/v2/applications",
+            "/V1/applications",
+            "/v1/applications/a/b",
+            "/v1/applications/a/versions/1/x",
+        ] {
+            assert!(Route::of(path).is_none(), "{path}");
+        }
+    }
+}
