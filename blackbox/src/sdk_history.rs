@@ -289,12 +289,6 @@ impl<'a> Want<'a> {
         self.migration = Some(migration);
         self
     }
-
-    #[must_use]
-    pub fn in_application(mut self, application: &'a str) -> Self {
-        self.application = application;
-        self
-    }
 }
 
 /// The description of a string, or of null.
@@ -570,12 +564,6 @@ pub fn row_of(body: &Value) -> Value {
         "expected a write route to answer the row it read back, got {body}"
     );
     row.clone()
-}
-
-/// The description of a row object as the fixture gives it, with these
-/// properties.
-pub fn described_row(entries: &[(&str, Value)]) -> Value {
-    crate::sdk::d::object(entries)
 }
 
 /// `{ "id": <n> }`, a key of `tasks`.

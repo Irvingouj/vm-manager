@@ -24,7 +24,7 @@
 //! The server is made of threads and blocking sockets; every wait has a
 //! timeout, and dropping it ends every thread it started.
 
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1536,11 +1536,6 @@ pub fn host_call_records(vm: &Vm, response: &Response) -> Vec<Value> {
                 && r["request"].as_str() == Some(id.as_str())
         })
         .collect()
-}
-
-/// Whether an I/O error is a timeout (for the harness's own waits).
-pub fn timed_out(e: &io::Error) -> bool {
-    matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
 }
 
 /// Every `host-call` record of `fetch` in the program's log so far.

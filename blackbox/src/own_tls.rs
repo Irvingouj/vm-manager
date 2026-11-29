@@ -68,8 +68,6 @@ use crate::vm::{DOMAIN, START_TIMEOUT, TlsClient, Vm, VmOptions, refused_address
 pub const CERT_VAR: &str = "VIBE_TLS_CERT_FILE";
 /// The key file's variable.
 pub const KEY_VAR: &str = "VIBE_TLS_KEY_FILE";
-/// How often the program looks at the two files.
-pub const LOOK_EVERY: Duration = Duration::from_secs(5);
 /// Within this long of the files' change a new connection gets the new
 /// certificate.
 pub const TAKEN_WITHIN: Duration = Duration::from_secs(10);
@@ -771,11 +769,6 @@ impl Place {
         write_in_place(&self.key, text);
     }
 
-    /// Writes a file of another name into the folder; returns its path.
-    pub fn write_beside(&self, name: &str, text: &[u8]) -> PathBuf {
-        self.files.write(name, text)
-    }
-
     /// The two variables naming the files.
     pub fn env(&self) -> [(&'static str, String); 2] {
         [
@@ -875,7 +868,8 @@ pub struct Serving {
     pub authority: Authority,
     pub place: Place,
     pub pair: Pair,
-    ca: Files,
+    // Held so that the authority's file stays while the program runs.
+    _ca: Files,
     ca_file: PathBuf,
 }
 
@@ -903,7 +897,7 @@ impl Serving {
             authority,
             place,
             pair,
-            ca,
+            _ca: ca,
             ca_file,
         }
     }
@@ -924,11 +918,6 @@ impl Serving {
     /// `VIBE_CA_FILE` naming the authority's file.
     pub fn ca_env(&self) -> (&'static str, String) {
         ("VIBE_CA_FILE", text_of(&self.ca_file))
-    }
-
-    /// The folder of [`Serving::ca_file`].
-    pub fn ca_dir(&self) -> &Path {
-        self.ca.dir()
     }
 
     /// A hello for `api.<domain>`, trusting the authority.

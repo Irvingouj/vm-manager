@@ -32,7 +32,7 @@ use crate::http::{Response, User};
 use crate::own_database::{Migration, OwnDatabase, ident, migrations_json};
 use crate::postgres::shared;
 use crate::program::{Finished, manifest_dir, run_to_exit};
-use crate::scenario::{READERS, Scenario, WRITERS, administrator, assert_entry, lines};
+use crate::scenario::{READERS, Scenario, WRITERS, assert_entry, lines};
 use crate::sql::Sql;
 use crate::vm::{INSTALLER, Vm, VmOptions};
 
@@ -73,14 +73,6 @@ pub fn repository_root() -> PathBuf {
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| panic!("the blackbox crate has no parent directory"))
-}
-
-/// `sdk/tooling/main.js`, as CONTRACT.md names it.
-pub fn tooling_main() -> PathBuf {
-    repository_root()
-        .join("sdk")
-        .join("tooling")
-        .join("main.js")
 }
 
 /// The directory of a fixture project: `fixtures/sdk/<name>`.
@@ -462,11 +454,6 @@ impl Sdk {
     /// The Operation log entries of the request this answers, oldest first.
     pub fn entries_of(&self, response: &Response) -> Vec<Value> {
         self.scenario.entries_of(response)
-    }
-
-    /// The platform's API as the Platform administrator.
-    pub fn admin_api(&self) -> crate::api::Api<'_> {
-        self.vm().api_as(&administrator())
     }
 }
 

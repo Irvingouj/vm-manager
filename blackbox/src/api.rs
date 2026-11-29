@@ -223,17 +223,6 @@ impl<'a> Api<'a> {
         })
     }
 
-    /// Creates `name`, shares it with everyone, and sends `bundle` as its
-    /// first Version declaring these Resources as (name, access level),
-    /// failing the test unless each is done. Returns the Version's record.
-    pub fn create_declaring(&self, name: &str, bundle: &str, declared: &[(&str, &str)]) -> Value {
-        self.create_application(name).expect_status(201);
-        self.share_with_everyone(name);
-        self.send_version(name, &version_body_declaring(bundle, declared))
-            .expect_status(201)
-            .json()
-    }
-
     /// A `GET` of any target on the API.
     pub fn get(&self, target: &str) -> Response {
         self.request(target).send()

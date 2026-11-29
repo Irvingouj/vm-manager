@@ -352,15 +352,6 @@ impl Files {
         self.local.pull_ok(&self.project.dir, second);
     }
 
-    /// The project's local Storage folder of `resource`.
-    pub fn folder_of(&self, resource: &str) -> PathBuf {
-        self.dir()
-            .join(".vibe")
-            .join("local")
-            .join("storage")
-            .join(resource)
-    }
-
     pub fn dir(&self) -> &Path {
         &self.project.dir
     }

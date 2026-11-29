@@ -61,9 +61,6 @@ pub const USAGE_PROMISED: Duration = Duration::from_secs(15);
 /// that never comes.
 pub const USAGE_WAIT: Duration = Duration::from_secs(25);
 
-/// What the contract gives a disable to answer the requests in flight.
-pub const IN_FLIGHT_PROMISED: Duration = Duration::from_secs(1);
-
 /// What the tests allow it on a loaded machine (the gate runs many
 /// programs at once): the promise and one second more.
 pub const IN_FLIGHT_ALLOWED: Duration = Duration::from_secs(2);

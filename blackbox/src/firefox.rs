@@ -1491,27 +1491,6 @@ pub fn no_wider_than(firefox: &mut Firefox, width: u64) -> Result<(), String> {
     }
 }
 
-/// Every profile folder of the harness's left in the places profiles go.
-pub fn profiles_left(found: &Found) -> Vec<PathBuf> {
-    let mut left = Vec::new();
-    for dir in [profiles_dir(found), std::env::temp_dir()] {
-        if let Ok(entries) = fs::read_dir(&dir) {
-            for entry in entries.filter_map(Result::ok) {
-                if entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|n| n.starts_with(PROFILE_PREFIX))
-                {
-                    left.push(entry.path());
-                }
-            }
-        }
-    }
-    left.sort();
-    left.dedup();
-    left
-}
-
 /// Every process that runs now whose command line names `path` (a
 /// browser's main process names its profile; so does its guardian).
 pub fn processes_naming(path: &Path) -> Vec<Process> {
