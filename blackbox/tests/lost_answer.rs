@@ -43,6 +43,7 @@ use std::thread;
 use std::time::Duration;
 
 use blackbox::api::{marked_bundle, version_body};
+use blackbox::lost_answer::answer_of;
 use blackbox::lost_answer::{
     HeldPostgres, LOST_WRITE_TIMEOUT, assert_503_retry, host_call_of, host_call_refused, quickly,
 };
@@ -105,18 +106,6 @@ fn call_request(vm: &Vm, user: &User, application: &str, call: &Value) -> Reques
         .method("POST")
         .json(&json!({ "calls": [call] }))
         .timeout(LOST_WRITE_TIMEOUT)
-}
-
-/// What the host answered the one call of a request to
-/// `fixtures/operations.js`, which must be answered `200`.
-fn answer_of(vm: &Vm, response: &Response, context: &str) -> Value {
-    if response.status != 200 {
-        vm.fail(&format!(
-            "{context}: expected `200` from the Application with the host's answer, got\n{}",
-            response.describe()
-        ));
-    }
-    response.json()["answers"][0].clone()
 }
 
 /// One call, sent and answered now.

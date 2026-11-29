@@ -17,18 +17,11 @@
 
 use std::time::Duration;
 
+use blackbox::outbound::listed;
 use blackbox::outbound::{
-    APP, Origin, Outbound, Reply, assert_failure, assert_resolved, bob, host_call_records, sha256,
+    APP, Reply, assert_failure, assert_resolved, bob, host_call_records, sha256,
 };
 use serde_json::{Value, json};
-
-/// A program with the fixture, an origin, and the origin listed.
-fn listed() -> (Outbound, Origin) {
-    let o = Outbound::start();
-    let origin = o.origin();
-    o.allow(&origin.host());
-    (o, origin)
-}
 
 /// What the fixture's `bytes`, `arraybuffer`, `view` and `dataview` bodies
 /// hold: byte `i` of the buffer is `(i + 1) % 251`, a view starts at 4.

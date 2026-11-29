@@ -69,16 +69,6 @@ pub fn delete(vm: &Vm, user: &User, entry: &str) -> Response {
     request(vm, Some(user), "DELETE", &path_of(entry)).send()
 }
 
-/// The sorted keys of a JSON object.
-pub fn keys_of(value: &Value) -> Vec<String> {
-    let mut keys: Vec<String> = value
-        .as_object()
-        .map(|o| o.keys().cloned().collect())
-        .unwrap_or_default();
-    keys.sort();
-    keys
-}
-
 /// Fails unless this is the answer to a `PUT` that the contract gives:
 /// `200`, JSON, exactly `{ host, added_by, added_at, changed }`, `host`
 /// this, `changed` this, `added_by` this, `added_at` a recent RFC 3339
@@ -98,7 +88,7 @@ pub fn assert_put_answer(
     assert_json_content_type(answer);
     let body = answer.json();
     assert_eq!(
-        keys_of(&body),
+        crate::http::keys_of(&body),
         ["added_at", "added_by", "changed", "host"],
         "{context}: expected exactly {{ host, added_by, added_at, changed }}, got {body}"
     );
@@ -143,7 +133,7 @@ pub fn assert_deleted(answer: &Response, host: &str, changed: bool, context: &st
     assert_json_content_type(answer);
     let body = answer.json();
     assert_eq!(
-        keys_of(&body),
+        crate::http::keys_of(&body),
         ["changed", "host"],
         "{context}: expected exactly {{ host, changed }}, got {body}"
     );
@@ -178,7 +168,7 @@ pub fn entries_of(answer: &Response) -> Vec<Value> {
     assert_json_content_type(answer);
     let body = answer.json();
     assert_eq!(
-        keys_of(&body),
+        crate::http::keys_of(&body),
         ["hosts"],
         "expected exactly {{ hosts }} from {HOSTS}, got {body}"
     );
@@ -187,7 +177,7 @@ pub fn entries_of(answer: &Response) -> Vec<Value> {
         .unwrap_or_else(|| panic!("expected `hosts` an array, got {body}"));
     for entry in hosts {
         assert_eq!(
-            keys_of(entry),
+            crate::http::keys_of(entry),
             ["added_at", "added_by", "host"],
             "expected each entry to be exactly {{ host, added_by, added_at }}, got {entry}"
         );

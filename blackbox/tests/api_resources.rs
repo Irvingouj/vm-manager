@@ -12,22 +12,13 @@
 )]
 
 use blackbox::api::{assert_json_content_type, assert_recent_rfc3339};
+use blackbox::http::keys_of;
 use blackbox::scenario::{ADMINISTRATORS, CONTACT, Scenario, administrator, resource_body};
 use blackbox::{User, Vm, VmOptions, assert_api_error};
 use serde_json::{Value, json};
 
 fn alice() -> User {
     User::new("alice").in_groups(&["readers", "everyone"])
-}
-
-/// The keys of a JSON object, sorted.
-fn keys(value: &Value) -> Vec<String> {
-    let mut keys: Vec<String> = value
-        .as_object()
-        .map(|o| o.keys().cloned().collect())
-        .unwrap_or_default();
-    keys.sort();
-    keys
 }
 
 const PUBLIC_FACE: [&str; 7] = [
@@ -67,7 +58,7 @@ fn an_administrator_registers_a_resource_and_every_signed_in_user_reads_its_publ
     with_warnings.push("warnings".to_owned());
     with_warnings.sort();
     assert_eq!(
-        keys(&resource),
+        keys_of(&resource),
         with_warnings,
         "expected the Resource answered as {{ name, kind, description, owner, contact, created_by, created_at, warnings }} and nothing else, got {resource}"
     );
@@ -92,7 +83,7 @@ fn an_administrator_registers_a_resource_and_every_signed_in_user_reads_its_publ
         got.expect_status(200);
         assert_json_content_type(&got);
         let mut got = got.json();
-        assert_eq!(keys(&got), AS_READ, "{got}");
+        assert_eq!(keys_of(&got), AS_READ, "{got}");
         // Nobody holds a Grant on it yet.
         assert_eq!(
             got["your_access"],
@@ -132,7 +123,7 @@ fn the_list_of_resources_is_by_name_and_visible_to_every_signed_in_user() {
         );
         for r in body["resources"].as_array().unwrap() {
             assert_eq!(
-                keys(r),
+                keys_of(r),
                 AS_READ,
                 "expected each listed Resource to show its public face and `your_access` only, got {r}"
             );

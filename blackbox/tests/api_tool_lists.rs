@@ -13,20 +13,11 @@
 )]
 
 use blackbox::api::assert_json_content_type;
+use blackbox::http::keys_of;
 use blackbox::scenario::{Scenario, administrator};
 use blackbox::tool::bearer;
 use blackbox::{DOMAIN, User, Vm, VmOptions};
 use serde_json::{Value, json};
-
-/// The keys of a JSON object, sorted.
-fn keys(value: &Value) -> Vec<String> {
-    let mut keys: Vec<String> = value
-        .as_object()
-        .map(|o| o.keys().cloned().collect())
-        .unwrap_or_default();
-    keys.sort();
-    keys
-}
 
 const RESOURCE_KEYS: [&str; 8] = [
     "contact",
@@ -73,7 +64,7 @@ fn access_listed(listed: &Value) -> Vec<(String, Value)> {
         .unwrap_or_else(|| panic!("expected {{ \"resources\": [ ... ] }}, got {listed}"));
     for r in resources {
         assert_eq!(
-            keys(r),
+            keys_of(r),
             RESOURCE_KEYS,
             "expected each Resource's public face and `your_access`, got {r}"
         );
@@ -133,7 +124,7 @@ fn each_resource_says_the_highest_access_the_user_holds_through_their_groups() {
             let one = api.get_resource(name);
             one.expect_status(200);
             let one = one.json();
-            assert_eq!(keys(&one), RESOURCE_KEYS, "{one}");
+            assert_eq!(keys_of(&one), RESOURCE_KEYS, "{one}");
             assert_eq!(
                 &one["your_access"], access,
                 "GET /v1/resources/{name} as {:?}: {one}",
@@ -209,7 +200,7 @@ fn get_applications_lists_those_the_user_contributes_to_by_name() {
         "expected alice's Applications, by name, and not bob's"
     );
     for a in body["applications"].as_array().unwrap() {
-        assert_eq!(keys(a), APPLICATION_KEYS, "{a}");
+        assert_eq!(keys_of(a), APPLICATION_KEYS, "{a}");
     }
     assert_eq!(
         vm.api_as(&bob).list_applications().json(),

@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use blackbox::admin::{IN_FLIGHT_ALLOWED, disable_ok};
 use blackbox::body::{BodyEnd, Framing, Raw};
+use blackbox::outbound::listed;
 use blackbox::outbound::{
     APP, Cert, Origin, Outbound, Reply, Wire, assert_failure, assert_resolved, bob,
 };
@@ -26,13 +27,6 @@ use blackbox::tls::Authority;
 use serde_json::{Value, json};
 
 const SOON: Duration = Duration::from_secs(10);
-
-fn listed() -> (Outbound, Origin) {
-    let o = Outbound::start();
-    let origin = o.origin();
-    o.allow(&origin.host());
-    (o, origin)
-}
 
 /// Fails unless the call's one entry is `failed` with this `error`, and the
 /// rejection is an `Error` with this failure kind.

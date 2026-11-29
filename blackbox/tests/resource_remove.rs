@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 use blackbox::admin::{log_page, platform_sql};
 use blackbox::api::version_body_declaring;
 use blackbox::deploy::signed_in;
+use blackbox::http::keys_of;
 use blackbox::project::{Report, check, checked_project, manifest_ts};
 use blackbox::resources::{
     admin_resource, admin_resources, body, connection, delete_resource, location_body, login_json,
@@ -47,15 +48,6 @@ fn alice() -> User {
     User::new("alice").in_groups(&["staff"])
 }
 
-fn keys(value: &Value) -> Vec<String> {
-    let mut keys: Vec<String> = value
-        .as_object()
-        .map(|o| o.keys().cloned().collect())
-        .unwrap_or_default();
-    keys.sort();
-    keys
-}
-
 fn remove(s: &Scenario, name: &str) -> Response {
     delete_resource(&s.admin(), name)
 }
@@ -76,7 +68,7 @@ fn the_answer_names_the_grants_and_the_applications_that_declare_the_resource() 
     answer.expect_status(200);
     let body = answer.json();
     assert_eq!(
-        keys(&body),
+        keys_of(&body),
         [
             "declared_by",
             "declared_by_more",
@@ -152,7 +144,7 @@ fn declared_by_holds_100_by_name_and_counts_the_rest() {
         body["declared_by_more"],
         json!(2),
         "{}",
-        keys(&body).join(",")
+        keys_of(&body).join(",")
     );
 }
 
@@ -495,7 +487,7 @@ fn a_storage_resources_answer_says_its_directory_was_cleaned_and_its_files_are_n
     place(&dir.join("folder/b.txt"), b"also kept");
     let body = removed_storage(&s);
     assert_eq!(
-        keys(&body),
+        keys_of(&body),
         [
             "declared_by",
             "declared_by_more",

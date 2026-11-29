@@ -16,9 +16,10 @@
     reason = "test code: a failed expectation is a failing test"
 )]
 
+use blackbox::api::send;
 use blackbox::resources::admin_resource;
 use blackbox::scenario::{ADMINISTRATORS, RESOURCE, Scenario, administrator};
-use blackbox::{Request, Response, User, Vm, assert_api_error};
+use blackbox::{User, assert_api_error};
 
 fn alice() -> User {
     User::new("alice").in_groups(&["staff"])
@@ -32,19 +33,6 @@ fn not_administrators() -> Vec<User> {
         // The Resource's owner, as it is written in the registration.
         User::new("The DevOps team"),
     ]
-}
-
-fn send(vm: &Vm, user: Option<&User>, path: &str, method: &str, body: Option<&str>) -> Response {
-    let mut request: Request = vm.api_request(path).method(method);
-    if let Some(user) = user {
-        request = request.as_user(user);
-    }
-    if let Some(body) = body {
-        request = request
-            .header("content-type", "application/json")
-            .body(body);
-    }
-    request.send()
 }
 
 const BODIES: [&str; 4] = ["{}", "", "not json", r#"{"contact":"x"}"#];

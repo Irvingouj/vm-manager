@@ -15,13 +15,14 @@
 )]
 
 use blackbox::api::assert_recent_rfc3339;
+use blackbox::api::send;
 use blackbox::resources::{
     assert_utc_time, delete_resource, forget_who_and_when, grants_of_group, grants_of_group_query,
     member_names, revoke,
 };
 use blackbox::scenario::{ADMINISTRATORS, administrator};
 use blackbox::storage::{MARKETING, Storage};
-use blackbox::{Request, Response, User, Vm, assert_api_error};
+use blackbox::{User, assert_api_error};
 use serde_json::{Value, json};
 
 fn alice() -> User {
@@ -37,19 +38,6 @@ fn world() -> Storage {
     s.register_postgres("alpha");
     s.register_postgres("devops");
     s
-}
-
-fn send(vm: &Vm, user: Option<&User>, path: &str, method: &str, body: Option<&str>) -> Response {
-    let mut request: Request = vm.api_request(path).method(method);
-    if let Some(user) = user {
-        request = request.as_user(user);
-    }
-    if let Some(body) = body {
-        request = request
-            .header("content-type", "application/json")
-            .body(body);
-    }
-    request.send()
 }
 
 #[test]

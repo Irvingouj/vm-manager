@@ -12,9 +12,10 @@
 //! do none of this."
 
 use blackbox::admin::{self, LIST, OPERATION_LOG, administrator, disable_ok, list_page, logged};
+use blackbox::api::send;
 use blackbox::scenario::ADMINISTRATORS;
 use blackbox::sharing::{TRACED, create_unshared};
-use blackbox::{Request, Response, User, Vm, assert_api_error};
+use blackbox::{User, Vm, assert_api_error};
 
 fn alice() -> User {
     User::new("alice").in_groups(&["staff"])
@@ -65,19 +66,6 @@ fn requests() -> Vec<(String, &'static str, Option<String>)> {
         }
     }
     all
-}
-
-fn send(vm: &Vm, user: Option<&User>, path: &str, method: &str, body: Option<&str>) -> Response {
-    let mut request: Request = vm.api_request(path).method(method);
-    if let Some(user) = user {
-        request = request.as_user(user);
-    }
-    if let Some(body) = body {
-        request = request
-            .header("content-type", "application/json")
-            .body(body);
-    }
-    request.send()
 }
 
 /// The program with `board` (alice's) and `stopped` (alice's, disabled).

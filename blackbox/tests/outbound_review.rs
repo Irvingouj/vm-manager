@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 
 use blackbox::admin::{self, administrator};
 use blackbox::body::{BodyEnd, Framing, MIB, Raw, memory_of};
+use blackbox::outbound::listed;
 use blackbox::outbound::{
     APP, Cert, OPEN_LOOPBACK, Origin, Outbound, Reply, assert_failure, assert_fetch_entry,
     assert_refused, assert_resolved, bob, host_call_records, refusal_of,
@@ -34,13 +35,6 @@ use blackbox::storage::sampled;
 use blackbox::tls::{Authority, Files, text_of};
 use blackbox::vm::DOMAIN;
 use serde_json::{Value, json};
-
-fn listed() -> (Outbound, Origin) {
-    let o = Outbound::start();
-    let origin = o.origin();
-    o.allow(&origin.host());
-    (o, origin)
-}
 
 fn url(target: &str) -> Value {
     json!({ "url": target })

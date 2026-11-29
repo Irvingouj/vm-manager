@@ -26,7 +26,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use crate::api::assert_api_error;
 use crate::http::{Request, Response};
+use crate::outbound_surface::DbProxy;
 use crate::postgres::{Platform, PrivatePostgres};
 use crate::records::{event, user_of};
 use crate::sql::Sql;
@@ -240,4 +242,52 @@ pub fn host_call_refused(vm: &Vm, user: &str, reason: &str) -> Result<(), String
             "expected a `host-call` record for {user:?}'s call within {SEEN_WITHIN:?}, there is none"
         )),
     }
+}
+
+/// A write whose answer the proxy drops (the chunk holding `needle`):
+/// answered `503` `unavailable` within the program's own limit, with the
+/// write's connection held by the proxy.
+pub fn lose_dropped(proxy: &DbProxy, needle: &str, request: &Request, what: &str) {
+    proxy.arm(needle);
+    let began = Instant::now();
+    let answer = request
+        .try_send()
+        .unwrap_or_else(|e| panic!("{what}: expected `503` `unavailable`, no answer ({e})"));
+    assert_api_error(&answer, 503, "unavailable");
+    assert!(
+        began.elapsed() < Duration::from_secs(40),
+        "{what}: expected the `503` within the program's own limit, it took {:?}",
+        began.elapsed()
+    );
+    assert_eq!(
+        proxy.held(),
+        1,
+        "{what}: the harness's own check: expected the proxy to hold the write's connection ({needle:?} in a chunk), it held {}; first bytes: {:?}",
+        proxy.held(),
+        proxy.held_chunks()
+    );
+}
+
+/// The host's answer to the one call of a request to the fixture: `200`
+/// from the Application, and the first of its `answers`.
+pub fn answer_of(vm: &Vm, response: &Response, context: &str) -> Value {
+    if response.status != 200 {
+        vm.fail(&format!(
+            "{context}: expected `200` from the Application with the host's answer, got\n{}",
+            response.describe()
+        ));
+    }
+    response.json()["answers"][0].clone()
+}
+
+/// A Postgres of the test's own, a proxy in front of it, and the platform
+/// database `name` reached through that proxy.
+pub fn behind_a_proxy(name: &str) -> (PrivatePostgres, DbProxy, Platform) {
+    let postgres = PrivatePostgres::start().expect("a Postgres of the test's own");
+    let target = format!("{}:{}", postgres.host(), postgres.port())
+        .parse()
+        .expect("the Postgres's address");
+    let proxy = DbProxy::start(target);
+    let platform = Platform::on_address(&postgres, name, proxy.address());
+    (postgres, proxy, platform)
 }

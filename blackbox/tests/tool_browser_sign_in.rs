@@ -36,6 +36,7 @@ use std::time::{Duration, Instant};
 use blackbox::api::parse_rfc3339;
 use blackbox::browser::{Step, query_param, url};
 use blackbox::connection::{TOOL_PREFIX, hide, masked, shown};
+use blackbox::http::keys_of;
 use blackbox::http::mask_values;
 use blackbox::oidc::Outage;
 use blackbox::project::new_project;
@@ -54,15 +55,6 @@ const END_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn installation() -> Installation {
     Installation::start(&[])
-}
-
-fn keys(value: &Value) -> Vec<String> {
-    let mut keys: Vec<String> = value
-        .as_object()
-        .map(|o| o.keys().cloned().collect())
-        .unwrap_or_default();
-    keys.sort();
-    keys
 }
 
 fn query_names(at: &Url) -> BTreeSet<String> {
@@ -281,7 +273,7 @@ fn signing_the_tool_in_opens_the_browser_and_ends_signed_in_with_nothing_copied_
     let run = ended(running);
     let printed = run.ok_json();
     assert_eq!(
-        keys(&printed),
+        keys_of(&printed),
         [
             "domain",
             "expires_at",
@@ -733,7 +725,7 @@ fn post_tool_sign_ins_answers_the_credential_once_the_sign_in_is_confirmed() {
     assert_eq!(answer.status, 201, "{}", shown(&answer, &[]));
     let body = answer.json();
     assert_eq!(
-        keys(&body),
+        keys_of(&body),
         [
             "credential",
             "expires_at",

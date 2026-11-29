@@ -16,6 +16,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use blackbox::api::parse_rfc3339;
+use blackbox::http::keys_of;
 use blackbox::records::event;
 use blackbox::scenario::{ADMINISTRATORS, Scenario, administrator};
 use blackbox::tool::{Machine, NotAnInstallation, Pretender, bearer, closed_address, sign_in_args};
@@ -44,15 +45,6 @@ fn vm_with(options: VmOptions) -> Vm {
             .stand_in_sign_in()
             .administrators_group(ADMINISTRATORS),
     )
-}
-
-fn keys(value: &Value) -> Vec<String> {
-    let mut keys: Vec<String> = value
-        .as_object()
-        .map(|o| o.keys().cloned().collect())
-        .unwrap_or_default();
-    keys.sort();
-    keys
 }
 
 fn groups_set(value: &Value) -> BTreeSet<String> {
@@ -115,7 +107,7 @@ fn signing_in_prints_the_user_their_groups_and_the_installation() {
     let machine = Machine::new();
     let printed = machine.sign_in(&vm, &alice());
     assert_eq!(
-        keys(&printed),
+        keys_of(&printed),
         [
             "domain",
             "expires_at",
@@ -133,7 +125,7 @@ fn signing_in_prints_the_user_their_groups_and_the_installation() {
 
     let who = machine.run(&["whoami", "--json"]).ok_json();
     assert_eq!(
-        keys(&who),
+        keys_of(&who),
         ["domain", "groups", "platform_administrator", "user"],
         "expected {{ user, groups, platform_administrator, domain }}, got {who}"
     );

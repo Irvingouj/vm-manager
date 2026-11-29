@@ -436,6 +436,27 @@ pub fn parse_rfc3339(text: &str) -> Option<i64> {
     Some(days * 86_400 + hour * 3600 + minute * 60 + second - offset * 60)
 }
 
+/// A request to the API as `user` (nobody when `None`), with a JSON `body`
+/// when there is one, sent.
+pub fn send(
+    vm: &Vm,
+    user: Option<&User>,
+    path: &str,
+    method: &str,
+    body: Option<&str>,
+) -> Response {
+    let mut request: Request = vm.api_request(path).method(method);
+    if let Some(user) = user {
+        request = request.as_user(user);
+    }
+    if let Some(body) = body {
+        request = request
+            .header("content-type", "application/json")
+            .body(body);
+    }
+    request.send()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -19,6 +19,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use blackbox::api::{assert_json_content_type, parse_rfc3339, version_body};
+use blackbox::http::keys_of;
 use blackbox::postgres::{Platform, PrivatePostgres};
 use blackbox::records::event;
 use blackbox::scenario::{ADMINISTRATORS, Scenario, administrator, resource_body};
@@ -43,16 +44,6 @@ fn vm() -> Vm {
             .stand_in_sign_in()
             .administrators_group(ADMINISTRATORS),
     )
-}
-
-/// The keys of a JSON object, sorted.
-fn keys(value: &Value) -> Vec<String> {
-    let mut keys: Vec<String> = value
-        .as_object()
-        .map(|o| o.keys().cloned().collect())
-        .unwrap_or_default();
-    keys.sort();
-    keys
 }
 
 fn groups_set(value: &Value) -> BTreeSet<String> {
@@ -149,7 +140,7 @@ fn a_user_signed_in_with_the_stand_in_is_given_a_tool_credential() {
         assert_json_content_type(&answer);
         let body = answer.json();
         assert_eq!(
-            keys(&body),
+            keys_of(&body),
             [
                 "credential",
                 "expires_at",
@@ -196,7 +187,7 @@ fn get_me_says_who_is_signed_in() {
         assert_json_content_type(&answer);
         let body = answer.json();
         assert_eq!(
-            keys(&body),
+            keys_of(&body),
             ["groups", "platform_administrator", "user"],
             "expected {{ user, groups, platform_administrator }}, got {body}"
         );

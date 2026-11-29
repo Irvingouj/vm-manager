@@ -1545,3 +1545,12 @@ pub fn fetch_records(vm: &Vm) -> Vec<Value> {
         .filter(|r| r["event"] == "host-call" && r["operation"] == "fetch")
         .collect()
 }
+
+/// A server of the test's own whose host is on the list of hosts
+/// Applications may call, and its origin.
+pub fn listed() -> (Outbound, Origin) {
+    let o = Outbound::start();
+    let origin = o.origin();
+    o.allow(&origin.host());
+    (o, origin)
+}

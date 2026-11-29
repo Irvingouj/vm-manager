@@ -20,6 +20,7 @@ use std::time::Duration;
 use blackbox::body::{
     BodyEnd, CHUNK, Checksum, Framing, MIB, Raw, memory_of, pattern_block, peak_rss_during,
 };
+use blackbox::outbound::listed;
 use blackbox::outbound::{
     APP, OPEN_LOOPBACK, Origin, Outbound, Reply, Setup, allow_on, assert_resolved, bob,
     host_call_records, pattern_sha256,
@@ -33,13 +34,6 @@ const BIG: u64 = 64 * MIB;
 /// What the program's resident memory may rise by while 64 MiB passes: far
 /// less than the body (about 4 MiB for a call under way, "Bounds").
 const MEMORY_SLACK: u64 = 32 * MIB;
-
-fn listed() -> (Outbound, Origin) {
-    let o = Outbound::start();
-    let origin = o.origin();
-    o.allow(&origin.host());
-    (o, origin)
-}
 
 /// Passes one small answer first, so that what the program allocates the
 /// first time is in the baseline; returns the resident memory then.

@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use blackbox::admin::{administrator, every_entry, operation_log};
 use blackbox::api::assert_recent_rfc3339;
+use blackbox::outbound::listed;
 use blackbox::outbound::{
     APP, Origin, Outbound, Reply, Wire, assert_fetch_entry, assert_refused, assert_resolved,
     fetch_records,
@@ -28,13 +29,6 @@ use blackbox::{User, assert_api_error};
 use serde_json::{Value, json};
 
 const SOON: Duration = Duration::from_secs(10);
-
-fn listed() -> (Outbound, Origin) {
-    let o = Outbound::start();
-    let origin = o.origin();
-    o.allow(&origin.host());
-    (o, origin)
-}
 
 #[test]
 fn an_allowed_a_refused_and_a_failed_call_each_have_an_entry_with_every_field_the_contract_gives() {
