@@ -16,13 +16,9 @@ use hyper::{Method, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::client::{self, Sign};
 use super::credential_file::{Kept, Place};
 use super::theirs::Theirs;
-use super::{
-    Done, Ending, Output, get_signed_in, installation, not_success, read_kept, shaped,
-    sign_in_expired, unexpected,
-};
+use super::{Done, Ending, Output, call, get_signed_in, not_success, read_kept, shaped};
 use crate::registry::check_name;
 
 /// `vibe versions`.
@@ -232,25 +228,16 @@ pub(super) async fn go_back(args: &GoBackArgs) -> Result<Done, Ending> {
         ));
     }
     let body = Bytes::from(json!({ "from": from, "to": to }).to_string());
-    let reply = client::send(
-        &installation(&kept),
+    let gone = call(
+        &kept,
         Method::POST,
         &format!("/v1/applications/{name}/go-back"),
-        Sign::Credential(&kept.credential),
         Some(body),
+        &[StatusCode::OK],
     )
-    .await
-    .map_err(|f| super::failed(kept.at(), f))?;
-    let gone: GoneBack = match reply.status {
-        StatusCode::OK => shaped(
-            kept.at(),
-            reply
-                .json
-                .ok_or_else(|| unexpected(kept.at(), "its answer is not JSON"))?,
-        )?,
-        StatusCode::UNAUTHORIZED => return Err(sign_in_expired(&kept)),
-        _ => return Err(not_success(kept.at(), &reply)),
-    };
+    .await?
+    .map_err(|reply| not_success(kept.at(), &reply))?;
+    let gone: GoneBack = shaped(kept.at(), gone)?;
     let mut text = String::new();
     writeln!(
         text,

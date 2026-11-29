@@ -415,10 +415,10 @@ impl Bodies {
             // reaper is done — the request's other parts do not end it
             // first. It never waits longer than the bound.
             let keeper = Arc::clone(self);
-            let reaper = OwnedTask::new(tokio::spawn(async move {
+            let reaper = OwnedTask::spawn(async move {
                 task.wait(PUT_REAP).await;
                 drop(keeper);
-            }));
+            });
             self.reapers
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -492,7 +492,7 @@ mod tests {
 
     /// A task that never ends by itself: only its owner's drop does.
     fn forever() -> OwnedTask {
-        OwnedTask::new(tokio::spawn(std::future::pending::<()>()))
+        OwnedTask::spawn(std::future::pending::<()>())
     }
 
     #[tokio::test]
@@ -669,11 +669,11 @@ mod tests {
     /// A pump task that sleeps: takes the registry, as the real one does.
     fn bodies_for_pump(bodies: &Arc<Bodies>, guard: Arc<Guard>) -> OwnedTask {
         let bodies = Arc::clone(bodies);
-        OwnedTask::new(tokio::spawn(async move {
+        OwnedTask::spawn(async move {
             tokio::time::sleep(Duration::from_millis(10)).await;
             drop(guard);
             drop(bodies);
-        }))
+        })
     }
 
     #[tokio::test]

@@ -1073,7 +1073,7 @@ fn pump(
     bodies: Arc<Bodies>,
     cap: Option<Instant>,
 ) -> OwnedTask {
-    OwnedTask::new(tokio::spawn(async move {
+    OwnedTask::spawn(async move {
         let mut total: u64 = 0;
         let mut over = false;
         let outcome: Result<(), &'static str> = 'read: loop {
@@ -1176,5 +1176,5 @@ fn pump(
         streams.finish_host_fed_source(id);
         bodies.release(id);
         drop(holding);
-    }))
+    })
 }

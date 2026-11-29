@@ -25,24 +25,24 @@ Another effort (#100, "Each Application's code runs in a process of its own") is
 | P10 | Dead code: `Resources::is_registered`, `Resources::structure_pool` [A] | done; `grep -rw` over `crates/` found only their definitions |
 | P11 | `api.rs` (5444 lines) split by endpoint family into `api/{route,forms,query,applications,resources,admin,credentials,outbound}.rs`, moves only [A] | open |
 | P12 | `platform.rs` reads `storage_cursor_key` with SQL of its own: belongs beside `storage::cursor::Sealer` [A] | done |
-| P13 | Rule 6 by machine: `tokio::spawn` disallowed outside one owner type; `OwnedTask` (in `sent.rs`) and `ProgramBodyTask` (`runner/host.rs`) are two owners of the same thing [A] | partly after #100 |
+| P13 | Rule 6 by machine: `tokio::spawn` disallowed outside one owner type; `OwnedTask` (in `sent.rs`) and `ProgramBodyTask` (`runner/host.rs`) are two owners of the same thing [A] | partly after #100: `OwnedTask::spawn` is the one way outside `engine/` and `runner/`; kept `OwnedTask::new` for the runner; two test spawns await a result (`outbound/limits.rs`, `storage/bodies.rs`); the lint is not yet set |
 | P15 | SQL string literal quoting: the same `'..'` body in `own_db.rs`, `tool/local/standins.rs`, `own_db/history.rs` (a forward); home beside `platform_db::quote_identifier`. `structure/standin.rs::{ident,literal}` escape differently and stay [A] | done |
 | P16 | `fn get(row, index)` identical in `registry.rs`, `oplog.rs`, `outbound/mod.rs`, `resources.rs` [A] | done |
 | P17 | SHA-256 of a text: `credentials/secret.rs::digest` and `tool_credentials.rs::Digest::of` [A] | done |
 | P18 | "Say at most once a minute": `MENTION_EVERY` defined three times (`shares.rs`, `resources.rs`, `own_db.rs`) and the check written twice [A] | done |
-| P19 | The abort-on-drop task owner written six times (`usage.rs`, `app_logs.rs`, `own_db/relay.rs`, `platform_db/pool.rs`, `outbound/mod.rs`, `engine/host.rs`, `runner/host.rs`) beside `OwnedTask`; goes with P13 [A] | open |
+| P19 | The abort-on-drop task owner written six times (`usage.rs`, `app_logs.rs`, `own_db/relay.rs`, `platform_db/pool.rs`, `outbound/mod.rs`, `engine/host.rs`, `runner/host.rs`) beside `OwnedTask`; goes with P13 [A] | done outside `engine/` and `runner/` (`usage.rs`, `app_logs.rs`, `own_db/relay.rs`, `platform_db/pool.rs`, `outbound/mod.rs`); `engine/host.rs` and `runner/host.rs` open |
 | P20 | `.map_err(DbError::from)?` 358 times where `?` converts already [A]; wide and cosmetic, last | open |
 | P21 | The bounded read-only transaction prelude twice (`registry.rs`, `oplog.rs`); `own_db/relay.rs` spells `statement_timeout` out inline [A] | open |
 | P22 | Access level names: `resources::{level_name, level_of}`, `registry::Access`, an inline parse in `gateway/mod.rs` [A] | open |
 | P23 | Dead: `storage/cursor.rs::KEY_LEN` [A] (with P10) | done; `grep -rw` over `crates/` found only its definition |
 | P24 | Constants twice: `CONNECT_TIMEOUT` (`own_db.rs`, `own_db/relay.rs`), `MAX_PRESENTED` (`tool_credentials.rs`, `oidc/tool.rs`) [A] | done |
-| T1 | The tool's signed request: after 12 `client::send` sites the same ladder (failed, 401, "its answer is not JSON" 16 times, other status); one `call` in `tool/mod.rs`, each caller keeps its refusal mapper [A] | open |
-| T2 | The API's shapes are written on both sides: `ApplicationView` (server) and two private `Application` structs (`tool/versions.rs`, `tool/deploy.rs`), the error body read at seven sites, `Disabled`, entries, Grants by `Value` chains. One `wire` module of serde types, the tool reading with `serde(default)` and never re-serialising on the `--json` path [A]. Staged: error body, disabled, Application | open |
-| T3 | Tool helpers twice: `day_of` (`admin.rs`, `outbound.rs`), `signed_in` (`admin.rs`, `outbound.rs`), `text_of` an alias of `text`, the Grant line three times in `admin.rs`, the escape loop of `json_line`/`json_line_ordered` [A] | open |
+| T1 | The tool's signed request: after 12 `client::send` sites the same ladder (failed, 401, "its answer is not JSON" 16 times, other status); one `call` in `tool/mod.rs`, each caller keeps its refusal mapper [A] | done: `tool::call`; left on purpose: `browser.rs`, the sign-in, `setup-credential-refused`, deploy's version send (`maybe_live`), `end_at` |
+| T2 | The API's shapes are written on both sides: `ApplicationView` (server) and two private `Application` structs (`tool/versions.rs`, `tool/deploy.rs`), the error body read at seven sites, `Disabled`, entries, Grants by `Value` chains. One `wire` module of serde types, the tool reading with `serde(default)` and never re-serialising on the `--json` path [A]. Staged: error body, disabled, Application | partly: the error body is read by `tool::error_words` (not `local/dev.rs`, which reads a report, nor `deploy::refused`, which reads more fields); the two `Application` structs stay (address is `Theirs` in one, `String` in the other, and one needs `contributor`) |
+| T3 | Tool helpers twice: `day_of` (`admin.rs`, `outbound.rs`), `signed_in` (`admin.rs`, `outbound.rs`), `text_of` an alias of `text`, the Grant line three times in `admin.rs`, the escape loop of `json_line`/`json_line_ordered` [A] | done, but for the Grant line in `admin.rs` (not in this round) |
 | T4 | Exit codes are bare digits at about 100 `Ending::new(<digit>, ..)` sites; named constructors [A] | open |
-| T5 | `tool/mod.rs::installation(kept)` only forwards to `kept.at()` (14 sites beside 59 direct) [A] | open |
+| T5 | `tool/mod.rs::installation(kept)` only forwards to `kept.at()` (14 sites beside 59 direct) [A] | done |
 | T6 | The template's file list (`tool/template.rs`) is kept by hand against `crates/vibe/template/`: a file added there is silently absent from `vibe new`; `build.rs` can walk it, or a test compares [A] | open |
-| T7 | `project.join("resources").join(name)` at seven sites [A] | open |
+| T7 | `project.join("resources").join(name)` at seven sites [A] | done: `tool::resource_folder`, `tool::resources_folder` |
 | P14 | The inline hex in `tool/project_tools.rs:146` | after #100 |
 
 ## Black-box harness (`blackbox`)

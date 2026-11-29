@@ -41,7 +41,7 @@ use super::test_users::{self, TestUsersFile};
 use super::theirs::Theirs;
 use super::{
     Done, Ending, Output, file_problem as project_file, get_signed_in, project_of, read_kept,
-    shaped, unexpected, write_whole,
+    resource_folder, shaped, unexpected, write_whole,
 };
 use crate::resources::is_resource_name;
 use crate::structure::{FIRST_LINE as SCHEMA_FIRST_LINE, is_fingerprint};
@@ -197,7 +197,7 @@ impl<'a> Pull<'a> {
         command: &'a str,
         deploy: bool,
     ) -> Result<Self, Ending> {
-        let folder = project.join("resources").join(name);
+        let folder = resource_folder(project, name);
         let database = [
             Generated {
                 shown: format!("resources/{name}/schema.ts"),

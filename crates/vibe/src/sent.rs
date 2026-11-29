@@ -293,7 +293,7 @@ fn watchdog(
     stop: Arc<Stop>,
     mut clock: watch::Receiver<Instant>,
 ) -> OwnedTask {
-    OwnedTask::new(tokio::spawn(async move {
+    OwnedTask::spawn(async move {
         loop {
             let last = *clock.borrow_and_update();
             let wait = (last + NO_BYTE).saturating_duration_since(Instant::now());
@@ -319,7 +319,7 @@ fn watchdog(
                 }
             }
         }
-    }))
+    })
 }
 
 #[cfg(test)]
@@ -383,10 +383,10 @@ mod tests {
         // the handle so that `Drop` aborts a task that outlived the bound.
         let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let flag = Arc::clone(&ran);
-        let task = OwnedTask::new(tokio::spawn(async move {
+        let task = OwnedTask::spawn(async move {
             tokio::time::sleep(Duration::from_millis(100)).await;
             flag.store(true, std::sync::atomic::Ordering::SeqCst);
-        }));
+        });
         task.wait(Duration::from_millis(1)).await;
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert!(

@@ -37,7 +37,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio_postgres::Client;
 
-use super::super::Ending;
+use super::super::{Ending, resource_folder, resources_folder};
 use super::PgFailed;
 use super::postgres::{CONNECT_WAIT, HOST, Secret};
 use crate::platform_db::{Cause, Connection, DatabaseAddress, quote_identifier, quote_literal};
@@ -89,7 +89,7 @@ pub(super) struct StorageFile {
 /// leave a pulled Resource silently without its stand-in), and the one
 /// listing both [`pulled`] and [`has_storage_pull`] use, so that they agree.
 fn resource_folders(project: &Path) -> Vec<String> {
-    let mut names: Vec<String> = fs::read_dir(project.join("resources"))
+    let mut names: Vec<String> = fs::read_dir(resources_folder(project))
         .map(|entries| {
             entries
                 .flatten()
@@ -194,7 +194,7 @@ pub(super) fn pulled_names(
 /// included: what tells a Storage pull in a folder the Manifest does not
 /// declare.
 fn has_storage_file(project: &Path, name: &str) -> bool {
-    fs::symlink_metadata(project.join("resources").join(name).join("storage.json")).is_ok()
+    fs::symlink_metadata(resource_folder(project, name).join("storage.json")).is_ok()
 }
 
 /// How a Storage Resource's `storage.json` stands.
@@ -207,7 +207,7 @@ enum StorageState {
 }
 
 fn storage_state(project: &Path, name: &str) -> StorageState {
-    let path = project.join("resources").join(name).join("storage.json");
+    let path = resource_folder(project, name).join("storage.json");
     match fs::symlink_metadata(&path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return StorageState::Missing,
         // A link is not a file the tool wrote, and is never followed.
@@ -227,7 +227,7 @@ fn storage_state(project: &Path, name: &str) -> StorageState {
 /// `generated`, this Resource's name and a contact, from a regular file no
 /// link leads to.
 fn read_storage(project: &Path, name: &str) -> Option<StorageFile> {
-    let path = project.join("resources").join(name).join("storage.json");
+    let path = resource_folder(project, name).join("storage.json");
     // Bounded whatever the file says it holds; no link is followed (one
     // swapped in after the check only reads bytes, never a folder).
     let file = fs::File::open(&path).ok()?;
@@ -259,7 +259,7 @@ fn read_storage(project: &Path, name: &str) -> Option<StorageFile> {
 
 /// `resources/<name>/standin.sql`, when the tool wrote it.
 fn read(project: &Path, name: &str) -> Option<StandinFile> {
-    let path = project.join("resources").join(name).join("standin.sql");
+    let path = resource_folder(project, name).join("standin.sql");
     let meta = fs::symlink_metadata(&path).ok()?;
     if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
         return None;

@@ -51,11 +51,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::task::OwnedTask;
 use hyper::{Method, StatusCode};
 use serde::Serialize;
 use serde_json::Value;
 use tokio::sync::mpsc::{self, error::TrySendError};
-use tokio::task::JoinHandle;
 use tokio_postgres::Client;
 use tokio_postgres::types::Json;
 
@@ -273,7 +273,7 @@ struct Progress {
 
 /// Owns the writing task: it is aborted when this is dropped.
 pub struct Writer {
-    task: JoinHandle<()>,
+    task: OwnedTask,
 }
 
 impl Writer {
@@ -281,15 +281,9 @@ impl Writer {
     /// last handle; the caller has let go of every other) is dropped, which
     /// closes the queue, and the task is awaited up to `limit`. Answers
     /// whether it ended in time; past it, it is aborted.
-    pub async fn finish(mut self, logs: Logs, limit: Duration) -> bool {
+    pub async fn finish(self, logs: Logs, limit: Duration) -> bool {
         drop(logs);
-        tokio::time::timeout(limit, &mut self.task).await.is_ok()
-    }
-}
-
-impl Drop for Writer {
-    fn drop(&mut self) {
-        self.task.abort();
+        self.task.ended_within(limit).await
     }
 }
 
@@ -300,7 +294,7 @@ pub fn start(database: Arc<PlatformDatabase>) -> (Logs, Writer) {
     let (sender, receiver) = mpsc::channel(QUEUE);
     let dropped = Arc::new(Dropped::default());
     let progress = Arc::new(Progress::default());
-    let task = tokio::spawn(write_all(
+    let task = OwnedTask::spawn(write_all(
         receiver,
         Arc::clone(&database),
         Arc::clone(&dropped),

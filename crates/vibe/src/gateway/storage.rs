@@ -941,7 +941,7 @@ impl StorageWork {
         // files open at once until then.
         let place = guard.as_ref().map(Arc::clone);
         let application = Arc::clone(&self.in_flight.application);
-        let task = tokio::spawn(async move {
+        let task = OwnedTask::spawn(async move {
             let Some(backend) = resource.storage() else {
                 return;
             };
@@ -966,11 +966,7 @@ impl StorageWork {
         // future being dropped (the program stopping, the task cancelled):
         // the registry gives a put whose request ended its bound to remove
         // its staging file and ends it after.
-        let Some(put_id) = self
-            .in_flight
-            .bodies
-            .own_put(crate::task::OwnedTask::new(task))
-        else {
+        let Some(put_id) = self.in_flight.bodies.own_put(task) else {
             // The request was over before the put started: it never does.
             let error = ended_why(&self.in_flight);
             self.finish(id, &failed_ending(error, elapsed())).await;
@@ -1142,7 +1138,7 @@ fn body_pump(
     guard: Arc<Guard>,
     bodies: Arc<crate::storage::bodies::Bodies>,
 ) -> OwnedTask {
-    OwnedTask::new(tokio::spawn(async move {
+    OwnedTask::spawn(async move {
         loop {
             let chunk = match reader.read().await {
                 // The file's exact end.
@@ -1192,7 +1188,7 @@ fn body_pump(
         bodies.release(id);
         // The place the body holds is given back with this task's end.
         drop(guard);
-    }))
+    })
 }
 
 fn failed_ending(error: &str, duration_ms: Option<u64>) -> Ending<'_> {

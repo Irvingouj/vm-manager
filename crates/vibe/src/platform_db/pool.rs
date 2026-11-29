@@ -14,8 +14,8 @@
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
+use crate::task::OwnedTask;
 use tokio::sync::Semaphore;
-use tokio::task::JoinHandle;
 use tokio_postgres::{Client, Config, NoTls};
 
 use super::DbError;
@@ -47,16 +47,11 @@ impl Default for PoolLimits {
 
 /// One open connection and the task that drives it.
 pub(crate) struct Connection {
-    client: Client,
-    /// Owned: aborted when the connection is dropped. It ends by itself
+    /// Owned: aborted when the connection is dropped, before the client
+    /// (a field is dropped in the order it is declared). It ends by itself
     /// when the client is dropped or the server closes the connection.
-    task: JoinHandle<()>,
-}
-
-impl Drop for Connection {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
+    _task: OwnedTask,
+    client: Client,
 }
 
 impl Connection {
@@ -77,7 +72,7 @@ impl Connection {
                     DbError::from(error)
                 }
             })?;
-        let task = tokio::spawn(async move {
+        let task = OwnedTask::spawn(async move {
             if let Err(error) = connection.await {
                 log::record(
                     "platform-database-connection-ended",
@@ -85,7 +80,10 @@ impl Connection {
                 );
             }
         });
-        Ok(Self { client, task })
+        Ok(Self {
+            _task: task,
+            client,
+        })
     }
 
     pub(crate) fn client(&self) -> &Client {

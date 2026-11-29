@@ -19,11 +19,11 @@ use clap::{Arg, ArgAction, ArgGroup, ArgMatches, FromArgMatches};
 use hyper::{Method, StatusCode};
 use serde_json::{Value, json};
 
-use super::client::{self, Reply, Sign};
+use super::client::Reply;
 use super::credential_file::Kept;
 use super::theirs::Theirs;
 use super::versions::signed_in_for;
-use super::{Done, Ending, Output, installation, not_success, sign_in_expired, unexpected};
+use super::{Done, Ending, Output, call, not_success};
 use crate::resources::fits_text;
 
 /// The longest user id, Group or email address taken, in bytes (as the
@@ -262,23 +262,14 @@ fn refused(kept: &Kept, reply: &Reply) -> Ending {
 /// `GET /v1/applications/<name>`: the Application, or the reply that was
 /// not it.
 async fn read(kept: &Kept, name: &str) -> Result<Result<Value, Reply>, Ending> {
-    let reply = client::send(
-        &installation(kept),
+    call(
+        kept,
         Method::GET,
         &format!("/v1/applications/{name}"),
-        Sign::Credential(&kept.credential),
         None,
+        &[StatusCode::OK],
     )
     .await
-    .map_err(|f| super::failed(kept.at(), f))?;
-    match reply.status {
-        StatusCode::OK => reply
-            .json
-            .map(Ok)
-            .ok_or_else(|| unexpected(kept.at(), "its answer is not JSON")),
-        StatusCode::UNAUTHORIZED => Err(sign_in_expired(kept)),
-        _ => Ok(Err(reply)),
-    }
 }
 
 /// `vibe show`.
@@ -369,22 +360,15 @@ pub(super) async fn change<const EVERYONE: bool>(
     } else {
         json!({ "remove": entries })
     };
-    let reply = client::send(
-        &installation(&kept),
+    let after = call(
+        &kept,
         Method::POST,
         &format!("/v1/applications/{name}/{}", change.path()),
-        Sign::Credential(&kept.credential),
         Some(Bytes::from(body.to_string())),
+        &[StatusCode::OK],
     )
-    .await
-    .map_err(|f| super::failed(kept.at(), f))?;
-    let after = match reply.status {
-        StatusCode::OK => reply
-            .json
-            .ok_or_else(|| unexpected(kept.at(), "its answer is not JSON"))?,
-        StatusCode::UNAUTHORIZED => return Err(sign_in_expired(&kept)),
-        _ => return Err(refused(&kept, &reply)),
-    };
+    .await?
+    .map_err(|reply| refused(&kept, &reply))?;
     let added = list(after.get("added"));
     let removed = list(after.get("removed"));
     let contributors = list(after.get("contributors"));

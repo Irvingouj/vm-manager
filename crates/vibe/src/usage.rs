@@ -23,8 +23,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::task::OwnedTask;
 use serde_json::json;
-use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_postgres::Client;
 
@@ -117,20 +117,14 @@ fn today() -> Option<i32> {
 
 /// The task that writes the counts: ended when this is dropped.
 pub struct Writer {
-    task: JoinHandle<()>,
-}
-
-impl Drop for Writer {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
+    _task: OwnedTask,
 }
 
 /// Starts the writer on the current runtime.
 pub fn start(database: Arc<PlatformDatabase>) -> (Arc<Usage>, Writer) {
     let usage = Arc::new(Usage::default());
-    let task = tokio::spawn(write_all(Arc::clone(&usage), database));
-    (usage, Writer { task })
+    let task = OwnedTask::spawn(write_all(Arc::clone(&usage), database));
+    (usage, Writer { _task: task })
 }
 
 async fn write_all(usage: Arc<Usage>, database: Arc<PlatformDatabase>) {

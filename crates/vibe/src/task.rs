@@ -7,6 +7,17 @@
 pub struct OwnedTask(Option<tokio::task::JoinHandle<()>>);
 
 impl OwnedTask {
+    /// Starts `future` as a task and returns its owner: the one way the
+    /// program starts a task. The task ends when the owner is dropped.
+    pub fn spawn<F>(future: F) -> Self
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        Self(Some(tokio::spawn(future)))
+    }
+
+    /// The owner of a task already started (the runner's, whose handles are
+    /// made beside other work).
     pub fn new(handle: tokio::task::JoinHandle<()>) -> Self {
         Self(Some(handle))
     }
@@ -15,9 +26,15 @@ impl OwnedTask {
     /// or when this wait is itself dropped, is aborted. The handle stays in
     /// `self` for that: a `JoinHandle` that is merely dropped detaches its
     /// task, it does not end it, so the abort is `Drop`'s, below.
-    pub async fn wait(mut self, wait: std::time::Duration) {
-        if let Some(handle) = self.0.as_mut() {
-            drop(tokio::time::timeout(wait, handle).await);
+    pub async fn wait(self, wait: std::time::Duration) {
+        self.ended_within(wait).await;
+    }
+
+    /// As [`OwnedTask::wait`], and answers whether the task ended in time.
+    pub async fn ended_within(mut self, wait: std::time::Duration) -> bool {
+        match self.0.as_mut() {
+            Some(handle) => tokio::time::timeout(wait, handle).await.is_ok(),
+            None => true,
         }
     }
 }

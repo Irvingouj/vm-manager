@@ -79,7 +79,10 @@ use super::project_tools::{
 };
 use super::pull::INDEX_FIRST_LINE;
 use super::theirs::Theirs;
-use super::{Done, Ending, Output, get_signed_in, project_of, read_kept, shaped};
+use super::{
+    Done, Ending, Output, get_signed_in, project_of, read_kept, resource_folder, resources_folder,
+    shaped,
+};
 use crate::resources::is_resource_name;
 use crate::structure::FIRST_LINE as SCHEMA_FIRST_LINE;
 
@@ -499,7 +502,7 @@ enum FirstLine {
 /// Whether the declared database Resource `name` is pulled: both its files
 /// there, each beginning with the first line `vibe pull` gives it.
 pub(super) fn is_pulled(project: &Path, name: &str) -> bool {
-    let folder = project.join("resources").join(name);
+    let folder = resource_folder(project, name);
     matches!(
         first_line(&folder.join("schema.ts"), SCHEMA_FIRST_LINE),
         FirstLine::Generated
@@ -522,7 +525,7 @@ pub(super) fn is_storage_pulled(project: &Path, name: &str) -> bool {
 /// one, and is never followed (blackbox/CONTRACT.md, "Storage: The local
 /// loop": "a linked `storage.json` is not a pulled one").
 fn storage_file_state(project: &Path, name: &str) -> FirstLine {
-    let path = project.join("resources").join(name).join("storage.json");
+    let path = resource_folder(project, name).join("storage.json");
     match fs::symlink_metadata(&path) {
         Ok(meta) if meta.file_type().is_symlink() => return FirstLine::Other,
         Ok(meta) if meta.is_file() => {}
@@ -663,7 +666,7 @@ pub(super) fn resources(
     }
 
     // Pulled and not declared.
-    let Ok(listing) = fs::read_dir(project.join("resources")) else {
+    let Ok(listing) = fs::read_dir(resources_folder(project)) else {
         return;
     };
     let mut names = BTreeSet::new();
@@ -676,7 +679,7 @@ pub(super) fn resources(
         if declared.contains_key(&name) {
             continue;
         }
-        let schema = project.join("resources").join(&name).join("schema.ts");
+        let schema = resource_folder(project, &name).join("schema.ts");
         let pulled_database =
             matches!(first_line(&schema, SCHEMA_FIRST_LINE), FirstLine::Generated);
         if pulled_database || matches!(storage_file_state(project, &name), FirstLine::Generated) {
@@ -717,7 +720,7 @@ fn pulled(project: &Path, name: &str, kind: &str, found: &mut Found) {
             ("index.ts", INDEX_FIRST_LINE),
         ] {
             let shown = format!("resources/{name}/{file}");
-            match first_line(&project.join("resources").join(name).join(file), line) {
+            match first_line(&resource_folder(project, name).join(file), line) {
                 FirstLine::Generated => {}
                 FirstLine::Missing => wrong.push(format!("{shown} is not there")),
                 FirstLine::Other => {

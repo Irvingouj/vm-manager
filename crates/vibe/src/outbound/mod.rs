@@ -52,6 +52,7 @@ use tokio::sync::mpsc;
 use tokio_postgres::Client;
 
 use crate::platform_db::{DbError, PlatformDatabase, column, rfc3339};
+use crate::task::OwnedTask;
 
 /// The most entries the list holds, enforced where it is written.
 pub const MOST: usize = 1000;
@@ -171,6 +172,10 @@ pub enum AddProblem {
 
 /// The list as the program holds it.
 pub struct Outbound {
+    /// The one read-back of the table, started by the first write whose
+    /// outcome is unknown; owned here and ended when this is dropped, before the
+    /// fields below (a field is dropped in the order it is declared).
+    read_back: std::sync::Mutex<ReadBack>,
     database: Arc<PlatformDatabase>,
     /// One writer at a time: the rows and the memory change in the order
     /// the writes are answered, never one before another. A write holds it
@@ -179,9 +184,6 @@ pub struct Outbound {
     turn: tokio::sync::Mutex<()>,
     /// Held only for a lookup or an insert, never across an await.
     list: RwLock<List>,
-    /// The one read-back of the table, started by the first write whose
-    /// outcome is unknown; owned here and ended when this is dropped.
-    read_back: std::sync::Mutex<ReadBack>,
 }
 
 /// A write of the list that has not been settled: dropped before it was
@@ -221,25 +223,14 @@ impl Drop for Unsettled<'_> {
 /// request already made of it, and the task that serves every request.
 #[derive(Default)]
 struct ReadBack {
+    /// The task that reads the table back ends with what owns it (rule 6:
+    /// every spawned task has an owner that ends it). Declared first: it
+    /// is aborted before `ask` is dropped.
+    task: Option<OwnedTask>,
     /// A request is waiting, or one will be sent: `try_send` on a full
     /// channel leaves one there, which the task reads once its attempt is
     /// over.
     ask: Option<mpsc::Sender<()>>,
-    task: Option<tokio::task::JoinHandle<()>>,
-}
-
-impl Drop for Outbound {
-    /// The task that reads the table back ends with what owns it (rule 6:
-    /// every spawned task has an owner that ends it).
-    fn drop(&mut self) {
-        let read_back = self
-            .read_back
-            .get_mut()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(task) = read_back.task.take() {
-            task.abort();
-        }
-    }
 }
 
 impl Outbound {
@@ -441,7 +432,7 @@ impl Outbound {
         if read_back.task.is_none() {
             let (ask, mut asked) = mpsc::channel(1);
             let this = Arc::downgrade(self);
-            read_back.task = Some(tokio::spawn(async move {
+            read_back.task = Some(OwnedTask::spawn(async move {
                 while asked.recv().await.is_some() {
                     loop {
                         let Some(outbound) = this.upgrade() else {

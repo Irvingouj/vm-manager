@@ -23,8 +23,8 @@ use super::client::{self, Installation, Sign};
 use super::credential_file::{Kept, Place, Secret};
 use super::theirs::Theirs;
 use super::{
-    Done, Ending, Output, Reach, domain, failed, get_signed_in, not_success, read_kept, shell_word,
-    sign_in_expired, unexpected,
+    Done, Ending, Output, Reach, call, day_of, domain, error_words, failed, get_signed_in, json_of,
+    not_success, read_kept, shell_word, sign_in_expired, signed_in, unexpected,
 };
 use crate::api::{MAX_ENTRY_BYTES, rfc3339_micros};
 use crate::credentials::secret::ClientSecret;
@@ -496,12 +496,6 @@ pub async fn admin(args: &AdminArgs) -> Result<Done, Ending> {
     }
 }
 
-/// The kept sign-in: exit code `4` when there is none.
-fn signed_in() -> Result<Kept, Ending> {
-    let place = Place::from_environment().map_err(Ending::credential_file)?;
-    read_kept(&place)
-}
-
 /// A query of `pairs` given, `?a=b&c=d`, or nothing.
 fn query_of(pairs: &[(&str, Option<String>)]) -> String {
     let mut query = String::new();
@@ -701,23 +695,15 @@ async fn switch(args: &SwitchArgs, disable: bool) -> Result<Done, Ending> {
     let kept = signed_in()?;
     let name = args.application.as_str();
     let action = if disable { "disable" } else { "enable" };
-    let reply = client::send(
-        &super::installation(&kept),
+    let answer = call(
+        &kept,
         Method::POST,
         &format!("/v1/applications/{name}/{action}"),
-        Sign::Credential(&kept.credential),
         None,
+        &[StatusCode::OK],
     )
-    .await
-    .map_err(|f| failed(kept.at(), f))?;
-    match reply.status {
-        StatusCode::OK => {}
-        StatusCode::UNAUTHORIZED => return Err(sign_in_expired(&kept)),
-        _ => return Err(not_success(kept.at(), &reply)),
-    }
-    let answer = reply
-        .json
-        .ok_or_else(|| unexpected(kept.at(), "its answer is not JSON"))?;
+    .await?
+    .map_err(|reply| not_success(kept.at(), &reply))?;
     let changed = answer
         .get("changed")
         .and_then(Value::as_bool)
@@ -970,7 +956,7 @@ async fn connect_oidc(args: &ConnectOidcArgs) -> Result<Done, Ending> {
             let place = Place::from_environment().map_err(Ending::credential_file)?;
             kept = read_kept(&place)?;
             let reply = client::send(
-                &super::installation(&kept),
+                &kept.at(),
                 Method::PUT,
                 "/v1/oidc",
                 Sign::Credential(&kept.credential),
@@ -988,9 +974,7 @@ async fn connect_oidc(args: &ConnectOidcArgs) -> Result<Done, Ending> {
     if reply.status != StatusCode::OK {
         return Err(not_success(at, &reply));
     }
-    let connection = reply
-        .json
-        .ok_or_else(|| unexpected(at, "its answer is not JSON"))?;
+    let connection = json_of(at, reply.json)?;
     let text_of = |name: &str| {
         Theirs::from(
             connection
@@ -1096,22 +1080,15 @@ async fn send_signed_in(
             "the request could not be written: run the command again".to_owned(),
         )
     })?);
-    let reply = client::send(
-        &super::installation(kept),
+    call(
+        kept,
         method,
         path,
-        Sign::Credential(&kept.credential),
         Some(bytes),
+        &[StatusCode::OK, StatusCode::CREATED],
     )
-    .await
-    .map_err(|f| failed(kept.at(), f))?;
-    match reply.status {
-        StatusCode::OK | StatusCode::CREATED => reply
-            .json
-            .ok_or_else(|| unexpected(kept.at(), "its answer is not JSON")),
-        StatusCode::UNAUTHORIZED => Err(sign_in_expired(kept)),
-        _ => Err(reply_ending(kept, &reply)),
-    }
+    .await?
+    .map_err(|reply| reply_ending(kept, &reply))
 }
 
 /// A refusal of the installation: `login-failed` in words, one line for
@@ -1121,14 +1098,11 @@ fn reply_ending(kept: &Kept, reply: &client::Reply) -> Ending {
     let Some(body) = reply.json.clone() else {
         return not_success(kept.at(), reply);
     };
-    let error = body.get("error");
-    if error
-        .and_then(|error| error.get("reason"))
-        .and_then(Value::as_str)
-        != Some("login-failed")
-    {
+    let (reason, message) = error_words(reply);
+    if reason != Some("login-failed") {
         return not_success(kept.at(), reply);
     }
+    let error = body.get("error");
     let mut text = String::new();
     if let Some(failed) = error
         .and_then(|error| error.get("failed"))
@@ -1138,17 +1112,15 @@ fn reply_ending(kept: &Kept, reply: &client::Reply) -> Ending {
             say!(
                 text,
                 "the {} login failed: {}",
-                text_of(failure, "login"),
-                text_of(failure, "why")
+                self::text(failure, "login"),
+                self::text(failure, "why")
             );
         }
     }
     text.push_str(
         "Look at the role and its password at the shared database, and at the host and port; then run the command again.\n",
     );
-    let message = error
-        .and_then(|error| error.get("message"))
-        .and_then(Value::as_str)
+    let message = message
         .unwrap_or("a login of the Resource cannot be used")
         .to_owned();
     Ending::detailed(3, "login-failed", &message, Done { json: body, text })
@@ -1383,11 +1355,6 @@ async fn register(args: &RegisterArgs) -> Result<Done, Ending> {
     })
 }
 
-/// A member of a JSON object, as the installation's text.
-fn text_of(value: &Value, name: &str) -> Theirs {
-    text(value, name)
-}
-
 /// The warnings of a registration or a replacement, one line each.
 fn say_warnings(words: &mut String, answer: &Value) {
     let warnings = answer
@@ -1396,7 +1363,7 @@ fn say_warnings(words: &mut String, answer: &Value) {
         .cloned()
         .unwrap_or_default();
     for warning in &warnings {
-        let login = text_of(warning, "login");
+        let login = text(warning, "login");
         let reason = warning
             .get("reason")
             .and_then(Value::as_str)
@@ -1654,11 +1621,6 @@ async fn remove(args: &RemoveArgs) -> Result<Done, Ending> {
         json: answer,
         text: words,
     })
-}
-
-/// The day of an RFC 3339 time: its first ten bytes when it has them.
-fn day_of(time: &str) -> &str {
-    time.get(..10).unwrap_or(time)
 }
 
 /// `vibe admin grant <resource> --group <group> --access <level>`.

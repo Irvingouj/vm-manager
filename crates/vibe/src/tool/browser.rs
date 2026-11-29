@@ -44,7 +44,7 @@ use tokio::time::Instant;
 use url::{Url, form_urlencoded};
 
 use super::client::{self, Installation, Reply, Sign};
-use super::{Ending, failed, not_success, unexpected};
+use super::{Ending, error_words, failed, json_of, not_success, unexpected};
 use crate::credentials::secret::Secret;
 use crate::oidc::tool::{check_code, shown_code};
 use crate::theme::{self, Icon, Layout, Mark, Place};
@@ -474,20 +474,8 @@ async fn poll(
         Err(failure) => return Err(failed(*at, failure)),
     };
     match reply.status {
-        StatusCode::CREATED => reply
-            .json
-            .map(Some)
-            .ok_or_else(|| unexpected(*at, "its answer is not JSON")),
-        StatusCode::CONFLICT
-            if reply
-                .json
-                .as_ref()
-                .and_then(|b| b.pointer("/error/reason"))
-                .and_then(Value::as_str)
-                == Some("sign-in-not-confirmed") =>
-        {
-            Ok(None)
-        }
+        StatusCode::CREATED => json_of(*at, reply.json).map(Some),
+        StatusCode::CONFLICT if error_words(&reply).0 == Some("sign-in-not-confirmed") => Ok(None),
         _ => Err(not_success(*at, &reply)),
     }
 }

@@ -13,12 +13,9 @@
 use hyper::{Method, StatusCode};
 use serde_json::Value;
 
-use super::client::{self, Sign};
-use super::credential_file::{Kept, Place};
 use super::theirs::Theirs;
 use super::{
-    Done, Ending, Output, failed, get_signed_in, not_success, read_kept, sign_in_expired,
-    unexpected,
+    Done, Ending, Output, call, day_of, get_signed_in, not_success, signed_in, unexpected,
 };
 use crate::outbound::{Entry, MAX_FILTER_BYTES, problem_words};
 
@@ -68,17 +65,6 @@ fn entry(text: &str) -> Result<String, String> {
         Ok(_) => Ok(text.to_owned()),
         Err(problem) => Err(problem_words(problem)),
     }
-}
-
-/// The day of an RFC 3339 time: its first ten bytes when it has them.
-fn day_of(time: &str) -> &str {
-    time.get(..10).unwrap_or(time)
-}
-
-/// The kept sign-in: exit code `4` when there is none.
-fn signed_in() -> Result<Kept, Ending> {
-    let place = Place::from_environment().map_err(Ending::credential_file)?;
-    read_kept(&place)
 }
 
 /// `vibe outbound`: `GET /v1/outbound-hosts`, by anyone signed in.
@@ -131,23 +117,9 @@ impl Change {
 pub async fn change(kind: Change, args: &OutboundChangeArgs) -> Result<Done, Ending> {
     let kept = signed_in()?;
     let path = format!("{LIST}/{}", crate::percent::encode_segment(&args.host));
-    let reply = client::send(
-        &super::installation(&kept),
-        kind.method(),
-        &path,
-        Sign::Credential(&kept.credential),
-        None,
-    )
-    .await
-    .map_err(|f| failed(kept.at(), f))?;
-    match reply.status {
-        StatusCode::OK => {}
-        StatusCode::UNAUTHORIZED => return Err(sign_in_expired(&kept)),
-        _ => return Err(not_success(kept.at(), &reply)),
-    }
-    let answer = reply
-        .json
-        .ok_or_else(|| unexpected(kept.at(), "its answer is not JSON"))?;
+    let answer = call(&kept, kind.method(), &path, None, &[StatusCode::OK])
+        .await?
+        .map_err(|reply| not_success(kept.at(), &reply))?;
     let changed = answer
         .get("changed")
         .and_then(Value::as_bool)

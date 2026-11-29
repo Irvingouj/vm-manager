@@ -79,8 +79,8 @@ use super::pull::Pull;
 use super::sharing::{entry_words, visible_to_words};
 use super::theirs::Theirs;
 use super::{
-    Done, Ending, Output, get_signed_in, installation, not_success, project_of, read_kept, shaped,
-    sign_in_expired, unexpected,
+    Done, Ending, Output, call, error_words, get_signed_in, not_success, project_of, read_kept,
+    resource_folder, shaped, sign_in_expired,
 };
 use crate::migration_text;
 use crate::registry::check_name;
@@ -664,7 +664,7 @@ async fn pull_again(
 /// The fingerprint the second line of `resources/<name>/schema.ts` gives.
 fn definition_fingerprint(project: &Path, name: &str) -> Option<String> {
     let mut head = Vec::new();
-    File::open(project.join("resources").join(name).join("schema.ts"))
+    File::open(resource_folder(project, name).join("schema.ts"))
         .ok()?
         .take(DEFINITION_HEAD_BYTES)
         .read_to_end(&mut head)
@@ -685,27 +685,20 @@ async fn application(kept: &Kept, manifest: &Manifest) -> Result<Option<Existing
             &WHO,
         ));
     }
-    let reply = client::send(
-        &installation(kept),
+    let application: Application = match call(
+        kept,
         Method::GET,
         &format!("/v1/applications/{name}"),
-        Sign::Credential(&kept.credential),
         None,
+        &[StatusCode::OK],
     )
-    .await
-    .map_err(|f| super::failed(kept.at(), f))?;
-    let application: Application = match reply.status {
-        StatusCode::OK => shaped(
-            kept.at(),
-            reply
-                .json
-                .ok_or_else(|| unexpected(kept.at(), "its answer is not JSON"))?,
-        )?,
-        StatusCode::NOT_FOUND => return Ok(None),
-        StatusCode::UNAUTHORIZED => return Err(sign_in_expired(kept)),
+    .await?
+    {
+        Ok(json) => shaped(kept.at(), json)?,
+        Err(reply) if reply.status == StatusCode::NOT_FOUND => return Ok(None),
         // It exists, and the User cannot open it: none of its Contributors
         // is named, as the API names none.
-        StatusCode::FORBIDDEN if refusal_is(&reply, "not-shared") => {
+        Err(reply) if reply.status == StatusCode::FORBIDDEN && refusal_is(&reply, "not-shared") => {
             return Err(Ending::new(
                 3,
                 "not-a-contributor",
@@ -714,7 +707,7 @@ async fn application(kept: &Kept, manifest: &Manifest) -> Result<Option<Existing
                 ),
             ));
         }
-        _ => return Err(not_success(kept.at(), &reply)),
+        Err(reply) => return Err(not_success(kept.at(), &reply)),
     };
     if !application.contributor {
         let names: Vec<String> = application
@@ -1253,36 +1246,21 @@ async fn create(ready: &Ready) -> Result<Application, Ending> {
     let kept = &ready.kept;
     let body = serde_json::to_vec(&json!({ "name": ready.name, "description": ready.description }))
         .map_err(|_| tool_failed("vibe deploy", "cannot write the Application as JSON", &WHO))?;
-    let reply = client::send(
-        &installation(kept),
+    let made = call(
+        kept,
         Method::POST,
         "/v1/applications",
-        Sign::Credential(&kept.credential),
         Some(Bytes::from(body)),
+        &[StatusCode::CREATED],
     )
-    .await
-    .map_err(|f| super::failed(kept.at(), f))?;
-    match reply.status {
-        StatusCode::CREATED => shaped(
-            kept.at(),
-            reply
-                .json
-                .ok_or_else(|| unexpected(kept.at(), "its answer is not JSON"))?,
-        ),
-        StatusCode::UNAUTHORIZED => Err(sign_in_expired(kept)),
-        _ => Err(not_success(kept.at(), &reply)),
-    }
+    .await?
+    .map_err(|reply| not_success(kept.at(), &reply))?;
+    shaped(kept.at(), made)
 }
 
 /// Whether `reply` is the API's refusal with this `reason`.
 fn refusal_is(reply: &client::Reply, reason: &str) -> bool {
-    reply
-        .json
-        .as_ref()
-        .and_then(|body| body.get("error"))
-        .and_then(|error| error.get("reason"))
-        .and_then(Value::as_str)
-        == Some(reason)
+    error_words(reply).0 == Some(reason)
 }
 
 /// What `POST .../versions` answers.
@@ -1305,7 +1283,7 @@ async fn send(ready: &Ready, creating: &Cell<bool>) -> Result<Done, Ending> {
         (None, None) => return Err(tool_failed("vibe deploy", "has no Application", &WHO)),
     };
     let reply = client::send_waiting(
-        &installation(kept),
+        &kept.at(),
         Method::POST,
         &format!("/v1/applications/{}/versions", ready.name),
         Sign::Credential(&kept.credential),
@@ -1319,7 +1297,7 @@ async fn send(ready: &Ready, creating: &Cell<bool>) -> Result<Done, Ending> {
         // The handshake failed, or the authorities could not be read:
         // nothing of the Version was sent.
         refused @ (Failure::Certificate(_) | Failure::CaFile(_)) => {
-            super::failed(installation(kept), refused)
+            super::failed(kept.at(), refused)
         }
     })?;
     let serving = ready

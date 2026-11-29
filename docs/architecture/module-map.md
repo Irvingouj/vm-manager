@@ -97,7 +97,9 @@ The first three are three mechanisms on purpose (`task-pool.md`, "Looked at and 
 | The own-database connection timeout | `own_db::CONNECT_TIMEOUT` |
 | The maximum length of a presented credential, verifier or grant | `tool_credentials::MAX_PRESENTED` |
 | Percent-encoding and strict percent-decoding | `percent` |
-| The owner of a spawned task | `task::OwnedTask` |
+| The owner of a spawned task (`OwnedTask::spawn`) | `task::OwnedTask` |
+| The tool's signed request, JSON of an accepted answer, the API's error body | `tool::{call, json_of, error_words}` |
+| The tool's kept sign-in, a time's day, a project's resource folders | `tool::{signed_in, day_of, resource_folder, resources_folder}` |
 | The names under the domain the platform keeps (`api`, `auth`, `dashboard`, and the reserved ones) | `origin` |
 | An API answer and the error body's shape | `answer::Answer` |
 | The installation's key, sealing, secrets that do not print | `credentials::{key, seal, secret}` |

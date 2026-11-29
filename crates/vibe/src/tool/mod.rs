@@ -79,6 +79,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use bytes::Bytes;
 use hyper::{Method, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -507,8 +508,14 @@ pub fn run(command: Command) -> ExitCode {
 /// Outside strings the compact form holds no control character, so this
 /// changes only strings, and only how they are written.
 fn json_line(value: &Value) -> String {
+    escaped_line(&value.to_string())
+}
+
+/// `written` with the characters [`theirs::is_escaped`] names as `\u`
+/// escapes, and a newline at its end.
+fn escaped_line(written: &str) -> String {
     let mut line = String::new();
-    for c in value.to_string().chars() {
+    for c in written.chars() {
         if theirs::is_escaped(c) {
             put!(line, "\\u{:04x}", u32::from(c));
         } else {
@@ -538,16 +545,7 @@ fn json_line_ordered(value: &Value, order: &[&str]) -> String {
         put!(written, "{}:{}", Value::from(key.as_str()), member);
     }
     written.push('}');
-    let mut line = String::new();
-    for c in written.chars() {
-        if theirs::is_escaped(c) {
-            put!(line, "\\u{:04x}", u32::from(c));
-        } else {
-            line.push(c);
-        }
-    }
-    line.push('\n');
-    line
+    escaped_line(&written)
 }
 
 /// The warning `application-disabled` of a deploy or a go-back to the
@@ -689,11 +687,6 @@ fn write_whole(path: &Path, content: &[u8], tag: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// The installation of what is kept.
-fn installation(kept: &Kept) -> Installation<'_> {
-    kept.at()
-}
-
 /// `text` as one word of a shell command, quoted when it needs to be.
 fn shell_word(text: &str) -> String {
     let plain = !text.is_empty()
@@ -779,10 +772,7 @@ fn failed(at: Installation<'_>, failure: Failure) -> Ending {
 /// An answer that is not the success asked for: the API's own refusal (its
 /// reason and message), else what kind of answer it was.
 fn not_success(at: Installation<'_>, reply: &Reply) -> Ending {
-    let error = reply.json.as_ref().and_then(|body| body.get("error"));
-    let reason = error.and_then(|e| e.get("reason")).and_then(Value::as_str);
-    let message = error.and_then(|e| e.get("message")).and_then(Value::as_str);
-    match (reason, message) {
+    match error_words(reply) {
         (Some(reason), Some(message)) => {
             // The platform could not do it now: a failure, not a refusal.
             let code = if reply.status.is_server_error() { 1 } else { 3 };
@@ -811,24 +801,77 @@ fn read_kept(place: &Place) -> Result<Kept, Ending> {
     }
 }
 
+/// The kept sign-in: exit code `4` when there is none.
+fn signed_in() -> Result<Kept, Ending> {
+    let place = Place::from_environment().map_err(Ending::credential_file)?;
+    read_kept(&place)
+}
+
+/// The day of an RFC 3339 time: its first ten bytes when it has them.
+fn day_of(time: &str) -> &str {
+    time.get(..10).unwrap_or(time)
+}
+
+/// The folder of the resource `name` in `project`.
+fn resource_folder(project: &Path, name: &str) -> PathBuf {
+    resources_folder(project).join(name)
+}
+
+/// The folder of the resources in `project`.
+fn resources_folder(project: &Path) -> PathBuf {
+    project.join("resources")
+}
+
 /// `GET <path>` with the kept credential; the answer's JSON on `200`.
 async fn get_signed_in(kept: &Kept, path: &str) -> Result<Value, Ending> {
+    call(kept, Method::GET, path, None, &[StatusCode::OK])
+        .await?
+        .map_err(|reply| not_success(kept.at(), &reply))
+}
+
+/// A request with the kept credential, `body` sent as it is: a failed send
+/// is the tool's own ending, `401` is the sign-in that ended, a status in
+/// `accepted` is its answer's JSON (an answer that is not JSON is an
+/// unexpected one), and any other is the [`Reply`] itself, for the
+/// caller's own words.
+async fn call(
+    kept: &Kept,
+    method: Method,
+    path: &str,
+    body: Option<Bytes>,
+    accepted: &[StatusCode],
+) -> Result<Result<Value, Reply>, Ending> {
     let reply = client::send(
-        &installation(kept),
-        Method::GET,
+        &kept.at(),
+        method,
         path,
         Sign::Credential(&kept.credential),
-        None,
+        body,
     )
     .await
     .map_err(|f| failed(kept.at(), f))?;
-    match reply.status {
-        StatusCode::OK => reply
-            .json
-            .ok_or_else(|| unexpected(kept.at(), "its answer is not JSON")),
-        StatusCode::UNAUTHORIZED => Err(sign_in_expired(kept)),
-        _ => Err(not_success(kept.at(), &reply)),
+    if accepted.contains(&reply.status) {
+        json_of(kept.at(), reply.json).map(Ok)
+    } else if reply.status == StatusCode::UNAUTHORIZED {
+        Err(sign_in_expired(kept))
+    } else {
+        Ok(Err(reply))
     }
+}
+
+/// The JSON of an answer, or an unexpected answer when it has none.
+fn json_of(at: Installation<'_>, json: Option<Value>) -> Result<Value, Ending> {
+    json.ok_or_else(|| unexpected(at, "its answer is not JSON"))
+}
+
+/// The `reason` and the `message` of the API's error body
+/// (`{"error": {"reason", "message"}}`) in `reply`, those it has.
+fn error_words(reply: &Reply) -> (Option<&str>, Option<&str>) {
+    let error = reply.json.as_ref().and_then(|body| body.get("error"));
+    (
+        error.and_then(|e| e.get("reason")).and_then(Value::as_str),
+        error.and_then(|e| e.get("message")).and_then(Value::as_str),
+    )
 }
 
 /// `value` read as `T`, else an unexpected answer.
@@ -912,12 +955,7 @@ async fn sign_in(args: &SignInArgs) -> Result<Done, Ending> {
     if reply.status != StatusCode::OK {
         return Err(not_success(at, &reply));
     }
-    let installation: InstallationAnswer = shaped(
-        at,
-        reply
-            .json
-            .ok_or_else(|| unexpected(at, "its answer is not JSON"))?,
-    )?;
+    let installation: InstallationAnswer = shaped(at, json_of(at, reply.json)?)?;
     let (made, through_browser) = match (installation.sign_in.as_str(), &args.stand_in_user) {
         ("none", _) => {
             return Err(sign_in_refused(format!(
@@ -1026,19 +1064,14 @@ async fn stand_in(args: &SignInArgs, user: &str) -> Result<Made, Ending> {
         }
         _ => return Err(not_success(at, &reply)),
     }
-    shaped(
-        at,
-        reply
-            .json
-            .ok_or_else(|| unexpected(at, "its answer is not JSON"))?,
-    )
+    shaped(at, json_of(at, reply.json)?)
 }
 
 /// Ends `kept`'s credential at its installation; whether it is known to be
 /// ended there now (also when it had already ended).
 async fn end_at(kept: &Kept) -> bool {
     let reply = client::send(
-        &installation(kept),
+        &kept.at(),
         Method::DELETE,
         "/v1/tool-credentials/current",
         Sign::Credential(&kept.credential),

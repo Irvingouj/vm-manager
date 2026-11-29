@@ -74,8 +74,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use crate::task::OwnedTask;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
-use tokio::task::JoinHandle;
 use tokio_postgres::{Client, Config, NoTls};
 
 use crate::log;
@@ -304,8 +304,9 @@ pub struct Route {
 /// among the [`LINES`]. The task that drives the connection is owned here
 /// and ended when this is dropped; the place goes with it.
 struct Line {
+    /// Declared first: aborted before the client and the permit go.
+    task: OwnedTask,
     client: Option<Client>,
-    task: JoinHandle<()>,
     permit: Option<OwnedSemaphorePermit>,
 }
 
@@ -320,14 +321,8 @@ impl Line {
     /// the session is gone, and no more than [`LINES`] are open at once.
     async fn close(mut self) -> Option<OwnedSemaphorePermit> {
         self.client = None;
-        tokio::time::timeout(CLOSE_WAIT, &mut self.task).await.ok();
-        self.permit.take()
-    }
-}
-
-impl Drop for Line {
-    fn drop(&mut self) {
-        self.task.abort();
+        self.task.wait(CLOSE_WAIT).await;
+        self.permit
     }
 }
 
@@ -565,12 +560,12 @@ impl Courier {
                 .map_err(|_| DbError::timed_out("opening a connection", super::CONNECT_TIMEOUT))?
                 .map_err(DbError::from)?;
         // Owned by the Line, ended with it.
-        let task = tokio::spawn(async move {
+        let task = OwnedTask::spawn(async move {
             connection.await.ok();
         });
         Ok(Line {
-            client: Some(client),
             task,
+            client: Some(client),
             permit: Some(permit),
         })
     }

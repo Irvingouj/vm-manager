@@ -1025,11 +1025,11 @@ impl Pump {
     {
         let ended = Arc::new(Mutex::new(None));
         let reported = Arc::clone(&ended);
-        let task = tokio::spawn(async move {
+        let task = OwnedTask::spawn(async move {
             read_body(body, chunks, max, reported, asked).await;
         });
         Self {
-            task: Some(OwnedTask::new(task)),
+            task: Some(task),
             ended,
         }
     }
