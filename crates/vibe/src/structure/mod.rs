@@ -420,10 +420,7 @@ impl Structure {
         let digest = hashing.0.finalize();
         let mut text = String::with_capacity(71);
         text.push_str("sha256:");
-        for byte in digest {
-            text.push(hex_digit(byte >> 4));
-            text.push(hex_digit(byte & 0x0f));
-        }
+        crate::hex::push(&mut text, &digest);
         text
     }
 }
@@ -440,8 +437,4 @@ impl std::io::Write for Hashing {
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
-}
-
-fn hex_digit(nibble: u8) -> char {
-    char::from_digit(u32::from(nibble), 16).unwrap_or('0')
 }

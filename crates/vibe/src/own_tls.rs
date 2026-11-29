@@ -256,7 +256,7 @@ fn check(files: &Files, domain: &str, read: &Contents) -> Result<Loaded, String>
     let validity = parsed.validity();
     let not_before = validity.not_before.timestamp();
     let not_after = validity.not_after.timestamp();
-    let fingerprint = hex(&Sha256::digest(first.as_ref()));
+    let fingerprint = crate::hex::encode(&Sha256::digest(first.as_ref()));
     drop(parsed);
 
     // The key.
@@ -620,16 +620,6 @@ impl<'a> Der<'a> {
 /// The cryptography of the program's TLS: ring's.
 fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
-}
-
-/// Lower-case hex.
-fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    let mut text = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        write!(text, "{byte:02x}").ok();
-    }
-    text
 }
 
 /// Seconds since the Unix epoch as RFC 3339 in UTC (`2026-11-19T10:00:00Z`).

@@ -261,7 +261,7 @@ pub(super) async fn download(
         .map_err(|e| format!("{} cannot be made ({e})", folder.display()))?;
     let mut random = [0u8; 8];
     getrandom::fill(&mut random).map_err(|e| format!("no randomness for a file name ({e})"))?;
-    let tag: String = random.iter().map(|b| format!("{b:02x}")).collect();
+    let tag = crate::hex::encode(&random);
     let jar = folder.join(format!(".download-{tag}.jar"));
     let unpacking = folder.join(format!(".unpacking-{tag}"));
     // Quick: a few entries of the folder.
@@ -532,9 +532,7 @@ where
         if announced.is_some_and(|n| n != total) {
             return Err(format!("the download from {uri} was cut short"));
         }
-        Ok(Got::Body(
-            hash.finalize().iter().map(|b| format!("{b:02x}")).collect(),
-        ))
+        Ok(Got::Body(crate::hex::encode(&hash.finalize())))
     };
     tokio::pin!(connection);
     tokio::pin!(answer);

@@ -54,6 +54,7 @@
 //! - [`app_logs`]: Logs: what Applications printed and did not catch,
 //!   request by request, written to the platform database off the
 //!   requests' path, and read through the API.
+//! - [`hex`]: bytes as lower-case hex, the one encoder.
 //! - [`log`]: the program's log, one JSON record per line.
 //! - [`server`]: the listening socket and the connections.
 //! - [`sent`]: the body a response sends: whole, or a body the host feeds
@@ -75,6 +76,7 @@ pub mod dashboard;
 pub mod engine;
 pub mod executor;
 pub mod gateway;
+pub mod hex;
 pub mod ingress;
 pub mod log;
 pub mod migration_text;

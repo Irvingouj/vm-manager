@@ -61,7 +61,7 @@ impl IdentityKey {
             .chain_update(self.k2)
             .chain_update(inner)
             .finalize();
-        let mut ctx = crate::registry::hex(&tag);
+        let mut ctx = crate::hex::encode(&tag);
         ctx.push_str(identity);
         ctx
     }
@@ -87,7 +87,7 @@ impl IdentityKey {
             .chain_update(self.k2)
             .chain_update(inner)
             .finalize();
-        let mut token = crate::registry::hex(&tag);
+        let mut token = crate::hex::encode(&tag);
         token.push_str(identity);
         RewriteToken(token)
     }

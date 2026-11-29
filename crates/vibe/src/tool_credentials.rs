@@ -72,10 +72,7 @@ impl Credential {
         getrandom::fill(&mut bytes)?;
         let mut text = String::with_capacity(PREFIX.len() + 2 * CREDENTIAL_BYTES);
         text.push_str(PREFIX);
-        for byte in bytes {
-            text.push(hex_digit(byte >> 4));
-            text.push(hex_digit(byte & 0x0f));
-        }
+        crate::hex::push(&mut text, &bytes);
         Ok(Self(text))
     }
 
@@ -83,10 +80,6 @@ impl Credential {
     pub fn expose(&self) -> &str {
         &self.0
     }
-}
-
-fn hex_digit(nibble: u8) -> char {
-    char::from_digit(u32::from(nibble), 16).unwrap_or('0')
 }
 
 /// The SHA-256 of a credential's text: what the platform database keeps,

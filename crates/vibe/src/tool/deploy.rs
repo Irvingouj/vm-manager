@@ -1097,7 +1097,9 @@ fn continues(latest: &[Recorded], migrations: &[ProjectMigration]) -> Result<(),
                 recorded.name,
                 ours.name
             ),
-            Some(ours) if hex(&Sha256::digest(ours.sql.as_bytes())) != recorded.sha256 => {
+            Some(ours)
+                if crate::hex::encode(&Sha256::digest(ours.sql.as_bytes())) != recorded.sha256 =>
+            {
                 format!(
                     "the migration {} differs from the one the latest Version has (its text changed since it was deployed)",
                     recorded.name
@@ -1114,10 +1116,6 @@ fn continues(latest: &[Recorded], migrations: &[ProjectMigration]) -> Result<(),
         ));
     }
     Ok(())
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// The bundle: the SDK's tooling's `bundle`, kept to [`MAX_VERSION_BYTES`].

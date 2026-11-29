@@ -126,7 +126,7 @@ impl Secret {
     pub(super) fn generate() -> Result<Self, String> {
         let mut random = [0u8; 32];
         getrandom::fill(&mut random).map_err(|e| format!("no randomness for a password ({e})"))?;
-        Ok(Self(random.iter().map(|b| format!("{b:02x}")).collect()))
+        Ok(Self(crate::hex::encode(&random)))
     }
 
     /// A copy, for an address or a role that is given it.

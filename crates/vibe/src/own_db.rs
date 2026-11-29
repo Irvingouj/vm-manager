@@ -279,7 +279,7 @@ pub struct Migration {
 
 impl Migration {
     pub fn new(name: String, sql: String) -> Self {
-        let sha256 = crate::registry::hex(&Sha256::digest(sql.as_bytes()));
+        let sha256 = crate::hex::encode(&Sha256::digest(sql.as_bytes()));
         Self { name, sql, sha256 }
     }
 }
@@ -3199,7 +3199,7 @@ fn record_digest<'a>(record: impl Iterator<Item = (&'a str, &'a str)>) -> String
         digest.update(sha256.as_bytes());
         digest.update(b"\n");
     }
-    crate::registry::hex(&digest.finalize())
+    crate::hex::encode(&digest.finalize())
 }
 
 /// The own database's record of migrations (its digest) and its structure,

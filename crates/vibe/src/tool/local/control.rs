@@ -53,7 +53,7 @@ use tokio::net::TcpStream;
 use super::super::project_tools::Who;
 use super::super::{Done, Ending};
 use super::postgres::Local;
-use super::{Reading, Wanted, hex};
+use super::{Reading, Wanted};
 
 /// The file, in `.vibe/local/`.
 const FILE: &str = "dev.json";
@@ -94,7 +94,7 @@ impl ControlSecret {
     pub(super) fn generate() -> Result<Self, String> {
         let mut random = [0u8; 32];
         getrandom::fill(&mut random).map_err(|e| format!("the system gave no randomness ({e})"))?;
-        Ok(Self(hex(&random)))
+        Ok(Self(crate::hex::encode(&random)))
     }
 
     /// Whether `given` is the secret, in a time that does not depend on
@@ -142,7 +142,9 @@ pub(super) fn write(
 ) -> Result<(), String> {
     let mut random = [0u8; 8];
     getrandom::fill(&mut random).map_err(|e| format!("the system gave no randomness ({e})"))?;
-    let partial = local.dir.join(format!("{FILE}.{}", hex(&random)));
+    let partial = local
+        .dir
+        .join(format!("{FILE}.{}", crate::hex::encode(&random)));
     let text = json!({ "port": port, "application": application, "secret": secret.0 }).to_string();
     let written = OpenOptions::new()
         .write(true)
@@ -251,14 +253,14 @@ pub(super) fn request_body(wanted: &Wanted<'_>) -> Value {
     let headers: Vec<Value> = wanted
         .headers
         .iter()
-        .map(|(name, value)| json!([name.as_str(), hex(value.as_bytes())]))
+        .map(|(name, value)| json!([name.as_str(), crate::hex::encode(value.as_bytes())]))
         .collect();
     json!({
         "path": wanted.path,
         "as": wanted.user,
         "method": wanted.method.as_str(),
         "headers": headers,
-        "body": hex(&wanted.body),
+        "body": crate::hex::encode(&wanted.body),
     })
 }
 

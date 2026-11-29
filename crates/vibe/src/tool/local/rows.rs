@@ -410,7 +410,7 @@ async fn read_named(project: &Path, file: &str, command: &str) -> Result<Option<
     };
     let text =
         String::from_utf8(bytes).map_err(|_| failed(&name, "", "it is not UTF-8 text", command))?;
-    let sha256 = super::hex(&Sha256::digest(text.as_bytes()));
+    let sha256 = crate::hex::encode(&Sha256::digest(text.as_bytes()));
     Ok(Some(RowsFile { name, text, sha256 }))
 }
 

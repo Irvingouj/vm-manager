@@ -274,10 +274,7 @@ fn read(project: &Path, name: &str) -> Option<StandinFile> {
         .split_once("Fingerprint: ")
         .map(|(_, f)| f.trim().to_owned())?;
     let contact = lines.next()?.strip_prefix("-- Contact: ")?.to_owned();
-    let digest: String = Sha256::digest(text.as_bytes())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let digest = crate::hex::encode(&Sha256::digest(text.as_bytes()));
     Some(StandinFile {
         resource: name.to_owned(),
         contact,
@@ -345,7 +342,7 @@ pub(super) struct Standin {
 /// The name of the stand-in database of `resource`.
 fn database_of(resource: &str) -> String {
     let digest = Sha256::digest(resource.as_bytes());
-    let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    let hex = crate::hex::encode(digest.get(..8).unwrap_or(&digest));
     format!("standin_{hex}")
 }
 

@@ -1785,7 +1785,7 @@ impl Registry {
         version: NewVersion,
         sender: &str,
     ) -> Result<Sent, DbError> {
-        let digest = hex(&Sha256::digest(version.bundle.as_bytes()));
+        let digest = crate::hex::encode(&Sha256::digest(version.bundle.as_bytes()));
         let declared = Arc::new(version.declared_access.levels());
         let declared_access = serde_json::to_value(&version.declared_access)
             .map_err(|_| DbError::unexpected("the Declared access cannot be written as JSON"))?;
@@ -2596,17 +2596,6 @@ fn text_of(entry: &Value, key: &str) -> String {
         .to_owned()
 }
 
-/// `bytes` in lower-case hex.
-pub(crate) fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    let mut text = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        // Writing to a String cannot fail.
-        write!(text, "{byte:02x}").ok();
-    }
-    text
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2634,10 +2623,5 @@ mod tests {
         for name in RESERVED_NAMES {
             assert_eq!(check_name(name), Err(NameProblem::Reserved), "{name}");
         }
-    }
-
-    #[test]
-    fn hex_is_lower_case() {
-        assert_eq!(hex(&[0x00, 0xab, 0xff]), "00abff");
     }
 }
