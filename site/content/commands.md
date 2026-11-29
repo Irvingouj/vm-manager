@@ -1,6 +1,6 @@
 # The tool's commands
 
-Every command of the tool `vibe` 0.1.3, as `vibe <command> --help` prints it. `vibe --help` lists them all; that list and the exit codes are at the end of this page.
+Every command of the tool `vibe` 0.1.4, as `vibe <command> --help` prints it. `vibe --help` lists them all; that list and the exit codes are at the end of this page.
 
 ## Signing in
 
@@ -109,7 +109,7 @@ Options:
 ```
 
 
-## Shared databases
+## Resources
 
 ### `vibe resources`
 
@@ -137,6 +137,18 @@ Options:
       --project <PROJECT>  The project to write into; without it, the current directory
       --json               Print exactly one JSON object on standard output
   -h, --help               Print help
+```
+
+### `vibe outbound`
+
+```text
+The hosts Applications may call, as the Platform administrators listed them, and who added each
+
+Usage: vibe outbound [OPTIONS]
+
+Options:
+      --json  Print exactly one JSON object on standard output
+  -h, --help  Print help
 ```
 
 
@@ -439,6 +451,8 @@ Options:
 ```text
 Serve Applications, each on <name>.<domain>, and the platform's API on api.<domain>. The platform database is named by VIBE_DATABASE_URL, the installation's key is VIBE_SECRET_KEY.
 
+The installation's key, VIBE_SECRET_KEY (32 random bytes in base64, as `openssl rand -base64 32` makes them), seals the logins of database Resources and the passwords of Applications' own databases; without it the program serves all the same, and no database Resource and no own database is served.
+
 To serve HTTPS itself, with no reverse proxy before it, set both VIBE_TLS_CERT_FILE, the PEM file of the certificate for *.<domain> and its chain, and VIBE_TLS_KEY_FILE, the PEM file of its private key (RSA of 2048 to 4096 bits, ECDSA on P-256 or P-384, or Ed25519); they are read again when they change. Without them it serves plain HTTP.
 
 Usage: vibe serve [OPTIONS] --domain <DOMAIN> --listen <LISTEN>
@@ -480,6 +494,12 @@ Options:
           
           [default: 43200]
 
+      --storage-root <STORAGE_ROOT>
+          The one directory beneath which every Storage Resource's directory is: an absolute path. Without it, no Storage Resource can be registered
+
+      --outbound-private <RANGE>
+          An address or range in CIDR form whose outbound calls are opened all the same (an installation whose outside is partly inside): at most 16 times. Without it, nothing inside the machine's network or the machine itself is ever called, whatever the list says
+
   -h, --help
           Print help (see a summary with '-h')
 ```
@@ -493,6 +513,31 @@ Usage: vibe setup [OPTIONS]
 
 Options:
       --json  Print exactly one JSON object on standard output
+  -h, --help  Print help
+```
+
+### `vibe admin`
+
+```text
+Commands for Platform administrators: connect OIDC, see and disable Applications, read the Operation log, and keep the outbound hosts, the Resources and their Grants
+
+Usage: vibe admin <COMMAND>
+
+Commands:
+  connect-oidc   Connect OIDC, with the setup credential or as a Platform administrator signed in
+  applications   List every Application of the installation, a page at a time: its Declared access, Contributors, sharing, whether it is disabled, and its usage over the last 30 days
+  disable        Disable an Application: its address answers that it is disabled, requests in flight included, and none of its code runs, until it is enabled
+  enable         Enable a disabled Application: it is served again by the Version that serves now
+  operation-log  Read the Operation log, newest page first, filtered
+  outbound       Allow Applications to call a host, or stop allowing it: add, remove
+  resources      Every Resource of the installation, a page at a time, or one by name: its logins (never their values), whether it is served, its Grants and its place
+  resource       Register a Resource, replace its logins, or change its description, owner and contact
+  grant          Give a Group access to a Resource, or change its level
+  revoke         Take a Group's access to a Resource away
+  grants         The Grants of a Resource, or the Resources a Group can reach
+  help           Print this message or the help of the given subcommand(s)
+
+Options:
   -h, --help  Print help
 ```
 
@@ -540,6 +585,303 @@ Options:
           Print help (see a summary with '-h')
 ```
 
+### `vibe admin applications`
+
+```text
+List every Application of the installation, a page at a time: its Declared access, Contributors, sharing, whether it is disabled, and its usage over the last 30 days
+
+Usage: vibe admin applications [OPTIONS]
+
+Options:
+      --after <AFTER>  Only the Applications whose name comes after this one
+      --limit <LIMIT>  How many Applications at most (1 to 100; 100 without it)
+      --json           Print exactly one JSON object on standard output
+  -h, --help           Print help
+```
+
+### `vibe admin disable`
+
+```text
+Disable an Application: its address answers that it is disabled, requests in flight included, and none of its code runs, until it is enabled
+
+Usage: vibe admin disable [OPTIONS] <APPLICATION>
+
+Arguments:
+  <APPLICATION>  The Application
+
+Options:
+      --json  Print exactly one JSON object on standard output
+  -h, --help  Print help
+```
+
+### `vibe admin enable`
+
+```text
+Enable a disabled Application: it is served again by the Version that serves now
+
+Usage: vibe admin enable [OPTIONS] <APPLICATION>
+
+Arguments:
+  <APPLICATION>  The Application
+
+Options:
+      --json  Print exactly one JSON object on standard output
+  -h, --help  Print help
+```
+
+### `vibe admin operation-log`
+
+```text
+Read the Operation log, newest page first, filtered
+
+Usage: vibe admin operation-log [OPTIONS]
+
+Options:
+      --user <USER>                Only the entries of this User (their id)
+      --application <APPLICATION>  Only the entries of this Application
+      --resource <RESOURCE>        Only the entries on this Resource
+      --host <HOST>                Only the entries whose host is exactly this: a fetch's host, as the list writes it
+      --outcome <OUTCOME>          Only the entries of this outcome [possible values: allowed, refused, failed, unfinished]
+      --since <SINCE>              Only the entries written at or after this time (RFC 3339 with an offset, such as 2026-11-21T10:00:00Z)
+      --until <UNTIL>              Only the entries written before this time (RFC 3339 with an offset)
+      --before <BEFORE>            Only the entries whose id is below this one (the `earlier` of a page)
+      --limit <LIMIT>              How many entries at most (1 to 1000; 100 without it)
+      --json                       Print exactly one JSON object on standard output
+  -h, --help                       Print help
+```
+
+### `vibe admin outbound`
+
+```text
+Allow Applications to call a host, or stop allowing it: add, remove
+
+Usage: vibe admin outbound <COMMAND>
+
+Commands:
+  add     Allow Applications to call a host: from the next call on, nothing deployed again
+  remove  Stop allowing it: from the next call on
+  help    Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+```
+
+### `vibe admin outbound add`
+
+```text
+Allow Applications to call a host: from the next call on, nothing deployed again
+
+Usage: vibe admin outbound add [OPTIONS] <HOST>
+
+Arguments:
+  <HOST>  The entry: a name, a name with a port, a wildcard (`*.example.com`), or an address (`203.0.113.7`, `[2001:db8::7]`), each with or without a port
+
+Options:
+      --json  Print exactly one JSON object on standard output
+  -h, --help  Print help
+```
+
+### `vibe admin outbound remove`
+
+```text
+Stop allowing it: from the next call on
+
+Usage: vibe admin outbound remove [OPTIONS] <HOST>
+
+Arguments:
+  <HOST>  The entry: a name, a name with a port, a wildcard (`*.example.com`), or an address (`203.0.113.7`, `[2001:db8::7]`), each with or without a port
+
+Options:
+      --json  Print exactly one JSON object on standard output
+  -h, --help  Print help
+```
+
+### `vibe admin resources`
+
+```text
+Every Resource of the installation, a page at a time, or one by name: its logins (never their values), whether it is served, its Grants and its place
+
+Usage: vibe admin resources [OPTIONS] [NAME]
+
+Arguments:
+  [NAME]  One Resource by name, instead of the page of them
+
+Options:
+      --after <AFTER>  Only the Resources whose name comes after this one
+      --limit <LIMIT>  How many at most (1 to 100; 100 without it)
+      --json           Print exactly one JSON object on standard output
+  -h, --help           Print help
+```
+
+### `vibe admin resource`
+
+```text
+Register a Resource, replace its logins, or change its description, owner and contact
+
+Usage: vibe admin resource <COMMAND>
+
+Commands:
+  register  Register a Resource, its logins checked first. A database's passwords come from VIBE_RESOURCE_READ_PASSWORD, VIBE_RESOURCE_WRITE_PASSWORD and VIBE_RESOURCE_STRUCTURE_PASSWORD, never from the command line
+  logins    Replace a Resource's logins: each member optional, `--no-write` and `--no-structure` remove one. Passwords come from the environment, as for `register`
+  edit      Change a Resource's description, owner or contact
+  location  Change a Storage Resource's directory: files are not moved, and the old directory's files stay where they are
+  remove    Remove a Resource, with its Grants: `--yes` is needed
+  help      Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help  Print help
+```
+
+### `vibe admin resource register`
+
+```text
+Register a Resource, its logins checked first. A database's passwords come from VIBE_RESOURCE_READ_PASSWORD, VIBE_RESOURCE_WRITE_PASSWORD and VIBE_RESOURCE_STRUCTURE_PASSWORD, never from the command line
+
+Usage: vibe admin resource register [OPTIONS] --kind <KIND> --description <DESCRIPTION> --owner <OWNER> --contact <CONTACT> <NAME>
+
+Arguments:
+  <NAME>  
+
+Options:
+      --kind <KIND>                      postgres or storage
+      --description <DESCRIPTION>        What it is for
+      --owner <OWNER>                    Whose it is
+      --contact <CONTACT>                Whom to ask for access
+      --host <HOST>                      The database's host (postgres)
+      --port <PORT>                      The database's port (postgres)
+      --database <DATABASE>              The database's name (postgres)
+      --read-role <READ_ROLE>            The login the platform reads with (postgres)
+      --write-role <WRITE_ROLE>          The login the platform writes with (postgres)
+      --structure-role <STRUCTURE_ROLE>  The login the platform reads the structure with (postgres)
+      --directory <DIRECTORY>            The directory, beneath the storage root (storage)
+      --json                             Print exactly one JSON object on standard output
+  -h, --help                             Print help
+
+A database's passwords are read from VIBE_RESOURCE_READ_PASSWORD, VIBE_RESOURCE_WRITE_PASSWORD and VIBE_RESOURCE_STRUCTURE_PASSWORD, each beside its role, and are never printed.
+```
+
+### `vibe admin resource logins`
+
+```text
+Replace a Resource's logins: each member optional, `--no-write` and `--no-structure` remove one. Passwords come from the environment, as for `register`
+
+Usage: vibe admin resource logins [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>  
+
+Options:
+      --host <HOST>                      The new host (an address change connects every login)
+      --port <PORT>                      The new port
+      --database <DATABASE>              The new database name
+      --read-role <READ_ROLE>            A new read login, with its password in its variable
+      --write-role <WRITE_ROLE>          A new write login, with its password in its variable
+      --no-write                         Remove the write login
+      --structure-role <STRUCTURE_ROLE>  A new structure login, with its password in its variable
+      --no-structure                     Remove the structure login
+      --json                             Print exactly one JSON object on standard output
+  -h, --help                             Print help
+
+A role's password is read from its variable (VIBE_RESOURCE_READ_PASSWORD, VIBE_RESOURCE_WRITE_PASSWORD, VIBE_RESOURCE_STRUCTURE_PASSWORD), never printed.
+```
+
+### `vibe admin resource edit`
+
+```text
+Change a Resource's description, owner or contact
+
+Usage: vibe admin resource edit [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>  
+
+Options:
+      --description <DESCRIPTION>  The new description
+      --owner <OWNER>              The new owner
+      --contact <CONTACT>          The new contact
+      --json                       Print exactly one JSON object on standard output
+  -h, --help                       Print help
+```
+
+### `vibe admin resource location`
+
+```text
+Change a Storage Resource's directory: files are not moved, and the old directory's files stay where they are
+
+Usage: vibe admin resource location [OPTIONS] --directory <DIRECTORY> <NAME>
+
+Arguments:
+  <NAME>  
+
+Options:
+      --directory <DIRECTORY>  The new directory, beneath the storage root
+      --json                   Print exactly one JSON object on standard output
+  -h, --help                   Print help
+```
+
+### `vibe admin resource remove`
+
+```text
+Remove a Resource, with its Grants: `--yes` is needed
+
+Usage: vibe admin resource remove [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>  
+
+Options:
+      --yes...  Remove it: without this, nothing is asked
+      --json    Print exactly one JSON object on standard output
+  -h, --help    Print help
+```
+
+### `vibe admin grant`
+
+```text
+Give a Group access to a Resource, or change its level
+
+Usage: vibe admin grant [OPTIONS] --group <GROUP> --access <ACCESS> <RESOURCE>
+
+Arguments:
+  <RESOURCE>  
+
+Options:
+      --group <GROUP>    The Group, exactly as the company's directory names it
+      --access <ACCESS>  `structure`, `read` or `write`
+      --json             Print exactly one JSON object on standard output
+  -h, --help             Print help
+```
+
+### `vibe admin revoke`
+
+```text
+Take a Group's access to a Resource away
+
+Usage: vibe admin revoke [OPTIONS] --group <GROUP> <RESOURCE>
+
+Arguments:
+  <RESOURCE>  
+
+Options:
+      --group <GROUP>  The Group whose Grant is revoked, exactly as it was given
+      --json           Print exactly one JSON object on standard output
+  -h, --help           Print help
+```
+
+### `vibe admin grants`
+
+```text
+The Grants of a Resource, or the Resources a Group can reach
+
+Usage: vibe admin grants [OPTIONS]
+
+Options:
+      --resource <RESOURCE>  The Resource whose Grants are listed
+      --group <GROUP>        The Group whose Grants are listed
+      --json                 Print exactly one JSON object on standard output
+  -h, --help                 Print help
+```
+
 
 ## Every command and the exit codes
 
@@ -549,11 +891,12 @@ Usage: vibe [COMMAND]
 Commands:
   serve         Serve Applications, each on <name>.<domain>, and the platform's API on api.<domain>. The platform database is named by VIBE_DATABASE_URL, the installation's key is VIBE_SECRET_KEY
   setup         Print the setup credential, good for 24 hours for connecting OIDC once (vibe admin connect-oidc). The platform database is named by VIBE_DATABASE_URL
-  admin         Commands for Platform administrators: connect-oidc
+  admin         Commands for Platform administrators: connect OIDC, see and disable Applications, read the Operation log, and keep the outbound hosts, the Resources and their Grants
   sign-in       Sign the tool in to an installation, and keep its credential in your own configuration folder
   sign-out      End the tool's credential at the installation and remove it from this machine
   whoami        Who the tool is signed in as: the User, their Groups, the installation
   resources     Every registered Resource: its description, your Access level, and whom to ask
+  outbound      The hosts Applications may call, as the Platform administrators listed them, and who added each
   applications  The Applications you contribute to and those shared with you: name, description, address, and which is which
   show          An Application: its address, serving Version, Contributors and whom it is shared with
   share         Share the Application: let people, Groups or everyone signed in open it (--user, --email, --group, --everyone; each as often as needed)

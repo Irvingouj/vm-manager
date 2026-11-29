@@ -20,8 +20,8 @@ cmd() {
   for c in sign-in sign-out whoami; do cmd "$c"; done
   sec "Making an Application"
   for c in new check generate; do cmd "$c"; done
-  sec "Shared databases"
-  for c in resources pull; do cmd "$c"; done
+  sec "Resources"
+  for c in resources pull outbound; do cmd "$c"; done
   sec "Running it on your computer"
   cmd dev; cmd request; cmd local
   for c in operation-log change-history reset; do cmd local "$c"; done
@@ -31,7 +31,12 @@ cmd() {
   for c in applications show share unshare contributors; do cmd "$c"; done
   cmd contributors add; cmd contributors remove
   sec "For Platform administrators" '`vibe serve` is the program the image runs; `vibe setup` is run inside the installation'"'"'s container: `docker compose exec vibe vibe setup`.'
-  cmd serve; cmd setup; cmd admin connect-oidc
+  cmd serve; cmd setup; cmd admin; cmd admin connect-oidc
+  for c in applications disable enable operation-log; do cmd admin "$c"; done
+  cmd admin outbound; cmd admin outbound add; cmd admin outbound remove
+  cmd admin resources; cmd admin resource
+  for c in register logins edit location remove; do cmd admin resource "$c"; done
+  for c in grant revoke grants; do cmd admin "$c"; done
   sec "Every command and the exit codes"
   printf '```text\n'
   "$B" --help

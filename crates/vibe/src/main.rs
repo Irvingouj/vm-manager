@@ -76,7 +76,9 @@ enum Command {
     /// once (vibe admin connect-oidc). The platform database is named by
     /// VIBE_DATABASE_URL.
     Setup(SetupArgs),
-    /// Commands for Platform administrators: connect-oidc.
+    /// Commands for Platform administrators: connect OIDC, see and disable
+    /// Applications, read the Operation log, and keep the outbound hosts, the
+    /// Resources and their Grants.
     Admin(tool::AdminArgs),
     /// Sign the tool in to an installation, and keep its credential in your
     /// own configuration folder.
