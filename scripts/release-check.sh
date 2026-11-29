@@ -37,7 +37,7 @@ problem() {
 }
 
 # The package's version, from its manifest's [package] table.
-version="$(awk '/^\[/ { p = ($0 == "[package]") } p && /^version *=/ { sub(/^version *= *"/, ""); sub(/".*/, ""); print; exit }' crates/vibe/Cargo.toml)"
+version="$(scripts/package-version.sh)"
 if [ -z "$version" ]; then
   echo "release-check: crates/vibe/Cargo.toml names no version of the package vibe" >&2
   exit 1

@@ -73,7 +73,7 @@ case "$version" in
   "" | *[!A-Za-z0-9.+-]*) refuse "$binary --version says \"$first\" first, not \"vibe <version>\": nothing was packed" ;;
 esac
 
-package="$(awk '/^\[/ { p = ($0 == "[package]") } p && /^version *=/ { sub(/^version *= *"/, ""); sub(/".*/, ""); print; exit }' crates/vibe/Cargo.toml)"
+package="$(scripts/package-version.sh)"
 if [ "$version" != "$package" ]; then
   refuse "$binary says it is vibe $version, but the package vibe's version (crates/vibe/Cargo.toml) is $package: nothing was packed"
 fi
