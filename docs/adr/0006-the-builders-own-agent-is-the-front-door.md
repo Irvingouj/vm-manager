@@ -1,3 +1,7 @@
+---
+status: accepted
+---
+
 # The Builder's own agent is the front door; the platform has no builder interface
 
 Any employee can be a Builder, and they build through the AI agent already on their machine (Claude Code, Codex, a desktop or coworking agent, Copilot). The platform does not ship a web page where apps are described and generated, and does not run a model. Its interface for building is a command-line tool and an MCP server designed to be used by an agent: simple enough that the agent installs them, signs in, discovers Resources, develops, and deploys on its own, with the Builder only describing what they want. The one step a person performs is signing in.

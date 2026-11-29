@@ -1,3 +1,7 @@
+---
+status: accepted
+---
+
 # Applications belong to the company: Contributors instead of owners, source kept in Git on the platform
 
 An Application has no owner. It belongs to the company, and the only thing controlled is who may contribute to it, meaning change and deploy it: at first the Builder who created it, then whichever people or Groups are added. Who may open an Application is a separate list.
