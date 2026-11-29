@@ -25,11 +25,43 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use crate::http::Response;
 use crate::own_database::{Migration, Own, OwnDatabase, helpers, ident, literal};
 use crate::postgres::shared;
 use crate::scenario::op;
 use crate::sql::{DbError, Sql};
 use crate::storage::poll_until;
+
+/// Sends a later Version of [`APP`]: every migration in `sent`, then
+/// `more`. When it is accepted (`201`), `more` is added to `sent`.
+pub fn send_later(own: &Own, sent: &mut Vec<Migration>, more: &[Migration]) -> Response {
+    let mut list = sent.clone();
+    list.extend_from_slice(more);
+    let response = own.send(APP, &list);
+    if response.status == 201 {
+        *sent = list;
+    }
+    response
+}
+
+/// As [`send_later`], failing unless `201`.
+pub fn send_later_ok(own: &Own, sent: &mut Vec<Migration>, more: &[Migration]) {
+    let response = send_later(own, sent, more);
+    if response.status != 201 {
+        own.vm.fail(&format!(
+            "expected `201` for a later Version with {:?}, got\n{}",
+            more.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
+            response.describe()
+        ));
+    }
+}
+
+/// A program and [`APP`] with [`history_standard`].
+pub fn installed() -> (Own, OwnDatabase) {
+    let own = Own::start();
+    let db = own.install(APP, &history_standard());
+    (own, db)
+}
 
 /// The Application the history tests install.
 pub const APP: &str = "board";
@@ -792,7 +824,7 @@ pub fn secret_values(db: &OwnDatabase, public: &[String]) -> Vec<String> {
 pub fn encodings(value: &str) -> Vec<String> {
     let mut forms = vec![value.to_owned()];
     let of_bytes = |bytes: &[u8], forms: &mut Vec<String>| {
-        let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+        let hex = crate::body::hex(bytes);
         forms.push(hex.to_ascii_uppercase());
         forms.push(hex);
         let b64 = base64(bytes, false);
@@ -917,7 +949,7 @@ mod tests {
         let bytes = from_hex(secret).unwrap();
         assert!(forms.contains(&base64(&bytes, false)));
         // The text's own bytes as hex.
-        let own_hex: String = secret.bytes().map(|b| format!("{b:02x}")).collect();
+        let own_hex = crate::body::hex(secret.as_bytes());
         assert!(forms.contains(&own_hex));
     }
 }

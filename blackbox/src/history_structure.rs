@@ -18,7 +18,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::api::SOME_GIT_COMMIT;
-use crate::history::{APP, history_standard, history_where};
+use crate::history::{APP, history_standard, history_where, send_later, send_later_ok};
 use crate::history_op::history_call;
 use crate::http::{Response, User};
 use crate::own_database::{Migration, Own, OwnDatabase, assert_ok, own_execute};
@@ -180,25 +180,12 @@ impl Structure {
     /// Sends a later Version of [`APP`]: every migration sent so far, then
     /// `more`. When it is accepted (`201`), `more` is counted as sent.
     pub fn send(&mut self, more: &[Migration]) -> Response {
-        let mut list = self.sent.clone();
-        list.extend_from_slice(more);
-        let response = self.own.send(APP, &list);
-        if response.status == 201 {
-            self.sent = list;
-        }
-        response
+        send_later(&self.own, &mut self.sent, more)
     }
 
     /// As [`Structure::send`], failing unless `201`.
     pub fn send_ok(&mut self, more: &[Migration]) {
-        let response = self.send(more);
-        if response.status != 201 {
-            self.own.vm.fail(&format!(
-                "expected `201` for a later Version with {:?}, got\n{}",
-                more.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(),
-                response.describe()
-            ));
-        }
+        send_later_ok(&self.own, &mut self.sent, more);
     }
 
     /// The operation `history` of `public.<table>` as [`WRITER`], acting as

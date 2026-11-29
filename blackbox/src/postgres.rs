@@ -42,8 +42,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use sha2::{Digest, Sha256};
-
+use crate::body::sha256_hex;
 use crate::program::run_to_exit;
 use crate::storage::poll_until;
 
@@ -435,7 +434,7 @@ pub fn fetch_archive(
 ) -> Result<Vec<u8>, String> {
     let url = format!("{}/{}", base.trim_end_matches('/'), archive.maven_path);
     download(&url, MAX_ARCHIVE_BYTES, pauses, |bytes| {
-        let actual = hex(&Sha256::digest(bytes));
+        let actual = sha256_hex(bytes);
         if actual.eq_ignore_ascii_case(&archive.sha256) {
             Ok(())
         } else {
@@ -491,7 +490,7 @@ pub fn archive_bytes(major: u32) -> Vec<u8> {
             .unwrap_or("postgres.jar"),
     );
     if let Ok(bytes) = fs::read(&file)
-        && hex(&Sha256::digest(&bytes)) == archive.sha256
+        && sha256_hex(&bytes) == archive.sha256
     {
         return bytes;
     }
@@ -651,10 +650,6 @@ fn unpack(archive: &[u8], into: &Path) -> Result<(), String> {
     tar.set_preserve_permissions(true);
     tar.unpack(into)
         .map_err(|e| format!("cannot unpack {name} into {}: {e}", into.display()))
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// A number no other call in this process returns, mixed with the clock so

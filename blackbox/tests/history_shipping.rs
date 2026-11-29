@@ -35,8 +35,8 @@ use std::time::{Duration, Instant};
 use blackbox::User;
 use blackbox::changed_outside::stop;
 use blackbox::history::{
-    APP, SHIPPED_WITHIN, history_standard, history_where, outbox_count, platform_sql, ship,
-    wait_shipped, wait_shipped_within,
+    APP, SHIPPED_WITHIN, history_standard, history_where, installed, outbox_count, platform_sql,
+    ship, wait_shipped, wait_shipped_within,
 };
 use blackbox::history_op::{changes_of, history_call};
 use blackbox::history_shipping::{
@@ -55,13 +55,6 @@ fn alice() -> User {
 
 fn bob() -> User {
     User::new("bob")
-}
-
-/// A program and [`APP`] with [`history_standard`].
-fn installed() -> (Own, OwnDatabase) {
-    let own = Own::start();
-    let db = own.install(APP, &history_standard());
-    (own, db)
 }
 
 /// One `execute` in `application` as `actor` for `user`, failing unless it

@@ -43,8 +43,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::admin::administrator;
-use crate::body::{CHUNK, pattern_block};
-use crate::http::{Response, User};
+use crate::body::{CHUNK, hex, pattern_block};
+use crate::http::{Response, User, first_header};
 use crate::storage::poll_until;
 use crate::tls::{Authority, Files, Identity};
 use crate::vm::{START_TIMEOUT, Vm, VmOptions, fixture_bundle};
@@ -195,10 +195,7 @@ pub struct Seen {
 impl Seen {
     /// The first value of this header, by name in any letter case.
     pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
+        first_header(&self.headers, name)
     }
 
     /// Every value of this header.
@@ -1095,12 +1092,7 @@ fn record(
     complete: bool,
     sni: Option<String>,
 ) -> Seen {
-    let sha: String = sink
-        .sha
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let sha = hex(&sink.sha.finalize());
     let seen = Seen {
         connection: conn.id,
         nth,
@@ -1204,15 +1196,7 @@ pub fn pattern_sha256(len: u64) -> String {
         sha.update(&block[..usize::try_from(now).unwrap_or(block.len())]);
         left -= now;
     }
-    sha.finalize().iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// SHA-256 of these bytes, in hex.
-pub fn sha256(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    hex(&sha.finalize())
 }
 
 // ------------------------------------------------------------------ the program

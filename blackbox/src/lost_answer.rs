@@ -31,6 +31,7 @@ use crate::http::{Request, Response};
 use crate::outbound_surface::DbProxy;
 use crate::postgres::{Platform, PrivatePostgres};
 use crate::records::{event, user_of};
+use crate::scenario::sql_on;
 use crate::sql::Sql;
 use crate::storage::poll_until;
 use crate::vm::Vm;
@@ -288,4 +289,23 @@ pub fn behind_a_proxy(name: &str) -> (PrivatePostgres, DbProxy, Platform) {
     let proxy = DbProxy::start(target);
     let platform = Platform::on_address(&postgres, name, proxy.address());
     (postgres, proxy, platform)
+}
+
+/// `{ resource, sql }` inserting a row whose body is `marker` into `notes`,
+/// returning it: a write, with its marker in the statement's text so that
+/// the shared database's log shows whether it was sent.
+pub fn insert_note(resource: &str, marker: &str) -> Value {
+    sql_on(
+        resource,
+        &format!("insert into notes (body) values ('{marker}') returning body"),
+    )
+}
+
+/// The answer of a write sent while commits are held, which the program
+/// gives up on: `503` `unavailable`. Fails unless `answer` came and is
+/// that; `what` says which request it answers.
+pub fn assert_lost(answer: Result<Response, String>, what: &str) {
+    let answer =
+        answer.unwrap_or_else(|e| panic!("{what}: expected `503` `unavailable`, no answer ({e})"));
+    assert_api_error(&answer, 503, "unavailable");
 }

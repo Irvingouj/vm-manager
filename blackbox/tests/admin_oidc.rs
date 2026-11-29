@@ -13,38 +13,22 @@ use std::time::{Duration, Instant};
 use blackbox::admin::{LIST, OPERATION_LOG, assert_disabled_page};
 use blackbox::api::version_body;
 use blackbox::browser::describe_steps;
-use blackbox::oidc::Person;
-use blackbox::scenario::ADMINISTRATORS;
-use blackbox::sessions::{ADA, GRACE, Installation, grace, hrefs};
+use blackbox::sessions::{ADA, GRACE, Installation, ada_administrator, grace, hrefs, post_as_tool};
 use blackbox::sharing::TRACED;
 use blackbox::tool::bearer;
-use blackbox::{Response, assert_api_error, fixture_bundle};
-use serde_json::{Value, json};
-
-fn ada_administrator() -> Person {
-    Person::new(ADA)
-        .named("Ada Lovelace")
-        .email("ada@example.test")
-        .in_groups(&["finance", ADMINISTRATORS])
-}
+use blackbox::{assert_api_error, fixture_bundle};
+use serde_json::json;
 
 fn installation(more: &[&str]) -> Installation {
     Installation::start_with(&[], &[ada_administrator(), grace()], more)
-}
-
-fn post(at: &Installation, credential: &str, target: &str, body: &Value) -> Response {
-    bearer(&at.vm, target, credential)
-        .method("POST")
-        .json(body)
-        .send()
 }
 
 /// `board`, made by Grace with `fixtures/honest.js`, shared with nobody
 /// else; Grace's credential.
 fn graces_board(at: &Installation) -> String {
     let grace = at.tool_credential_for(GRACE);
-    post(at, &grace, "/v1/applications", &json!({ "name": "board" })).expect_status(201);
-    post(
+    post_as_tool(at, &grace, "/v1/applications", &json!({ "name": "board" })).expect_status(201);
+    post_as_tool(
         at,
         &grace,
         "/v1/applications/board/versions",
@@ -71,7 +55,7 @@ fn a_tool_credential_of_an_administrator_may_and_anyone_elses_is_refused() {
     // Grace is board's Contributor: that gives nothing here.
     for action in ["disable", "enable"] {
         assert_api_error(
-            &post(
+            &post_as_tool(
                 &at,
                 &grace,
                 &format!("/v1/applications/board/{action}"),
@@ -81,7 +65,7 @@ fn a_tool_credential_of_an_administrator_may_and_anyone_elses_is_refused() {
             "not-an-administrator",
         );
     }
-    let disabled = post(&at, &ada, "/v1/applications/board/disable", &json!({}));
+    let disabled = post_as_tool(&at, &ada, "/v1/applications/board/disable", &json!({}));
     assert_eq!(disabled.status, 200, "{}", disabled.describe());
     assert_eq!(disabled.json()["disabled"]["by"], ADA);
     let listed = bearer(&at.vm, LIST, &ada).send().json();
@@ -128,7 +112,7 @@ fn a_disabled_applications_page_comes_after_the_sign_in_and_links_to_sign_out_on
     let at = installation(&[]);
     let _grace = graces_board(&at);
     let ada = at.tool_credential_for(ADA);
-    post(&at, &ada, "/v1/applications/board/disable", &json!({})).expect_status(200);
+    post_as_tool(&at, &ada, "/v1/applications/board/disable", &json!({})).expect_status(200);
     // Grace, its Contributor, signs in on the way and lands on the page.
     let mut browser = at.browser_as(GRACE);
     let steps = browser.navigate(&at.app_url("board", "/"));

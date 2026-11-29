@@ -751,7 +751,7 @@ fn profile_name() -> String {
         "{PROFILE_PREFIX}{}-{}-{}",
         std::process::id(),
         COUNT.fetch_add(1, Ordering::Relaxed),
-        crate::oidc::hex(&bytes)
+        crate::body::hex(&bytes)
     )
 }
 

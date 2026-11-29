@@ -56,6 +56,8 @@ use ring::signature::{self, EcdsaKeyPair, KeyPair, RsaKeyPair};
 use serde_json::{Map, Value, json};
 use url::Url;
 
+use crate::body::hex;
+
 /// The platform's registration at the provider: its client id.
 pub const CLIENT_ID: &str = "vm-harness-client";
 
@@ -769,11 +771,6 @@ fn ec_key(rng: &SystemRandom) -> EcdsaKeyPair {
         .unwrap_or_else(|_| panic!("cannot make a P-256 key"));
     EcdsaKeyPair::from_pkcs8(alg, pkcs8.as_ref(), rng)
         .unwrap_or_else(|e| panic!("cannot read the P-256 key just made: {e}"))
-}
-
-/// Lower-case hex.
-pub fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn now_secs() -> i64 {

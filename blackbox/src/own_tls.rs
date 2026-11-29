@@ -59,6 +59,7 @@ use rustls::{
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+use crate::body::sha256_hex;
 use crate::postgres::Platform;
 use crate::program::{EXIT_TIMEOUT, Finished, run_to_exit, vm_binary};
 use crate::tls::{Authority, Files, api_name, pem, text_of};
@@ -548,10 +549,7 @@ pub fn certificate(
 
 /// The SHA-256 of a certificate, 64 lowercase hex digits.
 pub fn fingerprint(certificate: &[u8]) -> String {
-    Sha256::digest(certificate)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    sha256_hex(certificate)
 }
 
 /// How the two files are written beyond the key's label: as the usual

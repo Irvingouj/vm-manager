@@ -40,6 +40,7 @@ use blackbox::lost_answer::answer_of;
 use blackbox::lost_answer::behind_a_proxy;
 use blackbox::lost_answer::lose_dropped;
 use blackbox::lost_answer::{HeldPostgres, LOST_WRITE_TIMEOUT, SETTLE, host_call_refused, quickly};
+use blackbox::lost_answer::{assert_lost, insert_note};
 use blackbox::postgres::{Platform, PrivatePostgres};
 use blackbox::resources::{
     admin_resource, body, connection, connections_of, drop_role, login_json, reader_direct,
@@ -102,14 +103,6 @@ fn marker(what: &str) -> String {
     format!("{what}-{}", token())
 }
 
-/// `{ resource, sql }` inserting a row whose body is `marker`.
-fn insert(marker: &str) -> Value {
-    sql_on(
-        RESOURCE,
-        &format!("insert into notes (body) values ('{marker}') returning body"),
-    )
-}
-
 /// `{ resource, sql }` saying which role the statement ran as.
 fn who() -> Value {
     sql_on(RESOURCE, "select current_user as who")
@@ -168,12 +161,6 @@ fn lost_patch(vm: &Vm, fields: &Value) -> Request {
         .method("PATCH")
         .json(fields)
         .timeout(LOST_WRITE_TIMEOUT)
-}
-
-fn assert_lost(answer: Result<Response, String>, what: &str) {
-    let answer =
-        answer.unwrap_or_else(|e| panic!("{what}: expected `503` `unavailable`, no answer ({e})"));
-    assert_api_error(&answer, 503, "unavailable");
 }
 
 /// Holds commits and sends `request`: answered `503` `unavailable` with its
@@ -274,7 +261,7 @@ fn a_replacement_removing_the_write_login_whose_answer_is_lost_never_uses_that_l
     let answer = call(
         vm,
         &crew("crew-before"),
-        &op("execute", &insert(&first)),
+        &op("execute", &insert_note(RESOURCE, &first)),
         "before the replacement",
     );
     assert_executed(
@@ -301,7 +288,10 @@ fn a_replacement_removing_the_write_login_whose_answer_is_lost_never_uses_that_l
 
     let write = marker("meanwhile-execute");
     let calls: Vec<(User, Value)> = vec![
-        (crew("meanwhile-execute"), op("execute", &insert(&write))),
+        (
+            crew("meanwhile-execute"),
+            op("execute", &insert_note(RESOURCE, &write)),
+        ),
         (crew("meanwhile-query"), op("query", &who())),
     ];
     let (decided, answers, pulled) = thread::scope(|scope| {
@@ -362,7 +352,7 @@ fn a_replacement_removing_the_write_login_whose_answer_is_lost_never_uses_that_l
     postgres.wait_until_none_waiting("once commits go through");
     let after = settled(
         vm,
-        &op("execute", &insert(&marker("after"))),
+        &op("execute", &insert_note(RESOURCE, &marker("after"))),
         "after the replacement landed",
     );
     assert_error_kind(
@@ -599,7 +589,7 @@ fn the_same_replacement_asked_again_after_its_503_answers_200() {
     );
     let answer = settled(
         vm,
-        &op("execute", &insert(&marker("again"))),
+        &op("execute", &insert_note(RESOURCE, &marker("again"))),
         "after asking again",
     );
     assert_error_kind(
@@ -810,7 +800,7 @@ fn a_replacement_given_up_mid_write_that_lands_is_never_served_by_the_old_write_
     call(
         vm,
         &crew("given-up-before"),
-        &op("execute", &insert(&first)),
+        &op("execute", &insert_note(RESOURCE, &first)),
         "before",
     );
 
@@ -841,7 +831,7 @@ fn a_replacement_given_up_mid_write_that_lands_is_never_served_by_the_old_write_
         let answer = call(
             vm,
             &user,
-            &op("execute", &insert(&m)),
+            &op("execute", &insert_note(RESOURCE, &m)),
             "after the commit landed",
         );
         assert!(
@@ -946,7 +936,7 @@ fn a_replacement_given_up_mid_write_that_never_lands_leaves_the_old_logins_servi
         let answer = call(
             vm,
             &user,
-            &op("execute", &insert(&m)),
+            &op("execute", &insert_note(RESOURCE, &m)),
             "after the connection was dropped",
         );
         if answer.get("ok").is_some() || landed.elapsed() > Duration::from_secs(8) {

@@ -22,14 +22,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-fn repository() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .to_path_buf()
-}
+mod support;
+use support::{root, rust_files};
 
 /// The names in backticks at the head of each `- ` line between the two
 /// markers `<!-- <name>:begin -->` and `<!-- <name>:end -->`, line by line.
@@ -131,17 +127,6 @@ fn named_after_crate(code: &str) -> BTreeSet<String> {
     names
 }
 
-fn rust_files(folder: &Path, into: &mut Vec<PathBuf>) {
-    for entry in fs::read_dir(folder).unwrap() {
-        let path = entry.unwrap().path();
-        if path.is_dir() {
-            rust_files(&path, into);
-        } else if path.extension().is_some_and(|e| e == "rs") {
-            into.push(path);
-        }
-    }
-}
-
 /// Each module of the package (a file or a folder of `crates/vibe/src`,
 /// without `lib.rs` and `main.rs`) with the modules its code names.
 fn dependences(source: &Path) -> BTreeMap<String, BTreeSet<String>> {
@@ -173,7 +158,7 @@ fn dependences(source: &Path) -> BTreeMap<String, BTreeSet<String>> {
 
 #[test]
 fn a_module_depends_only_on_modules_listed_before_it() {
-    let repository = repository();
+    let repository = root();
     let map_path = repository.join("docs/architecture/module-map.md");
     let map = fs::read_to_string(&map_path).unwrap();
     let order: Vec<String> = marked_lines(&map, "module-order")
@@ -236,7 +221,7 @@ fn a_module_depends_only_on_modules_listed_before_it() {
 fn an_allowed_cycle_is_still_a_cycle() {
     // An exception that is no longer needed is taken out of the file, so
     // that the list of them only shrinks.
-    let repository = repository();
+    let repository = root();
     let map = fs::read_to_string(repository.join("docs/architecture/module-map.md")).unwrap();
     let order: Vec<String> = marked_lines(&map, "module-order")
         .into_iter()

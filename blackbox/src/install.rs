@@ -54,6 +54,7 @@ use url::Url;
 
 use crate::browser::{Browser, Step, describe_steps, url};
 use crate::connection::masked;
+use crate::dev::free_port;
 use crate::http::{Request, Response};
 use crate::oidc::{Person, Provider};
 use crate::program::run_to_exit;
@@ -382,11 +383,6 @@ pub fn docker_refused_port(said: &str, port: u16) -> bool {
         line.contains(&format!(":{port}/tcp: address already in use"))
             || line.contains(&format!(":{port} failed: port is already allocated"))
     })
-}
-
-/// A port of `127.0.0.1` that is free now.
-pub fn free_port() -> u16 {
-    crate::postgres::free_port().unwrap_or_else(|e| panic!("{e}"))
 }
 
 /// One installation started with Compose from the files of `deploy/`.

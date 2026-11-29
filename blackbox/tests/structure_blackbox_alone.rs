@@ -18,7 +18,9 @@
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+
+mod support;
+use support::root;
 
 /// A package of the lock file: whether it comes from outside (it has a
 /// `source`), and the names of what it depends on.
@@ -74,7 +76,7 @@ fn packages(lock: &str) -> BTreeMap<String, Package> {
 
 #[test]
 fn blackbox_reaches_no_package_of_this_repository() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let root = root();
     let lock = fs::read_to_string(root.join("Cargo.lock")).unwrap();
     let packages = packages(&lock);
     assert!(

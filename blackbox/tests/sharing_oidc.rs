@@ -14,13 +14,12 @@
     reason = "test code: a failed expectation is a failing test"
 )]
 
-use std::thread;
 use std::time::{Duration, Instant};
 
 use blackbox::api::version_body;
 use blackbox::browser::{Browser, Step, describe_steps};
 use blackbox::oidc::Person;
-use blackbox::sessions::{ADA, GRACE, Installation, ada, grace, hrefs};
+use blackbox::sessions::{ADA, GRACE, Installation, ada, grace, hrefs, post_as_tool, wait_past};
 use blackbox::sharing::{
     TRACED, add, add_remove, assert_entry, assert_error_email_entry, assert_not_shared_page,
     assert_not_shared_plain, email, entry_named, everyone, expected, group, keys, remove, user,
@@ -52,14 +51,6 @@ fn installation(more: &[&str]) -> Installation {
     Installation::start_with(&[], &people(), more)
 }
 
-/// A `POST` of JSON to the API with this tool credential.
-fn post(at: &Installation, credential: &str, target: &str, body: &Value) -> Response {
-    bearer(&at.vm, target, credential)
-        .method("POST")
-        .json(body)
-        .send()
-}
-
 fn get(at: &Installation, credential: &str, target: &str) -> Response {
     bearer(&at.vm, target, credential).send()
 }
@@ -67,8 +58,8 @@ fn get(at: &Installation, credential: &str, target: &str) -> Response {
 /// Creates `name` as the holder of `credential` and sends
 /// `fixtures/honest.js` as its first Version, shared with nobody.
 fn create(at: &Installation, credential: &str, name: &str) {
-    post(at, credential, "/v1/applications", &json!({ "name": name })).expect_status(201);
-    post(
+    post_as_tool(at, credential, "/v1/applications", &json!({ "name": name })).expect_status(201);
+    post_as_tool(
         at,
         credential,
         &format!("/v1/applications/{name}/versions"),
@@ -85,7 +76,7 @@ fn with_board(at: &Installation) -> String {
 }
 
 fn share(at: &Installation, credential: &str, body: &Value) -> Response {
-    post(
+    post_as_tool(
         at,
         credential,
         &format!("/v1/applications/{APP}/sharing"),
@@ -107,7 +98,7 @@ fn share_ok(at: &Installation, credential: &str, body: &Value) -> Value {
 }
 
 fn contributors(at: &Installation, credential: &str, body: &Value) -> Response {
-    post(
+    post_as_tool(
         at,
         credential,
         &format!("/v1/applications/{APP}/contributors"),
@@ -129,12 +120,6 @@ fn sign_in_refused(at: &Installation, sub: &str) -> (Browser, Vec<Step>) {
         ));
     }
     (browser, steps)
-}
-
-/// Sleeps until `period` and a little more have passed since `since`.
-fn wait_past(since: Instant, period: Duration) {
-    let until = since + period + Duration::from_millis(700);
-    thread::sleep(until.saturating_duration_since(Instant::now()));
 }
 
 #[test]
@@ -188,7 +173,7 @@ fn a_person_without_a_session_is_sent_to_sign_in_first_whatever_the_sharing() {
     let at = installation(&[]);
     let ada_credential = with_board(&at);
     create(&at, &ada_credential, "open-to-all");
-    post(
+    post_as_tool(
         &at,
         &ada_credential,
         "/v1/applications/open-to-all/sharing",
@@ -406,7 +391,7 @@ fn a_person_taken_out_of_a_group_at_the_provider_stops_being_a_contributor_at_th
     contributors(&at, &ada_credential, &add(&[group("devops")])).expect_status(200);
     let grace_credential = at.tool_credential_for(GRACE);
     let versions = format!("/v1/applications/{APP}/versions");
-    post(
+    post_as_tool(
         &at,
         &grace_credential,
         &versions,
@@ -418,7 +403,7 @@ fn a_person_taken_out_of_a_group_at_the_provider_stops_being_a_contributor_at_th
     at.provider.set_groups(GRACE, &[]);
     wait_past(Instant::now(), Duration::from_secs(2));
     assert_api_error(
-        &post(
+        &post_as_tool(
             &at,
             &grace_credential,
             &versions,
@@ -469,7 +454,7 @@ fn the_same_person_by_id_and_by_email_in_add_and_remove_is_400_malformed_after_u
     ] {
         let target = format!("/v1/applications/{APP}/{path}");
         assert_api_error(
-            &post(&at, &ada_credential, &target, &body),
+            &post_as_tool(&at, &ada_credential, &target, &body),
             400,
             "malformed",
         );
@@ -481,7 +466,7 @@ fn the_same_person_by_id_and_by_email_in_add_and_remove_is_400_malformed_after_u
             .as_array_mut()
             .unwrap()
             .push(email("nobody@example.test"));
-        let answer = post(&at, &ada_credential, &target, &with_unknown);
+        let answer = post_as_tool(&at, &ada_credential, &target, &with_unknown);
         assert_api_error(&answer, 422, "unknown-email");
         assert_error_email_entry(&answer, "nobody@example.test", &format!("{with_unknown}"));
     }

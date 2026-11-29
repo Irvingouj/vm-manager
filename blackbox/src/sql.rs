@@ -49,6 +49,35 @@ fn changes_privileges(sql: &str) -> bool {
     .any(|word| upper.contains(word))
 }
 
+/// Runs `attempt` for `sql`: at once when `sql` changes no role or
+/// privilege; otherwise one at a time in the process, and again (up to
+/// [`PRIVILEGE_TRIES`] times, [`PRIVILEGE_PAUSE`] apart) while Postgres
+/// says `tuple concurrently updated`, which `message` reads from an error.
+fn with_privilege_retries<T, E>(
+    sql: &str,
+    attempt: impl Fn() -> Result<T, E>,
+    message: impl Fn(&E) -> &str,
+) -> Result<T, E> {
+    if !changes_privileges(sql) {
+        return attempt();
+    }
+    let _one_at_a_time = PRIVILEGES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut tries = 1;
+    loop {
+        let result = attempt();
+        match &result {
+            Err(problem)
+                if message(problem).contains("tuple concurrently updated")
+                    && tries < PRIVILEGE_TRIES =>
+            {
+                tries += 1;
+                std::thread::sleep(PRIVILEGE_PAUSE);
+            }
+            _ => return result,
+        }
+    }
+}
+
 /// `sql` with the text of every `PASSWORD '...'` replaced by `'***'`, so
 /// that a failure never prints a password into a test log.
 pub fn masked(sql: &str) -> String {
@@ -156,24 +185,7 @@ impl Sql {
 
     /// Runs one or more statements; an error says which and why.
     pub fn try_batch(&self, sql: &str) -> Result<Vec<Vec<Option<String>>>, String> {
-        if !changes_privileges(sql) {
-            return self.try_batch_once(sql);
-        }
-        let _one_at_a_time = PRIVILEGES.lock().unwrap_or_else(|e| e.into_inner());
-        let mut tries = 1;
-        loop {
-            let result = self.try_batch_once(sql);
-            match &result {
-                Err(problem)
-                    if problem.contains("tuple concurrently updated")
-                        && tries < PRIVILEGE_TRIES =>
-                {
-                    tries += 1;
-                    std::thread::sleep(PRIVILEGE_PAUSE);
-                }
-                _ => return result,
-            }
-        }
+        with_privilege_retries(sql, || self.try_batch_once(sql), String::as_str)
     }
 
     fn try_batch_once(&self, sql: &str) -> Result<Vec<Vec<Option<String>>>, String> {
@@ -205,24 +217,7 @@ impl Sql {
     /// Runs one or more statements; an error is Postgres's SQLSTATE and
     /// message.
     pub fn try_coded(&self, sql: &str) -> Result<Vec<Vec<Option<String>>>, DbError> {
-        if !changes_privileges(sql) {
-            return self.try_coded_once(sql);
-        }
-        let _one_at_a_time = PRIVILEGES.lock().unwrap_or_else(|e| e.into_inner());
-        let mut tries = 1;
-        loop {
-            let result = self.try_coded_once(sql);
-            match &result {
-                Err(e)
-                    if e.message.contains("tuple concurrently updated")
-                        && tries < PRIVILEGE_TRIES =>
-                {
-                    tries += 1;
-                    std::thread::sleep(PRIVILEGE_PAUSE);
-                }
-                _ => return result,
-            }
-        }
+        with_privilege_retries(sql, || self.try_coded_once(sql), |e| e.message.as_str())
     }
 
     fn try_coded_once(&self, sql: &str) -> Result<Vec<Vec<Option<String>>>, DbError> {

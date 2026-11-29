@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use blackbox::connection::{Connection, SecretKey};
 use blackbox::oidc::{Outage, TokenAnswer, TokenFault, TokenStatus};
-use blackbox::sessions::{ADA, GRACE, Installation, ada, grace};
+use blackbox::sessions::{ADA, GRACE, Installation, ada, grace, wait_past};
 use blackbox::{Request, Response};
 use serde_json::json;
 
@@ -31,13 +31,6 @@ fn renewing_every(seconds: u64) -> Installation {
         &[ada(), grace()],
         &["--session-renewal", &seconds.to_string()],
     )
-}
-
-/// Sleeps until `period` and a little more have passed since `since`.
-fn wait_past(since: Instant, period: Duration) {
-    let until = since + period + Duration::from_millis(700);
-    let left = until.saturating_duration_since(Instant::now());
-    thread::sleep(left);
 }
 
 #[test]

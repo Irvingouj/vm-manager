@@ -12,13 +12,8 @@
     reason = "test code: a failed expectation is a failing test"
 )]
 
-use std::fs;
-use std::path::Path;
-
-fn read(path: &str) -> String {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    fs::read_to_string(root.join(path)).unwrap_or_else(|e| panic!("{path}: {e}"))
-}
+mod support;
+use support::read;
 
 /// What follows `before` on the first line of `path` that has it, up to
 /// the first character that is not of a version (a digit or a dot).

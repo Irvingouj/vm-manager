@@ -17,10 +17,9 @@
 
 use std::time::Duration;
 
+use blackbox::body::sha256_hex;
 use blackbox::outbound::listed;
-use blackbox::outbound::{
-    APP, Reply, assert_failure, assert_resolved, bob, host_call_records, sha256,
-};
+use blackbox::outbound::{APP, Reply, assert_failure, assert_resolved, bob, host_call_records};
 use serde_json::{Value, json};
 
 /// What the fixture's `bytes`, `arraybuffer`, `view` and `dataview` bodies
@@ -269,7 +268,7 @@ fn a_string_bytes_a_buffer_a_view_params_a_blob_and_nothing_are_sent_with_their_
         );
         assert_eq!(
             seen.body_sha256,
-            sha256(&expected),
+            sha256_hex(&expected),
             "{name}: expected the body's exact bytes, got {}",
             seen.describe()
         );
@@ -348,7 +347,12 @@ fn a_stream_of_the_codes_own_is_sent_chunked_as_it_is_produced() {
     for _ in 0..3 {
         expected.extend((0..10_000).map(|i| u8::try_from(i % 251).unwrap()));
     }
-    assert_eq!(seen.body_sha256, sha256(&expected), "{}", seen.describe());
+    assert_eq!(
+        seen.body_sha256,
+        sha256_hex(&expected),
+        "{}",
+        seen.describe()
+    );
     assert!(seen.body_complete);
 }
 

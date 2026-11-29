@@ -37,10 +37,12 @@ use base64::engine::general_purpose::STANDARD;
 use serde_json::{Map, Value, json};
 
 use crate::api::{Api, SOME_GIT_COMMIT};
-use crate::body::{Framing, Raw};
+use crate::body::{Framing, Raw, hex};
 use crate::http::{Response, User};
 use crate::program::run_to_exit;
-use crate::scenario::{ADMINISTRATORS, Expected, administrator, assert_entry, lines};
+use crate::scenario::{
+    ADMINISTRATORS, Expected, administrator, assert_entry, entries_for, the_one_entry,
+};
 use crate::shared_database::SharedDatabase;
 use crate::shared_database::token;
 use crate::vm::{INSTALLER, Vm, VmOptions, fixture_bundle};
@@ -123,17 +125,6 @@ pub fn fnv1a(bytes: &[u8]) -> u32 {
         hash = hash.wrapping_mul(0x0100_0193);
     }
     hash
-}
-
-/// `bytes` as lower-case hex, two digits a byte: how a test hands the
-/// stream fixtures bytes that are not UTF-8 (the fixture makes an
-/// `ArrayBuffer` of them itself, so the host sees one of the four kinds).
-pub fn hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        out.push_str(&format!("{byte:02x}"));
-    }
-    out
 }
 
 /// A temporary folder of the test's own: `root/` (the storage root, made)
@@ -636,11 +627,7 @@ impl Storage {
 
     /// The Operation log entries of the request this answers.
     pub fn entries_of(&self, response: &Response) -> Vec<Value> {
-        let id = response.request_id();
-        self.log()
-            .into_iter()
-            .filter(|e| e["request"].as_str() == Some(id.as_str()))
-            .collect()
+        entries_for(self.log(), response)
     }
 
     /// The entries of the request this answers, waiting up to 5 seconds
@@ -659,15 +646,7 @@ impl Storage {
     /// The one entry of the request this answers.
     pub fn entry_of(&self, response: &Response) -> Value {
         let entries = self.entries_eventually(response, 1);
-        match entries.as_slice() {
-            [entry] => entry.clone(),
-            _ => self.vm.fail(&format!(
-                "expected exactly one Operation log entry for request {}, got {}:\n{}",
-                response.request_id(),
-                entries.len(),
-                lines(&entries)
-            )),
-        }
+        the_one_entry(&self.vm, response, &entries)
     }
 }
 

@@ -289,7 +289,7 @@ pub fn set_resource_text_by_hand(vm: &Vm, name: &str, column: &str, text: &str) 
         matches!(column, "description" | "owner" | "contact"),
         "the harness's own check: {column:?} is not a text column of a Resource"
     );
-    let hex: String = text.bytes().map(|b| format!("{b:02x}")).collect();
+    let hex = crate::body::hex(text.as_bytes());
     let platform = platform_sql(vm);
     platform.batch(&format!(
         "UPDATE resources SET {column} = convert_from(decode('{hex}', 'hex'), 'UTF8') WHERE name = '{name}'"

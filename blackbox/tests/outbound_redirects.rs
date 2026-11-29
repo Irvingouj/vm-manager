@@ -16,9 +16,10 @@
 
 use std::time::Duration;
 
+use blackbox::body::sha256_hex;
 use blackbox::outbound::{
     Origin, Outbound, Reply, assert_failure, assert_fetch_entry, assert_refused, assert_resolved,
-    refusal_of, sha256,
+    refusal_of,
 };
 use serde_json::json;
 
@@ -346,7 +347,7 @@ fn a_307_and_a_308_send_the_method_and_the_body_again_when_it_can_be_sent_again(
         assert_eq!(second.method, "POST", "{}", second.describe());
         assert_eq!(
             second.body_sha256,
-            sha256(b"send me twice"),
+            sha256_hex(b"send me twice"),
             "{}",
             second.describe()
         );
@@ -365,7 +366,7 @@ fn a_307_and_a_308_send_the_method_and_the_body_again_when_it_can_be_sent_again(
         assert_eq!(second.method, "PUT", "{}", second.describe());
         assert_eq!(
             second.body_sha256,
-            sha256(text.as_bytes()),
+            sha256_hex(text.as_bytes()),
             "{status}: expected the 60 KiB string sent again whole: {}",
             second.describe()
         );

@@ -18,29 +18,14 @@ use std::path::Path;
 use std::time::Duration;
 
 use blackbox::dev::Dev;
-use blackbox::local::{BUILDER, Board, Local, OUTSIDER};
+use blackbox::local::{BUILDER, Board, OUTSIDER};
 use blackbox::project::Tree;
 use blackbox::storage::{MARKETING, mkfifo};
 use blackbox::storage_tool::{Files, assert_storages};
-use blackbox::tool::Run;
 use serde_json::json;
 
 /// More than the 1,000 entries a tool may look at.
 const TOO_MANY: usize = 1_200;
-
-fn reset_run(local: &Local, dir: &Path) -> Run {
-    local.watch(dir);
-    local.run(
-        &[
-            "local",
-            "reset",
-            "--project",
-            dir.to_str().unwrap(),
-            "--json",
-        ],
-        &[],
-    )
-}
 
 /// CONTRACT.md: the message "names the folder and says that it holds more
 /// than the tool looks through, and does not speak of a link when it met
@@ -103,7 +88,7 @@ fn a_local_state_of_more_than_1000_entries_is_refused_with_or_without_a_link() {
             "vibe request",
             board.local.request(board.dir(), "/", OUTSIDER, &[]),
         ),
-        ("vibe local reset", reset_run(&board.local, board.dir())),
+        ("vibe local reset", board.local.reset(board.dir(), &[])),
     ] {
         let message = run.json_error(1, "local-state");
         assert_names_the_full_folder(&message, ".vibe/local", command);
@@ -132,7 +117,7 @@ fn a_local_state_of_more_than_1000_entries_is_refused_with_or_without_a_link() {
                 "vibe request",
                 board.local.request(board.dir(), "/", OUTSIDER, &[]),
             ),
-            ("vibe local reset", reset_run(&board.local, board.dir())),
+            ("vibe local reset", board.local.reset(board.dir(), &[])),
         ] {
             run.json_error(1, "local-state");
             assert_eq!(
@@ -174,7 +159,7 @@ fn a_local_storage_folder_of_more_than_1000_entries_is_refused_with_or_without_a
             "vibe request",
             files.local.request(files.dir(), "/", BUILDER, &[]),
         ),
-        ("vibe local reset", reset_run(&files.local, files.dir())),
+        ("vibe local reset", files.local.reset(files.dir(), &[])),
     ] {
         let message = run.json_error(1, "local-state");
         assert_names_the_full_folder(&message, ".vibe/local/storage", command);
@@ -192,7 +177,7 @@ fn a_local_storage_folder_of_more_than_1000_entries_is_refused_with_or_without_a
             "vibe request",
             files.local.request(files.dir(), "/", BUILDER, &[]),
         ),
-        ("vibe local reset", reset_run(&files.local, files.dir())),
+        ("vibe local reset", files.local.reset(files.dir(), &[])),
     ] {
         run.json_error(1, "local-state");
         assert_eq!(
@@ -215,7 +200,7 @@ fn a_reset_refused_under_dev_leaves_that_dev_as_it_was() {
     let link = files.dir().join(".vibe/local/a-name-the-tool-does-not-use");
     symlink(&target, &link).unwrap();
     let before = Tree::of(&target);
-    let run = reset_run(&files.local, files.dir());
+    let run = files.local.reset(files.dir(), &[]);
     let message = run.json_error(1, "local-state");
     assert!(
         message.contains("a-name-the-tool-does-not-use"),

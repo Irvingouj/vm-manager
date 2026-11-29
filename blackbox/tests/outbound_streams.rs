@@ -248,7 +248,7 @@ fn a_stored_files_body_given_as_a_calls_body_goes_from_the_directory_to_the_othe
     );
     assert_eq!(
         seen.body_sha256,
-        blackbox::outbound::sha256(&bytes),
+        blackbox::body::sha256_hex(&bytes),
         "{}",
         seen.describe()
     );
@@ -290,7 +290,7 @@ fn an_answers_body_put_into_storage_lands_as_it_came_without_entering_the_memory
     let landed = std::fs::read(w.s.dir(MARKETING).join("from-outside.bin")).unwrap();
     assert_eq!(u64::try_from(landed.len()).unwrap(), len, "{report}");
     assert_eq!(
-        blackbox::outbound::sha256(&landed),
+        blackbox::body::sha256_hex(&landed),
         pattern_sha256(len),
         "expected the file to hold the answer's bytes"
     );
@@ -756,7 +756,7 @@ fn a_body_sent_by_its_stream_and_named_again_by_its_number_by_hand_is_not_sent_a
             }
         }
         let seen: Vec<_> = w.origin.requests().into_iter().skip(before).collect();
-        let own_sha = blackbox::outbound::sha256(own);
+        let own_sha = blackbox::body::sha256_hex(own);
         for request in &seen {
             if request.path() != "/first" || request.body_sha256 != own_sha {
                 problems.push(format!(
@@ -1024,7 +1024,7 @@ fn a_body_given_to_a_call_and_read_at_once_is_sent_whole_or_rejected_and_the_rea
                 let ok = report["call"]["status"] == 200;
                 let exact = seen.len() == 1
                     && seen[0].body_len == u64::try_from(expected.len()).unwrap()
-                    && seen[0].body_sha256 == blackbox::outbound::sha256(expected);
+                    && seen[0].body_sha256 == blackbox::body::sha256_hex(expected);
                 if ok && !exact {
                     problems.push(format!(
                         "{case}: the call answered 200, expected exactly the {} bytes from byte {begun} received, got {:?} (the read got {} bytes in {} chunks)",

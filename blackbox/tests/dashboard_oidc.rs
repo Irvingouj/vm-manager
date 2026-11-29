@@ -28,12 +28,12 @@ use blackbox::oidc::{Person, Provider};
 use blackbox::postgres::{Platform, PrivatePostgres};
 use blackbox::sessions::{
     ADA, GRACE, Installation, SESSION_COOKIE, SIGN_IN_COOKIE, ada, assert_platform_cookie, grace,
-    oidc_options, the_set_cookie,
+    oidc_options, post_as_tool, the_set_cookie,
 };
 use blackbox::sharing::{TRACED, add, keys, user};
 use blackbox::tool::bearer;
 use blackbox::{DOMAIN, Request, Response, fixture_bundle};
-use serde_json::{Value, json};
+use serde_json::json;
 
 const APP: &str = "board";
 const HEDY: &str = "00u-hedy-1914";
@@ -59,19 +59,12 @@ fn installation() -> Installation {
     Installation::start_with(&[("honest", "honest.js")], &people(), &[])
 }
 
-fn post(at: &Installation, credential: &str, target: &str, body: &Value) -> Response {
-    bearer(&at.vm, target, credential)
-        .method("POST")
-        .json(body)
-        .send()
-}
-
 /// Ada's tool credential, and `board` made by her with
 /// `fixtures/honest.js`, shared with nobody.
 fn with_board(at: &Installation) -> String {
     let credential = at.tool_credential_for(ADA);
-    post(at, &credential, "/v1/applications", &json!({ "name": APP })).expect_status(201);
-    post(
+    post_as_tool(at, &credential, "/v1/applications", &json!({ "name": APP })).expect_status(201);
+    post_as_tool(
         at,
         &credential,
         &format!("/v1/applications/{APP}/versions"),
@@ -414,14 +407,14 @@ fn people_are_shown_with_their_names_and_emails() {
     let credential = with_board(&at);
     signed_in(&at, GRACE);
     signed_in(&at, "00u-twin-a");
-    post(
+    post_as_tool(
         &at,
         &credential,
         &format!("/v1/applications/{APP}/contributors"),
         &add(&[user(GRACE), user(MISTYPED)]),
     )
     .expect_status(200);
-    post(
+    post_as_tool(
         &at,
         &credential,
         &format!("/v1/applications/{APP}/sharing"),

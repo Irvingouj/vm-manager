@@ -44,20 +44,13 @@ fn with_key(key: &SecretKey) -> VmOptions {
     VmOptions::new().env("VIBE_SECRET_KEY", key.expose())
 }
 
-fn records(s: &Sealed, event: &str, field: &str, name: &str) -> Vec<Value> {
-    s.logged(event)
-        .into_iter()
-        .filter(|r| r[field] == name)
-        .collect()
-}
-
 #[test]
 fn with_another_key_a_database_resource_is_not_served_and_is_left_as_it_is() {
     let (s, _own) = sealed();
     let stored = Stored::of(s.platform());
     let before = stored.connection(DEVOPS).unwrap();
     let s = s.restarted_with(&with_key(&SecretKey::fresh()));
-    let said = records(&s, "resource-unusable", "resource", DEVOPS);
+    let said = s.logged_where("resource-unusable", "resource", DEVOPS);
     assert_eq!(
         said.len(),
         1,
@@ -138,7 +131,7 @@ fn with_another_key_an_own_database_is_not_served_until_used_and_then_gets_new_p
         "the harness's own check: the change is in the history"
     );
     let s = s.restarted_with(&with_key(&SecretKey::fresh()));
-    let said = records(&s, "own-database-unusable", "application", SHOP);
+    let said = s.logged_where("own-database-unusable", "application", SHOP);
     assert_eq!(
         said.len(),
         1,
@@ -146,7 +139,8 @@ fn with_another_key_an_own_database_is_not_served_until_used_and_then_gets_new_p
     );
     assert_eq!(said[0]["problem"], "does-not-open", "{}", said[0]);
     assert_eq!(
-        records(&s, "own-database-passwords-replaced", "application", SHOP).len(),
+        s.logged_where("own-database-passwords-replaced", "application", SHOP)
+            .len(),
         0,
         "expected new passwords only at the next use"
     );
@@ -156,7 +150,7 @@ fn with_another_key_an_own_database_is_not_served_until_used_and_then_gets_new_p
         json!([["seeded by 0000"]]),
         "expected the own database to be served after its passwords were replaced, got {answer}"
     );
-    let replaced = records(&s, "own-database-passwords-replaced", "application", SHOP);
+    let replaced = s.logged_where("own-database-passwords-replaced", "application", SHOP);
     assert_eq!(replaced.len(), 1, "expected one record, got {replaced:?}");
     assert_eq!(replaced[0]["reason"], "does-not-open", "{}", replaced[0]);
     assert_ne!(
@@ -181,7 +175,7 @@ fn with_another_key_an_own_database_is_not_served_until_used_and_then_gets_new_p
     let s = s.restarted();
     // `board`'s own database was never used under the other key: still unusable.
     assert_eq!(
-        records(&s, "own-database-unusable", "application", SHOP),
+        s.logged_where("own-database-unusable", "application", SHOP),
         Vec::<Value>::new()
     );
     assert_eq!(
@@ -225,7 +219,8 @@ fn with_another_key_a_version_sent_is_a_use_the_passwords_are_replaced_and_the_d
     let (s, _own) = sealed();
     let s = s.restarted_with(&with_key(&SecretKey::fresh()));
     assert_eq!(
-        records(&s, "own-database-unusable", "application", SHOP).len(),
+        s.logged_where("own-database-unusable", "application", SHOP)
+            .len(),
         1,
         "the harness's own check: the own database does not open"
     );
@@ -238,7 +233,7 @@ fn with_another_key_a_version_sent_is_a_use_the_passwords_are_replaced_and_the_d
         s.vm.api_as(&blackbox::User::new(blackbox::INSTALLER))
             .send_version(SHOP, &body);
     assert_eq!(sent.status, 201, "{}", sent.describe());
-    let replaced = records(&s, "own-database-passwords-replaced", "application", SHOP);
+    let replaced = s.logged_where("own-database-passwords-replaced", "application", SHOP);
     assert_eq!(replaced.len(), 1, "expected one record, got {replaced:?}");
     assert_eq!(replaced[0]["reason"], "does-not-open", "{}", replaced[0]);
     let (_, rows) = s.call(

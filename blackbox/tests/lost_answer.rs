@@ -47,6 +47,7 @@ use blackbox::lost_answer::answer_of;
 use blackbox::lost_answer::{
     HeldPostgres, LOST_WRITE_TIMEOUT, assert_503_retry, host_call_of, host_call_refused, quickly,
 };
+use blackbox::lost_answer::{assert_lost, insert_note};
 use blackbox::scenario::{
     CONTACT, Scenario, administrator, assert_executed, assert_refusal, assert_rows, op,
     resource_body, sql_on,
@@ -76,16 +77,6 @@ fn crew(id: &str) -> User {
 /// Someone who opens the Applications (shared with everyone).
 fn visitor() -> User {
     User::new("visitor")
-}
-
-/// `{ resource, sql }` inserting a row whose body is `marker` into
-/// `notes`, returning it: a write, with its marker in the statement's text
-/// so that the shared database's log shows whether it was sent.
-fn insert(resource: &str, marker: &str) -> Value {
-    sql_on(
-        resource,
-        &format!("insert into notes (body) values ('{marker}') returning body"),
-    )
 }
 
 /// `{ resource, sql }` of a read.
@@ -170,14 +161,6 @@ fn lost_write(vm: &Vm, user: &User, target: &str, body: &Value) -> Request {
         .timeout(LOST_WRITE_TIMEOUT)
 }
 
-/// The answer of a write sent while commits are held, which the program
-/// gives up on: `503` `unavailable`.
-fn assert_lost(answer: Result<Response, String>, what: &str) {
-    let answer =
-        answer.unwrap_or_else(|e| panic!("{what}: expected `503` `unavailable`, no answer ({e})"));
-    assert_api_error(&answer, 503, "unavailable");
-}
-
 /// Fails unless none of `markers` reached the shared database.
 fn assert_none_sent(db: &SharedDatabase, markers: &[String], context: &str) {
     for marker in markers {
@@ -227,7 +210,7 @@ fn first_on_lowered(vm: &Vm, user: &User, context: &str) -> String {
         vm,
         user,
         "board",
-        &op("execute", &insert(LOWERED, &m)),
+        &op("execute", &insert_note(LOWERED, &m)),
         context,
     );
     assert_refusal(
@@ -249,7 +232,7 @@ fn first_on_raised(vm: &Vm, user: &User, context: &str) {
         vm,
         user,
         "board",
-        &op("execute", &insert(RAISED, &m)),
+        &op("execute", &insert_note(RAISED, &m)),
         context,
     );
     assert_executed(
@@ -289,7 +272,7 @@ fn a_grant_changed_whose_answer_is_lost_never_leaves_the_old_level_deciding() {
         vm,
         &crew("crew-before"),
         "board",
-        &op("execute", &insert(LOWERED, &first)),
+        &op("execute", &insert_note(LOWERED, &first)),
         "before the change",
     );
     assert_executed(
@@ -385,7 +368,7 @@ fn a_grant_changed_whose_answer_is_lost_never_leaves_the_old_level_deciding() {
         (
             crew("crew-lowered-write"),
             "board",
-            op("execute", &insert(LOWERED, &lowered_write)),
+            op("execute", &insert_note(LOWERED, &lowered_write)),
         ),
         (
             crew("crew-lowered-read"),
@@ -395,12 +378,12 @@ fn a_grant_changed_whose_answer_is_lost_never_leaves_the_old_level_deciding() {
         (
             crew("crew-raised-write"),
             "board",
-            op("execute", &insert(RAISED, &raised_write)),
+            op("execute", &insert_note(RAISED, &raised_write)),
         ),
         (
             crew("crew-viewer-write"),
             "viewer",
-            op("execute", &insert(LOWERED, &viewer_write)),
+            op("execute", &insert_note(LOWERED, &viewer_write)),
         ),
         (
             crew("crew-outsider-read"),
@@ -410,7 +393,7 @@ fn a_grant_changed_whose_answer_is_lost_never_leaves_the_old_level_deciding() {
         (
             crew("crew-unchanged-write"),
             "board",
-            op("execute", &insert(UNCHANGED, &unchanged_write)),
+            op("execute", &insert_note(UNCHANGED, &unchanged_write)),
         ),
     ];
     let (decided, answers) = thread::scope(|scope| {
@@ -512,7 +495,7 @@ fn a_grant_changed_whose_answer_is_lost_never_leaves_the_old_level_deciding() {
         vm,
         &settled,
         "board",
-        &op("execute", &insert(UNCHANGED, &m)),
+        &op("execute", &insert_note(UNCHANGED, &m)),
         "the untouched Resource, settled",
     );
     assert_executed(
@@ -547,7 +530,7 @@ fn a_grant_changed_whose_answer_is_lost_never_leaves_the_old_level_deciding() {
             vm,
             &user,
             "board",
-            &op("execute", &insert(LOWERED, &m)),
+            &op("execute", &insert_note(LOWERED, &m)),
             &context,
         );
         refused.push(m);
@@ -570,7 +553,7 @@ fn a_grant_changed_whose_answer_is_lost_never_leaves_the_old_level_deciding() {
             vm,
             &user,
             "board",
-            &op("execute", &insert(RAISED, &m)),
+            &op("execute", &insert_note(RAISED, &m)),
             &context,
         );
         assert_executed(&answer, &["body"], &json!([[m]]), 1, &context);
@@ -938,7 +921,7 @@ fn a_program_started_while_writes_are_on_their_way_never_decides_by_what_it_read
         &vm,
         &crew("crew-before"),
         "board",
-        &op("execute", &insert(LOWERED, &first)),
+        &op("execute", &insert_note(LOWERED, &first)),
         "before",
     );
     assert_executed(
@@ -998,7 +981,7 @@ fn a_program_started_while_writes_are_on_their_way_never_decides_by_what_it_read
                     &vm,
                     &crew("crew-at-start"),
                     "board",
-                    &op("execute", &insert(LOWERED, &meanwhile)),
+                    &op("execute", &insert_note(LOWERED, &meanwhile)),
                 );
                 let sending = scope.spawn(move || request.try_send());
                 let decided = host_call_refused(&vm, "crew-at-start", "grants-unknown");

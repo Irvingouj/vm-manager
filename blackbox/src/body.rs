@@ -12,7 +12,8 @@
 //!
 //! [`memory_of`] reads the program's resident memory from `/proc`, and
 //! [`Checksum`] streams a SHA-256, so a body of hundreds of MiB passes
-//! without the test holding it.
+//! without the test holding it; [`hex`] and [`sha256_hex`] write bytes and
+//! a digest as the hex every test of the harness compares.
 
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
@@ -21,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
-use crate::http::User;
+use crate::http::{User, first_header};
 use crate::storage::poll_until;
 
 /// The most a request's body may state, under `vibe serve` and in the local
@@ -107,12 +108,20 @@ impl Checksum {
 
     /// The checksum so far, in lower-case hex.
     pub fn hex(self) -> String {
-        self.0
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect()
+        hex(&self.0.finalize())
     }
+}
+
+/// `bytes` as lower-case hex, two digits a byte. The one place the harness
+/// writes bytes as hex: a digest, a random secret, a value handed to SQL's
+/// `decode(..., 'hex')`.
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The SHA-256 of `bytes`, in lower-case hex.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    hex(&Sha256::digest(bytes))
 }
 
 /// How a request's body is framed on the wire.
@@ -138,10 +147,7 @@ pub struct Head {
 impl Head {
     /// The first value of a header, by name in any letter case.
     pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
+        first_header(&self.headers, name)
     }
 
     /// The length the answer states, when it states one.
@@ -1015,6 +1021,14 @@ mod tests {
         assert_eq!(
             String::from_utf8(wire).unwrap(),
             "x-vm-stand-in-user: bob\r\nx-vm-stand-in-groups: staff,finance\r\n"
+        );
+    }
+
+    #[test]
+    fn sha256_is_lower_case_hex() {
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
     }
 

@@ -25,8 +25,8 @@
 use blackbox::User;
 use blackbox::history::{
     APP, CAPTURED, NO_IDENTITY, assert_history_matches_operation_log, assert_nothing_attached,
-    attempt, guessed_calls, history, history_count, history_standard, history_where, own_call,
-    secret_values, session_as, snapshot, vm_functions, vm_relations,
+    attempt, guessed_calls, history, history_count, history_standard, history_where, installed,
+    own_call, secret_values, session_as, snapshot, vm_functions, vm_relations,
 };
 use blackbox::own_database::{
     ACTORS, Own, OwnDatabase, assert_ok, ident, literal, own_execute, own_query,
@@ -47,12 +47,6 @@ fn alice() -> User {
 
 fn bob() -> User {
     User::new("bob")
-}
-
-fn installed() -> (Own, OwnDatabase) {
-    let own = Own::start();
-    let db = own.install(APP, &history_standard());
-    (own, db)
 }
 
 /// The `vm.ctx` of an operation of `user` as `actor` (through `query`), its

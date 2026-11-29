@@ -4,7 +4,6 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use crate::http::{Request, Response, User};
 use crate::vm::Vm;
@@ -51,14 +50,6 @@ pub fn marked_bundle(marker: &str) -> String {
         "fixtures/which-version.js has lost its %MARKER%"
     );
     template.replace("%MARKER%", marker)
-}
-
-/// The SHA-256 of `bytes`, in lower-case hex.
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
 }
 
 /// The platform's API as one User.
@@ -475,13 +466,5 @@ mod tests {
         assert_eq!(parse_rfc3339("2026-11-12 10:00:00Z"), None);
         assert_eq!(parse_rfc3339("2026-11-12T10:00:00"), None);
         assert_eq!(parse_rfc3339("yesterday"), None);
-    }
-
-    #[test]
-    fn sha256_is_lower_case_hex() {
-        assert_eq!(
-            sha256_hex(b"abc"),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
     }
 }

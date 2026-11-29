@@ -720,13 +720,6 @@ pub fn unpack(archive: &Path, into: &Path) {
     run(command, COMMAND_TIMEOUT).expect_ok();
 }
 
-/// The SHA-256 of `bytes`, in lowercase hex.
-pub fn sha256_hex(bytes: &[u8]) -> String {
-    use sha2::Digest;
-    let digest = sha2::Sha256::digest(bytes);
-    digest.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 /// What a stand-in for `cargo` or `npm` does when its arguments begin
 /// with `prefix`: prints `stderr` to its standard error and ends with
 /// `code`. The first rule whose prefix matches decides; with none, it

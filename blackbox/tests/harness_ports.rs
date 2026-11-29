@@ -289,7 +289,7 @@ fn ports_chosen_for_later_are_outside_the_systems_range_distinct_and_none_named(
     // The other choosers draw from the same ports, never one handed out.
     let other = blackbox::postgres::free_port().unwrap();
     assert!(!seen.contains(&other) && !range.contains(&other));
-    let docker = blackbox::install::free_port();
+    let docker = free_port();
     assert!(!seen.contains(&docker) && docker != other && !range.contains(&docker));
 }
 

@@ -13,14 +13,13 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+
+mod support;
+use support::root;
 
 #[test]
 fn the_decision_records_are_numbered_once_each_and_say_their_status() {
-    let folder = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .join("docs/adr");
+    let folder = root().join("docs/adr");
     let mut by_number: BTreeMap<u32, Vec<String>> = BTreeMap::new();
     let mut statuses = Vec::new();
     for entry in fs::read_dir(&folder).unwrap() {

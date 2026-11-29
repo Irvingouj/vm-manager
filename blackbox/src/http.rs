@@ -13,7 +13,9 @@
 
 use std::fmt;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -439,10 +441,7 @@ impl Response {
 
     /// The first value of a header, by name in any letter case.
     pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .iter()
-            .find(|(n, _)| n.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
+        first_header(&self.headers, name)
     }
 
     /// Every value of a header, by name in any letter case.
@@ -540,6 +539,64 @@ pub fn decode_chunked(mut rest: &[u8]) -> Result<Vec<u8>, String> {
         }
         body.extend_from_slice(rest.get(..size).ok_or("a chunk is cut short")?);
         rest = rest.get(size + 2..).unwrap_or_default();
+    }
+}
+
+/// The first value of the header `name` (in any letter case) among
+/// `headers`, as (name, value) pairs in order.
+pub fn first_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
+}
+
+/// A stand-in server's accept loop: listens on a port of 127.0.0.1 and hands
+/// each connection, one at a time, to a function on a thread of its own
+/// (which waits 10 ms when there is none). Stopped and joined when dropped,
+/// so a connection being served is finished first.
+pub struct Acceptor {
+    address: SocketAddr,
+    stop: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Acceptor {
+    pub fn start(mut serve: impl FnMut(TcpStream) + Send + 'static) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("cannot bind 127.0.0.1:0");
+        listener
+            .set_nonblocking(true)
+            .expect("cannot make the listener non-blocking");
+        let address = listener.local_addr().expect("the listener has an address");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopping = Arc::clone(&stop);
+        let thread = thread::spawn(move || {
+            while !stopping.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => serve(stream),
+                    Err(_) => thread::sleep(Duration::from_millis(10)),
+                }
+            }
+        });
+        Self {
+            address,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    /// Where it listens.
+    pub fn address(&self) -> SocketAddr {
+        self.address
+    }
+}
+
+impl Drop for Acceptor {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            drop(thread.join());
+        }
     }
 }
 

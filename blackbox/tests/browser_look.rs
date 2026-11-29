@@ -72,10 +72,8 @@ use blackbox::look::{
     Colour, FocusWalk, backdrop, contrast, measure, narrowed, pictures_in, policy_problems,
     walk_focus,
 };
-use blackbox::oidc::Person;
 use blackbox::page::Document;
-use blackbox::scenario::ADMINISTRATORS;
-use blackbox::sessions::{ADA, GRACE, grace};
+use blackbox::sessions::{ADA, GRACE, ada_administrator, grace};
 use blackbox::tool::Machine;
 use blackbox::tool_sign_ins::{BrowserCommand, Challenge, Decision, OPEN_TIMEOUT};
 use blackbox::walks::{
@@ -140,14 +138,6 @@ const PAGES: [&str; 18] = [
     TEST_USER,
     NOT_ADMIN,
 ];
-
-/// Ada, in `finance` and a Platform administrator.
-fn ada() -> Person {
-    Person::new(ADA)
-        .named("Ada Lovelace")
-        .email("ada@example.test")
-        .in_groups(&["finance", ADMINISTRATORS])
-}
 
 const SCHEMES: [Scheme; 2] = [Scheme::Light, Scheme::Dark];
 
@@ -226,7 +216,7 @@ fn run_walk() -> Walk {
         tool_page: Err("not read".to_owned()),
     };
     let (site, _prepared, _aged) = match caught(|| {
-        let (site, aged): (Site, Aged) = start_aged(&[ada(), grace()], ADA);
+        let (site, aged): (Site, Aged) = start_aged(&[ada_administrator(), grace()], ADA);
         site.application_of(ADA, APPLICATIONS[0], Some("The incident board"));
         site.application_of(ADA, APPLICATIONS[1], None);
         // Grace signs in once, so that Ada can share with her by email.

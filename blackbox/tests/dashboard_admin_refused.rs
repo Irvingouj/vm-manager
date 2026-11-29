@@ -32,9 +32,8 @@ use blackbox::dashboard::{
     Dashboard, Page, administrator, create, deploy, oidc_page, oidc_post, oidc_sign_in, oidc_url,
     start,
 };
-use blackbox::oidc::Person;
 use blackbox::scenario::ADMINISTRATORS;
-use blackbox::sessions::{ADA, GRACE, Installation, grace};
+use blackbox::sessions::{ADA, GRACE, Installation, ada_administrator, grace};
 use blackbox::{Request, Response, User, Vm};
 
 const APP: &str = "board";
@@ -366,16 +365,13 @@ fn with_the_stand_in_and_no_headers_it_is_401_and_nothing_changes() {
     assert!(disabled_now(&vm).is_null(), "nothing is changed");
 }
 
-fn ada_admin() -> Person {
-    Person::new(ADA)
-        .named("Ada Lovelace")
-        .email("ada@example.test")
-        .in_groups(&["finance", ADMINISTRATORS])
-}
-
 #[test]
 fn with_oidc_someone_not_signed_in_signs_in_and_comes_back_to_the_refusal_or_is_401() {
-    let at = Installation::start_with(&[("honest", "honest.js")], &[ada_admin(), grace()], &[]);
+    let at = Installation::start_with(
+        &[("honest", "honest.js")],
+        &[ada_administrator(), grace()],
+        &[],
+    );
     let mut browser = at.browser_as(GRACE);
     let address = oidc_url(&at, APPLICATIONS);
     // Anything but a page: `401`, `text/plain`.
@@ -427,7 +423,7 @@ fn with_oidc_an_administrator_taken_out_of_the_group_is_refused_from_the_next_re
     let renewal = Duration::from_secs(3);
     let at = Installation::start_with(
         &[("honest", "honest.js")],
-        &[ada_admin(), grace()],
+        &[ada_administrator(), grace()],
         &["--session-renewal", "3"],
     );
     let mut browser = at.browser_as(ADA);

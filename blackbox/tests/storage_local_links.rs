@@ -71,20 +71,6 @@ fn target_of(root: &Path, kind: Target) -> (PathBuf, PathBuf) {
     (target, all)
 }
 
-fn reset_run(local: &Local, dir: &Path) -> Run {
-    local.watch(dir);
-    local.run(
-        &[
-            "local",
-            "reset",
-            "--project",
-            dir.to_str().unwrap(),
-            "--json",
-        ],
-        &[],
-    )
-}
-
 fn dev_run(local: &Local, dir: &Path, name: &str) -> Run {
     Dev::spawn_on_a_free_port(local, dir, name, true).wait_end_trying_ports(Duration::from_secs(90))
 }
@@ -142,7 +128,7 @@ fn a_link_directly_inside_the_local_state_is_followed_by_no_run_and_no_reset() {
                 "vibe request",
                 board.local.request(&dir, "/", OUTSIDER, &[]),
             ),
-            ("vibe local reset", reset_run(&board.local, &dir)),
+            ("vibe local reset", board.local.reset(&dir, &[])),
             (
                 "vibe dev",
                 dev_run(&board.local, &dir, blackbox::local::APP),
@@ -184,7 +170,7 @@ fn a_project_with_no_pulled_storage_resource_has_no_local_storage_folder() {
         !folder.exists(),
         "expected no .vibe/local/storage/ made by a local run of a project with no Storage Resource"
     );
-    let reset = reset_run(&board.local, board.dir());
+    let reset = board.local.reset(board.dir(), &[]);
     assert_eq!(reset.code, Some(0), "{}", reset.describe());
     assert!(!folder.exists(), "expected none made by a reset either");
     let dev = Dev::start(&board.local, board.dir(), APP);
@@ -221,7 +207,7 @@ fn a_reset_asked_of_a_running_dev_checks_the_links_again_before_it_empties_anyth
         let (target, all) = target_of(files.local.machine.root(), kind);
         symlink(&target, &link).unwrap();
         let before = Tree::of(&all);
-        let run = reset_run(&files.local, files.dir());
+        let run = files.local.reset(files.dir(), &[]);
         assert_local_state_names(
             &run,
             &format!(".vibe/local/storage/{name}"),

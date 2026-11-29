@@ -27,6 +27,7 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
 
 use crate::api::{Api, version_body_declaring};
+use crate::body::hex;
 use crate::http::{REQUEST_TIMEOUT, Response, User};
 use crate::own_database::{
     FIXTURE, Migration, OwnDatabase, own_query, version_body_with_migrations,
@@ -268,6 +269,15 @@ impl Sealed {
             .collect()
     }
 
+    /// The records of the program's log with this event whose `field` is
+    /// `name`, in order.
+    pub fn logged_where(&self, event: &str, field: &str, name: &str) -> Vec<Value> {
+        self.logged(event)
+            .into_iter()
+            .filter(|r| r[field] == name)
+            .collect()
+    }
+
     /// The position of the first record of this event among the lines of the
     /// program's log, and the position of its `listening` record.
     pub fn before_listening(&self, event: &str) -> (Option<usize>, Option<usize>) {
@@ -324,7 +334,7 @@ impl Stored {
     pub fn set_connection(&self, resource: &str, bytes: &[u8]) {
         let count = self.admin().batch(&format!(
             "UPDATE resources SET connection = decode('{}', 'hex') WHERE name = {} RETURNING id",
-            hex_of(bytes),
+            hex(bytes),
             crate::own_database::literal(resource)
         ));
         assert_eq!(
@@ -445,10 +455,6 @@ pub fn make_own_passwords_clear(
     (platform_password, runtime_password)
 }
 
-fn hex_of(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
 fn unhex(text: &str) -> Vec<u8> {
     text.as_bytes()
         .chunks(2)
@@ -549,8 +555,8 @@ impl Markers {
 pub fn forms(value: &str) -> Vec<(&'static str, String)> {
     let mut forms = vec![
         ("whole", value.to_owned()),
-        ("as hex", hex_of(value.as_bytes())),
-        ("as upper-case hex", hex_of(value.as_bytes()).to_uppercase()),
+        ("as hex", hex(value.as_bytes())),
+        ("as upper-case hex", hex(value.as_bytes()).to_uppercase()),
     ];
     for shift in 0..3_usize {
         let mut bytes = vec![0_u8; shift];

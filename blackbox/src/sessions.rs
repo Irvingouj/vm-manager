@@ -7,7 +7,8 @@
 //! it, the addresses a browser sees, test people, the tool's sign-in walked
 //! through a browser, and checks on cookies, pages and the log.
 
-use std::time::{Duration, SystemTime};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 use url::Url;
@@ -18,7 +19,8 @@ use crate::connection::{
 };
 use crate::http::Response;
 use crate::oidc::{Person, Provider};
-use crate::tool::{Machine, Run};
+use crate::scenario::ADMINISTRATORS;
+use crate::tool::{Machine, Run, bearer};
 use crate::tool_sign_ins::{BrowserCommand, Challenge, Decision, OPEN_TIMEOUT, forms};
 use crate::vm::{DOMAIN, Vm, VmOptions};
 
@@ -27,10 +29,32 @@ pub const ADA: &str = "00u-ada-1815";
 /// Grace: in `devops`.
 pub const GRACE: &str = "00u-grace-1906";
 
+/// Sleeps until `period` and a little more have passed since `since`.
+pub fn wait_past(since: Instant, period: Duration) {
+    let until = since + period + Duration::from_millis(700);
+    thread::sleep(until.saturating_duration_since(Instant::now()));
+}
+
+/// A `POST` of JSON to the API of `at` with this tool credential.
+pub fn post_as_tool(at: &Installation, credential: &str, target: &str, body: &Value) -> Response {
+    bearer(&at.vm, target, credential)
+        .method("POST")
+        .json(body)
+        .send()
+}
+
 /// The platform's session cookie with `--public-scheme http`.
 pub const SESSION_COOKIE: &str = "vm-session";
 /// The cookie of step 1 with `--public-scheme http`.
 pub const SIGN_IN_COOKIE: &str = "vm-sign-in";
+
+/// Ada, a Platform administrator: in `finance` and [`ADMINISTRATORS`].
+pub fn ada_administrator() -> Person {
+    Person::new(ADA)
+        .named("Ada Lovelace")
+        .email("ada@example.test")
+        .in_groups(&["finance", ADMINISTRATORS])
+}
 
 pub fn ada() -> Person {
     Person::new(ADA)

@@ -42,9 +42,7 @@ use blackbox::api::version_body_declaring;
 use blackbox::browser::url;
 use blackbox::firefox::{self, Firefox};
 use blackbox::fixture_bundle;
-use blackbox::oidc::Person;
-use blackbox::scenario::ADMINISTRATORS;
-use blackbox::sessions::{ADA, GRACE, grace};
+use blackbox::sessions::{ADA, GRACE, ada_administrator, grace};
 use blackbox::tool::bearer;
 use blackbox::walks::{
     Site, click_to_another_page, on_site, page_json, sign_in_to_dashboard, submit_button_of,
@@ -54,13 +52,6 @@ use serde_json::{Value, json};
 
 const APP: &str = "board";
 const FIXTURE: &str = "admin-walk.js";
-
-fn ada_admin() -> Person {
-    Person::new(ADA)
-        .named("Ada Lovelace")
-        .email("ada@example.test")
-        .in_groups(&["finance", ADMINISTRATORS])
-}
 
 /// `board`, Grace's, [`FIXTURE`] declaring [`SITE_RESOURCE`] at `read`,
 /// shared with everyone. Grace's tool credential.
@@ -169,7 +160,10 @@ fn a_platform_administrator_walks_every_page_of_theirs() {
     firefox::required();
     // A day's renewal: nothing of a person's Groups is read again in the
     // time of the walk, and a revoke is seen all the same.
-    let site = Site::start_with(&[ada_admin(), grace()], &["--session-renewal", "86400"]);
+    let site = Site::start_with(
+        &[ada_administrator(), grace()],
+        &["--session-renewal", "86400"],
+    );
     let prepared = prepare_site(&site, ADA, GRACE);
     let admin = prepared.credential.as_str();
     let grace_credential = graces_board(&site);
@@ -651,7 +645,7 @@ fn a_platform_administrator_walks_every_page_of_theirs() {
 #[test]
 fn someone_not_a_platform_administrator_is_refused_every_page_and_the_disable() {
     firefox::required();
-    let site = Site::start(&[ada_admin(), grace()]);
+    let site = Site::start(&[ada_administrator(), grace()]);
     let prepared = prepare_site(&site, ADA, GRACE);
     let grants_before = api_grants(&site, &prepared.credential, SITE_RESOURCE);
     let grace_credential = graces_board(&site);
@@ -756,7 +750,7 @@ fn a_platform_administrator_taken_out_of_the_group_is_refused_the_confirmation_h
  {
     firefox::required();
     let renewal = Duration::from_secs(3);
-    let site = Site::start_with(&[ada_admin(), grace()], &["--session-renewal", "3"]);
+    let site = Site::start_with(&[ada_administrator(), grace()], &["--session-renewal", "3"]);
     let grace_credential = graces_board(&site);
     let mut browser = site.browser(&[APP]);
     sign_in_to_dashboard(&mut browser, &site, ADA);
@@ -801,7 +795,7 @@ fn a_platform_administrator_taken_out_of_the_group_is_refused_the_confirmation_h
 #[test]
 fn a_page_of_an_application_posting_to_the_disable_is_refused_403() {
     firefox::required();
-    let site = Site::start(&[ada_admin(), grace()]);
+    let site = Site::start(&[ada_administrator(), grace()]);
     let prepared = prepare_site(&site, ADA, GRACE);
     let grants_before = api_grants(&site, &prepared.credential, SITE_RESOURCE);
     let grace_credential = graces_board(&site);

@@ -38,6 +38,7 @@ use blackbox::lost_answer::answer_of;
 use blackbox::lost_answer::behind_a_proxy;
 use blackbox::lost_answer::lose_dropped;
 use blackbox::lost_answer::{HeldPostgres, LOST_WRITE_TIMEOUT, SETTLE, host_call_refused, quickly};
+use blackbox::lost_answer::{assert_lost, insert_note};
 use blackbox::postgres::Platform;
 use blackbox::resources::{
     admin_resource, body, connection, connections_of, location_body, reader_direct, records_waited,
@@ -68,13 +69,6 @@ fn marker(what: &str) -> String {
     format!("{what}-{}", token())
 }
 
-fn insert(marker: &str) -> Value {
-    sql_on(
-        RESOURCE,
-        &format!("insert into notes (body) values ('{marker}') returning body"),
-    )
-}
-
 fn who() -> Value {
     sql_on(RESOURCE, "select current_user as who")
 }
@@ -93,12 +87,6 @@ fn call(vm: &Vm, application: &str, user: &User, call: &Value, context: &str) ->
     answer_of(vm, &response, context)
 }
 
-fn lost(answer: Result<Response, String>, what: &str) {
-    let answer =
-        answer.unwrap_or_else(|e| panic!("{what}: expected `503` `unavailable`, no answer ({e})"));
-    assert_api_error(&answer, 503, "unavailable");
-}
-
 /// Holds commits and sends `request`: answered `503` `unavailable` with its
 /// commit waiting.
 fn lose_held(postgres: &HeldPostgres, request: Request, what: &str) {
@@ -107,7 +95,7 @@ fn lose_held(postgres: &HeldPostgres, request: Request, what: &str) {
     thread::scope(|scope| {
         let sending = scope.spawn(move || request.try_send());
         postgres.wait_for_waiting(waiting, what);
-        lost(sending.join().unwrap(), what);
+        assert_lost(sending.join().unwrap(), what);
     });
     postgres.assert_waiting(waiting, what);
 }
@@ -224,7 +212,7 @@ fn a_removal_whose_answer_is_lost_never_serves_on_a_guess_and_lands_as_not_regis
         vm,
         "board",
         &crew("crew-before"),
-        &op("execute", &insert(&first)),
+        &op("execute", &insert_note(RESOURCE, &first)),
         "before the removal",
     );
     assert_executed(
@@ -251,7 +239,10 @@ fn a_removal_whose_answer_is_lost_never_serves_on_a_guess_and_lands_as_not_regis
     let member = vm.api_as(&crew("member-pull"));
     let write = marker("meanwhile-execute");
     let calls: Vec<(User, Value)> = vec![
-        (crew("meanwhile-execute"), op("execute", &insert(&write))),
+        (
+            crew("meanwhile-execute"),
+            op("execute", &insert_note(RESOURCE, &write)),
+        ),
         (crew("meanwhile-query"), op("query", &who())),
     ];
     let (decided, answers, pulled) = thread::scope(|scope| {

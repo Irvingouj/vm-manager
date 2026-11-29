@@ -25,13 +25,6 @@ use serde_json::{Value, json};
 const LEDGER: &str = "ledger";
 const LEDGER_BOARD: &str = "ledgerboard";
 
-fn records(s: &Sealed, event: &str, field: &str, name: &str) -> Vec<Value> {
-    s.logged(event)
-        .into_iter()
-        .filter(|r| r[field] == name)
-        .collect()
-}
-
 /// DEVOPS over the program's shared database and LEDGER over another, each
 /// read through its own Application.
 fn two_resources() -> (Sealed, SharedDatabase) {
@@ -63,7 +56,7 @@ fn a_value_copied_to_another_resource_s_row_does_not_open_there_and_reaches_no_d
     );
     Stored::of(s.platform()).copy_connection(DEVOPS, LEDGER);
     let s = s.restarted();
-    let said = records(&s, "resource-unusable", "resource", LEDGER);
+    let said = s.logged_where("resource-unusable", "resource", LEDGER);
     assert_eq!(
         said.len(),
         1,
@@ -71,7 +64,7 @@ fn a_value_copied_to_another_resource_s_row_does_not_open_there_and_reaches_no_d
     );
     assert_eq!(said[0]["problem"], "does-not-open", "{}", said[0]);
     assert_eq!(
-        records(&s, "resource-unusable", "resource", DEVOPS),
+        s.logged_where("resource-unusable", "resource", DEVOPS),
         Vec::<Value>::new(),
         "expected {DEVOPS:?} to be served"
     );
@@ -101,7 +94,7 @@ fn a_value_left_in_a_row_whose_name_was_changed_does_not_open() {
         .admin()
         .batch("UPDATE resources SET name = 'moved' WHERE name = 'devops' RETURNING id");
     let s = s.restarted();
-    let said = records(&s, "resource-unusable", "resource", "moved");
+    let said = s.logged_where("resource-unusable", "resource", "moved");
     assert_eq!(
         said.len(),
         1,
@@ -121,7 +114,7 @@ fn a_value_left_in_a_row_whose_id_was_changed_does_not_open() {
          UPDATE resources SET id = id + 1000 WHERE name = 'devops' RETURNING id",
     );
     let s = s.restarted();
-    let said = records(&s, "resource-unusable", "resource", DEVOPS);
+    let said = s.logged_where("resource-unusable", "resource", DEVOPS);
     assert_eq!(
         said.len(),
         1,
@@ -142,11 +135,11 @@ fn an_own_database_s_passwords_copied_to_another_application_s_row_do_not_open_t
     );
     Stored::of(s.platform()).copy_own_passwords(SHOP, "shop2");
     let s = s.restarted();
-    let said = records(&s, "own-database-unusable", "application", "shop2");
+    let said = s.logged_where("own-database-unusable", "application", "shop2");
     assert_eq!(said.len(), 1, "expected shop2 not to open, got {said:?}");
     assert_eq!(said[0]["problem"], "does-not-open", "{}", said[0]);
     assert_eq!(
-        records(&s, "own-database-unusable", "application", SHOP),
+        s.logged_where("own-database-unusable", "application", SHOP),
         Vec::<Value>::new(),
         "expected {SHOP:?} to be served"
     );

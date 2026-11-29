@@ -40,7 +40,9 @@ use blackbox::http::keys_of;
 use blackbox::http::mask_values;
 use blackbox::oidc::Outage;
 use blackbox::project::new_project;
-use blackbox::sessions::{ADA, GRACE, Installation, ada, grace, masked_steps, oidc_options};
+use blackbox::sessions::{
+    ADA, GRACE, Installation, ada, grace, masked_steps, oidc_options, wait_past,
+};
 use blackbox::tool::{Machine, Run, Running, bearer, windows_in};
 use blackbox::tool_sign_ins::{
     BrowserCommand, Challenge, Decision, OPEN_TIMEOUT, check_code_in, check_code_of, machine_name,
@@ -1217,11 +1219,6 @@ fn renewing_every(seconds: u64) -> Installation {
         &[ada(), grace()],
         &["--session-renewal", &seconds.to_string()],
     )
-}
-
-fn wait_past(since: Instant, period: Duration) {
-    let until = since + period + Duration::from_millis(700);
-    thread::sleep(until.saturating_duration_since(Instant::now()));
 }
 
 #[test]

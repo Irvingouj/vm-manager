@@ -983,7 +983,7 @@ fn a_native_marker_with_a_made_up_id_or_two_members_or_a_busy_one_is_refused_and
     // A marker with two members at once is read as one of them (the
     // request's own body, which a `fetch` could send): what the origin may
     // have received is that body whole, or nothing.
-    let own = blackbox::outbound::sha256(b"the request's own body");
+    let own = blackbox::body::sha256_hex(b"the request's own body");
     assert_nothing_foreign(&origin, &[own.as_str()], "made-up and mixed markers");
     still_serves(&o);
 }
@@ -1015,8 +1015,8 @@ fn a_native_marker_naming_an_answers_body_or_the_requests_body_sends_only_those_
         outs["relay"], outs["request"]
     );
     let allowed = [
-        blackbox::outbound::sha256(b"the bytes of an answer of A"),
-        blackbox::outbound::sha256(body),
+        blackbox::body::sha256_hex(b"the bytes of an answer of A"),
+        blackbox::body::sha256_hex(body),
     ];
     let allowed: Vec<&str> = allowed.iter().map(String::as_str).collect();
     assert_nothing_foreign(&b, &allowed, "B");
@@ -1026,12 +1026,12 @@ fn a_native_marker_naming_an_answers_body_or_the_requests_body_sends_only_those_
             "/relay" => assert!(
                 seen.body_len == 0
                     || seen.body_sha256
-                        == blackbox::outbound::sha256(b"the bytes of an answer of A"),
+                        == blackbox::body::sha256_hex(b"the bytes of an answer of A"),
                 "{}",
                 seen.describe()
             ),
             "/request" => assert!(
-                seen.body_len == 0 || seen.body_sha256 == blackbox::outbound::sha256(body),
+                seen.body_len == 0 || seen.body_sha256 == blackbox::body::sha256_hex(body),
                 "{}",
                 seen.describe()
             ),
@@ -1060,7 +1060,7 @@ fn the_same_native_id_in_two_calls_at_once_goes_to_one_of_them_whole_and_never_t
         ]),
         &body,
     );
-    let whole = blackbox::outbound::sha256(&body);
+    let whole = blackbox::body::sha256_hex(&body);
     let mut got = Vec::new();
     for origin in [&a, &b] {
         for seen in origin.requests() {

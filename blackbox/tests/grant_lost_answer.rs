@@ -35,6 +35,7 @@ use blackbox::lost_answer::answer_of;
 use blackbox::lost_answer::behind_a_proxy;
 use blackbox::lost_answer::lose_dropped;
 use blackbox::lost_answer::{HeldPostgres, LOST_WRITE_TIMEOUT, SETTLE, host_call_refused, quickly};
+use blackbox::lost_answer::{assert_lost, insert_note};
 use blackbox::postgres::Platform;
 use blackbox::resources::{
     admin_resource, body, connection, encode_segment, grants_of_group, member_names, reader_direct,
@@ -93,13 +94,6 @@ fn marker(what: &str) -> String {
     format!("{what}-{}", token())
 }
 
-fn insert(marker: &str) -> Value {
-    sql_on(
-        RESOURCE,
-        &format!("insert into notes (body) values ('{marker}') returning body"),
-    )
-}
-
 fn who() -> Value {
     sql_on(RESOURCE, "select current_user as who")
 }
@@ -117,19 +111,13 @@ fn call(vm: &Vm, user: &User, call: &Value, context: &str) -> Value {
     answer_of(vm, &response, context)
 }
 
-fn lost(answer: Result<Response, String>, what: &str) {
-    let answer =
-        answer.unwrap_or_else(|e| panic!("{what}: expected `503` `unavailable`, no answer ({e})"));
-    assert_api_error(&answer, 503, "unavailable");
-}
-
 fn lose_held(postgres: &HeldPostgres, request: Request, what: &str) {
     postgres.hold();
     let waiting = postgres.waiting() + 1;
     thread::scope(|scope| {
         let sending = scope.spawn(move || request.try_send());
         postgres.wait_for_waiting(waiting, what);
-        lost(sending.join().unwrap(), what);
+        assert_lost(sending.join().unwrap(), what);
     });
     postgres.assert_waiting(waiting, what);
 }
@@ -273,7 +261,7 @@ fn a_revoke_held_and_landing(label: &str, grants: &[(&str, &str)]) {
     let answer = call(
         vm,
         &crew("crew-before"),
-        &op("execute", &insert(&first)),
+        &op("execute", &insert_note(RESOURCE, &first)),
         "before the revoke",
     );
     assert_executed(
@@ -289,7 +277,7 @@ fn a_revoke_held_and_landing(label: &str, grants: &[(&str, &str)]) {
     assert_not_shown_meanwhile(vm, CREW, "while the revoke's commit is held");
     let write = marker("meanwhile");
     let user = crew("meanwhile-execute");
-    let request = call_request(vm, &user, &op("execute", &insert(&write)));
+    let request = call_request(vm, &user, &op("execute", &insert_note(RESOURCE, &write)));
     let (decided, answer) = thread::scope(|scope| {
         let sending = scope.spawn(move || request.try_send());
         let decided = host_call_refused(vm, "meanwhile-execute", "grants-unknown");
@@ -401,7 +389,7 @@ fn a_revoke_that_never_lands_leaves_the_grant_and_the_operation_runs() {
     let answer = settled(
         vm,
         &user_group,
-        &op("execute", &insert(&write)),
+        &op("execute", &insert_note(RESOURCE, &write)),
         "once the revoke did not land",
     );
     assert_executed(
@@ -445,7 +433,7 @@ fn a_setting_that_lands_after_its_503_leaves_one_unsettled_record_and_the_asker_
     assert_not_shown_meanwhile(vm, new_group, "while the setting's commit is held");
     let user = User::new("meanwhile-new").in_groups(&[new_group]);
     let write = marker("meanwhile");
-    let request = call_request(vm, &user, &op("execute", &insert(&write)));
+    let request = call_request(vm, &user, &op("execute", &insert_note(RESOURCE, &write)));
     let (decided, answer) = thread::scope(|scope| {
         let sending = scope.spawn(move || request.try_send());
         let decided = host_call_refused(vm, "meanwhile-new", "grants-unknown");
@@ -465,7 +453,7 @@ fn a_setting_that_lands_after_its_503_leaves_one_unsettled_record_and_the_asker_
     let after = settled(
         vm,
         new_group,
-        &op("execute", &insert(&marker_after)),
+        &op("execute", &insert_note(RESOURCE, &marker_after)),
         "after the setting landed",
     );
     assert_executed(

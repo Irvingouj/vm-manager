@@ -27,7 +27,9 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+
+mod support;
+use support::{root, rust_files};
 
 /// Not read until ADR 0024's rewrite is done.
 const NOT_READ: [&str; 5] = [
@@ -58,24 +60,6 @@ const FLATTENED_ALLOWED: [&str; 5] = [
     "crates/vibe/src/storage/directory.rs",
     "crates/vibe/src/trust.rs",
 ];
-
-fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .to_path_buf()
-}
-
-fn rust_files(folder: &Path, into: &mut Vec<PathBuf>) {
-    for entry in fs::read_dir(folder).unwrap() {
-        let path = entry.unwrap().path();
-        if path.is_dir() {
-            rust_files(&path, into);
-        } else if path.extension().is_some_and(|e| e == "rs") {
-            into.push(path);
-        }
-    }
-}
 
 /// The program's source that is read: its path from the repository's root
 /// and its text without comments and without its test module.

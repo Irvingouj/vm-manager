@@ -27,9 +27,7 @@ use blackbox::admin_pages::{
 use blackbox::dev::Dev;
 use blackbox::firefox::{self, Firefox, Options, no_wider_than};
 use blackbox::local::{Local, local_project};
-use blackbox::oidc::Person;
-use blackbox::scenario::ADMINISTRATORS;
-use blackbox::sessions::{ADA, GRACE, ada, grace};
+use blackbox::sessions::{ADA, GRACE, ada, ada_administrator, grace};
 use blackbox::storage::poll_until;
 use blackbox::tool::Machine;
 use blackbox::tool_sign_ins::{OPEN_TIMEOUT, tool_address_in};
@@ -160,10 +158,7 @@ fn long_group() -> String {
 #[test]
 fn the_pages_of_platform_administrators_are_no_wider_than_a_window_320_css_pixels_wide() {
     firefox::required();
-    let admin = Person::new(ADA)
-        .named("Ada Lovelace")
-        .email("ada@example.test")
-        .in_groups(&["finance", ADMINISTRATORS]);
+    let admin = ada_administrator();
     // Ended and started again, so that a Grant has neither who set it nor
     // when and a Storage Resource's directory is gone.
     let (site, aged) = start_aged(&[admin, grace()], ADA);
@@ -349,10 +344,7 @@ fn the_pages_of_platform_administrators_are_no_wider_than_a_window_320_css_pixel
 /// Ada, a Platform administrator, signed in at the Dashboard of a site of
 /// her own, in a browser held to [`NARROW`].
 fn admin_at_320() -> (Site, Firefox) {
-    let admin = Person::new(ADA)
-        .named("Ada Lovelace")
-        .email("ada@example.test")
-        .in_groups(&["finance", ADMINISTRATORS]);
+    let admin = ada_administrator();
     let site = Site::start(&[admin, grace()]);
     let mut browser = site.browser(&[]);
     browser.narrow(NARROW);

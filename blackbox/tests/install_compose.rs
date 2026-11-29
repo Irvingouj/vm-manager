@@ -16,9 +16,10 @@
 
 use blackbox::DOMAIN;
 use blackbox::connection::SecretKey;
+use blackbox::dev::free_port;
 use blackbox::install::{
-    COMPOSE, DOCKER_WAIT, Install, OWN_POSTGRES, OWN_PROXY, UP_WAIT, free_port, image,
-    read_deploy_file, tag_of,
+    COMPOSE, DOCKER_WAIT, Install, OWN_POSTGRES, OWN_PROXY, UP_WAIT, image, read_deploy_file,
+    tag_of,
 };
 use blackbox::shared_database::token;
 use blackbox::tls::Authority;

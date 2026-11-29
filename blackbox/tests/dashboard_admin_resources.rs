@@ -29,13 +29,13 @@ use std::time::{Duration, Instant};
 use blackbox::shared_database::{SharedDatabase, token};
 
 use blackbox::admin_pages::{OPERATION_LOG, RESOURCES, query_pairs};
-use blackbox::dashboard::{Dashboard, Page, administrator, stand_in_options, start};
+use blackbox::dashboard::{Dashboard, Page, administrator, stand_in_options, start, whole};
 use blackbox::lost_answer::{HeldPostgres, LOST_WRITE_TIMEOUT, quickly};
 use blackbox::page::Element;
 use blackbox::resources::{fill_grants, not_served};
 use blackbox::scenario::Scenario;
 use blackbox::storage::{FILE_WRITERS, FILES, MARKETING, Place, Storage, get, storage_body, wanda};
-use blackbox::{Response, VmOptions, assert_api_error};
+use blackbox::{VmOptions, assert_api_error};
 use serde_json::{Value, json};
 
 /// A body registering `name` over `db` whose connection holds only
@@ -99,16 +99,6 @@ fn world_with_markers() -> (Scenario, Vec<(&'static str, Vec<String>)>) {
     s.grant("alpha", "ops", "write");
     s.grant("gamma", "finance", "structure");
     (s, all)
-}
-
-fn whole(response: &Response) -> String {
-    let mut text: String = response
-        .headers()
-        .iter()
-        .map(|(n, v)| format!("{n}: {v}\n"))
-        .collect();
-    text.push_str(&response.text());
-    text
 }
 
 fn element<'a>(page: &'a Page, name: &str) -> Element<'a> {

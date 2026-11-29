@@ -19,25 +19,16 @@
 use blackbox::admin_pages::INSTALLATION;
 use blackbox::connection::{Connection, SecretKey, connect_with_setup, hide, setup_credential};
 use blackbox::dashboard::{
-    Dashboard, Page, administrator, oidc_page, oidc_sign_in, stand_in_options,
+    Dashboard, Page, administrator, oidc_page, oidc_sign_in, stand_in_options, whole,
 };
-use blackbox::oidc::{Person, Provider};
+use blackbox::oidc::Provider;
 use blackbox::page::Element;
 use blackbox::scenario::ADMINISTRATORS;
-use blackbox::sessions::{ADA, Installation, SESSION_COOKIE, grace, oidc_options};
+use blackbox::sessions::{
+    ADA, Installation, SESSION_COOKIE, ada_administrator, grace, oidc_options,
+};
 use blackbox::tool::{Machine, bearer};
 use blackbox::{DOMAIN, Response, Vm};
-
-/// The whole answer as text: every header and the body.
-fn whole(response: &Response) -> String {
-    let mut text: String = response
-        .headers()
-        .iter()
-        .map(|(n, v)| format!("{n}: {v}\n"))
-        .collect();
-    text.push_str(&response.text());
-    text
-}
 
 /// Fails if any of `secrets` (named, for the message) is in the answer.
 fn assert_holds_none(response: &Response, secrets: &[(&str, &str)], context: &str) {
@@ -105,16 +96,9 @@ fn with_the_stand_in_it_says_the_domain_and_that_sign_in_is_the_stand_in_and_no_
     assert_eq!(page.count("data-vm-administrators-group"), 0);
 }
 
-fn ada_admin() -> Person {
-    Person::new(ADA)
-        .named("Ada Lovelace")
-        .email("ada@example.test")
-        .in_groups(&["finance", ADMINISTRATORS])
-}
-
 #[test]
 fn with_oidc_it_shows_the_connection_as_the_api_answers_it_and_never_a_secret() {
-    let provider = Provider::start(&[ada_admin(), grace()]);
+    let provider = Provider::start(&[ada_administrator(), grace()]);
     let options = oidc_options();
     let key = options.env_value("VIBE_SECRET_KEY").unwrap().to_owned();
     let at = Installation::unconnected(provider, &options);

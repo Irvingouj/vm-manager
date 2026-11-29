@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use crate::api::{Api, SOME_GIT_COMMIT};
 use crate::http::{REQUEST_TIMEOUT, Response, User};
 use crate::postgres::{Platform, shared};
-use crate::scenario::{ADMINISTRATORS, administrator, lines, op};
+use crate::scenario::{ADMINISTRATORS, administrator, entries_for, op, the_one_entry};
 use crate::sql::{DbError, Sql};
 use crate::vm::{INSTALLER, Vm, VmOptions, fixture_bundle};
 
@@ -992,25 +992,13 @@ impl Own {
 
     /// The entries of the Operation log for the request this answers.
     pub fn entries_of(&self, response: &Response) -> Vec<Value> {
-        let id = response.request_id();
-        self.log()
-            .into_iter()
-            .filter(|e| e["request"].as_str() == Some(id.as_str()))
-            .collect()
+        entries_for(self.log(), response)
     }
 
     /// The one entry of the request this answers.
     pub fn entry_of(&self, response: &Response) -> Value {
         let entries = self.entries_of(response);
-        match entries.as_slice() {
-            [entry] => entry.clone(),
-            _ => self.vm.fail(&format!(
-                "expected exactly one Operation log entry for request {}, got {}:\n{}",
-                response.request_id(),
-                entries.len(),
-                lines(&entries)
-            )),
-        }
+        the_one_entry(&self.vm, response, &entries)
     }
 }
 

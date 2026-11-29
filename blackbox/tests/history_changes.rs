@@ -28,10 +28,10 @@ use std::time::{Duration, Instant};
 use blackbox::User;
 use blackbox::history::{
     APP, Change, assert_at_within, assert_change, assert_history_matches_operation_log,
-    assert_ids_increase, db_now, history, history_after, history_standard, last_history_id,
-    row_json, snapshot,
+    assert_ids_increase, db_now, history, history_after, installed, last_history_id, row_json,
+    snapshot,
 };
-use blackbox::own_database::{ACTORS, Own, OwnDatabase, assert_ok, own_execute, own_query};
+use blackbox::own_database::{ACTORS, Own, assert_ok, own_execute, own_query};
 use blackbox::scenario::lines;
 use serde_json::{Value, json};
 
@@ -41,13 +41,6 @@ fn alice() -> User {
 
 fn bob() -> User {
     User::new("bob")
-}
-
-/// A program and `board` with [`history_standard`].
-fn installed() -> (Own, OwnDatabase) {
-    let own = Own::start();
-    let db = own.install(APP, &history_standard());
-    (own, db)
 }
 
 /// Runs one `execute` as `actor` for `user`, failing unless it ran;

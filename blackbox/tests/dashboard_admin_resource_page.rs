@@ -29,11 +29,12 @@
 
 use std::time::{Duration, Instant};
 
+use blackbox::VmOptions;
 use blackbox::admin_pages::{
     OPERATION_LOG, RESOURCES, assert_sections, assert_title, changed_target, error_words,
     grant_form, grants_shown, grants_target, query_pairs, resource_target, revoke_target,
 };
-use blackbox::dashboard::{Dashboard, Page, administrator, stand_in_options};
+use blackbox::dashboard::{Dashboard, Page, administrator, stand_in_options, whole};
 use blackbox::resources::{
     admin_resource, admin_resources, body as registration, connection, fill_grants,
     forget_who_and_when, login_holding_nothing, named_login, not_served,
@@ -43,7 +44,6 @@ use blackbox::sealed::DEVOPS;
 use blackbox::shared_database::token;
 use blackbox::sharing::assert_own_page_headers;
 use blackbox::storage::{FILE_WRITERS, FILES, MARKETING, Place, Storage, get, wanda};
-use blackbox::{Response, VmOptions};
 use serde_json::{Value, json};
 
 const NAME: &str = "devops";
@@ -84,16 +84,6 @@ fn api_resource(s: &Scenario, name: &str) -> Value {
     let answer = admin_resource(&s.admin(), name);
     answer.expect_status(200);
     answer.json()
-}
-
-fn whole(response: &Response) -> String {
-    let mut text: String = response
-        .headers()
-        .iter()
-        .map(|(n, v)| format!("{n}: {v}\n"))
-        .collect();
-    text.push_str(&response.text());
-    text
 }
 
 fn title_of(page: &Page) -> Vec<String> {

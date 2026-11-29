@@ -795,7 +795,7 @@ fn rewrite_by_hand(vm: &Vm, current: &str, new: &str) {
         .into_iter()
         .filter_map(|row| row.into_iter().next().flatten())
         .collect();
-    let hex: String = new.bytes().map(|b| format!("{b:02x}")).collect();
+    let hex = blackbox::body::hex(new.as_bytes());
     for column in columns {
         platform.batch(&format!(
             "UPDATE grants SET \"{column}\" = convert_from(decode('{hex}', 'hex'), 'UTF8') WHERE \"{column}\" = '{current}'"

@@ -17,8 +17,9 @@ use std::time::Duration;
 
 use blackbox::api::{
     SOME_GIT_COMMIT, assert_json_content_type, assert_recent_rfc3339, assert_served_by,
-    marked_bundle, sha256_hex, version_body,
+    marked_bundle, version_body,
 };
+use blackbox::body::sha256_hex;
 use blackbox::{Api, User, Vm, VmOptions, assert_api_error};
 use serde_json::{Value, json};
 

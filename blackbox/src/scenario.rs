@@ -400,26 +400,36 @@ impl Scenario {
 
     /// The entries of the Operation log for the request this answers.
     pub fn entries_of(&self, response: &Response) -> Vec<Value> {
-        let id = response.request_id();
-        self.log()
-            .into_iter()
-            .filter(|e| e["request"].as_str() == Some(id.as_str()))
-            .collect()
+        entries_for(self.log(), response)
     }
 
     /// The one entry of the request this answers, which must have exactly
     /// one.
     pub fn entry_of(&self, response: &Response) -> Value {
         let entries = self.entries_of(response);
-        match entries.as_slice() {
-            [entry] => entry.clone(),
-            _ => self.vm.fail(&format!(
-                "expected exactly one Operation log entry for request {}, got {}:\n{}",
-                response.request_id(),
-                entries.len(),
-                lines(&entries)
-            )),
-        }
+        the_one_entry(&self.vm, response, &entries)
+    }
+}
+
+/// The entries of `log` for the request `response` answers.
+pub fn entries_for(log: Vec<Value>, response: &Response) -> Vec<Value> {
+    let id = response.request_id();
+    log.into_iter()
+        .filter(|e| e["request"].as_str() == Some(id.as_str()))
+        .collect()
+}
+
+/// The one of `entries` that is the request `response` answers; the test
+/// fails (with the program's log) unless there is exactly one.
+pub fn the_one_entry(vm: &Vm, response: &Response, entries: &[Value]) -> Value {
+    match entries {
+        [entry] => entry.clone(),
+        _ => vm.fail(&format!(
+            "expected exactly one Operation log entry for request {}, got {}:\n{}",
+            response.request_id(),
+            entries.len(),
+            lines(entries)
+        )),
     }
 }
 

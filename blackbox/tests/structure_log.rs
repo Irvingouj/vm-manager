@@ -22,7 +22,9 @@
 )]
 
 use std::fs;
-use std::path::{Path, PathBuf};
+
+mod support;
+use support::{root, rust_files};
 
 const LOG: &str = "crates/vibe/src/log.rs";
 const TOOL: &str = "crates/vibe/src/tool/";
@@ -57,24 +59,6 @@ const TRACING_MAKERS: [&str; 12] = [
     "tracing::dispatcher",
     "#[instrument",
 ];
-
-fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .to_path_buf()
-}
-
-fn rust_files(folder: &Path, into: &mut Vec<PathBuf>) {
-    for entry in fs::read_dir(folder).unwrap() {
-        let path = entry.unwrap().path();
-        if path.is_dir() {
-            rust_files(&path, into);
-        } else if path.extension().is_some_and(|e| e == "rs") {
-            into.push(path);
-        }
-    }
-}
 
 /// Each file of the program: its path from the repository's root and its
 /// lines that are not comments.

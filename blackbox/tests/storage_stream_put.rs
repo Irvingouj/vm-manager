@@ -42,12 +42,13 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use blackbox::User;
+use blackbox::body::hex;
 use blackbox::body::{BodyEnd, CHUNK, Framing, MIB, Raw, memory_of, pattern_block};
 use blackbox::http::Response;
 use blackbox::sdk::{SDK_REQUEST_TIMEOUT, built, install};
 use blackbox::storage::{
     FILE_READERS, FILE_WRITERS, MARKETING, STREAM_PUT, Storage, assert_host_calls, binary_with,
-    entries_by_request, eventually, fnv1a, hex, sampled, staging_sizes, tree, wanda,
+    entries_by_request, eventually, fnv1a, sampled, staging_sizes, tree, wanda,
 };
 use serde_json::{Value, json};
 

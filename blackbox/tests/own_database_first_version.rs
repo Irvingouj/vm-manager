@@ -20,7 +20,7 @@
 )]
 
 use blackbox::User;
-use blackbox::api::sha256_hex;
+use blackbox::body::sha256_hex;
 use blackbox::own_database::{
     ACTORS, FIXTURE, Own, comment_of, first_tables, own_databases_of, own_execute, own_query,
     standard, version_body_with_raw_migrations,

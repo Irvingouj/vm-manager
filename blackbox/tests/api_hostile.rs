@@ -12,7 +12,8 @@
     reason = "test code: a failed expectation is a failing test"
 )]
 
-use blackbox::api::{assert_served_by, marked_bundle, sha256_hex, version_body};
+use blackbox::api::{assert_served_by, marked_bundle, version_body};
+use blackbox::body::sha256_hex;
 use blackbox::{Api, Response, User, Vm, VmOptions, assert_api_error};
 use serde_json::{Value, json};
 

@@ -20,8 +20,9 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
+use blackbox::body::sha256_hex;
 use blackbox::release::{
-    COMMAND_TIMEOUT, Folder, Ran, TARGETS, VERSION, repository_root, run, run_script, sha256_hex,
+    COMMAND_TIMEOUT, Folder, Ran, TARGETS, VERSION, repository_root, run, run_script,
 };
 
 /// The release's files copied from `deploy/`, by their name in the release

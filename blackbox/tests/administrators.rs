@@ -25,25 +25,15 @@
     reason = "test code: a failed expectation is a failing test"
 )]
 
-use std::thread;
 use std::time::{Duration, Instant};
 
 use blackbox::connection::{Connection, shown};
-use blackbox::oidc::Person;
 use blackbox::scenario::{ADMINISTRATORS, resource_body};
-use blackbox::sessions::{ADA, GRACE, Installation, grace};
+use blackbox::sessions::{ADA, GRACE, Installation, ada_administrator, grace, wait_past};
 use blackbox::shared_database::SharedDatabase;
 use blackbox::tool::{Machine, bearer};
 use blackbox::{Response, assert_api_error};
 use serde_json::json;
-
-/// Ada, a Platform administrator: in `finance` and [`ADMINISTRATORS`].
-fn ada_administrator() -> Person {
-    Person::new(ADA)
-        .named("Ada Lovelace")
-        .email("ada@example.test")
-        .in_groups(&["finance", ADMINISTRATORS])
-}
 
 fn installation(more: &[&str]) -> Installation {
     Installation::start_with(&[], &[ada_administrator(), grace()], more)
@@ -63,12 +53,6 @@ fn register(at: &Installation, credential: &str, db: &SharedDatabase, name: &str
         .bearer(credential)
         .json(&resource_body(name, db, &db.reader))
         .send()
-}
-
-/// Sleeps until `period` and a little more have passed since `since`.
-fn wait_past(since: Instant, period: Duration) {
-    let until = since + period + Duration::from_millis(700);
-    thread::sleep(until.saturating_duration_since(Instant::now()));
 }
 
 #[test]

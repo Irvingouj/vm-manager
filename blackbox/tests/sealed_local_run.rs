@@ -22,7 +22,6 @@ use base64::engine::general_purpose::STANDARD;
 use blackbox::dev::Dev;
 use blackbox::local::{Local, OUTSIDER, files_holding, local_project};
 use blackbox::sdk::TempProject;
-use blackbox::tool::Run;
 
 const KEY_FILE: &str = ".vibe/local/secret-key";
 
@@ -49,20 +48,6 @@ fn assert_a_key(text: &str) {
         .decode(text.trim())
         .unwrap_or_else(|e| panic!("expected {KEY_FILE} to hold base64 ({e})"));
     assert_eq!(key.len(), 32, "expected 32 bytes in {KEY_FILE}");
-}
-
-fn reset(local: &Local, dir: &Path) -> Run {
-    local.watch(dir);
-    local.run(
-        &[
-            "local",
-            "reset",
-            "--project",
-            dir.to_str().unwrap(),
-            "--json",
-        ],
-        &[],
-    )
 }
 
 #[test]
@@ -137,7 +122,7 @@ fn vibe_local_reset_leaves_the_key_in_place() {
     let (local, _project, dir) = first_run("sealed-local-reset");
     local.request(&dir, "/", OUTSIDER, &[]).expect_code(0);
     let text = key_text(&dir);
-    reset(&local, &dir).expect_code(0);
+    local.reset(&dir, &[]).expect_code(0);
     assert_eq!(key_text(&dir), text, "the key after `vibe local reset`");
     local.request(&dir, "/", OUTSIDER, &[]).expect_code(0);
     assert_eq!(
@@ -162,7 +147,7 @@ fn a_link_in_place_of_the_key_is_local_state_and_nothing_follows_it() {
     symlink(&outside, &key).unwrap();
     for (what, run) in [
         ("a request", local.request(&dir, "/", OUTSIDER, &[])),
-        ("a reset", reset(&local, &dir)),
+        ("a reset", local.reset(&dir, &[])),
     ] {
         let message = run.json_error(1, "local-state");
         let lower = message.to_lowercase();

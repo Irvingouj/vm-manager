@@ -27,15 +27,15 @@
 
 use std::fs;
 use std::io::Write;
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use crate::http::Acceptor;
 use crate::project::{kill_all, manifest_ts, new_project_in_repository};
 use crate::sdk::TempProject;
 use crate::shared_database::token;
@@ -292,6 +292,20 @@ impl Local {
         let args = request_args(dir, path, user, true, extra);
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         self.run(&refs, &[])
+    }
+
+    /// `vibe local reset --project <dir> --json <extra>`.
+    pub fn reset(&self, dir: &Path, extra: &[&str]) -> Run {
+        self.watch(dir);
+        let mut args = vec![
+            "local",
+            "reset",
+            "--project",
+            dir.to_str().unwrap(),
+            "--json",
+        ];
+        args.extend_from_slice(extra);
+        self.run(&args, &[])
     }
 
     /// As [`Local::request`], with these environment variables.
@@ -824,10 +838,8 @@ pub fn archive_path() -> String {
 /// A mirror of Maven's layout on 127.0.0.1 (see [`Serving`]). Stopped and
 /// joined when dropped.
 pub struct Mirror {
-    address: SocketAddr,
     requests: Arc<Mutex<Vec<String>>>,
-    stop: Arc<AtomicBool>,
-    thread: Option<thread::JoinHandle<()>>,
+    acceptor: Acceptor,
 }
 
 impl Mirror {
@@ -837,39 +849,20 @@ impl Mirror {
         if serving != Serving::Missing && serving != Serving::Huge {
             let _read_now = archive();
         }
-        let listener = TcpListener::bind("127.0.0.1:0").expect("cannot bind 127.0.0.1:0");
-        listener
-            .set_nonblocking(true)
-            .expect("cannot make the listener non-blocking");
-        let address = listener.local_addr().expect("the listener has an address");
         let requests = Arc::new(Mutex::new(Vec::new()));
-        let stop = Arc::new(AtomicBool::new(false));
-        let stopping = Arc::clone(&stop);
         let seen = Arc::clone(&requests);
-        let thread = thread::spawn(move || {
-            while !stopping.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((stream, _)) => serve(stream, serving, &seen),
-                    Err(_) => thread::sleep(Duration::from_millis(10)),
-                }
-            }
-        });
-        Self {
-            address,
-            requests,
-            stop,
-            thread: Some(thread),
-        }
+        let acceptor = Acceptor::start(move |stream| serve(stream, serving, &seen));
+        Self { requests, acceptor }
     }
 
     /// The base URL to give `VIBE_LOCAL_POSTGRES_MIRROR`.
     pub fn base_url(&self) -> String {
-        format!("http://{}/maven2", self.address)
+        format!("http://{}/maven2", self.acceptor.address())
     }
 
     /// Where it listens (for a TLS front before it).
     pub fn address(&self) -> SocketAddr {
-        self.address
+        self.acceptor.address()
     }
 
     /// Every path asked for, in order.
@@ -878,15 +871,6 @@ impl Mirror {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
-    }
-}
-
-impl Drop for Mirror {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(thread) = self.thread.take() {
-            drop(thread.join());
-        }
     }
 }
 
@@ -954,44 +938,23 @@ fn serve(mut stream: TcpStream, serving: Serving, seen: &Mutex<Vec<String>>) {
 /// another base URL (`https://localhost:<port>/maven2`, say) with `302`,
 /// and records every path asked for. Stopped and joined when dropped.
 pub struct Redirector {
-    address: SocketAddr,
     requests: Arc<Mutex<Vec<String>>>,
-    stop: Arc<AtomicBool>,
-    thread: Option<thread::JoinHandle<()>>,
+    acceptor: Acceptor,
 }
 
 impl Redirector {
     /// Redirects `/maven2/<rest>` to `<to_base>/<rest>`.
     pub fn start(to_base: &str) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("cannot bind 127.0.0.1:0");
-        listener
-            .set_nonblocking(true)
-            .expect("cannot make the listener non-blocking");
-        let address = listener.local_addr().expect("the listener has an address");
         let requests = Arc::new(Mutex::new(Vec::new()));
-        let stop = Arc::new(AtomicBool::new(false));
-        let stopping = Arc::clone(&stop);
         let seen = Arc::clone(&requests);
         let to_base = to_base.trim_end_matches('/').to_owned();
-        let thread = thread::spawn(move || {
-            while !stopping.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((stream, _)) => redirect(stream, &to_base, &seen),
-                    Err(_) => thread::sleep(Duration::from_millis(10)),
-                }
-            }
-        });
-        Self {
-            address,
-            requests,
-            stop,
-            thread: Some(thread),
-        }
+        let acceptor = Acceptor::start(move |stream| redirect(stream, &to_base, &seen));
+        Self { requests, acceptor }
     }
 
     /// The base URL to give `VIBE_LOCAL_POSTGRES_MIRROR`.
     pub fn base_url(&self) -> String {
-        format!("http://{}/maven2", self.address)
+        format!("http://{}/maven2", self.acceptor.address())
     }
 
     /// Every path asked for, in order.
@@ -1000,15 +963,6 @@ impl Redirector {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
-    }
-}
-
-impl Drop for Redirector {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(thread) = self.thread.take() {
-            drop(thread.join());
-        }
     }
 }
 

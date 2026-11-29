@@ -24,7 +24,6 @@ use blackbox::local::{
     APP, BUILDER, Board, DEVOPS, Local, Mirror, OUTSIDER, Serving, handler, local_project,
 };
 use blackbox::project::{NOTES_SCHEMA_TS, Tree};
-use blackbox::tool::Run;
 use serde_json::{Value, json};
 
 const DEVOPS_ROWS: &str = "test-rows/devops.sql";
@@ -72,24 +71,10 @@ fn project_files(dir: &Path) -> Tree {
     tree
 }
 
-/// `vibe local reset --project <dir> --json <extra>`.
-fn reset(local: &Local, dir: &Path, extra: &[&str]) -> Run {
-    local.watch(dir);
-    let mut args = vec![
-        "local",
-        "reset",
-        "--project",
-        dir.to_str().unwrap(),
-        "--json",
-    ];
-    args.extend_from_slice(extra);
-    local.run(&args, &[])
-}
-
 /// What `vibe local reset --json` printed, which must end with `0` and have
 /// exactly the contract's fields.
 fn reset_ok(local: &Local, dir: &Path, extra: &[&str]) -> Value {
-    let run = reset(local, dir, extra);
+    let run = local.reset(dir, extra);
     let body = run.ok_json();
     let mut keys: Vec<&str> = body
         .as_object()
@@ -268,10 +253,12 @@ fn a_reset_that_fails_fails_as_a_run_fails() {
     let local = Local::new();
     let project = local_project(&local.machine, "broken-board", &[]);
     std::fs::write(project.dir.join("vibe.dev.json"), "{ \"users\": 7 }\n").unwrap();
-    reset(&local, &project.dir, &[]).json_error(1, "test-users-file");
+    local
+        .reset(&project.dir, &[])
+        .json_error(1, "test-users-file");
     let elsewhere = local.machine.root().join("not-a-project");
     std::fs::create_dir_all(&elsewhere).unwrap();
-    reset(&local, &elsewhere, &[]).json_error(1, "not-a-project");
+    local.reset(&elsewhere, &[]).json_error(1, "not-a-project");
 }
 
 #[test]

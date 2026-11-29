@@ -1052,6 +1052,17 @@ fn assert_viewport(document: &Document, context: &str, html: &str) {
     );
 }
 
+/// The whole answer as text: every header and the body.
+pub fn whole(response: &Response) -> String {
+    let mut text: String = response
+        .headers()
+        .iter()
+        .map(|(n, v)| format!("{n}: {v}\n"))
+        .collect();
+    text.push_str(&response.text());
+    text
+}
+
 /// Fails unless the answer is the `303` of a change made, to
 /// `/applications/<name>?changed=<changed>` on the Dashboard's address.
 pub fn assert_changed(
