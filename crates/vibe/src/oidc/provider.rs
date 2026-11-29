@@ -40,7 +40,7 @@ use super::settings::Settings;
 use super::token::{self, Claims, Expected, Keys, Refused};
 use crate::credentials::secret::Secret;
 use crate::log;
-use crate::trust::Refusal;
+use crate::trust::{ConfigError, Refusal};
 
 /// How long the configuration and the keys are kept.
 pub const KEPT_FOR: Duration = Duration::from_secs(60 * 60);
@@ -119,7 +119,7 @@ pub struct Provider {
 }
 
 impl Provider {
-    pub fn new(settings: Arc<Settings>) -> Result<Self, String> {
+    pub fn new(settings: Arc<Settings>) -> Result<Self, ConfigError> {
         Ok(Self {
             settings,
             http: Client::new()?,

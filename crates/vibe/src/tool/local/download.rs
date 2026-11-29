@@ -392,7 +392,7 @@ async fn get(uri: &Uri, into: &Path) -> Result<Got, Failed> {
     // The authorities before connecting: a VIBE_CA_FILE that cannot be
     // used ends the download, as its own cause, before anything is asked.
     let config = if tls {
-        Some(crate::trust::client_config().map_err(Failed::CaFile)?)
+        Some(crate::trust::client_config().map_err(|e| Failed::CaFile(e.to_string()))?)
     } else {
         None
     };

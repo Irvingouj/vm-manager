@@ -27,7 +27,7 @@ pub mod wire;
 
 pub use entry::{Entry, EntryProblem, MAX_FILTER_BYTES, problem_words};
 pub use limits::{Program, Turns};
-pub use private::PrivateRanges;
+pub use private::{PrivateProblem, PrivateRanges, RangeProblem};
 
 /// What the installation's own address is, for the refusal
 /// `platform-itself`, and whose list this is.

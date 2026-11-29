@@ -526,7 +526,7 @@ impl Local {
                         path.display()
                     )
                 })
-                .map_err(StateFailed::State)
+                .map_err(|problem| StateFailed::State(problem.to_string()))
             }
             Ok(None) => {
                 let key = crate::credentials::key::InstallationKey::random().ok_or_else(|| {

@@ -27,7 +27,7 @@ use tokio::net::TcpStream;
 use tokio::time::Instant;
 use url::Url;
 
-use crate::trust::Refusal;
+use crate::trust::{ConfigError, Refusal};
 
 /// The longest one call to the identity provider may take, all of it.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -75,7 +75,7 @@ pub struct Client {
 impl Client {
     /// The error is a message for the operator. `vibe serve` has built
     /// the trust store at start (crate::trust), so this takes what it built.
-    pub fn new() -> Result<Self, String> {
+    pub fn new() -> Result<Self, ConfigError> {
         Ok(Self {
             tls: crate::trust::client_config()?,
         })

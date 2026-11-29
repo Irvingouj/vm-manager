@@ -36,7 +36,7 @@ use ring::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
 use ring::hkdf::{HKDF_SHA256, Salt};
 use ring::rand::{SecureRandom, SystemRandom};
 
-use super::key::InstallationKey;
+use super::key::{InstallationKey, KeyProblem};
 use super::secret::Secret;
 
 /// The first byte of the stored form.
@@ -83,11 +83,11 @@ pub struct Sealer {
 impl Sealer {
     /// The key of `purpose`, derived from the installation's key. The
     /// error is a message for the operator.
-    pub fn new(key: &InstallationKey, purpose: Use) -> Result<Self, String> {
+    pub fn new(key: &InstallationKey, purpose: Use) -> Result<Self, KeyProblem> {
         let prk = Salt::new(HKDF_SHA256, purpose.salt()).extract(key.expose());
         let okm = prk
             .expand(&[b"AES-256-GCM, form 1"], &AES_256_GCM)
-            .map_err(|_| "a key for sealing cannot be derived".to_owned())?;
+            .map_err(|_| KeyProblem::Sealing("a key for sealing cannot be derived".to_owned()))?;
         Ok(Self {
             key: LessSafeKey::new(UnboundKey::from(okm)),
             random: SystemRandom::new(),

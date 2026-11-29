@@ -195,7 +195,8 @@ pub async fn send_waiting(
         Route::Https { port, resolve } => {
             // The authorities first: a file that cannot be used ends the
             // command before anything is sent.
-            let config = crate::trust::client_config().map_err(Failure::CaFile)?;
+            let config =
+                crate::trust::client_config().map_err(|e| Failure::CaFile(e.to_string()))?;
             let server_name = rustls::pki_types::ServerName::try_from(installation.api_name())
                 .map_err(|_| {
                     Failure::Unexpected(format!(

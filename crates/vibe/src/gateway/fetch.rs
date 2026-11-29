@@ -278,7 +278,7 @@ impl PlatformGateway {
                     decision: Decision {
                         refused: Some(MALFORMED),
                         answer: Box::pin(std::future::ready(error_to_wire(
-                            json!({ "kind": "malformed", "message": problem }),
+                            json!({ "kind": "malformed", "message": problem.to_string() }),
                         ))),
                     },
                     host: None,

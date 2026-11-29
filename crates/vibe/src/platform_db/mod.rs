@@ -25,7 +25,7 @@ use tokio_postgres::error::SqlState;
 use tokio_postgres::types::FromSql;
 use tokio_postgres::{Client, Row};
 
-pub use address::{DatabaseAddress, FORM, Password, VARIABLE};
+pub use address::{AddressProblem, DatabaseAddress, FORM, Password, VARIABLE};
 pub(crate) use pool::Connection;
 pub use pool::{Pool, PoolLimits};
 

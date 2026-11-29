@@ -282,7 +282,9 @@ impl Api {
         }
         let (after, limit) = match resource_list_query(query) {
             Ok(query) => query,
-            Err(problem) => return Answer::malformed(&problem, ADMIN_RESOURCES_FORM),
+            Err(problem) => {
+                return Answer::malformed(&problem.to_string(), ADMIN_RESOURCES_FORM);
+            }
         };
         match self.read_admin_resources(after.as_deref(), limit).await {
             Ok(read) => Answer::json(StatusCode::OK, &read),
@@ -628,7 +630,7 @@ impl Api {
         let (after, limit) = match admin_list_query(query) {
             Ok(asked) => asked,
             Err(problem) => {
-                return Answer::error(StatusCode::BAD_REQUEST, "malformed", &problem);
+                return Answer::error(StatusCode::BAD_REQUEST, "malformed", &problem.to_string());
             }
         };
         let read = match self

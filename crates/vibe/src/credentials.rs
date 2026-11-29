@@ -51,7 +51,7 @@ use tokio_postgres::error::SqlState;
 
 use crate::log;
 use crate::platform_db::{DbError, PlatformDatabase};
-use key::InstallationKey;
+use key::{InstallationKey, KeyProblem};
 use seal::{Sealer, Use};
 use secret::digest;
 
@@ -87,7 +87,7 @@ pub struct Vault {
 impl Vault {
     /// The two keys, each derived from `key` for its use alone. The error
     /// is a message for the operator, never the key.
-    pub fn new(key: &InstallationKey) -> Result<Self, String> {
+    pub fn new(key: &InstallationKey) -> Result<Self, KeyProblem> {
         Ok(Self {
             resources: Sealer::new(key, Use::ResourceConnection)?,
             own_databases: Sealer::new(key, Use::OwnDatabasePassword)?,

@@ -60,7 +60,7 @@ use hyper::{Method, Response, StatusCode};
 use url::{Url, form_urlencoded};
 
 use crate::cookies;
-use crate::credentials::key::InstallationKey;
+use crate::credentials::key::{InstallationKey, KeyProblem};
 use crate::credentials::seal::{Sealer, Use};
 use crate::credentials::secret::{Secret, digest, looks_random, s256, same};
 use crate::origin::{AUTH_NAME, DASHBOARD_NAME, Public, from_another_origin};
@@ -187,7 +187,7 @@ pub fn asks_for_a_page(parts: &Parts) -> bool {
 impl Oidc {
     /// Not connected yet: [`Oidc::take_stored`] or [`Oidc::connect`]
     /// connects it. The error is a message for the operator.
-    pub fn new(key: &InstallationKey, with: OidcParts) -> Result<Self, String> {
+    pub fn new(key: &InstallationKey, with: OidcParts) -> Result<Self, KeyProblem> {
         let live = Arc::new(Live::default());
         let sessions = Sessions::new(
             Arc::clone(&with.database),
@@ -549,7 +549,9 @@ impl Oidc {
                     .await
                 {
                     Ok(tokens) => self.tool_awaiting(&tool, &browser, &tokens).await,
-                    Err((status, what)) => pages::tool_failed(&self.domain, status, &what),
+                    Err(problem) => {
+                        pages::tool_failed(&self.domain, problem.status(), &problem.to_string())
+                    }
                 };
             }
         };
@@ -570,7 +572,9 @@ impl Oidc {
             .await
         {
             Ok(tokens) => tokens,
-            Err((status, what)) => return pages::failed(&self.domain, status, &what, again),
+            Err(problem) => {
+                return pages::failed(&self.domain, problem.status(), &problem.to_string(), again);
+            }
         };
         let Some(value) = Secret::random() else {
             return pages::unavailable(&self.domain, again);
@@ -611,22 +615,20 @@ impl Oidc {
         verifier: &Secret,
         nonce: &Secret,
         port: Option<u16>,
-    ) -> Result<Tokens, (StatusCode, String)> {
-        let refused = |what: &str| Err((StatusCode::BAD_REQUEST, what.to_owned()));
+    ) -> Result<Tokens, ExchangeProblem> {
         if query
             .get("iss")
             .is_some_and(|iss| iss != connected.settings.issuer)
         {
-            return refused("The sign-in came back from another identity provider.");
+            return Err(ExchangeProblem::OtherProvider);
         }
         if let Some(error) = query.get("error") {
-            let shown = provider_error(error);
-            return refused(&format!(
-                "The company's sign-in did not sign you in ({shown})."
-            ));
+            return Err(ExchangeProblem::NotSignedIn {
+                shown: provider_error(error),
+            });
         }
         let Some(code) = query.get("code").filter(|c| !c.is_empty()) else {
-            return refused("The sign-in came back without a code.");
+            return Err(ExchangeProblem::NoCode);
         };
         // Held as a secret from here; once a sign-in.
         let code = Secret::from_text(code.to_owned());
@@ -636,16 +638,10 @@ impl Oidc {
             .await;
         match exchanged {
             Ok(tokens) => Ok(tokens),
-            Err(Problem::Unanswered(why)) => Err((
-                StatusCode::BAD_GATEWAY,
-                format!("The company's sign-in could not be used: {why}."),
-            )),
-            Err(Problem::NoIdToken) => Err((
-                StatusCode::BAD_GATEWAY,
-                "The company's sign-in answered without an ID token.".to_owned(),
-            )),
-            Err(Problem::Refused) => refused("The company's sign-in refused the code it gave."),
-            Err(Problem::Invalid(why)) => refused(&format!("The ID token does not hold: {why}.")),
+            Err(Problem::Unanswered(why)) => Err(ExchangeProblem::Unanswered { why }),
+            Err(Problem::NoIdToken) => Err(ExchangeProblem::NoIdToken),
+            Err(Problem::Refused) => Err(ExchangeProblem::CodeRefused),
+            Err(Problem::Invalid(why)) => Err(ExchangeProblem::Invalid { why }),
         }
     }
 
@@ -751,6 +747,40 @@ impl Oidc {
     }
 }
 
+/// Why a sign-in's return from the identity provider is not taken: the
+/// words of the page that says so, and the status it is shown with.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+enum ExchangeProblem {
+    #[error("The sign-in came back from another identity provider.")]
+    OtherProvider,
+    #[error("The company's sign-in did not sign you in ({shown}).")]
+    NotSignedIn { shown: String },
+    #[error("The sign-in came back without a code.")]
+    NoCode,
+    #[error("The company's sign-in could not be used: {why}.")]
+    Unanswered { why: &'static str },
+    #[error("The company's sign-in answered without an ID token.")]
+    NoIdToken,
+    #[error("The company's sign-in refused the code it gave.")]
+    CodeRefused,
+    #[error("The ID token does not hold: {why}.")]
+    Invalid { why: &'static str },
+}
+
+impl ExchangeProblem {
+    /// The status of the page that says it.
+    fn status(&self) -> StatusCode {
+        match self {
+            Self::Unanswered { .. } | Self::NoIdToken => StatusCode::BAD_GATEWAY,
+            Self::OtherProvider
+            | Self::NotSignedIn { .. }
+            | Self::NoCode
+            | Self::CodeRefused
+            | Self::Invalid { .. } => StatusCode::BAD_REQUEST,
+        }
+    }
+}
+
 /// A provider's `error` as a page may show it: a short code of letters,
 /// digits and `_.-`, else a word saying there was one.
 fn provider_error(text: &str) -> String {
@@ -763,5 +793,69 @@ fn provider_error(text: &str) -> String {
         text.to_owned()
     } else {
         "an error".to_owned()
+    }
+}
+
+#[cfg(test)]
+mod exchange_tests {
+    use super::*;
+
+    // The sentences and statuses are those of the code before
+    // `ExchangeProblem` existed (a `(StatusCode, String)`); the paths that
+    // make each need a provider, so the type is read directly.
+    #[test]
+    fn each_problem_says_its_old_words_with_its_old_status() {
+        let cases = [
+            (
+                ExchangeProblem::OtherProvider,
+                StatusCode::BAD_REQUEST,
+                "The sign-in came back from another identity provider.",
+            ),
+            (
+                ExchangeProblem::NotSignedIn {
+                    shown: provider_error("access_denied"),
+                },
+                StatusCode::BAD_REQUEST,
+                "The company's sign-in did not sign you in (access_denied).",
+            ),
+            (
+                ExchangeProblem::NotSignedIn {
+                    shown: provider_error("not fine!"),
+                },
+                StatusCode::BAD_REQUEST,
+                "The company's sign-in did not sign you in (an error).",
+            ),
+            (
+                ExchangeProblem::NoCode,
+                StatusCode::BAD_REQUEST,
+                "The sign-in came back without a code.",
+            ),
+            (
+                ExchangeProblem::Unanswered {
+                    why: "it timed out",
+                },
+                StatusCode::BAD_GATEWAY,
+                "The company's sign-in could not be used: it timed out.",
+            ),
+            (
+                ExchangeProblem::NoIdToken,
+                StatusCode::BAD_GATEWAY,
+                "The company's sign-in answered without an ID token.",
+            ),
+            (
+                ExchangeProblem::CodeRefused,
+                StatusCode::BAD_REQUEST,
+                "The company's sign-in refused the code it gave.",
+            ),
+            (
+                ExchangeProblem::Invalid { why: "it expired" },
+                StatusCode::BAD_REQUEST,
+                "The ID token does not hold: it expired.",
+            ),
+        ];
+        for (problem, status, words) in cases {
+            assert_eq!(problem.to_string(), words);
+            assert_eq!(problem.status(), status, "{words}");
+        }
     }
 }

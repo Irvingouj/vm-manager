@@ -2247,14 +2247,41 @@ struct Walked {
     marked_above: bool,
 }
 
+/// Why a storage root is not taken: a message for the start-up failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum RootProblem {
+    /// `--storage-root`'s text is not an absolute path of plain segments.
+    #[error(
+        "--storage-root must be an absolute path written without `.`, `..` or an empty segment (such as /var/lib/vibe/storage)"
+    )]
+    NotPlain,
+    /// A path that is not absolute.
+    #[error("the storage root must be an absolute path")]
+    NotAbsolute,
+    /// A path whose segment is not UTF-8.
+    #[error(
+        "the storage root's path is not valid UTF-8, which a Resource's directory must be named in"
+    )]
+    NotUtf8,
+    /// A path with `.`, `..` or a prefix in it.
+    #[error("the storage root must be an absolute path written without `.` or `..`")]
+    Dots,
+}
+
+// TRANSITIONAL: `main.rs` still has a `String` for its error and uses `?` on
+// `Root::new`; this goes when `main.rs` is retyped.
+impl std::convert::From<RootProblem> for String {
+    fn from(problem: RootProblem) -> Self {
+        problem.to_string()
+    }
+}
+
 impl Root {
     /// The storage root `text`: an absolute path, else a message for the
     /// start-up failure naming `--storage-root`.
-    pub fn new(text: &str) -> Result<Self, String> {
+    pub fn new(text: &str) -> Result<Self, RootProblem> {
         let Some(segments) = segments_of(text) else {
-            return Err(
-                "--storage-root must be an absolute path written without `.`, `..` or an empty segment (such as /var/lib/vibe/storage)".to_owned(),
-            );
+            return Err(RootProblem::NotPlain);
         };
         let mut path = PathBuf::from("/");
         path.extend(&segments);
@@ -2270,9 +2297,9 @@ impl Root {
     /// could alter it): an absolute path written without `.`, `..` or an
     /// empty segment, whose segments are UTF-8 as a Resource's directory
     /// is named on the API, else a message. For the local run's own root.
-    pub fn from_path(path: &Path) -> Result<Self, String> {
+    pub fn from_path(path: &Path) -> Result<Self, RootProblem> {
         if !path.is_absolute() {
-            return Err("the storage root must be an absolute path".to_owned());
+            return Err(RootProblem::NotAbsolute);
         }
         let mut segments = Vec::new();
         for component in path.components() {
@@ -2281,18 +2308,12 @@ impl Root {
                 Component::Normal(segment) => match segment.to_str() {
                     Some(segment) => segments.push(segment.to_owned()),
                     None => {
-                        return Err(
-                            "the storage root's path is not valid UTF-8, which a Resource's directory must be named in"
-                                .to_owned(),
-                        );
+                        return Err(RootProblem::NotUtf8);
                     }
                 },
                 // `.`, `..` and a Windows prefix are not a storage root.
                 _ => {
-                    return Err(
-                        "the storage root must be an absolute path written without `.` or `..`"
-                            .to_owned(),
-                    );
+                    return Err(RootProblem::Dots);
                 }
             }
         }
@@ -2752,5 +2773,49 @@ fn make_staging(opened: &Opened) -> Result<bool, Refused> {
         Ok(()) => Ok(true),
         Err(Errno::EXIST) => Ok(false),
         Err(_) => Err(Refused::NotWritable),
+    }
+}
+
+#[cfg(test)]
+mod root_tests {
+    use std::os::unix::ffi::OsStrExt;
+
+    use super::*;
+
+    // The sentences are the literals of the code before `RootProblem`
+    // existed.
+    #[test]
+    fn the_root_sentences_are_the_old_ones() {
+        let new = |text: &str| Root::new(text).err().map(|e| e.to_string());
+        for text in ["relative", "/a/../b", "/a//b", "/a/./b", ""] {
+            assert_eq!(
+                new(text).as_deref(),
+                Some(
+                    "--storage-root must be an absolute path written without `.`, `..` or an empty segment (such as /var/lib/vibe/storage)"
+                ),
+                "{text:?}"
+            );
+        }
+        let from = |path: &Path| Root::from_path(path).err().map(|e| e.to_string());
+        assert_eq!(
+            from(Path::new("relative")).as_deref(),
+            Some("the storage root must be an absolute path")
+        );
+        assert_eq!(
+            from(Path::new("/a/../b")).as_deref(),
+            Some("the storage root must be an absolute path written without `.` or `..`")
+        );
+        let not_utf8 = Path::new(std::ffi::OsStr::from_bytes(b"/a/\xff"));
+        assert_eq!(
+            from(not_utf8).as_deref(),
+            Some(
+                "the storage root's path is not valid UTF-8, which a Resource's directory must be named in"
+            )
+        );
+        assert!(Root::new("/var/lib/vibe/storage").is_ok());
+        assert_eq!(
+            String::from(RootProblem::NotAbsolute),
+            "the storage root must be an absolute path"
+        );
     }
 }

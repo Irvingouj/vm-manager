@@ -44,7 +44,7 @@ pub mod files;
 pub mod key;
 
 pub use bodies::{Bodies, Guard, Open};
-pub use directory::{Directory, Root};
+pub use directory::{Directory, Root, RootProblem};
 pub use files::Files;
 pub use key::Key;
 

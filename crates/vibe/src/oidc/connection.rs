@@ -34,6 +34,7 @@ use crate::answer::Answer;
 use crate::credentials::secret::ClientSecret;
 use crate::log;
 use crate::platform_db::{DbError, PlatformDatabase, rfc3339};
+use crate::trust::ConfigError;
 
 /// The longest client id taken, in bytes.
 pub const MAX_CLIENT_ID: usize = 256;
@@ -152,7 +153,7 @@ pub struct Connected {
 
 impl Connected {
     /// The error is a message for the operator.
-    pub fn new(settings: Settings, administrators: &str) -> Result<Self, String> {
+    pub fn new(settings: Settings, administrators: &str) -> Result<Self, ConfigError> {
         let settings = Arc::new(settings);
         Ok(Self {
             provider: Arc::new(Provider::new(Arc::clone(&settings))?),
@@ -267,7 +268,7 @@ fn read_body(body: &[u8]) -> Result<Asked, Answer> {
     })
 }
 
-fn invalid_issuer(why: &str) -> Answer {
+fn invalid_issuer(why: impl std::fmt::Display) -> Answer {
     Answer::error(
         StatusCode::BAD_REQUEST,
         "invalid-issuer",
@@ -290,7 +291,7 @@ impl Oidc {
     /// Takes the connection the platform database holds into use, at
     /// start; `false` when its client secret does not open with this
     /// installation's key (it was made under another).
-    pub fn take_stored(&self, stored: &Stored) -> Result<bool, String> {
+    pub fn take_stored(&self, stored: &Stored) -> Result<bool, ConfigError> {
         let Some(secret) = self
             .client_secrets
             .open_bytes(&stored.client_secret, &binding())
@@ -323,7 +324,10 @@ impl Oidc {
         let connected = match Connected::new(asked.settings, &asked.administrators_group) {
             Ok(connected) => connected,
             Err(message) => {
-                log::record("oidc-connect-failed", json!({ "error": message }));
+                log::record(
+                    "oidc-connect-failed",
+                    json!({ "error": message.to_string() }),
+                );
                 return Answer::error(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "unavailable",

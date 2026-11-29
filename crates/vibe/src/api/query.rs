@@ -79,24 +79,47 @@ fn plain_limit(text: &str) -> Option<u16> {
     (1..=app_logs::MAX_READ).contains(&limit).then_some(limit)
 }
 
+/// A parameter given twice, or whose value is not percent-encoded: the
+/// name of the parameter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("?{0} is given twice or is not percent-encoded")]
+pub(crate) struct Repeated<'k>(pub(crate) &'k str);
+
+/// What is wrong with the query of a list of the administrators' API: the
+/// API's message, naming the parameter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum QueryProblem {
+    #[error(transparent)]
+    Repeated(#[from] Repeated<'static>),
+    #[error("?limit must be a whole number from 1 to 100, written plainly")]
+    Limit,
+    #[error(
+        "?after must be a name a Resource could have: 1 to 63 lower-case letters, digits and underscores, starting with a letter"
+    )]
+    AfterResource,
+    #[error(
+        "?after must be a name an Application could have: 1 to 63 lower-case letters, digits and hyphens"
+    )]
+    AfterApplication,
+}
+
 /// `?after` and `?limit` of `GET /v1/admin/resources`.
-pub(super) fn resource_list_query(query: Option<&str>) -> Result<(Option<String>, usize), String> {
-    let mut found = query_parameters(query, &["after", "limit"])
-        .map_err(|name| format!("?{name} is given twice or is not percent-encoded"))?;
+pub(super) fn resource_list_query(
+    query: Option<&str>,
+) -> Result<(Option<String>, usize), QueryProblem> {
+    let mut found = query_parameters(query, &["after", "limit"])?;
     let limit = match found.get("limit") {
         None => 100,
         Some(text) => plain_number(text)
             .and_then(|n| usize::try_from(n).ok())
             .filter(|n| (1..=100).contains(n))
-            .ok_or_else(|| {
-                "?limit must be a whole number from 1 to 100, written plainly".to_owned()
-            })?,
+            .ok_or(QueryProblem::Limit)?,
     };
     let after = found.remove("after");
     if let Some(after) = &after
         && !is_resource_name(after)
     {
-        return Err("?after must be a name a Resource could have: 1 to 63 lower-case letters, digits and underscores, starting with a letter".into());
+        return Err(QueryProblem::AfterResource);
     }
     Ok((after, limit))
 }
@@ -108,7 +131,7 @@ pub(super) fn resource_list_query(query: Option<&str>) -> Result<(Option<String>
 pub(crate) fn query_parameters<'k>(
     query: Option<&str>,
     known: &[&'k str],
-) -> Result<BTreeMap<&'k str, String>, &'k str> {
+) -> Result<BTreeMap<&'k str, String>, Repeated<'k>> {
     let mut found = BTreeMap::new();
     for pair in query.unwrap_or("").split('&') {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
@@ -117,33 +140,30 @@ pub(crate) fn query_parameters<'k>(
         };
         let spaced = value.replace('+', " ");
         let Some(decoded) = crate::percent::decode(&spaced, false) else {
-            return Err(name);
+            return Err(Repeated(name));
         };
         if found.insert(*name, decoded).is_some() {
-            return Err(name);
+            return Err(Repeated(name));
         }
     }
     Ok(found)
 }
 
 /// `?after` and `?limit` of `GET /v1/admin/applications`.
-pub(crate) fn admin_list_query(query: Option<&str>) -> Result<(Option<String>, u8), String> {
-    let mut found = query_parameters(query, &["after", "limit"])
-        .map_err(|name| format!("?{name} is given twice or is not percent-encoded"))?;
+pub(crate) fn admin_list_query(query: Option<&str>) -> Result<(Option<String>, u8), QueryProblem> {
+    let mut found = query_parameters(query, &["after", "limit"])?;
     let limit = match found.get("limit") {
         None => MAX_ADMIN_PAGE,
         Some(text) => plain_number(text)
             .and_then(|n| u8::try_from(n).ok())
             .filter(|n| (1..=MAX_ADMIN_PAGE).contains(n))
-            .ok_or_else(|| {
-                "?limit must be a whole number from 1 to 100, written plainly".to_owned()
-            })?,
+            .ok_or(QueryProblem::Limit)?,
     };
     let after = found.remove("after");
     if let Some(after) = &after
         && matches!(check_name(after), Err(NameProblem::Invalid))
     {
-        return Err("?after must be a name an Application could have: 1 to 63 lower-case letters, digits and hyphens".into());
+        return Err(QueryProblem::AfterApplication);
     }
     Ok((after, limit))
 }
@@ -185,6 +205,38 @@ pub(crate) const LOG_FILTERS: [&str; 8] = [
     "before",
 ];
 
+/// A filter of the Operation log's reading, or its `limit`: the parameter a
+/// value was not taken for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LogFilter {
+    User,
+    Application,
+    Resource,
+    Host,
+    Outcome,
+    Since,
+    Until,
+    Before,
+    Limit,
+}
+
+impl LogFilter {
+    /// The parameter's name in a query.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Application => "application",
+            Self::Resource => "resource",
+            Self::Host => "host",
+            Self::Outcome => "outcome",
+            Self::Since => "since",
+            Self::Until => "until",
+            Self::Before => "before",
+            Self::Limit => "limit",
+        }
+    }
+}
+
 /// What is wrong with the filters of a reading of the Operation log.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 #[error("{}", self.message())]
@@ -192,7 +244,7 @@ pub(crate) enum LogProblem {
     /// A parameter given twice, or whose value is not percent-encoded.
     Repeated(&'static str),
     /// A value not taken as the contract's table says (empty included).
-    Value(&'static str),
+    Value(LogFilter),
     /// `since` not before `until`.
     Order,
 }
@@ -203,21 +255,22 @@ impl LogProblem {
         match self {
             Self::Repeated(name) => format!("?{name} is given twice or is not percent-encoded"),
             Self::Order => "?since must be before ?until".into(),
-            Self::Value("user") => {
+            Self::Value(LogFilter::User) => {
                 "?user must be a user id of 1 to 256 bytes without control characters".into()
             }
-            Self::Value("application") => "?application must be a name an Application could have: 1 to 63 lower-case letters, digits and hyphens".into(),
-            Self::Value("resource") => "?resource must be a name a Resource could have".into(),
-            Self::Value("host") => format!(
+            Self::Value(LogFilter::Application) => "?application must be a name an Application could have: 1 to 63 lower-case letters, digits and hyphens".into(),
+            Self::Value(LogFilter::Resource) => "?resource must be a name a Resource could have".into(),
+            Self::Value(LogFilter::Host) => format!(
                 "?host must be a call's host with its port when it is not 443, as the list writes one, 1 to {} bytes, a name or an address",
                 crate::outbound::MAX_FILTER_BYTES
             ),
-            Self::Value("outcome") => "?outcome must be allowed, refused, failed or unfinished".into(),
-            Self::Value(time @ ("since" | "until")) => format!(
-                "?{time} must be RFC 3339 with a date, a time and an offset (Z or ±hh:mm, + written %2B), up to microseconds"
+            Self::Value(LogFilter::Outcome) => "?outcome must be allowed, refused, failed or unfinished".into(),
+            Self::Value(time @ (LogFilter::Since | LogFilter::Until)) => format!(
+                "?{} must be RFC 3339 with a date, a time and an offset (Z or ±hh:mm, + written %2B), up to microseconds",
+                time.name()
             ),
-            Self::Value("before") => "?before must be a positive whole number, written plainly".into(),
-            Self::Value(_) => "?limit must be a whole number from 1 to 1000, written plainly".into(),
+            Self::Value(LogFilter::Before) => "?before must be a positive whole number, written plainly".into(),
+            Self::Value(LogFilter::Limit) => "?limit must be a whole number from 1 to 1000, written plainly".into(),
         }
     }
 }
@@ -227,13 +280,14 @@ impl LogQuery {
     pub(super) fn read(query: Option<&str>) -> Result<Self, LogProblem> {
         let mut names = LOG_FILTERS.to_vec();
         names.push("limit");
-        let mut found = query_parameters(query, &names).map_err(LogProblem::Repeated)?;
+        let mut found =
+            query_parameters(query, &names).map_err(|Repeated(name)| LogProblem::Repeated(name))?;
         let limit = found.remove("limit");
         let mut asked = Self::of_filters(found)?;
         if let Some(limit) = limit {
             asked.limit = plain_number(&limit)
                 .filter(|n| (1..=i64::from(oplog::MAX_READ)).contains(n))
-                .ok_or(LogProblem::Value("limit"))?;
+                .ok_or(LogProblem::Value(LogFilter::Limit))?;
         }
         Ok(asked)
     }
@@ -249,19 +303,19 @@ impl LogQuery {
         };
         if let Some(user) = found.remove("user") {
             if !resources::fits_text(&user, MAX_ENTRY_BYTES) {
-                return Err(LogProblem::Value("user"));
+                return Err(LogProblem::Value(LogFilter::User));
             }
             asked.user = Some(user);
         }
         if let Some(application) = found.remove("application") {
             if matches!(check_name(&application), Err(NameProblem::Invalid)) {
-                return Err(LogProblem::Value("application"));
+                return Err(LogProblem::Value(LogFilter::Application));
             }
             asked.application = Some(application);
         }
         if let Some(resource) = found.remove("resource") {
             if !is_resource_name(&resource) {
-                return Err(LogProblem::Value("resource"));
+                return Err(LogProblem::Value(LogFilter::Resource));
             }
             asked.resource = Some(resource);
         }
@@ -271,7 +325,7 @@ impl LogQuery {
             // no entry matches nothing, and is no fault.)
             let usable = !host.is_empty() && host.len() <= crate::outbound::MAX_FILTER_BYTES;
             if !usable {
-                return Err(LogProblem::Value("host"));
+                return Err(LogProblem::Value(LogFilter::Host));
             }
             asked.host = Some(host);
         }
@@ -280,15 +334,18 @@ impl LogQuery {
                 outcome.as_str(),
                 "allowed" | "refused" | "failed" | "unfinished"
             ) {
-                return Err(LogProblem::Value("outcome"));
+                return Err(LogProblem::Value(LogFilter::Outcome));
             }
             asked.outcome = Some(outcome);
         }
         let mut times = [None, None];
-        for (at, name) in [(0, "since"), (1, "until")] {
+        for (at, name, filter) in [
+            (0, "since", LogFilter::Since),
+            (1, "until", LogFilter::Until),
+        ] {
             if let Some(time) = found.remove(name) {
                 let Some(micros) = rfc3339_micros(&time) else {
-                    return Err(LogProblem::Value(name));
+                    return Err(LogProblem::Value(filter));
                 };
                 if let Some(slot) = times.get_mut(at) {
                     *slot = Some(micros);
@@ -307,7 +364,7 @@ impl LogQuery {
         }
         if let Some(before) = found.remove("before") {
             let Some(before) = plain_number(&before) else {
-                return Err(LogProblem::Value("before"));
+                return Err(LogProblem::Value(LogFilter::Before));
             };
             asked.before = Some(before);
         }
@@ -326,5 +383,104 @@ impl LogQuery {
             before: self.before,
             limit: self.limit,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The sentences are the literals of the code before `QueryProblem` and
+    // `LogFilter` existed.
+    #[test]
+    fn the_list_queries_say_the_old_words() {
+        let resources = |q: &str| resource_list_query(Some(q)).err().map(|e| e.to_string());
+        let admin = |q: &str| admin_list_query(Some(q)).err().map(|e| e.to_string());
+        for (q, name) in [
+            ("after=a&after=b", "after"),
+            ("limit=1&limit=2", "limit"),
+            ("after=%zz", "after"),
+        ] {
+            let said = format!("?{name} is given twice or is not percent-encoded");
+            assert_eq!(resources(q).as_deref(), Some(said.as_str()), "{q}");
+            assert_eq!(admin(q).as_deref(), Some(said.as_str()), "{q}");
+        }
+        for q in ["limit=0", "limit=101", "limit=x", "limit=01"] {
+            let said = "?limit must be a whole number from 1 to 100, written plainly";
+            assert_eq!(resources(q).as_deref(), Some(said), "{q}");
+            assert_eq!(admin(q).as_deref(), Some(said), "{q}");
+        }
+        assert_eq!(
+            resources("after=Bad-Name").as_deref(),
+            Some(
+                "?after must be a name a Resource could have: 1 to 63 lower-case letters, digits and underscores, starting with a letter"
+            )
+        );
+        assert_eq!(
+            admin("after=-bad").as_deref(),
+            Some(
+                "?after must be a name an Application could have: 1 to 63 lower-case letters, digits and hyphens"
+            )
+        );
+        assert!(resource_list_query(Some("after=a_b&limit=5")).is_ok());
+        assert!(admin_list_query(None).is_ok());
+    }
+
+    #[test]
+    fn the_log_filters_say_the_old_words() {
+        let said = |q: &str| LogQuery::read(Some(q)).err().map(|p| p.message());
+        assert_eq!(
+            said("user=a&user=b").as_deref(),
+            Some("?user is given twice or is not percent-encoded")
+        );
+        assert_eq!(
+            said("since=2026-01-02T00:00:00Z&until=2026-01-01T00:00:00Z").as_deref(),
+            Some("?since must be before ?until")
+        );
+        assert_eq!(
+            said("user=").as_deref(),
+            Some("?user must be a user id of 1 to 256 bytes without control characters")
+        );
+        assert_eq!(
+            said("application=-x").as_deref(),
+            Some(
+                "?application must be a name an Application could have: 1 to 63 lower-case letters, digits and hyphens"
+            )
+        );
+        assert_eq!(
+            said("resource=Bad").as_deref(),
+            Some("?resource must be a name a Resource could have")
+        );
+        let host = format!(
+            "?host must be a call's host with its port when it is not 443, as the list writes one, 1 to {} bytes, a name or an address",
+            crate::outbound::MAX_FILTER_BYTES
+        );
+        assert_eq!(said("host=").as_deref(), Some(host.as_str()));
+        assert_eq!(
+            said("outcome=x").as_deref(),
+            Some("?outcome must be allowed, refused, failed or unfinished")
+        );
+        for time in ["since", "until"] {
+            let words = format!(
+                "?{time} must be RFC 3339 with a date, a time and an offset (Z or \u{b1}hh:mm, + written %2B), up to microseconds"
+            );
+            assert_eq!(
+                said(&format!("{time}=yesterday")).as_deref(),
+                Some(words.as_str())
+            );
+        }
+        assert_eq!(
+            said("before=0").as_deref(),
+            Some("?before must be a positive whole number, written plainly")
+        );
+        assert_eq!(
+            said("limit=0").as_deref(),
+            Some("?limit must be a whole number from 1 to 1000, written plainly")
+        );
+        // The `Display` is the same words.
+        assert_eq!(
+            LogProblem::Value(LogFilter::Limit).to_string(),
+            LogProblem::Value(LogFilter::Limit).message()
+        );
     }
 }
