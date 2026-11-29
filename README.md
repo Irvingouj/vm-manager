@@ -2,7 +2,7 @@
 
 An open-source, self-hosted platform on which an enterprise's employees and their AI coding agents build, deploy and run internal applications against shared, IT-governed infrastructure. Think PocketBase for the enterprise, built for the AI coding era.
 
-**Status: Milestone 1 is being built; the first release, `v0.1.0`, is a minimal one to try it.** It is not for untrusted Applications or real company data yet: its [release's notes](docs/releases/v0.1.0.md) say what works and what is missing.
+**Status: Milestone 1 is being built; the releases so far are minimal ones to try it.** It is not for untrusted Applications or real company data yet: each [release's notes](docs/releases/) say what works and what is missing.
 
 **To install it and make a first Application, start with [Getting started](docs/getting-started.md).** The install document for administrators is [`deploy/README.md`](deploy/README.md).
 
@@ -41,4 +41,5 @@ The install tests, which need Docker with Compose, are `scripts/install-gate.sh`
 - [Vision](docs/vision.md)
 - [Glossary](CONTEXT.md)
 - [Architecture decisions](docs/adr/)
+- [The modules of the program and which way they depend](docs/architecture/module-map.md)
 - The road to a build-ready Milestone 1 spec is charted on the issue tracker: see the issue labelled [`wayfinder:map`](../../issues?q=label%3Awayfinder%3Amap).
