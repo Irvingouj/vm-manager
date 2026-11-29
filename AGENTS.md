@@ -95,3 +95,7 @@ One Cargo workspace at the repository root. Lints are set once in the workspace 
 10. **No `#[allow]` without a reason.** Use `#[expect(..., reason = "...")]`.
 
 Rules 1 to 3 are the product owner's; 4 to 10 were added by the agent in the same spirit and are open to change.
+
+### Where things live
+
+The modules of the package `vibe` depend one way only: `docs/architecture/module-map.md` lists them in order, says what each is and where the things many modules need have their one home, and `blackbox/tests/structure_modules.rs` fails on a dependence against it (ADR 0025). Before writing a helper, look there for its home; a new module goes into the list. A second copy of something that has a home is a review finding.

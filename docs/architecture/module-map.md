@@ -1,0 +1,103 @@
+# The modules of the program, and which way they depend
+
+The package `vibe` (`crates/vibe`) is one crate: the platform program (`vibe serve`) and the Builder's tool are the same binary. Inside it the modules have a direction. This file says it, and `blackbox/tests/structure_modules.rs` reads this file and the source and fails when they disagree.
+
+## The rule
+
+**A module depends only on modules listed before it.** The list below is in that order: what is at the top knows nothing of the program, what is at the bottom puts the program together.
+
+- A new module is added to the list at the place its dependences allow. The check fails for a module that is not listed, and for a listed one that no longer exists.
+- A new dependence that points down the list (on a later module) fails the check. Either the thing depended on is in the wrong module (move it up to where both can reach it: that is how `hex`, `task`, `answer` and the names in `origin` came to be), or the module's place in the list is wrong and can change without making a cycle.
+- What counts as a dependence: a path beginning `crate::<module>` in a module's code, outside comments and outside its `#[cfg(test)]` module at the end of a file.
+- `main.rs` is above everything and is not in the list.
+
+## The order
+
+<!-- module-order:begin -->
+- `log`: the program's log, one JSON record per line.
+- `hex`: bytes as lower-case hex, the one encoder.
+- `user`: a User, as the platform knows one.
+- `task`: a spawned task and the value that owns it.
+- `statement`: a statement without its values, for the Operation log.
+- `boundary`: the messages shared by the program and an Application's engine.
+- `cookies`: the platform's cookies, kept from Application code.
+- `origin`: the addresses a browser reaches, the names under the domain that are the platform's own, and the rule that refuses a request from another origin.
+- `theme`: the one theme of every page of the platform's own.
+- `trust`: the certificate authorities the program trusts for the HTTPS connections it makes.
+- `migration_text`: a migration's text split into single statements, and the rules on it.
+- `check`: the statement check, Application SQL's hygiene before it is sent.
+- `sign_in`: who a request's User is, by the development stand-in or the local run's choice.
+- `shares`: what one Application may hold of a bound the program shares out.
+- `open_files`: the limit on open files, raised at start.
+- `own_tls`: the program serving HTTPS itself.
+- `engine`: the engine that runs Application code.
+- `platform_db`: the platform database: connecting, its structure in numbered steps, a bounded pool.
+- `answer`: an answer of the API, and the one shape of an error's body.
+- `credentials`: the installation's key and what it seals.
+- `executor`: the Database executor: bounded pools to shared databases, the limits of one statement.
+- `oplog`: the Operation log.
+- `outbound`: the one list of hosts Applications may call.
+- `storage`: Storage: files under the installation's storage root.
+- `tool_credentials`: the credentials the tool signs in to the API with.
+- `usage`: how many requests each User made of each Application, by day.
+- `structure`: the Structure puller.
+- `setup`: the setup credential.
+- `own_db`: the Own-database provisioner and migrator.
+- `resources`: the Resources and their Grants, in memory in step with the platform database.
+- `registry`: the Application registry: Applications, Contributors, Versions, the serving Version.
+- `sent`: the body a response sends.
+- `app_logs`: Logs: what Applications printed and did not catch.
+- `gateway`: where every operation from Application code enters the host, and is decided.
+- `runner`: the Request runner.
+- `oidc`: OIDC sign-in and sessions.
+- `api`: the platform's API at `api.<domain>`.
+- `platform`: the parts put together, for `vibe serve` and the local run alike.
+- `ingress`: from an HTTP request to an Application and a User, and back.
+- `dashboard`: the Dashboard at `dashboard.<domain>`.
+- `server`: the listening socket and the connections.
+- `tool`: the same program run as the Builder's command-line tool.
+<!-- module-order:end -->
+
+## Cycles that are allowed, and why
+
+The modules of one line may depend on each other in any direction. Nothing else may.
+
+<!-- module-cycles:begin -->
+- `app_logs`, `gateway`, `runner`: a request in flight (`runner::InFlight`) is what the gateway decides an operation against and what Logs collects into, and the runner starts both. The runner is being split by ADR 0024 (a process per Application); the cycle is taken apart after that work, not across it.
+<!-- module-cycles:end -->
+
+## Who owns which state
+
+State that lives in memory beside the platform database, and the one module that may change it.
+
+| State | Owner | Kept in step by |
+|---|---|---|
+| Applications, their lists, Versions, the serving Version, disabled | `registry` | a write installs after its commit; a lost answer forgets the entry and the next request reads it back (an epoch and three generations decide whether a reading may be installed) |
+| Resources, Grants, a Resource's reach (its pool or its directory) | `resources` | the same outline with one revision a Resource; a writer's turn a Resource |
+| The hosts Applications may call | `outbound` | one writer at a time; after a lost answer the whole list is read again |
+| The OIDC connection | `oidc::connection` | replaced whole when it is changed |
+| Sessions, tool credentials, tool sign-ins | the platform database only (`oidc::sessions`, `tool_credentials`, `oidc::tool`) | nothing is cached |
+| Connections to the platform database | `platform_db::Pool` | bounded; a connection whose operation timed out is dropped |
+| Connections to shared and own databases | `executor`, `own_db` | bounded pools, a share an Application |
+| Requests in flight, bodies held | `runner`, `storage::bodies`, `sent` | owned by the request; ended with it |
+
+The first three are three mechanisms on purpose (`task-pool.md`, "Looked at and left as they are").
+
+## Where a thing has its one home
+
+| Thing | Home |
+|---|---|
+| Lower-case hex | `hex` |
+| The owner of a spawned task | `task::OwnedTask` |
+| The names under the domain the platform keeps (`api`, `auth`, `dashboard`, and the reserved ones) | `origin` |
+| An API answer and the error body's shape | `answer::Answer` |
+| The installation's key, sealing, secrets that do not print | `credentials::{key, seal, secret}` |
+| `SET LOCAL` of a statement and lock timeout | `platform_db::statement_timeout` |
+| Quoting an SQL identifier | `platform_db::quote_identifier` |
+| The line between a migration's statements | `migration_text::BREAKPOINT` |
+| An Application's name and its rule | `registry::check_name` |
+| A Resource's kind, name rule and access level names | `resources` |
+| Taking a connection to the platform database, with its three timeouts | `platform_db::Pool::run` |
+| The tool's transport to the installation | `tool::client` |
+| Running a child process with a time limit | `tool::child` |
+| The pages' stylesheet and shell | `theme` |

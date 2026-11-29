@@ -1,0 +1,89 @@
+# Entropy reduction: the task pool
+
+The work of the branch `entropy/reduction`: one authoritative home for each rule, one implementation of each responsibility, modules with a direction of dependence, and checks that keep it so. `progress.md` says what was done; `module-map.md` says what the modules are and which way they may depend.
+
+Every task keeps what an outsider can observe (responses, command output, wording, exit codes) exactly as it is. A task that cannot is under "Waiting for a decision".
+
+Marks: **[V]** verified by the driving session (read or run), **[A]** reported by a read-only audit agent on 2026-11-29 and not yet checked by the driving session. A task is checked before it is begun.
+
+Another effort (#100, "Each Application's code runs in a process of its own") is changing `engine/`, `runner/`, `main.rs`, `boundary.rs`, `tool/project_tools.rs`, `blackbox/src/{lib,vm,tool,memory_cap}.rs`. Tasks that touch those wait for it ("After #100").
+
+## Product crate (`crates/vibe`)
+
+| # | Task | State |
+|---|---|---|
+| P1 | One hex encoder (`crate::hex`) | done |
+| P2 | Module layers: the back-edges that made 20 modules one cycle are cut; `module-map.md` states the order and `blackbox/tests/structure_modules.rs` holds it (ADR 0025) | done |
+| P2b | The last cycle: `app_logs`, `gateway`, `runner` (`runner::InFlight`) | after #100 |
+| P3 | One percent-encoder of a path segment: `resources::encode_segment`, `tool/outbound.rs::path_segment`, `tool/logs.rs::encoded`, `tool/local/page.rs::percent_encode(_, false)` are the same [A]; `oidc/mod.rs::path_only` and the `form_urlencoded` sites differ on purpose and stay | open |
+| P4 | One strict percent-decoder: `api.rs::percent_decoded` and `tool/local/page.rs::percent_decode`; `platform_db/address.rs::decode` to be compared [A]. The `+` rule stays per call site | open |
+| P5 | HTML `escape` twice (`oidc/pages.rs`, `tool/local/page.rs`), and `own_headers`, `RETRY_AFTER_SECONDS` live in `oidc::pages` though the Dashboard and ingress use them: move to `theme` [A] | open |
+| P6 | The platform's own response built in five places (Retry-After on 503 written five times) [A] | open |
+| P7 | Reading a bounded body under a timeout: four copies (`api.rs`, `dashboard/mod.rs`, `dashboard/admin.rs::read_form_body`, `oidc/tool.rs`) [A]; one reader, each site keeps its wording | open |
+| P8 | "1 to N bytes, no control character" written five times (`api::entry_text`, `resources::is_group`, `oidc/connection.rs::fits`, two inline) [A]; `MAX_FORM_BYTES` twice | open |
+| P9 | The civil-date arithmetic three times (`api.rs::rfc3339_micros`, `own_tls.rs::rfc3339`, `dashboard/admin.rs::datetime_local`); the tool imports a date function from `api` [A] | open |
+| P10 | Dead code: `Resources::is_registered`, `Resources::structure_pool` [A] | open |
+| P11 | `api.rs` (5444 lines) split by endpoint family into `api/{route,forms,query,applications,resources,admin,credentials,outbound}.rs`, moves only [A] | open |
+| P12 | `platform.rs` reads `storage_cursor_key` with SQL of its own: belongs beside `storage::cursor::Sealer` [A] | open |
+| P13 | Rule 6 by machine: `tokio::spawn` disallowed outside one owner type; `OwnedTask` (in `sent.rs`) and `ProgramBodyTask` (`runner/host.rs`) are two owners of the same thing [A] | partly after #100 |
+| P15 | SQL string literal quoting: the same `'..'` body in `own_db.rs`, `tool/local/standins.rs`, `own_db/history.rs` (a forward); home beside `platform_db::quote_identifier`. `structure/standin.rs::{ident,literal}` escape differently and stay [A] | open |
+| P16 | `fn get(row, index)` identical in `registry.rs`, `oplog.rs`, `outbound/mod.rs`, `resources.rs` [A] | open |
+| P17 | SHA-256 of a text: `oidc/secret.rs::digest` and `tool_credentials.rs::Digest::of` [A] | open |
+| P18 | "Say at most once a minute": `MENTION_EVERY` defined three times (`shares.rs`, `resources.rs`, `own_db.rs`) and the check written twice [A] | open |
+| P19 | The abort-on-drop task owner written six times (`usage.rs`, `app_logs.rs`, `own_db/relay.rs`, `platform_db/pool.rs`, `outbound/mod.rs`, `engine/host.rs`, `runner/host.rs`) beside `OwnedTask`; goes with P13 [A] | open |
+| P20 | `.map_err(DbError::from)?` 358 times where `?` converts already [A]; wide and cosmetic, last | open |
+| P21 | The bounded read-only transaction prelude twice (`registry.rs`, `oplog.rs`); `own_db/relay.rs` spells `statement_timeout` out inline [A] | open |
+| P22 | Access level names: `resources::{level_name, level_of}`, `registry::Access`, an inline parse in `gateway/mod.rs` [A] | open |
+| P23 | Dead: `storage/cursor.rs::KEY_LEN` [A] (with P10) | open |
+| P24 | Constants twice: `CONNECT_TIMEOUT` (`own_db.rs`, `own_db/relay.rs`), `MAX_PRESENTED` (`tool_credentials.rs`, `oidc/tool.rs`) [A] | open |
+| T1 | The tool's signed request: after 12 `client::send` sites the same ladder (failed, 401, "its answer is not JSON" 16 times, other status); one `call` in `tool/mod.rs`, each caller keeps its refusal mapper [A] | open |
+| T2 | The API's shapes are written on both sides: `ApplicationView` (server) and two private `Application` structs (`tool/versions.rs`, `tool/deploy.rs`), the error body read at seven sites, `Disabled`, entries, Grants by `Value` chains. One `wire` module of serde types, the tool reading with `serde(default)` and never re-serialising on the `--json` path [A]. Staged: error body, disabled, Application | open |
+| T3 | Tool helpers twice: `day_of` (`admin.rs`, `outbound.rs`), `signed_in` (`admin.rs`, `outbound.rs`), `text_of` an alias of `text`, the Grant line three times in `admin.rs`, the escape loop of `json_line`/`json_line_ordered` [A] | open |
+| T4 | Exit codes are bare digits at about 100 `Ending::new(<digit>, ..)` sites; named constructors [A] | open |
+| T5 | `tool/mod.rs::installation(kept)` only forwards to `kept.at()` (14 sites beside 59 direct) [A] | open |
+| T6 | The template's file list (`tool/template.rs`) is kept by hand against `crates/vibe/template/`: a file added there is silently absent from `vibe new`; `build.rs` can walk it, or a test compares [A] | open |
+| T7 | `project.join("resources").join(name)` at seven sites [A] | open |
+| P14 | The inline hex in `tool/project_tools.rs:146` | after #100 |
+
+## Black-box harness (`blackbox`)
+
+| # | Task | State |
+|---|---|---|
+| B1 | The four-lint `#![allow(...)]` header at the top of some 350 test files: set once in `blackbox/Cargo.toml`'s lint table, then `clippy::allow_attributes = "deny"` [A] | open |
+| B2 | Dead rig items: 19 `pub` names used nowhere [A] | open |
+| B3 | `fn alice() -> User` and friends: 178 definitions in 114 test files, most with the same body; one `blackbox::people` [A] | open |
+| B4 | `fn keys`, `assert_wrong_command_line`, `fn vm()`, `signed_in`, `send`: identical in 3 to 15 files each [A] | open |
+| B5 | "blackbox depends on no product crate" is checked only by `scripts/gate.sh`, which is no longer run per ticket: make it a test [A] | open |
+| B6 | Polling loops: about eight shapes of "until, within, every 100 ms" in the rig; one `wait::until` with the others as thin wrappers [A] | open |
+| B7 | The rig's servers read a request head with the same loop in six places; `decode_chunked` twice [A] | open |
+| B8 | `release.rs::VERSION` repeats `package_version()` [A] | open |
+
+## Repository, scripts, documents
+
+| # | Task | State |
+|---|---|---|
+| R1 | `prototypes/execution-core/runtime-snapshot.bin` (619 KB): nothing reads it [A] | open |
+| R2 | ADR statuses: 0020 to 0023 say `proposed` and are shipped; a check that every ADR has a status of a fixed set [A] | open |
+| R3 | README.md and AGENTS.md lines that name a state long past ("the first release, v0.1.0") [A] | open |
+| R4 | The version-reading awk three times in `scripts/` [A]; `site/content/commands.md`'s version is not in `release-check.sh` | open |
+| R5 | Rust's version in `rust-toolchain.toml` and the `Dockerfile`, Postgres's major in compose and the tool: no check that they agree [A] | open |
+| R6 | The command list of `site/scripts/capture-commands.sh` is typed by hand: a new command never reaches the page, and no test says so [A] | open |
+
+## Waiting for a decision (not begun)
+
+- The names `vm` / `vibe` (`@vm/sdk`, `x-vm-` headers, the schema `vm`, the repository `vm-manager`): which are settled and which are drift. A rename is a breaking migration.
+- "Is this a form" is decided two ways (`dashboard/mod.rs::is_form` strict, `oidc/tool.rs` by prefix): one rule changes an answer for a malformed header.
+- `scripts/gate.sh` finds Firefox in 115 lines of bash that repeat `blackbox/src/firefox.rs`: removing the bash loses "stops before anything is built".
+- Limits and refusal reasons written in both the SDK (JS) and the host (Rust) with no check that they agree; the prelude is #100's.
+- `blackbox/CONTRACT.md` is ordered by ticket, not by topic.
+- Environment variables are read by seven hand-written "set, not empty, UTF-8" idioms with three behaviours on an empty value (`VIBE_SECRET_KEY`: an error; others: unset). One reader is possible only if each keeps its rule; `main.rs` is #100's.
+- `own_db/relay.rs` connects by hand instead of `Connection::open`: going through it adds a log record and a timeout mapping (a small change of behaviour).
+- Atomic file writes in four variants (`tool/mod.rs::write_whole`, `credential_file.rs`, `local/control.rs`, `local/postgres.rs`) that differ in mode, symlink refusal and folder sync.
+
+## Looked at and left as they are
+
+- The Registry's and the Resources' memory (`Known | Unknown{seen, epoch}`): the same protocol in outline, different merges (three generations against one revision, `LetGo`, the stop). One generic would force two state machines of a security-sensitive race into one. Outbound's reload is a third, simpler mechanism.
+- The error enums (about 16): different domains, no matching of messages by text.
+- `tool/child.rs`, `project_of`, `build.rs`: each already the one implementation.
+- `tool/local/download.rs`'s own client: streams to a file and follows redirects; its wording differs from `tool/client.rs`.
+- No fixture Application is a trivial copy of another.
