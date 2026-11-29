@@ -15,6 +15,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use blackbox::api::parse_rfc3339;
+use blackbox::http::keys_of;
 use blackbox::logs::{
     ENTRY_KEYS, Print, encode, page, post_to, printing, prints_bundle, record, wait_for_entries,
     wait_for_entry,
@@ -68,15 +69,6 @@ fn one_line(vm: &Vm, path: &str, message: &str) -> Response {
     response
 }
 
-fn keys(value: &Value) -> Vec<String> {
-    let mut keys: Vec<String> = value
-        .as_object()
-        .map(|o| o.keys().cloned().collect())
-        .unwrap_or_default();
-    keys.sort();
-    keys
-}
-
 #[test]
 fn vm_logs_json_is_the_application_and_its_entries_as_the_api_gives_them() {
     let own = board(0);
@@ -86,7 +78,7 @@ fn vm_logs_json_is_the_application_and_its_entries_as_the_api_gives_them() {
     let machine = signed_in(&own.vm);
     let printed = machine.run(&["logs", "board", "--json"]).ok_json();
     assert_eq!(
-        keys(&printed),
+        keys_of(&printed),
         ["application", "entries", "next"],
         "{printed}"
     );
@@ -421,7 +413,7 @@ fn vm_logs_follow_json_prints_one_line_for_each_entry_as_it_is_made_until_interr
     want_keys.sort();
     for object in &objects {
         assert_eq!(
-            keys(object),
+            keys_of(object),
             want_keys,
             "expected the entry with `application` beside its fields, got {object}"
         );

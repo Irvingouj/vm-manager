@@ -15,6 +15,7 @@
 use std::fs;
 
 use blackbox::api::{assert_served_by, marked_bundle};
+use blackbox::http::keys_of;
 use blackbox::logs::{commit_of, from_to, go_back, version_body_with_commit};
 use blackbox::own_database::{Own, first_tables, helpers, more_tables};
 use blackbox::project::{
@@ -32,15 +33,6 @@ fn alice() -> User {
 /// A User who is not a Contributor.
 fn bob() -> User {
     User::new("bob").in_groups(&["staff"])
-}
-
-fn keys(value: &Value) -> Vec<String> {
-    let mut keys: Vec<String> = value
-        .as_object()
-        .map(|o| o.keys().cloned().collect())
-        .unwrap_or_default();
-    keys.sort();
-    keys
 }
 
 /// Creates `name` as [`alice`] with `n` Versions: `marked_bundle("v<i>")`
@@ -82,7 +74,7 @@ fn vm_versions_lists_each_version_with_its_commit_when_and_by_whom_and_which_ser
     let machine = machine_as(&own.vm, &alice());
     let listed = machine.run(&["versions", "board", "--json"]).ok_json();
     assert_eq!(
-        keys(&listed),
+        keys_of(&listed),
         [
             "address",
             "application",

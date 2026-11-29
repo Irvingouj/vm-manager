@@ -434,17 +434,6 @@ impl Raw {
             .unwrap_or_else(|e| panic!("cannot send the head of {method} {target}: {e}"));
     }
 
-    /// Whether the answer's head has arrived whole yet. Reads whatever is
-    /// there, without waiting: bytes past the head stay in the buffer for
-    /// the body to come.
-    pub fn head_arrived(&mut self) -> bool {
-        if self.head.is_some() {
-            return true;
-        }
-        self.fill(Duration::ZERO);
-        self.parse_head()
-    }
-
     /// The answer's head, failing the test unless it arrives whole within
     /// `within` (a message says what arrived instead).
     pub fn read_head(&mut self, within: Duration) -> Head {

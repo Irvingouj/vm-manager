@@ -34,9 +34,11 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use blackbox::lost_answer::answer_of;
+use blackbox::lost_answer::behind_a_proxy;
+use blackbox::lost_answer::lose_dropped;
 use blackbox::lost_answer::{HeldPostgres, LOST_WRITE_TIMEOUT, SETTLE, host_call_refused, quickly};
-use blackbox::outbound_surface::DbProxy;
-use blackbox::postgres::{Platform, PrivatePostgres};
+use blackbox::postgres::Platform;
 use blackbox::resources::{
     admin_resource, body, connection, connections_of, location_body, reader_direct, records_waited,
     sent_by_login, writer_direct,
@@ -91,16 +93,6 @@ fn call(vm: &Vm, application: &str, user: &User, call: &Value, context: &str) ->
     answer_of(vm, &response, context)
 }
 
-fn answer_of(vm: &Vm, response: &Response, context: &str) -> Value {
-    if response.status != 200 {
-        vm.fail(&format!(
-            "{context}: expected `200` from the Application with the host's answer, got\n{}",
-            response.describe()
-        ));
-    }
-    response.json()["answers"][0].clone()
-}
-
 fn lost(answer: Result<Response, String>, what: &str) {
     let answer =
         answer.unwrap_or_else(|e| panic!("{what}: expected `503` `unavailable`, no answer ({e})"));
@@ -118,40 +110,6 @@ fn lose_held(postgres: &HeldPostgres, request: Request, what: &str) {
         lost(sending.join().unwrap(), what);
     });
     postgres.assert_waiting(waiting, what);
-}
-
-/// Sends `request` with the proxy armed for `needle`: the write's
-/// connection is held from the chunk with the needle on, and the request is
-/// answered `503` `unavailable`.
-fn lose_dropped(proxy: &DbProxy, needle: &str, request: &Request, what: &str) {
-    proxy.arm(needle);
-    let began = Instant::now();
-    let answer = request
-        .try_send()
-        .unwrap_or_else(|e| panic!("{what}: expected `503` `unavailable`, no answer ({e})"));
-    assert_api_error(&answer, 503, "unavailable");
-    assert!(
-        began.elapsed() < Duration::from_secs(40),
-        "{what}: expected the `503` within the program's own limit, it took {:?}",
-        began.elapsed()
-    );
-    assert_eq!(
-        proxy.held(),
-        1,
-        "{what}: the harness's own check: expected the proxy to hold the write's connection ({needle:?} in a chunk), it held {}; first bytes: {:?}",
-        proxy.held(),
-        proxy.held_chunks()
-    );
-}
-
-fn behind_a_proxy(name: &str) -> (PrivatePostgres, DbProxy, Platform) {
-    let postgres = PrivatePostgres::start().expect("a Postgres of the test's own");
-    let target = format!("{}:{}", postgres.host(), postgres.port())
-        .parse()
-        .expect("the Postgres's address");
-    let proxy = DbProxy::start(target);
-    let platform = Platform::on_address(&postgres, name, proxy.address());
-    (postgres, proxy, platform)
 }
 
 /// `GET` of what shows the Resource: each `503` `unavailable`, at once.

@@ -392,16 +392,6 @@ pub fn register_gone(scenario: &Scenario, name: &str) -> SharedDatabase {
     db
 }
 
-/// `register_gone` with the read login's role dropped instead of the
-/// database: the server refuses it.
-pub fn register_refused_later(scenario: &Scenario, name: &str) -> SharedDatabase {
-    let db = SharedDatabase::create();
-    let login = reader_of_its_own(&db);
-    scenario.register_body(name, &body(name, &connection(&db, &login, None, None)));
-    change_password(&db, &login);
-    db
-}
-
 /// A login of this exact role and password, made for `db`: for a test that
 /// searches for the role's name.
 pub fn named_login(db: &SharedDatabase, role: &str, password: &str) -> Login {

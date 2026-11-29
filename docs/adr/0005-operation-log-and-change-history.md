@@ -1,3 +1,7 @@
+---
+status: accepted
+---
+
 # Audit has two layers: an operation log and a change history kept beside the data
 
 > Amended by ADR 0017: the Change history is captured beside the data and kept in the platform database.

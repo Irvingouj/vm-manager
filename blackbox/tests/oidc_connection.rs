@@ -25,6 +25,7 @@ use blackbox::connection::{
     Connection, connect_args, connect_with_setup, hide, installation_of, put_oidc,
     setup_credential, shown,
 };
+use blackbox::http::keys_of;
 use blackbox::oidc::{ConfigFault, Person, Provider};
 use blackbox::scenario::ADMINISTRATORS;
 use blackbox::sessions::{ADA, GRACE, Installation, ada, grace, oidc_options};
@@ -61,15 +62,6 @@ fn connected() -> Installation {
     )
 }
 
-fn keys(value: &Value) -> Vec<String> {
-    let mut keys: Vec<String> = value
-        .as_object()
-        .map(|o| o.keys().cloned().collect())
-        .unwrap_or_default();
-    keys.sort();
-    keys
-}
-
 fn strings(value: &Value) -> BTreeSet<String> {
     value
         .as_array()
@@ -96,7 +88,7 @@ const CONNECTION_KEYS: [&str; 7] = [
 /// Fails unless `value` is the connection to `connection`'s settings with
 /// the defaults for what was not given, made by `by`.
 fn assert_connection(value: &Value, connection: &Connection, by: &str, context: &str) {
-    assert_eq!(keys(value), CONNECTION_KEYS, "{context}: {value}");
+    assert_eq!(keys_of(value), CONNECTION_KEYS, "{context}: {value}");
     assert_eq!(value["issuer"], connection.issuer.as_str(), "{context}");
     assert_eq!(
         value["client_id"],

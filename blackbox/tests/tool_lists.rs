@@ -12,20 +12,12 @@
     reason = "test code: a failed expectation is a failing test"
 )]
 
+use blackbox::http::keys_of;
 use blackbox::scenario::{Scenario, administrator, assert_none_holds, resource_body};
 use blackbox::shared_database::find_port;
 use blackbox::tool::{Machine, Run};
 use blackbox::{DOMAIN, User, Vm, VmOptions};
 use serde_json::{Value, json};
-
-fn keys(value: &Value) -> Vec<String> {
-    let mut keys: Vec<String> = value
-        .as_object()
-        .map(|o| o.keys().cloned().collect())
-        .unwrap_or_default();
-    keys.sort();
-    keys
-}
 
 /// The User most of these tests list as.
 fn wren() -> User {
@@ -108,7 +100,7 @@ fn vm_resources_lists_every_resource_with_the_users_access_and_whom_to_ask() {
     );
     for r in listed["resources"].as_array().unwrap() {
         assert_eq!(
-            keys(r),
+            keys_of(r),
             [
                 "contact",
                 "description",

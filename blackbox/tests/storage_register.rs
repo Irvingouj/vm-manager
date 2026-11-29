@@ -25,6 +25,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use blackbox::api::{assert_json_content_type, assert_recent_rfc3339};
+use blackbox::http::keys_of;
 use blackbox::postgres::Platform;
 use blackbox::scenario::administrator;
 use blackbox::storage::{
@@ -33,15 +34,6 @@ use blackbox::storage::{
 };
 use blackbox::{User, VmOptions, assert_api_error};
 use serde_json::{Value, json};
-
-fn keys(value: &Value) -> Vec<String> {
-    let mut keys: Vec<String> = value
-        .as_object()
-        .map(|o| o.keys().cloned().collect())
-        .unwrap_or_default();
-    keys.sort();
-    keys
-}
 
 const PUBLIC_FACE: [&str; 7] = [
     "contact",
@@ -90,7 +82,7 @@ fn an_administrator_registers_a_storage_resource_and_everyone_reads_its_face_wit
     with_warnings.push("warnings".to_owned());
     with_warnings.sort();
     assert_eq!(
-        keys(&resource),
+        keys_of(&resource),
         with_warnings,
         "expected {{ name, kind, description, owner, contact, created_by, created_at, warnings }} and nothing of `location`, got {resource}"
     );
@@ -120,7 +112,7 @@ fn an_administrator_registers_a_storage_resource_and_everyone_reads_its_face_wit
         let one = s.vm.api_as(&reader).get_resource(MARKETING);
         one.expect_status(200);
         let mut one = one.json();
-        assert_eq!(keys(&one), AS_READ, "{one}");
+        assert_eq!(keys_of(&one), AS_READ, "{one}");
         assert_eq!(
             one["your_access"], access,
             "expected `your_access` {access} for {:?} (the highest level of their Groups' Grants), got {one}",

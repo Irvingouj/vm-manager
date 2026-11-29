@@ -42,7 +42,7 @@ case "$archive" in /*) ;; *) archive="$(pwd)/$archive" ;; esac
 [ -f "$archive" ] || { echo "try-tool: $archive is not there (or is not a file): nothing was tried" >&2; exit 1; }
 
 cd "$(dirname "$0")/.."
-package="$(awk '/^\[/ { p = ($0 == "[package]") } p && /^version *=/ { sub(/^version *= *"/, ""); sub(/".*/, ""); print; exit }' crates/vibe/Cargo.toml)"
+package="$(scripts/package-version.sh)"
 
 # A short path: Postgres's socket path must stay under about 100 bytes.
 work="$(mktemp -d /tmp/vibe-try.XXXXXX)"

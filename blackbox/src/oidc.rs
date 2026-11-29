@@ -527,14 +527,6 @@ impl Provider {
         ClientSecret(self.shared.secret.clone())
     }
 
-    /// Adds a person, or replaces the one with the same `sub`.
-    pub fn add_person(&self, person: &Person) {
-        self.shared
-            .lock()
-            .people
-            .insert(person.sub.clone(), person.clone());
-    }
-
     fn with_person(&self, sub: &str, change: impl FnOnce(&mut Person)) {
         let mut state = self.shared.lock();
         let person = state

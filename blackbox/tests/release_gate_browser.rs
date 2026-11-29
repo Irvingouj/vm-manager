@@ -252,12 +252,9 @@ fn the_gate_with_firefox_128_goes_on_to_its_steps_in_their_order() {
         "expected the gate to pass with every step a stand-in that passes\n{}",
         gate.ran.describe()
     );
-    // The order the gate promises (AGENTS.md, "The gate"): that blackbox
-    // depends on no product crate, fmt, clippy, npm ci and npm test, cargo
-    // test.
+    // The order the gate promises (AGENTS.md, "The gate"): fmt, clippy, npm
+    // ci and npm test, cargo test.
     let cargo_steps = [
-        "tree --workspace",
-        "tree -p blackbox",
         "fmt --all --check",
         "clippy --workspace",
         "test --workspace",

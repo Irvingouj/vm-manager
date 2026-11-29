@@ -1,3 +1,7 @@
+---
+status: accepted
+---
+
 # Every database has exactly one schema owner
 
 Builders and Coding agents write queries the same typed way against every database, but a database's structure is changed by one owner only. An Application owns the structure of its own database: the definition lives as TypeScript in its project, migrations are generated from it, and the platform applies them on deploy with a privileged role, so the Application holds no right to change structure at runtime. A shared database is owned outside the Application (by IT or the team that already runs it): its structure is pulled from the platform as a read-only typed definition, and no Application can change it. We chose this because a Drizzle-style workflow assumes the code repository is the single source of truth for structure, and a database many Applications use cannot have many sources of truth.

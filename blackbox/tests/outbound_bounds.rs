@@ -21,15 +21,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use blackbox::body::{BodyEnd, Checksum, Framing, MIB, Raw, memory_of, peak_rss_during};
+use blackbox::outbound::listed;
 use blackbox::outbound::{APP, OPEN_LOOPBACK, Origin, Outbound, Reply, bob, pattern_sha256};
 use serde_json::Value;
-
-fn listed() -> (Outbound, Origin) {
-    let o = Outbound::start();
-    let origin = o.origin();
-    o.allow(&origin.host());
-    (o, origin)
-}
 
 /// An origin that holds each answer to `/hold` for this long.
 fn holding(origin: &Origin, hold: Duration) {

@@ -223,17 +223,6 @@ impl<'a> Api<'a> {
         })
     }
 
-    /// Creates `name`, shares it with everyone, and sends `bundle` as its
-    /// first Version declaring these Resources as (name, access level),
-    /// failing the test unless each is done. Returns the Version's record.
-    pub fn create_declaring(&self, name: &str, bundle: &str, declared: &[(&str, &str)]) -> Value {
-        self.create_application(name).expect_status(201);
-        self.share_with_everyone(name);
-        self.send_version(name, &version_body_declaring(bundle, declared))
-            .expect_status(201)
-            .json()
-    }
-
     /// A `GET` of any target on the API.
     pub fn get(&self, target: &str) -> Response {
         self.request(target).send()
@@ -445,6 +434,27 @@ pub fn parse_rfc3339(text: &str) -> Option<i64> {
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
     Some(days * 86_400 + hour * 3600 + minute * 60 + second - offset * 60)
+}
+
+/// A request to the API as `user` (nobody when `None`), with a JSON `body`
+/// when there is one, sent.
+pub fn send(
+    vm: &Vm,
+    user: Option<&User>,
+    path: &str,
+    method: &str,
+    body: Option<&str>,
+) -> Response {
+    let mut request: Request = vm.api_request(path).method(method);
+    if let Some(user) = user {
+        request = request.as_user(user);
+    }
+    if let Some(body) = body {
+        request = request
+            .header("content-type", "application/json")
+            .body(body);
+    }
+    request.send()
 }
 
 #[cfg(test)]

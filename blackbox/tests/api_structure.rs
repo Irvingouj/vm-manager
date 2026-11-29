@@ -20,6 +20,7 @@
 
 use std::time::{Duration, Instant};
 
+use blackbox::http::keys_of;
 use blackbox::postgres::{Platform, PrivatePostgres};
 use blackbox::scenario::{CONTACT, READERS, Scenario, administrator, resource_body};
 use blackbox::sql::Sql;
@@ -29,15 +30,6 @@ use blackbox::structure::{
 };
 use blackbox::{Response, User, VmOptions, assert_api_error};
 use serde_json::{Value, json};
-
-fn keys(value: &Value) -> Vec<String> {
-    let mut keys: Vec<String> = value
-        .as_object()
-        .map(|o| o.keys().cloned().collect())
-        .unwrap_or_default();
-    keys.sort();
-    keys
-}
 
 /// A Builder in [`READERS`].
 fn rita() -> User {
@@ -112,7 +104,7 @@ fn the_answer_holds_the_resource_its_fingerprint_the_users_access_the_definition
     let stock = Stock::ready();
     let answer = stock.pull_ok(&rita(), STOCK);
     assert_eq!(
-        keys(&answer),
+        keys_of(&answer),
         [
             "contact",
             "fingerprint",
@@ -141,7 +133,7 @@ fn the_answer_holds_the_resource_its_fingerprint_the_users_access_the_definition
     let unsupported = answer["unsupported"].as_array().unwrap();
     for column in unsupported {
         assert_eq!(
-            keys(column),
+            keys_of(column),
             ["column", "schema", "table", "type"],
             "expected each unsupported column as {{ schema, table, column, type }}, got {column}"
         );
@@ -246,7 +238,7 @@ fn without_a_grant_the_pull_is_refused_with_whom_to_ask_and_nothing_is_sent() {
     let body = refused.json();
     assert_no_grant_error(&body, STOCK, "a pull with no Grant");
     assert_eq!(
-        keys(&body["error"]),
+        keys_of(&body["error"]),
         ["contact", "message", "reason", "resource"],
         "expected `resource` and `contact` beside `reason` and `message`, got {body}"
     );
@@ -643,7 +635,7 @@ fn a_resource_registered_with_a_structure_login_of_its_own_answers_its_registrat
     let body = body_with_structure(STOCK, &scenario.db, &login);
     let created = scenario.register_body(STOCK, &body);
     assert_eq!(
-        keys(&created),
+        keys_of(&created),
         [
             "contact",
             "created_at",

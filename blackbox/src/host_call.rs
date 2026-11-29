@@ -31,9 +31,6 @@ pub const REQUEST_BOUND: usize = 16 * MIB;
 /// One request: 1,024 calls not yet answered.
 pub const REQUEST_CALLS: usize = 1024;
 
-/// The program: 256 MiB not yet answered.
-pub const PROGRAM_BOUND: usize = 256 * MIB;
-
 /// How long a request of these tests may take.
 pub const TIMEOUT: Duration = Duration::from_secs(60);
 

@@ -1,3 +1,7 @@
+---
+status: accepted
+---
+
 # Access is governed on the User; an Application reaches only what it declares
 
 Governance binds to identity, in the model enterprise IT already runs on: directory groups. When IT registers a Resource it chooses which Groups may reach it and at what access level. Groups come from the identity provider; the platform defines none of its own. That answer holds in every Application: a User outside those Groups cannot reach the Resource through any of them, so the Resource is protected no matter what Applications exist.

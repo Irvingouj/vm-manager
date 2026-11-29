@@ -50,10 +50,6 @@ pub const GHOST: &str = "ghost";
 /// so that a test waits for what the host does on its own.
 pub const TX_REQUEST_TIMEOUT: Duration = Duration::from_secs(40);
 
-/// The cap on how long a transaction may be open (CONTRACT.md, "What the
-/// host does on its own").
-pub const CAP: Duration = Duration::from_secs(10);
-
 /// A User whose Groups hold `write` on `devops` and [`RO`], and `read` on
 /// `devops`.
 pub fn wanda() -> User {
