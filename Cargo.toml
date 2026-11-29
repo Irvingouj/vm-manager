@@ -104,6 +104,10 @@ x509-parser = { version = "0.18", default-features = false }
 # never normalised. Already in the tree at this version through
 # stringprep (tokio-postgres's SCRAM).
 unicode-normalization = { version = "0.1", default-features = false }
+# Errors are thiserror types, never anyhow (AGENTS.md, Rust rules): the derive
+# writes `Display` and `std::error::Error`. Already in the tree at this
+# version through other crates.
+thiserror = "2"
 
 # Lints are set here once; every crate of ours inherits them with
 # `[lints] workspace = true`. See "Rust rules" in AGENTS.md, and clippy.toml.

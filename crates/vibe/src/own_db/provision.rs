@@ -4,7 +4,9 @@ use std::sync::{Arc, PoisonError};
 use tokio::time::Instant;
 use tokio_postgres::{Client, Config};
 
-use crate::credentials::{Password as WhichPassword, open_own_password, seal_own_password};
+use crate::credentials::{
+    NotServed, Password as WhichPassword, open_own_password, seal_own_password,
+};
 use crate::log;
 use crate::platform_db::{Connection, DbError, quote_identifier, quote_literal};
 
@@ -40,7 +42,7 @@ impl OwnDatabases {
         // must not put the own database back.
         let generation = self.generation(application);
         held.mention(application, false);
-        if held.problem != "does-not-open" {
+        if held.problem != NotServed::DoesNotOpen {
             return Err(Problem::NotServed);
         }
         let Some(vault) = &self.vault else {
@@ -109,7 +111,7 @@ impl OwnDatabases {
             .map_err(|e| Problem::unavailable(steps::PASSWORDS_REPLACED, &e))?;
         log::record(
             "own-database-passwords-replaced",
-            serde_json::json!({ "application": application, "reason": held.problem }),
+            serde_json::json!({ "application": application, "reason": held.problem.as_str() }),
         );
         let known = Arc::new(Known::new(held.number, platform_password, runtime_password));
         // Under the known map's lock, as `forget` takes it: an own database

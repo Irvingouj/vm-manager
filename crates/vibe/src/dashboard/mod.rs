@@ -390,18 +390,21 @@ impl Ingress {
                     if is_form(parts) {
                         read_form(&body)
                     } else {
-                        Err("The change did not come as the form of this page.".to_owned())
+                        Err(FormProblem::NotAForm)
                     }
                 }
                 Err(crate::body::ReadFailure::TooLarge | crate::body::ReadFailure::Unreadable) => {
-                    Err("The form is larger than 4 KiB.".to_owned())
+                    Err(FormProblem::TooLarge)
                 }
                 Err(crate::body::ReadFailure::TimedOut) => {
                     return pages::refused(viewer, name, &Refusal::TimedOut);
                 }
             };
         let share = form.as_ref().map_or(true, |f| f.share);
-        let change = form.map(|form| {
+        // The API's list-changing code takes its own problem; what the
+        // page's reader said goes to it as the sentence it is.
+        let change = form.map_err(|problem| crate::api::FormProblem::Page(problem.to_string()));
+        let change = change.map(|form| {
             let (add, remove) = if form.share {
                 (vec![form.asked], Vec::new())
             } else {
@@ -430,7 +433,7 @@ impl Ingress {
             ListChanged::NotAContributor | ListChanged::Made(Changed::NotAContributor) => {
                 Refusal::NotAContributor
             }
-            ListChanged::Malformed(problem) => Refusal::Malformed(problem),
+            ListChanged::Malformed(problem) => Refusal::Malformed(problem.to_string()),
             ListChanged::Made(Changed::Changed { added, removed, .. }) => {
                 let changed = match (added.is_empty(), removed.is_empty()) {
                     (true, true) => "nothing",
@@ -545,10 +548,38 @@ fn is_form(parts: &Parts) -> bool {
     })
 }
 
+/// What is wrong with a share or unshare form: the sentence the page shows
+/// (escaped where it is printed, as the field's name is the person's text).
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+enum FormProblem {
+    #[error("The change did not come as the form of this page.")]
+    NotAForm,
+    #[error("The form is larger than 4 KiB.")]
+    TooLarge,
+    #[error("The form gives the field \u{201c}{name}\u{201d} twice.")]
+    Twice { name: String },
+    #[error("The form asks for neither sharing nor unsharing.")]
+    NeitherAction,
+    #[error("The form does not say whether to share or to unshare.")]
+    NoAction,
+    #[error(
+        "The form does not say whom to share with: a person by email or user id, a Group, or everyone."
+    )]
+    NoKind,
+    #[error(
+        "The form names no kind of entry it takes: a person by email or user id, a Group, or everyone."
+    )]
+    UnknownKind,
+    #[error("The form gives no {what}.")]
+    NoValue { what: &'static str },
+    #[error("The {what} must be 1 to {MAX_ENTRY_BYTES} bytes, without control characters.")]
+    ValueBounds { what: &'static str },
+}
+
 /// The share and unshare forms: `action`, `kind` and `value` (surrounding
 /// white space dropped; not looked at for `everyone`), each at most once;
 /// other fields are not looked at. The words say what was wrong.
-fn read_form(body: &[u8]) -> Result<ShareForm, String> {
+fn read_form(body: &[u8]) -> Result<ShareForm, FormProblem> {
     let mut action = None;
     let mut kind = None;
     let mut value = None;
@@ -560,20 +591,20 @@ fn read_form(body: &[u8]) -> Result<ShareForm, String> {
             _ => continue,
         };
         if slot.is_some() {
-            return Err(format!(
-                "The form gives the field \u{201c}{name}\u{201d} twice."
-            ));
+            return Err(FormProblem::Twice {
+                name: name.into_owned(),
+            });
         }
         *slot = Some(given);
     }
     let share = match action.as_deref() {
         Some("share") => true,
         Some("unshare") => false,
-        Some(_) => return Err("The form asks for neither sharing nor unsharing.".to_owned()),
-        None => return Err("The form does not say whether to share or to unshare.".to_owned()),
+        Some(_) => return Err(FormProblem::NeitherAction),
+        None => return Err(FormProblem::NoAction),
     };
     let Some(kind) = kind else {
-        return Err("The form does not say whom to share with: a person by email or user id, a Group, or everyone.".to_owned());
+        return Err(FormProblem::NoKind);
     };
     if kind == "everyone" {
         return Ok(ShareForm {
@@ -586,20 +617,15 @@ fn read_form(body: &[u8]) -> Result<ShareForm, String> {
         "user" => "user id",
         "group" => "Group",
         _ => {
-            return Err(
-                "The form names no kind of entry it takes: a person by email or user id, a Group, or everyone."
-                    .to_owned(),
-            );
+            return Err(FormProblem::UnknownKind);
         }
     };
     let Some(value) = value else {
-        return Err(format!("The form gives no {what}."));
+        return Err(FormProblem::NoValue { what });
     };
     let value = value.trim();
     if !crate::resources::fits_text(value, MAX_ENTRY_BYTES) {
-        return Err(format!(
-            "The {what} must be 1 to {MAX_ENTRY_BYTES} bytes, without control characters."
-        ));
+        return Err(FormProblem::ValueBounds { what });
     }
     // Owned: the change is handed to the registry; once a change.
     let value = value.to_owned();
@@ -609,4 +635,72 @@ fn read_form(body: &[u8]) -> Result<ShareForm, String> {
         _ => Asked::Entry(Named::Group(value)),
     };
     Ok(ShareForm { share, asked })
+}
+
+#[cfg(test)]
+mod form_tests {
+    use super::*;
+
+    // The sentences are the literals of the code before `FormProblem`
+    // existed.
+    #[test]
+    fn each_sentence_of_the_form_reader_is_the_old_one() {
+        let says = |body: &str| read_form(body.as_bytes()).err().map(|e| e.to_string());
+        let cases = [
+            (
+                "action=share&action=share",
+                "The form gives the field \u{201c}action\u{201d} twice.",
+            ),
+            (
+                "kind=email&kind=user",
+                "The form gives the field \u{201c}kind\u{201d} twice.",
+            ),
+            (
+                "value=a&value=b",
+                "The form gives the field \u{201c}value\u{201d} twice.",
+            ),
+            (
+                "action=other",
+                "The form asks for neither sharing nor unsharing.",
+            ),
+            (
+                "kind=email",
+                "The form does not say whether to share or to unshare.",
+            ),
+            (
+                "action=share",
+                "The form does not say whom to share with: a person by email or user id, a Group, or everyone.",
+            ),
+            (
+                "action=share&kind=other",
+                "The form names no kind of entry it takes: a person by email or user id, a Group, or everyone.",
+            ),
+            (
+                "action=share&kind=email",
+                "The form gives no email address.",
+            ),
+            ("action=share&kind=user", "The form gives no user id."),
+            ("action=share&kind=group", "The form gives no Group."),
+            (
+                "action=share&kind=email&value=",
+                "The email address must be 1 to 256 bytes, without control characters.",
+            ),
+            (
+                "action=unshare&kind=group&value=%07",
+                "The Group must be 1 to 256 bytes, without control characters.",
+            ),
+        ];
+        for (body, sentence) in cases {
+            assert_eq!(says(body).as_deref(), Some(sentence), "{body}");
+        }
+        assert!(read_form(b"action=share&kind=everyone").is_ok());
+        assert_eq!(
+            FormProblem::NotAForm.to_string(),
+            "The change did not come as the form of this page."
+        );
+        assert_eq!(
+            FormProblem::TooLarge.to_string(),
+            "The form is larger than 4 KiB."
+        );
+    }
 }

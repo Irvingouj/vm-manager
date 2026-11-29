@@ -161,11 +161,13 @@ impl RequestCalls {
 }
 
 /// Which bound refused a call whose request's bounds it passed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 enum Refused {
     /// The Application's share.
+    #[error("the Application's share is full")]
     Share,
     /// The program's bound.
+    #[error("the program's bound is reached")]
     Program,
 }
 

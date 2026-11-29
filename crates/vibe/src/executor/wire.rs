@@ -54,7 +54,8 @@ const CHECKED_COMMIT: &str =
 
 /// What went wrong with a connection. A kind only: it carries nothing of
 /// the connection, so it can be logged.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{}", self.describe())]
 pub(super) enum WireError {
     /// The network failed, or the server closed the connection.
     Io,
@@ -138,15 +139,20 @@ pub(super) struct Statement<'a> {
 }
 
 /// Why the transaction's key, or a transaction's begin, could not be had.
+#[derive(Debug, thiserror::Error)]
 pub(super) enum Exchange {
     /// The connection failed before the server answered anything: probably
     /// closed while idle.
+    #[error("the connection failed before the server answered")]
     Stale,
     /// The server answered with an error (its SQLSTATE is not read).
+    #[error("the server answered with an error")]
     Refused,
     /// The begin did not end within its limit.
+    #[error("the begin did not end within its limit")]
     TimedOut,
     /// Anything else: the connection is not to be used again.
+    #[error("the connection is not to be used again")]
     Failed,
 }
 

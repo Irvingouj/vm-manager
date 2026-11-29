@@ -295,14 +295,17 @@ impl Limit {
 }
 
 /// Why a statement gave no rows.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum Failure {
     /// Postgres refused or failed it: its SQLSTATE and primary message.
+    #[error("the database refused the statement ({code})")]
     Database { code: String, message: String },
     /// A limit ended it.
+    #[error("a limit ended it ({})", .0.name())]
     Limit(Limit),
     /// The database could not be reached, refused the login, or the
     /// connection failed. Nothing about the connection is said.
+    #[error("the database could not be reached")]
     Unavailable,
 }
 
@@ -422,7 +425,7 @@ impl Pool {
             Some(connection) => (connection, true),
             None => match self.open().await {
                 Ok(connection) => (connection, false),
-                Err(()) => return Some(unavailable()),
+                Err(_) => return Some(unavailable()),
             },
         };
         let operation = wire::Operation {
@@ -449,7 +452,7 @@ impl Pool {
             drop(connection);
             connection = match self.open().await {
                 Ok(connection) => connection,
-                Err(()) => return Some(unavailable()),
+                Err(_) => return Some(unavailable()),
             };
             let ran = tokio::select! {
                 biased;
@@ -526,10 +529,15 @@ impl Pool {
         })
     }
 
-    async fn open(&self) -> Result<Connection, ()> {
+    /// A new connection; [`Failure::Unavailable`] when it could not be had
+    /// (the program's log has said why).
+    async fn open(&self) -> Result<Connection, Failure> {
         Connection::open(&self.target, self.limits.connect)
             .await
-            .map_err(|error| self.report(error.describe()))
+            .map_err(|error| {
+                self.report(error.describe());
+                Failure::Unavailable
+            })
     }
 
     /// [`Pool::open`], saying why it could not.
@@ -705,7 +713,7 @@ impl Held<'_> {
         let mut began = connection.begin_plain(Level::Read, isolation, limit).await;
         if matches!(began, Err(Exchange::Stale)) && self.reused {
             self.connection = None;
-            let mut fresh = self.pool.open().await.map_err(|()| Failure::Unavailable)?;
+            let mut fresh = self.pool.open().await?;
             began = fresh.begin_plain(Level::Read, isolation, limit).await;
             self.connection = Some(fresh);
         }
@@ -896,7 +904,8 @@ const CATALOG_PATH: &str = "SET LOCAL search_path = pg_catalog, pg_temp";
 
 /// Why a check of a Resource's login could not use it (blackbox/CONTRACT.md,
 /// "Resources and Grants in full: Registering a database, checked").
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{}", self.why())]
 pub enum ProbeFailure {
     /// The name does not resolve, nothing answers, the connection is refused
     /// or cut, or the server answered in another way.

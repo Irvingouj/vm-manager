@@ -6,6 +6,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 use tokio_postgres::Row;
 
+use crate::credentials::NotServed;
 use crate::executor::IdentityKey;
 use crate::log;
 
@@ -130,7 +131,7 @@ pub(super) struct Unusable {
     pub(super) number: i64,
     /// `no-secret-key`, `does-not-open` or `not-sealed` (blackbox/CONTRACT.md,
     /// "Resources and Grants in full: At start").
-    pub(super) problem: &'static str,
+    pub(super) problem: NotServed,
     /// Held while its passwords are replaced, so that two uses choose once.
     pub(super) replacing: tokio::sync::Mutex<()>,
     /// When a replacement was last tried: at most once in
@@ -145,7 +146,7 @@ pub(super) struct Unusable {
 }
 
 impl Unusable {
-    pub(super) fn new(number: i64, problem: &'static str) -> Self {
+    pub(super) fn new(number: i64, problem: NotServed) -> Self {
         Self {
             number,
             problem,
@@ -164,7 +165,7 @@ impl Unusable {
         }
         log::record(
             "own-database-unusable",
-            serde_json::json!({ "application": application, "problem": self.problem }),
+            serde_json::json!({ "application": application, "problem": self.problem.as_str() }),
         );
     }
 }

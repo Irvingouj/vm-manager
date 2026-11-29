@@ -41,7 +41,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ring::rand::{SecureRandom, SystemRandom};
 use sha2::{Digest, Sha256};
 
-use crate::credentials::key::InstallationKey;
+use crate::credentials::key::{InstallationKey, KeyProblem};
 use crate::credentials::seal::{Sealer, Use};
 use crate::credentials::secret::Secret;
 
@@ -105,11 +105,14 @@ pub struct UnderWay {
 }
 
 /// Why a `state` was not taken.
+#[derive(Debug, thiserror::Error)]
 pub enum NotTaken {
     /// It does not open in this browser: another browser's, changed, not
     /// one of the platform's.
+    #[error("it does not open in this browser")]
     Unreadable,
     /// It opened, and was begun more than 10 minutes ago.
+    #[error("it was begun more than 10 minutes ago")]
     TooOld,
 }
 
@@ -160,7 +163,7 @@ pub struct States {
 
 impl States {
     /// The error is a message for the operator.
-    pub fn new(key: &InstallationKey) -> Result<Self, String> {
+    pub fn new(key: &InstallationKey) -> Result<Self, KeyProblem> {
         Ok(Self {
             sealer: Sealer::new(key, Use::SignInState)?,
             tool: Sealer::new(key, Use::ToolSignInState)?,

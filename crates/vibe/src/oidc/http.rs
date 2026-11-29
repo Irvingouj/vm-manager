@@ -27,7 +27,7 @@ use tokio::net::TcpStream;
 use tokio::time::Instant;
 use url::Url;
 
-use crate::trust::Refusal;
+use crate::trust::{ConfigError, Refusal};
 
 /// The longest one call to the identity provider may take, all of it.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -36,7 +36,8 @@ pub const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 pub const MAX_BODY_BYTES: usize = 1024 * 1024;
 
 /// Why a call brought no answer that can be read.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{}", self.as_str())]
 pub enum Failure {
     /// It could not be connected to, or the connection failed.
     Unreachable,
@@ -74,7 +75,7 @@ pub struct Client {
 impl Client {
     /// The error is a message for the operator. `vibe serve` has built
     /// the trust store at start (crate::trust), so this takes what it built.
-    pub fn new() -> Result<Self, String> {
+    pub fn new() -> Result<Self, ConfigError> {
         Ok(Self {
             tls: crate::trust::client_config()?,
         })

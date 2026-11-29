@@ -40,7 +40,7 @@ use super::settings::Settings;
 use super::token::{self, Claims, Expected, Keys, Refused};
 use crate::credentials::secret::Secret;
 use crate::log;
-use crate::trust::Refusal;
+use crate::trust::{ConfigError, Refusal};
 
 /// How long the configuration and the keys are kept.
 pub const KEPT_FOR: Duration = Duration::from_secs(60 * 60);
@@ -55,7 +55,8 @@ const MAX_ADDRESS_BYTES: usize = 2048;
 const MAX_REFRESH_TOKEN_BYTES: usize = 16 * 1024;
 
 /// What went wrong with the provider.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{}", self.reason())]
 pub enum Problem {
     /// It could not be reached, did not answer in time, or answered what
     /// cannot be read (larger than the bound, not JSON, an error of its
@@ -118,7 +119,7 @@ pub struct Provider {
 }
 
 impl Provider {
-    pub fn new(settings: Arc<Settings>) -> Result<Self, String> {
+    pub fn new(settings: Arc<Settings>) -> Result<Self, ConfigError> {
         Ok(Self {
             settings,
             http: Client::new()?,

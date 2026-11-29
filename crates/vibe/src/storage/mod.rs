@@ -44,7 +44,7 @@ pub mod files;
 pub mod key;
 
 pub use bodies::{Bodies, Guard, Open};
-pub use directory::{Directory, Root};
+pub use directory::{Directory, Root, RootProblem};
 pub use files::Files;
 pub use key::Key;
 
@@ -189,28 +189,36 @@ impl Unreachable {
 }
 
 /// How an operation failed after it was allowed and its key taken.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Failure {
     /// A body, or a file to get, is larger than [`FILE_BYTES`].
+    #[error("a body or a file is larger than the most a file may be")]
     Bytes,
     /// The operation did not end within its time.
+    #[error("the operation did not end within its time")]
     Time,
     /// A put's body failed before its end: a stream of the code's own
     /// errored, or the request's body failed while the put read it (past
     /// its bound, no byte for 10 seconds, the client gone).
+    #[error("a put's body failed before its end")]
     BodyFailed,
     /// A put where a file is a folder of the key, or a folder is the key.
+    #[error("a file is a folder of the key, or a folder is the key")]
     KeyConflict,
+    #[error("the key is not reachable ({})", .0.name())]
     NotReachable(Unreachable),
     /// The disk or the quota is full.
+    #[error("the disk or the quota is full")]
     Full,
     /// The place of files cannot be used now, any other error of it, or no
     /// room for the operation now.
+    #[error("the place of files cannot be used now")]
     Unavailable,
     /// Given up: its request ended or its Application was disabled. Looked
     /// at before a put's landing step, and by the put's own body loop; a
     /// put given up while its last system calls run (the rename, the
     /// `fsync`s) may have landed, whole, as one past its time may.
+    #[error("the operation was given up")]
     Stopped,
 }
 

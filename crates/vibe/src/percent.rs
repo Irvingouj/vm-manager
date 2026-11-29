@@ -31,11 +31,13 @@ pub fn encode_path(text: &str) -> String {
 }
 
 /// Why [`decode_checked`] refused a value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Refused {
     /// A `%` not followed by two hex digits.
+    #[error("a % is not followed by two hex digits")]
     BrokenEscape,
     /// The bytes, once decoded, are not UTF-8.
+    #[error("not UTF-8 once decoded")]
     NotUtf8,
 }
 

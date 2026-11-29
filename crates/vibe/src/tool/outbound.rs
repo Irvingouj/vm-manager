@@ -13,11 +13,12 @@
 use hyper::{Method, StatusCode};
 use serde_json::Value;
 
+use super::argument::Rejected;
 use super::theirs::Theirs;
 use super::{
     Done, Ending, Output, call, day_of, get_signed_in, not_success, signed_in, unexpected,
 };
-use crate::outbound::{Entry, MAX_FILTER_BYTES, problem_words};
+use crate::outbound::{Entry, MAX_FILTER_BYTES};
 
 /// The list.
 const LIST: &str = "/v1/outbound-hosts";
@@ -60,10 +61,10 @@ pub struct OutboundChangeArgs {
 
 /// An entry, read as the API reads it; the text as typed is what is sent,
 /// so that the installation answers with its kept form.
-fn entry(text: &str) -> Result<String, String> {
+fn entry(text: &str) -> Result<String, Rejected> {
     match Entry::parse(text) {
         Ok(_) => Ok(text.to_owned()),
-        Err(problem) => Err(problem_words(problem)),
+        Err(problem) => Err(Rejected::NotAnEntry { problem }),
     }
 }
 
@@ -167,10 +168,33 @@ pub async fn change(kind: Change, args: &OutboundChangeArgs) -> Result<Done, End
 
 /// A host asked for in the Operation log's filter: as the list writes an
 /// entry, 1 to [`MAX_FILTER_BYTES`] bytes.
-pub fn host_filter(text: &str) -> Result<String, String> {
+pub fn host_filter(text: &str) -> Result<String, Rejected> {
     match Entry::parse(text) {
         Ok(_) if text.len() <= MAX_FILTER_BYTES => Ok(text.to_owned()),
-        Ok(_) => Err(format!("not a host: at most {MAX_FILTER_BYTES} bytes")),
-        Err(problem) => Err(problem_words(problem)),
+        Ok(_) => Err(Rejected::HostTooLong {
+            most: MAX_FILTER_BYTES,
+        }),
+        Err(problem) => Err(Rejected::NotAnEntry { problem }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{entry, host_filter};
+
+    #[test]
+    fn a_host_is_refused_in_the_words_it_had() {
+        let words = "the port is not a number from 1 to 65535: an entry is a host — a name such as api.example.com, a name with a port such as api.example.com:8443, a wildcard such as *.example.com, or an address such as 203.0.113.7 or [2001:db8::7], with or without a port";
+        assert_eq!(
+            entry("a.example.com:x").map_err(|e| e.to_string()),
+            Err(words.to_owned())
+        );
+        assert_eq!(
+            host_filter("a.example.com:x").map_err(|e| e.to_string()),
+            Err(words.to_owned())
+        );
+        let long = format!("{}.example.com", "a".repeat(super::MAX_FILTER_BYTES));
+        let refused = host_filter(&long).map_err(|e| e.to_string());
+        assert!(refused.is_err());
     }
 }

@@ -14,6 +14,35 @@ pub const VARIABLE: &str = "VIBE_DATABASE_URL";
 /// The form `VIBE_DATABASE_URL` takes, for messages.
 pub const FORM: &str = "postgres://<role>:<password>@<host>:<port>/<platform database>";
 
+/// What is wrong with an address, in words of its own: never any part of the
+/// text read, which may hold the password. `part` is the name of a part of
+/// the address (a constant of this file), never its value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum AddressProblem {
+    #[error("it does not start with postgres://")]
+    NotPostgres,
+    #[error("it names no database: add /<platform database> after the host")]
+    NoDatabase,
+    #[error("it has parameters after the database name, which the program does not read")]
+    Parameters,
+    #[error("it names no role: add <role>:<password>@ before the host")]
+    NoRole,
+    #[error("its IPv6 host has no closing ]")]
+    NoClosingBracket,
+    #[error("something other than :<port> follows its IPv6 host")]
+    AfterIpv6Host,
+    #[error("it names no host")]
+    NoHost,
+    #[error("its host is not a host name or address")]
+    BadHost,
+    #[error("its port is not a number from 1 to 65535")]
+    BadPort,
+    #[error("{part} holds a % that is not followed by two hex digits")]
+    BadPercent { part: &'static str },
+    #[error("{part} is not UTF-8 once decoded")]
+    NotUtf8 { part: &'static str },
+}
+
 /// A password. It has no `Display`, and its `Debug` shows nothing of it.
 pub struct Password(String);
 
@@ -53,34 +82,28 @@ impl fmt::Debug for DatabaseAddress {
 impl DatabaseAddress {
     /// Reads an address. The error says what is wrong in words of its own
     /// and never repeats any part of `text`, which may hold the password.
-    pub fn parse(text: &str) -> Result<Self, String> {
+    pub fn parse(text: &str) -> Result<Self, AddressProblem> {
         let rest = text
             .strip_prefix("postgres://")
             .or_else(|| text.strip_prefix("postgresql://"))
-            .ok_or("it does not start with postgres://")?;
-        let (authority, path) = rest
-            .split_once('/')
-            .ok_or("it names no database: add /<platform database> after the host")?;
+            .ok_or(AddressProblem::NotPostgres)?;
+        let (authority, path) = rest.split_once('/').ok_or(AddressProblem::NoDatabase)?;
         if path.contains(['?', '#']) {
-            return Err(
-                "it has parameters after the database name, which the program does not read".into(),
-            );
+            return Err(AddressProblem::Parameters);
         }
         let database = decode(path, "the database name")?;
         if database.is_empty() {
-            return Err("it names no database: add /<platform database> after the host".into());
+            return Err(AddressProblem::NoDatabase);
         }
         // The password may hold an `@`, so the host is after the last one.
-        let (userinfo, hostport) = authority
-            .rsplit_once('@')
-            .ok_or("it names no role: add <role>:<password>@ before the host")?;
+        let (userinfo, hostport) = authority.rsplit_once('@').ok_or(AddressProblem::NoRole)?;
         let (role, password) = match userinfo.split_once(':') {
             Some((role, password)) => (role, Some(password)),
             None => (userinfo, None),
         };
         let role = decode(role, "the role")?;
         if role.is_empty() {
-            return Err("it names no role: add <role>:<password>@ before the host".into());
+            return Err(AddressProblem::NoRole);
         }
         let password = password
             .map(|p| decode(p, "the password").map(Password))
@@ -162,17 +185,17 @@ impl DatabaseAddress {
     }
 }
 
-fn split_host_port(hostport: &str) -> Result<(String, u16), String> {
+fn split_host_port(hostport: &str) -> Result<(String, u16), AddressProblem> {
     let (host, port) = if let Some(bracketed) = hostport.strip_prefix('[') {
         let (host, after) = bracketed
             .split_once(']')
-            .ok_or("its IPv6 host has no closing ]")?;
+            .ok_or(AddressProblem::NoClosingBracket)?;
         let port = match after {
             "" => None,
             _ => Some(
                 after
                     .strip_prefix(':')
-                    .ok_or("something other than :<port> follows its IPv6 host")?,
+                    .ok_or(AddressProblem::AfterIpv6Host)?,
             ),
         };
         (host, port)
@@ -183,10 +206,10 @@ fn split_host_port(hostport: &str) -> Result<(String, u16), String> {
         }
     };
     if host.is_empty() {
-        return Err("it names no host".into());
+        return Err(AddressProblem::NoHost);
     }
     if host.contains(['/', '@', '[', ']', ' ']) {
-        return Err("its host is not a host name or address".into());
+        return Err(AddressProblem::BadHost);
     }
     let port = match port {
         None => 5432,
@@ -194,17 +217,17 @@ fn split_host_port(hostport: &str) -> Result<(String, u16), String> {
             .parse::<u16>()
             .ok()
             .filter(|p| *p != 0 && port.bytes().all(|b| b.is_ascii_digit()))
-            .ok_or("its port is not a number from 1 to 65535")?,
+            .ok_or(AddressProblem::BadPort)?,
     };
     Ok((host.to_owned(), port))
 }
 
-/// Percent-decodes one part of the address into UTF-8, with the words of
-/// each refusal (which never repeat the part, which may hold the password).
-fn decode(part: &str, what: &str) -> Result<String, String> {
+/// Percent-decodes one part of the address into UTF-8. A refusal names the
+/// part and never repeats it (it may hold the password).
+fn decode(part: &str, what: &'static str) -> Result<String, AddressProblem> {
     crate::percent::decode_checked(part, false).map_err(|refused| match refused {
-        Refused::BrokenEscape => format!("{what} holds a % that is not followed by two hex digits"),
-        Refused::NotUtf8 => format!("{what} is not UTF-8 once decoded"),
+        Refused::BrokenEscape => AddressProblem::BadPercent { part: what },
+        Refused::NotUtf8 => AddressProblem::NotUtf8 { part: what },
     })
 }
 
@@ -279,7 +302,7 @@ mod tests {
         }
         for part in &parts {
             assert_eq!(
-                decode(part, "the password"),
+                decode(part, "the password").map_err(|problem| problem.to_string()),
                 old_decode(part, "the password"),
                 "{part:?}"
             );
@@ -331,7 +354,7 @@ mod tests {
             format!("postgres://vm:{SECRET}@127.0.0.1/db?sslmode=require"),
             format!("mysql://vm:{SECRET}@127.0.0.1/db"),
         ] {
-            let error = DatabaseAddress::parse(&text).expect_err(&text);
+            let error = DatabaseAddress::parse(&text).expect_err(&text).to_string();
             assert!(
                 !error.contains(SECRET) && !error.contains("s3cr"),
                 "{error}"
@@ -346,5 +369,80 @@ mod tests {
         let shown = format!("{address:?} {:?}", address.with_database("other"));
         assert!(!shown.contains("s3cr"), "{shown}");
         assert!(shown.contains("<hidden>"), "{shown}");
+    }
+
+    // The sentences are the literals of the code before `AddressProblem`
+    // existed; the first column is a text that reaches each of them.
+    #[test]
+    fn each_sentence_is_the_old_one() {
+        let says = |text: &str| DatabaseAddress::parse(text).err().map(|e| e.to_string());
+        let cases = [
+            ("mysql://r:p@h/db", "it does not start with postgres://"),
+            (
+                "postgres://r:p@h",
+                "it names no database: add /<platform database> after the host",
+            ),
+            (
+                "postgres://r:p@h/",
+                "it names no database: add /<platform database> after the host",
+            ),
+            (
+                "postgres://r:p@h/db?x=1",
+                "it has parameters after the database name, which the program does not read",
+            ),
+            (
+                "postgres://h/db",
+                "it names no role: add <role>:<password>@ before the host",
+            ),
+            (
+                "postgres://:p@h/db",
+                "it names no role: add <role>:<password>@ before the host",
+            ),
+            ("postgres://r:p@[::1/db", "its IPv6 host has no closing ]"),
+            (
+                "postgres://r:p@[::1]x/db",
+                "something other than :<port> follows its IPv6 host",
+            ),
+            ("postgres://r:p@/db", "it names no host"),
+            (
+                "postgres://r:p@a b/db",
+                "its host is not a host name or address",
+            ),
+            (
+                "postgres://r:p@h:0/db",
+                "its port is not a number from 1 to 65535",
+            ),
+            (
+                "postgres://r:p@h:x/db",
+                "its port is not a number from 1 to 65535",
+            ),
+            (
+                "postgres://r:p@h/d%zz",
+                "the database name holds a % that is not followed by two hex digits",
+            ),
+            (
+                "postgres://r%zz:p@h/db",
+                "the role holds a % that is not followed by two hex digits",
+            ),
+            (
+                "postgres://r:p%zz@h/db",
+                "the password holds a % that is not followed by two hex digits",
+            ),
+            (
+                "postgres://r:p@h/d%ff",
+                "the database name is not UTF-8 once decoded",
+            ),
+            (
+                "postgres://r%ff:p@h/db",
+                "the role is not UTF-8 once decoded",
+            ),
+            (
+                "postgres://r:p%ff@h/db",
+                "the password is not UTF-8 once decoded",
+            ),
+        ];
+        for (text, sentence) in cases {
+            assert_eq!(says(text).as_deref(), Some(sentence), "{text}");
+        }
     }
 }

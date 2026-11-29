@@ -108,7 +108,8 @@ pub struct Unsupported {
 }
 
 /// Why a pull answered no structure.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{}", self.error())]
 pub enum Failed {
     /// The shared database could not be reached, refused the login, or
     /// failed otherwise.

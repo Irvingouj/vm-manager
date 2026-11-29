@@ -91,16 +91,17 @@ Another effort (#100, "Each Application's code runs in a process of its own") is
 | R9 | SDK exports nothing outside their file uses (`BUILD`, `structuredResources`, `entrySource`, `mainVerb`, `arrayLiteral`, `decodeValue`, `parseArray`); removing `export` changes the packed SDK's bytes, not its behaviour [A] | open, low value |
 | R10 | The release workflow's target list beside `release-check.sh`'s: no check [A] | open |
 
-## Errors (ADR 0027), on the branch `entropy/errors` until merged
+## Errors (ADR 0027)
 
 | # | Task | State |
 |---|---|---|
 | E1 | `thiserror` a direct dependency; every type that is an error derives `Error` and its words are its `#[error]`; the hand-written `Display` and `From` impls go [V] | done (batches 1 and 2) |
 | E2 | The low-level readers and the API's and the Dashboard's forms answer a typed error instead of a `String` (47 functions) [V] | done (batches 3 and 4) |
-| E3 | The tool: clap's value parsers and the tool's `Result<_, String>` readers | begun (batch 5) |
-| E4 | Every remaining `&'static str`, `()` and tuple error; the three places that compare an error's text | begun (batch 6) |
-| E5 | `blackbox/tests/structure_errors.rs`: the forbidden forms, with the exceptions that remain named and counted | open, after E4 |
+| E3 | The tool: clap's value parsers and the tool's `Result<_, String>` readers | done [V] |
+| E4 | Every remaining `&'static str`, `()` and tuple error; the three places that compare an error's text | done [V]; `NotServed` and Storage's `NotChecked` are states and answers, not errors |
+| E5 | `blackbox/tests/structure_errors.rs`: the forbidden forms, with the exceptions that remain named and counted | done [V]: four tests; the exceptions are four channel items and five `From<..> for String` |
 | E6 | `From<..> for String` marked `TRANSITIONAL` beside four types, for `main.rs`'s `Result<(), String>` | after #100 |
+| E7 | The item of the channel a response's body is streamed through is `Result<Bytes, String>` in `sent.rs` and `ingress.rs`, the same as on the runner's side | after #100 |
 
 ## The program's log (ADR 0028)
 

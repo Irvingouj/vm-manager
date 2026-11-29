@@ -51,13 +51,38 @@ use tokio_postgres::error::SqlState;
 
 use crate::log;
 use crate::platform_db::{DbError, PlatformDatabase};
-use key::InstallationKey;
+use key::{InstallationKey, KeyProblem};
 use seal::{Sealer, Use};
 use secret::digest;
 
 pub mod key;
 pub mod seal;
 pub mod secret;
+
+/// Why a sealed database login is not served: the words of the program's
+/// log and of what a Platform administrator reads (blackbox/CONTRACT.md,
+/// "Resources and Grants in full: At start"). A state a Resource or an own
+/// database is held in, not an error: nothing returns it with `?`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotServed {
+    /// The program has no installation key.
+    NoSecretKey,
+    /// The stored value is still in clear.
+    NotSealed,
+    /// The stored value does not open under the key.
+    DoesNotOpen,
+}
+
+impl NotServed {
+    /// The word: `no-secret-key`, `not-sealed` or `does-not-open`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NoSecretKey => "no-secret-key",
+            Self::NotSealed => "not-sealed",
+            Self::DoesNotOpen => "does-not-open",
+        }
+    }
+}
 
 /// The longest sealing a platform database from before may take: before
 /// `listening`, for 1,000 Resources and 1,000 own databases, finding the
@@ -87,7 +112,7 @@ pub struct Vault {
 impl Vault {
     /// The two keys, each derived from `key` for its use alone. The error
     /// is a message for the operator, never the key.
-    pub fn new(key: &InstallationKey) -> Result<Self, String> {
+    pub fn new(key: &InstallationKey) -> Result<Self, KeyProblem> {
         Ok(Self {
             resources: Sealer::new(key, Use::ResourceConnection)?,
             own_databases: Sealer::new(key, Use::OwnDatabasePassword)?,
@@ -585,6 +610,19 @@ pub fn open_own_password(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The words of the log and of the Platform administrator's view
+    /// (HEAD: the literals `no-secret-key`, `not-sealed`, `does-not-open`).
+    #[test]
+    fn not_served_is_its_word() {
+        for (reason, word) in [
+            (NotServed::NoSecretKey, "no-secret-key"),
+            (NotServed::NotSealed, "not-sealed"),
+            (NotServed::DoesNotOpen, "does-not-open"),
+        ] {
+            assert_eq!(reason.as_str(), word);
+        }
+    }
 
     fn vault() -> Vault {
         let key = InstallationKey::random().expect("the operating system gives randomness");

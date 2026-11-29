@@ -39,12 +39,14 @@ pub fn continues(earlier: &[Recorded], list: &[Migration]) -> bool {
 }
 
 /// Why a Version's own database could not be prepared.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum Problem {
     /// The list does not begin with the migrations the own database has
     /// had.
+    #[error("the list does not begin with the migrations the own database has had")]
     Diverged,
     /// A migration failed in the database; nothing was applied.
+    #[error("a migration failed in the database ({code})")]
     Failed {
         migration: String,
         /// Postgres's SQLSTATE.
@@ -53,6 +55,7 @@ pub enum Problem {
         message: String,
     },
     /// A migration broke a rule of the platform's; nothing was applied.
+    #[error("a migration broke the platform's rule {rule}")]
     Refused {
         /// The migration whose text broke the rule, or after which the
         /// check failed.
@@ -66,15 +69,18 @@ pub enum Problem {
     /// fixed name and description, `cause` why, as it was seen (with
     /// Postgres's SQLSTATE if it gave one): never Postgres's message, which
     /// could name a role beside the word password.
+    #[error("the own database could not be made ready or reached ({})", step.words)]
     Unavailable { step: Step, cause: Cause },
     /// The own database is not served now (no key, a value that does not
     /// open, a row still in clear): nothing was applied and nothing
     /// recorded (blackbox/CONTRACT.md, "Resources and Grants in full: At
     /// start").
+    #[error("the own database is not served now")]
     NotServed,
     /// The program was started without the installation's key, and this
     /// Application has no own database: a first Version is `409`
     /// `no-secret-key` and nothing of it is kept.
+    #[error("the program was started without the installation's key")]
     NoSecretKey,
 }
 

@@ -122,3 +122,9 @@ Written by a delegated model from a brief (part of it with a script); every conv
 - Behind their home modules, each with a unit test that holds the new body to the old one on a table of hard inputs: comparing secrets in constant time (`subtle`; one home, the tool's second comparer gone), quoting an SQL identifier (`postgres-protocol`), percent-encoding's writing half (`percent-encoding`), lower-case hex (`data-encoding`). All four crates were in the build already.
 - `platform_db/address.rs` lost its own `%XX` decoder to `percent::decode_checked`.
 - Kept, with the reason beside the code: the calendar's writing (the `time` crate stops at the year 9999), the DER reader of `own_tls.rs` (`der-parser` reads a length ours refuses), the strict percent-decoding, `quote_literal`.
+
+## Round 14: errors are one way (ADR 0027)
+
+- Six batches on the branch `entropy/errors`, merged here: every type that is an error derives `thiserror::Error`; about 130 functions that answered a `String`, a `&'static str`, `()` or a tuple answer a type; no code compares an error's text; the words an outsider reads come from a method. Each batch was reviewed by an agent that had not written it, and what it found was fixed before the commit.
+- Every text is the text it was: unit tests hold the sentences to the literals of the code before, and the black-box files that read them were run (`~/vm-work/v/summary-x3.txt`, `summary-x5.txt`: every line `exit=0`).
+- `blackbox/tests/structure_errors.rs` refuses the old forms. What remains is named and counted in it and waits for ADR 0024: four channel items, five `From<..> for String` for `main.rs`.

@@ -205,6 +205,11 @@ fn storage_refused(refused: storage::directory::Refused) -> Answer {
     Answer::error(status, refused.reason(), refused.message())
 }
 
+/// The Grants of a Resource cannot be told now; the Resource's name.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct GrantsUnknown(pub(crate) String);
+
 /// `503` `unavailable`: the Grants on the Resource `name` are not known now
 /// (crate::resources), and nothing is said on a guess.
 pub(super) fn grants_unknown(name: &str) -> Answer {
@@ -279,7 +284,7 @@ impl Api {
             // waiting; the User's access to a Resource is never guessed.
             let all = match self.known_resources().await {
                 Ok(all) => all,
-                Err(name) => return Ok(grants_unknown(&name)),
+                Err(GrantsUnknown(name)) => return Ok(grants_unknown(&name)),
             };
             let groups = groups_of(user);
             let mut resources = Vec::with_capacity(all.len());
@@ -297,7 +302,7 @@ impl Api {
         }
         let new = match read_resource(body) {
             Ok(new) => new,
-            Err(problem) => return Ok(Answer::malformed(problem, RESOURCE_FORM)),
+            Err(problem) => return Ok(Answer::malformed(&problem.message(), RESOURCE_FORM)),
         };
         let name = match &new {
             ToRegister::Database(new) => &new.name,
@@ -691,7 +696,7 @@ impl Api {
     ) -> Result<Answer, DbError> {
         let change = match read_text_change(body) {
             Ok(change) => change,
-            Err(problem) => return Ok(Answer::malformed(problem, PATCH_FORM)),
+            Err(problem) => return Ok(Answer::malformed(&problem.message(), PATCH_FORM)),
         };
         // One write of this Resource at a time, from before the row's
         // transaction to memory; a future given up here forgets what memory
@@ -794,7 +799,7 @@ impl Api {
     ) -> Result<Answer, DbError> {
         let change = match read_logins_change(body) {
             Ok(change) => change,
-            Err(problem) => return Ok(Answer::malformed(problem, LOGINS_FORM)),
+            Err(problem) => return Ok(Answer::malformed(&problem.message(), LOGINS_FORM)),
         };
         if !self.resources.has_vault() {
             return Ok(Answer::error(
@@ -1104,7 +1109,7 @@ impl Api {
         }
         let directory = match read_location(body) {
             Ok(directory) => directory,
-            Err(problem) => return Ok(Answer::malformed(problem, LOCATION_FORM)),
+            Err(problem) => return Ok(Answer::malformed(&problem.message(), LOCATION_FORM)),
         };
         let Some(root) = &self.storage.root else {
             return Ok(storage_refused(storage::directory::Refused::NotConfigured));
@@ -1372,7 +1377,7 @@ impl Api {
         }
         let (group, level) = match read_grant(body) {
             Ok(grant) => grant,
-            Err(problem) => return Ok(Answer::malformed(&problem, GRANT_FORM)),
+            Err(problem) => return Ok(Answer::malformed(&problem.message(), GRANT_FORM)),
         };
         if !resources::level_allowed(resource.kind, level) {
             return Ok(Answer::malformed(
@@ -1689,7 +1694,9 @@ impl Api {
     /// Grants memory does not know now read back first, all within one
     /// limit; `Err` with the name of the first Resource whose Grants still
     /// cannot be told (nothing is said of them on a guess).
-    pub(crate) async fn known_resources(&self) -> Result<Vec<Arc<resources::Resource>>, String> {
+    pub(crate) async fn known_resources(
+        &self,
+    ) -> Result<Vec<Arc<resources::Resource>>, GrantsUnknown> {
         let all = self.resources.list();
         let deadline = tokio::time::Instant::now() + resources::READ_BACK_WAIT;
         let mut known = Vec::with_capacity(all.len());
@@ -1697,7 +1704,7 @@ impl Api {
             match self.resources.read_back(&resource, deadline).await {
                 resources::ReadBack::Known => known.push(resource),
                 resources::ReadBack::Removed => {}
-                resources::ReadBack::Unknown => return Err(resource.name.clone()),
+                resources::ReadBack::Unknown => return Err(GrantsUnknown(resource.name.clone())),
             }
         }
         Ok(known)

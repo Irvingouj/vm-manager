@@ -347,7 +347,7 @@ async fn prepared(
     args: &DeployArgs,
     stage: &Cell<Stage>,
 ) -> Result<Ready, Ending> {
-    let place = Place::from_environment().map_err(Ending::credential_file)?;
+    let place = Place::from_environment().map_err(|problem| Ending::credential_file(&problem))?;
     let kept = read_kept(&place)?;
     let registry = check::registry(&kept).await?;
     let cx = Cx::new(project, own, &WHO);

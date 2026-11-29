@@ -57,6 +57,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use super::argument::Rejected;
 use super::data_loss::{self, Destroyed, lost, push_statement};
 use super::drizzle::{self, Journal, Outcome};
 use super::project_tools::{
@@ -107,7 +108,7 @@ const MAX_SQL_BYTES: u64 = 16 * 1024 * 1024;
 /// The longest `--name`.
 const MAX_NAME: usize = 100;
 
-fn migration_name(text: &str) -> Result<String, String> {
+fn migration_name(text: &str) -> Result<String, Rejected> {
     let fits = !text.is_empty()
         && text.len() <= MAX_NAME
         && text
@@ -116,9 +117,7 @@ fn migration_name(text: &str) -> Result<String, String> {
     if fits {
         Ok(text.to_owned())
     } else {
-        Err(format!(
-            "not a migration's name: use 1 to {MAX_NAME} lower-case letters, digits and _"
-        ))
+        Err(Rejected::NotAMigrationName { most: MAX_NAME })
     }
 }
 
@@ -648,5 +647,18 @@ fn generated(migration: &Migration, files: &[String]) -> Done {
             "files": files,
         }),
         text,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::migration_name;
+
+    #[test]
+    fn a_name_is_refused_in_the_words_it_had() {
+        assert_eq!(
+            migration_name("Bad Name").map_err(|e| e.to_string()),
+            Err("not a migration's name: use 1 to 100 lower-case letters, digits and _".to_owned())
+        );
     }
 }

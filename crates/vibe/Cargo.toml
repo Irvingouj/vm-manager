@@ -59,6 +59,8 @@ liblzma.workspace = true
 tar.workspace = true
 # Whether a Storage key is in NFC (src/storage/key.rs).
 unicode-normalization.workspace = true
+# Every error type derives `thiserror::Error` (AGENTS.md, Rust rules).
+thiserror.workspace = true
 
 [build-dependencies]
 flate2.workspace = true

@@ -144,17 +144,22 @@ pub struct Reply {
 }
 
 /// Why there is no answer.
+#[derive(Debug, thiserror::Error)]
 pub enum Failure {
     /// Nothing could be asked, or nothing came back in time: why, in a few
     /// words.
+    #[error("it could not be reached: {0}")]
     Unreachable(String),
     /// Something answered, but not in HTTP the tool understands.
+    #[error("{0}")]
     Unexpected(String),
     /// The TLS handshake failed, on the certificate or otherwise: what it
     /// was, in words. Nothing of the request was sent.
+    #[error("{0}")]
     Certificate(String),
     /// `VIBE_CA_FILE` cannot be used: crate::trust's message. Nothing was
     /// sent.
+    #[error("VIBE_CA_FILE cannot be used: {0}")]
     CaFile(String),
 }
 
@@ -181,7 +186,7 @@ pub async fn send_waiting(
     answer_timeout: Duration,
 ) -> Result<Reply, Failure> {
     let request = request(installation, method, path, sign, body)
-        .map_err(|()| Failure::Unexpected("the request could not be written".into()))?;
+        .map_err(|error| Failure::Unexpected(error.to_string()))?;
     match installation.route {
         Route::Plain(connect) => {
             let stream = within_connect(TcpStream::connect(connect)).await?;
@@ -190,7 +195,8 @@ pub async fn send_waiting(
         Route::Https { port, resolve } => {
             // The authorities first: a file that cannot be used ends the
             // command before anything is sent.
-            let config = crate::trust::client_config().map_err(Failure::CaFile)?;
+            let config =
+                crate::trust::client_config().map_err(|e| Failure::CaFile(e.to_string()))?;
             let server_name = rustls::pki_types::ServerName::try_from(installation.api_name())
                 .map_err(|_| {
                     Failure::Unexpected(format!(
@@ -275,14 +281,19 @@ fn refused(installation: &Installation<'_>, error: &std::io::Error) -> Failure {
     })
 }
 
+/// The request could not be made: a value is not one a header takes.
+#[derive(Debug, thiserror::Error)]
+#[error("the request could not be written")]
+struct NotWritten;
+
 fn request(
     installation: &Installation<'_>,
     method: Method,
     path: &str,
     sign: Sign<'_>,
     body: Option<Bytes>,
-) -> Result<Request<Full<Bytes>>, ()> {
-    let host = HeaderValue::try_from(installation.host()).map_err(|_| ())?;
+) -> Result<Request<Full<Bytes>>, NotWritten> {
+    let host = HeaderValue::try_from(installation.host()).map_err(|_| NotWritten)?;
     let mut builder = Request::builder()
         .method(method)
         .uri(path)
@@ -290,20 +301,20 @@ fn request(
     match sign {
         Sign::Anyone => {}
         Sign::Credential(secret) => {
-            let mut value =
-                HeaderValue::try_from(format!("Bearer {}", secret.expose())).map_err(|_| ())?;
+            let mut value = HeaderValue::try_from(format!("Bearer {}", secret.expose()))
+                .map_err(|_| NotWritten)?;
             value.set_sensitive(true);
             builder = builder.header(AUTHORIZATION, value);
         }
         Sign::StandIn { user, groups } => {
             builder = builder.header(
                 crate::sign_in::STAND_IN_USER_HEADER,
-                HeaderValue::from_bytes(user.as_bytes()).map_err(|_| ())?,
+                HeaderValue::from_bytes(user.as_bytes()).map_err(|_| NotWritten)?,
             );
             if let Some(groups) = groups {
                 builder = builder.header(
                     crate::sign_in::STAND_IN_GROUPS_HEADER,
-                    HeaderValue::from_bytes(groups.as_bytes()).map_err(|_| ())?,
+                    HeaderValue::from_bytes(groups.as_bytes()).map_err(|_| NotWritten)?,
                 );
             }
         }
@@ -315,7 +326,7 @@ fn request(
         }
         None => Full::new(Bytes::new()),
     };
-    builder.body(body).map_err(|_| ())
+    builder.body(body).map_err(|_| NotWritten)
 }
 
 /// The handshake, the request and its answer, on one connection that ends
@@ -366,5 +377,15 @@ fn failure(error: &hyper::Error) -> Failure {
         Failure::Unexpected("its answer is not HTTP the tool understands".into())
     } else {
         Failure::Unreachable(format!("the connection failed: {error}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::NotWritten;
+
+    #[test]
+    fn a_request_that_cannot_be_written_says_what_it_said() {
+        assert_eq!(NotWritten.to_string(), "the request could not be written");
     }
 }

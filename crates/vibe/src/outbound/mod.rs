@@ -27,7 +27,7 @@ pub mod wire;
 
 pub use entry::{Entry, EntryProblem, MAX_FILTER_BYTES, problem_words};
 pub use limits::{Program, Turns};
-pub use private::PrivateRanges;
+pub use private::{PrivateProblem, PrivateRanges, RangeProblem};
 
 /// What the installation's own address is, for the refusal
 /// `platform-itself`, and whose list this is.
@@ -162,12 +162,14 @@ pub struct Removed {
 }
 
 /// Why an entry could not be added.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum AddProblem {
     /// The list holds [`MOST`] entries already.
+    #[error("the list holds the most entries already")]
     TooMany,
     /// The platform database could not be written.
-    Database(DbError),
+    #[error("the platform database could not be written")]
+    Database(#[source] DbError),
 }
 
 /// The list as the program holds it.

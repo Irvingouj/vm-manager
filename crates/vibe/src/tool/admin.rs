@@ -19,13 +19,14 @@ use bytes::Bytes;
 use hyper::{Method, StatusCode};
 use serde_json::{Value, json};
 
+use super::argument::{NOT_AN_APPLICATION_NAME, Rejected};
 use super::client::{self, Installation, Sign};
 use super::credential_file::{Kept, Place, Secret};
 use super::theirs::Theirs;
 use super::{
     Done, Ending, Exit, Output, Reach, a_resource_name, call, day_of, domain, error_words, failed,
-    get_signed_in, json_of, not_an_application_name, not_success, read_kept, shell_word,
-    sign_in_expired, signed_in, unexpected,
+    get_signed_in, json_of, not_success, read_kept, shell_word, sign_in_expired, signed_in,
+    unexpected,
 };
 use crate::api::MAX_ENTRY_BYTES;
 use crate::calendar::rfc3339_micros;
@@ -363,34 +364,40 @@ pub struct OperationLogArgs {
 
 /// A name an Application could have (a reserved one included: it names no
 /// Application, which the installation says).
-fn any_application_name(text: &str) -> Result<String, String> {
+fn any_application_name(text: &str) -> Result<String, Rejected> {
     match check_name(text) {
-        Err(NameProblem::Invalid) => Err(not_an_application_name()),
+        Err(NameProblem::Invalid) => Err(Rejected::Fixed(NOT_AN_APPLICATION_NAME)),
         Ok(()) | Err(NameProblem::Reserved) => Ok(text.to_owned()),
     }
 }
 
-fn group_name(text: &str) -> Result<String, String> {
+fn group_name(text: &str) -> Result<String, Rejected> {
     if is_group(text) {
         Ok(text.to_owned())
     } else {
-        Err("not a Group: 1 to 256 bytes without control characters".into())
+        Err(Rejected::Fixed(
+            "not a Group: 1 to 256 bytes without control characters",
+        ))
     }
 }
 
-fn user_id(text: &str) -> Result<String, String> {
+fn user_id(text: &str) -> Result<String, Rejected> {
     if !crate::resources::fits_text(text, MAX_ENTRY_BYTES) {
-        Err("not a user id: 1 to 256 bytes without control characters".into())
+        Err(Rejected::Fixed(
+            "not a user id: 1 to 256 bytes without control characters",
+        ))
     } else {
         Ok(text.to_owned())
     }
 }
 
-fn time(text: &str) -> Result<String, String> {
+fn time(text: &str) -> Result<String, Rejected> {
     if rfc3339_micros(text).is_some() {
         Ok(text.to_owned())
     } else {
-        Err("not a time: RFC 3339 with a date, a time and an offset, such as 2026-11-21T10:00:00Z or 2026-11-21T11:00:00+01:00, up to microseconds".into())
+        Err(Rejected::Fixed(
+            "not a time: RFC 3339 with a date, a time and an offset, such as 2026-11-21T10:00:00Z or 2026-11-21T11:00:00+01:00, up to microseconds",
+        ))
     }
 }
 
@@ -947,7 +954,8 @@ async fn connect_oidc(args: &ConnectOidcArgs) -> Result<Done, Ending> {
                     ),
                 ));
             }
-            let place = Place::from_environment().map_err(Ending::credential_file)?;
+            let place =
+                Place::from_environment().map_err(|problem| Ending::credential_file(&problem))?;
             kept = read_kept(&place)?;
             let reply = client::send(
                 &kept.at(),
@@ -1015,19 +1023,21 @@ async fn connect_oidc(args: &ConnectOidcArgs) -> Result<Done, Ending> {
 }
 
 /// `--kind`: the two kinds of Resource.
-fn kind(text: &str) -> Result<String, String> {
+fn kind(text: &str) -> Result<String, Rejected> {
     match ResourceKind::of(text) {
         Some(_) => Ok(text.to_owned()),
-        None => Err("a Resource's kind is `postgres` or `storage`".to_owned()),
+        None => Err(Rejected::Fixed(
+            "a Resource's kind is `postgres` or `storage`",
+        )),
     }
 }
 
 /// `--directory`: an absolute path, as a storage registration needs.
-fn absolute_path(text: &str) -> Result<String, String> {
+fn absolute_path(text: &str) -> Result<String, Rejected> {
     if std::path::Path::new(text).is_absolute() {
         Ok(text.to_owned())
     } else {
-        Err("--directory is an absolute path".to_owned())
+        Err(Rejected::Fixed("--directory is an absolute path"))
     }
 }
 
@@ -1808,4 +1818,36 @@ async fn grants(args: &GrantsArgs) -> Result<Done, Ending> {
 enum Either<'a> {
     Resource(&'a str),
     Group(&'a str),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{absolute_path, any_application_name, group_name, kind, time, user_id};
+
+    /// The sentences are those of the HEAD parsers (they returned a `String` as the error).
+    #[test]
+    fn the_parsers_refuse_in_the_words_they_had() {
+        let name = any_application_name("-no").map_err(|e| e.to_string());
+        assert_eq!(name, Err("not an Application's name: 1 to 63 lower-case letters, digits and hyphens, not starting or ending with a hyphen, and not beginning with xn--".to_owned()));
+        assert_eq!(
+            group_name("").map_err(|e| e.to_string()),
+            Err("not a Group: 1 to 256 bytes without control characters".to_owned())
+        );
+        assert_eq!(
+            user_id("").map_err(|e| e.to_string()),
+            Err("not a user id: 1 to 256 bytes without control characters".to_owned())
+        );
+        assert_eq!(
+            time("yesterday").map_err(|e| e.to_string()),
+            Err("not a time: RFC 3339 with a date, a time and an offset, such as 2026-11-21T10:00:00Z or 2026-11-21T11:00:00+01:00, up to microseconds".to_owned())
+        );
+        assert_eq!(
+            kind("x").map_err(|e| e.to_string()),
+            Err("a Resource's kind is `postgres` or `storage`".to_owned())
+        );
+        assert_eq!(
+            absolute_path("a/b").map_err(|e| e.to_string()),
+            Err("--directory is an absolute path".to_owned())
+        );
+    }
 }

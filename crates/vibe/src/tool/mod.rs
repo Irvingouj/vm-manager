@@ -38,6 +38,7 @@ macro_rules! put {
 }
 
 mod admin;
+mod argument;
 mod browser;
 mod check;
 mod child;
@@ -84,6 +85,7 @@ use hyper::{Method, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use argument::Rejected;
 use client::{Failure, HTTPS_PORT, Installation, Reply, Route, Sign};
 use credential_file::{Found, Kept, Place, Secret};
 use theirs::Theirs;
@@ -387,8 +389,8 @@ impl Ending {
         }
     }
 
-    fn credential_file(message: String) -> Self {
-        Self::new(Exit::Failed, "credential-file", message)
+    fn credential_file(problem: &credential_file::Problem) -> Self {
+        Self::new(Exit::Failed, "credential-file", problem.to_string())
     }
 }
 
@@ -620,44 +622,42 @@ fn write_to(out: &mut impl Write, text: &str) -> io::Result<()> {
 
 // The command line's own checks: each failure is exit code 2, by clap.
 
-fn domain(text: &str) -> Result<String, String> {
+fn domain(text: &str) -> Result<String, Rejected> {
     let domain = text.trim_end_matches('.').to_ascii_lowercase();
     if domain.is_empty() || !domain.split('.').all(is_dns_label) {
-        return Err(
-            "not a domain name: use DNS labels joined by dots, such as vibe.example.com".into(),
-        );
+        return Err(Rejected::Fixed(
+            "not a domain name: use DNS labels joined by dots, such as vibe.example.com",
+        ));
     }
     Ok(domain)
 }
 
-fn loopback(text: &str) -> Result<SocketAddr, String> {
+fn loopback(text: &str) -> Result<SocketAddr, Rejected> {
     let address: SocketAddr = text.parse().map_err(|_| {
-        "not an address and port: use a loopback address, such as 127.0.0.1:8080 or [::1]:8080"
-            .to_owned()
+        Rejected::Fixed(
+            "not an address and port: use a loopback address, such as 127.0.0.1:8080 or [::1]:8080",
+        )
     })?;
     if !address.ip().is_loopback() || address.port() == 0 {
-        return Err(
-            "the tool speaks plain HTTP, so only to a loopback address and port, such as 127.0.0.1:8080 or [::1]:8080"
-                .into(),
-        );
+        return Err(Rejected::Fixed(
+            "the tool speaks plain HTTP, so only to a loopback address and port, such as 127.0.0.1:8080 or [::1]:8080",
+        ));
     }
     Ok(address)
 }
 
-fn ip_alone(text: &str) -> Result<IpAddr, String> {
-    text.parse().map_err(|_| {
-        "not an IP address: write an IPv4 or IPv6 address alone, such as 192.0.2.10 or 2001:db8::10 (no port: that is --port)".to_owned()
-    })
+fn ip_alone(text: &str) -> Result<IpAddr, Rejected> {
+    text.parse().map_err(|_| Rejected::Fixed("not an IP address: write an IPv4 or IPv6 address alone, such as 192.0.2.10 or 2001:db8::10 (no port: that is --port)"))
 }
 
-fn stand_in_value(text: &str) -> Result<String, String> {
+fn stand_in_value(text: &str) -> Result<String, Rejected> {
     if text.is_empty()
         || text.len() > MAX_STAND_IN_VALUE_BYTES
         || text.chars().any(char::is_control)
     {
-        return Err(format!(
-            "use 1 to {MAX_STAND_IN_VALUE_BYTES} bytes without control characters"
-        ));
+        return Err(Rejected::StandInValue {
+            most: MAX_STAND_IN_VALUE_BYTES,
+        });
     }
     Ok(text.to_owned())
 }
@@ -690,10 +690,16 @@ fn project_of(given: Option<&Path>, command: &str) -> Result<PathBuf, Ending> {
 
 /// A file or folder of the project that cannot be read, written or made.
 fn file_problem(what: &str, how: &str, error: &io::Error, command: &str) -> Ending {
+    file_problem_said(what, &format!("{how} ({error})"), command)
+}
+
+/// [`file_problem`] with what is wrong already said: `cannot be made (the
+/// system's reason)`.
+fn file_problem_said(what: &str, said: &dyn std::fmt::Display, command: &str) -> Ending {
     Ending::new(
         Exit::Failed,
         "project-file",
-        format!("{what} {how} ({error}): make it writable by you, then run {command} again"),
+        format!("{what} {said}: make it writable by you, then run {command} again"),
     )
 }
 
@@ -839,7 +845,10 @@ fn not_success(at: Installation<'_>, reply: &Reply) -> Ending {
 
 /// Reads what is kept: not signed in when nothing is.
 fn read_kept(place: &Place) -> Result<Kept, Ending> {
-    match place.read().map_err(Ending::credential_file)? {
+    match place
+        .read()
+        .map_err(|problem| Ending::credential_file(&problem))?
+    {
         Found::Nothing => Err(not_signed_in()),
         Found::Kept(kept) => Ok(kept),
     }
@@ -847,23 +856,20 @@ fn read_kept(place: &Place) -> Result<Kept, Ending> {
 
 /// The kept sign-in: exit code `4` when there is none.
 fn signed_in() -> Result<Kept, Ending> {
-    let place = Place::from_environment().map_err(Ending::credential_file)?;
+    let place = Place::from_environment().map_err(|problem| Ending::credential_file(&problem))?;
     read_kept(&place)
 }
 
 /// A command-line argument that names a Resource, or the words that refuse
 /// it.
-fn a_resource_name(text: &str) -> Result<String, String> {
+fn a_resource_name(text: &str) -> Result<String, Rejected> {
     if crate::resources::is_resource_name(text) {
         Ok(text.to_owned())
     } else {
-        Err("not a Resource's name: 1 to 63 lower-case letters, digits and underscores, starting with a letter".into())
+        Err(Rejected::Fixed(
+            "not a Resource's name: 1 to 63 lower-case letters, digits and underscores, starting with a letter",
+        ))
     }
-}
-
-/// The words that refuse a text that is not an Application's name.
-fn not_an_application_name() -> String {
-    "not an Application's name: 1 to 63 lower-case letters, digits and hyphens, not starting or ending with a hyphen, and not beginning with xn--".into()
 }
 
 /// The day of an RFC 3339 time: its first ten bytes when it has them.
@@ -994,10 +1000,12 @@ fn sign_in_refused(message: String) -> Ending {
 }
 
 async fn sign_in(args: &SignInArgs) -> Result<Done, Ending> {
-    let place = Place::from_environment().map_err(Ending::credential_file)?;
+    let place = Place::from_environment().map_err(|problem| Ending::credential_file(&problem))?;
     // The folder first, so that a credential is never made that cannot be
     // kept.
-    place.prepare().map_err(Ending::credential_file)?;
+    place
+        .prepare()
+        .map_err(|problem| Ending::credential_file(&problem))?;
     // An earlier credential is ended once the new one is kept; one that
     // cannot be read is simply replaced.
     let earlier = match place.read() {
@@ -1064,10 +1072,10 @@ async fn sign_in(args: &SignInArgs) -> Result<Done, Ending> {
         expires_at: made.expires_at,
         through_browser,
     };
-    if let Err(message) = place.write(&kept) {
+    if let Err(problem) = place.write(&kept) {
         // Not kept, so not left alive at the installation either.
         end_at(&kept).await;
-        return Err(Ending::credential_file(message));
+        return Err(Ending::credential_file(&problem));
     }
     if let Some(earlier) = earlier {
         end_at(&earlier).await;
@@ -1147,14 +1155,16 @@ async fn end_at(kept: &Kept) -> bool {
 }
 
 async fn sign_out() -> Result<Done, Ending> {
-    let place = Place::from_environment().map_err(Ending::credential_file)?;
+    let place = Place::from_environment().map_err(|problem| Ending::credential_file(&problem))?;
     let found = place.read();
     let (domain, ended) = match &found {
         Ok(Found::Kept(kept)) => (Some(kept.domain.as_str()), end_at(kept).await),
         // A file that cannot be read is removed all the same.
         Ok(Found::Nothing) | Err(_) => (None, false),
     };
-    let removed = place.remove().map_err(Ending::credential_file)?;
+    let removed = place
+        .remove()
+        .map_err(|problem| Ending::credential_file(&problem))?;
     let text = match (removed, ended) {
         (false, _) => "Not signed in: there was nothing to sign out of.\n".to_owned(),
         (true, true) => format!(
@@ -1173,7 +1183,7 @@ async fn sign_out() -> Result<Done, Ending> {
 }
 
 async fn whoami() -> Result<Done, Ending> {
-    let place = Place::from_environment().map_err(Ending::credential_file)?;
+    let place = Place::from_environment().map_err(|problem| Ending::credential_file(&problem))?;
     let kept = read_kept(&place)?;
     let me: Me = shaped(kept.at(), get_signed_in(&kept, "/v1/me").await?)?;
     Ok(Done {
@@ -1210,7 +1220,7 @@ struct ResourceList {
 }
 
 async fn resources() -> Result<Done, Ending> {
-    let place = Place::from_environment().map_err(Ending::credential_file)?;
+    let place = Place::from_environment().map_err(|problem| Ending::credential_file(&problem))?;
     let kept = read_kept(&place)?;
     let list: ResourceList = shaped(kept.at(), get_signed_in(&kept, "/v1/resources").await?)?;
     let mut text = String::new();
@@ -1279,7 +1289,7 @@ struct ApplicationList {
 }
 
 async fn applications() -> Result<Done, Ending> {
-    let place = Place::from_environment().map_err(Ending::credential_file)?;
+    let place = Place::from_environment().map_err(|problem| Ending::credential_file(&problem))?;
     let kept = read_kept(&place)?;
     let list: ApplicationList = shaped(kept.at(), get_signed_in(&kept, "/v1/applications").await?)?;
     let mut text = String::new();
@@ -1321,6 +1331,69 @@ async fn applications() -> Result<Done, Ending> {
 #[cfg(test)]
 mod tests {
     use super::Exit;
+    use clap::{Args, Command};
+
+    /// What clap prints for a refused argument is the parser's words, as
+    /// before the parsers had an error type: the line of HEAD, built from
+    /// its literal.
+    #[test]
+    fn clap_prints_a_refused_domain_as_it_did() {
+        let command = super::admin::ConnectOidcArgs::augment_args(Command::new("vibe"));
+        let error = command
+            .try_get_matches_from(["vibe", "--issuer", "https://x.example", "--domain", "a_b"])
+            .err();
+        let rendered = error.map(|e| e.render().to_string()).unwrap_or_default();
+        let expected = "error: invalid value 'a_b' for '--domain <DOMAIN>': not a domain name: use DNS labels joined by dots, such as vibe.example.com";
+        assert_eq!(rendered.lines().next(), Some(expected));
+    }
+
+    #[test]
+    fn the_command_lines_own_checks_refuse_in_the_words_they_had() {
+        assert_eq!(
+            super::domain("").err().map(|e| e.to_string()).as_deref(),
+            Some("not a domain name: use DNS labels joined by dots, such as vibe.example.com")
+        );
+        assert_eq!(
+            super::loopback("x").err().map(|e| e.to_string()).as_deref(),
+            Some(
+                "not an address and port: use a loopback address, such as 127.0.0.1:8080 or [::1]:8080"
+            )
+        );
+        assert_eq!(
+            super::loopback("192.0.2.1:80")
+                .err()
+                .map(|e| e.to_string())
+                .as_deref(),
+            Some(
+                "the tool speaks plain HTTP, so only to a loopback address and port, such as 127.0.0.1:8080 or [::1]:8080"
+            )
+        );
+        assert_eq!(
+            super::ip_alone("x:1")
+                .err()
+                .map(|e| e.to_string())
+                .as_deref(),
+            Some(
+                "not an IP address: write an IPv4 or IPv6 address alone, such as 192.0.2.10 or 2001:db8::10 (no port: that is --port)"
+            )
+        );
+        assert_eq!(
+            super::stand_in_value("")
+                .err()
+                .map(|e| e.to_string())
+                .as_deref(),
+            Some("use 1 to 256 bytes without control characters")
+        );
+        assert_eq!(
+            super::a_resource_name("A")
+                .err()
+                .map(|e| e.to_string())
+                .as_deref(),
+            Some(
+                "not a Resource's name: 1 to 63 lower-case letters, digits and underscores, starting with a letter"
+            )
+        );
+    }
 
     /// The numbers of `blackbox/CONTRACT.md` ("The tool: Every command",
     /// "Exit codes"): `1` failed, `2` the command line is wrong, `3`

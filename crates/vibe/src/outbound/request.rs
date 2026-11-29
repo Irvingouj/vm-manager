@@ -16,6 +16,12 @@ pub const MOST_HEADER_BYTES: usize = 64 * 1024;
 /// a body: the glue pumps a larger one as a stream.
 pub const INLINE_BODY_BYTES: usize = 64 * 1024;
 
+/// Why a call's arguments are none: the sentence, a fixed one that names no
+/// value the code gave.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct RequestProblem(&'static str);
+
 /// What a redirect does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Redirect {
@@ -93,16 +99,16 @@ pub fn credential(name: &HeaderName) -> bool {
 }
 
 /// The arguments of a call, or the sentence saying why they are none.
-pub fn read(args: &Value) -> Result<Args, String> {
+pub fn read(args: &Value) -> Result<Args, RequestProblem> {
     let object = args
         .as_object()
-        .ok_or_else(|| "the arguments of a fetch are an object".to_owned())?;
+        .ok_or(RequestProblem("the arguments of a fetch are an object"))?;
     let url = object
         .get("url")
         .and_then(Value::as_str)
-        .ok_or_else(|| "`url` is a string".to_owned())?;
+        .ok_or(RequestProblem("`url` is a string"))?;
     if url.len() > ADDRESS_BYTES {
-        return Err("the address is longer than 8 KiB".to_owned());
+        return Err(RequestProblem("the address is longer than 8 KiB"));
     }
     let method = match object.get("method") {
         None | Some(Value::Null) => "GET",
@@ -110,10 +116,10 @@ pub fn read(args: &Value) -> Result<Args, String> {
             .iter()
             .find(|known| known.eq_ignore_ascii_case(given))
             .copied()
-            .ok_or_else(|| {
-                "the method is none of GET, HEAD, POST, PUT, PATCH, DELETE and OPTIONS".to_owned()
-            })?,
-        Some(_) => return Err("`method` is a string".to_owned()),
+            .ok_or(RequestProblem(
+                "the method is none of GET, HEAD, POST, PUT, PATCH, DELETE and OPTIONS",
+            ))?,
+        Some(_) => return Err(RequestProblem("`method` is a string")),
     };
     let redirect = match object.get("redirect") {
         None | Some(Value::Null) => Redirect::Follow,
@@ -121,9 +127,9 @@ pub fn read(args: &Value) -> Result<Args, String> {
             "follow" => Redirect::Follow,
             "manual" => Redirect::Manual,
             "error" => Redirect::Error,
-            _ => return Err("`redirect` is follow, manual or error".to_owned()),
+            _ => return Err(RequestProblem("`redirect` is follow, manual or error")),
         },
-        Some(_) => return Err("`redirect` is a string".to_owned()),
+        Some(_) => return Err(RequestProblem("`redirect` is a string")),
     };
     let headers = read_headers(object.get("headers"))?;
     let body = read_body(object.get("body"))?;
@@ -136,14 +142,14 @@ pub fn read(args: &Value) -> Result<Args, String> {
     })
 }
 
-fn read_headers(value: Option<&Value>) -> Result<Vec<(HeaderName, HeaderValue)>, String> {
+fn read_headers(value: Option<&Value>) -> Result<Vec<(HeaderName, HeaderValue)>, RequestProblem> {
     let list = match value {
         None | Some(Value::Null) => return Ok(Vec::new()),
         Some(Value::Array(list)) => list,
-        Some(_) => return Err("`headers` is a list of [name, value]".to_owned()),
+        Some(_) => return Err(RequestProblem("`headers` is a list of [name, value]")),
     };
     if list.len() > MOST_HEADERS {
-        return Err("more than 100 headers".to_owned());
+        return Err(RequestProblem("more than 100 headers"));
     }
     let mut bytes = 0_usize;
     let mut headers = Vec::with_capacity(list.len());
@@ -152,29 +158,30 @@ fn read_headers(value: Option<&Value>) -> Result<Vec<(HeaderName, HeaderValue)>,
             pair.get(0).and_then(Value::as_str),
             pair.get(1).and_then(Value::as_str),
         ) else {
-            return Err("a header is a [name, value] of strings".to_owned());
+            return Err(RequestProblem("a header is a [name, value] of strings"));
         };
         bytes = bytes.saturating_add(name.len()).saturating_add(value.len());
         if bytes > MOST_HEADER_BYTES {
-            return Err("the headers are more than 64 KiB together".to_owned());
+            return Err(RequestProblem("the headers are more than 64 KiB together"));
         }
         let name = HeaderName::from_bytes(name.as_bytes())
-            .map_err(|_| "a header's name cannot be sent".to_owned())?;
+            .map_err(|_| RequestProblem("a header's name cannot be sent"))?;
         let value = HeaderValue::from_bytes(value.as_bytes())
-            .map_err(|_| "a header's value cannot be sent".to_owned())?;
+            .map_err(|_| RequestProblem("a header's value cannot be sent"))?;
         headers.push((name, value));
     }
     Ok(headers)
 }
 
-fn read_body(value: Option<&Value>) -> Result<BodyArg, String> {
-    let kinds = "`body` is a string, bytes, a stream, URLSearchParams, FormData or a Blob";
+fn read_body(value: Option<&Value>) -> Result<BodyArg, RequestProblem> {
+    let kinds =
+        RequestProblem("`body` is a string, bytes, a stream, URLSearchParams, FormData or a Blob");
     match value {
         None | Some(Value::Null) => Ok(BodyArg::None),
         Some(Value::String(text)) if text.is_empty() => Ok(BodyArg::Text(String::new())),
         Some(Value::String(text)) => {
             if text.len() > INLINE_BODY_BYTES {
-                Err(kinds.to_owned())
+                Err(kinds)
             } else {
                 Ok(BodyArg::Text(text.clone()))
             }
@@ -198,16 +205,16 @@ fn read_body(value: Option<&Value>) -> Result<BodyArg, String> {
                     None => None,
                     Some(length) => match length.as_u64() {
                         Some(length) => Some(length),
-                        None => return Err(kinds.to_owned()),
+                        None => return Err(kinds),
                     },
                 };
                 if let Some(id) = marker.get("$pumped").and_then(Value::as_u64) {
                     return Ok(BodyArg::Pumped { id, length });
                 }
             }
-            Err(kinds.to_owned())
+            Err(kinds)
         }
-        Some(_) => Err(kinds.to_owned()),
+        Some(_) => Err(kinds),
     }
 }
 
@@ -216,6 +223,74 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    // The sentences are the literals of the code before `RequestProblem`
+    // existed.
+    #[test]
+    fn each_sentence_is_the_old_one() {
+        let says = |args: Value| read(&args).err().map(|e| e.to_string());
+        let url = "https://a.example/";
+        let kinds = "`body` is a string, bytes, a stream, URLSearchParams, FormData or a Blob";
+        let many: Vec<Value> = (0..101).map(|i| json!([format!("x-{i}"), "v"])).collect();
+        let cases = [
+            (json!(7), "the arguments of a fetch are an object"),
+            (json!({}), "`url` is a string"),
+            (
+                json!({ "url": format!("{url}{}", "x".repeat(ADDRESS_BYTES)) }),
+                "the address is longer than 8 KiB",
+            ),
+            (
+                json!({ "url": url, "method": "TRACE" }),
+                "the method is none of GET, HEAD, POST, PUT, PATCH, DELETE and OPTIONS",
+            ),
+            (json!({ "url": url, "method": 3 }), "`method` is a string"),
+            (
+                json!({ "url": url, "redirect": "other" }),
+                "`redirect` is follow, manual or error",
+            ),
+            (
+                json!({ "url": url, "redirect": 1 }),
+                "`redirect` is a string",
+            ),
+            (
+                json!({ "url": url, "headers": 1 }),
+                "`headers` is a list of [name, value]",
+            ),
+            (
+                json!({ "url": url, "headers": many }),
+                "more than 100 headers",
+            ),
+            (
+                json!({ "url": url, "headers": [[1, 2]] }),
+                "a header is a [name, value] of strings",
+            ),
+            (
+                json!({ "url": url, "headers": [["x-big", "v".repeat(MOST_HEADER_BYTES)]] }),
+                "the headers are more than 64 KiB together",
+            ),
+            (
+                json!({ "url": url, "headers": [["bad name", "v"]] }),
+                "a header's name cannot be sent",
+            ),
+            (
+                json!({ "url": url, "headers": [["x", "a\r\nb: c"]] }),
+                "a header's value cannot be sent",
+            ),
+            (json!({ "url": url, "body": 7 }), kinds),
+            (json!({ "url": url, "body": { "other": 1 } }), kinds),
+            (
+                json!({ "url": url, "body": { "$pumped": 1, "$length": "3" } }),
+                kinds,
+            ),
+            (
+                json!({ "url": url, "body": "x".repeat(INLINE_BODY_BYTES + 1) }),
+                kinds,
+            ),
+        ];
+        for (args, sentence) in cases {
+            assert_eq!(says(args.clone()).as_deref(), Some(sentence), "{args}");
+        }
+    }
 
     #[test]
     fn a_call_with_nothing_but_an_address_is_a_get_that_follows() {

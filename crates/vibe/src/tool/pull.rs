@@ -506,7 +506,7 @@ pub(super) async fn pull(args: &PullArgs) -> Result<Done, Ending> {
     let project = project_of(args.project.as_deref(), "vibe pull")?;
     let name = &args.resource;
     let pull = Pull::prepare(&project, name, "vibe pull", false)?;
-    let place = Place::from_environment().map_err(Ending::credential_file)?;
+    let place = Place::from_environment().map_err(|problem| Ending::credential_file(&problem))?;
     let kept = read_kept(&place)?;
     let pulled = pull.fetch(&kept).await?;
 

@@ -38,8 +38,8 @@ use sha2::{Digest, Sha256};
 use tokio_postgres::Client;
 
 use super::super::{Ending, Exit, resource_folder, resources_folder};
-use super::PgFailed;
 use super::postgres::{CONNECT_WAIT, HOST, Secret};
+use super::{NoRandomness, PgFailed};
 use crate::platform_db::{Cause, Connection, DatabaseAddress, quote_identifier, quote_literal};
 use crate::resources::{NewReach, NewResource, Resources};
 use crate::storage::directory::{MARKER, STAGING};
@@ -348,9 +348,21 @@ fn database_of(resource: &str) -> String {
 
 /// Why a statement of the superuser's or the owner's did not run: its
 /// cause, and the database's own message when it gave one.
+#[derive(thiserror::Error)]
+#[error("{}", self.words())]
 struct Refused {
     cause: Cause,
     said: Option<String>,
+}
+
+/// `said` is the database's own message, which can name a role: a debug
+/// print shows the cause only.
+impl std::fmt::Debug for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Refused")
+            .field("cause", &self.cause)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Refused {
@@ -400,15 +412,12 @@ async fn run(client: &Client, statement: &str) -> Result<(), Refused> {
 
 /// Why a stand-in could not be made: the private Postgres's failure, or no
 /// randomness for a password.
+#[derive(Debug, thiserror::Error)]
 enum Stop {
-    Pg(PgFailed),
-    NoRandomness(String),
-}
-
-impl From<PgFailed> for Stop {
-    fn from(failed: PgFailed) -> Self {
-        Self::Pg(failed)
-    }
+    #[error(transparent)]
+    Pg(#[from] PgFailed),
+    #[error("no randomness for a password: {0}")]
+    NoRandomness(NoRandomness),
 }
 
 impl Stop {

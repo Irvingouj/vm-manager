@@ -19,6 +19,30 @@ use std::net::IpAddr;
 /// The most ranges the operator may open.
 pub const MOST: usize = 16;
 
+/// Why a value is not an address or a range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum RangeProblem {
+    #[error("the part before / is not an IP address")]
+    AddressBeforeSlash,
+    #[error("the part after / is not a whole number")]
+    PrefixNotNumber,
+    #[error("the part after / is more than the address has bits")]
+    PrefixTooLong,
+    #[error("it is neither an IP address nor a range in CIDR form")]
+    Neither,
+}
+
+/// Why the ranges the operator gave are not taken.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum PrivateProblem {
+    /// More than [`MOST`] values.
+    #[error("at most {MOST} ranges may be opened, {given} are given")]
+    TooMany { given: usize },
+    /// A value that is none of the two forms; the operator's own text.
+    #[error("{value:?} is not an address or a range: {why}")]
+    NotARange { value: String, why: RangeProblem },
+}
+
 /// One range: an address and how many of its leading bits are fixed.
 #[derive(Clone, Copy, Debug)]
 struct Range {
@@ -29,31 +53,27 @@ struct Range {
 impl Range {
     /// `text` as an address (`10.9.1.5`, `[::1]`'s inside) or a range in
     /// CIDR form (`10.9.0.0/24`, `fd00::/8`).
-    fn parse(text: &str) -> Result<Self, &'static str> {
+    fn parse(text: &str) -> Result<Self, RangeProblem> {
         match text.split_once('/') {
             Some((address, prefix)) => {
                 let address: IpAddr = address
                     .parse()
-                    .map_err(|_| "the part before / is not an IP address")?;
+                    .map_err(|_| RangeProblem::AddressBeforeSlash)?;
                 if prefix.is_empty() || !prefix.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err("the part after / is not a whole number");
+                    return Err(RangeProblem::PrefixNotNumber);
                 }
-                let prefix: u8 = prefix
-                    .parse()
-                    .map_err(|_| "the part after / is not a whole number")?;
+                let prefix: u8 = prefix.parse().map_err(|_| RangeProblem::PrefixNotNumber)?;
                 let most = match address {
                     IpAddr::V4(_) => 32,
                     IpAddr::V6(_) => 128,
                 };
                 if prefix > most {
-                    return Err("the part after / is more than the address has bits");
+                    return Err(RangeProblem::PrefixTooLong);
                 }
                 Ok(Self { address, prefix })
             }
             None => {
-                let address: IpAddr = text
-                    .parse()
-                    .map_err(|_| "it is neither an IP address nor a range in CIDR form")?;
+                let address: IpAddr = text.parse().map_err(|_| RangeProblem::Neither)?;
                 let prefix = match address {
                     IpAddr::V4(_) => 32,
                     IpAddr::V6(_) => 128,
@@ -119,17 +139,19 @@ impl PrivateRanges {
 
     /// `values` as the command line gave them. `Err` with why, naming the
     /// value that is not one; a 17th is an error too.
-    pub fn parse(values: &[String]) -> Result<Self, String> {
+    pub fn parse(values: &[String]) -> Result<Self, PrivateProblem> {
         if values.len() > MOST {
-            return Err(format!(
-                "at most {MOST} ranges may be opened, {} are given",
-                values.len()
-            ));
+            return Err(PrivateProblem::TooMany {
+                given: values.len(),
+            });
         }
         let mut ranges = Vec::with_capacity(values.len());
         for value in values {
-            let range = Range::parse(value)
-                .map_err(|why| format!("{value:?} is not an address or a range: {why}"))?;
+            let range = Range::parse(value).map_err(|why| PrivateProblem::NotARange {
+                // Copied only when the value is refused: the refusal names it.
+                value: value.clone(),
+                why,
+            })?;
             ranges.push(range);
         }
         Ok(Self {
@@ -165,6 +187,41 @@ mod tests {
 
     fn address(text: &str) -> IpAddr {
         text.parse().unwrap_or_else(|e| panic!("{text:?}: {e}"))
+    }
+
+    // The sentences are the literals of the code before `PrivateProblem`
+    // existed.
+    #[test]
+    fn each_sentence_is_the_old_one() {
+        let says = |values: &[&str]| {
+            let values: Vec<String> = values.iter().map(|v| (*v).to_owned()).collect();
+            PrivateRanges::parse(&values).err().map(|e| e.to_string())
+        };
+        let seventeen: Vec<String> = (0..17).map(|n| format!("10.{n}.0.0/16")).collect();
+        let seventeen: Vec<&str> = seventeen.iter().map(String::as_str).collect();
+        assert_eq!(
+            says(&seventeen).as_deref(),
+            Some("at most 16 ranges may be opened, 17 are given")
+        );
+        let cases = [
+            ("x/8", "the part before / is not an IP address"),
+            ("10.0.0.0/", "the part after / is not a whole number"),
+            ("10.0.0.0/999", "the part after / is not a whole number"),
+            (
+                "10.0.0.0/33",
+                "the part after / is more than the address has bits",
+            ),
+            (
+                "banana",
+                "it is neither an IP address nor a range in CIDR form",
+            ),
+        ];
+        for (value, why) in cases {
+            assert_eq!(
+                says(&[value]).as_deref(),
+                Some(format!("{value:?} is not an address or a range: {why}").as_str())
+            );
+        }
     }
 
     #[test]

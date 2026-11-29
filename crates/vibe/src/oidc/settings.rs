@@ -55,20 +55,40 @@ pub fn scopes(given: Option<&str>) -> Vec<String> {
     scopes
 }
 
+/// Why an issuer is not one the program takes: the words that complete
+/// "the issuer cannot be used (...)".
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum IssuerProblem {
+    #[error("it is not a URL")]
+    NotAUrl,
+    #[error("it holds a user or a password")]
+    UserOrPassword,
+    #[error("it has a query or a fragment")]
+    QueryOrFragment,
+    #[error("it names no host")]
+    NoHost,
+    #[error(
+        "http:// is taken only for a loopback host (127.0.0.1, [::1], localhost); use https://"
+    )]
+    HttpNotLoopback,
+    #[error("it is neither https:// nor http:// on a loopback host")]
+    OtherScheme,
+}
+
 /// Whether `issuer` is an issuer the program takes: `https://<host>...`, or
 /// `http://` on a loopback host (`127.0.0.1`, `[::1]`, `localhost`); no
 /// user, no query, no fragment. The reason when it is not.
-pub fn check_issuer(issuer: &str) -> Result<(), &'static str> {
-    let url = Url::parse(issuer).map_err(|_| "it is not a URL")?;
+pub fn check_issuer(issuer: &str) -> Result<(), IssuerProblem> {
+    let url = Url::parse(issuer).map_err(|_| IssuerProblem::NotAUrl)?;
     if !url.username().is_empty() || url.password().is_some() {
-        return Err("it holds a user or a password");
+        return Err(IssuerProblem::UserOrPassword);
     }
     if url.query().is_some() || url.fragment().is_some() {
-        return Err("it has a query or a fragment");
+        return Err(IssuerProblem::QueryOrFragment);
     }
-    let host = url.host().ok_or("it names no host")?;
+    let host = url.host().ok_or(IssuerProblem::NoHost)?;
     if matches!(&host, Host::Domain(d) if d.is_empty()) {
-        return Err("it names no host");
+        return Err(IssuerProblem::NoHost);
     }
     match url.scheme() {
         "https" => Ok(()),
@@ -81,11 +101,45 @@ pub fn check_issuer(issuer: &str) -> Result<(), &'static str> {
             if loopback {
                 Ok(())
             } else {
-                Err(
-                    "http:// is taken only for a loopback host (127.0.0.1, [::1], localhost); use https://",
-                )
+                Err(IssuerProblem::HttpNotLoopback)
             }
         }
-        _ => Err("it is neither https:// nor http:// on a loopback host"),
+        _ => Err(IssuerProblem::OtherScheme),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The sentences are the literals of the code before `IssuerProblem`
+    // existed.
+    #[test]
+    fn each_sentence_is_the_old_one() {
+        let cases = [
+            ("not a url", "it is not a URL"),
+            (
+                "https://user:pw@idp.example",
+                "it holds a user or a password",
+            ),
+            ("https://idp.example/?a=1", "it has a query or a fragment"),
+            ("https://idp.example/#x", "it has a query or a fragment"),
+            ("https://", "it is not a URL"),
+            ("file:///x", "it names no host"),
+            (
+                "http://idp.example",
+                "http:// is taken only for a loopback host (127.0.0.1, [::1], localhost); use https://",
+            ),
+            (
+                "ftp://idp.example",
+                "it is neither https:// nor http:// on a loopback host",
+            ),
+        ];
+        for (issuer, sentence) in cases {
+            let said = check_issuer(issuer).err().map(|e| e.to_string());
+            assert_eq!(said.as_deref(), Some(sentence), "{issuer}");
+        }
+        assert!(check_issuer("https://idp.example").is_ok());
+        assert!(check_issuer("http://localhost:8080").is_ok());
     }
 }

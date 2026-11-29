@@ -21,8 +21,8 @@ use super::Ingress;
 use super::admin_pages::{self, LogShown, Section, Typed};
 use super::pages::{self, Refusal, Viewer};
 use crate::api::{
-    AdminRead, AdminResourceRead, LOG_FILTERS, LogProblem, LogQuery, MAX_ADMIN_PAGE, Which,
-    query_parameters,
+    AdminRead, AdminResourceRead, LOG_FILTERS, LogFilter, LogProblem, LogQuery, MAX_ADMIN_PAGE,
+    Which, query_parameters,
 };
 use crate::calendar::{self, rfc3339_micros};
 use crate::ingress::BODY_READ_TIMEOUT;
@@ -665,7 +665,8 @@ fn typed(query: Option<&str>) -> Typed {
 /// dropped) is a filter not given (but `before`, which no field sends); a
 /// time as a `datetime-local` field sends it is read in UTC.
 fn asked(query: Option<&str>) -> Result<LogQuery, LogProblem> {
-    let found = query_parameters(query, &LOG_FILTERS).map_err(LogProblem::Repeated)?;
+    let found = query_parameters(query, &LOG_FILTERS)
+        .map_err(|repeated| LogProblem::Repeated(repeated.0))?;
     let mut kept = std::collections::BTreeMap::new();
     for (name, value) in found {
         let value = value.trim();
@@ -727,42 +728,42 @@ fn field_error(problem: &LogProblem, typed: &Typed) -> (&'static str, String) {
             "until",
             "\u{201c}Before\u{201d} must be later than \u{201c}From\u{201d}.".to_owned(),
         ),
-        LogProblem::Value("user") => (
+        LogProblem::Value(LogFilter::User) => (
             "user",
             "A user id is 1 to 256 bytes, without control characters.".to_owned(),
         ),
-        LogProblem::Value("application") => (
+        LogProblem::Value(LogFilter::Application) => (
             "application",
             "An Application's name is 1 to 63 lower-case letters, digits and hyphens.".to_owned(),
         ),
-        LogProblem::Value("resource") => (
+        LogProblem::Value(LogFilter::Resource) => (
             "resource",
             "A Resource's name is lower-case letters, digits and underscores.".to_owned(),
         ),
-        LogProblem::Value("outcome") => (
+        LogProblem::Value(LogFilter::Outcome) => (
             "outcome",
             "Choose an outcome: allowed, refused, failed or unfinished.".to_owned(),
         ),
-        LogProblem::Value("host") => (
+        LogProblem::Value(LogFilter::Host) => (
             "host",
             "A host is a name or an address, with its port when it is not 443, as the list writes one (api.example.com, api.example.com:8443, [2001:db8::7])."
                 .to_owned(),
         ),
-        LogProblem::Value("since") => (
+        LogProblem::Value(LogFilter::Since) => (
             "since",
             format!(
                 "The time{} cannot be read: give a day and a time in UTC, such as 2026-11-21T09:30.",
                 quoted(&typed.since_typed)
             ),
         ),
-        LogProblem::Value("until") => (
+        LogProblem::Value(LogFilter::Until) => (
             "until",
             format!(
                 "The time{} cannot be read: give a day and a time in UTC, such as 2026-11-21T09:30.",
                 quoted(&typed.until_typed)
             ),
         ),
-        LogProblem::Value(_) => (
+        LogProblem::Value(LogFilter::Before | LogFilter::Limit) => (
             "before",
             "This address does not name a place in the Operation log.".to_owned(),
         ),

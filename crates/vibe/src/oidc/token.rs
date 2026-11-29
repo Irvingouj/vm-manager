@@ -125,12 +125,14 @@ pub struct Claims {
 }
 
 /// Why a token is not taken.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Refused {
     /// It names a key that is not among the provider's (or names none and
     /// there is none of its type): the keys may be fetched again.
+    #[error("it names a key that is not among the provider's")]
     UnknownKey,
     /// It does not hold; which check failed.
+    #[error("{0}")]
     Invalid(&'static str),
 }
 

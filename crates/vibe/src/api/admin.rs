@@ -228,14 +228,18 @@ fn cut_declared(stored: Option<Value>) -> (Option<Value>, usize) {
 }
 
 /// Why a reading for Platform administrators answered nothing.
+#[derive(Debug, thiserror::Error)]
 pub(crate) enum AdminRead {
     /// [`ADMIN_READINGS`] readings run already: answered at once.
+    #[error("the most readings run already")]
     Busy,
     /// It passed its [`ADMIN_READ_TIME`] in the platform database and was
     /// ended.
-    TooLong(DbError),
+    #[error("the reading passed its time in the platform database")]
+    TooLong(#[source] DbError),
     /// The platform database could not be read.
-    Failed(DbError),
+    #[error("the platform database could not be read")]
+    Failed(#[source] DbError),
 }
 
 /// Which Applications a reading of every Application reads.
@@ -278,7 +282,9 @@ impl Api {
         }
         let (after, limit) = match resource_list_query(query) {
             Ok(query) => query,
-            Err(problem) => return Answer::malformed(&problem, ADMIN_RESOURCES_FORM),
+            Err(problem) => {
+                return Answer::malformed(&problem.message(), ADMIN_RESOURCES_FORM);
+            }
         };
         match self.read_admin_resources(after.as_deref(), limit).await {
             Ok(read) => Answer::json(StatusCode::OK, &read),
@@ -624,7 +630,7 @@ impl Api {
         let (after, limit) = match admin_list_query(query) {
             Ok(asked) => asked,
             Err(problem) => {
-                return Answer::error(StatusCode::BAD_REQUEST, "malformed", &problem);
+                return Answer::error(StatusCode::BAD_REQUEST, "malformed", &problem.message());
             }
         };
         let read = match self

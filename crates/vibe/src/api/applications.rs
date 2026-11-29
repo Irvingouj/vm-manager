@@ -3,8 +3,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::forms::{
-    CONTRIBUTORS_FORM, CREATE_FORM, CreateApplication, GO_BACK_FORM, Object, SHARING_FORM,
-    VERSION_FORM, read_change, read_go_back, read_version,
+    CONTRIBUTORS_FORM, CREATE_FORM, CreateApplication, FormProblem, GO_BACK_FORM, Object,
+    SHARING_FORM, VERSION_FORM, read_change, read_go_back, read_version,
 };
 use super::query::{logs_query, versions_limit};
 use super::{
@@ -25,7 +25,7 @@ pub(crate) enum ListChanged {
     NoSuchApplication,
     NotAContributor,
     /// The change could not be read: what was wrong.
-    Malformed(String),
+    Malformed(FormProblem),
     /// Asked of the registry: made, or refused by its rules.
     Made(Changed),
 }
@@ -264,7 +264,7 @@ impl Api {
         }
         let request = match CreateApplication::read(body) {
             Ok(request) => request,
-            Err(problem) => return Ok(Answer::malformed(&problem, CREATE_FORM)),
+            Err(problem) => return Ok(Answer::malformed(&problem.message(), CREATE_FORM)),
         };
         match check_name(&request.name) {
             Ok(()) => {}
@@ -370,7 +370,9 @@ impl Api {
         {
             ListChanged::NoSuchApplication => return Ok(no_application()),
             ListChanged::NotAContributor => return Ok(not_a_contributor_of_lists()),
-            ListChanged::Malformed(problem) => return Ok(Answer::malformed(&problem, form)),
+            ListChanged::Malformed(problem) => {
+                return Ok(Answer::malformed(&problem.message(), form));
+            }
             ListChanged::Made(made) => made,
         };
         Ok(match made {
@@ -452,7 +454,7 @@ impl Api {
         &self,
         user: &User,
         name: &str,
-        change: Result<Change, String>,
+        change: Result<Change, FormProblem>,
     ) -> Result<ListChanged, DbError> {
         let Some(standing) = self.standing(name, user).await? else {
             return Ok(ListChanged::NoSuchApplication);
@@ -469,7 +471,7 @@ impl Api {
         user: &User,
         name: &str,
         standing: Standing,
-        change: Result<Change, String>,
+        change: Result<Change, FormProblem>,
     ) -> Result<ListChanged, DbError> {
         if !standing.contributor {
             return Ok(ListChanged::NotAContributor);
@@ -538,7 +540,7 @@ impl Api {
         }
         let version = match read_version(body) {
             Ok(version) => version,
-            Err(problem) => return Ok(Answer::malformed(&problem, VERSION_FORM)),
+            Err(problem) => return Ok(Answer::malformed(&problem.message(), VERSION_FORM)),
         };
         Ok(
             match self.registry.send_version(name, version, user).await? {
@@ -671,7 +673,7 @@ impl Api {
         }
         let (from, to) = match read_go_back(body) {
             Ok(asked) => asked,
-            Err(problem) => return Ok(Answer::malformed(&problem, GO_BACK_FORM)),
+            Err(problem) => return Ok(Answer::malformed(&problem.message(), GO_BACK_FORM)),
         };
         Ok(match self.registry.go_back(name, from, to).await? {
             WentBack::WentBack {
@@ -779,7 +781,7 @@ impl Api {
         if !body.trim_ascii().is_empty()
             && let Err(problem) = Object::read(body)
         {
-            return Answer::malformed(&problem, "nothing, or {}");
+            return Answer::malformed(&problem.message(), "nothing, or {}");
         }
         match self.switch(user, name, disable).await {
             Ok(Some((application, changed))) => Answer::json(

@@ -46,7 +46,7 @@ use rustls::sign::CertifiedKey;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::task::JoinHandle;
-use x509_parser::prelude::{FromDer, GeneralName, X509Certificate};
+use x509_parser::prelude::{FromDer, GeneralName, X509Certificate, X509Error};
 
 use crate::log;
 
@@ -82,11 +82,86 @@ pub struct Files {
     pub key: PathBuf,
 }
 
+/// Why the certificate and its key cannot be served: the words of a
+/// start-up failure, or of a `tls-certificate-refused` record. Never a byte
+/// of either file.
+#[derive(Debug, thiserror::Error)]
+pub enum Problem {
+    /// One of the two variables is set and the other is not.
+    #[error(
+        "{set} is set and {missing} is not: to serve HTTPS itself the program needs both, {CERT_VARIABLE} naming the certificate file and {KEY_VARIABLE} naming its key's file; set {missing}, or unset {set} to serve plain HTTP behind a reverse proxy"
+    )]
+    OneWithoutTheOther {
+        set: &'static str,
+        missing: &'static str,
+    },
+    /// A variable names a file that is wrong: `what` completes "which ...".
+    #[error("{variable} names {}, which {what}: {fix}", path.display())]
+    Names {
+        variable: &'static str,
+        path: PathBuf,
+        what: String,
+        fix: &'static str,
+    },
+    /// A sentence about the pair, or about a file, that names its parts
+    /// itself.
+    #[error("{0}")]
+    Pair(String),
+    /// TLS itself cannot be set up.
+    #[error("TLS cannot be set up ({0})")]
+    Tls(rustls::Error),
+}
+
+// TRANSITIONAL: `main.rs` still has a `String` for its error and uses `?` on
+// the functions that return `Problem`; this goes when `main.rs` is retyped.
+impl From<Problem> for String {
+    fn from(problem: Problem) -> Self {
+        problem.to_string()
+    }
+}
+
+/// What is wrong with a file read: the words that complete "which ...".
+#[derive(Debug, thiserror::Error)]
+enum FileProblem {
+    #[error("is not there (no such file)")]
+    NotThere,
+    #[error("cannot be read ({0})")]
+    Unreadable(std::io::Error),
+    #[error("is not a file")]
+    NotAFile,
+    #[error("is larger than 1 MiB")]
+    TooLarge,
+    #[error("is empty")]
+    Empty,
+}
+
+/// What is wrong with the key file's text: the words that complete
+/// "which ...", holding nothing of the file.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+enum KeyFileProblem {
+    #[error(
+        "holds more than one key ({keys} PEM sections of a private key): it must hold only one, the certificate's"
+    )]
+    MoreThanOne { keys: usize },
+    #[error(
+        "holds a key that is encrypted: a passphrase is not supported; write the key out unencrypted (for example `openssl pkey -in <encrypted> -out <key>`) and keep the file readable only by the program"
+    )]
+    Encrypted,
+    #[error("holds a key of a kind that is not supported: {KINDS_TAKEN}")]
+    OtherKind,
+    #[error(
+        "holds no private key (a PEM section BEGIN PRIVATE KEY, RSA PRIVATE KEY or EC PRIVATE KEY)"
+    )]
+    NoKey,
+    #[error("{KEY_BROKEN}")]
+    Broken,
+}
+
 impl Files {
     /// The two variables read: `None` when neither is set (an empty value
     /// counts as not set), the two paths when both are, and a message
     /// naming the missing one when only one is.
-    pub fn from_environment() -> Result<Option<Self>, String> {
+    pub fn from_environment() -> Result<Option<Self>, Problem> {
         let read = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
         match (read(CERT_VARIABLE), read(KEY_VARIABLE)) {
             (None, None) => Ok(None),
@@ -100,10 +175,8 @@ impl Files {
     }
 }
 
-fn one_without_the_other(set: &str, missing: &str) -> String {
-    format!(
-        "{set} is set and {missing} is not: to serve HTTPS itself the program needs both, {CERT_VARIABLE} naming the certificate file and {KEY_VARIABLE} naming its key's file; set {missing}, or unset {set} to serve plain HTTP behind a reverse proxy"
-    )
+fn one_without_the_other(set: &'static str, missing: &'static str) -> Problem {
+    Problem::OneWithoutTheOther { set, missing }
 }
 
 /// The bytes of the key's file. Never printed; overwritten when dropped.
@@ -154,17 +227,17 @@ impl Loaded {
 
 /// Reads the two files and checks them for `domain` (lower case, no
 /// trailing dot): the pair, or the words of the start-up failure.
-pub fn load(files: &Files, domain: &str) -> Result<Loaded, String> {
+pub fn load(files: &Files, domain: &str) -> Result<Loaded, Problem> {
     let read = read_both(files)?;
     check(files, domain, &read)
 }
 
-fn read_both(files: &Files) -> Result<Contents, String> {
+fn read_both(files: &Files) -> Result<Contents, Problem> {
     let cert = read_file(&files.cert)
-        .map_err(|what| about(CERT_VARIABLE, &files.cert, &what, CERT_FIX))?;
+        .map_err(|what| about(CERT_VARIABLE, &files.cert, &what.to_string(), CERT_FIX))?;
     let key = read_file(&files.key)
         .map(KeyBytes)
-        .map_err(|what| about(KEY_VARIABLE, &files.key, &what, KEY_FIX))?;
+        .map_err(|what| about(KEY_VARIABLE, &files.key, &what.to_string(), KEY_FIX))?;
     Ok(Contents { cert, key })
 }
 
@@ -172,25 +245,28 @@ const CERT_FIX: &str = "name a file of the installation's certificate for *.<dom
 const KEY_FIX: &str = "name the file of the certificate's private key in PEM (PRIVATE KEY, RSA PRIVATE KEY or EC PRIVATE KEY; not encrypted; at most 1 MiB)";
 
 /// `<variable> names <path>, which <what>: <fix>`.
-fn about(variable: &str, path: &Path, what: &str, fix: &str) -> String {
-    format!("{variable} names {}, which {what}: {fix}", path.display())
+fn about(variable: &'static str, path: &Path, what: &str, fix: &'static str) -> Problem {
+    Problem::Names {
+        variable,
+        path: path.to_path_buf(),
+        what: what.to_owned(),
+        fix,
+    }
 }
 
 /// The bytes of the file at `path`, at most [`MAX_FILE_BYTES`]; what is
 /// wrong otherwise. The words never hold a byte of the file.
-fn read_file(path: &Path) -> Result<Vec<u8>, String> {
+fn read_file(path: &Path) -> Result<Vec<u8>, FileProblem> {
     let file = File::open(path).map_err(|e| match e.kind() {
-        ErrorKind::NotFound => "is not there (no such file)".to_owned(),
-        _ => format!("cannot be read ({e})"),
+        ErrorKind::NotFound => FileProblem::NotThere,
+        _ => FileProblem::Unreadable(e),
     })?;
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("cannot be read ({e})"))?;
+    let meta = file.metadata().map_err(FileProblem::Unreadable)?;
     if !meta.is_file() {
-        return Err("is not a file".to_owned());
+        return Err(FileProblem::NotAFile);
     }
     if meta.len() > MAX_FILE_BYTES {
-        return Err("is larger than 1 MiB".to_owned());
+        return Err(FileProblem::TooLarge);
     }
     // Room for the whole file and the one byte that tells it grew.
     let room = usize::try_from(meta.len().saturating_add(1)).unwrap_or(0);
@@ -198,21 +274,21 @@ fn read_file(path: &Path) -> Result<Vec<u8>, String> {
     let mut file = file.take(MAX_FILE_BYTES + 1);
     if let Err(e) = file.read_to_end(&mut bytes) {
         bytes.fill(0);
-        return Err(format!("cannot be read ({e})"));
+        return Err(FileProblem::Unreadable(e));
     }
     if u64::try_from(bytes.len()).map_or(true, |n| n > MAX_FILE_BYTES) {
         bytes.fill(0);
-        return Err("is larger than 1 MiB".to_owned());
+        return Err(FileProblem::TooLarge);
     }
     if bytes.iter().all(u8::is_ascii_whitespace) {
-        return Err("is empty".to_owned());
+        return Err(FileProblem::Empty);
     }
     Ok(bytes)
 }
 
 /// Every check of the contract's "What is checked at start", on what was
 /// read.
-fn check(files: &Files, domain: &str, read: &Contents) -> Result<Loaded, String> {
+fn check(files: &Files, domain: &str, read: &Contents) -> Result<Loaded, Problem> {
     let cert_problem = |what: &str| about(CERT_VARIABLE, &files.cert, what, CERT_FIX);
     let key_problem = |what: &str| about(KEY_VARIABLE, &files.key, what, KEY_FIX);
 
@@ -260,7 +336,7 @@ fn check(files: &Files, domain: &str, read: &Contents) -> Result<Loaded, String>
     drop(parsed);
 
     // The key.
-    let key = private_key(&read.key.0).map_err(|what| key_problem(&what))?;
+    let key = private_key(&read.key.0).map_err(|what| key_problem(&what.to_string()))?;
     let provider = provider();
     // What the key's DER says it is, read before ring takes the key: ring's
     // refusal does not say whether the kind is not taken or the key is
@@ -293,20 +369,20 @@ fn check(files: &Files, domain: &str, read: &Contents) -> Result<Loaded, String>
             ),
             _ => format!("its DNS names are {}", listed.join(", ")),
         };
-        return Err(format!(
+        return Err(Problem::Pair(format!(
             "{CERT_VARIABLE} names {}, whose first certificate does not cover {wildcard}: none of its DNS names (subject alternative names; the common name is not looked at) is {wildcard}, and {has}. Name a certificate for {wildcard}, or give the --domain it is for",
             files.cert.display()
-        ));
+        )));
     }
 
     // The two together.
     let certified = CertifiedKey::new(chain, signing);
     if certified.keys_match().is_err() {
-        return Err(format!(
+        return Err(Problem::Pair(format!(
             "the key of {KEY_VARIABLE} ({}) and the certificate of {CERT_VARIABLE} ({}) do not belong together: the key is not the key of the first certificate. Name the key the certificate was made for",
             files.key.display(),
             files.cert.display()
-        ));
+        )));
     }
 
     let now = SystemTime::now()
@@ -333,11 +409,8 @@ const KINDS_TAKEN: &str =
 const KEY_UNREADABLE: &str = "holds a key that cannot be read: its PEM section is whole, but what it holds is damaged, not a key of its label (PRIVATE KEY, RSA PRIVATE KEY or EC PRIVATE KEY)";
 
 /// The DNS names among the certificate's subject alternative names.
-fn dns_names(certificate: &X509Certificate<'_>) -> Result<Vec<String>, String> {
-    let Some(names) = certificate
-        .subject_alternative_name()
-        .map_err(|e| e.to_string())?
-    else {
+fn dns_names(certificate: &X509Certificate<'_>) -> Result<Vec<String>, X509Error> {
+    let Some(names) = certificate.subject_alternative_name()? else {
         return Ok(Vec::new());
     };
     Ok(names
@@ -353,7 +426,7 @@ fn dns_names(certificate: &X509Certificate<'_>) -> Result<Vec<String>, String> {
 
 /// The one private key of the key file's text; what is wrong otherwise, in
 /// words that hold nothing of the file.
-fn private_key(text: &[u8]) -> Result<PrivateKeyDer<'static>, String> {
+fn private_key(text: &[u8]) -> Result<PrivateKeyDer<'static>, KeyFileProblem> {
     // The labels of the sections, and whether one is encrypted, from the
     // lines that begin a section or are a header of one: never a line of a
     // key's body.
@@ -379,28 +452,21 @@ fn private_key(text: &[u8]) -> Result<PrivateKeyDer<'static>, String> {
         }
     }
     if keys > 1 {
-        return Err(format!(
-            "holds more than one key ({keys} PEM sections of a private key): it must hold only one, the certificate's"
-        ));
+        return Err(KeyFileProblem::MoreThanOne { keys });
     }
     if encrypted {
-        return Err("holds a key that is encrypted: a passphrase is not supported; write the key out unencrypted (for example `openssl pkey -in <encrypted> -out <key>`) and keep the file readable only by the program".to_owned());
+        return Err(KeyFileProblem::Encrypted);
     }
     if other_kind {
-        return Err(format!(
-            "holds a key of a kind that is not supported: {KINDS_TAKEN}"
-        ));
+        return Err(KeyFileProblem::OtherKind);
     }
     if keys == 0 {
-        return Err(
-            "holds no private key (a PEM section BEGIN PRIVATE KEY, RSA PRIVATE KEY or EC PRIVATE KEY)"
-                .to_owned(),
-        );
+        return Err(KeyFileProblem::NoKey);
     }
     for section in <(SectionKind, Vec<u8>)>::pem_slice_iter(text) {
         // The error is not formatted: it may quote the file.
         let Ok((kind, der)) = section else {
-            return Err(KEY_BROKEN.to_owned());
+            return Err(KeyFileProblem::Broken);
         };
         let key = match kind {
             SectionKind::PrivateKey => PrivateKeyDer::from(PrivatePkcs8KeyDer::from(der)),
@@ -410,7 +476,7 @@ fn private_key(text: &[u8]) -> Result<PrivateKeyDer<'static>, String> {
         };
         return Ok(key);
     }
-    Err(KEY_BROKEN.to_owned())
+    Err(KeyFileProblem::Broken)
 }
 
 const KEY_BROKEN: &str =
@@ -667,11 +733,11 @@ impl ResolvesServerCert for InUse {
 
 /// The server configuration, built once: TLS 1.3 and 1.2, ALPN `http/1.1`
 /// alone, no client certificate, the certificate of `in_use`.
-pub fn server_config(in_use: &Arc<InUse>) -> Result<Arc<ServerConfig>, String> {
+pub fn server_config(in_use: &Arc<InUse>) -> Result<Arc<ServerConfig>, Problem> {
     let resolver: Arc<dyn ResolvesServerCert> = Arc::<InUse>::clone(in_use);
     let mut config = ServerConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
-        .map_err(|e| format!("TLS cannot be set up ({e})"))?
+        .map_err(Problem::Tls)?
         .with_no_client_auth()
         .with_cert_resolver(resolver);
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
@@ -685,7 +751,7 @@ enum Look {
     /// They hold something else: the pair, or why it is not taken.
     Changed {
         digest: [u8; 32],
-        outcome: Result<Loaded, String>,
+        outcome: Result<Loaded, Problem>,
     },
 }
 
@@ -700,13 +766,13 @@ fn look(files: &Files, domain: &str, seen: [u8; 32]) -> Look {
             }
             (digest, check(files, domain, &contents))
         }
-        Err(message) => {
+        Err(problem) => {
             // A file that cannot be read is said once for that reason.
-            let digest: [u8; 32] = Sha256::digest(message.as_bytes()).into();
+            let digest: [u8; 32] = Sha256::digest(problem.to_string().as_bytes()).into();
             if digest == seen {
                 return Look::Same;
             }
-            (digest, Err(message))
+            (digest, Err(problem))
         }
     };
     Look::Changed { digest, outcome }
@@ -755,7 +821,10 @@ pub async fn watch(files: Files, domain: Arc<str>, in_use: Arc<InUse>, first: [u
                 loaded.log();
             }
             Err(reason) => {
-                log::record("tls-certificate-refused", json!({ "reason": reason }));
+                log::record(
+                    "tls-certificate-refused",
+                    json!({ "reason": reason.to_string() }),
+                );
             }
         }
     }
@@ -763,8 +832,189 @@ pub async fn watch(files: Files, domain: Arc<str>, in_use: Arc<InUse>, first: [u
 
 #[cfg(test)]
 mod tests {
-    use super::{Der, KeyKind, SEQUENCE, key_kind};
+    use super::*;
     use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+
+    fn contents(cert: &str, key: &str) -> Contents {
+        Contents {
+            cert: cert.as_bytes().to_vec(),
+            key: KeyBytes(key.as_bytes().to_vec()),
+        }
+    }
+
+    fn files() -> Files {
+        Files {
+            cert: PathBuf::from("/x/cert.pem"),
+            key: PathBuf::from("/x/key.pem"),
+        }
+    }
+
+    fn said(result: Result<Loaded, Problem>) -> String {
+        result.err().map(|p| p.to_string()).unwrap_or_default()
+    }
+
+    // The literals below are those of the code before `Problem` existed.
+    #[test]
+    fn one_variable_without_the_other_says_the_old_sentence() {
+        assert_eq!(
+            one_without_the_other(CERT_VARIABLE, KEY_VARIABLE).to_string(),
+            format!(
+                "{CERT_VARIABLE} is set and {KEY_VARIABLE} is not: to serve HTTPS itself the program needs both, {CERT_VARIABLE} naming the certificate file and {KEY_VARIABLE} naming its key's file; set {KEY_VARIABLE}, or unset {CERT_VARIABLE} to serve plain HTTP behind a reverse proxy"
+            )
+        );
+        assert!(
+            one_without_the_other(KEY_VARIABLE, CERT_VARIABLE)
+                .to_string()
+                .starts_with(&format!(
+                    "{KEY_VARIABLE} is set and {CERT_VARIABLE} is not: "
+                ))
+        );
+    }
+
+    #[test]
+    fn the_file_words_are_the_old_ones() {
+        let missing = read_file(Path::new("/nonexistent-vibe-own-tls.pem"));
+        assert_eq!(
+            missing.err().map(|e| e.to_string()).as_deref(),
+            Some("is not there (no such file)")
+        );
+        let folder = read_file(Path::new(env!("CARGO_MANIFEST_DIR")));
+        assert_eq!(
+            folder.err().map(|e| e.to_string()).as_deref(),
+            Some("is not a file")
+        );
+        assert_eq!(FileProblem::TooLarge.to_string(), "is larger than 1 MiB");
+        assert_eq!(FileProblem::Empty.to_string(), "is empty");
+        assert_eq!(
+            FileProblem::Unreadable(std::io::Error::other("boom")).to_string(),
+            "cannot be read (boom)"
+        );
+        let empty = std::env::temp_dir().join(format!("vibe-own-tls-empty-{}", std::process::id()));
+        std::fs::write(&empty, " \n").unwrap();
+        let read = read_file(&empty);
+        std::fs::remove_file(&empty).unwrap();
+        assert_eq!(
+            read.err().map(|e| e.to_string()).as_deref(),
+            Some("is empty")
+        );
+    }
+
+    #[test]
+    fn a_file_that_is_wrong_is_named_with_its_variable_and_its_fix() {
+        let said = about(
+            CERT_VARIABLE,
+            Path::new("/x/cert.pem"),
+            &FileProblem::NotThere.to_string(),
+            CERT_FIX,
+        )
+        .to_string();
+        assert_eq!(
+            said,
+            format!(
+                "{CERT_VARIABLE} names /x/cert.pem, which is not there (no such file): name a file of the installation's certificate for *.<domain> in PEM, its chain after it (at most ten certificates, at most 1 MiB)"
+            )
+        );
+        let key = about(KEY_VARIABLE, Path::new("/x/key.pem"), "is empty", KEY_FIX).to_string();
+        assert_eq!(
+            key,
+            format!(
+                "{KEY_VARIABLE} names /x/key.pem, which is empty: name the file of the certificate's private key in PEM (PRIVATE KEY, RSA PRIVATE KEY or EC PRIVATE KEY; not encrypted; at most 1 MiB)"
+            )
+        );
+    }
+
+    #[test]
+    fn the_certificate_checks_say_the_old_words() {
+        let tail = " name a file of the installation's certificate for *.<domain> in PEM, its chain after it (at most ten certificates, at most 1 MiB)";
+        let head = format!("{CERT_VARIABLE} names /x/cert.pem, which ");
+        let check = |cert: &str| said(check(&files(), "example.com", &contents(cert, "")));
+        assert_eq!(
+            check("nothing here"),
+            format!("{head}holds no certificate (a PEM section BEGIN CERTIFICATE):{tail}")
+        );
+        assert_eq!(
+            check("-----BEGIN CERTIFICATE-----\n!!!\n-----END CERTIFICATE-----\n"),
+            format!("{head}is not PEM that can be read (a section is broken):{tail}")
+        );
+        let section = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+        assert_eq!(
+            check(&section.repeat(11)),
+            format!(
+                "{head}holds 11 certificates: at most ten are taken (the installation's certificate, then its chain):{tail}"
+            )
+        );
+        let parse = X509Certificate::from_der(&[0, 0, 0])
+            .err()
+            .map(|e| e.to_string());
+        let parsed = check(section);
+        assert_eq!(
+            parse.is_some(),
+            parsed.contains("cannot be parsed ("),
+            "{parsed}"
+        );
+        assert!(
+            parsed.starts_with(&format!(
+                "{head}holds a first certificate that cannot be parsed ("
+            )),
+            "{parsed}"
+        );
+    }
+
+    #[test]
+    fn the_key_words_are_the_old_ones() {
+        let key = "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n";
+        let says = |text: &str| private_key(text.as_bytes()).err().map(|e| e.to_string());
+        assert_eq!(
+            says(&key.repeat(2)).as_deref(),
+            Some(
+                "holds more than one key (2 PEM sections of a private key): it must hold only one, the certificate's"
+            )
+        );
+        assert_eq!(
+            says(
+                "-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n-----END ENCRYPTED PRIVATE KEY-----\n"
+            )
+            .as_deref(),
+            Some(
+                "holds a key that is encrypted: a passphrase is not supported; write the key out unencrypted (for example `openssl pkey -in <encrypted> -out <key>`) and keep the file readable only by the program"
+            )
+        );
+        assert_eq!(
+            says("-----BEGIN DSA PRIVATE KEY-----\nAAAA\n-----END DSA PRIVATE KEY-----\n")
+                .as_deref(),
+            Some(
+                "holds a key of a kind that is not supported: an RSA key of 2048 to 4096 bits, an ECDSA key on P-256 or P-384, or an Ed25519 key is taken"
+            )
+        );
+        assert_eq!(
+            says("nothing").as_deref(),
+            Some(
+                "holds no private key (a PEM section BEGIN PRIVATE KEY, RSA PRIVATE KEY or EC PRIVATE KEY)"
+            )
+        );
+        assert_eq!(
+            says("-----BEGIN PRIVATE KEY-----\n!!!\n-----END PRIVATE KEY-----\n").as_deref(),
+            Some(
+                "holds a key that cannot be read: its PEM section is broken (not base64, or never ended)"
+            )
+        );
+    }
+
+    #[test]
+    fn tls_setup_and_the_shim_say_the_old_words() {
+        let problem = Problem::Tls(rustls::Error::HandshakeNotComplete);
+        assert_eq!(
+            problem.to_string(),
+            format!(
+                "TLS cannot be set up ({})",
+                rustls::Error::HandshakeNotComplete
+            )
+        );
+        assert_eq!(
+            String::from(problem),
+            "TLS cannot be set up (handshake not complete)"
+        );
+    }
 
     /// SEQUENCE of length zero, the length written in five bytes.
     const FIVE_BYTE_LENGTH: &[u8] = &[0x30, 0x85, 0, 0, 0, 0, 0];

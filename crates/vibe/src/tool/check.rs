@@ -277,7 +277,7 @@ pub(super) struct Manifest {
 }
 
 async fn checked(project: &Path, own: &Path, stage: &Cell<Stage>) -> Result<Done, Ending> {
-    let place = Place::from_environment().map_err(Ending::credential_file)?;
+    let place = Place::from_environment().map_err(|problem| Ending::credential_file(&problem))?;
     let kept = read_kept(&place)?;
     let registry = registry(&kept).await?;
     let cx = Cx::new(project, own, &WHO);

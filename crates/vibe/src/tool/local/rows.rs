@@ -169,14 +169,8 @@ pub(super) async fn load(
         .await
         .ok_or_else(|| read_failed(name))?
     };
-    let stems = stems.map_err(|file| {
-        failed(
-            &file,
-            "",
-            "it is not a file (a link, or a folder): test rows are files of the project, and a link is not followed",
-            name,
-        )
-    })?;
+    let stems =
+        stems.map_err(|not_a_file| failed(&not_a_file.file, "", &not_a_file.to_string(), name))?;
     let mut known: Vec<String> = pulled.files.iter().map(|f| f.resource.clone()).collect();
     known.extend(
         pulled
@@ -307,14 +301,41 @@ async fn own_rows(
     Ok(remade)
 }
 
+/// A test-rows file that is not a file: a link, or a folder. `file` is its
+/// name, or the folder's when the folder is a link.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "it is not a file (a link, or a folder): test rows are files of the project, and a link is not followed"
+)]
+struct NotAFile {
+    file: String,
+}
+
+/// Why a test-rows file was not read: what is said after the file's name.
+#[derive(Debug, thiserror::Error)]
+enum Unreadable {
+    #[error("it cannot be read ({0})")]
+    Io(std::io::Error),
+    #[error(transparent)]
+    NotAFile(#[from] NotAFile),
+    #[error("it is larger than {} MiB", MAX_FILE_BYTES / (1024 * 1024))]
+    TooLarge,
+    #[error("it could not be read")]
+    Lost,
+}
+
 /// The stems of `test-rows/*.sql`, in name order. `Err` names the first
 /// that is not a file (a link, a folder; no link is followed), or the
 /// folder itself when it is a link.
-fn sql_files(project: &Path) -> Result<Vec<String>, String> {
+fn sql_files(project: &Path) -> Result<Vec<String>, NotAFile> {
     let folder = project.join(FOLDER);
     match fs::symlink_metadata(&folder) {
         Ok(meta) if meta.is_dir() => {}
-        Ok(meta) if meta.file_type().is_symlink() => return Err(FOLDER.to_owned()),
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(NotAFile {
+                file: FOLDER.to_owned(),
+            });
+        }
         _ => return Ok(Vec::new()),
     }
     let mut stems = Vec::new();
@@ -337,8 +358,8 @@ fn sql_files(project: &Path) -> Result<Vec<String>, String> {
         }
     }
     not_files.sort();
-    if let Some(first) = not_files.into_iter().next() {
-        return Err(first);
+    if let Some(file) = not_files.into_iter().next() {
+        return Err(NotAFile { file });
     }
     stems.sort();
     Ok(stems)
@@ -368,23 +389,18 @@ fn failed(file: &str, statement: &str, error: &str, name: &str) -> Ending {
 async fn read_named(project: &Path, file: &str, command: &str) -> Result<Option<RowsFile>, Ending> {
     let path = project.join(FOLDER).join(file);
     let name = format!("{FOLDER}/{file}");
-    let read = off_thread(move || -> Result<Option<Vec<u8>>, String> {
+    let shown = name.clone();
+    let read = off_thread(move || -> Result<Option<Vec<u8>>, Unreadable> {
         let meta = match fs::symlink_metadata(&path) {
             Ok(meta) => meta,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(format!("it cannot be read ({error})")),
+            Err(error) => return Err(Unreadable::Io(error)),
         };
         if !meta.is_file() {
-            return Err(
-                "it is not a file (a link, or a folder): test rows are files of the project, and a link is not followed"
-                    .to_owned(),
-            );
+            return Err(NotAFile { file: shown }.into());
         }
         if meta.len() > MAX_FILE_BYTES {
-            return Err(format!(
-                "it is larger than {} MiB",
-                MAX_FILE_BYTES / (1024 * 1024)
-            ));
+            return Err(Unreadable::TooLarge);
         }
         let mut bytes = Vec::new();
         fs::File::open(&path)
@@ -392,21 +408,18 @@ async fn read_named(project: &Path, file: &str, command: &str) -> Result<Option<
                 f.take(MAX_FILE_BYTES.saturating_add(1))
                     .read_to_end(&mut bytes)
             })
-            .map_err(|error| format!("it cannot be read ({error})"))?;
+            .map_err(Unreadable::Io)?;
         if u64::try_from(bytes.len()).map_or(true, |n| n > MAX_FILE_BYTES) {
-            return Err(format!(
-                "it is larger than {} MiB",
-                MAX_FILE_BYTES / (1024 * 1024)
-            ));
+            return Err(Unreadable::TooLarge);
         }
         Ok(Some(bytes))
     })
     .await
-    .unwrap_or_else(|| Err("it could not be read".to_owned()));
+    .unwrap_or(Err(Unreadable::Lost));
     let bytes = match read {
         Ok(Some(bytes)) => bytes,
         Ok(None) => return Ok(None),
-        Err(why) => return Err(failed(&name, "", &why, command)),
+        Err(why) => return Err(failed(&name, "", &why.to_string(), command)),
     };
     let text =
         String::from_utf8(bytes).map_err(|_| failed(&name, "", "it is not UTF-8 text", command))?;
@@ -903,4 +916,35 @@ async fn remake(
         .map_err(problem)?;
     own.ship(target.application);
     Ok(target.migrations.iter().map(|m| m.name.clone()).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NotAFile, Unreadable};
+
+    /// The sentences are those of the HEAD closure (they returned a `String` as the error).
+    #[test]
+    fn a_file_that_cannot_be_read_is_told_in_the_words_it_was() {
+        assert_eq!(
+            Unreadable::Io(std::io::Error::other("no")).to_string(),
+            "it cannot be read (no)"
+        );
+        let link = "it is not a file (a link, or a folder): test rows are files of the project, and a link is not followed";
+        assert_eq!(
+            Unreadable::from(NotAFile {
+                file: "x".to_owned()
+            })
+            .to_string(),
+            link
+        );
+        assert_eq!(
+            NotAFile {
+                file: "test-rows/a.sql".to_owned()
+            }
+            .to_string(),
+            link
+        );
+        assert_eq!(Unreadable::TooLarge.to_string(), "it is larger than 16 MiB");
+        assert_eq!(Unreadable::Lost.to_string(), "it could not be read");
+    }
 }

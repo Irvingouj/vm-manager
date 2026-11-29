@@ -52,17 +52,22 @@ pub const MOST_HEADERS: usize = 100;
 pub const MOST_HEADER_BYTES: usize = 64 * 1024;
 
 /// Why a connection was not made.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum NotConnected {
     /// The name did not resolve.
+    #[error("the name did not resolve")]
     Dns,
     /// No connection within its time, or refused.
+    #[error("no connection within its time, or it was refused")]
     Connect,
     /// The certificate did not hold, or the other side does not speak TLS.
+    #[error("the certificate did not hold, or the other side does not speak TLS")]
     Tls,
     /// An address of the name is never called.
+    #[error("an address of the name is never called")]
     NotAllowed,
     /// The 30 seconds of the call ran out meanwhile.
+    #[error("the 30 seconds of the call ran out")]
     Time,
 }
 
@@ -130,15 +135,19 @@ pub async fn connect(
 }
 
 /// How the exchange ended before an answer's headers came.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Failed {
     /// The other side does not speak HTTP/1.1, or went away.
+    #[error("the other side does not speak HTTP/1.1, or went away")]
     Protocol,
     /// The answer's headers are more than 100 or 64 KiB.
+    #[error("the answer's headers are more than 100 or 64 KiB")]
     Headers,
     /// The call's own body failed before its end.
+    #[error("the call's own body failed before its end")]
     BodyFailed,
     /// The call's own body was more than 5 GiB.
+    #[error("the call's own body was more than 5 GiB")]
     BodyTooLarge,
 }
 
