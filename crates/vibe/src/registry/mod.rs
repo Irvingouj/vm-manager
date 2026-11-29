@@ -1,0 +1,352 @@
+//! The Application registry: Applications, their Contributors, their
+//! Versions, and which Version serves, kept in the platform database.
+//!
+//! Interface: [`Registry::load`] once at start; then the API's calls
+//! ([`Registry::create_application`], [`Registry::send_version`], and the
+//! reads), and Ingress's [`Registry::serving`], which answers from memory.
+//!
+//! What memory holds of each Application ([`Kept`]): which Version serves
+//! it and its two lists. One program serves an installation (ADR 0015), so
+//! memory is the database's copy and is only ever changed after the
+//! database: a write commits, then memory is changed, then the API answers.
+//! So once the answer has been received every new request finds what it
+//! wrote, without a round trip to Postgres per request. A request already
+//! running holds an `Arc` of the Version it started on and finishes on it.
+//!
+//! Every write of what serves (a Version sent, a go-back) and of the lists
+//! (a creation, a change of a list) is one transaction that holds the
+//! Application's row lock from its first statement that writes or locks
+//! until its commit is done, and adds one to the Application's
+//! `serving_generation` or `lists_generation` under it; memory only ever
+//! moves to a higher generation, so writes at once leave memory as the
+//! database's last whatever order they report back in.
+//!
+//! A write whose answer is lost may still be made after that answer (its
+//! commit on its way). Its COMMIT is sent only once the statement that
+//! takes the row's lock has answered, so if it lands at all it held the
+//! lock from before the answer was lost until it landed. So memory forgets
+//! the Application at once ([`Held::Unknown`]), reading nothing first that
+//! could be earlier than the write, and a request to it reads it back
+//! ([`Registry::read_back`]): in one transaction, the row's share lock
+//! taken without waiting (while the write is on its way this fails at once
+//! and the request is `503`), then, in a second statement whose snapshot is
+//! after the lock, the generations, the serving Version with its bundle,
+//! and the lists. A read-back begun before a forgetting (`epoch`), or that
+//! misses a generation a write reported since (`seen`), is not taken. At a
+//! start, Applications whose row a write holds are skipped and held as not
+//! known. Nothing is served or let in on a guess. Forgetting only ever
+//! replaces what memory holds of an Application, or adds one for an
+//! Application the database has, so memory holds at most one entry per
+//! Application.
+//!
+//! Who may change an Application and who may open it (blackbox/CONTRACT.md,
+//! "Contributors and sharing") is one table, `application_entries`: an
+//! entry of the Contributors or of the sharing names a user id, a Group or
+//! (for the sharing) everyone. A change of a list ([`Registry::change`]) is
+//! one transaction under the Application's row lock: the emails resolved,
+//! the removals and additions made, then the last-Contributor rule and the
+//! list's bound checked, and the whole rolled back if either fails. A
+//! list holds at most [`MAX_CONTRIBUTORS`] or [`MAX_SHARED_WITH`] entries;
+//! a change past that is refused and changes nothing. The API asks the
+//! database whether a User is a Contributor (`is_contributor!`). Who may
+//! open an Application is decided at each request from memory, like
+//! Grants (crate::resources).
+//!
+//! Going back ([`Registry::go_back`]) is one `UPDATE`, in a transaction of
+//! its own, that changes the serving Version only where it is still the one
+//! the caller saw: two go-backs from the same Version at once are
+//! serialised by the row's lock, and the second finds it changed and
+//! changes nothing.
+//!
+//! Sending a Version (blackbox/CONTRACT.md, "What happens when a Version is
+//! sent"): its migrations must continue the previous Version's (else
+//! diverged, before anything is changed); then the Application's own
+//! database is made ready and the pending migrations applied
+//! (crate::own_db); only then is the Version recorded, in a transaction
+//! that checks again, under the Application's row lock, that it continues
+//! the Version recorded last.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError, RwLock};
+
+use tokio::sync::Semaphore;
+use tokio_postgres::Client;
+
+use crate::log;
+use crate::own_db::OwnDatabases;
+use crate::platform_db::{DbError, PlatformDatabase, column};
+
+/// SQL: whether the entry `e` (of `application_entries`) names the person
+/// whose id is `$user` and whose Groups are `$groups` (a `text[]`): them,
+/// one of their Groups, or everyone. Compared exactly, byte for byte.
+macro_rules! names_person {
+    ($user:literal, $groups:literal) => {
+        concat!(
+            "(e.kind = 'everyone' OR (e.kind = 'user' AND e.name = ",
+            $user,
+            ") OR (e.kind = 'group' AND e.name = ANY (",
+            $groups,
+            ")))"
+        )
+    };
+}
+
+/// SQL: whether that person can open the Application whose id is `$app`:
+/// an entry of either list names them (an entry of the Contributors never
+/// is `everyone`). One probe of the index `(application_id, kind, name,
+/// list)` for each kind.
+macro_rules! can_open {
+    ($app:literal, $user:literal, $groups:literal) => {
+        concat!(
+            "EXISTS (SELECT 1 FROM application_entries e WHERE e.application_id = ",
+            $app,
+            " AND ",
+            crate::registry::names_person!($user, $groups),
+            ")"
+        )
+    };
+}
+
+/// SQL: whether that person is a Contributor of the Application `$app`.
+macro_rules! is_contributor {
+    ($app:literal, $user:literal, $groups:literal) => {
+        concat!(
+            "EXISTS (SELECT 1 FROM application_entries e WHERE e.application_id = ",
+            $app,
+            " AND e.list = 'contributors' AND ",
+            crate::registry::names_person!($user, $groups),
+            ")"
+        )
+    };
+}
+
+pub(crate) use names_person;
+
+mod admin;
+mod applications;
+mod memory;
+mod rows;
+mod types;
+mod versions;
+
+use rows::serving_at;
+use types::Lists;
+
+pub use admin::AdminApplication;
+pub use types::{
+    Access, ApplicationRecord, Asked, Change, Changed, Created, Declaration, Declared,
+    DeclaredAccess, Disabled, Entry, Found, Held, Kept, List, ListedApplication, Listing,
+    MAX_CONTRIBUTORS, MAX_SHARED_WITH, NameProblem, Named, NewVersion, Resource, Seen, Sent,
+    Serving, ShownApplication, ShownPerson, Standing, Stop, VersionRecord, WentBack, check_name,
+    is_dns_label,
+};
+
+pub struct Registry {
+    database: Arc<PlatformDatabase>,
+    own: Arc<OwnDatabases>,
+    /// What memory holds of every Application, by name: one entry per
+    /// Application. Held only for a lookup or an insert, never across an
+    /// await.
+    held: RwLock<HashMap<Arc<str>, Held>>,
+    /// The number of forgettings so far, each one's `epoch`.
+    forgotten: AtomicU64,
+    /// The readings of what memory does not know under way, shared with
+    /// crate::resources: at most [`crate::resources::READ_BACKS`] in the
+    /// program. A request that finds them all taken is `503` at once.
+    reading_back: Arc<Semaphore>,
+    /// Each Application's [`Stop`], by name: one per Application a request
+    /// was given (so at most one per Application). Taken only while
+    /// [`Registry::held`] is held (read or written), after it, and never
+    /// across an await.
+    stops: std::sync::Mutex<HashMap<Arc<str>, Arc<Stop>>>,
+}
+
+impl Registry {
+    /// Reads every Application, its serving Version and its lists from the
+    /// platform database.
+    ///
+    /// In one transaction, every Application's row share lock is taken
+    /// without waiting for the rows a write holds (`SKIP LOCKED`); then, in
+    /// statements whose snapshot is after the locks, the generations, the
+    /// serving Versions and the lists. An Application whose row was skipped
+    /// is held as not known: a write of it was on its way; it is read back
+    /// at a request once the write is settled. So one Application's waiting
+    /// write keeps neither the start nor the others back.
+    pub async fn load(
+        database: Arc<PlatformDatabase>,
+        own: Arc<OwnDatabases>,
+        reading_back: Arc<Semaphore>,
+    ) -> Result<Self, DbError> {
+        let (applications, entries) = database
+            .pool()
+            .run(async |client: &mut Client| {
+                let transaction = client.transaction().await.map_err(DbError::from)?;
+                // Row locks only: nothing of this transaction must last, so
+                // its commit need not wait to be flushed or replicated.
+                transaction
+                    .batch_execute("SET LOCAL synchronous_commit = off")
+                    .await
+                    .map_err(DbError::from)?;
+                let locked = transaction
+                    .query("SELECT id FROM applications FOR SHARE SKIP LOCKED", &[])
+                    .await
+                    .map_err(DbError::from)?;
+                let locked: Vec<i64> = locked
+                    .iter()
+                    .map(|row| column::<i64>(row, 0))
+                    .collect::<Result<_, _>>()?;
+                // Statements after the locks: their snapshots are later.
+                let applications = transaction
+                    .query(
+                        "SELECT a.id, a.name, a.lists_generation, a.serving_generation,
+                                a.id = ANY ($1), v.number, v.bundle, v.declared_access,
+                                a.disabled_at IS NOT NULL, a.disabled_generation
+                         FROM applications a
+                         LEFT JOIN versions v ON v.application_id = a.id
+                                             AND v.number = a.serving_version
+                                             AND a.id = ANY ($1)",
+                        &[&locked],
+                    )
+                    .await
+                    .map_err(DbError::from)?;
+                let entries = transaction
+                    .query(
+                        "SELECT application_id, kind, name FROM application_entries
+                         WHERE application_id = ANY ($1)",
+                        &[&locked],
+                    )
+                    .await
+                    .map_err(DbError::from)?;
+                transaction.commit().await.map_err(DbError::from)?;
+                Ok((applications, entries))
+            })
+            .await?;
+        let mut lists: HashMap<i64, Lists> = HashMap::new();
+        for row in &entries {
+            lists
+                .entry(column(row, 0)?)
+                .or_default()
+                .add(&Named::of_stored(column(row, 1)?, column(row, 2)?)?);
+        }
+        let forgotten = AtomicU64::new(0);
+        let mut held = HashMap::with_capacity(applications.len());
+        let mut unknown = Vec::new();
+        for row in &applications {
+            let id: i64 = column(row, 0)?;
+            let name: Arc<str> = Arc::from(column::<&str>(row, 1)?);
+            if !column::<bool>(row, 4)? {
+                unknown.push(Arc::clone(&name));
+                let epoch = forgotten.fetch_add(1, Ordering::Relaxed);
+                let seen = Seen::default();
+                held.insert(name, Held::Unknown { seen, epoch });
+                continue;
+            }
+            let mut read = lists.remove(&id).unwrap_or_default();
+            read.generation = column(row, 2)?;
+            let kept = Kept {
+                lists: Arc::new(read),
+                serving: serving_at(&name, row, 5)?.map(Arc::new),
+                serving_generation: column(row, 3)?,
+                disabled: column(row, 8)?,
+                disabled_generation: column(row, 9)?,
+            };
+            held.insert(name, Held::Known(Arc::new(kept)));
+        }
+        if !unknown.is_empty() {
+            log::record(
+                "application-unknown",
+                serde_json::json!({ "applications": unknown.iter().map(|n| &**n).collect::<Vec<_>>() }),
+            );
+        }
+        Ok(Self {
+            database,
+            own,
+            held: RwLock::new(held),
+            forgotten,
+            reading_back,
+            stops: std::sync::Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// The name the platform last read of the person `id` at a sign-in.
+    /// Whether the platform database answers now: one statement that reads
+    /// no table, for a page that shows only what memory holds and is
+    /// answered `503` while the platform database cannot be reached
+    /// (blackbox/CONTRACT.md, "The Dashboard: What it answers").
+    pub async fn probe(&self) -> Result<(), DbError> {
+        self.database
+            .pool()
+            .run(async |client: &mut Client| {
+                client
+                    .simple_query("SELECT 1")
+                    .await
+                    .map(|_| ())
+                    .map_err(DbError::from)
+            })
+            .await
+    }
+
+    pub async fn person_name(&self, id: &str) -> Result<Option<String>, DbError> {
+        let row = self
+            .database
+            .pool()
+            .run(async |client: &mut Client| {
+                client
+                    .query_opt("SELECT name FROM users WHERE id = $1", &[&id])
+                    .await
+                    .map_err(DbError::from)
+            })
+            .await?;
+        match row {
+            Some(row) => column(&row, 0),
+            None => Ok(None),
+        }
+    }
+
+    /// The names of the Applications memory knows to have a serving
+    /// Version, sorted.
+    pub fn serving_names(&self) -> Vec<Arc<str>> {
+        let mut names: Vec<Arc<str>> = self
+            .held
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|(_, held)| matches!(held, Held::Known(kept) if kept.serving.is_some()))
+            .map(|(name, _)| Arc::clone(name))
+            .collect();
+        names.sort_unstable();
+        names
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::origin::RESERVED_NAMES;
+
+    #[test]
+    fn names_are_lower_case_dns_labels_not_punycode_not_the_platforms_own() {
+        for name in ["a", "0", "my-app", "x--y", "xn-a", "apis", "my-api", "www1"] {
+            assert_eq!(check_name(name), Ok(()), "{name}");
+        }
+        let long = "a".repeat(64);
+        for name in [
+            "",
+            "A",
+            "-a",
+            "a-",
+            "a.b",
+            "a_b",
+            "zoë",
+            "xn--a",
+            "xn--",
+            long.as_str(),
+        ] {
+            assert_eq!(check_name(name), Err(NameProblem::Invalid), "{name}");
+        }
+        for name in RESERVED_NAMES {
+            assert_eq!(check_name(name), Err(NameProblem::Reserved), "{name}");
+        }
+    }
+}

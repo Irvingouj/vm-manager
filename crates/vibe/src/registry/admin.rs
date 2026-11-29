@@ -1,0 +1,242 @@
+use serde_json::Value;
+use tokio_postgres::{Client, Row};
+
+use crate::log;
+use crate::platform_db::{DbError, column, rfc3339};
+
+use super::Registry;
+use super::rows::{Key, disabled_of, number_of, record_of};
+use super::types::{ApplicationRecord, Disabled, Entry, Found, MAX_CONTRIBUTORS, Named};
+
+impl Registry {
+    /// Disables `name` (`disable`) as the Platform administrator `by`, or
+    /// enables it, within `limit` (blackbox/CONTRACT.md, "What Platform
+    /// administrators see and stop: Disabling and enabling"). One
+    /// transaction: one `UPDATE` that changes the row only where it is not
+    /// already so (two disables at once take the row's lock in turn, and
+    /// the second, re-reading the row, changes nothing), then the
+    /// Application read as it leaves it. Then memory, before this returns:
+    /// a disable put in stops the requests in flight. `None` when there is
+    /// no such Application; else the Application and whether it changed.
+    ///
+    /// Its COMMIT is sent only once the `UPDATE` (which takes the row's
+    /// lock) has answered; a failure or the end of `limit` forgets the
+    /// Application at once, as every write whose answer is lost does.
+    pub async fn set_disabled(
+        &self,
+        name: &str,
+        disable: bool,
+        by: &str,
+        limit: std::time::Duration,
+    ) -> Result<Option<(ApplicationRecord, bool)>, DbError> {
+        let write = self.database.pool().run(async |client: &mut Client| {
+            let transaction = client.transaction().await.map_err(DbError::from)?;
+            let row = if disable {
+                transaction
+                    .query_opt(
+                        "UPDATE applications
+                         SET disabled_at = now(), disabled_by = $2,
+                             disabled_generation = disabled_generation + 1
+                         WHERE name = $1 AND disabled_at IS NULL
+                         RETURNING disabled_generation",
+                        &[&name, &by],
+                    )
+                    .await
+            } else {
+                transaction
+                    .query_opt(
+                        "UPDATE applications
+                         SET disabled_at = NULL, disabled_by = NULL,
+                             disabled_generation = disabled_generation + 1
+                         WHERE name = $1 AND disabled_at IS NOT NULL
+                         RETURNING disabled_generation",
+                        &[&name],
+                    )
+                    .await
+            }
+            .map_err(DbError::from)?;
+            let generation: Option<i64> = row.as_ref().map(|row| column(row, 0)).transpose()?;
+            let record = record_of(&transaction, Key::Name(name)).await?;
+            transaction.commit().await.map_err(DbError::from)?;
+            Ok((generation, record))
+        });
+        let written = match tokio::time::timeout(limit, write).await {
+            Ok(written) => written,
+            Err(_) => Err(DbError::timed_out("disabling or enabling", limit)),
+        };
+        let (generation, record) = match written {
+            Ok(written) => written,
+            Err(error) => {
+                // The commit may land after this answer: forgotten at once.
+                let exists = !matches!(self.find(name), Found::NoSuchApplication);
+                self.after_lost(name, exists);
+                return Err(error);
+            }
+        };
+        let Some(record) = record else {
+            return Ok(None);
+        };
+        let changed = generation.is_some();
+        if let Some(generation) = generation {
+            self.install_disabled(name, disable, generation);
+            log::record(
+                if disable {
+                    "application-disabled"
+                } else {
+                    "application-enabled"
+                },
+                serde_json::json!({ "application": name, "by": by }),
+            );
+        }
+        Ok(Some((record, changed)))
+    }
+
+    /// One page of every Application of the installation, for Platform
+    /// administrators (blackbox/CONTRACT.md, "Every Application, on the
+    /// platform's API"): those whose name comes after `after` (byte order),
+    /// only the one named `only` when it is given, `limit` of them at most, by name, each with its serving Version's
+    /// Declared access, its Contributors (at most [`MAX_CONTRIBUTORS`]), how
+    /// many entries of each kind it is shared with, its disable, and its
+    /// usage over the last 30 UTC days. One query, in a read-only
+    /// transaction whose statements Postgres ends after `limit_time`.
+    pub async fn every_application(
+        &self,
+        after: Option<&str>,
+        only: Option<&str>,
+        limit: i64,
+        limit_time: std::time::Duration,
+    ) -> Result<Vec<AdminApplication>, DbError> {
+        let read = self.database.pool().run(async |client: &mut Client| {
+            let transaction = crate::platform_db::read_only_within(client, limit_time).await?;
+            let rows = transaction
+                .query(
+                    concat!(
+                        "WITH p AS (SELECT (now() AT TIME ZONE 'UTC')::date - 29 AS from_day)
+                         SELECT a.name, a.description, a.serving_version, a.created_by, ",
+                        rfc3339!("a.created_at"),
+                        ", (SELECT max(n.number) FROM versions n WHERE n.application_id = a.id),
+                           v.declared_access, ",
+                        rfc3339!("a.disabled_at"),
+                        ", a.disabled_by,
+                           c.kinds, c.names, c.people, c.emails, c.added_by, c.added_at,
+                           s.everyone, s.groups, s.people,
+                           to_char(p.from_day, 'YYYY-MM-DD'), u.requests, u.users
+                         FROM p, applications a
+                         LEFT JOIN versions v ON v.application_id = a.id
+                                             AND v.number = a.serving_version
+                         CROSS JOIN LATERAL (
+                            SELECT coalesce(array_agg(f.kind ORDER BY f.id), '{}') AS kinds,
+                                   coalesce(array_agg(f.name ORDER BY f.id), '{}') AS names,
+                                   coalesce(array_agg(w.name ORDER BY f.id), '{}') AS people,
+                                   coalesce(array_agg(w.email ORDER BY f.id), '{}') AS emails,
+                                   coalesce(array_agg(f.added_by ORDER BY f.id), '{}') AS added_by,
+                                   coalesce(array_agg(",
+                        rfc3339!("f.added_at"),
+                        " ORDER BY f.id), '{}') AS added_at
+                            FROM (SELECT e.id, e.kind, e.name, e.added_by, e.added_at
+                                  FROM application_entries e
+                                  WHERE e.application_id = a.id AND e.list = 'contributors'
+                                  ORDER BY e.id LIMIT $3) f
+                            LEFT JOIN users w ON f.kind = 'user' AND w.id = f.name
+                         ) c
+                         CROSS JOIN LATERAL (
+                            SELECT coalesce(bool_or(e.kind = 'everyone'), false) AS everyone,
+                                   count(*) FILTER (WHERE e.kind = 'group') AS groups,
+                                   count(*) FILTER (WHERE e.kind = 'user') AS people
+                            FROM application_entries e
+                            WHERE e.application_id = a.id AND e.list = 'shared_with'
+                         ) s
+                         CROSS JOIN LATERAL (
+                            SELECT coalesce(sum(g.requests), 0)::bigint AS requests,
+                                   count(DISTINCT g.user_id) AS users
+                            FROM application_usage g
+                            WHERE g.application = a.name AND g.day >= p.from_day
+                         ) u
+                         WHERE ($1::text IS NULL OR a.name COLLATE \"C\" > $1::text COLLATE \"C\")
+                           AND ($4::text IS NULL OR a.name = $4::text)
+                         ORDER BY a.name COLLATE \"C\"
+                         LIMIT $2"
+                    ),
+                    &[&after, &limit, &MAX_CONTRIBUTORS, &only],
+                )
+                .await
+                .map_err(DbError::from)?;
+            transaction.commit().await.map_err(DbError::from)?;
+            Ok(rows)
+        });
+        let rows = match tokio::time::timeout(limit_time, read).await {
+            Ok(rows) => rows?,
+            Err(_) => return Err(DbError::timed_out("reading every Application", limit_time)),
+        };
+        rows.iter().map(admin_application_of).collect()
+    }
+}
+
+/// An Application as Platform administrators' list of every Application
+/// has it ([`Registry::every_application`]).
+#[derive(Debug)]
+pub struct AdminApplication {
+    pub name: String,
+    pub description: Option<String>,
+    pub created_by: String,
+    /// RFC 3339, UTC.
+    pub created_at: String,
+    pub serving_version: Option<u64>,
+    pub latest_version: Option<u64>,
+    /// The serving Version's Declared access as it was taken; `None` when
+    /// no Version serves.
+    pub declared_access: Option<Value>,
+    /// In the order of the list.
+    pub contributors: Vec<Entry>,
+    pub everyone: bool,
+    pub groups: i64,
+    pub people: i64,
+    pub disabled: Option<Disabled>,
+    /// The first day usage is counted from (`YYYY-MM-DD`, UTC).
+    pub usage_from: String,
+    pub requests: i64,
+    pub users: i64,
+}
+
+fn admin_application_of(row: &Row) -> Result<AdminApplication, DbError> {
+    let kinds: Vec<&str> = column(row, 9)?;
+    let names: Vec<String> = column(row, 10)?;
+    let people: Vec<Option<String>> = column(row, 11)?;
+    let emails: Vec<Option<String>> = column(row, 12)?;
+    let added_by: Vec<String> = column(row, 13)?;
+    let added_at: Vec<String> = column(row, 14)?;
+    let mut contributors = Vec::with_capacity(kinds.len());
+    for (((((kind, name), person), email), by), at) in kinds
+        .into_iter()
+        .zip(names)
+        .zip(people)
+        .zip(emails)
+        .zip(added_by)
+        .zip(added_at)
+    {
+        contributors.push(Entry {
+            named: Named::of_stored(kind, name)?,
+            name: person,
+            email,
+            added_by: by,
+            added_at: at,
+        });
+    }
+    Ok(AdminApplication {
+        name: column(row, 0)?,
+        description: column(row, 1)?,
+        serving_version: column::<Option<i32>>(row, 2)?.map(number_of).transpose()?,
+        created_by: column(row, 3)?,
+        created_at: column(row, 4)?,
+        latest_version: column::<Option<i32>>(row, 5)?.map(number_of).transpose()?,
+        declared_access: column(row, 6)?,
+        disabled: disabled_of(column(row, 7)?, column(row, 8)?),
+        contributors,
+        everyone: column(row, 15)?,
+        groups: column(row, 16)?,
+        people: column(row, 17)?,
+        usage_from: column(row, 18)?,
+        requests: column(row, 19)?,
+        users: column(row, 20)?,
+    })
+}

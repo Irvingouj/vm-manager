@@ -1,0 +1,824 @@
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, PoisonError, RwLock};
+use std::time::Duration;
+
+use authz::AccessLevel;
+use serde::Serialize;
+use tokio::sync::{Semaphore, SemaphorePermit};
+
+use crate::executor;
+use crate::log;
+use crate::storage::{Directory, Location};
+
+use super::connection::{Connection, HeldPools, Pools};
+use super::read_back::ReachRead;
+use super::{PendingLocation, ResourceKind, Resources};
+
+/// A Resource being registered.
+#[derive(Debug)]
+pub struct NewResource {
+    pub name: String,
+    pub description: String,
+    pub owner: String,
+    pub contact: String,
+    pub reach: NewReach,
+}
+
+/// How a Resource being registered is reached.
+#[derive(Debug)]
+pub enum NewReach {
+    /// A shared database.
+    Database(Connection),
+    /// A place of files: its location as stored, and its backend, opened.
+    Storage {
+        location: Location,
+        backend: Directory,
+    },
+}
+
+/// How a Resource is reached: by its pools, by its backend, or not at all.
+#[derive(Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one per Resource, inside its Arc, never moved after it is made"
+)]
+pub(super) enum Reach {
+    /// Its pools, or why it is not served. Held only for a lookup or a
+    /// change of its logins, never across an await.
+    Database(RwLock<Database>),
+    /// A place of files. Swapped whole by a change of location: an
+    /// operation already under way keeps the one it took and finishes
+    /// there.
+    Storage(RwLock<Directory>),
+}
+
+/// A database Resource as memory holds it now.
+#[derive(Debug)]
+pub(super) enum Database {
+    Served {
+        pools: Pools,
+        /// The logins as memory holds them, for a replacement that leaves
+        /// some out: copied once per registration, load or replacement.
+        connection: Connection,
+    },
+    /// Its connection is not served now: no key, a value that does not
+    /// open, or a clear value that could not be sealed. Its name and what
+    /// everyone may see are as any Resource's.
+    Unserved(Unserved),
+}
+
+/// A database Resource that is not served, for this problem.
+pub(super) fn unserved(problem: &'static str) -> Reach {
+    Reach::Database(RwLock::new(Database::Unserved(Unserved {
+        problem,
+        said: log::Mention::default(),
+    })))
+}
+
+/// Why a database Resource is not served, and when its problem was last
+/// written to the program's log.
+#[derive(Debug)]
+pub(super) struct Unserved {
+    /// `no-secret-key`, `does-not-open` or `not-sealed`
+    /// (blackbox/CONTRACT.md, "Resources and Grants in full: At start").
+    pub(super) problem: &'static str,
+    /// Held only for a check and a write, never across an await.
+    pub(super) said: log::Mention,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Granted {
+    pub(super) level: AccessLevel,
+    pub(super) revision: i64,
+    /// The Platform administrator whose write last changed it, and when
+    /// (blackbox/CONTRACT.md, "Resources and Grants in full: Grants in
+    /// full"); `None` for a Grant from before that stage.
+    pub(super) granted_by: Option<Arc<str>>,
+    pub(super) granted_at: Option<Arc<str>>,
+}
+
+/// One Grant as the API shows it: its Group, level, who set it last and
+/// when.
+#[derive(Clone, Debug)]
+pub struct GrantEntry {
+    pub group: String,
+    pub level: AccessLevel,
+    pub granted_by: Option<Arc<str>>,
+    pub granted_at: Option<Arc<str>>,
+}
+
+impl GrantEntry {
+    fn of(group: &str, granted: &Granted) -> Self {
+        Self {
+            group: group.to_owned(),
+            level: granted.level,
+            granted_by: granted.granted_by.as_ref().map(Arc::clone),
+            granted_at: granted.granted_at.as_ref().map(Arc::clone),
+        }
+    }
+}
+
+/// What memory holds of a Resource's Grants.
+#[derive(Debug)]
+pub(super) enum Grants {
+    /// By Group, and the Resource's counter after the last write of them
+    /// memory saw: the row's `grants_revision`, raised by every write of
+    /// its Grants, a revoke included.
+    Known {
+        grants: BTreeMap<String, Granted>,
+        revision: i64,
+    },
+    /// Forgotten: a write of a Grant whose answer was lost may still land.
+    /// `seen` is the highest revision of the Resource's counter memory
+    /// held or a write reported since; `epoch` tells a read-back begun
+    /// before this forgetting from one begun after.
+    Unknown { seen: i64, epoch: u64 },
+    /// Taken out of memory ([`Resources::unregister`]): no Grant, and
+    /// final. Nothing forgets it, makes it known or installs into it, so a
+    /// write or a read-back that still holds it cannot bring it back into
+    /// [`Resources::unknown`].
+    LetGo,
+}
+
+/// A registered Resource. Its public face is what every signed-in User may
+/// see; its connection is only in its pool.
+#[derive(Debug)]
+pub struct Resource {
+    pub(super) id: i64,
+    pub name: String,
+    /// Its description, owner and contact: changed in place, so that the
+    /// very next refusal names the new contact.
+    pub(super) texts: RwLock<Texts>,
+    pub created_by: String,
+    /// RFC 3339, UTC.
+    pub created_at: String,
+    pub kind: ResourceKind,
+    /// A database's pools, one per login (a connection of one never serves
+    /// the other); or a place of files' backend.
+    pub(super) reach: Reach,
+    /// Held only for a lookup or a change, never across an await.
+    pub(super) grants: RwLock<Grants>,
+    /// One turn for the writes of what the Resource is reached by and its
+    /// texts, from before the row's transaction until memory is what was
+    /// written, so that memory never ends older than the row.
+    pub(super) writes: tokio::sync::Mutex<()>,
+    /// The pulls of its structure running now: at most [`PULLS_AT_ONCE`].
+    pub(super) pulls: Semaphore,
+    /// Who asked for its removal whose answer was lost, until a reading
+    /// finds the row gone and the record `resource-removed` is written.
+    pub(super) removal: std::sync::Mutex<Option<String>>,
+    /// Who asked for a change of its location whose answer was lost, and
+    /// where it was to, until a reading finds what became of it.
+    pub(super) location_change: std::sync::Mutex<Option<PendingLocation>>,
+}
+
+/// What of a Resource a Platform administrator may change without touching
+/// its logins.
+#[derive(Debug)]
+pub(super) struct Texts {
+    pub(super) description: Arc<str>,
+    pub(super) owner: Arc<str>,
+    pub(super) contact: Arc<str>,
+}
+
+/// Which logins a Resource that is served has, and nothing else of them.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct Logins {
+    pub read: bool,
+    pub write: bool,
+    pub structure: bool,
+}
+
+/// At most this many pulls of one Resource's structure run at once
+/// (blackbox/CONTRACT.md, "What a pull reads"), so that pulls, which may
+/// share the read login's pool with Applications, never hold more of its
+/// connections than this.
+pub const PULLS_AT_ONCE: usize = 2;
+
+impl Resource {
+    /// Its row's id, which every write of it locks and changes by.
+    pub fn id(&self) -> i64 {
+        self.id
+    }
+
+    /// Its description, as memory holds it now.
+    pub fn description(&self) -> Arc<str> {
+        Arc::clone(
+            &self
+                .texts
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .description,
+        )
+    }
+
+    /// Its owner, as memory holds it now.
+    pub fn owner(&self) -> Arc<str> {
+        Arc::clone(
+            &self
+                .texts
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .owner,
+        )
+    }
+
+    /// Whom to ask for access, as memory holds it now.
+    pub fn contact(&self) -> Arc<str> {
+        Arc::clone(
+            &self
+                .texts
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contact,
+        )
+    }
+
+    /// Takes new texts, as a change of them committed.
+    pub fn set_texts(&self, description: Arc<str>, owner: Arc<str>, contact: Arc<str>) {
+        *self.texts.write().unwrap_or_else(PoisonError::into_inner) = Texts {
+            description,
+            owner,
+            contact,
+        };
+    }
+
+    /// Why this database Resource is not served now; `None` for one that
+    /// is, and for a Storage Resource.
+    pub fn unserved(&self) -> Option<&'static str> {
+        match &self.reach {
+            Reach::Database(state) => {
+                match &*state.read().unwrap_or_else(PoisonError::into_inner) {
+                    Database::Unserved(unserved) => Some(unserved.problem),
+                    Database::Served { .. } => None,
+                }
+            }
+            Reach::Storage(_) => None,
+        }
+    }
+
+    /// Writes the `resource-unusable` record of this Resource now, unless
+    /// it was written less than a minute ago; and `force` writes it
+    /// whatever was written before (the start's record, for each).
+    pub fn mention_unserved(&self, force: bool) {
+        let Reach::Database(state) = &self.reach else {
+            return;
+        };
+        let state = state.read().unwrap_or_else(PoisonError::into_inner);
+        let Database::Unserved(unserved) = &*state else {
+            return;
+        };
+        let problem = unserved.problem;
+        if !unserved.said.due(force) {
+            return;
+        }
+        drop(state);
+        log::record(
+            "resource-unusable",
+            serde_json::json!({ "resource": &self.name, "problem": problem }),
+        );
+    }
+
+    /// The pool of the read login; `None` for a Resource that is not
+    /// served, and for one that is no database. Shared with the operation
+    /// that takes it, so that replacing the logins does not take it away.
+    pub fn read_pool(&self) -> Option<Arc<executor::Pool>> {
+        self.served().map(|pools| pools.read)
+    }
+
+    /// The pool of the write login, if the Resource is a database and has
+    /// one.
+    pub fn write_pool(&self) -> Option<Arc<executor::Pool>> {
+        self.served().and_then(|pools| pools.write)
+    }
+
+    /// The pools of a Resource that is served now (its read, write and
+    /// structure login's); the guard is let go before this returns, and
+    /// each pool is shared.
+    fn served(&self) -> Option<HeldPools> {
+        let Reach::Database(state) = &self.reach else {
+            return None;
+        };
+        let state = state.read().unwrap_or_else(PoisonError::into_inner);
+        match &*state {
+            Database::Served { pools, .. } => Some(HeldPools {
+                read: Arc::clone(&pools.read),
+                write: pools.write.as_ref().map(Arc::clone),
+                structure: pools.structure.as_ref().map(Arc::clone),
+            }),
+            Database::Unserved(_) => None,
+        }
+    }
+
+    /// The pool a pull uses (the structure login's, else the read login's),
+    /// and the read and write role names the pull asks Postgres about, in
+    /// one look under the Resource's lock; nothing of the connection but
+    /// the two names is copied.
+    pub fn structure_and_roles(&self) -> Option<(Arc<executor::Pool>, String, Option<String>)> {
+        let Reach::Database(state) = &self.reach else {
+            return None;
+        };
+        let state = state.read().unwrap_or_else(PoisonError::into_inner);
+        match &*state {
+            Database::Served { pools, connection } => {
+                let pool = pools.structure.as_ref().unwrap_or(&pools.read);
+                Some((
+                    Arc::clone(pool),
+                    connection.read_login().role().to_owned(),
+                    connection
+                        .write_login()
+                        .map(|login| login.role().to_owned()),
+                ))
+            }
+            Database::Unserved(_) => None,
+        }
+    }
+
+    /// The logins memory holds now, if it serves it.
+    pub(crate) fn connection(&self) -> Option<Connection> {
+        let Reach::Database(state) = &self.reach else {
+            return None;
+        };
+        let state = state.read().unwrap_or_else(PoisonError::into_inner);
+        match &*state {
+            Database::Served { connection, .. } => Some(connection.clone()),
+            Database::Unserved(_) => None,
+        }
+    }
+
+    /// Whether memory holds what a reading of the row found: the same
+    /// connection served (`Ok`), or the same reason for not serving it
+    /// (`Err`). Compared where it is held: nothing is copied.
+    pub(super) fn reached_as(&self, read: Result<&Connection, &'static str>) -> bool {
+        let Reach::Database(state) = &self.reach else {
+            return false;
+        };
+        let state = state.read().unwrap_or_else(PoisonError::into_inner);
+        match (&*state, read) {
+            (Database::Served { connection, .. }, Ok(read)) => connection == read,
+            (Database::Unserved(unserved), Err(problem)) => unserved.problem == problem,
+            _ => false,
+        }
+    }
+
+    /// Which logins it has, for a Platform administrator: `None` for a
+    /// Resource that is not served, and for a Storage Resource.
+    pub fn logins(&self) -> Option<Logins> {
+        self.served().map(|pools| Logins {
+            read: true,
+            write: pools.write.is_some(),
+            structure: pools.structure.is_some(),
+        })
+    }
+
+    /// Takes these pools as the Resource's from now on: every operation
+    /// sent after this takes them, and the old ones close as their last
+    /// operation lets go.
+    pub(super) fn replace_pools(&self, pools: Pools, connection: Connection) {
+        let Reach::Database(state) = &self.reach else {
+            return;
+        };
+        *state.write().unwrap_or_else(PoisonError::into_inner) =
+            Database::Served { pools, connection };
+    }
+
+    /// The backend of a Storage Resource; `None` for a database.
+    pub fn storage(&self) -> Option<Directory> {
+        match &self.reach {
+            Reach::Storage(backend) => Some(
+                backend
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone(),
+            ),
+            Reach::Database(_) => None,
+        }
+    }
+
+    /// Takes a new place of files, as a change of location committed.
+    pub(crate) fn install_location(&self, backend: Directory) {
+        if let Reach::Storage(state) = &self.reach {
+            *state.write().unwrap_or_else(PoisonError::into_inner) = backend;
+        }
+    }
+
+    /// A removal of this Resource was asked for and its answer lost: when
+    /// a reading finds the row gone, `resource-removed` names `by`.
+    pub(crate) fn expect_removal(&self, by: &str) {
+        *self.removal.lock().unwrap_or_else(PoisonError::into_inner) = Some(by.to_owned());
+    }
+
+    /// A removal whose answer is certain: no record is owed by a reading.
+    pub(crate) fn clear_removal(&self) {
+        *self.removal.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    pub(super) fn take_removal(&self) -> Option<String> {
+        self.removal
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
+    /// Sets this change's pending only when none is pending for the same
+    /// place: a request asking again what an earlier lost request asked
+    /// keeps that request's `by` and what it made. Answers whether this
+    /// request's own was set.
+    pub(crate) fn expect_location_change_if_none_for(
+        &self,
+        by: &str,
+        path: std::path::PathBuf,
+        made_marker: bool,
+        made_staging: bool,
+    ) -> bool {
+        let mut pending = self
+            .location_change
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if pending
+            .as_ref()
+            .is_some_and(|existing| existing.path == path)
+        {
+            return false;
+        }
+        *pending = Some(PendingLocation {
+            by: by.to_owned(),
+            path,
+            made_marker,
+            made_staging,
+        });
+        true
+    }
+
+    /// A change whose answer is certain: no record is owed by a reading.
+    pub(crate) fn clear_location_change(&self) {
+        *self
+            .location_change
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    pub(crate) fn take_location_change(&self) -> Option<PendingLocation> {
+        self.location_change
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
+    pub(super) fn pending_location(&self) -> Option<PendingLocation> {
+        self.location_change
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// This Resource's turn for a write: held from before its row's
+    /// transaction until memory is what was written, within `within`;
+    /// `None` when another write holds it that long.
+    pub(crate) async fn writing(
+        &self,
+        within: Duration,
+    ) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        tokio::time::timeout(within, self.writes.lock()).await.ok()
+    }
+
+    /// A place among the pulls of this Resource running now, held until it
+    /// is dropped (however the pull ends, its request's future dropped
+    /// included); `None` when [`PULLS_AT_ONCE`] are running. Never waits.
+    pub fn pulling(&self) -> Option<SemaphorePermit<'_>> {
+        self.pulls.try_acquire().ok()
+    }
+
+    /// Runs `decide` with the Grants on this Resource, as the Authorization
+    /// decision takes them; `None`, without running it, while memory does
+    /// not know them.
+    pub fn with_grants<T>(&self, decide: impl FnOnce(&[authz::Grant<'_>]) -> T) -> Option<T> {
+        let grants = self.grants.read().unwrap_or_else(PoisonError::into_inner);
+        let grants = match &*grants {
+            Grants::Known { grants, .. } => grants,
+            Grants::LetGo => return Some(decide(&[])),
+            Grants::Unknown { .. } => return None,
+        };
+        let list: Vec<authz::Grant<'_>> = grants
+            .iter()
+            .map(|(group, granted)| authz::Grant {
+                group,
+                level: granted.level,
+            })
+            .collect();
+        Some(decide(&list))
+    }
+
+    /// Whether memory knows the Grants on this Resource now.
+    pub fn grants_known(&self) -> bool {
+        matches!(
+            *self.grants.read().unwrap_or_else(PoisonError::into_inner),
+            Grants::Known { .. } | Grants::LetGo
+        )
+    }
+
+    /// At most `limit` Grants, by Group in byte order, and how many more;
+    /// only that many are copied. `None` while memory does not know them.
+    pub fn grants_page(&self, limit: usize) -> Option<(Vec<GrantEntry>, usize)> {
+        let grants = self.grants.read().unwrap_or_else(PoisonError::into_inner);
+        match &*grants {
+            Grants::Known { grants, .. } => {
+                let mut page: Vec<GrantEntry> = Vec::with_capacity(limit.min(grants.len()));
+                for (group, granted) in grants.iter().take(limit) {
+                    page.push(GrantEntry::of(group, granted));
+                }
+                let more = grants.len().saturating_sub(page.len());
+                Some((page, more))
+            }
+            Grants::LetGo => Some((Vec::new(), 0)),
+            Grants::Unknown { .. } => None,
+        }
+    }
+
+    /// Each Grant, by Group; `None` while memory does not know them.
+    pub fn grants(&self) -> Option<Vec<GrantEntry>> {
+        // Copied out so that the lock is not held while the answer is
+        // written.
+        match &*self.grants.read().unwrap_or_else(PoisonError::into_inner) {
+            Grants::Known { grants, .. } => Some(
+                grants
+                    .iter()
+                    .map(|(g, granted)| GrantEntry::of(g, granted))
+                    .collect(),
+            ),
+            Grants::LetGo => Some(Vec::new()),
+            Grants::Unknown { .. } => None,
+        }
+    }
+
+    /// The Grant `group` holds, if any; `None` while memory does not know
+    /// them.
+    pub fn grant_named(&self, group: &str) -> Option<Option<GrantEntry>> {
+        match &*self.grants.read().unwrap_or_else(PoisonError::into_inner) {
+            Grants::Known { grants, .. } => Some(
+                grants
+                    .get(group)
+                    .map(|granted| GrantEntry::of(group, granted)),
+            ),
+            Grants::LetGo => Some(None),
+            Grants::Unknown { .. } => None,
+        }
+    }
+
+    /// Takes what a write committed: `level` for `group` unless memory
+    /// already has a later revision for it, and the Resource's counter
+    /// `revision`; over forgotten Grants it only raises `seen`, since a
+    /// lost write may have gone further.
+    pub(super) fn install(&self, group: &str, granted: Granted, revision: i64) {
+        let mut grants = self.grants.write().unwrap_or_else(PoisonError::into_inner);
+        match &mut *grants {
+            Grants::Known {
+                grants,
+                revision: known,
+            } => {
+                match grants.get_mut(group) {
+                    Some(current) if current.revision >= granted.revision => {}
+                    Some(current) => *current = granted,
+                    None => {
+                        grants.insert(group.to_owned(), granted);
+                    }
+                }
+                *known = (*known).max(revision);
+            }
+            Grants::Unknown { seen, .. } => *seen = (*seen).max(revision),
+            Grants::LetGo => {}
+        }
+    }
+
+    /// Takes what a revoke committed: `group` is gone, and the Resource's
+    /// counter is `revision`; over forgotten Grants it only raises `seen`.
+    pub(super) fn uninstall(&self, group: &str, revision: i64) {
+        let mut grants = self.grants.write().unwrap_or_else(PoisonError::into_inner);
+        match &mut *grants {
+            Grants::Known {
+                grants,
+                revision: known,
+            } => {
+                grants.remove(group);
+                *known = (*known).max(revision);
+            }
+            Grants::Unknown { seen, .. } => *seen = (*seen).max(revision),
+            Grants::LetGo => {}
+        }
+    }
+
+    /// The Resource's counter as memory last saw it, 0 when it knows none.
+    pub(super) fn known_revision(&self) -> i64 {
+        match &*self.grants.read().unwrap_or_else(PoisonError::into_inner) {
+            Grants::Known { revision, .. } => *revision,
+            Grants::Unknown { seen, .. } => *seen,
+            Grants::LetGo => 0,
+        }
+    }
+
+    /// Forgets the Grants, as of `epoch`, keeping the highest revision
+    /// memory held as `seen`. `unknown` counts the Resources in memory
+    /// whose Grants are forgotten: one more when these were known, under
+    /// the lock that changes them. It is exact because every change in or
+    /// out of `Unknown` is made under that lock together with the count's
+    /// change, and a Resource taken out of memory is `LetGo` first (also
+    /// under it), which nothing forgets again.
+    pub(super) fn forget(&self, epoch: u64, unknown: &AtomicUsize) {
+        let mut grants = self.grants.write().unwrap_or_else(PoisonError::into_inner);
+        let seen = match &*grants {
+            Grants::Known { revision, .. } => {
+                unknown.fetch_add(1, Ordering::SeqCst);
+                *revision
+            }
+            Grants::Unknown { seen, .. } => *seen,
+            Grants::LetGo => return,
+        };
+        *grants = Grants::Unknown { seen, epoch };
+    }
+
+    /// For a Resource taken out of memory: `LetGo`, so that `unknown` no
+    /// longer counts it and nothing counts it again.
+    pub(super) fn let_go(&self, unknown: &AtomicUsize) {
+        let mut grants = self.grants.write().unwrap_or_else(PoisonError::into_inner);
+        if let Grants::Unknown { .. } = &*grants {
+            unknown.fetch_sub(1, Ordering::SeqCst);
+        }
+        *grants = Grants::LetGo;
+    }
+
+    /// The epoch of the forgetting memory is in; `None` when it knows the
+    /// Grants.
+    pub(super) fn forgotten_at(&self) -> Option<u64> {
+        match &*self.grants.read().unwrap_or_else(PoisonError::into_inner) {
+            Grants::Known { .. } | Grants::LetGo => None,
+            Grants::Unknown { epoch, .. } => Some(*epoch),
+        }
+    }
+
+    /// Takes what a read-back begun in the forgetting `epoch` read: only
+    /// if memory is still in that forgetting, and the row's counter
+    /// `revision` is at least every revision reported since.
+    /// `unknown` is one less when they become known, under the same lock.
+    pub(super) fn install_read(
+        &self,
+        read: BTreeMap<String, Granted>,
+        texts: (String, String, String),
+        reach: Option<ReachRead>,
+        revision: i64,
+        began: u64,
+        unknown: &AtomicUsize,
+    ) -> bool {
+        let mut grants = self.grants.write().unwrap_or_else(PoisonError::into_inner);
+        if !reading_wins(&grants, began, revision) {
+            return false;
+        }
+        *grants = Grants::Known {
+            grants: read,
+            revision,
+        };
+        unknown.fetch_sub(1, Ordering::SeqCst);
+        // The row whole, taken together with its Grants: its texts, and its
+        // logins (the pools of its opened connection, or why it is not
+        // served).
+        let (description, owner, contact) = texts;
+        *self.texts.write().unwrap_or_else(PoisonError::into_inner) = Texts {
+            description: Arc::from(description),
+            owner: Arc::from(owner),
+            contact: Arc::from(contact),
+        };
+        let storage_changed = matches!(reach, Some(ReachRead::Storage(_)));
+        match (&self.reach, reach) {
+            (Reach::Database(state), Some(ReachRead::Database(database))) => {
+                *state.write().unwrap_or_else(PoisonError::into_inner) = database;
+            }
+            (Reach::Storage(state), Some(ReachRead::Storage(directory))) => {
+                *state.write().unwrap_or_else(PoisonError::into_inner) = directory;
+            }
+            _ => {}
+        }
+        if storage_changed && let Some(pending) = self.take_location_change() {
+            log::record(
+                "resource-location-changed",
+                serde_json::json!({ "resource": &self.name, "by": pending.by }),
+            );
+        }
+        true
+    }
+}
+
+/// Whether a reading begun in the forgetting `began` is taken: only while
+/// memory is still in that forgetting, and the row's counter is at least
+/// every revision reported since. The one place that decides which of two
+/// readings wins.
+pub(super) fn reading_wins(grants: &Grants, began: u64, revision: i64) -> bool {
+    match grants {
+        Grants::Unknown { seen, epoch } => *epoch == began && *seen <= revision,
+        Grants::Known { .. } | Grants::LetGo => false,
+    }
+}
+
+/// A write of a Resource's row whose answer may be lost: armed before the
+/// statement is sent, disarmed once memory is what the database has. A
+/// future dropped while armed (the administrator's connection closed, the
+/// request given up, a timeout) forgets what memory knows of the Resource,
+/// so that nothing is sent through a login or a text it may no longer
+/// have; the existing read-back then finds the row whole. It only
+/// signals: it spawns nothing.
+pub struct Unsettled<'a> {
+    resources: &'a Resources,
+    resource: &'a Resource,
+    armed: bool,
+}
+
+impl<'a> Unsettled<'a> {
+    pub fn new(resources: &'a Resources, resource: &'a Resource) -> Self {
+        Self {
+            resources,
+            resource,
+            armed: true,
+        }
+    }
+
+    pub fn settled(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for Unsettled<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.resources.write_failed(self.resource);
+        }
+    }
+}
+
+/// A write of a Grant whose outcome the program does not know: a future
+/// dropped while the statement was on its way (a timeout, the answer lost,
+/// the sender gone). It forgets what memory knows of the Resource and
+/// writes the record `grant-unsettled` with who asked, once, at once;
+/// nothing more is written when the program finds out
+/// (blackbox/CONTRACT.md, "A write whose answer is lost"). It only
+/// signals: it spawns nothing.
+pub(super) struct GrantUnsettled<'a> {
+    resources: &'a Resources,
+    resource: &'a Resource,
+    group: &'a str,
+    /// `set` or `revoke`.
+    asked: &'static str,
+    access: Option<&'static str>,
+    by: Option<&'a str>,
+    armed: bool,
+}
+
+impl<'a> GrantUnsettled<'a> {
+    pub(super) fn new(
+        resources: &'a Resources,
+        resource: &'a Resource,
+        group: &'a str,
+        asked: &'static str,
+        access: Option<&'static str>,
+        by: Option<&'a str>,
+    ) -> Self {
+        Self {
+            resources,
+            resource,
+            group,
+            asked,
+            access,
+            by,
+            // Armed by the write itself, once its transaction is open and
+            // just before its statement: a connection that fails before
+            // that sent nothing, and writes no record.
+            armed: false,
+        }
+    }
+
+    /// The statement is about to be sent: from here an answer lost is the
+    /// outcome not known.
+    pub(super) fn arm(&mut self) {
+        self.armed = true;
+    }
+
+    pub(super) fn settled(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for GrantUnsettled<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.resources.write_failed(self.resource);
+            log::record(
+                "grant-unsettled",
+                serde_json::json!({
+                    "resource": &self.resource.name,
+                    "group": self.group,
+                    "asked": self.asked,
+                    "access": self.access,
+                    "by": self.by,
+                }),
+            );
+        }
+    }
+}

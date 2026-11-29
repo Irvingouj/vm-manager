@@ -1,0 +1,417 @@
+use std::collections::BTreeMap;
+
+use sha2::{Digest, Sha256};
+use tokio_postgres::{Client, GenericClient};
+
+use crate::log;
+use crate::oplog::WRITE_TIMEOUT;
+use crate::platform_db::DbError;
+
+use super::known::{Known, Names};
+use super::problem::{Problem, steps};
+use super::{COMPARE_EVERY, OwnDatabases, SETUP_TIMEOUT};
+
+impl OwnDatabases {
+    /// [`OwnDatabases::compare`] at `occasion`, its failure logged
+    /// (`own-database-not-compared`): the operation or Version that met it
+    /// goes on as it would have, and it is made again at the next occasion
+    /// (a start, a Version, or a write [`COMPARE_EVERY`] later;
+    /// blackbox/CONTRACT.md, "What something else changed"). Holds its
+    /// caller up for at most [`SETUP_TIMEOUT`], waiting for a comparison
+    /// under way or a Version being committed included. A comparison that
+    /// could not be made, or not begun for that wait, still counts as tried
+    /// (`mark_compared`): the operations that follow within
+    /// [`COMPARE_EVERY`] are not held up again by it.
+    pub(super) async fn compare_logged(
+        &self,
+        application: &str,
+        known: &Known,
+        occasion: Occasion,
+    ) {
+        let compared = tokio::time::timeout(SETUP_TIMEOUT, async {
+            let _turn = match occasion {
+                // A write does not wait for a comparison under way (or a
+                // Version being committed).
+                Occasion::Write => match known.comparing.try_lock() {
+                    Ok(turn) => turn,
+                    Err(_) => return Ok(()),
+                },
+                Occasion::FirstUse | Occasion::Version => known.comparing.lock().await,
+            };
+            // Another operation's comparison may have been made while this
+            // one waited for its turn.
+            let made = match occasion {
+                Occasion::FirstUse => !known.never_compared(),
+                Occasion::Write => !known.due(COMPARE_EVERY),
+                Occasion::Version => false,
+            };
+            if made {
+                return Ok(());
+            }
+            let compared = self.compare(application, known).await;
+            known.mark_compared();
+            compared
+        })
+        .await
+        .unwrap_or_else(|_| {
+            known.mark_compared();
+            Err(Problem::timed_out(steps::COMPARE, SETUP_TIMEOUT))
+        });
+        if let Err(problem) = compared {
+            log::record(
+                "own-database-not-compared",
+                serde_json::json!({ "application": application, "problem": problem.step() }),
+            );
+        }
+    }
+
+    /// Compares the structure and the capture of `application`'s own
+    /// database with what is kept in the platform database
+    /// (blackbox/CONTRACT.md, "What something else changed"), its
+    /// `comparing` turn held by the caller. What is kept is the state after
+    /// the last Version's migrations, or the pending one if the own
+    /// database's record of migrations shows that their commit was made
+    /// (the program may have been stopped between that commit and keeping
+    /// it). Nothing kept yet: what is found is kept. When tables differ:
+    /// the capture is put back (`vm.restore_capture()`), what is then found
+    /// is kept, and it is said once, in the Operation log and the program's
+    /// log. All of it as the platform's role of the database.
+    async fn compare(&self, application: &str, known: &Known) -> Result<(), Problem> {
+        let names = self.names(known.number)?;
+        let mut connection = self.connect_platform(&names, known).await?;
+        let (record, found) = read_structure(connection.client_mut()).await?;
+        let expected = match self.kept(known.number).await? {
+            None => {
+                self.keep(known.number, &found).await?;
+                return Ok(());
+            }
+            Some(Kept {
+                pending: Some((pending, pending_record)),
+                ..
+            }) if pending_record == record => {
+                self.keep(known.number, &pending).await?;
+                pending
+            }
+            Some(kept) => kept.tables,
+        };
+        let tables = differing(&expected, &found);
+        if tables.is_empty() {
+            return Ok(());
+        }
+        let uncaptured: Vec<String> = {
+            let transaction = connection
+                .client_mut()
+                .transaction()
+                .await
+                .map_err(|e| Problem::postgres(steps::CAPTURE, &e))?;
+            let rows = transaction
+                .query("SELECT * FROM vm.restore_capture()", &[])
+                .await
+                .map_err(|e| Problem::postgres(steps::CAPTURE, &e))?;
+            transaction
+                .commit()
+                .await
+                .map_err(|e| Problem::postgres(steps::CAPTURE, &e))?;
+            rows.iter()
+                .filter_map(|row| row.try_get::<_, String>(0).ok())
+                .collect()
+        };
+        let (_, now) = read_structure(connection.client_mut()).await?;
+        // The entry and what is kept are written together: when the entry
+        // cannot be written, nothing is kept, and the next comparison finds
+        // the change again against what was kept before it (the capture
+        // already put back has new triggers, so the same tables still
+        // differ) and says it then, once.
+        self.keep_said(known.number, application, &now).await?;
+        log::record(
+            "capture-changed-outside",
+            serde_json::json!({
+                "application": application,
+                "tables": tables,
+                "uncaptured": uncaptured,
+            }),
+        );
+        Ok(())
+    }
+
+    /// Keeps `structure` as what `number`'s own database (of the
+    /// Application `application`) is, nothing pending, in the same
+    /// statement as the Operation log's `capture-check` entry that says it
+    /// was changed outside: both or neither.
+    async fn keep_said(
+        &self,
+        number: i64,
+        application: &str,
+        structure: &Structure,
+    ) -> Result<(), Problem> {
+        let tables = serde_json::json!(structure);
+        let kept = tokio::time::timeout(
+            WRITE_TIMEOUT,
+            self.platform.pool().run(async |client: &mut Client| {
+                client
+                    .query_one(
+                        "WITH entry AS (
+                           INSERT INTO operation_log (application, version, actor, own_database,
+                                                      operation, statement, outcome, error)
+                           SELECT $2, coalesce(max(number), 0), 'platform', true,
+                                  'capture-check', 'capture-check', 'failed', 'changed-outside'
+                             FROM versions WHERE application_id = $1
+                           RETURNING id)
+                         , kept AS (
+                           INSERT INTO own_database_states (application_id, tables)
+                           SELECT $1, $3 FROM entry
+                           ON CONFLICT (application_id) DO UPDATE
+                           SET tables = excluded.tables, pending = NULL, pending_record = NULL
+                           RETURNING application_id)
+                         SELECT count(*) FROM kept",
+                        &[&number, &application, &tables],
+                    )
+                    .await
+                    .and_then(|row| row.try_get::<_, i64>(0))
+                    .map_err(DbError::from)
+            }),
+        )
+        .await
+        .map_err(|_| Problem::timed_out(steps::CAPTURE_CHECK, WRITE_TIMEOUT))?
+        .map_err(|e| Problem::unavailable(steps::CAPTURE_CHECK, &e))?;
+        if kept == 1 {
+            Ok(())
+        } else {
+            Err(Problem::internal(steps::CAPTURE_CHECK.said(
+                "writing the capture-check entry: what is kept was not written with it",
+            )))
+        }
+    }
+
+    /// What is kept of `number`'s own database's structure, if anything.
+    async fn kept(&self, number: i64) -> Result<Option<Kept>, Problem> {
+        let row = self
+            .platform
+            .pool()
+            .run(async |client: &mut Client| {
+                client
+                    .query_opt(
+                        "SELECT tables, pending, pending_record FROM own_database_states
+                         WHERE application_id = $1",
+                        &[&number],
+                    )
+                    .await
+                    .map_err(DbError::from)
+            })
+            .await
+            .map_err(|e| Problem::unavailable(steps::KEPT, &e))?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let unreadable = |_| {
+            Problem::internal(
+                steps::KEPT.said("reading what is kept of the own database: not as written"),
+            )
+        };
+        let tables = structure_of(&row.try_get::<_, serde_json::Value>(0).map_err(unreadable)?);
+        let pending = row
+            .try_get::<_, Option<serde_json::Value>>(1)
+            .map_err(unreadable)?
+            .map(|p| structure_of(&p));
+        let pending_record: Option<String> = row.try_get(2).map_err(unreadable)?;
+        Ok(Some(Kept {
+            tables,
+            pending: pending.zip(pending_record),
+        }))
+    }
+
+    /// Keeps `structure` as what `number`'s own database is; nothing
+    /// pending.
+    async fn keep(&self, number: i64, structure: &Structure) -> Result<(), Problem> {
+        let tables = serde_json::json!(structure);
+        self.platform
+            .pool()
+            .run(async |client: &mut Client| {
+                client
+                    .execute(
+                        "INSERT INTO own_database_states (application_id, tables) VALUES ($1, $2)
+                         ON CONFLICT (application_id) DO UPDATE
+                         SET tables = excluded.tables, pending = NULL, pending_record = NULL",
+                        &[&number, &tables],
+                    )
+                    .await
+                    .map_err(DbError::from)
+            })
+            .await
+            .map(|_| ())
+            .map_err(|e| Problem::unavailable(steps::STRUCTURE_KEEP, &e))
+    }
+
+    /// Keeps `structure` as what `number`'s own database is once the
+    /// migrations being applied are committed, with `record` the digest of
+    /// its record of migrations then.
+    pub(super) async fn keep_pending(
+        &self,
+        number: i64,
+        structure: &Structure,
+        record: &str,
+    ) -> Result<(), Problem> {
+        let pending = serde_json::json!(structure);
+        self.platform
+            .pool()
+            .run(async |client: &mut Client| {
+                client
+                    .execute(
+                        "INSERT INTO own_database_states (application_id, tables, pending, pending_record)
+                         VALUES ($1, $2, $2, $3)
+                         ON CONFLICT (application_id) DO UPDATE
+                         SET pending = excluded.pending, pending_record = excluded.pending_record",
+                        &[&number, &pending, &record],
+                    )
+                    .await
+                    .map_err(DbError::from)
+            })
+            .await
+            .map(|_| ())
+            .map_err(|e| Problem::unavailable(steps::STRUCTURE_KEEP, &e))
+    }
+
+    /// The migrations whose record is `record` were committed: what was
+    /// pending is what the own database is.
+    pub(super) async fn settle_pending(&self, number: i64, record: &str) -> Result<(), Problem> {
+        self.platform
+            .pool()
+            .run(async |client: &mut Client| {
+                client
+                    .execute(
+                        "UPDATE own_database_states
+                         SET tables = pending, pending = NULL, pending_record = NULL
+                         WHERE application_id = $1 AND pending_record = $2",
+                        &[&number, &record],
+                    )
+                    .await
+                    .map_err(DbError::from)
+            })
+            .await
+            .map(|_| ())
+            .map_err(|e| Problem::unavailable(steps::STRUCTURE_KEEP, &e))
+    }
+
+    /// Keeps what `number`'s own database's structure is now, read as its
+    /// platform role: after it was made, or brought to form (whose capture
+    /// triggers the platform itself made).
+    pub(super) async fn keep_found(&self, names: &Names, known: &Known) -> Result<(), Problem> {
+        let mut connection = self.connect_platform(names, known).await?;
+        let (_, found) = read_structure(connection.client_mut()).await?;
+        self.keep(known.number, &found).await
+    }
+}
+
+/// When a comparison is made (blackbox/CONTRACT.md, "What something else
+/// changed").
+#[derive(Clone, Copy)]
+pub(super) enum Occasion {
+    /// The first operation on the own database in this run.
+    FirstUse,
+    /// A write, [`COMPARE_EVERY`] after the last comparison.
+    Write,
+    /// A Version sent, before its migrations.
+    Version,
+}
+
+/// The structure and the capture of an own database's tables, by
+/// `"<schema>.<table>"`: a digest each (`vm.structure_state()`).
+type Structure = BTreeMap<String, String>;
+
+/// What the platform database keeps of an own database's structure.
+struct Kept {
+    tables: Structure,
+    /// What it is once the migrations being applied are committed, and the
+    /// digest of the record of migrations then.
+    pending: Option<(Structure, String)>,
+}
+
+fn structure_of(value: &serde_json::Value) -> Structure {
+    value
+        .as_object()
+        .map(|tables| {
+            tables
+                .iter()
+                .filter_map(|(table, digest)| Some((table.clone(), digest.as_str()?.to_owned())))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The tables whose digest is not the one expected, or that are on one
+/// side only.
+fn differing(expected: &Structure, found: &Structure) -> Vec<String> {
+    let mut tables: Vec<String> = expected
+        .iter()
+        .filter(|(table, digest)| found.get(*table) != Some(*digest))
+        .map(|(table, _)| table.clone())
+        .chain(
+            found
+                .keys()
+                .filter(|table| !expected.contains_key(*table))
+                .cloned(),
+        )
+        .collect();
+    tables.sort();
+    tables
+}
+
+/// The digest of a record of migrations: of each one's name and sha256,
+/// in order.
+pub(super) fn record_digest<'a>(record: impl Iterator<Item = (&'a str, &'a str)>) -> String {
+    let mut digest = Sha256::new();
+    for (name, sha256) in record {
+        digest.update(name.as_bytes());
+        digest.update(b"\t");
+        digest.update(sha256.as_bytes());
+        digest.update(b"\n");
+    }
+    crate::hex::encode(&digest.finalize())
+}
+
+/// The own database's record of migrations (its digest) and its structure,
+/// read together in one read-only snapshot.
+async fn read_structure(client: &mut Client) -> Result<(String, Structure), Problem> {
+    let fail = |e: tokio_postgres::Error| Problem::postgres(steps::STRUCTURE_READ, &e);
+    let transaction = client
+        .build_transaction()
+        .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+        .read_only(true)
+        .start()
+        .await
+        .map_err(fail)?;
+    let record = transaction
+        .query(
+            "SELECT name, sha256 FROM vm.migrations ORDER BY position",
+            &[],
+        )
+        .await
+        .map_err(fail)?;
+    let mut migrations = Vec::with_capacity(record.len());
+    for row in &record {
+        migrations.push((
+            row.try_get::<_, String>(0).map_err(fail)?,
+            row.try_get::<_, String>(1).map_err(fail)?,
+        ));
+    }
+    let structure = structure_rows(&transaction).await.map_err(fail)?;
+    transaction.commit().await.map_err(fail)?;
+    Ok((
+        record_digest(migrations.iter().map(|(n, s)| (n.as_str(), s.as_str()))),
+        structure,
+    ))
+}
+
+/// `vm.structure_state()`, on whichever session.
+pub(super) async fn structure_rows(
+    client: &impl GenericClient,
+) -> Result<Structure, tokio_postgres::Error> {
+    let rows = client
+        .query("SELECT * FROM vm.structure_state()", &[])
+        .await?;
+    let mut structure = Structure::new();
+    for row in &rows {
+        structure.insert(row.try_get(0)?, row.try_get(1)?);
+    }
+    Ok(structure)
+}
