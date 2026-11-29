@@ -55,6 +55,18 @@
 //       `a` read to its end (mode "drained"), or `marker` written by hand
 //       (mode "hand"); `content_type` is given as it is when present:
 //       { answer }
+//   /hand-two-keys?spec={ source, resource, key, variant, read, ref }
+//       (the request's own body is the stream when `source` is "request")
+//       one put whose body is a marker of two keys written by hand: the
+//       stream's number `$native` with `$pumped` (a stream of the code's
+//       own: variant "pumped"; the same number: "same") or `$length` (variant
+//       "length") or `x` (variant "extra"); `read`: the stream was begun
+//       (one chunk read, lock released) first; `ref`: both numbers name
+//       nothing. { answer } or { noId } when the stream has no number.
+//   /given-twice?spec={ source, resource, keyA, keyB, keyC, read }
+//       the body put to `keyA` by the stream itself (after `read` "end", it
+//       was read to its end first), then named by its number, by hand, to
+//       `keyB`; `keyC` gets `{ $native: 9999 }`: { first, second, nothing }
 //   /hand-markers { resource, count }
 //       `b` is got and held unread; then for each n from 0 to `count`,
 //       put `hand-native-<n>` with the body `{ $native: n }` and
@@ -166,6 +178,31 @@ const smallStream = () =>
     },
   });
 
+// The stream the two-key and given-twice routes work on: the stored file `a`'s
+// body or the request's own, and the number the host gave it.
+async function streamFor(source, resource, request) {
+  if (source === "request") return { body: request.body };
+  const got = await call("storage.get", { resource, key: "a" });
+  if (!got || !got.ok) return { error: got };
+  return { body: got.ok.body };
+}
+
+// Begins to read: one chunk, then the lock is let go.
+async function beginRead(body) {
+  const reader = body.getReader();
+  await reader.read();
+  reader.releaseLock();
+}
+
+async function readToEnd(body) {
+  const reader = body.getReader();
+  for (;;) {
+    const { done } = await reader.read();
+    if (done) break;
+  }
+  reader.releaseLock();
+}
+
 globalThis.default = {
   async fetch(request) {
     const url = new URL(request.url);
@@ -179,6 +216,47 @@ globalThis.default = {
       // The request's body itself, unread: the host writes it to the file
       // as it arrives from the socket.
       return json({ answer: await call("storage.put", argsFor(b, request.body)) });
+    }
+    if (url.pathname === "/hand-two-keys" || url.pathname === "/given-twice") {
+      const spec = JSON.parse(url.searchParams.get("spec") || "{}");
+      const made = await streamFor(spec.source, spec.resource, request);
+      if (made.error) return json({ error: "no file a", got: made.error }, 500);
+      const body = made.body;
+      const id = body._nativeStreamId;
+      if (typeof id !== "number") return json({ noId: true });
+      if (url.pathname === "/hand-two-keys") {
+        // The marker has two keys: the stream's number and another thing.
+        // `ref`: both numbers name nothing (the analog of the variant).
+        let native = id;
+        let other = 0;
+        if (spec.ref) native = 9999;
+        else if (spec.read) await beginRead(body);
+        if (spec.variant === "pumped") other = spec.ref ? 9998 : globalThis.__responseStreamCreate();
+        if (spec.variant === "same") other = native;
+        const marker =
+          spec.variant === "length"
+            ? { $native: native, $length: 3 }
+            : spec.variant === "extra"
+              ? { $native: native, x: 0 }
+              : spec.variant === "plain"
+                ? { $native: native }
+                : { $native: native, $pumped: other };
+        return json({ answer: await call("storage.put", { resource: spec.resource, key: spec.key, body: marker }) });
+      }
+      // /given-twice: the body put by its stream (after `read`: "none" or "end"), then named again by its number by hand.
+      if (spec.read === "end") await readToEnd(body);
+      const first = await call("storage.put", { resource: spec.resource, key: spec.keyA, body });
+      const second = await call("storage.put", {
+        resource: spec.resource,
+        key: spec.keyB,
+        body: { $native: id },
+      });
+      const nothing = await call("storage.put", {
+        resource: spec.resource,
+        key: spec.keyC,
+        body: { $native: 9999 },
+      });
+      return json({ first, second, nothing });
     }
     const b = await request.json().catch(() => ({}));
     switch (url.pathname) {

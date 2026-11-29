@@ -557,3 +557,227 @@ fn what_a_call_answers_does_not_depend_on_a_body_that_cannot_be_sent() {
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
+
+// ---- A marker of two keys, and a body named a second time ------------------
+//
+// What the program answers today, which the split of the runner must keep.
+// Worst case of each test while red: a file of 100 KiB or a request of
+// 5,000 bytes, at most 28 small calls, one request each.
+
+const REQUEST_BYTES: usize = 5000;
+
+fn spec_path(path: &str, spec: &Value) -> String {
+    format!(
+        "{path}?spec={}",
+        blackbox::outbound::segment(&spec.to_string())
+    )
+}
+
+#[test]
+fn a_marker_of_two_keys_given_to_a_call_is_refused_alike_whether_its_stream_was_begun_or_not() {
+    let w = with_storage();
+    std::fs::write(w.s.dir(MARKETING).join("a"), vec![b'A'; 100 * 1024]).unwrap();
+    w.origin.always(Reply::ok(b"received"));
+    let request_bytes = vec![b'R'; REQUEST_BYTES];
+    let mut problems = Vec::new();
+    for source in ["request", "file"] {
+        for variant in ["pumped", "same", "length", "extra"] {
+            let mut runs: Vec<(&str, Value, Value)> = Vec::new();
+            for (run, read, reference) in [
+                ("unread", false, false),
+                ("begun", true, false),
+                ("nothing", false, true),
+            ] {
+                let spec = json!({
+                    "source": source, "resource": MARKETING, "url": w.origin.url(""),
+                    "variant": variant, "read": read, "ref": reference,
+                });
+                let response =
+                    w.s.vm
+                        .request(APP, &spec_path("/hand-two-keys", &spec))
+                        .as_user(&wanda())
+                        .method("POST")
+                        .body(&request_bytes)
+                        .timeout(Duration::from_secs(45))
+                        .send();
+                if response.status != 200 {
+                    problems.push(format!(
+                        "{source}/{variant}/{run}: expected the request answered 200, got {}",
+                        response.describe()
+                    ));
+                    continue;
+                }
+                let report = response.json();
+                if report["noId"] == true {
+                    println!(
+                        "MEASURED {source}/{variant}/{run}: the stream has no `_nativeStreamId`"
+                    );
+                    if source == "request" {
+                        problems.push(format!(
+                            "{source}/{variant}/{run}: expected the request's body to have a number"
+                        ));
+                    }
+                    break;
+                }
+                let records: Vec<Value> = host_call_records(&w.s.vm, &response)
+                    .iter()
+                    .map(|r| {
+                        json!({
+                            "operation": r["operation"], "outcome": r["outcome"],
+                            "reason": r["reason"], "host": r["host"],
+                        })
+                    })
+                    .collect();
+                println!(
+                    "MEASURED {source}/{variant}/{run}: answer {}; host-calls {}",
+                    report["answer"],
+                    Value::Array(records.clone())
+                );
+                runs.push((run, report["answer"].clone(), Value::Array(records)));
+            }
+            if let Some((first_run, answer, records)) = runs.first() {
+                for (run, other, other_records) in &runs[1..] {
+                    if other != answer {
+                        problems.push(format!(
+                            "{source}/{variant}: expected the answer for `{run}` ({other}) to be the answer for `{first_run}` ({answer})"
+                        ));
+                    }
+                    if other_records != records {
+                        problems.push(format!(
+                            "{source}/{variant}: expected the host-call records for `{run}` ({other_records}) to be those for `{first_run}` ({records})"
+                        ));
+                    }
+                }
+                if !answer["resolved"]["ok"].is_null() || answer["timeout"] == true {
+                    problems.push(format!(
+                        "{source}/{variant}: expected the marker refused, got {answer}"
+                    ));
+                }
+            }
+        }
+    }
+    if !w.origin.requests().is_empty() {
+        problems.push(format!(
+            "expected nothing sent, the origin saw {} request(s)",
+            w.origin.requests().len()
+        ));
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+const ALREADY_CALL: &str =
+    "`body` is a stream that was already given to another call of this request";
+const NOT_ONE: &str = "`body` names a stream that is not one of this request's";
+
+/// The fault of a call by hand (`resolved.error`) or of a `fetch`
+/// (`rejected.failure`), as { kind, message }; null when there is none.
+fn fault_of(answer: &Value) -> Value {
+    if answer["resolved"]["error"].is_object() {
+        answer["resolved"]["error"].clone()
+    } else {
+        answer["rejected"]["failure"].clone()
+    }
+}
+
+#[test]
+fn a_body_sent_by_its_stream_and_named_again_by_its_number_by_hand_is_not_sent_a_second_time() {
+    let w = with_storage();
+    let file = vec![b'A'; 100 * 1024];
+    std::fs::write(w.s.dir(MARKETING).join("a"), &file).unwrap();
+    w.origin.always(Reply::ok(b"received"));
+    let request_bytes = vec![b'R'; REQUEST_BYTES];
+    let mut problems = Vec::new();
+    // (source, own bytes, read, the fault of the first call, of the second
+    // and of the one naming 9999: None is a call that went through)
+    let cases = [
+        (
+            "request",
+            &request_bytes,
+            "none",
+            [None, Some(ALREADY_CALL), Some(NOT_ONE)],
+        ),
+        (
+            "request",
+            &request_bytes,
+            "end",
+            [Some(ALREADY_CALL), Some(ALREADY_CALL), Some(NOT_ONE)],
+        ),
+        ("file", &file, "none", [None, Some(NOT_ONE), Some(NOT_ONE)]),
+        (
+            "file",
+            &file,
+            "end",
+            [Some(NOT_ONE), Some(NOT_ONE), Some(NOT_ONE)],
+        ),
+    ];
+    for (source, own, read, expected) in cases {
+        let case = format!("{source}, read {read}");
+        let before = w.origin.requests().len();
+        let spec = json!({
+            "source": source, "resource": MARKETING, "url": w.origin.url(""), "read": read,
+        });
+        let response =
+            w.s.vm
+                .request(APP, &spec_path("/given-twice", &spec))
+                .as_user(&wanda())
+                .method("POST")
+                .body(&request_bytes)
+                .timeout(Duration::from_secs(45))
+                .send();
+        if response.status != 200 {
+            problems.push(format!(
+                "{case}: expected the request answered 200, got {}",
+                response.describe()
+            ));
+            continue;
+        }
+        let report = response.json();
+        if report["noId"] == true {
+            if source == "request" {
+                problems.push(format!(
+                    "{case}: expected the request's body to have a number"
+                ));
+            }
+            continue;
+        }
+        for (name, want) in ["first", "second", "nothing"].into_iter().zip(expected) {
+            let fault = fault_of(&report[name]);
+            match want {
+                Some(message) => {
+                    if fault["kind"] != "malformed" || fault["message"] != message {
+                        problems.push(format!(
+                            "{case}: expected the {name} call `malformed` with {message:?}, got {}",
+                            report[name]
+                        ));
+                    }
+                }
+                None => {
+                    if report[name]["status"] != 200 {
+                        problems.push(format!(
+                            "{case}: expected the {name} call answered 200, got {}",
+                            report[name]
+                        ));
+                    }
+                }
+            }
+        }
+        let seen: Vec<_> = w.origin.requests().into_iter().skip(before).collect();
+        let own_sha = blackbox::outbound::sha256(own);
+        for request in &seen {
+            if request.path() != "/first" || request.body_sha256 != own_sha {
+                problems.push(format!(
+                    "{case}: expected nothing sent but the first call's whole body, got {}",
+                    request.describe()
+                ));
+            }
+        }
+        if seen.len() != usize::from(read == "none") {
+            problems.push(format!(
+                "{case}: expected {} call(s) to reach the origin, {} did",
+                usize::from(read == "none"),
+                seen.len()
+            ));
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}

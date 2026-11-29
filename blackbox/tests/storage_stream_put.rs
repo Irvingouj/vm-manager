@@ -1156,3 +1156,287 @@ fn which_fault_a_put_reports_does_not_depend_on_its_body_being_unusable() {
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
+
+// ---- A marker of two keys, and a body named a second time ------------------
+//
+// What the program answers today, which the split of the runner must keep:
+// a body marker written by hand with more than its one key is refused as a
+// marker of no kind, whether the stream it names was begun or not, and the
+// same as a marker of two numbers that name nothing; a body that was put by
+// its stream and is then named again by its number writes nothing a second
+// time. Worst case of each test while red: a file of 100 KiB or a request of
+// 5,000 bytes, at most 28 small puts, one request each.
+
+const REQUEST_BYTES: usize = 5000;
+
+fn query_path(path: &str, spec: &Value) -> String {
+    format!(
+        "{path}?spec={}",
+        blackbox::outbound::segment(&spec.to_string())
+    )
+}
+
+/// The projection of the program's `host-call` records of a request that
+/// two runs must have alike.
+fn host_calls_of(s: &Storage, response: &Response) -> Value {
+    let id = response.request_id();
+    Value::Array(
+        s.vm.records()
+            .into_iter()
+            .filter(|r| r["event"] == "host-call" && r["request"].as_str() == Some(id.as_str()))
+            .map(|r| json!({ "operation": r["operation"], "outcome": r["outcome"], "reason": r["reason"] }))
+            .collect(),
+    )
+}
+
+const ALREADY_PUT: &str =
+    "`body` is a ReadableStream that was already given to another put of this request";
+const BODY_KINDS: &str = "`body` must be a ReadableStream, a string, an ArrayBuffer, an ArrayBufferView, or null (an empty file)";
+
+/// Pushes a problem unless `answer` is `{ error: { kind: "malformed",
+/// message } }` with this message.
+fn expect_malformed(
+    case: &str,
+    what: &str,
+    answer: &Value,
+    message: &str,
+    problems: &mut Vec<String>,
+) {
+    if answer["error"]["kind"] != "malformed" || answer["error"]["message"] != message {
+        problems.push(format!(
+            "{case}: expected {what} `malformed` with {message:?}, got {answer}"
+        ));
+    }
+}
+
+#[test]
+fn a_marker_with_pumped_is_refused_alike_and_one_with_length_or_an_extra_key_is_taken_as_its_stream_alone()
+ {
+    let (s, _, _) = with_a_and_b();
+    let request_bytes = vec![b'R'; REQUEST_BYTES];
+    let mut problems = Vec::new();
+    for source in ["request", "file"] {
+        let whole = if source == "request" {
+            REQUEST_BYTES
+        } else {
+            SMALL
+        };
+        // One put of the route: (answer, bytes stored, host-call records), or
+        // None when the stream has no number or the request failed.
+        let run = |variant: &str, state: &str, problems: &mut Vec<String>| {
+            let key = format!("two-{source}-{variant}-{state}");
+            let spec = json!({
+                "source": source, "resource": MARKETING, "key": key, "variant": variant,
+                "read": state == "begun", "ref": state == "nothing",
+            });
+            let response =
+                s.vm.request(STREAM_PUT, &query_path("/hand-two-keys", &spec))
+                    .as_user(&wanda())
+                    .method("POST")
+                    .body(&request_bytes)
+                    .timeout(Duration::from_secs(45))
+                    .send();
+            if response.status != 200 {
+                problems.push(format!(
+                    "{source}/{variant}/{state}: expected the request answered 200, got {}",
+                    response.describe()
+                ));
+                return None;
+            }
+            let report = response.json();
+            if report["noId"] == true {
+                if source == "request" {
+                    problems.push(format!(
+                        "{source}/{variant}/{state}: expected the request's body to have a number"
+                    ));
+                }
+                return None;
+            }
+            let stored = std::fs::read(s.dir(MARKETING).join(&key)).ok();
+            let mut answer = report["answer"].clone();
+            if let Some(ok) = answer["ok"].as_object_mut() {
+                // What differs by run: the key and the time.
+                ok.remove("key");
+                ok.remove("last_modified");
+            }
+            Some((answer, stored, host_calls_of(&s, &response)))
+        };
+        // A marker with both `$native` and `$pumped` is refused alike.
+        for variant in ["pumped", "same"] {
+            let runs: Vec<_> = ["unread", "begun", "nothing"]
+                .iter()
+                .filter_map(|state| run(variant, state, &mut problems).map(|r| (*state, r)))
+                .collect();
+            for (state, (answer, stored, calls)) in &runs {
+                expect_malformed(
+                    &format!("{source}/{variant}/{state}"),
+                    "the answer",
+                    answer,
+                    BODY_KINDS,
+                    &mut problems,
+                );
+                if stored.is_some() {
+                    problems.push(format!(
+                        "{source}/{variant}/{state}: expected nothing written"
+                    ));
+                }
+                if runs
+                    .first()
+                    .is_some_and(|(_, (_, _, first))| first != calls)
+                {
+                    problems.push(format!(
+                        "{source}/{variant}/{state}: expected the host-call records of the others, got {calls}"
+                    ));
+                }
+            }
+        }
+        // With `$length` or an extra key the number alone is what is read.
+        for state in ["unread", "begun"] {
+            let Some(plain) = run("plain", state, &mut problems) else {
+                continue;
+            };
+            if !plain.0["ok"].is_object() {
+                problems.push(format!(
+                    "{source}/plain/{state}: expected the put to land, got {}",
+                    plain.0
+                ));
+            }
+            if state == "unread"
+                && (plain.0["ok"]["size"] != whole || plain.1.as_ref().map(Vec::len) != Some(whole))
+            {
+                problems.push(format!(
+                    "{source}/plain/unread: expected the whole {whole} bytes written, got {}",
+                    plain.0
+                ));
+            }
+            for variant in ["length", "extra"] {
+                let Some(other) = run(variant, state, &mut problems) else {
+                    continue;
+                };
+                if other != plain {
+                    problems.push(format!(
+                        "{source}/{variant}/{state}: expected the answer, the bytes stored ({:?}) and the host-call records of the number alone ({:?}); got {} / {} / {} against {} / {}",
+                        other.1.as_ref().map(Vec::len),
+                        plain.1.as_ref().map(Vec::len),
+                        other.0,
+                        other.2,
+                        "",
+                        plain.0,
+                        plain.2
+                    ));
+                }
+            }
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn a_body_put_by_its_stream_and_named_again_by_its_number_by_hand_writes_nothing_a_second_time() {
+    let (s, a, _) = with_a_and_b();
+    let request_bytes = vec![b'R'; REQUEST_BYTES];
+    let mut problems = Vec::new();
+    // (source, own bytes, read, what the first, the second and the third
+    // answer: None is a put that lands, Some a refusal's message)
+    let cases = [
+        (
+            "request",
+            &request_bytes,
+            "none",
+            [None, Some(ALREADY_PUT), Some(BODY_KINDS)],
+        ),
+        (
+            "request",
+            &request_bytes,
+            "end",
+            [Some(ALREADY_PUT), Some(ALREADY_PUT), Some(BODY_KINDS)],
+        ),
+        (
+            "file",
+            &a,
+            "none",
+            [None, Some(BODY_KINDS), Some(BODY_KINDS)],
+        ),
+        (
+            "file",
+            &a,
+            "end",
+            [Some(BODY_KINDS), Some(BODY_KINDS), Some(BODY_KINDS)],
+        ),
+    ];
+    for (source, own, read, expected) in cases {
+        let case = format!("{source}, read {read}");
+        let (key_a, key_b, key_c) = (
+            format!("twice-{source}-{read}-a"),
+            format!("twice-{source}-{read}-b"),
+            format!("twice-{source}-{read}-c"),
+        );
+        let spec = json!({
+            "source": source, "resource": MARKETING, "read": read,
+            "keyA": key_a, "keyB": key_b, "keyC": key_c,
+        });
+        let response =
+            s.vm.request(STREAM_PUT, &query_path("/given-twice", &spec))
+                .as_user(&wanda())
+                .method("POST")
+                .body(&request_bytes)
+                .timeout(Duration::from_secs(45))
+                .send();
+        if response.status != 200 {
+            problems.push(format!(
+                "{case}: expected the request answered 200, got {}",
+                response.describe()
+            ));
+            continue;
+        }
+        let report = response.json();
+        if report["noId"] == true {
+            if source == "request" {
+                problems.push(format!(
+                    "{case}: expected the request's body to have a number"
+                ));
+            }
+            continue;
+        }
+        for (name, want) in ["first", "second", "nothing"].into_iter().zip(expected) {
+            match want {
+                Some(message) => expect_malformed(
+                    &case,
+                    &format!("the {name} put"),
+                    &report[name],
+                    message,
+                    &mut problems,
+                ),
+                None if report[name]["ok"]["size"] != own.len() => problems.push(format!(
+                    "{case}: expected the {name} put to land {} bytes, got {}",
+                    own.len(),
+                    report[name]
+                )),
+                None => {}
+            }
+        }
+        let held = |key: &str| std::fs::read(s.dir(MARKETING).join(key)).ok();
+        match (read, held(&key_a)) {
+            ("none", Some(bytes)) if bytes == **own => {}
+            ("none", got) => problems.push(format!(
+                "{case}: expected key A to hold the body's {} bytes, got {:?}",
+                own.len(),
+                got.map(|b| b.len())
+            )),
+            (_, Some(bytes)) => problems.push(format!(
+                "{case}: expected key A not written, got {} bytes",
+                bytes.len()
+            )),
+            _ => {}
+        }
+        for (name, key) in [("B", &key_b), ("C", &key_c)] {
+            if let Some(bytes) = held(key) {
+                problems.push(format!(
+                    "{case}: expected key {name} not to exist, got {} bytes",
+                    bytes.len()
+                ));
+            }
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}

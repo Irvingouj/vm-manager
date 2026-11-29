@@ -38,6 +38,11 @@
 //       `fetch(<url>/upload, { method: "PUT", body })`; then `b`'s body is
 //       read: { sent: { status } | { rejected }, bRead: { length, bs,
 //       others } | { threw } }
+//   POST /hand-two-keys?spec={ source, resource, url, variant, read, ref }
+//   POST /given-twice?spec={ source, resource, url, read }
+//       a body marker of two keys written by hand, and a body named again by
+//       its number (see storage_stream_put.js's routes of the same names);
+//       `source` "file" (the stored file `a`) or "request" (its own body)
 //   POST /order { url, resource, kind, marker }
 //       one `PUT <url>/x` whose body is a string, a stored file's body
 //       drained or cancelled first, or `marker` written by hand: { answer }
@@ -256,6 +261,49 @@ async function call(spec, request) {
   }
 }
 
+// The raw interface, by hand: the binding's own answer as it came.
+function rawFetch(args) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve({ timeout: true }), 12000);
+    try {
+      globalThis.__nativeBindingInvoke(
+        "__vm_fetch",
+        "fetch",
+        args,
+        (v) => {
+          clearTimeout(timer);
+          resolve({ resolved: v });
+        },
+        (e) => {
+          clearTimeout(timer);
+          resolve({ rejected: message(e) });
+        },
+      );
+    } catch (e) {
+      clearTimeout(timer);
+      resolve({ threw: message(e) });
+    }
+  });
+}
+
+// The stream the two routes below work on: the stored file `a`'s body or the
+// request's own.
+async function streamFor(source, resource, request) {
+  if (source === "request") return { body: request.body };
+  const got = await env.VM.invoke("storage.get", { resource, key: "a" });
+  if (!got || !got.ok) return { error: got };
+  return { body: got.ok.body };
+}
+
+async function readToEnd(body) {
+  const reader = body.getReader();
+  for (;;) {
+    const { done } = await reader.read();
+    if (done) break;
+  }
+  reader.releaseLock();
+}
+
 globalThis.default = {
   async fetch(request, ctx) {
     const url = new URL(request.url);
@@ -343,6 +391,57 @@ globalThis.default = {
           bRead = { threw: message(e) };
         }
         return json({ sent, bRead });
+      }
+      case "/hand-two-keys": {
+        const spec = JSON.parse(q("spec") || "{}");
+        const made = await streamFor(spec.source, spec.resource, request);
+        if (made.error) return json({ error: "no file a", got: made.error }, 500);
+        const id = made.body._nativeStreamId;
+        if (typeof id !== "number") return json({ noId: true });
+        let native = id;
+        let other = 0;
+        if (spec.ref) native = 9999;
+        else if (spec.read) {
+          const reader = made.body.getReader();
+          await reader.read();
+          reader.releaseLock();
+        }
+        if (spec.variant === "pumped") other = spec.ref ? 9998 : globalThis.__responseStreamCreate();
+        if (spec.variant === "same") other = native;
+        const marker =
+          spec.variant === "length"
+            ? { $native: native, $length: 3 }
+            : spec.variant === "extra"
+              ? { $native: native, x: 0 }
+              : { $native: native, $pumped: other };
+        return json({
+          answer: await rawFetch({ url: spec.url + "/x", method: "PUT", headers: [], body: marker }),
+        });
+      }
+      case "/given-twice": {
+        // The body sent by the stream itself (after `read` "end", read to
+        // its end first), then named again by its number by hand; a third
+        // call names `{ $native: 9999 }`.
+        const spec = JSON.parse(q("spec") || "{}");
+        const made = await streamFor(spec.source, spec.resource, request);
+        if (made.error) return json({ error: "no file a", got: made.error }, 500);
+        const id = made.body._nativeStreamId;
+        if (typeof id !== "number") return json({ noId: true });
+        if (spec.read === "end") await readToEnd(made.body);
+        let first;
+        try {
+          const answer = await fetch(spec.url + "/first", { method: "PUT", body: made.body });
+          first = { status: answer.status, text: await answer.text() };
+        } catch (e) {
+          first = { rejected: rejection(e) };
+        }
+        const second = await rawFetch({
+          url: spec.url + "/second", method: "PUT", headers: [], body: { $native: id },
+        });
+        const nothing = await rawFetch({
+          url: spec.url + "/nothing", method: "PUT", headers: [], body: { $native: 9999 },
+        });
+        return json({ first, second, nothing });
       }
       case "/order": {
         // { url, resource, kind, marker }: one `PUT <url>/x`, its body
