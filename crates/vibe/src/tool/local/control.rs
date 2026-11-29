@@ -51,7 +51,7 @@ use serde_json::{Value, json};
 use tokio::net::TcpStream;
 
 use super::super::project_tools::Who;
-use super::super::{Done, Ending};
+use super::super::{Done, Ending, Exit};
 use super::postgres::Local;
 use super::{Reading, Wanted};
 
@@ -295,7 +295,7 @@ pub(super) async fn forward(found: &Found, sent: &Sent, who: &Who) -> Option<Res
 fn not_now(status: StatusCode, who: &Who) -> Ending {
     let command = who.command;
     Ending::new(
-        1,
+        Exit::Failed,
         "failed",
         format!(
             "vibe dev runs in this project and could not do {command} now (it answered {status}: it is stopping, or busy for longer than {command} may wait). Run {command} again"
@@ -307,7 +307,7 @@ fn not_now(status: StatusCode, who: &Who) -> Ending {
 fn answered(body: &[u8], who: &Who) -> Result<Done, Ending> {
     let value: Value = serde_json::from_slice(body).map_err(|_| {
         Ending::new(
-            1,
+            Exit::Failed,
             "failed",
             format!(
                 "vibe dev runs in this project and answered {} with what is not the command's output. Run {} again",

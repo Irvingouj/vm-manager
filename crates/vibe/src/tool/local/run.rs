@@ -35,11 +35,11 @@ use hyper::{Method, Request};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::super::Ending;
 use super::super::check::{self, Found, Packages};
 use super::super::deploy;
 use super::super::project_tools::{Cx, Who, node_is_there, tool_failed};
 use super::super::test_users::{self, BUILDER, TestUser, TestUsersFile};
+use super::super::{Ending, Exit};
 use super::postgres::{
     self, CONNECT_WAIT, HOST as LOOPBACK, Local, PLATFORM_DATABASE, PLATFORM_ROLE, Programs, Server,
 };
@@ -320,7 +320,7 @@ fn local_storage_root(project: &Path, command: &str) -> Result<crate::storage::R
     let path = project.join(".vibe").join("local").join("storage");
     crate::storage::Root::from_path(&path).map_err(|why| {
         Ending::new(
-            1,
+            Exit::Failed,
             "local-state",
             format!(
                 "The project's local Storage (.vibe/local/storage/) cannot be used: {why}. The local Storage is a folder of the project's own; run {command} from a project whose path is valid UTF-8, or give one with --project"
@@ -367,7 +367,7 @@ impl Live {
         let private_ranges =
             crate::outbound::PrivateRanges::parse(&private).map_err(|problem| {
                 Ending::new(
-                    1,
+                    Exit::Failed,
                     "test-users-file",
                     format!(
                         "{} has `outbound.private` that is not a list of ranges ({problem})",
@@ -384,7 +384,7 @@ impl Live {
             .map_err(|failed| failed.ending(who.command))?;
         let vault = Arc::new(crate::credentials::Vault::new(&key).map_err(|problem| {
             Ending::new(
-                1,
+                Exit::Failed,
                 "failed",
                 format!("{} could not make its keys: {problem}", who.command),
             )
@@ -441,7 +441,7 @@ impl Live {
                 && outbound.remove(&entry).await.is_err()
             {
                 return Err(Ending::new(
-                    1,
+                    Exit::Failed,
                     "local-state",
                     format!(
                         "{} could not take {} out of the local list of outbound hosts: run {} again",
@@ -457,7 +457,7 @@ impl Live {
                 && outbound.add(&entry, "local").await.is_err()
             {
                 return Err(Ending::new(
-                    1,
+                    Exit::Failed,
                     "local-state",
                     format!(
                         "{} could not put outbound.hosts into the local platform database: run {} again",
@@ -661,7 +661,7 @@ impl Brought {
 /// `test-users-file` for a project without `vibe.dev.json`.
 pub(super) fn no_test_users_file(command: &str) -> Ending {
     Ending::new(
-        1,
+        Exit::Failed,
         "test-users-file",
         format!(
             "The project has no {}: it holds the test Users a request is sent as. Make it as a new project has it (vibe new makes one), or run vibe pull <resource>, which adds your own; then run {command} again",
@@ -689,7 +689,7 @@ pub(super) async fn off_thread<T: Send + 'static>(
 /// abnormally.
 pub(super) fn read_failed(command: &str) -> Ending {
     Ending::new(
-        1,
+        Exit::Failed,
         "failed",
         format!(
             "{command} could not read the project's files (the reading ended abnormally): run {command} again"
@@ -737,7 +737,7 @@ pub(super) async fn pulled(
 pub(super) fn no_such_test_user(file: &TestUsersFile, id: &str) -> Ending {
     let there: Vec<&str> = file.users.iter().map(|u| u.id.as_str()).collect();
     Ending::theirs(
-        1,
+        Exit::Failed,
         "no-such-test-user",
         &format!(
             "{id} is not a test User of {}; those there are: {}. Send the request as one of them (--as <id>), or add the User to {}",
@@ -1126,7 +1126,7 @@ async fn local_version(
         Sent::Diverged => {
             let migration = diverged_at.unwrap_or_default();
             Err(Ending::theirs(
-                1,
+                Exit::Failed,
                 "local-migrations-diverged",
                 &format!(
                     "migrations/ no longer begins with what the local own database has: it has the migration {migration}, which migrations/ does not have as it was (a migration not yet deployed was generated again). Removing the folder .vibe/local/ (or vibe local reset) starts the local databases anew (their test rows are loaded again); then run {name} again"

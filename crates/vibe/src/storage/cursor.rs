@@ -53,8 +53,7 @@ impl Sealer {
             .run(async |client: &mut tokio_postgres::Client| {
                 let row = client
                     .query_one("SELECT key FROM storage_cursor_key", &[])
-                    .await
-                    .map_err(DbError::from)?;
+                    .await?;
                 row.try_get::<_, &[u8]>(0)
                     .map(Self::new)
                     .map_err(DbError::from)

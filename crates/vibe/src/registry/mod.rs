@@ -181,17 +181,15 @@ impl Registry {
         let (applications, entries) = database
             .pool()
             .run(async |client: &mut Client| {
-                let transaction = client.transaction().await.map_err(DbError::from)?;
+                let transaction = client.transaction().await?;
                 // Row locks only: nothing of this transaction must last, so
                 // its commit need not wait to be flushed or replicated.
                 transaction
                     .batch_execute("SET LOCAL synchronous_commit = off")
-                    .await
-                    .map_err(DbError::from)?;
+                    .await?;
                 let locked = transaction
                     .query("SELECT id FROM applications FOR SHARE SKIP LOCKED", &[])
-                    .await
-                    .map_err(DbError::from)?;
+                    .await?;
                 let locked: Vec<i64> = locked
                     .iter()
                     .map(|row| column::<i64>(row, 0))
@@ -208,17 +206,15 @@ impl Registry {
                                              AND a.id = ANY ($1)",
                         &[&locked],
                     )
-                    .await
-                    .map_err(DbError::from)?;
+                    .await?;
                 let entries = transaction
                     .query(
                         "SELECT application_id, kind, name FROM application_entries
                          WHERE application_id = ANY ($1)",
                         &[&locked],
                     )
-                    .await
-                    .map_err(DbError::from)?;
-                transaction.commit().await.map_err(DbError::from)?;
+                    .await?;
+                transaction.commit().await?;
                 Ok((applications, entries))
             })
             .await?;

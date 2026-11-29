@@ -436,16 +436,14 @@ pub async fn read(
                         )
                         .await
                 }
-            }
-            .map_err(DbError::from)?;
+            }?;
             // With no entry and no `after`: a cursor after which only
             // entries made later come.
             let last = if rows.is_empty() && query.after.is_none() {
                 let row = client
                     .query_one("SELECT coalesce(max(id), 0) FROM log_entries", &[])
-                    .await
-                    .map_err(DbError::from)?;
-                Some(row.try_get::<_, i64>(0).map_err(DbError::from)?)
+                    .await?;
+                Some(row.try_get::<_, i64>(0)?)
             } else {
                 None
             };
@@ -455,18 +453,18 @@ pub async fn read(
     let mut entries = Vec::with_capacity(rows.len());
     for row in &rows {
         entries.push(EntryView {
-            id: row.try_get::<_, i64>(0).map_err(DbError::from)?,
-            time: row.try_get(1).map_err(DbError::from)?,
-            request: row.try_get(2).map_err(DbError::from)?,
-            version: number(row.try_get::<_, i32>(3).map_err(DbError::from)?)?,
-            user: row.try_get(4).map_err(DbError::from)?,
-            method: row.try_get(5).map_err(DbError::from)?,
-            path: row.try_get(6).map_err(DbError::from)?,
-            status: number(row.try_get::<_, i32>(7).map_err(DbError::from)?)?,
-            printed: row.try_get(8).map_err(DbError::from)?,
-            uncaught: row.try_get(9).map_err(DbError::from)?,
-            truncated: row.try_get(10).map_err(DbError::from)?,
-            dropped_before: number(row.try_get::<_, i64>(11).map_err(DbError::from)?)?,
+            id: row.try_get::<_, i64>(0)?,
+            time: row.try_get(1)?,
+            request: row.try_get(2)?,
+            version: number(row.try_get::<_, i32>(3)?)?,
+            user: row.try_get(4)?,
+            method: row.try_get(5)?,
+            path: row.try_get(6)?,
+            status: number(row.try_get::<_, i32>(7)?)?,
+            printed: row.try_get(8)?,
+            uncaught: row.try_get(9)?,
+            truncated: row.try_get(10)?,
+            dropped_before: number(row.try_get::<_, i64>(11)?)?,
         });
     }
     let next = match (entries.last(), &query.after, last) {
@@ -685,7 +683,7 @@ async fn write(database: &PlatformDatabase, batch: &[Entry], due: &[&str]) -> Re
     database
         .pool()
         .run(async |client: &mut Client| {
-            let transaction = client.transaction().await.map_err(DbError::from)?;
+            let transaction = client.transaction().await?;
             transaction
                 .execute(
                     "INSERT INTO log_entries (application_id, version, made_at, request, user_id,
@@ -707,8 +705,7 @@ async fn write(database: &PlatformDatabase, batch: &[Entry], due: &[&str]) -> Re
                      ORDER BY r.ord",
                     &[&Json(&rows)],
                 )
-                .await
-                .map_err(DbError::from)?;
+                .await?;
             if !due.is_empty() {
                 transaction
                     .execute(
@@ -721,10 +718,9 @@ async fn write(database: &PlatformDatabase, batch: &[Entry], due: &[&str]) -> Re
                          WHERE e.application_id = k.id AND e.id < k.oldest_kept",
                         &[&due, &offset],
                     )
-                    .await
-                    .map_err(DbError::from)?;
+                    .await?;
             }
-            transaction.commit().await.map_err(DbError::from)?;
+            transaction.commit().await?;
             Ok(())
         })
         .await

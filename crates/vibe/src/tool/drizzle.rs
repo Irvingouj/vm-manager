@@ -23,9 +23,9 @@ use std::path::Path;
 
 use serde::Deserialize;
 
-use super::Ending;
 use super::child::Kept;
 use super::project_tools::{Cx, TEXT_BYTES, Who, ended, from_to, own_folder_failed, tool_failed};
+use super::{Ending, Exit};
 
 /// The entries (files and folders) of `migrations/` copied.
 const MAX_MIGRATION_ENTRIES: usize = 10_000;
@@ -138,7 +138,7 @@ pub(super) fn copy_migrations(cx: &Cx<'_>, who: &Who) -> Result<(), Ending> {
         };
         copy_tree(&own, &out, &mut budget, 0).map_err(|error| {
             Ending::new(
-                1,
+                Exit::Failed,
                 "project-file",
                 format!(
                     "migrations/ cannot be copied for {} ({error}): make it readable by you and keep it to the project's migrations, then run {} again",

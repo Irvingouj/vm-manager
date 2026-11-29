@@ -68,7 +68,7 @@ impl Resources {
             .database
             .pool()
             .run(async |client: &mut Client| {
-                let transaction = client.transaction().await.map_err(DbError::from)?;
+                let transaction = client.transaction().await?;
                 // From the first statement on, an answer lost leaves the
                 // outcome unknown.
                 unsettled.arm();
@@ -78,8 +78,7 @@ impl Resources {
                           WHERE id = $1 AND name = $2 FOR NO KEY UPDATE",
                         &[&resource.id, &resource.name],
                     )
-                    .await
-                    .map_err(DbError::from)?;
+                    .await?;
                 if locked.is_none() {
                     return Ok(WrittenGrant::NoSuchResource);
                 }
@@ -89,11 +88,9 @@ impl Resources {
                           WHERE resource_id = $1 AND group_name = $2",
                         &[&resource.id, &group],
                     )
-                    .await
-                    .map_err(DbError::from)?
+                    .await?
                     .map(|row| row.try_get(0))
-                    .transpose()
-                    .map_err(DbError::from)?;
+                    .transpose()?;
                 let was = match was {
                     Some(text) => Some(level_of(&text).ok_or_else(|| {
                         DbError::unexpected("a Grant of an unknown Access level")
@@ -103,7 +100,7 @@ impl Resources {
                 if was == Some(level) {
                     // The same level again writes nothing: no row, no
                     // counter, no record.
-                    transaction.commit().await.map_err(DbError::from)?;
+                    transaction.commit().await?;
                     return Ok(WrittenGrant::Unchanged { was });
                 }
                 if was.is_none() {
@@ -116,18 +113,16 @@ impl Resources {
                             &[&resource.id],
                         )
                         .await
-                        .and_then(|row| row.try_get(0))
-                        .map_err(DbError::from)?;
+                        .and_then(|row| row.try_get(0))?;
                     if usize::try_from(count).unwrap_or(usize::MAX) >= MAX_GRANTS {
-                        transaction.commit().await.map_err(DbError::from)?;
+                        transaction.commit().await?;
                         return Ok(WrittenGrant::TooMany);
                     }
                 }
                 let revision: i64 = transaction
                     .query_one("SELECT nextval('grant_revisions')", &[])
                     .await
-                    .and_then(|row| row.try_get(0))
-                    .map_err(DbError::from)?;
+                    .and_then(|row| row.try_get(0))?;
                 let row = transaction
                     .query_one(
                         &format!(
@@ -143,17 +138,15 @@ impl Resources {
                         ),
                         &[&resource.id, &group, &access, &revision, &by],
                     )
-                    .await
-                    .map_err(DbError::from)?;
-                let granted_at: String = row.try_get(0).map_err(DbError::from)?;
+                    .await?;
+                let granted_at: String = row.try_get(0)?;
                 transaction
                     .execute(
                         "UPDATE resources SET grants_revision = $2 WHERE id = $1",
                         &[&resource.id, &revision],
                     )
-                    .await
-                    .map_err(DbError::from)?;
-                transaction.commit().await.map_err(DbError::from)?;
+                    .await?;
+                transaction.commit().await?;
                 Ok(WrittenGrant::Changed {
                     was,
                     revision,
@@ -235,7 +228,7 @@ impl Resources {
             .database
             .pool()
             .run(async |client: &mut Client| {
-                let transaction = client.transaction().await.map_err(DbError::from)?;
+                let transaction = client.transaction().await?;
                 // From the first statement on, an answer lost leaves the
                 // outcome unknown.
                 unsettled.arm();
@@ -245,8 +238,7 @@ impl Resources {
                           WHERE id = $1 AND name = $2 FOR NO KEY UPDATE",
                         &[&resource.id, &resource.name],
                     )
-                    .await
-                    .map_err(DbError::from)?;
+                    .await?;
                 if locked.is_none() {
                     return Ok(WrittenGrant::NoSuchResource);
                 }
@@ -257,33 +249,30 @@ impl Resources {
                           RETURNING access",
                         &[&resource.id, &group],
                     )
-                    .await
-                    .map_err(DbError::from)?;
+                    .await?;
                 let Some(row) = removed else {
                     // A Group that held none: nothing written, no counter,
                     // no record.
-                    transaction.commit().await.map_err(DbError::from)?;
+                    transaction.commit().await?;
                     return Ok(WrittenGrant::Revoked {
                         was: None,
                         revision: 0,
                     });
                 };
-                let text: String = row.try_get(0).map_err(DbError::from)?;
+                let text: String = row.try_get(0)?;
                 let was = level_of(&text)
                     .ok_or_else(|| DbError::unexpected("a Grant of an unknown Access level"))?;
                 let revision: i64 = transaction
                     .query_one("SELECT nextval('grant_revisions')", &[])
                     .await
-                    .and_then(|row| row.try_get(0))
-                    .map_err(DbError::from)?;
+                    .and_then(|row| row.try_get(0))?;
                 transaction
                     .execute(
                         "UPDATE resources SET grants_revision = $2 WHERE id = $1",
                         &[&resource.id, &revision],
                     )
-                    .await
-                    .map_err(DbError::from)?;
-                transaction.commit().await.map_err(DbError::from)?;
+                    .await?;
+                transaction.commit().await?;
                 Ok(WrittenGrant::Revoked {
                     was: Some(was),
                     revision,

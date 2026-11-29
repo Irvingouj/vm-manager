@@ -189,7 +189,7 @@ async fn write(database: &PlatformDatabase, counts: &Counts, delete: bool) -> Re
     database
         .pool()
         .run(async |client: &mut Client| {
-            let transaction = client.transaction().await.map_err(DbError::from)?;
+            let transaction = client.transaction().await?;
             if !applications.is_empty() {
                 transaction
                     .execute(
@@ -201,7 +201,7 @@ async fn write(database: &PlatformDatabase, counts: &Counts, delete: bool) -> Re
                         &[&applications, &days, &users, &requests],
                     )
                     .await
-                    .map_err(DbError::from)?;
+                    ?;
             }
             if delete {
                 transaction
@@ -211,7 +211,7 @@ async fn write(database: &PlatformDatabase, counts: &Counts, delete: bool) -> Re
                         &[],
                     )
                     .await
-                    .map_err(DbError::from)?;
+                    ?;
             }
             transaction.commit().await.map_err(DbError::from)
         })

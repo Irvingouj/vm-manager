@@ -64,7 +64,7 @@ use super::project_tools::{
     own_folder_failed,
 };
 use super::theirs::Theirs;
-use super::{Done, Ending, Output, project_of, write_whole};
+use super::{Done, Ending, Exit, Output, project_of, write_whole};
 use crate::migration_text;
 
 /// `vibe generate`.
@@ -169,7 +169,7 @@ pub(super) async fn generate(args: &GenerateArgs) -> Result<Done, Ending> {
     // absolute paths.
     let project = fs::canonicalize(&project).map_err(|error| {
         Ending::new(
-            1,
+            Exit::Failed,
             "project-file",
             format!(
                 "the project's folder cannot be read ({error}): make it readable by you, then run vibe generate again"
@@ -188,7 +188,7 @@ pub(super) async fn generate(args: &GenerateArgs) -> Result<Done, Ending> {
     {
         Bounded::Ended(decided) => decided,
         Bounded::TimedOut => Err(Ending::new(
-            1,
+            Exit::Failed,
             "generate-timed-out",
             format!(
                 "vibe generate did not end within {} s and was stopped, with everything it started; it was in {}, and nothing was written. Look at what that runs (src/db/schema.ts and what it imports are run by drizzle-kit), or give more time with --timeout <seconds>, then run vibe generate again",
@@ -197,7 +197,7 @@ pub(super) async fn generate(args: &GenerateArgs) -> Result<Done, Ending> {
             ),
         )),
         Bounded::Interrupted(signal) => Err(Ending::new(
-            1,
+            Exit::Failed,
             "interrupted",
             format!(
                 "vibe generate was interrupted ({signal}) in {}, and stopped everything it had started; nothing was written: run vibe generate again",
@@ -279,16 +279,18 @@ async fn decided(
 fn stopped(outcome: Outcome) -> Ending {
     match outcome {
         Outcome::Unreadable { what, stray } => Ending::new(
-            1,
+            Exit::Failed,
             "migrations-unreadable",
             format!(
                 "{}; nothing was written",
                 drizzle::unreadable_message(&what, stray, &WHO)
             ),
         ),
-        Outcome::SchemaFailed(how) => {
-            Ending::new(1, "own-schema-failed", drizzle::schema_failed(&how, &WHO))
-        }
+        Outcome::SchemaFailed(how) => Ending::new(
+            Exit::Failed,
+            "own-schema-failed",
+            drizzle::schema_failed(&how, &WHO),
+        ),
         Outcome::Written(_) | Outcome::InStep | Outcome::Asked => {
             failed("drizzle-kit did what vibe generate did not expect")
         }
@@ -297,7 +299,7 @@ fn stopped(outcome: Outcome) -> Ending {
 
 fn failed(what: &str) -> Ending {
     Ending::new(
-        1,
+        Exit::Failed,
         "failed",
         format!(
             "{what}; nothing was written. Check that the project's packages are installed whole (run npm install), then run vibe generate again"
@@ -313,7 +315,7 @@ fn behind(asked: bool) -> Ending {
         ""
     };
     Ending::new(
-        1,
+        Exit::Failed,
         "migrations-behind",
         format!(
             "src/db/schema.ts changed since the last migration in migrations/{question}, so no empty migration was written: generate the pending change first with `vibe generate`, then run `vibe generate --empty` again; nothing was written"
@@ -323,7 +325,7 @@ fn behind(asked: bool) -> Ending {
 
 fn rename_not_generated() -> Ending {
     Ending::new(
-        1,
+        Exit::Failed,
         "rename-not-generated",
         "drizzle-kit cannot tell a rename from a removal and an addition: a table or a column disappeared from src/db/schema.ts and another appeared in its place, and without a terminal drizzle-kit asks nothing and writes nothing, so nothing was written. Take the path that needs no question, one step at a time, each followed by vibe generate: 1. add the new column (or table) to src/db/schema.ts, keeping the old one, then run `vibe generate`; 2. copy the values: `vibe generate --empty --name <name>` writes an empty migration, into which you put the one statement that copies the values (UPDATE <table> SET <new> = <old>;); 3. remove the old column (or table) from src/db/schema.ts, then run `vibe generate`, which stops for the data the old one holds: ask the Builder, as it says".to_owned(),
     )
@@ -404,7 +406,7 @@ fn read_generated(cx: &Cx<'_>, file: &str, allow_data_loss: bool) -> Result<Migr
 
 fn unparseable(what: &str) -> Ending {
     Ending::new(
-        1,
+        Exit::Failed,
         "migration-unparseable",
         format!(
             "the migration drizzle-kit generated from src/db/schema.ts cannot be read by Postgres's parser, {what}. It comes from what src/db/schema.ts writes as SQL itself (a default or another expression given with sql`...`): correct that in src/db/schema.ts, then run vibe generate again; nothing was written"
@@ -428,7 +430,7 @@ fn data_loss_ending(destroyed: &[(usize, Destroyed)], texts: &[String]) -> Endin
         push_statement(&mut text, statement);
     }
     Ending::detailed(
-        3,
+        Exit::Refused,
         "data-loss",
         &message,
         Done {
@@ -448,7 +450,7 @@ fn data_loss_ending(destroyed: &[(usize, Destroyed)], texts: &[String]) -> Endin
 fn no_link(path: &Path, shown: &str) -> Result<(), Ending> {
     match fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => Err(Ending::new(
-            1,
+            Exit::Failed,
             "not-a-project",
             format!(
                 "{shown} is a symbolic link: vibe generate writes inside the project only. Replace it with a folder of the project's own, then run vibe generate again; nothing was written"
@@ -462,7 +464,7 @@ fn no_link(path: &Path, shown: &str) -> Result<(), Ending> {
 
 fn project_file(what: &str) -> Ending {
     Ending::new(
-        1,
+        Exit::Failed,
         "project-file",
         format!(
             "{what}; nothing was written. Make migrations/ readable and writable by you, then run vibe generate again"
@@ -591,7 +593,7 @@ fn write(project: &Path, migration: &Migration) -> Result<Vec<String>, Ending> {
             "project-file"
         };
         return Err(Ending::new(
-            1,
+            Exit::Failed,
             reason,
             format!("{what}; {after}. To fix it, {fix}"),
         ));

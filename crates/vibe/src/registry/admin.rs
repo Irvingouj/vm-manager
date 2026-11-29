@@ -30,7 +30,7 @@ impl Registry {
         limit: std::time::Duration,
     ) -> Result<Option<(ApplicationRecord, bool)>, DbError> {
         let write = self.database.pool().run(async |client: &mut Client| {
-            let transaction = client.transaction().await.map_err(DbError::from)?;
+            let transaction = client.transaction().await?;
             let row = if disable {
                 transaction
                     .query_opt(
@@ -53,11 +53,10 @@ impl Registry {
                         &[&name],
                     )
                     .await
-            }
-            .map_err(DbError::from)?;
+            }?;
             let generation: Option<i64> = row.as_ref().map(|row| column(row, 0)).transpose()?;
             let record = record_of(&transaction, Key::Name(name)).await?;
-            transaction.commit().await.map_err(DbError::from)?;
+            transaction.commit().await?;
             Ok((generation, record))
         });
         let written = match tokio::time::timeout(limit, write).await {
@@ -159,9 +158,8 @@ impl Registry {
                     ),
                     &[&after, &limit, &MAX_CONTRIBUTORS, &only],
                 )
-                .await
-                .map_err(DbError::from)?;
-            transaction.commit().await.map_err(DbError::from)?;
+                .await?;
+            transaction.commit().await?;
             Ok(rows)
         });
         let rows = match tokio::time::timeout(limit_time, read).await {

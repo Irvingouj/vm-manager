@@ -27,7 +27,7 @@ use super::credential_file::Kept;
 use super::project_tools::{Bounded, Signals, Who};
 use super::theirs::Theirs;
 use super::versions::signed_in_for;
-use super::{Done, Ending, Output, get_signed_in, json_line, shaped};
+use super::{Done, Ending, Exit, Output, get_signed_in, json_line, shaped};
 
 /// `vibe logs`.
 #[derive(clap::Args)]
@@ -114,7 +114,7 @@ pub(super) async fn logs(args: &LogsArgs) -> Result<Done, Ending> {
 async fn follow(args: &LogsArgs, kept: &Kept) -> Result<Done, Ending> {
     if stdout_was_closed() {
         return Err(Ending::new(
-            1,
+            Exit::Failed,
             "output-closed",
             "vibe logs --follow has no standard output (it was closed when the command started), so it would print nothing for ever; it stopped. Run it with its output kept".into(),
         ));
@@ -199,7 +199,7 @@ fn print(text: &str) -> Result<(), Ending> {
         .and_then(|()| out.flush())
         .map_err(|error| {
             Ending::new(
-                1,
+                Exit::Failed,
                 "output-closed",
                 format!("vibe logs could not write its output ({error}), so it stopped"),
             )

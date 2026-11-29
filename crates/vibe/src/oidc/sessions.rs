@@ -260,7 +260,7 @@ impl Sessions {
             .run(async |client: &mut Client| {
                 // The User's row, made or updated first, is locked to the
                 // end: two sign-ins of one User take turns.
-                let transaction = client.transaction().await.map_err(DbError::from)?;
+                let transaction = client.transaction().await?;
                 transaction
                     .execute(
                         "INSERT INTO users (id, name, email) VALUES ($1, $2, $3)
@@ -268,12 +268,10 @@ impl Sessions {
                              SET name = excluded.name, email = excluded.email, updated_at = now()",
                         &[&claims.sub, &claims.name, &claims.email],
                     )
-                    .await
-                    .map_err(DbError::from)?;
+                    .await?;
                 transaction
                     .execute("DELETE FROM sessions WHERE ends_at <= now()", &[])
-                    .await
-                    .map_err(DbError::from)?;
+                    .await?;
                 let row = transaction
                     .query_one(
                         "INSERT INTO sessions (digest, user_id, groups, refresh_token, ends_at)
@@ -287,8 +285,7 @@ impl Sessions {
                             &lifetime,
                         ],
                     )
-                    .await
-                    .map_err(DbError::from)?;
+                    .await?;
                 transaction
                     .execute(
                         "DELETE FROM sessions WHERE user_id = $1 AND id IN (
@@ -296,9 +293,8 @@ impl Sessions {
                              ORDER BY id DESC OFFSET $2)",
                         &[&claims.sub, &MAX_SESSIONS],
                     )
-                    .await
-                    .map_err(DbError::from)?;
-                transaction.commit().await.map_err(DbError::from)?;
+                    .await?;
+                transaction.commit().await?;
                 row.try_get(0)
                     .map_err(|_| DbError::unexpected("a session's id"))
             })
@@ -468,8 +464,7 @@ impl Sessions {
                          WHERE made_at < now() - $1::bigint * interval '1 second'",
                         &[&CODE_SECONDS],
                     )
-                    .await
-                    .map_err(DbError::from)?;
+                    .await?;
                 client
                     .execute(
                         "INSERT INTO session_codes (digest, session_id, application, state_digest)
@@ -522,14 +517,14 @@ impl Sessions {
         self.database
             .pool()
             .run(async |client: &mut Client| {
-                let transaction = client.transaction().await.map_err(DbError::from)?;
+                let transaction = client.transaction().await?;
                 transaction
                     .execute(
                         "DELETE FROM application_sessions WHERE session_id = $1 AND application = $2",
                         &[&session, &application],
                     )
                     .await
-                    .map_err(DbError::from)?;
+                    ?;
                 let made = transaction
                     .execute(
                         "INSERT INTO application_sessions (digest, session_id, application)
@@ -537,8 +532,8 @@ impl Sessions {
                         &[&session, &application, &digest.as_slice()],
                     )
                     .await
-                    .map_err(DbError::from)?;
-                transaction.commit().await.map_err(DbError::from)?;
+                    ?;
+                transaction.commit().await?;
                 Ok(made == 1)
             })
             .await
@@ -718,37 +713,38 @@ impl Renewal {
         self.database
             .pool()
             .run(async |client: &mut Client| {
-                let transaction = client.transaction().await.map_err(DbError::from)?;
+                let transaction = client.transaction().await?;
                 let updated = match subject {
-                    Subject::Session(session) => transaction
-                        .execute(
-                            "UPDATE sessions
+                    Subject::Session(session) => {
+                        transaction
+                            .execute(
+                                "UPDATE sessions
                              SET groups = $2, renewed_at = now(),
                                  refresh_token = coalesce($3, refresh_token)
                              WHERE id = $1 AND ends_at > now()",
-                            &[&session, &claims.groups, &refresh_token],
-                        )
-                        .await
-                        .map_err(DbError::from)?,
-                    Subject::Tool(digest) => transaction
-                        .execute(
-                            "UPDATE tool_credentials
+                                &[&session, &claims.groups, &refresh_token],
+                            )
+                            .await?
+                    }
+                    Subject::Tool(digest) => {
+                        transaction
+                            .execute(
+                                "UPDATE tool_credentials
                              SET groups = $2, renewed_at = now(),
                                  refresh_token = coalesce($3, refresh_token)
                              WHERE digest = $1 AND expires_at > now()",
-                            &[&digest.as_slice(), &claims.groups, &refresh_token],
-                        )
-                        .await
-                        .map_err(DbError::from)?,
+                                &[&digest.as_slice(), &claims.groups, &refresh_token],
+                            )
+                            .await?
+                    }
                 };
                 transaction
                     .execute(
                         "UPDATE users SET name = $2, email = $3, updated_at = now() WHERE id = $1",
                         &[&claims.sub, &claims.name, &claims.email],
                     )
-                    .await
-                    .map_err(DbError::from)?;
-                transaction.commit().await.map_err(DbError::from)?;
+                    .await?;
+                transaction.commit().await?;
                 Ok(updated == 1)
             })
             .await

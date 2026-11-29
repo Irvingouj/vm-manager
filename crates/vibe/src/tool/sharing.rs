@@ -23,7 +23,7 @@ use super::client::Reply;
 use super::credential_file::Kept;
 use super::theirs::Theirs;
 use super::versions::signed_in_for;
-use super::{Done, Ending, Output, call, not_success};
+use super::{Done, Ending, Exit, Output, call, not_success};
 use crate::resources::fits_text;
 
 /// The longest user id, Group or email address taken, in bytes (as the
@@ -253,8 +253,8 @@ fn refused(kept: &Kept, reply: &Reply) -> Ending {
         .reason
         .as_str()
         .is_some_and(|reason| REFUSED.contains(&reason));
-    if ending.code == 3 && !listed {
-        ending.code = 1;
+    if ending.code == Exit::Refused.number() && !listed {
+        ending.code = Exit::Failed.number();
     }
     ending
 }

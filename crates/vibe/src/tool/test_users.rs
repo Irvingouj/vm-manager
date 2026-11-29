@@ -15,7 +15,7 @@ use std::path::Path;
 use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 
-use super::Ending;
+use super::{Ending, Exit};
 use crate::resources::{fits_text, is_resource_name};
 
 /// The file's name in the project.
@@ -220,18 +220,18 @@ pub fn read(project: &Path, command: &str) -> Result<Option<TestUsersFile>, Endi
 pub fn as_new() -> Result<TestUsersFile, Ending> {
     let whole: Json = serde_json::from_str(super::template::NEW_TEST_USERS).map_err(|_| {
         Ending::new(
-            1,
+            Exit::Failed,
             "tool-failed",
             "the template's vibe.dev.json is not JSON".to_owned(),
         )
     })?;
-    checked(whole).map_err(|what| Ending::new(1, "tool-failed", what))
+    checked(whole).map_err(|what| Ending::new(Exit::Failed, "tool-failed", what))
 }
 
 /// `test-users-file`, saying what is wrong.
 fn wrong(what: &str, command: &str) -> Ending {
     Ending::new(
-        1,
+        Exit::Failed,
         "test-users-file",
         format!(
             "{FILE} {what}. It holds the project's test Users and their Grants: {{ \"users\": [ {{ \"id\", \"displayName\", \"email\", \"groups\": [...] }} ], \"grants\": [ {{ \"group\", \"resource\", \"access\": \"structure\" | \"read\" | \"write\" }} ] }}. Correct it, then run {command} again"

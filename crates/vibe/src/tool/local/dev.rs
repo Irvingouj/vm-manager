@@ -71,7 +71,7 @@ use super::super::project_tools::{
 };
 use super::super::test_users::TestUsersFile;
 use super::super::theirs::Theirs;
-use super::super::{Done, Ending, json_line};
+use super::super::{Done, Ending, Exit, json_line};
 use super::control::{self, ControlSecret};
 use super::page::{self, COOKIE as TEST_USER_COOKIE};
 use super::postgres::{self, Local, Programs, StateFailed};
@@ -350,7 +350,7 @@ pub(in super::super) async fn dev(args: &DevArgs) -> Result<Done, Ending> {
     drop(own);
     match *stop.borrow() {
         Some(Why::OutputClosed) => Err(Ending::new(
-            1,
+            Exit::Failed,
             "output-closed",
             "vibe dev could not write its output, so it stopped, with everything it started".into(),
         )),
@@ -392,7 +392,7 @@ async fn rewrite_control(
 /// `already-running`: another `vibe dev` serves this project at `address`.
 fn already_running(address: &str) -> Ending {
     Ending::new(
-        1,
+        Exit::Failed,
         "already-running",
         format!(
             "vibe dev already runs in this project, at {address}: use that one, or end it (Ctrl-C where it runs) before starting another"
@@ -458,7 +458,7 @@ async fn start(base: &Base<'_>, progress: &Progress, held: &Held) -> Result<Star
 fn bind(port: u16) -> Result<Vec<TcpListener>, Ending> {
     let in_use = || {
         Ending::new(
-            1,
+            Exit::Failed,
             "port-in-use",
             format!(
                 "Port {port} of this machine's loopback address is taken: give vibe dev another with --port <n>, or end what holds it"
@@ -467,7 +467,7 @@ fn bind(port: u16) -> Result<Vec<TcpListener>, Ending> {
     };
     let failed = |error: std::io::Error| {
         Ending::new(
-            1,
+            Exit::Failed,
             "failed",
             format!(
                 "vibe dev cannot listen on 127.0.0.1:{port} ({error}): give it another port with --port <n>"
@@ -1455,7 +1455,7 @@ enum Which {
 /// `vibe dev` could not take the command now.
 fn busy(who: &Who) -> Ending {
     Ending::new(
-        1,
+        Exit::Failed,
         "failed",
         format!(
             "vibe dev, which runs in this project, could not do {} now (it is busy or starting the local databases over): run it again",

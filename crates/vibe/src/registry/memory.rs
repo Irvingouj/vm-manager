@@ -126,20 +126,18 @@ impl Registry {
             .database
             .pool()
             .run(async |client: &mut Client| {
-                let transaction = client.transaction().await.map_err(DbError::from)?;
+                let transaction = client.transaction().await?;
                 // Row locks only: nothing of this transaction must last, so
                 // its commit need not wait to be flushed or replicated.
                 transaction
                     .batch_execute("SET LOCAL synchronous_commit = off")
-                    .await
-                    .map_err(DbError::from)?;
+                    .await?;
                 let found = transaction
                     .query_opt(
                         "SELECT id FROM applications WHERE name = $1 FOR SHARE NOWAIT",
                         &[&name],
                     )
-                    .await
-                    .map_err(DbError::from)?;
+                    .await?;
                 let Some(found) = found else {
                     return Ok(None);
                 };
@@ -159,9 +157,8 @@ impl Registry {
                          WHERE a.id = $1",
                         &[&id],
                     )
-                    .await
-                    .map_err(DbError::from)?;
-                transaction.commit().await.map_err(DbError::from)?;
+                    .await?;
+                transaction.commit().await?;
                 Ok(Some(row))
             })
             .await?;

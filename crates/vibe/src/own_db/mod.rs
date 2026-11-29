@@ -365,10 +365,10 @@ impl OwnDatabases {
         let mut known = HashMap::with_capacity(rows.len());
         let mut unusable: HashMap<Arc<str>, Arc<Unusable>> = HashMap::new();
         for row in &rows {
-            let name: &str = row.try_get(0).map_err(DbError::from)?;
-            let number: i64 = row.try_get(1).map_err(DbError::from)?;
-            let stored_platform: Option<String> = row.try_get(2).map_err(DbError::from)?;
-            let stored_runtime: Option<String> = row.try_get(3).map_err(DbError::from)?;
+            let name: &str = row.try_get(0)?;
+            let number: i64 = row.try_get(1)?;
+            let stored_platform: Option<String> = row.try_get(2)?;
+            let stored_runtime: Option<String> = row.try_get(3)?;
             let opened = match &vault {
                 None => Opened::NoKey,
                 Some(vault) => {
@@ -478,8 +478,7 @@ impl OwnDatabases {
                                  RETURNING platform_password",
                                 &[&number, &sealed],
                             )
-                            .await
-                            .map_err(DbError::from)?;
+                            .await?;
                         match row {
                             Some(row) => row.try_get(0).map(Some).map_err(DbError::from),
                             None => Ok(None),
@@ -497,8 +496,7 @@ impl OwnDatabases {
                                           WHERE application_id = $1",
                                     &[&number],
                                 )
-                                .await
-                                .map_err(DbError::from)?;
+                                .await?;
                             match row {
                                 Some(row) => {
                                     row.try_get::<_, Option<String>>(0).map_err(DbError::from)
@@ -681,15 +679,14 @@ impl OwnDatabases {
         self.platform
             .pool()
             .run(async |client: &mut Client| {
-                let transaction = client.transaction().await.map_err(DbError::from)?;
+                let transaction = client.transaction().await?;
                 for table in ["own_database_states", "own_databases"] {
                     transaction
                         .execute(
                             &format!("DELETE FROM {table} WHERE application_id = $1"),
                             &[&number],
                         )
-                        .await
-                        .map_err(DbError::from)?;
+                        .await?;
                 }
                 transaction.commit().await.map_err(DbError::from)
             })

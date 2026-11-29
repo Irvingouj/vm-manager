@@ -338,8 +338,7 @@ impl PlatformDatabase {
                                                        pg_catalog.current_database());
                          END $$",
                     )
-                    .await
-                    .map_err(DbError::from)?;
+                    .await?;
                 public_may_connect(client).await
             })
             .await
@@ -449,8 +448,7 @@ async fn supported(
                         pg_catalog.current_setting('server_version_num')",
                 &[],
             )
-            .await
-            .map_err(DbError::from)?;
+            .await?;
         let version: String = row
             .try_get(0)
             .map_err(|_| DbError::unexpected("the server's version"))?;
@@ -583,16 +581,8 @@ pub(crate) async fn read_only_within<'a>(
     client: &'a mut Client,
     limit: Duration,
 ) -> Result<tokio_postgres::Transaction<'a>, DbError> {
-    let transaction = client
-        .build_transaction()
-        .read_only(true)
-        .start()
-        .await
-        .map_err(DbError::from)?;
-    transaction
-        .batch_execute(&statement_timeout(limit))
-        .await
-        .map_err(DbError::from)?;
+    let transaction = client.build_transaction().read_only(true).start().await?;
+    transaction.batch_execute(&statement_timeout(limit)).await?;
     Ok(transaction)
 }
 

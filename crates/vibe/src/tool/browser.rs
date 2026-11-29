@@ -44,7 +44,7 @@ use tokio::time::Instant;
 use url::{Url, form_urlencoded};
 
 use super::client::{self, Installation, Reply, Sign};
-use super::{Ending, error_words, failed, json_of, not_success, unexpected};
+use super::{Ending, Exit, error_words, failed, json_of, not_success, unexpected};
 use crate::credentials::secret::Secret;
 use crate::oidc::tool::{check_code, shown_code};
 use crate::theme::{self, Icon, Layout, Mark, Place};
@@ -87,7 +87,7 @@ pub async fn sign_in(
         .ok_or_else(|| unexpected(*at, "the sign-in address it gave is not one"))?;
     let verifier = Secret::random().ok_or_else(|| {
         Ending::new(
-            1,
+            Exit::Failed,
             "failed",
             "the operating system gave no randomness: run the command again".into(),
         )
@@ -202,7 +202,7 @@ enum Reached {
 
 fn cannot_listen(error: &std::io::Error) -> Ending {
     Ending::new(
-        1,
+        Exit::Failed,
         "failed",
         format!(
             "the tool cannot listen on 127.0.0.1 for the browser ({error}): run the command again, or with --no-browser"
@@ -483,7 +483,7 @@ async fn poll(
 /// `sign-in-not-finished`: the address again and the command to run.
 fn not_finished(at: &Installation<'_>, address: &Url, timeout: Duration) -> Ending {
     Ending::new(
-        3,
+        Exit::Refused,
         "sign-in-not-finished",
         format!(
             "the sign-in was not finished within {} seconds: nobody confirmed it at {address} (nothing was kept). When you are ready, run `vibe sign-in {}` again and answer in the browser",

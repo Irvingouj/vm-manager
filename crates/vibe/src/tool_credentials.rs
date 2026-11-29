@@ -252,15 +252,14 @@ impl ToolCredentials {
                 // two sign-ins of one User at once take turns, so neither
                 // counts without the other's credential and the User never
                 // holds more than MAX_LIVE.
-                let transaction = client.transaction().await.map_err(DbError::from)?;
+                let transaction = client.transaction().await?;
                 if let Some(sign_in) = sign_in {
                     let taken = transaction
                         .execute(
                             "DELETE FROM tool_sign_ins WHERE id = $1 AND confirmed",
                             &[&sign_in],
                         )
-                        .await
-                        .map_err(DbError::from)?;
+                        .await?;
                     if taken != 1 {
                         return Ok(None);
                     }
@@ -270,15 +269,13 @@ impl ToolCredentials {
                         "SELECT pg_advisory_xact_lock($1, hashtext($2))",
                         &[&USER_LOCK, &user.id],
                     )
-                    .await
-                    .map_err(DbError::from)?;
+                    .await?;
                 transaction
                     .execute(
                         "DELETE FROM tool_credentials WHERE expires_at <= now()",
                         &[],
                     )
-                    .await
-                    .map_err(DbError::from)?;
+                    .await?;
                 let row = transaction
                     .query_one(
                         concat!(
@@ -297,8 +294,7 @@ impl ToolCredentials {
                             &sign_in.is_some(),
                         ],
                     )
-                    .await
-                    .map_err(DbError::from)?;
+                    .await?;
                 // The User's live credentials past the newest MAX_LIVE end:
                 // those made longest ago.
                 transaction
@@ -310,9 +306,8 @@ impl ToolCredentials {
                              ORDER BY made DESC OFFSET $2)",
                         &[&user.id, &MAX_LIVE],
                     )
-                    .await
-                    .map_err(DbError::from)?;
-                transaction.commit().await.map_err(DbError::from)?;
+                    .await?;
+                transaction.commit().await?;
                 Ok(Some(row))
             })
             .await?;

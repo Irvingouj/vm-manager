@@ -70,10 +70,11 @@ use hyper::header::{HeaderName, HeaderValue};
 use hyper::{Method, Uri};
 use serde_json::{Map, Value, json};
 
+use super::check::Packages;
 use super::project_tools::{Bounded, DEFAULT_TIMEOUT, Scratch, Signals, Who, own_folder_failed};
 use super::test_users::TestUsersFile;
 use super::theirs::Theirs;
-use super::{Done, Ending, Output, project_of};
+use super::{Done, Ending, Exit, Output, project_of};
 use crate::oplog::OperationLog;
 use crate::platform_db::{Cause, DbError, OpenError, PlatformDatabase, seconds_text};
 use crate::runner;
@@ -410,7 +411,7 @@ impl Command<'_> {
     fn timed_out(&self, stage: Stage) -> Ending {
         let command = self.who.command;
         Ending::new(
-            1,
+            Exit::Failed,
             "request-timed-out",
             format!(
                 "{command} did not end within {} s and was stopped, with everything it started; it was {}. Give more time with --timeout <seconds>, then run {command} again",
@@ -423,7 +424,7 @@ impl Command<'_> {
     fn interrupted(&self, signal: &str, stage: Stage) -> Ending {
         let command = self.who.command;
         Ending::new(
-            1,
+            Exit::Failed,
             "interrupted",
             format!(
                 "{command} was interrupted ({signal}) while {}, and stopped everything it had started: run {command} again",
@@ -460,7 +461,7 @@ fn project_path(given: Option<&Path>, command: &str) -> Result<PathBuf, Ending> 
     let project = project_of(given, command)?;
     fs::canonicalize(&project).map_err(|error| {
         Ending::new(
-            1,
+            Exit::Failed,
             "project-file",
             format!(
                 "the project's folder cannot be read ({error}): make it readable by you, then run {command} again"
@@ -473,7 +474,7 @@ fn project_path(given: Option<&Path>, command: &str) -> Result<PathBuf, Ending> 
 /// words, which do not say the fix: this says it, for every caller).
 fn local_state_failed(why: &str, command: &str) -> Ending {
     Ending::new(
-        1,
+        Exit::Failed,
         "local-state",
         format!(
             "The project's local state (.vibe/local/) cannot be used: {why}. Removing the folder .vibe/local/ starts the local databases and the local Storage over (their test rows and files are lost); then run {command} again"
@@ -507,7 +508,7 @@ pub(super) fn nofollow_nonblock() -> Option<i32> {
 /// than open a link.
 pub(super) fn no_flags(command: &str) -> Ending {
     Ending::new(
-        1,
+        Exit::Failed,
         "local-state",
         format!(
             "The platform's file flags cannot be used by {command} (O_NOFOLLOW does not fit an int), so the run stops rather than follow a link: run {command} on a system whose flags fit an int"
@@ -567,7 +568,7 @@ pub(super) fn shown_path(project: &Path, path: &Path) -> String {
 /// anew (removing `.vibe/local/` does not remove a link above it).
 pub(super) fn link_in_local_state(link: &str, command: &str) -> Ending {
     Ending::new(
-        1,
+        Exit::Failed,
         "local-state",
         format!(
             "The project's local state holds a symbolic link, {link}: {command} writes and removes nothing through a link, and has touched nothing. Remove {link} on the host (a link a clone brought is not the project's own), then run {command} again"
@@ -727,7 +728,7 @@ fn inspect_inside(project: &Path, folder: &Path, command: &str) -> Result<Option
 /// not go on past what it has not looked at.
 fn folder_too_full(project: &Path, folder: &Path, command: &str) -> Ending {
     Ending::new(
-        1,
+        Exit::Failed,
         "local-state",
         format!(
             "The project's local state folder {} holds more than the {} entries {command} looks through, and the tool does not go on past what it has not looked at: nothing there was read, made, emptied or removed. Remove what does not belong in it (or the folder .vibe/local/, which starts the local databases and the local Storage over); then run {command} again",
@@ -828,7 +829,7 @@ impl PgFailed {
             error.insert("sqlstate".into(), json!(code));
         }
         Ending {
-            code: 1,
+            code: super::Exit::Failed.number(),
             reason: json!("postgres-failed"),
             // Not printed: the detail is.
             message: super::Said::Ours(String::new()),
@@ -856,7 +857,7 @@ fn open_failed(error: OpenError, command: &str) -> Ending {
         .said(error.message)
         .ending(command),
         None => Ending::new(
-            1,
+            Exit::Failed,
             "failed",
             format!(
                 "{command} could not open the local platform database: {}. Run {command} again",
@@ -1010,6 +1011,36 @@ async fn handed_or_alone(
     }
 }
 
+/// What a local command that runs alone found when it began: the project's
+/// own private Postgres and its Live to serve requests with, or the `vibe dev`
+/// that holds the project.
+enum Opened {
+    /// Boxed: the other variant is small.
+    Own(Box<(Packages, run::Pg, Live)>),
+    Dev(control::Found),
+}
+
+/// The beginning `vibe request` and `vibe local reset` share: the tools, the
+/// programs, the project's lock (answering the `vibe dev` that holds it), the
+/// private Postgres (`fresh`: started over) and a Live on it.
+async fn open_alone(
+    base: &Base<'_>,
+    progress: &Progress,
+    held: &Held,
+    tried: Option<&control::Found>,
+    fresh: bool,
+) -> Result<Opened, Ending> {
+    let packages = run::tools(base, progress).await?;
+    let programs = run::programs(base, progress).await?;
+    let local = Local::of(base.project);
+    if let Some(dev) = run::lock_project(base, &local, progress, held, tried).await? {
+        return Ok(Opened::Dev(dev));
+    }
+    let pg = run::start_server(base, &programs, progress, held, fresh).await?;
+    let live = Live::open(&pg, base.project, one_request(), base.who).await?;
+    Ok(Opened::Own(Box::new((packages, pg, live))))
+}
+
 /// `vibe request` alone: the private Postgres, the project brought up, the
 /// request served and what it recorded collected.
 async fn request_alone(
@@ -1020,14 +1051,10 @@ async fn request_alone(
     held: &Held,
     tried: Option<&control::Found>,
 ) -> Result<Alone, Ending> {
-    let packages = run::tools(base, progress).await?;
-    let programs = run::programs(base, progress).await?;
-    let local = Local::of(base.project);
-    if let Some(dev) = run::lock_project(base, &local, progress, held, tried).await? {
-        return Ok(Alone::Dev(dev));
-    }
-    let pg = run::start_server(base, &programs, progress, held, false).await?;
-    let live = Live::open(&pg, base.project, one_request(), base.who).await?;
+    let (packages, pg, live) = match open_alone(base, progress, held, tried, false).await? {
+        Opened::Own(opened) => *opened,
+        Opened::Dev(dev) => return Ok(Alone::Dev(dev)),
+    };
     let done = async {
         let brought = run::bring_up(base, &pg, &live, file, &packages, progress, false).await?;
         let Some(user) = file.user(wanted.user) else {
@@ -1097,7 +1124,7 @@ fn request_output(brought: &Brought, served: &Served, asked: &run::Asked<'_>) ->
 fn read_data_file(path: &Path) -> Result<Bytes, Ending> {
     let cannot = |error: std::io::Error| {
         Ending::theirs(
-            1,
+            Exit::Failed,
             "data-file",
             &format!(
                 "{} cannot be read ({error}): give a file you can read with --data-file, then run vibe request again",
@@ -1116,7 +1143,7 @@ fn read_data_file(path: &Path) -> Result<Bytes, Ending> {
     .map_err(cannot)?;
     if bytes.len() > MAX_BODY_BYTES {
         return Err(Ending::new(
-            2,
+            Exit::Usage,
             "usage",
             "a body is at most 1 MiB, and the file given with --data-file is larger".to_owned(),
         ));
@@ -1338,14 +1365,10 @@ async fn reset_alone(
     held: &Held,
     tried: Option<&control::Found>,
 ) -> Result<Alone, Ending> {
-    let packages = run::tools(base, progress).await?;
-    let programs = run::programs(base, progress).await?;
-    let local = Local::of(base.project);
-    if let Some(dev) = run::lock_project(base, &local, progress, held, tried).await? {
-        return Ok(Alone::Dev(dev));
-    }
-    let pg = run::start_server(base, &programs, progress, held, true).await?;
-    let live = Live::open(&pg, base.project, one_request(), base.who).await?;
+    let (packages, pg, live) = match open_alone(base, progress, held, tried, true).await? {
+        Opened::Own(opened) => *opened,
+        Opened::Dev(dev) => return Ok(Alone::Dev(dev)),
+    };
     let brought = run::bring_up(base, &pg, &live, file, &packages, progress, true).await;
     live.close().await;
     Ok(Alone::Did(reset_output(&brought?)))

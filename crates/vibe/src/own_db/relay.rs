@@ -557,8 +557,9 @@ impl Courier {
         let (client, connection) =
             tokio::time::timeout(super::CONNECT_TIMEOUT, config.connect(NoTls))
                 .await
-                .map_err(|_| DbError::timed_out("opening a connection", super::CONNECT_TIMEOUT))?
-                .map_err(DbError::from)?;
+                .map_err(|_| {
+                    DbError::timed_out("opening a connection", super::CONNECT_TIMEOUT)
+                })??;
         // Owned by the Line, ended with it.
         let task = OwnedTask::spawn(async move {
             connection.await.ok();
@@ -577,15 +578,11 @@ impl Courier {
         self.platform
             .pool()
             .run(async |client: &mut Client| {
-                let transaction = client.transaction().await.map_err(DbError::from)?;
-                transaction
-                    .batch_execute(&settings)
-                    .await
-                    .map_err(DbError::from)?;
+                let transaction = client.transaction().await?;
+                transaction.batch_execute(&settings).await?;
                 transaction
                     .execute(WRITE_BATCH, &[&application, &rows])
-                    .await
-                    .map_err(DbError::from)?;
+                    .await?;
                 transaction.commit().await.map_err(DbError::from)
             })
             .await
@@ -616,12 +613,8 @@ async fn read_mark(client: &Client) -> Result<Option<i64>, DbError> {
 async fn read_batch(client: &Client) -> Result<(Option<Vec<i64>>, Option<String>), DbError> {
     let row = client
         .query_one(READ_BATCH, &[&BATCH_ROWS, &BATCH_BYTES])
-        .await
-        .map_err(DbError::from)?;
-    Ok((
-        row.try_get(0).map_err(DbError::from)?,
-        row.try_get(1).map_err(DbError::from)?,
-    ))
+        .await?;
+    Ok((row.try_get(0)?, row.try_get(1)?))
 }
 
 /// Deletes the changes shipped, by their ids.

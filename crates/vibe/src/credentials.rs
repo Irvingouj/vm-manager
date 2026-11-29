@@ -232,11 +232,10 @@ impl Vault {
         database
             .pool()
             .run(async |client: &mut Client| {
-                let transaction = client.transaction().await.map_err(DbError::from)?;
+                let transaction = client.transaction().await?;
                 transaction
                     .batch_execute(&format!("SET LOCAL lock_timeout = '{ROW_LOCK_WAIT}'"))
-                    .await
-                    .map_err(DbError::from)?;
+                    .await?;
                 let found = match transaction
                     .query_opt(
                         "SELECT name, connection FROM resources WHERE id = $1 FOR UPDATE",
@@ -248,13 +247,13 @@ impl Vault {
                     Err(error) => return Err(DbError::from(error)),
                 };
                 let Some(row) = found else {
-                    transaction.commit().await.map_err(DbError::from)?;
+                    transaction.commit().await?;
                     return Ok(Attempted::AlreadySealed);
                 };
-                let name: String = row.try_get(0).map_err(DbError::from)?;
-                let stored: Vec<u8> = row.try_get(1).map_err(DbError::from)?;
+                let name: String = row.try_get(0)?;
+                let stored: Vec<u8> = row.try_get(1)?;
                 if seal::is_sealed(&stored) {
-                    transaction.commit().await.map_err(DbError::from)?;
+                    transaction.commit().await?;
                     return Ok(Attempted::AlreadySealed);
                 }
                 let bound = resource_connection_bound(id, &name);
@@ -267,9 +266,8 @@ impl Vault {
                         "UPDATE resources SET connection = $2 WHERE id = $1",
                         &[&id, &sealed],
                     )
-                    .await
-                    .map_err(DbError::from)?;
-                transaction.commit().await.map_err(DbError::from)?;
+                    .await?;
+                transaction.commit().await?;
                 Ok(Attempted::Sealed)
             })
             .await
@@ -293,11 +291,10 @@ impl Vault {
         database
             .pool()
             .run(async |client: &mut Client| {
-                let transaction = client.transaction().await.map_err(DbError::from)?;
+                let transaction = client.transaction().await?;
                 transaction
                     .batch_execute(&format!("SET LOCAL lock_timeout = '{ROW_LOCK_WAIT}'"))
-                    .await
-                    .map_err(DbError::from)?;
+                    .await?;
                 let found = match transaction
                     .query_opt(
                         "SELECT platform_password, runtime_password, owner_password
@@ -310,7 +307,7 @@ impl Vault {
                     Err(error) => return Err(DbError::from(error)),
                 };
                 let Some(row) = found else {
-                    transaction.commit().await.map_err(DbError::from)?;
+                    transaction.commit().await?;
                     return Ok(Attempted::AlreadySealed);
                 };
                 let mut sealed_any = false;
@@ -319,7 +316,7 @@ impl Vault {
                     (1, Password::Runtime),
                     (2, Password::Owner),
                 ] {
-                    let stored: Option<String> = row.try_get(index).map_err(DbError::from)?;
+                    let stored: Option<String> = row.try_get(index)?;
                     let Some(stored) = stored else {
                         continue;
                     };
@@ -336,11 +333,10 @@ impl Vault {
                             ),
                             &[&application_id, &sealed],
                         )
-                        .await
-                        .map_err(DbError::from)?;
+                        .await?;
                     sealed_any = true;
                 }
-                transaction.commit().await.map_err(DbError::from)?;
+                transaction.commit().await?;
                 Ok(if sealed_any {
                     Attempted::Sealed
                 } else {

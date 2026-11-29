@@ -504,11 +504,8 @@ impl Outbound {
         self.database
             .pool()
             .run(async |client: &mut Client| {
-                let transaction = client.transaction().await.map_err(DbError::from)?;
-                transaction
-                    .batch_execute(&table_lock(WRITE_TIME))
-                    .await
-                    .map_err(DbError::from)?;
+                let transaction = client.transaction().await?;
+                transaction.batch_execute(&table_lock(WRITE_TIME)).await?;
                 let found = transaction
                     .query_opt(
                         concat!(
@@ -518,21 +515,19 @@ impl Outbound {
                         ),
                         &[&text],
                     )
-                    .await
-                    .map_err(DbError::from)?;
+                    .await?;
                 if let Some(row) = found {
                     let added_by: String = column(&row, 0)?;
                     let added_at: String = column(&row, 1)?;
-                    transaction.commit().await.map_err(DbError::from)?;
+                    transaction.commit().await?;
                     return Ok(Found::There { added_by, added_at });
                 }
                 let row = transaction
                     .query_one("SELECT count(*) FROM outbound_hosts", &[])
-                    .await
-                    .map_err(DbError::from)?;
+                    .await?;
                 let count: i64 = column(&row, 0)?;
                 if usize::try_from(count).unwrap_or(MOST) >= MOST {
-                    transaction.rollback().await.map_err(DbError::from)?;
+                    transaction.rollback().await?;
                     return Ok(Found::Full);
                 }
                 let row = transaction
@@ -544,11 +539,10 @@ impl Outbound {
                         ),
                         &[&text, &by],
                     )
-                    .await
-                    .map_err(DbError::from)?;
+                    .await?;
                 let added_by: String = column(&row, 0)?;
                 let added_at: String = column(&row, 1)?;
-                transaction.commit().await.map_err(DbError::from)?;
+                transaction.commit().await?;
                 Ok(Found::Inserted { added_by, added_at })
             })
             .await
@@ -566,16 +560,12 @@ impl Outbound {
                 // lock was taken, the `DELETE` is never sent; cut after,
                 // the lock is held until the transaction ends, and the
                 // read-back waits for it.
-                let transaction = client.transaction().await.map_err(DbError::from)?;
-                transaction
-                    .batch_execute(&table_lock(WRITE_TIME))
-                    .await
-                    .map_err(DbError::from)?;
+                let transaction = client.transaction().await?;
+                transaction.batch_execute(&table_lock(WRITE_TIME)).await?;
                 let removed = transaction
                     .execute("DELETE FROM outbound_hosts WHERE host = $1", &[&text])
-                    .await
-                    .map_err(DbError::from)?;
-                transaction.commit().await.map_err(DbError::from)?;
+                    .await?;
+                transaction.commit().await?;
                 Ok(removed)
             })
             .await
@@ -611,13 +601,10 @@ async fn read_rows(database: &PlatformDatabase) -> Result<Vec<(String, String, S
     database
         .pool()
         .run(async |client: &mut Client| {
-            let transaction = client.transaction().await.map_err(DbError::from)?;
+            let transaction = client.transaction().await?;
             // `EXCLUSIVE` conflicts with every write's lock and with no
             // plain reading's, so only writes wait for it.
-            transaction
-                .batch_execute(&table_lock(RELOAD_TIME))
-                .await
-                .map_err(DbError::from)?;
+            transaction.batch_execute(&table_lock(RELOAD_TIME)).await?;
             let rows = transaction
                 .query(
                     concat!(
@@ -627,9 +614,8 @@ async fn read_rows(database: &PlatformDatabase) -> Result<Vec<(String, String, S
                     ),
                     &[&limit],
                 )
-                .await
-                .map_err(DbError::from)?;
-            transaction.commit().await.map_err(DbError::from)?;
+                .await?;
+            transaction.commit().await?;
             let mut read = Vec::with_capacity(rows.len());
             for row in &rows {
                 read.push((

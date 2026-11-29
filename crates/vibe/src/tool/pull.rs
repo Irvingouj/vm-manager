@@ -40,8 +40,8 @@ use super::credential_file::{Kept, Place};
 use super::test_users::{self, TestUsersFile};
 use super::theirs::Theirs;
 use super::{
-    Done, Ending, Output, a_resource_name, file_problem as project_file, get_signed_in, project_of,
-    read_kept, resource_folder, shaped, unexpected, write_whole,
+    Done, Ending, Exit, Output, a_resource_name, file_problem as project_file, get_signed_in,
+    project_of, read_kept, resource_folder, shaped, unexpected, write_whole,
 };
 use crate::resources::ResourceKind;
 use crate::structure::{FIRST_LINE as SCHEMA_FIRST_LINE, is_fingerprint};
@@ -486,7 +486,7 @@ fn wrote_test_users(
     if changed {
         let text = test_users.text().map_err(|_| {
             Ending::new(
-                1,
+                Exit::Failed,
                 "tool-failed",
                 format!("{} cannot be made", test_users::FILE),
             )
@@ -649,7 +649,7 @@ fn no_link<'f>(
 /// through.
 fn not_a_project(shown: &str, command: &str) -> Ending {
     Ending::new(
-        1,
+        Exit::Failed,
         "not-a-project",
         format!(
             "{shown} is a symbolic link: {command} writes inside the project only. Replace it with a folder or file of the project's own, then run {command} again; nothing was written"
@@ -671,7 +671,7 @@ fn generated_or_none(file: &Generated, command: &str) -> Result<Option<Vec<u8>>,
     }
     let not_written = |how: &str| {
         Ending::new(
-            1,
+            Exit::Failed,
             "not-generated",
             format!(
                 "{} was not written by vibe pull ({how}): move it away or remove it, then run {command} again; nothing was written",

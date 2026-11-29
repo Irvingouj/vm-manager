@@ -44,12 +44,12 @@ impl Resources {
             .database
             .pool()
             .run(async |client: &mut Client| {
-                let transaction = client.transaction().await.map_err(DbError::from)?;
+                let transaction = client.transaction().await?;
                 // Row locks only: nothing of this transaction must last.
                 transaction
                     .batch_execute("SET LOCAL synchronous_commit = off")
                     .await
-                    .map_err(DbError::from)?;
+                    ?;
                 let found = transaction
                     .query_opt(
                         &format!(
@@ -58,7 +58,7 @@ impl Resources {
                         &[&name],
                     )
                     .await
-                    .map_err(DbError::from)?;
+                    ?;
                 let Some(found) = found else {
                     return Ok(None);
                 };
@@ -73,8 +73,8 @@ impl Resources {
                         &[&id],
                     )
                     .await
-                    .map_err(DbError::from)?;
-                transaction.commit().await.map_err(DbError::from)?;
+                    ?;
+                transaction.commit().await?;
                 Ok(Some((found, grants)))
             })
             .await?;
@@ -356,21 +356,19 @@ impl Resources {
             .database
             .pool()
             .run(async |client: &mut Client| {
-                let transaction = client.transaction().await.map_err(DbError::from)?;
+                let transaction = client.transaction().await?;
                 // Row locks only: nothing of this transaction must last, so
                 // its commit need not wait to be flushed or replicated.
                 transaction
                     .batch_execute("SET LOCAL synchronous_commit = off")
-                    .await
-                    .map_err(DbError::from)?;
+                    .await?;
                 let found = transaction
                     .query_opt(
                         "SELECT connection, description, owner, contact, kind, grants_revision
                            FROM resources WHERE id = $1 FOR SHARE NOWAIT",
                         &[&id],
                     )
-                    .await
-                    .map_err(DbError::from)?;
+                    .await?;
                 let Some(found) = found else {
                     return Ok(None);
                 };
@@ -383,16 +381,15 @@ impl Resources {
                         ),
                         &[&id],
                     )
-                    .await
-                    .map_err(DbError::from)?;
-                transaction.commit().await.map_err(DbError::from)?;
+                    .await?;
+                transaction.commit().await?;
                 Ok(Some(StoredRow {
-                    connection: found.try_get(0).map_err(DbError::from)?,
-                    description: found.try_get(1).map_err(DbError::from)?,
-                    owner: found.try_get(2).map_err(DbError::from)?,
-                    contact: found.try_get(3).map_err(DbError::from)?,
-                    kind: found.try_get(4).map_err(DbError::from)?,
-                    grants_revision: found.try_get(5).map_err(DbError::from)?,
+                    connection: found.try_get(0)?,
+                    description: found.try_get(1)?,
+                    owner: found.try_get(2)?,
+                    contact: found.try_get(3)?,
+                    kind: found.try_get(4)?,
+                    grants_revision: found.try_get(5)?,
                     grants: grants_of(&rows)?,
                 }))
             })

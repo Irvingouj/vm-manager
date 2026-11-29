@@ -41,8 +41,7 @@ impl Registry {
                         RETURNING application_id",
                         &[&name, &description, &creator],
                     )
-                    .await
-                    .map_err(DbError::from)?;
+                    .await?;
                 let Some(made) = made else { return Ok(None) };
                 record_of(client, Key::Id(column(&made, 0)?)).await
             })
@@ -274,7 +273,7 @@ impl Registry {
             .database
             .pool()
             .run(async |client: &mut Client| {
-                let transaction = client.transaction().await.map_err(DbError::from)?;
+                let transaction = client.transaction().await?;
                 let found = transaction
                     .query_opt(
                         concat!(
@@ -284,8 +283,7 @@ impl Registry {
                         ),
                         &[&name, &by.id, &by.groups],
                     )
-                    .await
-                    .map_err(DbError::from)?;
+                    .await?;
                 let Some(found) = found else {
                     return Ok(Changed::NoSuchApplication);
                 };
@@ -326,8 +324,7 @@ impl Registry {
                          WHERE application_id = $1 AND list = $2",
                         &[&id, &list],
                     )
-                    .await
-                    .map_err(DbError::from)?;
+                    .await?;
                 let count: i64 = column(&counted, 0)?;
                 if contributors && count == 0 {
                     return Ok(Changed::LastContributor(removed));
@@ -342,13 +339,12 @@ impl Registry {
                              WHERE id = $1",
                             &[&id],
                         )
-                        .await
-                        .map_err(DbError::from)?;
+                        .await?;
                 }
                 let application = record_of(&transaction, Key::Id(id)).await?.ok_or_else(|| {
                     DbError::unexpected("an Application gone while it was locked")
                 })?;
-                transaction.commit().await.map_err(DbError::from)?;
+                transaction.commit().await?;
                 Ok(Changed::Changed {
                     application: Box::new(application),
                     added,

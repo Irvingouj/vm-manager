@@ -23,7 +23,7 @@ use super::client::{self, Installation, Sign};
 use super::credential_file::{Kept, Place, Secret};
 use super::theirs::Theirs;
 use super::{
-    Done, Ending, Output, Reach, a_resource_name, call, day_of, domain, error_words, failed,
+    Done, Ending, Exit, Output, Reach, a_resource_name, call, day_of, domain, error_words, failed,
     get_signed_in, json_of, not_an_application_name, not_success, read_kept, shell_word,
     sign_in_expired, signed_in, unexpected,
 };
@@ -863,7 +863,7 @@ fn variable(name: &str) -> Option<String> {
 async fn connect_oidc(args: &ConnectOidcArgs) -> Result<Done, Ending> {
     let Some(client_secret) = variable(CLIENT_SECRET_VARIABLE).map(ClientSecret::new) else {
         return Err(Ending::new(
-            2,
+            Exit::Usage,
             "usage",
             format!(
                 "{CLIENT_SECRET_VARIABLE} is not set: put the client secret the identity provider gave the platform in it (never on the command line), then run the command again"
@@ -897,7 +897,7 @@ async fn connect_oidc(args: &ConnectOidcArgs) -> Result<Done, Ending> {
         Some(setup) => {
             let Some(domain) = &args.domain else {
                 return Err(Ending::new(
-                    2,
+                    Exit::Usage,
                     "usage",
                     format!(
                         "with {SETUP_VARIABLE}, --domain says where the installation is (with --port and --resolve, or --connect for one on this machine): give it, then run the command again"
@@ -906,7 +906,7 @@ async fn connect_oidc(args: &ConnectOidcArgs) -> Result<Done, Ending> {
             };
             let setup = setup.ok_or_else(|| {
                 Ending::new(
-                    2,
+                    Exit::Usage,
                     "usage",
                     format!(
                         "{SETUP_VARIABLE} does not hold a setup credential (vmsc_...): put the one `vibe setup` printed in it, then run the command again"
@@ -928,7 +928,7 @@ async fn connect_oidc(args: &ConnectOidcArgs) -> Result<Done, Ending> {
             .map_err(|f| failed(at, f))?;
             if reply.status == StatusCode::UNAUTHORIZED {
                 return Err(Ending::new(
-                    3,
+                    Exit::Refused,
                     "setup-credential-refused",
                     format!(
                         "the installation at {at} ({domain}) refused the setup credential: it is used up, replaced by a later one or expired. Run `vibe setup` again beside the platform database, put the new one in {SETUP_VARIABLE}, then run this command again"
@@ -940,7 +940,7 @@ async fn connect_oidc(args: &ConnectOidcArgs) -> Result<Done, Ending> {
         None => {
             if args.domain.is_some() || args.reach.given() {
                 return Err(Ending::new(
-                    2,
+                    Exit::Usage,
                     "usage",
                     format!(
                         "--domain, --port, --resolve and --connect go with the setup credential ({SETUP_VARIABLE}) only: signed in, the command goes to the installation the tool is signed in to. Leave them out, or set {SETUP_VARIABLE}"
@@ -1037,13 +1037,13 @@ fn password(variable: &str) -> Result<String, Ending> {
     match std::env::var_os(variable) {
         Some(value) if !value.is_empty() => value.into_string().map_err(|_| {
             Ending::new(
-                2,
+                Exit::Usage,
                 "usage",
                 format!("{variable} does not hold UTF-8: put the login's password in it as text, then run the command again"),
             )
         }),
         _ => Err(Ending::new(
-            2,
+            Exit::Usage,
             "usage",
             format!("a login is given without its password: put it in {variable}, then run the command again"),
         )),
@@ -1069,7 +1069,7 @@ async fn send_signed_in(
 ) -> Result<Value, Ending> {
     let bytes = Bytes::from(serde_json::to_vec(&body).map_err(|_| {
         Ending::new(
-            1,
+            Exit::Failed,
             "unexpected-answer",
             "the request could not be written: run the command again".to_owned(),
         )
@@ -1117,7 +1117,12 @@ fn reply_ending(kept: &Kept, reply: &client::Reply) -> Ending {
     let message = message
         .unwrap_or("a login of the Resource cannot be used")
         .to_owned();
-    Ending::detailed(3, "login-failed", &message, Done { json: body, text })
+    Ending::detailed(
+        Exit::Refused,
+        "login-failed",
+        &message,
+        Done { json: body, text },
+    )
 }
 
 /// A member of a body, set without indexing.
@@ -1269,7 +1274,7 @@ async fn register(args: &RegisterArgs) -> Result<Done, Ending> {
         "postgres" => {
             let usage = |what: &str| {
                 Ending::new(
-                    2,
+                    Exit::Usage,
                     "usage",
                     format!(
                         "a database Resource registers with {what}: give it, and the login's password in its variable, then run the command again"
@@ -1282,7 +1287,7 @@ async fn register(args: &RegisterArgs) -> Result<Done, Ending> {
             let read = args.read_role.clone().ok_or_else(|| usage("--read-role"))?;
             if args.directory.is_some() {
                 return Err(Ending::new(
-                    2,
+                    Exit::Usage,
                     "usage",
                     "a database Resource registers with --host, --port, --database and --read-role, not --directory: leave it out".to_owned(),
                 ));
@@ -1312,7 +1317,7 @@ async fn register(args: &RegisterArgs) -> Result<Done, Ending> {
             ];
             if let Some((what, _)) = forbidden.iter().find(|(_, given)| *given) {
                 return Err(Ending::new(
-                    2,
+                    Exit::Usage,
                     "usage",
                     format!(
                         "a storage Resource registers with --directory, not {what}: leave it out"
@@ -1321,7 +1326,7 @@ async fn register(args: &RegisterArgs) -> Result<Done, Ending> {
             }
             let directory = args.directory.clone().ok_or_else(|| {
                 Ending::new(
-                    2,
+                    Exit::Usage,
                     "usage",
                     "a storage Resource registers with --directory: give it, then run the command again"
                         .to_owned(),
@@ -1432,7 +1437,7 @@ async fn logins(args: &LoginsArgs) -> Result<Done, Ending> {
     }
     if body.is_empty() {
         return Err(Ending::new(
-            2,
+            Exit::Usage,
             "usage",
             "a replacement gives at least one member: --host, --port, --database, --read-role, --write-role, --no-write, --structure-role or --no-structure".to_owned(),
         ));
@@ -1481,7 +1486,7 @@ async fn edit(args: &EditArgs) -> Result<Done, Ending> {
     }
     if body.is_empty() {
         return Err(Ending::new(
-            2,
+            Exit::Usage,
             "usage",
             "an edit gives at least one of --description, --owner or --contact".to_owned(),
         ));
@@ -1559,7 +1564,7 @@ async fn location(args: &LocationArgs) -> Result<Done, Ending> {
 async fn remove(args: &RemoveArgs) -> Result<Done, Ending> {
     if args.yes != 1 {
         return Err(Ending::new(
-            2,
+            Exit::Usage,
             "usage",
             "remove needs --yes: it removes the Resource and its Grants, and nothing can undo it"
                 .to_owned(),
@@ -1626,7 +1631,7 @@ async fn remove(args: &RemoveArgs) -> Result<Done, Ending> {
 async fn grant(args: &GrantArgs) -> Result<Done, Ending> {
     if crate::resources::level_of(&args.access).is_none() {
         return Err(Ending::new(
-            2,
+            Exit::Usage,
             "usage",
             "access is not one of structure, read and write: give one of those".to_owned(),
         ));
@@ -1723,7 +1728,7 @@ async fn grants(args: &GrantsArgs) -> Result<Done, Ending> {
         (Some(resource), None) => Ok(Either::Resource(resource)),
         (None, Some(group)) => Ok(Either::Group(group)),
         _ => Err(Ending::new(
-            2,
+            Exit::Usage,
             "usage",
             "grants lists one Resource's or one Group's: give exactly one of --resource and --group"
                 .to_owned(),

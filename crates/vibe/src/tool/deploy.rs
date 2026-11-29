@@ -79,8 +79,8 @@ use super::pull::Pull;
 use super::sharing::{entry_words, visible_to_words};
 use super::theirs::Theirs;
 use super::{
-    Done, Ending, Output, call, error_words, get_signed_in, not_success, project_of, read_kept,
-    resource_folder, shaped, sign_in_expired,
+    Done, Ending, Exit, Output, call, error_words, get_signed_in, not_success, project_of,
+    read_kept, resource_folder, shaped, sign_in_expired,
 };
 use crate::migration_text;
 use crate::registry::check_name;
@@ -163,7 +163,7 @@ pub(super) async fn deploy(args: &DeployArgs) -> Result<Done, Ending> {
     // absolute paths.
     let project = std::fs::canonicalize(&project).map_err(|error| {
         Ending::new(
-            1,
+            Exit::Failed,
             "project-file",
             format!(
                 "the project's folder cannot be read ({error}): make it readable by you, then run vibe deploy again"
@@ -182,7 +182,7 @@ pub(super) async fn deploy(args: &DeployArgs) -> Result<Done, Ending> {
     {
         Bounded::Ended(prepared) => prepared,
         Bounded::TimedOut => Err(Ending::new(
-            1,
+            Exit::Failed,
             "deploy-timed-out",
             format!(
                 "vibe deploy did not end within {} s and was stopped, with everything it started; it was in {}, and nothing was sent to the installation. Look at what that runs (src/db/schema.ts and what it imports are run by drizzle-kit), or give more time with --timeout <seconds>, then run vibe deploy again",
@@ -191,7 +191,7 @@ pub(super) async fn deploy(args: &DeployArgs) -> Result<Done, Ending> {
             ),
         )),
         Bounded::Interrupted(signal) => Err(Ending::new(
-            1,
+            Exit::Failed,
             "interrupted",
             format!(
                 "vibe deploy was interrupted ({signal}) in {}, and stopped everything it had started; nothing was sent to the installation: run vibe deploy again",
@@ -252,7 +252,7 @@ fn created_stays(ending: Ending, name: &str) -> Ending {
 /// live.
 fn maybe_live(reason: &str, why: &str) -> Ending {
     Ending::new(
-        1,
+        Exit::Failed,
         reason,
         format!(
             "no answer the tool understands came back for the Version ({why}): it may or may not have gone live. Look with vibe applications (the Application's serving Version) before deploying again"
@@ -700,7 +700,7 @@ async fn application(kept: &Kept, manifest: &Manifest) -> Result<Option<Existing
         // is named, as the API names none.
         Err(reply) if reply.status == StatusCode::FORBIDDEN && refusal_is(&reply, "not-shared") => {
             return Err(Ending::new(
-                3,
+                Exit::Refused,
                 "not-a-contributor",
                 format!(
                     "An Application named {name} exists on the installation and is not shared with you, so you cannot deploy to it. Choose another `name` in manifest.ts (it becomes the address), commit, then run vibe deploy again; or, if that Application is meant to be this project, ask whoever maintains it to make you a Contributor. Nothing was built or sent"
@@ -717,7 +717,7 @@ async fn application(kept: &Kept, manifest: &Manifest) -> Result<Option<Existing
             .collect();
         // The words of entries are escaped already ([`entry_words`]).
         return Err(Ending::new(
-            3,
+            Exit::Refused,
             "not-a-contributor",
             format!(
                 "The installation already has an Application named {name}, and you are not one of its Contributors ({}), so you cannot deploy to it. Ask one of them to make you a Contributor, or choose another `name` in manifest.ts (it becomes the address), commit, then run vibe deploy again; nothing was built or sent",
@@ -809,7 +809,7 @@ async fn run_git<O: Sink>(
                 format!("git cannot be started ({error})")
             };
             Ending::new(
-                1,
+                Exit::Failed,
                 "git-missing",
                 format!(
                     "vibe deploy needs git, to send the commit the project is at and to see that everything is committed, and {found}: install git and put it on the PATH, then run vibe deploy again"
@@ -823,7 +823,7 @@ async fn run_git<O: Sink>(
 async fn committed(cx: &Cx<'_>) -> Result<String, Ending> {
     let not_a_repository = |why: &str| {
         Ending::theirs(
-            1,
+            Exit::Failed,
             "not-a-repository",
             &format!(
                 "the project is not in a Git repository with a commit ({why}): a deploy sends the commit the project is at. Make it one (git init, then commit everything), then run vibe deploy again"
@@ -842,7 +842,7 @@ async fn committed(cx: &Cx<'_>) -> Result<String, Ending> {
     let head = head.trim().to_owned();
     if head.len() != 40 || !head.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(Ending::new(
-            1,
+            Exit::Failed,
             "not-a-repository",
             "the repository's commits are not named by 40 hex digits (a SHA-256 repository?), and the platform records a commit by them: deploy from a repository with SHA-1 commits"
                 .into(),
@@ -870,7 +870,7 @@ async fn committed(cx: &Cx<'_>) -> Result<String, Ending> {
     let ran = run_git(cx, &args, sink).await?;
     if !ran.status.success() {
         return Err(Ending::theirs(
-            1,
+            Exit::Failed,
             "failed",
             &format!(
                 "git status {} ({}): look at what git says, then run vibe deploy again",
@@ -906,7 +906,7 @@ fn uncommitted(named: &Named) -> Ending {
         error.insert("more".into(), json!(more));
     }
     Ending::detailed(
-        1,
+        Exit::Failed,
         "uncommitted-changes",
         &message,
         Done {
@@ -925,7 +925,7 @@ pub(super) fn project_migrations(
     let folder = project.join("migrations");
     let unreadable = |what: String| {
         Ending::theirs(
-            1,
+            Exit::Failed,
             "migrations-unreadable",
             &format!(
                 "{what}: the migrations cannot be read. Bring migrations/ back as it was last committed (migrations are never edited by hand), then run {} again",
@@ -983,7 +983,7 @@ fn too_large(who: &Who) -> Ending {
             who.command
         )
     };
-    Ending::new(1, "too-large", message)
+    Ending::new(Exit::Failed, "too-large", message)
 }
 
 /// Step 7: no migration this Version adds destroys data, as
@@ -998,7 +998,7 @@ fn loses_nothing(
     for migration in added {
         let statements = migration_text::parsed(&migration.sql).map_err(|refused| {
             Ending::theirs(
-                1,
+                Exit::Failed,
                 "migration-unparseable",
                 &format!(
                     "migrations/{}.sql cannot be read by Postgres's parser, from line {}{}: correct it (if you wrote it by hand) or bring migrations/ back as it was last committed, then run vibe deploy again; nothing was sent",
@@ -1060,7 +1060,7 @@ fn loses_nothing(
     );
     let text = format!("{}\n{text}", Theirs::from(message.as_str()));
     Err(Ending::detailed(
-        3,
+        Exit::Refused,
         "data-loss",
         &message,
         Done {
@@ -1101,7 +1101,7 @@ fn continues(latest: &[Recorded], migrations: &[ProjectMigration]) -> Result<(),
             Some(_) => continue,
         };
         return Err(Ending::theirs(
-            1,
+            Exit::Failed,
             "migrations-diverged",
             &format!(
                 "The project's migrations do not continue the Application's latest Version's (its migrations are the ones applied, also after going back): {why}. Bring migrations/ in line with the repository's history (a deployed migration is never changed or removed; another Contributor's migrations may not be pulled into your copy yet: git pull), then run vibe deploy again; nothing was sent"
@@ -1171,7 +1171,7 @@ pub(super) async fn bundle(
             };
             let message = format!("{said}. {next}");
             Err(Ending::detailed(
-                1,
+                Exit::Failed,
                 "build-failed",
                 &message,
                 Done {
@@ -1314,7 +1314,7 @@ async fn send(ready: &Ready, creating: &Cell<bool>) -> Result<Done, Ending> {
         .and_then(|body| serde_json::from_value::<SentVersion>(body).ok())
     else {
         return Err(Ending::new(
-            1,
+            Exit::Failed,
             "unexpected",
             format!(
                 "the Version was taken and went live, but the installation's answer could not be read for its number: look with vibe applications ({}), and tell the Builder",
@@ -1367,7 +1367,7 @@ fn refused(kept: &Kept, reply: &client::Reply, serving: Option<u64>) -> Ending {
         (StatusCode::CONFLICT | StatusCode::PAYLOAD_TOO_LARGE, Some(_)) => {
             // Not a person's to decide: a failure of the Version's own.
             let mut ending = not_success(kept.at(), reply);
-            ending.code = 1;
+            ending.code = Exit::Failed.number();
             ending
         }
         _ => not_success(kept.at(), reply),
@@ -1384,7 +1384,7 @@ pub(super) fn detailed_refusal(reason: &str, message: &str, fields: &[(&str, &st
         error.insert((*name).into(), json!(value));
     }
     Ending::detailed(
-        1,
+        Exit::Failed,
         reason,
         message,
         Done {

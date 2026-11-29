@@ -669,11 +669,10 @@ enum Next {
 /// In one transaction, under the lock: applies the first step the
 /// database has not had, if any.
 async fn next_step(client: &mut Client, steps: &[Step], known: i32) -> Result<Next, DbError> {
-    let transaction = client.transaction().await.map_err(DbError::from)?;
+    let transaction = client.transaction().await?;
     transaction
         .execute("SELECT pg_advisory_xact_lock($1)", &[&LOCK])
-        .await
-        .map_err(DbError::from)?;
+        .await?;
     transaction
         .batch_execute(
             "CREATE TABLE IF NOT EXISTS structure_steps (
@@ -682,13 +681,11 @@ async fn next_step(client: &mut Client, steps: &[Step], known: i32) -> Result<Ne
                 applied_at timestamptz NOT NULL DEFAULT now()
             )",
         )
-        .await
-        .map_err(DbError::from)?;
+        .await?;
     let newest: i32 = transaction
         .query_one("SELECT coalesce(max(number), 0) FROM structure_steps", &[])
         .await
-        .and_then(|row| row.try_get(0))
-        .map_err(DbError::from)?;
+        .and_then(|row| row.try_get(0))?;
     let next = if newest > known {
         Next::Newer(newest)
     } else if let Some(step) = steps.iter().find(|s| s.number == newest + 1) {
@@ -701,13 +698,12 @@ async fn next_step(client: &mut Client, steps: &[Step], known: i32) -> Result<Ne
                 "INSERT INTO structure_steps (number, name) VALUES ($1, $2)",
                 &[&step.number, &step.name],
             )
-            .await
-            .map_err(DbError::from)?;
+            .await?;
         Next::Applied(step.number)
     } else {
         Next::UpToDate
     };
-    transaction.commit().await.map_err(DbError::from)?;
+    transaction.commit().await?;
     Ok(next)
 }
 
@@ -750,8 +746,7 @@ mod tests {
             .run(async |c: &mut Client| {
                 let rows = c
                     .query("SELECT number FROM structure_steps ORDER BY number", &[])
-                    .await
-                    .map_err(DbError::from)?;
+                    .await?;
                 Ok(rows.iter().map(|r| r.get::<_, i32>(0)).collect())
             })
             .await
@@ -803,8 +798,7 @@ mod tests {
             .run(async |c: &mut Client| {
                 let row = c
                     .query_one("SELECT text, author FROM notes WHERE id = 1", &[])
-                    .await
-                    .map_err(DbError::from)?;
+                    .await?;
                 Ok((row.get(0), row.get(1)))
             })
             .await

@@ -221,6 +221,50 @@ impl Said {
     }
 }
 
+/// What kind of ending a command that did not end with `0` had: the
+/// tool's exit codes, as `blackbox/CONTRACT.md` ("The tool: Every
+/// command", "Exit codes") names them. `0` is done and has no variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Exit {
+    /// `1`: failed (the installation cannot be reached, it answered
+    /// something unexpected, a file cannot be read or written).
+    Failed,
+    /// `2`: the command line is wrong.
+    Usage,
+    /// `3`: refused, or waiting for the Builder (the platform said no, or
+    /// the next step is a person's).
+    Refused,
+    /// `4`: not signed in (no credential, or one that has expired or was
+    /// revoked).
+    NotSignedIn,
+}
+
+impl Exit {
+    /// The number the command exits with.
+    const fn number(self) -> u8 {
+        match self {
+            Self::Failed => 1,
+            Self::Usage => 2,
+            Self::Refused => 3,
+            Self::NotSignedIn => 4,
+        }
+    }
+}
+
+/// TRANSITIONAL: `project_tools.rs` (not ours to edit in this round) still
+/// gives `Ending::new` a bare `1`. Delete this impl when its five sites say
+/// `Exit::Failed`, and `Ending::new` can take `Exit` alone again.
+impl From<u8> for Exit {
+    fn from(code: u8) -> Self {
+        match code {
+            2 => Self::Usage,
+            3 => Self::Refused,
+            4 => Self::NotSignedIn,
+            _ => Self::Failed,
+        }
+    }
+}
+
 /// How a command that did not end with `0` ended.
 struct Ending {
     code: u8,
@@ -233,9 +277,9 @@ struct Ending {
 }
 
 impl Ending {
-    fn new(code: u8, reason: &str, message: String) -> Self {
+    fn new(code: impl Into<Exit>, reason: &str, message: String) -> Self {
         Self {
-            code,
+            code: code.into().number(),
             reason: json!(reason),
             message: Said::Ours(message),
             detail: None,
@@ -245,15 +289,15 @@ impl Ending {
     /// A check that found problems: `message` holds text of the project's
     /// and the installation's, and `report` is what is printed.
     fn check_failed(message: &str, report: Done) -> Self {
-        Self::detailed(1, "check-failed", message, report)
+        Self::detailed(Exit::Failed, "check-failed", message, report)
     }
 
     /// An ending that prints more than its error: `detail` (whose JSON
     /// holds the `error`, with `reason` and `message`). `message` may hold
     /// text of the project's.
-    fn detailed(code: u8, reason: &str, message: &str, detail: Done) -> Self {
+    fn detailed(code: Exit, reason: &str, message: &str, detail: Done) -> Self {
         Self {
-            code,
+            code: code.number(),
             reason: json!(reason),
             message: Said::Theirs(Theirs::from(message)),
             detail: Some(Box::new(detail)),
@@ -262,9 +306,9 @@ impl Ending {
 
     /// An ending whose `message` holds text of the installation's or of
     /// the project's: escaped when printed as words, as it is in JSON.
-    fn theirs(code: u8, reason: &str, message: &str) -> Self {
+    fn theirs(code: Exit, reason: &str, message: &str) -> Self {
         Self {
-            code,
+            code: code.number(),
             reason: json!(reason),
             message: Said::Theirs(Theirs::from(message)),
             detail: None,
@@ -344,7 +388,7 @@ impl Ending {
     }
 
     fn credential_file(message: String) -> Self {
-        Self::new(1, "credential-file", message)
+        Self::new(Exit::Failed, "credential-file", message)
     }
 }
 
@@ -454,7 +498,7 @@ pub fn run(command: Command) -> ExitCode {
             outcome
         }
         Err(error) => Err(Ending::new(
-            1,
+            Exit::Failed,
             "failed",
             format!("the tool could not start ({error}): run the command again"),
         )),
@@ -496,7 +540,7 @@ pub fn run(command: Command) -> ExitCode {
                 &format!("vibe: the output could not be written ({error}); the command's outcome is lost: run it again with its output kept\n"),
             )
             .ok();
-            ExitCode::from(1)
+            ExitCode::from(Exit::Failed.number())
         }
     }
 }
@@ -625,7 +669,7 @@ fn project_of(given: Option<&Path>, command: &str) -> Result<PathBuf, Ending> {
         Some(project) => project.to_path_buf(),
         None => std::env::current_dir().map_err(|error| {
             Ending::new(
-                1,
+                Exit::Failed,
                 "project-file",
                 format!("the current directory cannot be read ({error}): run {command} in your project, or give it with --project"),
             )
@@ -633,7 +677,7 @@ fn project_of(given: Option<&Path>, command: &str) -> Result<PathBuf, Ending> {
     };
     if !project.join("manifest.ts").is_file() {
         return Err(Ending::new(
-            1,
+            Exit::Failed,
             "not-a-project",
             format!(
                 "{} is not a project: it has no manifest.ts. Run {command} in your project's folder, or give it with --project; nothing was written",
@@ -647,7 +691,7 @@ fn project_of(given: Option<&Path>, command: &str) -> Result<PathBuf, Ending> {
 /// A file or folder of the project that cannot be read, written or made.
 fn file_problem(what: &str, how: &str, error: &io::Error, command: &str) -> Ending {
     Ending::new(
-        1,
+        Exit::Failed,
         "project-file",
         format!("{what} {how} ({error}): make it writable by you, then run {command} again"),
     )
@@ -722,7 +766,7 @@ fn sign_in_again(kept: &Kept) -> String {
 
 fn not_signed_in() -> Ending {
     Ending::new(
-        4,
+        Exit::NotSignedIn,
         "not-signed-in",
         "not signed in: run `vibe sign-in --domain <domain>` (it opens the browser, or shows an address to open; --port <n> for HTTPS on another port than 443, --connect <ip:port> for an installation on this machine over plain HTTP), then run this command again".into(),
     )
@@ -730,7 +774,7 @@ fn not_signed_in() -> Ending {
 
 fn sign_in_expired(kept: &Kept) -> Ending {
     Ending::new(
-        4,
+        Exit::NotSignedIn,
         "sign-in-expired",
         format!(
             "the sign-in to {} has ended (it expired or was signed out): run `{}`, then run this command again",
@@ -742,7 +786,7 @@ fn sign_in_expired(kept: &Kept) -> Ending {
 
 fn unreachable(at: Installation<'_>, why: &str) -> Ending {
     Ending::new(
-        1,
+        Exit::Failed,
         "unreachable",
         format!(
             "the installation at {at} cannot be reached ({why}): check that it is running and that the address is right, then run the command again"
@@ -752,7 +796,7 @@ fn unreachable(at: Installation<'_>, why: &str) -> Ending {
 
 fn unexpected(at: Installation<'_>, what: &str) -> Ending {
     Ending::new(
-        1,
+        Exit::Failed,
         "unexpected-answer",
         format!(
             "what answered at {at} is not an installation of this platform, or not one this tool understands ({what}): check the address and the tool's version, then run the command again"
@@ -764,8 +808,8 @@ fn failed(at: Installation<'_>, failure: Failure) -> Ending {
     match failure {
         Failure::Unreachable(why) => unreachable(at, &why),
         Failure::Unexpected(what) => unexpected(at, &what),
-        Failure::Certificate(message) => Ending::new(1, "certificate", message),
-        Failure::CaFile(message) => Ending::new(1, "ca-file", message),
+        Failure::Certificate(message) => Ending::new(Exit::Failed, "certificate", message),
+        Failure::CaFile(message) => Ending::new(Exit::Failed, "ca-file", message),
     }
 }
 
@@ -946,7 +990,7 @@ struct InstallationAnswer {
 }
 
 fn sign_in_refused(message: String) -> Ending {
-    Ending::new(3, "sign-in-refused", message)
+    Ending::new(Exit::Refused, "sign-in-refused", message)
 }
 
 async fn sign_in(args: &SignInArgs) -> Result<Done, Ending> {
@@ -1272,4 +1316,20 @@ async fn applications() -> Result<Done, Ending> {
         json: json!({ "applications": list.applications }),
         text,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Exit;
+
+    /// The numbers of `blackbox/CONTRACT.md` ("The tool: Every command",
+    /// "Exit codes"): `1` failed, `2` the command line is wrong, `3`
+    /// refused or waiting for the Builder, `4` not signed in.
+    #[test]
+    fn the_exit_codes_are_the_contracts() {
+        assert_eq!(Exit::Failed.number(), 1);
+        assert_eq!(Exit::Usage.number(), 2);
+        assert_eq!(Exit::Refused.number(), 3);
+        assert_eq!(Exit::NotSignedIn.number(), 4);
+    }
 }

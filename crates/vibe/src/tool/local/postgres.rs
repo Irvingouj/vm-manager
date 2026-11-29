@@ -38,6 +38,7 @@ use rustix::fs::{FlockOperation, flock};
 use rustix::process::{Pid, Signal, kill_process, kill_process_group, test_kill_process};
 use serde_json::{Value, json};
 
+use super::super::Exit;
 use super::super::child::{self, Kept};
 use super::PgFailed;
 use super::download::{self, Archive};
@@ -111,7 +112,7 @@ const WORDS_BYTES: usize = 16 * 1024;
 /// both variables. `what` is the tool's own words.
 pub(super) fn unavailable(what: &str, command: &str) -> super::super::Ending {
     super::super::Ending::new(
-        1,
+        Exit::Failed,
         "postgres-unavailable",
         format!(
             "The private Postgres of the local run cannot be had: {what}. Name the folder of a Postgres 18 you have (its bin folder, with postgres, initdb and pg_ctl) with {BIN_VARIABLE}, or a mirror of Maven Central with {MIRROR_VARIABLE}, then run {command} again"
@@ -179,7 +180,7 @@ pub(super) async fn programs(
         return match checked(&programs, own).await {
             Ok(()) => Ok(programs),
             Err(Unchecked::Version(found)) => Err(super::super::Ending::new(
-                1,
+                Exit::Failed,
                 "postgres-unavailable",
                 format!(
                     "The private Postgres of the local run cannot be had: {BIN_VARIABLE} names {}, which holds Postgres {found}, and the local run needs Postgres {MAJOR}. Unset {BIN_VARIABLE} so that {command} downloads a Postgres {MAJOR} itself (or name the folder of a Postgres {MAJOR} you have with it), then run {command} again",
@@ -230,7 +231,7 @@ pub(super) async fn programs(
             .await
             .map_err(|failed| match failed {
                 download::Failed::CaFile(message) => {
-                    super::super::Ending::new(1, "ca-file", message)
+                    super::super::Ending::new(Exit::Failed, "ca-file", message)
                 }
                 download::Failed::Other(why) => {
                     unavailable(&format!("the download failed: {why}"), command)
@@ -911,7 +912,7 @@ impl StateFailed {
         match self {
             Self::State(why) => super::local_state_failed(why, command),
             Self::NoRandomness(why) => super::super::Ending::new(
-                1,
+                Exit::Failed,
                 "failed",
                 format!(
                     "{command} could not make a secret: {why}. The operating system gave no randomness, which is not a fault of .vibe/local/; run {command} again"
@@ -943,7 +944,7 @@ impl StartFailed {
             Self::Pg(failed) => failed.ending(command),
             Self::State(why) => super::local_state_failed(why, command),
             Self::Own(why) => super::super::Ending::new(
-                1,
+                Exit::Failed,
                 "failed",
                 format!(
                     "{command} could not start the private Postgres: {why}. Run {command} again"

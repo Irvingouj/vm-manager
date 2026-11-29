@@ -38,11 +38,10 @@ pub async fn make(database: &PlatformDatabase) -> Result<Option<Made>, DbError> 
     let row = database
         .pool()
         .run(async |client: &mut Client| {
-            let transaction = client.transaction().await.map_err(DbError::from)?;
+            let transaction = client.transaction().await?;
             transaction
                 .execute("DELETE FROM setup_credentials", &[])
-                .await
-                .map_err(DbError::from)?;
+                .await?;
             let row = transaction
                 .query_one(
                     concat!(
@@ -53,9 +52,8 @@ pub async fn make(database: &PlatformDatabase) -> Result<Option<Made>, DbError> 
                     ),
                     &[&digest.as_slice(), &LIFETIME_SECONDS],
                 )
-                .await
-                .map_err(DbError::from)?;
-            transaction.commit().await.map_err(DbError::from)?;
+                .await?;
+            transaction.commit().await?;
             Ok(row)
         })
         .await?;

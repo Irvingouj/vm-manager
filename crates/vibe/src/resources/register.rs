@@ -42,19 +42,17 @@ impl Resources {
             .database
             .pool()
             .run(async |client: &mut Client| {
-                let transaction = client.transaction().await.map_err(DbError::from)?;
+                let transaction = client.transaction().await?;
                 // The cap is decided under the table's own lock, so two
                 // registrations at the 999th cannot both pass; ACCESS SHARE
                 // readers (the start's load) are not blocked.
                 transaction
                     .batch_execute("LOCK TABLE resources IN SHARE ROW EXCLUSIVE MODE")
-                    .await
-                    .map_err(DbError::from)?;
+                    .await?;
                 let count: i64 = transaction
                     .query_one("SELECT count(*) FROM resources", &[])
                     .await
-                    .and_then(|row| row.try_get(0))
-                    .map_err(DbError::from)?;
+                    .and_then(|row| row.try_get(0))?;
                 if usize::try_from(count).unwrap_or(usize::MAX) >= MAX_RESOURCES {
                     return Ok(Inserted::TooMany);
                 }
@@ -71,8 +69,7 @@ impl Resources {
                                 &[],
                             )
                             .await
-                            .and_then(|row| row.try_get(0))
-                            .map_err(DbError::from)?;
+                            .and_then(|row| row.try_get(0))?;
                         let stored =
                             sealed::seal(connection, vault, id, &new.name).ok_or_else(|| {
                                 DbError::unexpected("a Resource's connection cannot be sealed")
@@ -127,9 +124,8 @@ impl Resources {
                             )
                             .await
                     }
-                }
-                .map_err(DbError::from)?;
-                transaction.commit().await.map_err(DbError::from)?;
+                }?;
+                transaction.commit().await?;
                 Ok(Inserted::One(row))
             })
             .await;
@@ -203,17 +199,16 @@ impl Resources {
         self.database
             .pool()
             .run(async |client: &mut Client| {
-                let transaction = client.transaction().await.map_err(DbError::from)?;
+                let transaction = client.transaction().await?;
                 let found = transaction
                     .query_opt(
                         "SELECT description, owner, contact FROM resources
                           WHERE id = $1 AND name = $2 FOR NO KEY UPDATE",
                         &[&id, &resource_name],
                     )
-                    .await
-                    .map_err(DbError::from)?;
+                    .await?;
                 let Some(row) = found else {
-                    transaction.commit().await.map_err(DbError::from)?;
+                    transaction.commit().await?;
                     return Ok(None);
                 };
                 let read = |at: usize| row.try_get::<_, String>(at).map_err(DbError::from);
@@ -236,9 +231,8 @@ impl Resources {
                           WHERE id = $1 AND name = $5",
                         &[&id, &description, &owner, &contact, &resource_name],
                     )
-                    .await
-                    .map_err(DbError::from)?;
-                transaction.commit().await.map_err(DbError::from)?;
+                    .await?;
+                transaction.commit().await?;
                 Ok(Some((description, owner, contact)))
             })
             .await
@@ -269,20 +263,19 @@ impl Resources {
         self.database
             .pool()
             .run(async |client: &mut Client| {
-                let transaction = client.transaction().await.map_err(DbError::from)?;
+                let transaction = client.transaction().await?;
                 let found = transaction
                     .query_opt(
                         "SELECT connection FROM resources
                           WHERE id = $1 AND name = $2 FOR NO KEY UPDATE",
                         &[&id, &resource_name],
                     )
-                    .await
-                    .map_err(DbError::from)?;
+                    .await?;
                 let Some(row) = found else {
-                    transaction.commit().await.map_err(DbError::from)?;
+                    transaction.commit().await?;
                     return Ok(Replaced::NoSuchResource);
                 };
-                let stored: Vec<u8> = row.try_get(0).map_err(DbError::from)?;
+                let stored: Vec<u8> = row.try_get(0)?;
                 if let Some(expected) = expected {
                     // The logins as written: another replacement between the
                     // finding and this write is `changed-meanwhile`. The row
@@ -290,7 +283,7 @@ impl Resources {
                     // bound to that id and name.
                     let current = sealed::open(&stored, vault, id, resource_name);
                     if current.as_ref() != Some(expected) {
-                        transaction.commit().await.map_err(DbError::from)?;
+                        transaction.commit().await?;
                         return Ok(Replaced::ChangedMeanwhile);
                     }
                 }
@@ -302,9 +295,8 @@ impl Resources {
                         "UPDATE resources SET connection = $2 WHERE id = $1",
                         &[&id, &sealed],
                     )
-                    .await
-                    .map_err(DbError::from)?;
-                transaction.commit().await.map_err(DbError::from)?;
+                    .await?;
+                transaction.commit().await?;
                 Ok(Replaced::Replaced)
             })
             .await
@@ -337,19 +329,19 @@ impl Resources {
         self.database
             .pool()
             .run(async |client: &mut Client| {
-                let transaction = client.transaction().await.map_err(DbError::from)?;
+                let transaction = client.transaction().await?;
                 let found = transaction
                     .query_opt(
                         "SELECT connection FROM resources WHERE id = $1 AND name = $2 FOR NO KEY UPDATE",
                         &[&id, &resource_name],
                     )
                     .await
-                    .map_err(DbError::from)?;
+                    ?;
                 let Some(row) = found else {
-                    transaction.commit().await.map_err(DbError::from)?;
+                    transaction.commit().await?;
                     return Ok(LocationChanged::NoSuchResource);
                 };
-                let stored: Vec<u8> = row.try_get(0).map_err(DbError::from)?;
+                let stored: Vec<u8> = row.try_get(0)?;
                 let current = sealed::open_location(&stored).ok_or_else(|| {
                     DbError::unexpected("a Resource's stored location cannot be read")
                 })?;
@@ -357,11 +349,11 @@ impl Resources {
                     Location::Directory { directory } => std::path::PathBuf::from(directory),
                 };
                 if current_path == new_path {
-                    transaction.commit().await.map_err(DbError::from)?;
+                    transaction.commit().await?;
                     return Ok(LocationChanged::Same);
                 }
                 if current_path != expected {
-                    transaction.commit().await.map_err(DbError::from)?;
+                    transaction.commit().await?;
                     return Ok(LocationChanged::ChangedMeanwhile);
                 }
                 transaction
@@ -370,8 +362,8 @@ impl Resources {
                         &[&id, &stored_new, &resource_name],
                     )
                     .await
-                    .map_err(DbError::from)?;
-                transaction.commit().await.map_err(DbError::from)?;
+                    ?;
+                transaction.commit().await?;
                 Ok(LocationChanged::Changed)
             })
             .await
@@ -386,32 +378,28 @@ impl Resources {
             .database
             .pool()
             .run(async |client: &mut Client| {
-                let transaction = client.transaction().await.map_err(DbError::from)?;
+                let transaction = client.transaction().await?;
                 let found = transaction
                     .query_opt(
                         "SELECT 1 FROM resources WHERE id = $1 AND name = $2 FOR NO KEY UPDATE",
                         &[&id, &resource_name],
                     )
-                    .await
-                    .map_err(DbError::from)?;
+                    .await?;
                 let Some(_row) = found else {
-                    transaction.commit().await.map_err(DbError::from)?;
+                    transaction.commit().await?;
                     return Ok(None);
                 };
                 let grants: i64 = transaction
                     .query_one("SELECT count(*) FROM grants WHERE resource_id = $1", &[&id])
                     .await
-                    .and_then(|row| row.try_get(0))
-                    .map_err(DbError::from)?;
+                    .and_then(|row| row.try_get(0))?;
                 transaction
                     .execute("DELETE FROM grants WHERE resource_id = $1", &[&id])
-                    .await
-                    .map_err(DbError::from)?;
+                    .await?;
                 transaction
                     .execute("DELETE FROM resources WHERE id = $1", &[&id])
-                    .await
-                    .map_err(DbError::from)?;
-                transaction.commit().await.map_err(DbError::from)?;
+                    .await?;
+                transaction.commit().await?;
                 Ok(Some(grants))
             })
             .await?;
@@ -432,20 +420,18 @@ impl Resources {
             .database
             .pool()
             .run(async |client: &mut Client| {
-                let transaction = client.transaction().await.map_err(DbError::from)?;
+                let transaction = client.transaction().await?;
                 transaction
                     .execute(
                         "DELETE FROM grants WHERE resource_id IN
                            (SELECT id FROM resources WHERE name = $1)",
                         &[&name],
                     )
-                    .await
-                    .map_err(DbError::from)?;
+                    .await?;
                 let removed = transaction
                     .execute("DELETE FROM resources WHERE name = $1", &[&name])
-                    .await
-                    .map_err(DbError::from)?;
-                transaction.commit().await.map_err(DbError::from)?;
+                    .await?;
+                transaction.commit().await?;
                 Ok(removed > 0)
             })
             .await?;

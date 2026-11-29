@@ -141,7 +141,7 @@ impl OwnDatabases {
         self.platform
             .pool()
             .run(async |client: &mut Client| {
-                let transaction = client.transaction().await.map_err(DbError::from)?;
+                let transaction = client.transaction().await?;
                 for (role, verifier) in [
                     (&names.platform, &platform_verifier),
                     (&names.runtime, &runtime_verifier),
@@ -152,8 +152,7 @@ impl OwnDatabases {
                             quote_identifier(role),
                             quote_literal(verifier)
                         ))
-                        .await
-                        .map_err(DbError::from)?;
+                        .await?;
                 }
                 transaction.commit().await.map_err(DbError::from)
             })
@@ -280,7 +279,7 @@ impl OwnDatabases {
                         &[&number, &fresh_platform, &fresh_runtime, &FORM],
                     )
                     .await
-                    .map_err(DbError::from)?;
+                    ?;
                 // A row from before ADR 0017 has no platform password yet.
                 client
                     .execute(
@@ -289,7 +288,7 @@ impl OwnDatabases {
                         &[&number, &fresh_platform],
                     )
                     .await
-                    .map_err(DbError::from)?;
+                    ?;
                 // A statement of its own, so that it sees the row whichever
                 // of two attempts at once wrote it.
                 let row = client
@@ -299,9 +298,9 @@ impl OwnDatabases {
                         &[&number],
                     )
                     .await
-                    .map_err(DbError::from)?;
-                let stored_platform: String = row.try_get(0).map_err(DbError::from)?;
-                let stored_runtime: String = row.try_get(1).map_err(DbError::from)?;
+                    ?;
+                let stored_platform: String = row.try_get(0)?;
+                let stored_runtime: String = row.try_get(1)?;
                 let opened = open_own_password(vault, number, WhichPassword::Platform, &stored_platform)
                     .zip(open_own_password(vault, number, WhichPassword::Runtime, &stored_runtime));
                 let (platform_password, runtime_password) = match opened {
@@ -320,13 +319,13 @@ impl OwnDatabases {
                                 &[&number, &again_platform, &again_runtime],
                             )
                             .await
-                            .map_err(DbError::from)?;
+                            ?;
                         (fresh_again.0, fresh_again.1)
                     }
                 };
                 Ok((
                     Known::new(number, platform_password, runtime_password),
-                    row.try_get(2).map_err(DbError::from)?,
+                    row.try_get(2)?,
                 ))
             })
             .await
@@ -348,7 +347,7 @@ impl OwnDatabases {
         self.platform
             .pool()
             .run(async |client: &mut Client| {
-                let transaction = client.transaction().await.map_err(DbError::from)?;
+                let transaction = client.transaction().await?;
                 // Two at once take turns here.
                 transaction
                     .execute(
@@ -356,7 +355,7 @@ impl OwnDatabases {
                         &[&number],
                     )
                     .await
-                    .map_err(DbError::from)?;
+                    ?;
                 for (role, rest) in [
                     (
                         &names.platform,
@@ -375,14 +374,14 @@ impl OwnDatabases {
                         )
                         .await
                         .and_then(|row| row.try_get(0))
-                        .map_err(DbError::from)?;
+                        ?;
                     // What an earlier attempt or form made is set again: a
                     // role of this name is this platform's, by its name.
                     let verb = if exists { "ALTER" } else { "CREATE" };
                     transaction
                         .batch_execute(&format!("{verb} ROLE {} {rest}", quote_identifier(role)))
                         .await
-                        .map_err(DbError::from)?;
+                        ?;
                 }
                 transaction
                     .batch_execute(&format!(
@@ -392,7 +391,7 @@ impl OwnDatabases {
                         owner = quote_identifier(&names.owner),
                     ))
                     .await
-                    .map_err(DbError::from)?;
+                    ?;
                 transaction.commit().await.map_err(DbError::from)
             })
             .await
@@ -440,17 +439,17 @@ impl OwnDatabases {
         self.platform
             .pool()
             .run(async |client: &mut Client| {
-                let transaction = client.transaction().await.map_err(DbError::from)?;
+                let transaction = client.transaction().await?;
                 let owner: Option<String> = transaction
                     .query_opt(
                         "SELECT pg_get_userbyid(datdba)::text FROM pg_database WHERE datname = $1",
                         &[&names.database],
                     )
                     .await
-                    .map_err(DbError::from)?
+                    ?
                     .map(|row| row.try_get(0))
                     .transpose()
-                    .map_err(DbError::from)?;
+                    ?;
                 match owner {
                     Some(owner) if owner == names.platform => {}
                     Some(owner) if owner == names.owner => {
@@ -464,7 +463,7 @@ impl OwnDatabases {
                                 platform = quote_identifier(&names.platform),
                             ))
                             .await
-                            .map_err(DbError::from)?;
+                            ?;
                     }
                     _ => {
                         return Err(DbError::unexpected(
@@ -590,10 +589,7 @@ impl OwnDatabases {
             .platform
             .pool()
             .run(async |client: &mut Client| {
-                let row = client
-                    .query_opt(FACTS, &[&prefix, &Some(number)])
-                    .await
-                    .map_err(DbError::from)?;
+                let row = client.query_opt(FACTS, &[&prefix, &Some(number)]).await?;
                 row.map(|row| Facts::of(&row))
                     .transpose()
                     .map_err(DbError::from)
@@ -690,7 +686,7 @@ impl OwnDatabases {
         self.platform
             .pool()
             .run(async |client: &mut Client| {
-                let transaction = client.transaction().await.map_err(DbError::from)?;
+                let transaction = client.transaction().await?;
                 let until: String = transaction
                     .query_one(
                         "SELECT (pg_catalog.clock_timestamp() + $1::text::pg_catalog.interval)::pg_catalog.text",
@@ -698,7 +694,7 @@ impl OwnDatabases {
                     )
                     .await
                     .and_then(|row| row.try_get(0))
-                    .map_err(DbError::from)?;
+                    ?;
                 transaction
                     .batch_execute(&format!(
                         "ALTER ROLE {owner} RESET ALL;
@@ -710,7 +706,7 @@ impl OwnDatabases {
                         until = quote_literal(&until),
                     ))
                     .await
-                    .map_err(DbError::from)?;
+                    ?;
                 transaction.commit().await.map_err(DbError::from)
             })
             .await

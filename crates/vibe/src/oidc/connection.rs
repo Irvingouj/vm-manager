@@ -396,15 +396,14 @@ async fn store(
     database
         .pool()
         .run(async |client: &mut Client| {
-            let transaction = client.transaction().await.map_err(DbError::from)?;
+            let transaction = client.transaction().await?;
             if let By::Setup(digest) = by {
                 let used = transaction
                     .execute(
                         "DELETE FROM setup_credentials WHERE digest = $1 AND expires_at > now()",
                         &[&digest.as_slice()],
                     )
-                    .await
-                    .map_err(DbError::from)?;
+                    .await?;
                 if used != 1 {
                     return Ok(None);
                 }
@@ -414,8 +413,7 @@ async fn store(
                     "SELECT issuer, client_id FROM oidc_connection WHERE id = 1 FOR UPDATE",
                     &[],
                 )
-                .await
-                .map_err(DbError::from)?;
+                .await?;
             let row = transaction
                 .query_one(
                     &format!(
@@ -441,8 +439,7 @@ async fn store(
                         &by_name,
                     ],
                 )
-                .await
-                .map_err(DbError::from)?;
+                .await?;
             let changed = earlier.is_some_and(|row| {
                 row.try_get::<_, String>(0).ok().as_deref() != Some(settings.issuer.as_str())
                     || row.try_get::<_, String>(1).ok().as_deref()
@@ -454,13 +451,10 @@ async fn store(
                     "DELETE FROM tool_credentials WHERE from_sign_in",
                     "DELETE FROM tool_sign_ins",
                 ] {
-                    transaction
-                        .execute(statement, &[])
-                        .await
-                        .map_err(DbError::from)?;
+                    transaction.execute(statement, &[]).await?;
                 }
             }
-            transaction.commit().await.map_err(DbError::from)?;
+            transaction.commit().await?;
             stored(&row).map(Some)
         })
         .await

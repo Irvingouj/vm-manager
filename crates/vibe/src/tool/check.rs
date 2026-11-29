@@ -80,8 +80,8 @@ use super::project_tools::{
 use super::pull::INDEX_FIRST_LINE;
 use super::theirs::Theirs;
 use super::{
-    Done, Ending, Output, get_signed_in, project_of, read_kept, resource_folder, resources_folder,
-    shaped,
+    Done, Ending, Exit, Output, get_signed_in, project_of, read_kept, resource_folder,
+    resources_folder, shaped,
 };
 use crate::resources::is_resource_name;
 use crate::structure::FIRST_LINE as SCHEMA_FIRST_LINE;
@@ -153,7 +153,7 @@ pub(super) async fn check(args: &CheckArgs) -> Result<Done, Ending> {
     // absolute paths.
     let project = fs::canonicalize(&project).map_err(|error| {
         Ending::new(
-            1,
+            Exit::Failed,
             "project-file",
             format!(
                 "the project's folder cannot be read ({error}): make it readable by you, then run vibe check again"
@@ -175,7 +175,7 @@ pub(super) async fn check(args: &CheckArgs) -> Result<Done, Ending> {
     {
         Bounded::Ended(ended) => ended,
         Bounded::TimedOut => Err(Ending::new(
-            1,
+            Exit::Failed,
             "check-timed-out",
             format!(
                 "the check did not end within {} s and was stopped, with everything it started; it was in {}. Look at what that runs (src/db/schema.ts and what it imports are run by drizzle-kit), or give more time with --timeout <seconds>, then run vibe check again",
@@ -191,7 +191,7 @@ pub(super) async fn check(args: &CheckArgs) -> Result<Done, Ending> {
 
 fn interrupted(signal: &str, stage: Stage) -> Ending {
     Ending::new(
-        1,
+        Exit::Failed,
         "interrupted",
         format!(
             "the check was interrupted ({signal}) in {}, and stopped everything it had started; nothing was decided: run vibe check again",

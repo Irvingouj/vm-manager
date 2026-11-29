@@ -122,8 +122,7 @@ impl OperationLog {
                         &entry.host,
                     ],
                 )
-                .await
-                .map_err(DbError::from)?;
+                .await?;
             Ok(())
         })
         .await
@@ -169,8 +168,7 @@ impl OperationLog {
                         &entry.host,
                     ],
                 )
-                .await
-                .map_err(DbError::from)?;
+                .await?;
             Ok(())
         })
         .await
@@ -202,8 +200,7 @@ impl OperationLog {
                         &entry.host,
                     ],
                 )
-                .await
-                .map_err(DbError::from)?;
+                .await?;
             row.try_get(0).map_err(DbError::from)
         })
         .await
@@ -237,8 +234,7 @@ impl OperationLog {
                         &ending.began_nothing,
                     ],
                 )
-                .await
-                .map_err(DbError::from)?;
+                .await?;
             Ok(())
         })
         .await
@@ -265,8 +261,7 @@ impl OperationLog {
                      WHERE id = $1",
                     &[&id, &reason, &duration],
                 )
-                .await
-                .map_err(DbError::from)?;
+                .await?;
             Ok(())
         })
         .await
@@ -292,8 +287,7 @@ impl OperationLog {
                      RETURNING id",
                     &[&request, &user, &resource],
                 )
-                .await
-                .map_err(DbError::from)?;
+                .await?;
             row.try_get(0).map_err(DbError::from)
         })
         .await
@@ -317,8 +311,7 @@ impl OperationLog {
                              'refused', $4)",
                     &[&request, &user, &resource, &reason],
                 )
-                .await
-                .map_err(DbError::from)?;
+                .await?;
             Ok(())
         })
         .await
@@ -435,11 +428,8 @@ impl OperationLog {
         );
         let read = self.database.pool().run(async |client: &mut Client| {
             let transaction = crate::platform_db::read_only_within(client, limit_time).await?;
-            let rows = transaction
-                .query(&sql, &params)
-                .await
-                .map_err(DbError::from)?;
-            transaction.commit().await.map_err(DbError::from)?;
+            let rows = transaction.query(&sql, &params).await?;
+            transaction.commit().await?;
             Ok(rows)
         });
         // Postgres ends the statement first; this is the backstop.

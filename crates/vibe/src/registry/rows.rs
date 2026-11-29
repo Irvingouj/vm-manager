@@ -48,8 +48,7 @@ pub(super) async fn record_of<C: GenericClient>(
                 .query_opt(application_where!("a.id = $1"), &[&id])
                 .await
         }
-    }
-    .map_err(DbError::from)?;
+    }?;
     let Some(row) = row else { return Ok(None) };
     let id: i64 = column(&row, 0)?;
     let rows = client
@@ -63,8 +62,7 @@ pub(super) async fn record_of<C: GenericClient>(
             ),
             &[&id],
         )
-        .await
-        .map_err(DbError::from)?;
+        .await?;
     let mut contributors = Vec::new();
     let mut shared_with = Vec::new();
     for row in &rows {
@@ -129,8 +127,7 @@ pub(super) async fn person_of<C: GenericClient>(
             "SELECT id FROM users WHERE lower(email) = lower($1) ORDER BY id LIMIT 2",
             &[&email],
         )
-        .await
-        .map_err(DbError::from)?;
+        .await?;
     Ok(match rows.as_slice() {
         [] => Person::Nobody,
         [one] => Person::One(column(one, 0)?),
@@ -173,8 +170,7 @@ pub(super) async fn removed_from<C: GenericClient>(
             ),
             &[&id, &list, &kinds, &names],
         )
-        .await
-        .map_err(DbError::from)?;
+        .await?;
     rows.iter().map(|row| entry_of(row, 0)).collect()
 }
 
@@ -211,8 +207,7 @@ pub(super) async fn added_to<C: GenericClient>(
             ),
             &[&id, &list, &kinds, &names, &by],
         )
-        .await
-        .map_err(DbError::from)?;
+        .await?;
     rows.iter().map(|row| entry_of(row, 0)).collect()
 }
 

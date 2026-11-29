@@ -17,7 +17,7 @@ use serde_json::json;
 
 use super::template;
 use super::theirs::Theirs;
-use super::{Done, Ending, Output, file_problem, not_an_application_name};
+use super::{Done, Ending, Exit, Output, file_problem, not_an_application_name};
 use crate::registry::{NameProblem, check_name};
 
 /// `vibe new`.
@@ -94,7 +94,7 @@ fn prepare(dir: &Path, shown: &str) -> Result<(), Ending> {
     let shown = Theirs::from(shown);
     match fs::metadata(dir) {
         Ok(meta) if !meta.is_dir() => Err(Ending::new(
-            1,
+            Exit::Failed,
             "not-a-directory",
             format!(
                 "{shown} is there and is not a folder: give another with --directory; nothing was written"
@@ -106,7 +106,7 @@ fn prepare(dir: &Path, shown: &str) -> Result<(), Ending> {
             })?;
             if entries.next().is_some() {
                 Err(Ending::new(
-                    1,
+                    Exit::Failed,
                     "directory-not-empty",
                     format!(
                         "{shown} is not empty: give a missing or empty folder with --directory; nothing was written"

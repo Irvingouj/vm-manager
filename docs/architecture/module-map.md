@@ -92,6 +92,8 @@ The first three are three mechanisms on purpose (`task-pool.md`, "Looked at and 
 | Thing | Home |
 |---|---|
 | Lower-case hex | `hex` |
+| The tool's exit codes by name | `tool::Exit` |
+| The beginning `vibe request` and `vibe local reset` share | `tool::local::open_alone` |
 | Driving a hyper client connection beside its answer | `http_drive::until_answered` |
 | Postgres's identifier limit, 63 bytes | `platform_db::IDENTIFIER_BYTES` |
 | A Resource's kind read from its name | `resources::ResourceKind::of` |

@@ -319,23 +319,23 @@ impl OwnDatabases {
             .await?;
         let mut kept = Vec::with_capacity(rows.len());
         for row in &rows {
-            let running: i64 = row.try_get(12).map_err(DbError::from)?;
+            let running: i64 = row.try_get(12)?;
             if running > ANSWER_BYTES {
                 return Ok(None);
             }
             kept.push(Kept {
-                id: row.try_get(0).map_err(DbError::from)?,
-                at: row.try_get(1).map_err(DbError::from)?,
-                kind: row.try_get(2).map_err(DbError::from)?,
-                key: row.try_get(3).map_err(DbError::from)?,
-                changed: row.try_get(4).map_err(DbError::from)?,
-                user_id: row.try_get(5).map_err(DbError::from)?,
-                actor: row.try_get(6).map_err(DbError::from)?,
-                request: row.try_get(7).map_err(DbError::from)?,
-                migration: row.try_get(8).map_err(DbError::from)?,
-                structure: row.try_get(9).map_err(DbError::from)?,
-                old: row.try_get(10).map_err(DbError::from)?,
-                new: row.try_get(11).map_err(DbError::from)?,
+                id: row.try_get(0)?,
+                at: row.try_get(1)?,
+                kind: row.try_get(2)?,
+                key: row.try_get(3)?,
+                changed: row.try_get(4)?,
+                user_id: row.try_get(5)?,
+                actor: row.try_get(6)?,
+                request: row.try_get(7)?,
+                migration: row.try_get(8)?,
+                structure: row.try_get(9)?,
+                old: row.try_get(10)?,
+                new: row.try_get(11)?,
             });
         }
         Ok(Some(kept))
@@ -629,15 +629,11 @@ pub async fn recorded(
     for row in &rows {
         let get_text = |at: usize| -> Result<Value, DbError> {
             Ok(row
-                .try_get::<_, Option<String>>(at)
-                .map_err(DbError::from)?
+                .try_get::<_, Option<String>>(at)?
                 .map_or(Value::Null, Value::String))
         };
         let get_json = |at: usize| -> Result<Value, DbError> {
-            Ok(row
-                .try_get::<_, Option<Value>>(at)
-                .map_err(DbError::from)?
-                .unwrap_or(Value::Null))
+            Ok(row.try_get::<_, Option<Value>>(at)?.unwrap_or(Value::Null))
         };
         let mut change = Map::with_capacity(14);
         change.insert("id".into(), get_text(0)?);

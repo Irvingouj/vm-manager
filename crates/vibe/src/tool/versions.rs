@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 
 use super::credential_file::{Kept, Place};
 use super::theirs::Theirs;
-use super::{Done, Ending, Output, call, get_signed_in, not_success, read_kept, shaped};
+use super::{Done, Ending, Exit, Output, call, get_signed_in, not_success, read_kept, shaped};
 use crate::registry::check_name;
 
 /// `vibe versions`.
@@ -86,7 +86,7 @@ pub(super) fn signed_in_for(name: &str) -> Result<Kept, Ending> {
     let kept = read_kept(&place)?;
     if check_name(name).is_err() {
         return Err(Ending::new(
-            3,
+            Exit::Refused,
             "not-found",
             format!(
                 "{} is not the name of an Application: see yours with vibe applications",
@@ -204,7 +204,7 @@ pub(super) async fn go_back(args: &GoBackArgs) -> Result<Done, Ending> {
                 None => "it has no Version",
             };
             return Err(Ending::new(
-                3,
+                Exit::Refused,
                 "no-previous-version",
                 format!(
                     "{name} cannot go back: {why}, so there is nothing to go back to. Nothing was changed"
@@ -220,7 +220,7 @@ pub(super) async fn go_back(args: &GoBackArgs) -> Result<Done, Ending> {
             format!("the earlier Versions are 1 to {}", from - 1)
         };
         return Err(Ending::new(
-            3,
+            Exit::Refused,
             "no-such-version",
             format!(
                 "Version {to} is not an earlier Version of {name}: Version {from} serves, and {earlier} (vibe versions {name} lists them). Going back only goes to an earlier Version; to serve a later one again, deploy it again. Nothing was changed"

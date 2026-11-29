@@ -327,7 +327,7 @@ impl Oidc {
             .run(async |client: &mut Client| {
                 // The User's row, made or updated first, is locked to the
                 // end: two sign-ins of one User take turns.
-                let transaction = client.transaction().await.map_err(DbError::from)?;
+                let transaction = client.transaction().await?;
                 transaction
                     .execute(
                         "INSERT INTO users (id, name, email) VALUES ($1, $2, $3)
@@ -335,16 +335,14 @@ impl Oidc {
                              SET name = excluded.name, email = excluded.email, updated_at = now()",
                         &[&claims.sub, &claims.name, &claims.email],
                     )
-                    .await
-                    .map_err(DbError::from)?;
+                    .await?;
                 transaction
                     .execute(
                         "DELETE FROM tool_sign_ins
                          WHERE made_at <= now() - $1::bigint * interval '1 second'",
                         &[&AWAIT_SECONDS],
                     )
-                    .await
-                    .map_err(DbError::from)?;
+                    .await?;
                 transaction
                     .execute(
                         "INSERT INTO tool_sign_ins (digest, browser, challenge, port, machine,
@@ -363,8 +361,7 @@ impl Oidc {
                             &sealed,
                         ],
                     )
-                    .await
-                    .map_err(DbError::from)?;
+                    .await?;
                 transaction
                     .execute(
                         "DELETE FROM tool_sign_ins WHERE user_id = $1 AND id IN (
@@ -372,8 +369,7 @@ impl Oidc {
                              ORDER BY id DESC OFFSET $2)",
                         &[&claims.sub, &MAX_AWAITING],
                     )
-                    .await
-                    .map_err(DbError::from)?;
+                    .await?;
                 transaction.commit().await.map_err(DbError::from)
             })
             .await;
@@ -568,15 +564,14 @@ impl Oidc {
             .database
             .pool()
             .run(async |client: &mut Client| {
-                let transaction = client.transaction().await.map_err(DbError::from)?;
+                let transaction = client.transaction().await?;
                 let row = transaction
                     .query_opt(
                         "SELECT wrong_codes FROM tool_sign_ins
                          WHERE id = $1 AND NOT confirmed FOR UPDATE",
                         &[&id],
                     )
-                    .await
-                    .map_err(DbError::from)?;
+                    .await?;
                 let Some(row) = row else {
                     return Ok(None);
                 };
@@ -587,18 +582,16 @@ impl Oidc {
                 if wrong >= MAX_WRONG_CODES {
                     transaction
                         .execute("DELETE FROM tool_sign_ins WHERE id = $1", &[&id])
-                        .await
-                        .map_err(DbError::from)?;
+                        .await?;
                 } else {
                     transaction
                         .execute(
                             "UPDATE tool_sign_ins SET wrong_codes = $2 WHERE id = $1",
                             &[&id, &wrong],
                         )
-                        .await
-                        .map_err(DbError::from)?;
+                        .await?;
                 }
-                transaction.commit().await.map_err(DbError::from)?;
+                transaction.commit().await?;
                 Ok(Some(wrong))
             })
             .await?;

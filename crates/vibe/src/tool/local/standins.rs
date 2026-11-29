@@ -37,7 +37,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio_postgres::Client;
 
-use super::super::{Ending, resource_folder, resources_folder};
+use super::super::{Ending, Exit, resource_folder, resources_folder};
 use super::PgFailed;
 use super::postgres::{CONNECT_WAIT, HOST, Secret};
 use crate::platform_db::{Cause, Connection, DatabaseAddress, quote_identifier, quote_literal};
@@ -416,7 +416,7 @@ impl Stop {
         match self {
             Self::Pg(failed) => failed.ending(command),
             Self::NoRandomness(why) => Ending::new(
-                1,
+                Exit::Failed,
                 "failed",
                 format!("the stand-in of {resource} cannot be made: {why}. Run {command} again"),
             ),
@@ -801,7 +801,7 @@ pub(super) async fn register_storages(
             Ok(prepared) => prepared,
             Err(refused) => {
                 return Err(Ending::new(
-                    1,
+                    Exit::Failed,
                     "local-storage",
                     format!(
                         "the local Storage of {} (.vibe/local/storage/{}/) cannot be used ({}): {}. Remove that folder if it is in the way, then run {command} again",
@@ -866,7 +866,7 @@ impl Drop for StopWhenDropped {
 /// may still finish.
 fn state_stopped(command: &str) -> Ending {
     Ending::new(
-        1,
+        Exit::Failed,
         "local-state",
         format!(
             "The project's local Storage (.vibe/local/storage/) did not answer within {} s, so the work was stopped: it stops before its next step, and a step already under way (a folder being made, emptied or removed) may still finish. Look at its disk (a network mount gone?), then run {command} again and check that nothing is left half-done",
@@ -928,7 +928,7 @@ fn plan(
     }
     let failed = |what: &str, error: std::io::Error| {
         Ending::new(
-            1,
+            Exit::Failed,
             "local-state",
             format!(
                 "The project's local Storage (.vibe/local/storage/) cannot be used: {what} ({error}). Removing the folder .vibe/local/ starts the local databases and the local Storage over (their test rows and files are lost); then run {command} again"
@@ -1020,7 +1020,7 @@ fn empty(
     let shown = super::shown_path(project, folder);
     let failed = |error: std::io::Error| {
         Ending::new(
-            1,
+            Exit::Failed,
             "local-state",
             format!(
                 "{shown} cannot be emptied ({error}): give it back to yourself on the host, or remove it, then run {command} again"

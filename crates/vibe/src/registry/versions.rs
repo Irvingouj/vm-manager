@@ -157,7 +157,7 @@ impl Registry {
             .database
             .pool()
             .run(async |client: &mut Client| {
-                let transaction = client.transaction().await.map_err(DbError::from)?;
+                let transaction = client.transaction().await?;
                 let found = transaction
                     .query_one(
                         "SELECT (SELECT v.migrations FROM versions v WHERE v.application_id = a.id
@@ -166,8 +166,7 @@ impl Registry {
                          FOR UPDATE",
                         &[&id],
                     )
-                    .await
-                    .map_err(DbError::from)?;
+                    .await?;
                 let previous = recorded_of(column::<Option<Value>>(&found, 0)?.as_ref());
                 if !continues(&previous, &list) {
                     return Ok(None);
@@ -207,10 +206,9 @@ impl Registry {
                             &structures,
                         ],
                     )
-                    .await
-                    .map_err(DbError::from)?;
+                    .await?;
                 let generation: i64 = column(&row, 8)?;
-                transaction.commit().await.map_err(DbError::from)?;
+                transaction.commit().await?;
                 Ok(Some((
                     generation,
                     VersionRecord {
@@ -269,7 +267,7 @@ impl Registry {
             .database
             .pool()
             .run(async |client: &mut Client| {
-                let transaction = client.transaction().await.map_err(DbError::from)?;
+                let transaction = client.transaction().await?;
                 let row = transaction
                     .query_opt(
                         "WITH switched AS (
@@ -288,12 +286,11 @@ impl Registry {
                         JOIN versions v ON v.application_id = s.id AND v.number = $3",
                         &[&name, &from_stored, &to_stored],
                     )
-                    .await
-                    .map_err(DbError::from)?;
+                    .await?;
                 // What the switch answered is read before the commit: a
                 // failure to read it is then a switch not made.
                 let Some(row) = row else {
-                    transaction.commit().await.map_err(DbError::from)?;
+                    transaction.commit().await?;
                     return Ok(None);
                 };
                 let to_list = recorded_of(column::<Option<Value>>(&row, 3)?.as_ref());
@@ -310,7 +307,7 @@ impl Registry {
                     declared: Arc::new(declared_of(&column::<Value>(&row, 2)?)),
                 };
                 let generation: i64 = column(&row, 0)?;
-                transaction.commit().await.map_err(DbError::from)?;
+                transaction.commit().await?;
                 Ok(Some((serving, generation, migrations_not_undone)))
             })
             .await;

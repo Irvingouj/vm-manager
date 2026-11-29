@@ -84,3 +84,12 @@ A read-only audit of the SDK, the fixtures, the scripts, the site and the docume
 - **Held** by `blackbox/tests/structure_facts.rs` (files only): the SDK's check reserves the names `origin.rs` reserves (seen red with one name taken out of `sdk/tooling/manifest.js`); each fixture project's `tsconfig.json` is the template's; a tool pinned exactly in the npm workspace is one version everywhere; the image's name is one in the workflow, `release-check.sh` and the harness.
 - **Corrected**: `blackbox/CONTRACT.md` and ADR 0019 named files that are folders now; `deploy/README.md` said a request body is at most 16 MiB, which is the API's bound, not an Application's (5 GiB and 64 KiB, `ingress::MAX_REQUEST_BODY_BYTES`).
 - **Run**: `structure_facts` (4), by `scripts/test-capped.sh`.
+
+## Round 9: the tool's exit codes have names; `?` converts already
+
+Written by a delegated model from a brief; checked by the driving session with a script (each changed file against its old text with the two substitutions undone: 25 of 46 files identical, the others differing first in an import, braces rustfmt added, or the intended change).
+
+- **`tool::Exit`**: the four exit codes of the contract (`Failed` 1, `Usage` 2, `Refused` 3, `NotSignedIn` 4) are an enum; about 108 bare digits are its variants, and a unit test pins the numbers. **Left until #100 lands**: `tool/project_tools.rs` (not ours to edit now) passes a bare `1` at five sites, so `Ending::new` takes `impl Into<Exit>` and a `From<u8>` marked transitional stands; both go when that file says `Exit::Failed`.
+- **283 `.map_err(DbError::from)?` are `?`**: `DbError` is the one type with `From<tokio_postgres::Error>`, so the conversion is the same. The 72 left are values returned or passed on.
+- **`open_alone`**: the nine lines `vibe request` and `vibe local reset` began with. `vibe dev`'s beginning waits for the lock and is left.
+- **Run**: fmt, clippy, unit tests (147 passed, `~/vm-work/v/e9-unit.log`), `structure_modules` (3) and 25 black-box files, all `ok`: `~/vm-work/v/summary-e9.txt`.

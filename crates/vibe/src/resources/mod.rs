@@ -368,24 +368,21 @@ impl Resources {
         let (locked, resources, grants) = database
             .pool()
             .run(async |client: &mut Client| {
-                let transaction = client.transaction().await.map_err(DbError::from)?;
+                let transaction = client.transaction().await?;
                 // Row locks only: nothing of this transaction must last, so
                 // its commit need not wait to be flushed or replicated.
                 transaction
                     .batch_execute("SET LOCAL synchronous_commit = off")
-                    .await
-                    .map_err(DbError::from)?;
+                    .await?;
                 let locked = transaction
                     .query("SELECT id FROM resources FOR SHARE SKIP LOCKED", &[])
-                    .await
-                    .map_err(DbError::from)?;
+                    .await?;
                 let resources = transaction
                     .query(
                         &format!("SELECT {RESOURCE_COLUMNS} FROM resources r ORDER BY r.name"),
                         &[],
                     )
-                    .await
-                    .map_err(DbError::from)?;
+                    .await?;
                 let grants = transaction
                     .query(
                         &format!(
@@ -396,9 +393,8 @@ impl Resources {
                         ),
                         &[],
                     )
-                    .await
-                    .map_err(DbError::from)?;
-                transaction.commit().await.map_err(DbError::from)?;
+                    .await?;
+                transaction.commit().await?;
                 Ok((locked, resources, grants))
             })
             .await?;
