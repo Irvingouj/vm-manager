@@ -1440,3 +1440,216 @@ fn a_body_put_by_its_stream_and_named_again_by_its_number_by_hand_writes_nothing
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
+
+// ---- What a refused put does to the body it was given -----------------------
+//
+// Pins what the program does today, which the split of the runner must keep:
+// a body the host feeds (the request's, a stored file's) is as it was after
+// a refused put, and the code reads what was left of it; a stream the code
+// made is empty or locked, by the refusal; giving a stream to a second put
+// after the refusal throws or is `malformed`, and nothing is written. Worst
+// case: a file of 100 KiB, 24 requests of one or two puts.
+
+const HEAD_OF_ALL: &str = "000102030405060708090a0b0c0d0e0f";
+const HEAD_AFTER_FIRST_CHUNK: &str = "191a1b1c1d1e1f202122232425262728";
+
+/// What the code reads afterwards from the stream a refused call was given
+/// (main's behaviour): (bytes, first 16 as hex, words in the error, locked).
+/// A body the host feeds is as it was; a stream the code made is locked when
+/// the refusal came from `locks` (the Resource, the host), else empty.
+fn expected_after(
+    source: &str,
+    state: &str,
+    locks: bool,
+) -> (usize, &'static str, Option<&'static str>, bool) {
+    match (source, state) {
+        ("request", "unread") => (5000, HEAD_OF_ALL, None, false),
+        ("request", _) => (0, "", None, false),
+        ("file", "unread") => (102_400, HEAD_OF_ALL, None, false),
+        ("file", _) => (36_864, HEAD_AFTER_FIRST_CHUNK, None, false),
+        (_, _) if locks => (0, "", Some("ReadableStream is locked to a reader"), true),
+        _ => (0, "", None, false),
+    }
+}
+
+/// Pushes a problem naming the case unless the two are equal.
+fn expect_eq(case: &str, what: &str, expected: &Value, got: &Value, problems: &mut Vec<String>) {
+    if expected != got {
+        problems.push(format!("{case}: {what}: expected {expected}, got {got}"));
+    }
+}
+
+/// Pushes a problem unless the text of `got` holds `words`.
+fn expect_words(case: &str, what: &str, words: &str, got: &Value, problems: &mut Vec<String>) {
+    if !got.as_str().is_some_and(|text| text.contains(words)) {
+        problems.push(format!(
+            "{case}: {what}: expected words {words:?}, got {got}"
+        ));
+    }
+}
+
+/// Checks what the code read after the refusal.
+fn check_after(
+    case: &str,
+    report: &Value,
+    expected: (usize, &str, Option<&str>, bool),
+    problems: &mut Vec<String>,
+) {
+    let after = &report["afterwards"];
+    expect_eq(
+        case,
+        "bytes read",
+        &json!(expected.0),
+        &after["bytes"],
+        problems,
+    );
+    expect_eq(
+        case,
+        "first 16 bytes",
+        &json!(expected.1),
+        &after["firstBytes"],
+        problems,
+    );
+    match expected.2 {
+        None => expect_eq(case, "error", &Value::Null, &after["error"], problems),
+        Some(words) => expect_words(case, "error", words, &after["error"], problems),
+    }
+    expect_eq(
+        case,
+        "locked",
+        &json!(expected.3),
+        &after["locked"],
+        problems,
+    );
+    expect_eq(
+        case,
+        "locked before",
+        &json!(expected.3),
+        &after["lockedBefore"],
+        problems,
+    );
+}
+
+fn pattern_of(len: usize) -> Vec<u8> {
+    (0..len).map(|i| u8::try_from(i % 251).unwrap()).collect()
+}
+
+#[test]
+fn a_refused_put_leaves_the_body_it_was_given_as_it_was() {
+    let s = Storage::ready_streams();
+    blackbox::storage::place(&s.dir(MARKETING).join("a"), &pattern_of(SMALL));
+    let request_bytes = pattern_of(REQUEST_BYTES);
+    let mut problems = Vec::new();
+    for source in ["request", "file", "own"] {
+        for state in ["unread", "begun"] {
+            for refuse in ["key", "resource"] {
+                for then in ["read", "put"] {
+                    let case = format!("put {source}/{state}/refused {refuse}/then {then}");
+                    let second = format!("second-{source}-{state}-{refuse}");
+                    let spec = json!({
+                        "source": source, "state": state, "refuse": refuse, "then": then,
+                        "resource": MARKETING, "second": second,
+                    });
+                    let response =
+                        s.vm.request(STREAM_PUT, &query_path("/refused-then", &spec))
+                            .as_user(&wanda())
+                            .method("POST")
+                            .body(&request_bytes)
+                            .timeout(Duration::from_secs(45))
+                            .send();
+                    if response.status != 200 {
+                        problems.push(format!(
+                            "{case}: expected the request answered 200, got {}",
+                            response.describe()
+                        ));
+                        continue;
+                    }
+                    let report = response.json();
+                    let refused = &report["refusedAnswer"];
+                    if refuse == "key" {
+                        expect_eq(
+                            &case,
+                            "refusal kind",
+                            &json!("malformed"),
+                            &refused["error"]["kind"],
+                            &mut problems,
+                        );
+                        expect_words(
+                            &case,
+                            "refusal",
+                            "`key` must be",
+                            &refused["error"]["message"],
+                            &mut problems,
+                        );
+                    } else {
+                        expect_eq(
+                            &case,
+                            "refusal reason",
+                            &json!("not-declared"),
+                            &refused["refused"]["refusal"]["reason"],
+                            &mut problems,
+                        );
+                    }
+                    let locks = refuse == "resource";
+                    if then == "read" {
+                        check_after(
+                            &case,
+                            &report,
+                            expected_after(source, state, locks),
+                            &mut problems,
+                        );
+                        continue;
+                    }
+                    let answer = &report["second"];
+                    if source == "own" {
+                        let words = if locks {
+                            "is a ReadableStream that is locked"
+                        } else {
+                            "is a ReadableStream that has already been read"
+                        };
+                        expect_eq(
+                            &case,
+                            "second put's kind",
+                            &json!("malformed"),
+                            &answer["error"]["kind"],
+                            &mut problems,
+                        );
+                        expect_words(
+                            &case,
+                            "second put",
+                            words,
+                            &answer["error"]["message"],
+                            &mut problems,
+                        );
+                        expect_eq(
+                            &case,
+                            "locked after",
+                            &json!(locks),
+                            &report["lockedAfter"],
+                            &mut problems,
+                        );
+                    } else {
+                        expect_eq(
+                            &case,
+                            "second put",
+                            &json!({ "threw": "Cannot redefine property: cancel" }),
+                            answer,
+                            &mut problems,
+                        );
+                        expect_eq(
+                            &case,
+                            "locked after",
+                            &json!(false),
+                            &report["lockedAfter"],
+                            &mut problems,
+                        );
+                    }
+                    if s.dir(MARKETING).join(&second).exists() {
+                        problems.push(format!("{case}: expected nothing written at {second:?}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}

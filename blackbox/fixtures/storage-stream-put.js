@@ -67,6 +67,11 @@
 //       the body put to `keyA` by the stream itself (after `read` "end", it
 //       was read to its end first), then named by its number, by hand, to
 //       `keyB`; `keyC` gets `{ $native: 9999 }`: { first, second, nothing }
+//   /refused-then?spec={ source, state, refuse, then, resource, second }
+//       a stream given the ordinary way to a put that is refused for a
+//       reason of its own, then read to its end by the code or given to a
+//       valid put: { refusedAnswer, afterwards } or { refusedAnswer,
+//       lockedAfter, second }
 //   /hand-markers { resource, count }
 //       `b` is got and held unread; then for each n from 0 to `count`,
 //       put `hand-native-<n>` with the body `{ $native: n }` and
@@ -182,6 +187,24 @@ const smallStream = () =>
 // body or the request's own, and the number the host gave it.
 async function streamFor(source, resource, request) {
   if (source === "request") return { body: request.body };
+  if (source === "own") {
+    // 5 chunks of 1,000 bytes of the pattern `index % 251`.
+    let sent = 0;
+    return {
+      body: new ReadableStream({
+        pull(controller) {
+          if (sent >= 5) {
+            controller.close();
+            return;
+          }
+          const chunk = new Uint8Array(1000);
+          for (let i = 0; i < 1000; i++) chunk[i] = (sent * 1000 + i) % 251;
+          sent += 1;
+          controller.enqueue(chunk);
+        },
+      }),
+    };
+  }
   const got = await call("storage.get", { resource, key: "a" });
   if (!got || !got.ok) return { error: got };
   return { body: got.ok.body };
@@ -200,6 +223,36 @@ async function readToEnd(body) {
     const { done } = await reader.read();
     if (done) break;
   }
+  reader.releaseLock();
+}
+
+
+// Reads a stream to its end by a reader, catching what is thrown: what the
+// code sees of a stream after a call that was refused.
+async function afterwards(stream) {
+  const out = { lockedBefore: stream.locked, bytes: 0, firstBytes: "", error: null };
+  try {
+    const reader = stream.getReader();
+    const head = [];
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      for (let i = 0; i < value.length; i++) if (head.length < 16) head.push(value[i]);
+      out.bytes += value.length;
+    }
+    reader.releaseLock();
+    out.firstBytes = head.map((b) => b.toString(16).padStart(2, "0")).join("");
+  } catch (e) {
+    out.error = message(e);
+  }
+  out.locked = stream.locked;
+  return out;
+}
+
+// One chunk read through a reader, the lock let go.
+async function beginOnce(stream) {
+  const reader = stream.getReader();
+  await reader.read();
   reader.releaseLock();
 }
 
@@ -257,6 +310,28 @@ globalThis.default = {
         body: { $native: 9999 },
       });
       return json({ first, second, nothing });
+    }
+    if (url.pathname === "/refused-then") {
+      // { source, state, refuse, then, resource }: the stream (`source`
+      // "request", "file" or "own"; `state` "unread" or "begun") given the
+      // ordinary way to a put that is refused for another reason (`refuse`
+      // "key": a key that is not a string; "resource": a Resource there is
+      // not), then `then` "read": the code reads it to its end, or "put":
+      // the code gives it to a valid put at `second`.
+      const spec = JSON.parse(url.searchParams.get("spec") || "{}");
+      const made = await streamFor(spec.source, spec.resource, request);
+      if (made.error) return json({ error: "no file a", got: made.error }, 500);
+      const body = made.body;
+      if (spec.state === "begun") await beginOnce(body);
+      const args =
+        spec.refuse === "key"
+          ? { resource: spec.resource, key: 5, body }
+          : { resource: "no-such-resource", key: "refused.bin", body };
+      const refusedAnswer = await call("storage.put", args);
+      if (spec.then === "read") return json({ refusedAnswer, afterwards: await afterwards(body) });
+      const lockedAfter = body.locked;
+      const second = await call("storage.put", { resource: spec.resource, key: spec.second, body });
+      return json({ refusedAnswer, lockedAfter, second });
     }
     const b = await request.json().catch(() => ({}));
     switch (url.pathname) {

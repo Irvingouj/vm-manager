@@ -43,6 +43,9 @@
 //       a body marker of two keys written by hand, and a body named again by
 //       its number (see storage_stream_put.js's routes of the same names);
 //       `source` "file" (the stored file `a`) or "request" (its own body)
+//   POST /refused-then?spec={ source, state, refuse, then, resource, url, bad }
+//       a stream given the ordinary way to a call refused for a reason of
+//       its own, then read by the code or given to a valid call
 //   POST /order { url, resource, kind, marker }
 //       one `PUT <url>/x` whose body is a string, a stored file's body
 //       drained or cancelled first, or `marker` written by hand: { answer }
@@ -290,6 +293,24 @@ function rawFetch(args) {
 // request's own.
 async function streamFor(source, resource, request) {
   if (source === "request") return { body: request.body };
+  if (source === "own") {
+    // 5 chunks of 1,000 bytes of the pattern `index % 251`.
+    let sent = 0;
+    return {
+      body: new ReadableStream({
+        pull(controller) {
+          if (sent >= 5) {
+            controller.close();
+            return;
+          }
+          const chunk = new Uint8Array(1000);
+          for (let i = 0; i < 1000; i++) chunk[i] = (sent * 1000 + i) % 251;
+          sent += 1;
+          controller.enqueue(chunk);
+        },
+      }),
+    };
+  }
   const got = await env.VM.invoke("storage.get", { resource, key: "a" });
   if (!got || !got.ok) return { error: got };
   return { body: got.ok.body };
@@ -301,6 +322,36 @@ async function readToEnd(body) {
     const { done } = await reader.read();
     if (done) break;
   }
+  reader.releaseLock();
+}
+
+
+// Reads a stream to its end by a reader, catching what is thrown: what the
+// code sees of a stream after a call that was refused.
+async function afterwards(stream) {
+  const out = { lockedBefore: stream.locked, bytes: 0, firstBytes: "", error: null };
+  try {
+    const reader = stream.getReader();
+    const head = [];
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      for (let i = 0; i < value.length; i++) if (head.length < 16) head.push(value[i]);
+      out.bytes += value.length;
+    }
+    reader.releaseLock();
+    out.firstBytes = head.map((b) => b.toString(16).padStart(2, "0")).join("");
+  } catch (e) {
+    out.error = message(e);
+  }
+  out.locked = stream.locked;
+  return out;
+}
+
+// One chunk read through a reader, the lock let go.
+async function beginOnce(stream) {
+  const reader = stream.getReader();
+  await reader.read();
   reader.releaseLock();
 }
 
@@ -442,6 +493,36 @@ globalThis.default = {
           url: spec.url + "/nothing", method: "PUT", headers: [], body: { $native: 9999 },
         });
         return json({ first, second, nothing });
+      }
+      case "/refused-then": {
+        // { source, state, refuse, then, resource, url }: the stream given
+        // the ordinary way to a `fetch` that is refused for another reason
+        // (`refuse` "host": `spec.bad`, a host not on the list; "url": an
+        // address that is none), then read to its end by the code, or given
+        // to a valid call to `<url>/second`.
+        const spec = JSON.parse(q("spec") || "{}");
+        const made = await streamFor(spec.source, spec.resource, request);
+        if (made.error) return json({ error: "no file a", got: made.error }, 500);
+        const body = made.body;
+        if (spec.state === "begun") await beginOnce(body);
+        const target = spec.refuse === "host" ? spec.bad + "/x" : "https://[not an address/x";
+        let refusedAnswer;
+        try {
+          const answer = await fetch(target, { method: "POST", body });
+          refusedAnswer = { status: answer.status, text: await answer.text() };
+        } catch (e) {
+          refusedAnswer = { rejected: rejection(e) };
+        }
+        if (spec.then === "read") return json({ refusedAnswer, afterwards: await afterwards(body) });
+        const lockedAfter = body.locked;
+        let second;
+        try {
+          const answer = await fetch(spec.url + "/second", { method: "POST", body });
+          second = { status: answer.status, text: await answer.text() };
+        } catch (e) {
+          second = { rejected: rejection(e) };
+        }
+        return json({ refusedAnswer, lockedAfter, second });
       }
       case "/order": {
         // { url, resource, kind, marker }: one `PUT <url>/x`, its body

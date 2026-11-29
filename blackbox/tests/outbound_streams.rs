@@ -781,3 +781,197 @@ fn a_body_sent_by_its_stream_and_named_again_by_its_number_by_hand_is_not_sent_a
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
+
+// ---- What a refused call does to the body it was given ----------------------
+//
+// Pins what the program does today, which the split of the runner must keep
+// (see the same section of storage_stream_put.rs). Worst case: a file of
+// 100 KiB, 24 requests of one or two calls.
+
+const HEAD_OF_ALL: &str = "000102030405060708090a0b0c0d0e0f";
+const HEAD_AFTER_FIRST_CHUNK: &str = "191a1b1c1d1e1f202122232425262728";
+
+/// What the code reads afterwards from the stream a refused call was given
+/// (main's behaviour): (bytes, first 16 as hex, words in the error, locked).
+/// A body the host feeds is as it was; a stream the code made is locked when
+/// the refusal came from `locks` (the Resource, the host), else empty.
+fn expected_after(
+    source: &str,
+    state: &str,
+    locks: bool,
+) -> (usize, &'static str, Option<&'static str>, bool) {
+    match (source, state) {
+        ("request", "unread") => (5000, HEAD_OF_ALL, None, false),
+        ("request", _) => (0, "", None, false),
+        ("file", "unread") => (102_400, HEAD_OF_ALL, None, false),
+        ("file", _) => (36_864, HEAD_AFTER_FIRST_CHUNK, None, false),
+        (_, _) if locks => (0, "", Some("ReadableStream is locked to a reader"), true),
+        _ => (0, "", None, false),
+    }
+}
+
+/// Pushes a problem naming the case unless the two are equal.
+fn expect_eq(case: &str, what: &str, expected: &Value, got: &Value, problems: &mut Vec<String>) {
+    if expected != got {
+        problems.push(format!("{case}: {what}: expected {expected}, got {got}"));
+    }
+}
+
+/// Pushes a problem unless the text of `got` holds `words`.
+fn expect_words(case: &str, what: &str, words: &str, got: &Value, problems: &mut Vec<String>) {
+    if !got.as_str().is_some_and(|text| text.contains(words)) {
+        problems.push(format!(
+            "{case}: {what}: expected words {words:?}, got {got}"
+        ));
+    }
+}
+
+/// Checks what the code read after the refusal.
+fn check_after(
+    case: &str,
+    report: &Value,
+    expected: (usize, &str, Option<&str>, bool),
+    problems: &mut Vec<String>,
+) {
+    let after = &report["afterwards"];
+    expect_eq(
+        case,
+        "bytes read",
+        &json!(expected.0),
+        &after["bytes"],
+        problems,
+    );
+    expect_eq(
+        case,
+        "first 16 bytes",
+        &json!(expected.1),
+        &after["firstBytes"],
+        problems,
+    );
+    match expected.2 {
+        None => expect_eq(case, "error", &Value::Null, &after["error"], problems),
+        Some(words) => expect_words(case, "error", words, &after["error"], problems),
+    }
+    expect_eq(
+        case,
+        "locked",
+        &json!(expected.3),
+        &after["locked"],
+        problems,
+    );
+    expect_eq(
+        case,
+        "locked before",
+        &json!(expected.3),
+        &after["lockedBefore"],
+        problems,
+    );
+}
+
+fn pattern_of(len: usize) -> Vec<u8> {
+    (0..len).map(|i| u8::try_from(i % 251).unwrap()).collect()
+}
+
+#[test]
+fn a_refused_call_leaves_the_body_it_was_given_as_it_was() {
+    let w = with_storage();
+    let file = pattern_of(100 * 1024);
+    std::fs::write(w.s.dir(MARKETING).join("a"), &file).unwrap();
+    w.origin.always(Reply::ok(b"received"));
+    let unlisted = Origin::start(w._setup.cert().wire());
+    unlisted.always(Reply::ok(b"unlisted"));
+    let request_bytes = pattern_of(REQUEST_BYTES);
+    let mut problems = Vec::new();
+    for source in ["request", "file", "own"] {
+        for state in ["unread", "begun"] {
+            for refuse in ["host", "url"] {
+                for then in ["read", "put"] {
+                    let case = format!("call {source}/{state}/refused {refuse}/then {then}");
+                    let before = w.origin.requests().len();
+                    let spec = json!({
+                        "source": source, "state": state, "refuse": refuse, "then": then,
+                        "resource": MARKETING, "url": w.origin.url(""), "bad": unlisted.url(""),
+                    });
+                    let response =
+                        w.s.vm
+                            .request(APP, &spec_path("/refused-then", &spec))
+                            .as_user(&wanda())
+                            .method("POST")
+                            .body(&request_bytes)
+                            .timeout(Duration::from_secs(45))
+                            .send();
+                    if response.status != 200 {
+                        problems.push(format!(
+                            "{case}: expected the request answered 200, got {}",
+                            response.describe()
+                        ));
+                        continue;
+                    }
+                    let report = response.json();
+                    let reason = if refuse == "host" {
+                        "host-not-listed"
+                    } else {
+                        "not-https"
+                    };
+                    expect_eq(
+                        &case,
+                        "refusal reason",
+                        &json!(reason),
+                        &report["refusedAnswer"]["rejected"]["refused"]["refusal"]["reason"],
+                        &mut problems,
+                    );
+                    let locks = refuse == "host";
+                    if then == "read" {
+                        check_after(
+                            &case,
+                            &report,
+                            expected_after(source, state, locks),
+                            &mut problems,
+                        );
+                    } else {
+                        let message = &report["second"]["rejected"]["message"];
+                        if source == "own" {
+                            expect_words(
+                                &case,
+                                "second call",
+                                "the body is a stream that was read or is locked",
+                                message,
+                                &mut problems,
+                            );
+                            expect_eq(
+                                &case,
+                                "locked after",
+                                &json!(locks),
+                                &report["lockedAfter"],
+                                &mut problems,
+                            );
+                        } else {
+                            expect_eq(
+                                &case,
+                                "second call's message",
+                                &json!("Cannot redefine property: cancel"),
+                                message,
+                                &mut problems,
+                            );
+                            expect_eq(
+                                &case,
+                                "locked after",
+                                &json!(false),
+                                &report["lockedAfter"],
+                                &mut problems,
+                            );
+                        }
+                    }
+                    let received = w.origin.requests().len() - before;
+                    if received != 0 || !unlisted.requests().is_empty() {
+                        problems.push(format!(
+                            "{case}: expected nothing to reach either host, the listed host saw {received} and the unlisted {}",
+                            unlisted.requests().len()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
