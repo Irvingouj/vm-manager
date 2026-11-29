@@ -129,6 +129,23 @@ Read by an audit on 2026-11-29 [A]; each is checked, and proved the same on ever
 
 Kept as the program's own, because the crate answers differently where an outsider would see it (ADR 0027 names each): strict percent-decoding and the reading of a query, the reading of an RFC 3339 time, the quoting of an SQL literal, HTML escaping, cookies. Kept because nothing of the kind is in the build and the program's own is small and pinned by tests: the JWT and OIDC checks on `ring`, the sealing of secrets, the pools, the migrations.
 
+## A second scan (2026-11-29, after round 16)
+
+A fresh read-only audit of what the rounds had not looked at one by one: configuration, retries and timeouts, who a caller is and what they may do, the pages, data access, the SDK, shallow modules, names, scripts and dependencies, dead code. [A] until checked.
+
+| # | Task | State |
+|---|---|---|
+| S1 | SHA-256 of a text as hex written seven times in the program (`hex::encode(&Sha256::digest(..))`) [A] | begun |
+| S2 | Constants written twice: `HTTPS_PORT` (three and a literal), the tool credential's lengths and a copy of `looks_random`, `MAX_MACHINE`, `MAX_ENTRY_BYTES`, a host's 253 bytes, Postgres's type numbers in `structure` and `executor` [A] | begun |
+| S3 | "Within this time, else this problem" written at each site: eight in `tool/local/rows.rs`, eleven in `own_db/` [A] | begun |
+| S4 | The administrators' pages: the pager twice, the "not a place" page twice; a pill's HTML five times with no helper in `theme` [A] | begun |
+| S5 | `User` has no methods: its Groups' names collected three times, "is in this Group" written three ways; `api/applications.rs` repeats `may_read` inline [A] | begun |
+| S6 | `oidc/sessions.rs` deletes a tool credential's row with its own copy of `ToolCredentials::end`'s statement; the tool's "XDG folder, else under HOME" twice; `PrivateRanges::as_given` has no caller; `build.rs` answers `Result<_, String>` and no test reads it; the SDK's `hasOwn` twice [A] | begun |
+| S7 | `module-map.md`, "Who owns which state", omits the own databases' memory and Logs' count of what was dropped [A] | begun |
+| S8 | The harness: lower-case hex written fourteen times; two identical retry loops in `sql.rs`; a stand-in server's accept loop five times; `entry_of`, `entries_of`, `header` in several files [A] | open, after S1 to S7 |
+| S9 | The structure tests each find the repository's root and walk its files by themselves (seven files) [A] | open, after S1 to S7 |
+| S10 | Test-file helpers that are the same lines (`ada_administrator` six times, `lost` four, `reset`, `whole`, and smaller) [A] | open, with S8 where a home exists; `locked` (eight times) belongs beside `memory_cap` and waits for #100 |
+
 ## Waiting for a decision (not begun)
 
 - The names `vm` / `vibe` (`@vm/sdk`, `x-vm-` headers, the schema `vm`, the repository `vm-manager`): which are settled and which are drift. A rename is a breaking migration. Filed for the product owner as issue #102.
@@ -143,6 +160,8 @@ Kept as the program's own, because the crate answers differently where an outsid
 - Three HTTP clients (the tool's, the download's, the OIDC connection's): one shared client changes timeouts and wording.
 - Storage's directory walks paths with its own checks: `cap-std` is the known answer and changes which system calls are made.
 - The SDK reads a Postgres array by hand beside npm's `postgres-array`: a new dependency of every Application.
+- The website's palette (`site/assets/style.css`) and the pages' (`theme.rs`) are one identity under two sets of names, and some values have drifted (the second and third ink): making them one changes how one of the two looks.
+- `shares.rs` means a slice of a quota, where CONTEXT.md's "shared with" means who may use an Application; renaming changes the `share-full` log record.
 - Atomic file writes in four variants (`tool/mod.rs::write_whole`, `credential_file.rs`, `local/control.rs`, `local/postgres.rs`) that differ in mode, symlink refusal and folder sync.
 
 ## Looked at and left as they are
