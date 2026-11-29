@@ -740,7 +740,7 @@ impl PlatformGateway {
         let reserved =
             in_flight
                 .transactions
-                .reserve(work.resource_name(), begin.actor, begin.access);
+                .reserve(work.target.name(), begin.actor, begin.access);
         let made = match reserved {
             transaction::Reserved::Made(made) => made,
             // The request ended meanwhile.
@@ -1557,6 +1557,24 @@ enum On {
     },
 }
 
+impl On {
+    /// The Resource's name; `None` on the own database.
+    fn name(&self) -> Option<&str> {
+        match self {
+            On::Own => None,
+            On::Resource { name, .. } => Some(name),
+        }
+    }
+
+    /// The actor a statement's label names: only on the own database.
+    fn label_actor(&self, actor: authz::Actor) -> Option<&'static str> {
+        match self {
+            On::Own => Some(actor_name(actor)),
+            On::Resource { .. } => None,
+        }
+    }
+}
+
 fn actor_name(actor: authz::Actor) -> &'static str {
     match actor {
         authz::Actor::User => "user",
@@ -1592,21 +1610,13 @@ struct Work {
 }
 
 impl Work {
-    /// The Resource's name; `None` on the own database.
-    fn resource_name(&self) -> Option<&str> {
-        match &self.target {
-            On::Own => None,
-            On::Resource { name, .. } => Some(name),
-        }
-    }
-
     fn entry(&self) -> Entry<'_> {
         Entry {
             request: self.active.then_some(&*self.in_flight.request),
             user: self.active.then_some(self.in_flight.user.id.as_str()),
             application: &self.in_flight.application,
             version: self.in_flight.version,
-            resource: self.resource_name(),
+            resource: self.target.name(),
             actor: actor_name(self.actor),
             operation: self.kind.name(),
             statement: Some(&self.statement),
@@ -1690,17 +1700,14 @@ impl Work {
             Ok(id) => id,
             Err(error) => {
                 self.unlogged(&error);
-                return Refusal::log_unavailable(self.resource_name()).to_wire();
+                return Refusal::log_unavailable(self.target.name()).to_wire();
             }
         };
         let label = Label {
             user: &self.in_flight.user.id,
             application: &self.in_flight.application,
             request: &self.in_flight.request,
-            actor: match self.target {
-                On::Own => Some(actor_name(self.actor)),
-                On::Resource { .. } => None,
-            },
+            actor: self.target.label_actor(self.actor),
         };
         let level = match self.kind {
             Kind::Query | Kind::Begin(_) | Kind::History => Level::Read,
@@ -1822,7 +1829,7 @@ impl Work {
             Ok(id) => id,
             Err(error) => {
                 self.unlogged(&error);
-                let answer = Refusal::log_unavailable(self.resource_name()).to_wire();
+                let answer = Refusal::log_unavailable(self.target.name()).to_wire();
                 return (answer, transaction::After::Open);
             }
         };
@@ -1931,7 +1938,7 @@ impl Work {
             Ok(()) => answer,
             Err(failure) => {
                 self.unlogged(&failure);
-                Refusal::log_unavailable(self.resource_name()).to_wire()
+                Refusal::log_unavailable(self.target.name()).to_wire()
             }
         }
     }
@@ -1943,8 +1950,8 @@ impl Work {
             "operations-busy",
             json!({
                 "application": &*self.in_flight.application,
-                "resource": self.resource_name(),
-                "own_database": self.resource_name().is_none(),
+                "resource": self.target.name(),
+                "own_database": self.target.name().is_none(),
             }),
         );
         match &self.refusal {
@@ -1960,8 +1967,8 @@ impl Work {
             "operation-log-failed",
             json!({
                 "application": &*self.in_flight.application,
-                "resource": self.resource_name(),
-                "own_database": self.resource_name().is_none(),
+                "resource": self.target.name(),
+                "own_database": self.target.name().is_none(),
                 "error": error.to_string(),
             }),
         );

@@ -208,3 +208,31 @@ fn the_released_image_has_one_name() {
          scripts/release-check.sh ({script}) and blackbox/src/release.rs ({harness})"
     );
 }
+
+#[test]
+fn the_released_tool_has_one_list_of_targets() {
+    // `            target: x86_64-unknown-linux-gnu` in the workflow's matrix.
+    let workflow: BTreeSet<String> = read(".github/workflows/release.yml")
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("target: "))
+        .map(|target| target.trim().to_owned())
+        .collect();
+    // `for target in x86_64-unknown-linux-gnu aarch64-apple-darwin; do`.
+    let script: BTreeSet<String> = line_with("scripts/release-check.sh", "for target in ")
+        .split_once("for target in ")
+        .unwrap()
+        .1
+        .trim_end_matches("; do")
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
+    assert!(
+        workflow.len() >= 2 && workflow.iter().all(|t| t.contains('-')),
+        "the workflow's targets were not read: {workflow:?}"
+    );
+    assert_eq!(
+        workflow, script,
+        "the tool's targets differ between .github/workflows/release.yml ({workflow:?}) and \
+         scripts/release-check.sh ({script:?}): make the two lists the same"
+    );
+}

@@ -512,7 +512,7 @@ impl Dispatched for StorageWork {
             "operations-busy",
             json!({
                 "application": &*self.in_flight.application,
-                "resource": self.resource_name(),
+                "resource": self.target.name(),
                 "own_database": false,
             }),
         );
@@ -572,20 +572,13 @@ fn metadata_json(metadata: &Metadata) -> Map<String, Value> {
 }
 
 impl StorageWork {
-    fn resource_name(&self) -> Option<&str> {
-        match &self.target {
-            On::Own => None,
-            On::Resource { name, .. } => Some(name),
-        }
-    }
-
     fn entry(&self) -> Entry<'_> {
         Entry {
             request: self.active.then_some(&*self.in_flight.request),
             user: self.active.then_some(self.in_flight.user.id.as_str()),
             application: &self.in_flight.application,
             version: self.in_flight.version,
-            resource: self.resource_name(),
+            resource: self.target.name(),
             actor: actor_name(self.actor),
             operation: self.op.name(),
             statement: Some(&self.statement),
@@ -601,7 +594,7 @@ impl StorageWork {
             Ok(()) => answer,
             Err(failure) => {
                 self.unlogged(&failure);
-                Refusal::log_unavailable(self.resource_name()).to_wire()
+                Refusal::log_unavailable(self.target.name()).to_wire()
             }
         }
     }
@@ -611,7 +604,7 @@ impl StorageWork {
             "operation-log-failed",
             json!({
                 "application": &*self.in_flight.application,
-                "resource": self.resource_name(),
+                "resource": self.target.name(),
                 "own_database": false,
                 "error": error.to_string(),
             }),
@@ -654,7 +647,7 @@ impl StorageWork {
             Ok(id) => id,
             Err(error) => {
                 self.unlogged(&error);
-                return Refusal::log_unavailable(self.resource_name()).to_wire();
+                return Refusal::log_unavailable(self.target.name()).to_wire();
             }
         };
         // Handed to the directory: `duration_ms` runs from here, the
@@ -1095,7 +1088,7 @@ impl StorageWork {
                 // Sealed for this Resource, prefix and delimiter.
                 let cursor = page.next.as_ref().map(|next| {
                     self.storage.cursors.seal(
-                        self.resource_name().unwrap_or_default(),
+                        self.target.name().unwrap_or_default(),
                         &prefix,
                         delimiter,
                         next,

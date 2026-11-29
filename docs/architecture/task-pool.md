@@ -56,11 +56,11 @@ Another effort (#100, "Each Application's code runs in a process of its own") is
 | P34 | Postgres's identifier limit (63 bytes) as a bare literal in five places | done: `platform_db::IDENTIFIER_BYTES`; every module that had the literal is listed after `platform_db`. `registry`'s DNS-label 63 and the message texts that say 63 stay |
 | P35 | `own_db::FORM` is raised by hand when the schema or the grants change, and nothing checked it | done: a unit test hashes `own_db_schema.sql` and the grants and names the new hash |
 | P36 | `own_db::vm_grants` lists `vm.*` functions by hand against the schema | done: a unit test requires each function of `vm` to be granted or in a list of the ungranted ones (eight today) |
-| P37 | The gateway's three `Work` types (`gateway/mod.rs`, `storage.rs`, `transaction.rs`) repeat `resource_name`, `failed_unsent`, the `Label` and the "log.begin, else unlogged" ladder [A]; the audit path: moves of identical code only | open |
-| P38 | `resources.rs`: the row-lock prelude (`SELECT .. FOR NO KEY UPDATE`) six times with different columns; `set_grant` and `revoke_grant` share twelve lines [A] | open |
-| P39 | The Registry's `Kept` is built from two column lists with positions kept by hand (`registry.rs` loader and `kept_of`) [A] | open |
+| P37 | The gateway's three `Work` types (`gateway/mod.rs`, `storage.rs`, `transaction.rs`) repeat `resource_name`, `failed_unsent`, the `Label` and the "log.begin, else unlogged" ladder [A]; the audit path: moves of identical code only | done for the Resource's name (`On::name`) and the label's actor (`On::label_actor`), each written three times; the rest is left (below) |
+| P38 | `resources.rs`: the row-lock prelude (`SELECT .. FOR NO KEY UPDATE`) six times with different columns; `set_grant` and `revoke_grant` share twelve lines [A] | left (below) |
+| P39 | The Registry's `Kept` is built from two column lists with positions kept by hand (`registry.rs` loader and `kept_of`) [A] | left (below) |
 | P40 | `registry.rs`, `resources.rs`, `own_db.rs` (2600 to 3500 lines each) as folders, by moves only, as `api/` | done (round 7) |
-| T8 | `--timeout` written eight times in the tool with `300` and `1 to 3600` in the help by hand; the help's words differ by command [A] | open |
+| T8 | `--timeout` written eight times in the tool with `300` and `1 to 3600` in the help by hand; the help's words differ by command [A] | left (below) |
 | T9 | `tool/local/mod.rs`: `request_alone` and `reset_alone` share their first ten lines [A] | done: `open_alone` is the shared beginning (the last argument of `start_server` is its one difference); `dev.rs::start` keeps its own: it waits in a loop for the lock where the two answer the `vibe dev` at once |
 
 ## Black-box harness (`blackbox`)
@@ -87,9 +87,9 @@ Another effort (#100, "Each Application's code runs in a process of its own") is
 | R5 | Rust's version in `rust-toolchain.toml` and the `Dockerfile`, Postgres's major in compose and the tool: no check that they agree [A] | done: `blackbox/tests/structure_versions.rs` |
 | R6 | The command list of `site/scripts/capture-commands.sh` is typed by hand: a new command never reaches the page, and no test says so [A] | after #100 (it rewrites `capture-commands.sh` and `commands.md`) |
 | R7 | The reserved names in the SDK's check beside the program's; twelve `tsconfig.json` copies of the template's; exact npm pins in several `package.json`; the image's name in the workflow, a script and the harness: nothing tied them [A] | done: `blackbox/tests/structure_facts.rs` |
-| R8 | `sha256_of` in two release scripts, `refuse`/`fail` the same helper; a sourced `scripts/lib.sh` changes how the scripts are copied and the release tests start them [A] | open, low value |
-| R9 | SDK exports nothing outside their file uses (`BUILD`, `structuredResources`, `entrySource`, `mainVerb`, `arrayLiteral`, `decodeValue`, `parseArray`); removing `export` changes the packed SDK's bytes, not its behaviour [A] | open, low value |
-| R10 | The release workflow's target list beside `release-check.sh`'s: no check [A] | open |
+| R8 | `sha256_of` in two release scripts, `refuse`/`fail` the same helper; a sourced `scripts/lib.sh` changes how the scripts are copied and the release tests start them [A] | left (below) |
+| R9 | SDK exports nothing outside their file uses (`BUILD`, `structuredResources`, `entrySource`, `mainVerb`, `arrayLiteral`, `decodeValue`, `parseArray`); removing `export` changes the packed SDK's bytes, not its behaviour [A] | left (below) |
+| R10 | The release workflow's target list beside `release-check.sh`'s: no check [A] | done: `structure_facts.rs`, `the_released_tool_has_one_list_of_targets` |
 
 ## Errors (ADR 0027)
 
@@ -151,3 +151,9 @@ Kept as the program's own, because the crate answers differently where an outsid
 - `tool/child.rs`, `project_of`, `build.rs`: each already the one implementation.
 - `tool/local/download.rs`'s own client: streams to a file and follows redirects; its wording differs from `tool/client.rs`.
 - No fixture Application is a trivial copy of another.
+- The gateway's three kinds of work (`gateway/mod.rs`, `storage.rs`, `transaction.rs`) each keep their own "begin the Operation log's entry, else answer unlogged": Storage's unlogged record says `own_database: false` where the others say whether a Resource was named, and each builds another entry. One shared ladder would take a flag or a closure per caller [read by the round's implementer, not checked by the driving session].
+- The six row locks of `resources/` (`SELECT .. FOR NO KEY UPDATE`): the columns and the statement's text differ; one function would build the SQL at run time and change the bytes sent.
+- The Registry's two readers of a kept row (`registry/mod.rs`, `registry/memory.rs`) select different columns in a different order; one list would change both statements.
+- `--timeout` in the tool: seven commands, and the help's words differ by command on purpose ("the whole check", "the whole run"); the default is already one constant. A shared argument would change `--help`.
+- `sha256_of` and `refuse` in two release scripts: a sourced `scripts/lib.sh` changes how the scripts are copied into the release tests for six shared lines.
+- The SDK's exports that only their own file uses: removing `export` changes the packed SDK's bytes for no behaviour.

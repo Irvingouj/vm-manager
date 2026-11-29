@@ -378,14 +378,6 @@ pub(super) async fn run(
 }
 
 impl Opened {
-    /// The Resource's name; `None` on the own database.
-    fn resource_name(&self) -> Option<&str> {
-        match &self.target {
-            On::Own => None,
-            On::Resource { name, .. } => Some(name),
-        }
-    }
-
     /// The entry of `begin`, `commit` or `rollback`, of this transaction
     /// (`transaction` its id) or of none.
     fn entry<'a>(&'a self, operation: &'a str, transaction: Option<&'a str>) -> Entry<'a> {
@@ -394,7 +386,7 @@ impl Opened {
             user: Some(&self.in_flight.user.id),
             application: &self.in_flight.application,
             version: self.in_flight.version,
-            resource: self.resource_name(),
+            resource: self.target.name(),
             actor: actor_name(self.actor),
             operation,
             statement: Some(operation),
@@ -411,7 +403,7 @@ impl Opened {
             Ok(()) => answer,
             Err(failure) => {
                 self.unlogged(&failure);
-                Refusal::log_unavailable(self.resource_name()).to_wire()
+                Refusal::log_unavailable(self.target.name()).to_wire()
             }
         }
     }
@@ -427,17 +419,14 @@ impl Opened {
             Err(failure) => {
                 self.unlogged(&failure);
                 held.release();
-                return Err(Refusal::log_unavailable(self.resource_name()).to_wire());
+                return Err(Refusal::log_unavailable(self.target.name()).to_wire());
             }
         };
         let label = Label {
             user: &self.in_flight.user.id,
             application: &self.in_flight.application,
             request: &self.in_flight.request,
-            actor: match self.target {
-                On::Own => Some(actor_name(self.actor)),
-                On::Resource { .. } => None,
-            },
+            actor: self.target.label_actor(self.actor),
         };
         let began_in = held.begin(self.isolation, label).await;
         let ending = Ending {
@@ -472,7 +461,7 @@ impl Opened {
                 self.unlogged(&failure);
                 // Not committed: nothing is done that cannot be logged.
                 held.end(false).await.ok();
-                return Refusal::log_unavailable(self.resource_name()).to_wire();
+                return Refusal::log_unavailable(self.target.name()).to_wire();
             }
         };
         let aborted = commit && held.aborted();
@@ -482,7 +471,7 @@ impl Opened {
         // What it committed is shipped to the Change history once it is
         // answered: asked for now, not waited for (blackbox/CONTRACT.md,
         // "Shipping: When").
-        if commit && !aborted && ended.is_ok() && self.resource_name().is_none() {
+        if commit && !aborted && ended.is_ok() && self.target.name().is_none() {
             self.own.ship(&self.in_flight.application);
         }
         let (outcome, error, answer) = match &ended {
@@ -536,8 +525,8 @@ impl Opened {
             "operation-log-failed",
             json!({
                 "application": &*self.in_flight.application,
-                "resource": self.resource_name(),
-                "own_database": self.resource_name().is_none(),
+                "resource": self.target.name(),
+                "own_database": self.target.name().is_none(),
                 "error": error.to_string(),
             }),
         );

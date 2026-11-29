@@ -133,3 +133,9 @@ Written by a delegated model from a brief (part of it with a script); every conv
 
 - After the merge of `entropy/errors` the driving session ran fmt, clippy, the unit tests (225 passed, `~/vm-work/v/m1-unit.log`), the six structure tests and 31 black-box files across the tool, the local run, Storage, own databases, OIDC, the API and the log: `~/vm-work/v/summary-m1.txt`, 40 lines, each `exit=0`.
 - `blackbox/tests/structure_log.rs`: nothing on the program's side but `log.rs` writes to a standard stream, makes a `tracing` event or span, or puts a subscriber together; no other logging crate is depended on. AGENTS.md has it as rule 14.
+
+## Round 16: the last open tasks of the pool
+
+- The gateway's `On` says the Resource's name and the label's actor once (`On::name`, `On::label_actor`); the three copies of each are gone. Moves only.
+- `structure_facts.rs` holds the release workflow's list of targets to `scripts/release-check.sh`'s.
+- Looked at and left, each with its reason in the task pool: the row locks, the Registry's two row readers, the tool's `--timeout`, the gateway's unlogged ladder, the release scripts' helpers, the SDK's unused exports.
