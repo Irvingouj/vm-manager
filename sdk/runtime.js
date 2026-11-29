@@ -15,10 +15,9 @@ import { PgProxyTransaction, PgRemoteDatabase, PgRemoteSession } from "drizzle-o
 import { failedOf, OperationFailed, Refused, refusedOf } from "./errors.js";
 import { NOT_SHARED, readHistory } from "./history.js";
 import { storageHandle } from "./storage.js";
-import { decodeRows, encodeParam, operationOf, rowsAsObjects } from "./values.js";
+import { decodeRows, encodeParam, hasOwn, operationOf, rowsAsObjects } from "./values.js";
 
 const freeze = Object.freeze;
-const hasOwn = (object, key) => object !== null && typeof object === "object" && Object.hasOwn(object, key);
 
 /** `env.VM.invoke`, read when an operation is made. */
 function invoke(operation, args) {

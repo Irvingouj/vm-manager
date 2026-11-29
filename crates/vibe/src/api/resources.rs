@@ -9,7 +9,7 @@ use super::forms::{
     GRANT_FORM, LOCATION_FORM, LOGINS_FORM, PATCH_FORM, RESOURCE_FORM, ToRegister, read_grant,
     read_location, read_logins_change, read_resource, read_text_change,
 };
-use super::{Api, MAX_GRANTS_LISTED, groups_of, no_resource};
+use super::{Api, MAX_GRANTS_LISTED, no_resource};
 use crate::answer::Answer;
 use crate::log;
 use crate::oplog::Ending;
@@ -174,7 +174,7 @@ struct ResourceRead<'a> {
 }
 
 impl<'a> ResourceRead<'a> {
-    /// `groups`: the reader's, as [`groups_of`] gives them, once a request.
+    /// `groups`: the reader's, as [`User::group_names`] gives them, once a request.
     /// `None` while memory does not know the Resource's Grants.
     fn of(resource: &'a resources::Resource, groups: &[&str]) -> Option<Self> {
         let held = resource.with_grants(|grants| authz::held(groups, grants))?;
@@ -286,7 +286,7 @@ impl Api {
                 Ok(all) => all,
                 Err(GrantsUnknown(name)) => return Ok(grants_unknown(&name)),
             };
-            let groups = groups_of(user);
+            let groups = user.group_names();
             let mut resources = Vec::with_capacity(all.len());
             for resource in &all {
                 match ResourceRead::of(resource, &groups) {
@@ -559,7 +559,7 @@ impl Api {
             resources::ReadBack::Removed => return Ok(no_resource()),
             resources::ReadBack::Unknown => return Ok(grants_unknown(name)),
         }
-        Ok(match ResourceRead::of(&resource, &groups_of(user)) {
+        Ok(match ResourceRead::of(&resource, &user.group_names()) {
             Some(read) => Answer::json(StatusCode::OK, &read),
             None => grants_unknown(name),
         })
@@ -1505,7 +1505,7 @@ impl Api {
             resources::ReadBack::Removed => return no_resource(),
             resources::ReadBack::Unknown => return grants_unknown(name),
         }
-        let groups = groups_of(user);
+        let groups = user.group_names();
         let decided = resource.with_grants(|grants| {
             let decision = authz::decide(&authz::Question {
                 request_in_flight: true,

@@ -63,7 +63,6 @@ use bytes::Bytes;
 use hyper::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use sha2::{Digest, Sha256};
 
 use super::check::{self, Found, Manifest, Registry};
 use super::child::{Kept as KeptOutput, Lines, Sink};
@@ -1090,9 +1089,7 @@ fn continues(latest: &[Recorded], migrations: &[ProjectMigration]) -> Result<(),
                 recorded.name,
                 ours.name
             ),
-            Some(ours)
-                if crate::hex::encode(&Sha256::digest(ours.sql.as_bytes())) != recorded.sha256 =>
-            {
+            Some(ours) if crate::hex::sha256(ours.sql.as_bytes()) != recorded.sha256 => {
                 format!(
                     "the migration {} differs from the one the latest Version has (its text changed since it was deployed)",
                     recorded.name

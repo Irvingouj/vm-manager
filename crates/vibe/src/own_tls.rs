@@ -332,7 +332,7 @@ fn check(files: &Files, domain: &str, read: &Contents) -> Result<Loaded, Problem
     let validity = parsed.validity();
     let not_before = validity.not_before.timestamp();
     let not_after = validity.not_after.timestamp();
-    let fingerprint = crate::hex::encode(&Sha256::digest(first.as_ref()));
+    let fingerprint = crate::hex::sha256(first.as_ref());
     drop(parsed);
 
     // The key.

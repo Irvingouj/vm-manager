@@ -51,10 +51,9 @@ pub(super) async fn verifiers<const N: usize>(
     // role change, not per operation.
     let owned: [Secret; N] = secrets.map(|s| Secret(s.0.clone()));
     let derived = tokio::task::spawn_blocking(move || owned.map(|s| s.verifier()));
-    match tokio::time::timeout(VERIFIER_TIMEOUT, derived).await {
-        Ok(Ok(verifiers)) => Ok(verifiers),
-        Ok(Err(_)) => Err(Problem::internal(steps::VERIFIERS)),
-        Err(_) => Err(Problem::timed_out(steps::VERIFIERS, VERIFIER_TIMEOUT)),
+    match Problem::within(steps::VERIFIERS, VERIFIER_TIMEOUT, derived).await? {
+        Ok(verifiers) => Ok(verifiers),
+        Err(_) => Err(Problem::internal(steps::VERIFIERS)),
     }
 }
 

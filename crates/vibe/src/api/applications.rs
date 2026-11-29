@@ -333,8 +333,8 @@ impl Api {
         self.registry.standing(name, user).await
     }
 
-    /// Whether `user` may read the Application's Versions: a Contributor,
-    /// and a Platform administrator, as for its logs. Someone it is only
+    /// Whether `user` may read the Application's Versions and its logs: a
+    /// Contributor, and a Platform administrator. Someone it is only
     /// shared with uses it and does not read how it is made.
     fn may_read(&self, standing: Standing, user: &User) -> bool {
         standing.contributor || self.is_administrator(user)
@@ -728,7 +728,7 @@ impl Api {
         if method != Method::GET {
             return Ok(Answer::method_not_allowed(method, "GET"));
         }
-        if !standing.contributor && !self.is_administrator(user) {
+        if !self.may_read(standing, user) {
             return Ok(Answer::error(
                 StatusCode::FORBIDDEN,
                 "not-a-contributor",

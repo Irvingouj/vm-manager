@@ -35,6 +35,8 @@ use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 
+use crate::origin::HTTPS_PORT;
+
 use super::credential_file::Secret;
 
 /// The longest the installation may take to accept the connection.
@@ -47,9 +49,6 @@ pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
 /// The largest answer body read; a longer one is not an answer the tool
 /// understands.
 pub const MAX_ANSWER_BYTES: usize = 8 * 1024 * 1024;
-
-/// The port of HTTPS when none is given.
-pub const HTTPS_PORT: u16 = 443;
 
 /// How an installation is reached.
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -122,12 +122,9 @@ fn v6_mask(prefix: u8) -> u128 {
     }
 }
 
-/// The addresses the operator opened, and how they were written.
+/// The addresses the operator opened.
 #[derive(Clone, Debug, Default)]
 pub struct PrivateRanges {
-    /// As given, in the order given: the `listening` record's
-    /// `outbound_private`.
-    given: Vec<String>,
     ranges: Vec<Range>,
 }
 
@@ -154,20 +151,12 @@ impl PrivateRanges {
             })?;
             ranges.push(range);
         }
-        Ok(Self {
-            given: values.to_vec(),
-            ranges,
-        })
+        Ok(Self { ranges })
     }
 
     /// Whether the operator opened `address`.
     pub fn contains(&self, address: IpAddr) -> bool {
         self.ranges.iter().any(|range| range.contains(address))
-    }
-
-    /// The ranges as they were given, in their order.
-    pub fn as_given(&self) -> &[String] {
-        &self.given
     }
 
     /// Whether nothing was opened.
@@ -272,11 +261,9 @@ mod tests {
     }
 
     #[test]
-    fn the_ranges_are_kept_as_they_were_given_in_their_order() {
-        let given = ["10.9.0.0/24", "10.9.1.5", "::1"];
-        assert_eq!(parse(&given).as_given(), given);
-        assert!(PrivateRanges::none().as_given().is_empty());
+    fn none_opened_is_none() {
         assert!(PrivateRanges::none().is_none());
+        assert!(!parse(&["10.9.0.0/24", "10.9.1.5", "::1"]).is_none());
     }
 
     #[test]

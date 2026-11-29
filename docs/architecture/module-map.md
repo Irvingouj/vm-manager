@@ -82,6 +82,8 @@ State that lives in memory beside the platform database, and the one module that
 | The OIDC connection | `oidc::connection` | replaced whole when it is changed |
 | Sessions, tool credentials, tool sign-ins | the platform database only (`oidc::sessions`, `tool_credentials`, `oidc::tool`) | nothing is cached |
 | Connections to the platform database | `platform_db::Pool` | bounded; a connection whose operation timed out is dropped |
+| Which own databases are ready and served (by Application, with their number and role passwords), which are ready and not served (with the reason), each Application's forgetting number | `own_db::OwnDatabases` | read from the platform database at start; a provisioning or a replacement installs only if the Application's forgetting number is the one it began with, and `forget` raises it, deletes the rows and lets go of what is held, before and after the deletion; the locks are taken in the order `known`, `unusable`, `forgotten` and never held across an await |
+| How many entries of Logs were dropped and not yet told, by Application | `app_logs::Dropped` | in memory only; added when the queue is full or a batch is not written, taken by the next entry kept for that Application, which carries the count into its record |
 | Connections to shared and own databases | `executor`, `own_db` | bounded pools, a share an Application |
 | Requests in flight, bodies held | `runner`, `storage::bodies`, `sent` | owned by the request; ended with it |
 

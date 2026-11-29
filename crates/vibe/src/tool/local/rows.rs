@@ -45,7 +45,6 @@ use std::path::Path;
 use std::time::Duration;
 
 use serde_json::json;
-use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 use tokio_postgres::SimpleQueryMessage;
 
@@ -86,14 +85,20 @@ const LOAD_WAIT: Duration = Duration::from_secs(120);
 /// before it is made anew.
 const SHIP_WAIT: Duration = Duration::from_secs(10);
 
-/// The ending of a statement of step `step` (`what`, in words) that did
-/// not end within `limit`, or that failed with `error`.
-fn timed_out(step: &'static str, what: &str, limit: Duration, name: &str) -> Ending {
-    PgFailed::timed_out(step, what, limit).ending(name)
-}
-
-fn refused(step: &'static str, what: &str, error: &tokio_postgres::Error, name: &str) -> Ending {
-    PgFailed::postgres(step, what, error).ending(name)
+/// What `statement`, a statement of step `step` (`what`, in words), comes
+/// to: its answer, or the ending of a statement that did not end within
+/// `limit`, or that failed.
+async fn within<T>(
+    step: &'static str,
+    what: &str,
+    limit: Duration,
+    name: &str,
+    statement: impl Future<Output = Result<T, tokio_postgres::Error>>,
+) -> Result<T, Ending> {
+    tokio::time::timeout(limit, statement)
+        .await
+        .map_err(|_| PgFailed::timed_out(step, what, limit).ending(name))?
+        .map_err(|e| PgFailed::postgres(step, what, &e).ending(name))
 }
 
 /// Makes the table of what was loaded last, unless it is there, on
@@ -104,10 +109,14 @@ async fn make_table(memory: &Connection, name: &str) -> Result<(), Ending> {
     let statement = format!(
         "CREATE TABLE IF NOT EXISTS {TABLE} (target text PRIMARY KEY, database oid NOT NULL, sha256 text)"
     );
-    tokio::time::timeout(STATEMENT_WAIT, memory.client().batch_execute(&statement))
-        .await
-        .map_err(|_| timed_out("test-rows-table", WHAT, STATEMENT_WAIT, name))?
-        .map_err(|e| refused("test-rows-table", WHAT, &e, name))
+    within(
+        "test-rows-table",
+        WHAT,
+        STATEMENT_WAIT,
+        name,
+        memory.client().batch_execute(&statement),
+    )
+    .await
 }
 
 /// Where test rows are loaded.
@@ -423,7 +432,7 @@ async fn read_named(project: &Path, file: &str, command: &str) -> Result<Option<
     };
     let text =
         String::from_utf8(bytes).map_err(|_| failed(&name, "", "it is not UTF-8 text", command))?;
-    let sha256 = crate::hex::encode(&Sha256::digest(text.as_bytes()));
+    let sha256 = crate::hex::sha256(text.as_bytes());
     Ok(Some(RowsFile { name, text, sha256 }))
 }
 
@@ -497,16 +506,17 @@ async fn split(file: &RowsFile, name: &str) -> Result<Vec<Owned>, Ending> {
 async fn database_oid(memory: &Connection, database: &str, name: &str) -> Result<u32, Ending> {
     const STEP: &str = "test-rows-database";
     const WHAT: &str = "finding the database the test rows are loaded into";
-    let row = tokio::time::timeout(
+    let row = within(
+        STEP,
+        WHAT,
         STATEMENT_WAIT,
+        name,
         memory.client().query_opt(
             "SELECT oid FROM pg_catalog.pg_database WHERE datname = $1",
             &[&database],
         ),
     )
-    .await
-    .map_err(|_| timed_out(STEP, WHAT, STATEMENT_WAIT, name))?
-    .map_err(|e| refused(STEP, WHAT, &e, name))?;
+    .await?;
     row.and_then(|row| row.try_get::<_, u32>(0).ok())
         .ok_or_else(|| {
             PgFailed::new(STEP, WHAT, Cause::Server(None))
@@ -529,30 +539,17 @@ async fn open(
 
 /// What was loaded last into `key`.
 async fn last(memory: &Connection, key: &str, name: &str) -> Result<Option<Last>, Ending> {
-    let row = tokio::time::timeout(
+    let row = within(
+        "test-rows-record",
+        "reading the record of the test rows loaded",
         STATEMENT_WAIT,
+        name,
         memory.client().query_opt(
             &format!("SELECT database, sha256 FROM {TABLE} WHERE target = $1"),
             &[&key],
         ),
     )
-    .await
-    .map_err(|_| {
-        timed_out(
-            "test-rows-record",
-            "reading the record of the test rows loaded",
-            STATEMENT_WAIT,
-            name,
-        )
-    })?
-    .map_err(|e| {
-        refused(
-            "test-rows-record",
-            "reading the record of the test rows loaded",
-            &e,
-            name,
-        )
-    })?;
+    .await?;
     Ok(row.and_then(|row| {
         Some(Last {
             database: row.try_get(0).ok()?,
@@ -570,8 +567,11 @@ async fn remember(
     sha256: Option<&str>,
     name: &str,
 ) -> Result<(), Ending> {
-    tokio::time::timeout(
+    within(
+        "test-rows-record",
+        "writing the record of the test rows loaded",
         STATEMENT_WAIT,
+        name,
         memory.client().execute(
             &format!(
                 "INSERT INTO {TABLE} (target, database, sha256) VALUES ($1, $2, $3)
@@ -580,9 +580,7 @@ async fn remember(
             &[&key, &oid, &sha256],
         ),
     )
-    .await
-    .map_err(|_| timed_out("test-rows-record", "writing the record of the test rows loaded", STATEMENT_WAIT, name))?
-    .map_err(|e| refused("test-rows-record", "writing the record of the test rows loaded", &e, name))?;
+    .await?;
     Ok(())
 }
 
@@ -601,10 +599,14 @@ async fn empty(pg: &Pg, database: &str, name: &str) -> Result<(), Ending> {
           EXECUTE 'TRUNCATE ' || t || ' RESTART IDENTITY CASCADE';
         END IF;
       END $$";
-    tokio::time::timeout(LOAD_WAIT, connection.client().batch_execute(statement))
-        .await
-        .map_err(|_| timed_out(STEP, WHAT, LOAD_WAIT, name))?
-        .map_err(|e| refused(STEP, WHAT, &e, name))
+    within(
+        STEP,
+        WHAT,
+        LOAD_WAIT,
+        name,
+        connection.client().batch_execute(statement),
+    )
+    .await
 }
 
 /// The database's own message of `error`.
@@ -830,23 +832,17 @@ async fn remake(
             name,
         )
     })?;
-    tokio::time::timeout(
+    within(
+        STEP,
+        "dropping the own database to make it anew",
         LOAD_WAIT,
+        name,
         memory.client().batch_execute(&format!(
             "DROP DATABASE IF EXISTS {} WITH (FORCE)",
             quote_identifier(database)
         )),
     )
-    .await
-    .map_err(|_| {
-        timed_out(
-            STEP,
-            "dropping the own database to make it anew",
-            LOAD_WAIT,
-            name,
-        )
-    })?
-    .map_err(|e| refused(STEP, "dropping the own database to make it anew", &e, name))?;
+    .await?;
     let problem = |problem: Problem| match problem {
         Problem::Failed {
             migration,
@@ -894,22 +890,16 @@ async fn remake(
         name,
     )
     .await?;
-    tokio::time::timeout(
+    within(
+        STEP,
+        "readying the own database made anew",
         STATEMENT_WAIT,
+        name,
         inside.client().batch_execute(&format!(
             "ALTER TABLE vm.outbox ALTER COLUMN id RESTART WITH {next}"
         )),
     )
-    .await
-    .map_err(|_| {
-        timed_out(
-            STEP,
-            "readying the own database made anew",
-            STATEMENT_WAIT,
-            name,
-        )
-    })?
-    .map_err(|e| refused(STEP, "readying the own database made anew", &e, name))?;
+    .await?;
     drop(inside);
     own.prepare(number, target.application, BUILDER, target.migrations)
         .await

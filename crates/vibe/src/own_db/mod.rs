@@ -933,12 +933,11 @@ impl OwnDatabases {
             return Ok(Arc::clone(key));
         }
         let names = self.names(known.number)?;
-        let read = tokio::time::timeout(SETUP_TIMEOUT, async {
+        let read = Problem::within(steps::KEYS, SETUP_TIMEOUT, async {
             let connection = self.connect_platform(&names, known).await?;
             read_key(connection.client()).await
         })
-        .await
-        .map_err(|_| Problem::timed_out(steps::KEYS, SETUP_TIMEOUT))??;
+        .await??;
         Ok(Arc::clone(known.key.get_or_init(|| Arc::new(read))))
     }
 

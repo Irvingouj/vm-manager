@@ -274,7 +274,7 @@ fn read(project: &Path, name: &str) -> Option<StandinFile> {
         .split_once("Fingerprint: ")
         .map(|(_, f)| f.trim().to_owned())?;
     let contact = lines.next()?.strip_prefix("-- Contact: ")?.to_owned();
-    let digest = crate::hex::encode(&Sha256::digest(text.as_bytes()));
+    let digest = crate::hex::sha256(text.as_bytes());
     Some(StandinFile {
         resource: name.to_owned(),
         contact,

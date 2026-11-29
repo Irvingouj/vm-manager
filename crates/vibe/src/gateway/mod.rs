@@ -905,7 +905,7 @@ impl PlatformGateway {
         in_flight: &InFlight,
         active: bool,
     ) -> (On, Option<Refusal>) {
-        let groups: Vec<&str> = in_flight.user.groups.iter().map(String::as_str).collect();
+        let groups = in_flight.user.group_names();
         match target {
             Target::Own | Target::Tx(_) => {
                 let decision = authz::decide(&Question {

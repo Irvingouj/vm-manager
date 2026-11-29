@@ -12,6 +12,9 @@
 // a JSON string "123" is parsed once and stays a string), arrays as arrays
 // of their elements read the same way. Pure functions, no host, no Drizzle.
 
+/** Whether `object` is an object that holds `key` itself, not through its prototype. */
+export const hasOwn = (object, key) => object !== null && typeof object === "object" && Object.hasOwn(object, key);
+
 /**
  * `query` for a select (also one whose main statement after `with` is a
  * select, and a set operation of selects, which Drizzle writes as

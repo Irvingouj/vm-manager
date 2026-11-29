@@ -47,7 +47,9 @@ use super::client::{self, Installation, Reply, Sign};
 use super::{Ending, Exit, error_words, failed, json_of, not_success, unexpected};
 use crate::credentials::secret::Secret;
 use crate::oidc::tool::{check_code, shown_code};
+use crate::oidc::under_way::MAX_MACHINE;
 use crate::theme::{self, Icon, Layout, Mark, Place};
+use crate::tool_credentials::MAX_PRESENTED;
 
 /// How often the installation is asked whether the sign-in was confirmed.
 pub const POLL_EVERY: Duration = Duration::from_secs(2);
@@ -64,12 +66,6 @@ pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
 /// The longest a request to the tool's port may take to arrive, and its
 /// answer to be written.
 pub const REQUEST_WAIT: Duration = Duration::from_secs(5);
-
-/// The longest machine name sent, in bytes.
-pub const MAX_MACHINE: usize = 64;
-
-/// The longest grant taken from the browser.
-const MAX_GRANT: usize = 512;
 
 /// A sign-in through the browser to the installation `at`, whose sign-in
 /// address is `sign_in_address`; `no_browser` and `timeout` as given. The
@@ -363,7 +359,7 @@ async fn read_grant(stream: &mut TcpStream) -> Option<Secret> {
     grant.filter(|g| {
         let g = g.expose();
         !g.is_empty()
-            && g.len() <= MAX_GRANT
+            && g.len() <= MAX_PRESENTED
             && g.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     })

@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use tokio_postgres::Client;
 
 use crate::own_db::{NotToTheEnd, Problem, continues};
@@ -135,7 +134,7 @@ impl Registry {
         version: NewVersion,
         sender: &str,
     ) -> Result<Sent, DbError> {
-        let digest = crate::hex::encode(&Sha256::digest(version.bundle.as_bytes()));
+        let digest = crate::hex::sha256(version.bundle.as_bytes());
         let declared = Arc::new(version.declared_access.levels());
         let declared_access = serde_json::to_value(&version.declared_access)
             .map_err(|_| DbError::unexpected("the Declared access cannot be written as JSON"))?;

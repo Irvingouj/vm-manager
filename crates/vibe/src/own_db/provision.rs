@@ -49,9 +49,7 @@ impl OwnDatabases {
             return Err(Problem::NotServed);
         };
         // One at a time: two operations that meet it together choose once.
-        let _turn = tokio::time::timeout(SETUP_TIMEOUT, held.replacing.lock())
-            .await
-            .map_err(|_| Problem::timed_out(steps::TURN, SETUP_TIMEOUT))?;
+        let _turn = Problem::within(steps::TURN, SETUP_TIMEOUT, held.replacing.lock()).await?;
         if let Some(known) = self.known(application) {
             return Ok(Some(known));
         }
@@ -74,12 +72,12 @@ impl OwnDatabases {
         let platform_password = Secret::generate();
         let runtime_password = Secret::generate();
         let names = self.names(held.number)?;
-        tokio::time::timeout(
+        Problem::within(
+            steps::PASSWORDS_REPLACED,
             SETUP_TIMEOUT,
             self.set_passwords(&names, &platform_password, &runtime_password),
         )
-        .await
-        .map_err(|_| Problem::timed_out(steps::PASSWORDS_REPLACED, SETUP_TIMEOUT))??;
+        .await??;
         let sealed_platform = seal_own_password(
             vault,
             held.number,
@@ -487,7 +485,7 @@ impl OwnDatabases {
     /// sure of, and the grants in it.
     async fn set_up(&self, names: &Names, application: &str, known: &Known) -> Result<(), Problem> {
         let step = steps::PRIVILEGES;
-        tokio::time::timeout(SETUP_TIMEOUT, async {
+        Problem::within(steps::SET_UP, SETUP_TIMEOUT, async {
             let mut connection = self.connect_platform(names, known).await?;
             let database = quote_identifier(&names.database);
             let owner = quote_identifier(&names.owner);
@@ -547,8 +545,7 @@ impl OwnDatabases {
                 .map_err(|e| fail(&e))?;
             transaction.commit().await.map_err(|e| fail(&e))
         })
-        .await
-        .map_err(|_| Problem::timed_out(steps::SET_UP, SETUP_TIMEOUT))?
+        .await?
     }
 
     /// Brings the own database of `application` to [`FORM`] and closes its
@@ -562,17 +559,15 @@ impl OwnDatabases {
         if known.in_form.load(Ordering::Acquire) {
             return Ok(());
         }
-        let _turn = tokio::time::timeout(SETUP_TIMEOUT, known.turn.lock())
-            .await
-            .map_err(|_| Problem::timed_out(steps::TURN, SETUP_TIMEOUT))?;
+        let _turn = Problem::within(steps::TURN, SETUP_TIMEOUT, known.turn.lock()).await?;
         // Each of its steps has a time limit of its own; the whole of it
         // too, so that the turn is never held past one.
-        tokio::time::timeout(
+        Problem::within(
+            steps::FORM,
             MIGRATION_TIMEOUT,
             self.ensure_form_in_turn(application, known),
         )
-        .await
-        .map_err(|_| Problem::timed_out(steps::FORM, MIGRATION_TIMEOUT))?
+        .await?
     }
 
     /// [`Self::ensure_form`], its turn already held.
@@ -630,9 +625,12 @@ impl OwnDatabases {
             );
         }
         if facts.earlier() || facts.open() {
-            tokio::time::timeout(CLOSE_TIMEOUT, self.close_owner(&names, known))
-                .await
-                .map_err(|_| Problem::timed_out(steps::MIGRATION_ROLE_CLOSE, CLOSE_TIMEOUT))??;
+            Problem::within(
+                steps::MIGRATION_ROLE_CLOSE,
+                CLOSE_TIMEOUT,
+                self.close_owner(&names, known),
+            )
+            .await??;
         }
         known.in_form.store(true, Ordering::Release);
         Ok(())

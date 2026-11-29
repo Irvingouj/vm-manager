@@ -146,12 +146,6 @@ const MAX_GRANTS_LISTED: usize = crate::resources::MAX_GRANTS;
 /// see and stop: Bounds and costs").
 const ADMIN_READ_TIME: Duration = Duration::from_secs(10);
 
-/// The User's Groups as the Authorization decision takes them: borrowed,
-/// not copied.
-fn groups_of(user: &User) -> Vec<&str> {
-    user.groups.iter().map(String::as_str).collect()
-}
-
 /// `503`: [`ADMIN_READINGS`] readings for Platform administrators run.
 fn readings_busy() -> Answer {
     Answer::error(
@@ -283,7 +277,7 @@ impl Api {
 
     pub(crate) fn is_administrator(&self, user: &User) -> bool {
         self.administrators()
-            .is_some_and(|group| user.groups.iter().any(|g| *g == *group))
+            .is_some_and(|group| user.is_in(&group))
     }
 
     /// Answers one request of `caller`; `request` is its id.

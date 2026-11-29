@@ -37,6 +37,7 @@
 //! nothing here relies on it.
 
 mod identity;
+pub(crate) mod oid;
 mod wire;
 
 use std::fmt;

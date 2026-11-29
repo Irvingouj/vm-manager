@@ -156,14 +156,8 @@ impl Programs {
 /// `$XDG_DATA_HOME/vibe/postgres/` when that is absolute, else
 /// `$HOME/.local/share/vibe/postgres/`.
 fn data_folder() -> Option<PathBuf> {
-    let absolute = |name: &str| {
-        std::env::var_os(name)
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-    };
-    absolute("XDG_DATA_HOME")
-        .map(|d| d.join("vibe").join("postgres"))
-        .or_else(|| absolute("HOME").map(|h| h.join(".local/share/vibe/postgres")))
+    crate::tool::user_folder("XDG_DATA_HOME", ".local/share")
+        .map(|data| data.join("vibe").join("postgres"))
 }
 
 /// The programs: those `VIBE_LOCAL_POSTGRES_BIN` names, or those in the

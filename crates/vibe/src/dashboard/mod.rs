@@ -469,7 +469,7 @@ impl Ingress {
     /// paths read them, all within one limit ([`READ_BACK_WAIT`]); each is
     /// read at most once.
     async fn seen<'n>(&self, user: &User, names: BTreeSet<&'n str>) -> BTreeMap<&'n str, Seen> {
-        let groups: Vec<&str> = user.groups.iter().map(String::as_str).collect();
+        let groups = user.group_names();
         let deadline = tokio::time::Instant::now() + READ_BACK_WAIT;
         let mut seen = BTreeMap::new();
         for name in names {

@@ -10,8 +10,9 @@
 // its end, once), and a put's body is a stream, a string, bytes, a Blob or
 // null (an empty file), handed to the host as it is.
 
+import { hasOwn } from "./values.js";
+
 const freeze = Object.freeze;
-const hasOwn = (object, key) => object !== null && typeof object === "object" && Object.hasOwn(object, key);
 
 /** The state of a stream the code may still read. */
 function streamState(stream) {

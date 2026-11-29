@@ -33,7 +33,6 @@ use http_body_util::{BodyExt, Full};
 use hyper::header::{HOST, HeaderName, HeaderValue};
 use hyper::{Method, Request};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use super::super::check::{self, Found, Packages};
 use super::super::deploy;
@@ -1072,7 +1071,7 @@ async fn local_version(
         .iter()
         .map(|m| json!({ "name": m.name, "sha256": m.sha256 }))
         .collect();
-    let bundle_sha256 = crate::hex::encode(&Sha256::digest(version.bundle.as_bytes()));
+    let bundle_sha256 = crate::hex::sha256(version.bundle.as_bytes());
     let declared = serde_json::to_value(&version.declared_access).ok();
     if let Some(latest) = &latest
         && latest.bundle_sha256 == bundle_sha256

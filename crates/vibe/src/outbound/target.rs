@@ -8,15 +8,14 @@ use std::net::IpAddr;
 
 use url::{Host, Url};
 
+use crate::origin::HTTPS_PORT;
+
 /// The longest address a call may have, in bytes
 /// ("Outbound calls: Bounds").
 pub const ADDRESS_BYTES: usize = 8 * 1024;
 
 /// The longest host a name may be, in bytes.
 pub const MOST_HOST_BYTES: usize = 253;
-
-/// The port of `https:`.
-pub const HTTPS_PORT: u16 = 443;
 
 /// Where a call goes: an address read as `https:` with a host. No `Debug`:
 /// the path and the query may hold a secret.

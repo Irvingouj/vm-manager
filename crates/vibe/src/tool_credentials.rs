@@ -360,20 +360,30 @@ impl ToolCredentials {
 
     /// Ends a credential at once.
     pub async fn end(&self, digest: Digest) -> Result<(), DbError> {
-        self.database
-            .pool()
-            .run(async |client: &mut Client| {
-                client
-                    .execute(
-                        "DELETE FROM tool_credentials WHERE digest = $1",
-                        &[&digest.0.as_slice()],
-                    )
-                    .await
-                    .map_err(DbError::from)
-            })
-            .await?;
-        Ok(())
+        end_by_digest(&self.database, &digest.0).await
     }
+}
+
+/// Ends the credential whose SHA-256 is `digest` at once: the one statement
+/// that deletes a credential's row, for [`ToolCredentials::end`] and for the
+/// renewal that finds a credential's sign-in over (crate::oidc::sessions).
+pub(crate) async fn end_by_digest(
+    database: &PlatformDatabase,
+    digest: &[u8; 32],
+) -> Result<(), DbError> {
+    database
+        .pool()
+        .run(async |client: &mut Client| {
+            client
+                .execute(
+                    "DELETE FROM tool_credentials WHERE digest = $1",
+                    &[&digest.as_slice()],
+                )
+                .await
+                .map_err(DbError::from)
+        })
+        .await?;
+    Ok(())
 }
 
 /// What the `Authorization` headers of a request present. Only `Bearer

@@ -66,6 +66,8 @@ thiserror.workspace = true
 flate2.workspace = true
 serde_json.workspace = true
 tar.workspace = true
+# The build's own error type (build.rs).
+thiserror.workspace = true
 
 [dev-dependencies]
 # Only for the harness's private Postgres, which the platform database's own

@@ -16,6 +16,10 @@
 use hyper::header::{HeaderName, ORIGIN};
 use hyper::{HeaderMap, Method};
 
+/// The port of `https:` when none is given: the one a browser leaves out of
+/// an `https` address.
+pub const HTTPS_PORT: u16 = 443;
+
 /// The name under the domain where the platform's API is.
 pub const API_NAME: &str = "api";
 
@@ -53,7 +57,7 @@ impl Scheme {
     /// The port a browser leaves out of an address of this scheme.
     fn default_port(self) -> u16 {
         match self {
-            Self::Https => 443,
+            Self::Https => HTTPS_PORT,
             Self::Http => 80,
         }
     }

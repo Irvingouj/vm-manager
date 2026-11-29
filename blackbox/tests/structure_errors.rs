@@ -1,6 +1,7 @@
 //! Errors are written one way (AGENTS.md, Rust rules 11 and 12;
 //! docs/adr/0027): a type that derives `thiserror::Error`. This reads the
-//! program's source and fails on the forms that decision ended:
+//! program's source (and its build script, `crates/vibe/build.rs`) and fails on
+//! the forms that decision ended:
 //!
 //! - `anyhow` among any crate's dependencies;
 //! - a `Result` whose error is a `String`, a `&str`, `()`, a tuple or a
@@ -83,6 +84,8 @@ fn sources() -> Vec<(String, String)> {
     for folder in ["crates/vibe/src", "crates/authz/src"] {
         rust_files(&root().join(folder), &mut files);
     }
+    // The build script is the program's too: it answers with a type of its own.
+    files.push(root().join("crates/vibe/build.rs"));
     files.sort();
     let mut read = Vec::new();
     for file in files {

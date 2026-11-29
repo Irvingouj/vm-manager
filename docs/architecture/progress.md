@@ -139,3 +139,10 @@ Written by a delegated model from a brief (part of it with a script); every conv
 - The gateway's `On` says the Resource's name and the label's actor once (`On::name`, `On::label_actor`); the three copies of each are gone. Moves only.
 - `structure_facts.rs` holds the release workflow's list of targets to `scripts/release-check.sh`'s.
 - Looked at and left, each with its reason in the task pool: the row locks, the Registry's two row readers, the tool's `--timeout`, the gateway's unlogged ladder, the release scripts' helpers, the SDK's unused exports.
+
+## Round 17: what a second scan found in the program
+
+- A fresh audit after round 16 (configuration, timeouts, who a caller is, the pages, data access, the SDK, dead code) found fourteen things with one home to give; the task pool has them as S1 to S10, and what it judged not worth a shared home is not listed.
+- S1 to S7: SHA-256 as hex has one function; six constants and one copied check have one home each; "within this time, else this problem" is one function in the local rows and one in the own databases; the administrators' pager and "not a place" page are written once; `User` says its Groups; a tool credential's row is deleted by one statement; the build script's errors are a `thiserror` type and the structure test reads it.
+- Reviewed by an agent that had not written it: no observable change found; its one reported defect (a test helper that would not compile) was not one, as clippy and the unit tests show; two small things fixed (`executor::oid` is `pub(crate)`; a blank line in `sdk/runtime.js`).
+- Run by the driving session: `~/vm-work/v/summary-r17.txt`, 38 lines, each `exit=0` (unit tests: 230 passed, `r17-unit.log`); fmt and clippy again after the two small fixes.

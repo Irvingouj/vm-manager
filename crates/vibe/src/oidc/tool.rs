@@ -60,7 +60,7 @@ use super::under_way::{MAX_MACHINE, ToolUnderWay};
 use super::{Oidc, SIGN_IN_COOKIE_SECONDS};
 use crate::answer::Answer;
 use crate::cookies;
-use crate::credentials::secret::{Secret, digest, same};
+use crate::credentials::secret::{Secret, digest, looks_random, same};
 use crate::log;
 use crate::platform_db::DbError;
 use crate::tool_credentials::{FromSignIn, MakeError, NotSealed};
@@ -165,11 +165,7 @@ fn read_query(query: Option<&str>) -> Option<Asked> {
         *slot = Some(value.into_owned());
     }
     let challenge = challenge?;
-    let fine = challenge.len() == 43
-        && challenge
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-    if !fine {
+    if !looks_random(&challenge) {
         return None;
     }
     let challenge =
@@ -708,10 +704,7 @@ impl Oidc {
                 );
             }
         };
-        let administrator = user
-            .groups
-            .iter()
-            .any(|g| g.as_str() == &*connected.administrators);
+        let administrator = user.is_in(&connected.administrators);
         Answer::json(
             StatusCode::CREATED,
             &json!({

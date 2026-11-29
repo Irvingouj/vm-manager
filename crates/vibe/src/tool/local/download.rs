@@ -496,7 +496,9 @@ async fn get(uri: &Uri, into: &Path) -> Result<Got, Failed> {
         .trim_end_matches(']')
         .to_owned();
     let tls = uri.scheme_str() == Some("https");
-    let port = uri.port_u16().unwrap_or(if tls { 443 } else { 80 });
+    let port = uri
+        .port_u16()
+        .unwrap_or(if tls { crate::origin::HTTPS_PORT } else { 80 });
     // The authorities before connecting: a VIBE_CA_FILE that cannot be
     // used ends the download, as its own cause, before anything is asked.
     let config = if tls {

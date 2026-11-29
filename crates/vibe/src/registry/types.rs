@@ -312,7 +312,7 @@ impl Named {
     pub fn names(&self, user: &User) -> bool {
         match self {
             Self::User(id) => *id == user.id,
-            Self::Group(group) => user.groups.iter().any(|g| g == group),
+            Self::Group(group) => user.is_in(group),
             Self::Everyone => true,
         }
     }

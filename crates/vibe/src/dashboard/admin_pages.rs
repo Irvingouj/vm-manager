@@ -299,26 +299,7 @@ pub(crate) fn every_application(
             "<div class=\"empty\"><p class=\"first\">There is no Application after this place in the list.</p></div>",
         );
     }
-    if after.is_some() || next.is_some() {
-        main.push_str("<nav class=\"pages\" aria-label=\"Pages\">");
-        if after.is_some() {
-            write!(
-                main,
-                "<a class=\"btn\" data-vm-first href=\"/admin/applications\">{}The first page</a>",
-                Icon::Back.svg()
-            )
-            .ok();
-        }
-        if let Some(next) = next {
-            write!(
-                main,
-                "<a class=\"btn next\" data-vm-next href=\"/admin/applications?after={}\">Next page{}</a>",
-                escape(&form_urlencoded::byte_serialize(next.as_bytes()).collect::<String>()),
-                Icon::Forward.svg()
-            ).ok();
-        }
-        main.push_str("</nav>");
-    }
+    pager(&mut main, "/admin/applications", after.is_some(), next);
     section_page(
         StatusCode::OK,
         viewer,
@@ -328,23 +309,71 @@ pub(crate) fn every_application(
     )
 }
 
-/// `400`: an `after` the API would refuse.
-pub(crate) fn not_a_place(viewer: &Viewer<'_>) -> Answer {
+/// The pages' links under a list at `path`: back to the first page when
+/// the page is not the first (`after`), on to the next one when there is
+/// one (`next`, the place it starts after). Nothing when neither is.
+fn pager(out: &mut String, path: &str, after: bool, next: Option<&str>) {
+    if !after && next.is_none() {
+        return;
+    }
+    out.push_str("<nav class=\"pages\" aria-label=\"Pages\">");
+    if after {
+        write!(
+            out,
+            "<a class=\"btn\" data-vm-first href=\"{path}\">{}The first page</a>",
+            Icon::Back.svg()
+        )
+        .ok();
+    }
+    if let Some(next) = next {
+        write!(
+            out,
+            "<a class=\"btn next\" data-vm-next href=\"{path}?after={}\">Next page{}</a>",
+            escape(&form_urlencoded::byte_serialize(next.as_bytes()).collect::<String>()),
+            Icon::Forward.svg()
+        )
+        .ok();
+    }
+    out.push_str("</nav>");
+}
+
+/// `400`: an `after` the API would refuse, on the page of `section`
+/// (`title`) of the list at `path` whose places are each of a `what`.
+fn not_a_place_in(
+    viewer: &Viewer<'_>,
+    section: Section,
+    title: &str,
+    path: &str,
+    what: &str,
+) -> Answer {
     section_page(
         StatusCode::BAD_REQUEST,
         viewer,
-        Section::Applications,
-        "Every Application",
+        section,
+        title,
         &format!(
-            "<h1 class=\"page-title\">Every Application</h1>{}\
-             <nav class=\"pages\" aria-label=\"Pages\"><a class=\"btn\" data-vm-first href=\"/admin/applications\">{}The first page</a></nav>",
+            "<h1 class=\"page-title\">{title}</h1>{}\
+             <nav class=\"pages\" aria-label=\"Pages\"><a class=\"btn\" data-vm-first href=\"{path}\">{}The first page</a></nav>",
             theme::notice(
                 Mark::Error,
                 "data-vm-error=\"malformed\" role=\"alert\"",
-                "This address does not name a place in the list: it names no Application that could be."
+                &format!(
+                    "This address does not name a place in the list: it names no {what} that could be."
+                )
             ),
             Icon::Back.svg()
         ),
+    )
+}
+
+/// `400`: an `after` the API would refuse.
+pub(crate) fn not_a_place(viewer: &Viewer<'_>) -> Answer {
+    not_a_place_in(
+        viewer,
+        Section::Applications,
+        "Every Application",
+        "/admin/applications",
+        "Application",
     )
 }
 
@@ -1177,27 +1206,12 @@ pub(crate) fn resources(
         }
         main.push_str("</ul>");
     }
-    if after.is_some() || read.next.is_some() {
-        main.push_str("<nav class=\"pages\" aria-label=\"Pages\">");
-        if after.is_some() {
-            write!(
-                main,
-                "<a class=\"btn\" data-vm-first href=\"{RESOURCES_PATH}\">{}The first page</a>",
-                Icon::Back.svg()
-            )
-            .ok();
-        }
-        if let Some(next) = &read.next {
-            write!(
-                main,
-                "<a class=\"btn next\" data-vm-next href=\"{RESOURCES_PATH}?after={}\">Next page{}</a>",
-                escape(&form_urlencoded::byte_serialize(next.as_bytes()).collect::<String>()),
-                Icon::Forward.svg()
-            )
-            .ok();
-        }
-        main.push_str("</nav>");
-    }
+    pager(
+        &mut main,
+        RESOURCES_PATH,
+        after.is_some(),
+        read.next.as_deref(),
+    );
     section_page(
         StatusCode::OK,
         viewer,
@@ -1209,21 +1223,12 @@ pub(crate) fn resources(
 
 /// `400`: an `after` the API would refuse.
 pub(crate) fn resources_not_a_place(viewer: &Viewer<'_>) -> Answer {
-    section_page(
-        StatusCode::BAD_REQUEST,
+    not_a_place_in(
         viewer,
         Section::Resources,
         "Resources and Grants",
-        &format!(
-            "<h1 class=\"page-title\">Resources and Grants</h1>{}\
-             <nav class=\"pages\" aria-label=\"Pages\"><a class=\"btn\" data-vm-first href=\"{RESOURCES_PATH}\">{}The first page</a></nav>",
-            theme::notice(
-                Mark::Error,
-                "data-vm-error=\"malformed\" role=\"alert\"",
-                "This address does not name a place in the list: it names no Resource that could be."
-            ),
-            Icon::Back.svg()
-        ),
+        RESOURCES_PATH,
+        "Resource",
     )
 }
 
@@ -1742,4 +1747,174 @@ pub(crate) fn grants_unknown(viewer: &Viewer<'_>, resource: &str) -> Answer {
             )
         ),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use http_body_util::BodyExt;
+
+    use super::*;
+    use crate::api::AdminResourcesView;
+    use crate::user::User;
+
+    async fn html_of(answer: Answer) -> (StatusCode, String) {
+        let status = answer.status();
+        let body = answer.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    /// The text from `from` to the end of the first `</nav>` after it, none
+    /// when `html` has no `from`.
+    fn nav_from<'h>(html: &'h str, from: &str) -> Option<&'h str> {
+        let start = html.find(from)?;
+        let from_here = html.get(start..)?;
+        let end = from_here.find("</nav>")? + "</nav>".len();
+        from_here.get(..end)
+    }
+
+    fn pager_of(html: &str) -> Option<&str> {
+        nav_from(html, "<nav class=\"pages\"")
+    }
+
+    fn first_page(path: &str) -> String {
+        format!(
+            "<a class=\"btn\" data-vm-first href=\"{path}\">{}The first page</a>",
+            Icon::Back.svg()
+        )
+    }
+
+    fn next_page(path: &str, after: &str) -> String {
+        format!(
+            "<a class=\"btn next\" data-vm-next href=\"{path}?after={after}\">Next page{}</a>",
+            Icon::Forward.svg()
+        )
+    }
+
+    /// What the pager of a list at `path` is for each of the four ways a
+    /// page can have a place before it and a place after it.
+    fn expected_pagers(path: &str) -> [Option<String>; 4] {
+        let wrap = |inside: String| {
+            Some(format!(
+                "<nav class=\"pages\" aria-label=\"Pages\">{inside}</nav>"
+            ))
+        };
+        [
+            None,
+            wrap(first_page(path)),
+            wrap(next_page(path, "b+c%26d%C3%A9")),
+            wrap(format!(
+                "{}{}",
+                first_page(path),
+                next_page(path, "b+c%26d%C3%A9")
+            )),
+        ]
+    }
+
+    const NEXT: &str = "b c&d\u{e9}";
+
+    fn administrator() -> User {
+        User {
+            id: "ada".into(),
+            groups: vec![],
+        }
+    }
+
+    #[tokio::test]
+    async fn the_pager_of_the_applications_is_unchanged() {
+        let user = administrator();
+        let viewer = Viewer {
+            user: &user,
+            name: None,
+            sign_out: None,
+            admin: true,
+        };
+        let expected = expected_pagers("/admin/applications");
+        let cases = [
+            (None, None),
+            (Some("a"), None),
+            (None, Some(NEXT)),
+            (Some("a"), Some(NEXT)),
+        ];
+        for ((after, next), expected) in cases.into_iter().zip(expected) {
+            let (status, html) = html_of(every_application(&viewer, &[], &[], after, next)).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                pager_of(&html).map(str::to_owned),
+                expected,
+                "{after:?} {next:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_pager_of_the_resources_is_unchanged() {
+        let user = administrator();
+        let viewer = Viewer {
+            user: &user,
+            name: None,
+            sign_out: None,
+            admin: true,
+        };
+        let expected = expected_pagers("/admin/resources");
+        let cases = [
+            (None, None),
+            (Some("a"), None),
+            (None, Some(NEXT)),
+            (Some("a"), Some(NEXT)),
+        ];
+        for ((after, next), expected) in cases.into_iter().zip(expected) {
+            let read = AdminResourcesView {
+                resources: Vec::new(),
+                next: next.map(str::to_owned),
+            };
+            let (status, html) = html_of(resources(&viewer, &read, after)).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                pager_of(&html).map(str::to_owned),
+                expected,
+                "{after:?} {next:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_place_that_is_not_one_is_said_as_before() {
+        let user = administrator();
+        let viewer = Viewer {
+            user: &user,
+            name: None,
+            sign_out: None,
+            admin: true,
+        };
+        let said = |title: &str, path: &str, what: &str| {
+            format!(
+                "<h1 class=\"page-title\">{title}</h1>{}\
+                 <nav class=\"pages\" aria-label=\"Pages\"><a class=\"btn\" data-vm-first href=\"{path}\">{}The first page</a></nav>",
+                theme::notice(
+                    Mark::Error,
+                    "data-vm-error=\"malformed\" role=\"alert\"",
+                    &format!(
+                        "This address does not name a place in the list: it names no {what} that could be."
+                    )
+                ),
+                Icon::Back.svg()
+            )
+        };
+        let (status, html) = html_of(not_a_place(&viewer)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(html.contains("<title>Every Application"));
+        let body = nav_from(&html, "<h1 class=\"page-title\">").unwrap();
+        assert_eq!(
+            body,
+            said("Every Application", "/admin/applications", "Application")
+        );
+        let (status, html) = html_of(resources_not_a_place(&viewer)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(html.contains("<title>Resources and Grants"));
+        let body = nav_from(&html, "<h1 class=\"page-title\">").unwrap();
+        assert_eq!(
+            body,
+            said("Resources and Grants", "/admin/resources", "Resource")
+        );
+    }
 }

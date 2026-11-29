@@ -1,7 +1,5 @@
 use std::time::Duration;
 
-use sha2::{Digest, Sha256};
-
 use crate::platform_db::{Cause, DbError};
 
 /// One migration of a Version, as `drizzle-kit` generated it.
@@ -15,7 +13,7 @@ pub struct Migration {
 
 impl Migration {
     pub fn new(name: String, sql: String) -> Self {
-        let sha256 = crate::hex::encode(&Sha256::digest(sql.as_bytes()));
+        let sha256 = crate::hex::sha256(sql.as_bytes());
         Self { name, sql, sha256 }
     }
 }
@@ -242,6 +240,17 @@ impl Problem {
             step,
             cause: Cause::TimedOut(limit),
         }
+    }
+
+    /// What `work` comes to, if it ends within `limit`: else `step` timed out.
+    pub(super) async fn within<T>(
+        step: Step,
+        limit: Duration,
+        work: impl Future<Output = T>,
+    ) -> Result<T, Self> {
+        tokio::time::timeout(limit, work)
+            .await
+            .map_err(|_| Self::timed_out(step, limit))
     }
 
     /// Something that should not happen happened: `step` says what. Not a

@@ -5,6 +5,7 @@ use serde::de::{self, DeserializeOwned, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 
+use crate::outbound::target::MOST_HOST_BYTES;
 use crate::own_db::Migration;
 use crate::platform_db::IDENTIFIER_BYTES;
 use crate::registry::{Access, Asked, Change, DeclaredAccess, List, Named, NewVersion, Resource};
@@ -405,7 +406,7 @@ pub(super) fn read_resource(body: &[u8]) -> Result<ToRegister, FormProblem> {
             ))
         }
     };
-    bounded(&host, 1, 253, HOST)?;
+    bounded(&host, 1, MOST_HOST_BYTES, HOST)?;
     bounded(&database, 1, IDENTIFIER_BYTES, DATABASE)?;
     bounded(&role, 1, IDENTIFIER_BYTES, ROLE)?;
     bounded(&password, 1, 1_024, PASSWORD)?;
@@ -730,7 +731,7 @@ pub(super) fn read_logins_change(body: &[u8]) -> Result<LoginsChange, FormProble
     if let Some(value) = object.0.get("host") {
         let host: String = serde_json::from_str(value.get())
             .map_err(|_| FormProblem::Fixed("host is not a string"))?;
-        bounded(&host, 1, 253, HOST)?;
+        bounded(&host, 1, MOST_HOST_BYTES, HOST)?;
         change.host = Some(host);
         change.members.push("host");
     }

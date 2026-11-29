@@ -15,8 +15,9 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use super::definition::{is_serial, oid};
+use super::definition::is_serial;
 use super::{Action, Generated, Identity, Relation, Scalar, Structure};
+use crate::executor::oid;
 
 /// The first type OID Postgres gives to an object made in a database: below
 /// it every type is Postgres's own, with the same OID on every server.

@@ -12,14 +12,12 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-/// The most bytes a name has.
-const MAX_NAME_BYTES: usize = 253;
+use crate::origin::HTTPS_PORT;
+
+use super::target::MOST_HOST_BYTES;
 
 /// The most bytes a label has.
 const MAX_LABEL_BYTES: usize = 63;
-
-/// The port an entry without one is on: the one `https` is.
-const HTTPS_PORT: u16 = 443;
 
 /// The most bytes a host asked for in the Operation log's filter may have
 /// (blackbox/CONTRACT.md, "The Operation log": "1 to 260 bytes, what a
@@ -312,7 +310,7 @@ fn last_label_is_a_number(name: &str) -> bool {
 /// Whether `name` is 1 to 253 bytes of labels of 1 to 63 letters, digits
 /// and `-`, no label starting or ending with `-`.
 fn valid_name(name: &str) -> bool {
-    if name.is_empty() || name.len() > MAX_NAME_BYTES {
+    if name.is_empty() || name.len() > MOST_HOST_BYTES {
         return false;
     }
     name.split('.').all(|label| {

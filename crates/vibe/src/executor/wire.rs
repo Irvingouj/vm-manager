@@ -27,6 +27,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::{Instant, timeout, timeout_at};
 
+use super::oid;
 use super::{
     Failure, IdentityKey, Isolation, Label, Level, Limit, Limits, Param, Rows, Target, Values,
     identity,
@@ -1290,28 +1291,21 @@ fn database_error(body: &ErrorResponseBody) -> Failure {
 /// boolean; `int2`, `int4`, `float4` and `float8` as numbers; `json` and
 /// `jsonb` parsed; anything else, or a value that does not read as its type
 /// says (a float that is not finite), as the text itself.
-fn decode(oid: u32, text: &[u8]) -> Value {
-    const BOOL: u32 = 16;
-    const INT2: u32 = 21;
-    const INT4: u32 = 23;
-    const JSON: u32 = 114;
-    const FLOAT4: u32 = 700;
-    const FLOAT8: u32 = 701;
-    const JSONB: u32 = 3802;
+fn decode(type_oid: u32, text: &[u8]) -> Value {
     let text = String::from_utf8_lossy(text);
-    let typed = match oid {
-        BOOL => match &*text {
+    let typed = match type_oid {
+        oid::BOOL => match &*text {
             "t" => Some(Value::Bool(true)),
             "f" => Some(Value::Bool(false)),
             _ => None,
         },
-        INT2 | INT4 => text.parse::<i64>().ok().map(Value::from),
-        FLOAT4 | FLOAT8 => text
+        oid::INT2 | oid::INT4 => text.parse::<i64>().ok().map(Value::from),
+        oid::FLOAT4 | oid::FLOAT8 => text
             .parse::<f64>()
             .ok()
             .and_then(serde_json::Number::from_f64)
             .map(Value::Number),
-        JSON | JSONB => serde_json::from_str(&text).ok(),
+        oid::JSON | oid::JSONB => serde_json::from_str(&text).ok(),
         _ => None,
     };
     typed.unwrap_or_else(|| Value::String(text.into_owned()))

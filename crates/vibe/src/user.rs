@@ -12,8 +12,42 @@ pub struct User {
 }
 
 impl User {
+    /// The Groups' names as the Authorization decision takes them:
+    /// borrowed, not copied.
+    pub fn group_names(&self) -> Vec<&str> {
+        self.groups.iter().map(String::as_str).collect()
+    }
+
+    /// Whether the User is in the Group named `group`.
+    pub fn is_in(&self, group: &str) -> bool {
+        self.groups.iter().any(|g| g == group)
+    }
+
     /// `{ id, groups }`, as Application code receives it.
     pub fn to_json(&self) -> Value {
         json!({ "id": self.id, "groups": self.groups })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::User;
+
+    #[test]
+    fn a_user_is_in_the_groups_it_names_and_no_other() {
+        let user = User {
+            id: "ada".into(),
+            groups: vec!["builders".into(), "admins".into()],
+        };
+        assert_eq!(user.group_names(), ["builders", "admins"]);
+        assert!(user.is_in("admins"));
+        assert!(!user.is_in("admin"));
+        assert!(!user.is_in(""));
+        let nobody = User {
+            id: "bob".into(),
+            groups: Vec::new(),
+        };
+        assert!(nobody.group_names().is_empty());
+        assert!(!nobody.is_in("admins"));
     }
 }

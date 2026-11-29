@@ -121,14 +121,13 @@ impl OwnDatabases {
             }
             Ok(Err(problem)) | Err(problem) => Err(problem),
         };
-        let closed = tokio::time::timeout(CLOSE_TIMEOUT, self.close_owner(&names, known))
-            .await
-            .unwrap_or_else(|_| {
-                Err(Problem::timed_out(
-                    steps::MIGRATION_ROLE_CLOSE,
-                    CLOSE_TIMEOUT,
-                ))
-            });
+        let closed = Problem::within(
+            steps::MIGRATION_ROLE_CLOSE,
+            CLOSE_TIMEOUT,
+            self.close_owner(&names, known),
+        )
+        .await
+        .and_then(|closed| closed);
         if let Err(problem) = closed {
             // Tried again before the own database is next used.
             known.in_form.store(false, Ordering::Release);

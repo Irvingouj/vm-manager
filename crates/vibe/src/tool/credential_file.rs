@@ -22,7 +22,9 @@ use serde::{Deserialize, Serialize};
 
 use super::client::{Installation, Route};
 use super::theirs::Theirs;
+use crate::credentials::secret::RANDOM_TEXT_LENGTH;
 use crate::registry::is_dns_label;
+use crate::tool_credentials::MAX_PRESENTED;
 
 /// The file's name in the folder.
 const FILE_NAME: &str = "tool-credential.json";
@@ -38,7 +40,7 @@ const MAX_FILE_BYTES: u64 = 64 * 1024;
 
 /// The shortest and longest credential text taken from the installation or
 /// the file.
-const CREDENTIAL_LENGTH: std::ops::RangeInclusive<usize> = 43..=512;
+const CREDENTIAL_LENGTH: std::ops::RangeInclusive<usize> = RANDOM_TEXT_LENGTH..=MAX_PRESENTED;
 
 /// A tool credential's text on the Builder's machine. No `Debug`, no
 /// `Display`: it is read only to be sent, through [`Secret::expose`].
@@ -190,19 +192,11 @@ pub struct Place {
 impl Place {
     /// The folder from the environment; a message when there is none.
     pub fn from_environment() -> Result<Self, Problem> {
-        if let Some(config) = std::env::var_os("XDG_CONFIG_HOME") {
-            let config = PathBuf::from(config);
-            if config.is_absolute() {
-                return Ok(Self {
-                    folder: config.join("vibe"),
-                });
-            }
-        }
-        match std::env::var_os("HOME").map(PathBuf::from) {
-            Some(home) if home.is_absolute() => Ok(Self {
-                folder: home.join(".config").join("vibe"),
+        match super::user_folder("XDG_CONFIG_HOME", ".config") {
+            Some(config) => Ok(Self {
+                folder: config.join("vibe"),
             }),
-            _ => Err(Problem::NoFolder),
+            None => Err(Problem::NoFolder),
         }
     }
 

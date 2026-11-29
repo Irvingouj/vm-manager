@@ -145,7 +145,8 @@ impl OwnDatabases {
         structure: &Structure,
     ) -> Result<(), Problem> {
         let tables = serde_json::json!(structure);
-        let kept = tokio::time::timeout(
+        let kept = Problem::within(
+            steps::CAPTURE_CHECK,
             WRITE_TIMEOUT,
             self.platform.pool().run(async |client: &mut Client| {
                 client
@@ -171,8 +172,7 @@ impl OwnDatabases {
                     .map_err(DbError::from)
             }),
         )
-        .await
-        .map_err(|_| Problem::timed_out(steps::CAPTURE_CHECK, WRITE_TIMEOUT))?
+        .await?
         .map_err(|e| Problem::unavailable(steps::CAPTURE_CHECK, &e))?;
         if kept == 1 {
             Ok(())

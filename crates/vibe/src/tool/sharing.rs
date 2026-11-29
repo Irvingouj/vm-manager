@@ -25,11 +25,8 @@ use super::credential_file::Kept;
 use super::theirs::Theirs;
 use super::versions::signed_in_for;
 use super::{Done, Ending, Exit, Output, call, not_success};
+use crate::api::MAX_ENTRY_BYTES;
 use crate::resources::fits_text;
-
-/// The longest user id, Group or email address taken, in bytes (as the
-/// API's).
-const MAX_ENTRY_BYTES: usize = 256;
 
 /// `vibe show`.
 #[derive(clap::Args)]

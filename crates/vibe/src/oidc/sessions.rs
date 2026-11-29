@@ -74,6 +74,7 @@ use crate::credentials::seal::Sealer;
 use crate::credentials::secret::Secret;
 use crate::log;
 use crate::platform_db::{DbError, PlatformDatabase, rfc3339};
+use crate::tool_credentials::end_by_digest;
 use crate::user::User;
 
 /// The most sessions a User holds.
@@ -646,7 +647,7 @@ impl Renewal {
             }
             Subject::Tool(digest) => {
                 log::record("tool-credential-ended", json!({ "reason": why }));
-                end_tool_credential(&self.database, &digest).await
+                end_by_digest(&self.database, &digest).await
             }
         };
         match ended {
@@ -758,26 +759,6 @@ async fn end_session(database: &PlatformDatabase, session: i64) -> Result<(), Db
         .run(async |client: &mut Client| {
             client
                 .execute("DELETE FROM sessions WHERE id = $1", &[&session])
-                .await
-                .map_err(DbError::from)
-        })
-        .await?;
-    Ok(())
-}
-
-/// Ends a tool credential at its renewal.
-async fn end_tool_credential(
-    database: &PlatformDatabase,
-    digest: &[u8; 32],
-) -> Result<(), DbError> {
-    database
-        .pool()
-        .run(async |client: &mut Client| {
-            client
-                .execute(
-                    "DELETE FROM tool_credentials WHERE digest = $1",
-                    &[&digest.as_slice()],
-                )
                 .await
                 .map_err(DbError::from)
         })
