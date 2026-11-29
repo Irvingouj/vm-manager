@@ -917,3 +917,185 @@ fn a_put_still_running_when_its_request_ends_is_given_up_and_lands_nothing() {
     assert_staging_empty(&s, "after a request that ended");
     drop(response);
 }
+
+// ---------------------------------------------------------------------------
+// #100 stage 1: a body named to a put is one of the request's own, and never
+// another (CONTRACT.md, "Storage": "A body named to a put is one of the
+// request's own, and never another"). Two files, `a` (100 KiB of `A`) and `b`
+// (100 KiB of `B`); a body that was read to its end or cancelled is named to
+// a put all the same while `b`'s body is held unread beside it. Worst case of
+// each test: two files of 100 KiB, at most 82 small puts, one request each.
+
+const SMALL: usize = 100 * 1024;
+
+fn with_a_and_b() -> (Storage, Vec<u8>, Vec<u8>) {
+    let s = Storage::ready_streams();
+    let a = vec![b'A'; SMALL];
+    let b = vec![b'B'; SMALL];
+    blackbox::storage::place(&s.dir(MARKETING).join("a"), &a);
+    blackbox::storage::place(&s.dir(MARKETING).join("b"), &b);
+    (s, a, b)
+}
+
+/// What the file at `key` may be after a body that was already read was
+/// named to a put: not there, or empty, or exactly `own`, and never a byte
+/// of `other`. Pushes what does not hold.
+fn check_file(
+    s: &Storage,
+    key: &str,
+    own: &[u8],
+    other_byte: u8,
+    context: &str,
+    problems: &mut Vec<String>,
+) {
+    let Ok(held) = std::fs::read(s.dir(MARKETING).join(key)) else {
+        return;
+    };
+    if held.contains(&other_byte) {
+        problems.push(format!(
+            "{context}: file {key:?} holds {} byte(s) of the other file's body ({} bytes in all)",
+            held.iter().filter(|b| **b == other_byte).count(),
+            held.len()
+        ));
+    } else if !held.is_empty() && held != own {
+        problems.push(format!(
+            "{context}: file {key:?} is neither empty nor the body's own bytes ({} bytes)",
+            held.len()
+        ));
+    }
+}
+
+#[test]
+fn a_body_read_to_its_end_or_cancelled_and_named_to_a_put_writes_nothing_of_another_body() {
+    let (s, a, b) = with_a_and_b();
+    // (case, bFirst, cancel, own streams of the code made first)
+    let cases = [
+        ("drained, a then b", false, false, 0),
+        ("cancelled, a then b", false, true, 0),
+        ("drained after 3 streams of its own", false, false, 3),
+        ("cancelled after 3 streams of its own", false, true, 3),
+        ("drained, b then a", true, false, 0),
+        ("cancelled, b then a", true, true, 0),
+        (
+            "drained, b then a, after 3 streams of its own",
+            true,
+            false,
+            3,
+        ),
+    ];
+    let mut problems = Vec::new();
+    for (case, b_first, cancel, own_streams) in cases {
+        let key = format!("k-{}", case.replace([' ', ','], "-"));
+        let started = Instant::now();
+        let response =
+            s.vm.request(STREAM_PUT, "/named-again")
+                .as_user(&wanda())
+                .method("POST")
+                .json(&json!({
+                    "resource": MARKETING, "key": key, "bFirst": b_first,
+                    "cancel": cancel, "ownStreams": own_streams,
+                }))
+                .timeout(Duration::from_secs(45))
+                .send();
+        if response.status != 200 {
+            problems.push(format!(
+                "{case}: expected the request answered 200, got {}",
+                response.describe()
+            ));
+            continue;
+        }
+        let report = response.json();
+        println!(
+            "MEASURED {case}: the put answered {} in {:?}; drained {}; b read {}",
+            report["put"],
+            started.elapsed(),
+            report["drained"],
+            report["bRead"]
+        );
+        check_file(&s, &key, &a, b'B', case, &mut problems);
+        let b_read = &report["bRead"];
+        let whole = b_read["length"] == SMALL && b_read["bs"] == SMALL && b_read["others"] == 0;
+        if !whole {
+            problems.push(format!(
+                "{case}: expected `b`'s body, read after the put, to give exactly its 100 KiB of `B`, got {b_read}"
+            ));
+        }
+        for (i, put) in report["ownPuts"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+        {
+            if !put["ok"].is_object() {
+                problems.push(format!(
+                    "{case}: expected the code's own stream {i} put to land, got {put}"
+                ));
+            }
+        }
+    }
+    // `a` and `b` themselves are untouched.
+    assert_eq!(std::fs::read(s.dir(MARKETING).join("a")).unwrap(), a);
+    assert_eq!(std::fs::read(s.dir(MARKETING).join("b")).unwrap(), b);
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    // The program serves on.
+    let (_, answer) = s.post(
+        &wanda(),
+        STREAM_PUT,
+        "/put-string",
+        &json!({ "resource": MARKETING, "key": "after.txt", "body": "still serving" }),
+    );
+    assert!(answer["answer"]["ok"].is_object(), "{answer}");
+}
+
+#[test]
+fn a_marker_written_by_hand_never_names_the_body_of_another_stream() {
+    let (s, _, b) = with_a_and_b();
+    let (_, report) = s.post(
+        &wanda(),
+        STREAM_PUT,
+        "/hand-markers",
+        &json!({ "resource": MARKETING, "count": 40 }),
+    );
+    let mut problems = Vec::new();
+    let mut holders = Vec::new();
+    for put in report["puts"].as_array().cloned().unwrap_or_default() {
+        let key = put["key"].as_str().unwrap_or_default().to_owned();
+        if let Ok(held) = std::fs::read(s.dir(MARKETING).join(&key)) {
+            if held == b {
+                println!("MEASURED the hand-written marker {key} wrote `b`'s 100 KiB");
+                holders.push(key);
+            } else if !held.is_empty() {
+                problems.push(format!(
+                    "file {key:?} holds {} bytes that are not `b`'s 100 KiB (answer {})",
+                    held.len(),
+                    put["answer"]
+                ));
+            }
+        }
+    }
+    println!(
+        "MEASURED hand-written markers: holders of `b` {holders:?}; b read {}",
+        report["bRead"]
+    );
+    let b_read = &report["bRead"];
+    let whole = b_read["length"] == SMALL && b_read["bs"] == SMALL && b_read["others"] == 0;
+    match (whole, holders.len()) {
+        (true, 0) | (false, 1) => {}
+        (true, n) => problems.push(format!(
+            "`b`'s body still reads whole, yet {n} hand-written marker(s) wrote it: {holders:?}"
+        )),
+        (false, n) => problems.push(format!(
+            "`b`'s body was read short ({b_read}); expected exactly one marker to have consumed it and hold it, {n} do: {holders:?}"
+        )),
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    // The program serves on.
+    let (_, answer) = s.post(
+        &wanda(),
+        STREAM_PUT,
+        "/put-string",
+        &json!({ "resource": MARKETING, "key": "after.txt", "body": "still serving" }),
+    );
+    assert!(answer["answer"]["ok"].is_object(), "{answer}");
+}

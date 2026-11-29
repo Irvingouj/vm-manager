@@ -30,6 +30,14 @@
 //       status and text.
 //   POST /send-file { url, method, resource, key }
 //       a stored file's `body` as the call's body (the raw host interface).
+//   POST /send-drained { url, resource, source }
+//       a body named to a call again after it was read to its end, with the
+//       stored file `b` got and held unread beside it. `source` is "file"
+//       (the body of the stored file `a`, got and drained) or "answer" (the
+//       body of the answer of a first call to `<url>/first`, drained); then
+//       `fetch(<url>/upload, { method: "PUT", body })`; then `b`'s body is
+//       read: { sent: { status } | { rejected }, bRead: { length, bs,
+//       others } | { threw } }
 //   POST /put-answer { url, resource, key }
 //       the answer's body put into Storage as it is.
 //   GET /text?url=         the answer read with text(); { status, text }.
@@ -284,6 +292,54 @@ globalThis.default = {
         } catch (e) {
           return json({ rejected: rejection(e) });
         }
+      }
+      case "/send-drained": {
+        const b = await request.json();
+        const drain = async (stream) => {
+          const reader = stream.getReader();
+          for (;;) {
+            const { done } = await reader.read();
+            if (done) break;
+          }
+          reader.releaseLock();
+        };
+        let body;
+        let held;
+        if (b.source === "answer") {
+          const first = await fetch(b.url + "/first");
+          body = first.body;
+          held = await env.VM.invoke("storage.get", { resource: b.resource, key: "b" });
+          await drain(body);
+        } else {
+          const a = await env.VM.invoke("storage.get", { resource: b.resource, key: "a" });
+          body = a.ok.body;
+          held = await env.VM.invoke("storage.get", { resource: b.resource, key: "b" });
+          await drain(body);
+        }
+        if (!held || !held.ok) return json({ error: "no file b", held });
+        let sent;
+        try {
+          const answer = await fetch(b.url + "/upload", { method: "PUT", body });
+          sent = { status: answer.status };
+        } catch (e) {
+          sent = { rejected: message(e) };
+        }
+        let bRead;
+        try {
+          const reader = held.ok.body.getReader();
+          let length = 0;
+          let bs = 0;
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            length += value.length;
+            for (let i = 0; i < value.length; i++) if (value[i] === 66) bs += 1;
+          }
+          bRead = { length, bs, others: length - bs };
+        } catch (e) {
+          bRead = { threw: message(e) };
+        }
+        return json({ sent, bRead });
       }
       case "/put-answer": {
         const b = await request.json();

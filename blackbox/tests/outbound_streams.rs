@@ -327,3 +327,54 @@ fn an_answers_body_read_by_the_code_comes_in_chunks_of_at_most_64_kib() {
     assert!(answer["chunks"].as_u64().unwrap() >= 32, "{report}");
     assert_eq!(answer["bodyIsStream"], true, "{report}");
 }
+
+#[test]
+fn a_body_read_to_its_end_and_named_to_a_call_again_sends_nothing_of_another_body() {
+    // Worst case: two files of 100 KiB, one answer of 100 KiB, two calls.
+    let small = 100 * 1024;
+    for source in ["file", "answer"] {
+        let w = with_storage();
+        let a = vec![b'A'; small];
+        std::fs::write(w.s.dir(MARKETING).join("a"), &a).unwrap();
+        std::fs::write(w.s.dir(MARKETING).join("b"), vec![b'B'; small]).unwrap();
+        w.origin.script(move |seen| {
+            if seen.path() == "/first" {
+                Reply::ok(&vec![b'A'; 100 * 1024])
+                    .header("content-type", "application/octet-stream")
+            } else {
+                Reply::ok(b"received")
+            }
+        });
+        let response =
+            w.s.vm
+                .request(APP, "/send-drained")
+                .as_user(&wanda())
+                .method("POST")
+                .json(&json!({
+                    "url": w.origin.url(""), "resource": MARKETING, "source": source,
+                }))
+                .timeout(Duration::from_secs(45))
+                .send();
+        assert_eq!(response.status, 200, "{source}: {}", response.describe());
+        let report = response.json();
+        println!("MEASURED {source}: the call named a drained body: {report}");
+        let uploads: Vec<_> = w
+            .origin
+            .requests()
+            .into_iter()
+            .filter(|seen| seen.path() == "/upload")
+            .collect();
+        for seen in &uploads {
+            assert!(
+                !seen.body_head.contains(&b'B'),
+                "{source}: expected the server to receive no byte of `b`, {}",
+                seen.describe()
+            );
+        }
+        let b_read = &report["bRead"];
+        assert!(
+            b_read["length"] == small && b_read["bs"] == small && b_read["others"] == 0,
+            "{source}: expected `b`'s body, held unread beside, to read whole afterwards, got {report}"
+        );
+    }
+}

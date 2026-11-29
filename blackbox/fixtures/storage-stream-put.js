@@ -40,6 +40,21 @@
 //       get `from`, put `replaceWith` at `from` (which leaves the body got
 //       before untouched: the file as it was opened), then put that body at
 //       `to`: { first, replaced, second }
+//   /named-again { resource, key, bFirst, cancel, ownStreams }
+//       a body named to a put is one of the request's own: the files `a`
+//       and `b` are got (`b` first when `bFirst`, else `a` first), after
+//       `ownStreams` puts of small streams of the code's own, each awaited
+//       (so that the stream numbers on the two sides may differ); the body
+//       of `a` is read to its end (or, with `cancel`, cancelled) and then
+//       named to a put at `key`; `b`'s body, held unread meanwhile, is read
+//       afterwards: { ownPuts, drained, put, bRead } where a read is
+//       { length, as, bs, others } (counts of the bytes `A`, `B` and the
+//       rest) or { threw }
+//   /hand-markers { resource, count }
+//       `b` is got and held unread; then for each n from 0 to `count`,
+//       put `hand-native-<n>` with the body `{ $native: n }` and
+//       `hand-pumped-<n>` with `{ $pumped: n }`, written by hand; then
+//       `b`'s body is read: { puts: [{ key, answer }], bRead }
 
 function unhex(text) {
   const out = new Uint8Array(text.length / 2);
@@ -114,6 +129,37 @@ function stalledStream() {
     },
   });
 }
+
+// Reads a stream to its end; what it held, counted by byte: `A`, `B`, other.
+async function readAll(stream) {
+  try {
+    const reader = stream.getReader();
+    let length = 0;
+    let as = 0;
+    let bs = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const bytes = value instanceof Uint8Array ? value : new Uint8Array(value);
+      for (let i = 0; i < bytes.length; i++) {
+        if (bytes[i] === 65) as += 1;
+        else if (bytes[i] === 66) bs += 1;
+      }
+      length += bytes.length;
+    }
+    return { length, as, bs, others: length - as - bs };
+  } catch (e) {
+    return { threw: message(e) };
+  }
+}
+
+const smallStream = () =>
+  new ReadableStream({
+    start(controller) {
+      controller.enqueue(new Uint8Array([1, 2, 3]));
+      controller.close();
+    },
+  });
 
 globalThis.default = {
   async fetch(request) {
@@ -207,6 +253,55 @@ globalThis.default = {
         // was, whatever the key holds now.
         const second = await call("storage.put", { resource: b.resource, key: b.to, body: first.ok.body });
         return json({ first: { ok: metadataOf(first.ok) }, replaced, second });
+      }
+      case "/named-again": {
+        const ownPuts = [];
+        for (let i = 0; i < Number(b.ownStreams || 0); i++) {
+          ownPuts.push(
+            await call("storage.put", { resource: b.resource, key: `own/${i}`, body: smallStream() }),
+          );
+        }
+        const got = {};
+        for (const name of b.bFirst ? ["b", "a"] : ["a", "b"]) {
+          got[name] = await call("storage.get", { resource: b.resource, key: name });
+        }
+        if (!got.a || !got.a.ok || !got.b || !got.b.ok) return json({ error: "no files", got: { a: got.a && Object.keys(got.a), b: got.b && Object.keys(got.b) } });
+        const aBody = got.a.ok.body;
+        let drained;
+        if (b.cancel) {
+          drained = await aBody.cancel().then(
+            () => ({ cancelled: true }),
+            (e) => ({ threw: message(e) }),
+          );
+        } else {
+          const reader = aBody.getReader();
+          let length = 0;
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            length += value.length;
+          }
+          reader.releaseLock();
+          drained = { length };
+        }
+        const put = await call("storage.put", { resource: b.resource, key: b.key, body: aBody });
+        const bRead = await readAll(got.b.ok.body);
+        return json({ ownPuts, drained, put, bRead });
+      }
+      case "/hand-markers": {
+        const held = await call("storage.get", { resource: b.resource, key: "b" });
+        if (!held || !held.ok) return json({ error: "no file b", held });
+        const puts = [];
+        for (let n = 0; n <= Number(b.count); n++) {
+          for (const [kind, marker] of [
+            ["native", { $native: n }],
+            ["pumped", { $pumped: n }],
+          ]) {
+            const key = `hand-${kind}-${n}`;
+            puts.push({ key, answer: await call("storage.put", { resource: b.resource, key, body: marker }) });
+          }
+        }
+        return json({ puts, bRead: await readAll(held.ok.body) });
       }
       case "/own-stream-puts": {
         const count = Number(b.count || 16);
