@@ -128,3 +128,8 @@ Written by a delegated model from a brief (part of it with a script); every conv
 - Six batches on the branch `entropy/errors`, merged here: every type that is an error derives `thiserror::Error`; about 130 functions that answered a `String`, a `&'static str`, `()` or a tuple answer a type; no code compares an error's text; the words an outsider reads come from a method. Each batch was reviewed by an agent that had not written it, and what it found was fixed before the commit.
 - Every text is the text it was: unit tests hold the sentences to the literals of the code before, and the black-box files that read them were run (`~/vm-work/v/summary-x3.txt`, `summary-x5.txt`: every line `exit=0`).
 - `blackbox/tests/structure_errors.rs` refuses the old forms. What remains is named and counted in it and waits for ADR 0024: four channel items, five `From<..> for String` for `main.rs`.
+
+## Round 15: the merged tree, and the log's own check
+
+- After the merge of `entropy/errors` the driving session ran fmt, clippy, the unit tests (225 passed, `~/vm-work/v/m1-unit.log`), the six structure tests and 31 black-box files across the tool, the local run, Storage, own databases, OIDC, the API and the log: `~/vm-work/v/summary-m1.txt`, 40 lines, each `exit=0`.
+- `blackbox/tests/structure_log.rs`: nothing on the program's side but `log.rs` writes to a standard stream, makes a `tracing` event or span, or puts a subscriber together; no other logging crate is depended on. AGENTS.md has it as rule 14.

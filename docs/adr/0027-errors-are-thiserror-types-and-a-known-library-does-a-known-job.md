@@ -27,7 +27,7 @@ The same question, asked of helpers: the program wrote its own hex, its own perc
 
 - **Where a crate is the de facto answer and behaves the same for every input the program handles, the program uses it**, behind the module that is that thing's one home (`docs/architecture/module-map.md`), so that callers do not change and the choice can.
 - **Where the crate behaves differently, the program keeps its own and says why beside it.** Read on 2026-11-29: `form_urlencoded` and `percent-encoding` pass on a broken `%` escape that the API refuses; `time` reads a leap second and a long fraction that the API's times refuse; the HTML escapers write `'` another way than the pages do; `postgres-protocol`'s literal quoting writes `E'..'`; `cookie` parses a header the program must pass on byte for byte. Each of these would change what an outsider sees.
-- **A framework is not swapped inside a refactor.** `tracing` for the program's log (whose record is a contract), a template engine for the pages, `axum` for the routing, `cap-std` for Storage's directory: each changes an outside surface or the shape of a subsystem, and is a decision of its own (`docs/architecture/task-pool.md`, "Waiting for a decision").
+- **A framework is not swapped inside a refactor.** A template engine for the pages, `axum` for the routing, `cap-std` for Storage's directory: each changes an outside surface or the shape of a subsystem, and is a decision of its own (`docs/architecture/task-pool.md`, "Waiting for a decision"). The program's log was such a decision and was taken the same day: ADR 0028 puts it on `tracing` with the record's bytes kept.
 
 ## What was considered
 
