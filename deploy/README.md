@@ -60,7 +60,7 @@ sudo chown 65532 certs/privkey.pem
 sudo chmod 600 certs/privkey.pem
 ```
 
-The proxy speaks TLS 1.2 and 1.3 with this certificate and passes every request on to the platform with its `Host` unchanged. It sets no limit of its own on a request's size or time: the platform's own apply (a request body of at most 16 MiB).
+The proxy speaks TLS 1.2 and 1.3 with this certificate and passes every request on to the platform with its `Host` unchanged. It sets no limit of its own on a request's size or time: the platform's own apply (a request body of at most 16 MiB to the API, and of at most 5 GiB and 64 KiB to an Application).
 
 When the proxy cannot read the key, it does not start: `docker compose ps` shows it restarting, and `docker compose logs proxy` says `open /etc/caddy/certs/privkey.pem: permission denied`. Give the key to the user `65532` as above and run `docker compose restart proxy`.
 

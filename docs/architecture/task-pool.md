@@ -59,7 +59,7 @@ Another effort (#100, "Each Application's code runs in a process of its own") is
 | P37 | The gateway's three `Work` types (`gateway/mod.rs`, `storage.rs`, `transaction.rs`) repeat `resource_name`, `failed_unsent`, the `Label` and the "log.begin, else unlogged" ladder [A]; the audit path: moves of identical code only | open |
 | P38 | `resources.rs`: the row-lock prelude (`SELECT .. FOR NO KEY UPDATE`) six times with different columns; `set_grant` and `revoke_grant` share twelve lines [A] | open |
 | P39 | The Registry's `Kept` is built from two column lists with positions kept by hand (`registry.rs` loader and `kept_of`) [A] | open |
-| P40 | `registry.rs`, `resources.rs`, `own_db.rs` (2600 to 3500 lines each) as folders, by moves only, as `api/` | open |
+| P40 | `registry.rs`, `resources.rs`, `own_db.rs` (2600 to 3500 lines each) as folders, by moves only, as `api/` | done (round 7) |
 | T8 | `--timeout` written eight times in the tool with `300` and `1 to 3600` in the help by hand; the help's words differ by command [A] | open |
 | T9 | `tool/local/mod.rs`: `request_alone` and `reset_alone` share their first ten lines [A] | open |
 
@@ -86,6 +86,10 @@ Another effort (#100, "Each Application's code runs in a process of its own") is
 | R4 | The version-reading awk three times in `scripts/` [A]; `site/content/commands.md`'s version is not in `release-check.sh` | done: `scripts/package-version.sh`; `commands.md` is being rewritten by #100 |
 | R5 | Rust's version in `rust-toolchain.toml` and the `Dockerfile`, Postgres's major in compose and the tool: no check that they agree [A] | done: `blackbox/tests/structure_versions.rs` |
 | R6 | The command list of `site/scripts/capture-commands.sh` is typed by hand: a new command never reaches the page, and no test says so [A] | after #100 (it rewrites `capture-commands.sh` and `commands.md`) |
+| R7 | The reserved names in the SDK's check beside the program's; twelve `tsconfig.json` copies of the template's; exact npm pins in several `package.json`; the image's name in the workflow, a script and the harness: nothing tied them [A] | done: `blackbox/tests/structure_facts.rs` |
+| R8 | `sha256_of` in two release scripts, `refuse`/`fail` the same helper; a sourced `scripts/lib.sh` changes how the scripts are copied and the release tests start them [A] | open, low value |
+| R9 | SDK exports nothing outside their file uses (`BUILD`, `structuredResources`, `entrySource`, `mainVerb`, `arrayLiteral`, `decodeValue`, `parseArray`); removing `export` changes the packed SDK's bytes, not its behaviour [A] | open, low value |
+| R10 | The release workflow's target list beside `release-check.sh`'s: no check [A] | open |
 
 ## Waiting for a decision (not begun)
 

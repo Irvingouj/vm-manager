@@ -14,7 +14,7 @@ What already exists and constrains it (each read in this session; "contract" is 
 - An Operation log entry has `operation`, `statement` (text without values), `rows`, `outcome`, `reason`, `error` and the rest (contract, "The Operation log" and later sections). A non-SQL operation already writes its own text into `statement`: `history "<schema>"."<table>"` (contract, "Reading: the operation `history`").
 - Every operation runs as a task owned by the Operation gateway, at most 256 at once, waiting at most 5 s for a permit (code: `crates/vibe/src/gateway/mod.rs`, `OPERATIONS_AT_ONCE`, `PERMIT_WAIT`). The workspace's `tokio` has no `fs` feature, and `rustix` 1 with `fs` is already a dependency (code: root `Cargo.toml`). `unicode-normalization` 0.1.26 is already in the lock file (code: `Cargo.lock`).
 - The image runs as `65532:65532` with a read-only root filesystem, every capability dropped and `no-new-privileges`; the Compose file mounts only `deploy/ca/` read-only (contract, "Installing"; code: `Dockerfile`, `deploy/compose.yaml`).
-- A Resource's connection is stored as JSON in `resources.connection`, not yet encrypted; the ticket "Resources and Grants in full" seals it under `VIBE_SECRET_KEY` (code: `crates/vibe/src/resources.rs`, `mod sealed`; ADR 0018).
+- A Resource's connection is stored as JSON in `resources.connection`, not yet encrypted; the ticket "Resources and Grants in full" seals it under `VIBE_SECRET_KEY` (code: `crates/vibe/src/resources/connection.rs`, `mod sealed`; ADR 0018).
 
 ## The decision
 

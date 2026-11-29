@@ -70,3 +70,17 @@ A read-only audit of the largest files gave seventeen items; the twelve of low r
 - **Held**: `own_db`'s `FORM` has a fingerprint of the schema and the grants beside it, and a test fails when they change without it; a test requires each `vm.*` function of the schema to be granted or named as not granted on purpose; a test pins the reserved names' text.
 - **Left** (in the pool): the gateway's three `Work` types, the `--timeout` option written eight times (its help differs by command), the row-lock prelude of `resources.rs`, the Registry's two column lists, `request_alone`/`reset_alone`.
 - **Run**: fmt, clippy, unit tests (146 passed, `~/vm-work/v/e6-unit.log`), `structure_modules` (3); black-box `admin_grants_tool` (17), `admin_grants_by_group` (8), `admin_resources_tool` (14), `dashboard_admin_resource_page` (18), `dashboard_admin_resources` (9), `dashboard_admin_grant_revoke` (11), `dashboard_admin_grants_refused` (5), `oidc_connection` (25), `tool_sign_in` (16), `pull_tool` (14), `storage_raw` (17), `storage_durability` (3), `tx_raw_refusals` (4), `history_changes` (7), `own_database_first_version` (7), `api_resources` (14), `api_applications` (15), `local_dev` (13): `~/vm-work/v/summary-e6.txt`.
+
+## Round 7: three more modules are folders
+
+- `registry.rs`, `resources.rs` and `own_db.rs` (2600 to 3500 lines each) are folders, by moves only (a delegated model; a file a family, `mod.rs` the file to start with). Visibility widened to `pub(super)` where a sibling needs an item or a field, never past the module.
+- **Checked** by the driving session with `~/vm-work/entropy/verify-move2.py` for each module: the only differing lines are signatures rustfmt broke and the schema's `include_str!` path.
+- **Run**: fmt, clippy, unit tests (146 passed, `~/vm-work/v/e7-unit.log`), `structure_modules` (3); black-box `api_applications` (15), `api_resources` (14), `api_versions` (11), `grant_revoke` (11), `grant_lost_answer` (6), `lost_answer` (4), `resource_remove` (26), `admin_disable` (10), `own_database_migrations` (9), `own_database_first_version` (7), `own_database_runtime_role` (6), `history_changes` (7), `history_structure` (16), `sharing_lost_answer` (3): `~/vm-work/v/summary-e7.txt`.
+
+## Round 8: facts no build ties together
+
+A read-only audit of the SDK, the fixtures, the scripts, the site and the documents found no duplicate worth merging (the fixture projects' copies are on purpose: each is a real project a test sends) and several facts written in files nothing compares.
+
+- **Held** by `blackbox/tests/structure_facts.rs` (files only): the SDK's check reserves the names `origin.rs` reserves (seen red with one name taken out of `sdk/tooling/manifest.js`); each fixture project's `tsconfig.json` is the template's; a tool pinned exactly in the npm workspace is one version everywhere; the image's name is one in the workflow, `release-check.sh` and the harness.
+- **Corrected**: `blackbox/CONTRACT.md` and ADR 0019 named files that are folders now; `deploy/README.md` said a request body is at most 16 MiB, which is the API's bound, not an Application's (5 GiB and 64 KiB, `ingress::MAX_REQUEST_BODY_BYTES`).
+- **Run**: `structure_facts` (4), by `scripts/test-capped.sh`.
