@@ -49,25 +49,25 @@ Another effort (#100, "Each Application's code runs in a process of its own") is
 
 | # | Task | State |
 |---|---|---|
-| B1 | The four-lint `#![allow(...)]` header at the top of some 350 test files: set once in `blackbox/Cargo.toml`'s lint table, then `clippy::allow_attributes = "deny"` [A] | open |
-| B2 | Dead rig items: 19 `pub` names used nowhere [A] | open |
-| B3 | `fn alice() -> User` and friends: 178 definitions in 114 test files, most with the same body; one `blackbox::people` [A] | open |
-| B4 | `fn keys`, `assert_wrong_command_line`, `fn vm()`, `signed_in`, `send`: identical in 3 to 15 files each [A] | open |
-| B5 | "blackbox depends on no product crate" is checked only by `scripts/gate.sh`, which is no longer run per ticket: make it a test [A] | open |
+| B1 | The four-lint `#![allow(...)]` header at the top of some 350 test files: set once in `blackbox/Cargo.toml`'s lint table, then `clippy::allow_attributes = "deny"` [A] | left as it is: the four lints are allowed for helper functions of test files, which clippy's `allow-*-in-tests` do not reach; setting them in the crate needs a second lint table that repeats the workspace's, a worse duplicate than the header |
+| B2 | Dead rig items: 19 `pub` names used nowhere [A] | done |
+| B3 | `fn alice() -> User` and friends: 178 definitions in 114 test files, most with the same body; one `blackbox::people` [A] | left as it is: one-line constructors, and the same name is a different person from file to file (`alice` with and without Groups); a shared one would give a name two meanings |
+| B4 | `fn keys`, `assert_wrong_command_line`, `fn vm()`, `signed_in`, `send`: identical in 3 to 15 files each [A] | done for `keys`, `send`, `listed`, `lose_dropped`, `answer_of`, `behind_a_proxy` (identical copies only); `assert_wrong_command_line` and `signed_in` belong in `blackbox/src/tool.rs`: after #100 |
+| B5 | "blackbox depends on no product crate" is checked only by `scripts/gate.sh`, which is no longer run per ticket: make it a test [A] | done: `blackbox/tests/structure_blackbox_alone.rs` reads `Cargo.lock`; the gate's bash copy is gone |
 | B6 | Polling loops: about eight shapes of "until, within, every 100 ms" in the rig; one `wait::until` with the others as thin wrappers [A] | open |
 | B7 | The rig's servers read a request head with the same loop in six places; `decode_chunked` twice [A] | open |
-| B8 | `release.rs::VERSION` repeats `package_version()` [A] | open |
+| B8 | `release.rs::VERSION` repeats `package_version()` [A] | after #100 (it changes that line) |
 
 ## Repository, scripts, documents
 
 | # | Task | State |
 |---|---|---|
-| R1 | `prototypes/execution-core/runtime-snapshot.bin` (619 KB): nothing reads it [A] | open |
-| R2 | ADR statuses: 0020 to 0023 say `proposed` and are shipped; a check that every ADR has a status of a fixed set [A] | open |
-| R3 | README.md and AGENTS.md lines that name a state long past ("the first release, v0.1.0") [A] | open |
-| R4 | The version-reading awk three times in `scripts/` [A]; `site/content/commands.md`'s version is not in `release-check.sh` | open |
-| R5 | Rust's version in `rust-toolchain.toml` and the `Dockerfile`, Postgres's major in compose and the tool: no check that they agree [A] | open |
-| R6 | The command list of `site/scripts/capture-commands.sh` is typed by hand: a new command never reaches the page, and no test says so [A] | open |
+| R1 | `prototypes/execution-core/runtime-snapshot.bin` (619 KB): nothing reads it [A] | done |
+| R2 | ADR statuses: 0020 to 0023 say `proposed` and are shipped; a check that every ADR has a status of a fixed set [A] | done for the check (`blackbox/tests/structure_adrs.rs`) and the seven early records without a status; 0020 to 0023 stay `proposed`: their product choices are the open issues #92, #93, #95 |
+| R3 | README.md and AGENTS.md lines that name a state long past ("the first release, v0.1.0") [A] | done for README.md; AGENTS.md's first lines are the product owner's |
+| R4 | The version-reading awk three times in `scripts/` [A]; `site/content/commands.md`'s version is not in `release-check.sh` | done: `scripts/package-version.sh`; `commands.md` is being rewritten by #100 |
+| R5 | Rust's version in `rust-toolchain.toml` and the `Dockerfile`, Postgres's major in compose and the tool: no check that they agree [A] | done: `blackbox/tests/structure_versions.rs` |
+| R6 | The command list of `site/scripts/capture-commands.sh` is typed by hand: a new command never reaches the page, and no test says so [A] | after #100 (it rewrites `capture-commands.sh` and `commands.md`) |
 
 ## Waiting for a decision (not begun)
 
