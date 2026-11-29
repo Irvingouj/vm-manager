@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # The modules of the program depend one way, and a test holds them to it
