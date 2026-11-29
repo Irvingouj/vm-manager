@@ -29,7 +29,7 @@ The program decides everything it decided before, in the same place: the Gateway
 
 **A fault.** When an engine process ends that was not asked to (the engine's out of memory, any fault of the engine, the operating system's or the program's memory limit), every request in flight in it is answered with the fixed `500`, its log entry says why, the program's log has one record naming the Application, the reason and the number of requests lost, and the next request starts a fresh process. Requests of every other Application notice nothing.
 
-**The memory limit.** An engine process may hold 1 GiB (resident memory and swap together; a fixed number of the program until the ticket "Limits per request"). The program watches each engine process and ends one past the limit; where the operating system has a limit of its own that fits a V8 process, the engine process sets it on itself before it loads any code, and on Linux it also marks itself as the first to go when the machine runs out. Which limit was chosen on each system is under "Measured".
+**The memory limit.** An engine process may hold 2 GiB (resident memory and swap together; a fixed number of the program until the ticket "Limits per request"). The program watches each engine process and ends one past the limit; where the operating system has a limit of its own that fits a V8 process, the engine process sets it on itself before it loads any code, and on Linux it also marks itself as the first to go when the machine runs out. Which limit was chosen on each system is under "Measured".
 
 **An Application that falls again and again.** A process that ended by a fault less than 60 seconds after it started is not started again at once: the wait doubles from 250 ms to at most 30 s with each such fall, and is forgotten once a process has lived 60 seconds. Requests in the wait are answered `503` at once with `Retry-After`, without starting anything.
 
@@ -60,7 +60,7 @@ The program decides everything it decided before, in the same place: the Gateway
 - Within one Application, a V8 escape still reaches the requests of other Users in flight in that process. A process for each request would close that.
 - The vendored runtime gains patches (a host-fed stream and the request's body say when they are first read; the request's streams are set up before the code loads and taken down at its end), listed in `vendor/VENDORED.md`.
 - **The order of two kinds of record.** What the code prints reaches the program's log through the engine's messages, and a `host-call` record is written when the Gateway decides the call. Each kind keeps its own order, as the contract promises; a printed line and a host call made right after it may stand in the log in the other order than the code made them. Known and accepted: nothing promised more, and a reader who needs the order of the two has the times in the records.
-- **The memory limit is the process's.** Requests in flight on one Application share its 1 GiB: eight requests each at its own bounds (a heap of 64 MiB, buffers of 64 MiB) reach it, and all of them are then lost. A bound for one request, and setting the limit, are the ticket "Limits per request".
+- **The memory limit is the process's.** Requests in flight on one Application share its 2 GiB: sixteen requests each at its own bounds (a heap of 64 MiB, buffers of 64 MiB) reach it, and all of them are then lost. A bound for one request, and setting the limit, are the ticket "Limits per request".
 
 ## How it is built
 
@@ -72,5 +72,17 @@ In two stages, each of them the whole loop of `AGENTS.md`.
 **Tests below the black-box seam.** The engine process is the program's own executable, so no test from outside can make it hostile. What the program does with a peer that is (an operation naming a request that is not in flight in that process, a message past its bound, more exchanges at once than the bound, a body that never ends, a channel that goes silent or closes half way) is held by tests of the program's side of the two channels against a scripted peer, in the `vibe` crate, written first by the test agent as the spec's "the Request runner with a scripted Application" is (chosen by the agent).
 
 ## Measured
+
+**Before the split, for the size of the memory limit** (2026-11-28, the development machine, a debug build of `main` at `c3decc7`, one program running the code itself; a one-off test in a capped scope, resident memory and swap of the program sampled every 50 ms; the numbers are in megabytes):
+
+| Requests in flight at once, each waiting 3 s on a timer | before | peak | after |
+| --- | --- | --- | --- |
+| 1 | 50 | 53 | 52 |
+| 32 | 52 | 117 | 100 |
+| 64 | 100 | 182 | 148 |
+| 128 | 148 | 312 | 242 |
+| 256 | 242 | 570 | 432 |
+
+The rows were run one after another on one program, so each starts from what the one before left. A request in flight that does nothing holds about 2 MB, and 256 of them (what 8 engine threads run at once) about 520 MB over the idle program. The limit was first written as 1 GiB; that leaves a request about 2 MB of its own before a full engine process is ended for all of them, so it is 2 GiB (chosen by the agent).
 
 To be filled in by the build, on the development machine and by the release pipeline's trial on macOS: the time of a first request to an Application whose process is not running; the memory of one idle engine process; what the boundary adds to one request and to one host call; which memory limit holds on each system.
