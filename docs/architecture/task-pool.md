@@ -107,9 +107,10 @@ Another effort (#100, "Each Application's code runs in a process of its own") is
 | # | Task | State |
 |---|---|---|
 | L1 | `log::record` makes a `tracing` event and one layer writes the line; every record's bytes as before [V] | done |
-| L2 | `VIBE_LOG` chooses the least level written; a record made while a request is served carries its `request` (contract first, red tests, then the code) | begun |
+| L2 | `VIBE_LOG` chooses the least level written; a record made while a request is served carries its `request` (contract first, red tests, then the code) [V] | done: the layer holds the level, and `Ingress::handle` serves inside a span |
 | L3 | A structure test: nothing on the program's side writes to standard error but the layer, and there is no second logging front door | open, after L2 |
 | L4 | What a dependency says through `tracing` or `log` (the vendored runtime, hyper, rustls) written as a `dependency` record | after #100 (the runtime's events come from the engine's side) |
+| L5 | A record made on the engine's threads or on a task the request's span does not reach carries `request` only where it names it itself (`printed`, `uncaught`, `host-call`): the span is handed to those threads [read from code, not run] | after #100 (`engine/`, `runner/`) |
 
 ## A known library does a known job (ADR 0027)
 

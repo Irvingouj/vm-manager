@@ -108,3 +108,11 @@ Written by a delegated model from a brief (part of it with a script); every conv
 - Cost, measured by the implementer on a debug build over 200,000 records and not repeated by the driving session: about 6.6 µs a record, as before.
 - Run by the driving session: fmt, clippy, the unit tests and 17 black-box files that read the log (`~/vm-work/v/summary-t1.txt`: every line `exit=0`).
 - The contract gains two promises that the code does not yet keep (`VIBE_LOG`; a record made while a request is served carries its `request`): their red tests and code are the next batch (L2 of the task pool).
+
+## Round 12: the log's level and the request a record belongs to
+
+- By the loop: the contract first, red tests by a test agent that did not read the code (`log_levels`, `log_request_id`, one more member in three `grant_*` files; seen red in `~/vm-work/v/summary-t2r.txt`), then the code by another agent.
+- `VIBE_LOG` (`error`, `warn`, `info`, `debug`; unset: everything) is read once when the layer is put in place, and the layer holds it; `listening` and `log-level-unreadable` are written whatever it says.
+- `Ingress::handle` serves each request inside a `tracing` span that holds the request's id, carried across awaits with `Instrument`; the layer adds `request` to a record made inside it, and a record that names its own keeps it.
+- Run by the driving session: `~/vm-work/v/summary-t2g.txt` (fmt, clippy, unit tests, the five red files and 13 neighbours) and `summary-t2h.txt` (8 more files that read the log): every line `exit=0`.
+- Left for after #100: records made on the engine's threads (L5 of the task pool).

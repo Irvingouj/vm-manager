@@ -259,6 +259,18 @@ impl Ingress {
         B::Error: Into<Box<dyn Error + Send + Sync>>,
     {
         let id: Arc<str> = uuid::Uuid::new_v4().to_string().into();
+        // Every record made while the request is served carries its id: the
+        // span goes with the future across awaits, never held as a guard.
+        let span = crate::log::request_span(&id);
+        tracing::Instrument::instrument(self.serve(request, id), span).await
+    }
+
+    /// [`Ingress::handle`] with the request's id made.
+    async fn serve<B>(&self, request: Request<B>, id: Arc<str>) -> Response<Sent>
+    where
+        B: Body<Data = Bytes> + Send + Unpin + 'static,
+        B::Error: Into<Box<dyn Error + Send + Sync>>,
+    {
         let (mut parts, body) = request.into_parts();
         // The connection's side of a body being sent, put there by
         // crate::server; absent in the local run's in-process requests,

@@ -29,8 +29,10 @@ use serde::Serialize;
 use serde::ser::{SerializeMap, Serializer};
 use serde_json::{Map, Value};
 use tracing::field::{Field, Visit};
-use tracing::{Event, Level, Metadata, Subscriber};
+use tracing::span::Attributes;
+use tracing::{Event, Id, Level, Metadata, Subscriber};
 use tracing_subscriber::layer::{Context, SubscriberExt};
+use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::{Layer, Registry};
 
 /// The most a file of records holds before it is started anew.
@@ -161,17 +163,70 @@ thread_local! {
     static FIELDS: RefCell<Option<Map<String, Value>>> = const { RefCell::new(None) };
 }
 
+/// The variable that names the least level written.
+const LEVEL_VARIABLE: &str = "VIBE_LOG";
+
+/// The records that are written whatever `VIBE_LOG` says.
+fn always_written(event: &str) -> bool {
+    matches!(event, "listening" | "log-level-unreadable")
+}
+
+/// What `VIBE_LOG` says: the least level written, and the value that was
+/// none of the four (the record about it is made once the layer is in).
+/// Unset: everything, `debug`.
+fn least_level(given: Option<&std::ffi::OsStr>) -> (Level, Option<String>) {
+    match given.map(|value| value.to_str()) {
+        None => (Level::DEBUG, None),
+        Some(Some("error")) => (Level::ERROR, None),
+        Some(Some("warn")) => (Level::WARN, None),
+        Some(Some("info")) => (Level::INFO, None),
+        Some(Some("debug")) => (Level::DEBUG, None),
+        Some(_) => (
+            Level::DEBUG,
+            given.map(|value| value.to_string_lossy().into_owned()),
+        ),
+    }
+}
+
+/// The value of `VIBE_LOG` that could not be read, until its record is made.
+static UNREADABLE: Mutex<Option<String>> = Mutex::new(None);
+
 /// Installs the program's subscriber as the process's global default, once.
 /// `false` when another global default was there first; records are then
 /// written directly. Called by the first [`record`]; a tool process, which
 /// writes records only before (and not at all after) it sets a file, gets the
 /// same output as before.
+///
+/// The least level written is read from `VIBE_LOG` here (not a secret). A
+/// value that is none of the four is told by one `log-level-unreadable`
+/// record, made after the subscriber is in place.
 pub fn install() -> bool {
     static INSTALLED: OnceLock<bool> = OnceLock::new();
-    *INSTALLED.get_or_init(|| {
-        let subscriber = Registry::default().with(Records(write_line));
+    let installed = *INSTALLED.get_or_init(|| {
+        let (least, unreadable) = least_level(std::env::var_os(LEVEL_VARIABLE).as_deref());
+        *UNREADABLE.lock().unwrap_or_else(PoisonError::into_inner) = unreadable;
+        let subscriber = Registry::default().with(Records::new(write_line, least));
         tracing::subscriber::set_global_default(subscriber).is_ok()
-    })
+    });
+    // Outside `get_or_init`: the record below comes back to `install`.
+    let unreadable = UNREADABLE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    if let Some(given) = unreadable {
+        record(
+            "log-level-unreadable",
+            serde_json::json!({ "given": given, "taken": "debug" }),
+        );
+    }
+    installed
+}
+
+/// The span a request is served in: records made inside it (on this task,
+/// across awaits when the future is wrapped with
+/// [`tracing::Instrument::instrument`]) carry `request` with `id`.
+pub fn request_span(id: &str) -> tracing::Span {
+    tracing::info_span!(target: TARGET, "request", request = id)
 }
 
 /// The level of a record, from its event name: one table. A name not in it
@@ -314,13 +369,16 @@ fn write_line(line: &str) {
 /// Reads a `vibe::record` event: `time_ms` comes first, then `event`, the
 /// order [`emit`] writes them in, so the line is assembled when the name is
 /// seen, without copying it.
-#[derive(Default)]
-struct Taken {
+struct Taken<'a> {
+    /// Whether the record's level is one that is written.
+    level_written: bool,
+    /// The id of the request the record is made in, when it is.
+    request: Option<&'a str>,
     time_ms: Option<u64>,
     line: Option<String>,
 }
 
-impl Visit for Taken {
+impl Visit for Taken<'_> {
     fn record_u64(&mut self, field: &Field, value: u64) {
         if field.name() == "time_ms" {
             self.time_ms = Some(value);
@@ -334,43 +392,108 @@ impl Visit for Taken {
         let Some(time_ms) = self.time_ms else {
             return;
         };
+        if !self.level_written && !always_written(value) {
+            return;
+        }
         // The fields `record` left for this event, if any. An event made some
         // other way is written from its tracing fields alone.
-        let fields = FIELDS
+        let mut fields = FIELDS
             .try_with(|slot| slot.try_borrow_mut().ok().and_then(|mut s| s.take()))
             .ok()
             .flatten()
             .unwrap_or_default();
+        if let Some(request) = self.request {
+            // A record that has a `request` of its own keeps it.
+            fields
+                .entry("request")
+                .or_insert_with(|| Value::String(request.to_owned()));
+        }
         self.line = assemble(value, time_ms, &fields);
     }
 
     fn record_debug(&mut self, _field: &Field, _value: &dyn std::fmt::Debug) {}
 }
 
-/// The program's one layer. For an event of target [`TARGET`] it assembles
-/// the record's line and hands it to `write`, on the emitting thread, before
-/// the event returns: no queue, no thread, no record dropped.
-struct Records<W>(W);
+/// The id a request span holds, kept in the span's extensions.
+struct RequestId(String);
+
+/// Reads the `request` field of a span.
+struct TakenId(Option<String>);
+
+impl Visit for TakenId {
+    fn record_str(&mut self, field: &Field, value: &str) {
+        if field.name() == "request" {
+            self.0 = Some(value.to_owned());
+        }
+    }
+
+    fn record_debug(&mut self, _field: &Field, _value: &dyn std::fmt::Debug) {}
+}
+
+/// The program's one layer. For an event of target [`TARGET`] whose level is
+/// at least `least` (or that is always written) it assembles the record's
+/// line and hands it to `write`, on the emitting thread, before the event
+/// returns: no queue, no thread, no record dropped. A record made inside a
+/// request span gets the span's `request`.
+struct Records<W> {
+    write: W,
+    /// The least level written; `ERROR` is the most severe.
+    least: Level,
+}
+
+impl<W> Records<W> {
+    fn new(write: W, least: Level) -> Self {
+        Self { write, least }
+    }
+}
 
 impl<S, W> Layer<S> for Records<W>
 where
-    S: Subscriber,
+    S: Subscriber + for<'a> LookupSpan<'a>,
     W: Fn(&str) + 'static,
 {
     fn enabled(&self, metadata: &Metadata<'_>, _cx: Context<'_, S>) -> bool {
-        // Nothing but our own records is written in this batch.
+        // Nothing but our own records and spans is written in this batch. The
+        // level is judged in `on_event`: a span is never hidden (the id
+        // must reach the errors), and `listening` is written at any level.
         metadata.target() == TARGET
     }
 
-    fn on_event(&self, event: &Event<'_>, _cx: Context<'_, S>) {
+    fn on_new_span(&self, attributes: &Attributes<'_>, id: &Id, cx: Context<'_, S>) {
+        if attributes.metadata().target() != TARGET {
+            return;
+        }
+        let mut taken = TakenId(None);
+        attributes.record(&mut taken);
+        if let (Some(request), Some(span)) = (taken.0, cx.span(id)) {
+            span.extensions_mut().insert(RequestId(request));
+        }
+    }
+
+    fn on_event(&self, event: &Event<'_>, cx: Context<'_, S>) {
         if event.metadata().target() != TARGET {
             // Where a later batch formats the events of dependencies.
             return;
         }
-        let mut taken = Taken::default();
+        // The innermost span of the event's scope that holds a request id.
+        let scope = cx.event_scope(event);
+        let held = scope.and_then(|spans| {
+            spans
+                .into_iter()
+                // A copy of the 36-byte id, once per record made inside a
+                // request: the span's extensions cannot be borrowed past
+                // this closure.
+                .find_map(|span| span.extensions().get::<RequestId>().map(|r| r.0.clone()))
+        });
+        let mut taken = Taken {
+            level_written: *event.metadata().level() <= self.least,
+            request: held.as_deref(),
+            time_ms: None,
+            line: None,
+        };
         event.record(&mut taken);
         if let Some(line) = taken.line {
-            (self.0)(&line);
+            (self.write)(&line);
         }
     }
 }
@@ -416,11 +539,14 @@ mod tests {
     fn captured(body: impl FnOnce()) -> Vec<String> {
         let lines: Lines = Arc::default();
         let into = Arc::clone(&lines);
-        let subscriber = Registry::default().with(Records(move |line: &str| {
-            into.lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(line.to_owned());
-        }));
+        let subscriber = Registry::default().with(Records::new(
+            move |line: &str| {
+                into.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(line.to_owned());
+            },
+            Level::DEBUG,
+        ));
         tracing::subscriber::with_default(subscriber, body);
         let taken = lines.lock().unwrap_or_else(PoisonError::into_inner);
         taken.clone()
@@ -522,11 +648,14 @@ mod tests {
         let lines: Lines = Arc::default();
         let dispatch = |lines: &Lines| {
             let into = Arc::clone(lines);
-            tracing::Dispatch::new(Registry::default().with(Records(move |line: &str| {
-                into.lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push(line.to_owned());
-            })))
+            tracing::Dispatch::new(Registry::default().with(Records::new(
+                move |line: &str| {
+                    into.lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .push(line.to_owned());
+                },
+                Level::DEBUG,
+            )))
         };
         let threads: Vec<_> = (0..2_u64)
             .map(|thread| {
@@ -614,6 +743,180 @@ mod tests {
         assert_eq!(level_of("project-looked-at"), Level::DEBUG);
     }
 
+    /// Runs `body` with a layer of the least level given.
+    fn captured_at(least: Level, body: impl FnOnce()) -> Vec<String> {
+        let lines: Lines = Arc::default();
+        let into = Arc::clone(&lines);
+        let subscriber = Registry::default().with(Records::new(
+            move |line: &str| {
+                into.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(line.to_owned());
+            },
+            least,
+        ));
+        tracing::subscriber::with_default(subscriber, body);
+        let taken = lines.lock().unwrap_or_else(PoisonError::into_inner);
+        taken.clone()
+    }
+
+    #[test]
+    fn inside_a_request_span_the_record_gets_the_request() {
+        let got = captured(|| {
+            let span = request_span("abc");
+            let _entered = span.enter();
+            record_at("grant-set", json!({ "application": "shop" }), 9);
+        });
+        let expected = old_line(
+            "grant-set",
+            json!({ "application": "shop", "request": "abc" }),
+            9,
+        );
+        assert_eq!(got, vec![expected]);
+    }
+
+    #[test]
+    fn a_record_with_its_own_request_keeps_it_and_is_written_once() {
+        let got = captured(|| {
+            let span = request_span("from-span");
+            let _entered = span.enter();
+            record_at("printed", json!({ "request": "own", "message": "m" }), 9);
+        });
+        assert_eq!(
+            got,
+            vec![old_line(
+                "printed",
+                json!({ "request": "own", "message": "m" }),
+                9
+            )]
+        );
+    }
+
+    #[test]
+    fn outside_the_span_a_record_is_the_old_bytes() {
+        let got = captured(|| {
+            let span = request_span("abc");
+            span.in_scope(|| {});
+            record_at("grant-set", json!({ "a": 1 }), 9);
+        });
+        assert_eq!(got, vec![old_line("grant-set", json!({ "a": 1 }), 9)]);
+    }
+
+    #[test]
+    fn the_span_is_carried_across_awaits() {
+        use tracing::Instrument;
+        let lines: Lines = Arc::default();
+        let into = Arc::clone(&lines);
+        let dispatch = tracing::Dispatch::new(Registry::default().with(Records::new(
+            move |line: &str| {
+                into.lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(line.to_owned());
+            },
+            Level::DEBUG,
+        )));
+        tracing::dispatcher::with_default(&dispatch, || {
+            let runtime = tokio::runtime::Builder::new_current_thread().build();
+            let Ok(runtime) = runtime else {
+                return;
+            };
+            runtime.block_on(async {
+                let work = async {
+                    tokio::task::yield_now().await;
+                    record_at("grant-set", json!({}), 1);
+                }
+                .instrument(request_span("r1"));
+                work.await;
+                record_at("grant-set", json!({}), 2);
+            });
+        });
+        let got = lines.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        assert_eq!(
+            got,
+            vec![
+                old_line("grant-set", json!({ "request": "r1" }), 1),
+                old_line("grant-set", json!({}), 2)
+            ]
+        );
+    }
+
+    #[test]
+    fn the_level_filter_at_each_of_the_four_levels() {
+        let events = [
+            "uncaught",
+            "operations-busy",
+            "request",
+            "project-looked-at",
+            "listening",
+        ];
+        let written = |least: Level| -> Vec<&str> {
+            let got = captured_at(least, || {
+                for event in events {
+                    record_at(event, json!({}), 1);
+                }
+            });
+            events
+                .iter()
+                .copied()
+                .filter(|event| {
+                    got.iter()
+                        .any(|l| l.contains(&format!("\"event\":\"{event}\"")))
+                })
+                .collect()
+        };
+        assert_eq!(written(Level::ERROR), vec!["uncaught", "listening"]);
+        assert_eq!(
+            written(Level::WARN),
+            vec!["uncaught", "operations-busy", "listening"]
+        );
+        assert_eq!(
+            written(Level::INFO),
+            vec!["uncaught", "operations-busy", "request", "listening"]
+        );
+        assert_eq!(written(Level::DEBUG), events.to_vec());
+    }
+
+    #[test]
+    fn the_variable_is_read_as_the_contract_says() {
+        use std::ffi::OsStr;
+        for (given, level) in [
+            ("error", Level::ERROR),
+            ("warn", Level::WARN),
+            ("info", Level::INFO),
+            ("debug", Level::DEBUG),
+        ] {
+            assert_eq!(least_level(Some(OsStr::new(given))), (level, None));
+        }
+        assert_eq!(least_level(None), (Level::DEBUG, None));
+        assert_eq!(
+            least_level(Some(OsStr::new("loud"))),
+            (Level::DEBUG, Some("loud".to_owned()))
+        );
+        assert_eq!(
+            least_level(Some(OsStr::new(""))),
+            (Level::DEBUG, Some(String::new()))
+        );
+    }
+
+    #[test]
+    fn the_unreadable_record_is_written_at_any_level() {
+        let got = captured_at(Level::ERROR, || {
+            record_at(
+                "log-level-unreadable",
+                json!({ "given": "loud", "taken": "debug" }),
+                3,
+            );
+        });
+        assert_eq!(
+            got,
+            vec![old_line(
+                "log-level-unreadable",
+                json!({ "given": "loud", "taken": "debug" }),
+                3
+            )]
+        );
+    }
+
     /// Cost of a record, old path against new, into a sink that discards:
     /// `cargo test -p vibe --lib --release -- --ignored cost --nocapture`.
     #[test]
@@ -636,11 +939,14 @@ mod tests {
             }
             let old = started.elapsed();
             let started = Instant::now();
-            tracing::subscriber::with_default(Registry::default().with(Records(discard)), || {
-                for _ in 0..N {
-                    record_at("request", fields(), now_ms());
-                }
-            });
+            tracing::subscriber::with_default(
+                Registry::default().with(Records::new(discard, Level::DEBUG)),
+                || {
+                    for _ in 0..N {
+                        record_at("request", fields(), now_ms());
+                    }
+                },
+            );
             let new = started.elapsed();
             let per = |d: Duration| d.as_nanos() / u128::from(N);
             println!(
