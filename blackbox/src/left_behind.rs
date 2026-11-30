@@ -26,9 +26,10 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::http::{Response, User};
-use crate::out_of_reach::{WRITER, base};
+use crate::http::Response;
+use crate::out_of_reach::base;
 use crate::own_database::{Migration, Own, OwnDatabase, version_body_with_migrations};
+use crate::people::alice;
 use crate::vm::fixture_bundle;
 
 /// The fixture every Version of these Applications carries.
@@ -175,13 +176,13 @@ pub fn install(own: &Own, application: &str) -> OwnDatabase {
 pub const STEPS_TIMEOUT: Duration = Duration::from_secs(40);
 
 /// Runs these steps (see `fixtures/transactions.js`) in `application` as
-/// [`WRITER`]; fails unless `200`. Returns the request's answer and each
+/// [`alice`]; fails unless `200`. Returns the request's answer and each
 /// step's answer.
 pub fn steps(own: &Own, application: &str, steps: &[Value]) -> (Response, Vec<Value>) {
     let response = own
         .vm
         .request(application, "/")
-        .as_user(&User::new(WRITER))
+        .as_user(&alice())
         .method("POST")
         .json(&json!({ "steps": steps }))
         .timeout(STEPS_TIMEOUT)

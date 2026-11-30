@@ -23,14 +23,14 @@ use blackbox::admin::{
 };
 use blackbox::browser::NAVIGATION_ACCEPT;
 use blackbox::logs::wait_for_entry;
-use blackbox::people::{administrator, bob, wanda};
+use blackbox::people::{administrator, alice, bob, wanda};
 use blackbox::records::{event, request_of};
 use blackbox::scenario::{READERS, RESOURCE, WRITERS, lines};
 use blackbox::transactions::{
     APP, Target, Txs, begin, execute_in, insert_marker, outside, slow_select, step,
 };
 use blackbox::wait;
-use blackbox::{Response, User, Vm, fixture_bundle};
+use blackbox::{Response, Vm, fixture_bundle};
 use serde_json::{Value, json};
 
 /// How long the code of a request in flight is set to hold it.
@@ -64,7 +64,7 @@ fn records_of(vm: &Vm, id: &str) -> Vec<Value> {
 #[test]
 fn requests_held_by_their_code_are_answered_disabled_within_a_second_and_their_code_is_stopped() {
     let vm = admin::start();
-    vm.api_as(&User::new("alice"))
+    vm.api_as(&alice())
         .create_with_bundle("board", &fixture_bundle(WAITS));
     let plain = vm
         .request("board", &format!("/plain?ms={HELD_MS}"))
@@ -155,7 +155,7 @@ fn requests_held_by_their_code_are_answered_disabled_within_a_second_and_their_c
     }
     // Its entry in the logs: `503`, and what it printed until it was
     // stopped.
-    let alice = vm.api_as(&User::new("alice"));
+    let alice = vm.api_as(&alice());
     for (response, path) in [(&plain_answer.0, "/plain"), (&page_answer.0, "/page")] {
         let (entry, _) = wait_for_entry(&alice, "board", &response.request_id());
         assert_eq!(entry["status"], 503, "{entry}");
@@ -327,7 +327,7 @@ fn wait_for_log(t: &Txs, within: Duration, done: impl Fn(&[Value]) -> bool) {
 #[test]
 fn a_request_in_flight_on_another_application_goes_on() {
     let vm = admin::start();
-    let alice = vm.api_as(&User::new("alice"));
+    let alice = vm.api_as(&alice());
     alice.create_with_bundle("board", &fixture_bundle(WAITS));
     alice.create_with_bundle("other", &fixture_bundle(WAITS));
     let other = vm

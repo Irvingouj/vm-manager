@@ -11,8 +11,9 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
+use blackbox::VmOptions;
 use blackbox::lost_answer::host_call_of;
-use blackbox::people::wanda;
+use blackbox::people::{both, carl, flyer, runner, trent, wanda};
 use blackbox::records::{event, user_of};
 use blackbox::resources::revoke;
 use blackbox::scenario::{
@@ -22,7 +23,6 @@ use blackbox::scenario::{
 use blackbox::shared_database::token;
 use blackbox::transactions::{APP, Target, Txs, begin, query_in, rollback, sleep, slow_select};
 use blackbox::wait;
-use blackbox::{User, VmOptions};
 use serde_json::{Value, json};
 
 const CREW: &str = "crew";
@@ -55,7 +55,7 @@ fn world() -> Scenario {
 #[test]
 fn after_the_200_an_operation_is_no_grant_with_held_null_in_two_applications() {
     let s = world();
-    let carl = User::new("carl").in_groups(&[CREW]);
+    let carl = carl().in_groups(&[CREW]);
     // The harness's own check: carl reads and writes before.
     let (_, answer) = s.one(&carl, "viewer", &op("query", &who()));
     assert!(answer["ok"].is_object(), "before the revoke: {answer}");
@@ -98,7 +98,7 @@ fn after_the_200_an_operation_is_no_grant_with_held_null_in_two_applications() {
 #[test]
 fn a_user_with_another_groups_lower_grant_keeps_it() {
     let s = world();
-    let both = User::new("both").in_groups(&[CREW, LOW]);
+    let both = both().in_groups(&[CREW, LOW]);
     revoke(&s.admin(), RESOURCE, CREW).expect_status(200);
     let (_, refused) = s.one(&both, "board", &op("execute", &write()));
     assert_refusal(
@@ -119,7 +119,7 @@ fn a_user_with_another_groups_lower_grant_keeps_it() {
 #[test]
 fn a_later_operation_of_a_request_in_flight_is_refused() {
     let s = world();
-    let flyer = User::new("flyer").in_groups(&[CREW]);
+    let flyer = flyer().in_groups(&[CREW]);
     let body = json!({
         "calls": [op("query", &who()), op("query", &who())],
         "pauseMs": 4000,
@@ -158,7 +158,7 @@ fn a_later_operation_of_a_request_in_flight_is_refused() {
 #[test]
 fn a_statement_under_way_is_not_cut() {
     let s = world();
-    let runner = User::new("runner").in_groups(&[CREW]);
+    let runner = runner().in_groups(&[CREW]);
     let marker = format!("under-way-{}", token());
     let call = op("query", &sql_on(RESOURCE, &slow_select(4.0, &marker)));
     let answer = thread::scope(|scope| {
@@ -181,7 +181,7 @@ fn a_statement_under_way_is_not_cut() {
 fn a_transaction_already_open_has_its_next_statement_refused_and_is_not_rolled_back_by_the_revoke()
 {
     let t = Txs::start_with(&VmOptions::new().args_extra(&["--session-renewal", "86400"]));
-    let trent = User::new("trent").in_groups(&["writers"]);
+    let trent = trent().in_groups(&["writers"]);
     assert_ne!(trent.id, wanda().in_groups(&[WRITERS, READERS]).id);
     let target = Target::Shared(RESOURCE);
     let steps = [

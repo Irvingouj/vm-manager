@@ -11,7 +11,6 @@
 //! rolls back everything it did. (The time limit is in `limits_hold.rs`,
 //! beside the other ten-second tests.)
 
-use blackbox::User;
 use blackbox::people::wanda;
 use blackbox::scenario::{
     Expected, RESOURCE, Scenario, WRITERS, assert_database_error, assert_entry, assert_executed,
@@ -140,7 +139,7 @@ fn an_inserted_row_stays_after_the_request_ends() {
     );
     // And the Application reads it back with query, in another request.
     let (_, read) = s.one(
-        &User::new("wanda").in_groups(&[WRITERS]),
+        &wanda().in_groups(&[WRITERS]),
         "board",
         &op(
             "query",

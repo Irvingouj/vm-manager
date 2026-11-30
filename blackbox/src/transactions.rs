@@ -24,10 +24,11 @@ use serde_json::{Value, json};
 use crate::history::history_standard;
 use crate::http::{Response, User};
 use crate::own_database::{Migration, OwnDatabase, literal, version_body_with_migrations};
+use crate::people::installer;
 use crate::scenario::{READERS, RESOURCE, Scenario, WRITERS, lines};
 use crate::shared_database::SharedDatabase;
 use crate::sql::Sql;
-use crate::vm::{INSTALLER, Vm, fixture_bundle};
+use crate::vm::{Vm, fixture_bundle};
 use crate::wait::poll_until;
 
 /// The fixture every raw transaction test runs.
@@ -389,10 +390,10 @@ impl Txs {
     }
 }
 
-/// Creates `name` as [`INSTALLER`], shares it with everyone, and sends
+/// Creates `name` as [`installer`], shares it with everyone, and sends
 /// [`FIXTURE`] as its first Version, declaring these Resources, with [`migrations`].
 pub fn install(vm: &Vm, name: &str, declared: &[(&str, &str)]) {
-    let api = vm.api_as(&User::new(INSTALLER));
+    let api = vm.api_as(&installer());
     let created = api.create_application(name);
     if created.status != 201 {
         vm.fail(&format!(

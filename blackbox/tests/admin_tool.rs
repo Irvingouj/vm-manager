@@ -16,7 +16,7 @@
 
 use blackbox::admin::{self, disable_ok, list_page, log_page, request_records};
 use blackbox::api::version_body_declaring;
-use blackbox::people::{administrator, alice};
+use blackbox::people::{administrator, alice, nobody, rita};
 use blackbox::project::{help_commands, new_project, paragraphs, squashed, vm_commands_in};
 use blackbox::scenario::{READERS, RESOURCE, Scenario};
 use blackbox::sharing::{TRACED, add, group, share_ok, user};
@@ -393,7 +393,7 @@ fn vm_admin_applications_after_a_name_with_none_after_it_says_so() {
 #[test]
 fn vm_admin_operation_log_takes_a_time_whose_t_and_z_are_lower_case() {
     let s = Scenario::ready();
-    let rita = User::new("rita").in_groups(&[READERS]);
+    let rita = rita().in_groups(&[READERS]);
     for n in 0..4 {
         s.query(
             &rita,
@@ -523,7 +523,7 @@ fn vm_admin_disable_and_enable_print_what_they_did() {
 #[test]
 fn vm_admin_operation_log_prints_the_apis_page_with_the_filters_given() {
     let s = Scenario::ready();
-    let rita = User::new("rita").in_groups(&[READERS]);
+    let rita = rita().in_groups(&[READERS]);
     for n in 0..3 {
         s.query(
             &rita,
@@ -532,7 +532,7 @@ fn vm_admin_operation_log_prints_the_apis_page_with_the_filters_given() {
         );
     }
     s.query(
-        &User::new("nobody"),
+        &nobody(),
         "board",
         &json!({ "resource": RESOURCE, "sql": "select 9 as n" }),
     );

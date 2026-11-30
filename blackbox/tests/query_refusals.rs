@@ -11,8 +11,7 @@
 
 use std::time::Duration;
 
-use blackbox::User;
-use blackbox::people::rita;
+use blackbox::people::{abe, ada, fin, lena, nobody, rita, wes, will};
 use blackbox::scenario::{
     CONTACT, Expected, READERS, RESOURCE, Scenario, assert_entry, assert_malformed, assert_refusal,
     assert_rows, lines,
@@ -187,9 +186,9 @@ fn a_resource_declared_at_structure_cannot_be_read_whatever_the_users_grants() {
     s.install("peek", "query.js", &[(RESOURCE, "structure")]);
     for user in [
         rita().in_groups(&[READERS]),
-        User::new("wes").in_groups(&["writers"]),
+        wes().in_groups(&["writers"]),
         // declared-lower comes before no-grant.
-        User::new("nobody"),
+        nobody(),
     ] {
         let (marker, sql) = probe("declared-lower");
         let (response, answer) = s.query(&user, "peek", &ask(RESOURCE, &sql));
@@ -213,10 +212,7 @@ fn a_resource_declared_at_structure_cannot_be_read_whatever_the_users_grants() {
 fn a_user_with_no_grant_is_refused_and_told_whom_to_ask() {
     let s = Scenario::ready();
     s.grant(RESOURCE, "auditors", "structure");
-    for user in [
-        User::new("nobody"),
-        User::new("fin").in_groups(&["finance", "everyone"]),
-    ] {
+    for user in [nobody(), fin().in_groups(&["finance", "everyone"])] {
         let (marker, sql) = probe("no-grant");
         let (response, answer) = s.query(&user, "board", &ask(RESOURCE, &sql));
         assert_refusal(
@@ -260,8 +256,8 @@ fn a_grant_at_structure_does_not_let_rows_be_read() {
     s.grant(RESOURCE, "auditors", "structure");
     let (marker, sql) = probe("structure-only");
     for user in [
-        User::new("ada").in_groups(&["auditors"]),
-        User::new("abe").in_groups(&["auditors", "finance"]),
+        ada().in_groups(&["auditors"]),
+        abe().in_groups(&["auditors", "finance"]),
     ] {
         let (response, answer) = s.query(&user, "board", &ask(RESOURCE, &sql));
         assert_refusal(
@@ -290,7 +286,7 @@ fn groups_are_compared_exactly() {
     let (marker, sql) = probe("look-alike");
     // Letter case, a Cyrillic look-alike letter, a longer and a shorter name.
     for group in ["Readers", "READERS", "rеaders", "readers2", "reader"] {
-        let user = User::new("lena").in_groups(&[group]);
+        let user = lena().in_groups(&[group]);
         let (_, answer) = s.query(&user, "board", &ask(RESOURCE, &sql));
         assert_refusal(
             &answer,
@@ -305,7 +301,7 @@ fn groups_are_compared_exactly() {
     // And a Grant to a look-alike does not reach the real Group.
     s.grant(RESOURCE, "wrіters", "write");
     let (_, answer) = s.query(
-        &User::new("will").in_groups(&["writers"]),
+        &will().in_groups(&["writers"]),
         "board",
         &ask(RESOURCE, &sql),
     );
@@ -326,7 +322,7 @@ fn groups_are_compared_exactly() {
 fn the_rows_apply_in_the_contracts_order() {
     let s = Scenario::ready();
     // Not declared and not registered: not-declared.
-    let (_, answer) = s.query(&User::new("nobody"), "board", &ask("ghost", "select 1"));
+    let (_, answer) = s.query(&nobody(), "board", &ask("ghost", "select 1"));
     assert_refusal(
         &answer,
         "not-declared",
@@ -335,7 +331,7 @@ fn the_rows_apply_in_the_contracts_order() {
     );
     // Declared at structure and not registered: not-registered.
     s.install("dreamer", "query.js", &[("ghost", "structure")]);
-    let (_, answer) = s.query(&User::new("nobody"), "dreamer", &ask("ghost", "select 1"));
+    let (_, answer) = s.query(&nobody(), "dreamer", &ask("ghost", "select 1"));
     assert_refusal(
         &answer,
         "not-registered",
@@ -344,7 +340,7 @@ fn the_rows_apply_in_the_contracts_order() {
     );
     // With no request in flight, whatever else: no-request.
     s.install("loader", "query-hostile.js", &[]);
-    let (_, body) = s.post(&User::new("nobody"), "loader", "/at-load", &json!({}));
+    let (_, body) = s.post(&nobody(), "loader", "/at-load", &json!({}));
     assert_refusal(
         &body["atLoad"],
         "no-request",

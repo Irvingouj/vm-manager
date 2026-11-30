@@ -17,13 +17,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use blackbox::User;
 use blackbox::admin::{self, IN_FLIGHT_ALLOWED};
 use blackbox::body::{BodyEnd, Framing, MIB, Raw, assert_framed_truly, memory_of, pattern_block};
 use blackbox::logs::wait_for_entry;
-use blackbox::people::{administrator, alice, bob};
+use blackbox::people::{administrator, alice, bob, installer};
 use blackbox::wait;
-use blackbox::{INSTALLER, Vm, fixture_bundle};
+use blackbox::{Vm, fixture_bundle};
 
 /// The fixture of the request-body routes.
 const APP: &str = "body-request";
@@ -786,8 +785,7 @@ fn a_body_the_code_still_holds_a_reader_on_is_the_fixed_500_and_a_released_one_i
                 "{route}: expected the fixed 500's body, got {} bytes",
                 body.len()
             );
-            let (entry, _) =
-                wait_for_entry(&vm.api_as(&User::new(INSTALLER)), ECHO, &head.request_id());
+            let (entry, _) = wait_for_entry(&vm.api_as(&installer()), ECHO, &head.request_id());
             assert_eq!(entry["status"], 500, "{route}: {entry}");
         });
     }

@@ -517,7 +517,7 @@ fn a_call_made_with_no_request_in_flight_past_a_bound_is_limit_not_no_request() 
     // program's log has a `host-call` record refused `limit`, with no
     // request and no User.
     let vm = blackbox::Vm::with_stand_in(&[("host-call-at-load", "host-call-at-load.js")]);
-    let response = vm.get_as(&blackbox::User::new("alice"), "host-call-at-load", "/");
+    let response = vm.get_as(&alice(), "host-call-at-load", "/");
     response.expect_status(200);
     let body = response.json();
     assert_eq!(

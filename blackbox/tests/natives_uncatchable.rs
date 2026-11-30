@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 use blackbox::body::memory_of;
 use blackbox::engine_process::serves_again_problem;
 use blackbox::natives::{self, alive, gone_within, panic_lines};
+use blackbox::people::mallory;
 use blackbox::storage::sampled;
 use blackbox::{User, Vm, VmOptions};
 
@@ -127,7 +128,7 @@ fn run_case(vm: &mut Vm, path: &str, expect: Expect, falls: bool, run: &mut Run)
     let (hostile, probes) = std::thread::scope(|scope| {
         let hostile = scope.spawn(|| {
             vm.request(HOSTILE, path)
-                .as_user(&User::new("mallory"))
+                .as_user(&mallory())
                 .timeout(patience)
                 .try_send()
         });
@@ -374,7 +375,7 @@ fn a_native_that_runs_long_is_ended_at_the_request_s_limit_and_nothing_else() {
         // The request has its record in the program's log.
         let r = vm
             .request(HOSTILE, path)
-            .as_user(&User::new("mallory"))
+            .as_user(&mallory())
             .timeout(Duration::from_secs(30))
             .try_send();
         match r {

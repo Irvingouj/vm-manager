@@ -11,7 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use blackbox::api::{assert_served_by, marked_bundle};
-use blackbox::people::{alice, bob};
+use blackbox::people::{alice, bob, carol};
 use blackbox::records::{event, request_of};
 use blackbox::{Response, User, Vm, VmOptions, assert_api_error, fixture_bundle};
 use serde_json::Value;
@@ -61,7 +61,7 @@ fn once_the_first_version_is_sent_requests_are_served_by_it() {
     api.send_bundle("board", &marked_bundle("first"))
         .expect_status(201);
     assert_eq!(api.application("board")["serving_version"], 1);
-    for user in [alice(), bob().in_groups(&["staff"]), User::new("carol")] {
+    for user in [alice(), bob().in_groups(&["staff"]), carol()] {
         let response = vm.get_as(&user, "board", "/");
         assert_served_by(&vm, &response, "board", "first", 1);
         assert_eq!(response.json()["user"]["id"], user.id.as_str());
@@ -155,7 +155,7 @@ fn a_request_in_flight_finishes_on_the_version_it_started_on() {
         let sent = api.send_bundle("board", &marked_bundle("second"));
         sent.expect_status(201);
         let received_201 = Instant::now();
-        let after = vm.get_as(&User::new("carol"), "board", "/");
+        let after = vm.get_as(&carol(), "board", "/");
         assert_served_by(&vm, &after, "board", "second", 2);
 
         let (slow_response, finished) = in_flight.join().unwrap();

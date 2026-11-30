@@ -33,12 +33,12 @@ use blackbox::dashboard::{
 use blackbox::dev::Dev;
 use blackbox::local::{Local, local_project};
 use blackbox::page::Document;
-use blackbox::people::{administrator, alice, bob};
+use blackbox::people::{administrator, alice, bob, ops_admin, rita};
 use blackbox::scenario::{READERS, RESOURCE, Scenario};
 use blackbox::sessions::{ADA, Installation, ada};
 use blackbox::sharing::{add, contributors_ok, everyone, group, share_ok, user};
 use blackbox::tool_sign_ins::Challenge;
-use blackbox::{DOMAIN, Response, User};
+use blackbox::{DOMAIN, Response};
 
 /// Fails unless the person's id is in the text of the list once, and that
 /// once inside the element `data-vm-user`.
@@ -317,7 +317,7 @@ fn the_pages_of_platform_administrators_say_each_thing_once() {
     );
     // A Resource registered by another Platform administrator, whose id
     // is not part of the reader's.
-    let other = User::new("ops-admin").in_groups(&[blackbox::scenario::ADMINISTRATORS]);
+    let other = ops_admin().in_groups(&[blackbox::scenario::ADMINISTRATORS]);
     let registered = vm
         .api_as(&other)
         .create_resource(&blackbox::scenario::resource_body(
@@ -332,7 +332,7 @@ fn the_pages_of_platform_administrators_say_each_thing_once() {
         registered.describe()
     );
     // An entry of the Operation log: a pull of the Resource's structure.
-    vm.api_as(&User::new("rita").in_groups(&[READERS]))
+    vm.api_as(&rita().in_groups(&[READERS]))
         .get(&format!("/v1/resources/{RESOURCE}/structure"))
         .expect_status(200);
     let admin = administrator();

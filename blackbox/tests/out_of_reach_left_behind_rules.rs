@@ -31,14 +31,14 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use blackbox::User;
 use blackbox::history::{history_after, last_history_id};
 use blackbox::out_of_reach::{
     ANY_CODE, ANY_MIGRATION, Answers, CaptureTrigger, Case, ON_DELETE, ON_INSERT, ON_TRUNCATE,
-    ON_UPDATE, WRITER, assert_answer, base_and, can_log_in, capture_triggers, failed,
-    install_seeded, panic_text, refused, run_cases, start,
+    ON_UPDATE, assert_answer, base_and, can_log_in, capture_triggers, failed, install_seeded,
+    panic_text, refused, run_cases, start,
 };
 use blackbox::own_database::{Migration, Own, OwnDatabase, ident, own_execute, own_query};
+use blackbox::people::alice;
 use blackbox::scenario::lines;
 
 /// CONTRACT.md: "Make a trigger of its own that calls a function of `vm`
@@ -862,7 +862,7 @@ fn a_range_type_over_a_function_an_earlier_version_made_is_refused_and_the_appli
     // The Application still works: a write runs and is recorded.
     let last = last_history_id(&db);
     let (_, answer) = own.one(
-        &User::new(WRITER),
+        &alice(),
         application,
         &own_execute(
             "user",
@@ -1061,11 +1061,7 @@ fn run_allowed(own: &Own, prefix: &str, cases: Vec<Allowed>) {
                 sent.describe()
             );
             let last = last_history_id(&db);
-            let (_, answer) = own.one(
-                &User::new(WRITER),
-                &application,
-                &own_execute("user", case.write),
-            );
+            let (_, answer) = own.one(&alice(), &application, &own_execute("user", case.write));
             assert!(
                 answer["ok"].is_object(),
                 "expected the write {:?} to run, got {answer}",
@@ -1079,8 +1075,7 @@ fn run_allowed(own: &Own, prefix: &str, cases: Vec<Allowed>) {
                 lines(&rows)
             );
             if let Some(read) = case.read {
-                let (_, answer) =
-                    own.one(&User::new(WRITER), &application, &own_query("user", read));
+                let (_, answer) = own.one(&alice(), &application, &own_query("user", read));
                 assert!(
                     answer["ok"]["rows"]
                         .as_array()

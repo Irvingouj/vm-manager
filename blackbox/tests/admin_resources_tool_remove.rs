@@ -7,7 +7,8 @@
 use std::time::{Duration, Instant};
 
 use blackbox::admin::request_records;
-use blackbox::people::administrator;
+use blackbox::outbound_surface::signed_in;
+use blackbox::people::{administrator, alice};
 use blackbox::postgres::{Platform, PrivatePostgres};
 use blackbox::project::help_commands;
 use blackbox::resources::{admin_resource, delete_resource};
@@ -17,14 +18,8 @@ use blackbox::sql::Sql;
 use blackbox::storage::{MARKETING, Storage, set_mode};
 use blackbox::tool::{Machine, Run};
 use blackbox::wait;
-use blackbox::{User, Vm, VmOptions, assert_api_error};
+use blackbox::{VmOptions, assert_api_error};
 use serde_json::{Value, json};
-
-fn signed_in(vm: &Vm, user: &User) -> Machine {
-    let machine = Machine::new();
-    machine.sign_in(vm, user);
-    machine
-}
 
 fn admin_run(machine: &Machine, args: &[&str], json: bool) -> Run {
     let mut all = vec!["admin"];
@@ -466,7 +461,7 @@ fn the_apis_refusals_keep_their_reasons_and_end_with_3() {
     // In words, a refusal is on standard error.
     admin_run(&machine, &["resource", "remove", "ghost", "--yes"], false).text_error(3);
     // Not an administrator.
-    let alice = signed_in(&s.vm, &User::new("alice").in_groups(&["staff"]));
+    let alice = signed_in(&s.vm, &alice().in_groups(&["staff"]));
     admin_run(&alice, &["resource", "remove", MARKETING, "--yes"], true)
         .json_error(3, "not-an-administrator");
     admin_run(

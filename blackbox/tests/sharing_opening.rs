@@ -20,7 +20,9 @@
 use std::time::{Duration, Instant};
 
 use blackbox::api::version_body_declaring;
-use blackbox::people::{administrator, alice, bob, carol, dave, erin};
+use blackbox::people::{
+    administrator, alice, bob, carol, dave, erin, fin, frank, installer, nobody, oscar, rita, zed,
+};
 use blackbox::postgres::{Platform, PrivatePostgres};
 use blackbox::scenario::{
     ADMINISTRATORS, CONTACT, Expected, READERS, RESOURCE, Scenario, assert_entry, assert_refusal,
@@ -31,7 +33,7 @@ use blackbox::sharing::{
     assert_not_shared_record, assert_opens, assert_own_page_headers, contributors_ok,
     create_unshared, everyone, group, open, remove, share_ok, user,
 };
-use blackbox::{INSTALLER, Response, User, Vm, VmOptions, fixture_bundle};
+use blackbox::{Response, User, Vm, VmOptions, fixture_bundle};
 use serde_json::json;
 
 const APP: &str = "board";
@@ -69,7 +71,7 @@ fn a_new_application_is_opened_by_its_contributors_and_by_nobody_else() {
         User::new("alice2").in_groups(&["staff"]),
         User::new("xalice"),
         User::new("alic"),
-        User::new(INSTALLER),
+        installer(),
     ] {
         assert_cannot_open(&vm, &other, APP, &format!("{other:?} on a new Application"));
     }
@@ -139,7 +141,7 @@ fn after_sharing_with_a_person_exactly_that_person_opens_it() {
         carol().in_groups(&["finance"]),
         User::new("Bob"),
         User::new("bob2"),
-        User::new("carol").in_groups(&["bob"]),
+        carol().in_groups(&["bob"]),
     ] {
         assert_cannot_open(&vm, &other, APP, &format!("{other:?}, not bob"));
     }
@@ -176,7 +178,7 @@ fn after_sharing_with_a_group_exactly_its_members_open_it() {
         bob(),
         erin().in_groups(&NEAR_MISSES_OF_FINANCE),
         User::new("finance"),
-        User::new("frank").in_groups(&["FINANCE"]),
+        frank().in_groups(&["FINANCE"]),
     ] {
         assert_cannot_open(
             &vm,
@@ -558,7 +560,7 @@ fn being_able_to_open_gives_nothing_on_a_resource_held_by_no_grant() {
     let s = Scenario::start();
     s.register(RESOURCE);
     s.grant(RESOURCE, READERS, "read");
-    let installer = s.vm.api_as(&User::new(INSTALLER));
+    let installer = s.vm.api_as(&installer());
     installer.create_application(APP).expect_status(201);
     installer
         .send_version(
@@ -573,10 +575,7 @@ fn being_able_to_open_gives_nothing_on_a_resource_held_by_no_grant() {
         &add(&[user("nobody"), group("finance")]),
     );
     let ask = json!({ "resource": RESOURCE, "sql": "select id, title from incidents" });
-    for opener in [
-        User::new("nobody"),
-        User::new("fin").in_groups(&["finance"]),
-    ] {
+    for opener in [nobody(), fin().in_groups(&["finance"])] {
         let (response, answer) = s.query(&opener, APP, &ask);
         assert_refusal(
             &answer,
@@ -595,7 +594,7 @@ fn being_able_to_open_gives_nothing_on_a_resource_held_by_no_grant() {
     }
     // Someone it is shared with who holds the Grant reads.
     share_ok(&installer, &s.vm, APP, &add(&[group(READERS)]));
-    let (_, answer) = s.query(&User::new("rita").in_groups(&[READERS]), APP, &ask);
+    let (_, answer) = s.query(&rita().in_groups(&[READERS]), APP, &ask);
     assert!(
         answer.get("ok").is_some(),
         "expected a reader it is shared with to read, got {answer}"
@@ -607,7 +606,7 @@ fn someone_who_cannot_open_it_reaches_no_resource_through_it() {
     let s = Scenario::start();
     s.register(RESOURCE);
     s.grant(RESOURCE, READERS, "read");
-    let installer = s.vm.api_as(&User::new(INSTALLER));
+    let installer = s.vm.api_as(&installer());
     installer.create_application(APP).expect_status(201);
     installer
         .send_version(
@@ -616,7 +615,7 @@ fn someone_who_cannot_open_it_reaches_no_resource_through_it() {
         )
         .expect_status(201);
     let before = s.log().len();
-    let rita = User::new("rita").in_groups(&[READERS]);
+    let rita = rita().in_groups(&[READERS]);
     let response =
         s.vm.request(APP, "/")
             .as_user(&rita)
@@ -674,8 +673,8 @@ fn with_the_platform_database_stopped_whoever_could_open_still_opens_and_nobody_
     contributors_ok(&api, &vm, APP, &add(&[group("finance")]));
     share_ok(&api, &vm, APP, &add(&[user("bob"), group("night-shift")]));
     share_ok(&api, &vm, "open-to-all", &add(&[everyone()]));
-    let oscar = User::new("oscar").in_groups(&["night-shift"]);
-    let zed = User::new("zed");
+    let oscar = oscar().in_groups(&["night-shift"]);
+    let zed = zed();
     let opening = |user: &User, application: &str, context: &str| {
         let response = quickly(
             vm.request(application, "/hello")

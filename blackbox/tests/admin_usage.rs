@@ -15,9 +15,9 @@ use blackbox::admin::{
     self, USAGE_PROMISED, disable_ok, place_usage, platform_sql, usage_of, usage_rows, utc_day,
     wait_for_usage,
 };
-use blackbox::people::{alice, bob, carol};
+use blackbox::people::{alice, bob, carol, u2, u4};
 use blackbox::sharing::{TRACED, create_unshared};
-use blackbox::{User, Vm, fixture_bundle};
+use blackbox::{Vm, fixture_bundle};
 
 /// Creates `name` as alice with `file` as its first Version, shared with
 /// everyone.
@@ -131,11 +131,9 @@ fn usage_is_the_last_30_utc_days_by_calendar_day() {
         "{idle}"
     );
     // A request today adds to what the rows hold.
-    vm.get_as(&User::new("u2"), "quiet", "/hello")
-        .expect_status(200);
+    vm.get_as(&u2(), "quiet", "/hello").expect_status(200);
     wait_for_usage(&vm, "quiet", 14, 2);
-    vm.get_as(&User::new("u4"), "quiet", "/hello")
-        .expect_status(200);
+    vm.get_as(&u4(), "quiet", "/hello").expect_status(200);
     wait_for_usage(&vm, "quiet", 15, 3);
 }
 

@@ -12,8 +12,9 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use blackbox::body::memory_of;
+use blackbox::people::alice;
 use blackbox::storage::sampled;
-use blackbox::{User, Vm, VmOptions};
+use blackbox::{Vm, VmOptions};
 use serde_json::Value;
 
 const MIB: u64 = 1024 * 1024;
@@ -58,7 +59,7 @@ fn get(vm: &Vm, path: &str) -> (u16, Value, Duration) {
     let started = Instant::now();
     let r = vm
         .request("bounds", path)
-        .as_user(&User::new("alice"))
+        .as_user(&alice())
         .timeout(Duration::from_secs(60))
         .try_send()
         .unwrap_or_else(|e| vm.fail(&format!("{path}: no answer: {e}")));
@@ -530,7 +531,7 @@ fn a_view_just_past_64_mib_given_to_the_interfaces_that_copy_is_refused_with_a_r
 fn one_request(vm: &Vm, path: &str) -> Result<Value, String> {
     let r = vm
         .request("bounds", path)
-        .as_user(&User::new("alice"))
+        .as_user(&alice())
         .timeout(Duration::from_secs(60))
         .try_send()
         .map_err(|e| format!("no answer: {e}"))?;
@@ -931,7 +932,7 @@ fn a_body_read_while_the_buffers_are_full_arrives_whole_or_the_read_rejects_neve
         let r = vm
             .request("bounds", "/hold-then-read")
             .method("POST")
-            .as_user(&User::new("alice"))
+            .as_user(&alice())
             .body(&payload)
             .timeout(Duration::from_secs(60))
             .try_send()

@@ -544,7 +544,7 @@ fn a_malformed_parameter_is_refused_naming_it() {
 #[test]
 fn an_answer_stops_before_4_mib_with_at_least_one_entry_and_earlier_goes_on() {
     let s = Scenario::ready();
-    let rita = User::new("rita").in_groups(&[READERS]);
+    let rita = rita().in_groups(&[READERS]);
     // Long statements (their constants become placeholders, their column
     // names stay), five to a request, until the entries hold well over
     // 4 MiB as JSON. How long an entry is depends on how the statement is

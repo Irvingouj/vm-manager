@@ -13,7 +13,7 @@
 
 use blackbox::admin::{self, LIST, OPERATION_LOG, disable_ok, list_page, logged};
 use blackbox::api::send;
-use blackbox::people::{administrator, alice};
+use blackbox::people::{administrator, alice, ian, mallory, someone};
 use blackbox::scenario::ADMINISTRATORS;
 use blackbox::sharing::{TRACED, create_unshared};
 use blackbox::{User, Vm, assert_api_error};
@@ -24,7 +24,7 @@ use blackbox::{User, Vm, assert_api_error};
 fn not_administrators() -> Vec<User> {
     vec![
         alice().in_groups(&["staff"]),
-        User::new("mallory").in_groups(&["Platform-Admins", "platform-admins-x"]),
+        mallory().in_groups(&["Platform-Admins", "platform-admins-x"]),
         User::new(&administrator().id),
     ]
 }
@@ -163,7 +163,7 @@ fn someone_not_signed_in_gets_the_401_and_too_large_comes_first() {
 #[test]
 fn an_administrator_by_the_stand_in_group_may_and_the_group_is_compared_exactly() {
     let vm = with_two();
-    let in_group = User::new("someone").in_groups(&["staff", ADMINISTRATORS]);
+    let in_group = someone().in_groups(&["staff", ADMINISTRATORS]);
     let listed = admin::list(&vm, &in_group, "");
     assert_eq!(listed.status, 200, "{}", listed.describe());
     admin::operation_log(&vm, &in_group, "").expect_status(200);
@@ -181,6 +181,6 @@ fn an_administrator_by_the_stand_in_group_may_and_the_group_is_compared_exactly(
         403,
         "not-an-administrator",
     );
-    let it = User::new("ian").in_groups(&["it-team"]);
+    let it = ian().in_groups(&["it-team"]);
     admin::list(&other, &it, "").expect_status(200);
 }

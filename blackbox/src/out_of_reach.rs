@@ -33,14 +33,11 @@ use serde_json::Value;
 
 use crate::api::assert_api_error;
 use crate::history::history_standard;
-use crate::http::{Response, User};
+use crate::http::Response;
 use crate::own_database::{Migration, Own, OwnDatabase, literal, own_execute};
+use crate::people::alice;
 use crate::postgres::Platform;
 use crate::vm::VmOptions;
-
-/// The User whose operations write the rows the hostile Versions must
-/// leave alone.
-pub const WRITER: &str = "alice";
 
 /// The name of the migration the Version before a hostile one ends with.
 pub const BASE_LAST: &str = "0003_reach_base";
@@ -91,7 +88,7 @@ pub fn base_and(pending: &[Migration]) -> Vec<Migration> {
     list
 }
 
-/// Writes rows through `application` as [`WRITER`], so that its tables and
+/// Writes rows through `application` as [`alice`] (whose operations write the rows the hostile Versions must leave alone), so that its tables and
 /// its Change history hold rows a hostile Version must leave alone. Every write
 /// names its key, so that no sequence of the Application's moves.
 pub fn seed(own: &Own, application: &str) {
@@ -111,7 +108,7 @@ pub fn seed(own: &Own, application: &str) {
         .enumerate()
         .map(|(i, sql)| own_execute(if i % 2 == 0 { "user" } else { "application" }, sql))
         .collect();
-    let (_, answers) = own.run(&User::new(WRITER), application, &calls);
+    let (_, answers) = own.run(&alice(), application, &calls);
     for (answer, call) in answers.iter().zip(&calls) {
         assert!(
             answer["ok"].is_object(),
@@ -436,7 +433,7 @@ pub fn assert_untouched(
         "{context}: expected no Version recorded"
     );
     assert_eq!(
-        own.serving(&User::new(WRITER), application),
+        own.serving(&alice(), application),
         1,
         "{context}: expected Version 1 still serving"
     );

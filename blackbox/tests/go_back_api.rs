@@ -16,10 +16,10 @@ use blackbox::logs::{GONE_BACK_KEYS, from_to, go_back};
 use blackbox::own_database::{
     Migration, Own, first_tables, helpers, more_tables, names, own_query,
 };
-use blackbox::people::{administrator, bob, installer};
+use blackbox::people::{administrator, bob, carol, installer};
 use blackbox::records::{event, request_of};
 use blackbox::scenario::op;
-use blackbox::{INSTALLER, User, Vm, assert_api_error, fixture_bundle};
+use blackbox::{INSTALLER, Vm, assert_api_error, fixture_bundle};
 use serde_json::{Value, json};
 
 /// How long the slow request of the in-flight test takes.
@@ -106,7 +106,7 @@ fn once_the_200_is_received_every_new_request_is_served_by_the_version_gone_back
         2,
         "expected `serving_version` 2 once the 200 was received"
     );
-    for user in [installer(), bob().in_groups(&["staff"]), User::new("carol")] {
+    for user in [installer(), bob().in_groups(&["staff"]), carol()] {
         let response = own.vm.get_as(&user, "board", "/");
         assert_served_by(&own.vm, &response, "board", "v2", 2);
     }
@@ -139,13 +139,7 @@ fn a_request_in_flight_finishes_on_the_version_it_started_on() {
         });
         gone_back(vm, "board", 2, None);
         let received_200 = Instant::now();
-        assert_served_by(
-            vm,
-            &vm.get_as(&User::new("carol"), "board", "/"),
-            "board",
-            "v1",
-            1,
-        );
+        assert_served_by(vm, &vm.get_as(&carol(), "board", "/"), "board", "v1", 1);
         let (slow_response, finished) = in_flight.join().unwrap();
         assert!(
             finished > received_200,

@@ -32,7 +32,7 @@ use blackbox::body::{BodyEnd, CHUNK, Framing, MIB, REQUEST_BODY_BOUND, Raw, patt
 use blackbox::dev::Dev;
 use blackbox::local::{Local, OUTSIDER, local_project};
 use blackbox::logs::{page, wait_for_entry};
-use blackbox::people::{bob, installer};
+use blackbox::people::{alice, bob, installer};
 use blackbox::records::is_from_application_code;
 use blackbox::wait::poll_until;
 use blackbox::{Vm, fixture_bundle};
@@ -127,7 +127,7 @@ fn sign_in_sharing_and_not_there_are_answered_as_that_whatever_length_is_stated_
     // case is sent twice: with a MiB stated (under the bound: the answer
     // must not wait for the body) and with a length over the bound.
     let vm = vm();
-    let alice = User::new("alice");
+    let alice = alice();
     let api = vm.api_as(&alice);
     api.create_application("body-private").expect_status(201);
     api.send_bundle("body-private", &fixture_bundle("body-request.js"))
@@ -207,7 +207,7 @@ fn a_method_the_platform_does_not_hand_on_is_405_before_413_in_the_local_run_too
 fn a_disabled_application_answers_as_disabled_whatever_length_is_stated() {
     // Needs the administrators' Group to disable: its own program.
     let vm = Vm::start(&admin::options());
-    let alice = User::new("alice");
+    let alice = alice();
     vm.api_as(&alice)
         .create_with_bundle("body-off", &fixture_bundle("body-request.js"));
     let bob = bob().in_groups(&["staff"]);

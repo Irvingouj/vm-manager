@@ -10,7 +10,7 @@
 //! of administrators).
 
 use blackbox::api::send;
-use blackbox::people::{administrator, alice};
+use blackbox::people::{administrator, alice, mallory, someone};
 use blackbox::resources::admin_resource;
 use blackbox::scenario::{ADMINISTRATORS, RESOURCE, Scenario};
 use blackbox::{User, assert_api_error};
@@ -18,7 +18,7 @@ use blackbox::{User, assert_api_error};
 fn not_administrators() -> Vec<User> {
     vec![
         alice().in_groups(&["staff"]),
-        User::new("mallory").in_groups(&["Platform-Admins", "platform-admins-x"]),
+        mallory().in_groups(&["Platform-Admins", "platform-admins-x"]),
         User::new(&administrator().id),
         // The Resource's owner, as it is written in the registration.
         User::new("The DevOps team"),
@@ -331,7 +331,7 @@ fn an_administrator_is_405_on_the_methods_a_path_does_not_take() {
     );
     // The new administrators' paths are answered by the administrators only
     // when the group is exactly the program's.
-    let in_group = User::new("someone").in_groups(&["staff", ADMINISTRATORS]);
+    let in_group = someone().in_groups(&["staff", ADMINISTRATORS]);
     send(&s.vm, Some(&in_group), "/v1/admin/resources", "GET", None).expect_status(200);
 }
 

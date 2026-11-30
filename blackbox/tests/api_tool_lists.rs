@@ -7,10 +7,10 @@
 
 use blackbox::api::assert_json_content_type;
 use blackbox::http::keys_of;
-use blackbox::people::administrator;
+use blackbox::people::{administrator, alice, ana, bob, carol, case, nobody, rita, wren};
 use blackbox::scenario::Scenario;
 use blackbox::tool::bearer;
-use blackbox::{DOMAIN, User, Vm, VmOptions};
+use blackbox::{DOMAIN, Vm, VmOptions};
 use serde_json::{Value, json};
 
 const RESOURCE_KEYS: [&str; 8] = [
@@ -79,22 +79,22 @@ fn each_resource_says_the_highest_access_the_user_holds_through_their_groups() {
     let s = three_resources();
     let cases = [
         (
-            User::new("wren").in_groups(&["readers", "writers"]),
+            wren().in_groups(&["readers", "writers"]),
             [json!("write"), json!("structure"), Value::Null],
         ),
         (
-            User::new("rita").in_groups(&["readers"]),
+            rita().in_groups(&["readers"]),
             [json!("read"), json!("structure"), Value::Null],
         ),
         (
-            User::new("ana").in_groups(&["analysts", "everyone"]),
+            ana().in_groups(&["analysts", "everyone"]),
             [Value::Null, json!("structure"), Value::Null],
         ),
-        (User::new("nobody"), [Value::Null, Value::Null, Value::Null]),
+        (nobody(), [Value::Null, Value::Null, Value::Null]),
         (administrator(), [Value::Null, Value::Null, Value::Null]),
         // A Group's name is compared exactly.
         (
-            User::new("case").in_groups(&["Readers", "WRITERS", "reader"]),
+            case().in_groups(&["Readers", "WRITERS", "reader"]),
             [Value::Null, Value::Null, Value::Null],
         ),
     ];
@@ -141,7 +141,7 @@ fn each_resource_says_the_highest_access_the_user_holds_through_their_groups() {
 #[test]
 fn a_grant_raised_or_lowered_shows_at_once() {
     let s = three_resources();
-    let rita = User::new("rita").in_groups(&["readers"]);
+    let rita = rita().in_groups(&["readers"]);
     s.grant("alpha", "readers", "structure");
     s.grant("gamma", "readers", "write");
     let got = access_listed(&s.vm.api_as(&rita).list_resources().json());
@@ -158,8 +158,8 @@ fn a_grant_raised_or_lowered_shows_at_once() {
 #[test]
 fn get_applications_lists_those_the_user_contributes_to_by_name() {
     let vm = Vm::start(&VmOptions::new().stand_in_sign_in());
-    let alice = User::new("alice").in_groups(&["staff"]);
-    let bob = User::new("bob").in_groups(&["staff"]);
+    let alice = alice().in_groups(&["staff"]);
+    let bob = bob().in_groups(&["staff"]);
     let as_alice = vm.api_as(&alice);
     as_alice
         .create_application_with(
@@ -206,7 +206,7 @@ fn get_applications_lists_those_the_user_contributes_to_by_name() {
     );
     // Sharing a Group with a Contributor is not being one.
     assert_eq!(
-        vm.api_as(&User::new("carol").in_groups(&["staff"]))
+        vm.api_as(&carol().in_groups(&["staff"]))
             .list_applications()
             .json(),
         json!({ "applications": [] })

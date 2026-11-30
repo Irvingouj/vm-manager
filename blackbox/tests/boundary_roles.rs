@@ -16,8 +16,7 @@
 
 use std::collections::BTreeSet;
 
-use blackbox::User;
-use blackbox::people::{walt, wanda};
+use blackbox::people::{rex, rita, walt, wanda};
 use blackbox::postgres::SUPERUSER;
 use blackbox::scenario::{READERS, RESOURCE, Scenario, WRITERS, op, sql_on};
 use blackbox::shared_database::{Session, observe_insert, observe_select, token};
@@ -147,9 +146,9 @@ fn no_role_is_reached_from_a_read() {
     let sessions = s.observe_spread(
         &[
             (walt().in_groups(&[WRITERS, READERS]), "board"),
-            (User::new("rita").in_groups(&[READERS]), "viewer"),
+            (rita().in_groups(&[READERS]), "viewer"),
             (walt().in_groups(&[WRITERS, READERS]), "viewer"),
-            (User::new("rex").in_groups(&[READERS]), "board"),
+            (rex().in_groups(&[READERS]), "board"),
         ],
         &op("query", &sql_on(RESOURCE, &observe_select(100))),
         8,

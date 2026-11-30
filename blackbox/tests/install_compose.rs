@@ -14,6 +14,7 @@ use blackbox::install::{
     COMPOSE, DOCKER_WAIT, Install, OWN_POSTGRES, OWN_PROXY, UP_WAIT, image, read_deploy_file,
     tag_of,
 };
+use blackbox::project::squashed;
 use blackbox::shared_database::token;
 use blackbox::tls::Authority;
 use serde_json::Value;
@@ -548,11 +549,6 @@ fn the_env_example_lists_every_value_with_how_to_make_the_secrets() {
             "expected deploy/.env.example to say how to make a secret: {how:?}"
         );
     }
-}
-
-/// `text` with every run of white space one space.
-fn squashed(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[test]

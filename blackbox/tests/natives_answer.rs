@@ -26,8 +26,9 @@ use std::time::{Duration, Instant};
 
 use blackbox::body::memory_of;
 use blackbox::natives::{alive, panic_lines, serves_problem_of};
+use blackbox::people::mallory;
 use blackbox::storage::sampled;
-use blackbox::{Response, User, Vm, VmOptions};
+use blackbox::{Response, Vm, VmOptions};
 
 const HOSTILE: &str = "answer";
 const OTHER: &str = "payroll";
@@ -53,7 +54,7 @@ fn start() -> Vm {
 
 fn ask(vm: &Vm, path: &str) -> Result<Response, String> {
     vm.request(HOSTILE, path)
-        .as_user(&User::new("mallory"))
+        .as_user(&mallory())
         .timeout(Duration::from_secs(20))
         .try_send()
 }

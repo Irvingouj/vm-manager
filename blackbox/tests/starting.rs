@@ -6,9 +6,10 @@
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
+use blackbox::people::alice;
 use blackbox::postgres::{self, Platform};
 use blackbox::program::{EXIT_TIMEOUT, run_vm_to_exit};
-use blackbox::{DOMAIN, User, Vm, VmOptions};
+use blackbox::{DOMAIN, Vm, VmOptions};
 
 #[test]
 fn the_listening_record_gives_the_address_and_says_the_stand_in_is_on() {
@@ -53,8 +54,7 @@ fn every_line_of_the_log_is_a_json_object_with_event_and_time_ms() {
             .application("honest", "honest.js")
             .stand_in_sign_in(),
     );
-    vm.get_as(&blackbox::User::new("alice"), "honest", "/print")
-        .expect_status(200);
+    vm.get_as(&alice(), "honest", "/print").expect_status(200);
     vm.request("honest", "/").send().expect_status(401);
     vm.request("nowhere", "/").send().expect_status(401);
     let last = vm.request("honest", "/").without_host().send();
@@ -85,7 +85,7 @@ fn several_programs_run_side_by_side_on_their_own_ports() {
     let first = Vm::start(&options);
     let second = Vm::start(&options);
     assert_ne!(first.address(), second.address());
-    let alice = blackbox::User::new("alice");
+    let alice = alice();
     first.get_as(&alice, "honest", "/hello").expect_status(200);
     second.get_as(&alice, "honest", "/hello").expect_status(200);
 }
@@ -104,7 +104,7 @@ fn the_program_stops_when_its_process_is_ended() {
 #[test]
 fn with_no_applications_the_program_starts_and_every_application_address_is_404() {
     let vm = Vm::start(&VmOptions::new().stand_in_sign_in());
-    let alice = User::new("alice");
+    let alice = alice();
     for application in ["honest", "anything"] {
         let response = vm.get_as(&alice, application, "/");
         response.expect_status(404);
@@ -254,7 +254,7 @@ fn start_up_fails_when_postgres_refuses_the_password() {
 #[test]
 fn the_password_in_vm_database_url_never_appears_in_the_log() {
     let vm = Vm::with_stand_in(&[("honest", "honest.js"), ("broken", "throws-at-load.js")]);
-    let alice = User::new("alice");
+    let alice = alice();
     vm.get_as(&alice, "honest", "/print").expect_status(200);
     vm.get_as(&alice, "broken", "/").expect_status(500);
     vm.get_as(&alice, "nowhere", "/").expect_status(404);

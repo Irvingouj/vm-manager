@@ -31,7 +31,7 @@ use blackbox::engine_process::{
     started_of, wait_for_ended, wait_for_started,
 };
 use blackbox::logs::{from_to, go_back};
-use blackbox::people::alice;
+use blackbox::people::{alice, installer, owner, wanda};
 use blackbox::postgres::Platform;
 use blackbox::records::event;
 use blackbox::scenario::{RESOURCE, WRITERS, query_sql, resource_body_with_write};
@@ -40,7 +40,7 @@ use blackbox::sharing::create_unshared;
 use blackbox::storage::{FILE_WRITERS, MARKETING, Place, Storage, head, put};
 use blackbox::vm::SECRET_KEY_NAME;
 use blackbox::wait::eventually;
-use blackbox::{INSTALLER, User, Vm, VmOptions, fixture_bundle};
+use blackbox::{Vm, VmOptions, fixture_bundle};
 use serde_json::json;
 
 const APP: &str = "engine";
@@ -198,7 +198,7 @@ fn a_request_answered_before_the_code_is_given_starts_no_process() {
             .application("frozen", "engine-process.js")
             .application(APP, "engine-process.js"),
     );
-    create_unshared(&vm, &User::new("owner"), "private", "engine-process.js");
+    create_unshared(&vm, &owner(), "private", "engine-process.js");
     admin::disable_ok(&vm, "frozen");
 
     // Not signed in.
@@ -278,7 +278,7 @@ fn a_request_answered_before_the_code_is_given_starts_no_process() {
 fn a_second_version_and_a_go_back_are_served_by_the_same_process() {
     let _lock = locked();
     let vm = start();
-    let api = vm.api_as(&User::new(INSTALLER));
+    let api = vm.api_as(&installer());
 
     first_request(&vm);
     let first = wait_for_started(&vm, APP, 1);
@@ -479,7 +479,7 @@ fn nowhere_in_the_engine_process_is_a_secret_while_requests_using_a_database_and
     let mut with_marker = needles.clone();
     with_marker.extend(Needle::of_text("the Application's own marker", MARKER));
 
-    let user = User::new("wanda").in_groups(&[FILE_WRITERS, WRITERS]);
+    let user = wanda().in_groups(&[FILE_WRITERS, WRITERS]);
     let probe_sql = "select 1 as engine_probe_one";
     let answered = AtomicUsize::new(0);
     let calls = json!({

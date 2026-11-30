@@ -20,6 +20,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use blackbox::User;
+use blackbox::people::{rex, rita, walt, wanda};
 use blackbox::scenario::{READERS, RESOURCE, Scenario, WRITERS, op, sql_on};
 use blackbox::shared_database::{
     LEFT_SEARCH_PATH, LEFT_SETTING, LEFT_STATEMENT_TIMEOUT, LEFT_WORK_MEM, Login, Session,
@@ -218,8 +219,8 @@ fn state_left_by_a_read_does_not_reach_a_later_read() {
         &s,
         "query",
         &s.db.reader,
-        &User::new("rita").in_groups(&[READERS]),
-        &User::new("rex").in_groups(&[READERS]),
+        &rita().in_groups(&[READERS]),
+        &rex().in_groups(&[READERS]),
         "viewer",
     );
 }
@@ -231,13 +232,13 @@ fn state_left_by_a_write_does_not_reach_a_later_write() {
         &s,
         "execute",
         &s.db.writer,
-        &User::new("wanda").in_groups(&[WRITERS]),
-        &User::new("walt").in_groups(&[WRITERS]),
+        &wanda().in_groups(&[WRITERS]),
+        &walt().in_groups(&[WRITERS]),
         "board",
     );
     // The reads of the same program find nothing of it either.
     let reads = s.observe_spread(
-        &[(User::new("rita").in_groups(&[READERS]), "viewer")],
+        &[(rita().in_groups(&[READERS]), "viewer")],
         &op("query", &sql_on(RESOURCE, &observe_select(100))),
         PER_REQUEST,
     );

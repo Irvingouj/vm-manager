@@ -20,14 +20,11 @@ use serde_json::{Value, json};
 use crate::api::SOME_GIT_COMMIT;
 use crate::history::{APP, history_standard, history_where, send_later, send_later_ok};
 use crate::history_op::history_call;
-use crate::http::{Response, User};
+use crate::http::Response;
 use crate::own_database::{Migration, Own, OwnDatabase, assert_ok, own_execute};
+use crate::people::{alice, installer};
 use crate::scenario::lines;
 use crate::sdk::{Sdk, built};
-use crate::vm::INSTALLER;
-
-/// The User whose writes give the tables their history.
-pub const WRITER: &str = "alice";
 
 /// The name of the migration of the first Version that makes the tables of
 /// these tests.
@@ -113,7 +110,7 @@ pub fn structure_tables() -> Migration {
     )
 }
 
-/// The writes [`seed`] makes as [`WRITER`], each one `execute`.
+/// The writes [`seed`] makes as [`alice`], each one `execute`.
 pub const SEED: [&str; 19] = [
     "insert into things (title, size, tags) values ('one', 1, '[\"a\"]')",
     "insert into things (title, size, tags) values ('two', 2, '[\"b\"]')",
@@ -137,11 +134,11 @@ pub const SEED: [&str; 19] = [
 ];
 
 /// Gives every table of [`structure_tables`] (and `things`) history: the
-/// writes of [`SEED`] as [`WRITER`], acting as the User, each answered
+/// writes of [`SEED`] as [`alice`], acting as the User, each answered
 /// `ok`.
 pub fn seed(own: &Own) {
     let calls: Vec<Value> = SEED.iter().map(|sql| own_execute("user", sql)).collect();
-    let (_, answers) = own.run(&User::new(WRITER), APP, &calls);
+    let (_, answers) = own.run(&alice(), APP, &calls);
     for (sql, answer) in SEED.iter().zip(&answers) {
         assert_ok(answer, &format!("the harness's own check: seeding {sql:?}"));
     }
@@ -188,14 +185,12 @@ impl Structure {
         send_later_ok(&self.own, &mut self.sent, more);
     }
 
-    /// The operation `history` of `public.<table>` as [`WRITER`], acting as
+    /// The operation `history` of `public.<table>` as [`alice`], acting as
     /// `actor`, with `extra` (`key`, `limit`, ...); what the host answered.
     pub fn read(&self, actor: &str, table: &str, extra: &Value) -> Value {
-        let (_, answer) = self.own.one(
-            &User::new(WRITER),
-            APP,
-            &history_call(actor, "public", table, extra),
-        );
+        let (_, answer) = self
+            .own
+            .one(&alice(), APP, &history_call(actor, "public", table, extra));
         answer
     }
 }
@@ -235,7 +230,7 @@ pub fn assert_structure_row(
     check("old", Value::Null);
     check("new", Value::Null);
     check("changed", Value::Null);
-    check("user_id", json!(INSTALLER));
+    check("user_id", json!(installer().id));
     check("actor", json!("migration"));
     check("request", Value::Null);
     check("migration", json!(migration));
@@ -312,7 +307,7 @@ pub fn assert_structure_change(change: &Value, migration: &str, structure: &Valu
     check("old", Value::Null);
     check("new", Value::Null);
     check("changed", Value::Null);
-    check("user_id", json!(INSTALLER));
+    check("user_id", json!(installer().id));
     check("application", json!(APP));
     check("actor", json!("migration"));
     check("request", Value::Null);
@@ -378,7 +373,7 @@ pub fn send_chronicle(sdk: &Sdk, more: &[Migration]) {
     });
     let sent = sdk
         .vm()
-        .api_as(&User::new(INSTALLER))
+        .api_as(&installer())
         .request(&format!("/v1/applications/{}/versions", chronicle.name))
         .method("POST")
         .json(&body)

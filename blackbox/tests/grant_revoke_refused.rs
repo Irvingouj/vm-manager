@@ -9,7 +9,7 @@
 //! looked at under it.
 
 use blackbox::api::send;
-use blackbox::people::{administrator, alice};
+use blackbox::people::{administrator, alice, mallory};
 use blackbox::resources::{admin_resource, records_waited};
 use blackbox::scenario::{RESOURCE, Scenario};
 use blackbox::{User, assert_api_error};
@@ -18,7 +18,7 @@ use serde_json::json;
 fn not_administrators() -> Vec<User> {
     vec![
         alice().in_groups(&["staff"]),
-        User::new("mallory").in_groups(&["Platform-Admins", "platform-admins-x"]),
+        mallory().in_groups(&["Platform-Admins", "platform-admins-x"]),
         User::new(&administrator().id),
         User::new("The DevOps team"),
     ]

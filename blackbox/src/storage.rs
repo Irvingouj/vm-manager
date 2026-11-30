@@ -39,12 +39,12 @@ use serde_json::{Map, Value, json};
 use crate::api::{Api, SOME_GIT_COMMIT};
 use crate::body::{Framing, Raw, hex};
 use crate::http::{Response, User};
-use crate::people::{administrator, rita, wanda};
+use crate::people::{administrator, installer, rita, wanda};
 use crate::program::run_to_exit;
 use crate::scenario::{ADMINISTRATORS, Expected, assert_entry, entries_for, the_one_entry};
 use crate::shared_database::SharedDatabase;
 use crate::shared_database::token;
-use crate::vm::{INSTALLER, Vm, VmOptions, fixture_bundle};
+use crate::vm::{Vm, VmOptions, fixture_bundle};
 use crate::wait::poll_until;
 
 /// The Storage Resource most tests register.
@@ -417,11 +417,11 @@ impl Storage {
         }
     }
 
-    /// Creates the Application `name` as [`INSTALLER`], shares it with
+    /// Creates the Application `name` as [`installer`], shares it with
     /// everyone, and sends the fixture `file` as its Version declaring
     /// these Resources as (name, kind, access).
     pub fn install(&self, name: &str, file: &str, declared: &[(&str, &str, &str)]) {
-        let api = self.vm.api_as(&User::new(INSTALLER));
+        let api = self.vm.api_as(&installer());
         let created = api.create_application(name);
         if created.status != 201 {
             self.vm.fail(&format!(

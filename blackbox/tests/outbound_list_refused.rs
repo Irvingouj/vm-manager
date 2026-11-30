@@ -14,7 +14,7 @@
 use blackbox::admin::logged;
 use blackbox::assert_api_error;
 use blackbox::outbound_surface::{HOSTS, add, change_records, entries, path_of, request, start};
-use blackbox::people::{administrator, alice, bob, mallory};
+use blackbox::people::{administrator, alice, bob, mallory, someone};
 use blackbox::scenario::ADMINISTRATORS;
 use blackbox::tool::bearer;
 use blackbox::{Response, User, Vm};
@@ -243,7 +243,7 @@ fn a_tool_credential_is_an_administrator_when_its_user_is_and_not_when_it_is_not
 #[test]
 fn the_administrators_group_is_compared_exactly() {
     let vm = with_one();
-    let in_group = User::new("someone").in_groups(&["staff", ADMINISTRATORS]);
+    let in_group = someone().in_groups(&["staff", ADMINISTRATORS]);
     let answer = request(
         &vm,
         Some(&in_group),

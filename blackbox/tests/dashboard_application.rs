@@ -12,11 +12,11 @@
 //! shared with them, and no others".
 
 use blackbox::dashboard::{Dashboard, Page, create, deploy, start};
-use blackbox::people::{administrator, alice, bob, carol};
+use blackbox::people::{administrator, alice, bob, carol, dave};
 use blackbox::sharing::{
     add, assert_not_shared_page, contributors_ok, everyone, group, share_ok, user,
 };
-use blackbox::{DOMAIN, User, Vm};
+use blackbox::{DOMAIN, Vm};
 
 const APP: &str = "board";
 const DESCRIPTION: &str = "secret-board-description";
@@ -471,7 +471,7 @@ fn a_notice_says_what_a_change_did() {
 fn nothing_of_an_application_the_person_cannot_open_is_on_any_page_of_theirs() {
     let vm = with_board();
     create(&vm, &bob(), "bobs", None);
-    let dashboard = Dashboard::new(&vm, &User::new("dave"));
+    let dashboard = Dashboard::new(&vm, &dave());
     let mut pages = vec![
         (200, dashboard.get("/")),
         (403, dashboard.get(&format!("/applications/{APP}"))),

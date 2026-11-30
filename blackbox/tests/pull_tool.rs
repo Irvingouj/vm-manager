@@ -11,8 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use blackbox::User;
-use blackbox::people::{nora, rita};
+use blackbox::people::{nora, rita, sam};
 use blackbox::scenario::READERS;
 use blackbox::structure::{FIRST_LINE, STOCK, Stock, UNSUPPORTED, assert_no_grant_message, link};
 use blackbox::tool::Machine;
@@ -385,7 +384,7 @@ fn a_builder_whose_grant_is_structure_only_can_pull() {
     let stock = Stock::start();
     stock.register(STOCK);
     stock.scenario.grant(STOCK, "viewers", "structure");
-    let sam = User::new("sam").in_groups(&["viewers"]);
+    let sam = sam().in_groups(&["viewers"]);
     let machine = Machine::new();
     machine.sign_in(&stock.scenario.vm, &sam);
     let dir = project(&machine, "board");

@@ -40,18 +40,18 @@
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use blackbox::User;
 use blackbox::changed_outside::{
     assert_capture_check_entry, capture_checks, capture_checks_eventually, capture_shape,
     leave_update_capture_of_things_disabled, platform_superuser, stop, wait_for_session,
 };
 use blackbox::history::{history_after, last_history_id};
 use blackbox::http::Request;
-use blackbox::out_of_reach::{WRITER, base, base_and, install_seeded, start};
+use blackbox::out_of_reach::{base, base_and, install_seeded, start};
 use blackbox::own_database::{
     FIXTURE, Migration, Own, OwnDatabase, literal, own_execute, own_query,
     version_body_with_migrations,
 };
+use blackbox::people::alice;
 use blackbox::postgres::shared;
 use blackbox::scenario::lines;
 use blackbox::sql::Sql;
@@ -62,7 +62,7 @@ use serde_json::{Value, json};
 /// A write through the Application; its answer.
 fn write(own: &Own, application: &str, id: i64) -> Value {
     own.one(
-        &User::new(WRITER),
+        &alice(),
         application,
         &own_execute(
             "user",
@@ -319,7 +319,7 @@ fn a_comparison_a_lock_keeps_from_finishing_holds_nothing_up_and_is_made_at_the_
         // The first use: a `query` on another table.
         let asked = Instant::now();
         let (response, answers) = own.run_body(
-            &User::new(WRITER),
+            &alice(),
             application,
             &json!({ "calls": [own_query("user", "select count(*)::int4 as n from counters")] }),
             Duration::from_secs(40),

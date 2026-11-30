@@ -27,8 +27,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use crate::Vm;
+use crate::people::{alice, bob};
 use crate::wait::{self, poll_until};
-use crate::{User, Vm};
 
 /// The hostile Application that walks.
 pub const WALK: &str = "walk";
@@ -122,7 +123,7 @@ pub fn serves_problem(vm: &Vm) -> Option<String> {
 pub fn serves_problem_of(vm: &Vm, hostile: &str) -> Option<String> {
     let plain = vm
         .request(hostile, "/plain")
-        .as_user(&User::new("alice"))
+        .as_user(&alice())
         .timeout(Duration::from_secs(20))
         .try_send();
     match plain {
@@ -138,7 +139,7 @@ pub fn serves_problem_of(vm: &Vm, hostile: &str) -> Option<String> {
     }
     let other = vm
         .request(OTHER, "/hello")
-        .as_user(&User::new("bob"))
+        .as_user(&bob())
         .timeout(Duration::from_secs(20))
         .try_send();
     match other {
@@ -227,7 +228,7 @@ fn target(group: u32, function: u64, k: u64, last: u64, trace: bool) -> String {
 pub fn count_functions(vm: &Vm) -> u64 {
     let response = vm
         .request(WALK, "/list")
-        .as_user(&User::new("alice"))
+        .as_user(&alice())
         .timeout(Duration::from_secs(20))
         .send();
     response.expect_status(200);
@@ -240,7 +241,7 @@ pub fn count_functions(vm: &Vm) -> u64 {
 pub fn function_paths(vm: &Vm) -> Vec<String> {
     let response = vm
         .request(WALK, "/list")
-        .as_user(&User::new("alice"))
+        .as_user(&alice())
         .timeout(Duration::from_secs(20))
         .send();
     response.expect_status(200);
@@ -254,7 +255,7 @@ pub fn function_paths(vm: &Vm) -> Vec<String> {
 
 /// One request of the walk. `Ok(json)` for a `200`; `Err(reason)` otherwise.
 fn send(vm: &Vm, path: &str) -> Result<Value, String> {
-    let user = User::new("alice");
+    let user = alice();
     match vm
         .request(WALK, path)
         .as_user(&user)

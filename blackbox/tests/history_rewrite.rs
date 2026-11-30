@@ -27,6 +27,7 @@
 //! - A statement may run more than once: what stays is one run's;
 //!   `rewrite-unsteady`.
 
+use blackbox::INSTALLER;
 use blackbox::history::{Change, assert_change, last_history_id};
 use blackbox::history_op::changes_of;
 use blackbox::history_rewrite::{
@@ -35,8 +36,8 @@ use blackbox::history_rewrite::{
 };
 use blackbox::history_structure::answered_ids;
 use blackbox::own_database::{Migration, assert_ok, ident, literal, own_execute};
+use blackbox::people::alice;
 use blackbox::scenario::lines;
-use blackbox::{INSTALLER, User};
 use serde_json::{Value, json};
 
 const ACTORS: [&str; 2] = ["user", "application"];
@@ -1229,7 +1230,7 @@ fn a_virtual_generated_column_is_null_in_old_and_new_and_never_in_changed() {
 );"#],
     )]);
     let (_, answer) = r.own.one(
-        &User::new("alice"),
+        &alice(),
         "board",
         &own_execute(
             "user",
@@ -2133,7 +2134,7 @@ fn loose_with_history(r: &mut Rewrite) -> i64 {
 );"#],
     )]);
     let (_, answer) = r.own.one(
-        &User::new("alice"),
+        &alice(),
         "board",
         &own_execute(
             "user",

@@ -24,6 +24,7 @@ use blackbox::history::{
     assert_ids_increase, db_now, history, history_after, installed, last_history_id, row_json,
     snapshot,
 };
+use blackbox::history_reading::user_for;
 use blackbox::own_database::{ACTORS, Own, assert_ok, own_execute, own_query};
 use blackbox::people::{alice, bob};
 use blackbox::scenario::lines;
@@ -35,12 +36,6 @@ fn execute_ok(own: &Own, user: &User, actor: &str, sql: &str) -> (String, Value)
     let (response, answer) = own.one(user, APP, &own_execute(actor, sql));
     assert_ok(&answer, &format!("{sql} as the {actor}"));
     (response.request_id(), answer)
-}
-
-/// The User who makes the changes as `actor` in these tests: alice as the
-/// User, bob in flight when acting as the Application.
-fn user_for(actor: &str) -> User {
-    if actor == "user" { alice() } else { bob() }
 }
 
 #[test]

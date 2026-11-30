@@ -8,8 +8,7 @@
 //! is unchanged (`kind` is `storage`); `vibe admin applications` says each
 //! declared Resource's kind with its level.
 
-use blackbox::User;
-use blackbox::people::{administrator, nobody, rita, wanda};
+use blackbox::people::{administrator, alice, nobody, rita, wanda};
 use blackbox::storage::{FILE_READERS, FILE_WRITERS, FILES_CONTACT, MARKETING, Storage};
 use blackbox::tool::{Machine, Run};
 use serde_json::json;
@@ -201,7 +200,7 @@ fn vm_admin_applications_says_each_declared_resources_kind_with_its_level() {
     let s = Storage::start_on(place, Some(&root), &blackbox::dashboard::stand_in_options());
     s.register(MARKETING);
     s.register_postgres("devops");
-    let api = s.vm.api_as(&User::new("alice").in_groups(&["staff"]));
+    let api = s.vm.api_as(&alice().in_groups(&["staff"]));
     api.create_application("board").expect_status(201);
     let sent = api.send_version(
         "board",

@@ -14,12 +14,12 @@
 //! keys, the history, the record of migrations and every table's rows are
 //! as they were; Version 1 still serves and a change is still recorded.
 
-use blackbox::User;
 use blackbox::history::{APP, history_after, last_history_id};
 use blackbox::out_of_reach::{
-    WRITER, assert_three_roles, can_log_in, differences, install_seeded, platform_role, start,
+    assert_three_roles, can_log_in, differences, install_seeded, platform_role, start,
 };
 use blackbox::own_database::{Own, OwnDatabase, assert_ok, ident, own_execute};
+use blackbox::people::alice;
 
 /// What must be unchanged: the rows of every table of `vm` (the keys as a
 /// digest) and of every table of the Application's, and every sequence of
@@ -137,10 +137,10 @@ fn earlier_form_brought_to_three_roles(drop_the_role: bool) {
         "expected the keys, the history, the record of migrations and every table's rows unchanged by bringing the own database to three roles, but:\n{}",
         differences(&before, &after)
     );
-    assert_eq!(own.serving(&User::new(WRITER), APP), 1);
+    assert_eq!(own.serving(&alice(), APP), 1);
     let last = last_history_id(&db);
     let (_, answer) = own.one(
-        &User::new(WRITER),
+        &alice(),
         APP,
         &own_execute(
             "user",
@@ -151,7 +151,7 @@ fn earlier_form_brought_to_three_roles(drop_the_role: bool) {
     let rows = history_after(&db, last);
     assert_eq!(rows.len(), 1, "expected the change recorded, got {rows:?}");
     assert_eq!(rows[0]["new"]["title"], "after the start");
-    assert_eq!(rows[0]["user_id"], WRITER);
+    assert_eq!(rows[0]["user_id"], alice().id);
     // And a later Version still applies, and its table is captured.
     let mut list = blackbox::out_of_reach::base();
     list.push(blackbox::own_database::Migration::new(
@@ -402,7 +402,7 @@ fn the_platform_s_sessions_call_no_shadow_the_old_owner_planted_in_the_earlier_f
     // Brought over; then the keys read (a change made with an identity),
     // and a Version applied (the migration role opened and closed).
     let (_, answer) = own.one(
-        &User::new(WRITER),
+        &alice(),
         APP,
         &own_execute(
             "user",
@@ -418,7 +418,7 @@ fn the_platform_s_sessions_call_no_shadow_the_old_owner_planted_in_the_earlier_f
     let sent = own.send(APP, &list);
     assert_eq!(sent.status, 201, "{}", sent.describe());
     let (_, answer) = own.one(
-        &User::new(WRITER),
+        &alice(),
         APP,
         &own_execute(
             "application",
@@ -469,7 +469,7 @@ fn the_platform_s_sessions_call_no_shadow_a_migration_planted() {
     let sent = own.send(APP, &list);
     assert_eq!(sent.status, 201, "{}", sent.describe());
     let (_, answer) = own.one(
-        &User::new(WRITER),
+        &alice(),
         APP,
         &own_execute("user", "insert into later (id, v) values (1, 'after')"),
     );
@@ -477,7 +477,7 @@ fn the_platform_s_sessions_call_no_shadow_a_migration_planted() {
     let Own { vm } = own;
     let own = Own { vm: vm.restart() };
     let (_, answer) = own.one(
-        &User::new(WRITER),
+        &alice(),
         APP,
         &own_execute(
             "user",

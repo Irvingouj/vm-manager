@@ -19,7 +19,7 @@ use blackbox::dashboard::{
     Dashboard, Listed, PAGE_SIZE, assert_list_holds_nothing_of_an_applications_own_page, create,
     deploy, stand_in_options, start,
 };
-use blackbox::people::{administrator, alice, bob, carol};
+use blackbox::people::{administrator, alice, bob, carol, dave, owner, pager};
 use blackbox::sharing::{add, assert_opens, contributors_ok, everyone, group, share_ok, user};
 use blackbox::tool::Machine;
 use blackbox::{User, Vm, VmOptions};
@@ -358,8 +358,8 @@ fn numbered(prefix: &str, count: usize) -> Vec<String> {
 #[test]
 fn the_list_is_paged_by_100_with_links_to_the_next_and_the_previous_page() {
     let vm = start();
-    let pager = User::new("pager");
-    let owner = User::new("owner");
+    let pager = pager();
+    let owner = owner();
     let own = numbered("c", 60);
     let shared = numbered("s", 45);
     for name in &own {
@@ -457,7 +457,7 @@ fn the_list_is_paged_by_100_with_links_to_the_next_and_the_previous_page() {
 #[test]
 fn exactly_100_applications_are_one_page_with_no_link_to_a_next() {
     let vm = start();
-    let pager = User::new("pager");
+    let pager = pager();
     let names = numbered("app", PAGE_SIZE);
     for name in &names {
         create(&vm, &pager, name, None);
@@ -510,7 +510,7 @@ fn someone_with_no_application_is_told_nothing_is_shared_with_them_yet_and_that_
  {
     let vm = start();
     create(&vm, &alice().in_groups(&["staff"]), "board", None);
-    let page = Dashboard::new(&vm, &User::new("dave")).list();
+    let page = Dashboard::new(&vm, &dave()).list();
     assert!(
         page.names().is_empty(),
         "expected no Application for dave\n{}",
@@ -592,7 +592,7 @@ fn the_dashboard_and_the_tools_list_agree_for_the_same_person() {
         alice().in_groups(&["staff"]),
         bob(),
         carol().in_groups(&["finance"]),
-        User::new("dave"),
+        dave(),
     ] {
         let listed = Dashboard::new(&vm, &person).every_listed();
         let dashboard = facts_of_listed(&listed);

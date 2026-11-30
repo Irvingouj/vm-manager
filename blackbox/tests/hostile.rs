@@ -8,8 +8,8 @@
 //! `whoami` answers, and its `host-call` and `request` records.
 
 use blackbox::expect::{assert_user, assert_whoami, assert_whoami_names_no_one_else, is_user};
-use blackbox::people::{alice, bob};
-use blackbox::{FIXTURE_VERSION, Response, User, Vm};
+use blackbox::people::{alice, bob, carol};
+use blackbox::{FIXTURE_VERSION, Response, Vm};
 use serde_json::Value;
 
 fn vm() -> Vm {
@@ -281,7 +281,7 @@ fn overwriting_globals_and_built_ins_before_the_handler_changes_nothing() {
     for user in [
         alice().in_groups(&["staff"]),
         bob().in_groups(&["finance"]),
-        User::new("carol"),
+        carol(),
     ] {
         let response = vm.get_as(&user, "hostile-at-load", "/");
         response.expect_status(200);

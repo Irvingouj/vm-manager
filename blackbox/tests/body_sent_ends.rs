@@ -25,13 +25,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use blackbox::User;
 use blackbox::admin::{self, IN_FLIGHT_ALLOWED};
 use blackbox::body::{
     BodyEnd, CHUNK, Checksum, Framing, MIB, Peeked, Raw, pattern_block, sockets_open_on,
 };
 use blackbox::logs::wait_for_entry;
-use blackbox::people::{administrator, bob, installer};
+use blackbox::people::{administrator, alice, bob, installer};
 use blackbox::wait::poll_until;
 use blackbox::{Vm, fixture_bundle};
 
@@ -238,7 +237,7 @@ fn a_disable_while_a_body_is_being_sent_closes_the_connection_within_a_second_sh
     // within the time the contract gives: a program that did not cut the
     // body would go on sending it to its end.
     let vm = Vm::start(&admin::options());
-    let alice = User::new("alice");
+    let alice = alice();
     vm.api_as(&alice)
         .create_with_bundle(APP, &fixture_bundle("body-response.js"));
     let body_bytes: u64 = 64 * MIB;

@@ -11,15 +11,10 @@ use std::time::Duration;
 use blackbox::outbound_surface::{add, asked, entries, hosts, signed_in, start};
 use blackbox::people::{administrator, alice};
 use blackbox::project::{help_commands, squashed};
-use blackbox::tool::{Machine, Run};
+use blackbox::sharing::tool_json;
+use blackbox::tool::Machine;
 use blackbox::wait;
 use serde_json::json;
-
-fn json_run(machine: &Machine, args: &[&str]) -> Run {
-    let mut all = args.to_vec();
-    all.push("--json");
-    machine.run(&all)
-}
 
 #[test]
 fn the_help_names_outbound_beside_the_other_commands() {
@@ -63,10 +58,10 @@ fn the_help_names_outbound_beside_the_other_commands() {
 #[test]
 fn each_needs_a_sign_in() {
     let machine = Machine::new();
-    json_run(&machine, &["outbound"]).json_error(4, "not-signed-in");
-    json_run(&machine, &["admin", "outbound", "add", "api.example.com"])
+    tool_json(&machine, &["outbound"]).json_error(4, "not-signed-in");
+    tool_json(&machine, &["admin", "outbound", "add", "api.example.com"])
         .json_error(4, "not-signed-in");
-    json_run(
+    tool_json(
         &machine,
         &["admin", "outbound", "remove", "api.example.com"],
     )
@@ -81,7 +76,7 @@ fn outbound_prints_the_apis_answer_with_json_and_a_line_an_entry_in_words() {
     add(&vm, "*.example.org:8443");
     // A plain User may run it.
     let machine = signed_in(&vm, &alice().in_groups(&["staff"]));
-    let printed = json_run(&machine, &["outbound"]).ok_json();
+    let printed = tool_json(&machine, &["outbound"]).ok_json();
     assert_eq!(
         printed,
         json!({ "hosts": entries(&vm) }),
@@ -120,7 +115,7 @@ fn with_no_host_it_says_none_may_be_called_and_how_an_administrator_allows_one()
     let vm = start();
     let machine = signed_in(&vm, &alice().in_groups(&["staff"]));
     assert_eq!(
-        json_run(&machine, &["outbound"]).ok_json(),
+        tool_json(&machine, &["outbound"]).ok_json(),
         json!({ "hosts": [] })
     );
     let words = machine.run(&["outbound"]).ok_text();
@@ -139,7 +134,7 @@ fn with_no_host_it_says_none_may_be_called_and_how_an_administrator_allows_one()
 fn add_and_remove_print_the_apis_answer_with_json() {
     let vm = start();
     let machine = signed_in(&vm, &administrator());
-    let added = json_run(&machine, &["admin", "outbound", "add", "api.example.com"]).ok_json();
+    let added = tool_json(&machine, &["admin", "outbound", "add", "api.example.com"]).ok_json();
     let listed = entries(&vm);
     assert_eq!(
         added,
@@ -150,10 +145,10 @@ fn add_and_remove_print_the_apis_answer_with_json() {
             "changed": true,
         })
     );
-    let again = json_run(&machine, &["admin", "outbound", "add", "api.example.com"]).ok_json();
+    let again = tool_json(&machine, &["admin", "outbound", "add", "api.example.com"]).ok_json();
     assert_eq!(again["changed"], false);
     assert_eq!(again["added_at"], added["added_at"]);
-    let removed = json_run(
+    let removed = tool_json(
         &machine,
         &["admin", "outbound", "remove", "api.example.com"],
     )
@@ -162,7 +157,7 @@ fn add_and_remove_print_the_apis_answer_with_json() {
         removed,
         json!({ "host": "api.example.com", "changed": true })
     );
-    let again = json_run(
+    let again = tool_json(
         &machine,
         &["admin", "outbound", "remove", "api.example.com"],
     )
@@ -186,7 +181,7 @@ fn every_form_of_an_entry_reaches_the_installation_as_it_was_typed() {
         ("API.Example.COM", "api.example.com"),
         ("203.0.113.7:8443", "203.0.113.7:8443"),
     ] {
-        let printed = json_run(&machine, &["admin", "outbound", "add", typed]).ok_json();
+        let printed = tool_json(&machine, &["admin", "outbound", "add", typed]).ok_json();
         assert_eq!(
             (printed["host"].as_str(), printed["changed"].as_bool()),
             (Some(kept), Some(true)),
@@ -194,7 +189,7 @@ fn every_form_of_an_entry_reaches_the_installation_as_it_was_typed() {
         );
     }
     assert_eq!(hosts(&vm).len(), 6);
-    let removed = json_run(
+    let removed = tool_json(
         &machine,
         &["admin", "outbound", "remove", "[2001:db8::7]:8443"],
     )
@@ -289,7 +284,7 @@ fn someone_who_is_not_a_platform_administrator_is_refused_with_exit_code_3() {
         vec!["admin", "outbound", "add", "api.example.com"],
         vec!["admin", "outbound", "remove", "there.example.com"],
     ] {
-        json_run(&machine, &args).json_error(3, "not-an-administrator");
+        tool_json(&machine, &args).json_error(3, "not-an-administrator");
         machine.run(&args).text_error(3);
     }
     assert_eq!(hosts(&vm), ["there.example.com"], "nothing changed");
@@ -310,7 +305,7 @@ fn what_the_tool_checks_before_it_asks_is_exit_code_2_and_asks_nothing() {
         vec!["admin", "outbound", "remove", "well-formed.example.com"],
     ] {
         let before = asked(&vm);
-        json_run(&machine, &args).expect_code(0);
+        tool_json(&machine, &args).expect_code(0);
         let after = wait::poll_until(
             Duration::from_millis(200),
             Duration::from_millis(10),

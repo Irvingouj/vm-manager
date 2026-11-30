@@ -16,27 +16,19 @@ use blackbox::dev::{
     Dev, assert_nothing_left, assert_run_not_listening, dev_args, has_ipv6_loopback, listeners,
     run_dev_on_a_free_port, spawn_piped_listening,
 };
+use blackbox::http::keys_of;
 use blackbox::local::{Local, OUTSIDER, local_project, port_open};
 use blackbox::project::{
     code_in, help_commands, new_project, paragraphs, squashed, vm_commands_in,
 };
 use blackbox::sdk::TempProject;
 use blackbox::wait;
-use serde_json::{Value, json};
+use serde_json::json;
 
 const NAME: &str = "dev-board";
 
 fn project(local: &Local) -> TempProject {
     local_project(&local.machine, NAME, &[])
-}
-
-fn sorted_keys(value: &Value) -> Vec<String> {
-    let mut keys: Vec<String> = value
-        .as_object()
-        .map(|o| o.keys().cloned().collect())
-        .unwrap_or_default();
-    keys.sort();
-    keys
 }
 
 #[test]
@@ -47,7 +39,7 @@ fn it_listens_on_the_loopback_address_only_and_says_so_in_its_first_json_line() 
     let lines = dev.lines();
     let first = &lines[0];
     assert_eq!(
-        sorted_keys(first),
+        keys_of(first),
         ["application", "event", "port", "url", "version"],
         "expected the first line to be the `listening` event with exactly its fields\n{}",
         dev.stdout()
@@ -111,7 +103,7 @@ fn each_request_it_serves_is_a_json_line_with_the_user_method_path_status_and_re
         |l| l["event"] == "request" && l["request_id"] == id.as_str(),
     );
     assert_eq!(
-        sorted_keys(&line),
+        keys_of(&line),
         ["as", "event", "method", "path", "request_id", "status"],
         "expected the `request` line with exactly its fields, got {line}"
     );

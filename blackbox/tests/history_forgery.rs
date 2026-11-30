@@ -49,6 +49,7 @@ use blackbox::history::{
     wait_shipped,
 };
 use blackbox::own_database::{Migration, Own, OwnDatabase, literal, own_execute};
+use blackbox::people::{alice, bob};
 use blackbox::scenario::op;
 use blackbox::vm::INSTALLER;
 use blackbox::{Response, User};
@@ -318,8 +319,8 @@ fn neither_role_can_make_an_entry_of_the_history_other_than_by_changing_a_row() 
     let mut sent = history_standard();
     sent.push(forger());
     let db = own.install(APP, &sent);
-    let alice = User::new("alice");
-    let bob = User::new("bob");
+    let alice = alice();
+    let bob = bob();
     let mut want = Vec::new();
 
     // The changes the test makes, as the User and as the Application.

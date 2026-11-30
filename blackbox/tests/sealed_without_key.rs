@@ -16,11 +16,11 @@ use std::time::Duration;
 
 use blackbox::api::assert_api_error;
 use blackbox::own_database::{FIXTURE, first_tables, helpers, version_body_with_migrations};
-use blackbox::people::rita;
+use blackbox::people::{installer, nora, rita};
 use blackbox::scenario::{Expected, READERS, assert_entry, assert_error_kind, resource_body};
 use blackbox::sealed::{BOARD, Before, DEVOPS, SHOP, Sealed};
 use blackbox::storage::{FILE_READERS, FILE_WRITERS, FILES, MARKETING, Place, Storage};
-use blackbox::{INSTALLER, User, Vm, VmOptions, fixture_bundle};
+use blackbox::{Vm, VmOptions, fixture_bundle};
 use serde_json::{Value, json};
 
 /// A platform database made with the key (DEVOPS, BOARD, SHOP and `plain`),
@@ -211,7 +211,7 @@ fn without_the_key_a_first_version_is_409_no_secret_key_and_nothing_of_it_is_kep
     let s = Sealed::start(&VmOptions::new());
     s.with_board();
     let s = s.restarted_with(&VmOptions::new().without_secret_key());
-    let api = s.vm.api_as(&User::new(INSTALLER));
+    let api = s.vm.api_as(&installer());
     let with_migrations =
         version_body_with_migrations(&fixture_bundle(FIXTURE), &[], &[first_tables()]);
     let without = version_body_with_migrations(&fixture_bundle(FIXTURE), &[], &[]);
@@ -229,7 +229,7 @@ fn without_the_key_a_first_version_is_409_no_secret_key_and_nothing_of_it_is_kep
     }
     // With the key the same Versions are accepted.
     let s = s.restarted_with(&VmOptions::new());
-    let api = s.vm.api_as(&User::new(INSTALLER));
+    let api = s.vm.api_as(&installer());
     for (name, body) in [("with-migrations", &with_migrations), ("without", &without)] {
         let sent = api.send_version(name, body);
         assert_eq!(sent.status, 201, "{name}: {}", sent.describe());
@@ -288,7 +288,7 @@ fn a_request_that_needs_the_own_database_fails_unavailable_and_so_does_a_version
     );
     let body =
         version_body_with_migrations(&fixture_bundle(FIXTURE), &[], &[first_tables(), helpers()]);
-    let sent = s.vm.api_as(&User::new(INSTALLER)).send_version(SHOP, &body);
+    let sent = s.vm.api_as(&installer()).send_version(SHOP, &body);
     assert_api_error(&sent, 503, "unavailable");
 }
 
@@ -324,7 +324,7 @@ fn assert_a_second_version_is_refused(migrations: &[blackbox::own_database::Migr
     let s = Sealed::start(&VmOptions::new());
     s.with_shop(&[first_tables()]);
     let s = s.restarted_with(&VmOptions::new().without_secret_key());
-    let api = s.vm.api_as(&User::new(INSTALLER));
+    let api = s.vm.api_as(&installer());
     let body = version_body_with_migrations(&fixture_bundle(FIXTURE), &[], migrations);
     let sent = api.send_version(SHOP, &body);
     assert_api_error(&sent, 503, "unavailable");
@@ -359,7 +359,7 @@ fn on_a_resource_that_is_not_served_a_user_with_a_grant_gets_unavailable_and_one
     let s = without_the_key();
     let (_, with_grant) = s.read_devops();
     assert_error_kind(&with_grant, "unavailable", "a User with a Grant");
-    let nora = User::new("nora").in_groups(&["elsewhere"]);
+    let nora = nora().in_groups(&["elsewhere"]);
     let (_, without) = s.call(
         &nora,
         BOARD,

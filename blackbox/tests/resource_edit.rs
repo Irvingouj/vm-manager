@@ -6,13 +6,13 @@
 //! it works on a Resource that is not served and on a Storage Resource; the
 //! log record `resource-changed`.
 
+use blackbox::Response;
 use blackbox::api::assert_api_error;
 use blackbox::people::{administrator, nobody, rita};
 use blackbox::resources::{admin_resource, call, not_served, patch_resource};
 use blackbox::scenario::{CONTACT, RESOURCE, Scenario, sql_on};
 use blackbox::sealed::DEVOPS;
 use blackbox::storage::{MARKETING, Storage};
-use blackbox::{Response, User};
 use serde_json::{Value, json};
 
 fn admin_view(s: &Scenario, name: &str) -> Value {
@@ -84,7 +84,7 @@ fn each_field_and_several_can_be_changed_and_the_answer_is_the_administrators_vi
         (Some("d2"), Some("o2"), Some("c2"))
     );
     // Every User sees all three at once, in the list and by name.
-    let rita = s.vm.api_as(&User::new("rita"));
+    let rita = s.vm.api_as(&rita());
     let one = rita.get_resource(RESOURCE).json();
     assert_eq!(
         (
@@ -268,7 +268,7 @@ fn a_resource_that_is_not_there_is_404() {
 #[test]
 fn a_no_grant_refusal_names_the_new_contact_at_once() {
     let s = Scenario::ready();
-    let nobody = User::new("nobody");
+    let nobody = nobody();
     let ask = || {
         s.query(&nobody, "board", &sql_on(RESOURCE, "select 1 as one"))
             .1
@@ -320,7 +320,7 @@ fn it_works_on_a_resource_that_is_not_served() {
         assert_eq!(view["usable"], json!(false), "{problem}: still not served");
         assert_eq!(view["problem"], problem);
         assert_eq!(
-            s.vm.api_as(&User::new("rita")).get_resource(DEVOPS).json()["contact"],
+            s.vm.api_as(&rita()).get_resource(DEVOPS).json()["contact"],
             "Kim, #help"
         );
     }

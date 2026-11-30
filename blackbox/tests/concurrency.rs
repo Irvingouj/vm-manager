@@ -6,6 +6,7 @@ use std::sync::Barrier;
 use std::thread;
 
 use blackbox::expect::{assert_user, assert_whoami};
+use blackbox::people::alice;
 use blackbox::records::user_of;
 use blackbox::{FIXTURE_VERSION, Response, User, Vm};
 
@@ -109,7 +110,7 @@ fn many_requests_in_flight_at_once_each_see_only_their_own_user() {
 #[test]
 fn the_same_user_in_many_requests_at_once_gets_each_request_its_own_id() {
     let vm = Vm::with_stand_in(&[("interleaves", "interleaves.js")]);
-    let alice = User::new("alice");
+    let alice = alice();
     let start = Barrier::new(8);
     let ids: Vec<String> = thread::scope(|scope| {
         let handles: Vec<_> = (0..8)

@@ -16,7 +16,7 @@ use blackbox::admin::{log_page, platform_sql};
 use blackbox::api::version_body_declaring;
 use blackbox::deploy::signed_in;
 use blackbox::http::keys_of;
-use blackbox::people::{administrator, alice, rita, wanda, wendy};
+use blackbox::people::{administrator, alice, installer, rita, wanda, wendy};
 use blackbox::project::{Report, check, checked_project, manifest_ts};
 use blackbox::resources::{
     admin_resource, admin_resources, body, connection, delete_resource, location_body, login_json,
@@ -30,7 +30,7 @@ use blackbox::scenario::{
 use blackbox::storage::{
     FILE_READERS, FILE_WRITERS, FILES, MARKETING, Storage, VIEWER, get, place, put, set_mode, tree,
 };
-use blackbox::{INSTALLER, Response, User, assert_api_error, fixture_bundle};
+use blackbox::{Response, User, assert_api_error, fixture_bundle};
 use serde_json::{Value, json};
 
 fn remove(s: &Scenario, name: &str) -> Response {
@@ -86,7 +86,7 @@ fn only_the_serving_version_counts_and_with_its_number_and_level() {
     // Version 2 at `write`; `moved-on`'s Version 2 declares nothing.
     s.install("second", "operations.js", &[(RESOURCE, "read")]);
     s.install("moved-on", "operations.js", &[(RESOURCE, "read")]);
-    let api = s.vm.api_as(&User::new(INSTALLER));
+    let api = s.vm.api_as(&installer());
     api.send_version(
         "second",
         &version_body_declaring(&fixture_bundle("operations.js"), &[(RESOURCE, "write")]),

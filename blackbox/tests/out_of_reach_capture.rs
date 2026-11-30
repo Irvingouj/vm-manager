@@ -19,10 +19,10 @@
 //!   the harness's superuser, the program then started again so that its
 //!   connections are new).
 
-use blackbox::User;
 use blackbox::history::{APP, history_after, history_standard, last_history_id};
-use blackbox::out_of_reach::{WRITER, start};
+use blackbox::out_of_reach::start;
 use blackbox::own_database::{Migration, Own, OwnDatabase, assert_ok, ident, own_execute};
+use blackbox::people::alice;
 use blackbox::scenario::lines;
 use serde_json::{Value, json};
 
@@ -98,9 +98,9 @@ fn row_utc(db: &OwnDatabase, table: &str, condition: &str) -> Value {
     serde_json::from_str(&text).unwrap()
 }
 
-/// One write through the Application as [`WRITER`], which must run.
+/// One write through the Application as [`alice`], which must run.
 fn write(own: &Own, actor: &str, sql: &str) -> Value {
-    let (_, answer) = own.one(&User::new(WRITER), APP, &own_execute(actor, sql));
+    let (_, answer) = own.one(&alice(), APP, &own_execute(actor, sql));
     assert_ok(&answer, sql);
     answer
 }
@@ -313,7 +313,7 @@ fn a_virtual_generated_column_is_recorded_as_null() {
     }
     // Read back through the Application: the operation `history`.
     let (_, answer) = own.one(
-        &User::new(WRITER),
+        &alice(),
         APP,
         &blackbox::scenario::op(
             "history",

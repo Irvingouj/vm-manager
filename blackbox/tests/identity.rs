@@ -11,12 +11,12 @@
 //! with `VM001` for the runtime role, the owner role and the superuser,
 //! leaving neither the change nor a history row.
 
-use blackbox::User;
 use blackbox::history::{
     APP, NO_IDENTITY, assert_nothing_attached, attempt, history_standard, identity_now, session_as,
     snapshot,
 };
 use blackbox::own_database::{ACTORS, Own, assert_ok, own_execute, own_query};
+use blackbox::people::{alice, bob};
 use blackbox::scenario::{assert_rows, op};
 use serde_json::json;
 
@@ -24,7 +24,7 @@ use serde_json::json;
 fn vm_identity_answers_who_the_operation_is_for_in_query_and_execute_for_both_actors() {
     let own = Own::start();
     own.install(APP, &history_standard());
-    for user in [User::new("alice"), User::new("bob")] {
+    for user in [alice(), bob()] {
         let mut calls = Vec::new();
         let mut what = Vec::new();
         for actor in ACTORS {
@@ -56,7 +56,7 @@ fn vm_identity_answers_who_the_operation_is_for_in_query_and_execute_for_both_ac
 fn vm_ctx_is_readable_text_and_the_label_is_still_set() {
     let own = Own::start();
     own.install(APP, &history_standard());
-    let alice = User::new("alice");
+    let alice = alice();
     for actor in ACTORS {
         let (response, answer) = own.one(
             &alice,
@@ -123,7 +123,7 @@ fn with_nothing_attached_vm_identity_raises_vm001_for_every_role() {
 fn a_change_with_no_identity_fails_with_vm001_for_the_runtime_role_the_owner_and_the_superuser() {
     let own = Own::start();
     let db = own.install(APP, &history_standard());
-    let alice = User::new("alice");
+    let alice = alice();
     let (_, answers) = own.run(
         &alice,
         APP,

@@ -20,6 +20,7 @@ use blackbox::deploy::{
     BUILDERS, Deployed, READS_INCIDENTS_TS, assert_project_unchanged_but, commit_all, deploy,
     deploy_in_words, fingerprint_in, init_repository, project_tree, signed_in, status,
 };
+use blackbox::local::declaring;
 use blackbox::people::{dana, rita};
 use blackbox::project::{
     INDEX_TS, Report, check, checked_project, manifest_ts, pulled_by_hand, squashed,
@@ -52,16 +53,6 @@ fn pull_into(machine: &Machine, dir: &Path, resource: &str) -> Value {
             "--json",
         ])
         .ok_json()
-}
-
-/// The Manifest of `name` declaring these Resources at these levels, in
-/// this order.
-fn declaring(name: &str, declared: &[(&str, &str)]) -> String {
-    let entries: Vec<String> = declared
-        .iter()
-        .map(|(r, a)| format!("{r}: {{ kind: \"postgres\", access: \"{a}\" }}"))
-        .collect();
-    manifest_ts(name, &format!("{{ {} }}", entries.join(", ")))
 }
 
 /// A project named `name` declaring these Resources, whose code reads

@@ -23,6 +23,7 @@
 //! plain, `${NAME<op><text>}` has a text that may hold substitutions of its
 //! own.
 
+use blackbox::project::squashed;
 use blackbox::release::read_repository_file;
 use yaml_rust2::{Yaml, YamlLoader};
 
@@ -281,11 +282,6 @@ fn the_harness_reads_composes_substitutions() {
     );
     assert!(parse("${A:-x").is_err());
     assert!(parse("${:-x}").is_err());
-}
-
-/// `text` with every run of white space one space.
-fn squashed(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[test]

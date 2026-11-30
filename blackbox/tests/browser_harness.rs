@@ -25,14 +25,16 @@ use std::time::{Duration, Instant};
 
 use blackbox::firefox::{
     self, ENV, Firefox, MIN_VERSION, NO_BROWSER, NOT_ABSOLUTE, Options, Process, Scheme,
-    WHAT_TO_DO, no_wider_than, processes_naming,
+    WHAT_TO_DO, belonging_to, no_wider_than, processes_naming,
 };
 use blackbox::program::{run_to_exit, write_program};
 use blackbox::release::Folder;
 use blackbox::wait::{self, Probe};
 
-/// Where a helper test writes what it holds: the profile's folder on the
-/// first line, then each process of the browser as `<pid> <start>`.
+/// Where a helper test writes what it holds ([`Record`]): the profile's
+/// folder on the first line, then `main <pid> <start>`, `guardian <pid>
+/// <start>`, and `helper <pid> <start>` for each other process the browser
+/// had then.
 const RECORD: &str = "VIBE_BLACKBOX_BROWSER_RECORD";
 
 /// How long a child run of this binary may take.
@@ -75,62 +77,165 @@ fn this_binary(test: &str, env: &[(&str, &str)]) -> Command {
     command
 }
 
+/// What is known of a browser at one moment: its profile's folder, its
+/// main process, its guardian, and the other processes it had then (its
+/// helper processes, which come and go by themselves while it runs).
+#[derive(Debug)]
+struct Record {
+    profile: PathBuf,
+    main: Process,
+    guardian: Process,
+    helpers: Vec<Process>,
+}
+
+impl Record {
+    /// The record of `browser` now.
+    fn of(browser: &Firefox) -> Self {
+        let main = browser
+            .main_process()
+            .expect("expected the browser's main process running");
+        assert_eq!(
+            main.group, main.pid,
+            "expected the browser's main process to lead a process group of its own: {main:?}"
+        );
+        let guardian = browser
+            .guardian()
+            .expect("expected the browser's guardian running");
+        let helpers = browser
+            .processes()
+            .into_iter()
+            .filter(|p| p.pid != main.pid)
+            .collect();
+        Self {
+            profile: browser.profile().to_path_buf(),
+            main,
+            guardian,
+            helpers,
+        }
+    }
+
+    fn text(&self) -> String {
+        let mut text = format!("{}\n", self.profile.display());
+        text.push_str(&format!("main {} {}\n", self.main.pid, self.main.started));
+        text.push_str(&format!(
+            "guardian {} {}\n",
+            self.guardian.pid, self.guardian.started
+        ));
+        for p in &self.helpers {
+            text.push_str(&format!("helper {} {}\n", p.pid, p.started));
+        }
+        text
+    }
+
+    /// The record a helper wrote, once it is there whole.
+    fn read(path: &Path) -> Option<Self> {
+        let text = fs::read_to_string(path).ok()?;
+        let mut lines = text.lines();
+        let profile = PathBuf::from(lines.next()?);
+        let mut main = None;
+        let mut guardian = None;
+        let mut helpers = Vec::new();
+        for line in lines {
+            let mut words = line.split(' ');
+            let (Some(kind), Some(pid), Some(started), None) =
+                (words.next(), words.next(), words.next(), words.next())
+            else {
+                panic!("a line of the record that is not `<kind> <pid> <start>`: {line:?}");
+            };
+            let process = Process {
+                pid: pid.parse().unwrap(),
+                parent: 0,
+                group: 0,
+                started: started.parse().unwrap(),
+            };
+            match kind {
+                "main" => main = Some(process),
+                "guardian" => guardian = Some(process),
+                "helper" => helpers.push(process),
+                other => panic!("a line of the record of no kind it has: {other:?}"),
+            }
+        }
+        Some(Self {
+            profile,
+            main: main.expect("the record names the main process"),
+            guardian: guardian.expect("the record names the guardian"),
+            helpers,
+        })
+    }
+
+    /// Fails unless the browser's main process and its guardian both run.
+    fn assert_running(&self, context: &str) {
+        assert!(
+            self.main.runs() && self.guardian.runs(),
+            "{context}: expected the browser's main process ({} running: {}) and its guardian ({} running: {}) running",
+            self.main.pid,
+            self.main.runs(),
+            self.guardian.pid,
+            self.guardian.runs(),
+        );
+    }
+}
+
 /// Writes the record of `browser` to the file `RECORD` names.
 fn write_record(browser: &Firefox) {
     let path = std::env::var_os(RECORD).expect("a helper test is run with its record's path");
-    let processes = browser.processes();
-    assert!(!processes.is_empty(), "expected the browser's processes");
-    let mut text = format!("{}\n", browser.profile().display());
-    for p in processes {
-        text.push_str(&format!("{} {}\n", p.pid, p.started));
-    }
     let partial = PathBuf::from(&path).with_extension("partial");
-    fs::write(&partial, text).unwrap();
+    fs::write(&partial, Record::of(browser).text()).unwrap();
     fs::rename(&partial, &path).unwrap();
 }
 
-/// The record a helper wrote: the profile's folder and the processes.
-fn read_record(path: &Path) -> Option<(PathBuf, Vec<Process>)> {
-    let text = fs::read_to_string(path).ok()?;
-    let mut lines = text.lines();
-    let profile = PathBuf::from(lines.next()?);
-    let processes = lines
-        .filter_map(|l| {
-            let (pid, started) = l.split_once(' ')?;
-            Some(Process {
-                pid: pid.parse().ok()?,
-                parent: 0,
-                group: 0,
-                started: started.parse().ok()?,
-            })
-        })
-        .collect();
-    Some((profile, processes))
+/// What is left of a browser at one look.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Left {
+    /// Of the processes recorded (main, guardian, helpers), those that
+    /// still run.
+    recorded: Vec<u32>,
+    /// What belongs to the browser now (its process group and what
+    /// descends from its main process), recorded or born after the record.
+    belonging: Vec<u32>,
+    /// What names its profile now.
+    naming: Vec<u32>,
+    /// Whether its profile's folder is still there.
+    profile: bool,
 }
 
-/// Fails unless, within [`GONE_WITHIN`], none of these processes runs, no
-/// process names the profile, and the profile's folder is gone.
-fn assert_gone(profile: &Path, processes: &[Process], context: &str) {
-    let (running, naming, left) = wait::poll_until(
-        GONE_WITHIN,
-        Duration::from_millis(100),
-        || {
-            let running: Vec<u32> = processes
+impl Left {
+    fn now(record: &Record) -> Self {
+        let pids = |processes: Vec<Process>| processes.iter().map(|p| p.pid).collect();
+        Self {
+            recorded: [record.main, record.guardian]
                 .iter()
+                .chain(&record.helpers)
                 .filter(|p| p.runs())
                 .map(|p| p.pid)
-                .collect();
-            let naming: Vec<u32> = processes_naming(profile).iter().map(|p| p.pid).collect();
-            (running, naming, profile.exists())
-        },
-        |(running, naming, left)| running.is_empty() && naming.is_empty() && !left,
+                .collect(),
+            belonging: pids(belonging_to(&record.main)),
+            naming: pids(processes_naming(&record.profile)),
+            profile: record.profile.exists(),
+        }
+    }
+}
+
+/// Fails unless, within [`GONE_WITHIN`], nothing of the browser is left:
+/// none of the recorded processes runs (its main process, its guardian, its
+/// helpers), no process belongs to it (a helper born after the record
+/// included), no process names its profile, and the profile's folder is
+/// gone.
+fn assert_gone(record: &Record, context: &str) {
+    let left = wait::poll_until(
+        GONE_WITHIN,
+        Duration::from_millis(100),
+        || Left::now(record),
+        |left| *left == Left::default(),
     );
-    assert!(
-        running.is_empty() && naming.is_empty() && !left,
-        "{context}: expected the browser ended within {GONE_WITHIN:?}, every process it started and its profile; still running of its {}: {running:?}; naming its profile: {naming:?}; its profile {} {}",
-        processes.len(),
-        profile.display(),
-        if left { "is still there" } else { "is gone" }
+    assert_eq!(
+        left,
+        Left::default(),
+        "{context}: expected nothing of the browser left within {GONE_WITHIN:?} (main process {}, guardian {}, {} helpers recorded, profile {})",
+        record.main.pid,
+        record.guardian.pid,
+        record.helpers.len(),
+        record.profile.display(),
     );
 }
 
@@ -163,17 +268,17 @@ fn a_browser_starts_on_a_fresh_profile_of_its_own_and_opens_no_page_of_its_own()
 fn a_browser_is_ended_with_every_process_it_started_and_its_profile_when_the_test_passes() {
     let mut browser = Firefox::start_with(&Options::default());
     browser.navigate("data:text/html,<p>hello</p>");
-    let profile = browser.profile().to_path_buf();
-    let processes = browser.processes();
+    let record = Record::of(&browser);
     assert!(
-        processes.len() > 1,
-        "expected the browser's main process and its content processes, got {processes:?}"
+        !record.helpers.is_empty(),
+        "expected the browser's main process and its content processes, got {record:?}"
     );
-    assert!(!processes_naming(&profile).is_empty());
+    record.assert_running("before the drop");
+    assert!(!processes_naming(&record.profile).is_empty());
     let began = Instant::now();
     drop(browser);
     eprintln!("ending a browser took {:?}", began.elapsed());
-    assert_gone(&profile, &processes, "after the drop");
+    assert_gone(&record, "after the drop");
 }
 
 /// Run only as a child of the next test: holds a browser, writes its
@@ -212,8 +317,8 @@ fn a_browser_is_ended_with_every_process_and_its_profile_when_the_test_fails() {
         run.stdout,
         run.stderr
     );
-    let (profile, processes) = read_record(&record).expect("the helper's record");
-    assert_gone(&profile, &processes, "after the test failed");
+    let record = Record::read(&record).expect("the helper's record");
+    assert_gone(&record, "after the test failed");
 }
 
 /// Run only as a child of the next test: holds a browser, writes its
@@ -242,7 +347,7 @@ fn a_browser_is_ended_with_every_process_and_its_profile_when_the_test_process_i
     .spawn()
     .unwrap();
     let held = wait::probe(CHILD_TIMEOUT, Duration::from_millis(50), || {
-        if let Some(held) = read_record(&record) {
+        if let Some(held) = Record::read(&record) {
             Probe::Done(held)
         } else if matches!(child.try_wait(), Ok(Some(_))) {
             Probe::GiveUp(())
@@ -255,20 +360,20 @@ fn a_browser_is_ended_with_every_process_and_its_profile_when_the_test_process_i
         drop(child.wait());
         panic!("expected the helper to hold a browser and write its record");
     });
-    let (profile, processes) = held;
-    // The record lists every process the browser had when it was written,
-    // and a browser's helper processes come and go by themselves: one that
-    // ended on its own before this look is not the harness's failure. What
-    // must hold is that the browser runs before the kill and that nothing of
-    // the record is left after it.
-    assert!(
-        processes.iter().any(Process::runs),
-        "expected the browser running before the kill"
+    // The browser's helper processes come and go by themselves while it
+    // runs, so the record's helpers are not asked to run here: its main
+    // process and its guardian are. After the kill nothing of the browser
+    // may be left, the recorded helpers and any born since included.
+    held.assert_running("before the kill");
+    eprintln!(
+        "before the kill: {} of the {} helpers recorded still run",
+        held.helpers.iter().filter(|p| p.runs()).count(),
+        held.helpers.len()
     );
     // SIGKILL to the test process alone: none of its code runs afterwards.
     child.kill().unwrap();
     child.wait().unwrap();
-    assert_gone(&profile, &processes, "after the test process was killed");
+    assert_gone(&held, "after the test process was killed");
 }
 
 /// A machine without a usable browser: what it is, the environment the

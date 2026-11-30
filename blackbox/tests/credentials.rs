@@ -12,9 +12,9 @@
 //! values: unmistakable markers (the shared database lives on a host and
 //! port of its own; see `shared_database`).
 
-use blackbox::people::rita;
+use blackbox::Response;
+use blackbox::people::{nobody, rita};
 use blackbox::scenario::{READERS, Scenario, resource_body};
-use blackbox::{Response, User};
 use serde_json::{Value, json};
 
 #[test]
@@ -118,7 +118,7 @@ fn no_answer_and_no_log_record_ever_holds_a_resources_connection() {
     answers.push(response);
     answers.push(
         s.post(
-            &User::new("nobody"),
+            &nobody(),
             "board",
             "/",
             &json!({ "calls": [{ "resource": "devops", "sql": "select 1" }] }),

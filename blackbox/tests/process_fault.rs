@@ -32,7 +32,8 @@ use blackbox::engine_process::{
 };
 use blackbox::http::Response;
 use blackbox::logs::wait_for_entry;
-use blackbox::{INSTALLER, User, Vm, VmOptions};
+use blackbox::people::installer;
+use blackbox::{User, Vm, VmOptions};
 use serde_json::Value;
 
 const APP: &str = "engine";
@@ -136,7 +137,7 @@ fn error_text_of(entry: &Value) -> String {
 fn fall(how: Fall) {
     let _lock = locked();
     let vm = start();
-    let api = vm.api_as(&User::new(INSTALLER));
+    let api = vm.api_as(&installer());
     let warm = warm(&vm);
 
     // Three requests on the hostile Application and one on the other, all

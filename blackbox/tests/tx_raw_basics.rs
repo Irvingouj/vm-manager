@@ -17,8 +17,7 @@
 //! - The Operation log: `begin`, each statement, `commit` / `rollback`,
 //!   all carrying the transaction's id; statements outside carry null.
 
-use blackbox::User;
-use blackbox::people::{rita, wanda};
+use blackbox::people::{rita, stranger, wanda};
 use blackbox::scenario::{
     Expected, READERS, RESOURCE, WRITERS, assert_database_error, assert_entry, assert_error_kind,
     assert_refusal, assert_statement_refused, lines,
@@ -671,7 +670,7 @@ fn a_read_only_resource_answers_read_only_resource_at_write_and_begins_at_read()
 #[test]
 fn the_own_database_needs_no_grant_for_either_actor() {
     let t = Txs::start();
-    let stranger = User::new("stranger");
+    let stranger = stranger();
     for target in [Target::Own("user"), Target::Own("application")] {
         let marker = format!("own-no-grant-{}", token());
         let (_, answers) = t.run(

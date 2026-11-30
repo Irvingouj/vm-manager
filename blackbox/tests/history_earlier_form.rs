@@ -30,15 +30,15 @@ use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
 
-use blackbox::User;
 use blackbox::history::{APP, SHIPPED_WITHIN, history, session_as};
 use blackbox::history_earlier::{
     CHANGE_COLUMNS, EARLIER_COMMIT, change_history_now, differences, duplicate_ids,
     earlier_history, id_of, with_both_programs,
 };
 use blackbox::history_op::{changes_of, history_call};
-use blackbox::out_of_reach::{WRITER, base_and, install_seeded, platform_role, start};
+use blackbox::out_of_reach::{base_and, install_seeded, platform_role, start};
 use blackbox::own_database::{Migration, Own, OwnDatabase, own_execute};
+use blackbox::people::{alice, installer};
 use blackbox::vm::{INSTALLER, VmOptions};
 use blackbox::wait::poll_until;
 
@@ -63,13 +63,13 @@ fn later_migration() -> Migration {
 }
 
 /// Runs these `(actor, sql)` writes through the Application as
-/// [`WRITER`], failing unless each is answered `ok`.
+/// alice, failing unless each is answered `ok`.
 fn write(own: &Own, writes: &[(&str, &str)], context: &str) {
     let calls: Vec<Value> = writes
         .iter()
         .map(|(actor, sql)| own_execute(actor, sql))
         .collect();
-    let (_, answers) = own.run(&User::new(WRITER), APP, &calls);
+    let (_, answers) = own.run(&alice(), APP, &calls);
     for (answer, call) in answers.iter().zip(&calls) {
         assert!(
             answer["ok"].is_object(),
@@ -107,7 +107,7 @@ fn vm_history_found_by(db: &OwnDatabase) -> Vec<String> {
 /// order answered.
 fn ids_answered(own: &Own, schema: &str, table: &str) -> Vec<i64> {
     let (_, answer) = own.one(
-        &User::new(WRITER),
+        &alice(),
         APP,
         &history_call("user", schema, table, &json!({ "limit": 1000 })),
     );
@@ -174,7 +174,7 @@ fn an_own_database_from_before_the_ticket_has_its_history_in_change_history_once
             let own = Own::start_with(&VmOptions::new().platform(&platform));
             assert_kept_by_its_creator_alone(&own);
             // Shared now by its creator, so that the writes below, as
-            // WRITER, reach it.
+            // alice, reach it.
             own.api().share_with_everyone(APP);
             let mut failures = Vec::new();
             let found = vm_history_found_by(&db);
@@ -225,7 +225,7 @@ fn an_own_database_from_before_the_ticket_has_its_history_in_change_history_once
             // "At the latest before the next read of that Application's
             // history": a read, which then finds nothing more to ship.
             let (_, answer) = own.one(
-                &User::new(WRITER),
+                &alice(),
                 APP,
                 &history_call("user", "public", "things", &json!({ "limit": 1 })),
             );
@@ -343,11 +343,11 @@ fn assert_kept_by_its_creator_alone(own: &Own) {
         json!([]),
         "expected an Application from before shared with nobody, in {application}"
     );
-    own.run(&User::new(INSTALLER), APP, &[]);
+    own.run(&installer(), APP, &[]);
     let other = own
         .vm
         .request(APP, "/")
-        .as_user(&User::new(WRITER))
+        .as_user(&alice())
         .method("POST")
         .json(&json!({ "calls": [] }))
         .send();
@@ -355,7 +355,7 @@ fn assert_kept_by_its_creator_alone(own: &Own) {
         &own.vm,
         &other,
         APP,
-        WRITER,
+        &alice().id,
         "someone else, at an Application from before",
     );
 }

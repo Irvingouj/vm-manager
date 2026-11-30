@@ -11,6 +11,7 @@
 //! have, and the answers say the same.
 
 use blackbox::User;
+use blackbox::people::wanda;
 use blackbox::scenario::{READERS, RESOURCE, Scenario, WRITERS, op, resource_body_with_write};
 use blackbox::shared_database::{Login, SharedDatabase, token};
 use serde_json::{Value, json};
@@ -36,7 +37,7 @@ fn a_connection_of_one_level_or_one_resource_never_serves_another() {
         "operations.js",
         &[(RESOURCE, "write"), ("loose", "write"), ("other", "write")],
     );
-    let user = User::new("wanda").in_groups(&[WRITERS, READERS]);
+    let user = wanda().in_groups(&[WRITERS, READERS]);
     let marker = token();
     // (Resource, database, operation, the login it must come from)
     let lanes: [(&str, &SharedDatabase, &str, &Login); 6] = [

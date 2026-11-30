@@ -9,7 +9,7 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
-use blackbox::people::{administrator, rita};
+use blackbox::people::{administrator, carol, nina, nobody, rita};
 use blackbox::postgres::PrivatePostgres;
 use blackbox::scenario::{
     CONTACT, Expected, READERS, RESOURCE, Scenario, assert_entry, assert_refusal, assert_rows,
@@ -73,7 +73,7 @@ fn no_value_from_a_statement_a_parameter_or_a_row_reaches_the_log() {
     assert_eq!(answers[3]["error"]["code"], "22P02", "{}", answers[3]);
     // A User with no Grant, with a value in the statement.
     let (_, denied) = s.query(
-        &User::new("nobody"),
+        &nobody(),
         "board",
         &ask(&format!("select '{refused}' from incidents")),
     );
@@ -314,7 +314,7 @@ fn only_a_platform_administrator_reads_the_operation_log() {
     );
     for user in [
         rita().in_groups(&[READERS]),
-        User::new("carol").in_groups(&["Platform-Admins"]),
+        carol().in_groups(&["Platform-Admins"]),
         User::new(&administrator().id),
     ] {
         assert_api_error(
@@ -344,7 +344,7 @@ fn a_restart_keeps_resources_grants_and_the_operation_log() {
         "board",
         &ask("select 1 as one"),
     );
-    s.query(&User::new("nobody"), "board", &ask("select 2 as two"));
+    s.query(&nobody(), "board", &ask("select 2 as two"));
     let before = (
         s.admin().list_resources().json(),
         s.admin().list_grants(RESOURCE).json(),
@@ -439,7 +439,7 @@ fn a_refused_query_whose_entry_cannot_be_written_keeps_its_reason() {
     s.register(RESOURCE);
     s.grant(RESOURCE, READERS, "read");
     s.install("board", "query.js", &[(RESOURCE, "read")]);
-    let nina = User::new("nina");
+    let nina = nina();
     let (_, answer) = s.query(
         &nina,
         "board",

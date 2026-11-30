@@ -15,12 +15,12 @@
 //! what it got or the refusal it got (`blackbox/src/local.rs`, `handler`),
 //! pulled by dana, whose Group holds a Grant on it.
 
-use blackbox::User;
 use blackbox::deploy::{commit_all, deploy, init_repository};
 use blackbox::local::{
     APP, BUILDER, Board, DEVOPS, FAILURE, LOADING_LINE, Local, OUTSIDER, Requested, TEXT_BODY,
     dev_json, local_project, write_dev_json,
 };
+use blackbox::people::outsider;
 use blackbox::scenario::{CONTACT, Expected, Scenario, assert_entry};
 use serde_json::{Value, json};
 
@@ -156,10 +156,7 @@ fn as_outsider_the_refusal_is_the_one_the_deployed_application_gives() {
     // Shared with everyone by its Contributor: the refusal compared is the
     // Resource's, not the 403 of who may open ("Contributors and sharing").
     blackbox::sharing::share_with_everyone_as_deployer(&board.scenario.vm, &made);
-    let deployed = board
-        .scenario
-        .vm
-        .get_as(&User::new(OUTSIDER), APP, "/incidents");
+    let deployed = board.scenario.vm.get_as(&outsider(), APP, "/incidents");
     assert_eq!(deployed.status, 403, "{}", deployed.describe());
     let deployed_body = deployed.json();
     assert_eq!(

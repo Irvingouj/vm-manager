@@ -16,19 +16,20 @@ use blackbox::generate::{
     journal_migrations, project_with,
 };
 use blackbox::own_database::Own;
+use blackbox::people::bea;
 use blackbox::project::{
     NOTES_AND_TAGS_SCHEMA_TS, NOTES_RENAMED_SCHEMA_TS, NOTES_SCHEMA_TS, Report, Tree, check,
     checked_project,
 };
 use blackbox::tool::{Machine, Run};
-use blackbox::{User, Vm, VmOptions};
+use blackbox::{Vm, VmOptions};
 use serde_json::Value;
 
 /// A program and a machine signed in to it, for `vibe check`.
 fn checker() -> (Vm, Machine) {
     let vm = Vm::start(&VmOptions::new().stand_in_sign_in());
     let machine = Machine::new();
-    machine.sign_in(&vm, &User::new("bea").in_groups(&["builders"]));
+    machine.sign_in(&vm, &bea().in_groups(&["builders"]));
     (vm, machine)
 }
 

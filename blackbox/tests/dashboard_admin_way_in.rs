@@ -25,7 +25,7 @@ use blackbox::dashboard::{
     Dashboard, Page, create, deploy, form_body, oidc_page, oidc_sign_in, start,
 };
 use blackbox::oidc::Person;
-use blackbox::people::{administrator, alice, bob};
+use blackbox::people::{administrator, alice, bob, carol};
 use blackbox::scenario::ADMINISTRATORS;
 use blackbox::sessions::{ADA, Installation, grace};
 use blackbox::sharing::{add, share_ok, user};
@@ -167,7 +167,7 @@ fn nobody_else_has_anything_of_the_way_in_on_any_page() {
     for person in [
         alice().in_groups(&["staff"]),
         bob(),
-        User::new("carol").in_groups(&["platform-admins-not"]),
+        carol().in_groups(&["platform-admins-not"]),
     ] {
         let dashboard = Dashboard::new(&vm, &person);
         let mut pages = every_kind_of_page(&dashboard);

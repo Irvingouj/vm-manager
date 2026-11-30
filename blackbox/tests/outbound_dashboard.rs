@@ -16,9 +16,9 @@ use blackbox::admin_pages::{
 };
 use blackbox::dashboard::{Dashboard, Page, stand_in_options};
 use blackbox::outbound_surface::{add, delete, entries as listed, put, start};
-use blackbox::people::{administrator, alice, bob, second_administrator};
+use blackbox::people::{administrator, alice, bob, carol, second_administrator};
 use blackbox::sharing::{TRACED, assert_own_page_headers};
-use blackbox::{Request, User, Vm};
+use blackbox::{Request, Vm};
 
 fn page_of(vm: &Vm) -> Page {
     Dashboard::new(vm, &administrator()).page(OUTBOUND, 200, "the outbound list")
@@ -221,7 +221,7 @@ fn the_fifth_section_of_the_navigation_is_outbound_after_resources_before_instal
 fn everyone_who_is_not_a_platform_administrator_is_refused_as_on_every_page_under_admin() {
     let vm = start();
     add(&vm, "api.example.com");
-    let carol = User::new("carol").in_groups(&["finance"]);
+    let carol = carol().in_groups(&["finance"]);
     vm.api_as(&alice().in_groups(&["staff"]))
         .create_application("board")
         .expect_status(201);

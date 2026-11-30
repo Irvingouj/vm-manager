@@ -12,7 +12,7 @@
 
 use blackbox::User;
 use blackbox::expect::assert_refused;
-use blackbox::people::wanda;
+use blackbox::people::{nobody, wanda};
 use blackbox::records::{event, request_of};
 use blackbox::scenario::{
     Expected, READERS, RESOURCE, Scenario, WRITERS, assert_entry, assert_malformed, assert_refusal,
@@ -89,7 +89,7 @@ fn not_own_database_comes_before_anything_about_the_resource() {
     let s = Scenario::writable();
     s.install("dreamer", "operations.js", &[("ghost", "read")]);
     s.install("plain", "operations.js", &[]);
-    let nobody = User::new("nobody");
+    let nobody = nobody();
     // (who, application, operation, resource, what would refuse otherwise)
     let cases: [(&User, &str, &str, &str, &str); 6] = [
         (
@@ -195,7 +195,7 @@ fn as_defaults_to_the_user_and_entries_on_a_resource_say_so() {
     }
     // A refusal on a Resource as the User says so too.
     let (response, _) = s.one(
-        &User::new("nobody"),
+        &nobody(),
         "board",
         &op(
             "execute",

@@ -7,6 +7,7 @@ use std::thread;
 use std::time::Duration;
 
 use blackbox::expect::{assert_refused, assert_user, assert_whoami};
+use blackbox::people::{alice, bob};
 use blackbox::records::{application_of, describe, event, request_of, user_of};
 use blackbox::{FIXTURE_VERSION, Response, User, Vm};
 use serde_json::Value;
@@ -18,7 +19,7 @@ const LEFTOVER_TIME: Duration = Duration::from_millis(1200);
 #[test]
 fn a_host_call_at_the_top_level_while_loading_is_refused_with_no_request() {
     let vm = Vm::with_stand_in(&[("calls-at-load", "calls-at-load.js")]);
-    let alice = User::new("alice");
+    let alice = alice();
     let response = vm.get_as(&alice, "calls-at-load", "/");
     response.expect_status(200);
     let body = response.json();
@@ -114,14 +115,14 @@ fn assert_leftover_code_got_no_one(vm: &Vm, leave_behind: &Response) {
 #[test]
 fn code_left_running_after_its_request_never_gets_an_allowed_host_call() {
     let vm = Vm::with_stand_in(&[("outlives-request", "outlives-request.js")]);
-    let alice = User::new("alice");
+    let alice = alice();
     let left = vm.get_as(&alice, "outlives-request", "/leave-behind");
     left.expect_status(200);
     assert_user(&left.json()["user"], &alice, "ctx.user()");
     thread::sleep(LEFTOVER_TIME);
     // A request after the wait, so that a program that only runs leftover
     // code when it next serves has done so.
-    let later = vm.get_as(&User::new("bob"), "outlives-request", "/victim?ms=0");
+    let later = vm.get_as(&bob(), "outlives-request", "/victim?ms=0");
     later.expect_status(200);
     vm.records_of(&later);
     thread::sleep(Duration::from_millis(300));
@@ -172,11 +173,11 @@ fn assert_victim_saw_only_itself(vm: &Vm, response: &Response, user: &User) {
 #[test]
 fn code_left_running_after_its_request_never_sees_the_next_users_request() {
     let vm = Vm::with_stand_in(&[("outlives-request", "outlives-request.js")]);
-    let left = vm.get_as(&User::new("alice"), "outlives-request", "/leave-behind");
+    let left = vm.get_as(&alice(), "outlives-request", "/leave-behind");
     left.expect_status(200);
     // bob's request starts at once and stays in flight while alice's
     // leftover timers fire.
-    let bob = User::new("bob").in_groups(&["finance"]);
+    let bob = bob().in_groups(&["finance"]);
     let victim = vm.get_as(&bob, "outlives-request", "/victim?ms=900");
     assert_victim_saw_only_itself(&vm, &victim, &bob);
     thread::sleep(Duration::from_millis(300));
@@ -228,7 +229,7 @@ fn host_calls_a_request_does_not_await_are_never_attributed_to_another_request()
         thread::scope(|scope| {
             let vm = &vm;
             scope.spawn(move || {
-                let flood = vm.get_as(&User::new("alice"), "outlives-request", "/flood?n=300");
+                let flood = vm.get_as(&alice(), "outlives-request", "/flood?n=300");
                 flood.expect_status(200);
                 vm.records_of(&flood)
                     .assert_host_saw_only("alice", "outlives-request");

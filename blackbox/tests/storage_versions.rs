@@ -9,10 +9,10 @@
 
 use blackbox::VmOptions;
 use blackbox::admin::listed;
+use blackbox::assert_api_error;
+use blackbox::people::installer;
 use blackbox::sdk::TempProject;
 use blackbox::storage::{Place, Storage, version_body_with_kinds};
-use blackbox::vm::INSTALLER;
-use blackbox::{User, assert_api_error};
 use serde_json::{Value, json};
 
 #[test]
@@ -20,7 +20,7 @@ fn a_version_declaring_storage_at_read_or_write_is_taken_and_shown_as_sent() {
     // A Version declaring Storage needs no storage root: nothing is
     // registered.
     let s = Storage::start_on(Place::new("versions"), None, &VmOptions::new());
-    let api = s.vm.api_as(&User::new(INSTALLER));
+    let api = s.vm.api_as(&installer());
     api.create_application("files").expect_status(201);
     let body = version_body_with_kinds(
         "globalThis.default = { fetch() { return new Response('ok'); } };",
@@ -55,7 +55,7 @@ fn storage_at_structure_a_kind_that_is_neither_and_structures_naming_storage_are
     // A Version declaring Storage needs no storage root: nothing is
     // registered.
     let s = Storage::start_on(Place::new("versions"), None, &VmOptions::new());
-    let api = s.vm.api_as(&User::new(INSTALLER));
+    let api = s.vm.api_as(&installer());
     api.create_application("files").expect_status(201);
     let bundle = "globalThis.default = { fetch() { return new Response('ok'); } };";
     let mut cases: Vec<(&str, Value)> = vec![

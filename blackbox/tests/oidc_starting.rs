@@ -20,11 +20,12 @@ use blackbox::connection::{
     Connection, SecretKey, installation_of, put_oidc, setup_credential, shown,
 };
 use blackbox::oidc::{Outage, Provider};
+use blackbox::people::boss;
 use blackbox::postgres::Platform;
 use blackbox::program::{EXIT_TIMEOUT, Finished, run_to_exit, vm_binary};
 use blackbox::sessions::{ADA, Installation, ada, oidc_options};
 use blackbox::tool::{Machine, bearer};
-use blackbox::{DOMAIN, User, Vm, VmOptions};
+use blackbox::{DOMAIN, Vm, VmOptions};
 use serde_json::json;
 
 /// A client secret no other test uses, to look for where it must not be.
@@ -461,7 +462,7 @@ fn stand_in_at(address: SocketAddr, platform: &Platform) -> Vm {
 /// the credential it keeps (never printed).
 fn administrator_signed_in_with_the_stand_in(vm: &Vm) -> (Machine, String) {
     let machine = Machine::new();
-    let signed = machine.sign_in(vm, &User::new("boss").in_groups(&["admins"]));
+    let signed = machine.sign_in(vm, &boss().in_groups(&["admins"]));
     assert_eq!(
         signed["platform_administrator"], true,
         "the control: with the stand-in the credential is a Platform administrator's: {signed}"

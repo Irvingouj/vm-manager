@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use blackbox::api::parse_rfc3339;
 use blackbox::http::keys_of;
-use blackbox::people::{administrator, alice, bob};
+use blackbox::people::{administrator, alice, bob, solo};
 use blackbox::records::event;
 use blackbox::scenario::{ADMINISTRATORS, Scenario};
 use blackbox::tool::{Machine, NotAnInstallation, Pretender, bearer, closed_address, sign_in_args};
@@ -156,7 +156,7 @@ fn a_platform_administrator_is_said_to_be_one() {
 fn a_user_with_no_groups_signs_in() {
     let vm = vm_with(VmOptions::new());
     let machine = Machine::new();
-    let printed = machine.sign_in(&vm, &User::new("solo"));
+    let printed = machine.sign_in(&vm, &solo());
     assert_eq!(printed["groups"], serde_json::json!([]), "{printed}");
     let who = machine.run(&["whoami", "--json"]).ok_json();
     assert_eq!(who["user"], "solo");

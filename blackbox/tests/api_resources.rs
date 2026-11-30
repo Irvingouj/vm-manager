@@ -6,7 +6,7 @@
 
 use blackbox::api::{assert_json_content_type, assert_recent_rfc3339};
 use blackbox::http::keys_of;
-use blackbox::people::{administrator, alice};
+use blackbox::people::{admin, administrator, alice, bob, carol, dave, erin, frank};
 use blackbox::scenario::{ADMINISTRATORS, CONTACT, Scenario, resource_body};
 use blackbox::{User, Vm, VmOptions, assert_api_error};
 use serde_json::{Value, json};
@@ -66,7 +66,7 @@ fn an_administrator_registers_a_resource_and_every_signed_in_user_reads_its_publ
     for reader in [
         administrator(),
         alice().in_groups(&["readers", "everyone"]),
-        User::new("bob"),
+        bob(),
         User::new("ünïcode-user"),
     ] {
         let got = s.vm.api_as(&reader).get_resource("devops");
@@ -99,7 +99,7 @@ fn the_list_of_resources_is_by_name_and_visible_to_every_signed_in_user() {
     for reader in [
         administrator(),
         alice().in_groups(&["readers", "everyone"]),
-        User::new("bob"),
+        bob(),
     ] {
         let listed = s.vm.api_as(&reader).list_resources();
         listed.expect_status(200);
@@ -172,10 +172,10 @@ fn only_an_administrator_may_register_a_resource() {
     // letter, or by a prefix.
     for user in [
         alice().in_groups(&["readers", "everyone"]),
-        User::new("bob"),
-        User::new("carol").in_groups(&["Platform-Admins"]),
-        User::new("dave").in_groups(&["platform-аdmins"]),
-        User::new("erin").in_groups(&["platform-admin", "platform-admins-x"]),
+        bob(),
+        carol().in_groups(&["Platform-Admins"]),
+        dave().in_groups(&["platform-аdmins"]),
+        erin().in_groups(&["platform-admin", "platform-admins-x"]),
         // An administrator's id is not what makes one.
         User::new(&administrator().id),
     ] {
@@ -204,7 +204,7 @@ fn only_an_administrator_may_register_a_resource() {
     );
     assert_api_error(&s.admin().get_resource("devops"), 404, "not-found");
     // A User in the Group among others is one.
-    let among_others = User::new("frank").in_groups(&["everyone", ADMINISTRATORS]);
+    let among_others = frank().in_groups(&["everyone", ADMINISTRATORS]);
     s.vm.api_as(&among_others)
         .create_resource(&body)
         .expect_status(201);
@@ -217,7 +217,7 @@ fn with_no_administrators_group_nobody_is_an_administrator() {
     let body = resource_body("devops", &db, &db.reader);
     for user in [
         administrator(),
-        User::new("admin").in_groups(&["admin", "admins", "administrators", ""]),
+        admin().in_groups(&["admin", "admins", "administrators", ""]),
     ] {
         let api = vm.api_as(&user);
         assert_api_error(&api.create_resource(&body), 403, "not-an-administrator");
@@ -237,7 +237,7 @@ fn only_an_administrator_may_write_or_read_grants_even_of_a_resource_that_does_n
     s.register("devops");
     for user in [
         alice().in_groups(&["readers", "everyone"]),
-        User::new("carol").in_groups(&["Platform-Admins"]),
+        carol().in_groups(&["Platform-Admins"]),
     ] {
         let api = s.vm.api_as(&user);
         for resource in ["devops", "ghost"] {

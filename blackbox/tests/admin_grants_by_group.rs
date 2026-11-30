@@ -9,7 +9,7 @@
 
 use blackbox::api::assert_recent_rfc3339;
 use blackbox::api::send;
-use blackbox::people::{administrator, alice, other_administrator};
+use blackbox::people::{administrator, alice, mallory, other_administrator};
 use blackbox::resources::{
     assert_utc_time, delete_resource, forget_who_and_when, grants_of_group, grants_of_group_query,
     member_names, revoke,
@@ -208,7 +208,7 @@ fn it_is_for_platform_administrators_and_takes_get_only() {
     let mut bodies: Vec<Vec<u8>> = Vec::new();
     for user in [
         alice().in_groups(&["staff"]),
-        User::new("mallory").in_groups(&["Platform-Admins"]),
+        mallory().in_groups(&["Platform-Admins"]),
         User::new(&administrator().id),
     ] {
         for method in ["GET", "POST", "PUT", "PATCH", "DELETE"] {

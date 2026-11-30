@@ -16,7 +16,8 @@ use std::thread;
 use std::time::Duration;
 
 use blackbox::api::assert_recent_rfc3339;
-use blackbox::people::other_administrator;
+use blackbox::assert_api_error;
+use blackbox::people::{both, other_administrator, puller, rena};
 use blackbox::resources::{
     admin_resource, grants_of_group, member_names, records_waited, revoke, revoke_raw,
     without_who_and_when,
@@ -26,7 +27,6 @@ use blackbox::storage::{
     FILE_READERS, FILES_CONTACT, MARKETING, Storage, VIEWER, assert_ok_null, get,
 };
 use blackbox::structure::pull;
-use blackbox::{User, assert_api_error};
 use serde_json::{Value, json};
 
 /// The groups of the Grants on `resource`, by Group.
@@ -281,7 +281,7 @@ fn a_grant_given_again_after_a_revoke_is_a_new_grant() {
 #[test]
 fn a_storage_resources_grant_is_revoked_the_same() {
     let s = Storage::ready();
-    let reader = User::new("rena").in_groups(&[FILE_READERS]);
+    let reader = rena().in_groups(&[FILE_READERS]);
     let (_, before) = s.one(&reader, VIEWER, &get(MARKETING, "none.txt"));
     assert_ok_null(&before, "a reader before the revoke");
     let answer = revoke(&s.admin(), MARKETING, FILE_READERS);
@@ -309,8 +309,8 @@ fn a_pull_and_your_access_follow_a_revoke() {
     s.grant(RESOURCE, "wr", "write");
     s.grant(RESOURCE, "rd", "read");
     s.grant(RESOURCE, "st", "structure");
-    let both = User::new("both").in_groups(&["wr", "rd"]);
-    let puller = User::new("puller").in_groups(&["st"]);
+    let both = both().in_groups(&["wr", "rd"]);
+    let puller = puller().in_groups(&["st"]);
     let api = s.vm.api_as(&both);
     let access = |api: &blackbox::api::Api<'_>| -> (Value, Value) {
         let one = api.get_resource(RESOURCE).json()["your_access"].clone();

@@ -14,6 +14,7 @@ use serde_json::Value;
 use crate::api::{Api, version_body};
 use crate::http::{Request, Response, User};
 use crate::log::{Line, LogCollector, WaitFailure};
+use crate::people::installer;
 use crate::postgres::Platform;
 use crate::program::vm_binary;
 use crate::records::{self, RequestRecords, describe, event, request_of, user_of};
@@ -501,7 +502,7 @@ impl Vm {
     /// as a Version, failing the test with the program's log unless each is
     /// done.
     pub fn install(&self, name: &str, bundle: &str) {
-        let api = self.api_as(&User::new(INSTALLER));
+        let api = self.api_as(&installer());
         let created = api.create_application(name);
         if created.status != 201 {
             self.fail(&format!(

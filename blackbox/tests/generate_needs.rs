@@ -19,6 +19,7 @@ use blackbox::generate::{
     assert_unreadable_fix_names_vm_generate, files_and_bytes, generate, generate_args,
     generate_in_words, generate_with_env, listed, own_tmpdir, project_with, wait_for_pids,
 };
+use blackbox::people::bea;
 use blackbox::project::{
     KillOnDrop, NODE_20, NOTES_AND_TAGS_SCHEMA_TS, NOTES_RENAMED_SCHEMA_TS, NOTES_SCHEMA_TS,
     Report, Tree, check, checked_project, code_in, help_commands, new_project, pids_in,
@@ -26,7 +27,7 @@ use blackbox::project::{
 };
 use blackbox::sdk::repository_root;
 use blackbox::tool::{Broken, Machine, Run};
-use blackbox::{User, Vm, VmOptions};
+use blackbox::{Vm, VmOptions};
 
 fn utf8(path: &Path) -> &str {
     path.to_str().unwrap()
@@ -346,7 +347,7 @@ fn it_needs_no_sign_in_and_asks_the_installation_nothing() {
     let machine = Machine::new();
     {
         let vm = Vm::start(&VmOptions::new().stand_in_sign_in());
-        machine.sign_in(&vm, &User::new("bea").in_groups(&["builders"]));
+        machine.sign_in(&vm, &bea().in_groups(&["builders"]));
     }
     let project = project_with("needs-no-installation", NOTES_SCHEMA_TS);
     project.write("src/db/schema.ts", NOTES_WITH_TITLE_SCHEMA_TS);
@@ -692,7 +693,7 @@ fn agents_md_names_vm_generate_and_no_longer_says_to_run_drizzle_kit_by_hand() {
 fn the_checks_migrations_behind_message_gives_vm_generate() {
     let vm = Vm::start(&VmOptions::new().stand_in_sign_in());
     let machine = Machine::new();
-    machine.sign_in(&vm, &User::new("bea").in_groups(&["builders"]));
+    machine.sign_in(&vm, &bea().in_groups(&["builders"]));
     let project = project_with("needs-check-message", NOTES_SCHEMA_TS);
     project.write("src/db/schema.ts", NOTES_RENAMED_SCHEMA_TS);
     let report = Report::failed(&check(&machine, &project.dir));

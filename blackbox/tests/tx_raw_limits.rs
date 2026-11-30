@@ -16,7 +16,8 @@
 use std::thread;
 use std::time::Duration;
 
-use blackbox::people::wanda;
+use blackbox::Response;
+use blackbox::people::{walt, wanda};
 use blackbox::scenario::{
     CONTACT, READERS, RESOURCE, WRITERS, assert_limit, assert_refusal, lines,
 };
@@ -26,7 +27,6 @@ use blackbox::transactions::{
     assert_refused_begin_entry, begin, commit, count_marker, counted, execute_in, insert_marker,
     of_operations, query_in, sleep, the_rollback,
 };
-use blackbox::{Response, User};
 use serde_json::{Value, json};
 
 #[test]
@@ -142,7 +142,7 @@ fn a_fifth_transaction_open_in_one_request_answers_the_transactions_limit() {
 #[test]
 fn a_grant_lowered_between_two_statements_of_a_transaction_refuses_the_second() {
     let t = Txs::start();
-    let walt = User::new("walt").in_groups(&[WRITERS]);
+    let walt = walt().in_groups(&[WRITERS]);
     let first = format!("before-lowering-{}", token());
     let second = format!("after-lowering-{}", token());
     let target = Target::Shared(RESOURCE);
@@ -188,7 +188,7 @@ fn a_grant_lowered_between_two_statements_of_a_transaction_refuses_the_second() 
 /// has lowered [`WRITERS`]' Grant to read, runs `after` in it and commits.
 /// Returns the response and the answers.
 fn after_lowering(t: &Txs, after: Value) -> (Response, Vec<Value>) {
-    let walt = User::new("walt").in_groups(&[WRITERS]);
+    let walt = walt().in_groups(&[WRITERS]);
     let first = format!("before-lowering-{}", token());
     let target = Target::Shared(RESOURCE);
     thread::scope(|scope| {
@@ -295,7 +295,7 @@ fn a_plain_select_query_in_a_write_transaction_after_the_grant_is_lowered_is_ref
 #[test]
 fn a_query_in_a_write_transaction_while_the_grant_is_write_answers_rows() {
     let t = Txs::start();
-    let walt = User::new("walt").in_groups(&[WRITERS]);
+    let walt = walt().in_groups(&[WRITERS]);
     let marker = format!("seen-in-a-write-tx-{}", token());
     let target = Target::Shared(RESOURCE);
     let (response, answers) = t.run(

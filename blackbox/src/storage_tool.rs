@@ -26,8 +26,8 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use crate::dashboard::Page;
-use crate::http::User;
 use crate::local::Local;
+use crate::people::dana;
 use crate::project::{manifest_ts, new_project_in_repository};
 use crate::sdk::TempProject;
 use crate::storage::{FILE_WRITERS, MARKETING, Storage};
@@ -314,7 +314,7 @@ impl Files {
         let local = Local::new();
         local
             .machine
-            .sign_in(&storage.vm, &User::new("dana").in_groups(&[FILE_WRITERS]));
+            .sign_in(&storage.vm, &dana().in_groups(&[FILE_WRITERS]));
         let project = new_project_in_repository(&local.machine, name);
         project.write(
             "manifest.ts",

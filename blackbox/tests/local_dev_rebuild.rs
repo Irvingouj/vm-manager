@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use blackbox::dev::{Dev, html_unescaped};
 use blackbox::generate::{Generated, NOTES_WITH_TITLE_SCHEMA_TS, generate};
+use blackbox::http::keys_of;
 use blackbox::local::{
     APP, BUILDER, Board, DEVOPS, Local, OUTSIDER, dev_json, handler, local_project, write_dev_json,
 };
@@ -24,15 +25,6 @@ const NAME: &str = "rebuilt-board";
 /// The handler's default answer, as the test changes it.
 const DEFAULT_ANSWER: &str = "Response.json({ user: ctx.user().id })";
 const CHANGED_ANSWER: &str = "Response.json({ user: ctx.user().id, changed: true })";
-
-fn sorted_keys(value: &Value) -> Vec<String> {
-    let mut keys: Vec<String> = value
-        .as_object()
-        .map(|o| o.keys().cloned().collect())
-        .unwrap_or_default();
-    keys.sort();
-    keys
-}
 
 /// Rewrites `src/index.ts` with `from` replaced by `to`.
 fn change_code(project: &TempProject, from: &str, to: &str) {
@@ -81,7 +73,7 @@ fn a_change_of_the_code_is_served_at_the_next_request_and_said_in_a_rebuilt_line
         dev.stdout()
     );
     assert_eq!(
-        sorted_keys(&rebuilt[0]),
+        keys_of(&rebuilt[0]),
         [
             "application",
             "event",
@@ -348,7 +340,7 @@ fn a_project_of_more_than_20000_entries_is_rebuilt_only_when_started_again() {
         "expected `vibe dev` to say once, when it starts, that the project has too many files\n{}",
         dev.stdout()
     );
-    assert_eq!(sorted_keys(&said[0]), ["event", "message"], "{}", said[0]);
+    assert_eq!(keys_of(&said[0]), ["event", "message"], "{}", said[0]);
     assert!(
         said[0]["message"]
             .as_str()
@@ -455,6 +447,6 @@ fn a_project_grown_past_20000_entries_while_vm_dev_runs_is_said_once() {
         "expected `vibe dev` to say once, at the request that found the project grown past 20,000 entries\n{}",
         dev.stdout()
     );
-    assert_eq!(sorted_keys(&said[0]), ["event", "message"], "{}", said[0]);
+    assert_eq!(keys_of(&said[0]), ["event", "message"], "{}", said[0]);
     dev.stop("INT").expect_code(0);
 }

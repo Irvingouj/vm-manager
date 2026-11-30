@@ -16,11 +16,11 @@ use blackbox::logs::{
     prints_bundle, read_after, record, records_of, wait_for_entries, wait_for_entry,
 };
 use blackbox::own_database::Own;
-use blackbox::people::{administrator, bob, installer};
+use blackbox::people::{administrator, bob, carol, installer};
 use blackbox::postgres::{Platform, PrivatePostgres};
 use blackbox::records::{event, request_of};
 use blackbox::scenario::ADMINISTRATORS;
-use blackbox::{Response, User, Vm, VmOptions, assert_api_error};
+use blackbox::{Response, Vm, VmOptions, assert_api_error};
 use serde_json::{Value, json};
 
 // The Contributor of every Application these tests make is the
@@ -93,7 +93,7 @@ fn a_contributor_and_a_platform_administrator_read_the_logs_and_nobody_else() {
     // Group named like the administrators' but not it.
     for other in [
         bob().in_groups(&["staff"]),
-        User::new("carol").in_groups(&["platform-admin", "staff"]),
+        carol().in_groups(&["platform-admin", "staff"]),
     ] {
         let api = own.vm.api_as(&other);
         assert_api_error(&logs(&api, "board", ""), 403, "not-a-contributor");

@@ -10,7 +10,7 @@
 
 use blackbox::api::{marked_bundle, version_body};
 use blackbox::logs::{from_to, go_back, page};
-use blackbox::people::{administrator, alice, bob, carol};
+use blackbox::people::{administrator, alice, bob, carol, dave, oscar};
 use blackbox::scenario::ADMINISTRATORS;
 use blackbox::sharing::{
     MAX_CONTRIBUTORS, MAX_ENTRIES_A_REQUEST, TRACED, add, add_remove, as_read,
@@ -130,8 +130,8 @@ fn a_contributor_adds_people_and_groups_in_the_order_added_with_who_and_when() {
     for each in [
         bob(),
         carol().in_groups(&["finance"]),
-        User::new("oscar").in_groups(&["ops"]),
-        User::new("dave"),
+        oscar().in_groups(&["ops"]),
+        dave(),
     ] {
         assert_eq!(
             read(&vm, &each)["contributor"],
@@ -239,13 +239,13 @@ fn a_contributor_by_a_group_stops_being_one_when_their_groups_no_longer_hold_it(
         APP,
         &add(&[group("finance")]),
     );
-    let still = User::new("carol").in_groups(&["finance"]);
+    let still = carol().in_groups(&["finance"]);
     vm.api_as(&still)
         .send_bundle(APP, &marked_bundle("in-finance"))
         .expect_status(201);
     // The stand-in states the Groups at each request: the same person
     // without the Group is no Contributor.
-    let left = User::new("carol").in_groups(&["staff"]);
+    let left = carol().in_groups(&["staff"]);
     assert_api_error(
         &vm.api_as(&left).send_bundle(APP, &marked_bundle("left")),
         403,

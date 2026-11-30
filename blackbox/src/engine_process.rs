@@ -33,6 +33,7 @@ use serde_json::Value;
 
 use crate::http::{Response, User};
 use crate::memory_cap;
+use crate::people::{alice, bob};
 use crate::records::{application_of, event};
 use crate::vm::Vm;
 use crate::wait::{self, poll_until};
@@ -600,13 +601,7 @@ pub fn get_honouring_retry_after(
 /// answered `200` with `"plain":true`, and `GET /hello` to `other` as `bob`
 /// is answered `200`.
 pub fn serves_again_problem(vm: &Vm, application: &str, other: &str) -> Option<String> {
-    match get_honouring_retry_after(
-        vm,
-        application,
-        "/plain",
-        &User::new("alice"),
-        RETRY_PATIENCE,
-    ) {
+    match get_honouring_retry_after(vm, application, "/plain", &alice(), RETRY_PATIENCE) {
         Ok((r, _)) if r.status == 200 && r.text().contains("\"plain\":true") => {}
         Ok((r, _)) => {
             return Some(format!(
@@ -619,7 +614,7 @@ pub fn serves_again_problem(vm: &Vm, application: &str, other: &str) -> Option<S
     }
     let answered = vm
         .request(other, "/hello")
-        .as_user(&User::new("bob"))
+        .as_user(&bob())
         .timeout(Duration::from_secs(20))
         .try_send();
     match answered {

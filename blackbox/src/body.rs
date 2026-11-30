@@ -874,6 +874,7 @@ mod tests {
     use std::net::TcpListener;
 
     use super::*;
+    use crate::people::bob;
 
     /// A connection whose buffer holds `raw`, as a read would have left it,
     /// without any program behind it: the other end of the pair is returned
@@ -1014,7 +1015,7 @@ mod tests {
     fn the_stand_in_headers_are_sent_as_the_sign_in_states_them() {
         // The head writer's stand-in lines, checked against what the
         // contract says the sign-in headers are.
-        let user = User::new("bob").in_groups(&["staff", "finance"]);
+        let user = bob().in_groups(&["staff", "finance"]);
         let mut wire = Vec::new();
         wire.extend_from_slice(b"x-vm-stand-in-user: ");
         wire.extend_from_slice(user.id.as_bytes());

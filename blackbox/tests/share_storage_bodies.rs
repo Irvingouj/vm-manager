@@ -18,7 +18,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use blackbox::http::Response;
-use blackbox::people::wanda;
+use blackbox::people::{installer, wanda};
 use blackbox::records::event;
 use blackbox::storage::{FILE_WRITERS, MARKETING, STREAM_READ, Storage, mtime, place};
 use blackbox::wait::eventually;
@@ -421,15 +421,13 @@ fn the_share_is_the_applications_whatever_version_its_requests_run() {
     let s = two_applications();
     let a_holders = holders(&s, A, 8, 14_000);
     assert_open(&s, 0, 128);
-    let sent =
-        s.vm.api_as(&blackbox::User::new(blackbox::vm::INSTALLER))
-            .send_version(
-                A,
-                &blackbox::storage::version_body_with_kinds(
-                    &blackbox::vm::fixture_bundle("storage-stream-read.js"),
-                    &[(MARKETING, "storage", "write")],
-                ),
-            );
+    let sent = s.vm.api_as(&installer()).send_version(
+        A,
+        &blackbox::storage::version_body_with_kinds(
+            &blackbox::vm::fixture_bundle("storage-stream-read.js"),
+            &[(MARKETING, "storage", "write")],
+        ),
+    );
     assert_eq!(sent.status, 201, "{}", sent.describe());
     assert_eq!(
         sent.json()["number"]

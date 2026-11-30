@@ -23,14 +23,14 @@ use std::time::{Duration, Instant};
 
 use blackbox::admin::{self, IN_FLIGHT_ALLOWED, assert_disabled_plain, disable, disable_ok};
 use blackbox::lost_answer::{HeldPostgres, LOST_WRITE_TIMEOUT, QUICK, SETTLE, assert_503_retry};
-use blackbox::people::{administrator, bob, wanda};
+use blackbox::people::{administrator, alice, bob, installer, wanda};
 use blackbox::scenario::{READERS, RESOURCE, Scenario, WRITERS, lines};
 use blackbox::sharing::{TRACED, add, user};
 use blackbox::transactions::{
     self, APP, TX_REQUEST_TIMEOUT, Target, begin, commit, execute_in, insert_marker, outside, sleep,
 };
 use blackbox::wait;
-use blackbox::{INSTALLER, Response, User, Vm, VmOptions, assert_api_error, fixture_bundle};
+use blackbox::{Response, Vm, VmOptions, assert_api_error, fixture_bundle};
 use serde_json::{Value, json};
 
 /// A held Postgres, and the program on a platform database there with
@@ -39,7 +39,7 @@ fn with_board(name: &str) -> (HeldPostgres, Vm) {
     let postgres = HeldPostgres::start();
     let platform = postgres.platform(name);
     let vm = Vm::start(&admin::options().platform(&platform));
-    vm.api_as(&User::new("alice"))
+    vm.api_as(&alice())
         .create_with_bundle("board", &fixture_bundle(TRACED));
     (postgres, vm)
 }
@@ -243,7 +243,7 @@ fn a_disable_while_the_program_finds_out_lost_lists_still_stops_the_request_in_f
         // A change of the Application's lists loses its answer.
         postgres.hold();
         let lost = vm
-            .api_as(&User::new(INSTALLER))
+            .api_as(&installer())
             .request(&format!("/v1/applications/{APP}/sharing"))
             .method("POST")
             .json(&add(&[user("carol")]))

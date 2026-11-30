@@ -5,8 +5,9 @@
 
 use std::path::PathBuf;
 
+use blackbox::people::alice;
 use blackbox::tool::{ConfigHome, Machine, NotAnInstallation, platform_tables_holding};
-use blackbox::{Request, User, Vm, VmOptions};
+use blackbox::{Request, Vm, VmOptions};
 
 #[test]
 fn a_machine_runs_the_program_in_a_directory_of_its_own_and_is_removed_after() {
@@ -30,7 +31,7 @@ fn a_machine_runs_the_program_in_a_directory_of_its_own_and_is_removed_after() {
 fn the_search_of_the_platform_database_finds_what_is_there() {
     let vm = Vm::start(&VmOptions::new().stand_in_sign_in());
     let marker = "findme-0123456789abcdef";
-    vm.api_as(&User::new("alice"))
+    vm.api_as(&alice())
         .create_application(marker)
         .expect_status(201);
     let tables = platform_tables_holding(vm.platform(), marker);

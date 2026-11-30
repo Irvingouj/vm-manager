@@ -25,11 +25,11 @@
 //!   control is left out so that the new transaction is read-write and the
 //!   write is tried for real.)
 
-use blackbox::User;
 use blackbox::history::{
     APP, NO_IDENTITY, attempt, encodings, history_standard, own_call, secret_values,
 };
 use blackbox::own_database::{Migration, Own, assert_ok, own_execute, own_query};
+use blackbox::people::{alice, bob};
 use blackbox::postgres::shared;
 use blackbox::server_log::{entries, log_everything, sent_by, transactions};
 use blackbox::shared_database::token;
@@ -45,9 +45,9 @@ fn the_server_log_holds_no_secret_and_replaying_it_attaches_nothing() {
     let marker = format!("param-marker-{}", token());
     let mut sent_sql: Vec<String> = Vec::new();
     for (user, actor) in [
-        (User::new("alice"), "user"),
-        (User::new("bob"), "application"),
-        (User::new("alice"), "application"),
+        (alice(), "user"),
+        (bob(), "application"),
+        (alice(), "application"),
     ] {
         let calls = [
             own_query(actor, "select * from vm.identity()"),

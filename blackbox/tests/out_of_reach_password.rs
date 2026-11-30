@@ -29,7 +29,6 @@ use std::sync::Barrier;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use blackbox::User;
 use blackbox::history::APP;
 use blackbox::http::{Request, Response};
 use blackbox::out_of_reach::{base, base_and, can_log_in, install_seeded, start};
@@ -37,6 +36,7 @@ use blackbox::own_database::{
     FIXTURE, Migration, Own, OwnDatabase, comment_of, literal, own_databases_of, own_execute,
     try_login, version_body_with_migrations,
 };
+use blackbox::people::alice;
 use blackbox::shared_database::token;
 use blackbox::sql::Sql;
 use blackbox::vm::{Vm, fixture_bundle};
@@ -266,7 +266,7 @@ fn no_login_with_a_migration_s_password_while_closing_the_role_is_held_up() {
     );
     // Closed before the own database is next used.
     let (_, answer) = own.one(
-        &User::new(blackbox::out_of_reach::WRITER),
+        &alice(),
         APP,
         &own_execute(
             "user",

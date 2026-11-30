@@ -11,13 +11,13 @@
 //! and no request; rows a migration puts into a table it makes itself are
 //! not. A migration that fails leaves no history row.
 
-use blackbox::User;
 use blackbox::history::{
     APP, Change, assert_at_within, assert_change, assert_history_matches_operation_log,
     assert_ids_increase, db_now, history, history_after, history_standard, last_history_id,
     row_json,
 };
 use blackbox::own_database::{Migration, Own, assert_ok, own_execute};
+use blackbox::people::alice;
 use blackbox::scenario::lines;
 use blackbox::{INSTALLER, api::assert_api_error};
 use serde_json::json;
@@ -147,7 +147,7 @@ fn rows_changed_by_migrations_are_recorded_as_the_migration_and_a_later_table_is
         row1,
         json!({ "id": 1, "note": "changed by the migration that made it" })
     );
-    let alice = User::new("alice");
+    let alice = alice();
     let (inserted, answer) = own.one(
         &alice,
         APP,

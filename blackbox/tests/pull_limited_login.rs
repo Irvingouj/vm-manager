@@ -11,7 +11,8 @@
 //! a structure login's own privileges play no part; a role dropped at the
 //! shared database holds nothing and the pull does not fail.
 
-use blackbox::people::rita;
+use blackbox::assert_api_error;
+use blackbox::people::{crew_user, nora, rita};
 use blackbox::resources::{
     body, connection, drop_role, login_holding_nothing, login_with_privileges, new_login,
     payroll_shape,
@@ -21,7 +22,6 @@ use blackbox::scenario::{
 };
 use blackbox::shared_database::Login;
 use blackbox::structure::{assert_fingerprint, pull, without_second_line};
-use blackbox::{User, assert_api_error};
 use serde_json::Value;
 
 const LIM: &str = "lim";
@@ -120,7 +120,7 @@ fn the_contracts_test_a_limited_read_login_a_write_login_on_one_table_and_a_stru
 
     // The queries: the table the read login holds nothing on fails 42501.
     let (response, refused) = s.one(
-        &User::new("crew-user").in_groups(&["crew"]),
+        &crew_user().in_groups(&["crew"]),
         "board",
         &op("query", &sql_on(LIM, "select salary from payroll")),
     );
@@ -136,7 +136,7 @@ fn the_contracts_test_a_limited_read_login_a_write_login_on_one_table_and_a_stru
         "the Operation log entry of the query of `payroll`",
     );
     let (_, ran) = s.one(
-        &User::new("crew-user").in_groups(&["crew"]),
+        &crew_user().in_groups(&["crew"]),
         "board",
         &op(
             "query",
@@ -479,6 +479,6 @@ fn no_login_of_a_resource_that_does_not_exist_changes_what_is_refused() {
         404,
         "not-found",
     );
-    let nora = User::new("nora").in_groups(&["elsewhere"]);
+    let nora = nora().in_groups(&["elsewhere"]);
     assert_api_error(&pull(&s.vm.api_as(&nora), LIM), 403, "no-grant");
 }

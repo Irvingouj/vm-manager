@@ -19,13 +19,13 @@ use std::time::Duration;
 
 use blackbox::api::{assert_json_content_type, assert_recent_rfc3339};
 use blackbox::http::keys_of;
-use blackbox::people::{administrator, wanda};
+use blackbox::people::{administrator, bob, both, rita, wanda};
 use blackbox::postgres::Platform;
 use blackbox::storage::{
     FILE_READERS, FILE_WRITERS, FILES_CONTACT, MARKETING, Place, Storage, get, list, postgres_body,
     put, set_mode, storage_body, tree,
 };
-use blackbox::{User, VmOptions, assert_api_error};
+use blackbox::{VmOptions, assert_api_error};
 use serde_json::{Value, json};
 
 const PUBLIC_FACE: [&str; 7] = [
@@ -94,10 +94,10 @@ fn an_administrator_registers_a_storage_resource_and_everyone_reads_its_face_wit
     s.grant(MARKETING, FILE_READERS, "read");
     s.grant(MARKETING, FILE_WRITERS, "write");
     for (reader, access) in [
-        (User::new("bob"), Value::Null),
-        (User::new("rita").in_groups(&[FILE_READERS]), json!("read")),
+        (bob(), Value::Null),
+        (rita().in_groups(&[FILE_READERS]), json!("read")),
         (
-            User::new("wanda").in_groups(&[FILE_READERS, FILE_WRITERS]),
+            wanda().in_groups(&[FILE_READERS, FILE_WRITERS]),
             json!("write"),
         ),
         (administrator(), Value::Null),
@@ -164,7 +164,7 @@ fn a_grant_on_storage_is_read_or_write_and_structure_is_malformed() {
     );
     // A User holds the highest level of their Groups' Grants.
     s.grant(MARKETING, "readers-too", "read");
-    let both = User::new("both").in_groups(&["readers-too", "team"]);
+    let both = both().in_groups(&["readers-too", "team"]);
     assert_eq!(
         s.vm.api_as(&both).get_resource(MARKETING).json()["your_access"],
         "write"

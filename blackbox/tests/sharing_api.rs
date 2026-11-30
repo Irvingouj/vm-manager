@@ -15,7 +15,7 @@ use std::sync::Barrier;
 use std::thread;
 
 use blackbox::api::assert_json_content_type;
-use blackbox::people::{administrator, alice, bob, carol};
+use blackbox::people::{administrator, alice, bob, carol, never_signed_in, oscar, x, zed};
 use blackbox::scenario::ADMINISTRATORS;
 use blackbox::sharing::{
     MAX_ENTRIES_A_REQUEST, MAX_SHARED_WITH, TRACED, add, add_remove, as_read,
@@ -183,7 +183,7 @@ fn sharing_keeps_each_entry_in_the_order_added_with_who_added_it_and_when() {
         expected(&["group:finance", "user:bob"])
     );
     contributors_ok(&api, &vm, APP, &add(&[user("carol")]));
-    let carols = vm.api_as(&User::new("carol"));
+    let carols = vm.api_as(&carol());
     let after = share_ok(&carols, &vm, APP, &add(&[everyone(), user("dave")]));
     let shared = &after["shared_with"];
     assert_eq!(
@@ -256,7 +256,7 @@ fn adding_what_is_there_and_removing_what_is_not_change_nothing_and_are_not_refu
     let api = vm.api_as(&alice().in_groups(&["staff"]));
     contributors_ok(&api, &vm, APP, &add(&[user("carol")]));
     let first = share_ok(&api, &vm, APP, &add(&[user("bob"), group("finance")]));
-    let carols = vm.api_as(&User::new("carol"));
+    let carols = vm.api_as(&carol());
     let again = share_ok(&carols, &vm, APP, &add(&[user("bob"), group("finance")]));
     assert_eq!(
         again["shared_with"], first["shared_with"],
@@ -497,7 +497,7 @@ fn ids_and_groups_of_256_bytes_any_letters_are_taken_and_compared_exactly() {
     assert_opens(&vm, &User::new(&long_user), APP, "a 256-byte id");
     assert_opens(
         &vm,
-        &User::new("x").in_groups(&[long_group.as_str()]),
+        &x().in_groups(&[long_group.as_str()]),
         APP,
         "a 256-byte Group",
     );
@@ -513,15 +513,10 @@ fn a_person_or_group_need_not_exist_to_be_shared_with() {
         APP,
         &add(&[user("never-signed-in"), group("no-such-group-yet")]),
     );
+    assert_opens(&vm, &never_signed_in(), APP, "their first sign-in");
     assert_opens(
         &vm,
-        &User::new("never-signed-in"),
-        APP,
-        "their first sign-in",
-    );
-    assert_opens(
-        &vm,
-        &User::new("x").in_groups(&["no-such-group-yet"]),
+        &x().in_groups(&["no-such-group-yet"]),
         APP,
         "the Group's first member",
     );
@@ -786,18 +781,8 @@ fn both_lists_are_kept_across_a_restart() {
         APP,
         "carol, a Contributor by finance",
     );
-    assert_opens(
-        &vm,
-        &User::new("oscar").in_groups(&["ops"]),
-        APP,
-        "a member of ops",
-    );
-    assert_cannot_open(
-        &vm,
-        &User::new("zed"),
-        APP,
-        "everyone was unshared before the restart",
-    );
+    assert_opens(&vm, &oscar().in_groups(&["ops"]), APP, "a member of ops");
+    assert_cannot_open(&vm, &zed(), APP, "everyone was unshared before the restart");
 }
 
 /// The `GET /v1/applications` of this User: (name, contributor) by name.
@@ -852,7 +837,7 @@ fn the_list_of_applications_is_exactly_those_contributed_to_and_those_shared_eac
         &add(&[user("bob"), group("finance"), everyone()]),
     );
     share_ok(&api, &vm, "g-no-version", &add(&[user("bob")]));
-    let bob_in_finance = User::new("bob").in_groups(&["finance"]);
+    let bob_in_finance = bob().in_groups(&["finance"]);
     assert_eq!(
         listed(&vm, &bob_in_finance),
         pairs(&[
@@ -872,7 +857,7 @@ fn the_list_of_applications_is_exactly_those_contributed_to_and_those_shared_eac
         ])
     );
     assert_eq!(
-        listed(&vm, &User::new("zed")),
+        listed(&vm, &zed()),
         pairs(&[("d-everyone", false), ("e-both", false)])
     );
     assert_eq!(
@@ -895,7 +880,7 @@ fn the_list_of_applications_is_exactly_those_contributed_to_and_those_shared_eac
     );
     // Unshared: gone from the list at once.
     share_ok(&api, &vm, "d-everyone", &remove(&[everyone()]));
-    assert_eq!(listed(&vm, &User::new("zed")), pairs(&[("e-both", false)]));
+    assert_eq!(listed(&vm, &zed()), pairs(&[("e-both", false)]));
 }
 
 #[test]
@@ -1041,8 +1026,8 @@ fn versions_are_read_by_a_contributor_and_a_platform_administrator_and_by_nobody
     // that exists and one that does not, whatever the `?limit`.
     for reader in [
         bob(),
-        User::new("oscar").in_groups(&["ops"]),
-        User::new("zed"),
+        oscar().in_groups(&["ops"]),
+        zed(),
         User::new("ALICE").in_groups(&["staff"]),
     ] {
         let reads = vm.api_as(&reader);

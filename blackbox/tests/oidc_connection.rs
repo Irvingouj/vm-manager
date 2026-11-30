@@ -20,6 +20,7 @@ use blackbox::connection::{
 };
 use blackbox::http::keys_of;
 use blackbox::oidc::{ConfigFault, Person, Provider};
+use blackbox::people::{administrator, someone};
 use blackbox::scenario::ADMINISTRATORS;
 use blackbox::sessions::{ADA, GRACE, Installation, ada, grace, oidc_options};
 use blackbox::tool::{Machine, bearer, platform_tables_holding, windows_in};
@@ -731,7 +732,7 @@ fn with_the_stand_in_oidc_cannot_be_connected() {
         .vm
         .api_request("/v1/oidc")
         .method("PUT")
-        .as_user(&User::new("it-admin").in_groups(&[ADMINISTRATORS]))
+        .as_user(&administrator())
         .json(&connection.body())
         .send();
     assert_api_error(&as_administrator, 409, "stand-in-sign-in");
@@ -744,7 +745,7 @@ fn with_the_stand_in_oidc_cannot_be_connected() {
             .vm
             .api_request("/v1/oidc")
             .method("PUT")
-            .as_user(&User::new("someone").in_groups(&["finance"]))
+            .as_user(&someone().in_groups(&["finance"]))
             .json(&body)
             .send();
         assert_api_error(&not_administrator, 403, "not-an-administrator");
@@ -754,7 +755,7 @@ fn with_the_stand_in_oidc_cannot_be_connected() {
         .vm
         .api_request("/v1/oidc")
         .method("PUT")
-        .as_user(&User::new("it-admin").in_groups(&[ADMINISTRATORS]))
+        .as_user(&administrator())
         .json(&json!({ "issuer": 7 }))
         .send();
     assert_api_error(&wrong, 409, "stand-in-sign-in");
@@ -777,7 +778,7 @@ fn with_the_stand_in_and_no_key_the_stand_in_is_said_first() {
         .vm
         .api_request("/v1/oidc")
         .method("PUT")
-        .as_user(&User::new("it-admin").in_groups(&[ADMINISTRATORS]))
+        .as_user(&administrator())
         .json(&connection.body())
         .send();
     assert_api_error(&as_administrator, 409, "stand-in-sign-in");
@@ -825,10 +826,7 @@ fn get_oidc_without_a_connection_is_404() {
             .stand_in_sign_in()
             .administrators_group(ADMINISTRATORS),
     );
-    let answer = vm
-        .api_request("/v1/oidc")
-        .as_user(&User::new("it-admin").in_groups(&[ADMINISTRATORS]))
-        .send();
+    let answer = vm.api_request("/v1/oidc").as_user(&administrator()).send();
     assert_api_error(&answer, 404, "not-found");
 }
 
@@ -849,7 +847,7 @@ fn get_installation_says_to_anyone_how_to_sign_in() {
         json!({ "domain": DOMAIN, "sign_in": "none", "sign_in_address": null })
     );
     let stand_in = Vm::start(&VmOptions::new().stand_in_sign_in());
-    for user in [None, Some(&User::new("someone"))] {
+    for user in [None, Some(&someone())] {
         let answer = installation_answer(&stand_in, user);
         assert_eq!(answer.status, 200, "{}", answer.describe());
         assert_eq!(

@@ -23,11 +23,11 @@ use serde_json::{Value, json};
 
 use crate::api::{Api, SOME_GIT_COMMIT};
 use crate::http::{REQUEST_TIMEOUT, Response, User};
-use crate::people::administrator;
+use crate::people::{administrator, installer};
 use crate::postgres::{Platform, shared};
 use crate::scenario::{ADMINISTRATORS, entries_for, op, the_one_entry};
 use crate::sql::{DbError, Sql};
-use crate::vm::{INSTALLER, Vm, VmOptions, fixture_bundle};
+use crate::vm::{Vm, VmOptions, fixture_bundle};
 
 /// The line `drizzle-kit` puts between the statements of a migration file.
 pub const BREAKPOINT: &str = "--> statement-breakpoint";
@@ -806,10 +806,10 @@ impl Own {
         }
     }
 
-    /// The platform's API as [`INSTALLER`], the Contributor of every
+    /// The platform's API as [`installer`], the Contributor of every
     /// Application the tests make.
     pub fn api(&self) -> Api<'_> {
-        self.vm.api_as(&User::new(INSTALLER))
+        self.vm.api_as(&installer())
     }
 
     /// Creates the Application `name`, failing unless `201`, and shares it

@@ -4,12 +4,13 @@
 //! can reach"): absent at load and in a request, nothing brings them back,
 //! and what the platform serves still works.
 
-use blackbox::{User, Vm};
+use blackbox::Vm;
+use blackbox::people::alice;
 use serde_json::Value;
 
 fn report() -> (Vm, Value) {
     let vm = Vm::with_stand_in(&[("absent", "natives-absent.js")]);
-    let response = vm.get_as(&User::new("alice"), "absent", "/report");
+    let response = vm.get_as(&alice(), "absent", "/report");
     response.expect_status(200);
     let body = response.json();
     (vm, body)

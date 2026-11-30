@@ -18,8 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use blackbox::User;
-use blackbox::people::wanda;
+use blackbox::people::{mallory, wanda};
 use blackbox::records::{event, request_of};
 use blackbox::scenario::{READERS, RESOURCE, WRITERS};
 use blackbox::shared_database::token;
@@ -200,7 +199,7 @@ fn an_id_begun_by_another_request_answers_no_transaction_while_it_runs_and_after
             let mut during = Vec::new();
             for (who, application) in [
                 (user.clone(), APP),
-                (User::new("mallory").in_groups(&["writers", "readers"]), APP),
+                (mallory().in_groups(&["writers", "readers"]), APP),
                 (user.clone(), VIEWER),
             ] {
                 let (response, answers) =

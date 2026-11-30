@@ -13,7 +13,7 @@ use blackbox::api::{
     marked_bundle, version_body,
 };
 use blackbox::body::sha256_hex;
-use blackbox::people::{alice, bob};
+use blackbox::people::{alice, bob, mallory};
 use blackbox::{Api, User, Vm, VmOptions, assert_api_error};
 use serde_json::{Value, json};
 
@@ -207,7 +207,7 @@ fn a_user_who_is_not_a_contributor_gets_403_not_a_contributor_and_nothing_change
     let before = state_of(&owner, "board");
     for intruder in [
         bob().in_groups(&["staff"]),
-        User::new("mallory").in_groups(&["alice", "board", "contributors"]),
+        mallory().in_groups(&["alice", "board", "contributors"]),
         User::new("Alice"),
         User::new("ALICE"),
         User::new("\u{0430}lice"),
@@ -250,7 +250,7 @@ fn a_user_who_created_another_application_is_not_a_contributor_of_this_one() {
     let vm = vm();
     vm.api_as(&alice().in_groups(&["staff"]))
         .create_with_bundle("theirs", &marked_bundle("theirs"));
-    let mallory = vm.api_as(&User::new("mallory"));
+    let mallory = vm.api_as(&mallory());
     mallory.create_with_bundle("mine", &marked_bundle("mine"));
     // Read as its Contributor: the Versions are not mallory's to read.
     let owner = vm.api_as(&alice().in_groups(&["staff"]));

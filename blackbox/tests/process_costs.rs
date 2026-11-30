@@ -16,7 +16,8 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use blackbox::engine_process::{engine_of, resident_bytes, wait_for_started};
-use blackbox::{User, Vm, VmOptions};
+use blackbox::people::alice;
+use blackbox::{Vm, VmOptions};
 
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
@@ -44,7 +45,7 @@ fn the_first_request_to_an_application_whose_process_is_not_running_is_answered_
         let began = Instant::now();
         let answered = vm
             .request(name, "/plain")
-            .as_user(&User::new("alice"))
+            .as_user(&alice())
             .timeout(Duration::from_secs(30))
             .send();
         took.push((name, began.elapsed()));
@@ -70,7 +71,7 @@ fn an_engine_process_that_answered_one_request_and_has_none_in_flight_holds_at_m
     let _lock = locked();
     let vm = start(&["cost-a"]);
     vm.request("cost-a", "/plain")
-        .as_user(&User::new("alice"))
+        .as_user(&alice())
         .send()
         .expect_status(200);
     let pid = engine_of(&vm, "cost-a");

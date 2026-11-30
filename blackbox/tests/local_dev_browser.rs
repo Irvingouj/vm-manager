@@ -16,7 +16,6 @@
 use std::fs;
 use std::time::Duration;
 
-use blackbox::User;
 use blackbox::deploy::{Deployed, commit_all, deploy, init_repository};
 use blackbox::dev::{Browser, Dev, html_unescaped, percent_decode, percent_encode};
 use blackbox::generate::{Generated, generate};
@@ -24,6 +23,7 @@ use blackbox::http::Response;
 use blackbox::local::{
     APP, BUILDER, Board, DEVOPS, Local, OUTSIDER, dev_json, handler, local_project, write_dev_json,
 };
+use blackbox::people::outsider;
 use blackbox::project::NOTES_SCHEMA_TS;
 use blackbox::sdk::TempProject;
 use serde_json::{Value, json};
@@ -712,7 +712,7 @@ fn on_an_installation_vm_test_user_is_a_path_like_any_other_given_to_the_code() 
     // paths, not about who may open it ("Contributors and sharing").
     blackbox::sharing::share_with_everyone_as_deployer(vm, &deployed);
     for path in ["/_vm/test-user", "/_vm/control/x", "/_vm/anything"] {
-        let response = vm.get_as(&User::new(OUTSIDER), APP, path);
+        let response = vm.get_as(&outsider(), APP, path);
         assert_eq!(
             response.status,
             200,
@@ -724,7 +724,7 @@ fn on_an_installation_vm_test_user_is_a_path_like_any_other_given_to_the_code() 
     let posted = vm
         .request(APP, "/_vm/test-user")
         .method("POST")
-        .as_user(&User::new(OUTSIDER))
+        .as_user(&outsider())
         .header("Content-Type", "application/x-www-form-urlencoded")
         .body("user=builder")
         .send();

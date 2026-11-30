@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use blackbox::logs::{page, prints_bundle, read_after, wait_for_entry};
 use blackbox::own_database::Own;
-use blackbox::{INSTALLER, User};
+use blackbox::people::{bob, installer};
 
 const KEPT: usize = 5000;
 const AT_MOST: usize = 5100;
@@ -17,12 +17,12 @@ const REQUESTS: usize = 5150;
 #[test]
 fn the_newest_5000_entries_are_kept_in_order_and_never_more_than_5100() {
     let own = Own::start();
-    let alice = User::new(INSTALLER);
+    let alice = installer();
     let api = own.vm.api_as(&alice);
     api.create_with_bundle("board", &prints_bundle("v1", 0));
     let start = page(&api, "board", "").next;
     let began = Instant::now();
-    let bob = User::new("bob");
+    let bob = bob();
     let ids: Vec<String> = (0..REQUESTS)
         .map(|i| {
             let response = own.vm.get_as(&bob, "board", &format!("/n{i}"));

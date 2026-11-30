@@ -3,9 +3,9 @@
 //! program goes on serving (CONTRACT.md, "Responses the program itself
 //! gives", "What the log records per request").
 
-use blackbox::people::alice;
+use blackbox::people::{alice, bob};
 use blackbox::records::{application_of, user_of};
-use blackbox::{Response, User, Vm};
+use blackbox::{Response, Vm};
 
 fn vm() -> Vm {
     Vm::with_stand_in(&[
@@ -76,10 +76,10 @@ fn assert_failure_is_caught(
 }
 
 fn assert_still_serving(vm: &Vm) {
-    let ok = vm.get_as(&User::new("bob"), "errors", "/ok");
+    let ok = vm.get_as(&bob(), "errors", "/ok");
     ok.expect_status(200);
     assert_eq!(ok.text(), "ok");
-    let honest = vm.get_as(&User::new("bob"), "honest", "/hello");
+    let honest = vm.get_as(&bob(), "honest", "/hello");
     honest.expect_status(200);
 }
 

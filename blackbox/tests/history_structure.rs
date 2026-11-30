@@ -47,11 +47,11 @@ use blackbox::history_rewrite::{
     assert_between, assert_row_entries, migration_update, row_entries,
 };
 use blackbox::history_structure::{
-    Structure, WRITER, answered_ids, assert_structure_change, assert_structure_row,
-    assert_structure_rows, newest_first, send_chronicle, structure_entries,
+    Structure, answered_ids, assert_structure_change, assert_structure_row, assert_structure_rows,
+    newest_first, send_chronicle, structure_entries,
 };
 use blackbox::own_database::{Migration, assert_ok, own_execute};
-use blackbox::people::ann;
+use blackbox::people::{alice, ann};
 use blackbox::scenario::{READERS, WRITERS, lines};
 use blackbox::sdk::d;
 use blackbox::sdk_history::{
@@ -59,7 +59,7 @@ use blackbox::sdk_history::{
     assert_ids_are_history_rows, assert_ids_decrease, assert_one_history_entry_under, chronicle,
     id_of,
 };
-use blackbox::{INSTALLER, Response, User};
+use blackbox::{INSTALLER, Response};
 use serde_json::{Value, json};
 
 const ACTORS: [&str; 2] = ["user", "application"];
@@ -331,7 +331,12 @@ fn a_table_replaced_under_its_name_either_way_is_an_entry_on_the_name() {
                 "{context}"
             );
             assert_eq!(changes[1]["kind"], "insert", "{context}: {}", changes[1]);
-            assert_eq!(changes[1]["user_id"], WRITER, "{context}: {}", changes[1]);
+            assert_eq!(
+                changes[1]["user_id"],
+                alice().id,
+                "{context}: {}",
+                changes[1]
+            );
         }
     }
 }
@@ -351,7 +356,7 @@ fn an_enum_value_renamed_is_an_entry_on_every_table_with_a_column_of_it() {
 );"#],
     )]);
     let (_, answer) = s.own.one(
-        &User::new(WRITER),
+        &alice(),
         APP,
         &own_execute(
             "user",
@@ -442,7 +447,7 @@ fn a_structure_entry_is_in_every_rows_history_in_the_order_of_id() {
     let entry_id = entries[0]["id"].as_i64().unwrap();
     // A change after the entry, to row 2.
     let (_, answer) = s.own.one(
-        &User::new(WRITER),
+        &alice(),
         APP,
         &own_execute("user", "update things set size = 200 where id = 2"),
     );
@@ -713,7 +718,7 @@ fn a_table_rewritten_with_no_column_type_entry_to_say_why_is_an_entry() {
 );"#],
     )]);
     let (_, answer) = s.own.one(
-        &User::new(WRITER),
+        &alice(),
         APP,
         &own_execute("user", "insert into scratch (id, v) values (1, 's')"),
     );
@@ -1047,7 +1052,7 @@ fn an_enum_value_renamed_is_an_entry_on_a_table_with_a_domain_over_it() {
         ],
     )]);
     let (_, answer) = s.own.one(
-        &User::new(WRITER),
+        &alice(),
         APP,
         &own_execute(
             "user",
@@ -1159,7 +1164,7 @@ fn an_enum_value_renamed_is_an_entry_through_every_type_that_holds_the_enum() {
         "insert into t_none (id, v, w) values (1, 'sad', '{1}')",
     ];
     let calls: Vec<Value> = writes.iter().map(|w| own_execute("user", w)).collect();
-    let (_, answers) = s.own.run(&User::new(WRITER), APP, &calls);
+    let (_, answers) = s.own.run(&alice(), APP, &calls);
     for (sql, answer) in writes.iter().zip(&answers) {
         assert_ok(answer, &format!("the harness's own check: {sql}"));
     }

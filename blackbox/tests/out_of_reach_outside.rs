@@ -31,16 +31,16 @@
 use std::cell::Cell;
 use std::time::{Duration, Instant};
 
-use blackbox::User;
 use blackbox::changed_outside::{
     assert_capture_check_entry, capture_checks, capture_checks_eventually, capture_shape,
 };
 use blackbox::history::{history_after, last_history_id};
 use blackbox::out_of_reach::{
-    Answers, ON_DELETE, ON_INSERT, ON_UPDATE, WRITER, assert_answer, base_and, capture_triggers,
+    Answers, ON_DELETE, ON_INSERT, ON_UPDATE, assert_answer, base_and, capture_triggers,
     install_seeded, refused, start,
 };
 use blackbox::own_database::{Migration, Own, OwnDatabase, ident, own_execute};
+use blackbox::people::alice;
 use blackbox::scenario::lines;
 use blackbox::vm::Vm;
 use serde_json::Value;
@@ -272,7 +272,7 @@ impl Writes {
         let id = self.next.get() + 1;
         self.next.set(id);
         let (_, answer) = own.one(
-            &User::new(WRITER),
+            &alice(),
             application,
             &own_execute(
                 "user",

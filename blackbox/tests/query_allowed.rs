@@ -3,8 +3,7 @@
 //! different Applications with nothing set up per Application). CONTRACT.md,
 //! "Operations on a shared database" and "Who is allowed".
 
-use blackbox::User;
-use blackbox::people::rita;
+use blackbox::people::{ann, ben, cat, dan, eve, rita, wes};
 use blackbox::records::event;
 use blackbox::scenario::{
     Expected, READERS, RESOURCE, Scenario, assert_database_error, assert_entry, assert_refusal,
@@ -194,11 +193,11 @@ fn a_user_holds_the_highest_level_any_of_their_groups_is_granted() {
     s.grant(RESOURCE, "writers", "write");
     let args = json!({ "resource": RESOURCE, "sql": "select count(*)::int4 as n from incidents" });
     for user in [
-        User::new("ann").in_groups(&["auditors", READERS]),
-        User::new("ben").in_groups(&[READERS, "auditors"]),
-        User::new("cat").in_groups(&["auditors", "writers"]),
-        User::new("dan").in_groups(&["writers"]),
-        User::new("eve").in_groups(&["everyone", "finance", READERS]),
+        ann().in_groups(&["auditors", READERS]),
+        ben().in_groups(&[READERS, "auditors"]),
+        cat().in_groups(&["auditors", "writers"]),
+        dan().in_groups(&["writers"]),
+        eve().in_groups(&["everyone", "finance", READERS]),
     ] {
         let (_, answer) = s.query(&user, "board", &args);
         assert_rows(
@@ -246,7 +245,7 @@ fn an_application_that_does_not_declare_the_resource_cannot_reach_it_whatever_th
     for application in ["other", "elsewhere"] {
         for user in [
             rita().in_groups(&[READERS]),
-            User::new("wes").in_groups(&["writers", READERS]),
+            wes().in_groups(&["writers", READERS]),
         ] {
             let (response, answer) = s.query(
                 &user,

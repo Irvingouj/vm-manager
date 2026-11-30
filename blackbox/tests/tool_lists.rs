@@ -6,11 +6,11 @@
 //! contributes to, with name, description and address).
 
 use blackbox::http::keys_of;
-use blackbox::people::{administrator, wren};
+use blackbox::people::{administrator, alice, bob, carol, nobody, rita, wren};
 use blackbox::scenario::{Scenario, assert_none_holds, resource_body};
 use blackbox::shared_database::find_port;
 use blackbox::tool::{Machine, Run};
-use blackbox::{DOMAIN, User, Vm, VmOptions};
+use blackbox::{DOMAIN, Vm, VmOptions};
 use serde_json::{Value, json};
 
 /// The Groups of wren, the User most of these tests list as.
@@ -160,11 +160,7 @@ fn vm_resources_shows_nothing_of_a_resources_connection_or_structure() {
     s.register_writable("devops");
     s.grant("devops", "readers", "write");
     let mut runs: Vec<Run> = Vec::new();
-    for user in [
-        User::new("rita").in_groups(&["readers"]),
-        User::new("nobody"),
-        administrator(),
-    ] {
+    for user in [rita().in_groups(&["readers"]), nobody(), administrator()] {
         let machine = Machine::new();
         machine.sign_in(&s.vm, &user);
         for args in [vec!["resources", "--json"], vec!["resources"]] {
@@ -217,7 +213,7 @@ fn vm_resources_with_none_registered() {
 #[test]
 fn vm_applications_lists_those_the_user_contributes_to() {
     let vm = Vm::start(&VmOptions::new().stand_in_sign_in());
-    let alice = User::new("alice").in_groups(&["staff"]);
+    let alice = alice().in_groups(&["staff"]);
     let as_alice = vm.api_as(&alice);
     as_alice
         .create_application_with(
@@ -232,7 +228,7 @@ fn vm_applications_lists_those_the_user_contributes_to() {
     as_alice
         .send_bundle("zeta-board", "globalThis.default = {};")
         .expect_status(201);
-    vm.api_as(&User::new("bob"))
+    vm.api_as(&bob())
         .create_application_with(&json!({ "name": "bobs-app", "description": "Bob's own" }))
         .expect_status(201);
 
@@ -288,11 +284,11 @@ fn vm_applications_lists_those_the_user_contributes_to() {
 #[test]
 fn vm_applications_with_none() {
     let vm = Vm::start(&VmOptions::new().stand_in_sign_in());
-    vm.api_as(&User::new("bob"))
+    vm.api_as(&bob())
         .create_application("bobs-app")
         .expect_status(201);
     let machine = Machine::new();
-    machine.sign_in(&vm, &User::new("carol").in_groups(&["staff"]));
+    machine.sign_in(&vm, &carol().in_groups(&["staff"]));
     assert_eq!(
         machine.run(&["applications", "--json"]).ok_json(),
         json!({ "applications": [] })
@@ -358,7 +354,7 @@ fn without_json_no_control_character_of_the_installations_reaches_the_terminal()
     let Scenario { vm, db } = s;
     let vm = blackbox::storage::terminate(vm).start();
     let s = Scenario { vm, db };
-    let alice = User::new("alice");
+    let alice = alice();
     let app_description = format!("Board{escape}\nsecond line");
     s.vm.api_as(&alice)
         .create_application_with(&json!({ "name": "board", "description": app_description }))
@@ -414,7 +410,7 @@ fn bidirectional_marks_and_overrides_are_escaped_too() {
     body["owner"] = json!(owner);
     body["contact"] = json!(contact);
     s.register_body("billing", &body);
-    let alice = User::new("alice");
+    let alice = alice();
     let app_description = format!("Board \u{202d}{all}");
     s.vm.api_as(&alice)
         .create_application_with(&json!({ "name": "board", "description": app_description }))

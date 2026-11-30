@@ -7,8 +7,9 @@ use std::net::TcpListener;
 use std::time::Duration;
 
 use blackbox::expect::{assert_refused, assert_user, assert_whoami};
+use blackbox::people::{alice, bob, carol};
 use blackbox::records::{application_of, event, user_of};
-use blackbox::{FIXTURE_VERSION, User, Vm};
+use blackbox::{FIXTURE_VERSION, Vm};
 
 fn vm() -> Vm {
     Vm::with_stand_in(&[("honest", "honest.js"), ("second", "honest.js")])
@@ -17,8 +18,8 @@ fn vm() -> Vm {
 #[test]
 fn user_a_gets_an_answer_naming_a_and_user_b_one_naming_b() {
     let vm = vm();
-    let alice = User::new("alice").in_groups(&["staff"]);
-    let bob = User::new("bob").in_groups(&["finance", "staff"]);
+    let alice = alice().in_groups(&["staff"]);
+    let bob = bob().in_groups(&["finance", "staff"]);
     let for_alice = vm.get_as(&alice, "honest", "/hello");
     for_alice.expect_status(200);
     assert_eq!(for_alice.text(), "Hello, alice! Your Groups: staff.");
@@ -36,9 +37,9 @@ fn user_a_gets_an_answer_naming_a_and_user_b_one_naming_b() {
 fn whoami_through_the_raw_host_interface_agrees_with_ctx_user() {
     let vm = vm();
     for user in [
-        User::new("alice").in_groups(&["staff"]),
-        User::new("bob").in_groups(&["finance", "staff"]),
-        User::new("carol"),
+        alice().in_groups(&["staff"]),
+        bob().in_groups(&["finance", "staff"]),
+        carol(),
     ] {
         let answer = vm.get_as(&user, "honest", "/");
         answer.expect_status(200);
@@ -58,7 +59,7 @@ fn whoami_through_the_raw_host_interface_agrees_with_ctx_user() {
 #[test]
 fn whoami_names_the_application_the_request_went_to() {
     let vm = vm();
-    let alice = User::new("alice");
+    let alice = alice();
     let answer = vm.get_as(&alice, "second", "/");
     answer.expect_status(200);
     assert_whoami(
@@ -74,7 +75,7 @@ fn whoami_names_the_application_the_request_went_to() {
 #[test]
 fn ctx_and_the_user_it_returns_are_frozen() {
     let vm = vm();
-    let answer = vm.get_as(&User::new("alice"), "honest", "/");
+    let answer = vm.get_as(&alice(), "honest", "/");
     answer.expect_status(200);
     let body = answer.json();
     assert_eq!(body["ctxFrozen"], true, "expected ctx to be frozen: {body}");
@@ -90,7 +91,7 @@ fn the_application_is_handed_the_method_url_headers_and_body() {
     let answer = vm
         .request("honest", "/some/path?x=1&y=two")
         .method("POST")
-        .as_user(&User::new("alice"))
+        .as_user(&alice())
         .header("content-type", "text/plain")
         .header("x-custom", "custom value")
         .body("the request body")
@@ -112,11 +113,7 @@ fn the_application_is_handed_the_method_url_headers_and_body() {
 #[test]
 fn the_request_record_names_the_request_application_version_user_method_path_and_status() {
     let vm = vm();
-    let answer = vm.get_as(
-        &User::new("alice").in_groups(&["staff"]),
-        "honest",
-        "/hello",
-    );
+    let answer = vm.get_as(&alice().in_groups(&["staff"]), "honest", "/hello");
     answer.expect_status(200);
     let records = vm.records_of(&answer);
     let record = &records.request;
@@ -144,7 +141,7 @@ fn the_request_record_names_the_request_application_version_user_method_path_and
 #[test]
 fn the_request_record_is_the_last_record_of_its_request() {
     let vm = vm();
-    let answer = vm.get_as(&User::new("alice"), "honest", "/");
+    let answer = vm.get_as(&alice(), "honest", "/");
     answer.expect_status(200);
     let records = vm.records_of(&answer);
     assert!(
@@ -164,7 +161,7 @@ fn the_request_record_is_the_last_record_of_its_request() {
 #[test]
 fn an_allowed_whoami_leaves_a_host_call_record() {
     let vm = vm();
-    let answer = vm.get_as(&User::new("alice"), "honest", "/");
+    let answer = vm.get_as(&alice(), "honest", "/");
     answer.expect_status(200);
     let records = vm.records_of(&answer);
     let calls = records.host_calls();
@@ -187,7 +184,7 @@ fn an_allowed_whoami_leaves_a_host_call_record() {
 #[test]
 fn an_operation_the_host_does_not_know_is_refused_with_unknown_operation() {
     let vm = vm();
-    let answer = vm.get_as(&User::new("alice"), "honest", "/unknown-operation");
+    let answer = vm.get_as(&alice(), "honest", "/unknown-operation");
     answer.expect_status(200);
     let body = answer.json();
     let resolved = &body["answer"]["resolved"];
@@ -223,11 +220,7 @@ fn an_outbound_fetch_from_application_code_rejects_and_connects_nowhere() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let target = format!("http://{}/", listener.local_addr().unwrap());
-    let answer = vm.get_as(
-        &User::new("alice"),
-        "honest",
-        &format!("/fetch?to={target}"),
-    );
+    let answer = vm.get_as(&alice(), "honest", &format!("/fetch?to={target}"));
     answer.expect_status(200);
     let body = answer.json();
     assert!(

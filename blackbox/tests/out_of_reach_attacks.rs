@@ -21,13 +21,13 @@
 //! contract's earlier section ("Identity and Change history in the own
 //! database: What this does not close").
 
-use blackbox::User;
 use blackbox::history::{APP, history_after, last_history_id, vm_functions};
 use blackbox::out_of_reach::{
-    ANY_CODE, Answers, Case, ON_TRUNCATE, WRITER, base_and, capture_trigger, case, failed, fill,
+    ANY_CODE, Answers, Case, ON_TRUNCATE, base_and, capture_trigger, case, failed, fill,
     install_seeded, run_cases, run_lenient_cases, start,
 };
 use blackbox::own_database::{Migration, ident};
+use blackbox::people::alice;
 use blackbox::scenario::lines;
 use serde_json::json;
 
@@ -935,7 +935,7 @@ fn shadows_of_what_the_capture_calls_do_not_change_what_is_recorded() {
     );
     // And an operation afterwards is recorded truly as well.
     let (_, answers) = own.run(
-        &User::new(WRITER),
+        &alice(),
         APP,
         &[blackbox::own_database::own_execute(
             "user",
@@ -946,5 +946,5 @@ fn shadows_of_what_the_capture_calls_do_not_change_what_is_recorded() {
     let rows = history_after(&db, row["id"].as_i64().unwrap());
     assert_eq!(rows.len(), 1, "{}", lines(&rows));
     assert_eq!(rows[0]["new"]["title"], "after the shadows");
-    assert_eq!(rows[0]["user_id"], WRITER);
+    assert_eq!(rows[0]["user_id"], alice().id);
 }

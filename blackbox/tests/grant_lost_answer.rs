@@ -29,7 +29,7 @@ use blackbox::lost_answer::behind_a_proxy;
 use blackbox::lost_answer::lose_dropped;
 use blackbox::lost_answer::{HeldPostgres, LOST_WRITE_TIMEOUT, SETTLE, host_call_refused, quickly};
 use blackbox::lost_answer::{assert_lost, insert_note};
-use blackbox::people::{administrator, other_administrator};
+use blackbox::people::{administrator, kept, meanwhile_new, member_api, other_administrator};
 use blackbox::postgres::Platform;
 use blackbox::resources::{
     admin_resource, body, connection, encode_segment, grants_of_group, member_names, reader_direct,
@@ -153,7 +153,7 @@ fn lost_set(vm: &Vm, by: &User, group: &str, access: &str) -> Request {
 /// `GET` of what shows the Grants: each `503` `unavailable`, at once.
 fn assert_not_shown_meanwhile(vm: &Vm, group: &str, what: &str) {
     let admin = vm.api_as(&administrator());
-    let member = vm.api_as(&User::new("member-api").in_groups(&[group]));
+    let member = vm.api_as(&member_api().in_groups(&[group]));
     for (api, path) in [
         (&admin, format!("/v1/resources/{RESOURCE}/grants")),
         (&admin, "/v1/admin/resources".to_owned()),
@@ -314,7 +314,7 @@ fn a_revoke_held_and_landing(label: &str, grants: &[(&str, &str)]) {
     // The other Group's Grant is untouched.
     let kept = call(
         vm,
-        &User::new("kept").in_groups(&[OTHERS]),
+        &kept().in_groups(&[OTHERS]),
         &op("query", &who()),
         "another Group's Grant",
     );
@@ -421,7 +421,7 @@ fn a_setting_that_lands_after_its_503_leaves_one_unsettled_record_and_the_asker_
     );
     thread::sleep(Duration::from_millis(1500));
     assert_not_shown_meanwhile(vm, new_group, "while the setting's commit is held");
-    let user = User::new("meanwhile-new").in_groups(&[new_group]);
+    let user = meanwhile_new().in_groups(&[new_group]);
     let write = marker("meanwhile");
     let request = call_request(vm, &user, &op("execute", &insert_note(RESOURCE, &write)));
     let (decided, answer) = thread::scope(|scope| {

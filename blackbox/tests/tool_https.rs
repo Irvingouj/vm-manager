@@ -19,7 +19,7 @@ use std::time::Duration;
 use blackbox::connection::{Connection, hide, setup_credential};
 use blackbox::deploy::{BUILDERS, Deployed, commit_all, deploy_with_env, init_repository};
 use blackbox::oidc::Person;
-use blackbox::people::dana;
+use blackbox::people::{bob, dana, installer};
 use blackbox::project::new_project_in_repository;
 use blackbox::scenario::ADMINISTRATORS;
 use blackbox::sessions::{ADA, Installation, ada, oidc_options};
@@ -141,7 +141,7 @@ fn whoami_and_applications_reach_the_installation_over_https_from_the_credential
     let vm = Vm::with_stand_in(&[("board", "honest.js")]);
     let behind = Behind::before(vm.address());
     let machine = Machine::new();
-    sign_in(&machine, &behind, &User::new(INSTALLER));
+    sign_in(&machine, &behind, &installer());
     let me = through_the_front(&machine, &behind, &["whoami", "--json"]);
     assert_eq!(me["user"], INSTALLER, "{me}");
     assert_eq!(me["domain"], DOMAIN, "{me}");
@@ -240,7 +240,7 @@ fn logs_follow_over_https_receives_an_entry_made_after_it_started() {
     let vm = Vm::with_stand_in(&[("board", "honest.js")]);
     let behind = Behind::before(vm.address());
     let machine = Machine::new();
-    sign_in(&machine, &behind, &User::new(INSTALLER));
+    sign_in(&machine, &behind, &installer());
     let before = behind.front.settled().len();
     let completed_before = behind.front.completed();
     let (ca_name, ca_value) = behind.ca_env();
@@ -255,7 +255,7 @@ fn logs_follow_over_https_receives_an_entry_made_after_it_started() {
         behind.front.completed() > completed_before
     });
     thread::sleep(Duration::from_millis(1500));
-    let response = vm.get_as(&User::new("bob"), "board", "/after-it-started");
+    let response = vm.get_as(&bob(), "board", "/after-it-started");
     response.expect_status(200);
     let request = response.request_id();
     let out = wait_for_line(&mut running, &request);

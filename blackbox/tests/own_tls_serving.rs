@@ -16,8 +16,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use blackbox::own_tls::{Ended, HANDSHAKE_LIMIT, Hello, Serving, Versions, plain_exchange, shake};
+use blackbox::people::ada;
 use blackbox::tls::api_name;
-use blackbox::{DOMAIN, User, Vm, fixture_bundle, wait};
+use blackbox::{DOMAIN, Vm, fixture_bundle, wait};
 use rustls::ProtocolVersion;
 use serde_json::json;
 
@@ -163,7 +164,7 @@ fn the_same_certificate_is_presented_whatever_server_name_is_asked() {
 fn an_application_and_the_api_are_found_by_host_over_the_programs_own_tls() {
     let serving = Serving::start();
     serving.vm.install("board", &fixture_bundle("honest.js"));
-    let answer = serving.vm.get_as(&User::new("ada"), "board", "/over-tls");
+    let answer = serving.vm.get_as(&ada(), "board", "/over-tls");
     answer.expect_status(200);
     assert_eq!(
         answer.json()["user"]["id"],
@@ -180,7 +181,7 @@ fn an_application_and_the_api_are_found_by_host_over_the_programs_own_tls() {
     // certificate: found by `Host`, as ever.
     serving
         .vm
-        .get_as(&User::new("ada"), "nothing-here", "/")
+        .get_as(&ada(), "nothing-here", "/")
         .expect_status(404);
 }
 

@@ -8,11 +8,11 @@
 //! refused".
 
 use blackbox::oidc::{Person, Provider};
-use blackbox::people::wanda;
+use blackbox::people::{ada, wanda};
 use blackbox::scenario::{ADMINISTRATORS, Scenario, WRITERS, execute_sql};
 use blackbox::sessions::{ADA, Installation, oidc_options};
 use blackbox::tool::bearer;
-use blackbox::{DOMAIN, Request, Response, User, Vm};
+use blackbox::{DOMAIN, Request, Response, Vm};
 use serde_json::{Value, json};
 
 /// One case of the rule: the method, the headers about where it comes
@@ -327,7 +327,7 @@ fn under_oidc_a_request_from_another_origin_is_refused_and_one_from_the_applicat
 #[test]
 fn under_the_stand_in_a_request_from_another_origin_is_refused_too() {
     let vm = Vm::with_stand_in(&[("honest", "honest.js"), ("ledger", "honest.js")]);
-    let ada = User::new("ada").in_groups(&["finance"]);
+    let ada = ada().in_groups(&["finance"]);
     // Without --public-scheme and --public-port an Application's address is
     // https://<application>.<domain>.
     let origins = Origins {

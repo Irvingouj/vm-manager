@@ -18,12 +18,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use blackbox::User;
 use blackbox::api::assert_api_error;
 use blackbox::local::{
     STANDIN_FIRST_LINE, standin_body, standin_file, standin_statements, statements_in_text,
 };
-use blackbox::people::rita;
+use blackbox::people::{nora, rita, vera};
 use blackbox::project::{Tree, squashed};
 use blackbox::scenario::{CONTACT, READERS};
 use blackbox::shared_database::token;
@@ -183,7 +182,7 @@ fn the_structure_answer_has_the_standin_statements_and_the_resources_contact() {
     );
     // A Builder whose Grant is `structure` gets them too.
     stock.scenario.grant(STOCK, "viewers", "structure");
-    let viewer = User::new("vera").in_groups(&["viewers"]);
+    let viewer = vera().in_groups(&["viewers"]);
     let as_viewer = stock.pull_ok(&viewer, STOCK);
     assert_eq!(
         as_viewer["standin_sql"], answer["standin_sql"],
@@ -606,7 +605,7 @@ fn a_standin_sql_that_is_a_link_is_not_written_through() {
 #[test]
 fn a_refused_pull_writes_no_standin_and_leaves_an_earlier_one_as_it_was() {
     let stock = Stock::ready();
-    let nora = User::new("nora").in_groups(&["elsewhere"]);
+    let nora = nora().in_groups(&["elsewhere"]);
     let rita_machine = Machine::new();
     rita_machine.sign_in(&stock.scenario.vm, &rita().in_groups(&[READERS]));
     let nora_machine = Machine::new();

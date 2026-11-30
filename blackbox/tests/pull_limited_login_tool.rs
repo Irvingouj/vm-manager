@@ -11,18 +11,18 @@
 use std::fs;
 use std::path::Path;
 
+use blackbox::assert_api_error;
 use blackbox::deploy::{
     BUILDERS, Deployed, READS_INCIDENTS_TS, commit_all, deploy, fingerprint_in, init_repository,
     signed_in,
 };
-use blackbox::people::{dana, rita};
+use blackbox::people::{dana, nora, rita};
 use blackbox::project::{Report, checked_project, manifest_ts};
 use blackbox::resources::{login_with_privileges, payroll_shape};
 use blackbox::scenario::{CONTACT, READERS, Scenario};
 use blackbox::sdk::TempProject;
 use blackbox::structure::pull;
 use blackbox::tool::Machine;
-use blackbox::{User, assert_api_error};
 use serde_json::{Value, json};
 
 const DEVOPS: &str = "devops";
@@ -145,7 +145,7 @@ fn with_nothing_hidden_the_words_have_no_such_line_and_json_says_0() {
 #[test]
 fn a_refused_pull_says_nothing_of_hidden() {
     let (s, _read) = world(&[]);
-    let nora = User::new("nora").in_groups(&["elsewhere"]);
+    let nora = nora().in_groups(&["elsewhere"]);
     let machine = Machine::new();
     machine.sign_in(&s.vm, &nora);
     let dir = project_of(&machine, "board");

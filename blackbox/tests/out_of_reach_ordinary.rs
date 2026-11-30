@@ -16,10 +16,10 @@
 //! Version is `201`, and afterwards a change of every table through the
 //! Application leaves its history row.
 
-use blackbox::User;
 use blackbox::history::{APP, history_after, last_history_id};
-use blackbox::out_of_reach::{WRITER, assert_three_roles, start};
+use blackbox::out_of_reach::{assert_three_roles, start};
 use blackbox::own_database::{Migration, Own, assert_ok, own_execute, own_query};
+use blackbox::people::alice;
 use blackbox::scenario::lines;
 use serde_json::Value;
 
@@ -108,10 +108,10 @@ $$;"#,
     )
 }
 
-/// Runs these writes through the Application as [`WRITER`]; each must run.
+/// Runs these writes through the Application as [`alice`]; each must run.
 fn writes(own: &Own, sqls: &[&str]) {
     let calls: Vec<Value> = sqls.iter().map(|s| own_execute("user", s)).collect();
-    let (_, answers) = own.run(&User::new(WRITER), APP, &calls);
+    let (_, answers) = own.run(&alice(), APP, &calls);
     for (answer, sql) in answers.iter().zip(sqls) {
         assert_ok(answer, sql);
     }
@@ -165,7 +165,7 @@ fn ordinary_drizzle_kit_migrations_still_apply_and_every_table_they_make_is_capt
             r["schema_name"] == schema
                 && tables.iter().any(|t| r["table_name"] == *t)
                 && r["kind"] == kind
-                && r["user_id"] == WRITER
+                && r["user_id"] == alice().id
         })
     };
     let expected: [(&str, &[&str], &str); 9] = [
@@ -202,7 +202,7 @@ fn ordinary_drizzle_kit_migrations_still_apply_and_every_table_they_make_is_capt
         "expected the Application's own trigger's change recorded in the row, got {updated}"
     );
     let (_, answer) = own.one(
-        &User::new(WRITER),
+        &alice(),
         APP,
         &own_query("user", "select count(*)::int4 as n from published_posts"),
     );

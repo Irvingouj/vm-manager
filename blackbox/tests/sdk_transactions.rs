@@ -31,7 +31,7 @@ use std::time::Duration;
 
 use blackbox::history::history_where;
 use blackbox::own_database::literal;
-use blackbox::people::ann;
+use blackbox::people::{ann, olga};
 use blackbox::records::event;
 use blackbox::scenario::{READERS, RESOURCE, WRITERS, lines};
 use blackbox::sdk::{LEDGER, OPS, Sdk, has_constants};
@@ -422,7 +422,7 @@ fn the_isolation_level_and_the_access_mode_reach_postgres() {
 fn read_only_on_a_handle_declared_at_write_needs_only_read() {
     let sdk = ledger();
     sdk.scenario.grant(OPS, "ops-readers", "read");
-    let olga = blackbox::User::new("olga").in_groups(&["ops-readers"]);
+    let olga = olga().in_groups(&["ops-readers"]);
     let (response, body) = sdk.get_ok(&olga, "/settings?target=ops&mode=read%20only");
     assert_eq!(
         body["rows"][0]["login"],

@@ -17,50 +17,12 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
-use blackbox::admin::{self, LIST, OPERATION_LOG, platform_sql};
-use blackbox::people::administrator;
+use blackbox::admin::{self, LIST, OPERATION_LOG};
+use blackbox::admin_pages::{let_go, lock_everything, waiting_on_locks};
+use blackbox::people::{administrator, alice, bob};
 use blackbox::sharing::TRACED;
-use blackbox::sql::Sql;
 use blackbox::wait;
-use blackbox::{Response, User, Vm, assert_api_error, fixture_bundle};
-
-/// Locks every table of the platform database in a transaction of this
-/// connection, which stays open until [`let_go`].
-fn lock_everything(vm: &Vm) -> Sql {
-    let sql = platform_sql(vm);
-    let tables: Vec<String> = sql
-        .batch(
-            "SELECT quote_ident(schemaname) || '.' || quote_ident(tablename) FROM pg_tables \
-             WHERE schemaname NOT IN ('pg_catalog', 'information_schema') ORDER BY 1",
-        )
-        .into_iter()
-        .filter_map(|row| row.into_iter().next().flatten())
-        .collect();
-    assert!(
-        !tables.is_empty(),
-        "the harness's own check: the platform database has tables"
-    );
-    sql.batch(&format!(
-        "BEGIN; SET LOCAL lock_timeout = '10s'; LOCK TABLE {} IN ACCESS EXCLUSIVE MODE",
-        tables.join(", ")
-    ));
-    sql
-}
-
-fn let_go(sql: &Sql) {
-    sql.batch("ROLLBACK");
-}
-
-/// How many sessions of the platform database wait on a lock.
-fn waiting_on_locks(vm: &Vm) -> usize {
-    platform_sql(vm)
-        .value(&format!(
-            "SELECT count(*) FROM pg_stat_activity WHERE datname = '{}' AND wait_event_type = 'Lock'",
-            vm.platform().name()
-        ))
-        .and_then(|n| n.parse().ok())
-        .unwrap_or(0)
-}
+use blackbox::{Response, Vm, assert_api_error, fixture_bundle};
 
 fn read(vm: &Vm, target: &str) -> Response {
     vm.api_as(&administrator())
@@ -72,7 +34,7 @@ fn read(vm: &Vm, target: &str) -> Response {
 #[test]
 fn a_third_reading_at_once_is_answered_503_at_once_and_applications_are_served_meanwhile() {
     let vm = admin::start();
-    vm.api_as(&User::new("alice"))
+    vm.api_as(&alice())
         .create_with_bundle("board", &fixture_bundle(TRACED));
     // Warm: the program has read what it needs.
     read(&vm, LIST).expect_status(200);
@@ -95,7 +57,7 @@ fn a_third_reading_at_once_is_answered_503_at_once_and_applications_are_served_m
         let took = began.elapsed();
         let served = vm
             .request("board", "/hello")
-            .as_user(&User::new("bob"))
+            .as_user(&bob())
             .header("accept", "application/json")
             .timeout(Duration::from_secs(5))
             .send();

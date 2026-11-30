@@ -41,12 +41,12 @@ use blackbox::lost_answer::{
     HeldPostgres, LOST_WRITE_TIMEOUT, assert_503_retry, host_call_of, host_call_refused, quickly,
 };
 use blackbox::lost_answer::{assert_lost, insert_note};
-use blackbox::people::{administrator, visitor};
+use blackbox::people::{administrator, installer, visitor};
 use blackbox::scenario::{
     CONTACT, Scenario, assert_executed, assert_refusal, assert_rows, op, resource_body, sql_on,
 };
 use blackbox::shared_database::{SharedDatabase, token};
-use blackbox::{INSTALLER, Request, Response, User, Vm, VmOptions, assert_api_error, wait};
+use blackbox::{Request, Response, User, Vm, VmOptions, assert_api_error, wait};
 use serde_json::{Value, json};
 
 /// The Group every User of these tests is in.
@@ -566,7 +566,7 @@ fn version_marker(application: &str, number: u64) -> String {
 /// sends `versions` Versions of `fixtures/which-version.js`, each marked
 /// with [`version_marker`].
 fn create_with_versions(vm: &Vm, application: &str, versions: u64) {
-    let api = vm.api_as(&User::new(INSTALLER));
+    let api = vm.api_as(&installer());
     api.create_application(application).expect_status(201);
     api.share_with_everyone(application);
     for number in 1..=versions {
@@ -602,9 +602,7 @@ fn served_marker(response: &Response) -> Option<String> {
 
 /// `serving_version` of `application` as its Contributor reads it.
 fn serving_version(vm: &Vm, application: &str) -> u64 {
-    let answer = vm
-        .api_as(&User::new(INSTALLER))
-        .get_application(application);
+    let answer = vm.api_as(&installer()).get_application(application);
     if answer.status != 200 {
         vm.fail(&format!(
             "expected `200` reading {application:?}, got\n{}",
@@ -689,7 +687,7 @@ fn a_go_back_or_a_version_whose_answer_is_lost_never_leaves_another_version_serv
     }
 
     postgres.hold();
-    let installer = User::new(INSTALLER);
+    let installer = installer();
     let go_back = lost_write(
         &vm,
         &installer,
@@ -928,7 +926,7 @@ fn a_program_started_while_writes_are_on_their_way_never_decides_by_what_it_read
     );
     let go_back = lost_write(
         &vm,
-        &User::new(INSTALLER),
+        &installer(),
         "/v1/applications/site/go-back",
         &json!({ "from": 2, "to": 1 }),
     );

@@ -10,13 +10,12 @@
 
 use std::time::{Duration, Instant};
 
-use blackbox::User;
 use blackbox::admin_pages::{
     api_grants, assert_changed_resource, assert_error_page, assert_no_sections, confirm_revoke,
     grants_shown, resource_target, revoke_page_target, revoke_target,
 };
 use blackbox::dashboard::{Dashboard, MAX_FORM_BODY, form_body, stand_in_options};
-use blackbox::people::administrator;
+use blackbox::people::{administrator, carl};
 use blackbox::resources::{member_names, records_waited};
 use blackbox::scenario::{RESOURCE, Scenario, op, sql_on};
 use serde_json::json;
@@ -393,7 +392,7 @@ fn a_users_operation_through_an_application_is_no_grant_right_after_with_no_rene
     s.register(RESOURCE);
     s.grant(RESOURCE, "crew", "read");
     s.install("board", "operations.js", &[(RESOURCE, "read")]);
-    let carl = User::new("carl").in_groups(&["crew"]);
+    let carl = carl().in_groups(&["crew"]);
     let call = op("query", &sql_on(RESOURCE, "select 1 as one"));
     let (_, before) = s.one(&carl, "board", &call);
     assert!(

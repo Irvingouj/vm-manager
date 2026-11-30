@@ -11,8 +11,7 @@
 //! is unchanged whatever the levels: the read login, in a read-only
 //! transaction, also for a User with `write`.
 
-use blackbox::User;
-use blackbox::people::{rita, wanda};
+use blackbox::people::{bea, nobody, nogroups, raised, rita, ruth, sam, wanda, wes, wil, wyn};
 use blackbox::scenario::{
     CONTACT, Expected, READERS, RESOURCE, Scenario, WRITERS, assert_entry, assert_error_kind,
     assert_executed, assert_refusal, assert_rows, lines, op, sql_on,
@@ -96,15 +95,12 @@ fn a_user_whose_grant_is_read_is_refused_a_write_even_when_the_application_decla
     let cases = [
         (rita().in_groups(&[READERS]), json!("read")),
         (
-            User::new("ruth").in_groups(&["finance", READERS, "auditors"]),
+            ruth().in_groups(&["finance", READERS, "auditors"]),
             json!("read"),
         ),
-        (
-            User::new("sam").in_groups(&["auditors"]),
-            json!("structure"),
-        ),
-        (User::new("nobody").in_groups(&["finance"]), json!(null)),
-        (User::new("nogroups"), json!(null)),
+        (sam().in_groups(&["auditors"]), json!("structure")),
+        (nobody().in_groups(&["finance"]), json!(null)),
+        (nogroups(), json!(null)),
     ];
     for (user, held) in cases {
         let (response, answer) = s.execute(&user, "board", &args);
@@ -150,9 +146,9 @@ fn a_user_holding_write_through_one_of_several_groups_may_write() {
     let s = Scenario::writable();
     s.grant(RESOURCE, "auditors", "structure");
     for (i, user) in [
-        User::new("wes").in_groups(&["finance", READERS, WRITERS, "everyone"]),
-        User::new("wyn").in_groups(&["auditors", WRITERS]),
-        User::new("wil").in_groups(&[WRITERS, READERS]),
+        wes().in_groups(&["finance", READERS, WRITERS, "everyone"]),
+        wyn().in_groups(&["auditors", WRITERS]),
+        wil().in_groups(&[WRITERS, READERS]),
     ]
     .into_iter()
     .enumerate()
@@ -182,7 +178,7 @@ fn a_user_holding_write_through_one_of_several_groups_may_write() {
 #[test]
 fn a_grant_raised_to_write_applies_from_the_next_request() {
     let s = Scenario::writable();
-    let user = User::new("raised").in_groups(&["ops"]);
+    let user = raised().in_groups(&["ops"]);
     s.grant(RESOURCE, "ops", "read");
     let (_, answer) = s.execute(
         &user,
@@ -266,7 +262,7 @@ fn a_resource_without_a_write_login_answers_read_only_resource_and_sends_nothing
 #[test]
 fn query_runs_as_the_read_login_in_a_read_only_transaction_whatever_the_levels() {
     let s = Scenario::writable();
-    let both = User::new("bea").in_groups(&[READERS, WRITERS]);
+    let both = bea().in_groups(&[READERS, WRITERS]);
     for (user, application) in [
         (rita().in_groups(&[READERS]), "viewer"),
         (rita().in_groups(&[READERS]), "board"),

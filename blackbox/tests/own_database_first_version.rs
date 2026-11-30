@@ -12,13 +12,12 @@
 //! carries `vm.actor`. A User who holds no Grant on anything can use it.
 //! The Version's record lists its migrations.
 
-use blackbox::User;
 use blackbox::body::sha256_hex;
 use blackbox::own_database::{
     ACTORS, FIXTURE, Own, comment_of, first_tables, own_databases_of, own_execute, own_query,
     standard, version_body_with_raw_migrations,
 };
-use blackbox::people::{administrator, ann};
+use blackbox::people::{administrator, ann, nobody};
 use blackbox::scenario::{Expected, assert_entry, assert_executed, assert_rows, lines};
 use blackbox::vm::fixture_bundle;
 use serde_json::{Value, json};
@@ -273,7 +272,7 @@ fn a_user_who_holds_no_grant_at_all_can_use_the_own_database() {
     // in no Group.
     let own = Own::start();
     let db = own.install("board", &standard());
-    let nobody = User::new("nobody");
+    let nobody = nobody();
     let (response, answers) = own.run(
         &nobody,
         "board",

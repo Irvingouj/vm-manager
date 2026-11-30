@@ -30,11 +30,12 @@ use serde_json::{Value, json};
 use crate::api::SOME_GIT_COMMIT;
 use crate::http::{Response, User};
 use crate::own_database::{Migration, OwnDatabase, ident, migrations_json};
+use crate::people::installer;
 use crate::postgres::shared;
 use crate::program::{Finished, manifest_dir, run_to_exit};
 use crate::scenario::{READERS, Scenario, WRITERS, assert_entry, lines};
 use crate::sql::Sql;
-use crate::vm::{INSTALLER, Vm, VmOptions};
+use crate::vm::{Vm, VmOptions};
 
 /// How long one run of the tooling (or of `node`) may take. Bundling the
 /// first time may be slow on a cold disk.
@@ -262,13 +263,13 @@ pub fn version_body_of(built: &Built) -> Value {
 }
 
 /// Creates the Application of `built` (with the Manifest's name and
-/// description) as [`INSTALLER`], shares it with everyone, and sends its
+/// description) as [`installer`], shares it with everyone, and sends its
 /// Version, failing the test
 /// with the program's log unless both are `201`. Then gives its own
 /// database the TimeZone [`OWN_TIME_ZONE`] and the DateStyle `ISO, MDY`,
 /// before any request can open a connection to it, and returns it.
 pub fn install(vm: &Vm, built: &Built) -> OwnDatabase {
-    let api = vm.api_as(&User::new(INSTALLER));
+    let api = vm.api_as(&installer());
     let created = api.create_application_with(&json!({
         "name": built.name,
         "description": built.manifest["description"],

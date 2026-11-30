@@ -32,12 +32,12 @@ use crate::http::{REQUEST_TIMEOUT, Response, User};
 use crate::own_database::{
     FIXTURE, Migration, OwnDatabase, own_query, version_body_with_migrations,
 };
-use crate::people::{administrator, rita};
+use crate::people::{administrator, installer, rita};
 use crate::postgres::Platform;
 use crate::scenario::{ADMINISTRATORS, READERS, op, resource_body, sql_on};
 use crate::shared_database::{Login, SharedDatabase, token};
 use crate::sql::Sql;
-use crate::vm::{INSTALLER, Vm, VmOptions, fixture_bundle};
+use crate::vm::{Vm, VmOptions, fixture_bundle};
 
 /// The Resource most of these tests register.
 pub const DEVOPS: &str = "devops";
@@ -152,7 +152,7 @@ impl Sealed {
     /// `fixtures/operations.js` as its first Version, declaring these
     /// Resources as (name, access level) and carrying these migrations.
     pub fn install(&self, name: &str, declared: &[(&str, &str)], migrations: &[Migration]) {
-        let api = self.vm.api_as(&User::new(INSTALLER));
+        let api = self.vm.api_as(&installer());
         let created = api.create_application(name);
         if created.status != 201 {
             self.vm.fail(&format!(

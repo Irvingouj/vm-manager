@@ -374,7 +374,7 @@ fn a_credential_of_one_user_never_answers_as_the_stand_in_beside_it() {
     for beside in [
         bob().in_groups(&["bob-team"]),
         administrator(),
-        User::new("alice").in_groups(&[ADMINISTRATORS]),
+        alice().in_groups(&[ADMINISTRATORS]),
     ] {
         let me = bearer(&s.vm, "/v1/me", &credential).as_user(&beside).send();
         me.expect_status(200);

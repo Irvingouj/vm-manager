@@ -19,6 +19,7 @@
 use std::time::{Duration, Instant};
 
 use blackbox::User;
+use blackbox::people::{rita, wanda};
 use blackbox::scenario::{
     Expected, READERS, RESOURCE, Scenario, WRITERS, assert_entry, assert_executed, assert_limit,
     lines, op, sql_on,
@@ -152,7 +153,7 @@ fn three_at_once(
 #[test]
 fn the_limits_end_a_read_whatever_settings_its_sql_changed() {
     let s = Scenario::writable();
-    let rita = User::new("rita").in_groups(&[READERS]);
+    let rita = rita().in_groups(&[READERS]);
     lift_everywhere(&s, &rita, "viewer", "query");
     let results = three_at_once(
         &s,
@@ -221,7 +222,7 @@ fn the_limits_end_a_read_whatever_settings_its_sql_changed() {
 #[test]
 fn the_limits_end_a_write_whatever_settings_its_sql_changed_and_it_is_rolled_back() {
     let s = Scenario::writable();
-    let wanda = User::new("wanda").in_groups(&[WRITERS]);
+    let wanda = wanda().in_groups(&[WRITERS]);
     lift_everywhere(&s, &wanda, "board", "execute");
     let before = s.db.fingerprint();
     let results = three_at_once(

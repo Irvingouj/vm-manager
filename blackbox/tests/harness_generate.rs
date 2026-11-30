@@ -6,7 +6,6 @@
 
 use std::fs;
 
-use blackbox::User;
 use blackbox::generate::{
     DEFAULT_SAYING_DROP_SCHEMA_TS, DEFAULT_SAYING_DROP_SQL, NOT_WIDER, NOTES_AND_ARCHIVE_SCHEMA_TS,
     NOTES_AND_LABELS_SCHEMA_TS, NOTES_BODY_AND_TEXT_SCHEMA_TS, SEVERAL_AFTER_SCHEMA_TS,
@@ -14,6 +13,7 @@ use blackbox::generate::{
     drizzle_kit, journal_migrations, journal_tags, project_with, statements_of,
 };
 use blackbox::own_database::{Own, own_execute};
+use blackbox::people::ann;
 use blackbox::project::{
     NOTES_AND_TAGS_SCHEMA_TS, NOTES_RENAMED_SCHEMA_TS, NOTES_SCHEMA_TS, sql_files,
 };
@@ -172,7 +172,7 @@ fn the_journal_is_read_in_its_order_with_each_files_text() {
 #[test]
 fn the_add_copy_drop_path_made_by_hand_is_applied_by_the_platform_over_rows() {
     let own = Own::start();
-    let ann = User::new("ann").in_groups(&["staff"]);
+    let ann = ann().in_groups(&["staff"]);
     let project = project_with("harness-path", NOTES_SCHEMA_TS);
     let db = own.install("path-by-hand", &journal_migrations(&project.dir));
     let (_, answers) = own.run(

@@ -6,7 +6,8 @@
 //! checks before it asks; the exit code of each refusal; `vibe admin --help`.
 
 use blackbox::admin::request_records;
-use blackbox::people::administrator;
+use blackbox::outbound_surface::signed_in;
+use blackbox::people::{administrator, alice};
 use blackbox::project::help_commands;
 use blackbox::resources::{
     Evidence, admin_resource, admin_resources, not_served, reader_of_its_own, writing_login,
@@ -16,18 +17,11 @@ use blackbox::sealed::DEVOPS;
 use blackbox::storage::{MARKETING, Storage};
 use blackbox::tool::{Machine, Run};
 use blackbox::wait::{self, Probe};
-use blackbox::{User, Vm};
 use serde_json::json;
 
 const READ_PASSWORD: &str = "VIBE_RESOURCE_READ_PASSWORD";
 const WRITE_PASSWORD: &str = "VIBE_RESOURCE_WRITE_PASSWORD";
 const STRUCTURE_PASSWORD: &str = "VIBE_RESOURCE_STRUCTURE_PASSWORD";
-
-fn signed_in(vm: &Vm, user: &User) -> Machine {
-    let machine = Machine::new();
-    machine.sign_in(vm, user);
-    machine
-}
 
 fn admin_run(machine: &Machine, args: &[&str], env: &[(&str, &str)], json: bool) -> Run {
     let mut all = vec!["admin"];
@@ -748,7 +742,7 @@ fn a_login_that_failed_is_a_line_each_and_exit_code_3() {
     )
     .json_error(3, "not-found");
     // Someone who is not an administrator.
-    let alice = signed_in(&s.vm, &User::new("alice").in_groups(&["staff"]));
+    let alice = signed_in(&s.vm, &alice().in_groups(&["staff"]));
     admin_run(&alice, &["resources"], &[], true).json_error(3, "not-an-administrator");
     admin_run(
         &alice,

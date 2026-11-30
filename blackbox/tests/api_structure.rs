@@ -14,7 +14,7 @@
 use std::time::{Duration, Instant};
 
 use blackbox::http::keys_of;
-use blackbox::people::{administrator, nora, rita};
+use blackbox::people::{administrator, nora, rita, sam, will};
 use blackbox::postgres::{Platform, PrivatePostgres};
 use blackbox::scenario::{CONTACT, READERS, Scenario, resource_body};
 use blackbox::sql::Sql;
@@ -172,12 +172,9 @@ fn a_grant_at_any_level_allows_the_pull_and_says_the_level() {
     }
     let mut seen: Vec<Value> = Vec::new();
     for (user, level) in [
-        (User::new("sam").in_groups(&["viewers"]), "structure"),
-        (User::new("rita").in_groups(&["readers"]), "read"),
-        (
-            User::new("will").in_groups(&["writers", "viewers"]),
-            "write",
-        ),
+        (sam().in_groups(&["viewers"]), "structure"),
+        (rita().in_groups(&["readers"]), "read"),
+        (will().in_groups(&["writers", "viewers"]), "write"),
     ] {
         let answer = stock.pull_ok(&user, STOCK);
         assert_eq!(

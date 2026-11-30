@@ -690,6 +690,18 @@ pub fn tree_of(root: u32, group: u32) -> Vec<Process> {
     all.into_iter().filter(|p| found.contains(&p.pid)).collect()
 }
 
+/// What runs now of the browser whose main process is `main`, whether
+/// `main` itself still runs or not: its process group (the main process
+/// leads a group of its own, [`Firefox`] starts it so) and whatever descends
+/// from it, born before or after `main` was looked at. A process that
+/// started before `main` is not the browser's and is never counted.
+pub fn belonging_to(main: &Process) -> Vec<Process> {
+    tree_of(main.pid, main.pid)
+        .into_iter()
+        .filter(|p| p.started >= main.started)
+        .collect()
+}
+
 /// A reference to an element of the page, as Marionette gives it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Element(pub String);
@@ -1063,6 +1075,20 @@ impl Firefox {
     /// whatever descends from its main process.
     pub fn processes(&self) -> Vec<Process> {
         tree_of(self.pid(), self.pid())
+    }
+
+    /// The browser's main process as it is now (with its start, so that a
+    /// pid used again is not taken for it), if it runs.
+    pub fn main_process(&self) -> Option<Process> {
+        Process::of(self.pid())
+    }
+
+    /// The browser's guardian (the module's documentation, "Ending it") as
+    /// it is now, if it runs.
+    pub fn guardian(&self) -> Option<Process> {
+        self.guardian
+            .as_ref()
+            .and_then(|g| Process::of(g.child.id()))
     }
 
     /// The end of the browser's own output, at most 8 KiB.

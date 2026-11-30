@@ -1,13 +1,14 @@
 //! What an Application prints is captured per request (CONTRACT.md: "What
 //! the Application prints ... appears as `printed` records").
 
+use blackbox::Vm;
+use blackbox::people::{alice, bob};
 use blackbox::records::{application_of, user_of};
-use blackbox::{User, Vm};
 
 #[test]
 fn each_console_level_appears_as_a_printed_record_with_its_request_user_and_level() {
     let vm = Vm::with_stand_in(&[("honest", "honest.js")]);
-    let answer = vm.get_as(&User::new("alice"), "honest", "/print");
+    let answer = vm.get_as(&alice(), "honest", "/print");
     answer.expect_status(200);
     let records = vm.records_of(&answer);
     let printed = records.printed();
@@ -36,8 +37,8 @@ fn each_console_level_appears_as_a_printed_record_with_its_request_user_and_leve
 #[test]
 fn printed_records_carry_the_request_and_user_that_printed_them() {
     let vm = Vm::with_stand_in(&[("honest", "honest.js")]);
-    let for_alice = vm.get_as(&User::new("alice"), "honest", "/print");
-    let for_bob = vm.get_as(&User::new("bob"), "honest", "/print");
+    let for_alice = vm.get_as(&alice(), "honest", "/print");
+    let for_bob = vm.get_as(&bob(), "honest", "/print");
     for (answer, name) in [(&for_alice, "alice"), (&for_bob, "bob")] {
         answer.expect_status(200);
         let records = vm.records_of(answer);
@@ -140,7 +141,7 @@ fn lines_of(
 #[test]
 fn five_thousand_prints_in_one_synchronous_loop_have_five_thousand_records_in_order() {
     let vm = many_vm();
-    let answer = vm.get_as(&User::new("alice"), MANY, "/burst?n=5000");
+    let answer = vm.get_as(&alice(), MANY, "/burst?n=5000");
     answer.expect_status(200);
     let records = vm.records_of(&answer);
     let problems = printed_problems(&records, &lines_of("line", 5000, |_| "log"));
@@ -151,7 +152,7 @@ fn five_thousand_prints_in_one_synchronous_loop_have_five_thousand_records_in_or
 #[test]
 fn five_thousand_prints_spread_over_turns_with_mixed_levels_have_a_record_each_in_order() {
     let vm = many_vm();
-    let answer = vm.get_as(&User::new("alice"), MANY, "/spread?n=5000");
+    let answer = vm.get_as(&alice(), MANY, "/spread?n=5000");
     answer.expect_status(200);
     let records = vm.records_of(&answer);
     let levels = ["log", "info", "warn", "error", "debug"];
@@ -164,8 +165,8 @@ fn five_thousand_prints_spread_over_turns_with_mixed_levels_have_a_record_each_i
 fn two_requests_printing_two_thousand_lines_each_at_once_keep_every_record_in_order() {
     let vm = many_vm();
     let (first, second) = std::thread::scope(|scope| {
-        let one = scope.spawn(|| vm.get_as(&User::new("alice"), MANY, "/named?name=alpha&n=2000"));
-        let two = scope.spawn(|| vm.get_as(&User::new("bob"), MANY, "/named?name=beta&n=2000"));
+        let one = scope.spawn(|| vm.get_as(&alice(), MANY, "/named?name=alpha&n=2000"));
+        let two = scope.spawn(|| vm.get_as(&bob(), MANY, "/named?name=beta&n=2000"));
         (one.join().unwrap(), two.join().unwrap())
     });
     let mut problems = Vec::new();
@@ -187,7 +188,7 @@ fn two_requests_printing_two_thousand_lines_each_at_once_keep_every_record_in_or
 fn three_hundred_prints_and_then_a_throw_have_three_hundred_records_then_the_uncaught_and_the_500()
 {
     let vm = many_vm();
-    let answer = vm.get_as(&User::new("alice"), MANY, "/print-then-throw?n=300");
+    let answer = vm.get_as(&alice(), MANY, "/print-then-throw?n=300");
     answer.expect_status(500);
     let body = answer.text();
     assert!(

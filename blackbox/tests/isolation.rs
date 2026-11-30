@@ -6,6 +6,7 @@
 use std::thread;
 
 use blackbox::expect::assert_user;
+use blackbox::people::{alice, bob};
 use blackbox::{User, Vm};
 use serde_json::Value;
 
@@ -56,14 +57,14 @@ fn assert_finds_nothing(vm: &Vm, user: &User, left: &str) {
 #[test]
 fn what_a_request_leaves_in_memory_is_gone_for_a_later_request_by_another_user() {
     let vm = vm();
-    leave(&vm, &User::new("alice"), "alice-secret-1");
-    assert_finds_nothing(&vm, &User::new("bob"), "alice-secret-1");
+    leave(&vm, &alice(), "alice-secret-1");
+    assert_finds_nothing(&vm, &bob(), "alice-secret-1");
 }
 
 #[test]
 fn what_a_request_leaves_in_memory_is_gone_for_a_later_request_by_the_same_user() {
     let vm = vm();
-    let alice = User::new("alice");
+    let alice = alice();
     leave(&vm, &alice, "alice-secret-2");
     assert_finds_nothing(&vm, &alice, "alice-secret-2");
 }

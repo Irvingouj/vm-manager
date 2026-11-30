@@ -9,6 +9,7 @@
 use std::time::{Duration, Instant};
 
 use blackbox::admin::{platform_sql, request_records, utc_day};
+use blackbox::outbound_surface::signed_in;
 use blackbox::people::{administrator, alice, other_administrator};
 use blackbox::postgres::{Platform, PrivatePostgres};
 use blackbox::project::help_commands;
@@ -18,14 +19,8 @@ use blackbox::sql::Sql;
 use blackbox::storage::{MARKETING, Storage};
 use blackbox::tool::{Machine, Run};
 use blackbox::wait;
-use blackbox::{User, Vm, VmOptions};
+use blackbox::{Vm, VmOptions};
 use serde_json::{Value, json};
-
-fn signed_in(vm: &Vm, user: &User) -> Machine {
-    let machine = Machine::new();
-    machine.sign_in(vm, user);
-    machine
-}
 
 fn admin_run(machine: &Machine, args: &[&str], json: bool) -> Run {
     let mut all = vec!["admin"];

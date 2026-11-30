@@ -29,9 +29,9 @@ use blackbox::engine_process::{
     self as engine, Stamp, ended_of, engine_of, processes_started, wait_for_ended, with_stamps,
 };
 use blackbox::logs::page;
-use blackbox::people::alice;
+use blackbox::people::{alice, bob, installer};
 use blackbox::records::{is_from_application_code, request_of};
-use blackbox::{INSTALLER, User, Vm, VmOptions, wait};
+use blackbox::{Vm, VmOptions, wait};
 
 const APP: &str = "engine";
 const HEALTHY: &str = "payroll";
@@ -132,7 +132,7 @@ fn waits_of(stamps: &[Stamp]) -> Vec<Duration> {
 fn a_request_in_the_wait_after_an_early_fall_is_refused_at_once_and_starts_nothing() {
     let _lock = locked();
     let vm = start();
-    let api = vm.api_as(&User::new(INSTALLER));
+    let api = vm.api_as(&installer());
     warm(&vm);
     let first = processes_started(&vm, APP);
 
@@ -274,7 +274,7 @@ fn an_application_whose_every_request_ends_its_process_starts_at_most_8_in_20_se
                 let began = Instant::now();
                 let r = vm
                     .request(HEALTHY, "/hello")
-                    .as_user(&User::new("bob"))
+                    .as_user(&bob())
                     .timeout(Duration::from_secs(10))
                     .try_send();
                 match r {

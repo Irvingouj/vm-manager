@@ -10,6 +10,7 @@
 use std::fs;
 use std::time::Duration;
 
+use blackbox::generate::{listed, own_tmpdir, wait_for_pids};
 use blackbox::people::bea;
 use blackbox::project::{
     CHECK_TIMEOUT, KillOnDrop, NODE_20, NOTES_SCHEMA_TS, Report, Tree, check, check_args,
@@ -18,7 +19,7 @@ use blackbox::project::{
 };
 use blackbox::scenario::{Scenario, resource_body_with_write};
 use blackbox::tool::{Broken, Machine};
-use blackbox::{Vm, VmOptions, wait};
+use blackbox::{Vm, VmOptions};
 use serde_json::json;
 
 fn signed_in() -> (Vm, Machine) {
@@ -425,34 +426,6 @@ fn the_sign_in_is_looked_at_before_node_and_the_packages() {
     let bare = machine.root().join("bare");
     write_checked(&bare);
     check(&machine, &bare).json_error(4, "not-signed-in");
-}
-
-/// A `TMPDIR` of the machine's own, made empty.
-fn own_tmpdir(machine: &Machine) -> std::path::PathBuf {
-    let tmp = machine.root().join("tmp");
-    fs::create_dir_all(&tmp).unwrap();
-    tmp
-}
-
-/// What is in `dir`, by name.
-fn listed(dir: &std::path::Path) -> Vec<String> {
-    let mut names: Vec<String> = fs::read_dir(dir)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
-    names.sort();
-    names
-}
-
-/// Waits until `pids` holds at least `n` process ids, at most `limit`;
-/// returns them.
-fn wait_for_pids(pids: &std::path::Path, n: usize, limit: Duration) -> Vec<u32> {
-    wait::poll_until(
-        limit,
-        Duration::from_millis(50),
-        || pids_in(pids),
-        |found| found.len() >= n,
-    )
 }
 
 #[test]

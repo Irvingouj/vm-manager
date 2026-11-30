@@ -22,6 +22,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use blackbox::connection::{SETUP_PREFIX, masked, run_setup};
+use blackbox::history_kept::records_in;
 use blackbox::local::{Local, Mirror, OUTSIDER, Serving, local_project};
 use blackbox::postgres::{self, Platform, PrivatePostgres};
 use blackbox::program::{Finished, run_vm_to_exit, vm_binary};
@@ -126,15 +127,6 @@ fn described(what: &str, finished: &Finished, took: Duration, secrets: &[&str]) 
     )
 }
 
-/// The JSON records of the program's log on standard error.
-fn records(stderr: &str) -> Vec<Value> {
-    stderr
-        .lines()
-        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        .filter(Value::is_object)
-        .collect()
-}
-
 /// Fails unless `finished` is the contract's refusal of a server of
 /// version `found`: exit code not `0` within 15 seconds, a message on
 /// standard error, beside the log line, naming `found` and saying 18 is
@@ -199,7 +191,7 @@ fn assert_serve_refused(finished: &Finished, took: Duration, found: &str, secret
     let what = "vibe serve against a Postgres 17";
     assert_refused(what, finished, took, found, secrets);
     let shown = described(what, finished, took, secrets);
-    let records = records(&finished.stderr);
+    let records = records_in(&finished.stderr);
     assert!(
         !records.iter().any(|r| r["event"] == "listening"),
         "expected no `listening` record\n{shown}"

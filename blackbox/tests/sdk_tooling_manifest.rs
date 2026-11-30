@@ -22,10 +22,10 @@
 //! also allow, for a spread and a computed key, where "the offending
 //! expression" may be read as the element or as what it holds).
 
-use blackbox::User;
 use blackbox::api::SOME_GIT_COMMIT;
+use blackbox::people::installer;
 use blackbox::sdk::{TempProject, Tooled, built, fixture_project, run_tooling};
-use blackbox::vm::{INSTALLER, Vm};
+use blackbox::vm::Vm;
 use serde_json::{Value, json};
 
 const HEAD: &str = "import { defineManifest } from \"@vm/sdk\";\n";
@@ -219,7 +219,7 @@ fn the_declared_access_the_manifest_command_prints_is_accepted_by_the_api_unchan
     let manifest = printed.json().expect("the manifest as JSON");
     let declared_access = manifest["declared_access"].clone();
     let vm = Vm::with_stand_in(&[]);
-    let api = vm.api_as(&User::new(INSTALLER));
+    let api = vm.api_as(&installer());
     api.create_application(manifest["name"].as_str().unwrap())
         .expect_status(201);
     let sent = api.send_version(

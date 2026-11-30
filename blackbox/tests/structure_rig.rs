@@ -29,7 +29,17 @@
 //!   with or without `.in_groups(..)`. The people the tests act as have one
 //!   home, and what differs (the Groups) is said at the call
 //!   (`people::alice().in_groups(&["staff"])`); a helper that makes a User
-//!   from a parameter (`crew(id)`, `user(n)`) is not a person and is allowed.
+//!   from a parameter (`crew(id)`, `user(n)`) is not a person and is allowed;
+//! - a person written inline outside `blackbox/src/people.rs`:
+//!   `User::new(..)` anywhere (a test, a helper, a list, a macro's
+//!   arguments) of a string literal that has a person's form (lower-case
+//!   ASCII letters and digits in words joined by hyphens: `"carol"`,
+//!   `"it-admin-2"`), or of a constant naming a person's id (`INSTALLER`,
+//!   `out_of_reach::WRITER`, or one of the file whose literal has that
+//!   form). A User made from a variable, a field or a computed text, and a
+//!   literal that is not of a person's form (capitals, spaces, markup,
+//!   letters outside ASCII: the text a test tries on the program) are not
+//!   people and are allowed.
 //!
 //! Unlike the program's structure tests, nothing is skipped by `#[test]` or
 //! `cfg(test)`: the rig is test code throughout.
@@ -694,6 +704,307 @@ fn the_check_for_people_defined_by_hand_reads_what_it_should() {
         ),
     ] {
         assert_eq!(hand_people(code), n, "{code}");
+    }
+}
+
+/// Where a person is still written inline outside [`PEOPLE`], with the
+/// number and why: a name of a person's form that is the text under test,
+/// not a person the test acts as.
+const INLINE_PEOPLE_ALLOWED: [(&str, usize); 1] = [
+    // `alice2`, `xalice`, `alic`, `bob2` and `finance`: names next to a Contributor's
+    // (`alice`, `bob`) or a Group's (`finance`), each tried to show that a
+    // name is compared exactly; the text is what the test is about.
+    ("blackbox/tests/sharing_opening.rs", 5),
+];
+
+/// Whether `name` has the form of a person's id in [`PEOPLE`]: lower-case
+/// ASCII letters and digits, in words joined by single hyphens, beginning
+/// with a letter (`alice`, `it-admin-2`, `fixture-installer`). Anything
+/// else (a capital, a space, a `+`, `<`, `,` or `'`, a letter outside
+/// ASCII, a character no one sees, nothing at all) is a text a test tries
+/// on the program, not a person it acts as.
+fn has_person_form(name: &str) -> bool {
+    name.split('-').all(|word| {
+        !word.is_empty()
+            && word
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+    }) && name.starts_with(|c: char| c.is_ascii_lowercase())
+}
+
+/// How many Users of `source` are a person written inline: `User::new(..)`
+/// (by any path, or by a name `User` is imported under) of
+///
+/// - a string literal of [`has_person_form`] (`User::new("carol")`,
+///   `&"carol"`), or
+/// - a constant (a name in capitals) the file does not define, which is a
+///   person's id of another module (`INSTALLER`, `out_of_reach::WRITER`), or
+///   one the file defines as a literal of [`has_person_form`]
+///
+/// anywhere: in a test, a helper, a list of people, a macro's arguments.
+/// What is not counted: a User made from a variable, a parameter, a field
+/// (`&administrator().id`), a `format!` or another computed text (a loop's
+/// number, a generated name), and a literal or a constant of the file whose
+/// text is not of a person's form (a name with capitals, spaces, markup or
+/// letters outside ASCII: the text under test).
+fn inline_people(source: &str) -> usize {
+    /// The names `User` is imported under, besides `User`.
+    fn user_aliases(tree: &UseTree, names: &mut BTreeSet<String>) {
+        match tree {
+            UseTree::Path(p) => user_aliases(&p.tree, names),
+            UseTree::Rename(r) if r.ident == "User" => {
+                names.insert(r.rename.to_string());
+            }
+            UseTree::Group(g) => {
+                for item in &g.items {
+                    user_aliases(item, names);
+                }
+            }
+            UseTree::Name(_) | UseTree::Rename(_) | UseTree::Glob(_) => {}
+        }
+    }
+
+    /// The file's constants that are a string literal, with their text.
+    struct Constants(BTreeMap<String, String>);
+    impl<'ast> Visit<'ast> for Constants {
+        fn visit_item_const(&mut self, c: &'ast syn::ItemConst) {
+            if let Expr::Lit(syn::ExprLit {
+                lit: syn::Lit::Str(s),
+                ..
+            }) = &*c.expr
+            {
+                self.0.insert(c.ident.to_string(), s.value());
+            }
+            visit::visit_item_const(self, c);
+        }
+    }
+
+    struct Inline<'a> {
+        users: &'a BTreeSet<String>,
+        constants: &'a BTreeMap<String, String>,
+        found: usize,
+    }
+
+    impl Inline<'_> {
+        fn is_user_new(&self, func: &Expr) -> bool {
+            let Expr::Path(p) = func else {
+                return false;
+            };
+            let segments: Vec<String> = p
+                .path
+                .segments
+                .iter()
+                .map(|s| s.ident.to_string())
+                .collect();
+            match segments.as_slice() {
+                [.., user, new] => new == "new" && self.users.contains(user),
+                _ => false,
+            }
+        }
+
+        fn is_fixed_person(&self, arg: &Expr) -> bool {
+            match arg {
+                Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Str(s),
+                    ..
+                }) => has_person_form(&s.value()),
+                Expr::Reference(r) => self.is_fixed_person(&r.expr),
+                Expr::Paren(p) => self.is_fixed_person(&p.expr),
+                Expr::Group(g) => self.is_fixed_person(&g.expr),
+                Expr::Path(p) => {
+                    let Some(last) = p.path.segments.last() else {
+                        return false;
+                    };
+                    let name = last.ident.to_string();
+                    let is_constant = name.chars().any(|c| c.is_ascii_uppercase())
+                        && name
+                            .chars()
+                            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+                    if !is_constant {
+                        return false;
+                    }
+                    match (p.path.segments.len(), self.constants.get(&name)) {
+                        (1, Some(text)) => has_person_form(text),
+                        _ => true,
+                    }
+                }
+                _ => false,
+            }
+        }
+    }
+
+    impl<'ast> Visit<'ast> for Inline<'_> {
+        fn visit_expr_call(&mut self, call: &'ast ExprCall) {
+            if self.is_user_new(&call.func)
+                && call.args.len() == 1
+                && call.args.iter().all(|a| self.is_fixed_person(a))
+            {
+                self.found += 1;
+            }
+            visit::visit_expr_call(self, call);
+        }
+        fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+            // A macro's arguments, where they read as expressions
+            // (`assert_eq!(.., User::new("zed"))`, `vec![..]`).
+            if let Ok(args) = mac.parse_body_with(
+                syn::punctuated::Punctuated::<Expr, syn::Token![,]>::parse_terminated,
+            ) {
+                for arg in &args {
+                    self.visit_expr(arg);
+                }
+            }
+            visit::visit_macro(self, mac);
+        }
+    }
+
+    struct Imports(BTreeSet<String>);
+    impl<'ast> Visit<'ast> for Imports {
+        fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
+            user_aliases(&item.tree, &mut self.0);
+        }
+    }
+
+    let file = syn::parse_file(source).expect("a file of the rig parses");
+    let mut users = Imports(BTreeSet::from(["User".to_owned()]));
+    users.visit_file(&file);
+    let mut constants = Constants(BTreeMap::new());
+    constants.visit_file(&file);
+    let mut inline = Inline {
+        users: &users.0,
+        constants: &constants.0,
+        found: 0,
+    };
+    inline.visit_file(&file);
+    inline.found
+}
+
+#[test]
+fn the_people_the_tests_act_as_are_not_written_inline() {
+    let mut found = BTreeMap::new();
+    for (file, text) in rig_files() {
+        if file == PEOPLE {
+            continue;
+        }
+        let n = inline_people(&text);
+        if n > 0 {
+            found.insert(file, n);
+        }
+    }
+    hold(
+        "a person written inline (`User::new(..)` of a literal of a person's form, or of a \
+         constant naming a person)",
+        "Take the person from `blackbox::people` (`carol()`, `installer()`, \
+         `administrator()`) and say the Groups at the request: \
+         `carol().in_groups(&[\"finance\"])`. A name that is new is added to `people.rs`; a \
+         text the test tries on the program (capitals, spaces, markup, letters outside ASCII) \
+         is not of a person's form and is not counted; a name of a person's form that is the \
+         text under test is listed here with its reason",
+        &found,
+        &INLINE_PEOPLE_ALLOWED,
+    );
+}
+
+#[test]
+fn the_check_for_people_written_inline_reads_what_it_should() {
+    for (code, n) in [
+        // A literal of a person's form, with Groups or not, by any path of
+        // `User` or an alias, borrowed, in a list, in a macro's arguments.
+        ("fn t() { vm.api_as(&User::new(\"carol\")); }", 1),
+        (
+            "fn t() { vm.api_as(&User::new(\"bob\").in_groups(&[\"staff\"])); }",
+            1,
+        ),
+        ("fn t() { let u = blackbox::User::new(\"it-admin-2\"); }", 1),
+        ("fn t() { let u = crate::http::User::new(&\"u2\"); }", 1),
+        (
+            "use blackbox::http::User as Person;\nfn t() { let u = Person::new(\"zed\"); }",
+            1,
+        ),
+        (
+            "fn t() { for u in [bob(), User::new(\"nora\"), User::new(\"x\")] {} }",
+            2,
+        ),
+        (
+            "fn t() { assert_eq!(listed(&vm, &User::new(\"zed\")), pairs(&[])); }",
+            1,
+        ),
+        ("fn t() { let all = vec![User::new(\"ann\")]; }", 1),
+        // A constant of another module, by any path, or one of the file
+        // whose text is a person's.
+        ("fn t() { vm.api_as(&User::new(INSTALLER)); }", 1),
+        (
+            "fn t() { vm.api_as(&User::new(blackbox::out_of_reach::WRITER)); }",
+            1,
+        ),
+        (
+            "const WHO: &str = \"rena\";\nfn t() { vm.api_as(&User::new(WHO)); }",
+            1,
+        ),
+        // A person defined by hand is also a person written inline.
+        ("fn alice() -> User { User::new(\"alice\") }", 1),
+        // A text under test: not of a person's form.
+        ("fn t() { let u = User::new(\"ALICE\"); }", 0),
+        ("fn t() { let u = User::new(\"Bob\"); }", 0),
+        ("fn t() { let u = User::new(\"zoë-数据\"); }", 0),
+        ("fn t() { let u = User::new(\"\\u{0430}lice\"); }", 0),
+        ("fn t() { let u = User::new(\"alice\\u{200b}\"); }", 0),
+        ("fn t() { let u = User::new(\"alice,bob\"); }", 0),
+        ("fn t() { let u = User::new(\"ann ops\"); }", 0),
+        ("fn t() { let u = User::new(\"ann+ops\"); }", 0),
+        ("fn t() { let u = User::new(\"<b>bob</b>\"); }", 0),
+        ("fn t() { let u = User::new(\"The DevOps team\"); }", 0),
+        ("fn t() { let u = User::new(\"\"); }", 0),
+        ("fn t() { let u = User::new(\"-bob\"); }", 0),
+        ("fn t() { let u = User::new(\"bob-\"); }", 0),
+        ("fn t() { let u = User::new(\"a--b\"); }", 0),
+        ("fn t() { let u = User::new(\"2bob\"); }", 0),
+        (
+            "const HOSTILE: &str = \"<i>o'neil</i>\";\nfn t() { let u = User::new(HOSTILE); }",
+            0,
+        ),
+        // Made from a variable, a parameter, a field, a computed text.
+        ("fn crew(id: &str) -> User { User::new(id) }", 0),
+        ("fn t() { let u = User::new(&administrator().id); }", 0),
+        (
+            "fn t(i: usize) { let u = User::new(&format!(\"reader-{i}\")); }",
+            0,
+        ),
+        ("fn t() { let u = User::new(&\"u\".repeat(256)); }", 0),
+        ("fn t() { let u = User::new(long.as_str()); }", 0),
+        // Another type's `new`, a person of `people`.
+        ("fn t() { let p = Person::new(\"ada-sub\"); }", 0),
+        ("fn t() { let s = String::new(); }", 0),
+        (
+            "fn t() { vm.api_as(&carol().in_groups(&[\"finance\"])); }",
+            0,
+        ),
+    ] {
+        assert_eq!(inline_people(code), n, "{code}");
+    }
+}
+
+#[test]
+fn the_form_of_a_person_s_id_is_read_as_it_should() {
+    for (name, person) in [
+        ("alice", true),
+        ("it-admin-2", true),
+        ("fixture-installer", true),
+        ("u4", true),
+        ("x", true),
+        ("Alice", false),
+        ("ALICE", false),
+        ("zoë", false),
+        ("ann ops", false),
+        ("ann+ops", false),
+        ("alice,bob", false),
+        ("", false),
+        ("-a", false),
+        ("a-", false),
+        ("a--b", false),
+        ("2a", false),
+        ("a_b", false),
+    ] {
+        assert_eq!(has_person_form(name), person, "{name:?}");
     }
 }
 

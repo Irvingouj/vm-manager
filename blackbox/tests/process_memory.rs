@@ -32,6 +32,7 @@ use blackbox::engine_process::{
     self as engine, alive, ended_of, engine_of, processes_started, resident_bytes, sampled,
     serves_again_problem, wait_for_ended,
 };
+use blackbox::people::{alice, mallory};
 use blackbox::{User, Vm, VmOptions};
 
 const APP: &str = "engine";
@@ -75,7 +76,7 @@ fn start() -> Vm {
 fn code_that_fills_webassembly_memory_without_end_is_ended_at_the_limit_of_its_engine_process() {
     let _lock = locked();
     let vm = start();
-    let alice = User::new("alice");
+    let alice = alice();
     vm.request(APP, "/plain")
         .as_user(&alice)
         .send()
@@ -86,7 +87,7 @@ fn code_that_fills_webassembly_memory_without_end_is_ended_at_the_limit_of_its_e
 
     let (answered, held) = sampled(program, || {
         vm.request(APP, "/wasm")
-            .as_user(&User::new("mallory"))
+            .as_user(&mallory())
             .timeout(Duration::from_secs(60))
             .try_send()
     });
@@ -163,7 +164,7 @@ fn what_an_engine_process_takes_at_once_each_doing_little_is_all_answered() {
     let _lock = locked();
     let vm = start();
     vm.request(APP, "/plain")
-        .as_user(&User::new("alice"))
+        .as_user(&alice())
         .send()
         .expect_status(200);
     let process = engine_of(&vm, APP);

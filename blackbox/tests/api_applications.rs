@@ -8,7 +8,7 @@ use std::sync::Barrier;
 use std::thread;
 
 use blackbox::api::{assert_json_content_type, assert_recent_rfc3339};
-use blackbox::people::{alice, bob};
+use blackbox::people::{alice, bob, carol};
 use blackbox::sharing::{assert_entry, keys};
 use blackbox::{DOMAIN, Response, User, Vm, VmOptions, assert_api_error};
 use serde_json::{Value, json};
@@ -129,7 +129,7 @@ fn its_contributor_reads_the_same_application_as_was_created_and_nobody_else_rea
         created.json(),
         "expected its creator to read the same Application as was created"
     );
-    for reader in [bob(), User::new("carol").in_groups(&["finance"])] {
+    for reader in [bob(), carol().in_groups(&["finance"])] {
         assert_api_error(
             &vm.api_as(&reader).get_application("board"),
             403,
@@ -142,8 +142,8 @@ fn its_contributor_reads_the_same_application_as_was_created_and_nobody_else_rea
 fn any_signed_in_user_may_create_an_application_and_is_its_first_contributor() {
     let vm = vm();
     for (n, user) in [
-        User::new("alice"),
-        User::new("bob").in_groups(&["finance", "staff"]),
+        alice(),
+        bob().in_groups(&["finance", "staff"]),
         User::new("zoë-数据"),
         User::new(&"u".repeat(256)),
     ]

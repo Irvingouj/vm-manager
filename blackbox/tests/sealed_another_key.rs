@@ -13,7 +13,7 @@ use base64::engine::general_purpose::STANDARD;
 use blackbox::api::assert_api_error;
 use blackbox::connection::SecretKey;
 use blackbox::own_database::{OwnDatabase, first_tables, own_execute, own_query};
-use blackbox::people::rita;
+use blackbox::people::{installer, rita};
 use blackbox::scenario::{Expected, READERS, assert_entry, assert_error_kind};
 use blackbox::sealed::{BOARD, DEVOPS, SHOP, Sealed, Stored};
 use blackbox::{Vm, VmOptions, wait};
@@ -223,9 +223,7 @@ fn with_another_key_a_version_sent_is_a_use_the_passwords_are_replaced_and_the_d
         &[],
         &[first_tables()],
     );
-    let sent =
-        s.vm.api_as(&blackbox::User::new(blackbox::INSTALLER))
-            .send_version(SHOP, &body);
+    let sent = s.vm.api_as(&installer()).send_version(SHOP, &body);
     assert_eq!(sent.status, 201, "{}", sent.describe());
     let replaced = s.logged_where("own-database-passwords-replaced", "application", SHOP);
     assert_eq!(replaced.len(), 1, "expected one record, got {replaced:?}");

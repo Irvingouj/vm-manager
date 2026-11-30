@@ -12,14 +12,14 @@ use std::time::Duration;
 
 use blackbox::admin::{every_entry, operation_log};
 use blackbox::api::assert_recent_rfc3339;
+use blackbox::assert_api_error;
 use blackbox::outbound::listed;
 use blackbox::outbound::{
     APP, Origin, Outbound, Reply, Wire, assert_fetch_entry, assert_refused, assert_resolved,
     fetch_records,
 };
-use blackbox::people::administrator;
+use blackbox::people::{administrator, rita};
 use blackbox::scenario::{READERS, RESOURCE, Scenario};
-use blackbox::{User, assert_api_error};
 use serde_json::{Value, json};
 
 const SOON: Duration = Duration::from_secs(10);
@@ -244,7 +244,7 @@ fn nothing_of_the_path_the_query_a_header_the_body_or_the_answer_is_recorded_any
 fn the_entry_of_a_query_has_host_null_and_the_filter_takes_a_fetchs_host_exactly() {
     // A query entry on a program of its own: `host` is a member, null.
     let s = Scenario::ready();
-    let rita = User::new("rita").in_groups(&[READERS]);
+    let rita = rita().in_groups(&[READERS]);
     let (_, answer) = s.query(
         &rita,
         "board",

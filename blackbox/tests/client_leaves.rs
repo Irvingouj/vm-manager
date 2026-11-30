@@ -20,6 +20,7 @@ use blackbox::body::{Framing, Raw};
 use blackbox::own_database::{
     Own, OwnDatabase, first_tables, own_args, version_body_with_migrations,
 };
+use blackbox::people::{alice, carol, dave};
 use blackbox::records::{event, request_of};
 use blackbox::shared_database::token;
 use blackbox::transactions::{in_transaction, wait_for_none};
@@ -110,7 +111,7 @@ impl Leaver {
     /// The rows of `items` titled `marker`, as a normal request counts them.
     fn rows_seen_by_a_request(&self, marker: &str) -> Value {
         let answers = self.run(
-            &User::new("carol"),
+            &carol(),
             &[json!({ "op": "query", "args": own_args(
                 "application",
                 &format!("select count(*)::int4 as n from items where title = '{marker}'"),
@@ -198,10 +199,7 @@ fn end_of(operation: &str) -> Value {
 }
 
 fn the_next_request_is_answered(l: &Leaver, context: &str) {
-    let answers = l.run(
-        &User::new("dave"),
-        &[print(&format!("next after {context}"))],
-    );
+    let answers = l.run(&dave(), &[print(&format!("next after {context}"))]);
     assert_eq!(
         answers["answers"][0]["printed"], true,
         "{context}: expected the next request answered, got {answers}"
@@ -213,7 +211,7 @@ fn code_that_waits_then_writes_runs_on_after_its_client_left_and_the_write_is_ke
     let l = start();
     let marker = format!("left-{}", token());
     l.send_and_leave(
-        &User::new("alice"),
+        &alice(),
         &[
             print(&format!("before-{marker}")),
             sleep_one_second(),
@@ -254,7 +252,7 @@ fn a_transaction_committed_after_the_wait_is_kept_when_the_client_left_before() 
     let l = start();
     let marker = format!("committed-{}", token());
     l.send_and_leave(
-        &User::new("alice"),
+        &alice(),
         &[
             print(&format!("before-{marker}")),
             begin(),
@@ -295,7 +293,7 @@ fn a_transaction_never_committed_ends_with_the_request_and_keeps_nothing_after_t
     let l = start();
     let marker = format!("open-{}", token());
     l.send_and_leave(
-        &User::new("alice"),
+        &alice(),
         &[
             print(&format!("before-{marker}")),
             begin(),

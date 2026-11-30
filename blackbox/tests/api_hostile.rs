@@ -7,8 +7,8 @@
 
 use blackbox::api::{assert_served_by, marked_bundle, version_body};
 use blackbox::body::sha256_hex;
-use blackbox::people::{alice, mallory};
-use blackbox::{Api, Response, User, Vm, VmOptions, assert_api_error};
+use blackbox::people::{alice, eve, mallory};
+use blackbox::{Api, Response, Vm, VmOptions, assert_api_error};
 use serde_json::{Value, json};
 
 fn vm() -> Vm {
@@ -200,7 +200,7 @@ fn fields_the_platform_sets_are_refused_when_creating_an_application() {
         );
         // alice did not become a Contributor by being named.
         assert_api_error(
-            &vm.api_as(&User::new("eve"))
+            &vm.api_as(&eve())
                 .send_bundle("smuggled", &marked_bundle("eve")),
             403,
             "not-a-contributor",

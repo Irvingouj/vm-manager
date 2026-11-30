@@ -365,7 +365,7 @@ fn vm_applications_lists_those_contributed_to_and_those_shared_saying_which() {
     }
     contributors_ok(&api, &vm, "kept-by-bob", &add(&[user("bob")]));
     share_ok(&api, &vm, "shared-to-bob", &add(&[group("finance")]));
-    let bob_in_finance = User::new("bob").in_groups(&["finance"]);
+    let bob_in_finance = bob().in_groups(&["finance"]);
     let machine = signed_in_as(&vm, &bob_in_finance);
     let listed = tool_json(&machine, &["applications"]).ok_json();
     let pairs: Vec<(String, Value)> = listed["applications"]

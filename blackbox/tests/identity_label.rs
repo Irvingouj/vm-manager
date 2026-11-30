@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use blackbox::User;
+use blackbox::people::{ann, ben, bob, rita, wanda, wendy};
 use blackbox::scenario::{
     READERS, RESOURCE, Scenario, WRITERS, assert_executed, assert_rows, lines, op, query_sql,
     sql_on,
@@ -40,7 +41,7 @@ fn assert_label(session: &Session, user: &str, application: &str, request: &str,
 #[test]
 fn the_label_names_the_user_the_application_and_the_request() {
     let s = Scenario::writable();
-    let rita = User::new("rita").in_groups(&[READERS]);
+    let rita = rita().in_groups(&[READERS]);
     let (response, answer) = s.one(&rita, "viewer", &query_sql(READ_LABEL));
     assert_rows(
         &answer,
@@ -48,7 +49,7 @@ fn the_label_names_the_user_the_application_and_the_request() {
         &json!([["rita", "viewer", response.request_id()]]),
         "the label read by Application SQL in a read",
     );
-    let wanda = User::new("wanda").in_groups(&[WRITERS]);
+    let wanda = wanda().in_groups(&[WRITERS]);
     let (response, answer) = s.execute(&wanda, "board", &sql_on(RESOURCE, WRITE_LABEL));
     let id = response.request_id();
     assert_executed(
@@ -130,8 +131,8 @@ fn the_next_operation_on_the_same_connection_sees_its_own_label() {
     // query and execute (viewer declares only read).
     s.install("ledger", "operations.js", &[(RESOURCE, "write")]);
     let users = [
-        (User::new("ann").in_groups(&[READERS, WRITERS]), "ledger"),
-        (User::new("ben").in_groups(&[READERS, WRITERS]), "board"),
+        (ann().in_groups(&[READERS, WRITERS]), "ledger"),
+        (ben().in_groups(&[READERS, WRITERS]), "board"),
     ];
     let mut by_connection: BTreeMap<i64, BTreeSet<String>> = BTreeMap::new();
     for i in 0..12 {
@@ -180,7 +181,7 @@ fn an_application_that_overwrites_the_label_changes_nothing_for_anyone_else() {
     };
     let forgers = [
         (
-            User::new("rita").in_groups(&[READERS]),
+            rita().in_groups(&[READERS]),
             "viewer",
             [
                 query_sql(&format!(
@@ -194,7 +195,7 @@ fn an_application_that_overwrites_the_label_changes_nothing_for_anyone_else() {
             ],
         ),
         (
-            User::new("wanda").in_groups(&[WRITERS]),
+            wanda().in_groups(&[WRITERS]),
             "board",
             [
                 op(
@@ -270,10 +271,10 @@ fn an_application_that_overwrites_the_label_changes_nothing_for_anyone_else() {
 
     // Everyone else, at once, on every connection: their own label.
     let others = [
-        (User::new("bob").in_groups(&[READERS]), "viewer", "query"),
-        (User::new("wendy").in_groups(&[WRITERS]), "board", "execute"),
-        (User::new("bob").in_groups(&[READERS]), "board", "query"),
-        (User::new("wendy").in_groups(&[WRITERS]), "board", "execute"),
+        (bob().in_groups(&[READERS]), "viewer", "query"),
+        (wendy().in_groups(&[WRITERS]), "board", "execute"),
+        (bob().in_groups(&[READERS]), "board", "query"),
+        (wendy().in_groups(&[WRITERS]), "board", "execute"),
     ];
     let bodies: Vec<(User, &str, Value)> = others
         .iter()

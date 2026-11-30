@@ -28,7 +28,7 @@ use blackbox::project::{
 use blackbox::scenario::{CONTACT, Scenario};
 use blackbox::sdk::{TempProject, run_tooling};
 use blackbox::tool::Machine;
-use blackbox::{User, Vm, VmOptions};
+use blackbox::{Vm, VmOptions};
 use serde_json::{Value, json};
 
 /// A program, and a machine signed in to it as [`bea`].
@@ -502,7 +502,7 @@ fn an_own_grant_below_the_declared_level_warns_and_does_not_fail() {
         ("readers", &write, "write", json!("read")),
     ] {
         let machine = Machine::new();
-        machine.sign_in(&scenario.vm, &User::new("bea").in_groups(&[group]));
+        machine.sign_in(&scenario.vm, &bea().in_groups(&[group]));
         let report = Report::passed(&check(&machine, &project.dir));
         let warnings = report.warnings_for("own-grant-below-declared");
         assert_eq!(
@@ -543,7 +543,7 @@ fn an_own_grant_at_the_declared_level_or_above_says_nothing() {
     let write = declaring_at("write");
     for (group, project) in [("readers", &read), ("writers", &read), ("writers", &write)] {
         let machine = Machine::new();
-        machine.sign_in(&scenario.vm, &User::new("bea").in_groups(&[group]));
+        machine.sign_in(&scenario.vm, &bea().in_groups(&[group]));
         Report::clean(&check(&machine, &project.dir));
     }
 }

@@ -6,8 +6,8 @@
 
 use blackbox::api::marked_bundle;
 use blackbox::logs::{from_to, go_back};
-use blackbox::people::alice;
-use blackbox::{User, Vm, VmOptions, assert_api_error};
+use blackbox::people::{alice, bob};
+use blackbox::{Vm, VmOptions, assert_api_error};
 use serde_json::Value;
 
 fn vm() -> Vm {
@@ -59,7 +59,7 @@ fn latest_version_is_null_before_a_version_the_highest_number_after_and_above_se
     // "Contributors and sharing": only who can open it reads it; to them
     // `contributor` is false and `shared_with` null).
     api.share_with_everyone("board");
-    let read = vm.api_as(&User::new("bob")).application("board");
+    let read = vm.api_as(&bob()).application("board");
     assert_eq!(read["latest_version"], 4, "{read}");
     assert_eq!(read["serving_version"], 4, "{read}");
     assert_eq!(read["contributor"], false, "{read}");

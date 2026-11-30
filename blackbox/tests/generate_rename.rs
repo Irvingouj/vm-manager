@@ -10,13 +10,13 @@
 use std::fs;
 use std::time::Duration;
 
-use blackbox::User;
 use blackbox::generate::{
     DataLoss, Generated, NOTES_AND_LABELS_SCHEMA_TS, NOTES_BODY_AND_TEXT_SCHEMA_TS,
     assert_destroys, assert_unchanged, column, generate, generate_in_words, generate_with_env,
     journal_migrations, own_tmpdir, project_with,
 };
 use blackbox::own_database::{Own, own_execute};
+use blackbox::people::ann;
 use blackbox::project::{
     NOTES_AND_TAGS_SCHEMA_TS, NOTES_RENAMED_SCHEMA_TS, NOTES_SCHEMA_TS, Tree, sql_files, squashed,
     stack_line_in,
@@ -131,7 +131,7 @@ fn a_table_dropped_and_another_added_is_rename_not_generated() {
 #[test]
 fn the_add_copy_drop_path_renames_a_column_over_rows_that_are_there() {
     let own = Own::start();
-    let ann = User::new("ann").in_groups(&["staff"]);
+    let ann = ann().in_groups(&["staff"]);
     let machine = Machine::new();
     let project = project_with("rename-path", NOTES_SCHEMA_TS);
     let db = own.install("rename-path", &journal_migrations(&project.dir));

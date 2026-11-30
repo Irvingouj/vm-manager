@@ -18,12 +18,10 @@ use crate::history::{
     send_later_ok,
 };
 use crate::history_op::history_call;
-use crate::http::{Response, User};
+use crate::http::Response;
 use crate::own_database::{Migration, Own, OwnDatabase, assert_ok, own_execute};
+use crate::people::alice;
 use crate::scenario::lines;
-
-/// The User whose writes give the tables their history.
-pub const WRITER: &str = "alice";
 
 /// The name of the migration of the first Version that makes the tables of
 /// these tests.
@@ -126,7 +124,7 @@ pub fn rewrite_tables() -> Migration {
     Migration::new(REWRITE_TABLES, &refs)
 }
 
-/// The writes [`seed`] makes as [`WRITER`], each one `execute`; with the
+/// The writes [`seed`] makes as [`alice`], each one `execute`; with the
 /// rows of `turn_0` to `turn_9` ([`turn_writes`]) they change
 /// [`SEEDED_ROWS`] rows.
 pub const SEED: [&str; 14] = [
@@ -157,13 +155,13 @@ pub fn turn_writes() -> Vec<String> {
 }
 
 /// Gives every table of [`rewrite_tables`] history: the writes of [`SEED`]
-/// and [`turn_writes`] as [`WRITER`], acting as the User, each answered
+/// and [`turn_writes`] as [`alice`], acting as the User, each answered
 /// `ok`.
 pub fn seed(own: &Own) {
     let mut writes: Vec<String> = SEED.iter().map(|s| (*s).to_owned()).collect();
     writes.extend(turn_writes());
     let calls: Vec<Value> = writes.iter().map(|sql| own_execute("user", sql)).collect();
-    let (_, answers) = own.run(&User::new(WRITER), APP, &calls);
+    let (_, answers) = own.run(&alice(), APP, &calls);
     for (sql, answer) in writes.iter().zip(&answers) {
         assert_ok(answer, &format!("the harness's own check: seeding {sql:?}"));
     }
@@ -215,14 +213,12 @@ impl Rewrite {
         send_later_ok(&self.own, &mut self.sent, more);
     }
 
-    /// The operation `history` of `public.<table>` as [`WRITER`], acting as
+    /// The operation `history` of `public.<table>` as [`alice`], acting as
     /// `actor`, with `extra` (`key`, `limit`, ...); what the host answered.
     pub fn read(&self, actor: &str, table: &str, extra: &Value) -> Value {
-        let (_, answer) = self.own.one(
-            &User::new(WRITER),
-            APP,
-            &history_call(actor, "public", table, extra),
-        );
+        let (_, answer) = self
+            .own
+            .one(&alice(), APP, &history_call(actor, "public", table, extra));
         answer
     }
 

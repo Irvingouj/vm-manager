@@ -18,6 +18,7 @@
 //!   the folder up with the host's own tools;
 //! - `deploy/.env.example` lists `VIBE_STORAGE_DIR`.
 
+use blackbox::project::squashed;
 use blackbox::release::read_repository_file;
 use yaml_rust2::{Yaml, YamlLoader};
 
@@ -141,11 +142,6 @@ fn the_env_example_lists_the_storage_value() {
         example.contains("VIBE_STORAGE_DIR"),
         "expected deploy/.env.example to list VIBE_STORAGE_DIR (CONTRACT.md, \"Storage: Installing\")"
     );
-}
-
-/// `text` with every run of white space one space.
-fn squashed(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// The at most `chars` characters of `text` that follow byte offset `at`

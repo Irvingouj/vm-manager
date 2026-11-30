@@ -32,7 +32,7 @@ use blackbox::lost_answer::behind_a_proxy;
 use blackbox::lost_answer::lose_dropped;
 use blackbox::lost_answer::{HeldPostgres, LOST_WRITE_TIMEOUT, SETTLE, host_call_refused, quickly};
 use blackbox::lost_answer::{assert_lost, insert_note};
-use blackbox::people::administrator;
+use blackbox::people::{administrator, member_api};
 use blackbox::postgres::Platform;
 use blackbox::resources::{
     admin_resource, body, connection, connections_of, location_body, reader_direct, records_waited,
@@ -95,7 +95,7 @@ fn lose_held(postgres: &HeldPostgres, request: Request, what: &str) {
 /// `GET` of what shows the Resource: each `503` `unavailable`, at once.
 fn assert_not_shown_meanwhile(vm: &Vm, resource: &str, group: &str, what: &str) {
     let admin = vm.api_as(&administrator());
-    let member = vm.api_as(&User::new("member-api").in_groups(&[group]));
+    let member = vm.api_as(&member_api().in_groups(&[group]));
     for (api, path) in [
         (&admin, format!("/v1/resources/{resource}/grants")),
         (&admin, "/v1/admin/resources".to_owned()),

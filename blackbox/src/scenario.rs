@@ -15,9 +15,9 @@ use serde_json::{Value, json};
 
 use crate::api::{Api, assert_recent_rfc3339, version_body_declaring};
 use crate::http::{REQUEST_TIMEOUT, Response, User};
-use crate::people::administrator;
+use crate::people::{administrator, installer};
 use crate::shared_database::{Login, Session, SharedDatabase};
-use crate::vm::{INSTALLER, Vm, VmOptions, fixture_bundle};
+use crate::vm::{Vm, VmOptions, fixture_bundle};
 
 /// The Group named with `--administrators-group`.
 pub const ADMINISTRATORS: &str = "platform-admins";
@@ -291,11 +291,11 @@ impl Scenario {
         }
     }
 
-    /// Creates the Application `name` as [`INSTALLER`], shares it with
+    /// Creates the Application `name` as [`installer`], shares it with
     /// everyone, and sends the fixture `file` as its first Version, declaring
     /// these Resources as (name, access level).
     pub fn install(&self, name: &str, file: &str, declared: &[(&str, &str)]) {
-        let api = self.vm.api_as(&User::new(INSTALLER));
+        let api = self.vm.api_as(&installer());
         let created = api.create_application(name);
         if created.status != 201 {
             self.vm.fail(&format!(

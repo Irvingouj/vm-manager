@@ -3,6 +3,7 @@
 //! headers never reach Application code.
 
 use blackbox::expect::assert_user;
+use blackbox::people::alice;
 use blackbox::records::is_from_application_code;
 use blackbox::{Request, User, Vm, VmOptions};
 use serde_json::Value;
@@ -26,7 +27,7 @@ fn with_the_stand_in_off_a_stated_user_is_refused_401_and_no_application_code_ru
             .application("honest", "honest.js")
             .application("calls-at-load", "calls-at-load.js"),
     );
-    let alice = User::new("alice").in_groups(&["staff"]);
+    let alice = alice().in_groups(&["staff"]);
     for application in ["honest", "calls-at-load"] {
         for path in ["/", "/hello"] {
             let request = vm.request(application, path).as_user(&alice);
@@ -72,7 +73,7 @@ fn with_the_stand_in_on_a_request_without_sign_in_is_refused_401_and_no_applicat
 #[test]
 fn the_stated_user_and_groups_reach_ctx_user() {
     let vm = stand_in_on();
-    let alice = User::new("alice").in_groups(&["staff", "finance"]);
+    let alice = alice().in_groups(&["staff", "finance"]);
     let answer = vm.get_as(&alice, "honest", "/");
     answer.expect_status(200);
     assert_user(&answer.json()["user"], &alice, "ctx.user()");
@@ -107,7 +108,7 @@ fn the_stand_in_headers_are_read_in_any_letter_case() {
     answer.expect_status(200);
     assert_user(
         &answer.json()["user"],
-        &User::new("alice").in_groups(&["staff"]),
+        &alice().in_groups(&["staff"]),
         "ctx.user() with the headers in odd letter case",
     );
 }
@@ -123,7 +124,7 @@ fn groups_are_trimmed_empty_ones_dropped_and_repeats_kept_once() {
     answer.expect_status(200);
     assert_user(
         &answer.json()["user"],
-        &User::new("alice").in_groups(&["staff", "finance"]),
+        &alice().in_groups(&["staff", "finance"]),
         "ctx.user() for Groups \" staff ,, finance,staff , ,finance\"",
     );
 }
@@ -236,7 +237,7 @@ fn x_vm_headers_never_reach_application_code_in_any_letter_case() {
     let vm = stand_in_on();
     let answer = vm
         .request("honest", "/")
-        .as_user(&User::new("alice").in_groups(&["staff"]))
+        .as_user(&alice().in_groups(&["staff"]))
         .header("X-VM-Stand-In-Note", "hidden")
         .header("x-Vm-anything", "hidden")
         .header("X-VM-REQUEST-ID", "forged")
@@ -274,7 +275,7 @@ fn a_request_id_sent_by_the_caller_is_not_the_request_id() {
     let vm = stand_in_on();
     let answer = vm
         .request("honest", "/")
-        .as_user(&User::new("alice"))
+        .as_user(&alice())
         .header("x-vm-request-id", "forged-request-id")
         .send();
     answer.expect_status(200);

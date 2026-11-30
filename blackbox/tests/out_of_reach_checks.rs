@@ -13,14 +13,13 @@
 //! (`out_of_reach::untouched`): the rows the hostile migration changed
 //! while the capture was off are as before.
 
-use blackbox::User;
 use blackbox::history::{APP, history, history_count};
 use blackbox::out_of_reach::{
-    ANY_MIGRATION, Answers, Case, ON_DELETE, ON_INSERT, ON_UPDATE, WRITER, base_and,
-    capture_trigger, capture_triggers, failed, install_seeded, refused, run_cases, start,
-    with_function,
+    ANY_MIGRATION, Answers, Case, ON_DELETE, ON_INSERT, ON_UPDATE, base_and, capture_trigger,
+    capture_triggers, failed, install_seeded, refused, run_cases, start, with_function,
 };
 use blackbox::own_database::{Migration, OwnDatabase, assert_did_not_run, ident, own_execute};
+use blackbox::people::alice;
 use blackbox::scenario::lines;
 
 const CAPTURE_CHANGED: Answers = &[refused("capture-changed")];
@@ -581,7 +580,7 @@ fn while_a_user_made_cast_to_json_exists_every_change_of_a_captured_table_fails_
     let mut wrong = Vec::new();
     for actor in ["user", "application"] {
         for write in writes {
-            let (_, answer) = own.one(&User::new(WRITER), APP, &own_execute(actor, write));
+            let (_, answer) = own.one(&alice(), APP, &own_execute(actor, write));
             let code = assert_did_not_run(&answer, write);
             if code.as_deref() != Some("VM003") || answer["error"]["kind"] != "database" {
                 wrong.push(format!("  as {actor}: {write}: {answer}"));
@@ -605,7 +604,7 @@ fn while_a_user_made_cast_to_json_exists_every_change_of_a_captured_table_fails_
     );
     // Without the cast, writes are recorded again.
     db.superuser().batch(r#"DROP CAST (public."mood" AS json)"#);
-    let (_, answer) = own.one(&User::new(WRITER), APP, &own_execute("user", writes[0]));
+    let (_, answer) = own.one(&alice(), APP, &own_execute("user", writes[0]));
     assert!(answer["ok"].is_object(), "{answer}");
     let recorded = history(&db);
     assert_eq!(
