@@ -5,6 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -108,6 +109,10 @@ pub struct VmOptions {
     /// that allocates without bound gives one, so that while it is red the
     /// program is ended early and takes little of the machine.
     memory_cap_mib: Option<u64>,
+    /// The program is started as the leader of a process group of its own,
+    /// so that a test can send a signal to the program's group (what
+    /// Ctrl-C at a terminal does) without sending it to the test runner.
+    own_process_group: bool,
 }
 
 /// How the harness's clients reach a program that serves TLS itself: the
@@ -157,6 +162,7 @@ impl Default for VmOptions {
             env: Vec::new(),
             no_secret_key: false,
             memory_cap_mib: None,
+            own_process_group: false,
             tls: None,
             hidden: Vec::new(),
         }
@@ -240,6 +246,16 @@ impl VmOptions {
             .position(|a| a == name)
             .and_then(|at| self.extra_args.get(at + 1))
             .map(String::as_str)
+    }
+
+    /// Starts the program as the leader of a process group of its own, so
+    /// that [`crate::engine_process::signal_programs_group`] can send a
+    /// signal to its group (what Ctrl-C at a terminal does) and to nothing
+    /// of the test runner's.
+    #[must_use]
+    pub fn own_process_group(mut self) -> Self {
+        self.own_process_group = true;
+        self
     }
 
     /// Starts the program with this environment variable set, in place of
@@ -592,7 +608,8 @@ impl Vm {
             vm_binary().display(),
             args.join(" ")
         );
-        let mut child = Command::new(vm_binary())
+        let mut command = Command::new(vm_binary());
+        command
             .args(&args)
             .env("VIBE_DATABASE_URL", platform.url())
             .env_remove("VIBE_OIDC_CLIENT_SECRET")
@@ -602,7 +619,12 @@ impl Vm {
             .envs(options.env.iter().map(|e| (&e.name, &e.value)))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::piped());
+        if options.own_process_group {
+            // The program leads a process group of its own (its process id).
+            command.process_group(0);
+        }
+        let mut child = command
             .spawn()
             .unwrap_or_else(|e| panic!("cannot start `{command_line}`: {e}"));
         let stderr = child.stderr.take().expect("the child's stderr is piped");

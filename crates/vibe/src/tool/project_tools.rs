@@ -24,7 +24,7 @@ use std::io::{self, ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
-use tokio::signal::unix::{Signal, SignalKind, signal};
+use crate::signals::{self, Stop};
 
 use super::child::{self, Kept, Sink};
 use super::theirs::Theirs;
@@ -67,22 +67,26 @@ pub(super) enum Bounded<T> {
     Interrupted(&'static str),
 }
 
-/// The handlers of `SIGINT`, `SIGTERM` and `SIGHUP`: from when they are
-/// made, these end the run (in [`Signals::within`]) rather than the
-/// program, so that what it started is stopped.
+/// The listener for `SIGINT`, `SIGTERM` and `SIGHUP`: from when it is made,
+/// these end the run (in [`Signals::within`]) rather than the program, so
+/// that what it started is stopped.
 pub(super) struct Signals {
-    interrupt: Signal,
-    terminate: Signal,
-    hangup: Signal,
+    listening: signals::Signals,
 }
 
 impl Signals {
     pub(super) fn listen(who: &Who) -> Result<Self, Ending> {
-        Ok(Self {
-            interrupt: listen(SignalKind::interrupt(), who)?,
-            terminate: listen(SignalKind::terminate(), who)?,
-            hangup: listen(SignalKind::hangup(), who)?,
-        })
+        match signals::Signals::listen(&[Stop::Interrupt, Stop::Terminate, Stop::Hangup]) {
+            Ok(listening) => Ok(Self { listening }),
+            Err(error) => Err(Ending::new(
+                Exit::Failed,
+                "failed",
+                format!(
+                    "{} cannot take its signals ({error}): run it again",
+                    who.command
+                ),
+            )),
+        }
     }
 
     /// `body`, held to `limit` and ended by a signal. When a signal comes or
@@ -93,31 +97,26 @@ impl Signals {
         limit: Duration,
         body: impl Future<Output = T>,
     ) -> Bounded<T> {
-        tokio::select! {
-            ended = tokio::time::timeout(limit, body) => match ended {
-                Ok(ended) => Bounded::Ended(ended),
-                Err(_) => Bounded::TimedOut,
+        // A caller may use `Duration::MAX` to mean "until a signal". The
+        // deadline is then beyond what `Instant` can represent.
+        let deadline = tokio::time::Instant::now().checked_add(limit);
+        tokio::pin!(body);
+        match deadline {
+            Some(deadline) => tokio::select! {
+                biased;
+                stop = self.listening.next() => Bounded::Interrupted(stop.word()),
+                ended = tokio::time::timeout_at(deadline, &mut body) => match ended {
+                    Ok(ended) => Bounded::Ended(ended),
+                    Err(_) => Bounded::TimedOut,
+                },
             },
-            _ = self.interrupt.recv() => Bounded::Interrupted("SIGINT"),
-            _ = self.terminate.recv() => Bounded::Interrupted("SIGTERM"),
-            _ = self.hangup.recv() => Bounded::Interrupted("SIGHUP"),
+            None => tokio::select! {
+                biased;
+                stop = self.listening.next() => Bounded::Interrupted(stop.word()),
+                ended = &mut body => Bounded::Ended(ended),
+            },
         }
     }
-}
-
-/// A handler of `kind`, which from now on ends the run rather than the
-/// program.
-fn listen(kind: SignalKind, who: &Who) -> Result<Signal, Ending> {
-    signal(kind).map_err(|error| {
-        Ending::new(
-            Exit::Failed,
-            "failed",
-            format!(
-                "{} cannot take its signals ({error}): run it again",
-                who.command
-            ),
-        )
-    })
 }
 
 pub(super) fn own_folder_failed(error: &io::Error, who: &Who) -> Ending {

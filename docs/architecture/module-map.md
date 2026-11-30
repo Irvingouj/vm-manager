@@ -38,6 +38,7 @@ The package `vibe` (`crates/vibe`) is one crate: the platform program (`vibe ser
 - `user`: a User, as the platform knows one (`UserId`, and `ProviderGroup`, a Group as the identity provider sent it, kept apart from `resource_name::Group`).
 - `version_number`: a Version's number (positive, never 0) and `GoBack`, the two numbers of a going back, named (ADR 0036).
 - `task`: a spawned task and the value that owns it; the one place the program calls `tokio::spawn` (`clippy.toml` bans it elsewhere).
+- `signals`: the signals that end a run (`SIGINT`, `SIGTERM`, `SIGHUP`), listened for through `tokio::signal::unix`: the one place.
 - `statement`: a statement without its values, for the Operation log.
 - `origin`: the addresses a browser reaches and the one writer of an address's text (`Address`), the names under the domain that are the platform's own, and the rule that refuses a request from another origin.
 - `application_name`: an Application's name, its subdomain, and the one rule of it (`ApplicationName`, `is_dns_label`); `registry` re-exports it.
@@ -134,6 +135,12 @@ The first three are three mechanisms on purpose (`task-pool.md`, "Looked at and 
 | The maximum length of a presented credential, verifier or grant | `tool_credentials::MAX_PRESENTED` |
 | Percent-encoding and strict percent-decoding | `percent` |
 | The owner of a spawned task (`OwnedTask::spawn`) | `task::OwnedTask` |
+| Listening for `SIGINT`, `SIGTERM`, `SIGHUP` (`vibe serve`, the tool) | `signals::Signals` |
+| The engine process's first argument, the exit code for out of memory | `engine::ENGINE_ARGUMENT` (and `ENGINE_FLAG`, its name as `main` reads it), `openworkers_runtime_v8::security::OUT_OF_MEMORY_EXIT_CODE` |
+| The channels of an engine process: the h2 builders, their windows, budgets and stream allowances, the framing of a message (a typed head, then its bytes as they are), and an exchange on either side (`ask`, `respond`, `Sink`) | `engine::process::wire` |
+| The answer of a call that could not be put to the program | `boundary::unavailable_answer` |
+| Why an engine process ends by itself (what it writes to standard error) | `engine::EngineProcessError` |
+| Why an engine did not take a Version's code, and the word the log says | `boundary::LoadError` |
 | The tool's signed request, JSON of an accepted answer, the API's error body | `tool::{call, json_of, error_words}` |
 | The tool's kept sign-in, a time's day, a project's resource folders | `tool::{signed_in, day_of, resource_folder, resources_folder}` |
 | The names under the domain the platform keeps (`api`, `auth`, `dashboard`, and the reserved ones) | `origin` |

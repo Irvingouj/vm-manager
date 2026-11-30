@@ -45,6 +45,12 @@
 //       { ok, error, ms }; hold the request open for holdMs; then
 //       { held: <n>, after } — the bodies are open while the request is in
 //       flight
+//   /hold-pieces { resource, keys, holdMs }
+//       get every key in turn; one piece of each body read, the rest left
+//       unread; then nothing for holdMs; { held: <n>, pieces: [<bytes>...] }
+//       (a get that is not a file: { held, failed: { answer } })
+//   /whoami-one
+//       one `whoami`, answered at once: { ok: true } (the cheapest host call)
 //   /put-one { resource, key, body }
 //       one put of a small string, answered as it comes: { answer, ms }
 //   /get-one { resource, key }
@@ -224,6 +230,24 @@ globalThis.default = {
         }
         await sleep(Number(b.holdMs || 0));
         return json({ held: bodies.length, after });
+      }
+      case "/hold-pieces": {
+        const readers = [];
+        const pieces = [];
+        for (const key of b.keys || []) {
+          const answer = await call("storage.get", { resource: b.resource, key });
+          if (!answer || !answer.ok) return json({ held: readers.length, failed: { answer } });
+          const reader = answer.ok.body.getReader();
+          const first = await reader.read();
+          readers.push(reader);
+          pieces.push(first.done ? 0 : first.value.length);
+        }
+        await sleep(Number(b.holdMs || 0));
+        return json({ held: readers.length, pieces });
+      }
+      case "/whoami-one": {
+        const answer = await call("whoami", {});
+        return json({ ok: !!(answer && answer.ok) });
       }
       case "/put-one": {
         const began = Date.now();

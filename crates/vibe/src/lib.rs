@@ -130,6 +130,7 @@ pub mod server;
 pub mod setup;
 pub mod shares;
 pub mod sign_in;
+pub mod signals;
 pub mod statement;
 pub mod storage;
 pub mod structure;

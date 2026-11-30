@@ -590,6 +590,46 @@ pub(crate) fn captured_in_tests(body: impl FnOnce()) -> Vec<String> {
     taken.clone()
 }
 
+/// The records made on this thread while it lives, for the tests of other
+/// modules (the one way of reading the log in a test: the program's own layer
+/// writing into a list).
+#[cfg(test)]
+pub(crate) struct Capture {
+    lines: std::sync::Arc<Mutex<Vec<String>>>,
+    _subscriber: tracing::subscriber::DefaultGuard,
+}
+
+#[cfg(test)]
+impl Capture {
+    /// The records written since, each read as a `T` (the test's own type
+    /// of what it looks at), in order; a line that is not one is left out.
+    pub(crate) fn records<T: serde::de::DeserializeOwned>(&self) -> Vec<T> {
+        self.lines
+            .lock()
+            .iter()
+            .filter_map(|line| crate::open::read_str(line).ok())
+            .collect()
+    }
+}
+
+/// Sets the program's layer as this thread's subscriber until the returned
+/// value is dropped, writing into a list.
+#[cfg(test)]
+pub(crate) fn capture() -> Capture {
+    let lines: std::sync::Arc<Mutex<Vec<String>>> = std::sync::Arc::default();
+    let into = std::sync::Arc::clone(&lines);
+    let subscriber = Registry::default().with(Records::new(
+        move |line: &str| {
+            into.lock().push(line.to_owned());
+        },
+        Level::DEBUG,
+    ));
+    Capture {
+        lines,
+        _subscriber: tracing::subscriber::set_default(subscriber),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;

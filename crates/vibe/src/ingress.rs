@@ -722,6 +722,18 @@ impl Ingress {
                 "Busy: try again shortly.\n",
             )
             .map(Sent::from),
+            (Outcome::RetryAfter(seconds), None) => {
+                let mut response = own(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Busy: try again shortly.\n",
+                )
+                .map(Sent::from);
+                crate::theme::retry_after_in(
+                    response.headers_mut(),
+                    std::time::Duration::from_secs(seconds),
+                );
+                response
+            }
         };
         // The Application's code was given the request: its log entry,
         // made now and handed over without waiting, before the request

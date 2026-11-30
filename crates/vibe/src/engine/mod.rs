@@ -7,6 +7,8 @@
 
 mod glue;
 mod host;
+pub(crate) mod process;
+pub use process::EngineProcessError;
 
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
@@ -30,10 +32,33 @@ use crate::boundary::send_engine_event;
 use crate::boundary::{
     self, BodyMessage, Engine as EngineInterface, EngineAnswer, EngineAnswerBody, EngineEnd,
     EngineEventReceiver, EngineEventSender, EngineFuture, EngineMessage, EngineRequest, HeaderText,
-    LoadFailed, RequestBody, SubmitError, SubmitFailure, VendorChunk, VersionCode, VersionKey,
+    LoadError, RequestBody, SubmitError, SubmitFailure, VERSION_LOAD_WAIT, VendorChunk,
+    VersionCode, VersionKey,
 };
 use crate::log;
 use host::{EngineHostOps, event_deadline};
+
+/// The name of the hidden flag the program is started with as an engine
+/// process: written once, here, for both its forms below.
+macro_rules! engine_flag {
+    () => {
+        "vibe-engine"
+    };
+}
+
+/// The hidden flag as `main`'s command line names it (clap's `long_flag`).
+pub const ENGINE_FLAG: &str = engine_flag!();
+
+/// The first argument of the program when it is started as an engine process
+/// (the one home of this text: the program's `main` reads it as
+/// [`ENGINE_FLAG`], and the spawner of `process::spawn` passes it).
+pub const ENGINE_ARGUMENT: &str = concat!("--", engine_flag!());
+
+/// Runs the hidden child mode used by this executable for an Application's
+/// engine: `main`'s answer to the hidden flag.
+pub fn run_hidden() -> Result<(), EngineProcessError> {
+    process::run_hidden()
+}
 
 /// Fixed queues and per-request runtime limits for one engine pool.
 #[derive(Clone)]
@@ -52,6 +77,10 @@ log::record_type! {
         application: Option<&'a str>,
         #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+        /// What the error was, in words, when `error` is a word of the
+        /// program's (`boundary::LoadWord`).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        detail: Option<&'a str>,
     }
 }
 
@@ -190,7 +219,6 @@ impl Drop for RequestCallHold {
 }
 
 const MOST_VERSIONS: usize = 64;
-const VERSION_LOAD_WAIT: Duration = Duration::from_secs(30);
 
 struct VersionEntry {
     script: Arc<str>,
@@ -447,15 +475,19 @@ impl LocalEngine {
 }
 
 impl EngineInterface for LocalEngine {
-    fn load_version<'a>(&'a self, code: VersionCode) -> EngineFuture<'a, Result<(), LoadFailed>> {
+    fn load_version<'a>(
+        &'a self,
+        code: VersionCode,
+        _deadline: tokio::time::Instant,
+    ) -> EngineFuture<'a, Result<(), LoadError>> {
         Box::pin(async move {
             let deadline = tokio::time::Instant::now()
                 .checked_add(VERSION_LOAD_WAIT)
                 .unwrap_or_else(tokio::time::Instant::now);
             let _loader = tokio::time::timeout_at(deadline, self.version_loader.acquire())
                 .await
-                .map_err(|_| LoadFailed::TableFull)?
-                .map_err(|_| LoadFailed::Stopped)?;
+                .map_err(|_| LoadError::TableFull)?
+                .map_err(|_| LoadError::Stopped)?;
             let mut changed = self.versions.lock().changed.subscribe();
             loop {
                 let room = {
@@ -470,8 +502,8 @@ impl EngineInterface for LocalEngine {
                 }
                 tokio::time::timeout_at(deadline, changed.changed())
                     .await
-                    .map_err(|_| LoadFailed::TableFull)?
-                    .map_err(|_| LoadFailed::Stopped)?;
+                    .map_err(|_| LoadError::TableFull)?
+                    .map_err(|_| LoadError::Stopped)?;
             }
 
             // Build the script outside the Version-table lock. The load
@@ -482,7 +514,7 @@ impl EngineInterface for LocalEngine {
                 return Ok(());
             }
             if versions.make_room() == Room::Full {
-                return Err(LoadFailed::TableFull);
+                return Err(LoadError::TableFull);
             }
             versions.clock = versions.clock.saturating_add(1);
             let last_used = versions.clock;
@@ -609,7 +641,7 @@ struct ThreadEngine {
 impl ThreadEngine {
     fn run(self: Arc<Self>, mut jobs: mpsc::Receiver<Job>) {
         let runtime = match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
+            .enable_time()
             .build()
         {
             Ok(runtime) => runtime,
@@ -617,6 +649,7 @@ impl ThreadEngine {
                 log::report(&EngineFailed {
                     application: None,
                     error: Some(error.to_string()),
+                    detail: None,
                 });
                 while let Ok(job) = jobs.try_recv() {
                     drop(job);

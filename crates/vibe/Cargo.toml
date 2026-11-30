@@ -27,6 +27,8 @@ hyper-util.workspace = true
 axum.workspace = true
 maud.workspace = true
 tower.workspace = true
+h2.workspace = true
+async-io.workspace = true
 serde.workspace = true
 serde_path_to_error.workspace = true
 serde_urlencoded.workspace = true
@@ -82,6 +84,9 @@ thiserror.workspace = true
 # tests run against (src/platform_db). `blackbox` depends on no product
 # crate, so this is no cycle and gives it no way in.
 blackbox = { path = "../../blackbox" }
+# Paused time for the tests of how engine processes are started
+# (src/engine/process/start_tests.rs).
+tokio = { workspace = true, features = ["test-util"] }
 
 [lints]
 workspace = true

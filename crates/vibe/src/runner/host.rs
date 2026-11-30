@@ -8,13 +8,15 @@ use openworkers_runtime_v8::runtime::stream_manager::{
     DEFAULT_HIGH_WATER_MARK, StreamChunk, StreamManager,
 };
 use parking_lot::Mutex;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::boundary::{
-    self, Activity, BindingCall, BodyHandoff, BodyMarkerKind, BodyMessage, BodyReceiver, CallBody,
-    CallDecision, FetchCall, HostCall, Program, ProgramFuture,
+    self, Activity, Admission, BindingCall, BodyHandoff, BodyMarkerKind, BodyMessage, BodyReceiver,
+    CallBody, CallDecision, CallHead, FetchCall, HostCall, Permit, Program, ProgramFuture,
 };
-use crate::gateway::{Decision, Failed, FetchDecision, Gateway, LIMIT, LimitWord, Refusal, Said};
+use crate::gateway::{
+    Admit, Decision, Failed, FetchDecision, Gateway, Guard, LIMIT, LimitWord, Refusal, Said,
+};
 use crate::log;
 use crate::open::Open;
 use crate::oplog::Outcome;
@@ -32,6 +34,43 @@ pub struct RequestProgram {
     // Serializing its short handoff decision prevents concurrent calls from
     // taking a temporary receiver installed by a call that will be refused.
     body_locks: Mutex<HashMap<u64, Arc<tokio::sync::Mutex<()>>>>,
+    /// How many of the calls made in flight have been decided (their
+    /// `host-call` record is written, or they were answered at their head):
+    /// at most the request's calls, a number.
+    decided: Arc<watch::Sender<u64>>,
+}
+
+/// One call made in flight, not yet decided. It counts as decided once, when
+/// [`Decide::done`] is called or, if the call never gets that far (the engine
+/// process let go of it), when it is dropped. A call made with no request in
+/// flight counts for nothing.
+struct Decide {
+    counter: Option<Arc<watch::Sender<u64>>>,
+}
+
+impl Decide {
+    fn done(&mut self) {
+        if let Some(counter) = self.counter.take() {
+            counter.send_modify(|n| *n = n.saturating_add(1));
+        }
+    }
+}
+
+impl Drop for Decide {
+    fn drop(&mut self) {
+        self.done();
+    }
+}
+
+/// What a call's head said to the program.
+enum Settled {
+    /// The call is answered; its arguments are not needed.
+    Answered(Open),
+    /// A `fetch`: a call to take whose arguments are needed, and whose place
+    /// in the program's bounds is not taken at its size.
+    Fetch,
+    /// A call of an Application operation of this many bytes of arguments.
+    Sized(u64),
 }
 
 /// A task that moves a body of the stream `stream`, ended with its owner.
@@ -77,6 +116,16 @@ struct PendingCallBody {
     taken_before: TakenBefore,
 }
 
+/// What the program takes for a call when its head is admitted, and holds
+/// until the call is answered: its place among the calls not yet answered
+/// and, for an operation that opens a body, its place among the bodies the
+/// request has open.
+struct Held {
+    call: Guard,
+    place: Option<crate::storage::Guard>,
+    decide: Decide,
+}
+
 /// A stream an answer gave back unread, as the connection takes it: its
 /// bytes, and the task that feeds them, which outlives the request.
 pub struct TakenStream {
@@ -104,6 +153,16 @@ log::record_type! {
 }
 
 impl RequestProgram {
+    /// A call made now, to be counted as decided.
+    fn deciding(&self, head: &CallHead) -> Decide {
+        Decide {
+            counter: head
+                .active
+                .is_in_flight()
+                .then(|| Arc::clone(&self.decided)),
+        }
+    }
+
     pub fn new(in_flight: Arc<InFlight>, gateway: Arc<dyn Gateway>) -> Self {
         Self {
             in_flight,
@@ -111,89 +170,197 @@ impl RequestProgram {
             body_tasks: Mutex::new(Vec::new()),
             guest_streams: Mutex::new(HashMap::new()),
             body_locks: Mutex::new(HashMap::new()),
+            decided: Arc::new(watch::channel(0).0),
         }
     }
 
-    async fn invoke_call(&self, mut call: BindingCall, bodies: Vec<CallBody>) -> Open {
-        self.set_request_ends(call.remaining);
-        let activity = call.active;
-        if call.binding == boundary::PLATFORM_BINDING {
-            return self.platform_call(&call.operation, activity);
+    /// What a call's head alone says to the program: whatever needs no
+    /// arguments is answered here, and what is left is a call to take.
+    fn settle(&self, head: &CallHead) -> Settled {
+        self.set_request_ends(head.remaining);
+        let activity = head.active;
+        if head.binding == boundary::PLATFORM_BINDING {
+            return Settled::Answered(self.platform_call(&head.operation, activity));
         }
-        let size = match call.decision {
+        let size = match &head.decision {
             CallDecision::Refused => {
-                self.host_call(activity, &call.operation, Some(LIMIT));
-                return limit(LimitWord::Arguments);
+                self.host_call(activity, &head.operation, Some(LIMIT));
+                return Settled::Answered(limit(LimitWord::Arguments));
             }
             CallDecision::WouldRefuse(word) => {
-                let answer = match LimitWord::of(&word) {
+                let answer = match LimitWord::of(word) {
                     Some(LimitWord::Calls) => limit(LimitWord::Calls),
                     _ => limit(LimitWord::Arguments),
                 };
-                self.host_call(activity, &call.operation, Some(LIMIT));
-                return answer;
+                self.host_call(activity, &head.operation, Some(LIMIT));
+                return Settled::Answered(answer);
             }
             CallDecision::Missing => None,
-            CallDecision::Size(size) => Some(size),
+            CallDecision::Size(size) => Some(*size),
         };
 
-        if call.binding == boundary::FETCH_BINDING
-            && FetchCall::of(&call.operation) == Some(FetchCall::Fetch)
+        if head.binding == boundary::FETCH_BINDING
+            && FetchCall::of(&head.operation) == Some(FetchCall::Fetch)
         {
-            let (pending, body_locks) = match activity {
-                Activity::InFlight => {
-                    let body_locks = self.lock_call_bodies(&bodies).await;
-                    (self.prepare_call_bodies(&mut call.args, bodies), body_locks)
-                }
-                Activity::Ended => (Vec::new(), Vec::new()),
-            };
-            // The gateway's reader of a fetch reads the arguments as its
-            // types (`outbound::request::read`).
-            let FetchDecision {
-                decision: Decision { refused, answer },
-                host,
-            } = self.gateway.fetch(&self.in_flight, activity, &call.args);
-            self.finish_call_bodies(pending);
-            self.host_call_to(activity, FetchCall::Fetch.word(), refused, host.as_deref());
-            drop(body_locks);
-            return answer.await;
+            return Settled::Fetch;
         }
 
-        if call.binding != boundary::APPLICATION_BINDING {
+        if head.binding != boundary::APPLICATION_BINDING {
             let refusal = match activity {
-                Activity::InFlight => Refusal::unknown_operation(&call.operation),
+                Activity::InFlight => Refusal::unknown_operation(&head.operation),
                 Activity::Ended => Refusal::no_request(),
             };
-            self.host_call(activity, &call.operation, Some(refusal.reason));
-            return refusal.to_wire();
+            self.host_call(activity, &head.operation, Some(refusal.reason));
+            return Settled::Answered(refusal.to_wire());
         }
 
-        let Some(size) = size else {
-            self.host_call(activity, &call.operation, Some(LIMIT));
-            return limit(LimitWord::Arguments);
+        match size {
+            Some(size) => Settled::Sized(size),
+            None => {
+                self.host_call(activity, &head.operation, Some(LIMIT));
+                Settled::Answered(limit(LimitWord::Arguments))
+            }
+        }
+    }
+
+    /// Takes a call's place in the Application's share and the program's
+    /// 256 MiB at its size, before its arguments are read (ADR 0024).
+    async fn take_place(&self, head: &CallHead, size: u64) -> Result<Guard, Open> {
+        match self.gateway.admit(&self.in_flight, size) {
+            Admit::Taken(guard) => Ok(guard),
+            Admit::Refused(Decision { refused, answer }) => {
+                self.host_call(head.active, &head.operation, refused);
+                Err(answer.await)
+            }
+        }
+    }
+
+    async fn admit_call(&self, head: &CallHead) -> Admission {
+        let mut decide = self.deciding(head);
+        match self.settle(head) {
+            Settled::Answered(answer) => {
+                decide.done();
+                Admission::Answer(answer)
+            }
+            Settled::Fetch => Admission::Take(Some(Permit::new(decide))),
+            Settled::Sized(size) => {
+                // The place among the request's open bodies, now, in the
+                // order the calls were made: before anything that waits.
+                let place = match head.active {
+                    Activity::InFlight => self.gateway.body_place(&self.in_flight, &head.operation),
+                    Activity::Ended => None,
+                };
+                match self.take_place(head, size).await {
+                    Ok(call) => Admission::Take(Some(Permit::new(Held {
+                        call,
+                        place,
+                        decide,
+                    }))),
+                    Err(answer) => {
+                        decide.done();
+                        Admission::Answer(answer)
+                    }
+                }
+            }
+        }
+    }
+
+    async fn invoke_call(&self, call: BindingCall, bodies: Vec<CallBody>) -> Open {
+        let BindingCall {
+            head,
+            mut args,
+            permit,
+        } = call;
+        let activity = head.active;
+        let size = match self.settle(&head) {
+            Settled::Answered(answer) => {
+                // Counted as decided when the permit (if any) is dropped.
+                return answer;
+            }
+            Settled::Fetch => {
+                let mut decide = match permit.and_then(Permit::into_held::<Decide>) {
+                    Some(decide) => decide,
+                    None => self.deciding(&head),
+                };
+                let (pending, body_locks) = match activity {
+                    Activity::InFlight => {
+                        let body_locks = self.lock_call_bodies(&bodies).await;
+                        (self.prepare_call_bodies(&mut args, bodies), body_locks)
+                    }
+                    Activity::Ended => (Vec::new(), Vec::new()),
+                };
+                // The gateway's reader of a fetch reads the arguments as its
+                // types (`outbound::request::read`).
+                let FetchDecision {
+                    decision:
+                        Decision {
+                            refused,
+                            mut answer,
+                        },
+                    host,
+                } = self.gateway.fetch(&self.in_flight, activity, &args);
+                let at_once = answered_at_once(&mut answer);
+                self.finish_call_bodies(pending, AnswerReady::of(at_once.as_ref()));
+                self.host_call_to(activity, FetchCall::Fetch.word(), refused, host.as_deref());
+                decide.done();
+                drop(body_locks);
+                return match at_once {
+                    Some(answer) => answer,
+                    None => answer.await,
+                };
+            }
+            Settled::Sized(size) => size,
+        };
+        // The place was taken when the head came, before the arguments were
+        // sent; a program that was not asked takes it now.
+        let Held {
+            call: held,
+            place,
+            mut decide,
+        } = match permit.and_then(Permit::into_held::<Held>) {
+            Some(held) => held,
+            None => {
+                let decide = self.deciding(&head);
+                match self.take_place(&head, size).await {
+                    Ok(call) => Held {
+                        call,
+                        place: None,
+                        decide,
+                    },
+                    Err(answer) => return answer,
+                }
+            }
         };
         let takes_body =
-            activity.is_in_flight() && HostCall::of(&call.operation) == Some(HostCall::StoragePut);
+            activity.is_in_flight() && HostCall::of(&head.operation) == Some(HostCall::StoragePut);
         let (pending, body_locks) = if takes_body {
             let body_locks = self.lock_call_bodies(&bodies).await;
-            (self.prepare_call_bodies(&mut call.args, bodies), body_locks)
+            (self.prepare_call_bodies(&mut args, bodies), body_locks)
         } else {
             (Vec::new(), Vec::new())
         };
-        // The program's 256 MiB and the Application's 64 MiB share are
-        // decided here, after the engine has copied its bounded arguments.
-        // There is no synchronous budget question across this boundary;
-        // until a size-first protocol, each engine thread can copy at most
-        // one call whose program-side share is already full.
         // The gateway's readers read the arguments as their types
         // (`gateway::Args`), a put's body moved, not copied.
-        let Decision { refused, answer } =
-            self.gateway
-                .operate(&self.in_flight, activity, &call.operation, call.args, size);
-        self.finish_call_bodies(pending);
-        self.host_call(activity, &call.operation, refused);
+        let Decision {
+            refused,
+            mut answer,
+        } = self.gateway.operate(
+            &self.in_flight,
+            activity,
+            &head.operation,
+            args,
+            held,
+            place,
+        );
+        let at_once = answered_at_once(&mut answer);
+        self.finish_call_bodies(pending, AnswerReady::of(at_once.as_ref()));
+        self.host_call(activity, &head.operation, refused);
+        decide.done();
         drop(body_locks);
-        answer.await
+        match at_once {
+            Some(answer) => answer,
+            None => answer.await,
+        }
     }
 
     async fn lock_call_bodies(&self, bodies: &[CallBody]) -> Vec<tokio::sync::OwnedMutexGuard<()>> {
@@ -342,7 +509,14 @@ impl RequestProgram {
         pending
     }
 
-    fn finish_call_bodies(&self, pending: Vec<PendingCallBody>) {
+    /// Settles what the program did with each body of a call whose decision
+    /// has been made. `ready` says whether the answer needs no work (the call
+    /// was refused or found malformed as it was made). A body not taken by such a
+    /// call is not spoken of at all (the engine process gives the code's
+    /// stream back as a call never made leaves it); one not taken by a call
+    /// that went on to work is released, and the code's stream stays the
+    /// call's, locked (blackbox/CONTRACT.md, Storage, "a put that is refused").
+    fn finish_call_bodies(&self, pending: Vec<PendingCallBody>, ready: AnswerReady) {
         let Some(streams) = self.in_flight.streams.get().map(Arc::clone) else {
             return;
         };
@@ -352,7 +526,9 @@ impl RequestProgram {
                 if body.receiver == Receiver::Temporary && !streams.was_taken(body.stream) {
                     streams.remove_deferred_host_fed_receiver(body.stream);
                 }
-                if let Some(handoff) = body.handoff.take() {
+                if let Some(handoff) = body.handoff.take()
+                    && ready == AnswerReady::Later
+                {
                     let _sent = handoff.send(BodyHandoff::Released);
                 }
                 continue;
@@ -439,9 +615,50 @@ enum Made {
     Before,
 }
 
+/// Whether a call's answer was ready as the call was decided.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AnswerReady {
+    /// Ready at once: the call was refused or found malformed as it was made.
+    AtOnce,
+    /// The answer takes work, and is awaited.
+    Later,
+}
+
+impl AnswerReady {
+    fn of(at_once: Option<&Open>) -> Self {
+        match at_once {
+            Some(_) => Self::AtOnce,
+            None => Self::Later,
+        }
+    }
+}
+
+/// The answer of a call, when it is ready at once (polled once, with no
+/// waker: a call decided with no work to wait for); otherwise `None`, and
+/// the answer is awaited as it was.
+fn answered_at_once(answer: &mut crate::gateway::Answer) -> Option<Open> {
+    let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+    match answer.as_mut().poll(&mut context) {
+        std::task::Poll::Ready(value) => Some(value),
+        std::task::Poll::Pending => None,
+    }
+}
+
 impl Program for RequestProgram {
+    fn admit<'a>(&'a self, head: &'a CallHead) -> ProgramFuture<'a, Admission> {
+        Box::pin(self.admit_call(head))
+    }
+
     fn invoke<'a>(&'a self, call: BindingCall, bodies: Vec<CallBody>) -> ProgramFuture<'a, Open> {
         Box::pin(self.invoke_call(call, bodies))
+    }
+
+    fn calls_decided(&self, calls: u64) -> ProgramFuture<'_, ()> {
+        Box::pin(async move {
+            let mut count = self.decided.subscribe();
+            // The caller bounds the wait.
+            let _reached = count.wait_for(|decided| *decided >= calls).await;
+        })
     }
 
     fn take_body(&self, stream: u64, remaining: Duration) -> ProgramFuture<'_, BodyReceiver> {

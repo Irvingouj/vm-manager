@@ -18,6 +18,8 @@
 mod array_buffer_allocator;
 mod cpu_enforcer;
 mod cpu_timer;
+#[cfg(unix)]
+mod external_segv;
 mod heap_limit;
 mod timeout_guard;
 mod turn;
@@ -25,7 +27,13 @@ mod turn;
 #[cfg(not(feature = "sandbox"))]
 pub use array_buffer_allocator::{BufferBudget, CustomAllocator};
 pub use cpu_enforcer::CpuEnforcer;
+
+/// Prepares Linux CPU-time enforcement to use a blocking signal waiter rather
+/// than a socket-based async signal stream. Call before starting engine threads.
+pub use cpu_enforcer::prepare_cpu_signal_handling;
+#[cfg(unix)]
+pub use external_segv::preserve_external_sigsegv;
 pub use cpu_timer::{CpuTimer, get_thread_cpu_time};
-pub use heap_limit::{HeapLimitState, install_heap_limit_callback};
+pub use heap_limit::{HeapLimitState, OUT_OF_MEMORY_EXIT_CODE, install_heap_limit_callback};
 pub use timeout_guard::TimeoutGuard;
 pub use turn::{Turn, TurnGuard, next_request_id, turn_limit_reached};

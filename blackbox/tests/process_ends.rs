@@ -26,8 +26,9 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use blackbox::engine_process::{
-    self as engine, Engines, alive, ended_of, engine_of, note_engines, processes_started,
-    running_engines, signal, started_of, wait_for_ended, wait_for_started,
+    self as engine, Engines, alive, ended_of, engine_of, note_engines, process_group_of,
+    processes_started, running_engines, signal, signal_programs_group, started_of, wait_for_ended,
+    wait_for_started,
 };
 use blackbox::natives::gone_within;
 use blackbox::people::alice;
@@ -133,6 +134,11 @@ fn when_the_program_is_sent_sigint_every_engine_process_is_gone_within_5_seconds
 /// One engine process idle, one running a loop that never yields (`/cpu`: the
 /// request is held at its CPU limit of 2 seconds, so the program is killed
 /// 300 ms after it began), one holding a request that waits 20 seconds.
+///
+/// Red now (second line): not known; the bound is counted from the moment
+/// before the `SIGKILL` (it was counted from after the program was seen
+/// gone), so a process that takes the whole of `child.rs`'s 5-second stop
+/// wait after its channels close is told apart (review finding 3).
 #[test]
 fn when_the_program_is_killed_outright_each_engine_process_ends_by_itself_within_5_seconds() {
     let _lock = locked();
@@ -169,13 +175,19 @@ fn when_the_program_is_killed_outright_each_engine_process_ends_by_itself_within
         // The requests are in the engine processes: a moment (a pause, not a
         // wait for anything).
         std::thread::sleep(Duration::from_millis(300));
+        // The 5 seconds are counted from the kill itself, not from when the
+        // program was seen gone: the moment is taken before the signal, and
+        // what the wait for the program used is taken off what the engine
+        // processes are given (the contract: "each of its engine processes
+        // ends by itself within 5 seconds" of the kill).
+        let killed_at = Instant::now();
         signal(vm.pid(), "KILL");
         assert!(
             gone_within(vm.pid(), Duration::from_secs(5)),
             "expected the program to end after SIGKILL"
         );
-        let killed_at = Instant::now();
-        let all_gone = engines.0.gone_within(Duration::from_secs(5));
+        let left = Duration::from_secs(5).saturating_sub(killed_at.elapsed());
+        let all_gone = engines.0.gone_within(left);
         let took = killed_at.elapsed();
         assert!(
             all_gone,
@@ -385,4 +397,107 @@ fn the_65th_application_asked_for_ends_the_engine_process_idle_for_longest() {
     );
     assert!(started_of(&vm, &names[0]).len() == 2);
     wait_for_ended(&vm, &names[1], 1, Duration::from_secs(5));
+}
+
+// ---- A process group of its own ------------------------------------------
+
+/// Red now: no engine process, so `engine_of` fails at the start (before
+/// anything is signalled; this test signals nothing).
+///
+/// An engine process leads a process group of its own: its group is its own
+/// process id, and is neither the program's group nor the test's.
+#[test]
+fn an_engine_process_leads_a_process_group_of_its_own() {
+    let _lock = locked();
+    let vm = Vm::start(
+        &VmOptions::new()
+            .stand_in_sign_in()
+            .application("first", "engine-process.js")
+            .memory_cap_mib(768),
+    );
+    get(&vm, "first", "/plain");
+    let pid = engine_of(&vm, "first");
+
+    let group = process_group_of(pid);
+    assert_eq!(
+        group,
+        Some(pid),
+        "expected the engine process {pid} to lead a process group of its own (its group is its own process id), its group is {group:?}"
+    );
+    let program_group = process_group_of(vm.pid());
+    assert_ne!(
+        group, program_group,
+        "expected the engine process not to be in the program's process group ({program_group:?})"
+    );
+}
+
+/// Red now: no engine process, so the wait for the started records fails
+/// before the signal is sent; nothing is sent to a group unless the program
+/// leads a group of its own that the test process is not in
+/// (`signal_programs_group` fails the test with words otherwise).
+///
+/// Worst case while red: none beyond the program the test started and its
+/// engine processes, which the guard ends by pid whatever the test did.
+///
+/// What Ctrl-C at a terminal does: `SIGINT` to the program's process group
+/// reaches the program and not its engine processes, which the program ends
+/// itself: each is `stopping`, none is a `fault`, and the program is gone.
+#[test]
+fn a_signal_to_the_programs_group_does_not_reach_its_engine_processes_the_program_ends_them() {
+    let _lock = locked();
+    let vm = Vm::start(
+        &VmOptions::new()
+            .stand_in_sign_in()
+            .own_process_group()
+            .application("first", "engine-process.js")
+            .application("second", "engine-process.js")
+            .memory_cap_mib(768),
+    );
+    get(&vm, "first", "/plain");
+    get(&vm, "second", "/plain");
+    let first = engine_of(&vm, "first");
+    let second = engine_of(&vm, "second");
+    let engines = EndOnDrop(note_engines(vm.pid()));
+    assert_eq!(engines.0.pids().len(), 2);
+
+    // Neither engine process is in the group the signal goes to.
+    for pid in [first, second] {
+        assert_ne!(
+            process_group_of(pid),
+            process_group_of(vm.pid()),
+            "expected the engine process {pid} not to be in the program's process group, so that a signal to the group does not reach it"
+        );
+    }
+
+    signal_programs_group(&vm, "INT");
+    assert!(
+        gone_within(vm.pid(), Duration::from_secs(15)),
+        "expected the program to end after SIGINT to its group within 15 seconds"
+    );
+    assert!(
+        engines.0.gone_within(Duration::from_secs(5)),
+        "expected every engine process to be gone within 5 seconds of the program after SIGINT to its group; still there: {:?}",
+        engines
+            .0
+            .pids()
+            .into_iter()
+            .filter(|p| alive(*p))
+            .collect::<Vec<_>>()
+    );
+
+    for (application, process) in [("first", first), ("second", second)] {
+        let ended = ended_of(&vm, application);
+        assert_eq!(
+            ended.len(),
+            1,
+            "expected one `{}` for {application:?}, got {ended:?}",
+            engine::ENDED
+        );
+        assert_eq!(
+            ended[0]["reason"], "stopping",
+            "expected the program to end the engine process itself (`stopping`, not `fault`), reason in {}",
+            ended[0]
+        );
+        assert_eq!(ended[0]["process"].as_u64(), Some(u64::from(process)));
+    }
 }

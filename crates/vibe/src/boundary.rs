@@ -295,8 +295,10 @@ pub enum CallDecision {
     Size(u64),
 }
 
+/// A host call before its arguments: what the program decides a call on when
+/// the engine process has only said how large they are.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct BindingCall {
+pub struct CallHead {
     pub request: String,
     /// Time left on the engine's request deadline when the binding was
     /// entered. The program records it before deciding the call so
@@ -306,9 +308,41 @@ pub struct BindingCall {
     pub binding: String,
     pub operation: String,
     pub decision: CallDecision,
+}
+
+/// A place the program took for a call at its size, before its arguments
+/// came, and holds until the call is answered. What it is is the program's
+/// own (the engine's side never makes one).
+pub struct Permit(Box<dyn std::any::Any + Send + Sync>);
+
+impl Permit {
+    pub fn new<T: std::any::Any + Send + Sync>(held: T) -> Self {
+        Self(Box::new(held))
+    }
+
+    /// What was held, when it is a `T`.
+    pub fn into_held<T: std::any::Any>(self) -> Option<T> {
+        self.0.downcast::<T>().ok().map(|held| *held)
+    }
+}
+
+/// What the program says to a call's head.
+pub enum Admission {
+    /// The program answers the call itself: its arguments are not sent.
+    Answer(Open),
+    /// The program takes the call: its arguments are to be sent, and the
+    /// place taken for them, if the program took one, comes with them.
+    Take(Option<Permit>),
+}
+
+/// A host call with its arguments.
+pub struct BindingCall {
+    pub head: CallHead,
     /// What Application code passed: of no fixed shape here, read by the
     /// gateway as the operation's own type.
     pub args: Open,
+    /// The place [`Program::admit`] took, given back with the arguments.
+    pub permit: Option<Permit>,
 }
 
 words! {
@@ -401,8 +435,74 @@ pub enum EngineMessage {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SubmitError {
     Busy,
+    RetryAfter(u64),
     Stopped,
     NotLoaded,
+}
+
+/// How long a Version's code is waited for: the one wait that is made for no
+/// request (a Version is loaded once and serves every request after it). The
+/// engine (in the program's process or in an engine process, where `wire.rs`
+/// says it takes no longer) takes no longer than this to load a Version.
+pub const VERSION_LOAD_WAIT: Duration = Duration::from_secs(30);
+
+/// Why an engine did not take a Version's code.
+#[derive(Debug, thiserror::Error)]
+pub enum LoadError {
+    #[error("the engine's Version table stayed full")]
+    TableFull,
+    #[error("the engine stopped while loading a Version")]
+    Stopped,
+    /// There is no engine process to give the code to: the wait for a start,
+    /// for an end or for room did not come to a process.
+    #[error("no engine process to load the Version into: {0}")]
+    NoProcess(String),
+    #[error("the engine process did not answer the Version in time")]
+    TimedOut,
+    #[error("the engine channel failed: {0}")]
+    ChannelFailed(String),
+    #[error("the engine process refused the Version with status {0}")]
+    Refused(u16),
+    #[error(
+        "the engine process answered the Version with something other than its acknowledgement"
+    )]
+    Malformed,
+    /// The engine process the code was for failed to start, or failed in its
+    /// first exchange: the request is to be tried again after this many
+    /// seconds, and no code ran for it.
+    #[error("the Application's engine process is not available; try again in {0} seconds")]
+    RetryAfter(u64),
+}
+
+words! {
+    /// What the program's log says of a Version's code the engine did not
+    /// take ([`LoadError::word`], rule 12).
+    LoadWord {
+        TableFull => "table-full",
+        Stopped => "stopped",
+        NoProcess => "no-process",
+        TimedOut => "timed-out",
+        ChannelFailed => "channel-failed",
+        Refused => "refused",
+        Malformed => "malformed",
+        RetryAfter => "retry-after",
+    }
+}
+
+impl LoadError {
+    /// The word the program's log says (rule 12).
+    pub fn word(&self) -> LoadWord {
+        match self {
+            Self::TableFull => LoadWord::TableFull,
+            Self::Stopped => LoadWord::Stopped,
+            Self::NoProcess(_) => LoadWord::NoProcess,
+            Self::TimedOut => LoadWord::TimedOut,
+            Self::ChannelFailed(_) => LoadWord::ChannelFailed,
+            Self::Refused(_) => LoadWord::Refused,
+            Self::Malformed => LoadWord::Malformed,
+            Self::RetryAfter(_) => LoadWord::RetryAfter,
+        }
+    }
 }
 
 pub struct SubmitFailure {
@@ -411,22 +511,38 @@ pub struct SubmitFailure {
     pub request: EngineRequest,
 }
 
-/// Why a Version's code could not be installed in the engine.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
-pub enum LoadFailed {
-    /// Every place in the engine's table of Versions stayed in use for the
-    /// whole wait.
-    #[error("the engine's Version table stayed full")]
-    TableFull,
-    /// The engine stopped while the Version was being loaded.
-    #[error("the engine stopped while loading a Version")]
-    Stopped,
-}
-
 /// The program's side of a request. Implementations own the request state.
 pub trait Program: Send + Sync {
+    /// Decides a call from its head alone, before its arguments are sent
+    /// (ADR 0024, "Where a call's bounds are decided"): what needs no
+    /// arguments is answered, and the program's own bounds on the call's
+    /// size are taken. A program that decides nothing here takes every call.
+    fn admit<'a>(&'a self, _head: &'a CallHead) -> ProgramFuture<'a, Admission> {
+        Box::pin(std::future::ready(Admission::Take(None)))
+    }
+
     /// One call of Application code, answered with what the code receives.
     fn invoke<'a>(&'a self, call: BindingCall, bodies: Vec<CallBody>) -> ProgramFuture<'a, Open>;
+
+    /// Resolves when the program has decided `calls` of the calls the request
+    /// made while it was in flight (each decided once: answered at its head,
+    /// or its operation decided with its `host-call` record written). A
+    /// program that decides each call as it is made is done at once.
+    fn calls_decided(&self, _calls: u64) -> ProgramFuture<'_, ()> {
+        Box::pin(std::future::ready(()))
+    }
+
+    /// Whether the program said, before it answered the call just made (and
+    /// the note is taken out, so that it is asked once), what
+    /// it did with the body whose stand-in in the engine is `local_stream`
+    /// (it took it, or it did not and said so after its own work). A body it
+    /// said nothing of was never asked for: the program answered the call
+    /// first, with no work done, and the code's stream is given back whole
+    /// (the glue cancels it and lets go of its reader). A program that is in
+    /// the engine's own process says it always.
+    fn take_told_of_body(&self, _local_stream: u64) -> bool {
+        true
+    }
 
     fn take_body(&self, stream: u64, remaining: Duration) -> ProgramFuture<'_, BodyReceiver>;
 
@@ -442,7 +558,13 @@ pub trait Program: Send + Sync {
 
 /// The engine side: version code is installed separately from requests.
 pub trait Engine: Send + Sync {
-    fn load_version<'a>(&'a self, code: VersionCode) -> EngineFuture<'a, Result<(), LoadFailed>>;
+    /// Gives the engine a Version's code. The wait ends at `deadline`: the
+    /// time limit of the request that needs it.
+    fn load_version<'a>(
+        &'a self,
+        code: VersionCode,
+        deadline: tokio::time::Instant,
+    ) -> EngineFuture<'a, Result<(), LoadError>>;
 
     fn run<'a>(
         &'a self,
@@ -455,4 +577,24 @@ pub trait Engine: Send + Sync {
     fn end(&self, request: String);
 
     fn stop(&self, limit: Duration) -> EngineFuture<'_, bool>;
+}
+
+/// What the program answers a call it does not take, or the engine process one
+/// it could not put to the program: `{ "error": { "kind": "unavailable" } }`.
+pub fn unavailable_answer() -> Open {
+    #[derive(Serialize)]
+    struct Unavailable {
+        error: Kind,
+    }
+    #[derive(Serialize)]
+    struct Kind {
+        kind: &'static str,
+    }
+    let answer = Unavailable {
+        error: Kind {
+            kind: WORD_UNAVAILABLE,
+        },
+    };
+    // A shape of two fixed members always writes; `null` would be a defect.
+    Open::from_typed(&answer).unwrap_or_default()
 }

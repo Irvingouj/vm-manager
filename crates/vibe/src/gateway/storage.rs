@@ -126,7 +126,7 @@ impl Op {
 
     /// Whether the operation opens a body: a place among those open at
     /// once is waited for, and `unavailable` when none is.
-    fn opens_a_body(self) -> bool {
+    pub(super) fn opens_a_body(self) -> bool {
         matches!(self, Self::Get | Self::Put)
     }
 }
@@ -176,6 +176,7 @@ impl PlatformGateway {
         activity: Activity,
         args: Args,
         held: Option<CallGuard>,
+        place: Option<Guard>,
     ) -> Decision {
         let read = match read_storage(op.shape(), args, &self.storage.cursors) {
             Ok(read) => read,
@@ -218,10 +219,14 @@ impl PlatformGateway {
         // inside the code's call, so that the operations of one request
         // reach the registry in their own order; one that finds none free
         // waits in its task (up to [`WAIT`], ended by the request's end).
+        // The place may have been taken when the call's head was admitted
+        // ([`Gateway::body_place`]): a call refused here gives it back.
         let pre_taken = match (refusal.is_none(), op.opens_a_body()) {
-            (true, true) => in_flight
-                .bodies
-                .try_guard(&self.storage.open, &in_flight.application),
+            (true, true) => place.or_else(|| {
+                in_flight
+                    .bodies
+                    .try_guard(&self.storage.open, &in_flight.application)
+            }),
             _ => None,
         };
         // A stream the glue named is the put's from here on, inside the

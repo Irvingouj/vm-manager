@@ -44,6 +44,9 @@ pub fn get_platform() -> &'static v8::SharedRef<v8::Platform> {
         let platform = v8::new_custom_platform(0, false, false, Foreground).make_shared();
         v8::V8::initialize_platform(platform.clone());
         v8::V8::initialize();
+        #[cfg(unix)]
+        crate::security::preserve_external_sigsegv()
+            .expect("Failed to preserve externally sent SIGSEGV");
         platform
     })
 }

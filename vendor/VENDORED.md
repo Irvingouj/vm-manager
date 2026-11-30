@@ -666,5 +666,98 @@ Held by `blackbox/tests/storage_stream_put.rs`
 (`a_body_given_to_a_put_and_read_at_once_is_written_whole_and_the_read_gets_nothing`)
 and `blackbox/tests/outbound_streams.rs`
 (`a_body_given_to_a_call_and_read_at_once_is_sent_whole_or_rejected_and_the_read_gets_nothing`).
+
 The outbound test's expectation for a body begun before the call is disputed:
 the pre-split Gateway takes and uploads that stream's remaining receiver.
+
+### Patch 49: Linux CPU limits need no signal pipe
+
+ADR 0024, "Where the boundary is": the hidden engine child inherits only its
+two channels and standard error. The Linux CPU enforcer's signal-hook Tokio
+stream opened a self-pipe (and its Tokio I/O driver); use `sigwaitinfo` for
+the watchdog instead, so timer delivery needs no signal-pipe descriptors. The
+standalone runtime keeps the signal-hook path unless its host opts in.
+
+| File | Change |
+|---|---|
+| `src/security/cpu_enforcer.rs` (`prepare_cpu_signal_handling`, `sigwait_signal_thread`) | A host may block `SIGALRM` before making threads and select a blocking `sigwaitinfo` watchdog. Worker threads inherit the mask; the existing timer payload still identifies the request to terminate. Without the opt-in, the original signal-hook Tokio stream is used. |
+| `src/security/mod.rs` | Re-exports the opt-in for the embedding host. |
+| `Cargo.toml` | Requests only the Tokio features this crate uses instead of `full`. |
+
+The hidden child calls `prepare_cpu_signal_handling` before creating its
+runtime or engine threads. This avoids the signal stream's extra descriptors
+without changing CPU-limit behavior.
+
+### Patch 50: an externally sent SIGSEGV still ends the process
+
+V8 installs a SIGSEGV handler to report synchronous faults. It resets SIGSEGV
+to its default disposition and returns; a synchronous fault then repeats and
+ends the process, but a SIGSEGV sent by another process has no faulting
+instruction to retry and is consumed.
+
+| File | Change |
+|---|---|
+| `src/security/external_segv.rs` | After V8 initializes, a siginfo wrapper forwards synchronous faults to V8's original handler. For a software-generated SIGSEGV, it restores the default disposition and sends the signal again, so the operating system reports the actual signal to the parent. |
+| `src/security/mod.rs`, `src/platform.rs` | Exposes and installs the wrapper immediately after V8 initialization. |
+
+Held by `blackbox/tests/process_fault.rs`
+(`a_segmentation_fault_sent_from_outside_ends_the_applications_requests_in_flight_and_nobodys_else`).
+
+### Patch 51: every out-of-memory end of V8 leaves the process with one exit code
+
+ADR 0024, "The memory limit": whether the program records `memory` or `fault` is decided by what happened, never by what the process wrote to standard error. V8 ends the process by `abort` (a signal) when an allocation cannot be made, so the host had to read the text on standard error.
+
+| File | Change |
+|---|---|
+| `src/security/heap_limit.rs` | `OUT_OF_MEMORY_EXIT_CODE` (120), the one home of the number. The isolate's OOM error handler (`oom_error_handler`) ends the process with `_exit(OUT_OF_MEMORY_EXIT_CODE)` instead of returning to V8's `abort`. A process-wide fatal error handler (`fatal_error_handler`, installed once by `install_heap_limit_callback`) does the same for V8's fatal messages that are an allocation V8 cannot make (`out of memory`, `invalid size error`, `allocation failed`); every other fatal error returns to V8, which aborts as before. |
+| `src/security/mod.rs` | Exports `OUT_OF_MEMORY_EXIT_CODE`. |
+
+The program reads the constant from here (`crates/vibe/src/engine/process.rs`).
+
+### Patch 52: the build script watches the bindings folder
+
+`src/runtime/bindings.rs` became the folder `src/runtime/bindings/`. The build
+script still named the file, which does not exist, and Cargo runs a build
+script again on every build when a path it watches is missing: every
+`cargo build` compiled the runtime and `vibe` again.
+
+| File | Change |
+|---|---|
+| `build.rs` | `cargo:rerun-if-changed=src/runtime/bindings` (the folder) instead of `src/runtime/bindings.rs`. |
+
+### Patch 51, amended: which texts the fatal handler reads, and why
+
+`src/security/heap_limit.rs`: the process-wide fatal handler now also ends the
+process with `OUT_OF_MEMORY_EXIT_CODE` for `FATAL("Invalid size")`
+(`runtime/runtime-internal.cc`), which the text `invalid size error` did not
+cover. Its comment lists the places in V8 that end there and the ones that do
+not (read in `openworkers-v8` 152.2.0): V8 offers no fact apart from the text
+for these, so the text match stays; the fact without a text (the isolate's OOM
+callback) is what [`oom_error_handler`] already uses.
+
+### Patch 53: a call made while the script loads lives into the first request
+
+A context's script is evaluated before the first request begins. A call the
+script made then (an invoke binding's call at the top level) that was not
+answered at once was cancelled by the scheduler when `exec` began the first
+request (`SchedulerMessage::BeginRequest` cancels the scope of the request
+before, for contexts that are reused), and `Worker::exec` first ran `reset()`,
+which drains the callbacks that had arrived and forgets the ones registered
+(for the same reason); its promise was never settled for the code, and the
+request never answered. With the engine in a process of its own
+no call is answered at once (it crosses a channel), so every host call made at
+the top level was lost (`hostile-at-load`, `calls-at-load`, `host-call-at-load`
+of the black-box tests). Stage 1 had them answered inline, in the same
+process.
+
+| File | Change |
+|---|---|
+| `src/runtime/scheduler.rs` | `run_event_loop` keeps `first_request`; the first `BeginRequest` of a context does not cancel the scope or clear the sockets, so what the script started while loading belongs to the first request. Every later `BeginRequest` cancels as before. |
+| `src/execution_context.rs` | `ExecutionContext` keeps `fresh` (true from `new`, false from `from_cached`); the first `reset()` of a context does not drain `callback_rx` or clear the callback tables (steps 4 and 6), so the answers to calls made while loading, and the functions that settle them, are there when the first event runs. Every later `reset()` clears as before. |
+
+Held by `blackbox/tests/no_request_in_flight.rs`
+(`a_host_call_at_the_top_level_while_loading_is_refused_with_no_request`),
+`blackbox/tests/hostile.rs`
+(`overwriting_globals_and_built_ins_before_the_handler_changes_nothing`) and
+`blackbox/tests/host_call_held.rs`
+(`a_call_made_with_no_request_in_flight_past_a_bound_is_limit_not_no_request`).

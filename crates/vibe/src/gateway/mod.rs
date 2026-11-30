@@ -91,7 +91,7 @@ mod wire;
 #[cfg(test)]
 mod wire_samples;
 
-pub(crate) use calls::{Guard, Took};
+pub use calls::{Guard, Took};
 pub use calls::{ProgramCalls, RequestCalls, WORD_BYTES, WORD_CALLS, WORD_PROGRAM};
 pub use fetch::FetchDecision;
 pub use transaction::{CAP, PER_REQUEST, Transactions};
@@ -405,6 +405,14 @@ pub struct Decision {
     pub answer: Answer,
 }
 
+/// What taking a call's place at its size came to.
+pub enum Admit {
+    /// The place, held until the guard drops.
+    Taken(Guard),
+    /// The place was not to be had: the call is answered as this says.
+    Refused(Decision),
+}
+
 impl Decision {
     /// Answered now.
     fn answered(refused: Option<&'static str>, said: Said) -> Self {
@@ -442,30 +450,41 @@ pub use crate::boundary::Activity;
 
 /// Decides and runs the operations Application code asks for.
 pub trait Gateway: Send + Sync {
+    /// Takes a call's place in the Application's share and the program's
+    /// bound on calls not yet answered, at the call's `size`, before its
+    /// arguments are sent (blackbox/CONTRACT.md, "A host call's arguments
+    /// are bounded"; ADR 0024, "Where a call's bounds are decided"). The
+    /// place is given back when the [`Guard`] drops.
+    fn admit(&self, in_flight: &Arc<InFlight>, size: u64) -> Admit;
+
+    /// The place among the bodies a request has open that `operation` will
+    /// hold, taken now, when the call's head has been admitted and before
+    /// anything of it is sent: a put holds its place from the moment it is
+    /// made ("Storage: Bounds"), and the operations of one request take
+    /// their places in the order they were made, not in the order their
+    /// arguments come. `None` when the operation opens no body, or no place
+    /// is free now (the operation then waits for one, as it does).
+    fn body_place(
+        &self,
+        _in_flight: &Arc<InFlight>,
+        _operation: &str,
+    ) -> Option<crate::storage::Guard> {
+        None
+    }
+
     /// One operation, for the request that `in_flight` is; `activity` says
-    /// whether it is still in flight, and `size` is the call's
-    /// arguments' bytes as the native measured them
-    /// (vendor/VENDORED.md, patch 17) — 0 for arguments not given. Must
-    /// decide without waiting, and first against the request's and the
-    /// program's bounds on calls not yet answered
-    /// (blackbox/CONTRACT.md, "A host call's arguments are bounded").
+    /// whether it is still in flight. Must decide without waiting. `held`
+    /// is the call's place from [`Gateway::admit`], and `place` the body's
+    /// from [`Gateway::body_place`].
     fn operate(
         &self,
         in_flight: &Arc<InFlight>,
         activity: Activity,
         operation: &str,
         args: Open,
-        size: u64,
+        held: Guard,
+        place: Option<crate::storage::Guard>,
     ) -> Decision;
-
-    /// The program's count of host calls not yet answered, when this
-    /// gateway keeps one: asked once per request by the engine, to be
-    /// asked before a call's arguments are copied or parsed
-    /// (vendor/VENDORED.md, patch 17). `None` when the gateway holds
-    /// nothing, and then no call is refused before it is read.
-    fn held_calls(&self) -> Option<Arc<ProgramCalls>> {
-        None
-    }
 
     /// A `fetch` of Application code (blackbox/CONTRACT.md, "Outbound
     /// calls"), decided now and run in a task. A gateway with no outbound
@@ -1125,37 +1144,56 @@ impl PlatformGateway {
 }
 
 impl Gateway for PlatformGateway {
+    fn admit(&self, in_flight: &Arc<InFlight>, size: u64) -> Admit {
+        // The engine decided this request's limits before it copied or
+        // parsed the arguments (vendor/VENDORED.md, patch 17). Here the
+        // Gateway decides the Application's share and the program's held
+        // bytes, before the arguments are sent.
+        match in_flight
+            .calls
+            .take(&self.held, &in_flight.application, size)
+        {
+            // The guard travels with the call's arguments: into the work
+            // that runs the operation, and so into the future that waits
+            // for a permit and the task that runs it, which outlives a
+            // request that ended. A call answered at once drops it.
+            Took::Taken(guard) => Admit::Taken(guard),
+            // The Application's share is answered as the program's bound
+            // is; the share wrote its own `share-full` record when it
+            // refused.
+            Took::Share | Took::Program => Admit::Refused(call_unavailable()),
+        }
+    }
+
+    fn body_place(
+        &self,
+        in_flight: &Arc<InFlight>,
+        operation: &str,
+    ) -> Option<crate::storage::Guard> {
+        let op = HostCall::of(operation).and_then(storage::Op::of_call)?;
+        op.opens_a_body()
+            .then(|| {
+                in_flight
+                    .bodies
+                    .try_guard(&self.storage.open, &in_flight.application)
+            })
+            .flatten()
+    }
+
     fn operate(
         &self,
         in_flight: &Arc<InFlight>,
         activity: Activity,
         operation: &str,
         args: Open,
-        size: u64,
+        held: Guard,
+        place: Option<crate::storage::Guard>,
     ) -> Decision {
-        // The engine has already decided this request's limits before it
-        // copied or parsed the arguments (vendor/VENDORED.md, patch 17).
-        // Here the Gateway decides the Application's share and the
-        // program's held bytes, before anything else about the operation.
-        let held = match in_flight
-            .calls
-            .take(&self.held, &in_flight.application, size)
-        {
-            // The guard travels with the call's arguments: into the work
-            // below, and so into the future that waits for a permit and
-            // the task that runs the operation, which outlives a request
-            // that ended. A call answered at once drops it here, holding
-            // nothing after it returns.
-            Took::Taken(guard) => Some(guard),
-            // The Application's share is answered as the program's bound
-            // is; the share wrote its own `share-full` record when it
-            // refused.
-            Took::Share | Took::Program => return call_unavailable(),
-        };
+        let held = Some(held);
         let call = HostCall::of(operation);
         if let Some(op) = call.and_then(storage::Op::of_call) {
             // Owned: a put's body is moved on, never copied.
-            return self.storage(op, in_flight, activity, Args::of(args), held);
+            return self.storage(op, in_flight, activity, Args::of(args), held, place);
         }
         let args = &Args::of(args);
         match call {
@@ -1199,14 +1237,6 @@ impl Gateway for PlatformGateway {
             )
             | None => Decision::refused(&Refusal::unknown_operation(operation)),
         }
-    }
-
-    /// The program's count of host calls not yet answered
-    /// (blackbox/CONTRACT.md, "A host call's arguments are bounded"),
-    /// for the engine to ask before a call's arguments are copied or
-    /// parsed (vendor/VENDORED.md, patch 17).
-    fn held_calls(&self) -> Option<Arc<ProgramCalls>> {
-        Some(Arc::clone(&self.held))
     }
 
     fn fetch(&self, in_flight: &Arc<InFlight>, activity: Activity, args: &Open) -> FetchDecision {

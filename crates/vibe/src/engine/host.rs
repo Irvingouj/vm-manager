@@ -24,8 +24,8 @@ use tokio::sync::{mpsc, oneshot};
 use super::RequestCallBounds;
 use crate::boundary::{
     self, Activity, BindingCall, BodyDescription, BodyHandoff, BodyMarkerKind, BodyMessage,
-    CallBody, CallDecision, ConsoleLevel, EngineEventSender, EngineMessage, FetchCall, HostCall,
-    PlatformCall, PrintPhase,
+    CallBody, CallDecision, CallHead, ConsoleLevel, EngineEventSender, EngineMessage, FetchCall,
+    HostCall, PlatformCall, PrintPhase,
 };
 use crate::open::{Open, lenient};
 use crate::task::OwnedTask;
@@ -695,6 +695,12 @@ async fn fill_host_fed_stream(
     }
 }
 
+/// Says in an answer that the program never took the body of the call: the
+/// glue gives the code's stream back (`$returned`, taken off by the glue).
+fn mark_handed_back(answer: Open) -> Open {
+    answer.with_member("$returned", Open::TRUE)
+}
+
 /// The runtime's level of a printed line, as ours.
 fn print_level(level: &LogLevel) -> ConsoleLevel {
     match level {
@@ -755,20 +761,40 @@ impl OperationsHandler for EngineHostOps {
         // the handler keeps its own request id for other calls. Keep local
         // binding and operation copies across the await to rewrite the answer.
         let call = BindingCall {
-            request: self.request.clone(),
-            remaining: self.remaining(),
-            active: activity,
-            binding: binding.to_owned(),
-            operation: name.to_owned(),
-            decision,
+            head: CallHead {
+                request: self.request.clone(),
+                remaining: self.remaining(),
+                active: activity,
+                binding: binding.to_owned(),
+                operation: name.to_owned(),
+                decision,
+            },
             args,
+            permit: None,
         };
         let binding = binding.to_owned();
         let operation = name.to_owned();
         let host = self;
         let program = Arc::clone(&self.program);
+        // The bodies the code's own streams are pumped into: if the program
+        // answers without having said what it did with one, it never asked
+        // for it, and the answer says so.
+        let pumped: Vec<StreamId> = binding_bodies
+            .iter()
+            .filter(|body| matches!(body.description.marker, BodyMarkerKind::Pumped))
+            .map(|body| body.description.local_stream)
+            .collect();
         Box::pin(async move {
-            let answer = program.invoke(call, binding_bodies).await;
+            let mut answer = program.invoke(call, binding_bodies).await;
+            // Every body is asked about (and its note taken out), so that the
+            // program holds no note of a call that is answered.
+            let mut handed_back = false;
+            for local in &pumped {
+                handed_back |= !program.take_told_of_body(*local);
+            }
+            if handed_back {
+                answer = mark_handed_back(answer);
+            }
             // The engine's request-call bound counts pending answers, not
             // Gateway work that continues feeding or writing a body. On
             // `main`, a Storage file's body pump could keep its call's place

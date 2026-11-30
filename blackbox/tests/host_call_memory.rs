@@ -17,7 +17,9 @@
 
 use blackbox::User;
 use blackbox::body::memory_of;
-use blackbox::host_call::{Calls, MIB, assert_limit, call, short, sleeper, times, unmeasured};
+use blackbox::host_call::{
+    Calls, MIB, assert_limit, call, quick, short, sleeper, times, unmeasured,
+};
 use blackbox::storage::sampled;
 use serde_json::{Value, json};
 
@@ -253,4 +255,59 @@ fn the_runtimes_own_binding_call_with_arguments_past_the_bound_ends_nothing_and_
             short(&results[0])
         );
     }
+}
+
+/// Red now: not known; expected to pass if the program only counts the
+/// arguments it refuses and to fail if it builds a copy of them (CONTRACT.md,
+/// "What the boundary does not change for a request": "A call the program
+/// refuses for its size crosses as a size only ... the arguments of a call it
+/// refuses never enter the program"). The test pins the promise either way.
+///
+/// The measured process is the program's own (`vibe serve`, `h.own.vm.pid()`),
+/// not an engine process. The bound that applies to one call is the call's
+/// 8 MiB (`CALL_BOUND`); the program's own 256 MiB is of calls held at once,
+/// which no call refused at 8 MiB ever counts towards, and an Application's
+/// 64 MiB heap cannot build one call past 256 MiB, so a call "just past the
+/// bound" is the one that can be made: three calls in turn, each of 40 MiB of
+/// arguments (five times the bound, under the heap), each refused as `limit`
+/// `arguments`. The program's peak resident memory, sampled every 20 ms, must
+/// rise by less than a quarter of 40 MiB (10 MiB) over what it was after a
+/// first small request.
+///
+/// Worst case while red: the program holds the arguments of one call at a
+/// time, 40 MiB, perhaps twice (a copy), for the length of that call, and the
+/// engine process holds its own 40 MiB string: well under the cap of 1024 MiB
+/// set here. One program, one request.
+#[test]
+fn a_call_refused_for_its_size_does_not_make_the_programs_own_process_grow_by_its_arguments() {
+    const ARGUMENTS: usize = 40 * MIB;
+    let h = Calls::start_capped(1024);
+    warm(&h);
+    let ((response, results), rose) = rise(&h, || {
+        h.seq(&[
+            unmeasured(quick(ARGUMENTS)),
+            unmeasured(quick(ARGUMENTS)),
+            unmeasured(quick(ARGUMENTS)),
+        ])
+    });
+    eprintln!(
+        "MEASURED three refused calls of 40 MiB: rose {} MiB",
+        rose / MIB as u64
+    );
+    response.expect_status(200);
+    assert_eq!(
+        results.len(),
+        3,
+        "expected three answers, got {}",
+        results.len()
+    );
+    for r in &results {
+        assert_limit(r, "arguments", "a call of 40 MiB of arguments");
+    }
+    assert!(
+        rose < (ARGUMENTS / 4) as u64,
+        "expected the program's own process to grow by less than a quarter of the arguments' size ({} MiB) for calls it refuses for their size, its peak rose by {} MiB",
+        ARGUMENTS / 4 / MIB,
+        rose / MIB as u64
+    );
 }

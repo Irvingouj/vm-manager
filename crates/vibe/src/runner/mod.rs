@@ -19,10 +19,11 @@ use tokio::sync::{Semaphore, mpsc, oneshot};
 use crate::app_logs::{Collected, Phase};
 use crate::boundary::{
     self, AskedSignal, ConsoleLevel, EngineAnswerBody, EngineEnd, EngineLimits, EngineMessage,
-    EngineRequest, HeaderText, PrintPhase, RequestBody as BoundaryBody, RequestHead, SubmitError,
-    VersionCode, VersionKey,
+    EngineRequest, HeaderText, LoadError, LoadWord, PrintPhase, RequestBody as BoundaryBody,
+    RequestHead, SubmitError, VersionCode, VersionKey,
 };
-use crate::engine::{EngineFailed, LocalEngine, PoolLimits};
+use crate::engine::process::ProcessEngine;
+use crate::engine::{EngineFailed, PoolLimits};
 use crate::gateway::{Gateway, Transactions};
 use crate::log;
 use crate::registry::{ApplicationName, Declared, Serving, Stop};
@@ -113,6 +114,7 @@ pub enum Outcome {
     Answered(Answer),
     Failed,
     Busy,
+    RetryAfter(u64),
     Stopped { given: bool },
 }
 
@@ -166,13 +168,18 @@ pub struct RequestRunner {
 }
 
 impl RequestRunner {
-    /// Starts the engine threads.
+    /// Starts the engine processes' manager: the processes themselves are
+    /// started for each Application when it has a request.
     pub fn start(limits: &Limits, gateway: &Arc<dyn Gateway>) -> std::io::Result<Self> {
-        let engine = LocalEngine::start(PoolLimits {
-            threads: limits.threads,
-            requests_per_thread: limits.requests_per_thread,
-            queue_per_thread: limits.queue_per_thread,
-        })?;
+        let executable = std::env::current_exe()?;
+        let engine = ProcessEngine::start(
+            &PoolLimits {
+                threads: limits.threads,
+                requests_per_thread: limits.requests_per_thread,
+                queue_per_thread: limits.queue_per_thread,
+            },
+            executable,
+        )?;
         let lane_capacity = limits
             .queue_per_thread
             .max(1)
@@ -190,9 +197,9 @@ impl RequestRunner {
         })
     }
 
-    /// Stops the engine threads. A thread still running at the limit ends by
-    /// itself when its request ends.
-    pub async fn stop(self, limit: Duration) -> bool {
+    /// Stops the engine processes. A process still there at the limit is
+    /// ended with its group by the program (never left to end by itself).
+    pub async fn stop(&self, limit: Duration) -> bool {
         let now = tokio::time::Instant::now();
         let deadline = now.checked_add(limit).unwrap_or(now);
         let engine_stopped = self.engine.stop(limit).await;
@@ -345,6 +352,39 @@ impl RequestEndGuard {
     }
 }
 
+/// The engine's hold on a request that has not yet run: a request refused
+/// `NotLoaded` is kept its process's claim (a loan) until its next `run`.
+/// This is held by the loop that runs the request and lets the engine know
+/// the request is over wherever the loop is left (a stop, a Version that did
+/// not load, the limit), so that no path gives the claim back by a call of its
+/// own; the loop sets it aside once the request is running (the engine's own
+/// end then says it).
+struct LoanGuard {
+    engine: Arc<dyn boundary::Engine>,
+    request: Option<String>,
+}
+
+impl LoanGuard {
+    fn new(engine: Arc<dyn boundary::Engine>, request: String) -> Self {
+        Self {
+            engine,
+            request: Some(request),
+        }
+    }
+
+    fn running(&mut self) {
+        self.request = None;
+    }
+}
+
+impl Drop for LoanGuard {
+    fn drop(&mut self) {
+        if let Some(request) = self.request.take() {
+            self.engine.end(request);
+        }
+    }
+}
+
 impl Drop for RequestEndGuard {
     fn drop(&mut self) {
         self.finish(None);
@@ -353,6 +393,8 @@ impl Drop for RequestEndGuard {
 
 impl RequestTask {
     async fn run(self) -> Outcome {
+        // The moment the runner took the request (its task starts at once).
+        let taken = tokio::time::Instant::now();
         let Self {
             engine,
             limits,
@@ -369,11 +411,30 @@ impl RequestTask {
             return Outcome::Stopped { given: false };
         }
         let request_id = request.head.request.clone();
+        // The request's time limit counts from when the runner took it: a wait
+        // for a process to start, or for a Version's code, is inside it.
+        let limit = taken
+            .checked_add(limits.deadline)
+            .unwrap_or_else(tokio::time::Instant::now);
         let program_for_engine = Arc::clone(&program);
         let engine_program: Arc<dyn boundary::Program> = program_for_engine;
-        let events = match engine.run(request, Arc::clone(&engine_program)).await {
-            Ok(events) => events,
-            Err(failure) => match failure.reason {
+        // The request is given to its Application's engine process; a process
+        // that has not the Version says so, and the Version is given to it
+        // and the request is tried again. The process may end between the
+        // Version and the run (it fell, or it was ended for room): it is then
+        // tried again, until the request's own limit, not a number of times
+        // (every try waits on something bounded by `limit`).
+        let mut request = request;
+        let mut loan = LoanGuard::new(Arc::clone(&engine), request_id.clone());
+        let events = loop {
+            let failure = match engine.run(request, Arc::clone(&engine_program)).await {
+                Ok(events) => {
+                    loan.running();
+                    break events;
+                }
+                Err(failure) => failure,
+            };
+            match failure.reason {
                 SubmitError::NotLoaded => {
                     let retry_request = failure.request;
                     if in_flight.stop.is_stopped() {
@@ -381,44 +442,53 @@ impl RequestTask {
                         return Outcome::Stopped { given: false };
                     }
                     let code = VersionCode {
-                        key: version,
+                        key: version.clone(),
                         code: serving.bundle.to_string(),
                     };
-                    if engine.load_version(code).await.is_err() {
-                        log_engine_failure(&serving);
+                    if let Err(error) = engine.load_version(code, limit).await {
                         end_guard.finish(None);
+                        if let LoadError::RetryAfter(seconds) = error {
+                            return Outcome::RetryAfter(seconds);
+                        }
+                        log_engine_failure(&serving, error.word(), &error.to_string());
                         return Outcome::Failed;
                     }
                     if in_flight.stop.is_stopped() {
                         end_guard.finish(None);
                         return Outcome::Stopped { given: false };
                     }
-                    match engine.run(retry_request, engine_program).await {
-                        Ok(events) => events,
-                        Err(failure) if failure.reason == SubmitError::Busy => {
-                            end_guard.finish(None);
-                            return Outcome::Busy;
-                        }
-                        Err(_) => {
-                            if in_flight.stop.is_stopped() {
-                                end_guard.finish(None);
-                                return Outcome::Stopped { given: false };
-                            }
-                            log_engine_failure(&serving);
-                            end_guard.finish(None);
-                            return Outcome::Failed;
-                        }
+                    let remaining = limit.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        end_guard.finish(None);
+                        // Loading the Version took the request's whole limit.
+                        log_engine_failure(
+                            &serving,
+                            LoadError::TimedOut.word(),
+                            &LoadError::TimedOut.to_string(),
+                        );
+                        return Outcome::Failed;
                     }
+                    let mut retry_request = retry_request;
+                    retry_request.head.limits.deadline = remaining;
+                    request = retry_request;
                 }
                 SubmitError::Busy => {
                     end_guard.finish(None);
                     return Outcome::Busy;
                 }
+                SubmitError::RetryAfter(seconds) => {
+                    end_guard.finish(None);
+                    return Outcome::RetryAfter(seconds);
+                }
                 SubmitError::Stopped => {
+                    if in_flight.stop.is_stopped() {
+                        end_guard.finish(None);
+                        return Outcome::Stopped { given: false };
+                    }
                     end_guard.finish(None);
                     return Outcome::Failed;
                 }
-            },
+            }
         };
 
         let backstop = tokio::time::Instant::now()
@@ -506,10 +576,11 @@ impl RequestTask {
     }
 }
 
-fn log_engine_failure(serving: &Serving) {
+fn log_engine_failure(serving: &Serving, error: LoadWord, detail: &str) {
     log::report(&EngineFailed {
         application: Some(&serving.application),
-        error: None,
+        error: Some(error.word().to_owned()),
+        detail: Some(detail),
     });
 }
 

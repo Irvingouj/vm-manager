@@ -66,6 +66,10 @@
 //   GET /hold-then-read?url=&ms=
 //       the answer's headers, then nothing for `ms`, then the body read:
 //       { status, readFailed?, length }.
+//   GET /hold-pieces?url=&n=&ms=
+//       n calls made at once (each awaited to its headers), one piece of each
+//       answer's body read, the rest left unread; then nothing for `ms`;
+//       { held: <n answered>, pieces: [<bytes of the first piece>...] }.
 
 const enc = new TextEncoder();
 const message = (e) => String((e && e.message) || e);
@@ -741,6 +745,27 @@ globalThis.default = {
         } catch (e) {
           return json({ rejected: rejection(e) });
         }
+      }
+      case "/hold-pieces": {
+        const n = Number(q("n") || "1");
+        const target = q("url");
+        const readers = await Promise.all(
+          Array.from({ length: n }, async (_, i) => {
+            try {
+              const answer = await fetch(target + (target.includes("?") ? "&" : "?") + "i=" + i);
+              const reader = answer.body.getReader();
+              const first = await reader.read();
+              return { reader, length: first.done ? 0 : first.value.length };
+            } catch (e) {
+              return { threw: message(e) };
+            }
+          }),
+        );
+        await sleep(Number(q("ms") || "0"));
+        return json({
+          held: readers.filter((r) => r.reader).length,
+          pieces: readers.map((r) => (r.reader ? r.length : r.threw)),
+        });
       }
       case "/native-hand": {
         // Steps in `?steps=<json>`; the request's own body is left unread so
