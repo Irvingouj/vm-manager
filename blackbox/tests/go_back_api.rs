@@ -388,13 +388,16 @@ fn a_body_that_is_not_the_one_asked_for_is_malformed_and_changes_nothing() {
         assert_api_error(&answer, 400, "malformed");
         assert_nothing_changed(&own.vm, "board", &before, &format!("the body {raw:?}"));
     }
-    // Fields the request does not have are ignored.
+    // Fields the request does not have are refused, and nothing is gone back.
     let answer = go_back(
         &api,
         "board",
         &json!({ "from": 3, "reason": "a bad deploy" }),
     );
-    answer.expect_status(200);
+    assert_api_error(&answer, 400, "malformed");
+    assert_nothing_changed(&own.vm, "board", &before, "a member it does not have");
+    // The same request without it is taken.
+    go_back(&api, "board", &json!({ "from": 3 })).expect_status(200);
 }
 
 #[test]

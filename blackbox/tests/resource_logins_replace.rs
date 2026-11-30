@@ -148,12 +148,13 @@ fn each_member_is_optional_and_null_removes_write_or_structure() {
     put(&t, &json!({ "write": login_json(&db.writer) })).expect_status(200);
     // `read` given alone, and a new password for the same role.
     put(&t, &json!({ "read": login_json(&db.reader) })).expect_status(200);
-    // Members the body does not have are ignored, if one is given.
-    put(
+    // Members the body does not have are refused, also when one it has is
+    // given; nothing is changed.
+    let answer = put(
         &t,
         &json!({ "unknown": 1, "name": "other", "kind": "storage", "read": login_json(&db.reader) }),
-    )
-    .expect_status(200);
+    );
+    assert_api_error(&answer, 400, "malformed");
     assert_eq!(
         logins_of(&t),
         json!({ "read": true, "write": true, "structure": false })
