@@ -15,10 +15,10 @@
 //!   `EVENT` that is no kebab-case literal, a `LEVEL` that is no
 //!   `Severity::Word`): it fails, it is never skipped;
 //! - an event is made by two types, a record writes a member called `event`
-//!   or `time_ms` (the line puts its own there and would drop it), the
-//!   by-name function `log::record` is reached from anywhere but the counted
-//!   files, or the table `EVENTS` is not what the source makes (every event
-//!   with its level).
+//!   or `time_ms` (the line puts its own there and would drop it), a
+//!   by-name function `log::record` is reached from anywhere (it is gone
+//!   since 2026-11-30; BY_NAME is empty and stays so), or the table `EVENTS`
+//!   is not what the source makes (every event with its level).
 //!
 //! Files only: nothing is built or started.
 #![allow(
@@ -56,17 +56,11 @@ const MAIN_PRINTS: [&str; 3] = [
     "std::io::stdout in fn write_out",
 ];
 
-/// The callers of `log::record` (the by-name function; removed after #100):
-/// the files another effort owns (a process per Application) and how many
-/// calls each makes. Exact, and it only shrinks: a caller converted to a
-/// record type is a row less. Any other file reaching it, in any form of
-/// import, fails.
-const BY_NAME: [(&str, usize); 4] = [
-    ("crates/vibe/src/engine/mod.rs", 1),
-    ("crates/vibe/src/main.rs", 4),
-    ("crates/vibe/src/runner/host.rs", 1),
-    ("crates/vibe/src/runner/mod.rs", 3),
-];
+/// The callers of a by-name `log::record`: none. The function and its
+/// table of levels (`level_of`) were removed on 2026-11-30, when the last
+/// callers (the engine, the runner, `main.rs`) made their records types; a
+/// call of one, in any form of import, fails.
+const BY_NAME: [(&str, usize); 0] = [];
 
 /// Every event the program makes, with its level. The contract gives the
 /// levels in prose only (CONTRACT.md, "Which records are written": a
@@ -344,14 +338,14 @@ fn events_made(found: &Program) -> Result<BTreeMap<String, String>, String> {
     for t in &found.types {
         events.insert(t.event.clone(), t.level.clone());
     }
-    let Some((table, default)) = &found.level_of else {
-        return Err(format!("{LOG}: `level_of` was not found"));
-    };
-    for (_, name) in &found.by_name {
-        if let Some(name) = name {
-            let level = table.get(name).unwrap_or(default).clone();
-            events.insert(name.clone(), level);
-        }
+    // A record made by name has no level of its own any more (the table
+    // `level_of` went with the function): one is a problem of
+    // `event_problems` (BY_NAME is empty), and is not an event here.
+    if let Some((path, _)) = found.by_name.first() {
+        return Err(format!(
+            "{path} makes a record by name, which has no level since `level_of` was removed \
+             ({LOG}): make it a record type"
+        ));
     }
     Ok(events)
 }

@@ -235,13 +235,14 @@ fn the_released_tool_has_one_list_of_targets() {
 // of `crates/vibe/src/gateway/vocabulary.rs` (and `check::Reason` for a
 // statement's), and the gateway writes every one of its answers through them;
 // `sdk/src/vocabulary.ts` is rendered from them, and a unit test of the
-// program holds the file to the enums, and each constant of an off-limits
-// file the gateway reads (`boundary::NO_REQUEST_REASON`, `WORD_CALLS`,
-// `WORD_BYTES`) equal to its enum's word. What is left to read here is what
-// no test of the program can reach: the words the runner's own answers write
-// as literals in private functions (`runner/host.rs`, ADR 0024 is rewriting
-// it), held to the vocabulary's lists so that a word it writes and the SDK
-// does not type fails here.
+// program holds the file to the enums, and each constant of the engine's
+// boundary that the gateway reads (`boundary::NO_REQUEST_REASON`, `WORD_CALLS`,
+// `WORD_BYTES`, `WORD_UNAVAILABLE`) equal to its enum's word. What is left to
+// read here is the runner's own answers (`runner/host.rs`: a bound refused, a
+// call refused): since 2026-11-30 they are written through the gateway's
+// types (`Failed::limit(LimitWord::..)`, `Refusal`), and this holds that no
+// word is written there as a literal again, and that each `LimitWord` the
+// runner names is a word the SDK types.
 
 /// The words of the list `name` in `sdk/src/vocabulary.ts`: the file the
 /// host's own enums render (`crates/vibe/src/gateway/vocabulary.rs`), so that
@@ -275,18 +276,47 @@ fn the_runners_own_answers_say_words_the_sdk_types() {
     let kinds = words_after_key(&code, "kind");
     let limits = words_after_key(&code, "limit");
     assert!(
-        !kinds.is_empty() && limits.len() >= 2,
-        "the runner's answers were not read: kinds {kinds:?}, limits {limits:?}"
+        kinds.is_empty() && limits.is_empty() && !code.contains("json!"),
+        "crates/vibe/src/runner/host.rs writes an answer by hand (kinds {kinds:?}, limits \
+         {limits:?}): write it through the gateway's types (`Failed`, `Refusal`)"
+    );
+    assert!(
+        code.contains("Failed::limit("),
+        "the runner's answer to a bound refused was not found (`Failed::limit(..)`)"
+    );
+    // The words of `LimitWord`, from its `words!` block.
+    let vocabulary = read("crates/vibe/src/gateway/vocabulary.rs");
+    let block = vocabulary
+        .split_once("LimitWord {")
+        .and_then(|(_, rest)| rest.split_once("\n    }"))
+        .map(|(block, _)| block)
+        .unwrap_or_default();
+    let word_of: BTreeMap<String, String> = block
+        .lines()
+        .filter_map(|line| {
+            let (variant, rest) = line.trim().split_once(" => \"")?;
+            Some((variant.to_owned(), rest.split_once('"')?.0.to_owned()))
+        })
+        .collect();
+    let named: BTreeSet<String> = code
+        .match_indices("LimitWord::")
+        .filter_map(|(at, mark)| {
+            let rest = &code[at + mark.len()..];
+            let end = rest.find(|c: char| !c.is_ascii_alphanumeric())?;
+            word_of.get(&rest[..end]).cloned()
+        })
+        .collect();
+    assert!(
+        named.len() >= 2,
+        "the runner's limits were not read: {named:?} of {word_of:?}"
     );
     let failure_kinds = vocabulary_words("FAILURE_KINDS");
+    assert!(
+        failure_kinds.contains("limit"),
+        "sdk/src/vocabulary.ts (FAILURE_KINDS) does not have `limit`"
+    );
     let limit_words = vocabulary_words("LIMIT_WORDS");
-    for kind in &kinds {
-        assert!(
-            failure_kinds.contains(kind),
-            "crates/vibe/src/runner/host.rs answers with the kind {kind:?}, which sdk/src/vocabulary.ts (FAILURE_KINDS) does not have"
-        );
-    }
-    for limit in &limits {
+    for limit in &named {
         assert!(
             limit_words.contains(limit),
             "crates/vibe/src/runner/host.rs answers with the limit {limit:?}, which sdk/src/vocabulary.ts (LIMIT_WORDS) does not have"
@@ -458,8 +488,10 @@ fn the_sdk_sends_only_operations_the_gateway_dispatches() {
     }
     let mut dispatched = BTreeSet::new();
     // The gateway's dispatch matches the `HostCall` set, which is one
-    // `words!` block of `Variant => "word"` lines (ADR 0036).
-    let vocabulary = read("crates/vibe/src/gateway/vocabulary.rs");
+    // `words!` block of `Variant => "word"` lines (ADR 0036), in
+    // `boundary.rs` (the engine reads two of its words too; the gateway's
+    // vocabulary re-exports it).
+    let vocabulary = read("crates/vibe/src/boundary.rs");
     let block = vocabulary
         .split_once("HostCall {")
         .and_then(|(_, rest)| rest.split_once("\n    }"))
@@ -512,7 +544,7 @@ fn the_sdk_sends_only_operations_the_gateway_dispatches() {
     let unknown: Vec<_> = sent.difference(&dispatched).collect();
     assert!(
         unknown.is_empty(),
-        "the SDK sends {unknown:?}, which word of `HostCall` (gateway/vocabulary.rs) names"
+        "the SDK sends {unknown:?}, which no word of `HostCall` (boundary.rs) names"
     );
 }
 

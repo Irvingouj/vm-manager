@@ -18,7 +18,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
-use serde_json::json;
 use tokio::net::TcpListener;
 
 use vibe::api::{Api, Signing};
@@ -33,7 +32,7 @@ use vibe::registry::is_dns_label;
 use vibe::runner;
 use vibe::sign_in::{NoSignIn, SignIn, StandInSignIn};
 use vibe::tool;
-use vibe::tool_credentials::{DEFAULT_LIFETIME, ToolCredentials, Unchecked};
+use vibe::tool_credentials::{ToolCredentials, Unchecked};
 use vibe::{log, own_tls, server, setup};
 
 #[derive(Parser)]
@@ -103,9 +102,9 @@ enum Command {
     Show(tool::ShowArgs),
     /// Share the Application: let people, Groups or everyone signed in open
     /// it (--user, --email, --group, --everyone; each as often as needed).
-    Share(tool::ChangeArgs<true>),
+    Share(tool::ChangeArgs<tool::SharedWith>),
     /// Stop sharing the Application with people, Groups or everyone.
-    Unshare(tool::ChangeArgs<true>),
+    Unshare(tool::ChangeArgs<tool::SharedWith>),
     /// Change who maintains the Application: vibe contributors add|remove.
     Contributors(tool::ContributorsArgs),
     /// Pull a Resource's structure into the project, as a typed Drizzle
@@ -164,9 +163,11 @@ struct Serve {
     #[arg(long)]
     administrators_group: Option<String>,
     /// How long a tool credential lives from its sign-in, in seconds.
-    #[arg(long, default_value_t = DEFAULT_LIFETIME.as_secs(),
-          value_parser = clap::value_parser!(u64).range(1..=MAX_TOOL_CREDENTIAL_LIFETIME))]
-    tool_credential_lifetime: u64,
+    #[arg(long, default_value = "2592000",
+          value_parser = clap::builder::TypedValueParser::map(
+              clap::value_parser!(u64).range(1..=MAX_TOOL_CREDENTIAL_LIFETIME.as_secs()),
+              Duration::from_secs))]
+    tool_credential_lifetime: Duration,
     /// How a browser reaches the installation: https (the default) or http.
     #[arg(long, value_enum, default_value_t = Scheme::Https)]
     public_scheme: Scheme,
@@ -176,11 +177,15 @@ struct Serve {
     public_port: Option<u16>,
     /// How long the Groups read at sign-in are used before the identity
     /// provider is asked again, in seconds.
-    #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..=86_400))]
-    session_renewal: u64,
+    #[arg(long, default_value = "600",
+          value_parser = clap::builder::TypedValueParser::map(
+              clap::value_parser!(u64).range(1..=86_400), Duration::from_secs))]
+    session_renewal: Duration,
     /// How long a session lives from its sign-in, in seconds.
-    #[arg(long, default_value_t = 43_200, value_parser = clap::value_parser!(u64).range(60..=2_592_000))]
-    session_lifetime: u64,
+    #[arg(long, default_value = "43200",
+          value_parser = clap::builder::TypedValueParser::map(
+              clap::value_parser!(u64).range(60..=2_592_000), Duration::from_secs))]
+    session_lifetime: Duration,
     /// The one directory beneath which every Storage Resource's directory
     /// is: an absolute path. Without it, no Storage Resource can be
     /// registered.
@@ -203,7 +208,169 @@ struct SetupArgs {
 }
 
 /// The longest lifetime `--tool-credential-lifetime` takes: ten years.
-const MAX_TOOL_CREDENTIAL_LIFETIME: u64 = 10 * 366 * 24 * 60 * 60;
+const MAX_TOOL_CREDENTIAL_LIFETIME: Duration = Duration::from_secs(10 * 366 * 24 * 60 * 60);
+
+/// Why `vibe serve` or `vibe setup` could not start: said once on standard
+/// error after the command's name, and the exit code is 1. Never a
+/// password: the database address is judged without being repeated.
+#[derive(Debug, thiserror::Error)]
+enum StartFailed {
+    #[error("{0}")]
+    Trust(#[from] vibe::trust::ConfigError),
+    #[error("the domain {0:?} is not a domain name: use DNS labels joined by dots")]
+    NotADomain(String),
+    #[error(
+        "--administrators-group belongs to the stand-in (--stand-in-sign-in): with OIDC, the Group whose members are Platform administrators is named when OIDC is connected, with `vibe admin connect-oidc --administrators-group <Group>`"
+    )]
+    AdministratorsGroupWithoutStandIn,
+    #[error(
+        "--stand-in-sign-in is for tests and the local run only: it needs a loopback --listen address, not {0}"
+    )]
+    StandInNotOnLoopback(SocketAddr),
+    #[error("--outbound-private {0}")]
+    OutboundPrivate(vibe::outbound::PrivateProblem),
+    #[error(
+        "--public-scheme http cannot be given with {} and {}: with them the program serves HTTPS itself; leave --public-scheme out (https), or unset the two to serve plain HTTP",
+        own_tls::CERT_VARIABLE,
+        own_tls::KEY_VARIABLE
+    )]
+    HttpWithOwnTls,
+    #[error("{0}")]
+    OwnTls(#[from] own_tls::Problem),
+    #[error("{0}")]
+    StorageRoot(#[from] vibe::storage::RootProblem),
+    #[error("{0}")]
+    Key(#[from] vibe::credentials::key::KeyProblem),
+    #[error("{0}")]
+    Open(#[from] platform_db::OpenError),
+    #[error("cannot start the server's runtime: {0}")]
+    ServerRuntime(std::io::Error),
+    #[error("cannot start the runtime: {0}")]
+    Runtime(std::io::Error),
+    #[error("the platform database did not answer in time")]
+    DatabaseLate,
+    #[error("the OIDC connection cannot be read: {0}")]
+    ConnectionUnread(platform_db::DbError),
+    #[error(
+        "--stand-in-sign-in cannot be switched on: this platform database holds an OIDC connection, and the stand-in cannot be on together with OIDC (it is for tests and the local run only)"
+    )]
+    StandInWithOidc,
+    #[error("cannot listen on {address}: {error}")]
+    Listen {
+        address: SocketAddr,
+        error: std::io::Error,
+    },
+    #[error("cannot read the listening address: {0}")]
+    ListeningAddress(std::io::Error),
+    #[error("the setup credential cannot be kept: {0}")]
+    SetupNotKept(platform_db::DbError),
+    #[error(
+        "the platform database did not answer within {} seconds: check {} and that Postgres is running",
+        DATABASE_START_TIMEOUT.as_secs(),
+        platform_db::VARIABLE
+    )]
+    SetupLate,
+    #[error("the operating system gave no randomness: run vibe setup again")]
+    NoRandomness,
+    #[error(
+        "{} is not set: set it to {}",
+        platform_db::VARIABLE,
+        platform_db::FORM
+    )]
+    DatabaseUrlNotSet,
+    #[error(
+        "{} is not UTF-8: set it to {}",
+        platform_db::VARIABLE,
+        platform_db::FORM
+    )]
+    DatabaseUrlNotText,
+    #[error(
+        "{variable} cannot be read: {problem}. Set it to {form}",
+        variable = platform_db::VARIABLE,
+        form = platform_db::FORM
+    )]
+    DatabaseUrl {
+        problem: platform_db::AddressProblem,
+    },
+}
+
+/// The storage root named is not there or is no directory: said once, and
+/// the program starts all the same.
+#[derive(serde::Serialize)]
+struct StorageRootUnusable {
+    problem: vibe::storage::directory::Problem,
+}
+
+impl log::Record for StorageRootUnusable {
+    const EVENT: &'static str = "storage-root-unusable";
+    const LEVEL: log::Severity = log::Severity::Warn;
+}
+
+/// The platform database is not a Postgres of the major version the
+/// platform needs: nothing was written to it.
+#[derive(serde::Serialize)]
+struct PostgresVersionUnsupported<'a> {
+    found: &'a str,
+    /// The version needed, as text (as it was always written).
+    needed: String,
+}
+
+impl log::Record for PostgresVersionUnsupported<'_> {
+    const EVENT: &'static str = "postgres-version-unsupported";
+    const LEVEL: log::Severity = log::Severity::Warn;
+}
+
+/// The OIDC connection kept in the platform database cannot be opened with
+/// this installation's key (or with none).
+#[derive(serde::Serialize)]
+struct OidcConnectionUnusable {
+    reason: Unusable,
+    message: &'static str,
+}
+
+impl log::Record for OidcConnectionUnusable {
+    const EVENT: &'static str = "oidc-connection-unusable";
+    const LEVEL: log::Severity = log::Severity::Warn;
+}
+
+/// Why the OIDC connection kept cannot be used.
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum Unusable {
+    /// The program has no installation's key.
+    NoSecretKey,
+    /// It was sealed under another key.
+    AnotherSecretKey,
+}
+
+/// The program serves: where, for which domain, the Applications it serves
+/// at start, and how a request is signed in.
+#[derive(serde::Serialize)]
+struct Listening<'a> {
+    address: String,
+    domain: &'a str,
+    applications: Vec<&'a str>,
+    // A wire shape: the record's member is a bool, as it was always
+    // written.
+    stand_in_sign_in: bool,
+    sign_in: SignInKind,
+    tls: bool,
+    outbound_private: &'a [String],
+}
+
+impl log::Record for Listening<'_> {
+    const EVENT: &'static str = "listening";
+    const LEVEL: log::Severity = log::Severity::Info;
+}
+
+/// How a request is signed in, as `listening` says it.
+#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum SignInKind {
+    Oidc,
+    StandIn,
+    None,
+}
 
 fn main() -> ExitCode {
     let cli = match Cli::try_parse() {
@@ -296,44 +463,32 @@ fn version() -> std::io::Result<()> {
     out.flush()
 }
 
-fn run(serve: &Serve) -> Result<(), String> {
+fn run(serve: &Serve) -> Result<(), StartFailed> {
     // The authorities trusted for the identity provider, read at start:
     // a VIBE_CA_FILE that cannot be used is a start-up failure.
     vibe::trust::client_config()?;
     let domain = serve.domain.trim_end_matches('.').to_ascii_lowercase();
     if domain.is_empty() || !domain.split('.').all(is_dns_label) {
-        return Err(format!(
-            "the domain {:?} is not a domain name: use DNS labels joined by dots",
-            serve.domain
-        ));
+        // Copied once, into the message of a start that fails.
+        return Err(StartFailed::NotADomain(serve.domain.clone()));
     }
     if serve.administrators_group.is_some() && !serve.stand_in_sign_in {
-        return Err(
-            "--administrators-group belongs to the stand-in (--stand-in-sign-in): with OIDC, the Group whose members are Platform administrators is named when OIDC is connected, with `vibe admin connect-oidc --administrators-group <Group>`"
-                .to_owned(),
-        );
+        return Err(StartFailed::AdministratorsGroupWithoutStandIn);
     }
     if serve.stand_in_sign_in && !serve.listen.ip().is_loopback() {
-        return Err(format!(
-            "--stand-in-sign-in is for tests and the local run only: it needs a loopback --listen address, not {}",
-            serve.listen
-        ));
+        return Err(StartFailed::StandInNotOnLoopback(serve.listen));
     }
     // The ranges the operator opens for outbound calls, parsed here: a
     // value that is not an address or a range stops the start, before the
     // platform database is opened.
     let outbound_private = vibe::outbound::PrivateRanges::parse(&serve.outbound_private)
-        .map_err(|problem| format!("--outbound-private {problem}"))?;
+        .map_err(StartFailed::OutboundPrivate)?;
     // The program's own TLS (crate::own_tls): both files or neither, checked
     // here, before anything else is started.
     let own_tls = match own_tls::Files::from_environment()? {
         None => None,
         Some(_) if serve.public_scheme == Scheme::Http => {
-            return Err(format!(
-                "--public-scheme http cannot be given with {} and {}: with them the program serves HTTPS itself; leave --public-scheme out (https), or unset the two to serve plain HTTP",
-                own_tls::CERT_VARIABLE,
-                own_tls::KEY_VARIABLE
-            ));
+            return Err(StartFailed::HttpWithOwnTls);
         }
         Some(files) => {
             let loaded = own_tls::load(&files, &domain)?;
@@ -349,7 +504,7 @@ fn run(serve: &Serve) -> Result<(), String> {
         Some(text) => {
             let root = vibe::storage::Root::new(text)?;
             if let Some(problem) = root.problem() {
-                log::record("storage-root-unusable", json!({ "problem": problem }));
+                log::report(&StorageRootUnusable { problem });
             }
             Some(root)
         }
@@ -373,7 +528,7 @@ fn run(serve: &Serve) -> Result<(), String> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .map_err(|e| format!("cannot start the server's runtime: {e}"))?;
+        .map_err(StartFailed::ServerRuntime)?;
     runtime.block_on(async move {
         let limits = Limits {
             pool: PoolLimits::default(),
@@ -401,37 +556,29 @@ fn run(serve: &Serve) -> Result<(), String> {
             outbound_private,
             vibe::outbound::Itself {
                 domain: Arc::from(domain.as_str()),
-                bare: true,
-                local: false,
+                list: vibe::outbound::ListOf::Installation,
             },
             vault,
         )
-        .await.map_err(|error| {
+        .await.inspect_err(|error| {
             if let Some(found) = &error.unsupported_version {
-                log::record(
-                    "postgres-version-unsupported",
-                    json!({
-                        "found": found,
-                        "needed": platform_db::POSTGRES_MAJOR.to_string(),
-                    }),
-                );
+                log::report(&PostgresVersionUnsupported {
+                    found,
+                    needed: platform_db::POSTGRES_MAJOR.to_string(),
+                });
             }
-            String::from(error)
         })?;
         let stored = tokio::time::timeout(DATABASE_START_TIMEOUT, connection::read(&database))
             .await
-            .map_err(|_| "the platform database did not answer in time".to_owned())?
-            .map_err(|e| format!("the OIDC connection cannot be read: {e}"))?;
+            .map_err(|_| StartFailed::DatabaseLate)?
+            .map_err(StartFailed::ConnectionUnread)?;
         if serve.stand_in_sign_in && stored.is_some() {
-            return Err(
-                "--stand-in-sign-in cannot be switched on: this platform database holds an OIDC connection, and the stand-in cannot be on together with OIDC (it is for tests and the local run only)"
-                    .to_owned(),
-            );
+            return Err(StartFailed::StandInWithOidc);
         }
-        let renewal = Duration::from_secs(serve.session_renewal);
+        let renewal = serve.session_renewal;
         let credentials = Arc::new(ToolCredentials::new(
             Arc::clone(&database),
-            Duration::from_secs(serve.tool_credential_lifetime),
+            serve.tool_credential_lifetime,
             renewal,
             if serve.stand_in_sign_in {
                 Unchecked::Taken
@@ -463,10 +610,13 @@ fn run(serve: &Serve) -> Result<(), String> {
         let serves_tls = tls.is_some();
         let listener = TcpListener::bind(serve.listen)
             .await
-            .map_err(|e| format!("cannot listen on {}: {e}", serve.listen))?;
+            .map_err(|error| StartFailed::Listen {
+                address: serve.listen,
+                error,
+            })?;
         let address = listener
             .local_addr()
-            .map_err(|e| format!("cannot read the listening address: {e}"))?;
+            .map_err(StartFailed::ListeningAddress)?;
         let public = Public::new(
             serve.public_scheme,
             serve.public_port.unwrap_or(match serve.public_scheme {
@@ -484,47 +634,40 @@ fn run(serve: &Serve) -> Result<(), String> {
                     domain: Arc::clone(&domain),
                     public,
                     renewal,
-                    lifetime: Duration::from_secs(serve.session_lifetime),
+                    lifetime: serve.session_lifetime,
                 },
             )?)),
             None => None,
         };
         if let Some(stored) = &stored {
             let unusable = match &oidc {
-                None => Some("no-secret-key"),
-                Some(oidc) if !oidc.take_stored(stored)? => Some("another-secret-key"),
+                None => Some(Unusable::NoSecretKey),
+                Some(oidc) if !oidc.take_stored(stored)? => Some(Unusable::AnotherSecretKey),
                 Some(_) => None,
             };
             if let Some(reason) = unusable {
-                log::record(
-                    "oidc-connection-unusable",
-                    json!({
-                        "reason": reason,
-                        "message": "the OIDC connection in the platform database cannot be used with this installation's key: connect OIDC again (vibe setup, then vibe admin connect-oidc)",
-                    }),
-                );
+                log::report(&OidcConnectionUnusable {
+                    reason,
+                    message: "the OIDC connection in the platform database cannot be used with this installation's key: connect OIDC again (vibe setup, then vibe admin connect-oidc)",
+                });
             }
         }
         let connected = oidc.as_ref().is_some_and(|o| o.connected().is_some());
-        let sign_in_name = match (connected, sign_in.is_stand_in()) {
-            (true, _) => "oidc",
-            (false, true) => "stand-in",
-            (false, false) => "none",
+        let sign_in_kind = match (connected, sign_in.is_stand_in()) {
+            (true, _) => SignInKind::Oidc,
+            (false, true) => SignInKind::StandIn,
+            (false, false) => SignInKind::None,
         };
         let serving = registry.serving_names();
-        let serving: Vec<&str> = serving.iter().map(AsRef::as_ref).collect();
-        log::record(
-            "listening",
-            json!({
-                "address": address.to_string(),
-                "domain": &*domain,
-                "applications": serving,
-                "stand_in_sign_in": sign_in.is_stand_in(),
-                "sign_in": sign_in_name,
-                "tls": serves_tls,
-                "outbound_private": &serve.outbound_private,
-            }),
-        );
+        log::report(&Listening {
+            address: address.to_string(),
+            domain: &domain,
+            applications: serving.iter().map(AsRef::as_ref).collect(),
+            stand_in_sign_in: sign_in.is_stand_in(),
+            sign_in: sign_in_kind,
+            tls: serves_tls,
+            outbound_private: &serve.outbound_private,
+        });
         let ingress = Arc::new(Ingress {
             resources: Arc::clone(&resources),
             api: Api::new(
@@ -575,7 +718,11 @@ fn run_setup(args: &SetupArgs) -> ExitCode {
     match setup_credential() {
         Ok(made) => {
             let written = if args.json {
-                let line = json!({
+                // `json!` and not a type: a type would hold the credential
+                // in a text field or write it with `serialize_with`, a new
+                // way out for a secret; this is the one line it is printed
+                // in, once (structure_json counts it).
+                let line = serde_json::json!({
                     "setup_credential": made.credential.expose(),
                     "expires_at": made.expires_at,
                 });
@@ -615,49 +762,67 @@ fn write_out(text: &str) -> std::io::Result<()> {
 
 /// The platform database opened (and brought up to date) and the setup
 /// credential made, within [`DATABASE_START_TIMEOUT`].
-fn setup_credential() -> Result<setup::Made, String> {
+fn setup_credential() -> Result<setup::Made, StartFailed> {
     vibe::trust::client_config()?;
     let address = database_address()?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|e| format!("cannot start the runtime: {e}"))?;
+        .map_err(StartFailed::Runtime)?;
     runtime.block_on(async move {
         let made = tokio::time::timeout(DATABASE_START_TIMEOUT, async {
             let database = PlatformDatabase::open(&address, &PoolLimits::default()).await?;
             setup::make(&database)
                 .await
-                .map_err(|e| format!("the setup credential cannot be kept: {e}"))
+                .map_err(StartFailed::SetupNotKept)
         })
         .await
-        .map_err(|_| {
-            format!(
-                "the platform database did not answer within {} seconds: check {} and that Postgres is running",
-                DATABASE_START_TIMEOUT.as_secs(),
-                platform_db::VARIABLE
-            )
-        })??;
-        made.ok_or_else(|| "the operating system gave no randomness: run vibe setup again".to_owned())
+        .map_err(|_| StartFailed::SetupLate)??;
+        made.ok_or(StartFailed::NoRandomness)
     })
 }
 
-/// `VIBE_DATABASE_URL`, read. The message never repeats its value, which
-/// holds a password.
-fn database_address() -> Result<DatabaseAddress, String> {
-    let variable = platform_db::VARIABLE;
-    let Some(value) = std::env::var_os(variable) else {
-        return Err(format!(
-            "{variable} is not set: set it to {}",
-            platform_db::FORM
-        ));
+/// `VIBE_DATABASE_URL`, read (crate::config). The message never repeats its
+/// value, which holds a password.
+fn database_address() -> Result<DatabaseAddress, StartFailed> {
+    let value = match vibe::config::secret(vibe::config::Secret::DatabaseUrl) {
+        Ok(Some(value)) => value,
+        Ok(None) => return Err(StartFailed::DatabaseUrlNotSet),
+        Err(_) => return Err(StartFailed::DatabaseUrlNotText),
     };
-    let value = value
-        .into_string()
-        .map_err(|_| format!("{variable} is not UTF-8: set it to {}", platform_db::FORM))?;
-    DatabaseAddress::parse(&value).map_err(|problem| {
-        format!(
-            "{variable} cannot be read: {problem}. Set it to {}",
-            platform_db::FORM
-        )
-    })
+    DatabaseAddress::parse(value.as_str()).map_err(|problem| StartFailed::DatabaseUrl { problem })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Cli, Command, Duration, MAX_TOOL_CREDENTIAL_LIFETIME};
+    use clap::Parser;
+    use vibe::tool_credentials::DEFAULT_LIFETIME;
+
+    /// `--tool-credential-lifetime`'s default is written as the text its
+    /// help shows: it is the credentials' own default.
+    #[test]
+    fn the_default_lifetime_on_the_command_line_is_the_credentials_default() {
+        <Cli as clap::CommandFactory>::command().debug_assert();
+        let cli = Cli::try_parse_from([
+            "vibe",
+            "serve",
+            "--domain",
+            "d.test",
+            "--listen",
+            "127.0.0.1:0",
+        ])
+        .unwrap();
+        let Some(Command::Serve(serve)) = cli.command else {
+            panic!("not `vibe serve`");
+        };
+        assert_eq!(serve.tool_credential_lifetime, DEFAULT_LIFETIME);
+        assert!(DEFAULT_LIFETIME <= MAX_TOOL_CREDENTIAL_LIFETIME);
+        assert_eq!(
+            MAX_TOOL_CREDENTIAL_LIFETIME,
+            Duration::from_secs(316_224_000)
+        );
+        assert_eq!(serve.session_renewal, Duration::from_secs(600));
+        assert_eq!(serve.session_lifetime, Duration::from_secs(43_200));
+    }
 }

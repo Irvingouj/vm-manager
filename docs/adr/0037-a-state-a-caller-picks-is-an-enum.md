@@ -19,8 +19,8 @@ A `bool` parameter says nothing at the call site (`end(held, true)`, `switched(u
 
 ## What stays and why
 
-- `PARAMS`: the `Gateway` trait's `operate` and `fetch` and `Activity::of`, `app_logs::Collected::printed`, `engine/host.rs`, `runner/host.rs` and the `watch` channels of `bool` made by `runner/mod.rs` (`engine/mod.rs`, `ingress.rs`): all are called by or give a type to the runner, which the work on a process per Application (#100) owns. They go with it.
-- `STRUCTS`: independent facts (`authz::Question`, `ApiRoute`, `Live`, `Facts`, `PageRoute`, `Probed`, `Written`), clap `Args` flags that are the command line's contract (`LoginsArgs`, `GenerateArgs`), `Itself` and `PendingCallBody` (built by files after #100), and `ChangeArgs<const EVERYONE: bool>`, named as `ChangeArgs<true>` by main.rs; it is the clap surface only and converts to `Entries` at once.
+- `PARAMS` (since 2026-11-30): only the `watch` channels of `bool` the vendored runtime takes (`StreamManager::watch_asked`, `watch_host_fed_read`), carried by `engine/host.rs`, `ingress.rs` and `runner/mod.rs`; the type is the vendor's. The gateway's, `Activity::of`'s, `app_logs`' and the runner's bools were enums by then or became enums (`Receiver`, `TakenBefore`, `Made`).
+- `STRUCTS`: independent facts (`authz::Question`, `ApiRoute`, `Live`, `Facts`, `PageRoute`, `Probed`, `Written`) and clap `Args` flags that are the command line's contract (`LoginsArgs`, `GenerateArgs`). `Itself` holds a `ListOf`, `PendingCallBody` a `TakenBefore`, and `ChangeArgs<const EVERYONE: bool>` became `ChangeArgs<L: List>` with the marker types `SharedWith` and `Contributors` (2026-11-30).
 - `OPTIONS` is empty.
 
 ## Chosen by the agent

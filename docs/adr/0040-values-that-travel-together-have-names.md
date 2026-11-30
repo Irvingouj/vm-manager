@@ -28,14 +28,7 @@ All but eight of the 104 became structs with named fields (for example `TableNam
 
 ## What is left
 
-Six tuples of three or more members or of one type, and two public pairs, in files that are not ours to edit until #100 (a process per Application) retypes them. Each is a counted row in `structure_shapes.rs` and goes with #100:
-
-- `boundary.rs` 2: `RequestHead.headers`, `EngineAnswer.headers` (wide).
-- `runner/mod.rs` 2: `Answer.headers`, `SplitRequest.headers` (wide).
-- `ingress.rs` 1: `code_headers` takes the runner's text pairs and turns them into `(HeaderName, HeaderValue)` once (wide).
-- `tool/project_tools.rs` 1: `Cx.masks` (wide).
-- `runner/host.rs` 1: `take_stream` (public pair).
-- `storage/bodies.rs` 1: `take_for_sending`, destructured as `(pump, length)` by `runner/mod.rs` (public pair).
+Nothing (2026-11-30). When this was decided six tuples and two public pairs waited in the engine, the runner, `boundary.rs`, `ingress.rs`, `tool/project_tools.rs` and `storage/bodies.rs`; they are named structs now (a header the boundary carries is a `HeaderText`, a mask a `Mask`, a taken stream a `TakenStream`, a body taken for sending a `Sending`), and the runner's answer carries `(HeaderName, HeaderValue)`, the one pair the rule allows. `structure_shapes.rs`'s `WIDE` and `ROLES` are empty.
 
 ## Consequences
 

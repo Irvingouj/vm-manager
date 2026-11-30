@@ -18,14 +18,12 @@
 //! and without the own folder's path.
 
 use std::ffi::OsStr;
-use std::fs::{self, DirBuilder, File};
+use std::fs::{self, File};
 use std::future::Future;
 use std::io::{self, ErrorKind, Read};
-use std::os::unix::fs::DirBuilderExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
-use serde_json::Value;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
 use super::Ending;
@@ -141,11 +139,11 @@ pub(super) struct Scratch {
 
 impl Scratch {
     pub(super) fn make(who: &Who) -> io::Result<Self> {
-        let mut random = [0u8; 16];
-        getrandom::fill(&mut random).map_err(|e| io::Error::other(e.to_string()))?;
-        let hex: String = random.iter().map(|b| format!("{b:02x}")).collect();
-        let path = std::env::temp_dir().join(format!("{}-{hex}", who.folder));
-        DirBuilder::new().mode(0o700).create(&path)?;
+        let hex = crate::random::hex::<16>().map_err(io::Error::other)?;
+        let path = crate::config::settings()
+            .temp_dir
+            .join(format!("{}-{hex}", who.folder));
+        crate::disk::create_private_folder(&path)?;
         Ok(Self { path })
     }
 }
@@ -164,10 +162,26 @@ pub(super) struct Cx<'a> {
     pub own: &'a Path,
     /// What the own folder is written as in a tool's words, and what it is
     /// written as instead, longest first.
-    masks: Vec<(String, String)>,
+    masks: Vec<Mask>,
     /// The own folder's name: a line of a tool's words that still holds it
     /// is left out.
     own_name: String,
+}
+
+/// A path of the own folder as a tool may write it (`from`), and what a
+/// message says instead (`to`).
+struct Mask {
+    from: String,
+    to: String,
+}
+
+impl Mask {
+    fn new(from: String, to: &str) -> Self {
+        Self {
+            from,
+            to: to.to_owned(),
+        }
+    }
 }
 
 /// What the copy of `migrations/` is named as in a tool's words.
@@ -182,12 +196,12 @@ impl<'a> Cx<'a> {
         let own_folder = format!("({}'s own folder)", who.the);
         let mut masks = Vec::new();
         for base in [text(&canonical), text(own), text(&relative)] {
-            masks.push((format!("./{base}/migrations"), MIGRATIONS.to_owned()));
-            masks.push((format!("{base}/migrations"), MIGRATIONS.to_owned()));
-            masks.push((format!("./{base}"), own_folder.clone()));
-            masks.push((base, own_folder.clone()));
+            masks.push(Mask::new(format!("./{base}/migrations"), MIGRATIONS));
+            masks.push(Mask::new(format!("{base}/migrations"), MIGRATIONS));
+            masks.push(Mask::new(format!("./{base}"), &own_folder));
+            masks.push(Mask::new(base, &own_folder));
         }
-        masks.sort_by_key(|(from, _)| std::cmp::Reverse(from.len()));
+        masks.sort_by_key(|mask| std::cmp::Reverse(mask.from.len()));
         Self {
             project,
             own,
@@ -218,10 +232,9 @@ impl<'a> Cx<'a> {
             if line.is_empty() || line.starts_with("at ") {
                 continue;
             }
-            let line = self
-                .masks
-                .iter()
-                .fold(line.to_owned(), |line, (from, to)| line.replace(from, to));
+            let line = self.masks.iter().fold(line.to_owned(), |line, mask| {
+                line.replace(&mask.from, &mask.to)
+            });
             if !self.own_name.is_empty() && line.contains(&self.own_name) {
                 continue;
             }
@@ -240,7 +253,7 @@ impl<'a> Cx<'a> {
     pub(super) fn names_the_copy(&self, text: &str) -> bool {
         self.masks
             .iter()
-            .any(|(from, to)| to == MIGRATIONS && text.contains(from.as_str()))
+            .any(|mask| mask.to == MIGRATIONS && text.contains(mask.from.as_str()))
     }
 
     /// Runs `node <args>` in the project with the own folder as `TMPDIR`.
@@ -363,14 +376,30 @@ fn bin_of(dir: &Path, command: &str) -> Option<PathBuf> {
         .take(PACKAGE_JSON_BYTES)
         .read_to_string(&mut text)
         .ok()?;
-    let package: Value = serde_json::from_str(&text).ok()?;
-    let bin = match package.get("bin")? {
-        Value::String(path) => path.as_str(),
-        Value::Object(bins) => bins.get(command)?.as_str()?,
-        _ => return None,
+    let package: Package = crate::open::read_str(&text).ok()?;
+    let bin = match package.bin? {
+        Bin::One(path) => path,
+        Bin::Named(mut bins) => bins.remove(command)?.to::<String>().ok()?,
     };
     let path = dir.join(bin);
     path.is_file().then_some(path)
+}
+
+/// What the tool reads of a package's `package.json`: its `bin`, when that
+/// is one path or a map of them (anything else is none).
+#[derive(serde::Deserialize)]
+struct Package {
+    #[serde(default, deserialize_with = "crate::open::lenient")]
+    bin: Option<Bin>,
+}
+
+/// A package's `bin`: one path, or a path for each command (a command's
+/// entry that is no text is none).
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum Bin {
+    One(String),
+    Named(std::collections::HashMap<String, crate::open::Open>),
 }
 
 fn not_installed(what: &str, who: &Who) -> Ending {

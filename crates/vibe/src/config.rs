@@ -79,6 +79,7 @@ variables! {
     XdgConfigHome = "XDG_CONFIG_HOME",
     XdgDataHome = "XDG_DATA_HOME",
     Home = "HOME",
+    TmpDir = "TMPDIR",
 }
 
 /// The bytes of the installation's key.
@@ -110,13 +111,14 @@ pub enum ConfigError {
     NotAnAddress { variable: &'static str },
 }
 
-/// The levels of the log a person can ask for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LogLevel {
-    Error,
-    Warn,
-    Info,
-    Debug,
+words! {
+    /// The levels of the log a person can ask for, as `VIBE_LOG` names them.
+    LogLevel {
+        Error => "error",
+        Warn => "warn",
+        Info => "info",
+        Debug => "debug",
+    }
 }
 
 /// What `VIBE_LOG` says: the least level written, and the value that was
@@ -135,14 +137,14 @@ impl LogSetting {
             least,
             unreadable: None,
         };
-        match given.map(OsStr::to_str) {
-            None | Some(Some("debug")) => level(LogLevel::Debug),
-            Some(Some("error")) => level(LogLevel::Error),
-            Some(Some("warn")) => level(LogLevel::Warn),
-            Some(Some("info")) => level(LogLevel::Info),
-            Some(_) => Self {
+        let Some(given) = given else {
+            return level(LogLevel::Debug);
+        };
+        match given.to_str().and_then(LogLevel::of) {
+            Some(least) => level(least),
+            None => Self {
                 least: LogLevel::Debug,
-                unreadable: given.map(|value| value.to_string_lossy().into_owned()),
+                unreadable: Some(given.to_string_lossy().into_owned()),
             },
         }
     }
@@ -232,6 +234,9 @@ pub struct Settings {
     config_home: Option<PathBuf>,
     data_home: Option<PathBuf>,
     home: Option<PathBuf>,
+    /// The system's temporary folder: `TMPDIR` as it is set, else `/tmp`
+    /// (the rule of `std::env::temp_dir` on Unix, which this replaces).
+    pub temp_dir: PathBuf,
 }
 
 type Reader<'a> = &'a dyn Fn(Variable) -> Option<OsString>;
@@ -376,6 +381,7 @@ impl Settings {
             config_home: absolute(read, Variable::XdgConfigHome),
             data_home: absolute(read, Variable::XdgDataHome),
             home: absolute(read, Variable::Home),
+            temp_dir: read(Variable::TmpDir).map_or_else(|| PathBuf::from("/tmp"), PathBuf::from),
         }
     }
 
@@ -634,6 +640,17 @@ mod tests {
         let s = settings_of(&[("XDG_CONFIG_HOME", "relative"), ("HOME", "/h")]);
         assert_eq!(s.config_folder(), Some("/h/.config".into()));
         assert_eq!(settings_of(&[("HOME", "h")]).data_folder(), None);
+    }
+
+    #[test]
+    fn the_temporary_folder_is_tmpdir_as_set_else_tmp() {
+        assert_eq!(settings_of(&[]).temp_dir, PathBuf::from("/tmp"));
+        assert_eq!(
+            settings_of(&[("TMPDIR", "/var/scratch")]).temp_dir,
+            PathBuf::from("/var/scratch")
+        );
+        // As `std::env::temp_dir` takes it: set is set, even when empty.
+        assert_eq!(settings_of(&[("TMPDIR", "")]).temp_dir, PathBuf::new());
     }
 
     #[test]

@@ -11,13 +11,13 @@ allow-indexing-slicing-in-tests = true
 # not edit (or the harness crate) trips each of them in a real clippy run
 # (2026-11-30). blackbox/tests/structure_classes.rs holds each with a counted
 # table that only shrinks. The entries, to add when the file named is fixed:
-#   getrandom::fill               random.rs (the one home), tool/local/{control (2), download, postgres}.rs, tool/project_tools.rs
+#   getrandom::fill               random.rs (the one home), tool/local/{control (2), download, postgres}.rs
 #   ring::rand::SystemRandom::new  blackbox/src/{connection, firefox, oidc, ports, tool_sign_ins}.rs
 #   std::fs::rename               disk.rs (the one home), blackbox/src/{own_tls, postgres (2), program}.rs, tool/local/{control, download, postgres}.rs
 #   std::fs::set_permissions      disk.rs, blackbox/src/{generate (2), install, program, storage (2), tool (3)}.rs
 #   std::os::unix::fs::PermissionsExt::from_mode   disk.rs (2), the same blackbox/src files
 #   std::os::unix::fs::OpenOptionsExt::mode        disk.rs, blackbox/src/postgres.rs, tool/local/{control, postgres (5), run}.rs
-#   std::os::unix::fs::DirBuilderExt::mode         disk.rs, blackbox/src/postgres.rs, tool/local/{download (2), postgres}.rs, tool/project_tools.rs
+#   std::os::unix::fs::DirBuilderExt::mode         disk.rs, blackbox/src/postgres.rs, tool/local/{download (2), postgres}.rs
 #   std::fs::File::set_permissions                 disk.rs
 # (`#[expect]` in disk.rs and random.rs would take care of the homes; the
 # other files are not ours to edit.)
@@ -26,14 +26,15 @@ allow-indexing-slicing-in-tests = true
 # bound and a stated behaviour when full. `allow-invalid` keeps the entries for
 # crates we do not depend on (yet) from being reported as unresolved paths.
 # Not here, though rule 27 says it: std::env::{var, var_os, vars, vars_os, args,
-# args_os, set_var, remove_var}. Clippy reads every target of the workspace, and
-# files this effort may not edit trip each entry (crates/vibe/src/main.rs's
-# database_address; crates/vibe/build.rs and the black-box harness in
-# blackbox/src, which is a different program that sets and reads variables of
-# its own). blackbox/tests/structure_config.rs holds the program's source with a
-# counted table that only shrinks. The entries, to add when main.rs's line is
-# gone and the harness and the build script are given #[expect(clippy::disallowed_methods, reason = "..")]
-# (and crates/vibe/src/config.rs, the one home, the same):
+# args_os, set_var, remove_var}. Clippy reads every target of the workspace,
+# and the program is not what trips them now (its only reader is
+# crates/vibe/src/config.rs, the one home, since 2026-11-30): crates/vibe/build.rs
+# and the black-box harness in blackbox/src and blackbox/tests (a different
+# program that sets and reads variables of its own, in files not ours to edit
+# among them) would. blackbox/tests/structure_config.rs holds the program's
+# source with a table that is empty. The entries, to add when the harness and
+# the build script are given #[expect(clippy::disallowed_methods, reason = "..")]
+# (and config.rs the same):
 # { path = "std::env::var", reason = "the environment is read once, by crate::config (AGENTS.md, rule 27)" },
 # { path = "std::env::var_os", reason = "the environment is read once, by crate::config (AGENTS.md, rule 27)" },
 # { path = "std::env::vars", reason = "the environment is read once, by crate::config (AGENTS.md, rule 27)" },
@@ -64,11 +65,13 @@ disallowed-methods = [
 ]
 
 # Not here, though rule 23 says it: std::sync::Mutex, RwLock and Condvar in
-# disallowed-types. The files of the engine, the runner, the gateway, the log
-# layer and the tool's local run still hold std locks and are not touched by
-# the change that made the rule, so the entries would fail every build;
-# blackbox/tests/structure_classes.rs holds the rule with a counted table that
-# only shrinks. Add the three entries when the table is empty.
+# disallowed-types. The program holds none (blackbox/tests/structure_classes.rs
+# holds that with an empty table, 2026-11-30), but this file is read for every
+# crate of the workspace, and the black-box harness (blackbox/src and
+# blackbox/tests, a different program that drives the real one, with its
+# process_*.rs files not ours to edit) holds std locks in some twenty places;
+# the entries would fail its build. structure_classes.rs is the rule for the
+# program.
 disallowed-types = [
   { path = "tokio::sync::mpsc::UnboundedSender", reason = "unbounded: use tokio::sync::mpsc::Sender with a stated bound" },
   { path = "tokio::sync::mpsc::UnboundedReceiver", reason = "unbounded: use tokio::sync::mpsc::Receiver with a stated bound" },

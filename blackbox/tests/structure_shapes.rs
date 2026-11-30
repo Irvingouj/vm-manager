@@ -617,45 +617,9 @@ fn pick<F: Fn(&Hits) -> &Vec<String>>(label: &str, pick: F) -> BTreeMap<String, 
 
 /// A file, how many, and why. Each row is one thing left, and is removed
 /// (the number lowered) with the thing it waits for.
-const WIDE: &[(&str, usize, &str)] = &[
-    (
-        "crates/vibe/src/boundary.rs",
-        2,
-        "RequestHead.headers and EngineAnswer.headers are the engine's and runner's text pairs; \
-         the file is not ours to edit until #100 (a process per Application) retypes the boundary",
-    ),
-    (
-        "crates/vibe/src/ingress.rs",
-        1,
-        "code_headers takes the runner's text pairs (runner/mod.rs Answer.headers) and turns them \
-         into (HeaderName, HeaderValue) once; goes with the runner after #100",
-    ),
-    (
-        "crates/vibe/src/runner/mod.rs",
-        2,
-        "Answer.headers and SplitRequest.headers: the runner is not ours to edit until #100",
-    ),
-    (
-        "crates/vibe/src/tool/project_tools.rs",
-        1,
-        "Cx.masks: the file is not ours to edit until #100 (the tool's project tools are rowed \
-         there)",
-    ),
-];
+const WIDE: &[(&str, usize, &str)] = &[];
 
-const ROLES: &[(&str, usize, &str)] = &[
-    (
-        "crates/vibe/src/runner/host.rs",
-        1,
-        "take_stream: the runner's host is not ours to edit until #100",
-    ),
-    (
-        "crates/vibe/src/storage/bodies.rs",
-        1,
-        "take_for_sending is destructured as (pump, length) by runner/mod.rs, which is not ours \
-         to edit until #100; the pair becomes a struct with it",
-    ),
-];
+const ROLES: &[(&str, usize, &str)] = &[];
 
 #[test]
 fn a_tuple_of_three_or_two_of_one_type_is_a_struct() {

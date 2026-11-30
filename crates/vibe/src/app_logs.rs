@@ -62,6 +62,7 @@ use tokio_postgres::types::Json;
 
 use crate::open::Open;
 
+use crate::boundary::PrintLevel;
 use crate::calendar::Timestamp;
 use crate::log;
 use crate::platform_db::{DbError, FromRow, PlatformDatabase, all, column};
@@ -106,7 +107,7 @@ pub const MAX_READ: u16 = 1000;
 /// One printed record of an entry.
 #[derive(Debug)]
 struct Printed {
-    level: &'static str,
+    level: PrintLevel,
     message: String,
     /// When it was printed.
     phase: Phase,
@@ -114,7 +115,7 @@ struct Printed {
 
 /// When a line was printed in a request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Phase {
+pub enum Phase {
     /// While the script was loaded for the request.
     Loading,
     /// By the request's own code.
@@ -173,14 +174,7 @@ impl Collected {
     /// A printed record, kept within the bounds: [`Phase::Loading`] when the script
     /// printed it while it was loaded for the request. `message` is moved
     /// in, not copied. After the entry was made it is dropped.
-    pub fn printed(&self, level: &'static str, mut message: String, loading: bool) {
-        // The Request runner (`runner/mod.rs`, not migrated before the work
-        // on a process per Application) says it with a `bool`.
-        let phase = if loading {
-            Phase::Loading
-        } else {
-            Phase::Handling
-        };
+    pub fn printed(&self, level: PrintLevel, mut message: String, phase: Phase) {
         let mut kept = self.lock();
         if kept.taken {
             return;
@@ -622,7 +616,7 @@ struct Row<'a> {
 
 #[derive(Debug, Serialize)]
 struct RowPrinted<'a> {
-    level: &'static str,
+    level: PrintLevel,
     message: Cow<'a, str>,
     loading: bool,
 }

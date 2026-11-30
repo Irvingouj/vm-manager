@@ -55,6 +55,19 @@ fn rust_is_one_version() {
     );
 }
 
+/// The release tests' `blackbox::release::VERSION` (what the release page
+/// and the published files are named by) is the package `vibe`'s version,
+/// which `scripts/release-check.sh` holds to the other places that write it.
+#[test]
+fn the_release_tests_name_the_package_s_version() {
+    let package = version_after("crates/vibe/Cargo.toml", "version = \"");
+    let tests = version_after("blackbox/src/release.rs", "pub const VERSION: &str = \"");
+    assert_eq!(
+        tests, package,
+        "blackbox/src/release.rs says VERSION {tests}, the package vibe is {package}"
+    );
+}
+
 #[test]
 fn postgres_is_one_major_version() {
     let compose = version_after("deploy/compose.yaml", "image: postgres:");

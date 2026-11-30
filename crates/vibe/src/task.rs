@@ -16,10 +16,13 @@ impl OwnedTask {
         Self(Some(tokio::spawn(future)))
     }
 
-    /// The owner of a task already started (the runner's, whose handles are
-    /// made beside other work).
-    pub fn new(handle: tokio::task::JoinHandle<()>) -> Self {
-        Self(Some(handle))
+    /// Whether the task has ended: an owner that keeps many drops the ended
+    /// ones as it adds another.
+    #[must_use]
+    pub fn is_finished(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_none_or(tokio::task::JoinHandle::is_finished)
     }
 
     /// Waits for the task to end, at most `wait`; a task still running then,
@@ -30,13 +33,35 @@ impl OwnedTask {
         self.ended_within(wait).await;
     }
 
-    /// As [`OwnedTask::wait`], and answers whether the task ended in time.
-    pub async fn ended_within(mut self, wait: std::time::Duration) -> bool {
+    /// As [`OwnedTask::wait`], and answers whether the task ended in time
+    /// (by a panic too).
+    pub async fn ended_within(self, wait: std::time::Duration) -> bool {
+        self.ends_within(wait).await != Ended::NotInTime
+    }
+
+    /// As [`OwnedTask::wait`], and answers how the task ended: in time, by a
+    /// panic, or not in time (and so aborted).
+    pub async fn ends_within(mut self, wait: std::time::Duration) -> Ended {
         match self.0.as_mut() {
-            Some(handle) => tokio::time::timeout(wait, handle).await.is_ok(),
-            None => true,
+            Some(handle) => match tokio::time::timeout(wait, handle).await {
+                Ok(Ok(())) => Ended::InTime,
+                Ok(Err(_)) => Ended::Failed,
+                Err(_) => Ended::NotInTime,
+            },
+            None => Ended::InTime,
         }
     }
+}
+
+/// How an owned task ended when it was waited for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ended {
+    /// It ran to its end within the wait.
+    InTime,
+    /// It panicked (or was aborted by something else) within the wait.
+    Failed,
+    /// It was still running when the wait was over, and was aborted.
+    NotInTime,
 }
 
 impl Drop for OwnedTask {

@@ -4,7 +4,7 @@
 use std::any::Any;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -15,21 +15,34 @@ use openworkers_runtime_v8::runtime::call_args;
 use openworkers_runtime_v8::runtime::stream_manager::{
     DEFAULT_HIGH_WATER_MARK, StreamChunk, StreamClaim, StreamId, StreamManager,
 };
-use serde_json::{Value, json};
+use parking_lot::Mutex;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio::task::JoinHandle;
 
 use super::RequestCallBounds;
 use crate::boundary::{
-    self, BindingCall, BodyDescription, BodyHandoff, BodyMarkerKind, BodyMessage, CallBody,
-    CallDecision, EngineEventSender, EngineMessage, PrintPhase,
+    self, Activity, BindingCall, BodyDescription, BodyHandoff, BodyMarkerKind, BodyMessage,
+    CallBody, CallDecision, EngineEventSender, EngineMessage, FetchCall, HostCall, PlatformCall,
+    PrintLevel, PrintPhase,
 };
+use crate::open::{Open, lenient};
+use crate::task::OwnedTask;
+use crate::user::UserId;
 
 pub const EVENT_SEND_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// When a message to the program side that is sent now stops waiting for
+/// room: [`EVENT_SEND_TIMEOUT`] from now.
+pub fn event_deadline() -> tokio::time::Instant {
+    let now = tokio::time::Instant::now();
+    now.checked_add(EVENT_SEND_TIMEOUT).unwrap_or(now)
+}
+
 pub struct EngineHostOps {
     request: String,
-    user_id: String,
+    user_id: UserId,
     groups: Vec<String>,
     program: Arc<dyn boundary::Program>,
     events: EngineEventSender,
@@ -43,21 +56,19 @@ pub struct EngineHostOps {
     ends: tokio::time::Instant,
     streams: OnceLock<Arc<StreamManager>>,
     stream_map: Arc<Mutex<HashMap<StreamId, StreamId>>>,
-    fillers: Mutex<Vec<EngineTask>>,
+    /// The tasks that move a body between the two sides, ended with the
+    /// request's handler.
+    fillers: Mutex<Vec<OwnedTask>>,
 }
 
-struct EngineTask(JoinHandle<()>);
-
-impl Drop for EngineTask {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
-impl EngineTask {
-    fn is_finished(&self) -> bool {
-        self.0.is_finished()
-    }
+/// Whether a call body's bytes are moved to the program side through a
+/// channel, or the program takes its own stream directly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Transfer {
+    /// The engine pumps the bytes the code's stream holds to the program.
+    Chunks,
+    /// Nothing moves: the program side already has the source.
+    Nothing,
 }
 
 impl EngineHostOps {
@@ -70,6 +81,8 @@ impl EngineHostOps {
         ends: tokio::time::Instant,
     ) -> Self {
         Self {
+            // The runtime owns its handler apart from the request: the small
+            // identity fields are copied in.
             request: head.request.clone(),
             user_id: head.user_id.clone(),
             groups: head.groups.clone(),
@@ -106,8 +119,8 @@ impl EngineHostOps {
         self.failed.load(Ordering::SeqCst) || self.output_failed.load(Ordering::SeqCst)
     }
 
-    pub(super) fn remaining_ms(&self) -> u64 {
-        remaining_ms(self.ends)
+    pub(super) fn remaining(&self) -> Duration {
+        remaining(self.ends)
     }
 
     pub fn output_failed(&self) -> bool {
@@ -120,7 +133,7 @@ impl EngineHostOps {
             EngineMessage::Uncaught {
                 reason: reason.to_owned(),
             },
-            tokio::time::Instant::now() + EVENT_SEND_TIMEOUT,
+            event_deadline(),
         )
         .await
         {
@@ -128,18 +141,22 @@ impl EngineHostOps {
         }
     }
 
-    fn is_active(&self) -> bool {
-        self.active.load(Ordering::SeqCst)
+    fn activity(&self) -> Activity {
+        if self.active.load(Ordering::SeqCst) {
+            Activity::InFlight
+        } else {
+            Activity::Ended
+        }
     }
 
-    fn begin_answer(&self) -> Value {
-        json!({
-            "ok": {
-                "user": {
-                    "id": &self.user_id,
-                    "groups": &self.groups,
-                }
-            }
+    fn begin_answer(&self) -> Open {
+        said(&OkAnswer {
+            ok: BeginOk {
+                user: BeginUser {
+                    id: self.user_id.as_str(),
+                    groups: &self.groups,
+                },
+            },
         })
     }
 
@@ -147,29 +164,22 @@ impl EngineHostOps {
     /// Keep the translation for the request: a second use must reach the
     /// Gateway as the same stream the code named.
     pub fn program_stream_for(&self, local: StreamId) -> Option<StreamId> {
-        self.stream_map
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&local)
-            .copied()
+        self.stream_map.lock().get(&local).copied()
     }
 
     pub fn map_program_stream(&self, local: StreamId, program: StreamId) {
-        self.stream_map
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(local, program);
+        self.stream_map.lock().insert(local, program);
     }
 
-    fn rewrite_stream_answer(&self, binding: &str, operation: &str, mut answer: Value) -> Value {
+    fn rewrite_stream_answer(&self, binding: &str, operation: &str, mut answer: Open) -> Open {
         let is_stream_answer = (binding == boundary::APPLICATION_BINDING
-            && operation == "storage.get")
-            || (binding == boundary::FETCH_BINDING && operation == "fetch");
+            && HostCall::of(operation) == Some(HostCall::StorageGet))
+            || (binding == boundary::FETCH_BINDING
+                && FetchCall::of(operation) == Some(FetchCall::Fetch));
         if !is_stream_answer {
             return answer;
         }
-        let Some(program_stream) = answer.pointer("/ok/body/$stream").and_then(Value::as_u64)
-        else {
+        let Some(program_stream) = object_of::<StreamAnswer>(&answer).ok.body.stream else {
             return answer;
         };
         let Some(streams) = self.streams.get().map(Arc::clone) else {
@@ -188,13 +198,10 @@ impl EngineHostOps {
             self.program.cancel_body(program_stream);
             return unavailable_stream_answer();
         };
-        self.stream_map
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(local_stream, program_stream);
+        self.stream_map.lock().insert(local_stream, program_stream);
         let program = Arc::clone(&self.program);
         let ends = self.ends;
-        let task = tokio::spawn(fill_host_fed_stream(
+        let task = OwnedTask::spawn(fill_host_fed_stream(
             Arc::clone(&streams),
             local_stream,
             program_stream,
@@ -203,7 +210,7 @@ impl EngineHostOps {
             ends,
         ));
         self.own_task(task);
-        replace_stream_answer(&mut answer, local_stream);
+        answer.replace_number(&STREAM_IN_ANSWER, local_stream);
         answer
     }
 
@@ -211,25 +218,28 @@ impl EngineHostOps {
         &self,
         binding: &str,
         operation: &str,
-        args: &mut Value,
+        args: &mut Open,
     ) -> Vec<CallBody> {
-        let accepts_body = (binding == boundary::APPLICATION_BINDING && operation == "storage.put")
-            || (binding == boundary::FETCH_BINDING && operation == "fetch");
+        let accepts_body = (binding == boundary::APPLICATION_BINDING
+            && HostCall::of(operation) == Some(HostCall::StoragePut))
+            || (binding == boundary::FETCH_BINDING
+                && FetchCall::of(operation) == Some(FetchCall::Fetch));
         if !accepts_body {
             return Vec::new();
         }
         let Some(streams) = self.streams.get() else {
             return Vec::new();
         };
+        let markers = object_of::<CallArgs>(args).body;
         let mut bodies = Vec::new();
-        if let Some(local) = args.pointer("/body/$native").and_then(Value::as_u64) {
+        if let Some(local) = markers.native {
             if let Some(program_stream) = self.program_stream(streams, local) {
                 let was_taken = streams.was_taken(local);
                 let ended_before_handoff = streams.host_fed_ended(local)
                     && !was_taken
                     && self.request_body_stream != Some(program_stream);
                 if ended_before_handoff {
-                    replace_body_marker_value(args, "$native", boundary::NO_STREAM_ID);
+                    replace_marker(args, BodyMarkerKind::Native, boundary::NO_STREAM_ID);
                     bodies.push(CallBody {
                         description: BodyDescription {
                             local_stream: local,
@@ -241,7 +251,7 @@ impl EngineHostOps {
                         handoff: None,
                     });
                 } else {
-                    replace_body_marker_value(args, "$native", program_stream);
+                    replace_marker(args, BodyMarkerKind::Native, program_stream);
                     match streams.host_fed_read(local) {
                         Some(false) => {
                             if let Some(claim) = streams.claim_host_fed_for_call(local) {
@@ -256,14 +266,18 @@ impl EngineHostOps {
                                         marker: BodyMarkerKind::Native,
                                         finished: false,
                                     },
-                                    false,
+                                    Transfer::Nothing,
                                     Some(claim),
                                 ));
                             }
                         }
                         Some(true) => {
                             if let Some(claim) = streams.claim_host_fed_for_call(local) {
-                                let transfer = streams.has_receiver(local);
+                                let transfer = if streams.has_receiver(local) {
+                                    Transfer::Chunks
+                                } else {
+                                    Transfer::Nothing
+                                };
                                 bodies.push(self.deferred_call_body(
                                     streams,
                                     BodyDescription {
@@ -281,43 +295,39 @@ impl EngineHostOps {
                     }
                 }
             } else {
-                replace_body_marker_value(args, "$native", boundary::NO_STREAM_ID);
+                replace_marker(args, BodyMarkerKind::Native, boundary::NO_STREAM_ID);
             }
         }
-        if let Some(local) = args.pointer("/body/$pumped").and_then(Value::as_u64)
-            && streams.is_guest_stream(local)
-        {
-            let body = if streams.has_receiver(local) {
-                self.deferred_call_body(
-                    streams,
-                    BodyDescription {
-                        local_stream: local,
-                        program_stream: None,
-                        marker: BodyMarkerKind::Pumped,
-                        finished: false,
-                    },
-                    true,
-                    None,
-                )
+        if let Some(local) = markers.pumped {
+            if streams.is_guest_stream(local) {
+                let body = if streams.has_receiver(local) {
+                    self.deferred_call_body(
+                        streams,
+                        BodyDescription {
+                            local_stream: local,
+                            program_stream: None,
+                            marker: BodyMarkerKind::Pumped,
+                            finished: false,
+                        },
+                        Transfer::Chunks,
+                        None,
+                    )
+                } else {
+                    CallBody {
+                        description: BodyDescription {
+                            local_stream: local,
+                            program_stream: None,
+                            marker: BodyMarkerKind::Pumped,
+                            finished: false,
+                        },
+                        chunks: None,
+                        handoff: None,
+                    }
+                };
+                bodies.push(body);
             } else {
-                CallBody {
-                    description: BodyDescription {
-                        local_stream: local,
-                        program_stream: None,
-                        marker: BodyMarkerKind::Pumped,
-                        finished: false,
-                    },
-                    chunks: None,
-                    handoff: None,
-                }
-            };
-            bodies.push(body);
-        } else if args
-            .pointer("/body/$pumped")
-            .and_then(Value::as_u64)
-            .is_some()
-        {
-            replace_body_marker_value(args, "$pumped", boundary::NO_STREAM_ID);
+                replace_marker(args, BodyMarkerKind::Pumped, boundary::NO_STREAM_ID);
+            }
         }
         bodies
     }
@@ -326,19 +336,20 @@ impl EngineHostOps {
         &self,
         streams: &Arc<StreamManager>,
         description: BodyDescription,
-        transfer: bool,
+        transfer: Transfer,
         claim: Option<StreamClaim>,
     ) -> CallBody {
         let (handoff, requested) = oneshot::channel();
-        let (chunks, output) = if transfer {
-            let (sender, receiver) = mpsc::channel(DEFAULT_HIGH_WATER_MARK + 1);
-            (Some(receiver), Some(BodyChannelOutput::new(sender)))
-        } else {
-            (None, None)
+        let (chunks, output) = match transfer {
+            Transfer::Chunks => {
+                let (sender, receiver) = mpsc::channel(DEFAULT_HIGH_WATER_MARK + 1);
+                (Some(receiver), Some(BodyChannelOutput::new(sender)))
+            }
+            Transfer::Nothing => (None, None),
         };
         let streams = Arc::clone(streams);
         let local_stream = description.local_stream;
-        let task = tokio::spawn(async move {
+        let task = OwnedTask::spawn(async move {
             let handoff = requested.await.ok();
             let taken = matches!(handoff, Some(BodyHandoff::Taken));
             if let Some(claim) = claim {
@@ -400,12 +411,7 @@ impl EngineHostOps {
     }
 
     fn program_stream(&self, streams: &StreamManager, local: StreamId) -> Option<StreamId> {
-        let mapped_stream = self
-            .stream_map
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&local)
-            .copied();
+        let mapped_stream = self.stream_map.lock().get(&local).copied();
         mapped_stream.or_else(|| {
             (streams.request_body() == Some(local))
                 .then_some(self.request_body_stream)
@@ -413,10 +419,10 @@ impl EngineHostOps {
         })
     }
 
-    fn own_task(&self, task: JoinHandle<()>) {
-        let mut fillers = self.fillers.lock().unwrap_or_else(PoisonError::into_inner);
+    fn own_task(&self, task: OwnedTask) {
+        let mut fillers = self.fillers.lock();
         fillers.retain(|task| !task.is_finished());
-        fillers.push(EngineTask(task));
+        fillers.push(task);
     }
 }
 
@@ -464,28 +470,150 @@ impl Drop for BodyChannelOutput {
     }
 }
 
-fn replace_body_marker_value(args: &mut Value, marker: &str, stream: StreamId) {
-    if let Some(body) = args.pointer_mut("/body").and_then(Value::as_object_mut)
-        && let Some(value) = body.get_mut(marker)
-        && value.as_u64().is_some()
-    {
-        *value = Value::from(stream);
-    }
+// ------------------------------------------------------ what crosses to code
+
+/// Where an answer that gives a body names its stream: `ok.body.$stream`.
+const STREAM_IN_ANSWER: [&str; 3] = ["ok", "body", "$stream"];
+
+/// The body markers of a call's arguments, `{ body: { $native, $pumped } }`,
+/// read leniently: a member that is not there, or not a whole number, is
+/// none, and so is a `body` (or arguments) that is no object.
+#[derive(Default, Deserialize)]
+struct CallArgs {
+    #[serde(default, deserialize_with = "object_or_default")]
+    body: Markers,
 }
 
-fn replace_stream_answer(answer: &mut Value, stream: StreamId) {
-    if let Some(body) = answer
-        .pointer_mut("/ok/body")
-        .and_then(Value::as_object_mut)
-        && let Some(value) = body.get_mut("$stream")
-        && value.as_u64().is_some()
-    {
-        *value = Value::from(stream);
-    }
+/// The numbers of a body: what the code passed (`$native`, `$pumped`) or
+/// what an answer gives (`$stream`).
+#[derive(Default, Deserialize)]
+struct Markers {
+    #[serde(rename = "$native", default, deserialize_with = "lenient")]
+    native: Option<u64>,
+    #[serde(rename = "$pumped", default, deserialize_with = "lenient")]
+    pumped: Option<u64>,
+    #[serde(rename = "$stream", default, deserialize_with = "lenient")]
+    stream: Option<u64>,
 }
 
-fn unavailable_stream_answer() -> Value {
-    json!({ "error": { "kind": "unavailable" } })
+/// An answer that may give a body, `{ ok: { body: { $stream } } }`, read as
+/// leniently as [`CallArgs`].
+#[derive(Default, Deserialize)]
+struct StreamAnswer {
+    #[serde(default, deserialize_with = "object_or_default")]
+    ok: StreamOk,
+}
+
+#[derive(Default, Deserialize)]
+struct StreamOk {
+    #[serde(default, deserialize_with = "object_or_default")]
+    body: Markers,
+}
+
+/// `value` read as `T` when it is an object that reads so, else `T`'s
+/// default: never a list read as a struct's members in order.
+fn object_of<T: DeserializeOwned + Default>(value: &Open) -> T {
+    value.to_object::<T>().unwrap_or_default()
+}
+
+/// A member read as [`object_of`] reads a value.
+fn object_or_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: DeserializeOwned + Default,
+{
+    Ok(object_of(&Open::deserialize(deserializer)?))
+}
+
+fn replace_marker(args: &mut Open, marker: BodyMarkerKind, stream: StreamId) {
+    args.replace_number(&["body", marker.word()], stream);
+}
+
+/// `{ ok: .. }`.
+#[derive(Serialize)]
+struct OkAnswer<T> {
+    ok: T,
+}
+
+/// What `begin` gives the glue: the request's User.
+#[derive(Serialize)]
+struct BeginOk<'a> {
+    user: BeginUser<'a>,
+}
+
+#[derive(Serialize)]
+struct BeginUser<'a> {
+    id: &'a str,
+    groups: &'a [String],
+}
+
+/// `{ error: { kind } }`.
+#[derive(Serialize)]
+struct ErrorAnswer {
+    error: ErrorKind,
+}
+
+#[derive(Serialize)]
+struct ErrorKind {
+    kind: &'static str,
+}
+
+/// `{ refused: { refusal: { reason }, fix } }`.
+#[derive(Serialize)]
+struct RefusedAnswer {
+    refused: Refused,
+}
+
+#[derive(Serialize)]
+struct Refused {
+    refusal: RefusalReason,
+    fix: &'static str,
+}
+
+#[derive(Serialize)]
+struct RefusalReason {
+    reason: &'static str,
+}
+
+/// What `uncaught` passes: the thrown value in words, when it is text.
+#[derive(Default, Deserialize)]
+struct UncaughtArgs {
+    #[serde(default, deserialize_with = "lenient")]
+    error: Option<String>,
+}
+
+/// A shape the engine answers with, held open as everything code receives
+/// is. Each is a few members of text and numbers, which JSON always writes;
+/// were one not written, the code would read `null`.
+fn said(shape: &impl Serialize) -> Open {
+    Open::from_typed(shape).unwrap_or_default()
+}
+
+fn unavailable_stream_answer() -> Open {
+    said(&ErrorAnswer {
+        error: ErrorKind {
+            // The gateway's `FailureKind::Unavailable` (gateway/vocabulary.rs,
+            // held equal by `words_held_elsewhere_are_the_enums_words`).
+            kind: boundary::WORD_UNAVAILABLE,
+        },
+    })
+}
+
+fn no_request_answer() -> Open {
+    said(&RefusedAnswer {
+        refused: Refused {
+            refusal: RefusalReason {
+                reason: boundary::NO_REQUEST_REASON,
+            },
+            fix: boundary::NO_REQUEST_FIX,
+        },
+    })
+}
+
+/// What the runtime takes back: the one place an answer leaves the engine as
+/// the `serde_json::Value` of the vendored [`OperationsHandler`].
+fn to_runtime(answer: Open) -> InvokeResult {
+    InvokeResult::Value(answer.into_value())
 }
 
 async fn fill_host_fed_stream(
@@ -504,7 +632,7 @@ async fn fill_host_fed_stream(
         program.cancel_body(program_stream);
         return;
     }
-    let mut source = program.take_body(program_stream, remaining_ms(ends)).await;
+    let mut source = program.take_body(program_stream, remaining(ends)).await;
     let mut source_ended = false;
     let mut terminal_sent = false;
     loop {
@@ -562,14 +690,15 @@ async fn fill_host_fed_stream(
     }
 }
 
-fn level_name(level: &LogLevel) -> &'static str {
+/// The runtime's level of a printed line, as ours.
+fn print_level(level: &LogLevel) -> PrintLevel {
     match level {
-        LogLevel::Error => "error",
-        LogLevel::Warn => "warn",
-        LogLevel::Info => "info",
-        LogLevel::Log => "log",
-        LogLevel::Debug => "debug",
-        LogLevel::Trace => "trace",
+        LogLevel::Error => PrintLevel::Error,
+        LogLevel::Warn => PrintLevel::Warn,
+        LogLevel::Info => PrintLevel::Info,
+        LogLevel::Log => PrintLevel::Log,
+        LogLevel::Debug => PrintLevel::Debug,
+        LogLevel::Trace => PrintLevel::Trace,
     }
 }
 
@@ -582,47 +711,48 @@ impl OperationsHandler for EngineHostOps {
         &self,
         binding: &str,
         name: &str,
-        mut args: Value,
+        args: Value,
     ) -> OpFuture<'_, InvokeResult> {
-        let active = self.is_active();
+        let mut args = Open::from(args);
+        let activity = self.activity();
         let (decision, hold) = call_decision(call_args::take(), &self.call_bounds);
-        if binding == boundary::PLATFORM_BINDING && name == "begin" {
-            if !active {
-                return Box::pin(std::future::ready(InvokeResult::Value(no_request_answer())));
+        let platform_call = (binding == boundary::PLATFORM_BINDING)
+            .then(|| PlatformCall::of(name))
+            .flatten();
+        if platform_call == Some(PlatformCall::Begin) {
+            if activity.has_ended() {
+                return Box::pin(std::future::ready(to_runtime(no_request_answer())));
             }
             if !self.begun.swap(true, Ordering::SeqCst) {
-                return Box::pin(std::future::ready(InvokeResult::Value(self.begin_answer())));
+                return Box::pin(std::future::ready(to_runtime(self.begin_answer())));
             }
         }
 
-        if binding == boundary::PLATFORM_BINDING && name == "uncaught" {
-            if !active {
-                return Box::pin(std::future::ready(InvokeResult::Value(no_request_answer())));
+        if platform_call == Some(PlatformCall::Uncaught) {
+            if activity.has_ended() {
+                return Box::pin(std::future::ready(to_runtime(no_request_answer())));
             }
             self.failed.store(true, Ordering::SeqCst);
-            let reason = args
-                .get("error")
-                .and_then(Value::as_str)
-                .unwrap_or("a thrown value that cannot be shown")
-                .to_owned();
+            let reason = object_of::<UncaughtArgs>(&args)
+                .error
+                .unwrap_or_else(|| "a thrown value that cannot be shown".to_owned());
             let host = self;
             return Box::pin(async move {
                 host.uncaught(&reason).await;
-                InvokeResult::Value(json!({ "ok": Value::Null }))
+                to_runtime(said(&OkAnswer { ok: () }))
             });
         }
-        let binding_bodies = if active {
-            self.prepare_binding_bodies(binding, name, &mut args)
-        } else {
-            Vec::new()
+        let binding_bodies = match activity {
+            Activity::InFlight => self.prepare_binding_bodies(binding, name, &mut args),
+            Activity::Ended => Vec::new(),
         };
         // The message owns a request id and call names across the boundary;
         // the handler keeps its own request id for other calls. Keep local
         // binding and operation copies across the await to rewrite the answer.
         let call = BindingCall {
             request: self.request.clone(),
-            remaining_ms: self.remaining_ms(),
-            active,
+            remaining: self.remaining(),
+            active: activity,
             binding: binding.to_owned(),
             operation: name.to_owned(),
             decision,
@@ -641,7 +771,7 @@ impl OperationsHandler for EngineHostOps {
             // the former Gateway guard held that request share through work
             // completion. Here the request-side call ends at its answer.
             drop(hold);
-            InvokeResult::Value(host.rewrite_stream_answer(&binding, &operation, answer))
+            to_runtime(host.rewrite_stream_answer(&binding, &operation, answer))
         })
     }
 
@@ -652,7 +782,7 @@ impl OperationsHandler for EngineHostOps {
     }
 
     fn handle_log(&self, level: LogLevel, message: String) {
-        let phase = if self.is_active() {
+        let phase = if self.activity().is_in_flight() {
             PrintPhase::Request
         } else if !self.ended.load(Ordering::SeqCst) {
             PrintPhase::Loading
@@ -660,7 +790,7 @@ impl OperationsHandler for EngineHostOps {
             PrintPhase::Ended
         };
         let mut event = EngineMessage::Printed {
-            level: level_name(&level).to_owned(),
+            level: print_level(&level),
             message,
             phase,
         };
@@ -672,14 +802,15 @@ impl OperationsHandler for EngineHostOps {
                     return;
                 }
                 Err(mpsc::error::TrySendError::Full(back)) => {
+                    // The request's own deadline: this callback is
+                    // synchronous and cannot wait on a timer.
                     if tokio::time::Instant::now() >= self.ends {
                         self.output_failed.store(true, Ordering::SeqCst);
                         return;
                     }
                     event = back;
-                    // This callback is synchronous. Park between bounded
-                    // retries until the program drains the queue or the
-                    // request's own deadline ends.
+                    // Park between bounded retries until the program drains
+                    // the queue or the request's own deadline ends.
                     thread::park_timeout(Duration::from_millis(1));
                 }
             }
@@ -687,21 +818,9 @@ impl OperationsHandler for EngineHostOps {
     }
 }
 
-fn remaining_ms(ends: tokio::time::Instant) -> u64 {
-    u64::try_from(
-        ends.saturating_duration_since(tokio::time::Instant::now())
-            .as_millis(),
-    )
-    .unwrap_or(u64::MAX)
-}
-
-fn no_request_answer() -> Value {
-    json!({
-        "refused": {
-            "refusal": { "reason": boundary::NO_REQUEST_REASON },
-            "fix": boundary::NO_REQUEST_FIX,
-        }
-    })
+/// The time left until `ends`: none once it is past.
+fn remaining(ends: tokio::time::Instant) -> Duration {
+    ends.saturating_duration_since(tokio::time::Instant::now())
 }
 
 fn call_decision(

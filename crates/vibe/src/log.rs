@@ -110,7 +110,7 @@ pub fn to_file(file: File) -> bool {
     SINK.set(Mutex::new(Sink { file, written })).is_ok()
 }
 
-/// The target of the events [`record`] emits: the one the layer writes.
+/// The target of the events [`report`] emits: the one the layer writes.
 const TARGET: &str = "vibe::record";
 
 /// How serious a record is: what `VIBE_LOG` is compared with.
@@ -208,18 +208,6 @@ pub fn report<T: Record>(made: &T) {
     record_with(T::EVENT, T::LEVEL.tracing(), fields_of(made), now());
 }
 
-/// Writes one record by its event's name, at the level the table says.
-/// `fields` is serialized: an object's members are the record's fields,
-/// anything else is written under `value`.
-///
-/// To be removed after #100. Only the code the work on a process per
-/// Application owns still names its events (`main.rs`, `runner/`,
-/// `engine/`: `structure_log.rs` counts those callers by file and fails on
-/// any other); a record of a type is [`report`]ed.
-pub fn record(event: &str, fields: impl Serialize) {
-    record_with(event, level_of(event), fields_of(&fields), now());
-}
-
 /// For the tests of a record's type: the line `made` is written as, with
 /// `time_ms` 0, and the level it is written at, pinned against the text the
 /// by-name code wrote before the type was made (keys in byte order).
@@ -299,7 +287,7 @@ static UNREADABLE: Mutex<Option<String>> = Mutex::new(None);
 
 /// Installs the program's subscriber as the process's global default, once.
 /// `false` when another global default was there first; records are then
-/// written directly. Called by the first [`record`]; a tool process, which
+/// written directly. Called by the first [`report`]; a tool process, which
 /// writes records only before (and not at all after) it sets a file, gets the
 /// same output as before.
 ///
@@ -358,28 +346,6 @@ impl RequestFacts {
     pub fn know_user(&self, id: &str) {
         // Once a request, for its record: a copy of the id.
         self.user.get_or_init(|| id.to_owned());
-    }
-}
-
-/// The level of a record made by name ([`record`]), from its event name:
-/// the table of the events the callers of [`record`] write, and no others.
-/// Those callers are `main.rs`, `runner/`, and `engine/`, which the work on
-/// a process per Application (#100) is changing; `structure_log.rs` counts
-/// them by file and fails on any other. A name not in the table is INFO. A
-/// record of a type has its level in the type ([`Record::LEVEL`]). This table
-/// goes with [`record`], after #100.
-fn level_of(event: &str) -> Level {
-    match event {
-        // `runner/mod.rs`, `engine/mod.rs`.
-        "engine-failed" | "uncaught" => Level::ERROR,
-        // `main.rs`.
-        "storage-root-unusable" | "postgres-version-unsupported" | "oidc-connection-unusable" => {
-            Level::WARN
-        }
-        // `main.rs`, `runner/host.rs`, `runner/mod.rs`.
-        "listening" | "host-call" | "printed" => Level::INFO,
-        // A name that is in none of the rows (a new type is a type).
-        _ => Level::INFO,
     }
 }
 
@@ -640,10 +606,13 @@ mod tests {
         reason = "the tests hand it the `json!` they built, as the old front door took it"
     )]
     fn record_at(event: &str, fields: Value, time_ms: u64) {
-        let level = if event == "project-looked-at" {
-            Level::DEBUG
-        } else {
-            level_of(event)
+        // The levels of the events these tests write (their types say them
+        // in the program).
+        let level = match event {
+            "project-looked-at" => Level::DEBUG,
+            "uncaught" | "engine-failed" => Level::ERROR,
+            "storage-root-unusable" => Level::WARN,
+            _ => Level::INFO,
         };
         record_with(
             event,
@@ -850,14 +819,6 @@ mod tests {
             .filter_map(|line| serde_json::from_str::<Value>(line).ok()?["n"].as_u64())
             .collect();
         assert_eq!(numbers, (0..200).collect::<Vec<u64>>());
-    }
-
-    #[test]
-    fn each_event_has_its_table_level() {
-        assert_eq!(level_of("uncaught"), Level::ERROR);
-        assert_eq!(level_of("storage-root-unusable"), Level::WARN);
-        assert_eq!(level_of("listening"), Level::INFO);
-        assert_eq!(level_of("a-name-nobody-listed"), Level::INFO);
     }
 
     record_type! {

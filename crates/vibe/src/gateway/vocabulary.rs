@@ -79,25 +79,9 @@ words! {
     }
 }
 
-words! {
-    /// The operations Application code names in a host call (`env.VM.<name>`),
-    /// as the runner hands them to the gateway.
-    HostCall {
-        Query => "query",
-        Execute => "execute",
-        Sql => "sql",
-        History => "history",
-        TxBegin => "tx.begin",
-        TxCommit => "tx.commit",
-        TxRollback => "tx.rollback",
-        Whoami => "whoami",
-        StorageHead => "storage.head",
-        StorageGet => "storage.get",
-        StoragePut => "storage.put",
-        StorageDelete => "storage.delete",
-        StorageList => "storage.list",
-    }
-}
+/// The operations Application code names in a host call: the boundary's,
+/// because the engine reads two of them too.
+pub use crate::boundary::HostCall;
 
 words! {
     /// Why a `fetch` could not reach the host.
@@ -472,16 +456,20 @@ mod render {
             assert_eq!(words_of(Actor::ALL, Actor::word), ["user", "application"]);
         }
 
-        /// The words of files this work does not own (the boundary's, which the
-        /// gateway reads) are the enums' words: one test for each constant that
-        /// is reachable. The runner's, which are literals in private functions,
-        /// are read by `blackbox/tests/structure_facts.rs`.
+        /// The words the boundary holds as constants (the engine, which comes
+        /// before the gateway, answers with them) are the enums' words: one
+        /// test for each constant. The runner's are read by
+        /// `blackbox/tests/structure_facts.rs`.
         #[test]
         fn words_held_elsewhere_are_the_enums_words() {
             use super::super::{FailureKind, LimitWord, Reason};
             assert_eq!(crate::boundary::NO_REQUEST_REASON, Reason::NoRequest.word());
             assert_eq!(crate::boundary::WORD_CALLS, LimitWord::Calls.word());
             assert_eq!(crate::boundary::WORD_BYTES, LimitWord::Arguments.word());
+            assert_eq!(
+                crate::boundary::WORD_UNAVAILABLE,
+                FailureKind::Unavailable.word()
+            );
             assert_eq!(crate::gateway::NO_REQUEST, Reason::NoRequest.word());
             assert_eq!(
                 crate::gateway::WORD_PROGRAM,

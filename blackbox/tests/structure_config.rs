@@ -29,11 +29,9 @@
 //! racy): what they read or set is a second counted table, so that it only
 //! shrinks. Tests of `config` give it a reader and set nothing.
 //!
-//! The exceptions that remain are files that another effort is rewriting
-//! ("after #100"); their numbers are exact, and one that is removed makes the
-//! test fail until the number is lowered. `clippy.toml` has the same ban as a
-//! commented block, because those files, `build.rs` and the black-box harness
-//! trip it.
+//! No exception remains outside the home (since 2026-11-30). `clippy.toml`
+//! has the same ban as a commented block, because `build.rs` and the
+//! black-box harness trip it.
 //!
 //! Files only: nothing is built. Not read: vendored code.
 #![allow(
@@ -86,22 +84,11 @@ const BANNED_TEMP: [&str; 4] = ["tempdir", "tempfile", "TempDir::new", "NamedTem
 /// The one home of the environment, and how many reads it makes.
 const HOME: (&str, usize) = ("crates/vibe/src/config.rs", 1);
 
-/// Files outside the home that still read it: "after #100", the engine's and
-/// the program's own start-up are being rewritten by another effort.
-const EXCEPTIONS: [(&str, usize); 2] = [
-    // `database_address` reads `VIBE_DATABASE_URL` with `std::env::var_os(variable)`
-    // (line 648), and `run` checks by hand what clap can: `--administrators-group`
-    // needs `--stand-in-sign-in` (`requires`), `--storage-root` is a `PathBuf`,
-    // `--outbound-private` a `value_parser`, and the loopback rule and the
-    // domain. After #100 `main` calls `config::for_serve()` first (the TLS pair,
-    // the key, the database address set and text, in the order of the start-up
-    // failures), takes the address with `config::secret(Secret::DatabaseUrl)`,
-    // and drops its own read and those checks.
-    ("crates/vibe/src/main.rs", 1),
-    // `std::env::temp_dir()` (line 147): the folder of the local run's
-    // scratch files, which reads `TMPDIR`.
-    ("crates/vibe/src/tool/project_tools.rs", 1),
-];
+/// Files outside the home that still read it: none since 2026-11-30
+/// (`main.rs` takes the database address with
+/// `config::secret(Secret::DatabaseUrl)`, the project tools their folder
+/// from `Settings::temp_dir`).
+const EXCEPTIONS: [(&str, usize); 0] = [];
 
 /// What test modules read or set: only shrinks. `disk.rs` and `own_tls.rs`
 /// make a folder in `temp_dir()`; the two vocabulary tests ask whether
@@ -114,7 +101,7 @@ const TEST_READS: [(&str, usize); 4] = [
 ];
 
 /// The variables of `config::Variable`: the names are contract.
-const NAMES: [&str; 19] = [
+const NAMES: [&str; 20] = [
     "VIBE_CA_FILE",
     "VIBE_SECRET_KEY",
     "VIBE_TLS_CERT_FILE",
@@ -134,6 +121,7 @@ const NAMES: [&str; 19] = [
     "XDG_CONFIG_HOME",
     "XDG_DATA_HOME",
     "HOME",
+    "TMPDIR",
 ];
 
 /// Names that `blackbox/CONTRACT.md` does not mention, each with its reason.

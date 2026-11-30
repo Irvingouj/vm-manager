@@ -11,8 +11,11 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
+
+use crate::application_name::ApplicationName;
+use crate::open::Open;
+use crate::user::UserId;
 
 pub const APPLICATION_BINDING: &str = "VM";
 pub const PLATFORM_BINDING: &str = "__vm_platform";
@@ -31,9 +34,107 @@ pub const REQUEST_CALLS: u64 = 1024;
 pub const REQUEST_BYTES: u64 = 16 * 1024 * 1024;
 pub const WORD_CALLS: &str = "calls";
 pub const WORD_BYTES: &str = "arguments";
+/// The kind of the failure the engine answers when it cannot give the code a
+/// body an answer names.
+pub const WORD_UNAVAILABLE: &str = "unavailable";
 
 /// The engine's bounded message queue to the program side.
 pub const EVENT_CHANNEL_CAPACITY: usize = 256;
+
+words! {
+    /// The operations Application code names in a host call (`env.VM.<name>`),
+    /// as the runner hands them to the gateway. Here, and not in the gateway,
+    /// because the engine reads two of them too (a body a call takes, a body
+    /// an answer gives).
+    HostCall {
+        Query => "query",
+        Execute => "execute",
+        Sql => "sql",
+        History => "history",
+        TxBegin => "tx.begin",
+        TxCommit => "tx.commit",
+        TxRollback => "tx.rollback",
+        Whoami => "whoami",
+        StorageHead => "storage.head",
+        StorageGet => "storage.get",
+        StoragePut => "storage.put",
+        StorageDelete => "storage.delete",
+        StorageList => "storage.list",
+    }
+}
+
+words! {
+    /// What the platform's glue (`__vm_platform`) asks the host: `begin`
+    /// (the request's User, once) and `uncaught` (what the code did not
+    /// catch). Anything else it names is an operation the host does not know.
+    PlatformCall {
+        Begin => "begin",
+        Uncaught => "uncaught",
+    }
+}
+
+words! {
+    /// The one operation of the fetch binding (`__vm_fetch`).
+    FetchCall {
+        Fetch => "fetch",
+    }
+}
+
+words! {
+    /// The level of a line Application code printed (`console.error`, ...),
+    /// as the log's `printed` record and the Application's Logs write it.
+    PrintLevel {
+        Error => "error",
+        Warn => "warn",
+        Info => "info",
+        Log => "log",
+        Debug => "debug",
+        Trace => "trace",
+    }
+}
+
+/// Whether the request a call was made in is still in flight: a call made
+/// after it ended is answered `no-request`, its entry written with no
+/// request and no User. The engine says it with each call; the gateway
+/// decides by it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Activity {
+    /// The request is in flight.
+    InFlight,
+    /// The request has ended.
+    Ended,
+}
+
+impl Activity {
+    pub const fn is_in_flight(self) -> bool {
+        matches!(self, Self::InFlight)
+    }
+
+    pub const fn has_ended(self) -> bool {
+        matches!(self, Self::Ended)
+    }
+}
+
+/// One header of a request or an answer as the runtime holds it: a name and
+/// its value, both text. Written as the pair `[name, value]`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "[String; 2]", into = "[String; 2]")]
+pub struct HeaderText {
+    pub name: String,
+    pub value: String,
+}
+
+impl From<[String; 2]> for HeaderText {
+    fn from([name, value]: [String; 2]) -> Self {
+        Self { name, value }
+    }
+}
+
+impl From<HeaderText> for [String; 2] {
+    fn from(header: HeaderText) -> Self {
+        [header.name, header.value]
+    }
+}
 
 /// Body messages always say whether the source ended or failed. Closing the
 /// channel before either terminal message is a truncated body, not an end.
@@ -65,7 +166,7 @@ pub async fn send_engine_event(
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct VersionKey {
-    pub application: String,
+    pub application: ApplicationName,
     pub version: u64,
 }
 
@@ -77,8 +178,10 @@ pub struct VersionCode {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EngineLimits {
-    pub deadline_ms: u64,
-    pub cpu_ms: u64,
+    /// The longest the request may take, waitUntil work included.
+    pub deadline: Duration,
+    /// The CPU time the request may use.
+    pub cpu: Duration,
     pub heap_max_mb: usize,
     pub max_body_bytes: usize,
 }
@@ -87,11 +190,11 @@ pub struct EngineLimits {
 pub struct RequestHead {
     pub request: String,
     pub version: VersionKey,
-    pub user_id: String,
+    pub user_id: UserId,
     pub groups: Vec<String>,
     pub method: String,
     pub url: String,
-    pub headers: Vec<(String, String)>,
+    pub headers: Vec<HeaderText>,
     pub has_body: bool,
     pub content_length: Option<u64>,
     pub limits: EngineLimits,
@@ -125,23 +228,27 @@ pub enum CallDecision {
 pub struct BindingCall {
     pub request: String,
     /// Time left on the engine's request deadline when the binding was
-    /// entered, in milliseconds. The program records it before deciding the
-    /// call so deadline-bound Gateway work has the same request end.
-    pub remaining_ms: u64,
-    pub active: bool,
+    /// entered. The program records it before deciding the call so
+    /// deadline-bound Gateway work has the same request end.
+    pub remaining: Duration,
+    pub active: Activity,
     pub binding: String,
     pub operation: String,
     pub decision: CallDecision,
-    pub args: Value,
+    /// What Application code passed: of no fixed shape here, read by the
+    /// gateway as the operation's own type.
+    pub args: Open,
 }
 
-/// Which kind of body marker the code handed to the binding.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-pub enum BodyMarkerKind {
-    /// A stream the host fed, including a body already read by the code.
-    Native,
-    /// A stream the code made itself.
-    Pumped,
+words! {
+    /// Which kind of body marker the code handed to the binding: the member
+    /// of a call's `body` that names the stream.
+    BodyMarkerKind {
+        /// A stream the host fed, including a body already read by the code.
+        Native => "$native",
+        /// A stream the code made itself.
+        Pumped => "$pumped",
+    }
 }
 
 /// Serializable identity and ownership description for one body named by a
@@ -195,7 +302,7 @@ pub enum EngineAnswerBody {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EngineAnswer {
     pub status: u16,
-    pub headers: Vec<(String, String)>,
+    pub headers: Vec<HeaderText>,
     pub body: EngineAnswerBody,
 }
 
@@ -210,7 +317,7 @@ pub enum EngineEnd {
 pub enum EngineMessage {
     Given,
     Printed {
-        level: String,
+        level: PrintLevel,
         message: String,
         phase: PrintPhase,
     },
@@ -233,11 +340,24 @@ pub struct SubmitFailure {
     pub request: EngineRequest,
 }
 
+/// Why a Version's code could not be installed in the engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
+pub enum LoadFailed {
+    /// Every place in the engine's table of Versions stayed in use for the
+    /// whole wait.
+    #[error("the engine's Version table stayed full")]
+    TableFull,
+    /// The engine stopped while the Version was being loaded.
+    #[error("the engine stopped while loading a Version")]
+    Stopped,
+}
+
 /// The program's side of a request. Implementations own the request state.
 pub trait Program: Send + Sync {
-    fn invoke<'a>(&'a self, call: BindingCall, bodies: Vec<CallBody>) -> ProgramFuture<'a, Value>;
+    /// One call of Application code, answered with what the code receives.
+    fn invoke<'a>(&'a self, call: BindingCall, bodies: Vec<CallBody>) -> ProgramFuture<'a, Open>;
 
-    fn take_body(&self, stream: u64, remaining_ms: u64) -> ProgramFuture<'_, BodyReceiver>;
+    fn take_body(&self, stream: u64, remaining: Duration) -> ProgramFuture<'_, BodyReceiver>;
 
     /// Cancels a program-side body whose engine stand-in ended before its
     /// transfer completed. This is one-way stream control, not a question.
@@ -251,7 +371,7 @@ pub trait Program: Send + Sync {
 
 /// The engine side: version code is installed separately from requests.
 pub trait Engine: Send + Sync {
-    fn load_version<'a>(&'a self, code: VersionCode) -> EngineFuture<'a, Result<(), String>>;
+    fn load_version<'a>(&'a self, code: VersionCode) -> EngineFuture<'a, Result<(), LoadFailed>>;
 
     fn run<'a>(
         &'a self,

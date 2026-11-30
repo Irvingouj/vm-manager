@@ -29,14 +29,6 @@ pub enum KeyProblem {
     Sealing(String),
 }
 
-// TRANSITIONAL: `main.rs` still has a `String` for its error and uses `?` on
-// the functions that return `KeyProblem`; this goes when `main.rs` is retyped.
-impl From<KeyProblem> for String {
-    fn from(problem: KeyProblem) -> Self {
-        problem.to_string()
-    }
-}
-
 /// The variable that holds the key.
 pub const VARIABLE: &str = crate::config::Variable::SecretKey.name();
 
@@ -108,6 +100,5 @@ mod tests {
         }
         let sealing = KeyProblem::Sealing("a key for sealing cannot be derived".to_owned());
         assert_eq!(sealing.to_string(), "a key for sealing cannot be derived");
-        assert_eq!(String::from(sealing), "a key for sealing cannot be derived");
     }
 }

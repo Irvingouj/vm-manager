@@ -105,6 +105,14 @@ struct Held {
     length: Option<u64>,
 }
 
+/// A body's pump taken over by the answer that sends the body itself
+/// ([`Bodies::take_for_sending`]), and the file's size, the `content-length`
+/// the platform states; `None` for a body whose length it does not know.
+pub struct Sending {
+    pub pump: OwnedTask,
+    pub length: Option<u64>,
+}
+
 /// The bodies one request holds open (in
 /// [`InFlight`](crate::runner::InFlight)): its 16 places, the pumps and
 /// put tasks it owns, and the signal of its end.
@@ -336,12 +344,12 @@ impl Bodies {
     /// size, the `content-length` the platform states; `None` when no
     /// such body is held (the request's own body given back unread, whose
     /// length the request stated, or a body already taken).
-    pub fn take_for_sending(&self, id: u64) -> Option<(OwnedTask, Option<u64>)> {
+    pub fn take_for_sending(&self, id: u64) -> Option<Sending> {
         let mut held = self.held.lock();
         let at = held.iter().position(|(held, _)| *held == id)?;
         let (_, taken) = held.remove(at);
         let Held { task, length } = taken;
-        Some((task, length))
+        Some(Sending { pump: task, length })
     }
 
     /// Takes the put task `task` under this registry's ownership, which
@@ -598,9 +606,9 @@ mod tests {
         let guard = Arc::new(bodies.try_guard(&program, &app("a")).expect("a place"));
         bodies.hold(8, bodies_for_pump(&bodies, guard), Some(2));
         assert!(
-            bodies.take_for_sending(8).is_some_and(|(task, length)| {
-                drop(task);
-                length == Some(2)
+            bodies.take_for_sending(8).is_some_and(|sending| {
+                drop(sending.pump);
+                sending.length == Some(2)
             }),
             "the pump of the body being sent is taken"
         );

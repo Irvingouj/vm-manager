@@ -99,7 +99,8 @@ pub use transaction::{CAP, PER_REQUEST, Transactions};
 pub use wire::{Failed, Refusal, Said};
 
 use args::{Args, Begin, Call, HistoryAsked, Target, read_end, read_history};
-use vocabulary::{FailureKind, HostCall, LimitWord, Reason};
+pub use vocabulary::LimitWord;
+use vocabulary::{FailureKind, HostCall, Reason};
 
 use crate::check;
 use crate::executor::{
@@ -443,40 +444,13 @@ impl Decision {
 
 /// Whether the request an operation was made in is still in flight: an
 /// operation made after it ended is answered `no-request`, its entry written
-/// with no request and no User. The one home of the word; the [`Gateway`]
-/// trait, which the Request runner calls, still takes it as a `bool` (the
-/// runner is not migrated before the work on a process per Application) and
-/// [`PlatformGateway`] converts it once with [`Activity::of`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Activity {
-    /// The request is in flight.
-    InFlight,
-    /// The request has ended.
-    Ended,
-}
-
-impl Activity {
-    /// The runner's answer to "is the request in flight", as a variant.
-    pub const fn of(in_flight: bool) -> Self {
-        if in_flight {
-            Self::InFlight
-        } else {
-            Self::Ended
-        }
-    }
-
-    pub const fn is_in_flight(self) -> bool {
-        matches!(self, Self::InFlight)
-    }
-
-    pub const fn has_ended(self) -> bool {
-        matches!(self, Self::Ended)
-    }
-}
+/// with no request and no User. The engine says it with each call, so it is
+/// the boundary's word.
+pub use crate::boundary::Activity;
 
 /// Decides and runs the operations Application code asks for.
 pub trait Gateway: Send + Sync {
-    /// One operation, for the request that `in_flight` is; `active` says
+    /// One operation, for the request that `in_flight` is; `activity` says
     /// whether it is still in flight, and `size` is the call's
     /// arguments' bytes as the native measured them
     /// (vendor/VENDORED.md, patch 17) — 0 for arguments not given. Must
@@ -486,7 +460,7 @@ pub trait Gateway: Send + Sync {
     fn operate(
         &self,
         in_flight: &Arc<InFlight>,
-        active: bool,
+        activity: Activity,
         operation: &str,
         args: Value,
         size: u64,
@@ -504,11 +478,17 @@ pub trait Gateway: Send + Sync {
     /// A `fetch` of Application code (blackbox/CONTRACT.md, "Outbound
     /// calls"), decided now and run in a task. A gateway with no outbound
     /// calls refuses it as an operation it does not know.
-    fn fetch(&self, _in_flight: &Arc<InFlight>, active: bool, _args: &Value) -> FetchDecision {
-        let refusal = if active {
-            Refusal::unknown_operation("fetch")
-        } else {
-            Refusal::no_request()
+    fn fetch(
+        &self,
+        _in_flight: &Arc<InFlight>,
+        activity: Activity,
+        _args: &Value,
+    ) -> FetchDecision {
+        let refusal = match activity {
+            Activity::InFlight => {
+                Refusal::unknown_operation(crate::boundary::FetchCall::Fetch.word())
+            }
+            Activity::Ended => Refusal::no_request(),
         };
         FetchDecision {
             decision: Decision::refused(&refusal),
@@ -1161,12 +1141,11 @@ impl Gateway for PlatformGateway {
     fn operate(
         &self,
         in_flight: &Arc<InFlight>,
-        active: bool,
+        activity: Activity,
         operation: &str,
         args: Value,
         size: u64,
     ) -> Decision {
-        let activity = Activity::of(active);
         // The engine has already decided this request's limits before it
         // copied or parsed the arguments (vendor/VENDORED.md, patch 17).
         // Here the Gateway decides the Application's share and the
@@ -1243,8 +1222,8 @@ impl Gateway for PlatformGateway {
         Some(Arc::clone(&self.held))
     }
 
-    fn fetch(&self, in_flight: &Arc<InFlight>, active: bool, args: &Value) -> FetchDecision {
-        self.fetch_call(in_flight, Activity::of(active), args)
+    fn fetch(&self, in_flight: &Arc<InFlight>, activity: Activity, args: &Value) -> FetchDecision {
+        self.fetch_call(in_flight, activity, args)
     }
 }
 

@@ -31,6 +31,7 @@ use crate::calendar::Timestamp;
 use crate::log;
 use crate::platform_db::{DbError, PlatformDatabase};
 use crate::throttle::Throttle;
+use crate::user::UserId;
 
 /// The most (Application, day, User) waiting to be written at once.
 pub const MAX_WAITING: usize = 10_000;
@@ -74,7 +75,8 @@ pub struct Usage {
 impl Usage {
     /// Counts one request of `user` to `application`, today (UTC). Never
     /// waits: when [`MAX_WAITING`] other keys wait, it is not counted.
-    pub fn count(&self, application: &Arc<str>, user: &str) {
+    pub fn count(&self, application: &Arc<str>, user: &UserId) {
+        let user = user.as_str();
         let Some(day) = today() else {
             return;
         };

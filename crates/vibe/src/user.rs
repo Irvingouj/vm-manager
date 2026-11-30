@@ -144,16 +144,14 @@ impl From<&str> for ProviderGroup<'static> {
 /// they were first stated.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct User {
-    /// The id as text, which the runner reads as text (`in_flight.user.id.clone()`
-    /// is the `String` of `RequestHead.user_id`, until the runner is retyped,
-    /// after #100). It is always a [`UserId`]'s: the struct has a private
-    /// member, so it is made only by [`User::new`], from a `UserId`, and
-    /// nothing outside this module can write another text into it by
-    /// building one (`structure_values` holds that nobody assigns the field).
-    pub id: String,
-    /// The provider's Groups as text, which the runner reads as written
-    /// (`in_flight.user.groups.clone()` is a `Vec<String>`, until the runner
-    /// is retyped, after #100); they are made only by [`User::new`], from
+    /// The User's id. The struct has a private member, so it is made only by
+    /// [`User::new`], and nothing outside this module can write another id
+    /// into it by building one (`structure_values` holds that nobody assigns
+    /// the field).
+    pub id: UserId,
+    /// The provider's Groups as text, as the engine is told them (the
+    /// `groups` of `RequestHead`, a list of the provider's texts, which a
+    /// Group's rule does not hold); they are made only by [`User::new`], from
     /// [`ProviderGroup`]s.
     pub groups: Vec<String>,
     made_by_new: MadeByNew,
@@ -168,7 +166,7 @@ impl User {
     #[must_use]
     pub fn new(id: UserId, groups: Vec<ProviderGroup<'static>>) -> Self {
         Self {
-            id: id.into_string(),
+            id,
             groups: groups.into_iter().map(|g| g.0.into_owned()).collect(),
             made_by_new: MadeByNew,
         }

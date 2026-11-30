@@ -10,22 +10,26 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use hyper::header::{HeaderName, HeaderValue};
 use openworkers_core::{HttpRequest, RequestBody};
 use openworkers_runtime_v8::runtime::stream_manager::StreamManager;
+use parking_lot::Mutex;
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 
-use crate::app_logs::Collected;
+use crate::app_logs::{Collected, Phase};
 use crate::boundary::{
-    self, EngineAnswerBody, EngineEnd, EngineLimits, EngineMessage, EngineRequest, PrintPhase,
-    RequestBody as BoundaryBody, RequestHead, SubmitError, VersionCode, VersionKey,
+    self, EngineAnswerBody, EngineEnd, EngineLimits, EngineMessage, EngineRequest, HeaderText,
+    PrintLevel, PrintPhase, RequestBody as BoundaryBody, RequestHead, SubmitError, VersionCode,
+    VersionKey,
 };
-use crate::engine::{LocalEngine, PoolLimits};
+use crate::engine::{EngineFailed, LocalEngine, PoolLimits};
 use crate::gateway::{Gateway, Transactions};
 use crate::log;
-use crate::registry::{Declared, Serving, Stop};
-use crate::storage::bodies::Bodies;
+use crate::registry::{ApplicationName, Declared, Serving, Stop};
+use crate::storage::bodies::{Bodies, Sending};
+use crate::task::{Ended, OwnedTask};
 use crate::user::User;
-use host::RequestProgram;
+use host::{RequestProgram, TakenStream};
 
 /// Whose request is in flight, for which Application. Fixed when the
 /// request starts; the program speaks for it, and for nothing else.
@@ -33,6 +37,13 @@ pub struct InFlight {
     /// The request's id, as in `x-vm-request-id` and the log.
     pub request: Arc<str>,
     pub user: User,
+    /// The Application's name, shared (an `Arc`) with the serving Version and
+    /// with every operation of the request that keys a bound or a record by
+    /// it: a copy of the registry's `Serving.application`, never read from
+    /// the request. An `Arc<str>` and not an `ApplicationName` (a `String`):
+    /// the gateway's bounds, the outbound turns, Storage's guards and usage
+    /// key by this `Arc` and clone it for each operation; the name passed
+    /// the registry's rule when the Version was put in place.
     pub application: Arc<str>,
     /// The Version running the request.
     pub version: u64,
@@ -78,7 +89,9 @@ impl std::fmt::Debug for InFlight {
 #[derive(Debug)]
 pub struct Answer {
     pub status: u16,
-    pub headers: Vec<(String, String)>,
+    /// The headers the code set that are headers at all (a name or a value
+    /// that is not one is gone), in the order it set them.
+    pub headers: Vec<(HeaderName, HeaderValue)>,
     pub body: AnswerBody,
 }
 
@@ -89,9 +102,11 @@ pub enum AnswerBody {
     Whole(Bytes),
     /// A body the host itself feeds, given back unread.
     Streamed {
+        /// The connection's byte channel (`crate::sent` takes it): a failure
+        /// is the text a reader of a failed body is told.
         chunks: mpsc::Receiver<Result<Bytes, String>>,
         /// What feeds the body and must outlive the request's code.
-        held: Vec<crate::task::OwnedTask>,
+        held: Vec<OwnedTask>,
         /// The length the platform states, when it knows one.
         length: Option<u64>,
     },
@@ -121,7 +136,7 @@ pub struct Limits {
     /// The longest a request may take, waitUntil work included.
     pub deadline: Duration,
     /// CPU time a request may use.
-    pub cpu_ms: u64,
+    pub cpu: Duration,
     /// The largest heap of one context.
     pub heap_max_mb: usize,
     /// The largest response body; past it the request fails.
@@ -138,7 +153,7 @@ impl Default for Limits {
             requests_per_thread: 32,
             queue_per_thread: 64,
             deadline: Duration::from_secs(30),
-            cpu_ms: 2_000,
+            cpu: Duration::from_millis(2_000),
             heap_max_mb: 64,
             max_body_bytes: 8 * 1024 * 1024,
         }
@@ -150,7 +165,9 @@ pub struct RequestRunner {
     limits: Limits,
     gateway: Arc<dyn Gateway>,
     program_slots: Arc<Semaphore>,
-    program_tasks: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// The task of each request under way (bounded by `program_slots`): the
+    /// ended ones are let go as another is added.
+    program_tasks: Mutex<Vec<OwnedTask>>,
 }
 
 impl RequestRunner {
@@ -174,7 +191,7 @@ impl RequestRunner {
             limits: limits.clone(),
             gateway: Arc::clone(gateway),
             program_slots: Arc::new(Semaphore::new(program_capacity)),
-            program_tasks: std::sync::Mutex::new(Vec::new()),
+            program_tasks: Mutex::new(Vec::new()),
         })
     }
 
@@ -184,30 +201,22 @@ impl RequestRunner {
         let now = tokio::time::Instant::now();
         let deadline = now.checked_add(limit).unwrap_or(now);
         let engine_stopped = self.engine.stop(limit).await;
-        let tasks = {
-            let mut tasks = self
-                .program_tasks
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            std::mem::take(&mut *tasks)
-        };
+        // Taken out of the lock before any wait: no guard across an await.
+        let tasks = std::mem::take(&mut *self.program_tasks.lock());
         let mut tasks_stopped = true;
-        for mut task in tasks {
-            match tokio::time::timeout_at(deadline, &mut task).await {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) => tasks_stopped = false,
-                Err(_) => {
-                    tasks_stopped = false;
-                    task.abort();
-                    let _joined = task.await;
-                }
+        for task in tasks {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            // A task still running when the time is up is aborted.
+            if task.ends_within(left).await != Ended::InTime {
+                tasks_stopped = false;
             }
         }
         engine_stopped && tasks_stopped
     }
 
     /// Runs one request to its end. `asked` says when its body is first
-    /// asked for.
+    /// asked for: the runtime's own signal (`StreamManager::watch_asked`),
+    /// whose value is a `bool`.
     pub async fn run(
         &self,
         in_flight: Arc<InFlight>,
@@ -226,19 +235,23 @@ impl RequestRunner {
                 return Outcome::Busy;
             }
         };
+        // A Version only serves under a name the registry made: one that is
+        // not a name is a failure of the program's own, never run.
+        let Ok(application) = ApplicationName::shaped(&serving.application) else {
+            log_engine_failure(&serving);
+            end_request(&in_flight);
+            return Outcome::Failed;
+        };
         let version = VersionKey {
-            application: serving.application.to_string(),
+            application,
             version: serving.version,
         };
 
         let streams = Arc::new(StreamManager::new());
         streams.watch_asked(asked);
-        let (request, request_body) = match split_request(request, &streams) {
-            Ok(request) => request,
-            Err(()) => {
-                end_request(&in_flight);
-                return Outcome::Failed;
-            }
+        let Some((request, request_body)) = split_request(request, &streams) else {
+            end_request(&in_flight);
+            return Outcome::Failed;
         };
         drop(in_flight.streams.set(Arc::clone(&streams)));
         // These copies are the owned fields the engine receives; the program
@@ -247,6 +260,7 @@ impl RequestRunner {
         let head = RequestHead {
             request: in_flight.request.to_string(),
             version: version.clone(),
+            // The engine's copy of the User: its thread owns what it is told.
             user_id: in_flight.user.id.clone(),
             groups: in_flight.user.groups.clone(),
             method: request.method,
@@ -255,8 +269,8 @@ impl RequestRunner {
             has_body: !matches!(&request_body, BoundaryBody::None),
             content_length: in_flight.content_length,
             limits: EngineLimits {
-                deadline_ms: u64::try_from(self.limits.deadline.as_millis()).unwrap_or(u64::MAX),
-                cpu_ms: self.limits.cpu_ms,
+                deadline: self.limits.deadline,
+                cpu: self.limits.cpu,
                 heap_max_mb: self.limits.heap_max_mb,
                 max_body_bytes: self.limits.max_body_bytes,
             },
@@ -276,7 +290,7 @@ impl RequestRunner {
         let serving_task = Arc::clone(&serving);
         let program_task = Arc::clone(&program);
         let end_guard = RequestEndGuard::new(Arc::clone(&in_flight_task));
-        let task = tokio::spawn(async move {
+        let task = OwnedTask::spawn(async move {
             let result = RequestTask {
                 engine,
                 limits,
@@ -296,11 +310,8 @@ impl RequestRunner {
         reply.await.unwrap_or(Outcome::Failed)
     }
 
-    fn own_program_task(&self, task: tokio::task::JoinHandle<()>) {
-        let mut tasks = self
-            .program_tasks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    fn own_program_task(&self, task: OwnedTask) {
+        let mut tasks = self.program_tasks.lock();
         tasks.retain(|task| !task.is_finished());
         tasks.push(task);
     }
@@ -318,6 +329,8 @@ struct RequestTask {
     end_guard: RequestEndGuard,
 }
 
+/// Ends the request's resources once: by the task that ran it, or, when that
+/// task is dropped first, by its drop.
 struct RequestEndGuard {
     in_flight: Arc<InFlight>,
     active: bool,
@@ -478,7 +491,7 @@ impl RequestTask {
                     level,
                     message,
                     phase,
-                } => record_printed(&in_flight, &level, message, phase),
+                } => record_printed(&in_flight, level, message, phase),
                 EngineMessage::Uncaught { reason } => record_uncaught(&in_flight, &reason),
                 EngineMessage::Ended(ended) => {
                     drop(permit);
@@ -492,7 +505,10 @@ impl RequestTask {
                             given: stopped_given,
                         };
                     }
-                    let (outcome, response_stream) = outcome(ended, &in_flight, &program);
+                    let Concluded {
+                        outcome,
+                        response_stream,
+                    } = outcome(ended, &in_flight, &program);
                     end_guard.finish(response_stream);
                     return outcome;
                 }
@@ -502,22 +518,47 @@ impl RequestTask {
 }
 
 fn log_engine_failure(serving: &Serving) {
-    log::record(
-        "engine-failed",
-        serde_json::json!({ "application": &*serving.application }),
-    );
+    log::report(&EngineFailed {
+        application: Some(&serving.application),
+        error: None,
+    });
 }
 
+log::record_type! {
+    /// A line Application code printed: `request` and `user` only while the
+    /// request is in flight (a line of the script's loading has neither).
+    PrintedRecord<'a> = "printed", Info {
+        request: Option<&'a str>,
+        application: &'a str,
+        user: Option<&'a str>,
+        level: PrintLevel,
+        message: &'a str,
+    }
+}
+
+log::record_type! {
+    /// An error the Application's code did not catch.
+    UncaughtRecord<'a> = "uncaught", Error {
+        request: &'a str,
+        application: &'a str,
+        user: &'a str,
+        error: &'a str,
+    }
+}
+
+/// The request as the runtime handed it, without its body.
 struct SplitRequest {
     method: String,
     url: String,
-    headers: Vec<(String, String)>,
+    headers: Vec<HeaderText>,
 }
 
+/// The request's head and its body as the boundary carries them; none when
+/// the body's stream cannot be made.
 fn split_request(
     request: HttpRequest,
     streams: &Arc<StreamManager>,
-) -> Result<(SplitRequest, BoundaryBody), ()> {
+) -> Option<(SplitRequest, BoundaryBody)> {
     let HttpRequest {
         method,
         url,
@@ -528,57 +569,45 @@ fn split_request(
         RequestBody::None => BoundaryBody::None,
         RequestBody::Bytes(bytes) => BoundaryBody::Bytes(bytes),
         RequestBody::Stream(chunks) => {
-            BoundaryBody::ProgramStream(streams.pump_request_body(chunks).ok_or(())?)
+            BoundaryBody::ProgramStream(streams.pump_request_body(chunks)?)
         }
     };
-    Ok((
+    Some((
         SplitRequest {
             method: method.to_string(),
             url,
-            headers: headers.into_iter().collect(),
+            headers: headers
+                .into_iter()
+                .map(|(name, value)| HeaderText { name, value })
+                .collect(),
         },
         body,
     ))
 }
 
-fn record_printed(in_flight: &InFlight, level: &str, message: String, phase: PrintPhase) {
+fn record_printed(in_flight: &InFlight, level: PrintLevel, message: String, phase: PrintPhase) {
     let in_request = matches!(phase, PrintPhase::Request);
-    let kept_level = match level {
-        "error" => "error",
-        "warn" => "warn",
-        "info" => "info",
-        "log" => "log",
-        "debug" => "debug",
-        "trace" => "trace",
-        _ => "log",
-    };
-    log::record(
-        "printed",
-        serde_json::json!({
-            "request": in_request.then_some(&*in_flight.request),
-            "application": &*in_flight.application,
-            "user": in_request.then_some(in_flight.user.id.as_str()),
-            "level": level,
-            "message": &message,
-        }),
-    );
+    log::report(&PrintedRecord {
+        request: in_request.then_some(&*in_flight.request),
+        application: &in_flight.application,
+        user: in_request.then_some(in_flight.user.id.as_str()),
+        level,
+        message: &message,
+    });
     match phase {
-        PrintPhase::Request => in_flight.collected.printed(kept_level, message, false),
-        PrintPhase::Loading => in_flight.collected.printed(kept_level, message, true),
+        PrintPhase::Request => in_flight.collected.printed(level, message, Phase::Handling),
+        PrintPhase::Loading => in_flight.collected.printed(level, message, Phase::Loading),
         PrintPhase::Ended => {}
     }
 }
 
 fn record_uncaught(in_flight: &InFlight, reason: &str) {
-    log::record(
-        "uncaught",
-        serde_json::json!({
-            "request": &*in_flight.request,
-            "application": &*in_flight.application,
-            "user": &in_flight.user.id,
-            "error": reason,
-        }),
-    );
+    log::report(&UncaughtRecord {
+        request: &in_flight.request,
+        application: &in_flight.application,
+        user: in_flight.user.id.as_str(),
+        error: reason,
+    });
     in_flight.collected.uncaught(reason);
 }
 
@@ -594,27 +623,47 @@ fn end_request_with_response_stream(in_flight: &InFlight, response_stream: Optio
     }
 }
 
-fn outcome(
-    ended: EngineEnd,
-    in_flight: &InFlight,
-    program: &RequestProgram,
-) -> (Outcome, Option<u64>) {
+/// How the engine's end is answered, and the stream of the answer's body
+/// that outlives the request, when there is one.
+struct Concluded {
+    outcome: Outcome,
+    response_stream: Option<u64>,
+}
+
+/// The headers the Application's code gave, read as names and values; one
+/// that is not a header is gone.
+fn code_headers(code: Vec<HeaderText>) -> Vec<(HeaderName, HeaderValue)> {
+    code.into_iter()
+        .filter_map(|header| {
+            Some((
+                HeaderName::try_from(header.name).ok()?,
+                HeaderValue::try_from(header.value).ok()?,
+            ))
+        })
+        .collect()
+}
+
+fn outcome(ended: EngineEnd, in_flight: &InFlight, program: &RequestProgram) -> Concluded {
     match ended {
         EngineEnd::Answered(answer) => {
-            let body = match answer.body {
+            let (body, response_stream) = match answer.body {
                 EngineAnswerBody::Whole(bytes) => (AnswerBody::Whole(bytes), None),
                 EngineAnswerBody::Unread { stream } => {
-                    let Some((chunks, pump)) = program.take_stream(stream) else {
-                        return (Outcome::Failed, None);
+                    let Some(TakenStream { chunks, pump }) = program.take_stream(stream) else {
+                        return Concluded {
+                            outcome: Outcome::Failed,
+                            response_stream: None,
+                        };
                     };
                     let mut held = vec![pump];
-                    let length =
-                        if let Some((pump, length)) = in_flight.bodies.take_for_sending(stream) {
-                            held.push(pump);
-                            length
-                        } else {
-                            None
-                        };
+                    let length = if let Some(Sending { pump, length }) =
+                        in_flight.bodies.take_for_sending(stream)
+                    {
+                        held.push(pump);
+                        length
+                    } else {
+                        None
+                    };
                     (
                         AnswerBody::Streamed {
                             chunks,
@@ -625,16 +674,22 @@ fn outcome(
                     )
                 }
             };
-            (
-                Outcome::Answered(Answer {
+            Concluded {
+                outcome: Outcome::Answered(Answer {
                     status: answer.status,
-                    headers: answer.headers,
-                    body: body.0,
+                    headers: code_headers(answer.headers),
+                    body,
                 }),
-                body.1,
-            )
+                response_stream,
+            }
         }
-        EngineEnd::Failed => (Outcome::Failed, None),
-        EngineEnd::Stopped { given } => (Outcome::Stopped { given }, None),
+        EngineEnd::Failed => Concluded {
+            outcome: Outcome::Failed,
+            response_stream: None,
+        },
+        EngineEnd::Stopped { given } => Concluded {
+            outcome: Outcome::Stopped { given },
+            response_stream: None,
+        },
     }
 }

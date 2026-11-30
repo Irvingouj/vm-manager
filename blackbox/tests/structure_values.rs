@@ -29,9 +29,8 @@
 //! Each count has a table of the files that still have some, with a number,
 //! and the number must be exact: more fails, a file not in the table that
 //! has any fails, and fewer fails too until the number is lowered, so the
-//! tables only shrink. Not read: the engine, the runner, `main.rs`,
-//! `boundary.rs` and `tool/project_tools.rs` (ADR 0024 is rewriting them),
-//! vendored code, test code. Files only: nothing is built.
+//! tables only shrink. Not read: vendored code, test code. Files only:
+//! nothing is built.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -54,14 +53,10 @@ use syn::{
 mod support;
 use support::{root, rust_files};
 
-/// Not read until ADR 0024's rewrite is done.
-const NOT_READ: [&str; 5] = [
-    "crates/vibe/src/engine/",
-    "crates/vibe/src/runner/",
-    "crates/vibe/src/main.rs",
-    "crates/vibe/src/boundary.rs",
-    "crates/vibe/src/tool/project_tools.rs",
-];
+/// Files not read: none. The engine, the runner, `main.rs`, `boundary.rs`
+/// and `tool/project_tools.rs` were skipped until ADR 0024's rewrite; they
+/// are read like the rest since 2026-11-30.
+const NOT_READ: [&str; 0] = [];
 
 /// The files holding the definition of a set by hand, and why: `authz` cannot
 /// use the macro of `vibe`.
@@ -118,13 +113,14 @@ const WORD_FUNCTIONS: &[(&str, usize)] = &[
 /// grammar or of other people's words that is not a set of ours (13 files, 21):
 ///
 /// - `calendar.rs` 2: RFC 3339's `Z`/`z` and `+`/`-`;
-/// - `config.rs` 2: the log level of an environment variable and a URL scheme
-///   (`http`/`https`), parsed once into `Settings`, with an error naming the
-///   variable; the level's clap reader is the same list;
+/// - `config.rs` 1: a URL scheme (`http`/`https`) of the mirror's address,
+///   parsed once into `Settings`, with an error naming the variable (the log
+///   level is the set `LogLevel`, read by its `of`);
 /// - `gateway/fetch.rs` 2: HTTP method and scheme texts of an Application's
 ///   outbound call, an open protocol set;
-/// - `log.rs` 2: an event's name to its level (the types' own `EVENT`
-///   constants; the by-name function is a counted exception until #100);
+/// - `log.rs` 1: the two events written whatever `VIBE_LOG` says
+///   (`listening`, `log-level-unreadable`), by the types' own `EVENT`
+///   constants' text;
 /// - `outbound/request.rs` 3: HTTP methods and header names of other people's
 ///   protocol;
 /// - `own_db/history.rs` 1, `own_db/provision.rs` 1: Postgres's own names
@@ -139,9 +135,9 @@ const WORD_FUNCTIONS: &[(&str, usize)] = &[
 ///   them (`none`, `stand-in`, `oidc`), kept in one reader beside its help.
 const HAND_READERS: &[(&str, usize)] = &[
     ("crates/vibe/src/calendar.rs", 2),
-    ("crates/vibe/src/config.rs", 2),
+    ("crates/vibe/src/config.rs", 1),
     ("crates/vibe/src/gateway/fetch.rs", 2),
-    ("crates/vibe/src/log.rs", 2),
+    ("crates/vibe/src/log.rs", 1),
     ("crates/vibe/src/outbound/request.rs", 3),
     ("crates/vibe/src/own_db/history.rs", 1),
     ("crates/vibe/src/own_db/provision.rs", 1),
@@ -164,9 +160,8 @@ const HAND_READERS: &[(&str, usize)] = &[
 /// not one of our sets' words, and the detector read it as one only while it
 /// sat in a tuple; it is a `Setting` now.
 ///
-/// - `config.rs` 4: `error`/`warn` are the log level's own reader (a
-///   `Level` of `tracing`, not our `Outcome`/`Severity` words) and
-///   `http`/`https` the URL schemes of an issuer address;
+/// - `config.rs` 2: `http`/`https`, the URL schemes of the mirror's address
+///   (`VIBE_LOG`'s levels are the set `LogLevel`, read by its `of`);
 /// - `outbound/request.rs` 1: the `host` header of an Application's outbound
 ///   request (other people's protocol);
 /// - `structure/catalogs.rs` 2: the catalog text `t` (`pg_catalog` booleans);
@@ -177,7 +172,7 @@ const HAND_READERS: &[(&str, usize)] = &[
 ///   (`ENTRY_ARGS` and `Given`), which are names of arguments, not an
 ///   `EntryKind`'s words.
 const WORD_LITERALS: &[(&str, usize)] = &[
-    ("crates/vibe/src/config.rs", 4),
+    ("crates/vibe/src/config.rs", 2),
     ("crates/vibe/src/outbound/request.rs", 1),
     ("crates/vibe/src/structure/catalogs.rs", 2),
     ("crates/vibe/src/tool/browser.rs", 2),
@@ -187,11 +182,8 @@ const WORD_LITERALS: &[(&str, usize)] = &[
 
 /// Functions with two or more name parameters of a text type that remain:
 ///
-/// - `usage.rs` 1: `Usage::count(application, user)`, called from the ingress
-///   with the runner's `InFlight` (`Arc<str>` application and the user id as
-///   text); the pair is made by the one caller. After #100: the runner holds
-///   both as the types, and this takes them.
-const NAME_PARAMETERS: &[(&str, usize)] = &[("crates/vibe/src/usage.rs", 1)];
+/// none (`Usage::count` takes the User as a `UserId` since 2026-11-30).
+const NAME_PARAMETERS: &[(&str, usize)] = &[];
 
 /// Functions with ONE text parameter named `application`, `resource`,
 /// `group`, `access`, `kind` or `level`, in non-test code, that remain (22
@@ -201,10 +193,9 @@ const NAME_PARAMETERS: &[(&str, usize)] = &[("crates/vibe/src/usage.rs", 1)];
 /// `pages::not_shared`, `own_db/migrate.rs`, `tool/admin.rs`'s `grant_line`.
 /// What is left, read from the bodies:
 ///
-/// - `app_logs.rs` 3: `Collected::printed(level)` is called by the Request
-///   runner (`runner/mod.rs`, off-limits) with a `&'static str` level of a
-///   console line; `Dropped::add`/`take` are keyed by the runner's `Arc<str>`
-///   application (runner text, after #100);
+/// - `app_logs.rs` 2: `Dropped::add`/`take` are keyed by `InFlight`'s shared
+///   `Arc<str>` application (see `NAMED_FIELDS_AS_TEXT`, "the Application's
+///   name as one shared `Arc<str>`");
 /// - `check.rs` 1: `kind_not_allowed(kind)` is the SQL parser's statement
 ///   kind (`SelectInto`, `InsertStmt`, ...), not a Resource's kind: a
 ///   coincidence of the parameter's name;
@@ -223,8 +214,8 @@ const NAME_PARAMETERS: &[(&str, usize)] = &[("crates/vibe/src/usage.rs", 1)];
 ///   `outbound/limits.rs` 3, `outbound/wire.rs` 1, `shares.rs` 10, `usage.rs`
 ///   1, `storage/bodies.rs` 2, `storage/files.rs` 2 and `storage/directory.rs`
 ///   12 (`FileReader`/`on_files` and their operations): keyed by the shared
-///   `Arc<str>` application of `InFlight` (`runner/mod.rs`, off-limits: the
-///   runner holds the text, after #100); `gateway/wire.rs`'s `of_resource` and
+///   `Arc<str>` application of `InFlight` (see `NAMED_FIELDS_AS_TEXT`, "the
+///   Application's name as one shared `Arc<str>`"); `gateway/wire.rs`'s `of_resource` and
 ///   `declared_lower` take the name Application code sent, which is refused
 ///   by `of_resource` when it is no name;
 /// - `oidc/mod.rs` 1: `not_signed_in(application)` is the host label as the
@@ -241,7 +232,7 @@ const NAME_PARAMETERS: &[(&str, usize)] = &[("crates/vibe/src/usage.rs", 1)];
 ///
 /// None can be transposed with a second name (that is `NAME_PARAMETERS`).
 const NAMED_TEXT_PARAMETERS: &[(&str, usize)] = &[
-    ("crates/vibe/src/app_logs.rs", 3),
+    ("crates/vibe/src/app_logs.rs", 2),
     ("crates/vibe/src/check.rs", 1),
     ("crates/vibe/src/dashboard/admin_pages.rs", 2),
     ("crates/vibe/src/dashboard/pages.rs", 2),
@@ -297,10 +288,15 @@ const NAMED_TEXT_PARAMETERS: &[(&str, usize)] = &[
 ///   because a refused operation on a non-name is logged with that text;
 ///   `Pull.user`, `Filter` and `LoggedEntry` likewise), `app_logs.rs` 5,
 ///   `own_db/history.rs` 4;
-/// - the runner's text, after #100: `executor/*`, `ingress.rs`, `gateway/*`,
-///   `registry/types.rs`'s `Serving.application`, `shares.rs`, the
-///   `FileReader.application` of `storage/directory.rs`. Their callers
-///   (`runner/mod.rs`'s `InFlight`, `engine/**`) are off-limits;
+/// - the Application's name as one shared `Arc<str>`: `registry/types.rs`'s
+///   `Serving.application`, copied (an `Arc::clone`) into `runner/mod.rs`'s
+///   `InFlight.application`, which `executor/*`, `ingress.rs`, `gateway/*`,
+///   `shares.rs` and the `FileReader.application` of `storage/directory.rs`
+///   key their bounds and records by, cloning the `Arc` for each operation.
+///   The name passed the registry's rule when the Version was put in place;
+///   an `ApplicationName` is a `String` (a copy for each operation), so the
+///   whole chain is one change of the type (an `ApplicationName` that shares
+///   its text), not done yet;
 /// - the tool's arguments and outputs with no local parser (`tool/versions.rs`,
 ///   `tool/logs.rs`, `tool/sharing.rs`, `tool/local/*`, `tool/deploy.rs`,
 ///   `tool/wire.rs`): an invalid name is sent to the server, which refuses it
@@ -314,11 +310,10 @@ const NAMED_TEXT_PARAMETERS: &[(&str, usize)] = &[
 ///
 /// The count only shrinks.
 ///
-/// After #100: the runner reads `User.id` as text (`in_flight.user.id.clone()`
-/// is a `String` in `RequestHead`), and `User.groups` as `Vec<String>`
-/// (`in_flight.user.groups.clone()`), so `user.rs` holds both as text that only
-/// `User::new(UserId, Vec<ProviderGroup>)` can fill (a private marker field
-/// stops a struct literal outside the module); the fields are named `id` and
+/// `User.id` is a `UserId` (2026-11-30); `User.groups` stays the provider's
+/// texts (`Vec<String>`, what `RequestHead.groups` tells the engine), which
+/// only `User::new(UserId, Vec<ProviderGroup>)` can fill (a private marker
+/// field stops a struct literal outside the module); the field is named
 /// `groups`, which this table does not scan for.
 const NAMED_FIELDS_AS_TEXT: &[(&str, usize)] = &[
     ("crates/authz/src/lib.rs", 1),
@@ -340,6 +335,7 @@ const NAMED_FIELDS_AS_TEXT: &[(&str, usize)] = &[
     ("crates/vibe/src/oplog.rs", 10),
     ("crates/vibe/src/own_db/history.rs", 4),
     ("crates/vibe/src/registry/types.rs", 1),
+    ("crates/vibe/src/runner/mod.rs", 1),
     ("crates/vibe/src/shares.rs", 1),
     ("crates/vibe/src/storage/directory.rs", 2),
     ("crates/vibe/src/tool/deploy.rs", 2),

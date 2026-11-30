@@ -682,8 +682,6 @@ fn pick<F: Fn(&Hits) -> &Vec<String>>(pick: F) -> BTreeMap<String, Vec<String>> 
 
 /// Rows: a file, how many, and why. Each row is one thing left, and is
 /// removed (the number lowered) with the thing it waits for.
-const AFTER_100: &str = "called by or part of a file after #100 (the work on a process per Application owns it: main.rs, boundary.rs, runner/, engine/): the integer crosses that boundary (a clap argument in seconds, a limit in milliseconds); convert with it";
-
 const CURSOR: &str = "`before` is an Operation log entry's number (a cursor: the page that ends before it), not a time";
 const COUNT: &str = "`dropped_before` counts the entries dropped before one that was written (a number of entries), not a time";
 const GENERATION: &str = "`epoch` is a generation counter of the forgetting memory (it orders reads against forgets), not a time";
@@ -695,7 +693,6 @@ const NAMED: &[(&str, usize, &str)] = &[
         "`OperationLogQuery.since` and `until`: the query string the API reads, text by the contract (blackbox/CONTRACT.md, the Operation log's filters); `LogQuery::of_filters` reads each into a `Timestamp` and refuses what is not RFC 3339 with the filter's own reason. `LogQuery.before`: the entry number of a page's end, not a time",
     ),
     ("crates/vibe/src/app_logs.rs", 3, COUNT),
-    ("crates/vibe/src/boundary.rs", 4, AFTER_100),
     (
         "crates/vibe/src/dashboard/admin_pages.rs",
         3,
@@ -706,7 +703,6 @@ const NAMED: &[(&str, usize, &str)] = &[
         3,
         "the log line's `time_ms` is an integer by the contract (`Line.time_ms`, `assemble`'s argument, and the `time_ms` field of the `tracing` event the layer reads, `Taken.time_ms`); every producer holds a `Duration` and `millis` converts once",
     ),
-    ("crates/vibe/src/main.rs", 3, AFTER_100),
     (
         "crates/vibe/src/oplog.rs",
         2,
@@ -715,8 +711,6 @@ const NAMED: &[(&str, usize, &str)] = &[
     ("crates/vibe/src/own_db/history.rs", 1, CURSOR),
     ("crates/vibe/src/registry/types.rs", 1, GENERATION),
     ("crates/vibe/src/resources/resource.rs", 2, GENERATION),
-    ("crates/vibe/src/runner/host.rs", 2, AFTER_100),
-    ("crates/vibe/src/runner/mod.rs", 1, AFTER_100),
     (
         "crates/vibe/src/tool/admin.rs",
         4,

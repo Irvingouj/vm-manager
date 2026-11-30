@@ -8,15 +8,17 @@ use bytes::Bytes;
 use openworkers_runtime_v8::runtime::stream_manager::{
     DEFAULT_HIGH_WATER_MARK, StreamChunk, StreamManager,
 };
-use serde_json::{Value, json};
+use parking_lot::Mutex;
 use tokio::sync::mpsc;
 
 use crate::boundary::{
-    self, BindingCall, BodyHandoff, BodyMarkerKind, BodyMessage, BodyReceiver, CallBody,
-    CallDecision, Program, ProgramFuture, WORD_BYTES, WORD_CALLS,
+    self, Activity, BindingCall, BodyHandoff, BodyMarkerKind, BodyMessage, BodyReceiver, CallBody,
+    CallDecision, FetchCall, HostCall, Program, ProgramFuture,
 };
-use crate::gateway::{Decision, FetchDecision, Gateway, LIMIT, Refusal};
+use crate::gateway::{Decision, Failed, FetchDecision, Gateway, LIMIT, LimitWord, Refusal, Said};
 use crate::log;
+use crate::open::Open;
+use crate::oplog::Outcome;
 use crate::task::OwnedTask;
 
 use super::InFlight;
@@ -24,18 +26,46 @@ use super::InFlight;
 pub struct RequestProgram {
     in_flight: Arc<InFlight>,
     gateway: Arc<dyn Gateway>,
-    body_tasks: std::sync::Mutex<Vec<ProgramBodyTask>>,
-    guest_streams: std::sync::Mutex<HashMap<u64, u64>>,
+    body_tasks: Mutex<Vec<ProgramBodyTask>>,
+    guest_streams: Mutex<HashMap<u64, u64>>,
     // At most one entry per source named by the request's 1,024 bounded
     // calls, plus its one request-body stream.
     // Serializing its short handoff decision prevents concurrent calls from
     // taking a temporary receiver installed by a call that will be refused.
-    body_locks: std::sync::Mutex<HashMap<u64, Arc<tokio::sync::Mutex<()>>>>,
+    body_locks: Mutex<HashMap<u64, Arc<tokio::sync::Mutex<()>>>>,
 }
 
+/// A task that moves a body of the stream `stream`, ended with its owner.
 struct ProgramBodyTask {
     stream: u64,
-    handle: tokio::task::JoinHandle<()>,
+    task: OwnedTask,
+}
+
+/// Whose receiver the program stream has while a call decides on its body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Receiver {
+    /// Its own.
+    Original,
+    /// One installed for this call, fed from the engine's chunks, removed
+    /// again when the call does not take the body.
+    Temporary,
+}
+
+/// Whether the program stream had been taken before this call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TakenBefore {
+    Yes,
+    No,
+}
+
+impl TakenBefore {
+    fn of(streams: &StreamManager, stream: u64) -> Self {
+        if streams.was_taken(stream) {
+            Self::Yes
+        } else {
+            Self::No
+        }
+    }
 }
 
 struct PendingCallBody {
@@ -44,13 +74,33 @@ struct PendingCallBody {
     chunks: Option<BodyReceiver>,
     sender: Option<mpsc::Sender<StreamChunk>>,
     handoff: Option<tokio::sync::oneshot::Sender<BodyHandoff>>,
-    temporary_host_fed_receiver: bool,
-    was_taken: bool,
+    receiver: Receiver,
+    taken_before: TakenBefore,
 }
 
-impl Drop for ProgramBodyTask {
-    fn drop(&mut self) {
-        self.handle.abort();
+/// A stream an answer gave back unread, as the connection takes it: its
+/// bytes, and the task that feeds them, which outlives the request.
+pub struct TakenStream {
+    /// The connection's byte channel (`crate::sent`): a failure is the text
+    /// a reader of a failed body is told.
+    pub chunks: mpsc::Receiver<Result<Bytes, String>>,
+    pub pump: OwnedTask,
+}
+
+log::record_type! {
+    /// One host call of Application code, decided: `request` and `user` only
+    /// while the request is in flight; `reason` when refused; `host`, the
+    /// host of an outbound call and no more of its address.
+    HostCallRecord<'a> = "host-call", Info {
+        request: Option<&'a str>,
+        application: &'a str,
+        user: Option<&'a str>,
+        operation: &'a str,
+        outcome: Outcome,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reason: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        host: Option<&'a str>,
     }
 }
 
@@ -59,67 +109,74 @@ impl RequestProgram {
         Self {
             in_flight,
             gateway,
-            body_tasks: std::sync::Mutex::new(Vec::new()),
-            guest_streams: std::sync::Mutex::new(HashMap::new()),
-            body_locks: std::sync::Mutex::new(HashMap::new()),
+            body_tasks: Mutex::new(Vec::new()),
+            guest_streams: Mutex::new(HashMap::new()),
+            body_locks: Mutex::new(HashMap::new()),
         }
     }
 
-    async fn invoke_call(&self, mut call: BindingCall, bodies: Vec<CallBody>) -> Value {
-        self.set_request_ends(call.remaining_ms);
+    async fn invoke_call(&self, mut call: BindingCall, bodies: Vec<CallBody>) -> Open {
+        self.set_request_ends(call.remaining);
+        let activity = call.active;
         if call.binding == boundary::PLATFORM_BINDING {
-            return self.platform_call(&call.operation, call.active);
+            return self.platform_call(&call.operation, activity);
         }
         let size = match call.decision {
             CallDecision::Refused => {
-                self.host_call(call.active, &call.operation, Some(LIMIT));
-                return limit_arguments();
+                self.host_call(activity, &call.operation, Some(LIMIT));
+                return limit(LimitWord::Arguments);
             }
             CallDecision::WouldRefuse(word) => {
-                let (answer, reason) = match word.as_str() {
-                    WORD_CALLS => (limit_calls(), LIMIT),
-                    WORD_BYTES => (limit_arguments(), LIMIT),
-                    _ => (limit_arguments(), LIMIT),
+                let answer = match LimitWord::of(&word) {
+                    Some(LimitWord::Calls) => limit(LimitWord::Calls),
+                    _ => limit(LimitWord::Arguments),
                 };
-                self.host_call(call.active, &call.operation, Some(reason));
+                self.host_call(activity, &call.operation, Some(LIMIT));
                 return answer;
             }
             CallDecision::Missing => None,
             CallDecision::Size(size) => Some(size),
         };
 
-        if call.binding == boundary::FETCH_BINDING && call.operation == "fetch" {
-            let (pending, body_locks) = if call.active {
-                let body_locks = self.lock_call_bodies(&bodies).await;
-                (self.prepare_call_bodies(&mut call.args, bodies), body_locks)
-            } else {
-                (Vec::new(), Vec::new())
+        if call.binding == boundary::FETCH_BINDING
+            && FetchCall::of(&call.operation) == Some(FetchCall::Fetch)
+        {
+            let (pending, body_locks) = match activity {
+                Activity::InFlight => {
+                    let body_locks = self.lock_call_bodies(&bodies).await;
+                    (self.prepare_call_bodies(&mut call.args, bodies), body_locks)
+                }
+                Activity::Ended => (Vec::new(), Vec::new()),
             };
+            // The gateway's reader of a fetch takes the arguments as the
+            // value they are (`outbound::request::read`).
+            let args = call.args.into_value();
             let FetchDecision {
                 decision: Decision { refused, answer },
                 host,
-            } = self.gateway.fetch(&self.in_flight, call.active, &call.args);
+            } = self.gateway.fetch(&self.in_flight, activity, &args);
             self.finish_call_bodies(pending);
-            self.host_call_to(call.active, "fetch", refused, host.as_deref());
+            self.host_call_to(activity, FetchCall::Fetch.word(), refused, host.as_deref());
             drop(body_locks);
-            return answer.await;
+            return Open::from(answer.await);
         }
 
         if call.binding != boundary::APPLICATION_BINDING {
-            let refusal = if call.active {
-                Refusal::unknown_operation(&call.operation)
-            } else {
-                Refusal::no_request()
+            let refusal = match activity {
+                Activity::InFlight => Refusal::unknown_operation(&call.operation),
+                Activity::Ended => Refusal::no_request(),
             };
-            self.host_call(call.active, &call.operation, Some(refusal.reason));
-            return refusal.to_wire();
+            self.host_call(activity, &call.operation, Some(refusal.reason));
+            return Open::from(refusal.to_wire());
         }
 
         let Some(size) = size else {
-            self.host_call(call.active, &call.operation, Some(LIMIT));
-            return limit_arguments();
+            self.host_call(activity, &call.operation, Some(LIMIT));
+            return limit(LimitWord::Arguments);
         };
-        let (pending, body_locks) = if call.active && call.operation == "storage.put" {
+        let takes_body =
+            activity.is_in_flight() && HostCall::of(&call.operation) == Some(HostCall::StoragePut);
+        let (pending, body_locks) = if takes_body {
             let body_locks = self.lock_call_bodies(&bodies).await;
             (self.prepare_call_bodies(&mut call.args, bodies), body_locks)
         } else {
@@ -130,17 +187,19 @@ impl RequestProgram {
         // There is no synchronous budget question across this boundary;
         // until a size-first protocol, each engine thread can copy at most
         // one call whose program-side share is already full.
+        // The gateway's readers take the arguments as the value they are
+        // (`gateway::Args`).
         let Decision { refused, answer } = self.gateway.operate(
             &self.in_flight,
-            call.active,
+            activity,
             &call.operation,
-            call.args,
+            call.args.into_value(),
             size,
         );
         self.finish_call_bodies(pending);
-        self.host_call(call.active, &call.operation, refused);
+        self.host_call(activity, &call.operation, refused);
         drop(body_locks);
-        answer.await
+        Open::from(answer.await)
     }
 
     async fn lock_call_bodies(&self, bodies: &[CallBody]) -> Vec<tokio::sync::OwnedMutexGuard<()>> {
@@ -151,10 +210,7 @@ impl RequestProgram {
         ids.sort_unstable();
         ids.dedup();
         let locks = {
-            let mut known = self
-                .body_locks
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut known = self.body_locks.lock();
             ids.into_iter()
                 .map(|id| {
                     Arc::clone(
@@ -187,7 +243,7 @@ impl RequestProgram {
         }
     }
 
-    fn prepare_call_bodies(&self, args: &mut Value, bodies: Vec<CallBody>) -> Vec<PendingCallBody> {
+    fn prepare_call_bodies(&self, args: &mut Open, bodies: Vec<CallBody>) -> Vec<PendingCallBody> {
         let Some(streams) = self.in_flight.streams.get().map(Arc::clone) else {
             return Vec::new();
         };
@@ -199,22 +255,24 @@ impl RequestProgram {
                         continue;
                     };
                     if body.description.finished {
-                        replace_body_marker_value(args, "$native", boundary::NO_STREAM_ID);
+                        replace_marker(args, BodyMarkerKind::Native, boundary::NO_STREAM_ID);
                         continue;
                     }
-                    let was_taken = streams.was_taken(program_stream);
+                    let taken_before = TakenBefore::of(&streams, program_stream);
                     let Some(handoff) = body.handoff else {
                         continue;
                     };
                     let mut chunks = body.chunks;
                     let mut sender = None;
-                    let mut temporary_host_fed_receiver = false;
-                    if !was_taken && let Some(source) = chunks.take() {
-                        let (pump, receiver) = mpsc::channel(DEFAULT_HIGH_WATER_MARK + 1);
-                        if streams.replace_host_fed_receiver(program_stream, receiver) {
+                    let mut receiver = Receiver::Original;
+                    if taken_before == TakenBefore::No
+                        && let Some(source) = chunks.take()
+                    {
+                        let (pump, temporary) = mpsc::channel(DEFAULT_HIGH_WATER_MARK + 1);
+                        if streams.replace_host_fed_receiver(program_stream, temporary) {
                             chunks = Some(source);
                             sender = Some(pump);
-                            temporary_host_fed_receiver = true;
+                            receiver = Receiver::Temporary;
                         }
                     }
                     // Keep the decision channel even when a temporary
@@ -226,64 +284,62 @@ impl RequestProgram {
                         chunks,
                         sender,
                         handoff: Some(handoff),
-                        temporary_host_fed_receiver,
-                        was_taken,
+                        receiver,
+                        taken_before,
                     });
                 }
                 BodyMarkerKind::Pumped => {
                     let existing = self
                         .guest_streams
                         .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
                         .get(&body.description.local_stream)
                         .copied();
                     let (program_stream, created) = match existing {
-                        Some(program_stream) => (Some(program_stream), false),
+                        Some(program_stream) => (Some(program_stream), Made::Before),
                         None => match streams.create_stream("engine body".to_owned()) {
                             Some(program_stream) => {
                                 streams.mark_guest_stream(program_stream);
                                 self.guest_streams
                                     .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                                     .insert(body.description.local_stream, program_stream);
-                                (Some(program_stream), true)
+                                (Some(program_stream), Made::Now)
                             }
                             None => {
                                 self.guest_streams
                                     .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                                     .insert(body.description.local_stream, boundary::NO_STREAM_ID);
-                                (None, true)
+                                (None, Made::Now)
                             }
                         },
                     };
                     let Some(program_stream) = program_stream else {
-                        replace_body_marker_value(args, "$pumped", boundary::NO_STREAM_ID);
+                        replace_marker(args, BodyMarkerKind::Pumped, boundary::NO_STREAM_ID);
                         continue;
                     };
-                    replace_body_marker_value(args, "$pumped", program_stream);
-                    let was_taken = streams.was_taken(program_stream);
+                    replace_marker(args, BodyMarkerKind::Pumped, program_stream);
+                    let taken_before = TakenBefore::of(&streams, program_stream);
+                    let closes = created == Made::Now || taken_before == TakenBefore::No;
                     let Some(chunks) = body.chunks else {
-                        if created || !was_taken {
+                        if closes {
                             streams.close_stream(program_stream);
                         }
                         continue;
                     };
                     let Some(handoff) = body.handoff else {
-                        if created || !was_taken {
+                        if closes {
                             streams.close_stream(program_stream);
                         }
                         continue;
                     };
-                    if !was_taken && streams.has_receiver(program_stream) {
+                    if taken_before == TakenBefore::No && streams.has_receiver(program_stream) {
                         pending.push(PendingCallBody {
                             stream: program_stream,
                             marker: BodyMarkerKind::Pumped,
                             chunks: Some(chunks),
                             sender: None,
                             handoff: Some(handoff),
-                            temporary_host_fed_receiver: false,
-                            was_taken,
+                            receiver: Receiver::Original,
+                            taken_before,
                         });
                     }
                 }
@@ -297,9 +353,9 @@ impl RequestProgram {
             return;
         };
         for mut body in pending {
-            let taken = streams.was_taken(body.stream) && !body.was_taken;
+            let taken = streams.was_taken(body.stream) && body.taken_before == TakenBefore::No;
             if !taken {
-                if body.temporary_host_fed_receiver && !streams.was_taken(body.stream) {
+                if body.receiver == Receiver::Temporary && !streams.was_taken(body.stream) {
                     streams.remove_deferred_host_fed_receiver(body.stream);
                 }
                 if let Some(handoff) = body.handoff.take() {
@@ -331,70 +387,72 @@ impl RequestProgram {
         }
     }
 
-    fn own_body_task(&self, stream: u64, handle: tokio::task::JoinHandle<()>) {
-        let mut tasks = self
-            .body_tasks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        tasks.retain(|task| !task.handle.is_finished());
-        tasks.push(ProgramBodyTask { stream, handle });
+    fn own_body_task(&self, stream: u64, task: OwnedTask) {
+        let mut tasks = self.body_tasks.lock();
+        tasks.retain(|task| !task.task.is_finished());
+        tasks.push(ProgramBodyTask { stream, task });
     }
 
-    fn platform_call(&self, name: &str, active: bool) -> Value {
-        if !active {
-            return Refusal::no_request().to_wire();
+    fn platform_call(&self, name: &str, activity: Activity) -> Open {
+        if activity.has_ended() {
+            return Open::from(Refusal::no_request().to_wire());
         }
         let refusal = Refusal::unknown_operation(name);
-        self.host_call(active, name, Some(refusal.reason));
-        refusal.to_wire()
+        self.host_call(activity, name, Some(refusal.reason));
+        Open::from(refusal.to_wire())
     }
 
-    fn set_request_ends(&self, remaining_ms: u64) {
+    fn set_request_ends(&self, remaining: Duration) {
         let now = tokio::time::Instant::now();
-        let ends = now
-            .checked_add(Duration::from_millis(remaining_ms))
-            .unwrap_or(now);
+        let ends = now.checked_add(remaining).unwrap_or(now);
         let _set = self.in_flight.ends.set(ends);
     }
 
-    fn host_call(&self, active: bool, operation: &str, refused: Option<&str>) {
-        self.host_call_to(active, operation, refused, None);
+    fn host_call(&self, activity: Activity, operation: &str, refused: Option<&str>) {
+        self.host_call_to(activity, operation, refused, None);
     }
 
     /// A `host-call` record; `host` is the host of an outbound call, and no
     /// more of its address.
     fn host_call_to(
         &self,
-        active: bool,
+        activity: Activity,
         operation: &str,
         refused: Option<&str>,
         host: Option<&str>,
     ) {
-        let mut record = json!({
-            "request": active.then_some(&*self.in_flight.request),
-            "application": &*self.in_flight.application,
-            "user": active.then_some(self.in_flight.user.id.as_str()),
-            "operation": operation,
-            "outcome": if refused.is_some() { "refused" } else { "allowed" },
+        let in_flight = activity.is_in_flight();
+        log::report(&HostCallRecord {
+            request: in_flight.then_some(&*self.in_flight.request),
+            application: &self.in_flight.application,
+            user: in_flight.then_some(self.in_flight.user.id.as_str()),
+            operation,
+            outcome: if refused.is_some() {
+                Outcome::Refused
+            } else {
+                Outcome::Allowed
+            },
+            reason: refused,
+            host,
         });
-        if let (Some(reason), Some(object)) = (refused, record.as_object_mut()) {
-            object.insert("reason".into(), reason.into());
-        }
-        if let (Some(host), Some(object)) = (host, record.as_object_mut()) {
-            object.insert("host".into(), host.into());
-        }
-        log::record("host-call", record);
     }
 }
 
+/// Whether the program stream of a pumped body was made by this call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Made {
+    Now,
+    Before,
+}
+
 impl Program for RequestProgram {
-    fn invoke<'a>(&'a self, call: BindingCall, bodies: Vec<CallBody>) -> ProgramFuture<'a, Value> {
+    fn invoke<'a>(&'a self, call: BindingCall, bodies: Vec<CallBody>) -> ProgramFuture<'a, Open> {
         Box::pin(self.invoke_call(call, bodies))
     }
 
-    fn take_body(&self, stream: u64, remaining_ms: u64) -> ProgramFuture<'_, BodyReceiver> {
+    fn take_body(&self, stream: u64, remaining: Duration) -> ProgramFuture<'_, BodyReceiver> {
         Box::pin(async move {
-            self.set_request_ends(remaining_ms);
+            self.set_request_ends(remaining);
             let Some(streams) = self.in_flight.streams.get().map(Arc::clone) else {
                 return failed_body("the program stream is unavailable");
             };
@@ -409,14 +467,10 @@ impl Program for RequestProgram {
     }
 
     fn cancel_body(&self, stream: u64) {
-        let mut body_tasks = self
-            .body_tasks
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        while let Some(at) = body_tasks.iter().position(|task| task.stream == stream) {
-            let task = body_tasks.remove(at);
-            task.handle.abort();
-        }
+        let mut body_tasks = self.body_tasks.lock();
+        // Each task of the stream is ended as it is dropped.
+        body_tasks.retain(|task| task.stream != stream);
+        drop(body_tasks);
         if let Some(streams) = self.in_flight.streams.get() {
             streams.close_stream(stream);
         }
@@ -432,14 +486,10 @@ impl Program for RequestProgram {
 impl RequestProgram {
     /// Takes a stream the answer gave back unread. Its source pump, and this
     /// conversion to the connection's byte channel, outlive the request.
-    pub fn take_stream(
-        &self,
-        stream: u64,
-    ) -> Option<(mpsc::Receiver<Result<Bytes, String>>, OwnedTask)> {
+    pub fn take_stream(&self, stream: u64) -> Option<TakenStream> {
         let streams = Arc::clone(self.in_flight.streams.get()?);
         let receiver = streams.take_receiver(stream)?;
-        let (body, task) = bytes_body(streams, stream, receiver);
-        Some((body, OwnedTask::new(task)))
+        Some(bytes_body(streams, stream, receiver))
     }
 }
 
@@ -447,12 +497,9 @@ fn bytes_body(
     streams: Arc<StreamManager>,
     stream: u64,
     mut source: mpsc::Receiver<StreamChunk>,
-) -> (
-    mpsc::Receiver<Result<Bytes, String>>,
-    tokio::task::JoinHandle<()>,
-) {
+) -> TakenStream {
     let (sender, receiver) = mpsc::channel(DEFAULT_HIGH_WATER_MARK);
-    let task = tokio::spawn(async move {
+    let pump = OwnedTask::spawn(async move {
         loop {
             match source.recv().await {
                 Some(StreamChunk::Data(bytes)) => {
@@ -475,7 +522,10 @@ fn bytes_body(
         }
         streams.close_stream(stream);
     });
-    (receiver, task)
+    TakenStream {
+        chunks: receiver,
+        pump,
+    }
 }
 
 fn failed_body(reason: &str) -> BodyReceiver {
@@ -484,11 +534,9 @@ fn failed_body(reason: &str) -> BodyReceiver {
     receiver
 }
 
-fn boundary_body(
-    mut source: mpsc::Receiver<StreamChunk>,
-) -> (BodyReceiver, tokio::task::JoinHandle<()>) {
+fn boundary_body(mut source: mpsc::Receiver<StreamChunk>) -> (BodyReceiver, OwnedTask) {
     let (sender, receiver) = mpsc::channel(DEFAULT_HIGH_WATER_MARK + 1);
-    let task = tokio::spawn(async move {
+    let task = OwnedTask::spawn(async move {
         let mut ended = false;
         loop {
             let next = source.recv().await;
@@ -537,10 +585,7 @@ fn boundary_body(
 
 impl Drop for RequestProgram {
     fn drop(&mut self) {
-        let body_tasks = self
-            .body_tasks
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let body_tasks = self.body_tasks.get_mut();
         if let Some(streams) = self.in_flight.streams.get() {
             for task in body_tasks.iter() {
                 streams.close_stream(task.stream);
@@ -553,8 +598,8 @@ fn pump_program_body(
     streams: Arc<StreamManager>,
     stream: u64,
     mut chunks: BodyReceiver,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+) -> OwnedTask {
+    OwnedTask::spawn(async move {
         let mut source_ended = false;
         let mut terminal_sent = false;
         loop {
@@ -603,11 +648,8 @@ fn pump_program_body(
     })
 }
 
-fn pump_native_body(
-    sender: mpsc::Sender<StreamChunk>,
-    mut chunks: BodyReceiver,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+fn pump_native_body(sender: mpsc::Sender<StreamChunk>, mut chunks: BodyReceiver) -> OwnedTask {
+    OwnedTask::spawn(async move {
         loop {
             let message = match chunks.recv().await {
                 Some(BodyMessage::Chunk(bytes)) => {
@@ -642,21 +684,13 @@ fn pump_native_body(
     })
 }
 
-fn replace_body_marker_value(args: &mut Value, marker: &str, stream: u64) {
-    if let Some(body) = args.pointer_mut("/body").and_then(Value::as_object_mut)
-        && let Some(value) = body.get_mut(marker)
-        && value.as_u64().is_some()
-    {
-        *value = Value::from(stream);
-    }
+fn replace_marker(args: &mut Open, marker: BodyMarkerKind, stream: u64) {
+    args.replace_number(&["body", marker.word()], stream);
 }
 
-fn limit_arguments() -> Value {
-    json!({ "error": { "kind": "limit", "limit": "arguments" } })
-}
-
-fn limit_calls() -> Value {
-    json!({ "error": { "kind": "limit", "limit": "calls" } })
+/// `{ error: { kind: "limit", limit } }`: a bound refused the call.
+fn limit(word: LimitWord) -> Open {
+    Open::from(Said::failure(&Failed::limit(word)).into_boundary())
 }
 
 #[cfg(test)]

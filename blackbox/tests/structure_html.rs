@@ -42,10 +42,9 @@
 //! the skip to the declaration instead. `structure_classes.rs` and the others
 //! have their own `sources()`, not this one.
 //!
-//! **After #100.** Off-limits files of this effort (`engine/`, `runner/`,
-//! `main.rs`, `boundary.rs`, `tool/project_tools.rs`) build no HTML today
-//! (`main.rs` holds two `<domain>` placeholders in words, a row below); if
-//! one ever does, it is a row marked "after #100", not a hand page.
+//! The engine, the runner, `main.rs`, `boundary.rs` and
+//! `tool/project_tools.rs` build no HTML (`main.rs` holds two `<domain>`
+//! placeholders in words, a row below).
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -151,7 +150,7 @@ const ANGLE_LITERALS: &[(&str, usize, &str)] = &[
     (
         "crates/vibe/src/main.rs",
         2,
-        "`<domain>`, `<Group>` in the usage words (after #100: off-limits file, no HTML)",
+        "`<domain>`, `<Group>`: placeholders in the words of a start-up failure and of `vibe setup`, no HTML",
     ),
     (
         "crates/vibe/src/oidc/connection.rs",

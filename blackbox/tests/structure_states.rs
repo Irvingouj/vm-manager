@@ -503,25 +503,16 @@ fn pick<F: Fn(&Hits) -> &Vec<String>>(pick: F) -> BTreeMap<String, Vec<String>> 
 
 /// A file, how many, and why. Each row is one thing left, and is removed
 /// (the number lowered) with the thing it waits for.
-const RUNNER: &str = "called by a file after #100 (the work on a process per Application owns it): the bool crosses that boundary; convert with it";
-const STOP: &str = "a `watch` channel of `bool` for the stop signal, made by runner/mod.rs (after #100, the work on a process per Application owns it): the type crosses that boundary; replace it with a channel of an enum with it";
+/// The vendored runtime's signal that a body was asked for: its
+/// `StreamManager::watch_asked` takes a `watch::Sender<bool>` and
+/// `watch_host_fed_read` answers a `watch::Receiver<bool>` (vendor/ is not
+/// ours to edit).
+const ASKED: &str = "a `watch` channel of `bool`, the vendored runtime's signal that a body was asked for (`StreamManager::watch_asked`, `watch_host_fed_read`): the type is the vendor's";
 
 const PARAMS: &[(&str, usize, &str)] = &[
-    (
-        "crates/vibe/src/app_logs.rs",
-        1,
-        "`Collected::printed(.., loading)` is called by runner/mod.rs, which is after #100; converted to `Phase` on entry",
-    ),
-    ("crates/vibe/src/engine/host.rs", 2, RUNNER),
-    ("crates/vibe/src/engine/mod.rs", 1, STOP),
-    (
-        "crates/vibe/src/gateway/mod.rs",
-        5,
-        "the `Gateway` trait (`operate`, `fetch`: the declaration and `PlatformGateway`'s impl, four) is called by runner/host.rs with a `bool` (after #100), and `Activity::of` is the one conversion; both go when the runner passes an `Activity`",
-    ),
-    ("crates/vibe/src/ingress.rs", 2, STOP),
-    ("crates/vibe/src/runner/host.rs", 3, RUNNER),
-    ("crates/vibe/src/runner/mod.rs", 1, STOP),
+    ("crates/vibe/src/engine/host.rs", 1, ASKED),
+    ("crates/vibe/src/ingress.rs", 2, ASKED),
+    ("crates/vibe/src/runner/mod.rs", 1, ASKED),
 ];
 
 const OPTIONS: &[(&str, usize, &str)] = &[];
@@ -538,11 +529,6 @@ const STRUCTS: &[(&str, usize, &str)] = &[
         "`Live`: what is connected (OIDC) and what is served (the Dashboard), two independent facts of the start",
     ),
     (
-        "crates/vibe/src/outbound/mod.rs",
-        1,
-        "`Itself { bare, local }` is built as a struct literal by main.rs (after #100); callers inside the program read `Itself::list_of`",
-    ),
-    (
         "crates/vibe/src/own_db/known.rs",
         1,
         "`Facts`: the columns of one row the platform database answers (a role is the platform's, owns the database, can log in), each independent",
@@ -552,7 +538,6 @@ const STRUCTS: &[(&str, usize, &str)] = &[
         1,
         "`Probed`: the probe's answer, one independent boolean a warning each",
     ),
-    ("crates/vibe/src/runner/host.rs", 1, RUNNER),
     (
         "crates/vibe/src/structure/definition.rs",
         1,
@@ -562,11 +547,6 @@ const STRUCTS: &[(&str, usize, &str)] = &[
         "crates/vibe/src/tool/admin.rs",
         1,
         "`LoginsArgs { no_write, no_structure }`: clap flags that are the command line's contract, each removing a different login, so independent (not one choice)",
-    ),
-    (
-        "crates/vibe/src/tool/sharing.rs",
-        1,
-        "`ChangeArgs<const EVERYONE: bool>`: named as `ChangeArgs<true>` by main.rs, after #100; it is the clap surface only and `changed()` and `Entries` carry the state inside the tool",
     ),
     (
         "crates/vibe/src/tool/generate.rs",

@@ -72,7 +72,7 @@ pub use logs::LogsArgs;
 pub use new::NewArgs;
 pub use outbound::{OutboundAdminArgs, OutboundAdminCommand, OutboundArgs, OutboundChangeArgs};
 pub use pull::PullArgs;
-pub use sharing::{ChangeArgs, ContributorsArgs, ContributorsCommand, ShowArgs};
+pub use sharing::{ChangeArgs, ContributorsArgs, ContributorsCommand, SharedWith, ShowArgs};
 pub use versions::{GoBackArgs, VersionsArgs};
 
 use std::collections::BTreeMap;
@@ -229,8 +229,8 @@ pub enum Command {
     Dev(DevArgs),
     Local(LocalArgs),
     Show(ShowArgs),
-    Share(ChangeArgs<true>),
-    Unshare(ChangeArgs<true>),
+    Share(ChangeArgs<SharedWith>),
+    Unshare(ChangeArgs<SharedWith>),
     Contributors(ContributorsArgs),
 }
 

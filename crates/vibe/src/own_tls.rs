@@ -115,14 +115,6 @@ pub enum Problem {
     Tls(rustls::Error),
 }
 
-// TRANSITIONAL: `main.rs` still has a `String` for its error and uses `?` on
-// the functions that return `Problem`; this goes when `main.rs` is retyped.
-impl From<Problem> for String {
-    fn from(problem: Problem) -> Self {
-        problem.to_string()
-    }
-}
-
 /// What is wrong with a file read: the words that complete "which ...".
 #[derive(Debug, thiserror::Error)]
 enum FileProblem {
@@ -1045,7 +1037,7 @@ mod tests {
             )
         );
         assert_eq!(
-            String::from(problem),
+            problem.to_string(),
             "TLS cannot be set up (handshake not complete)"
         );
     }

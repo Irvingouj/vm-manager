@@ -54,10 +54,10 @@ pub struct ContributorsArgs {
 pub enum ContributorsCommand {
     /// Make people or Groups Contributors of the Application: they can
     /// open it, deploy it, and change both of its lists.
-    Add(ChangeArgs<false>),
+    Add(ChangeArgs<Contributors>),
     /// Take people or Groups off the Application's Contributors (one must
     /// be left).
-    Remove(ChangeArgs<false>),
+    Remove(ChangeArgs<Contributors>),
 }
 
 impl ContributorsArgs {
@@ -90,14 +90,34 @@ impl Given {
 }
 
 /// The arguments of the four that change a list: the Application and the
-/// entries, in the order given. `EVERYONE` is whether `--everyone` is
-/// taken (the sharing's, not the Contributors').
-pub struct ChangeArgs<const EVERYONE: bool> {
+/// entries, in the order given. `L` is the list they change, which says
+/// whether `--everyone` is taken (the sharing's, not the Contributors').
+pub struct ChangeArgs<L: List> {
     changed: Changed,
+    list: std::marker::PhantomData<L>,
+}
+
+/// A list the command line changes, as a type: what its entries can name.
+pub trait List {
+    const ENTRIES: Entries;
+}
+
+/// Whom the Application is shared with (`vibe share`, `vibe unshare`).
+pub struct SharedWith;
+
+impl List for SharedWith {
+    const ENTRIES: Entries = Entries::PeopleAndEveryone;
+}
+
+/// The Application's Contributors (`vibe contributors add|remove`).
+pub struct Contributors;
+
+impl List for Contributors {
+    const ENTRIES: Entries = Entries::People;
 }
 
 /// What a change needs of its arguments, whichever list it is for: the
-/// part of [`ChangeArgs`] that does not depend on the bool the command line
+/// part of [`ChangeArgs`] that does not depend on the list the command line
 /// is typed by.
 pub(super) struct Changed {
     application: String,
@@ -114,14 +134,10 @@ pub enum Entries {
     PeopleAndEveryone,
 }
 
-impl<const EVERYONE: bool> ChangeArgs<EVERYONE> {
-    /// What the entries can name, from the one bool the command line is
-    /// typed by (`ChangeArgs<true>` is named by main.rs, after #100).
-    const ENTRIES: Entries = if EVERYONE {
-        Entries::PeopleAndEveryone
-    } else {
-        Entries::People
-    };
+impl<L: List> ChangeArgs<L> {
+    /// What the entries can name, from the list the command line is typed
+    /// by.
+    const ENTRIES: Entries = L::ENTRIES;
 
     pub(super) fn json(&self) -> bool {
         self.changed.json
@@ -150,7 +166,7 @@ fn entry_text(text: &str) -> Result<String, Rejected> {
 
 const ENTRY_ARGS: [&str; 4] = ["user", "email", "group", "everyone"];
 
-impl<const EVERYONE: bool> clap::Args for ChangeArgs<EVERYONE> {
+impl<L: List> clap::Args for ChangeArgs<L> {
     fn augment_args(cmd: clap::Command) -> clap::Command {
         let named = |id: &'static str, value: &'static str, help: &'static str| {
             Arg::new(id)
@@ -208,7 +224,7 @@ impl<const EVERYONE: bool> clap::Args for ChangeArgs<EVERYONE> {
     }
 }
 
-impl<const EVERYONE: bool> FromArgMatches for ChangeArgs<EVERYONE> {
+impl<L: List> FromArgMatches for ChangeArgs<L> {
     fn from_arg_matches(matches: &ArgMatches) -> Result<Self, clap::Error> {
         let application = matches
             .get_one::<String>("application")
@@ -241,6 +257,7 @@ impl<const EVERYONE: bool> FromArgMatches for ChangeArgs<EVERYONE> {
                 entries: placed.into_iter().map(|(_, given)| given).collect(),
                 json: matches.get_flag("json"),
             },
+            list: std::marker::PhantomData,
         })
     }
 

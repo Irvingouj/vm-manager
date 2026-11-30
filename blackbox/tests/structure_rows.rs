@@ -32,9 +32,7 @@
 //! number must be exact: one that is removed makes this test fail until the
 //! number is lowered, so the list only shrinks.
 //!
-//! Not read: the engine, the runner, `main.rs`, `boundary.rs` and
-//! `tool/project_tools.rs`, which ADR 0024 is rewriting, vendored code, and
-//! test modules. Files only: nothing is built.
+//! Not read: vendored code and test modules. Files only: nothing is built.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -50,14 +48,10 @@ use std::fs;
 mod support;
 use support::{code_of, root, rust_files};
 
-/// Not read until ADR 0024's rewrite is done.
-const NOT_READ: [&str; 5] = [
-    "crates/vibe/src/engine/",
-    "crates/vibe/src/runner/",
-    "crates/vibe/src/main.rs",
-    "crates/vibe/src/boundary.rs",
-    "crates/vibe/src/tool/project_tools.rs",
-];
+/// Files not read: none. The engine, the runner, `main.rs`, `boundary.rs`
+/// and `tool/project_tools.rs` were skipped until ADR 0024's rewrite; they
+/// are read like the rest since 2026-11-30.
+const NOT_READ: [&str; 0] = [];
 
 /// The functions that read two columns or more outside an `impl FromRow`,
 /// by file, function and number of reads (the number is exact). The list

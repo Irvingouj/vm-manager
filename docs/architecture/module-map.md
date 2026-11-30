@@ -38,9 +38,9 @@ The package `vibe` (`crates/vibe`) is one crate: the platform program (`vibe ser
 - `version_number`: a Version's number (positive, never 0) and `GoBack`, the two numbers of a going back, named (ADR 0036).
 - `task`: a spawned task and the value that owns it.
 - `statement`: a statement without its values, for the Operation log.
-- `boundary`: the messages shared by the program and an Application's engine.
 - `origin`: the addresses a browser reaches, the names under the domain that are the platform's own, and the rule that refuses a request from another origin.
 - `application_name`: an Application's name, its subdomain, and the one rule of it (`ApplicationName`, `is_dns_label`); `registry` re-exports it.
+- `boundary`: the messages shared by the program and an Application's engine, and the words both read (`HostCall`, `PlatformCall`, `FetchCall`, `PrintLevel`, `Activity`; the gateway re-exports `HostCall` and `Activity`).
 - `cookies`: the platform's cookies, kept from Application code.
 - `theme`: the one theme of every page of the platform's own, and the markup they share (the shell, the marks, the notice), written in `maud::html!` (ADR 0035).
 - `page_input`: what a page of the platform's own takes in: a query and a form's body, read strictly as a serde type (`PageQuery`, `PageForm`, over `query` and `body`), and the name in a path.

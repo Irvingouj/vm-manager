@@ -13,9 +13,7 @@
 //! number must be exact: one that is removed makes this test fail until the
 //! number is lowered, so the list only shrinks.
 //!
-//! Not read: the engine, the runner, `main.rs`, `boundary.rs` and
-//! `tool/project_tools.rs`, which ADR 0024 is rewriting (they join when it
-//! is done), vendored code, and test modules. Files only: nothing is built.
+//! Not read: vendored code and test modules. Files only: nothing is built.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -34,20 +32,26 @@ use support::{code_of, root, rust_files};
 #[path = "support/manifest.rs"]
 mod manifest_reader;
 
-/// Not read until ADR 0024's rewrite is done.
-const NOT_READ: [&str; 5] = [
-    "crates/vibe/src/engine/",
-    "crates/vibe/src/runner/",
-    "crates/vibe/src/main.rs",
-    "crates/vibe/src/boundary.rs",
-    "crates/vibe/src/tool/project_tools.rs",
-];
+/// Files not read: none. The engine, the runner, `main.rs`, `boundary.rs`
+/// and `tool/project_tools.rs` were skipped until ADR 0024's rewrite; they
+/// are read like the rest since 2026-11-30.
+const NOT_READ: [&str; 0] = [];
 
-/// A `Result` whose error is not a type of its own, by file. Each is the
-/// item of the channel a response's body is streamed through: the `String`
-/// is the message Application code reads from a failed body, and the
-/// runner's side of the same channel (not read, above) has the same type.
-/// They go when the runner is retyped.
+/// A `Result` whose error is not a type of its own, by file. `ingress.rs`'s
+/// and `sent.rs`'s are the item of the channel a body is streamed through,
+/// whose type the vendored runtime fixes (`RequestBody::Stream` and
+/// `ResponseBody::Stream` take a `Receiver<Result<Bytes, String>>`): the
+/// `String` is the message Application code reads from a failed body.
+/// `engine/host.rs`'s is the vendored `OperationsHandler::handle_fetch`'s
+/// signature (`OpFuture<Result<HttpResponse, String>>`), which the engine
+/// implements to refuse (a fetch of the program is a binding call).
+/// `engine/mod.rs`'s two are the vendored runtime's too: the
+/// `call_args::Reservation` trait's `reserve` answers
+/// `Result<Option<u64>, &'static str>` (the word of the bound refused), and
+/// the request body's channel is that same `Sender<Result<Bytes, String>>`.
+/// `runner/host.rs`'s is that channel's other end: `TakenStream::chunks`, the
+/// `Receiver<Result<Bytes, String>>` a connection's body is read from and
+/// handed to the vendored `RequestBody::Stream`.
 ///
 /// The `FromSql` impls of an enum that reads itself from a column (AGENTS.md,
 /// rule 16; ADR 0032): the trait fixes `Box<dyn Error + Sync + Send>` as the
@@ -64,9 +68,12 @@ const NOT_READ: [&str; 5] = [
 /// nullable `timestamptz` where an infinite value reads as none) and `Day`'s
 /// `from_sql` (a `date`), 6; what the box holds is a `TimestampError` or the
 /// protocol's own error.
-const RESULTS_ALLOWED: [(&str, usize); 4] = [
+const RESULTS_ALLOWED: [(&str, usize); 7] = [
     ("crates/vibe/src/calendar.rs", 6),
+    ("crates/vibe/src/engine/host.rs", 1),
+    ("crates/vibe/src/engine/mod.rs", 2),
     ("crates/vibe/src/ingress.rs", 2),
+    ("crates/vibe/src/runner/host.rs", 1),
     ("crates/vibe/src/sent.rs", 2),
     ("crates/vibe/src/words.rs", 5),
 ];
@@ -75,16 +82,9 @@ const RESULTS_ALLOWED: [(&str, usize); 4] = [
 /// input's `FormError`, which the pages' serde readers need.
 const SERDE_ERROR_IMPLS: [&str; 1] = ["crates/vibe/src/page_input.rs"];
 
-/// `impl From<..> for String` beside an error type, for `main.rs`'s
-/// `Result<(), String>`. Each is marked `TRANSITIONAL` in its doc comment
-/// and goes when `main.rs` is retyped.
-const FLATTENED_ALLOWED: [&str; 5] = [
-    "crates/vibe/src/credentials/key.rs",
-    "crates/vibe/src/own_tls.rs",
-    "crates/vibe/src/platform_db/mod.rs",
-    "crates/vibe/src/storage/directory.rs",
-    "crates/vibe/src/trust.rs",
-];
+/// `impl From<..> for String` beside an error type: none since `main.rs`
+/// says its start-up failures as a type (`StartFailed`, 2026-11-30).
+const FLATTENED_ALLOWED: [&str; 0] = [];
 
 /// The program's source that is read: its path from the repository's root
 /// and its text without comments and without its test module.
@@ -286,9 +286,8 @@ fn no_error_is_implemented_or_flattened_by_hand() {
     );
     assert_eq!(
         flattened, FLATTENED_ALLOWED,
-        "`impl From<..> for String` turns an error into a text nobody can match. The ones \
-         allowed serve `main.rs` until it is retyped and are named in FLATTENED_ALLOWED: \
-         a new one is refused, and one that is removed is taken off the list."
+        "`impl From<..> for String` turns an error into a text nobody can match: keep the \
+         error a type up to where it is said (FLATTENED_ALLOWED is empty and stays so)."
     );
     for file in FLATTENED_ALLOWED {
         let text = fs::read_to_string(root().join(file)).unwrap();

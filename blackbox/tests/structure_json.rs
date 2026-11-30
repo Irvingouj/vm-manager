@@ -26,10 +26,8 @@
 //! with fewer fails too until the number is lowered, so the tables only
 //! shrink. Each batch of ADR 0029 lowers the numbers of the files it cleans.
 //!
-//! Not read: the engine, the runner, `main.rs`, `boundary.rs` and
-//! `tool/project_tools.rs`, which ADR 0024 is rewriting (the same five as
-//! `structure_errors.rs`), vendored code, comments and test modules. Files
-//! only: nothing is built.
+//! Not read: vendored code, comments and test modules. Files only: nothing
+//! is built.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -45,14 +43,10 @@ use std::fs;
 mod support;
 use support::{code_of, root, rust_files};
 
-/// Not read until ADR 0024's rewrite is done.
-const NOT_READ: [&str; 5] = [
-    "crates/vibe/src/engine/",
-    "crates/vibe/src/runner/",
-    "crates/vibe/src/main.rs",
-    "crates/vibe/src/boundary.rs",
-    "crates/vibe/src/tool/project_tools.rs",
-];
+/// Files not read: none. The engine, the runner, `main.rs`, `boundary.rs`
+/// and `tool/project_tools.rs` were skipped until ADR 0024's rewrite; they
+/// are read like the rest since 2026-11-30.
+const NOT_READ: [&str; 0] = [];
 
 /// The one file that may hold a `Value`: the type `Open`.
 const OPEN: &str = "crates/vibe/src/open.rs";
@@ -67,7 +61,12 @@ const OPEN: &str = "crates/vibe/src/open.rs";
 /// - `tool/browser.rs`: the body of `POST /v1/tool-sign-ins`, which carries
 ///   the PKCE verifier and the grant, both `Secret`s that have no `Serialize`
 ///   by design; written where the poll sends it.
-const JSON_MACRO: [(&str, usize); 2] = [
+/// - `main.rs`: `vibe setup --json`'s one line, which carries the setup
+///   credential, a `Secret` with no `Serialize` by design: a type would hold
+///   it in a text field or write it with a `serialize_with`, a new way out
+///   for a secret (structure_classes counts both); printed once.
+const JSON_MACRO: [(&str, usize); 3] = [
+    ("crates/vibe/src/main.rs", 1),
     ("crates/vibe/src/oidc/tool.rs", 1),
     ("crates/vibe/src/tool/browser.rs", 2),
 ];
@@ -92,12 +91,17 @@ const JSON_MACRO: [(&str, usize); 2] = [
 /// `outbound/request.rs` (the one `serde_json::Value` of a `fetch`'s
 /// arguments, which the engine's boundary hands over: `read`'s parameter,
 /// read as the types of that file).
+/// `engine/host.rs` (the vendored runtime's `OperationsHandler`, whose
+/// `handle_binding_invoke` takes the arguments as a `serde_json::Value` and
+/// answers `InvokeResult::Value`: the one place the engine's `Open` meets
+/// the vendored signature; vendor/ is not ours to edit).
 /// (`tool/data_loss.rs` and `tool/test_users.rs` do not appear: the first's
 /// visitor trait names only serde's own `Value`, which the count leaves out;
 /// the second holds its tree as its own `Json` type.)
-const VALUE_AND_MAP: [(&str, usize); 11] = [
+const VALUE_AND_MAP: [(&str, usize); 12] = [
     ("crates/vibe/src/api/error.rs", 1),
     ("crates/vibe/src/check.rs", 11),
+    ("crates/vibe/src/engine/host.rs", 3),
     ("crates/vibe/src/executor/mod.rs", 7),
     ("crates/vibe/src/executor/wire.rs", 10),
     // 10, not 8: the rule for serde's `Self::Value` took the two `Self::Values`
@@ -197,9 +201,21 @@ const HAND_SERDE: [(&str, usize); 8] = [
     ("crates/vibe/src/tool/test_users.rs", 3),
 ];
 
-/// `into_value(` by file: the gateway's `HistoryAnswer` still holds a `Value`
-/// (the one site, `own_db/history.rs`, goes when the gateway holds `Open`).
-const INTO_VALUE: [(&str, usize); 1] = [("crates/vibe/src/own_db/history.rs", 1)];
+/// `into_value(` by file:
+///
+/// - `own_db/history.rs`: the gateway's `HistoryAnswer` still holds a
+///   `Value` (it goes when the gateway holds `Open`);
+/// - `engine/host.rs` 1: the engine's answer handed to the vendored runtime,
+///   whose `InvokeResult::Value` holds a `serde_json::Value`;
+/// - `runner/host.rs` 2: the call's arguments handed to the gateway, whose
+///   `operate` and `fetch` take them as the `Value` they read with their own
+///   bounded readers (`gateway::Args`, `outbound::request::read`); they go
+///   when the gateway takes an `Open`.
+const INTO_VALUE: [(&str, usize); 3] = [
+    ("crates/vibe/src/engine/host.rs", 1),
+    ("crates/vibe/src/own_db/history.rs", 1),
+    ("crates/vibe/src/runner/host.rs", 2),
+];
 
 /// The program's source that is read: its path from the repository's root
 /// and its text without comments and without its test module.

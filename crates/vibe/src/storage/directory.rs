@@ -2320,14 +2320,6 @@ pub enum RootProblem {
     Dots,
 }
 
-// TRANSITIONAL: `main.rs` still has a `String` for its error and uses `?` on
-// `Root::new`; this goes when `main.rs` is retyped.
-impl std::convert::From<RootProblem> for String {
-    fn from(problem: RootProblem) -> Self {
-        problem.to_string()
-    }
-}
-
 impl Root {
     /// The storage root `text`: an absolute path, else a message for the
     /// start-up failure naming `--storage-root`.
@@ -2864,7 +2856,7 @@ mod root_tests {
         );
         assert!(Root::new("/var/lib/vibe/storage").is_ok());
         assert_eq!(
-            String::from(RootProblem::NotAbsolute),
+            RootProblem::NotAbsolute.to_string(),
             "the storage root must be an absolute path"
         );
     }

@@ -36,12 +36,11 @@ pub struct Itself {
     /// The installation's domain: it and the names beneath it are the
     /// platform's own.
     pub domain: Arc<str>,
-    /// Whether the domain itself is the platform's own (not in the local
-    /// run, where only the names beneath `localhost` are).
-    pub bare: bool,
-    /// The local run: its list is `outbound` of `vibe.dev.json`, which the
-    /// refusal's `fix` says.
-    pub local: bool,
+    /// Whose list this is: an installation's, whose domain itself is the
+    /// platform's own too, or the local run's, whose list is `outbound` of
+    /// `vibe.dev.json` (which the refusal's `fix` says) and where only the
+    /// names beneath `localhost` are the platform's.
+    pub list: ListOf,
 }
 
 /// Whose list of hosts a call may go to, and who changes it.
@@ -56,11 +55,13 @@ pub enum ListOf {
 impl Itself {
     /// Whose list this is.
     pub fn list_of(&self) -> ListOf {
-        if self.local {
-            ListOf::LocalRun
-        } else {
-            ListOf::Installation
-        }
+        self.list
+    }
+
+    /// Whether the domain itself is the platform's own (not in the local
+    /// run, where only the names beneath `localhost` are).
+    pub fn domain_is_its_own(&self) -> bool {
+        self.list == ListOf::Installation
     }
 }
 

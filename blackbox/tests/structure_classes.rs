@@ -1090,10 +1090,7 @@ fn the_sign_in_state_is_laid_out_in_one_type_each() {
 /// Randomness named outside `random`, through any path, alias or glob:
 /// `getrandom`, `rand`, `OsRng`, `SystemRandom`, `Uuid::new_v4` and its
 /// kin, a literal `/dev/urandom`.
-const RANDOMNESS_OUTSIDE: [(&str, usize); 1] = [
-    // The project tools: `tool/project_tools.rs`, not edited yet.
-    ("crates/vibe/src/tool/project_tools.rs", 1),
-];
+const RANDOMNESS_OUTSIDE: [(&str, usize); 0] = [];
 
 #[test]
 fn randomness_comes_from_the_random_module() {
@@ -1213,9 +1210,8 @@ fn the_reader_of_octal_modes_reads_what_it_should() {
 }
 
 /// Where a mode is still an octal literal and where a file is still written
-/// by hand beside `disk`: the project tools (`tool/project_tools.rs`, not
-/// edited yet).
-const OCTAL_MODES_ALLOWED: [(&str, usize); 1] = [("crates/vibe/src/tool/project_tools.rs", 1)];
+/// by hand beside `disk`: nowhere.
+const OCTAL_MODES_ALLOWED: [(&str, usize); 0] = [];
 
 #[test]
 fn a_mode_is_a_name_from_disk_and_not_an_octal_literal() {
@@ -1258,10 +1254,7 @@ fn a_file_lands_through_write_atomic_and_not_a_rename_written_again() {
 
 /// Where a mode is set by hand whatever its argument: `set_permissions`,
 /// `from_mode`, `.mode(..)`, `.set_mode(..)`. A mode is a named one of `disk`.
-const MODE_CALLS_ALLOWED: [(&str, usize); 1] = [
-    // `tool/project_tools.rs`: not edited yet.
-    ("crates/vibe/src/tool/project_tools.rs", 1),
-];
+const MODE_CALLS_ALLOWED: [(&str, usize); 0] = [];
 
 #[test]
 fn a_mode_is_set_by_disk_and_by_nothing_else() {
@@ -1275,17 +1268,11 @@ fn a_mode_is_set_by_disk_and_by_nothing_else() {
 }
 
 /// Where a lock of `std::sync` is still named (a path, a glob, an alias, a
-/// renamed import) or a poisoned one recovered by hand: the engine and the
-/// runner, which #100 replaces (the gateway and the log layer are
-/// `parking_lot`'s now; no lock of theirs is shared with the engine or the
-/// runner). `clippy.toml` cannot ban the types until this table is empty.
-const STD_LOCKS_ALLOWED: [(&str, usize); 4] = [
-    // engine/, runner/: files #100 owns.
-    ("crates/vibe/src/engine/host.rs", 11),
-    ("crates/vibe/src/engine/mod.rs", 39),
-    ("crates/vibe/src/runner/host.rs", 13),
-    ("crates/vibe/src/runner/mod.rs", 4),
-];
+/// renamed import) or a poisoned one recovered by hand: nowhere in the
+/// program since 2026-11-30 (the engine and the runner were the last).
+/// `clippy.toml` says why the types are not banned there too (the black-box
+/// harness, which this test does not read, holds std locks).
+const STD_LOCKS_ALLOWED: [(&str, usize); 0] = [];
 
 #[test]
 fn a_lock_is_parking_lot_s_and_a_poisoned_one_is_not_recovered_by_hand() {
@@ -1304,9 +1291,7 @@ fn a_lock_is_parking_lot_s_and_a_poisoned_one_is_not_recovered_by_hand() {
 /// is `crate::wait::until` or `forever`, and what happens inside it wakes the
 /// waiter (`Notify`, `watch`, a joined task). The rest are pauses that are
 /// right by hand, each with its reason; the list only shrinks.
-const SLEEP_LOOPS_ALLOWED: [(&str, usize); 5] = [
-    // #100's: the engine's thread waits 5 ms for a hold to be let go (`engine/mod.rs`).
-    ("crates/vibe/src/engine/mod.rs", 1),
+const SLEEP_LOOPS_ALLOWED: [(&str, usize); 4] = [
     // `RETRY_AFTER` before a new pass of the relay when it was asked again while it ran: a fixed pause bounded by the loop's owner, nothing to grow.
     ("crates/vibe/src/own_db/relay.rs", 1),
     // `RELOAD_PAUSE` until a reload of the list succeeds, the loop held by a `Weak`: a fixed pause, no deadline.
@@ -1391,13 +1376,12 @@ fn the_check_for_sleeps_in_loops_reads_what_it_should() {
 /// a deadline is not a mark (a deadline is an instant that is waited for, and
 /// is held by the caller), a cache keeps a value with its age, and a map of
 /// marks has one for each kind; none is one "at most once in this time".
-const THROTTLES_ALLOWED: [(&str, usize); 17] = [
+const THROTTLES_ALLOWED: [(&str, usize); 16] = [
     // A deadline.
     ("crates/vibe/src/credentials.rs", 2),
-    // A deadline (engine/, not edited here).
+    // A deadline: the request's own end, past which a printed line the full
+    // queue cannot take is dropped (a synchronous callback, no timer).
     ("crates/vibe/src/engine/host.rs", 1),
-    // A deadline (engine/).
-    ("crates/vibe/src/engine/mod.rs", 1),
     // What was kept and for how long (a cache with its age).
     ("crates/vibe/src/oidc/provider.rs", 2),
     // A deadline: the call's own 30 seconds.

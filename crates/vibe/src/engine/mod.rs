@@ -10,8 +10,8 @@ mod host;
 
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -22,16 +22,18 @@ use openworkers_core::{
 };
 use openworkers_runtime_v8::Worker;
 use openworkers_runtime_v8::runtime::stream_manager::{DEFAULT_HIGH_WATER_MARK, StreamManager};
+use parking_lot::Mutex;
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
 use crate::boundary::send_engine_event;
 use crate::boundary::{
     self, BodyMessage, Engine as EngineInterface, EngineAnswer, EngineAnswerBody, EngineEnd,
-    EngineEventReceiver, EngineEventSender, EngineFuture, EngineMessage, EngineRequest,
-    RequestBody, SubmitError, SubmitFailure, VersionCode, VersionKey,
+    EngineEventReceiver, EngineEventSender, EngineFuture, EngineMessage, EngineRequest, HeaderText,
+    LoadFailed, RequestBody, SubmitError, SubmitFailure, VersionCode, VersionKey,
 };
-use host::{EVENT_SEND_TIMEOUT, EngineHostOps};
+use crate::log;
+use host::{EngineHostOps, event_deadline};
 
 /// Fixed queues and per-request runtime limits for one engine pool.
 #[derive(Clone)]
@@ -41,6 +43,25 @@ pub struct PoolLimits {
     pub queue_per_thread: usize,
 }
 
+log::record_type! {
+    /// The engine could not run an Application's code: its thread's runtime
+    /// did not start (`error`), or a Version of the Application could not be
+    /// installed or run (`application`). The members not known are left out.
+    EngineFailed<'a> = "engine-failed", Error {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        application: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    }
+}
+
+/// Whether a request was told to stop: what its serving task watches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Run {
+    Going,
+    Stopped,
+}
+
 struct Job {
     request: EngineRequest,
     program: Arc<dyn boundary::Program>,
@@ -48,7 +69,7 @@ struct Job {
     control: Arc<RequestControl>,
     completion: Option<RequestCompletion>,
     call_bounds: Arc<RequestCallBounds>,
-    stopped: watch::Receiver<bool>,
+    stopped: watch::Receiver<Run>,
     version: VersionLease,
 }
 
@@ -76,7 +97,8 @@ impl RequestCallBounds {
     }
 
     /// Checks whether a size would fit without reserving it. The native asks
-    /// with the text length before it copies or scans that text.
+    /// with the text length before it copies or scans that text. The word is
+    /// the vendored native's (`call_args::Precheck`).
     fn check(&self, binding: &str, size: u64) -> Option<&'static str> {
         if matches!(
             binding,
@@ -84,12 +106,15 @@ impl RequestCallBounds {
         ) {
             return None;
         }
-        let held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        let held = self.held.lock();
         Self::refusal(&held, size)
     }
 
     /// Reserves the exact size after the text is scanned and before it is
     /// parsed into the program-side value. Glue calls use their own bounds.
+    /// The shape of the answer is the vendored native's
+    /// (`call_args::Reservation`): a reservation's token, none for a call
+    /// that is not bounded here, or the word of the bound that refuses it.
     fn reserve(&self, binding: &str, size: u64) -> Result<Option<u64>, &'static str> {
         if matches!(
             binding,
@@ -97,7 +122,7 @@ impl RequestCallBounds {
         ) {
             return Ok(None);
         }
-        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut held = self.held.lock();
         if let Some(word) = Self::refusal(&held, size) {
             return Err(word);
         }
@@ -127,7 +152,7 @@ impl RequestCallBounds {
     /// Associates the native's unique reservation token with its host call.
     /// Calls without a token have no reservation and therefore no hold.
     fn take_hold(self: &Arc<Self>, size: u64, token: u64) -> Option<RequestCallHold> {
-        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut held = self.held.lock();
         if held.reservations.get(&token) != Some(&size) {
             return None;
         }
@@ -139,7 +164,7 @@ impl RequestCallBounds {
     }
 
     fn cancel_reservation(&self, token: u64) {
-        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut held = self.held.lock();
         if let Some(size) = held.reservations.remove(&token) {
             held.bytes = held.bytes.saturating_sub(size);
             held.calls = held.calls.saturating_sub(1);
@@ -147,7 +172,7 @@ impl RequestCallBounds {
     }
 
     fn release(&self, size: u64) {
-        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut held = self.held.lock();
         held.bytes = held.bytes.saturating_sub(size);
         held.calls = held.calls.saturating_sub(1);
     }
@@ -179,6 +204,20 @@ struct VersionTable {
     changed: watch::Sender<u64>,
 }
 
+/// Whether a Version's code is in the table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Held {
+    Yes,
+    No,
+}
+
+/// Whether the table has room for one more Version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Room {
+    Made,
+    Full,
+}
+
 impl VersionTable {
     fn new() -> Self {
         let (changed, _) = watch::channel(0);
@@ -189,20 +228,20 @@ impl VersionTable {
         }
     }
 
-    fn touch(&mut self, key: &VersionKey) -> bool {
+    fn touch(&mut self, key: &VersionKey) -> Held {
         self.clock = self.clock.saturating_add(1);
         let used = self.clock;
         if let Some(entry) = self.entries.get_mut(key) {
             entry.last_used = used;
-            true
+            Held::Yes
         } else {
-            false
+            Held::No
         }
     }
 
-    fn make_room(&mut self) -> bool {
+    fn make_room(&mut self) -> Room {
         if self.entries.len() < MOST_VERSIONS {
-            return true;
+            return Room::Made;
         }
         let victim = self
             .entries
@@ -210,7 +249,11 @@ impl VersionTable {
             .filter(|(_, entry)| entry.in_flight == 0)
             .min_by_key(|(_, entry)| entry.last_used)
             .map(|(key, _)| key.clone());
-        victim.is_some_and(|key| self.entries.remove(&key).is_some())
+        if victim.is_some_and(|key| self.entries.remove(&key).is_some()) {
+            Room::Made
+        } else {
+            Room::Full
+        }
     }
 }
 
@@ -222,7 +265,7 @@ struct VersionLease {
 
 impl Drop for VersionLease {
     fn drop(&mut self) {
-        let mut table = self.table.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut table = self.table.lock();
         if let Some(entry) = table.entries.get_mut(&self.key) {
             entry.in_flight = entry.in_flight.saturating_sub(1);
         }
@@ -233,7 +276,7 @@ impl Drop for VersionLease {
 }
 
 fn reserve_version(table: &Arc<Mutex<VersionTable>>, key: &VersionKey) -> Option<VersionLease> {
-    let mut versions = table.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut versions = table.lock();
     versions.clock = versions.clock.saturating_add(1);
     let last_used = versions.clock;
     let entry = versions.entries.get_mut(key)?;
@@ -253,12 +296,12 @@ const STOPPED_GIVEN: u8 = 3;
 
 struct RequestControl {
     state: AtomicU8,
-    stopped: watch::Sender<bool>,
+    stopped: watch::Sender<Run>,
     ended: Mutex<Option<mpsc::OwnedPermit<EngineMessage>>>,
 }
 
 impl RequestControl {
-    fn new(stopped: watch::Sender<bool>, ended: mpsc::OwnedPermit<EngineMessage>) -> Self {
+    fn new(stopped: watch::Sender<Run>, ended: mpsc::OwnedPermit<EngineMessage>) -> Self {
         Self {
             state: AtomicU8::new(QUEUED),
             stopped,
@@ -289,39 +332,34 @@ impl RequestControl {
                 break state;
             }
         };
-        self.stopped.send_replace(true);
+        self.stopped.send_replace(Run::Stopped);
         if previous == QUEUED {
             self.end(EngineEnd::Stopped { given: false });
         }
     }
 
     fn end(&self, outcome: EngineEnd) {
-        let ended = self
-            .ended
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
+        let ended = self.ended.lock().take();
         if let Some(permit) = ended {
             let _sender = permit.send(EngineMessage::Ended(outcome));
         }
     }
 }
 
+/// The requests the engine holds, by id.
+type Requests = Arc<Mutex<HashMap<String, Arc<RequestControl>>>>;
+
 /// Completes and removes a request even when its queued job or serving task
 /// is dropped during engine shutdown or unwinding.
 struct RequestCompletion {
     request_id: String,
-    requests: Arc<Mutex<HashMap<String, Arc<RequestControl>>>>,
+    requests: Requests,
     control: Arc<RequestControl>,
     finished: bool,
 }
 
 impl RequestCompletion {
-    fn new(
-        request_id: String,
-        requests: Arc<Mutex<HashMap<String, Arc<RequestControl>>>>,
-        control: Arc<RequestControl>,
-    ) -> Self {
+    fn new(request_id: String, requests: Requests, control: Arc<RequestControl>) -> Self {
         Self {
             request_id,
             requests,
@@ -336,7 +374,7 @@ impl RequestCompletion {
         }
         self.finished = true;
         self.control.end(outcome);
-        let mut requests = self.requests.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut requests = self.requests.lock();
         if requests
             .get(&self.request_id)
             .is_some_and(|control| Arc::ptr_eq(control, &self.control))
@@ -352,12 +390,20 @@ impl Drop for RequestCompletion {
     }
 }
 
+/// One engine thread: its handle, and the receiver that is closed when the
+/// thread's work has ended (its sender is dropped as the thread's function
+/// returns or unwinds), which `stop` waits on.
+struct EngineThread {
+    handle: JoinHandle<()>,
+    done: oneshot::Receiver<()>,
+}
+
 /// The worker threads and their bounded queues.
 pub struct LocalEngine {
     lanes: Mutex<Option<Vec<mpsc::Sender<Job>>>>,
     next: AtomicUsize,
-    threads: Mutex<Vec<JoinHandle<()>>>,
-    requests: Arc<Mutex<HashMap<String, Arc<RequestControl>>>>,
+    threads: Mutex<Vec<EngineThread>>,
+    requests: Requests,
     versions: Arc<Mutex<VersionTable>>,
     version_loader: Arc<Semaphore>,
     limits: PoolLimits,
@@ -382,63 +428,61 @@ impl LocalEngine {
             let thread_engine = Arc::new(ThreadEngine {
                 limits: engine.limits.clone(),
             });
-            let thread = std::thread::Builder::new()
+            let (finished, done) = oneshot::channel::<()>();
+            let handle = std::thread::Builder::new()
                 .name(format!("vibe-engine-{index}"))
-                .spawn(move || thread_engine.run(receiver))?;
+                .spawn(move || {
+                    // Dropped when this function returns or unwinds: `done`
+                    // is then closed, and `stop` sees the thread's end.
+                    let _finished = finished;
+                    thread_engine.run(receiver);
+                })?;
             lanes.push(sender);
-            threads.push(thread);
+            threads.push(EngineThread { handle, done });
         }
-        *engine.lanes.lock().unwrap_or_else(PoisonError::into_inner) = Some(lanes);
-        *engine
-            .threads
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = threads;
+        *engine.lanes.lock() = Some(lanes);
+        *engine.threads.lock() = threads;
         Ok(engine)
     }
 }
 
 impl EngineInterface for LocalEngine {
-    fn load_version<'a>(&'a self, code: VersionCode) -> EngineFuture<'a, Result<(), String>> {
+    fn load_version<'a>(&'a self, code: VersionCode) -> EngineFuture<'a, Result<(), LoadFailed>> {
         Box::pin(async move {
             let deadline = tokio::time::Instant::now()
                 .checked_add(VERSION_LOAD_WAIT)
                 .unwrap_or_else(tokio::time::Instant::now);
             let _loader = tokio::time::timeout_at(deadline, self.version_loader.acquire())
                 .await
-                .map_err(|_| "the engine's Version table stayed full".to_owned())?
-                .map_err(|_| "the engine stopped while loading a Version".to_owned())?;
-            let mut changed = self
-                .versions
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .changed
-                .subscribe();
+                .map_err(|_| LoadFailed::TableFull)?
+                .map_err(|_| LoadFailed::Stopped)?;
+            let mut changed = self.versions.lock().changed.subscribe();
             loop {
-                let has_room = {
-                    let mut versions = self.versions.lock().unwrap_or_else(PoisonError::into_inner);
-                    if versions.touch(&code.key) {
+                let room = {
+                    let mut versions = self.versions.lock();
+                    if versions.touch(&code.key) == Held::Yes {
                         return Ok(());
                     }
                     versions.make_room()
                 };
-                if has_room {
+                if room == Room::Made {
                     break;
                 }
                 tokio::time::timeout_at(deadline, changed.changed())
                     .await
-                    .map_err(|_| "the engine's Version table stayed full".to_owned())?
-                    .map_err(|_| "the engine stopped while loading a Version".to_owned())?;
+                    .map_err(|_| LoadFailed::TableFull)?
+                    .map_err(|_| LoadFailed::Stopped)?;
             }
 
             // Build the script outside the Version-table lock. The load
             // semaphore makes room for only one pending Version at a time.
             let script: Arc<str> = Arc::from(glue::script(&code.code));
-            let mut versions = self.versions.lock().unwrap_or_else(PoisonError::into_inner);
-            if versions.touch(&code.key) {
+            let mut versions = self.versions.lock();
+            if versions.touch(&code.key) == Held::Yes {
                 return Ok(());
             }
-            if !versions.make_room() {
-                return Err("the engine's Version table stayed full".to_owned());
+            if versions.make_room() == Room::Full {
+                return Err(LoadFailed::TableFull);
             }
             versions.clock = versions.clock.saturating_add(1);
             let last_used = versions.clock;
@@ -476,12 +520,11 @@ impl EngineInterface for LocalEngine {
                     });
                 }
             };
-            let (stopped, stopped_rx) = watch::channel(false);
+            let (stopped, stopped_rx) = watch::channel(Run::Going);
             let control = Arc::new(RequestControl::new(stopped, ended));
             let request_id = request.head.request.clone();
             self.requests
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner)
                 .insert(request_id.clone(), Arc::clone(&control));
             let mut job = Job {
                 request,
@@ -498,12 +541,9 @@ impl EngineInterface for LocalEngine {
                 version,
             };
 
-            let lanes = self.lanes.lock().unwrap_or_else(PoisonError::into_inner);
+            let lanes = self.lanes.lock();
             let Some(lanes) = lanes.as_ref() else {
-                self.requests
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .remove(&request_id);
+                self.requests.lock().remove(&request_id);
                 return Err(SubmitFailure {
                     reason: SubmitError::Stopped,
                     request: job.request,
@@ -521,10 +561,7 @@ impl EngineInterface for LocalEngine {
                     | Err(mpsc::error::TrySendError::Closed(back)) => job = back,
                 }
             }
-            self.requests
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(&request_id);
+            self.requests.lock().remove(&request_id);
             Err(SubmitFailure {
                 reason: SubmitError::Busy,
                 request: job.request,
@@ -533,12 +570,7 @@ impl EngineInterface for LocalEngine {
     }
 
     fn end(&self, request: String) {
-        let control = self
-            .requests
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&request)
-            .cloned();
+        let control = self.requests.lock().get(&request).cloned();
         if let Some(control) = control {
             control.stop();
         }
@@ -546,27 +578,25 @@ impl EngineInterface for LocalEngine {
 
     fn stop(&self, limit: Duration) -> EngineFuture<'_, bool> {
         Box::pin(async move {
-            self.lanes
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take();
+            // Closing the lanes ends each thread once its running requests
+            // have ended.
+            self.lanes.lock().take();
             let now = tokio::time::Instant::now();
             let deadline = now.checked_add(limit).unwrap_or(now);
-            loop {
-                let finished = self
-                    .threads
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .iter()
-                    .all(JoinHandle::is_finished);
-                if finished {
-                    return true;
+            // Taken out of the lock before any wait: no guard across an await.
+            let threads = std::mem::take(&mut *self.threads.lock());
+            let mut finished = true;
+            for thread in threads {
+                let EngineThread { handle, done } = thread;
+                // The receiver is closed when the thread's function is done;
+                // a thread still running at the deadline ends by itself when
+                // its request ends, and its handle is let go.
+                if tokio::time::timeout_at(deadline, done).await.is_err() {
+                    finished = false;
                 }
-                if tokio::time::Instant::now() >= deadline {
-                    return false;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                drop(handle);
             }
+            finished
         })
     }
 }
@@ -584,10 +614,10 @@ impl ThreadEngine {
         {
             Ok(runtime) => runtime,
             Err(error) => {
-                crate::log::record(
-                    "engine-failed",
-                    serde_json::json!({ "error": error.to_string() }),
-                );
+                log::report(&EngineFailed {
+                    application: None,
+                    error: Some(error.to_string()),
+                });
                 while let Ok(job) = jobs.try_recv() {
                     drop(job);
                 }
@@ -632,8 +662,7 @@ impl ThreadEngine {
             return EngineEnd::Stopped { given: false };
         }
 
-        let deadline_ms = job.request.head.limits.deadline_ms;
-        let deadline = Duration::from_millis(deadline_ms);
+        let deadline = job.request.head.limits.deadline;
         let now = tokio::time::Instant::now();
         let ends = now.checked_add(deadline).unwrap_or(now);
         if !send_engine_event(&job.events, EngineMessage::Given, ends).await {
@@ -645,7 +674,7 @@ impl ThreadEngine {
         let events = job.events.clone();
         let program = Arc::clone(&job.program);
         let mut stopped = job.stopped.clone();
-        if *stopped.borrow_and_update() {
+        if *stopped.borrow_and_update() == Run::Stopped {
             return EngineEnd::Stopped { given: true };
         }
         let run = async move {
@@ -667,8 +696,8 @@ impl ThreadEngine {
             ));
             let limits = RuntimeLimits {
                 heap_max_mb: head.limits.heap_max_mb,
-                max_cpu_time_ms: head.limits.cpu_ms,
-                max_wall_clock_time_ms: head.limits.deadline_ms,
+                max_cpu_time_ms: whole_millis(head.limits.cpu),
+                max_wall_clock_time_ms: whole_millis(head.limits.deadline),
                 ..RuntimeLimits::default()
             };
             let ops: OperationsHandle = Arc::clone(&host) as OperationsHandle;
@@ -768,7 +797,7 @@ impl ThreadEngine {
                     EngineEnd::Failed
                 }
                 (Ok(()), Err(error)) => {
-                    host.uncaught(&error).await;
+                    host.uncaught(&error.to_string()).await;
                     EngineEnd::Failed
                 }
             }
@@ -798,8 +827,15 @@ impl ThreadEngine {
     }
 }
 
+/// A length of time in whole milliseconds, as the runtime's limits take it.
+fn whole_millis(length: Duration) -> u64 {
+    u64::try_from(length.as_millis()).unwrap_or(u64::MAX)
+}
+
 struct RequestBodyBridge {
     program_stream: u64,
+    /// The runtime's own body channel (`openworkers_core::RequestBody::Stream`),
+    /// whose failure is a text.
     sender: mpsc::Sender<Result<Bytes, String>>,
 }
 
@@ -808,7 +844,13 @@ fn http_request(
     head: &boundary::RequestHead,
 ) -> Option<(HttpRequest, Option<RequestBodyBridge>)> {
     let method: HttpMethod = head.method.parse().ok()?;
-    let headers = head.headers.iter().cloned().collect();
+    // The runtime owns its request: the headers are copied into its map (the
+    // head stays borrowed by the host's handler made before).
+    let headers = head
+        .headers
+        .iter()
+        .map(|header| (header.name.clone(), header.value.clone()))
+        .collect();
     let (body, bridge) = match body {
         RequestBody::None => (openworkers_core::RequestBody::None, None),
         RequestBody::Bytes(bytes) => (openworkers_core::RequestBody::Bytes(bytes), None),
@@ -860,7 +902,7 @@ async fn fill_request_body(
         return;
     }
     let mut source = program
-        .take_body(bridge.program_stream, host.remaining_ms())
+        .take_body(bridge.program_stream, host.remaining())
         .await;
     loop {
         let piece = match source.recv().await {
@@ -882,7 +924,7 @@ async fn uncaught(events: &EngineEventSender, reason: &str) {
         EngineMessage::Uncaught {
             reason: reason.to_owned(),
         },
-        tokio::time::Instant::now() + EVENT_SEND_TIMEOUT,
+        event_deadline(),
     )
     .await;
 }
@@ -897,6 +939,20 @@ fn describe(reason: &TerminationReason) -> String {
     }
 }
 
+/// Why the Application's answer could not be taken; its words are what the
+/// `uncaught` record and the Application's Logs say.
+#[derive(Debug, thiserror::Error)]
+enum AnswerFailed {
+    #[error("the Application gave no response")]
+    NoResponse,
+    #[error("the response body is larger than {0} bytes")]
+    TooLarge(usize),
+    #[error("the unread response body has no program stream")]
+    NoProgramStream,
+    #[error("the response body failed: {0}")]
+    BodyFailed(String),
+}
+
 /// Reads an answer whole unless it is an unread stream the host fed.
 async fn collect(
     stream_manager: &Arc<StreamManager>,
@@ -904,18 +960,19 @@ async fn collect(
     response: oneshot::Receiver<HttpResponse>,
     max_body_bytes: usize,
     request_stream: Option<u64>,
-) -> Result<EngineAnswer, String> {
-    let response = response
-        .await
-        .map_err(|_| "the Application gave no response".to_owned())?;
+) -> Result<EngineAnswer, AnswerFailed> {
+    let mut response = response.await.map_err(|_| AnswerFailed::NoResponse)?;
+    // The answer's headers as the boundary carries them.
+    let headers: Vec<HeaderText> = std::mem::take(&mut response.headers)
+        .into_iter()
+        .map(|(name, value)| HeaderText { name, value })
+        .collect();
     let host_fed = stream_manager.host_response();
     let body = match response.body {
         ResponseBody::None => EngineAnswerBody::Whole(Bytes::new()),
         ResponseBody::Bytes(bytes) => {
             if bytes.len() > max_body_bytes {
-                return Err(format!(
-                    "the response body is larger than {max_body_bytes} bytes"
-                ));
+                return Err(AnswerFailed::TooLarge(max_body_bytes));
             }
             EngineAnswerBody::Whole(bytes)
         }
@@ -929,23 +986,21 @@ async fn collect(
                     host.program_stream_for(host_fed.id)
                 };
                 let Some(stream) = stream else {
-                    return Err("the unread response body has no program stream".to_owned());
+                    return Err(AnswerFailed::NoProgramStream);
                 };
                 drop(chunks);
                 return Ok(EngineAnswer {
                     status: response.status,
-                    headers: response.headers,
+                    headers,
                     body: EngineAnswerBody::Unread { stream },
                 });
             }
             let mut body = BytesMut::new();
             let mut chunks = chunks;
             while let Some(chunk) = chunks.recv().await {
-                let chunk = chunk.map_err(|error| format!("the response body failed: {error}"))?;
+                let chunk = chunk.map_err(AnswerFailed::BodyFailed)?;
                 if body.len().saturating_add(chunk.len()) > max_body_bytes {
-                    return Err(format!(
-                        "the response body is larger than {max_body_bytes} bytes"
-                    ));
+                    return Err(AnswerFailed::TooLarge(max_body_bytes));
                 }
                 body.extend_from_slice(&chunk);
             }
@@ -954,7 +1009,7 @@ async fn collect(
     };
     Ok(EngineAnswer {
         status: response.status,
-        headers: response.headers,
+        headers,
         body,
     })
 }

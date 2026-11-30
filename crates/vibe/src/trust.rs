@@ -49,14 +49,6 @@ pub enum ConfigError {
     Tls(rustls::Error),
 }
 
-// TRANSITIONAL: `main.rs` still has a `String` for its error and uses `?` on
-// `client_config`; this goes when `main.rs` is retyped.
-impl From<ConfigError> for String {
-    fn from(error: ConfigError) -> Self {
-        error.to_string()
-    }
-}
-
 /// What is wrong with the file, as the words that complete "which ...".
 #[derive(Debug, thiserror::Error)]
 enum FileProblem {
@@ -256,6 +248,5 @@ mod tests {
                 rustls::Error::HandshakeNotComplete
             )
         );
-        assert_eq!(String::from(error.clone()), error.to_string());
     }
 }

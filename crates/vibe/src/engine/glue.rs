@@ -20,14 +20,14 @@ fn prelude() -> String {
 /// the script throws while loading.
 const EPILOGUE: &str = "__vm_platform_glue_5c1e.install();";
 
-/// The whole script for one context.
-pub fn script(application: &str) -> String {
+/// The whole script for one context, around the Application's `code`.
+pub fn script(code: &str) -> String {
     static PRELUDE: LazyLock<String> = LazyLock::new(prelude);
     let prelude: &str = &PRELUDE;
-    let mut script = String::with_capacity(prelude.len() + application.len() + EPILOGUE.len() + 4);
+    let mut script = String::with_capacity(prelude.len() + code.len() + EPILOGUE.len() + 4);
     script.push_str(prelude);
     script.push(' ');
-    script.push_str(application);
+    script.push_str(code);
     // A last line comment or a missing semicolon in the Application's
     // script must not swallow or join the epilogue.
     script.push_str("\n;");

@@ -71,6 +71,26 @@ impl Open {
     pub fn compact(&self) -> String {
         self.0.to_string()
     }
+
+    /// Puts `number` in place of the whole number at `path` (the names of
+    /// members of objects, outermost first), when one is there; anything
+    /// else (no such member, a member of another type, an array on the way)
+    /// is left as it is. The engine's one edit of what Application code
+    /// passed and receives: a stream's number in a body marker (`$native`,
+    /// `$pumped`, `$stream`), which names a stream of one side and must name
+    /// the other side's.
+    pub fn replace_number(&mut self, path: &[&str], number: u64) {
+        let mut at = &mut self.0;
+        for name in path {
+            let Some(member) = at.as_object_mut().and_then(|object| object.get_mut(*name)) else {
+                return;
+            };
+            at = member;
+        }
+        if at.as_u64().is_some() {
+            *at = Value::from(number);
+        }
+    }
 }
 
 /// A member read as `T`, and `T`'s default when it is anything else: for

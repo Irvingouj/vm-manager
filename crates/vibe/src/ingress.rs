@@ -685,12 +685,7 @@ impl Ingress {
                 // How the answer is framed is the platform's: the code's own
                 // framing headers are never sent (CONTRACT.md, "How a
                 // response is framed").
-                // The runner's answer holds the headers as text pairs (after #100).
-                copy_headers(
-                    response.headers_mut(),
-                    &in_flight,
-                    code_headers(answer.headers),
-                );
+                copy_headers(response.headers_mut(), &in_flight, answer.headers);
                 if bodiless {
                     response.headers_mut().remove(CONTENT_LENGTH);
                     response.headers_mut().remove(TRANSFER_ENCODING);
@@ -737,7 +732,7 @@ impl Ingress {
             );
             response.extensions_mut().insert(GivenToCode);
             if let Some(usage) = &self.usage {
-                usage.count(&in_flight.application, in_flight.user.id.as_str());
+                usage.count(&in_flight.application, &in_flight.user.id);
             }
         }
         finish(&known, response)
@@ -865,17 +860,6 @@ const FRAMING_HEADERS: [&str; 7] = [
     "trailer",
 ];
 
-/// The headers the Application's code gave, as text pairs from the runner
-/// (after #100), read as names and values; one that is not a header is gone.
-fn code_headers(code: Vec<(String, String)>) -> impl Iterator<Item = (HeaderName, HeaderValue)> {
-    code.into_iter().filter_map(|(name, value)| {
-        Some((
-            HeaderName::try_from(name).ok()?,
-            HeaderValue::try_from(value).ok()?,
-        ))
-    })
-}
-
 /// The Application's own headers on its answer: the platform's headers are
 /// the platform's to set, the framing headers are the platform's alone, and
 /// no code sets the platform's cookies or a cookie the other Applications
@@ -883,7 +867,7 @@ fn code_headers(code: Vec<(String, String)>) -> impl Iterator<Item = (HeaderName
 fn copy_headers(
     headers: &mut HeaderMap,
     in_flight: &InFlight,
-    code: impl Iterator<Item = (HeaderName, HeaderValue)>,
+    code: Vec<(HeaderName, HeaderValue)>,
 ) {
     for (name, value) in code {
         if name.as_str().starts_with(RESERVED_HEADER_PREFIX) {
