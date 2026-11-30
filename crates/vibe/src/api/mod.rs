@@ -50,7 +50,7 @@ use crate::route_table;
 use crate::sign_in::SignedIn;
 use crate::storage::Storage;
 use crate::tool_credentials::{self, Digest, Presented, ToolCredentials};
-use crate::user::User;
+use crate::user::{ProviderGroup, User};
 mod admin;
 mod applications;
 mod credentials;
@@ -215,7 +215,7 @@ impl Api {
 
     pub(crate) fn is_administrator(&self, user: &User) -> bool {
         self.administrators()
-            .is_some_and(|group| user.is_in(&group))
+            .is_some_and(|group| user.is_in(&ProviderGroup::from(&*group)))
     }
 
     /// Who a request is from: its `Authorization` header decides alone when

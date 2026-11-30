@@ -30,11 +30,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::answer::{ErrorBody, NoExtras, RefusalReason};
 use crate::open::Open;
 pub(crate) use crate::own_db::Recorded;
-use crate::registry::ApplicationName;
 use crate::registry::{DeclaredAccess, Entry, Named, VersionRecord};
-use crate::resource_name::{Group, ResourceName};
 use crate::resources::{Logins, ResourceKind, Warning};
-use crate::user::UserId;
 use authz::AccessLevel;
 
 /// The members a refusal has beside `reason` and `message`, by what it is
@@ -182,9 +179,9 @@ pub(crate) struct Listed<'a> {
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct NamedView<'a> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub user: Option<Cow<'a, UserId>>,
+    pub user: Option<Cow<'a, str>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub group: Option<Cow<'a, Group>>,
+    pub group: Option<Cow<'a, str>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub everyone: Option<bool>,
 }
@@ -192,9 +189,11 @@ pub(crate) struct NamedView<'a> {
 impl<'a> NamedView<'a> {
     pub(super) fn of(named: &'a Named) -> Self {
         let (user, group, everyone) = match named {
-            Named::User(id) => (Some(Cow::Borrowed(id)), None, None),
-            Named::Group(group) => (None, Some(Cow::Borrowed(group)), None),
+            Named::User(id) => (Some(Cow::Borrowed(id.as_str())), None, None),
+            Named::Group(group) => (None, Some(Cow::Borrowed(group.as_str())), None),
             Named::Everyone => (None, None, Some(true)),
+            Named::OddUser(id) => (Some(Cow::Borrowed(id.as_str())), None, None),
+            Named::OddGroup(group) => (None, Some(Cow::Borrowed(group.as_str())), None),
         };
         Self {
             user,
@@ -237,7 +236,7 @@ pub(crate) struct EntryView<'a> {
 
 impl<'a> EntryView<'a> {
     pub(super) fn of(entry: &'a Entry) -> Self {
-        let person = matches!(entry.named, Named::User(_));
+        let person = matches!(entry.named, Named::User(_) | Named::OddUser(_));
         let text = |text: &'a Option<String>| text.as_deref().map(Cow::Borrowed);
         Self {
             named: NamedView::of(&entry.named),
@@ -334,7 +333,7 @@ pub(crate) struct SwitchedView<'a> {
 /// (jsonb), passed through; a reader names the shape it needs of them.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct VersionView<'a> {
-    pub application: Cow<'a, ApplicationName>,
+    pub application: Cow<'a, str>,
     pub number: u64,
     pub declared_access: Open,
     pub git_commit: Cow<'a, str>,
@@ -350,7 +349,7 @@ impl<'a> VersionView<'a> {
         // The registry holds the stored members as they were read; they are
         // copied once here, into the answer, for one Version answered.
         Self {
-            application: Cow::Borrowed(&version.application),
+            application: Cow::Borrowed(version.application.as_str()),
             number: version.number,
             declared_access: version.declared_access.clone(),
             git_commit: Cow::Borrowed(&version.git_commit),
@@ -390,7 +389,7 @@ pub(crate) struct ListedApplicationsView<'a> {
 /// What `POST /v1/applications/<name>/go-back` answers.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct GoneBackView<'a> {
-    pub application: Cow<'a, ApplicationName>,
+    pub application: Cow<'a, str>,
     pub serving_version: u64,
     pub was: u64,
     pub migrations_not_undone: Vec<Cow<'a, str>>,
@@ -474,7 +473,7 @@ pub(crate) struct OutboundRemovedView<'a> {
 /// A Resource as every signed-in User sees it.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct ResourceView<'a> {
-    pub name: Cow<'a, ResourceName>,
+    pub name: Cow<'a, str>,
     pub kind: ResourceKind,
     pub description: Cow<'a, str>,
     pub owner: Cow<'a, str>,
@@ -525,7 +524,7 @@ pub(crate) struct AdminLocation {
 /// One Grant as a Platform administrator's answer lists it.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct AdminGrant {
-    pub group: Group,
+    pub group: String,
     pub access: AccessLevel,
     pub granted_by: Option<String>,
     pub granted_at: Option<String>,
@@ -536,7 +535,7 @@ pub(crate) struct AdminGrant {
 /// of what a replacement answers.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct AdminResourceView {
-    pub name: ResourceName,
+    pub name: String,
     pub kind: ResourceKind,
     pub description: String,
     pub owner: String,
@@ -559,7 +558,7 @@ pub(crate) struct AdminResourceView {
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct AdminResourcesView {
     pub resources: Vec<AdminResourceView>,
-    pub next: Option<ResourceName>,
+    pub next: Option<String>,
 }
 
 /// The answer of a replacement of logins: the administrators' view and the
@@ -574,7 +573,7 @@ pub(crate) struct AdminChangedView {
 /// An Application that declares a Resource that was removed.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct RemovedDeclaredBy {
-    pub application: ApplicationName,
+    pub application: String,
     pub version: u64,
     pub access: AccessLevel,
 }
@@ -582,7 +581,7 @@ pub(crate) struct RemovedDeclaredBy {
 /// The answer of removing a Resource.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct RemoveView<'a> {
-    pub name: Cow<'a, ResourceName>,
+    pub name: Cow<'a, str>,
     pub kind: ResourceKind,
     pub grants_removed: u64,
     pub declared_by: Vec<RemovedDeclaredBy>,
@@ -595,7 +594,7 @@ pub(crate) struct RemoveView<'a> {
 /// The answer of a change of a Storage Resource's location.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct LocationChangedView<'a> {
-    pub resource: Cow<'a, ResourceName>,
+    pub resource: Cow<'a, str>,
     pub location: AdminLocation,
     pub changed: bool,
     pub files_moved: bool,
@@ -605,7 +604,7 @@ pub(crate) struct LocationChangedView<'a> {
 /// One Grant in `GET /v1/resources/<name>/grants`.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct GrantView<'a> {
-    pub group: Cow<'a, Group>,
+    pub group: Cow<'a, str>,
     pub access: AccessLevel,
     pub granted_by: Option<Cow<'a, str>>,
     pub granted_at: Option<Cow<'a, str>>,
@@ -621,8 +620,8 @@ pub(crate) struct GrantsView<'a> {
 /// The answer of giving a Group a Grant.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct GrantSet<'a> {
-    pub resource: Cow<'a, ResourceName>,
-    pub group: Cow<'a, Group>,
+    pub resource: Cow<'a, str>,
+    pub group: Cow<'a, str>,
     pub access: AccessLevel,
     pub changed: bool,
     /// What the Group held before; null for nothing.
@@ -632,8 +631,8 @@ pub(crate) struct GrantSet<'a> {
 /// The answer of revoking a Group's Grant.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct GrantRevoked<'a> {
-    pub resource: Cow<'a, ResourceName>,
-    pub group: Cow<'a, Group>,
+    pub resource: Cow<'a, str>,
+    pub group: Cow<'a, str>,
     pub changed: bool,
     pub was: Option<AccessLevel>,
 }
@@ -641,7 +640,7 @@ pub(crate) struct GrantRevoked<'a> {
 /// One Grant in `GET /v1/admin/grants`.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct GroupGrantView {
-    pub resource: ResourceName,
+    pub resource: String,
     pub kind: ResourceKind,
     pub access: AccessLevel,
     pub granted_by: Option<String>,
@@ -651,7 +650,7 @@ pub(crate) struct GroupGrantView {
 /// `GET /v1/admin/grants?group=<group>`.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct GroupGrantsView<'a> {
-    pub group: Cow<'a, Group>,
+    pub group: Cow<'a, str>,
     pub grants: Vec<GroupGrantView>,
 }
 
@@ -661,7 +660,7 @@ pub(crate) use crate::structure::Unsupported;
 /// `GET /v1/resources/<name>/structure` of a database Resource.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct StructureView<'a> {
-    pub resource: Cow<'a, ResourceName>,
+    pub resource: Cow<'a, str>,
     pub kind: ResourceKind,
     pub fingerprint: Cow<'a, str>,
     pub your_access: Option<AccessLevel>,
@@ -676,7 +675,7 @@ pub(crate) struct StructureView<'a> {
 /// structure, so the answer is the Resource and the User's Grant.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct StorageStructureView<'a> {
-    pub resource: Cow<'a, ResourceName>,
+    pub resource: Cow<'a, str>,
     pub kind: ResourceKind,
     pub your_access: Option<AccessLevel>,
     pub contact: Cow<'a, str>,

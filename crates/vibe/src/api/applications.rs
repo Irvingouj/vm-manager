@@ -71,6 +71,8 @@ impl<'a> KeptView<'a> {
             crate::registry::Named::User(id) => (Some(id.as_str()), None, None),
             crate::registry::Named::Group(group) => (None, Some(group.as_str()), None),
             crate::registry::Named::Everyone => (None, None, Some(true)),
+            crate::registry::Named::OddUser(id) => (Some(id.as_str()), None, None),
+            crate::registry::Named::OddGroup(group) => (None, Some(group.as_str()), None),
         };
         Self {
             added_at: &entry.added_at,
@@ -613,7 +615,7 @@ impl Api {
                 Ok(Answer::json(
                     StatusCode::OK,
                     &GoneBackView {
-                        application: Cow::Borrowed(name),
+                        application: Cow::Borrowed(name.as_str()),
                         serving_version: to.map_or(0, VersionNumber::get),
                         was: from.get(),
                         migrations_not_undone: migrations_not_undone

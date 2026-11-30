@@ -432,13 +432,21 @@ impl Resources {
         let mut read: BTreeMap<i64, BTreeMap<Group, Granted>> = BTreeMap::new();
         for row in &grants {
             let GrantOfResource { resource, grant } = GrantOfResource::from_row(row)?;
-            read.entry(resource)
-                .or_default()
-                .insert(grant.group, grant.granted);
+            match grant.group {
+                Some(group) => {
+                    read.entry(resource)
+                        .or_default()
+                        .insert(group, grant.granted);
+                }
+                None => read_back::left_out(resource, "grant-group-is-no-group"),
+            }
         }
         let mut unknown = Vec::new();
         let mut all = BTreeMap::new();
         for row in &resources {
+            if !read_back::StoredName::from_row(row)?.readable() {
+                continue;
+            }
             let resource = this.resource_of(StoredResource::from_row(row)?)?;
             // One record for each database Resource not served, at start.
             resource.mention_unserved(log::Mention::Always);

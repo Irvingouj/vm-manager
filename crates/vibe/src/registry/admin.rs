@@ -115,7 +115,7 @@ impl Registry {
     pub async fn every_application(
         &self,
         after: Option<&str>,
-        only: Option<&str>,
+        only: Option<&ApplicationName>,
         limit: i64,
         limit_time: std::time::Duration,
     ) -> Result<Vec<AdminApplication>, DbError> {
@@ -174,7 +174,12 @@ impl Registry {
                          ORDER BY a.name COLLATE \"C\"
                          LIMIT $2"
                     ),
-                    &[&after, &limit, &MAX_CONTRIBUTORS, &only],
+                    &[
+                        &after,
+                        &limit,
+                        &MAX_CONTRIBUTORS,
+                        &only.map(ApplicationName::as_str),
+                    ],
                 )
                 .await?;
             transaction.commit().await?;
@@ -234,7 +239,7 @@ impl FromRow for AdminApplication {
             .zip(added_at)
         {
             contributors.push(Entry {
-                named: Named::of_stored(kind, name)?,
+                named: Named::of_stored(kind, name),
                 name: person,
                 email,
                 added_by: by,

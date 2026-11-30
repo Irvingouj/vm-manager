@@ -44,7 +44,7 @@ use super::{
     project_of, read_kept, resource_folder, shaped, unexpected, write_whole,
 };
 use crate::api::wire::{StorageStructureView, StructureAnswer, StructureView};
-use crate::resources::ResourceKind;
+use crate::resources::{ResourceKind, ResourceName};
 use crate::structure::Unsupported;
 use crate::structure::{FIRST_LINE as SCHEMA_FIRST_LINE, Fingerprint};
 use authz::AccessLevel;
@@ -54,7 +54,7 @@ use authz::AccessLevel;
 pub struct PullArgs {
     /// The Resource whose structure to pull.
     #[arg(value_parser = a_resource_name)]
-    pub resource: String,
+    pub resource: ResourceName,
     /// The project to write into; without it, the current directory.
     #[arg(long)]
     pub project: Option<PathBuf>,
@@ -228,7 +228,7 @@ impl<'a> Pull<'a> {
             StructureAnswer::Database(view) => (&view.resource, view.kind),
             StructureAnswer::Storage(view) => (&view.resource, view.kind),
         };
-        if resource.as_str() != self.name {
+        if resource != self.name {
             return Err(unexpected(
                 kept.at(),
                 "its answer is not the structure of the Resource asked for",
@@ -487,7 +487,7 @@ fn wrote_test_users(
 pub(super) async fn pull(args: &PullArgs) -> Result<Done, Ending> {
     let project = project_of(args.project.as_deref(), "vibe pull")?;
     let name = &args.resource;
-    let pull = Pull::prepare(&project, name, "vibe pull", By::Pull)?;
+    let pull = Pull::prepare(&project, name.as_str(), "vibe pull", By::Pull)?;
     let place = Place::from_environment().map_err(|problem| Ending::credential_file(&problem))?;
     let kept = read_kept(&place)?;
     let pulled = pull.fetch(&kept).await?;
@@ -538,7 +538,7 @@ pub(super) async fn pull(args: &PullArgs) -> Result<Done, Ending> {
     }
     Ok(Done::of(
         &PullOutput {
-            resource: name,
+            resource: name.as_str(),
             fingerprint: pulled.fingerprint.as_ref().map(Fingerprint::as_str),
             your_access: pulled.your_access,
             files: pulled

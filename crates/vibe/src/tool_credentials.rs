@@ -36,7 +36,7 @@ use tokio_postgres::Client;
 use crate::hidden::HiddenText;
 use crate::platform_db::{DbError, FromRow, PlatformDatabase, column, rfc3339};
 use crate::random::{self, NoRandomness};
-use crate::user::{User, UserId};
+use crate::user::{ProviderGroup, User, UserId};
 
 /// How many random bytes a credential is made of.
 pub const CREDENTIAL_BYTES: usize = 32;
@@ -173,7 +173,7 @@ impl FromRow for Found {
             user: User::new(
                 UserId::from_owned(column(row, "user_id")?)
                     .map_err(|_| DbError::unexpected("a stored user id"))?,
-                column(row, "groups")?,
+                ProviderGroup::all(column(row, "groups")?),
             ),
             due: column(row, "due")?,
         })

@@ -220,7 +220,7 @@ impl Registry {
         self.resources
             .resources
             .iter()
-            .find(|r| r.face.name.as_str() == name)
+            .find(|r| r.face.name == name)
             .map(|r| r.your_access.map(AccessLevel::word))
     }
 
@@ -230,7 +230,7 @@ impl Registry {
         self.resources
             .resources
             .iter()
-            .find(|r| r.face.name.as_str() == name)
+            .find(|r| r.face.name == name)
             .map(|r| r.face.kind)
     }
 }
@@ -698,7 +698,7 @@ pub(super) fn resources(
         .resources
         .resources
         .iter()
-        .map(|r| (r.face.name.as_str(), r))
+        .map(|r| (r.face.name.as_ref(), r))
         .collect();
     for (name, access) in declared {
         let kind = kinds.get(name).map_or("postgres", String::as_str);

@@ -29,6 +29,8 @@
 
 use std::collections::BTreeMap;
 
+use crate::registry::ApplicationName;
+
 use authz::AccessLevel;
 use bytes::Bytes;
 use http_body_util::Full;
@@ -103,7 +105,7 @@ impl<'a> Person<'a> {
         records: Records,
     ) -> Self {
         let unseen = records == Records::Kept
-            && matches!(named, Named::User(_))
+            && matches!(named, Named::User(_) | Named::OddUser(_))
             && name.is_none()
             && email.is_none();
         Self {
@@ -126,6 +128,8 @@ impl<'a> Person<'a> {
             Named::User(id) => ("user", Some(id.as_str())),
             Named::Group(group) => ("group", Some(group.as_str())),
             Named::Everyone => ("everyone", None),
+            Named::OddUser(id) => ("user", Some(id.as_str())),
+            Named::OddGroup(group) => ("group", Some(group.as_str())),
         }
     }
 
@@ -167,6 +171,14 @@ impl<'a> Person<'a> {
                 (theme::icon(Icon::Group, "The Group"))
                 span.lines { span.name { (group) } }
             },
+            Named::OddUser(id) => html! {
+                (theme::icon(Icon::Person, "A person:"))
+                span.lines { span.name { code.id.as-name { (id) } } }
+            },
+            Named::OddGroup(group) => html! {
+                (theme::icon(Icon::Group, "The Group"))
+                span.lines { span.name { (group) } }
+            },
             Named::Everyone => html! {
                 (Icon::Everyone.svg())
                 span.lines { span.name { "Everyone who can sign in here" } }
@@ -181,6 +193,8 @@ impl<'a> Person<'a> {
             Named::User(id) => self.name.or(self.email).unwrap_or(id.as_str()).to_owned(),
             Named::Group(group) => format!("the Group {group}"),
             Named::Everyone => "everyone".to_owned(),
+            Named::OddUser(id) => id.clone(),
+            Named::OddGroup(group) => format!("the Group {group}"),
         }
     }
 }
@@ -1052,7 +1066,7 @@ pub(super) fn thousands(n: i64) -> String {
 
 /// `403`: the Application is not shared with the person. Names no
 /// Contributor and nothing else of it.
-pub(crate) fn not_shared(viewer: &Viewer<'_>, application: &str) -> Answer {
+pub(crate) fn not_shared(viewer: &Viewer<'_>, application: &ApplicationName) -> Answer {
     page(
         StatusCode::FORBIDDEN,
         viewer,

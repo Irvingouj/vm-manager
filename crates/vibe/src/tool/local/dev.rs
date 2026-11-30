@@ -92,7 +92,7 @@ use crate::runner;
 use crate::sent::Sent;
 use crate::server::{self, Handler};
 use crate::sign_in::ChosenTestUser;
-use crate::user::User;
+use crate::user::{ProviderGroup, User};
 
 /// Connections served at once.
 const CONNECTIONS: usize = 256;
@@ -1490,7 +1490,7 @@ impl Front {
         parts.extensions.insert(ChosenTestUser(User::new(
             // Copied: the line printed after names the User too.
             id.clone(),
-            groups,
+            ProviderGroup::all(groups),
         )));
         let response = session
             .live

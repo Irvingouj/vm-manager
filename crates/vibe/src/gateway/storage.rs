@@ -70,6 +70,7 @@ use crate::storage::{
     OPERATION_TIME, Opened, Page, Read, Source, Storage, Until, key as keys,
 };
 use crate::task::OwnedTask;
+use crate::version_number::VersionNumber;
 
 words! {
     /// One of the five operations; its word is the one its statement text
@@ -380,7 +381,7 @@ impl StorageWork {
                 .is_in_flight()
                 .then_some(self.in_flight.user.id.as_str()),
             application: &self.in_flight.application,
-            version: self.in_flight.version,
+            version: VersionNumber::running(self.in_flight.version),
             resource: self.target.name(),
             actor: self.actor.into(),
             operation: self.op.operation(),

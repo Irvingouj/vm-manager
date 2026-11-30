@@ -23,6 +23,7 @@ use crate::platform_db::{
     DbError, FromRow, PlatformDatabase, Statement, all, column, rfc3339, sql,
 };
 use crate::resource_name::ResourceName;
+use crate::version_number::VersionNumber;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio_postgres::Client;
@@ -54,7 +55,7 @@ pub struct Entry<'a> {
     pub request: Option<&'a str>,
     pub user: Option<&'a str>,
     pub application: &'a str,
-    pub version: u64,
+    pub version: VersionNumber,
     /// The Resource; `None` on the Application's own database.
     pub resource: Option<&'a str>,
     pub actor: Actor,
@@ -678,8 +679,8 @@ pub struct LoggedEntry {
     pub host: Option<String>,
 }
 
-fn version_of(version: u64) -> Result<i32, DbError> {
-    i32::try_from(version).map_err(too_large)
+fn version_of(version: VersionNumber) -> Result<i32, DbError> {
+    i32::try_from(version.get()).map_err(too_large)
 }
 
 fn too_large<E>(_: E) -> DbError {

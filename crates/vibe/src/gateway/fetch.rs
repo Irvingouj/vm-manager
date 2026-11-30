@@ -46,6 +46,7 @@ use crate::outbound::{Itself, ListOf, Outbound, PrivateRanges, Program};
 use crate::runner::InFlight;
 use crate::storage::bodies::Bodies;
 use crate::task::OwnedTask;
+use crate::version_number::VersionNumber;
 
 /// The longest the headers of an answer may take, from the decision.
 const HEAD_TIME: Duration = Duration::from_secs(30);
@@ -504,7 +505,7 @@ fn entry_of<'a>(in_flight: &'a InFlight, activity: Activity, host: Option<&'a st
             .is_in_flight()
             .then_some(in_flight.user.id.as_str()),
         application: &in_flight.application,
-        version: in_flight.version,
+        version: VersionNumber::running(in_flight.version),
         resource: None,
         actor: Actor::User,
         operation: Operation::Fetch,

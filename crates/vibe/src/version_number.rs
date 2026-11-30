@@ -16,6 +16,18 @@ pub struct VersionNumber(u64);
 pub struct NotAVersionNumber;
 
 impl VersionNumber {
+    /// The first Version's number.
+    pub const FIRST: Self = Self(1);
+
+    /// The number the runner holds as a `u64` (`InFlight.version`, until it is
+    /// retyped after #100): the number of a stored Version, so never 0. A 0
+    /// could only be a runner defect and reads as the first Version, so
+    /// that a record of the operation is still written.
+    #[must_use]
+    pub fn running(number: u64) -> Self {
+        Self::new(number).unwrap_or(Self::FIRST)
+    }
+
     /// The number `number`, when it is positive.
     pub const fn new(number: u64) -> Result<Self, NotAVersionNumber> {
         if number == 0 {

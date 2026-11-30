@@ -59,7 +59,7 @@ use crate::credentials::secret::{Secret, digest, looks_random, same};
 use crate::log;
 use crate::platform_db::{DbError, FromRow, all, column};
 use crate::tool_credentials::{FromSignIn, MakeError, NotSealed};
-use crate::user::{User, UserId};
+use crate::user::{ProviderGroup, User, UserId};
 
 /// The most sign-ins of the tool awaiting an answer for one User.
 pub const MAX_AWAITING: i64 = 5;
@@ -679,7 +679,7 @@ impl Oidc {
         }) else {
             return not_confirmed();
         };
-        let user = User::new(taken.user, taken.groups);
+        let user = User::new(taken.user, ProviderGroup::all(taken.groups));
         let refresh = taken
             .refresh_token
             .as_deref()
@@ -719,7 +719,7 @@ impl Oidc {
                 );
             }
         };
-        let administrator = user.is_in(&connected.administrators);
+        let administrator = user.is_in(&ProviderGroup::from(&*connected.administrators));
         Answer::json(
             StatusCode::CREATED,
             &json!({

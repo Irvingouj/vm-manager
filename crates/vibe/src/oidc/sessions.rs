@@ -78,7 +78,7 @@ use crate::log;
 use crate::platform_db::{DbError, FromRow, PlatformDatabase, column, rfc3339};
 use crate::registry::ApplicationName;
 use crate::tool_credentials::end_by_digest;
-use crate::user::{User, UserId};
+use crate::user::{ProviderGroup, User, UserId};
 
 /// The most sessions a User holds.
 pub const MAX_SESSIONS: i64 = 20;
@@ -194,7 +194,7 @@ impl FromRow for Found {
             user: User::new(
                 UserId::from_owned(column(row, "user_id")?)
                     .map_err(|_| DbError::unexpected("a stored user id"))?,
-                column(row, "groups")?,
+                ProviderGroup::all(column(row, "groups")?),
             ),
             due: column(row, "due")?,
         })
@@ -227,7 +227,7 @@ impl FromRow for RenewalState {
             user: User::new(
                 UserId::from_owned(column(row, "user_id")?)
                     .map_err(|_| DbError::unexpected("a stored user id"))?,
-                column(row, "groups")?,
+                ProviderGroup::all(column(row, "groups")?),
             ),
             due: column(row, "due")?,
             refresh_token: column(row, "refresh_token")?,
@@ -682,7 +682,10 @@ impl Renewal {
             None => None,
         };
         match self.renewed(session, &tokens.claims, sealed).await {
-            Ok(true) => Outcome::User(User::new(tokens.claims.sub, tokens.claims.groups)),
+            Ok(true) => Outcome::User(User::new(
+                tokens.claims.sub,
+                ProviderGroup::all(tokens.claims.groups),
+            )),
             Ok(false) => Outcome::None,
             Err(error) => {
                 log_database(&error);

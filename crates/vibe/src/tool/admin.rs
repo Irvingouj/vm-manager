@@ -42,14 +42,15 @@ use super::{
     get_signed_in, json_of, not_success, read_kept, refusal, shaped, shell_word, sign_in_expired,
     signed_in,
 };
-use crate::api::{EntriesView, LogFilter, MAX_ENTRY_BYTES};
+use crate::api::{EntriesView, LogFilter};
 use crate::calendar::rfc3339_micros;
 use crate::config::Login;
 use crate::credentials::NotServed;
 use crate::hidden::HiddenText;
 use crate::oplog::LoggedEntry;
 use crate::registry::{ApplicationName, Switch};
-use crate::resources::{Group, ResourceKind, Warning, WarningReason};
+use crate::resources::{Group, ResourceKind, ResourceName, Warning, WarningReason};
+use crate::user::UserId;
 
 /// The variable that holds the client secret.
 const CLIENT_SECRET_VARIABLE: &str = crate::config::Variable::OidcClientSecret.name();
@@ -124,10 +125,10 @@ pub enum AdminCommand {
 #[derive(clap::Args)]
 pub struct GrantArgs {
     #[arg(value_parser = a_resource_name)]
-    pub resource: String,
+    pub resource: ResourceName,
     /// The Group, exactly as the company's directory names it.
     #[arg(long, value_parser = group_name)]
-    pub group: String,
+    pub group: Group,
     /// `structure`, `read` or `write`.
     #[arg(long, value_parser = access_level)]
     pub access: AccessLevel,
@@ -139,10 +140,10 @@ pub struct GrantArgs {
 #[derive(clap::Args)]
 pub struct RevokeArgs {
     #[arg(value_parser = a_resource_name)]
-    pub resource: String,
+    pub resource: ResourceName,
     /// The Group whose Grant is revoked, exactly as it was given.
     #[arg(long, value_parser = group_name)]
-    pub group: String,
+    pub group: Group,
     #[command(flatten)]
     pub output: Output,
 }
@@ -152,10 +153,10 @@ pub struct RevokeArgs {
 pub struct GrantsArgs {
     /// The Resource whose Grants are listed.
     #[arg(long, value_parser = a_resource_name, conflicts_with = "group")]
-    pub resource: Option<String>,
+    pub resource: Option<ResourceName>,
     /// The Group whose Grants are listed.
     #[arg(long, value_parser = group_name, conflicts_with = "resource")]
-    pub group: Option<String>,
+    pub group: Option<Group>,
     #[command(flatten)]
     pub output: Output,
 }
@@ -165,10 +166,10 @@ pub struct GrantsArgs {
 pub struct ResourcesArgs {
     /// One Resource by name, instead of the page of them.
     #[arg(value_parser = a_resource_name)]
-    pub name: Option<String>,
+    pub name: Option<ResourceName>,
     /// Only the Resources whose name comes after this one.
     #[arg(long, value_parser = a_resource_name)]
-    pub after: Option<String>,
+    pub after: Option<ResourceName>,
     /// How many at most (1 to 100; 100 without it).
     #[arg(long, value_parser = clap::value_parser!(u8).range(1..=100))]
     pub limit: Option<u8>,
@@ -211,7 +212,7 @@ pub enum ResourceCommand {
 )]
 pub struct RegisterArgs {
     #[arg(value_parser = a_resource_name)]
-    pub name: String,
+    pub name: ResourceName,
     /// postgres or storage.
     #[arg(long, value_parser = kind)]
     pub kind: ResourceKind,
@@ -257,7 +258,7 @@ pub struct RegisterArgs {
 )]
 pub struct LoginsArgs {
     #[arg(value_parser = a_resource_name)]
-    pub name: String,
+    pub name: ResourceName,
     /// The new host (an address change connects every login).
     #[arg(long)]
     pub host: Option<String>,
@@ -290,7 +291,7 @@ pub struct LoginsArgs {
 #[derive(clap::Args)]
 pub struct EditArgs {
     #[arg(value_parser = a_resource_name)]
-    pub name: String,
+    pub name: ResourceName,
     /// The new description.
     #[arg(long)]
     pub description: Option<String>,
@@ -308,7 +309,7 @@ pub struct EditArgs {
 #[derive(clap::Args)]
 pub struct LocationArgs {
     #[arg(value_parser = a_resource_name)]
-    pub name: String,
+    pub name: ResourceName,
     /// The new directory, beneath the storage root.
     #[arg(long, value_parser = absolute_path)]
     pub directory: String,
@@ -320,7 +321,7 @@ pub struct LocationArgs {
 #[derive(clap::Args)]
 pub struct RemoveArgs {
     #[arg(value_parser = a_resource_name)]
-    pub name: String,
+    pub name: ResourceName,
     /// Remove it: without this, nothing is asked.
     #[arg(long, action = clap::ArgAction::Count)]
     pub yes: u8,
@@ -333,7 +334,7 @@ pub struct RemoveArgs {
 pub struct ApplicationsArgs {
     /// Only the Applications whose name comes after this one.
     #[arg(long, value_parser = any_application_name)]
-    pub after: Option<String>,
+    pub after: Option<ApplicationName>,
     /// How many Applications at most (1 to 100; 100 without it).
     #[arg(long, value_parser = clap::value_parser!(u8).range(1..=100))]
     pub limit: Option<u8>,
@@ -346,7 +347,7 @@ pub struct ApplicationsArgs {
 pub struct SwitchArgs {
     /// The Application.
     #[arg(value_parser = any_application_name)]
-    pub application: String,
+    pub application: ApplicationName,
     #[command(flatten)]
     pub output: Output,
 }
@@ -356,13 +357,13 @@ pub struct SwitchArgs {
 pub struct OperationLogArgs {
     /// Only the entries of this User (their id).
     #[arg(long, value_parser = user_id)]
-    pub user: Option<String>,
+    pub user: Option<UserId>,
     /// Only the entries of this Application.
     #[arg(long, value_parser = any_application_name)]
-    pub application: Option<String>,
+    pub application: Option<ApplicationName>,
     /// Only the entries on this Resource.
     #[arg(long, value_parser = a_resource_name)]
-    pub resource: Option<String>,
+    pub resource: Option<ResourceName>,
     /// Only the entries whose host is exactly this: a fetch's host, as the
     /// list writes it.
     #[arg(long, value_parser = super::outbound::host_filter)]
@@ -390,30 +391,18 @@ pub struct OperationLogArgs {
 
 /// A name an Application could have (a reserved one included: it names no
 /// Application, which the installation says).
-fn any_application_name(text: &str) -> Result<String, Rejected> {
-    ApplicationName::shaped(text)
-        .map(ApplicationName::into_string)
-        .map_err(|_| Rejected::Fixed(NOT_AN_APPLICATION_NAME))
+fn any_application_name(text: &str) -> Result<ApplicationName, Rejected> {
+    ApplicationName::shaped(text).map_err(|_| Rejected::Fixed(NOT_AN_APPLICATION_NAME))
 }
 
-fn group_name(text: &str) -> Result<String, Rejected> {
-    if Group::check(text).is_ok() {
-        Ok(text.to_owned())
-    } else {
-        Err(Rejected::Fixed(
-            "not a Group: 1 to 256 bytes without control characters",
-        ))
-    }
+fn group_name(text: &str) -> Result<Group, Rejected> {
+    Group::new(text)
+        .map_err(|_| Rejected::Fixed("not a Group: 1 to 256 bytes without control characters"))
 }
 
-fn user_id(text: &str) -> Result<String, Rejected> {
-    if !crate::resources::fits_text(text, MAX_ENTRY_BYTES) {
-        Err(Rejected::Fixed(
-            "not a user id: 1 to 256 bytes without control characters",
-        ))
-    } else {
-        Ok(text.to_owned())
-    }
+fn user_id(text: &str) -> Result<UserId, Rejected> {
+    UserId::new(text)
+        .map_err(|_| Rejected::Fixed("not a user id: 1 to 256 bytes without control characters"))
 }
 
 fn time(text: &str) -> Result<String, Rejected> {
@@ -550,7 +539,10 @@ async fn applications(args: &ApplicationsArgs) -> Result<Done, Ending> {
     let kept = signed_in()?;
     let asked = [
         ("limit", args.limit.map(|n| n.to_string())),
-        ("after", args.after.clone()),
+        (
+            "after",
+            args.after.as_ref().map(|name| name.as_str().to_owned()),
+        ),
     ];
     let page = get_signed_in(
         &kept,
@@ -751,9 +743,20 @@ async fn switch(args: &SwitchArgs, switch: Switch) -> Result<Done, Ending> {
 async fn operation_log(args: &OperationLogArgs) -> Result<Done, Ending> {
     let kept = signed_in()?;
     let filters = [
-        (LogFilter::User.word(), args.user.clone()),
-        (LogFilter::Application.word(), args.application.clone()),
-        (LogFilter::Resource.word(), args.resource.clone()),
+        (
+            LogFilter::User.word(),
+            args.user.as_ref().map(|name| name.as_str().to_owned()),
+        ),
+        (
+            LogFilter::Application.word(),
+            args.application
+                .as_ref()
+                .map(|name| name.as_str().to_owned()),
+        ),
+        (
+            LogFilter::Resource.word(),
+            args.resource.as_ref().map(|name| name.as_str().to_owned()),
+        ),
         (LogFilter::Host.word(), args.host.clone()),
         (LogFilter::Outcome.word(), args.outcome.clone()),
         (LogFilter::Since.word(), args.since.clone()),
@@ -1176,7 +1179,10 @@ async fn resources(args: &ResourcesArgs) -> Result<Done, Ending> {
         None => {
             let asked = [
                 ("limit", args.limit.map(|n| n.to_string())),
-                ("after", args.after.clone()),
+                (
+                    "after",
+                    args.after.as_ref().map(|name| name.as_str().to_owned()),
+                ),
             ];
             let page =
                 get_signed_in(&kept, &format!("/v1/admin/resources{}", query_of(&asked))).await?;
@@ -1333,7 +1339,7 @@ async fn register(args: &RegisterArgs) -> Result<Done, Ending> {
     let kind = args.kind;
     // Copied: each text is written once, into one request's body.
     let mut body = RegisterBody {
-        name: args.name.clone(),
+        name: args.name.as_str().to_owned(),
         kind,
         description: args.description.clone(),
         owner: args.owner.clone(),
@@ -1617,7 +1623,7 @@ async fn grant(args: &GrantArgs) -> Result<Done, Ending> {
         Method::POST,
         &format!("/v1/resources/{}/grants", args.resource),
         &GrantBody {
-            group: &args.group,
+            group: args.group.as_str(),
             access: args.access,
         },
     )
@@ -1653,7 +1659,7 @@ async fn revoke(args: &RevokeArgs) -> Result<Done, Ending> {
         &format!(
             "/v1/resources/{}/grants/{}",
             args.resource,
-            crate::percent::encode_segment(&args.group)
+            crate::percent::encode_segment(args.group.as_str())
         ),
         &(),
     )
@@ -1680,18 +1686,19 @@ async fn revoke(args: &RevokeArgs) -> Result<Done, Ending> {
 fn grant_line(
     words: &mut String,
     group: &Theirs,
-    access: &str,
+    access: AccessLevel,
     by: Option<&str>,
     at: Option<&str>,
 ) {
     match (by, at) {
         (Some(by), Some(at)) => say!(
             words,
-            "  {group}  {access}  set by {} on {}",
+            "  {group}  {}  set by {} on {}",
+            access.word(),
             Theirs::from(by),
             Theirs::from(day_of(at))
         ),
-        _ => say!(words, "  {group}  {access}  not recorded"),
+        _ => say!(words, "  {group}  {}  not recorded", access.word()),
     }
 }
 
@@ -1725,7 +1732,7 @@ async fn grants(args: &GrantsArgs) -> Result<Done, Ending> {
                     grant_line(
                         &mut words,
                         &Theirs::from(&*grant.group),
-                        grant.access.word(),
+                        grant.access,
                         grant.granted_by.as_deref(),
                         grant.granted_at.as_deref(),
                     );
@@ -1741,7 +1748,7 @@ async fn grants(args: &GrantsArgs) -> Result<Done, Ending> {
                 &kept,
                 &format!(
                     "/v1/admin/grants?group={}",
-                    crate::percent::encode_segment(group)
+                    crate::percent::encode_segment(group.as_str())
                 ),
             )
             .await?;
@@ -1766,7 +1773,7 @@ async fn grants(args: &GrantsArgs) -> Result<Done, Ending> {
                     grant_line(
                         &mut words,
                         &Theirs::from(what.as_str()),
-                        grant.access.word(),
+                        grant.access,
                         grant.granted_by.as_deref(),
                         grant.granted_at.as_deref(),
                     );
@@ -1779,8 +1786,8 @@ async fn grants(args: &GrantsArgs) -> Result<Done, Ending> {
 
 /// Which of `grants`' two lists was asked for.
 enum Either<'a> {
-    Resource(&'a str),
-    Group(&'a str),
+    Resource(&'a ResourceName),
+    Group(&'a Group),
 }
 
 #[cfg(test)]
@@ -2156,15 +2163,7 @@ mod resource_view_tests {
         let page: AdminResourcesView =
             shaped(at(), json!({"resources": [resource()], "next": "x"}))
                 .unwrap_or_else(|_| unreachable!());
-        assert_eq!(
-            (
-                page.resources.len(),
-                page.next
-                    .as_ref()
-                    .map(crate::resource_name::ResourceName::as_str)
-            ),
-            (1, Some("x"))
-        );
+        assert_eq!((page.resources.len(), page.next.as_deref()), (1, Some("x")));
         let mut changed = resource();
         changed["warnings"] = json!([]);
         let changed: AdminChangedView = shaped(at(), changed).unwrap_or_else(|_| unreachable!());

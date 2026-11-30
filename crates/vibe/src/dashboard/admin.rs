@@ -70,12 +70,13 @@ struct GrantFields {
 /// What a Grant's form gave: the Group, the access, and the field named
 /// twice if one was. Each field is read on its own from the same bytes, so
 /// one given twice is as if it were not given and the other keeps its value.
-type GrantRead = (Option<String>, Option<String>, Option<&'static str>);
+type GrantRead = (Option<String>, Option<String>, bool);
 
 fn grant_form(bytes: &[u8]) -> Result<GrantRead, Unread> {
     let (group, twice) = match fields_of::<GroupField>(bytes) {
-        Ok(found) => (found.group, None),
-        Err(Unread::Fields(FormError::Twice(field))) => (None, Some(field)),
+        Ok(found) => (found.group, false),
+        // `GroupField` has one field, so a field given twice is the Group.
+        Err(Unread::Fields(FormError::Twice(_))) => (None, true),
         Err(refused) => return Err(refused),
     };
     let access = match fields_of::<AccessField>(bytes) {
@@ -141,10 +142,14 @@ impl Ingress {
     /// `GET /admin/applications/<name>/disable`: the page that confirms
     /// it, with its usage from a reading of every Application.
     pub(super) async fn confirm_disable(&self, viewer: &Viewer<'_>, name: &str) -> Answer {
-        if ApplicationName::check(name).is_err() {
+        let Ok(typed) = ApplicationName::new(name) else {
             return admin_pages::no_application(viewer, name);
-        }
-        match self.api.read_every_application(Which::Named(name), 1).await {
+        };
+        match self
+            .api
+            .read_every_application(Which::Named(&typed), 1)
+            .await
+        {
             Ok(read) => match read.rows.first() {
                 Some(application) => admin_pages::confirm_disable(viewer, application),
                 None => admin_pages::no_application(viewer, name),
@@ -381,7 +386,7 @@ impl Ingress {
                 "A Group is 1 to 256 bytes of UTF-8 without a control character: write it exactly as the company's directory names it."
                     .to_owned(),
             ),
-            None if twice == Some("group") => {
+            None if twice => {
                 Some("The form gives the Group twice: give it once.".to_owned())
             }
             None => Some(
@@ -861,7 +866,7 @@ mod grant_form_tests {
             grant_form(b"group=ok&access=read&access=write").expect("read");
         assert_eq!(group.as_deref(), Some("ok"));
         assert_eq!(access, None);
-        assert_eq!(twice, None);
+        assert!(!twice);
     }
 
     #[test]
@@ -869,7 +874,7 @@ mod grant_form_tests {
         let (group, access, twice) = grant_form(b"group=a&access=read&group=b").expect("read");
         assert_eq!(group, None);
         assert_eq!(access.as_deref(), Some("read"));
-        assert_eq!(twice, Some("group"));
+        assert!(twice);
     }
 
     #[test]

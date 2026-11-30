@@ -921,6 +921,8 @@ fn described(entries: &[Entry]) -> String {
             Named::User(id) => text.push_str(&format!("the person {id:?}")),
             Named::Group(group) => text.push_str(&format!("the Group {group:?}")),
             Named::Everyone => text.push_str("everyone"),
+            Named::OddUser(id) => text.push_str(&format!("the person {id:?}")),
+            Named::OddGroup(group) => text.push_str(&format!("the Group {group:?}")),
         }
     }
     text

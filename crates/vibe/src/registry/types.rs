@@ -6,7 +6,6 @@ use authz::AccessLevel;
 use serde::{Deserialize, Serialize};
 
 use crate::own_db::Migration;
-use crate::platform_db::DbError;
 use crate::resource_name::Group;
 use crate::resources::ResourceKind;
 use crate::user::{User, UserId};
@@ -83,6 +82,7 @@ impl Lists {
                 self.groups.insert(group.clone());
             }
             Named::Everyone => self.everyone = true,
+            Named::OddUser(_) | Named::OddGroup(_) => {}
         }
     }
 
@@ -262,6 +262,14 @@ pub enum Named {
     Group(Group),
     /// Every User who can sign in (shared with only).
     Everyone,
+    /// A stored person's id that fails the rule of a `UserId`, as written.
+    /// No write of the program stores one; if a row has one (edited by
+    /// hand), it is listed as the text it is, as before the types, and
+    /// it names nobody.
+    OddUser(String),
+    /// A stored Group that fails the rule of a `Group`, as written; it
+    /// names no Group of anyone.
+    OddGroup(String),
 }
 
 impl Named {
@@ -271,22 +279,28 @@ impl Named {
             Self::User(id) => (EntryKind::User, id.as_str()),
             Self::Group(group) => (EntryKind::Group, group.as_str()),
             Self::Everyone => (EntryKind::Everyone, ""),
+            Self::OddUser(id) => (EntryKind::User, id),
+            Self::OddGroup(group) => (EntryKind::Group, group),
         }
     }
 
-    /// The entry a row stores. A stored name that fails its type's rule
-    /// (no write of the program stores one: every entry is made from a
-    /// `UserId` or a `Group`) fails the read of its row as an unexpected
-    /// answer, as a stored word outside a set does.
-    pub(super) fn of_stored(kind: EntryKind, name: String) -> Result<Self, DbError> {
+    /// The entry a row stores. A stored name that fails its type's rule is
+    /// carried as written (`OddUser`, `OddGroup`): the listing does not fail
+    /// whole, and it matches nobody.
+    pub(super) fn of_stored(kind: EntryKind, name: String) -> Self {
         match kind {
-            EntryKind::User => UserId::from_owned(name)
-                .map(Self::User)
-                .map_err(|_| DbError::unexpected("an entry of a list that names no User id")),
-            EntryKind::Group => Group::from_owned(name)
-                .map(Self::Group)
-                .map_err(|_| DbError::unexpected("an entry of a list that names no Group")),
-            EntryKind::Everyone => Ok(Self::Everyone),
+            // The rule is checked on the text first, so that a text that
+            // fails keeps its own buffer; the copy of a valid one is once
+            // per entry read (at most 1,100 a list read, never a request).
+            EntryKind::User => match UserId::new(&name) {
+                Ok(id) => Self::User(id),
+                Err(_) => Self::OddUser(name),
+            },
+            EntryKind::Group => match Group::new(&name) {
+                Ok(group) => Self::Group(group),
+                Err(_) => Self::OddGroup(name),
+            },
+            EntryKind::Everyone => Self::Everyone,
         }
     }
 
@@ -294,8 +308,9 @@ impl Named {
     pub fn names(&self, user: &User) -> bool {
         match self {
             Self::User(id) => id.as_str() == user.id.as_str(),
-            Self::Group(group) => user.is_in(group.as_str()),
+            Self::Group(group) => user.is_in_group(group),
             Self::Everyone => true,
+            Self::OddUser(_) | Self::OddGroup(_) => false,
         }
     }
 }
@@ -826,12 +841,35 @@ mod stored_declared_tests {
 #[cfg(test)]
 mod lists_tests {
     use super::*;
-    use crate::user::UserId;
+
+    #[test]
+    fn a_stored_name_that_breaks_its_rule_is_kept_as_written_and_names_nobody() {
+        let odd_user = Named::of_stored(EntryKind::User, "bad\u{7}id".to_owned());
+        let odd_group = Named::of_stored(EntryKind::Group, String::new());
+        assert_eq!(odd_user, Named::OddUser("bad\u{7}id".to_owned()));
+        assert_eq!(odd_group, Named::OddGroup(String::new()));
+        assert_eq!(odd_user.stored(), (EntryKind::User, "bad\u{7}id"));
+        assert_eq!(odd_group.stored(), (EntryKind::Group, ""));
+        let user = User::new(
+            UserId::new("ada").expect("a user id"),
+            vec![ProviderGroup::from("")],
+        );
+        assert!(!odd_user.names(&user));
+        assert!(!odd_group.names(&user));
+        let mut lists = Lists::default();
+        lists.add(&odd_user);
+        assert!(lists.users.is_empty() && lists.groups.is_empty());
+        assert_eq!(
+            Named::of_stored(EntryKind::User, "ada".to_owned()),
+            Named::User("ada".into())
+        );
+    }
+    use crate::user::{ProviderGroup, UserId};
 
     fn user(id: &str, groups: &[&str]) -> User {
         User::new(
             UserId::new(id).expect("a user id"),
-            groups.iter().map(|g| (*g).to_owned()).collect(),
+            groups.iter().map(|g| ProviderGroup::from(*g)).collect(),
         )
     }
 

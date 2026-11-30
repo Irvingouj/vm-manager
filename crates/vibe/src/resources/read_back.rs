@@ -92,7 +92,7 @@ impl Resources {
         }
         let revision = resource.known_revision();
         *resource.grants.write() = Grants::Known {
-            grants: grants_of(all::<StoredGrant>(&grants)?),
+            grants: grants_of(resource.id, all::<StoredGrant>(&grants)?),
             revision,
         };
         let resource = Arc::new(resource);
@@ -375,7 +375,7 @@ impl Resources {
                     .await?;
                 transaction.commit().await?;
                 Ok(Some(StoredRow {
-                    grants: grants_of(all::<StoredGrant>(&rows)?),
+                    grants: grants_of(id, all::<StoredGrant>(&rows)?),
                     ..StoredRow::from_row(&found)?
                 }))
             })
@@ -446,17 +446,68 @@ log::record_type! {
 }
 
 /// The Grants of rows `group_name, access, revision`, by Group.
-fn grants_of(stored: Vec<StoredGrant>) -> BTreeMap<Group, Granted> {
+///
+/// A row whose Group fails the rule of a `Group` (no write of the program
+/// stores one; it can only be edited by hand) is left out and reported
+/// (`grant-unreadable`): the Resource's other Grants are served.
+fn grants_of(resource_id: i64, stored: Vec<StoredGrant>) -> BTreeMap<Group, Granted> {
     stored
         .into_iter()
-        .map(|StoredGrant { group, granted }| (group, granted))
+        .filter_map(|StoredGrant { group, granted }| match group {
+            Some(group) => Some((group, granted)),
+            None => {
+                left_out(resource_id, "grant-group-is-no-group");
+                None
+            }
+        })
         .collect()
+}
+
+/// Leaves out of a read what no write of the program stored (the row was
+/// edited by hand), with a record of the Resource (`resource-unusable`, by its
+/// row's id, `problem` saying what).
+pub(super) fn left_out(resource_id: i64, problem: &str) {
+    log::report(&super::resource::ResourceUnusable {
+        resource: &format!("id {resource_id}"),
+        problem,
+    });
+}
+
+/// The columns `id` and `name` of a Resource's row, to say whether the name is
+/// one.
+pub(super) struct StoredName {
+    id: i64,
+    name: String,
+}
+
+impl FromRow for StoredName {
+    type Error = DbError;
+
+    fn from_row(row: &Row) -> Result<Self, DbError> {
+        Ok(Self {
+            id: column(row, "id")?,
+            name: column(row, "name")?,
+        })
+    }
+}
+
+impl StoredName {
+    /// Whether the name is a Resource's name; if not, it is reported and the
+    /// row is to be left out (no write of the program stores one).
+    pub(super) fn readable(&self) -> bool {
+        if ResourceName::check(&self.name).is_ok() {
+            return true;
+        }
+        left_out(self.id, "name-is-no-name");
+        false
+    }
 }
 
 /// A Grant as the columns `group_name`, `access`, `revision`, `granted_by`
 /// and `granted_at` hold it, with its Group.
 pub(super) struct StoredGrant {
-    pub(super) group: Group,
+    /// `None` when the stored Group fails the rule of a `Group`.
+    pub(super) group: Option<Group>,
     pub(super) granted: Granted,
 }
 
@@ -467,7 +518,7 @@ impl FromRow for StoredGrant {
         let granted_by: Option<String> = column(row, "granted_by")?;
         let granted_at: Option<String> = column(row, "granted_at")?;
         Ok(Self {
-            group: column(row, "group_name")?,
+            group: Group::from_owned(column::<String>(row, "group_name")?).ok(),
             granted: Granted {
                 level: StoredLevel::from_row(row)?.0,
                 revision: column(row, "revision")?,
@@ -492,5 +543,29 @@ impl FromRow for GrantOfResource {
             resource: column(row, "resource_id")?,
             grant: StoredGrant::from_row(row)?,
         })
+    }
+}
+
+#[cfg(test)]
+mod grants_of_tests {
+    use super::*;
+
+    fn stored(group: &str) -> StoredGrant {
+        StoredGrant {
+            group: Group::new(group).ok(),
+            granted: Granted {
+                level: authz::AccessLevel::Read,
+                revision: 1,
+                granted_by: None,
+                granted_at: None,
+            },
+        }
+    }
+
+    #[test]
+    fn a_grant_of_a_stored_group_that_is_no_group_is_left_out_not_the_read() {
+        let kept = grants_of(1, vec![stored("staff"), stored(""), stored("a\u{7}b")]);
+        assert_eq!(kept.len(), 1);
+        assert!(kept.contains_key("staff"));
     }
 }

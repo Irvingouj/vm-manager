@@ -1151,7 +1151,7 @@ pub(crate) fn resources(
                 }
             }
         }
-        (pager(RESOURCES_PATH, after, read.next.as_ref().map(ResourceName::as_str)))
+        (pager(RESOURCES_PATH, after, read.next.as_deref()))
     };
     section_page(
         StatusCode::OK,
@@ -1962,7 +1962,7 @@ mod tests {
         for ((after, next), expected) in cases.into_iter().zip(expected) {
             let read = AdminResourcesView {
                 resources: Vec::new(),
-                next: next.map(crate::resource_name::ResourceName::from),
+                next: next.map(str::to_owned),
             };
             let (status, html) = html_of(resources(&viewer, &read, after)).await;
             assert_eq!(status, StatusCode::OK);

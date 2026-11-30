@@ -74,7 +74,7 @@ use crate::runner;
 use crate::sign_in::{ChosenTestUser, LocalSignIn};
 use crate::storage::{self, Storage};
 use crate::tool_credentials::{DEFAULT_LIFETIME, ToolCredentials, Unchecked};
-use crate::user::User;
+use crate::user::{ProviderGroup, User};
 
 /// Where a local command works, and how it names itself.
 pub(super) struct Base<'a> {
@@ -1323,7 +1323,7 @@ pub(super) async fn serve_and_collect(
             .user
             .groups
             .iter()
-            .map(|g| g.as_str().to_owned())
+            .map(|g| ProviderGroup::from(g.as_str()))
             .collect(),
     )));
     let response = live.ingress.handle(request).await;
