@@ -92,7 +92,7 @@ use crate::storage::{Directory, Files, Location};
 
 use self::connection::sealed;
 use self::read_back::GrantOfResource;
-use self::resource::{Database, Granted, Grants, Reach, Texts, unserved};
+use self::resource::{Database, Granted, Grants, Reach, ReportedOnce, Texts, unserved};
 
 /// The kinds of Resource there are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -631,6 +631,7 @@ impl Resources {
             writes: tokio::sync::Mutex::new(()),
             pulls: Semaphore::new(PULLS_AT_ONCE),
             removal: Mutex::new(None),
+            removal_reported: ReportedOnce::default(),
             location_change: Mutex::new(None),
         })
     }

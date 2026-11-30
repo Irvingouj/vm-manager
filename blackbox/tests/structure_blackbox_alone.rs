@@ -22,6 +22,9 @@ use std::fs;
 mod support;
 use support::root;
 
+#[path = "support/manifest.rs"]
+mod manifest;
+
 /// A package of the lock file: whether it comes from outside (it has a
 /// `source`), and the names of what it depends on.
 struct Package {
@@ -33,30 +36,15 @@ struct Package {
 /// entry holding what either depends on: more is reached, never less.
 fn packages(lock: &str) -> BTreeMap<String, Package> {
     let mut all: BTreeMap<String, Package> = BTreeMap::new();
-    for block in lock.split("[[package]]").skip(1) {
-        let mut name = None;
-        let mut from_outside = false;
-        let mut depends_on = Vec::new();
-        let mut in_dependencies = false;
-        for line in block.lines() {
-            let line = line.trim();
-            if let Some(value) = line.strip_prefix("name = ") {
-                name = Some(value.trim_matches('"').to_owned());
-            } else if line.starts_with("source = ") {
-                from_outside = true;
-            } else if line.starts_with("dependencies = [") {
-                in_dependencies = true;
-            } else if in_dependencies {
-                if line.starts_with(']') {
-                    in_dependencies = false;
-                } else if let Some(first) = line.trim_matches(['"', ',']).split(' ').next() {
-                    // `"name"`, `"name version"` or `"name version (source)"`.
-                    depends_on.push(first.to_owned());
-                }
-            }
-        }
-        let name = name.expect("a package of the lock file has no name");
-        match all.entry(name) {
+    for read in manifest::lock_packages(lock) {
+        let from_outside = read.source.is_some();
+        // `"name"`, `"name version"` or `"name version (source)"`.
+        let depends_on: Vec<String> = read
+            .dependencies
+            .iter()
+            .filter_map(|d| d.split(' ').next().map(str::to_owned))
+            .collect();
+        match all.entry(read.name) {
             Entry::Vacant(vacant) => {
                 vacant.insert(Package {
                     from_outside,

@@ -57,6 +57,9 @@ yaml-rust2 = { version = "0.13", default-features = false }
 # The structure tests of the program's source read its Rust as a tree
 # (tests/support/scan.rs), not as text: the version the lock already holds.
 syn = { version = "2", features = ["full", "visit"] }
+# The structure tests read the manifests and the lock as TOML, not as text.
+serde.workspace = true
+toml = { version = "0.9", default-features = false, features = ["parse", "serde"] }
 # The tokens of a macro's arguments, which the same scanner reads (the version
 # `syn` already holds).
 proc-macro2 = "1"

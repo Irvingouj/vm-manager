@@ -15,7 +15,7 @@ use super::connection::Connection;
 use super::connection::sealed;
 use super::read_back::resource_unknown;
 use super::resource::{
-    Database, Grants, NewReach, NewResource, PULLS_AT_ONCE, Reach, Resource, Texts,
+    Database, Grants, NewReach, NewResource, PULLS_AT_ONCE, Reach, ReportedOnce, Resource, Texts,
 };
 use super::{
     Inserted, LocationChanged, MAX_RESOURCES, Registered, Removed, Replaced, ResourceKind,
@@ -215,6 +215,7 @@ impl Resources {
             writes: tokio::sync::Mutex::new(()),
             pulls: Semaphore::new(PULLS_AT_ONCE),
             removal: Mutex::new(None),
+            removal_reported: ReportedOnce::default(),
             location_change: Mutex::new(None),
         });
         self.all
@@ -505,20 +506,13 @@ impl Resources {
         };
         if removed {
             resource.let_go(&self.unknown);
-            // The record a removal owes is taken here, once: the API clears
-            // `removal` before it calls this when it knows the answer
-            // (`api/resources.rs`, which then writes `resource-removed`
-            // itself), so only a removal whose answer was lost is written
-            // here, by whoever finds the row gone. One race is not closed: a
-            // reading that finds the row gone after the commit and before
-            // the API's `clear_removal` takes the record here, and the API,
-            // which still knows the answer, writes it as well; the program
-            // then says `resource-removed` twice for that one removal.
+            // A removal whose answer was lost owes its record to whoever
+            // finds the row gone: the pending is taken here, and the record
+            // is written once for the Resource (`report_removal`), so the
+            // API, which writes it when it knows the answer, and this
+            // reading cannot both write it, in either order or together.
             if let Some(by) = resource.take_removal() {
-                log::report(&ResourceRemoved {
-                    resource: &resource.name,
-                    by: &by,
-                });
+                resource.report_removal(&by);
             }
             held
         } else {
