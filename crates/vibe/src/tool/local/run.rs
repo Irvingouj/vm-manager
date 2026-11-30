@@ -52,7 +52,7 @@ use crate::app_logs::{self, Query, Writer};
 use crate::executor;
 use crate::gateway::PlatformGateway;
 use crate::ingress::{GivenToCode, Ingress, REQUEST_ID_HEADER};
-use crate::oplog::OperationLog;
+use crate::oplog::{LoggedEntry, OperationLog};
 use crate::origin::Public;
 use crate::own_db::OwnDatabases;
 use crate::platform::{Limits, Platform};
@@ -1212,7 +1212,7 @@ pub(super) struct Served {
     pub body: Bytes,
     pub request_id: String,
     /// Its operations' entries in the local Operation log, oldest first.
-    pub operations: Vec<Value>,
+    pub operations: Vec<LoggedEntry>,
     pub printed: Value,
     pub uncaught: Value,
     /// `records-incomplete`, for each part that did not come in time.

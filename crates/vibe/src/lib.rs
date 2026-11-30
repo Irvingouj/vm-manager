@@ -91,6 +91,7 @@ pub mod ingress;
 pub mod log;
 pub mod migration_text;
 pub mod oidc;
+pub mod open;
 pub mod open_files;
 pub mod oplog;
 pub mod origin;

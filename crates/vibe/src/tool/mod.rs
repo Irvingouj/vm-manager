@@ -952,9 +952,12 @@ fn error_words(reply: &Reply) -> (Option<&str>, Option<&str>) {
     )
 }
 
-/// `value` read as `T`, else an unexpected answer.
-fn shaped<T: for<'de> Deserialize<'de>>(at: Installation<'_>, value: Value) -> Result<T, Ending> {
-    serde_json::from_value(value)
+/// `value` (owned or borrowed) read as `T`, else an unexpected answer.
+fn shaped<T: for<'de> Deserialize<'de>>(
+    at: Installation<'_>,
+    value: impl std::borrow::Borrow<Value>,
+) -> Result<T, Ending> {
+    T::deserialize(value.borrow())
         .map_err(|_| unexpected(at, "its answer does not have the fields asked for"))
 }
 

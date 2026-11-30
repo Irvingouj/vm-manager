@@ -23,6 +23,7 @@ use url::form_urlencoded;
 use super::pages::{self, Person, Viewer, disabled_mark, not_deployed, thousands, when};
 use crate::api::{AdminResourceView, LogQuery};
 use crate::oidc::connection::Stored;
+use crate::oplog::{LoggedEntry, Outcome};
 use crate::registry::AdminApplication;
 use crate::resources::{ResourceKind, level_name};
 use crate::theme::{self, CHEVRON, Icon, Layout, Mark, escape};
@@ -589,7 +590,7 @@ pub(crate) enum LogShown<'a> {
     /// The entries (oldest first, as the API answers them) and `earlier`.
     Entries {
         asked: &'a LogQuery,
-        entries: &'a [Value],
+        entries: &'a [LoggedEntry],
         earlier: Option<i64>,
     },
     /// A filter refused: (field, words, HTML).
@@ -788,25 +789,21 @@ fn filter_form(out: &mut String, typed: &Typed, error: Option<(&str, &str)>) {
 }
 
 /// The mark of an outcome: its drawing, its colour and its word.
-fn outcome_mark(outcome: &str) -> String {
+fn outcome_mark(outcome: Outcome) -> String {
     let (icon, word) = match outcome {
-        "allowed" => (Icon::Check, "Allowed"),
-        "refused" => (Icon::Cross, "Refused"),
-        "failed" => (Icon::Warn, "Failed"),
-        _ => (Icon::Pending, "Unfinished"),
+        Outcome::Allowed => (Icon::Check, "Allowed"),
+        Outcome::Refused => (Icon::Cross, "Refused"),
+        Outcome::Failed => (Icon::Warn, "Failed"),
+        Outcome::Unfinished => (Icon::Pending, "Unfinished"),
     };
-    let class = match outcome {
-        "allowed" | "refused" | "failed" => outcome,
-        _ => "unfinished",
-    };
-    theme::named(icon, word, &format!("mark {class}"))
+    theme::named(icon, word, &format!("mark {}", outcome.word()))
 }
 
 /// The entries, newest first, with the links to older and newest ones.
 fn entries_html(
     out: &mut String,
     asked: &LogQuery,
-    entries: &[Value],
+    entries: &[LoggedEntry],
     earlier: Option<i64>,
     kinds: &BTreeMap<String, &'static str>,
 ) {
@@ -896,13 +893,12 @@ fn filter_link(filters: &[(&str, &str)], kind: &str, value: &str) -> String {
 fn entry_html(
     out: &mut String,
     filters: &[(&str, &str)],
-    entry: &Value,
+    entry: &LoggedEntry,
     kinds: &BTreeMap<String, &'static str>,
 ) {
-    let text = |name: &str| entry.get(name).and_then(Value::as_str);
-    let id = entry.get("id").and_then(Value::as_i64).unwrap_or_default();
-    let outcome = text("outcome").unwrap_or_default();
-    let time = text("time").unwrap_or_default();
+    let id = entry.id;
+    let outcome = entry.outcome;
+    let time = entry.time.as_str();
     // To the second: `YYYY-MM-DD HH:MM:SS`.
     let shown_time = match (time.get(..10), time.get(11..19)) {
         (Some(day), Some(second)) => format!("{day} {second}"),
@@ -911,13 +907,13 @@ fn entry_html(
     write!(
         out,
         "<li class=\"entry\" data-vm-entry=\"{id}\" data-vm-outcome=\"{}\" data-vm-time=\"{}\"><div class=\"entry-line\">{}<time datetime=\"{}\">{}</time>",
-        escape(outcome),
+        escape(outcome.word()),
         escape(time),
         outcome_mark(outcome),
         escape(time),
         escape(&shown_time)
     ).ok();
-    match text("user") {
+    match entry.user.as_deref() {
         Some(user) => {
             write!(
                 out,
@@ -936,14 +932,11 @@ fn entry_html(
             .ok();
         }
     }
-    match text("application") {
+    match entry.application.as_deref() {
         Some(application) => {
-            let version = entry
-                .get("version")
-                .and_then(Value::as_i64)
-                .map_or_else(String::new, |v| {
-                    format!(" <span class=\"soft\">v{v}</span>")
-                });
+            let version = entry.version.map_or_else(String::new, |v| {
+                format!(" <span class=\"soft\">v{v}</span>")
+            });
             write!(
                 out,
                 "<span>{}{}{version}</span>",
@@ -961,7 +954,7 @@ fn entry_html(
             .ok();
         }
     }
-    match text("host") {
+    match entry.host.as_deref() {
         Some(host) => {
             // A fetch's entry shows where it went, where another shows its
             // Resource.
@@ -974,12 +967,12 @@ fn entry_html(
             )
             .ok();
         }
-        None => match text("resource") {
+        None => match entry.resource.as_deref() {
             Some(resource) => {
                 // Its registered kind; a Storage operation tells its own when the
                 // Resource is no longer registered.
                 let kind = kinds.get(resource).copied().or_else(|| {
-                    text("operation")
+                    Some(entry.operation.as_str())
                         .filter(|operation| operation.starts_with("storage."))
                         .map(|_| "storage")
                 });
@@ -999,11 +992,11 @@ fn entry_html(
     write!(
         out,
         "<span><code>{}</code></span>",
-        escape(text("operation").unwrap_or_default())
+        escape(&entry.operation)
     )
     .ok();
-    match (outcome, text("reason"), text("error")) {
-        ("refused", Some(reason), _) => {
+    match (outcome, entry.reason.as_deref(), entry.error.as_deref()) {
+        (Outcome::Refused, Some(reason), _) => {
             write!(
                 out,
                 "<span class=\"reason\"><code data-vm-reason>{}</code></span>",
@@ -1011,7 +1004,7 @@ fn entry_html(
             )
             .ok();
         }
-        ("failed", _, Some(error)) => {
+        (Outcome::Failed, _, Some(error)) => {
             write!(
                 out,
                 "<span class=\"reason failed\"><code data-vm-error-code>{}</code></span>",
@@ -1026,32 +1019,27 @@ fn entry_html(
         "</div><details><summary>Details<span class=\"vh\"> of entry {id}</span></summary>"
     )
     .ok();
-    if let Some(statement) = text("statement") {
+    if let Some(statement) = entry.statement.as_deref() {
         write!(out, "<pre class=\"statement\">{}</pre>", escape(statement)).ok();
     }
     out.push_str("<dl class=\"facts\">");
-    let number = |name: &str| {
-        entry
-            .get(name)
-            .and_then(Value::as_i64)
-            .map_or_else(|| "\u{2014}".to_owned(), |n| n.to_string())
-    };
     write!(
         out,
         "<dt>Rows</dt><dd>{}</dd><dt>Duration</dt><dd>{}</dd>",
-        number("rows"),
         entry
-            .get("duration_ms")
-            .and_then(Value::as_i64)
+            .rows
+            .map_or_else(|| "\u{2014}".to_owned(), |n| n.to_string()),
+        entry
+            .duration_ms
             .map_or_else(|| "\u{2014}".to_owned(), |n| format!("{n} ms"))
     )
     .ok();
-    for (label, name) in [
-        ("Request", "request"),
-        ("Transaction", "transaction"),
-        ("As", "actor"),
+    for (label, value) in [
+        ("Request", entry.request.as_deref()),
+        ("Transaction", entry.transaction.as_deref()),
+        ("As", Some(entry.actor.word())),
     ] {
-        let value = text(name).map_or_else(
+        let value = value.map_or_else(
             || "\u{2014}".to_owned(),
             |v| format!("<code>{}</code>", escape(v)),
         );
@@ -1915,6 +1903,119 @@ mod tests {
         assert_eq!(
             body,
             said("Resources and Grants", "/admin/resources", "Resource")
+        );
+    }
+
+    /// An entry's row carries its outcome, its User, its Application with
+    /// the Version, its Resource and, for a refusal, its reason; what is
+    /// `null` is a dash or absent.
+    #[test]
+    fn an_entry_row_shows_its_members() {
+        use crate::oplog::testing::{failed, refused};
+        let kinds = BTreeMap::new();
+        let mut html = String::new();
+        super::entry_html(&mut html, &[], &refused(), &kinds);
+        for expected in [
+            "data-vm-entry=\"41\"",
+            "data-vm-outcome=\"refused\"",
+            "data-vm-time=\"2026-11-29T10:11:12.345678Z\"",
+            "<time datetime=\"2026-11-29T10:11:12.345678Z\">2026-11-29 10:11:12</time>",
+            "data-vm-filter=\"user\" href=\"/admin/operation-log?user=ada\">ada</a>",
+            "data-vm-filter=\"application\" href=\"/admin/operation-log?application=crm\">crm</a> <span class=\"soft\">v3</span>",
+            "data-vm-filter=\"resource\" href=\"/admin/operation-log?resource=orders\">orders</a>",
+            "<span><code>query</code></span>",
+            "<code data-vm-reason>no-grant</code>",
+            "<pre class=\"statement\">SELECT * FROM t WHERE id = $1</pre>",
+            "<dt>Rows</dt><dd>\u{2014}</dd><dt>Duration</dt><dd>\u{2014}</dd>",
+            "<dt>Request</dt><dd><code>req-1</code></dd>",
+            "<dt>Transaction</dt><dd>\u{2014}</dd>",
+            "<dt>As</dt><dd><code>user</code></dd>",
+            "<dt>Entry</dt><dd><code>41</code></dd>",
+        ] {
+            assert!(html.contains(expected), "{expected} is not in {html}");
+        }
+        let mut html = String::new();
+        super::entry_html(&mut html, &[], &failed(), &kinds);
+        for expected in [
+            "data-vm-outcome=\"failed\"",
+            "own database</span>",
+            "<code data-vm-error-code>23505</code>",
+            "<dt>Rows</dt><dd>0</dd><dt>Duration</dt><dd>7 ms</dd>",
+            "<dt>Transaction</dt><dd><code>tx-9</code></dd>",
+            "<dt>As</dt><dd><code>application</code></dd>",
+        ] {
+            assert!(html.contains(expected), "{expected} is not in {html}");
+        }
+        assert!(!html.contains("data-vm-reason"));
+    }
+
+    /// The mark of an entry still `unfinished`, and an entry of the
+    /// platform's own (`actor` `platform`).
+    #[test]
+    fn an_unfinished_entry_and_a_platform_entry_are_shown() {
+        use crate::oplog::{Actor, Outcome, testing::failed};
+        let mark = super::outcome_mark(Outcome::Unfinished);
+        assert!(
+            mark.contains("Unfinished") && mark.contains("mark unfinished"),
+            "{mark}"
+        );
+        let mut entry = failed();
+        entry.outcome = Outcome::Unfinished;
+        entry.actor = Actor::Platform;
+        let mut html = String::new();
+        super::entry_html(&mut html, &[], &entry, &BTreeMap::new());
+        assert!(html.contains("data-vm-outcome=\"unfinished\""), "{html}");
+        assert!(
+            html.contains("<dt>As</dt><dd><code>platform</code></dd>"),
+            "{html}"
+        );
+        assert!(!html.contains("data-vm-reason") && !html.contains("data-vm-error-code"));
+    }
+
+    /// What the platform kept of an operation is text of a User's or an
+    /// Application's: markup in any member is escaped, in a refusal and in
+    /// a failure alike.
+    #[test]
+    fn an_entry_row_escapes_what_it_shows() {
+        use crate::oplog::{Outcome, testing::refused};
+        let hostile = "a<script>b\"c&d'e";
+        let escaped = "a&lt;script&gt;b&quot;c&amp;d&#39;e";
+        let mut entry = refused();
+        entry.user = Some(hostile.to_owned());
+        entry.application = Some(hostile.to_owned());
+        entry.resource = Some(hostile.to_owned());
+        entry.operation = hostile.to_owned();
+        entry.statement = Some(hostile.to_owned());
+        entry.request = Some(hostile.to_owned());
+        entry.transaction = Some(hostile.to_owned());
+        entry.reason = Some(hostile.to_owned());
+        entry.error = Some(hostile.to_owned());
+        for outcome in [Outcome::Refused, Outcome::Failed] {
+            entry.outcome = outcome;
+            let mut html = String::new();
+            super::entry_html(&mut html, &[], &entry, &BTreeMap::new());
+            assert!(!html.contains("<script>"), "{html}");
+            assert!(!html.contains(hostile), "{html}");
+            assert!(html.contains(escaped), "{html}");
+            assert!(
+                html.contains(&format!(
+                    "<code data-vm-{}>{escaped}</code>",
+                    if outcome == Outcome::Refused {
+                        "reason"
+                    } else {
+                        "error-code"
+                    }
+                )),
+                "{html}"
+            );
+        }
+        // A host shown in place of the Resource.
+        entry.host = Some(hostile.to_owned());
+        let mut html = String::new();
+        super::entry_html(&mut html, &[], &entry, &BTreeMap::new());
+        assert!(
+            !html.contains("<script>") && !html.contains(hostile),
+            "{html}"
         );
     }
 }

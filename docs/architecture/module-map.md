@@ -16,6 +16,7 @@ The package `vibe` (`crates/vibe`) is one crate: the platform program (`vibe ser
 <!-- module-order:begin -->
 - `log`: the program's log, one JSON record per line.
 - `hex`: bytes as lower-case hex, the one encoder.
+- `open`: the one type for a JSON value of no fixed shape, always a member of a typed shape (ADR 0029).
 - `http_drive`: driving a hyper client connection beside the answer read from it.
 - `calendar`: dates: seconds to a civil date and back, RFC 3339 written and read.
 - `body`: reading a bounded request body within a time bound.

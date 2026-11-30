@@ -56,7 +56,7 @@ mod resources;
 mod route;
 pub(crate) use admin::{
     AdminRead, AdminResourcePage, AdminResourceRead, AdminResourceView, AdminResourcesView,
-    MAX_ADMIN_PAGE, Which,
+    EntriesView, MAX_ADMIN_PAGE, Which,
 };
 pub(crate) use applications::ListChanged;
 pub(crate) use forms::{FormProblem, MAX_ENTRY_BYTES, read_version};
