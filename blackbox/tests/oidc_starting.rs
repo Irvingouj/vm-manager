@@ -252,6 +252,11 @@ fn a_malformed_installation_key_is_a_start_up_failure_that_never_shows_it() {
     let short = STANDARD.encode([7_u8; 31]);
     let long = STANDARD.encode([7_u8; 33]);
     let hex = "a1".repeat(32);
+    // The program is got (built, when this test binary is the first to ask)
+    // before the clock starts: the 15 seconds are the program's start-up,
+    // not cargo's build, which the vendored runtime's build script makes run
+    // again on every first ask.
+    vm_binary();
     for (case, value) in [
         ("empty", ""),
         ("not base64", "this is not base64 at all, not one bit!!"),

@@ -1211,7 +1211,7 @@ fn expect_malformed(
 }
 
 #[test]
-fn a_marker_with_pumped_is_refused_alike_and_one_with_length_or_an_extra_key_is_taken_as_its_stream_alone()
+fn a_marker_with_pumped_length_or_an_extra_key_is_refused_alike_and_one_of_its_number_alone_is_taken()
  {
     let (s, _, _) = with_a_and_b();
     let request_bytes = vec![b'R'; REQUEST_BYTES];
@@ -1262,8 +1262,13 @@ fn a_marker_with_pumped_is_refused_alike_and_one_with_length_or_an_extra_key_is_
             }
             Some((answer, stored, host_calls_of(&s, &response)))
         };
-        // A marker with both `$native` and `$pumped` is refused alike.
-        for variant in ["pumped", "same"] {
+        // A marker with both `$native` and `$pumped` is refused alike; so is
+        // one with `$length` or an extra key ("Reading is strict": what
+        // Application code passes the platform has no member the host does
+        // not take; such a marker was read as its number alone before the
+        // host's arguments were read as types). None of them writes
+        // anything, of its own body or of another.
+        for variant in ["pumped", "same", "length", "extra"] {
             let runs: Vec<_> = ["unread", "begun", "nothing"]
                 .iter()
                 .filter_map(|state| run(variant, state, &mut problems).map(|r| (*state, r)))
@@ -1291,7 +1296,7 @@ fn a_marker_with_pumped_is_refused_alike_and_one_with_length_or_an_extra_key_is_
                 }
             }
         }
-        // With `$length` or an extra key the number alone is what is read.
+        // The number alone is what is read.
         for state in ["unread", "begun"] {
             let Some(plain) = run("plain", state, &mut problems) else {
                 continue;
@@ -1309,23 +1314,6 @@ fn a_marker_with_pumped_is_refused_alike_and_one_with_length_or_an_extra_key_is_
                     "{source}/plain/unread: expected the whole {whole} bytes written, got {}",
                     plain.0
                 ));
-            }
-            for variant in ["length", "extra"] {
-                let Some(other) = run(variant, state, &mut problems) else {
-                    continue;
-                };
-                if other != plain {
-                    problems.push(format!(
-                        "{source}/{variant}/{state}: expected the answer, the bytes stored ({:?}) and the host-call records of the number alone ({:?}); got {} / {} / {} against {} / {}",
-                        other.1.as_ref().map(Vec::len),
-                        plain.1.as_ref().map(Vec::len),
-                        other.0,
-                        other.2,
-                        "",
-                        plain.0,
-                        plain.2
-                    ));
-                }
             }
         }
     }

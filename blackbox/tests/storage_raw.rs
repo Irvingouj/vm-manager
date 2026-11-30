@@ -416,7 +416,7 @@ fn a_cursor_is_good_only_for_the_list_of_this_resource_prefix_and_delimiter() {
 #[test]
 fn as_user_is_taken_and_as_application_is_not_own_database() {
     let s = Storage::ready();
-    let mut args = json!({ "resource": MARKETING, "key": "u.txt", "as": "user", "body": "x" });
+    let args = json!({ "resource": MARKETING, "key": "u.txt", "as": "user", "body": "x" });
     assert_ok_metadata(
         &s.as_writer(&op("storage.put", &args)),
         "u.txt",
@@ -424,16 +424,20 @@ fn as_user_is_taken_and_as_application_is_not_own_database() {
         "text/plain; charset=utf-8",
         "as: user",
     );
-    for operation in [
-        "storage.head",
-        "storage.get",
-        "storage.put",
-        "storage.delete",
-        "storage.list",
+    // Each operation is given only the members it takes: one it does not
+    // take is `malformed` ("Reading is strict"), which comes before any
+    // refusal.
+    let keyed = json!({ "resource": MARKETING, "key": "app.txt", "as": "application" });
+    let put = json!({ "resource": MARKETING, "key": "app.txt", "as": "application", "body": "x" });
+    let list = json!({ "resource": MARKETING, "as": "application" });
+    for (operation, args) in [
+        ("storage.head", &keyed),
+        ("storage.get", &keyed),
+        ("storage.put", &put),
+        ("storage.delete", &keyed),
+        ("storage.list", &list),
     ] {
-        args["as"] = json!("application");
-        args["key"] = json!("app.txt");
-        let answer = s.as_writer(&op(operation, &args));
+        let answer = s.as_writer(&op(operation, args));
         assert_refusal(
             &answer,
             "not-own-database",
@@ -445,7 +449,11 @@ fn as_user_is_taken_and_as_application_is_not_own_database() {
 }
 
 #[test]
-fn arguments_an_operation_does_not_have_are_ignored() {
+fn arguments_an_operation_does_not_have_are_malformed() {
+    // "Reading is strict": what Application code passes the platform is
+    // read with no member the operation does not take, and the older
+    // leniency of this section (they were ignored) went when its reader was
+    // moved to that rule. Malformed is no entry and nothing touched.
     let s = Storage::ready();
     let extra = json!({
         "resource": MARKETING, "key": "x.txt", "body": "x",
@@ -453,30 +461,26 @@ fn arguments_an_operation_does_not_have_are_ignored() {
         "directory": "/etc", "user": "it-admin", "limit": 3, "prefix": "zzz",
     });
     let answer = s.as_writer(&op("storage.put", &extra));
-    assert_ok_metadata(
-        &answer,
-        "x.txt",
-        1,
-        "text/plain; charset=utf-8",
-        "a put with more",
+    assert_malformed(&answer, "a put with more");
+    assert!(
+        !s.dir(MARKETING).join("x.txt").exists(),
+        "expected a malformed put to write nothing"
     );
     let answer = s.as_writer(&op("storage.head", &extra));
-    assert_ok_metadata(
-        &answer,
-        "x.txt",
-        1,
-        "text/plain; charset=utf-8",
-        "a head with more",
-    );
+    assert_malformed(&answer, "a head with more");
     let listed = s.as_writer(&op(
         "storage.list",
         &json!({ "resource": MARKETING, "key": "../x", "body": 5, "content_type": 5 }),
     ));
-    assert_eq!(
-        listed_names(&listed["ok"]).0,
-        ["x.txt"],
-        "expected a list to ignore `key`, `body` and `content_type`, got {listed}"
-    );
+    assert_malformed(&listed, "a list given `key`, `body` and `content_type`");
+    // Without them the same operations are taken.
+    let answer = s.as_writer(&op(
+        "storage.put",
+        &json!({ "resource": MARKETING, "key": "x.txt", "body": "x" }),
+    ));
+    assert_ok_metadata(&answer, "x.txt", 1, "text/plain; charset=utf-8", "a put");
+    let listed = s.as_writer(&op("storage.list", &json!({ "resource": MARKETING })));
+    assert_eq!(listed_names(&listed["ok"]).0, ["x.txt"], "{listed}");
 }
 
 #[test]

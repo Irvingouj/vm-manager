@@ -1161,14 +1161,20 @@ fn the_tool_s_own_page_has_the_policy_one_style_in_its_head_the_color_scheme_lan
     match &walk.tool_page {
         Err(e) => failures.push(format!("the tool's own page could not be read: {e}")),
         Ok((policy, html)) => {
+            // The platform's own policy (CONTRACT.md, "One theme, nothing
+            // loaded"): the two directives every page has, and the three
+            // that forbid framing, a `<base>` and a form sent elsewhere.
             let wanted: Vec<(String, Vec<String>)> = vec![
                 ("default-src".to_owned(), vec!["'none'".to_owned()]),
                 ("style-src".to_owned(), vec!["'unsafe-inline'".to_owned()]),
+                ("frame-ancestors".to_owned(), vec!["'none'".to_owned()]),
+                ("base-uri".to_owned(), vec!["'none'".to_owned()]),
+                ("form-action".to_owned(), vec!["'self'".to_owned()]),
             ];
             let found = policy.as_deref().map(blackbox::look::directives);
             if found.as_ref() != Some(&wanted) {
                 failures.push(format!(
-                    "content-security-policy is {policy:?}, expected \"default-src 'none'; style-src 'unsafe-inline'\""
+                    "content-security-policy is {policy:?}, expected \"default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'\""
                 ));
             }
             let document = Document::parse(html);

@@ -768,12 +768,21 @@ async fn write(database: &PlatformDatabase, batch: &[Entry], due: &[&str]) -> Re
             if !due.is_empty() {
                 transaction
                     .execute(
-                        "DELETE FROM log_entries e
-                         USING (SELECT a.id,
-                                       (SELECT l.id FROM log_entries l
-                                        WHERE l.application_id = a.id
-                                        ORDER BY l.id DESC OFFSET $2::bigint LIMIT 1) AS oldest_kept
-                                FROM applications a WHERE a.name = ANY($1::text[])) k
+                        // `MATERIALIZED`: the oldest entry kept is found
+                        // once for each Application. Prepared once a
+                        // connection (ADR 0038), the statement soon runs
+                        // on Postgres's generic plan, which otherwise put
+                        // the subquery in the join's filter and ran it for
+                        // every entry: 1.7 s at 4,000 entries, measured,
+                        // and the writer fell behind (logs_kept.rs).
+                        "WITH k AS MATERIALIZED (
+                             SELECT a.id,
+                                    (SELECT l.id FROM log_entries l
+                                     WHERE l.application_id = a.id
+                                     ORDER BY l.id DESC OFFSET $2::bigint LIMIT 1) AS oldest_kept
+                             FROM applications a WHERE a.name = ANY($1::text[]))
+                         DELETE FROM log_entries e
+                         USING k
                          WHERE e.application_id = k.id AND e.id < k.oldest_kept",
                         &[&due, &offset],
                     )

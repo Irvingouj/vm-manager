@@ -23,8 +23,8 @@
 //! - The listener takes one connection at a time, reads its head (at most
 //!   [`MAX_REQUEST_BYTES`]) within [`REQUEST_WAIT`], looks only at the first
 //!   line, takes only `GET /?grant=<...>`, answers one small page (the one
-//!   theme of the platform's pages, crate::theme, with the policy
-//!   `default-src 'none'; style-src 'unsafe-inline'`) and closes. It ends
+//!   theme of the platform's pages, crate::theme, with the platform's own
+//!   policy, `theme::OWN_POLICY`) and closes. It ends
 //!   with the command.
 //! - The verifier and the grant are [`Secret`]s, which do not print; each
 //!   body that carries them is bytes sent once.

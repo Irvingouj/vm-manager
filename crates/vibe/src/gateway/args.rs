@@ -300,13 +300,22 @@ fn values_member<'de, D: Deserializer<'de>>(d: D) -> Result<Given<Values>, D::Er
 }
 
 /// A parameter as the raw interface takes it.
+///
+/// `Text` is tried first, and the order matters: an untagged reader tries
+/// the variants in turn, and each that refuses a string writes the string
+/// into its error (`invalid type: string "..."`, escaped character by
+/// character). Tried after three others, a parameter of 8 MiB cost about
+/// 200 ms of the request's CPU time for errors nobody reads, and ten such
+/// calls ended a request that may make any number of them
+/// (`blackbox/tests/host_call_held.rs`). A string matches only `Text`, so
+/// what is taken is the same in either order.
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum ParamWire {
+    Text(String),
     Null(()),
     Bool(bool),
     Number(Number),
-    Text(String),
 }
 
 fn param_of(wire: ParamWire) -> Param {
@@ -516,13 +525,14 @@ pub fn read_end(args: &Args) -> Result<&str, Malformed> {
 // -------------------------------------------------------------------- history
 
 /// One value of a history's `key`: null, a string, a number or a boolean.
+/// `Text` first, for the reason [`ParamWire`] says.
 #[derive(Deserialize, Serialize)]
 #[serde(untagged)]
 enum KeyValue {
+    Text(String),
     Null(()),
     Bool(bool),
     Number(Number),
-    Text(String),
 }
 
 /// A history's `key`: an object of such values.
