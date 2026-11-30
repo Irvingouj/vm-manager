@@ -767,9 +767,16 @@ async fn load_own(target: &Target<'_>, file: &RowsFile) -> Result<u64, Ending> {
             return Err(PgFailed::new(STEP, WHAT, Cause::Server(None)).ending(name));
         }
     };
-    let Ok(request_id) = crate::random::uuid() else {
-        return Err(PgFailed::new(STEP, WHAT, Cause::Server(None)).ending(name));
-    };
+    let request_id = crate::random::uuid().map_err(|why| {
+        // The operating system's fault, not the database's: the ending the
+        // tool's other commands make when it gave no randomness
+        // (`Exit::Failed`, `failed`).
+        Ending::new(
+            super::super::Exit::Failed,
+            "failed",
+            format!("{name} could not make the label of its test rows: {why}. Run {name} again"),
+        )
+    })?;
     let request = format!("test-rows-{request_id}");
     let label = Label {
         user: "test-rows",

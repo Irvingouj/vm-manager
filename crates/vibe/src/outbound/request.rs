@@ -98,28 +98,14 @@ impl Problem {
     }
 }
 
-/// Why the arguments cannot be read: a fixed sentence that never names what
-/// was sent (the answer's `message`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("{}", self.words())]
-pub struct Malformed(pub Problem);
-
-impl Malformed {
-    /// The sentence the answer's `message` carries.
-    #[must_use]
-    pub const fn words(self) -> &'static str {
-        self.0.words()
-    }
-}
-
 /// A member of the arguments, when given: what it is, or the problem with
 /// it. A member reader never fails the read of the whole, so that the problem
 /// that is said is chosen by [`read`], in its order.
 type Given<T> = Option<Result<T, Problem>>;
 
 /// The member as [`read`] takes it: absent, or its value, or its problem.
-fn got<T>(given: Given<T>) -> Result<Option<T>, Malformed> {
-    given.transpose().map_err(Malformed)
+fn got<T>(given: Given<T>) -> Result<Option<T>, Problem> {
+    given.transpose()
 }
 
 /// What a redirect does: the words of the call's `redirect`.
@@ -580,13 +566,13 @@ struct Wire<'a> {
 
 /// The arguments of a call, or the sentence saying why they are none. `args`
 /// is what the engine's boundary hands over: the one `Value` of this module.
-pub fn read(args: &serde_json::Value) -> Result<Args, Malformed> {
+pub fn read(args: &serde_json::Value) -> Result<Args, Problem> {
     let wire = ObjectOnly::<Wire<'_>>::deserialize(args)
         .map(|only| only.0)
-        .map_err(|_| Malformed(Problem::Shape))?;
-    let url = got(wire.url)?.ok_or(Malformed(Problem::Url))?;
+        .map_err(|_| Problem::Shape)?;
+    let url = got(wire.url)?.ok_or(Problem::Url)?;
     if url.len() > ADDRESS_BYTES {
-        return Err(Malformed(Problem::UrlLong));
+        return Err(Problem::UrlLong);
     }
     let method = got(wire.method)?.unwrap_or("GET");
     let redirect = got(wire.redirect)?.unwrap_or(Redirect::Follow);
@@ -610,68 +596,58 @@ mod tests {
     // The sentences are the literals of the code before `RequestProblem`
     // existed.
     #[test]
-    fn each_sentence_is_the_old_one() {
-        let says = |args: Value| read(&args).err().map(|e| e.to_string());
+    fn each_refusal_is_its_variant() {
+        let says = |args: Value| read(&args).err();
         let url = "https://a.example/";
-        let kinds = "`body` is a string, bytes, a stream, URLSearchParams, FormData or a Blob";
         let many: Vec<Value> = (0..101).map(|i| json!([format!("x-{i}"), "v"])).collect();
         let cases = [
-            (json!(7), Problem::Shape.words()),
-            (json!({}), "`url` is a string"),
+            (json!(7), Problem::Shape),
+            (json!({}), Problem::Url),
             (
                 json!({ "url": format!("{url}{}", "x".repeat(ADDRESS_BYTES)) }),
-                "the address is longer than 8 KiB",
+                Problem::UrlLong,
             ),
             (
                 json!({ "url": url, "method": "TRACE" }),
-                "the method is none of GET, HEAD, POST, PUT, PATCH, DELETE and OPTIONS",
+                Problem::MethodWord,
             ),
-            (json!({ "url": url, "method": 3 }), "`method` is a string"),
+            (json!({ "url": url, "method": 3 }), Problem::MethodType),
             (
                 json!({ "url": url, "redirect": "other" }),
-                "`redirect` is follow, manual or error",
+                Problem::RedirectWord,
             ),
-            (
-                json!({ "url": url, "redirect": 1 }),
-                "`redirect` is a string",
-            ),
-            (
-                json!({ "url": url, "headers": 1 }),
-                "`headers` is a list of [name, value]",
-            ),
-            (
-                json!({ "url": url, "headers": many }),
-                "more than 100 headers",
-            ),
+            (json!({ "url": url, "redirect": 1 }), Problem::RedirectType),
+            (json!({ "url": url, "headers": 1 }), Problem::Headers),
+            (json!({ "url": url, "headers": many }), Problem::HeadersMany),
             (
                 json!({ "url": url, "headers": [[1, 2]] }),
-                "a header is a [name, value] of strings",
+                Problem::HeaderShape,
             ),
             (
                 json!({ "url": url, "headers": [["x-big", "v".repeat(MOST_HEADER_BYTES)]] }),
-                "the headers are more than 64 KiB together",
+                Problem::HeadersBytes,
             ),
             (
                 json!({ "url": url, "headers": [["bad name", "v"]] }),
-                "a header's name cannot be sent",
+                Problem::HeaderName,
             ),
             (
                 json!({ "url": url, "headers": [["x", "a\r\nb: c"]] }),
-                "a header's value cannot be sent",
+                Problem::HeaderValue,
             ),
-            (json!({ "url": url, "body": 7 }), kinds),
-            (json!({ "url": url, "body": { "other": 1 } }), kinds),
+            (json!({ "url": url, "body": 7 }), Problem::Body),
+            (json!({ "url": url, "body": { "other": 1 } }), Problem::Body),
             (
                 json!({ "url": url, "body": { "$pumped": 1, "$length": "3" } }),
-                kinds,
+                Problem::Body,
             ),
             (
                 json!({ "url": url, "body": "x".repeat(INLINE_BODY_BYTES + 1) }),
-                kinds,
+                Problem::Body,
             ),
         ];
         for (args, sentence) in cases {
-            assert_eq!(says(args.clone()).as_deref(), Some(sentence), "{args}");
+            assert_eq!(says(args.clone()), Some(sentence), "{args}");
         }
     }
 
@@ -1046,7 +1022,8 @@ mod tests {
 
     #[test]
     fn a_call_with_nothing_but_an_address_is_a_get_that_follows() {
-        let args = read(&json!({ "url": "https://a.example/" })).unwrap_or_else(|e| panic!("{e}"));
+        let args =
+            read(&json!({ "url": "https://a.example/" })).unwrap_or_else(|e| panic!("{e:?}"));
         assert_eq!(args.method, "GET");
         assert_eq!(args.redirect, Redirect::Follow);
         assert!(args.headers.is_empty());
@@ -1057,7 +1034,7 @@ mod tests {
     fn the_seven_methods_are_read_in_any_case_and_no_other() {
         for method in ["get", "Head", "POST", "put", "PATCH", "delete", "options"] {
             let args = read(&json!({ "url": "https://a.example/", "method": method }))
-                .unwrap_or_else(|e| panic!("{method}: {e}"));
+                .unwrap_or_else(|e| panic!("{method}: {e:?}"));
             assert_eq!(args.method, method.to_ascii_uppercase());
         }
         for method in ["TRACE", "CONNECT", "FOO", "", "GET "] {
@@ -1167,7 +1144,7 @@ mod tests {
             "proxy-authorization",
             "proxy-x",
         ] {
-            let name = HeaderName::from_bytes(name.as_bytes()).unwrap_or_else(|e| panic!("{e}"));
+            let name = HeaderName::from_bytes(name.as_bytes()).unwrap_or_else(|e| panic!("{e:?}"));
             assert!(platform_sets(&name), "{name}");
         }
         let kept = HeaderName::from_static("x-kept");

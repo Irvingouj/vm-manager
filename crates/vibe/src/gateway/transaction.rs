@@ -181,6 +181,18 @@ impl Transactions {
         actor: authz::Actor,
         access: AccessLevel,
     ) -> Reserved {
+        // The record is written after the guard of `open` is let go.
+        let reserved = self.place(resource, actor, access);
+        if matches!(reserved, Reserved::NoRandomness) {
+            log::report(&crate::random::RandomnessFailed {
+                wanted: crate::random::Wanted::TransactionId,
+            });
+        }
+        reserved
+    }
+
+    /// [`Self::reserve`] without the record, under the lock.
+    fn place(&self, resource: Option<&str>, actor: authz::Actor, access: AccessLevel) -> Reserved {
         let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
         if open.ended {
             return Reserved::Ended;
@@ -191,12 +203,7 @@ impl Transactions {
         }
         let id: Arc<str> = match (crate::random::uuid(), crate::random::uuid()) {
             (Ok(first), Ok(second)) => Arc::from(format!("{}{}", first.simple(), second.simple())),
-            (Err(_), _) | (_, Err(_)) => {
-                log::report(&crate::random::RandomnessFailed {
-                    wanted: crate::random::Wanted::TransactionId,
-                });
-                return Reserved::NoRandomness;
-            }
+            (Err(_), _) | (_, Err(_)) => return Reserved::NoRandomness,
         };
         let (commands, receiver) = mpsc::channel(QUEUE);
         let (alive, signal) = oneshot::channel();
