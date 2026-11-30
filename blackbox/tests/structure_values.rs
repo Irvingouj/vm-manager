@@ -297,7 +297,7 @@ const NAMED_FIELDS_AS_TEXT: &[(&str, usize)] = &[
     ("crates/vibe/src/api/queries.rs", 6),
     ("crates/vibe/src/api/wire.rs", 2),
     ("crates/vibe/src/app_logs.rs", 5),
-    ("crates/vibe/src/dashboard/admin.rs", 7),
+    ("crates/vibe/src/dashboard/admin.rs", 4),
     ("crates/vibe/src/dashboard/admin_pages.rs", 4),
     ("crates/vibe/src/executor/identity.rs", 2),
     ("crates/vibe/src/executor/mod.rs", 2),

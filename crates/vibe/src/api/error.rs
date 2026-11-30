@@ -930,10 +930,9 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let mut response = self.answer().into_response();
         if let Self::MethodNotAllowed { allow, .. } = &self {
-            let methods: Vec<&str> = allow.iter().map(Method::as_str).collect();
-            if let Ok(value) = HeaderValue::from_str(&methods.join(", ")) {
-                response.headers_mut().insert(ALLOW, value);
-            }
+            response
+                .headers_mut()
+                .insert(ALLOW, crate::route_table::allow_header(allow));
         }
         response
     }

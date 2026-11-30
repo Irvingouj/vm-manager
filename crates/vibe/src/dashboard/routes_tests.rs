@@ -316,6 +316,33 @@ async fn any_other_path_is_the_404_page_whatever_the_method() {
     }
 }
 
+/// The twin of a route with an empty name (`/applications/`) reaches the
+/// route's own handler, which says the `404` page: it must be the page the
+/// fallback says for a path that matches nothing, byte for byte.
+#[tokio::test]
+async fn the_twin_of_a_route_with_an_empty_name_answers_as_the_fallback_does() {
+    for (path, user) in [
+        ("/applications/", Some(ADA)),
+        ("/applications/", Some(ROOT)),
+        ("/admin/resources/", Some(ROOT)),
+        ("/applications/", None),
+        ("/admin/resources/", None),
+    ] {
+        for method in [Method::GET, Method::HEAD] {
+            let headers: Vec<(&str, &str)> = user.into_iter().collect();
+            let twin = send(method.clone(), path, &headers, Vec::new()).await;
+            let nowhere = send(method.clone(), "/nowhere", &headers, Vec::new()).await;
+            let said = format!("{method} {path} {user:?}");
+            assert_eq!(twin.status, nowhere.status, "{said}");
+            assert_eq!(twin.headers, nowhere.headers, "{said}");
+            assert_eq!(twin.text, nowhere.text, "{said}");
+            if user.is_some() {
+                assert_eq!(twin.status, StatusCode::NOT_FOUND, "{said}");
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn nobody_signed_in_is_told_first_whatever_the_path_the_method_or_the_origin() {
     for path in ["/", "/nowhere", "/admin/zzz", "/applications/notes/sharing"] {

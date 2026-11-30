@@ -18,6 +18,7 @@ use super::Ingress;
 use super::admin_pages::GrantNotice;
 use super::admin_pages::{self, LogShown, Section, Typed};
 use super::pages::{self, Notice, Refusal, Viewer};
+pub(crate) use crate::api::LogParams;
 use crate::api::{
     AdminRead, AdminResourceRead, LogFilter, LogProblem, LogQuery, MAX_ADMIN_PAGE, Which,
 };
@@ -58,20 +59,8 @@ pub(crate) struct RevokeParams {
     group: Option<String>,
 }
 
-/// The filters of the Operation log's page, each as the form holds it:
-/// [`LogFilter`] by name.
-#[derive(Debug, Default, serde::Deserialize)]
-pub(crate) struct LogParams {
-    user: Option<String>,
-    application: Option<String>,
-    resource: Option<String>,
-    host: Option<String>,
-    outcome: Option<String>,
-    since: Option<String>,
-    until: Option<String>,
-    before: Option<String>,
-}
-
+// The filters of the Operation log's page are the API's own struct
+// ([`LogParams`], one for both readings of the log).
 /// The form of a revoking, as the body holds it.
 #[derive(serde::Deserialize)]
 struct GrantFields {
@@ -673,28 +662,8 @@ fn typed(params: &LogParams) -> Typed {
 /// dropped) is a filter not given (but `before`, which no field sends); a
 /// time as a `datetime-local` field sends it is read in UTC.
 fn asked(params: LogParams) -> Result<LogQuery, LogProblem> {
-    let LogParams {
-        user,
-        application,
-        resource,
-        host,
-        outcome,
-        since,
-        until,
-        before,
-    } = params;
-    let given = [
-        (LogFilter::User, user),
-        (LogFilter::Application, application),
-        (LogFilter::Resource, resource),
-        (LogFilter::Host, host),
-        (LogFilter::Outcome, outcome),
-        (LogFilter::Since, since),
-        (LogFilter::Until, until),
-        (LogFilter::Before, before),
-    ];
     let mut kept = std::collections::BTreeMap::new();
-    for (name, value) in given {
+    for (name, value) in params.given() {
         let Some(value) = value else { continue };
         let value = value.trim();
         if value.is_empty() && name != LogFilter::Before {

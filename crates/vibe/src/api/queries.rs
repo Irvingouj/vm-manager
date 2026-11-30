@@ -164,26 +164,28 @@ impl GroupQuery {
     }
 }
 
-/// `GET /v1/operation-log`: the filters of [`LogFilter`] (all but `limit`) and `?limit` (1 to
-/// 1000, 100 without it).
-#[derive(Deserialize)]
-pub(super) struct OperationLogQuery {
-    user: Option<String>,
-    application: Option<String>,
-    resource: Option<String>,
-    host: Option<String>,
-    outcome: Option<String>,
-    since: Option<String>,
-    until: Option<String>,
-    before: Option<String>,
-    limit: Option<Limit<1000>>,
+/// The filters of the Operation log's reading, each as the query or the form
+/// holds it: [`LogFilter`] by name, all but `limit`. **The one struct of
+/// them**: the API's `GET /v1/operation-log` reads its query as this, and the
+/// Dashboard's page of the log reads its query and its form as this (the page
+/// takes no `limit`, which this does not name, so a `limit` there is
+/// ignored).
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct LogParams {
+    pub(crate) user: Option<String>,
+    pub(crate) application: Option<String>,
+    pub(crate) resource: Option<String>,
+    pub(crate) host: Option<String>,
+    pub(crate) outcome: Option<String>,
+    pub(crate) since: Option<String>,
+    pub(crate) until: Option<String>,
+    pub(crate) before: Option<String>,
 }
 
-impl OperationLogQuery {
-    /// The filters, each checked as the contract's table says.
-    pub(super) fn into_asked(self) -> Result<LogQuery, LogProblem> {
-        let mut found = BTreeMap::new();
-        for (name, value) in [
+impl LogParams {
+    /// Each filter with the value it was given, in [`LogFilter`]'s order.
+    pub(crate) fn given(self) -> [(LogFilter, Option<String>); 8] {
+        [
             (LogFilter::User, self.user),
             (LogFilter::Application, self.application),
             (LogFilter::Resource, self.resource),
@@ -192,17 +194,32 @@ impl OperationLogQuery {
             (LogFilter::Since, self.since),
             (LogFilter::Until, self.until),
             (LogFilter::Before, self.before),
-        ] {
+        ]
+    }
+
+    /// The filters, each checked as the contract's table says, with `limit`
+    /// (1 to 1000, 100 without it).
+    pub(super) fn into_asked(self, limit: &OperationLogLimit) -> Result<LogQuery, LogProblem> {
+        let mut found = BTreeMap::new();
+        for (name, value) in self.given() {
             if let Some(value) = value {
                 found.insert(name, value);
             }
         }
         let mut asked = LogQuery::of_filters(found)?;
-        if let Some(limit) = self.limit {
+        if let Some(limit) = &limit.limit {
             asked.limit = limit.0;
         }
         Ok(asked)
     }
+}
+
+/// `?limit` of `GET /v1/operation-log` (1 to 1000, 100 without it): read
+/// beside [`LogParams`], which the Dashboard's page reads too and which has
+/// no `limit`.
+#[derive(Deserialize)]
+pub(super) struct OperationLogLimit {
+    limit: Option<Limit<1000>>,
 }
 
 /// The filters of `GET /v1/operation-log`, read and checked.
