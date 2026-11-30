@@ -323,7 +323,10 @@ enum Who {
 /// stop: Who may", "Resources and Grants in full: Who may", "Outbound calls:
 /// The list", "Connecting OIDC"), never from `routes()`.
 struct Policy {
+    /// A path of it, as a request writes it.
     uri: &'static str,
+    /// The pattern `routes()` registers it at.
+    pattern: &'static str,
     taken: &'static [(&'static str, Who)],
     others: Who,
 }
@@ -333,151 +336,181 @@ const POLICY: [Policy; 30] = {
     [
         Policy {
             uri: "/v1/me",
+            pattern: "/v1/me",
             taken: &[("GET", User)],
             others: User,
         },
         Policy {
             uri: "/v1/installation",
+            pattern: "/v1/installation",
             taken: &[("GET", Anyone)],
             others: Anyone,
         },
         Policy {
             uri: "/v1/tool-sign-ins",
+            pattern: "/v1/tool-sign-ins",
             taken: &[("POST", Anyone)],
             others: Anyone,
         },
         Policy {
             uri: "/v1/tool-credentials",
+            pattern: "/v1/tool-credentials",
             taken: &[("POST", User)],
             others: User,
         },
         Policy {
             uri: "/v1/tool-credentials/current",
+            pattern: "/v1/tool-credentials/current",
             taken: &[("DELETE", User)],
             others: User,
         },
         Policy {
             uri: "/v1/oidc",
+            pattern: "/v1/oidc",
             taken: &[("GET", Admin), ("PUT", SetupOrAdmin)],
             others: Admin,
         },
         Policy {
             uri: "/v1/applications",
+            pattern: "/v1/applications",
             taken: &[("GET", User), ("POST", User)],
             others: User,
         },
         Policy {
             uri: "/v1/applications/a",
+            pattern: "/v1/applications/{name}",
             taken: &[("GET", User)],
             others: User,
         },
         Policy {
             uri: "/v1/applications/a/versions",
+            pattern: "/v1/applications/{name}/versions",
             taken: &[("GET", User), ("POST", User)],
             others: User,
         },
         Policy {
             uri: "/v1/applications/a/versions/1",
+            pattern: "/v1/applications/{name}/versions/{number}",
             taken: &[("GET", User)],
             others: User,
         },
         Policy {
             uri: "/v1/applications/a/go-back",
+            pattern: "/v1/applications/{name}/go-back",
             taken: &[("POST", User)],
             others: User,
         },
         Policy {
             uri: "/v1/applications/a/logs",
+            pattern: "/v1/applications/{name}/logs",
             taken: &[("GET", User)],
             others: User,
         },
         Policy {
             uri: "/v1/applications/a/contributors",
+            pattern: "/v1/applications/{name}/contributors",
             taken: &[("POST", User)],
             others: User,
         },
         Policy {
             uri: "/v1/applications/a/sharing",
+            pattern: "/v1/applications/{name}/sharing",
             taken: &[("POST", User)],
             others: User,
         },
         Policy {
             uri: "/v1/applications/a/disable",
+            pattern: "/v1/applications/{name}/disable",
             taken: &[("POST", Admin)],
             others: Admin,
         },
         Policy {
             uri: "/v1/applications/a/enable",
+            pattern: "/v1/applications/{name}/enable",
             taken: &[("POST", Admin)],
             others: Admin,
         },
         Policy {
             uri: "/v1/admin/applications",
+            pattern: "/v1/admin/applications",
             taken: &[("GET", Admin)],
             others: Admin,
         },
         Policy {
             uri: "/v1/admin/resources",
+            pattern: "/v1/admin/resources",
             taken: &[("GET", Admin)],
             others: Admin,
         },
         Policy {
             uri: "/v1/admin/resources/orders",
+            pattern: "/v1/admin/resources/{name}",
             taken: &[("GET", Admin)],
             others: Admin,
         },
         Policy {
             uri: "/v1/admin/grants",
+            pattern: "/v1/admin/grants",
             taken: &[("GET", Admin)],
             others: Admin,
         },
         Policy {
             uri: "/v1/operation-log",
+            pattern: "/v1/operation-log",
             taken: &[("GET", Admin)],
             others: Admin,
         },
         Policy {
             uri: "/v1/resources",
+            pattern: "/v1/resources",
             taken: &[("GET", User), ("POST", Admin)],
             others: Admin,
         },
         Policy {
             uri: "/v1/resources/orders",
+            pattern: "/v1/resources/{name}",
             taken: &[("GET", User), ("PATCH", Admin), ("DELETE", Admin)],
             others: User,
         },
         Policy {
             uri: "/v1/resources/orders/grants",
+            pattern: "/v1/resources/{name}/grants",
             taken: &[("GET", Admin), ("POST", Admin)],
             others: Admin,
         },
         Policy {
             uri: "/v1/resources/orders/grants/devs",
+            pattern: "/v1/resources/{name}/grants/{group}",
             taken: &[("DELETE", Admin)],
             others: Admin,
         },
         Policy {
             uri: "/v1/resources/orders/structure",
+            pattern: "/v1/resources/{name}/structure",
             taken: &[("GET", User)],
             others: User,
         },
         Policy {
             uri: "/v1/resources/orders/connection",
+            pattern: "/v1/resources/{name}/connection",
             taken: &[("PUT", Admin)],
             others: Admin,
         },
         Policy {
             uri: "/v1/resources/orders/location",
+            pattern: "/v1/resources/{name}/location",
             taken: &[("PUT", Admin)],
             others: Admin,
         },
         Policy {
             uri: "/v1/outbound-hosts",
+            pattern: "/v1/outbound-hosts",
             taken: &[("GET", User)],
             others: User,
         },
         Policy {
             uri: "/v1/outbound-hosts/api.example.com",
+            pattern: "/v1/outbound-hosts/{entry}",
             taken: &[("PUT", Admin), ("DELETE", Admin)],
             others: Admin,
         },
@@ -576,22 +609,33 @@ async fn who_may_is_what_the_contract_says_for_every_method_of_every_route() {
     }
 }
 
-#[tokio::test]
-async fn the_policy_table_has_every_path_routes_registers_and_nothing_else() {
-    // A path the table does not name is the API's own `404`, for a User; so
-    // a route missing from the table cannot hide: every path of the table
-    // answers something else for a method it takes.
+#[test]
+fn the_policy_table_and_the_routes_registered_are_the_same_set_of_paths() {
+    // The paths `routes()` registers come from the code (`Table::register`
+    // records each); a route that is not in the table, or a row whose path
+    // is not registered, fails here, and so does a row whose `uri` is not
+    // a path of its `pattern`.
+    let mut registered: Vec<&str> = registered_paths(Arc::new(Callers4));
+    registered.sort_unstable();
+    let mut written: Vec<&str> = POLICY.iter().map(|row| row.pattern).collect();
+    written.sort_unstable();
+    assert_eq!(
+        registered, written,
+        "left: what routes() registers; right: the table of who may"
+    );
     for row in &POLICY {
-        for (method, _) in row.taken {
-            let method = Method::from_bytes(method.as_bytes()).expect("a method");
-            let said = came(&method, row.uri, &[ROOT], b"{}").await;
-            assert!(
-                !matches!(&said, Came::Said(said) if reason(said) == "not-found"
-                    && said.text.contains("/v1/me")),
-                "{method} {} is a path the API does not have",
-                row.uri
-            );
-        }
+        let uri: Vec<&str> = row.uri.split('/').collect();
+        let pattern: Vec<&str> = row.pattern.split('/').collect();
+        assert!(
+            uri.len() == pattern.len()
+                && uri
+                    .iter()
+                    .zip(&pattern)
+                    .all(|(u, p)| u == p || (p.starts_with('{') && !u.is_empty())),
+            "{} is not a path of {}",
+            row.uri,
+            row.pattern
+        );
     }
 }
 
@@ -884,6 +928,10 @@ async fn a_path_the_api_does_not_have_is_404_after_who_is_calling_and_the_bound(
             "{path}"
         );
         assert!(said.text.contains("/v1/me"), "{path}: it lists the paths");
+        assert!(
+            said.headers.get(header::ALLOW).is_none(),
+            "{path}: a 404 has no `allow`"
+        );
         let said = send(Method::GET, path, &[], Vec::new()).await;
         assert_eq!(said.status, StatusCode::UNAUTHORIZED, "{path}");
     }

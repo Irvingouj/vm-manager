@@ -38,7 +38,9 @@ use bytes::Bytes;
 use serde::de::DeserializeOwned;
 
 use super::error::{ApiError, BodyProblem, Bound, Unidentified};
-use super::{BODY_READ_TIMEOUT, MAX_BODY_BYTES, MAX_BODY_BYTES_NOT_SIGNED_IN, SignedInWith};
+use super::{
+    ApiHost, BODY_READ_TIMEOUT, MAX_BODY_BYTES, MAX_BODY_BYTES_NOT_SIGNED_IN, SignedInWith,
+};
 use crate::body::{self, ReadFailure};
 use crate::open::ObjectOnly;
 use crate::sign_in::{SignIn, SignedIn};
@@ -542,6 +544,35 @@ impl<S: Send + Sync, T: DeserializeOwned + Sends> FromRequestParts<S> for ApiJso
 #[serde(deny_unknown_fields)]
 pub(crate) struct NoMembers {}
 
+/// A route [`ApiRoute::finish`] made, gated: the only thing [`Routes::register`]
+/// takes, so a method router built any other way (`axum::routing::get(h)`)
+/// cannot be registered. The field is private to this file.
+pub(crate) struct Finished<H>(MethodRouter<Arc<H>>);
+
+impl<H> Finished<H> {
+    /// The gated router, for the one place that registers it.
+    pub(super) fn router(&self) -> &MethodRouter<Arc<H>> {
+        &self.0
+    }
+}
+
+/// The refusals of the methods a path does not take that come after a lookup
+/// (blackbox/CONTRACT.md, "The platform's API"): which lookup is the route's
+/// to say, what it does is [`ApiRoute::refusing`]'s, in this file.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Then {
+    /// A User who may see the Application: `404` for one that is not there.
+    Application,
+    /// As [`Then::Application`], and the Version's number is looked at too.
+    ApplicationVersion,
+    /// A Platform administrator, then `404` for an Application not there.
+    ApplicationSwitch,
+    /// `404` for a Resource that is not there.
+    Resource,
+    /// A Platform administrator, then `404` for a Resource not there.
+    ResourceGrants,
+}
+
 /// A route of the API, built the one way: for each method it takes, who may
 /// ([`Who`]) and the handler, behind the gate that enforces it, and the
 /// refusal of every other method, `HEAD` among them, with `Allow`.
@@ -560,6 +591,21 @@ pub(crate) struct ApiRoute<H> {
     small: bool,
     /// A refusal of its own was given ([`ApiRoute::refusing`]).
     refusing: bool,
+}
+
+impl<H: ApiHost> ApiRoute<H> {
+    /// Every method the route does not take is answered, after the lookup
+    /// `then` says, with the `405` and its `Allow`.
+    pub(crate) fn refusing(self, then: Then) -> Self {
+        use super::{applications, resources};
+        match then {
+            Then::Application => self.on_wrong(applications::standing_then_405::<H>),
+            Then::ApplicationVersion => self.on_wrong(applications::version_then_405::<H>),
+            Then::ApplicationSwitch => self.on_wrong(applications::switch_then_405::<H>),
+            Then::Resource => self.on_wrong(resources::found_then_405::<H>),
+            Then::ResourceGrants => self.on_wrong(resources::grants_then_405::<H>),
+        }
+    }
 }
 
 impl<H: Callers> ApiRoute<H> {
@@ -582,12 +628,11 @@ impl<H: Callers> ApiRoute<H> {
     }
 
     /// Every method the route does not take, `HEAD` among them, is answered
-    /// by `handler` in place of the plain refusal: for a path where the
-    /// contract orders another refusal first (an Application that is not
-    /// there, a Resource). It answers with an [`ApiError`], taking
-    /// [`WrongMethod`] for the `405` it ends with. Who may is still the
-    /// gate's: [`ApiRoute::administrators`] decides it for these methods.
-    pub(crate) fn refusing<T: 'static>(mut self, handler: impl Handler<T, Arc<H>>) -> Self {
+    /// by `handler` in place of the plain refusal. Private: the refusals
+    /// that come after a lookup are [`Then`], chosen by [`ApiRoute::refusing`],
+    /// so no handler that does anything else can stand for the methods a path
+    /// does not have.
+    fn on_wrong<T: 'static>(mut self, handler: impl Handler<T, Arc<H>>) -> Self {
         self.router = self
             .router
             .on(MethodFilter::HEAD, handler.clone())
@@ -672,7 +717,7 @@ impl<H: Callers> ApiRoute<H> {
     }
 
     /// The route, gated, with every method it does not take refused.
-    pub(crate) fn finish(self) -> MethodRouter<Arc<H>> {
+    pub(crate) fn finish(self) -> Finished<H> {
         let state = Gate {
             host: Arc::clone(&self.host),
             others: self.others(),
@@ -689,12 +734,21 @@ impl<H: Callers> ApiRoute<H> {
                 .on(MethodFilter::HEAD, refused)
                 .fallback(refused)
         };
-        router.layer(from_fn_with_state(state, gate::<H>))
+        Finished(router.layer(from_fn_with_state(state, gate::<H>)))
     }
 
     /// What answers a path the API does not have: after who is calling and
-    /// the body, `404`.
-    pub(crate) fn unknown_path(host: &Arc<H>) -> MethodRouter<Arc<H>> {
+    /// the body, `404`. Not a `MethodRouter`: axum puts an `allow` header on
+    /// what one answers, which no `404` has.
+    pub(crate) fn unknown_path(
+        host: &Arc<H>,
+    ) -> impl tower::Service<
+        axum::extract::Request,
+        Response = Response,
+        Error = std::convert::Infallible,
+        Future: Send,
+    > + Clone
+    + use<H> {
         let missing = move || async move { ApiError::NoPath };
         let state = Gate {
             host: Arc::clone(host),
@@ -702,9 +756,7 @@ impl<H: Callers> ApiRoute<H> {
             others: Level::Users,
             small: false,
         };
-        MethodRouter::new()
-            .fallback(missing)
-            .layer(from_fn_with_state(state, gate::<H>))
+        Handler::layer(missing, from_fn_with_state(state, gate::<H>)).with_state(Arc::clone(host))
     }
 }
 
@@ -826,22 +878,33 @@ mod tests {
         let host = Arc::new(Fake);
         let route = || ApiRoute::new(&host);
         Router::new()
-            .route("/me", route().get(Users, who).finish())
-            .route("/open", route().get(Anyone, open).finish())
+            .route("/me", route().get(Users, who).finish().router().clone())
+            .route("/open", route().get(Anyone, open).finish().router().clone())
             .route(
                 "/admin",
                 route()
                     .administrators()
                     .get(Administrators, read_admin)
                     .put(SetupOrAdministrators, put_admin)
-                    .finish(),
+                    .finish()
+                    .router()
+                    .clone(),
             )
             // An administrators' handler under a weaker level: it does not
             // build in `routes()` (`Takes`), and here the proof is the net.
-            .route("/weak", route().get(Users, weak).finish())
-            .route("/named", route().post(Users, named).finish())
-            .route("/maybe", route().post(Users, maybe).finish())
-            .route("/checks", route().post(Users, checks_first).finish())
+            .route("/weak", route().get(Users, weak).finish().router().clone())
+            .route(
+                "/named",
+                route().post(Users, named).finish().router().clone(),
+            )
+            .route(
+                "/maybe",
+                route().post(Users, maybe).finish().router().clone(),
+            )
+            .route(
+                "/checks",
+                route().post(Users, checks_first).finish().router().clone(),
+            )
             .route("/ungated", on(MethodFilter::POST, ungated))
             .with_state(host)
     }
@@ -1209,9 +1272,11 @@ mod tests {
         let host = Arc::new(Fake);
         let route = ApiRoute::new(&host)
             .get(Users, open)
-            .refusing(lookup_then_refuse)
+            .on_wrong(lookup_then_refuse)
             .finish();
-        let router = Router::new().route("/apps/{name}", route).with_state(host);
+        let router = Router::new()
+            .route("/apps/{name}", route.router().clone())
+            .with_state(host);
         for (uri, expected) in [
             ("/apps/known", 405),
             ("/apps/unknown", 404),

@@ -106,27 +106,32 @@ impl<'de, C: Collects<'de>> Visitor<'de> for Reads<C> {
     }
 }
 
-/// A JSON object as a map of one kind of value, each key once: a key twice
-/// is refused as a member of a struct given twice is.
+/// A JSON object as a map of one kind of value, each key once, **at most `N`
+/// keys**: a key twice is refused as a member of a struct given twice is, and
+/// the key past `N` is refused as it is met (before its value is read), with
+/// the words of [`TOO_MANY`].
 #[derive(Debug)]
-pub(crate) struct UniqueMap<V>(pub(crate) BTreeMap<String, V>);
+pub(crate) struct UniqueMap<const N: usize, V>(pub(crate) BTreeMap<String, V>);
 
-impl<'de, V: Deserialize<'de>> Collects<'de> for UniqueMap<V> {
+impl<'de, const N: usize, V: Deserialize<'de>> Collects<'de> for UniqueMap<N, V> {
     const EXPECTING: &'static str = "a JSON object";
 
     fn from_map<A: MapAccess<'de>>(mut map: A) -> Result<Self, A::Error> {
         let mut entries = BTreeMap::new();
-        while let Some((key, value)) = map.next_entry::<String, V>()? {
+        while let Some(key) = map.next_key::<String>()? {
+            if entries.len() == N {
+                return Err(de::Error::custom(format_args!("{TOO_MANY}{N}")));
+            }
             if entries.contains_key(&key) {
                 return Err(de::Error::custom(format_args!("duplicate field `{key}`")));
             }
-            entries.insert(key, value);
+            entries.insert(key, map.next_value::<V>()?);
         }
         Ok(Self(entries))
     }
 }
 
-impl<'de, V: Deserialize<'de>> Deserialize<'de> for UniqueMap<V> {
+impl<'de, const N: usize, V: Deserialize<'de>> Deserialize<'de> for UniqueMap<N, V> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         deserializer.deserialize_map(Reads(std::marker::PhantomData))
     }
@@ -202,6 +207,16 @@ impl Sends for CreateIn {
 /// `POST /v1/applications/<name>/versions`
 pub(super) const VERSION_FORM: &str = r#"{ "bundle": "<the classic script>", "declared_access": { "resources": { "<name>": { "kind": "postgres" | "storage", "access": "structure|read|write" } } }, "git_commit": "<40 hex characters>", "migrations": [ { "name": "<1 to 200 letters, digits, _ and ->", "sql": "<the file drizzle-kit generated>" } ] (optional), "structures": { "<a declared Resource>": "sha256:<64 lower-case hex>" } (optional) }"#;
 
+/// The most migrations a Version holds: the whole history of an Application's
+/// migrations is sent each time. Chosen by the agent (ADR 0030): far above
+/// what a project has (hundreds), low enough that reading them is bounded.
+pub(crate) const MAX_MIGRATIONS: usize = 5_000;
+
+/// The most Resources a Version declares, and so the most `structures` it
+/// names: the installation holds at most 1,000 Resources (blackbox/CONTRACT.md,
+/// "Resources and Grants in full"). Chosen by the agent (ADR 0030).
+pub(crate) const MAX_DECLARED_RESOURCES: usize = 1_000;
+
 /// The most characters a migration's name has.
 const MAX_MIGRATION_NAME: usize = 200;
 
@@ -212,8 +227,8 @@ pub(crate) struct VersionIn {
     bundle: String,
     declared_access: ObjectOnly<DeclaredIn>,
     git_commit: String,
-    migrations: Option<Vec<ObjectOnly<MigrationIn>>>,
-    structures: Option<UniqueMap<String>>,
+    migrations: Option<AtMost<MAX_MIGRATIONS, ObjectOnly<MigrationIn>>>,
+    structures: Option<UniqueMap<MAX_DECLARED_RESOURCES, String>>,
 }
 
 impl Sends for VersionIn {
@@ -224,7 +239,7 @@ impl Sends for VersionIn {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DeclaredIn {
-    resources: UniqueMap<ObjectOnly<DeclaredResourceIn>>,
+    resources: UniqueMap<MAX_DECLARED_RESOURCES, ObjectOnly<DeclaredResourceIn>>,
 }
 
 /// One Resource a Version declares.
@@ -289,8 +304,13 @@ impl VersionIn {
             structures.insert(name, fingerprint);
         }
         let mut migrations: Vec<Migration> = Vec::new();
-        for (index, ObjectOnly(entry)) in
-            self.migrations.unwrap_or_default().into_iter().enumerate()
+        let mut named = std::collections::BTreeSet::new();
+        for (index, ObjectOnly(entry)) in self
+            .migrations
+            .map(|list| list.0)
+            .unwrap_or_default()
+            .into_iter()
+            .enumerate()
         {
             let well_named = !entry.name.is_empty()
                 && entry.name.len() <= MAX_MIGRATION_NAME
@@ -304,7 +324,9 @@ impl VersionIn {
             if entry.sql.contains('\0') {
                 return Err(FormProblem::MigrationNul { index });
             }
-            if migrations.iter().any(|m| m.name == entry.name) {
+            // A name is at most 200 bytes and a Version holds at most
+            // `MAX_MIGRATIONS`: the copy is bounded.
+            if !named.insert(entry.name.clone()) {
                 return Err(FormProblem::MigrationTwice { index });
             }
             migrations.push(Migration::new(entry.name, entry.sql));
@@ -1219,5 +1241,56 @@ mod tests {
             ))
             .is_err()
         );
+    }
+
+    #[test]
+    fn the_lists_and_maps_of_a_version_are_bounded_while_they_are_read() {
+        let version = |declared: &str, tail: &str| {
+            format!(
+                r#"{{"bundle":"b","git_commit":"{}","declared_access":{{"resources":{{{declared}}}}}{tail}}}"#,
+                "a".repeat(40)
+            )
+        };
+        let resources = |n: usize| {
+            (0..n)
+                .map(|i| format!(r#""r{i}":{{"kind":"postgres","access":"read"}}"#))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let parse = |body: String| ApiJson::<VersionIn>::parse(body.as_bytes()).map(|_| ());
+        let too_many = |result: Result<(), ApiError>| {
+            matches!(
+                result,
+                Err(ApiError::Malformed {
+                    problem: BodyProblem::TooMany { .. },
+                    ..
+                })
+            )
+        };
+        assert!(parse(version(&resources(MAX_DECLARED_RESOURCES), "")).is_ok());
+        assert!(too_many(parse(version(
+            &resources(MAX_DECLARED_RESOURCES + 1),
+            ""
+        ))));
+        let structures = |n: usize| {
+            let list: Vec<String> = (0..n).map(|i| format!(r#""r{i}":"x""#)).collect();
+            format!(r#","structures":{{{}}}"#, list.join(","))
+        };
+        assert!(parse(version("", &structures(MAX_DECLARED_RESOURCES))).is_ok());
+        assert!(too_many(parse(version(
+            "",
+            &structures(MAX_DECLARED_RESOURCES + 1)
+        ))));
+        let migrations = |n: usize| {
+            let list: Vec<String> = (0..n)
+                .map(|i| format!(r#"{{"name":"m{i}","sql":""}}"#))
+                .collect();
+            format!(r#","migrations":[{}]"#, list.join(","))
+        };
+        assert!(parse(version("", &migrations(MAX_MIGRATIONS))).is_ok());
+        assert!(too_many(parse(version(
+            "",
+            &migrations(MAX_MIGRATIONS + 1)
+        ))));
     }
 }
