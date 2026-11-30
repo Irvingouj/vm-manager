@@ -34,10 +34,10 @@
 
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
 use ring::hkdf::{HKDF_SHA256, Salt};
-use ring::rand::{SecureRandom, SystemRandom};
 
 use super::key::{InstallationKey, KeyProblem};
 use super::secret::Secret;
+use crate::random;
 
 /// The first byte of the stored form.
 pub const FORM: u8 = 1;
@@ -77,7 +77,6 @@ impl Use {
 /// Seals and opens, with the key of one [`Use`].
 pub struct Sealer {
     key: LessSafeKey,
-    random: SystemRandom,
 }
 
 impl Sealer {
@@ -90,7 +89,6 @@ impl Sealer {
             .map_err(|_| KeyProblem::Sealing("a key for sealing cannot be derived".to_owned()))?;
         Ok(Self {
             key: LessSafeKey::new(UnboundKey::from(okm)),
-            random: SystemRandom::new(),
         })
     }
 
@@ -104,8 +102,7 @@ impl Sealer {
     /// `plain` sealed with `bound` as the associated data; `None` when the
     /// operating system gives no randomness.
     pub fn seal_bytes(&self, plain: Vec<u8>, bound: &[u8; 32]) -> Option<Vec<u8>> {
-        let mut nonce = [0_u8; NONCE_LEN];
-        self.random.fill(&mut nonce).ok()?;
+        let nonce = random::bytes::<NONCE_LEN>().ok()?;
         let mut sealed = plain;
         self.key
             .seal_in_place_append_tag(

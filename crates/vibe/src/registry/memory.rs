@@ -1,5 +1,5 @@
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, PoisonError};
 
 use tokio::time::Instant;
 use tokio_postgres::Client;
@@ -16,13 +16,13 @@ impl Registry {
     /// knows it: both read under one lock, so that a disable put into
     /// memory after this fires the one answered.
     pub fn find_for_request(&self, name: &str) -> (Found, Option<Arc<Stop>>) {
-        let all = self.held.read().unwrap_or_else(PoisonError::into_inner);
+        let all = self.held.read();
         match all.get(name) {
             None => (Found::NoSuchApplication, None),
             Some(Held::Unknown { .. }) => (Found::NotKnown, None),
             Some(Held::Known(kept)) => {
                 let stop = {
-                    let mut stops = self.stops.lock().unwrap_or_else(PoisonError::into_inner);
+                    let mut stops = self.stops.lock();
                     match stops.get(name) {
                         Some(stop) => Arc::clone(stop),
                         None => {
@@ -42,7 +42,7 @@ impl Registry {
     /// [`Stop`]; an enable leaves a fired one behind, so that the next
     /// request gets a new one.
     fn settle_stop(&self, name: &str, disabled: bool) {
-        let mut stops = self.stops.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut stops = self.stops.lock();
         if disabled {
             if let Some(stop) = stops.get(name) {
                 stop.fire();
@@ -55,12 +55,7 @@ impl Registry {
     /// The Application `name` as memory has it: no round trip, and the
     /// lock is held for the lookup alone.
     pub fn find(&self, name: &str) -> Found {
-        match self
-            .held
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(name)
-        {
+        match self.held.read().get(name) {
             None => Found::NoSuchApplication,
             Some(Held::Unknown { .. }) => Found::NotKnown,
             Some(Held::Known(kept)) => Found::Known(Arc::clone(kept)),
@@ -88,12 +83,7 @@ impl Registry {
         let Ok(_permit) = self.reading_back.try_acquire() else {
             return Err(DbError::unexpected("too many read-backs at once"));
         };
-        let began = match self
-            .held
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(name)
-        {
+        let began = match self.held.read().get(name) {
             None => Began::Nothing,
             Some(Held::Known(_)) => Began::Known,
             Some(Held::Unknown { epoch, .. }) => Began::Unknown(*epoch),
@@ -174,7 +164,7 @@ impl Registry {
     /// created (its creation's answer was lost) is held as not known: its
     /// serving Version is read back at a request.
     pub(super) fn install_lists(&self, name: &str, lists: Lists, created: bool) {
-        let mut all = self.held.write().unwrap_or_else(PoisonError::into_inner);
+        let mut all = self.held.write();
         match all.get_mut(name) {
             None => {
                 let held = if created {
@@ -213,7 +203,7 @@ impl Registry {
     /// does not hold (its creation's answer was lost) is held as not known:
     /// its lists are read back at a request.
     pub(super) fn install_serving(&self, name: &str, serving: Serving, generation: i64) {
-        let mut all = self.held.write().unwrap_or_else(PoisonError::into_inner);
+        let mut all = self.held.write();
         match all.get_mut(name) {
             None => {
                 let seen = Seen {
@@ -247,7 +237,7 @@ impl Registry {
     /// requests in flight hold it) and an enable takes a fired one away. An
     /// Application memory does not hold is held as not known.
     pub(super) fn install_disabled(&self, name: &str, disabled: bool, generation: i64) {
-        let mut all = self.held.write().unwrap_or_else(PoisonError::into_inner);
+        let mut all = self.held.write();
         match all.get_mut(name) {
             None => {
                 let seen = Seen {
@@ -291,7 +281,7 @@ impl Registry {
     /// what was read is at least of the generations reported since; never
     /// over one memory knows (its writes keep it).
     fn install_read(&self, name: &str, kept: Kept, began: Began) {
-        let mut all = self.held.write().unwrap_or_else(PoisonError::into_inner);
+        let mut all = self.held.write();
         let disabled = kept.disabled;
         match all.get_mut(name) {
             None => {
@@ -327,7 +317,7 @@ impl Registry {
             serde_json::json!({ "application": name }),
         );
         let epoch = self.forgotten.fetch_add(1, Ordering::Relaxed);
-        let mut all = self.held.write().unwrap_or_else(PoisonError::into_inner);
+        let mut all = self.held.write();
         match all.get_mut(name) {
             Some(held) => {
                 let seen = match held {

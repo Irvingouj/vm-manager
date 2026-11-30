@@ -33,7 +33,9 @@ use hyper::HeaderMap;
 use hyper::header::{AUTHORIZATION, Entry, HeaderValue};
 use tokio_postgres::Client;
 
+use crate::hidden::HiddenText;
 use crate::platform_db::{DbError, FromRow, PlatformDatabase, column, rfc3339};
+use crate::random::{self, NoRandomness};
 use crate::user::User;
 
 /// How many random bytes a credential is made of.
@@ -62,22 +64,22 @@ pub const DEFAULT_LIFETIME: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// A tool credential's text. It has no `Debug` or `Display`: the only way to
 /// its text is [`Credential::expose`], called where the one answer that
 /// holds it is written.
-pub struct Credential(String);
+#[derive(Debug)]
+pub struct Credential(HiddenText);
 
 impl Credential {
     /// A new credential from the operating system's randomness.
-    fn new() -> Result<Self, getrandom::Error> {
-        let mut bytes = [0_u8; CREDENTIAL_BYTES];
-        getrandom::fill(&mut bytes)?;
+    fn new() -> Result<Self, NoRandomness> {
+        let bytes = random::bytes::<CREDENTIAL_BYTES>()?;
         let mut text = String::with_capacity(PREFIX.len() + 2 * CREDENTIAL_BYTES);
         text.push_str(PREFIX);
         crate::hex::push(&mut text, &bytes);
-        Ok(Self(text))
+        Ok(Self(HiddenText::new(text)))
     }
 
     /// The text, for the one answer that hands it out.
     pub fn expose(&self) -> &str {
-        &self.0
+        self.0.as_str()
     }
 }
 

@@ -15,32 +15,27 @@
 //! by the identity itself. What the log can show of it, sent again in any
 //! other transaction, has the wrong tag there.
 
-use std::fmt;
-
 use sha2::{Digest, Sha256};
+
+use crate::hidden::{Hidden, HiddenKey, HiddenText};
 
 /// The length of each of the two keys, in bytes.
 const KEY_LENGTH: usize = 32;
 
 /// An own database's two keys. No `Display`; its `Debug` shows nothing of
-/// them.
+/// them ([`HiddenKey`]).
+#[derive(Debug)]
 pub struct IdentityKey {
-    k1: [u8; KEY_LENGTH],
-    k2: [u8; KEY_LENGTH],
-}
-
-impl fmt::Debug for IdentityKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("IdentityKey(<hidden>)")
-    }
+    k1: HiddenKey<KEY_LENGTH>,
+    k2: HiddenKey<KEY_LENGTH>,
 }
 
 impl IdentityKey {
     /// The keys as read from `vm.keys`; `None` unless each is 32 bytes.
     pub fn from_parts(k1: &[u8], k2: &[u8]) -> Option<Self> {
         Some(Self {
-            k1: k1.try_into().ok()?,
-            k2: k2.try_into().ok()?,
+            k1: Hidden::new(k1.try_into().ok()?),
+            k2: Hidden::new(k2.try_into().ok()?),
         })
     }
 
@@ -50,18 +45,7 @@ impl IdentityKey {
     /// "\n" || identity))`, then `identity`. `vm.attached()` computes the
     /// same.
     pub fn attach(&self, transaction_key: &str, identity: &str) -> String {
-        let inner = Sha256::new()
-            .chain_update(self.k1)
-            .chain_update(b"vm.ctx v1\n")
-            .chain_update(transaction_key.as_bytes())
-            .chain_update(b"\n")
-            .chain_update(identity.as_bytes())
-            .finalize();
-        let tag = Sha256::new()
-            .chain_update(self.k2)
-            .chain_update(inner)
-            .finalize();
-        let mut ctx = crate::hex::encode(&tag);
+        let mut ctx = self.tag(b"vm.ctx v1\n", transaction_key, identity);
         ctx.push_str(identity);
         ctx
     }
@@ -76,39 +60,43 @@ impl IdentityKey {
     /// which the migration's code can read, it is only ever a parameter of
     /// the host's own statements.
     pub fn rewrite_token(&self, transaction_key: &str, identity: &str) -> RewriteToken {
+        let mut token = self.tag(b"vm.rewrite v1\n", transaction_key, identity);
+        token.push_str(identity);
+        RewriteToken(HiddenText::new(token))
+    }
+
+    /// The tag, the one place the keys are used: the 64 hex digits of
+    /// `sha256(k2 || sha256(k1 || domain || transaction_key || "\n" ||
+    /// identity))`. The schema writes the same in SQL, once for each
+    /// domain, and a format change needs a decision record; a test holds the
+    /// two equal against a real Postgres.
+    fn tag(&self, domain: &[u8], transaction_key: &str, identity: &str) -> String {
         let inner = Sha256::new()
-            .chain_update(self.k1)
-            .chain_update(b"vm.rewrite v1\n")
+            .chain_update(self.k1.expose())
+            .chain_update(domain)
             .chain_update(transaction_key.as_bytes())
             .chain_update(b"\n")
             .chain_update(identity.as_bytes())
             .finalize();
         let tag = Sha256::new()
-            .chain_update(self.k2)
+            .chain_update(self.k2.expose())
             .chain_update(inner)
             .finalize();
-        let mut token = crate::hex::encode(&tag);
-        token.push_str(identity);
-        RewriteToken(token)
+        crate::hex::encode(&tag)
     }
 }
 
 /// From [`IdentityKey::rewrite_token`]. No `Display`; its `Debug` shows
 /// nothing of it.
-pub struct RewriteToken(String);
+#[derive(Debug)]
+pub struct RewriteToken(HiddenText);
 
 impl RewriteToken {
     /// The token, to be sent as a parameter: never in a statement's text,
     /// which code running in the statement could read
     /// (`current_query()`), never in a log or a message.
     pub fn as_parameter(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Debug for RewriteToken {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("RewriteToken(<hidden>)")
+        self.0.as_str()
     }
 }
 
@@ -162,7 +150,7 @@ mod tests {
     #[test]
     fn a_key_never_prints() {
         let key = IdentityKey::from_parts(&[7; 32], &[9; 32]).unwrap();
-        assert_eq!(format!("{key:?}"), "IdentityKey(<hidden>)");
+        assert!(!format!("{key:?}").contains('7') && format!("{key:?}").contains("<hidden>"));
         assert!(IdentityKey::from_parts(&[7; 31], &[9; 32]).is_none());
     }
 
@@ -190,6 +178,72 @@ mod tests {
             token.as_parameter(),
             key.rewrite_token("10/2/5", &who).as_parameter()
         );
+    }
+
+    /// The tag SQL computes, with the expression the schema's
+    /// `vm.attached()` and `vm.rewrite_who()` write (their text is held in
+    /// the schema by the test below), for these keys, domain, transaction
+    /// key and identity.
+    async fn tag_in_sql(k1: [u8; 32], k2: [u8; 32], domain: &str, key: &str, who: &str) -> String {
+        use crate::platform_db::testing::{fresh_address, limits};
+        use crate::platform_db::{DbError, PlatformDatabase};
+        let database = PlatformDatabase::connect(&fresh_address(), &limits())
+            .await
+            .unwrap();
+        let (domain, key, who) = (domain.to_owned(), key.to_owned(), who.to_owned());
+        database
+            .pool()
+            .run(async move |client: &mut tokio_postgres::Client| {
+                let row = client
+                    .query_one(
+                        "SELECT pg_catalog.encode(pg_catalog.sha256($1::bytea || pg_catalog.sha256($2::bytea || pg_catalog.convert_to(\
+                         $3::text || pg_catalog.chr(10) || $4::text || pg_catalog.chr(10) || $5::text, 'UTF8'))), 'hex') AS tag",
+                        &[&k2.to_vec(), &k1.to_vec(), &domain, &key, &who],
+                    )
+                    .await?;
+                crate::platform_db::column::<String>(&row, "tag")
+                    .map_err(|e| DbError::unexpected(&e.to_string()))
+            })
+            .await
+            .unwrap()
+    }
+
+    /// The Rust tag and the SQL tag are one: the first 64 characters of
+    /// what `attach` and `rewrite_token` give, against the schema's
+    /// expression run by Postgres.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_tag_is_the_one_postgres_computes() {
+        let (k1, k2) = ([1_u8; 32], [2_u8; 32]);
+        let key = IdentityKey::from_parts(&k1, &k2).unwrap();
+        for who in [
+            identity("alice", "board", "user", Some("r1"), None),
+            identity("zoë 😀", "board", "migration", None, Some("0001_x")),
+        ] {
+            let attached = key.attach("10/1/5", &who);
+            let sql = tag_in_sql(k1, k2, "vm.ctx v1", "10/1/5", &who).await;
+            assert_eq!(attached.get(..64), Some(sql.as_str()));
+            let token = key.rewrite_token("10/1/5", &who);
+            let sql = tag_in_sql(k1, k2, "vm.rewrite v1", "10/1/5", &who).await;
+            assert_eq!(token.as_parameter().get(..64), Some(sql.as_str()));
+        }
+    }
+
+    /// The expression the test above runs is the schema's: both functions
+    /// write it, with their own domain word.
+    #[test]
+    fn the_schema_writes_the_expression_the_sql_test_runs() {
+        let schema = include_str!("../own_db_schema.sql");
+        let expression = |domain: &str, who: &str| {
+            format!(
+                "pg_catalog.encode(pg_catalog.sha256(v_k2 || pg_catalog.sha256(v_k1 || pg_catalog.convert_to('{domain}' || pg_catalog.chr(10) || vm.transaction_key() || pg_catalog.chr(10) || {who}, 'UTF8'))), 'hex')"
+            )
+        };
+        for (domain, who) in [("vm.ctx v1", "v_identity"), ("vm.rewrite v1", "v_who")] {
+            // Compared without any white space: the schema breaks its lines.
+            let squeezed: String = schema.split_whitespace().collect();
+            let wanted: String = expression(domain, who).split_whitespace().collect();
+            assert!(squeezed.contains(&wanted), "{domain}");
+        }
     }
 
     #[test]

@@ -41,9 +41,10 @@ pub(crate) mod oid;
 mod wire;
 
 use std::fmt;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 
+use parking_lot::Mutex;
 use serde_json::{Map, Value};
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::time::Instant;
@@ -53,41 +54,18 @@ use crate::platform_db::Cause;
 pub use identity::{IdentityKey, RewriteToken, identity};
 use wire::{Connection, Exchange, WireError};
 
-/// A password for a shared database. No `Display`; its `Debug` shows
-/// nothing of it.
-pub struct Password(String);
+pub use crate::platform_db::Password;
 
-impl Password {
-    pub fn new(password: String) -> Self {
-        Self(password)
-    }
-
-    fn expose(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Debug for Password {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Password(<hidden>)")
-    }
-}
-
-/// Where a shared database is and the login to use. None of it is ever
-/// printed: its `Debug` shows nothing, and no error made from it repeats
-/// any of it.
+/// Where a shared database is and the login to use. Its `Debug` shows the
+/// host, the port, the database and the role and never the password, and no
+/// error made from it repeats any of it.
+#[derive(Debug)]
 pub struct Target {
     host: String,
     port: u16,
     database: String,
     role: String,
     password: Password,
-}
-
-impl fmt::Debug for Target {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Target(<hidden>)")
-    }
 }
 
 impl Target {
@@ -592,17 +570,11 @@ impl Pool {
     }
 
     fn take_idle(&self) -> Option<Connection> {
-        self.idle
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .pop()
+        self.idle.lock().pop()
     }
 
     fn give_back(&self, connection: Connection) {
-        self.idle
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(connection);
+        self.idle.lock().push(connection);
     }
 }
 
@@ -871,7 +843,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn nothing_of_a_target_is_printed() {
+    fn no_password_of_a_target_is_printed() {
         let target = Target::new(
             "db.example".into(),
             6543,
@@ -880,15 +852,10 @@ mod tests {
             Password::new("secret-password".into()),
         );
         let printed = format!("{target:?}");
-        for hidden in [
-            "db.example",
-            "6543",
-            "secret_db",
-            "secret_role",
-            "secret-password",
-        ] {
-            assert!(!printed.contains(hidden), "{printed}");
-        }
+        // Where a database is and as which role are not secrets; the
+        // password is (a `Hidden`).
+        assert!(!printed.contains("secret-password"), "{printed}");
+        assert!(printed.contains("<hidden>"), "{printed}");
         let pool = Pool::new(
             Source::Resource("devops".into()),
             Levels::Only(Level::Write),

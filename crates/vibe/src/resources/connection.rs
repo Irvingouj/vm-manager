@@ -1,4 +1,3 @@
-use std::fmt;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -9,8 +8,9 @@ use super::{Checked, check};
 
 /// Where a Resource's database is and its logins, as the Platform
 /// administrator gave them: the read login, and optionally the write login
-/// and the structure login. Never printed: its `Debug` shows nothing.
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+/// and the structure login. Its `Debug` shows no password (a [`Login`]'s is
+/// a [`Password`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Connection {
     host: String,
     pub(super) port: u16,
@@ -25,17 +25,20 @@ pub struct Connection {
     pub(super) structure: Option<Login>,
 }
 
-/// A login to a shared database. Never printed: it has no `Debug` of its
-/// own, and the [`Connection`] that holds it shows nothing.
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+/// A login to a shared database. Its password is a [`Password`] (a hidden text), stored as
+/// the text it is (it is sealed whole in the platform database).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Login {
     pub(super) role: String,
-    password: String,
+    password: Password,
 }
 
 impl Login {
     pub fn new(role: String, password: String) -> Self {
-        Self { role, password }
+        Self {
+            role,
+            password: Password::new(password),
+        }
     }
 
     /// The role's name, where a check needs it.
@@ -45,13 +48,7 @@ impl Login {
 
     /// The password, where a check connects with it. Never printed.
     pub fn password(&self) -> &str {
-        &self.password
-    }
-}
-
-impl fmt::Debug for Connection {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Connection(<hidden>)")
+        self.password.expose()
     }
 }
 
@@ -119,13 +116,7 @@ impl Connection {
     /// the structure login's if there are, each with `limits`.
     pub(super) fn into_pools(self, resource: &str, limits: &executor::Limits) -> Pools {
         let target = |login: Login, host: String, database: String| {
-            Target::new(
-                host,
-                self.port,
-                database,
-                login.role,
-                Password::new(login.password),
-            )
+            Target::new(host, self.port, database, login.role, login.password)
         };
         let write = self.write.map(|login| {
             // Copied: each pool owns its target, and this is done once, as

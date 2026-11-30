@@ -71,10 +71,10 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use crate::task::OwnedTask;
+use parking_lot::{Mutex, MutexGuard};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 use tokio_postgres::{Client, Config, NoTls};
 
@@ -270,7 +270,7 @@ impl Courier {
     fn cache(&self) -> MutexGuard<'_, VecDeque<Kept>> {
         // A panic while it was held left it whole: every change to it is
         // one call of a `VecDeque` method.
-        self.cache.lock().unwrap_or_else(PoisonError::into_inner)
+        self.cache.lock()
     }
 
     /// The connection to `application`'s own database put back in the
@@ -556,7 +556,7 @@ impl Courier {
             .host(&self.host)
             .port(self.port)
             .user(&route.role)
-            .password(&route.known.platform_password.0)
+            .password(route.known.platform_password.expose())
             .dbname(&route.database)
             .application_name("vibe relay")
             .connect_timeout(super::CONNECT_TIMEOUT)

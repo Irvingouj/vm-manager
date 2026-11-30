@@ -12,10 +12,10 @@
 //! - The credential is a [`Secret`], which does not print. Problems name
 //!   the path and never repeat what the file holds.
 
-use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
-use std::io::{self, ErrorKind, Read, Write};
+use std::fs::{self, DirBuilder, File, Permissions};
+use std::io::{self, ErrorKind, Read};
 use std::net::{IpAddr, SocketAddr};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use super::client::{Installation, Route};
 use super::theirs::Theirs;
 use crate::credentials::secret::RANDOM_TEXT_LENGTH;
+use crate::disk::{self, Atomic};
 use crate::registry::is_dns_label;
 use crate::tool_credentials::MAX_PRESENTED;
 
@@ -266,10 +267,10 @@ impl Place {
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 DirBuilder::new()
                     .recursive(true)
-                    .mode(0o700)
+                    .mode(disk::PRIVATE_FOLDER)
                     .create(folder)
                     .map_err(|e| problem("cannot be made", e))?;
-                fs::set_permissions(folder, Permissions::from_mode(0o700))
+                fs::set_permissions(folder, Permissions::from_mode(disk::PRIVATE_FOLDER))
                     .map_err(|e| problem("cannot be made private", e))
             }
             Err(error) => Err(problem("cannot be reached", error)),
@@ -304,33 +305,16 @@ impl Place {
         })
         .map_err(|e| problem(io::Error::other(e.to_string())))?;
         text.push(b'\n');
-        // What a crash between writing and renaming left.
-        match fs::remove_file(&temporary) {
-            Ok(()) => {}
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(problem(error)),
-        }
-        let written = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&temporary)
-            .and_then(|mut file| {
-                file.set_permissions(Permissions::from_mode(0o600))?;
-                file.write_all(&text)?;
-                file.sync_all()
-            })
-            .and_then(|()| fs::rename(&temporary, &path));
-        if let Err(error) = written {
-            drop(fs::remove_file(&temporary));
-            return Err(problem(error));
-        }
-        // The rename itself made lasting; a folder that cannot be synced
-        // leaves the file written all the same.
-        if let Ok(folder) = File::open(&self.folder) {
-            drop(folder.sync_all());
-        }
-        Ok(())
+        disk::write_atomic(
+            &path,
+            &text,
+            &Atomic {
+                temporary: &temporary,
+                mode: Some(disk::PRIVATE_FILE),
+                flags: 0,
+            },
+        )
+        .map_err(problem)
     }
 
     /// Removes what is kept; `false` when there was nothing.

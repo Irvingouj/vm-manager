@@ -37,11 +37,13 @@
 //! in eight characters of Crockford's base32 (digits and capital letters
 //! without `I`, `L`, `O` and `U`). The tool shows it; the page never does.
 
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
+use data_encoding::{Encoding, Specification};
 use http_body_util::Full;
 use hyper::body::Body;
 use hyper::header::CONTENT_TYPE;
@@ -87,26 +89,30 @@ pub const LOWEST_PORT: u16 = 1024;
 const CHECK_CODE_LABEL: &[u8] = b"vm: the check code of a sign-in of the tool\0";
 
 /// Crockford's base32: digits and capital letters without I, L, O and U.
-const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+/// `data-encoding` has the RFC 4648 alphabet and builds this one from its
+/// symbols; five bytes are eight symbols, no padding. `None` only if the
+/// specification were wrong, which a unit test says it is not.
+static CROCKFORD: LazyLock<Option<Encoding>> = LazyLock::new(|| {
+    let mut specification = Specification::new();
+    specification
+        .symbols
+        .push_str("0123456789ABCDEFGHJKMNPQRSTVWXYZ");
+    specification.encoding().ok()
+});
 
 /// The check code of a challenge, without its hyphen: eight characters of
-/// [`ALPHABET`].
+/// Crockford's base32 ([`CROCKFORD`]) of the first five bytes of the hash.
 pub fn check_code(challenge: &[u8; 32]) -> [u8; 8] {
     let mut hash = Sha256::new();
     hash.update(CHECK_CODE_LABEL);
     hash.update(challenge);
     let hashed: [u8; 32] = hash.finalize().into();
-    let mut bits: u64 = 0;
-    for byte in hashed.iter().take(5) {
-        bits = (bits << 8) | u64::from(*byte);
-    }
-    let mut code = [b'0'; 8];
-    for (at, slot) in code.iter_mut().enumerate() {
-        let shift = 35_u32.saturating_sub(u32::try_from(at).unwrap_or(0).saturating_mul(5));
-        let index = usize::try_from((bits >> shift) & 0x1f).unwrap_or(0);
-        *slot = ALPHABET.get(index).copied().unwrap_or(b'0');
-    }
-    code
+    let first_five = hashed.first_chunk::<5>();
+    CROCKFORD
+        .as_ref()
+        .zip(first_five)
+        .and_then(|(encoding, five)| <[u8; 8]>::try_from(encoding.encode(five).into_bytes()).ok())
+        .unwrap_or([b'0'; 8])
 }
 
 /// The check code as shown: `XXXX-XXXX`.
@@ -785,4 +791,34 @@ struct Confirmed {
 pub struct TakeBody {
     verifier: String,
     grant: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{check_code, shown_code};
+
+    #[test]
+    fn the_check_code_is_eight_characters_of_crockfords_alphabet_and_is_what_it_was() {
+        assert!(super::CROCKFORD.is_some(), "the specification is valid");
+        let challenges: [[u8; 32]; 4] = [
+            [0; 32],
+            [255; 32],
+            [7; 32],
+            core::array::from_fn(|i| u8::try_from(i * 8).unwrap()),
+        ];
+        let codes: Vec<String> = challenges
+            .iter()
+            .map(|c| String::from_utf8(check_code(c).to_vec()).unwrap())
+            .collect();
+        // What the hand-written encoder gave, before `data-encoding` wrote it.
+        assert_eq!(codes, ["D7RA9917", "K27J146V", "1ZHAWPAR", "BQBDXY3P"]);
+        for code in &codes {
+            assert_eq!(code.len(), 8);
+            assert!(
+                code.bytes()
+                    .all(|b| b"0123456789ABCDEFGHJKMNPQRSTVWXYZ".contains(&b))
+            );
+        }
+        assert_eq!(shown_code(&check_code(&challenges[0])).len(), 9);
+    }
 }

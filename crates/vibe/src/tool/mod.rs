@@ -76,8 +76,7 @@ pub use sharing::{ChangeArgs, ContributorsArgs, ContributorsCommand, ShowArgs};
 pub use versions::{GoBackArgs, VersionsArgs};
 
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -816,29 +815,15 @@ fn write_whole(path: &Path, content: &[u8], tag: &str) -> io::Result<()> {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let temporary = folder.join(format!(".{file_name}.{tag}"));
-    // What a crash between writing and renaming left.
-    match fs::remove_file(&temporary) {
-        Ok(()) => {}
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-    let written = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&temporary)
-        .and_then(|mut file| {
-            file.write_all(content)?;
-            file.sync_all()
-        })
-        .and_then(|()| fs::rename(&temporary, path));
-    if let Err(error) = written {
-        drop(fs::remove_file(&temporary));
-        return Err(error);
-    }
-    if let Ok(folder) = File::open(folder) {
-        drop(folder.sync_all());
-    }
-    Ok(())
+    crate::disk::write_atomic(
+        path,
+        content,
+        &crate::disk::Atomic {
+            temporary: &temporary,
+            mode: None,
+            flags: 0,
+        },
+    )
 }
 
 /// `text` as one word of a shell command, quoted when it needs to be.

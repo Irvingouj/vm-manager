@@ -20,16 +20,17 @@
 //! [`DELETE_EVERY`].
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::task::OwnedTask;
+use parking_lot::Mutex;
 use serde_json::json;
-use tokio::time::Instant;
 use tokio_postgres::Client;
 
 use crate::log;
 use crate::platform_db::{DbError, PlatformDatabase};
+use crate::throttle::Throttle;
 
 /// The most (Application, day, User) waiting to be written at once.
 pub const MAX_WAITING: usize = 10_000;
@@ -77,7 +78,7 @@ impl Usage {
         let Some(day) = today() else {
             return;
         };
-        let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut waiting = self.waiting.lock();
         let Waiting {
             counts,
             keys,
@@ -101,7 +102,7 @@ impl Usage {
     /// Everything waiting, taken out, and the requests not counted since
     /// the last time this was asked.
     fn take(&self) -> (Counts, u64) {
-        let mut waiting = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut waiting = self.waiting.lock();
         let counts = std::mem::take(&mut waiting.counts);
         waiting.keys = 0;
         let dropped = std::mem::take(&mut waiting.dropped);
@@ -131,18 +132,17 @@ async fn write_all(usage: Arc<Usage>, database: Arc<PlatformDatabase>) {
     let mut tick = tokio::time::interval(WRITE_EVERY);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut dropped = 0_u64;
-    let mut reported: Option<Instant> = None;
-    let mut deleted: Option<Instant> = None;
+    let reported = Throttle::default();
+    let deleted = Throttle::default();
     loop {
         tick.tick().await;
         let (counts, newly_dropped) = usage.take();
         dropped = dropped.saturating_add(newly_dropped);
-        if dropped > 0 && reported.is_none_or(|at| at.elapsed() >= DROPPED_EVERY) {
+        if dropped > 0 && reported.claim(DROPPED_EVERY) {
             log::record("usage-dropped", json!({ "requests": dropped }));
             dropped = 0;
-            reported = Some(Instant::now());
         }
-        let delete = deleted.is_none_or(|at| at.elapsed() >= DELETE_EVERY);
+        let delete = deleted.is_due(DELETE_EVERY);
         if counts.is_empty() && !delete {
             continue;
         }
@@ -154,7 +154,7 @@ async fn write_all(usage: Arc<Usage>, database: Arc<PlatformDatabase>) {
         match written {
             Ok(Ok(())) => {
                 if delete {
-                    deleted = Some(Instant::now());
+                    deleted.mark();
                 }
             }
             Ok(Err(error)) => failed(requests, &error.to_string()),

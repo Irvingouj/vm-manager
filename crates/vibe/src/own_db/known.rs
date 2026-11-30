@@ -1,44 +1,46 @@
-use std::fmt;
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use tokio::time::Instant;
 use tokio_postgres::Row;
 
 use crate::credentials::NotServed;
 use crate::executor::IdentityKey;
+use crate::hidden::HiddenText;
 use crate::log;
 use crate::platform_db::FromRow;
+use crate::random::{self, NoRandomness};
+use crate::throttle::Throttle;
 
 use super::problem::{Problem, steps};
 use super::{FORM, VERIFIER_TIMEOUT, relay};
 
 /// A password of an own database's role. No `Display`; its `Debug` shows
 /// nothing of it.
-pub(super) struct Secret(pub(super) String);
+#[derive(Debug, Clone)]
+pub(super) struct Secret(HiddenText);
 
 impl Secret {
-    /// 64 hex digits from the operating system's random source (two
-    /// version 4 UUIDs: 244 random bits).
-    pub(super) fn generate() -> Self {
-        Self(format!(
-            "{}{}",
-            uuid::Uuid::new_v4().simple(),
-            uuid::Uuid::new_v4().simple()
-        ))
+    /// A password that was read back (opened from what was stored).
+    pub(super) fn new(text: String) -> Self {
+        Self(HiddenText::new(text))
+    }
+
+    /// The text, where the password is sent, sealed or hashed.
+    pub(super) fn expose(&self) -> &str {
+        self.0.as_str()
+    }
+
+    /// 64 hex digits from the operating system's random source: 256 random
+    /// bits.
+    pub(super) fn generate() -> Result<Self, NoRandomness> {
+        Ok(Self::new(random::hex::<32>()?))
     }
 
     /// The SCRAM-SHA-256 verifier Postgres stores: what is sent instead of
     /// the password.
     pub(super) fn verifier(&self) -> String {
-        postgres_protocol::password::scram_sha_256(self.0.as_bytes())
-    }
-}
-
-impl fmt::Debug for Secret {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Secret(<hidden>)")
+        postgres_protocol::password::scram_sha_256(self.expose().as_bytes())
     }
 }
 
@@ -50,7 +52,7 @@ pub(super) async fn verifiers<const N: usize>(
 ) -> Result<[String; N], Problem> {
     // Copied: the blocking thread needs passwords of its own; once per
     // role change, not per operation.
-    let owned: [Secret; N] = secrets.map(|s| Secret(s.0.clone()));
+    let owned: [Secret; N] = secrets.map(Secret::clone);
     let derived = tokio::task::spawn_blocking(move || owned.map(|s| s.verifier()));
     match Problem::within(steps::VERIFIERS, VERIFIER_TIMEOUT, derived).await? {
         Ok(verifiers) => Ok(verifiers),
@@ -84,7 +86,7 @@ pub(super) struct Known {
     /// When this program last compared, or last tried to and could not, if
     /// it has: a comparison that could not be made is not tried again by
     /// every operation that follows, only at the next occasion.
-    compared: Mutex<Option<Instant>>,
+    compared: Throttle,
     /// Its outbox's shipments ([`relay`]).
     pub(super) shipping: relay::Shipping,
 }
@@ -99,28 +101,22 @@ impl Known {
             in_form: AtomicBool::new(false),
             turn: tokio::sync::Mutex::new(()),
             comparing: tokio::sync::Mutex::new(()),
-            compared: Mutex::new(None),
+            compared: Throttle::default(),
             shipping: relay::Shipping::default(),
         }
     }
 
     /// Whether a comparison is due: never made in this run, or `every` ago.
     pub(super) fn due(&self, every: Duration) -> bool {
-        self.compared
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_none_or(|at| at.elapsed() >= every)
+        self.compared.is_due(every)
     }
 
     pub(super) fn never_compared(&self) -> bool {
-        self.compared
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_none()
+        self.compared.is_unmarked()
     }
 
     pub(super) fn mark_compared(&self) {
-        *self.compared.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+        self.compared.mark();
     }
 }
 
@@ -138,11 +134,11 @@ pub(super) struct Unusable {
     /// [`REPLACEMENT_EVERY`] for one own database (blackbox/CONTRACT.md,
     /// "Resources and Grants in full: At start"). Held only for a check and
     /// a write, never across an await.
-    pub(super) attempted: Mutex<Option<Instant>>,
+    pub(super) attempted: Throttle,
     /// When the problem was last written to the program's log: at most once
     /// a minute for each while it lasts. Held only for a check and a
     /// write, never across an await.
-    said: log::Mention,
+    said: Throttle,
 }
 
 impl Unusable {
@@ -151,8 +147,8 @@ impl Unusable {
             number,
             problem,
             replacing: tokio::sync::Mutex::new(()),
-            attempted: Mutex::new(None),
-            said: log::Mention::default(),
+            attempted: Throttle::default(),
+            said: Throttle::default(),
         }
     }
 
@@ -160,7 +156,7 @@ impl Unusable {
     /// written less than a minute ago; `force` writes it whatever was
     /// written before (the start's record, for each).
     pub(super) fn mention(&self, application: &str, force: bool) {
-        if !self.said.due(force) {
+        if !self.said.claim_unless_forced(force, log::MENTION_EVERY) {
             return;
         }
         log::record(

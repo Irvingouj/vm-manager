@@ -47,12 +47,13 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use crate::task::OwnedTask;
 use hyper::{Method, StatusCode};
+use parking_lot::{Mutex, MutexGuard};
 use serde::Serialize;
 use serde_json::Value;
 use tokio::sync::mpsc::{self, error::TrySendError};
@@ -128,8 +129,8 @@ struct Kept {
 }
 
 impl Collected {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Kept> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> MutexGuard<'_, Kept> {
+        self.0.lock()
     }
 
     /// A printed record, kept within the bounds: `loading` when the script
@@ -229,10 +230,7 @@ struct Dropped {
 
 impl Dropped {
     fn add(&self, application: &Arc<str>, count: u64) {
-        let mut by = self
-            .by_application
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut by = self.by_application.lock();
         let counted = by.entry(Arc::clone(application)).or_insert(0);
         *counted = counted.saturating_add(count);
         self.pending.store(true, Ordering::SeqCst);
@@ -243,10 +241,7 @@ impl Dropped {
         if !self.pending.load(Ordering::SeqCst) {
             return 0;
         }
-        let mut by = self
-            .by_application
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut by = self.by_application.lock();
         let count = by.remove(application).unwrap_or(0);
         if by.is_empty() {
             self.pending.store(false, Ordering::SeqCst);
