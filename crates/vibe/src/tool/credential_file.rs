@@ -23,6 +23,7 @@ use super::client::{Installation, Route};
 use super::theirs::Theirs;
 use crate::credentials::secret::RANDOM_TEXT_LENGTH;
 use crate::disk::{self, Atomic};
+use crate::hidden::HiddenText;
 use crate::registry::is_dns_label;
 use crate::tool_credentials::MAX_PRESENTED;
 
@@ -44,21 +45,28 @@ const CREDENTIAL_LENGTH: std::ops::RangeInclusive<usize> = RANDOM_TEXT_LENGTH..=
 
 /// A tool credential's text on the Builder's machine. No `Debug`, no
 /// `Display`: it is read only to be sent, through [`Secret::expose`].
-pub struct Secret(String);
+pub struct Secret(HiddenText);
 
 impl Secret {
     /// The text, if it can be a credential: 43 to 512 characters of
     /// letters, digits, `-` and `_`.
+    #[cfg(test)]
     pub fn new(text: String) -> Option<Self> {
-        let fits = CREDENTIAL_LENGTH.contains(&text.len())
+        Self::from_hidden(HiddenText::new(text))
+    }
+
+    /// [`Secret::new`] of a text that is already hidden.
+    pub fn from_hidden(text: HiddenText) -> Option<Self> {
+        let fits = CREDENTIAL_LENGTH.contains(&text.as_str().len())
             && text
+                .as_str()
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
         fits.then_some(Self(text))
     }
 
     pub fn expose(&self) -> &str {
-        &self.0
+        self.0.as_str()
     }
 }
 
@@ -109,7 +117,9 @@ struct Written<'a> {
     https: Option<Https>,
     user: &'a Theirs,
     groups: &'a [Theirs],
-    credential: &'a str,
+    /// Written as it is stored: the file keeps the credential (mode 0600).
+    #[serde(serialize_with = "crate::hidden::store")]
+    credential: &'a HiddenText,
     expires_at: &'a Theirs,
     through_browser: bool,
 }
@@ -126,7 +136,7 @@ struct OnDisk {
     https: Option<Https>,
     user: Theirs,
     groups: Vec<Theirs>,
-    credential: String,
+    credential: HiddenText,
     expires_at: Theirs,
     /// Absent in a file written before the sign-in through the browser.
     #[serde(default)]
@@ -238,7 +248,7 @@ impl Place {
         {
             return Err(garbled());
         }
-        let credential = Secret::new(on_disk.credential).ok_or_else(garbled)?;
+        let credential = Secret::from_hidden(on_disk.credential).ok_or_else(garbled)?;
         Ok(Found::Kept(Kept {
             domain: on_disk.domain,
             route,
@@ -294,7 +304,7 @@ impl Place {
             },
             user: &kept.user,
             groups: &kept.groups,
-            credential: kept.credential.expose(),
+            credential: &kept.credential.0,
             expires_at: &kept.expires_at,
             through_browser: kept.through_browser,
         })
@@ -327,7 +337,38 @@ mod tests {
     use std::io;
     use std::path::PathBuf;
 
-    use super::Problem;
+    use super::{Found, Place, Problem};
+
+    /// The bytes the file had before the credential was a `Hidden`: they
+    /// still read, and the file is written again as the same bytes.
+    #[test]
+    fn a_credential_file_of_the_old_bytes_reads_and_is_written_as_they_were() {
+        let credential = "a".repeat(43);
+        let old = format!(
+            r#"{{"form":1,"domain":"example.test","https":{{"port":8443}},"user":"ann","groups":["eng"],"credential":"{credential}","expires_at":"2030-01-01T00:00:00Z","through_browser":true}}"#
+        );
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!(
+                "vibe-credential-file-{}",
+                crate::random::hex::<8>().unwrap()
+            ));
+        std::fs::create_dir_all(&folder).unwrap();
+        let place = Place {
+            folder: folder.clone(),
+        };
+        std::fs::write(place.file(), format!("{old}\n")).unwrap();
+        let Found::Kept(kept) = place.read().unwrap() else {
+            panic!("nothing was read")
+        };
+        assert_eq!(kept.credential.expose(), credential);
+        place.write(&kept).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(place.file()).unwrap(),
+            format!("{old}\n")
+        );
+        std::fs::remove_dir_all(folder).unwrap();
+    }
 
     /// The sentences are those the HEAD readers returned as `String`s.
     #[test]

@@ -6,9 +6,18 @@
 
 use std::borrow::Cow;
 
-/// The versions `build.rs` read.
+/// The versions `build.rs` read, handed over as compile-time variables.
 mod versions {
-    include!(concat!(env!("OUT_DIR"), "/versions.rs"));
+    /// The SDK's version, as `sdk/package.json` gives it.
+    pub const SDK: &str = env!("VIBE_VERSION_SDK");
+    /// The version of `drizzle-orm` in the root's `package-lock.json`.
+    pub const DRIZZLE_ORM: &str = env!("VIBE_VERSION_DRIZZLE_ORM");
+    /// The version of `drizzle-kit` in the root's `package-lock.json`.
+    pub const DRIZZLE_KIT: &str = env!("VIBE_VERSION_DRIZZLE_KIT");
+    /// The version of `typescript` in the root's `package-lock.json`.
+    pub const TYPESCRIPT: &str = env!("VIBE_VERSION_TYPESCRIPT");
+    /// The version of `esbuild` in the root's `package-lock.json`.
+    pub const ESBUILD: &str = env!("VIBE_VERSION_ESBUILD");
 }
 
 /// The SDK's package, as `npm pack` would make it of `sdk/`.

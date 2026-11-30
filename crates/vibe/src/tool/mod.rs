@@ -89,6 +89,7 @@ use serde_json::Value;
 use self::wire::{ListedResourceOutput, ResourcesOutput};
 use crate::answer::{ErrorBody, ErrorWords, NoExtras};
 use crate::api::wire::{ListedApplicationsView, Refusal, ResourcesView};
+use crate::hidden::HiddenText;
 use crate::open::{Open, OpenError};
 use crate::origin::HTTPS_PORT;
 use crate::resources::ResourceKind;
@@ -1031,7 +1032,7 @@ fn shaped<T: for<'de> Deserialize<'de>>(
 /// What `POST /v1/tool-credentials` answers.
 #[derive(Deserialize)]
 struct Made {
-    credential: String,
+    credential: HiddenText,
     user: Theirs,
     groups: Vec<Theirs>,
     platform_administrator: bool,
@@ -1170,7 +1171,7 @@ async fn sign_in(args: &SignInArgs) -> Result<Done, Ending> {
             return Err(unexpected(at, "it names a sign-in this tool does not know"));
         }
     };
-    let credential = Secret::new(made.credential)
+    let credential = Secret::from_hidden(made.credential)
         .ok_or_else(|| unexpected(at, "the credential it gave is not one"))?;
     let kept = Kept {
         domain: args.domain.clone(),

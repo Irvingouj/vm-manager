@@ -34,9 +34,8 @@
 //! within [`UNPACK_TIMEOUT`], so anything older is no command's at work.
 
 use crate::origin::Scheme;
-use std::fs::{self, DirBuilder, File};
+use std::fs::{self, File};
 use std::io::Read;
-use std::os::unix::fs::DirBuilderExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -46,7 +45,7 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Empty};
 use hyper::header::{CONTENT_LENGTH, HOST, LOCATION, USER_AGENT};
 use hyper::{Request, StatusCode, Uri};
-use hyper_util::rt::TokioIo;
+use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
@@ -160,17 +159,14 @@ struct Unpacking {
     stop: AtomicBool,
     /// Whether the thread has let go (or was never started). Held only
     /// while it is read and set, and while the folder is removed.
-    thread_done: std::sync::Mutex<bool>,
+    thread_done: Mutex<bool>,
 }
 
 impl Unpacking {
     /// The thread lets go: it removes the folder if the command already
     /// has.
     fn thread_ends(&self) {
-        let mut done = self
-            .thread_done
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut done = self.thread_done.lock();
         if self.stop.load(Ordering::SeqCst) {
             fs::remove_dir_all(&self.folder).ok();
         }
@@ -181,10 +177,7 @@ impl Unpacking {
     /// has (else the thread will, when it ends).
     fn command_ends(&self) {
         self.stop.store(true, Ordering::SeqCst);
-        let done = self
-            .thread_done
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let done = self.thread_done.lock();
         if *done {
             fs::remove_dir_all(&self.folder).ok();
         }
@@ -247,8 +240,8 @@ pub(super) enum Failed {
         what: &'static str,
         error: std::io::Error,
     },
-    #[error("no randomness for a file name ({0})")]
-    NoRandomness(getrandom::Error),
+    #[error("no randomness for a file name")]
+    NoRandomness,
     #[error("the download from {url} did not end within {minutes} minutes")]
     DownloadTimeout { url: String, minutes: u64 },
     #[error(
@@ -362,18 +355,13 @@ pub(super) async fn download(
     base: &str,
     folder: &Path,
 ) -> Result<PathBuf, Failed> {
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(folder)
-        .map_err(|error| Failed::Io {
-            path: folder.to_path_buf(),
-            what: "made",
-            error,
-        })?;
-    let mut random = [0u8; 8];
-    getrandom::fill(&mut random).map_err(Failed::NoRandomness)?;
-    let tag = crate::hex::encode(&random);
+    // Made 0700 where it is missing; one that is there is left as it is.
+    crate::disk::ensure_private_folder(folder).map_err(|error| Failed::Io {
+        path: folder.to_path_buf(),
+        what: "made",
+        error,
+    })?;
+    let tag = crate::random::hex::<8>().map_err(|_| Failed::NoRandomness)?;
     let jar = folder.join(format!(".download-{tag}.jar"));
     let unpacking = folder.join(format!(".unpacking-{tag}"));
     // Quick: a few entries of the folder.
@@ -383,7 +371,7 @@ pub(super) async fn download(
         folder: unpacking.clone(),
         stop: AtomicBool::new(false),
         // No thread yet: the command alone removes the folder.
-        thread_done: std::sync::Mutex::new(true),
+        thread_done: Mutex::new(true),
     });
     let _leftover = Leftover {
         jar: jar.clone(),
@@ -405,10 +393,7 @@ pub(super) async fn download(
     }
     let from = jar.clone();
     let thread = Arc::clone(&shared);
-    *shared
-        .thread_done
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
+    *shared.thread_done.lock() = false;
     let deadline = std::time::Instant::now() + UNPACK_TIMEOUT;
     tokio::task::spawn_blocking(move || {
         let unpacked = unpack(&from, &thread.folder, &thread.stop, deadline);
@@ -424,7 +409,9 @@ pub(super) async fn download(
         }
     }
     let home = folder.join(archive.folder_name());
-    if fs::rename(&unpacking, &home).is_err() && !home.join("bin").join("postgres").is_file() {
+    if crate::disk::move_folder(&unpacking, &home).is_err()
+        && !home.join("bin").join("postgres").is_file()
+    {
         return Err(Failed::HomeNotMade { home });
     }
     // Another run that unpacked it first left its own, as good as this
@@ -532,9 +519,9 @@ async fn get(uri: &Uri, into: &Path) -> Result<Got, Failed> {
             .map_err(|_| Failed::HandshakeTimeout {
                 uri: uri.to_string(),
             })??;
-        Ok(exchange(TokioIo::new(stream), request, uri, into).await?)
+        Ok(exchange(stream, request, uri, into).await?)
     } else {
-        Ok(exchange(TokioIo::new(connected), request, uri, into).await?)
+        Ok(exchange(connected, request, uri, into).await?)
     }
 }
 
@@ -549,8 +536,7 @@ async fn tls_connect(
         rustls::pki_types::ServerName::try_from(host.to_owned()).map_err(|_| Failed::BadHost {
             host: host.to_owned(),
         })?;
-    tokio_rustls::TlsConnector::from(config)
-        .connect(name, stream)
+    crate::client::tls(&config, name, stream)
         .await
         .map_err(|error| handshake_failed(host, error))
 }
@@ -572,7 +558,7 @@ fn handshake_failed(host: &str, error: std::io::Error) -> Failed {
 
 /// The request on one connection, the body of a `200` written into `into`.
 async fn exchange<T>(
-    io: TokioIo<T>,
+    io: T,
     request: Request<Empty<Bytes>>,
     uri: &Uri,
     into: &Path,
@@ -584,9 +570,7 @@ where
         uri: uri.to_string(),
         error,
     };
-    let (mut sender, connection) = hyper::client::conn::http1::handshake(io)
-        .await
-        .map_err(failed)?;
+    let (mut sender, connection) = crate::client::handshake(io, None).await.map_err(failed)?;
     let answer = async {
         let response = tokio::time::timeout(READ_TIMEOUT, sender.send_request(request))
             .await
@@ -695,14 +679,11 @@ fn unpack(
             error,
         })
     })?;
-    DirBuilder::new()
-        .mode(0o700)
-        .create(into)
-        .map_err(|error| Failed::Io {
-            path: into.to_path_buf(),
-            what: "made",
-            error,
-        })?;
+    crate::disk::create_private_folder(into).map_err(|error| Failed::Io {
+        path: into.to_path_buf(),
+        what: "made",
+        error,
+    })?;
     // Bounds the bytes that come out of xz, whatever the headers say.
     let xz = liblzma::read::XzDecoder::new(txz).take(MAX_UNPACKED_BYTES);
     let mut tar = tar::Archive::new(xz);
@@ -817,7 +798,7 @@ mod tests {
             (Failed::Io { path: PathBuf::from("/f"), what: "written", error: io() }, "/f cannot be written (why)".into()),
             (Failed::Io { path: PathBuf::from("/f"), what: "read", error: io() }, "/f cannot be read (why)".into()),
             (Failed::Io { path: PathBuf::from("/f"), what: "unpacked", error: io() }, "/f cannot be unpacked (why)".into()),
-            (Failed::NoRandomness(getrandom::Error::UNSUPPORTED), format!("no randomness for a file name ({})", getrandom::Error::UNSUPPORTED)),
+            (Failed::NoRandomness, "no randomness for a file name".into()),
             (Failed::DownloadTimeout { url: "u".into(), minutes: 5 }, "the download from u did not end within 5 minutes".into()),
             (Failed::WrongArchive { url: "u".into(), fetched: "aa".into(), expected: "bb".into() }, "what u sent has the SHA-256 aa, not the bb this program carries for it: it is not the archive this program runs, and nothing of it was unpacked".into()),
             (Failed::UnpackingLost, "the archive could not be unpacked (the unpacking stopped)".into()),

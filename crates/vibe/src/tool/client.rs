@@ -27,10 +27,9 @@ use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::Full;
 use hyper::header::{AUTHORIZATION, CONTENT_TYPE, HOST, HeaderValue};
 use hyper::{Method, Request, StatusCode};
-use hyper_util::rt::TokioIo;
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
@@ -209,8 +208,7 @@ pub async fn send_waiting(
                     None => TcpStream::connect((installation.api_name(), port)).await,
                 }
                 .map_err(|error| Failure::Unreachable(error.to_string()))?;
-                tokio_rustls::TlsConnector::from(config)
-                    .connect(server_name, tcp)
+                crate::client::tls(&config, server_name, tcp)
                     .await
                     .map_err(|error| refused(installation, &error))
             })
@@ -334,7 +332,7 @@ async fn exchange<S>(stream: S, request: Request<Full<Bytes>>) -> Result<Reply, 
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+    let (mut sender, connection) = crate::client::handshake(stream, None)
         .await
         .map_err(|e| failure(&e))?;
     let answer = async {
@@ -343,16 +341,14 @@ where
             .await
             .map_err(|e| failure(&e))?;
         let (parts, body) = response.into_parts();
-        let body = Limited::new(body, MAX_ANSWER_BYTES)
-            .collect()
+        let body = crate::client::read_bounded(body, MAX_ANSWER_BYTES)
             .await
             .map_err(|_| {
                 Failure::Unexpected(format!(
                     "its answer was cut short or larger than {} MiB",
                     MAX_ANSWER_BYTES / (1024 * 1024)
                 ))
-            })?
-            .to_bytes();
+            })?;
         let is_json = parts
             .headers
             .get(CONTENT_TYPE)

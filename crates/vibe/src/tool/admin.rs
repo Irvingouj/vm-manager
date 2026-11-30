@@ -46,7 +46,7 @@ use crate::api::{EntriesView, MAX_ENTRY_BYTES};
 use crate::calendar::rfc3339_micros;
 use crate::config::Login;
 use crate::credentials::NotServed;
-use crate::credentials::secret::ClientSecret;
+use crate::hidden::HiddenText;
 use crate::oplog::LoggedEntry;
 use crate::registry::ApplicationName;
 use crate::resources::{Group, ResourceKind, Warning, WarningReason};
@@ -59,11 +59,9 @@ const SETUP_VARIABLE: &str = crate::config::Variable::SetupCredential.name();
 
 /// A secret of the environment, read now by `crate::config` and handed on
 /// as text, or the usage error that says the variable is not text.
-fn secret_variable(secret: crate::config::Secret) -> Result<Option<String>, Ending> {
+fn secret_variable(secret: crate::config::Secret) -> Result<Option<HiddenText>, Ending> {
     match crate::config::secret(secret) {
-        // Copied: the text is written once, into one request's body, and
-        // the caller drops it.
-        Ok(found) => Ok(found.map(|text| text.as_str().to_owned())),
+        Ok(found) => Ok(found),
         Err(problem) => Err(Ending::new(
             Exit::Usage,
             "usage",
@@ -845,7 +843,8 @@ fn entry_line(words: &mut String, entry: &LoggedEntry) {
 struct OidcBody<'a> {
     administrators_group: &'a str,
     client_id: &'a str,
-    client_secret: &'a str,
+    #[serde(serialize_with = "crate::hidden::store")]
+    client_secret: &'a HiddenText,
     #[serde(skip_serializing_if = "Option::is_none")]
     groups_claim: Option<&'a str>,
     issuer: &'a str,
@@ -886,9 +885,7 @@ fn lenient_texts<'de, D: serde::Deserializer<'de>>(
 }
 
 async fn connect_oidc(args: &ConnectOidcArgs) -> Result<Done, Ending> {
-    let Some(client_secret) =
-        secret_variable(crate::config::Secret::OidcClientSecret)?.map(ClientSecret::new)
-    else {
+    let Some(client_secret) = secret_variable(crate::config::Secret::OidcClientSecret)? else {
         return Err(Ending::new(
             Exit::Usage,
             "usage",
@@ -902,7 +899,7 @@ async fn connect_oidc(args: &ConnectOidcArgs) -> Result<Done, Ending> {
     let body = OidcBody {
         administrators_group: &args.administrators_group,
         client_id: &args.client_id,
-        client_secret: client_secret.expose(),
+        client_secret: &client_secret,
         groups_claim: args.groups_claim.as_deref(),
         issuer: &args.issuer,
         scopes: args.scopes.as_deref(),
@@ -920,7 +917,9 @@ async fn connect_oidc(args: &ConnectOidcArgs) -> Result<Done, Ending> {
     // What is kept, when the command goes with the tool's own credential:
     // it outlives the match, which lends where it is reached.
     let kept;
-    let reply = match secret_variable(crate::config::Secret::SetupCredential)?.map(Secret::new) {
+    let reply = match secret_variable(crate::config::Secret::SetupCredential)?
+        .map(Secret::from_hidden)
+    {
         Some(setup) => {
             let Some(domain) = &args.domain else {
                 return Err(Ending::new(
