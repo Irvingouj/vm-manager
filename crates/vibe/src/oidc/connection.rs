@@ -89,11 +89,16 @@ impl Stored {
     }
 }
 
-const COLUMNS: &str = concat!(
-    "issuer, client_id, client_secret, groups_claim, scopes, administrators_group, ",
-    rfc3339!("connected_at"),
-    " AS connected_at, connected_by, generation"
-);
+/// The columns [`Stored`] reads, each by its label.
+macro_rules! COLUMNS {
+    () => {
+        concat!(
+            "issuer, client_id, client_secret, groups_claim, scopes, administrators_group, ",
+            rfc3339!("connected_at"),
+            " AS connected_at, connected_by, generation"
+        )
+    };
+}
 
 /// The connection before a replacement: `issuer` and `client_id`.
 struct Earlier {
@@ -137,7 +142,7 @@ pub async fn read(database: &PlatformDatabase) -> Result<Option<Stored>, DbError
         .run(async |client: &mut Client| {
             client
                 .query_opt(
-                    &format!("SELECT {COLUMNS} FROM oidc_connection WHERE id = 1"),
+                    concat!("SELECT ", COLUMNS!(), " FROM oidc_connection WHERE id = 1"),
                     &[],
                 )
                 .await
@@ -450,7 +455,7 @@ async fn store(
                 .await?;
             let row = transaction
                 .query_one(
-                    &format!(
+                    concat!(
                         "INSERT INTO oidc_connection (id, issuer, client_id, client_secret,
                              groups_claim, scopes, administrators_group, connected_by)
                          VALUES (1, $1, $2, $3, $4, $5, $6, $7)
@@ -461,7 +466,8 @@ async fn store(
                              administrators_group = excluded.administrators_group,
                              connected_by = excluded.connected_by, connected_at = now(),
                              generation = oidc_connection.generation + 1
-                         RETURNING {COLUMNS}"
+                         RETURNING ",
+                        COLUMNS!()
                     ),
                     &[
                         &settings.issuer,

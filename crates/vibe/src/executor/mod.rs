@@ -50,7 +50,7 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::time::Instant;
 
 use crate::log;
-use crate::platform_db::Cause;
+use crate::platform_db::{Cause, sql};
 pub use identity::{IdentityKey, RewriteToken, identity};
 use wire::{Connection, Exchange, WireError};
 
@@ -572,8 +572,11 @@ impl Pool {
     async fn terminate(&self, process_id: i32) {
         let ended = async {
             let mut connection = Connection::open(&self.target, self.limits.connect).await?;
-            let sql = format!("SELECT pg_terminate_backend({process_id})");
-            tokio::time::timeout(self.limits.grace, connection.simple(&sql))
+            let sql = sql!(
+                "SELECT pg_terminate_backend({process_id})",
+                process_id = process_id
+            );
+            tokio::time::timeout(self.limits.grace, connection.simple(sql.sql()))
                 .await
                 .map_err(|_| WireError::TimedOut)?
         };

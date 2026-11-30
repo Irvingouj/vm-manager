@@ -142,7 +142,7 @@ impl Resources {
                 let Revision(revision) = Revision::from_row(&next)?;
                 let row = transaction
                     .query_one(
-                        &format!(
+                        concat!(
                             "INSERT INTO grants
                                  (resource_id, group_name, access, revision, granted_by, granted_at)
                              VALUES ($1, $2, $3, $4, $5, now())
@@ -150,8 +150,9 @@ impl Resources {
                              SET access = EXCLUDED.access, revision = EXCLUDED.revision,
                                  granted_by = EXCLUDED.granted_by,
                                  granted_at = EXCLUDED.granted_at
-                             RETURNING {} AS granted_at",
-                            rfc3339!("granted_at")
+                             RETURNING ",
+                            rfc3339!("granted_at"),
+                            " AS granted_at"
                         ),
                         &[&resource.id, &group, &access, &revision, &by],
                     )

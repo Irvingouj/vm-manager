@@ -143,8 +143,9 @@ The first three are three mechanisms on purpose (`task-pool.md`, "Looked at and 
 | The installation's key, sealing, secrets that do not print | `credentials::{key, seal, secret}` |
 | `SET LOCAL` of a statement and lock timeout | `platform_db::statement_timeout` |
 | A read-only transaction with a statement and lock timeout | `platform_db::read_only_within` |
-| Quoting an SQL identifier | `platform_db::quote_identifier` |
-| Quoting an SQL string literal | `platform_db::quote_literal` |
+| Quoting an SQL identifier | `platform_db::Ident::quote` (`Ident::printable` for the stand-in's text) |
+| Quoting an SQL string literal | `platform_db::Literal::quote` (`Literal::printable` for the stand-in's text) |
+| SQL text with a hole (an identifier, a literal, a number, a constant) | `platform_db::sql!` and `platform_db::Statement` (`platform_db/sql.rs`); nothing else builds a statement |
 | Reading a typed column from a platform-database row | `platform_db::column` |
 | The line between a migration's statements | `migration_text::BREAKPOINT` |
 | One-minute log mention throttling | `log::MENTION_EVERY` and `log::Mention` |

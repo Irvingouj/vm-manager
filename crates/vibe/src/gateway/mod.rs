@@ -104,6 +104,7 @@ use crate::executor::{Failure, Held, Label, Level, Outcome, Param, Pool, Values}
 use crate::log;
 use crate::oplog::{Ending, Entry, OperationLog};
 use crate::own_db::{HistoryRead, OwnDatabases};
+use crate::platform_db::Verbatim;
 use crate::resources::ResourceKind;
 use crate::resources::{READ_BACK_WAIT, Resource, Resources, level_name};
 use crate::runner::InFlight;
@@ -1535,10 +1536,16 @@ impl Work {
             let after = transaction::After::Ended(transaction::ended_why(&self.in_flight));
             return (Failed::no_transaction().into(), after);
         }
+        let written = Verbatim::as_written(&self.sql);
         let ran = tokio::select! {
             biased;
             _ = &mut *alive => None,
-            outcome = held.run(&self.sql, &self.params, self.values, cap) => Some(outcome),
+            outcome = held.run(
+                written.sql(),
+                &self.params,
+                self.values,
+                cap
+            ) => Some(outcome),
         };
         let Some(outcome) = ran else {
             // The request ended while the statement ran: what the

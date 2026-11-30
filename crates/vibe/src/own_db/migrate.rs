@@ -10,7 +10,7 @@ use tokio_postgres::{CancelToken, NoTls, Row, Transaction};
 use crate::executor::{self, IdentityKey};
 use crate::log;
 use crate::migration_text;
-use crate::platform_db::{FromRow, all};
+use crate::platform_db::{FromRow, Verbatim, all};
 
 use super::known::{Known, Names, Secret};
 use super::problem::{Migration, Problem, Recorded, continues, steps};
@@ -386,9 +386,10 @@ impl OwnDatabases {
                 // (one statement per Parse, which Postgres refuses to hold
                 // two), sent at once, answered in order. If the statement
                 // fails, the question fails after it.
+                let written = Verbatim::as_written(statement);
                 let (ran, after) = within(deadline, &cancel, async {
                     let (ran, after) = tokio::join!(
-                        transaction.query_typed(statement, &[]),
+                        transaction.query_typed(written.sql(), &[]),
                         transaction.query_typed_one(
                             "SELECT vm.transaction_key() AS transaction_key, vm.rewrites_seen() AS rewrites_seen",
                             &[]

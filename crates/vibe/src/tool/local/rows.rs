@@ -61,7 +61,9 @@ use super::standins::{self, Standin};
 use super::{PgFailed, database_failed};
 use crate::executor::{Failure, Label, Level, Values};
 use crate::own_db::{Migration, Problem};
-use crate::platform_db::{Cause, Connection, DatabaseAddress, DbError, FromRow, quote_identifier};
+use crate::platform_db::{
+    Cause, Connection, DatabaseAddress, DbError, FromRow, Ident, Verbatim, sql,
+};
 
 /// The folder of the project's test rows.
 const FOLDER: &str = "test-rows";
@@ -69,8 +71,13 @@ const FOLDER: &str = "test-rows";
 /// The own database's file, in [`FOLDER`].
 const OWN_FILE: &str = "own-database.sql";
 
-/// The table of what was loaded last, in the maintenance database.
-const TABLE: &str = "vm_local_test_rows";
+/// The table of what was loaded last, in the maintenance database: a macro,
+/// so that the statements that name it are literals.
+macro_rules! TABLE {
+    () => {
+        "vm_local_test_rows"
+    };
+}
 
 /// The largest file loaded.
 const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -106,15 +113,17 @@ async fn within<T>(
 /// `test-rows-table`.
 async fn make_table(memory: &Connection, name: &str) -> Result<(), Ending> {
     const WHAT: &str = "making the table of the test rows loaded";
-    let statement = format!(
-        "CREATE TABLE IF NOT EXISTS {TABLE} (target text PRIMARY KEY, database oid NOT NULL, sha256 text)"
+    const STATEMENT: &str = concat!(
+        "CREATE TABLE IF NOT EXISTS ",
+        TABLE!(),
+        " (target text PRIMARY KEY, database oid NOT NULL, sha256 text)"
     );
     within(
         "test-rows-table",
         WHAT,
         STATEMENT_WAIT,
         name,
-        memory.client().batch_execute(&statement),
+        memory.client().batch_execute(STATEMENT),
     )
     .await
 }
@@ -561,7 +570,11 @@ async fn last(memory: &Connection, key: &str, name: &str) -> Result<Option<Last>
         STATEMENT_WAIT,
         name,
         memory.client().query_opt(
-            &format!("SELECT database, sha256 FROM {TABLE} WHERE target = $1"),
+            concat!(
+                "SELECT database, sha256 FROM ",
+                TABLE!(),
+                " WHERE target = $1"
+            ),
             &[&key],
         ),
     )
@@ -596,8 +609,10 @@ async fn remember(
         STATEMENT_WAIT,
         name,
         memory.client().execute(
-            &format!(
-                "INSERT INTO {TABLE} (target, database, sha256) VALUES ($1, $2, $3)
+            concat!(
+                "INSERT INTO ",
+                TABLE!(),
+                " (target, database, sha256) VALUES ($1, $2, $3)
                  ON CONFLICT (target) DO UPDATE SET database = EXCLUDED.database, sha256 = EXCLUDED.sha256"
             ),
             &[&key, &oid, &sha256],
@@ -613,7 +628,7 @@ async fn empty(pg: &Pg, database: &str, name: &str) -> Result<(), Ending> {
     const STEP: &str = "test-rows-empty";
     const WHAT: &str = "emptying a stand-in";
     let connection = open(&pg.superuser(database), STEP, WHAT, name).await?;
-    let statement = "DO $$ DECLARE t text; BEGIN
+    const STATEMENT: &str = "DO $$ DECLARE t text; BEGIN
         SELECT pg_catalog.string_agg(pg_catalog.format('%I.%I', n.nspname, c.relname), ', ')
           INTO t
           FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
@@ -627,7 +642,7 @@ async fn empty(pg: &Pg, database: &str, name: &str) -> Result<(), Ending> {
         WHAT,
         LOAD_WAIT,
         name,
-        connection.client().batch_execute(statement),
+        connection.client().batch_execute(STATEMENT),
     )
     .await
 }
@@ -664,17 +679,21 @@ async fn load_standin(
     .await?;
     let client = connection.client();
     let deadline = Instant::now() + LOAD_WAIT;
-    let begin = format!(
-        "BEGIN; SET LOCAL statement_timeout = {}",
-        STATEMENT_WAIT.as_millis()
+    let begin = sql!(
+        "BEGIN; SET LOCAL statement_timeout = {ms}",
+        ms = STATEMENT_WAIT.as_millis()
     );
-    tokio::time::timeout_at(deadline, client.batch_execute(&begin))
+    tokio::time::timeout_at(deadline, client.batch_execute(begin.sql()))
         .await
         .map_err(|_| failed(&file.name, "", "the loading did not begin in time", name))?
         .map_err(|e| failed(&file.name, "", &database_message(&e), name))?;
     let mut rows: u64 = 0;
     for statement in &list {
-        let ran = tokio::time::timeout_at(deadline, client.simple_query(&statement.text)).await;
+        let ran = tokio::time::timeout_at(
+            deadline,
+            client.simple_query(Verbatim::as_written(&statement.text).sql()),
+        )
+        .await;
         let messages = match ran {
             Ok(Ok(messages)) => messages,
             Ok(Err(error)) => {
@@ -795,7 +814,12 @@ async fn load_own(target: &Target<'_>, file: &RowsFile) -> Result<u64, Ending> {
     let mut rows: u64 = 0;
     for statement in &list {
         let outcome = held
-            .run(&statement.text, &[], Values::Typed, deadline)
+            .run(
+                Verbatim::as_written(&statement.text).sql(),
+                &[],
+                Values::Typed,
+                deadline,
+            )
             .await;
         match outcome.result {
             Ok(result) => {
@@ -870,10 +894,13 @@ async fn remake(
         "dropping the own database to make it anew",
         LOAD_WAIT,
         name,
-        memory.client().batch_execute(&format!(
-            "DROP DATABASE IF EXISTS {} WITH (FORCE)",
-            quote_identifier(database)
-        )),
+        memory.client().batch_execute(
+            sql!(
+                "DROP DATABASE IF EXISTS {database} WITH (FORCE)",
+                database = Ident::quote(database)
+            )
+            .sql(),
+        ),
     )
     .await?;
     let problem = |problem: Problem| match problem {
@@ -928,9 +955,13 @@ async fn remake(
         "readying the own database made anew",
         STATEMENT_WAIT,
         name,
-        inside.client().batch_execute(&format!(
-            "ALTER TABLE vm.outbox ALTER COLUMN id RESTART WITH {next}"
-        )),
+        inside.client().batch_execute(
+            sql!(
+                "ALTER TABLE vm.outbox ALTER COLUMN id RESTART WITH {next}",
+                next = next
+            )
+            .sql(),
+        ),
     )
     .await?;
     drop(inside);

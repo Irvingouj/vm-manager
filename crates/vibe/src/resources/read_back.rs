@@ -51,32 +51,32 @@ impl Resources {
                 // Row locks only: nothing of this transaction must last.
                 transaction
                     .batch_execute("SET LOCAL synchronous_commit = off")
-                    .await
-                    ?;
+                    .await?;
                 let found = transaction
                     .query_opt(
-                        &format!(
-                            "SELECT {RESOURCE_COLUMNS} FROM resources r WHERE r.name = $1 FOR SHARE NOWAIT"
+                        concat!(
+                            "SELECT ",
+                            RESOURCE_COLUMNS!(),
+                            " FROM resources r WHERE r.name = $1 FOR SHARE NOWAIT"
                         ),
                         &[&name],
                     )
-                    .await
-                    ?;
+                    .await?;
                 let Some(found) = found else {
                     return Ok(None);
                 };
                 let id: i64 = column(&found, "id")?;
                 let grants = transaction
                     .query(
-                        &format!(
-                            "SELECT group_name, access, revision, granted_by, {} AS granted_at
-                               FROM grants WHERE resource_id = $1",
-                            rfc3339!("granted_at")
+                        concat!(
+                            "SELECT group_name, access, revision, granted_by, ",
+                            rfc3339!("granted_at"),
+                            " AS granted_at
+                               FROM grants WHERE resource_id = $1"
                         ),
                         &[&id],
                     )
-                    .await
-                    ?;
+                    .await?;
                 transaction.commit().await?;
                 Ok(Some((found, grants)))
             })
@@ -373,10 +373,11 @@ impl Resources {
                 };
                 let rows = transaction
                     .query(
-                        &format!(
-                            "SELECT group_name, access, revision, granted_by, {} AS granted_at
-                               FROM grants WHERE resource_id = $1",
-                            rfc3339!("granted_at")
+                        concat!(
+                            "SELECT group_name, access, revision, granted_by, ",
+                            rfc3339!("granted_at"),
+                            " AS granted_at
+                               FROM grants WHERE resource_id = $1"
                         ),
                         &[&id],
                     )

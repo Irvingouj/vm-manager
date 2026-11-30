@@ -589,7 +589,7 @@ impl Courier {
             .pool()
             .run(async |client: &mut Client| {
                 let transaction = client.transaction().await?;
-                transaction.batch_execute(&settings).await?;
+                transaction.batch_execute(settings.sql()).await?;
                 transaction
                     .execute(WRITE_BATCH, &[&application, &rows])
                     .await?;

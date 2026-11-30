@@ -40,7 +40,7 @@ use super::super::child::{self, Kept};
 use super::download::{self, Archive};
 use super::{NoRandomness, PgFailed};
 use crate::hidden::HiddenText;
-use crate::platform_db::{Cause, Connection, DatabaseAddress};
+use crate::platform_db::{Cause, Connection, DatabaseAddress, Ident, Literal, sql};
 use tokio_postgres::error::SqlState;
 
 /// The variable naming a Postgres the Builder has.
@@ -723,18 +723,24 @@ impl Local {
             .await
             .map_err(|e| PgFailed::db(STEP, "connecting as its superuser", &e))?;
         let verifier = state.platform.verifier();
-        let statement = format!(
+        let statement = sql!(
             "DO $$ BEGIN
-               IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = '{PLATFORM_ROLE}') THEN
-                 CREATE ROLE {PLATFORM_ROLE} LOGIN CREATEDB CREATEROLE NOSUPERUSER;
+               IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = {name}) THEN
+                 CREATE ROLE {role} LOGIN CREATEDB CREATEROLE NOSUPERUSER;
                END IF;
              END $$;
-             ALTER ROLE {PLATFORM_ROLE} PASSWORD '{verifier}'"
+             ALTER ROLE {role} PASSWORD {verifier}",
+            name = Literal::quote(PLATFORM_ROLE),
+            role = Ident::quote(PLATFORM_ROLE),
+            verifier = Literal::quote(&verifier)
         );
-        tokio::time::timeout(CONNECT_WAIT, connection.client().batch_execute(&statement))
-            .await
-            .map_err(|_| PgFailed::timed_out(STEP, WHAT, CONNECT_WAIT))?
-            .map_err(|e| PgFailed::postgres(STEP, WHAT, &e))?;
+        tokio::time::timeout(
+            CONNECT_WAIT,
+            connection.client().batch_execute(statement.sql()),
+        )
+        .await
+        .map_err(|_| PgFailed::timed_out(STEP, WHAT, CONNECT_WAIT))?
+        .map_err(|e| PgFailed::postgres(STEP, WHAT, &e))?;
         drop(connection);
         Ok(())
     }

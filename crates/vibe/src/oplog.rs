@@ -19,7 +19,9 @@
 
 use std::time::Duration;
 
-use crate::platform_db::{DbError, FromRow, PlatformDatabase, all, column, rfc3339};
+use crate::platform_db::{
+    DbError, FromRow, PlatformDatabase, Statement, all, column, rfc3339, sql,
+};
 use serde::de::IntoDeserializer;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -370,7 +372,7 @@ impl OperationLog {
         max_bytes: usize,
         limit_time: Duration,
     ) -> Result<(Vec<LoggedEntry>, bool), DbError> {
-        let mut conditions: Vec<String> = Vec::new();
+        let mut conditions: Vec<Statement> = Vec::new();
         let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = Vec::new();
         for (column, value) in [
             ("user_id", &filter.user),
@@ -381,20 +383,20 @@ impl OperationLog {
         ] {
             if let Some(value) = value {
                 params.push(value);
-                conditions.push(format!("{column} = ${}", params.len()));
+                conditions.push(sql!("{column} = ${at}", column = column, at = params.len()));
             }
         }
         if let Some(since) = &filter.since {
             params.push(since);
-            conditions.push(format!("time >= ${}::text::timestamptz", params.len()));
+            conditions.push(sql!("time >= ${at}::text::timestamptz", at = params.len()));
         }
         if let Some(until) = &filter.until {
             params.push(until);
-            conditions.push(format!("time < ${}::text::timestamptz", params.len()));
+            conditions.push(sql!("time < ${at}::text::timestamptz", at = params.len()));
         }
         if let Some(before) = &filter.before {
             params.push(before);
-            conditions.push(format!("id < ${}", params.len()));
+            conditions.push(sql!("id < ${at}", at = params.len()));
         }
         let fetched = filter.limit.saturating_add(1);
         params.push(&fetched);
@@ -403,14 +405,17 @@ impl OperationLog {
         params.push(&budget);
         let budget_at = params.len();
         let matching = if conditions.is_empty() {
-            String::new()
+            Statement::fixed("")
         } else {
-            format!("WHERE {}", conditions.join(" AND "))
+            sql!(
+                "WHERE {conditions}",
+                conditions = Statement::join(" AND ", conditions)
+            )
         };
         // The rows past what their statements alone would take beyond the
         // budget are not read (the first always is); `n` says how many
         // matched up to `limit` + 1.
-        let sql = format!(
+        let sql = sql!(
             concat!(
                 "SELECT ",
                 ENTRY_COLUMNS!(),
@@ -430,7 +435,7 @@ impl OperationLog {
         );
         let read = self.database.pool().run(async |client: &mut Client| {
             let transaction = crate::platform_db::read_only_within(client, limit_time).await?;
-            let rows = transaction.query(&sql, &params).await?;
+            let rows = transaction.query(sql.sql(), &params).await?;
             transaction.commit().await?;
             Ok(rows)
         });

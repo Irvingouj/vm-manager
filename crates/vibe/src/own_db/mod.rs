@@ -94,7 +94,9 @@ use crate::credentials::{
 };
 use crate::executor::{self, IdentityKey, Levels, Password, Source, Target};
 use crate::log;
-use crate::platform_db::{DatabaseAddress, DbError, FromRow, PlatformDatabase};
+use crate::platform_db::{
+    DatabaseAddress, DbError, FromRow, Ident, PlatformDatabase, Statement, sql,
+};
 
 use self::known::{FACTS, Facts, Known, Secret, Unusable};
 use self::structure::Occasion;
@@ -205,8 +207,8 @@ const PLATFORM_SCHEMA: &str = include_str!("../own_db_schema.sql");
 /// Not the capture's trigger functions: Postgres asks for `EXECUTE` on a
 /// trigger's function of whoever makes the trigger, so a migration cannot
 /// make a trigger of its own that calls one (`42501`). Nothing else.
-fn vm_grants(owner: &str, runtime: &str) -> String {
-    format!(
+fn vm_grants(owner: &Ident, runtime: &Ident) -> Statement {
+    sql!(
         "REVOKE ALL ON SCHEMA vm FROM {runtime}, {owner};
          GRANT USAGE ON SCHEMA vm TO {runtime}, {owner};
          REVOKE ALL ON ALL TABLES IN SCHEMA vm FROM {runtime}, {owner};
@@ -224,7 +226,9 @@ fn vm_grants(owner: &str, runtime: &str) -> String {
              vm.rewrite_read(text, oid, smallint), vm.rewrite_before(text, text[]),
              vm.rewrite_record_after(text, oid[]), vm.rewrite_record(text, oid),
              vm.rewrite_done(text, boolean) TO {owner};
-         GRANT EXECUTE ON FUNCTION vm.before_commit() TO {runtime};"
+         GRANT EXECUTE ON FUNCTION vm.before_commit() TO {runtime};",
+        owner = owner,
+        runtime = runtime
     )
 }
 
@@ -752,13 +756,11 @@ impl OwnDatabases {
             .pool()
             .run(async |client: &mut Client| {
                 let transaction = client.transaction().await?;
-                for table in ["own_database_states", "own_databases"] {
-                    transaction
-                        .execute(
-                            &format!("DELETE FROM {table} WHERE application_id = $1"),
-                            &[&number],
-                        )
-                        .await?;
+                for statement in [
+                    "DELETE FROM own_database_states WHERE application_id = $1",
+                    "DELETE FROM own_databases WHERE application_id = $1",
+                ] {
+                    transaction.execute(statement, &[&number]).await?;
                 }
                 transaction.commit().await.map_err(DbError::from)
             })
@@ -1050,7 +1052,10 @@ mod tests {
 
     #[test]
     fn form_is_raised_when_the_schema_or_the_grants_change() {
-        let text = format!("{PLATFORM_SCHEMA}{}", vm_grants("\"owner\"", "\"runtime\""));
+        let text = format!(
+            "{PLATFORM_SCHEMA}{}",
+            vm_grants(&Ident::quote("owner"), &Ident::quote("runtime")).sql()
+        );
         let now = crate::hex::encode(&crate::credentials::secret::digest(&text));
         assert_eq!(
             now, FORM_FINGERPRINT,
@@ -1073,7 +1078,8 @@ mod tests {
             "rewrite_who",
             "rewrite_inherits",
         ];
-        let grants = vm_grants("\"owner\"", "\"runtime\"");
+        let grants = vm_grants(&Ident::quote("owner"), &Ident::quote("runtime"));
+        let grants = grants.sql();
         let functions = schema_functions();
         assert!(functions.len() > 20, "the schema's functions were not read");
         for name in &functions {

@@ -151,7 +151,7 @@ pub fn level_name(level: AccessLevel) -> &'static str {
     }
 }
 
-/// A Resource as [`RESOURCE_COLUMNS`] read it, before the vault opens its
+/// A Resource as [`RESOURCE_COLUMNS!`] read it, before the vault opens its
 /// connection ([`Resources::resource_of`]).
 pub(crate) struct StoredResource {
     id: i64,
@@ -429,11 +429,18 @@ pub fn read_backs() -> Arc<Semaphore> {
     Arc::new(Semaphore::new(READ_BACKS))
 }
 
-const RESOURCE_COLUMNS: &str = concat!(
-    "r.id, r.name, r.description, r.owner, r.contact, r.connection, r.created_by, ",
-    rfc3339!("r.created_at"),
-    " AS created_at, r.kind, r.grants_revision"
-);
+/// The columns [`StoredResource`] reads, each by its label (`r` is the
+/// `resources` table).
+macro_rules! RESOURCE_COLUMNS {
+    () => {
+        concat!(
+            "r.id, r.name, r.description, r.owner, r.contact, r.connection, r.created_by, ",
+            rfc3339!("r.created_at"),
+            " AS created_at, r.kind, r.grants_revision"
+        )
+    };
+}
+pub(super) use RESOURCE_COLUMNS;
 
 impl Resources {
     /// Reads every Resource and Grant from the platform database. Each
@@ -468,17 +475,22 @@ impl Resources {
                     .await?;
                 let resources = transaction
                     .query(
-                        &format!("SELECT {RESOURCE_COLUMNS} FROM resources r ORDER BY r.name"),
+                        concat!(
+                            "SELECT ",
+                            RESOURCE_COLUMNS!(),
+                            " FROM resources r ORDER BY r.name"
+                        ),
                         &[],
                     )
                     .await?;
                 let grants = transaction
                     .query(
-                        &format!(
+                        concat!(
                             "SELECT g.resource_id, g.group_name, g.access, g.revision,
-                                    g.granted_by, {} AS granted_at
-                               FROM grants g",
-                            rfc3339!("g.granted_at")
+                                    g.granted_by, ",
+                            rfc3339!("g.granted_at"),
+                            " AS granted_at
+                               FROM grants g"
                         ),
                         &[],
                     )
