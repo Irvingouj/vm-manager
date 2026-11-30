@@ -20,7 +20,8 @@
 use std::time::Duration;
 
 use crate::platform_db::{DbError, PlatformDatabase, column, rfc3339};
-use serde_json::{Map, Value};
+use serde::de::IntoDeserializer;
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio_postgres::Client;
 
@@ -327,7 +328,7 @@ impl OperationLog {
     }
 
     /// The newest `limit` entries, oldest first, as the API answers them.
-    pub async fn newest(&self, limit: u16) -> Result<Vec<Value>, DbError> {
+    pub async fn newest(&self, limit: u16) -> Result<Vec<LoggedEntry>, DbError> {
         let limit = i64::from(limit.min(MAX_READ));
         let rows = self
             .database
@@ -367,7 +368,7 @@ impl OperationLog {
         filter: &Filter<'_>,
         max_bytes: usize,
         limit_time: Duration,
-    ) -> Result<(Vec<Value>, bool), DbError> {
+    ) -> Result<(Vec<LoggedEntry>, bool), DbError> {
         let mut conditions: Vec<String> = Vec::new();
         let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = Vec::new();
         for (column, value) in [
@@ -464,7 +465,7 @@ impl OperationLog {
 
     /// The entries of the request `request`, oldest first, as the API
     /// answers them; at most [`MAX_READ`].
-    pub async fn of_request(&self, request: &str) -> Result<Vec<Value>, DbError> {
+    pub async fn of_request(&self, request: &str) -> Result<Vec<LoggedEntry>, DbError> {
         let limit = i64::from(MAX_READ);
         let rows = self
             .database
@@ -508,33 +509,135 @@ pub struct Filter<'a> {
 }
 
 /// One entry as the API answers it, from a row of [`ENTRY_COLUMNS`].
-fn entry_of(row: &tokio_postgres::Row) -> Result<Value, DbError> {
-    let mut entry = Map::with_capacity(18);
-    entry.insert("id".into(), column::<i64>(row, 0)?.into());
-    entry.insert("time".into(), column::<String>(row, 1)?.into());
-    entry.insert("request".into(), column::<Option<String>>(row, 2)?.into());
-    entry.insert("user".into(), column::<Option<String>>(row, 3)?.into());
-    entry.insert(
-        "application".into(),
-        column::<Option<String>>(row, 4)?.into(),
-    );
-    entry.insert("version".into(), column::<Option<i32>>(row, 5)?.into());
-    entry.insert("resource".into(), column::<Option<String>>(row, 6)?.into());
-    entry.insert("actor".into(), column::<String>(row, 14)?.into());
-    entry.insert("own_database".into(), column::<bool>(row, 15)?.into());
-    entry.insert("operation".into(), column::<String>(row, 7)?.into());
-    entry.insert("statement".into(), column::<Option<String>>(row, 8)?.into());
-    entry.insert("outcome".into(), column::<String>(row, 9)?.into());
-    entry.insert("reason".into(), column::<Option<String>>(row, 10)?.into());
-    entry.insert("error".into(), column::<Option<String>>(row, 11)?.into());
-    entry.insert("rows".into(), column::<Option<i64>>(row, 12)?.into());
-    entry.insert("duration_ms".into(), column::<Option<i64>>(row, 13)?.into());
-    entry.insert(
-        "transaction".into(),
-        column::<Option<String>>(row, 16)?.into(),
-    );
-    entry.insert("host".into(), column::<Option<String>>(row, 17)?.into());
-    Ok(Value::Object(entry))
+fn entry_of(row: &tokio_postgres::Row) -> Result<LoggedEntry, DbError> {
+    // An `actor` or an `outcome` outside the words below fails the whole
+    // read: the table's CHECKs allow only those words, so another one was
+    // written by a newer program, and showing it as a known word would
+    // say what the entry did wrongly.
+    Ok(LoggedEntry {
+        id: column(row, 0)?,
+        time: column(row, 1)?,
+        request: column(row, 2)?,
+        user: column(row, 3)?,
+        application: column(row, 4)?,
+        version: column(row, 5)?,
+        resource: column(row, 6)?,
+        actor: Actor::of(&column::<String>(row, 14)?)?,
+        own_database: column(row, 15)?,
+        operation: column(row, 7)?,
+        statement: column(row, 8)?,
+        outcome: Outcome::of(&column::<String>(row, 9)?)?,
+        reason: column(row, 10)?,
+        error: column(row, 11)?,
+        rows: column(row, 12)?,
+        duration_ms: column(row, 13)?,
+        transaction: column(row, 16)?,
+        host: column(row, 17)?,
+    })
+}
+
+/// Who an entry's operation acted as, as the Operation log writes it
+/// (`actor`, in the platform database's CHECK). `authz::Actor` has the first
+/// two; `platform` is the platform's own entries (`capture-check`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Actor {
+    User,
+    Application,
+    Platform,
+}
+
+impl Actor {
+    /// The word on the wire and in the database: what serde writes.
+    #[must_use]
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Application => "application",
+            Self::Platform => "platform",
+        }
+    }
+
+    /// The actor a word names, read by serde from the word the variant is
+    /// renamed to, so that the words are written once.
+    fn of(word: &str) -> Result<Self, DbError> {
+        Self::deserialize(IntoDeserializer::<serde::de::value::Error>::into_deserializer(word))
+            .map_err(|_| DbError::unexpected("an actor the Operation log does not know"))
+    }
+}
+
+/// How an entry's operation ended, as the Operation log writes it
+/// (`outcome`, in the platform database's CHECK).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Outcome {
+    Allowed,
+    Refused,
+    Failed,
+    /// Written before the statement was sent and not yet completed.
+    Unfinished,
+}
+
+impl Outcome {
+    /// The word on the wire and in the database: what serde writes.
+    #[must_use]
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Allowed => "allowed",
+            Self::Refused => "refused",
+            Self::Failed => "failed",
+            Self::Unfinished => "unfinished",
+        }
+    }
+
+    /// The outcome a word names, read by serde from the word the variant is
+    /// renamed to, so that the words are written once.
+    fn of(word: &str) -> Result<Self, DbError> {
+        Self::deserialize(IntoDeserializer::<serde::de::value::Error>::into_deserializer(word))
+            .map_err(|_| DbError::unexpected("an outcome the Operation log does not know"))
+    }
+}
+
+/// One entry of the Operation log as it is read: what the API answers
+/// (`GET /v1/operation-log`, `GET /v1/applications/<name>/..`), what the
+/// Dashboard's page and the tool's lines show, and what `vibe request`
+/// and `vibe local` print. One type for the writer and every reader
+/// (ADR 0029). All eighteen members are always written: a member that has
+/// no value is `null`, never absent. The members are in this order on the
+/// wire.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LoggedEntry {
+    pub id: i64,
+    /// RFC 3339.
+    pub time: String,
+    /// `null` when no request was in flight.
+    pub request: Option<String>,
+    /// `null` when no request was in flight.
+    pub user: Option<String>,
+    /// `null` for a pull of a Resource's structure.
+    pub application: Option<String>,
+    /// `null` for a pull of a Resource's structure.
+    pub version: Option<i32>,
+    /// `null` on the Application's own database, and for a `fetch`.
+    pub resource: Option<String>,
+    pub actor: Actor,
+    pub own_database: bool,
+    pub operation: String,
+    /// Without its values; `null` for a `fetch`.
+    pub statement: Option<String>,
+    pub outcome: Outcome,
+    /// The reason of a refusal; `null` otherwise.
+    pub reason: Option<String>,
+    /// The SQLSTATE, the limit's name or `unavailable`, when failed.
+    pub error: Option<String>,
+    /// `null` unless the operation ran to its end.
+    pub rows: Option<i64>,
+    /// `null` unless the statement was sent.
+    pub duration_ms: Option<i64>,
+    /// The transaction's id, for what ran in one.
+    pub transaction: Option<String>,
+    /// The host an outbound call went to; `null` for any other operation.
+    pub host: Option<String>,
 }
 
 fn version_of(version: u64) -> Result<i32, DbError> {
@@ -543,4 +646,160 @@ fn version_of(version: u64) -> Result<i32, DbError> {
 
 fn too_large<E>(_: E) -> DbError {
     DbError::unexpected("a number too large for the Operation log")
+}
+
+/// An entry to render in the tests of the modules that show one.
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::{Actor, LoggedEntry, Outcome};
+
+    /// A refused `query` on the Resource `orders` of Version 3 of `crm`.
+    pub(crate) fn refused() -> LoggedEntry {
+        LoggedEntry {
+            id: 41,
+            time: "2026-11-29T10:11:12.345678Z".to_owned(),
+            request: Some("req-1".to_owned()),
+            user: Some("ada".to_owned()),
+            application: Some("crm".to_owned()),
+            version: Some(3),
+            resource: Some("orders".to_owned()),
+            actor: Actor::User,
+            own_database: false,
+            operation: "query".to_owned(),
+            statement: Some("SELECT * FROM t WHERE id = $1".to_owned()),
+            outcome: Outcome::Refused,
+            reason: Some("no-grant".to_owned()),
+            error: None,
+            rows: None,
+            duration_ms: None,
+            transaction: None,
+            host: None,
+        }
+    }
+
+    /// A failed `execute` on an own database, with every member that can
+    /// be set, set.
+    pub(crate) fn failed() -> LoggedEntry {
+        LoggedEntry {
+            id: 42,
+            resource: None,
+            actor: Actor::Application,
+            own_database: true,
+            operation: "execute".to_owned(),
+            outcome: Outcome::Failed,
+            reason: None,
+            error: Some("23505".to_owned()),
+            rows: Some(0),
+            duration_ms: Some(7),
+            transaction: Some("tx-9".to_owned()),
+            ..refused()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::{failed, refused};
+    use super::{Actor, LoggedEntry, Outcome};
+    use serde_json::Value;
+
+    /// The eighteen members of an entry, as the API has always named them.
+    const MEMBERS: [&str; 18] = [
+        "id",
+        "time",
+        "request",
+        "user",
+        "application",
+        "version",
+        "resource",
+        "actor",
+        "own_database",
+        "operation",
+        "statement",
+        "outcome",
+        "reason",
+        "error",
+        "rows",
+        "duration_ms",
+        "transaction",
+        "host",
+    ];
+
+    fn written(entry: &LoggedEntry) -> Value {
+        serde_json::from_str(&serde_json::to_string(entry).unwrap_or_default())
+            .unwrap_or(Value::Null)
+    }
+
+    /// An entry is written with all eighteen members, in the order the type
+    /// declares them, a member that has no value as `null`, never absent.
+    #[test]
+    fn an_entry_has_eighteen_members_and_null_is_written() {
+        let text = serde_json::to_string(&refused()).unwrap_or_default();
+        let mut at = 0;
+        for name in MEMBERS {
+            let found = text
+                .get(at..)
+                .and_then(|rest| rest.find(&format!("\"{name}\":")));
+            assert!(found.is_some(), "{name} is not written in order in {text}");
+            at += found.unwrap_or(0);
+        }
+        let object = written(&refused());
+        let object = object.as_object().map(|o| o.len());
+        assert_eq!(object, Some(18));
+        let value = written(&refused());
+        for name in ["error", "rows", "duration_ms", "transaction", "host"] {
+            assert_eq!(value.get(name), Some(&Value::Null), "{name}");
+        }
+        assert_eq!(value.get("reason"), Some(&Value::from("no-grant")));
+        assert_eq!(value.get("version"), Some(&Value::from(3)));
+        assert_eq!(value.get("own_database"), Some(&Value::Bool(false)));
+        let value = written(&failed());
+        for name in ["resource", "reason", "host"] {
+            assert_eq!(value.get(name), Some(&Value::Null), "{name}");
+        }
+        assert_eq!(value.get("rows"), Some(&Value::from(0)));
+        assert_eq!(value.get("duration_ms"), Some(&Value::from(7)));
+    }
+
+    #[test]
+    fn an_entry_is_read_back_as_it_was_written() {
+        for entry in [refused(), failed()] {
+            let text = serde_json::to_string(&entry).unwrap_or_default();
+            let read: Result<LoggedEntry, _> = serde_json::from_str(&text);
+            assert_eq!(read.ok(), Some(entry));
+        }
+    }
+
+    /// The words of the two closed sets are the words of the database's
+    /// CHECKs, and the method that says one is the word serde writes.
+    #[test]
+    fn the_words_of_actors_and_outcomes_are_those_of_the_log() {
+        for (actor, word) in [
+            (Actor::User, "user"),
+            (Actor::Application, "application"),
+            (Actor::Platform, "platform"),
+        ] {
+            assert_eq!(actor.word(), word);
+            assert_eq!(
+                serde_json::to_string(&actor).ok(),
+                Some(format!("\"{word}\""))
+            );
+            assert_eq!(Actor::of(word).ok(), Some(actor));
+        }
+        for (outcome, word) in [
+            (Outcome::Allowed, "allowed"),
+            (Outcome::Refused, "refused"),
+            (Outcome::Failed, "failed"),
+            (Outcome::Unfinished, "unfinished"),
+        ] {
+            assert_eq!(outcome.word(), word);
+            assert_eq!(
+                serde_json::to_string(&outcome).ok(),
+                Some(format!("\"{word}\""))
+            );
+            assert_eq!(Outcome::of(word).ok(), Some(outcome));
+        }
+        assert!(Actor::of("robot").is_err());
+        assert!(Outcome::of("done").is_err());
+    }
 }

@@ -29,7 +29,7 @@ use std::collections::BTreeMap;
 use std::fs;
 
 mod support;
-use support::{root, rust_files};
+use support::{code_of, root, rust_files};
 
 /// Not read until ADR 0024's rewrite is done.
 const NOT_READ: [&str; 5] = [
@@ -83,16 +83,7 @@ fn sources() -> Vec<(String, String)> {
             continue;
         }
         let whole = fs::read_to_string(&file).unwrap();
-        // A file's tests are its last item.
-        let code = match whole.find("#[cfg(test)]\nmod ") {
-            Some(at) => &whole[..at],
-            None => &whole,
-        };
-        let code: String = code
-            .lines()
-            .filter(|line| !line.trim_start().starts_with("//"))
-            .collect::<Vec<_>>()
-            .join("\n");
+        let code = code_of(&whole);
         read.push((shown, code));
     }
     assert!(read.len() > 80, "the source was not found: {}", read.len());

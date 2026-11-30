@@ -34,3 +34,205 @@ pub fn rust_files(folder: &Path, into: &mut Vec<PathBuf>) {
         }
     }
 }
+
+/// How far the string, raw string or character literal that starts at
+/// `chars[at]` goes (the index after its last character); `None` when a
+/// literal does not start there (a lifetime is not one).
+fn literal_end(chars: &[char], at: usize) -> Option<usize> {
+    let quote = |from: usize| -> Option<usize> {
+        // A `"` string: to the next `"` that is not escaped.
+        let mut i = from + 1;
+        while i < chars.len() {
+            match chars[i] {
+                '\\' => i += 2,
+                '"' => return Some(i + 1),
+                _ => i += 1,
+            }
+        }
+        Some(chars.len())
+    };
+    match chars.get(at)? {
+        '"' => quote(at),
+        'r' | 'b' => {
+            // r"..", r#".."#, b"..", br#".."#; not an identifier ending in r or b.
+            if at > 0 && (chars[at - 1].is_alphanumeric() || chars[at - 1] == '_') {
+                return None;
+            }
+            let mut i = at + 1;
+            if chars[at] == 'b' && chars.get(i) == Some(&'r') {
+                i += 1;
+            } else if chars[at] == 'b' {
+                return if chars.get(i) == Some(&'"') {
+                    quote(i)
+                } else {
+                    None
+                };
+            }
+            let mut hashes = 0;
+            while chars.get(i) == Some(&'#') {
+                hashes += 1;
+                i += 1;
+            }
+            if chars.get(i) != Some(&'"') {
+                return None;
+            }
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '"' && (0..hashes).all(|h| chars.get(i + 1 + h) == Some(&'#')) {
+                    return Some(i + 1 + hashes);
+                }
+                i += 1;
+            }
+            Some(chars.len())
+        }
+        '\'' => {
+            if chars.get(at + 1) == Some(&'\\') {
+                let mut i = at + 2;
+                while i < chars.len() && chars[i] != '\'' {
+                    i += 1;
+                }
+                Some((i + 1).min(chars.len()))
+            } else if chars.get(at + 2) == Some(&'\'') {
+                Some(at + 3)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// `source` without its comments (`//` to the end of the line, in whole
+/// lines and after code, and `/* .. */`), keeping the line breaks. A `//`
+/// inside a string or a character is not a comment.
+pub fn without_comments(source: &str) -> String {
+    let chars: Vec<char> = source.chars().collect();
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if let Some(end) = literal_end(&chars, i) {
+            out.extend(&chars[i..end]);
+            i = end;
+        } else if chars[i] == '/' && chars.get(i + 1) == Some(&'/') {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+        } else if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+            let mut depth = 0;
+            while i < chars.len() {
+                if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+                    depth += 1;
+                    i += 2;
+                } else if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                    depth -= 1;
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    if chars[i] == '\n' {
+                        out.push('\n');
+                    }
+                    i += 1;
+                }
+            }
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// `code` (already without comments) without its test modules: each
+/// `#[cfg(test)]` followed by a `mod`, cut from the attribute to the brace
+/// that closes the module, by counting braces outside strings. What comes
+/// after a test module is kept.
+pub fn without_test_modules(code: &str) -> String {
+    let chars: Vec<char> = code.chars().collect();
+    let attribute: Vec<char> = "#[cfg(test)]".chars().collect();
+    let mut out = String::with_capacity(code.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if let Some(end) = literal_end(&chars, i) {
+            out.extend(&chars[i..end]);
+            i = end;
+            continue;
+        }
+        if chars[i..].starts_with(&attribute)
+            && let Some(end) = test_module_end(&chars, i + attribute.len())
+        {
+            i = end;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Where the module that follows a `#[cfg(test)]` (whose attribute ends at
+/// `from`) ends, none when what follows is not a module with a body.
+fn test_module_end(chars: &[char], from: usize) -> Option<usize> {
+    let mut i = from;
+    let skip_space = |i: &mut usize| {
+        while chars.get(*i).is_some_and(|c| c.is_whitespace()) {
+            *i += 1;
+        }
+    };
+    skip_space(&mut i);
+    // Other attributes, a visibility.
+    while chars.get(i) == Some(&'#') {
+        while chars.get(i).is_some_and(|c| *c != ']') {
+            i += 1;
+        }
+        i += 1;
+        skip_space(&mut i);
+    }
+    let rest: String = chars[i..chars.len().min(i + 40)].iter().collect();
+    let after_vis = if rest.starts_with("pub(") {
+        i + rest.find(')')? + 1
+    } else if rest.starts_with("pub ") {
+        i + 3
+    } else {
+        i
+    };
+    i = after_vis;
+    skip_space(&mut i);
+    let rest: String = chars[i..chars.len().min(i + 4)].iter().collect();
+    if rest != "mod " {
+        return None;
+    }
+    // To the body's `{`; `mod x;` has none.
+    while i < chars.len() && chars[i] != '{' && chars[i] != ';' {
+        i += 1;
+    }
+    if chars.get(i) != Some(&'{') {
+        return None;
+    }
+    let mut depth = 0_usize;
+    while i < chars.len() {
+        if let Some(end) = literal_end(chars, i) {
+            i = end;
+            continue;
+        }
+        match chars[i] {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Some(chars.len())
+}
+
+/// A source file as the structure tests that count forms read it: without
+/// comments and without its test modules.
+pub fn code_of(source: &str) -> String {
+    without_test_modules(&without_comments(source))
+}

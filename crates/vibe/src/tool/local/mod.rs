@@ -76,7 +76,7 @@ use super::project_tools::{Bounded, DEFAULT_TIMEOUT, Scratch, Signals, Who, own_
 use super::test_users::TestUsersFile;
 use super::theirs::Theirs;
 use super::{Done, Ending, Exit, Output, project_of};
-use crate::oplog::OperationLog;
+use crate::oplog::{LoggedEntry, OperationLog};
 use crate::platform_db::{Cause, DbError, OpenError, PlatformDatabase, seconds_text};
 use crate::runner;
 use crate::sign_in::RESERVED_HEADER_PREFIX;
@@ -1146,7 +1146,7 @@ fn request_output(brought: &Brought, served: &Served, asked: &run::Asked<'_>) ->
         "warnings": warnings,
         "notes": brought.said.notes,
     });
-    let text = in_words(&json, &shown);
+    let text = in_words(&json, &shown, &served.operations);
     Done { json, text }
 }
 
@@ -1302,17 +1302,9 @@ async fn read_records(
                 say!(text, "The local Operation log is empty.");
             }
             for entry in &entries {
-                say!(
-                    text,
-                    "{} request {} as {} ({} {})",
-                    one_line(&entry["time"]),
-                    one_line(&entry["request"]),
-                    one_line(&entry["user"]),
-                    one_line(&entry["application"]),
-                    entry["version"]
-                );
+                say!(text, "{}", record_line(entry));
                 say!(text, "  {}", operation_line(entry));
-                if let Some(statement) = entry["statement"].as_str() {
+                if let Some(statement) = entry.statement.as_deref() {
                     say!(text, "  {}", Theirs::from(statement));
                 }
                 text.push('\n');
@@ -1550,7 +1542,7 @@ fn one_line(value: &Value) -> String {
 }
 
 /// What `vibe request` prints in words.
-fn in_words(json: &Value, shown: &Shown) -> String {
+fn in_words(json: &Value, shown: &Shown, operations: &[LoggedEntry]) -> String {
     let mut text = String::new();
     let status = json["status"].as_u64().unwrap_or_default();
     let reason = u16::try_from(status)
@@ -1615,7 +1607,6 @@ fn in_words(json: &Value, shown: &Shown) -> String {
             say!(text, "  {}", one_line(error));
         }
     }
-    let operations = json["operations"].as_array().map_or(&[][..], Vec::as_slice);
     if !operations.is_empty() {
         say!(text, "Operations:");
         for entry in operations {
@@ -1630,32 +1621,54 @@ fn in_words(json: &Value, shown: &Shown) -> String {
 /// own database, its outcome, the reason of a refusal. The entry of a
 /// `fetch` shows the host it called (`→ <host>`) where another shows its
 /// Resource.
-fn operation_line(entry: &Value) -> String {
-    let target = if let Some(host) = entry["host"].as_str() {
+fn operation_line(entry: &LoggedEntry) -> String {
+    let target = if let Some(host) = entry.host.as_deref() {
         format!("\u{2192} {}", Theirs::from(host))
-    } else if entry["own_database"].as_bool() == Some(true) {
+    } else if entry.own_database {
         "the own database".to_owned()
     } else {
-        entry["resource"].as_str().map_or_else(
+        entry.resource.as_deref().map_or_else(
             || "(no Resource)".to_owned(),
             |r| Theirs::from(r).to_string(),
         )
     };
     let mut line = format!(
         "{target}: {} {}",
-        one_line(&entry["operation"]),
-        one_line(&entry["outcome"])
+        Theirs::from(entry.operation.as_str()),
+        entry.outcome.word()
     );
-    if let Some(reason) = entry["reason"].as_str() {
+    if let Some(reason) = entry.reason.as_deref() {
         put!(line, " ({})", Theirs::from(reason));
     }
-    if let Some(rows) = entry["rows"].as_i64() {
+    if let Some(rows) = entry.rows {
         put!(line, ", {rows} rows");
     }
-    if let Some(error) = entry["error"].as_str() {
+    if let Some(error) = entry.error.as_deref() {
         put!(line, ": {}", Theirs::from(error));
     }
     line
+}
+
+/// The first line of an entry in the local Operation log: its time, its
+/// request, its User and its Application with the Version, a member that
+/// is `null` as the word `null`.
+fn record_line(entry: &LoggedEntry) -> String {
+    format!(
+        "{} request {} as {} ({} {})",
+        Theirs::from(entry.time.as_str()),
+        or_null(entry.request.as_deref()),
+        or_null(entry.user.as_deref()),
+        or_null(entry.application.as_deref()),
+        entry
+            .version
+            .map_or_else(|| "null".to_owned(), |version| version.to_string())
+    )
+}
+
+/// A text of an entry as one escaped line, `null` where it has none: how
+/// the words showed a member that was `null`.
+fn or_null(text: Option<&str>) -> String {
+    text.map_or_else(|| "null".to_owned(), |text| Theirs::from(text).to_string())
 }
 
 #[cfg(test)]
@@ -1722,6 +1735,83 @@ mod tests {
         assert_eq!(
             NoRandomness::InstallationKey.to_string(),
             "the operating system gave no randomness for the installation's key"
+        );
+    }
+
+    /// One operation of a request on one line: where it went, how it ended.
+    #[test]
+    fn an_operation_is_one_line() {
+        use crate::oplog::testing::{failed, refused};
+        assert_eq!(
+            super::operation_line(&refused()),
+            "orders: query refused (no-grant)"
+        );
+        assert_eq!(
+            super::operation_line(&failed()),
+            "the own database: execute failed, 0 rows: 23505"
+        );
+        let mut call = refused();
+        call.host = Some("api.example.com".to_owned());
+        call.resource = None;
+        call.operation = "fetch".to_owned();
+        call.reason = None;
+        assert_eq!(
+            super::operation_line(&call),
+            "\u{2192} api.example.com: fetch refused"
+        );
+        let mut none = refused();
+        none.resource = None;
+        assert!(super::operation_line(&none).starts_with("(no Resource): "));
+    }
+
+    /// A member of an entry that is `null` is the word `null` in the local
+    /// Operation log's lines, as it was.
+    #[test]
+    fn a_null_member_is_the_word_null() {
+        assert_eq!(super::or_null(None), "null");
+        assert_eq!(super::or_null(Some("ada")), "ada");
+    }
+
+    /// The first line of an entry: `null` members are the word `null`, and
+    /// text from the platform is neutralised.
+    #[test]
+    fn a_record_line_says_null_and_neutralises() {
+        use crate::oplog::testing::refused;
+        assert_eq!(
+            super::record_line(&refused()),
+            "2026-11-29T10:11:12.345678Z request req-1 as ada (crm 3)"
+        );
+        let mut entry = refused();
+        entry.user = None;
+        entry.version = None;
+        entry.request = None;
+        assert_eq!(
+            super::record_line(&entry),
+            "2026-11-29T10:11:12.345678Z request null as null (crm null)"
+        );
+        entry.user = Some("a\u{1b}[31m\nb".to_owned());
+        let line = super::record_line(&entry);
+        assert!(!line.contains('\u{1b}') && !line.contains('\n'), "{line:?}");
+        assert!(line.contains("a\\u{1b}[31m\\u{a}b"), "{line}");
+    }
+
+    /// An entry of the platform's own (`actor` `platform`, an own
+    /// database) and hostile text are one line, escaped.
+    #[test]
+    fn an_operation_line_neutralises_what_the_platform_sent() {
+        use crate::oplog::testing::failed;
+        let mut entry = failed();
+        entry.resource = Some("r\u{1b}[2J\nx".to_owned());
+        entry.own_database = false;
+        entry.operation = "o\u{7}p".to_owned();
+        entry.error = Some("e\u{202e}rr".to_owned());
+        let line = super::operation_line(&entry);
+        for raw in ['\u{1b}', '\n', '\u{7}', '\u{202e}'] {
+            assert!(!line.contains(raw), "{line:?}");
+        }
+        assert!(
+            line.contains("\\u{1b}") && line.contains("\\u{202e}"),
+            "{line}"
         );
     }
 }

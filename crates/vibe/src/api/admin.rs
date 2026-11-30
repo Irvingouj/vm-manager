@@ -1,5 +1,5 @@
 use hyper::{Method, StatusCode};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::applications::{DisabledView, EntryView};
@@ -8,6 +8,7 @@ use super::resources::grants_unknown;
 use super::{ADMIN_READ_TIME, Api, MAX_GRANTS_LISTED, no_resource, readings_busy, took_too_long};
 use crate::answer::Answer;
 use crate::log;
+use crate::oplog::LoggedEntry;
 use crate::platform_db::DbError;
 use crate::registry::AdminApplication;
 use crate::resources::{self, ResourceKind};
@@ -159,11 +160,13 @@ struct GroupGrantsView<'a> {
     grants: Vec<GroupGrantView>,
 }
 
-#[derive(Serialize)]
-struct EntriesView {
-    entries: Vec<Value>,
+/// What `GET /v1/operation-log` answers: the page of entries, oldest first,
+/// and the tool reads it as the same type.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct EntriesView {
+    pub(crate) entries: Vec<LoggedEntry>,
     /// The `id` of the first entry answered when an older one matches.
-    earlier: Option<i64>,
+    pub(crate) earlier: Option<i64>,
 }
 
 /// One Application of Platform administrators' list of every Application.
@@ -580,7 +583,7 @@ impl Api {
     pub(crate) async fn read_operation_log(
         &self,
         asked: &LogQuery,
-    ) -> Result<(Vec<Value>, Option<i64>), AdminRead> {
+    ) -> Result<(Vec<LoggedEntry>, Option<i64>), AdminRead> {
         let Some(_permit) = self.reading() else {
             return Err(AdminRead::Busy);
         };
@@ -592,10 +595,7 @@ impl Api {
         match self.log.filtered(&filter, max_bytes, ADMIN_READ_TIME).await {
             Ok((entries, more)) => {
                 let earlier = if more {
-                    entries
-                        .first()
-                        .and_then(|e| e.get("id"))
-                        .and_then(Value::as_i64)
+                    entries.first().map(|e| e.id)
                 } else {
                     None
                 };
@@ -743,5 +743,31 @@ impl Api {
                 users: application.users,
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::EntriesView;
+    use crate::oplog::testing::{failed, refused};
+
+    /// The page of the Operation log: its entries, then `earlier`, written
+    /// and read as one type by the API and the tool.
+    #[test]
+    fn the_operation_log_page_is_written_and_read_as_one_type() {
+        let page = EntriesView {
+            entries: vec![refused(), failed()],
+            earlier: Some(41),
+        };
+        let text = serde_json::to_string(&page).unwrap_or_default();
+        assert!(text.starts_with("{\"entries\":[{\"id\":41,"), "{text}");
+        assert!(text.ends_with("],\"earlier\":41}"), "{text}");
+        let read: Result<EntriesView, _> = serde_json::from_str(&text);
+        let read = read.ok();
+        assert_eq!(read.as_ref().map(|p| p.entries.len()), Some(2));
+        assert_eq!(read.and_then(|p| p.earlier), Some(41));
+        let none: Result<EntriesView, _> =
+            serde_json::from_str("{\"entries\":[],\"earlier\":null}");
+        assert_eq!(none.ok().map(|p| p.earlier), Some(None));
     }
 }

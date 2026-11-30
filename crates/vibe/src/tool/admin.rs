@@ -25,12 +25,13 @@ use super::credential_file::{Kept, Place, Secret};
 use super::theirs::Theirs;
 use super::{
     Done, Ending, Exit, Output, Reach, a_resource_name, call, day_of, domain, error_words, failed,
-    get_signed_in, json_of, not_success, read_kept, shell_word, sign_in_expired, signed_in,
+    get_signed_in, json_of, not_success, read_kept, shaped, shell_word, sign_in_expired, signed_in,
     unexpected,
 };
-use crate::api::MAX_ENTRY_BYTES;
+use crate::api::{EntriesView, MAX_ENTRY_BYTES};
 use crate::calendar::rfc3339_micros;
 use crate::credentials::secret::ClientSecret;
+use crate::oplog::LoggedEntry;
 use crate::registry::{NameProblem, check_name};
 use crate::resources::{ResourceKind, is_group};
 
@@ -774,13 +775,10 @@ async fn operation_log(args: &OperationLogArgs) -> Result<Done, Ending> {
     let mut asked: Vec<(&str, Option<String>)> = filters.to_vec();
     asked.push(("limit", args.limit.map(|n| n.to_string())));
     asked.push(("before", args.before.map(|n| n.to_string())));
-    let page = get_signed_in(&kept, &format!("/v1/operation-log{}", query_of(&asked))).await?;
-    let entries = page
-        .get("entries")
-        .and_then(Value::as_array)
-        .ok_or_else(|| unexpected(kept.at(), "its answer has no entries"))?;
+    let answer = get_signed_in(&kept, &format!("/v1/operation-log{}", query_of(&asked))).await?;
+    let page: EntriesView = shaped(kept.at(), &answer)?;
     let mut words = String::new();
-    if entries.is_empty() {
+    if page.entries.is_empty() {
         let given = options_of(&filters);
         if given.is_empty() {
             say!(words, "no entries match");
@@ -792,10 +790,10 @@ async fn operation_log(args: &OperationLogArgs) -> Result<Done, Ending> {
             );
         }
     }
-    for entry in entries {
+    for entry in &page.entries {
         entry_line(&mut words, entry);
     }
-    if let Some(earlier) = page.get("earlier").and_then(Value::as_u64) {
+    if let Some(earlier) = page.earlier {
         let mut again: Vec<(&str, Option<String>)> = filters.to_vec();
         again.push(("limit", args.limit.map(|n| n.to_string())));
         again.push(("before", Some(earlier.to_string())));
@@ -806,56 +804,56 @@ async fn operation_log(args: &OperationLogArgs) -> Result<Done, Ending> {
         );
     }
     Ok(Done {
-        json: page,
+        json: answer,
         text: words,
     })
 }
 
 /// One entry in words: a line of what it records, its statement on the
 /// next, indented.
-fn entry_line(words: &mut String, entry: &Value) {
-    let member = |name: &str| entry.get(name).unwrap_or(&Value::Null);
-    let or_dash = |name: &str| match member(name).as_str() {
+fn entry_line(words: &mut String, entry: &LoggedEntry) {
+    let or_dash = |value: Option<&str>| match value {
         Some(value) => Theirs::from(value).to_string(),
         None => "-".to_owned(),
     };
     let mut line = format!(
         "{} {} {} {}",
-        member("id").as_u64().unwrap_or(0),
-        or_dash("time"),
-        or_dash("outcome"),
-        or_dash("user"),
+        entry.id,
+        Theirs::from(entry.time.as_str()),
+        entry.outcome.word(),
+        or_dash(entry.user.as_deref()),
     );
-    match (member("application").as_str(), member("version").as_u64()) {
+    match (entry.application.as_deref(), entry.version) {
         (Some(application), Some(version)) => {
             put!(line, " {} Version {version}", Theirs::from(application));
         }
         (Some(application), None) => put!(line, " {}", Theirs::from(application)),
         (None, _) => line.push_str(" -"),
     }
-    match member("host").as_str() {
+    match entry.host.as_deref() {
         Some(host) => put!(line, " \u{2192} {}", Theirs::from(host)),
-        None => match member("resource").as_str() {
+        None => match entry.resource.as_deref() {
             Some(resource) => put!(line, " {}", Theirs::from(resource)),
-            None if member("own_database").as_bool() == Some(true) => {
-                line.push_str(" own database")
-            }
+            None if entry.own_database => line.push_str(" own database"),
             None => line.push_str(" -"),
         },
     }
-    put!(line, " {}", or_dash("operation"));
-    for name in ["reason", "error"] {
-        if let Some(value) = member(name).as_str() {
+    put!(line, " {}", Theirs::from(entry.operation.as_str()));
+    for (name, value) in [
+        ("reason", entry.reason.as_deref()),
+        ("error", entry.error.as_deref()),
+    ] {
+        if let Some(value) = value {
             put!(line, " {name} {}", Theirs::from(value));
         }
     }
-    for name in ["rows", "duration_ms"] {
-        if let Some(value) = member(name).as_u64() {
+    for (name, value) in [("rows", entry.rows), ("duration_ms", entry.duration_ms)] {
+        if let Some(value) = value {
             put!(line, " {name} {value}");
         }
     }
     say!(words, "{line}");
-    if let Some(statement) = member("statement").as_str() {
+    if let Some(statement) = entry.statement.as_deref() {
         say!(words, "    {}", Theirs::from(statement));
     }
 }
@@ -1822,7 +1820,8 @@ enum Either<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{absolute_path, any_application_name, group_name, kind, time, user_id};
+    use super::{absolute_path, any_application_name, entry_line, group_name, kind, time, user_id};
+    use crate::oplog::testing::{failed, refused};
 
     /// The sentences are those of the HEAD parsers (they returned a `String` as the error).
     #[test]
@@ -1848,6 +1847,103 @@ mod tests {
         assert_eq!(
             absolute_path("a/b").map_err(|e| e.to_string()),
             Err("--directory is an absolute path".to_owned())
+        );
+    }
+
+    /// `vibe admin operation-log` prints an entry as a line and, below it,
+    /// its statement indented.
+    #[test]
+    fn an_entry_is_a_line_and_its_statement() {
+        let mut words = String::new();
+        entry_line(&mut words, &refused());
+        assert_eq!(
+            words,
+            "41 2026-11-29T10:11:12.345678Z refused ada crm Version 3 orders query reason no-grant\n    SELECT * FROM t WHERE id = $1\n"
+        );
+        let mut words = String::new();
+        entry_line(&mut words, &failed());
+        assert_eq!(
+            words,
+            "42 2026-11-29T10:11:12.345678Z failed ada crm Version 3 own database execute error 23505 rows 0 duration_ms 7\n    SELECT * FROM t WHERE id = $1\n"
+        );
+        let mut nobody = failed();
+        nobody.user = None;
+        nobody.application = None;
+        nobody.version = None;
+        nobody.statement = None;
+        nobody.own_database = false;
+        nobody.host = Some("api.example.com".to_owned());
+        let mut words = String::new();
+        entry_line(&mut words, &nobody);
+        assert_eq!(
+            words,
+            "42 2026-11-29T10:11:12.345678Z failed - - \u{2192} api.example.com execute error 23505 rows 0 duration_ms 7\n"
+        );
+    }
+
+    /// An entry of the platform's own (`actor` `platform`) is a line like
+    /// any other.
+    #[test]
+    fn a_platform_entry_is_a_line() {
+        use crate::oplog::Actor;
+        let mut entry = failed();
+        entry.actor = Actor::Platform;
+        entry.user = None;
+        entry.request = None;
+        let mut words = String::new();
+        entry_line(&mut words, &entry);
+        assert!(
+            words.starts_with("42 2026-11-29T10:11:12.345678Z failed - crm Version 3 own database execute error 23505"),
+            "{words}"
+        );
+    }
+
+    /// What the platform sent is neutralised in the line: a control
+    /// character, an escape sequence and a bidirectional override are
+    /// printed as `\u{..}`, in every member the line shows.
+    #[test]
+    fn an_entry_line_neutralises_what_the_platform_sent() {
+        let hostile = "x\u{1b}[31m\n<script>\"&\u{202e}y";
+        let mut entry = refused();
+        entry.user = Some(hostile.to_owned());
+        entry.application = Some(hostile.to_owned());
+        entry.resource = Some(hostile.to_owned());
+        entry.operation = hostile.to_owned();
+        entry.reason = Some(hostile.to_owned());
+        entry.error = Some(hostile.to_owned());
+        entry.statement = Some(hostile.to_owned());
+        let mut words = String::new();
+        entry_line(&mut words, &entry);
+        for raw in ['\u{1b}', '\u{202e}'] {
+            assert!(!words.contains(raw), "{words:?}");
+        }
+        // The only line ends are the line's own and the statement's.
+        assert_eq!(words.matches('\n').count(), 2, "{words:?}");
+        assert!(
+            words.contains("x\\u{1b}[31m\\u{a}<script>\"&\\u{202e}y"),
+            "{words}"
+        );
+    }
+
+    /// A page whose entry has an outcome the Operation log does not have is
+    /// an unexpected answer, not a panic and not a guess.
+    #[test]
+    fn a_page_with_an_unknown_outcome_is_an_unexpected_answer() {
+        use super::super::client::{Installation, Route};
+        use crate::api::EntriesView;
+        let mut entry = serde_json::to_value(refused()).unwrap_or_default();
+        entry["outcome"] = serde_json::json!("vanished");
+        let page = serde_json::json!({"entries": [entry], "earlier": null});
+        let at = Installation {
+            domain: "example.test",
+            route: Route::Plain(std::net::SocketAddr::from(([127, 0, 0, 1], 1))),
+        };
+        let read: Result<EntriesView, _> = super::shaped(at, &page);
+        let ending = read.err();
+        assert_eq!(ending.as_ref().map(|e| e.code), Some(1));
+        assert_eq!(
+            ending.map(|e| e.reason),
+            Some(serde_json::json!("unexpected-answer"))
         );
     }
 }
