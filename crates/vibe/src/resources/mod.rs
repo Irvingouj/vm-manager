@@ -81,8 +81,9 @@ use std::time::Duration;
 use authz::AccessLevel;
 use parking_lot::{Mutex, RwLock};
 
+use crate::platform_db::Client;
 use tokio::sync::Semaphore;
-use tokio_postgres::{Client, Row};
+use tokio_postgres::Row;
 
 use crate::calendar::Timestamp;
 use crate::credentials::{NotServed, Vault};

@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
 
+use crate::platform_db::Client;
 use sha2::{Digest, Sha256};
+use tokio_postgres::GenericClient;
 use tokio_postgres::types::Json;
-use tokio_postgres::{Client, GenericClient};
 
 use crate::application_name::ApplicationName;
 use crate::log;

@@ -29,9 +29,9 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::platform_db::Client;
 use hyper::HeaderMap;
 use hyper::header::{AUTHORIZATION, Entry, HeaderValue};
-use tokio_postgres::Client;
 
 use crate::calendar::{Interval, Timestamp, whole_seconds};
 use crate::hidden::HiddenText;

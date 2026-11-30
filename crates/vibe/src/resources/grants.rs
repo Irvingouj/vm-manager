@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
+use crate::platform_db::Client;
 use authz::AccessLevel;
-use tokio_postgres::Client;
 
 use crate::calendar::Timestamp;
 use crate::log;

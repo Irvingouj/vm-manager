@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use tokio_postgres::{Client, Config, Row};
+use tokio_postgres::{Config, Row};
 
 use crate::application_name::ApplicationName;
 use crate::calendar::{Interval, Timestamp};
@@ -9,7 +9,9 @@ use crate::credentials::{
     NotServed, Password as WhichPassword, open_own_password, seal_own_password,
 };
 use crate::log;
-use crate::platform_db::{Connection, DbError, FromRow, Ident, Literal, SearchPath, Verbatim, sql};
+use crate::platform_db::{
+    Client, Connection, DbError, FromRow, Ident, Literal, SearchPath, Verbatim, sql,
+};
 
 use super::known::{FACTS, Facts, Known, Names, REPLACEMENT_EVERY, Secret, verifiers};
 use super::problem::{Problem, steps};

@@ -43,10 +43,10 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
+use crate::platform_db::Client;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use tokio::time::Instant;
-use tokio_postgres::Client;
 use tokio_postgres::error::SqlState;
 
 use crate::log;

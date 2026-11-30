@@ -20,12 +20,12 @@
 use std::time::Duration;
 
 use crate::calendar::Timestamp;
+use crate::platform_db::Client;
 use crate::platform_db::{DbError, FromRow, PlatformDatabase, Statement, all, column, sql};
 use crate::resource_name::ResourceName;
 use crate::version_number::VersionNumber;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use tokio_postgres::Client;
 
 /// The columns [`LoggedEntry`] reads, each by its label (`FromRow`).
 macro_rules! ENTRY_COLUMNS {
@@ -754,7 +754,7 @@ mod tests {
         let word = word.to_owned();
         database
             .pool()
-            .run(async move |client: &mut tokio_postgres::Client| {
+            .run(async move |client: &mut crate::platform_db::Client| {
                 client
                     .query_one("SELECT $1::text AS actor, $1::text AS outcome", &[&word])
                     .await

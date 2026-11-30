@@ -33,8 +33,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use crate::platform_db::Client;
 use sha2::{Digest, Sha256};
-use tokio_postgres::Client;
 
 use super::super::wire::Notice;
 use super::super::{Ending, Exit, resource_folder, resources_folder};

@@ -27,11 +27,12 @@
 //! itself past that); the statements in the own database are cut at the
 //! same deadline. Nothing is answered unless all of it is.
 
+use crate::platform_db::Client;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use tokio::time::Instant;
+use tokio_postgres::Row;
 use tokio_postgres::types::Json;
-use tokio_postgres::{Client, Row};
 
 use super::OwnDatabases;
 use crate::application_name::ApplicationName;

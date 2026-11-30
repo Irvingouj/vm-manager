@@ -24,10 +24,10 @@ use std::sync::Arc;
 
 use parking_lot::RwLock;
 
+use crate::platform_db::Client;
 use hyper::StatusCode;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tokio_postgres::Client;
 
 use super::Oidc;
 use super::provider::Provider;

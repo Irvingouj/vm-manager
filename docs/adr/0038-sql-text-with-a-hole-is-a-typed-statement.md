@@ -44,6 +44,21 @@ Only the quoting of a name that was written bare or from a word:
 
 Every other statement is byte for byte what it was (the fingerprint of `own_db_schema.sql` and `vm_grants` in `own_db/mod.rs` is a unit test that holds it).
 
-## Not decided: prepared statements
+## Decided: prepared statements
 
-Read from the code, not measured at run time. The platform database's pool (`platform_db::Pool`) holds up to 16 persistent `tokio_postgres::Client`s, and nothing calls `prepare`. In `tokio-postgres` 0.7.18 a `&str` statement is turned into `prepare::prepare(client, text, &[])` on every call (`to_statement.rs`): Parse and Describe, then Bind and Execute, two round trips and a Close when dropped, where `batch_execute` is one round trip on the simple protocol. The statements on a request's path are the session lookups (`oidc/sessions.rs`), `tool_credentials::user_of`, the Operation log's `begin`, `finish` and `whole` (`oplog.rs`), the usage and Application-log batches, the own-database relay's batch write and `registry::applications::standing`. The executor's own wire client for Applications' databases is separate and not covered. Whether to keep a prepared statement per connection is a later batch's to measure and decide; `Statement` and the constants are the texts it would key on.
+**Chosen by the agent.** Measured, then built. Before the change every `client.query("text", ..)` of the platform database prepared the text again on each call (`tokio-postgres` 0.7.18, `to_statement.rs`: Parse and Describe, then Bind and Execute, two round trips). Measured with `platform_db/measure.rs` (an `#[ignore]`d test, the harness's Postgres 18 on this machine over loopback, the dev profile, one connection, `tool_credentials::user_of`'s statement, 5000 sequential calls each after 500 warm-up calls, two rounds; output in `~/vm-work/entropy/prepared-measure.txt` and `prepared-measure-2.txt`):
+
+| | mean | p50 | p99 |
+|---|---|---|---|
+| text sent each time | 420 us | 412 us | 543 us |
+| prepared once on the connection | 180 us | 174 us | 252 us |
+| through the new `platform_db::Client` | 184 us | 178 us | 251 us |
+
+That is about 2.3 times as fast, 240 us saved a call. On a Postgres that is not on loopback the saving should be larger (a round trip less each call); not measured.
+
+The mechanism is `platform_db::Client` (`platform_db/prepared.rs`), the type `Pool::run` hands out. It answers `query`, `query_one`, `query_opt` and `execute` with a text that is a `&'static str` (a literal or a `const`), prepares it once on that connection and sends the prepared statement after that; every other method of `tokio_postgres::Client` is reached by `Deref`. A text built at run time (a `Statement` with holes, a `Verbatim`) is not `'static`, does not compile in those four methods, and is sent through `Client::unprepared()`, which prepares for the one call and keeps nothing: so a verifier in a `Statement` is never kept. The statements of a `Transaction` (`client.transaction()`) and the ones read through a `GenericClient` helper (`registry/rows.rs`, `own_db`'s `read_key`) are not kept either: they go through `tokio_postgres` as before.
+
+- **Bound.** `MOST_PREPARED` = 512 texts a connection, 16 connections at most in the pool; every text is a `&'static str` of the program, so the number that can be asked for is the number of statements in it. When the cache is full a further text is prepared for that one call and not kept, which is what happened before.
+- **Gone with the connection.** The cache is a field of the client; a connection that is dropped (a timed-out operation, a closed one) or replaced takes it along, and a new connection starts empty. Nothing is shared between connections.
+- **A schema change.** A migration that changes the columns a kept `SELECT *` returns makes Postgres answer `0A000` "cached plan must not change result type" at Bind, before anything ran. The client forgets that text, prepares it again and sends once more; a second `0A000` is the caller's error. Unit test `a_table_that_gained_a_column_is_read_again_after_the_old_plan_is_refused` (and with the retry switched off it fails with that error).
+- **Not changed.** The pool is still the hand-written `platform_db::Pool` (rule 13: not swapped in this change). The executor's wire client for Applications' databases is separate and does not prepare. `structure_sql.rs` holds that nothing outside `prepared.rs` calls `prepare`, `prepare_typed` or `prepare_cached`.

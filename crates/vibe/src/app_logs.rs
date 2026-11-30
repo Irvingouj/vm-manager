@@ -51,12 +51,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
+use crate::platform_db::Client;
 use crate::task::OwnedTask;
 use hyper::{Method, StatusCode};
 use parking_lot::{Mutex, MutexGuard};
 use serde::Serialize;
 use tokio::sync::mpsc::{self, error::TrySendError};
-use tokio_postgres::Client;
 use tokio_postgres::types::Json;
 
 use crate::open::Open;

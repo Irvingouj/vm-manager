@@ -16,7 +16,9 @@ use std::time::Duration;
 use crate::task::OwnedTask;
 use parking_lot::Mutex;
 use tokio::sync::Semaphore;
-use tokio_postgres::{Client, Config, NoTls};
+use tokio_postgres::{Config, NoTls};
+
+use super::prepared::Client;
 
 use super::DbError;
 use crate::log;
@@ -81,7 +83,7 @@ impl Connection {
         });
         Ok(Self {
             _task: task,
-            client,
+            client: Client::new(client),
         })
     }
 

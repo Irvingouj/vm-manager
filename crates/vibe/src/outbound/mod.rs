@@ -68,9 +68,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::platform_db::Client;
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::mpsc;
-use tokio_postgres::Client;
 
 use crate::calendar::Timestamp;
 use crate::platform_db::{DbError, FromRow, PlatformDatabase, Statement, all, column, sql};

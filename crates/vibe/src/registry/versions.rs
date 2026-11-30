@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
+use crate::platform_db::Client;
+use tokio_postgres::Row;
 use tokio_postgres::types::Json;
-use tokio_postgres::{Client, Row};
 
 use crate::own_db::{NotToTheEnd, Problem, continues};
 use crate::platform_db::{DbError, FromRow, column};

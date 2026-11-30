@@ -23,9 +23,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::platform_db::Client;
 use crate::task::OwnedTask;
 use parking_lot::Mutex;
-use tokio_postgres::Client;
 
 use crate::calendar::Timestamp;
 use crate::log;

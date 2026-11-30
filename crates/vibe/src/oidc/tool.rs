@@ -37,6 +37,7 @@
 //! in eight characters of Crockford's base32 (digits and capital letters
 //! without `I`, `L`, `O` and `U`). The tool shows it; the page never does.
 
+use crate::platform_db::Client;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
@@ -45,7 +46,6 @@ use hyper::http::request::Parts;
 use hyper::{Response, StatusCode};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use tokio_postgres::Client;
 
 use std::time::Duration;
 

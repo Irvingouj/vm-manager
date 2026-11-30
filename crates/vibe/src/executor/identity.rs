@@ -210,7 +210,7 @@ mod tests {
         let (domain, key, who) = (domain.to_owned(), key.to_owned(), who.to_owned());
         database
             .pool()
-            .run(async move |client: &mut tokio_postgres::Client| {
+            .run(async move |client: &mut crate::platform_db::Client| {
                 let row = client
                     .query_one(
                         "SELECT pg_catalog.encode(pg_catalog.sha256($1::bytea || pg_catalog.sha256($2::bytea || pg_catalog.convert_to(\

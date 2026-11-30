@@ -66,7 +66,7 @@ impl OwnDatabases {
             let connection = self.connect_platform(&names, known).await?;
             let key = match known.key.get() {
                 Some(key) => Arc::clone(key),
-                None => Arc::new(read_key(connection.client()).await?),
+                None => Arc::new(read_key(connection.client().unprepared()).await?),
             };
             let rows = connection
                 .client()

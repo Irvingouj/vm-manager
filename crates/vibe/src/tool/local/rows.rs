@@ -760,7 +760,7 @@ async fn application_number(
 ) -> Result<Option<i64>, Ending> {
     live.database
         .pool()
-        .run(async |client: &mut tokio_postgres::Client| {
+        .run(async |client: &mut crate::platform_db::Client| {
             client
                 .query_opt(
                     "SELECT id FROM applications WHERE name = $1",
@@ -949,7 +949,7 @@ async fn remake(
     let next: i64 = live
         .database
         .pool()
-        .run(async |client: &mut tokio_postgres::Client| {
+        .run(async |client: &mut crate::platform_db::Client| {
             client
                 .query_one(
                     "SELECT coalesce(max(id), 0) + 1 AS next FROM change_history WHERE application = $1",

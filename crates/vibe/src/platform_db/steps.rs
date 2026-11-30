@@ -12,7 +12,7 @@
 //! Adding a table later is adding a step at the end of [`STEPS`]. A step
 //! once released is never changed.
 
-use tokio_postgres::Client;
+use crate::platform_db::Client;
 
 use super::{DbError, Pool};
 

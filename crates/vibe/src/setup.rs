@@ -13,7 +13,7 @@
 
 use std::time::Duration;
 
-use tokio_postgres::Client;
+use crate::platform_db::Client;
 
 use crate::calendar::{Interval, Timestamp};
 use crate::credentials::secret::Secret;

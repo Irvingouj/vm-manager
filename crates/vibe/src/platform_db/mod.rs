@@ -16,19 +16,23 @@
 //! - [`DbError`]: what went wrong, with nothing secret in it.
 
 mod address;
+#[cfg(test)]
+mod measure;
 mod pool;
+mod prepared;
 mod sql;
 pub mod steps;
 
 use std::time::Duration;
 
+use tokio_postgres::Row;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::FromSql;
-use tokio_postgres::{Client, Row};
 
 pub use address::{AddressProblem, DatabaseAddress, FORM, Password, VARIABLE};
 pub(crate) use pool::Connection;
 pub use pool::{Pool, PoolLimits};
+pub use prepared::Client;
 #[doc(hidden)]
 pub(crate) use sql::__shown;
 pub(crate) use sql::{Ident, Literal, Statement, Verbatim, sql};

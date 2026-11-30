@@ -1,8 +1,8 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use crate::platform_db::Client;
 use tokio::time::Instant;
-use tokio_postgres::Client;
 
 use crate::log;
 use crate::platform_db::{DbError, FromRow, column};

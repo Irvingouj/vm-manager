@@ -587,6 +587,8 @@ struct Found {
     formats: Vec<(String, String)>,
     replaces: Vec<(String, String)>,
     verbatims: Vec<(String, String)>,
+    /// A statement prepared by hand (`prepare`, `prepare_typed`, `prepare_cached`).
+    prepares: Vec<(String, String)>,
 }
 
 struct Scan<'a> {
@@ -768,6 +770,14 @@ impl Scan<'_> {
                     self.found.texts.push((self.here(), shown));
                 }
             }
+        }
+        let prepares = match name {
+            "prepare" | "prepare_cached" => args.len() == 1,
+            "prepare_typed" => args.len() == 2,
+            _ => false,
+        };
+        if prepares {
+            self.found.prepares.push((self.here(), name.to_owned()));
         }
         match name {
             "replace" => {
@@ -1056,6 +1066,14 @@ impl<'ast> Visit<'ast> for Scan<'_> {
                         }
                     }
                 }
+                let path_prepares = match last.as_str() {
+                    "prepare" | "prepare_cached" => call.args.len() == 2,
+                    "prepare_typed" => call.args.len() == 3,
+                    _ => false,
+                };
+                if names.len() >= 2 && path_prepares {
+                    self.found.prepares.push((self.here(), last.clone()));
+                }
                 if names.iter().any(|n| n == "Verbatim")
                     && (last == "as_written" || last == "quoted_by_postgres")
                 {
@@ -1213,7 +1231,15 @@ fn tally<'a>(
 
 #[test]
 fn a_statement_is_a_literal_a_constant_or_a_typed_statement() {
-    tally("text", &scanned(), |f| &f.texts, &TEXT_ALLOWED, &[]);
+    // `PREPARED_HOME` sends the prepared statements of its four methods,
+    // whose text is a `&'static str` by their signatures.
+    tally(
+        "text",
+        &scanned(),
+        |f| &f.texts,
+        &TEXT_ALLOWED,
+        &[PREPARED_HOME],
+    );
 }
 
 #[test]
@@ -1247,6 +1273,43 @@ fn sql_a_person_wrote_is_made_verbatim_in_counted_places() {
         &VERBATIM_ALLOWED,
         &[HOME],
     );
+}
+
+/// The one home of the prepared statements: a connection's client keeps one
+/// per fixed text (ADR 0038, "Prepared statements"); nothing else prepares.
+const PREPARED_HOME: &str = "crates/vibe/src/platform_db/prepared.rs";
+
+/// Where a statement is prepared outside `PREPARED_HOME`: (file, function,
+/// count, reason). None: the executor's wire client for Applications'
+/// databases speaks the protocol itself and does not call `prepare`.
+const PREPARE_ALLOWED: [(&str, &str, usize, &str); 0] = [];
+
+#[test]
+fn nothing_prepares_a_statement_outside_the_clients_own_cache() {
+    tally(
+        "prepare",
+        &scanned(),
+        |f| &f.prepares,
+        &PREPARE_ALLOWED,
+        &[PREPARED_HOME],
+    );
+}
+
+#[test]
+fn a_prepare_of_any_spelling_is_found() {
+    let found = scan_sample(
+        r#"
+        async fn a(c: &C) {
+            c.prepare("SELECT 1").await;
+            c.prepare_typed("SELECT 1", &[]).await;
+            c.prepare_cached("SELECT 1").await;
+            Client::prepare(&c, "SELECT 1").await;
+            c.prepare(1, 2, 3, 4);
+            c.prepare();
+        }
+        "#,
+    );
+    assert_eq!(found.prepares.len(), 4, "{:?}", found.prepares);
 }
 
 /// What only `sql.rs` may name: the crate's own quoting, and the functions

@@ -70,9 +70,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::platform_db::Client;
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::Semaphore;
-use tokio_postgres::Client;
 
 use crate::log;
 use crate::own_db::OwnDatabases;

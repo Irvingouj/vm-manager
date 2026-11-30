@@ -599,7 +599,7 @@ impl Courier {
         let settings = crate::platform_db::statement_timeout(STEP_TIMEOUT);
         self.platform
             .pool()
-            .run(async |client: &mut Client| {
+            .run(async |client: &mut crate::platform_db::Client| {
                 let transaction = client.transaction().await?;
                 transaction.batch_execute(settings.sql()).await?;
                 transaction

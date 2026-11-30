@@ -84,9 +84,10 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use crate::platform_db::Client;
 use parking_lot::{Mutex, RwLock};
 use tokio::task::JoinSet;
-use tokio_postgres::{Client, GenericClient, Row};
+use tokio_postgres::{GenericClient, Row};
 
 use crate::application_name::ApplicationName;
 use crate::credentials::{
@@ -994,7 +995,7 @@ impl OwnDatabases {
         let names = self.names(known.number)?;
         let read = Problem::within(steps::KEYS, SETUP_TIMEOUT, async {
             let connection = self.connect_platform(&names, known).await?;
-            read_key(connection.client()).await
+            read_key(connection.client().unprepared()).await
         })
         .await??;
         Ok(Arc::clone(known.key.get_or_init(|| Arc::new(read))))

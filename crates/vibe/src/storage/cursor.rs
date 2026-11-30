@@ -46,7 +46,7 @@ impl Sealer {
     pub async fn from_database(database: &PlatformDatabase) -> Result<Self, DbError> {
         database
             .pool()
-            .run(async |client: &mut tokio_postgres::Client| {
+            .run(async |client: &mut crate::platform_db::Client| {
                 let row = client
                     .query_one("SELECT key FROM storage_cursor_key", &[])
                     .await?;

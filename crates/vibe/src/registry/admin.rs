@@ -1,5 +1,6 @@
+use crate::platform_db::Client;
 use serde_json::Value;
-use tokio_postgres::{Client, Row};
+use tokio_postgres::Row;
 
 use crate::calendar::{Finite, Timestamp};
 use crate::log;
