@@ -1,16 +1,22 @@
 //! The platform's API, at `api.<domain>` (blackbox/CONTRACT.md, "The
 //! platform's API"): HTTP in, calls on the Application registry, JSON out.
 //!
-//! Interface: [`Api::handle`], for a request whose caller Ingress has
-//! already signed in. It reads the body (up to [`MAX_BODY_BYTES`]), finds
-//! the route, and answers. Refusals are decided in the contract's order:
+//! Interface: [`routes`] for the paths that are routed by axum (ADR 0030),
+//! and [`Api::handle`] for the others, for a request whose User Ingress has
+//! already signed in. The refusals are decided in the contract's order:
 //! `too-large`, `not-an-administrator`, `not-found`, `method-not-allowed`,
 //! `not-a-contributor`, `malformed`, then the rest. Adding an endpoint is a
+//! route in [`routes`] and a handler; the paths not moved yet are a
 //! [`Route`] and a handler.
 //!
-//! Tool credentials are made and ended here, and `GET /v1/me` says who is
-//! signed in; whether a request was signed in with a tool credential comes
-//! from Ingress ([`SignedInWith`]).
+//! **Routed by axum**, each registered once in [`routes`], with the methods
+//! it takes, behind the gate of [`extract`] (who is calling, then the body):
+//! `GET /v1/me`, `GET /v1/installation`, `POST /v1/tool-sign-ins`, `POST
+//! /v1/tool-credentials`, `DELETE /v1/tool-credentials/current`, and `GET`
+//! and `PUT /v1/oidc`. A refusal is an [`ApiError`], written in `error`. Tool
+//! credentials are made and ended there, and `GET /v1/me` says who is signed
+//! in; whether a request was signed in with a tool credential comes from the
+//! gate ([`SignedInWith`]).
 //!
 //! Resources, Grants and the Operation log are here too. A Platform
 //! administrator is a member of the Group the OIDC connection in use names
@@ -18,63 +24,60 @@
 //! start (`--administrators-group`); without one, no one is.
 //!
 //! Connecting OIDC (`PUT /v1/oidc`, by a Platform administrator or with the
-//! setup credential, [`Caller::Setup`]), `GET /v1/oidc`, `GET
-//! /v1/installation` and `POST /v1/tool-sign-ins` (by anyone,
-//! [`Caller::Anyone`]) are here too; the work of the two that change
-//! anything is crate::oidc's. A body that registers
-//! a Resource holds a password, so no message about it repeats anything
-//! from it: its problems are told in fixed words.
+//! setup credential), `GET /v1/oidc`, `GET /v1/installation` and `POST
+//! /v1/tool-sign-ins` (by anyone) are here too; the work of the two that
+//! change anything is crate::oidc's. A body that registers a Resource holds
+//! a password, so no message about it repeats anything from it: its
+//! problems are told in fixed words.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::Router;
 use bytes::Bytes;
 use hyper::body::Body;
-use hyper::{Method, StatusCode};
+use hyper::{HeaderMap, Method, StatusCode};
 
 use crate::answer::Answer;
 use crate::app_logs::Logs;
 use crate::oidc::Oidc;
-use crate::oidc::connection::{self as oidc_connection};
+use crate::oidc::sessions::Outcome as Renewed;
 use crate::oplog::OperationLog;
 use crate::origin::Public;
 use crate::platform_db::DbError;
 use crate::platform_db::PlatformDatabase;
 use crate::registry::{List, Registry};
 use crate::resources::Resources;
+use crate::sign_in::SignedIn;
 use crate::storage::Storage;
-use crate::tool_credentials::{Digest, ToolCredentials};
+use crate::tool_credentials::{self, Digest, Presented, ToolCredentials};
 use crate::user::User;
 mod admin;
 mod applications;
 mod credentials;
+mod error;
+mod extract;
 mod forms;
+mod inputs;
 mod outbound;
 mod query;
 mod resources;
 mod route;
+#[cfg(test)]
+mod routes_tests;
 pub(crate) mod wire;
 pub(crate) use admin::{
     AdminRead, AdminResourcePage, AdminResourceRead, EntriesView, MAX_ADMIN_PAGE, Which,
 };
 pub(crate) use applications::ListChanged;
+pub(crate) use error::{ApiError, Bound, Unidentified, answered};
+use extract::{ApiRoute, Policy};
+pub(crate) use extract::{Caller, Callers, RequestFacts};
 pub(crate) use forms::{FormProblem, MAX_ENTRY_BYTES, read_version};
 pub(crate) use query::{LOG_FILTERS, LogFilter, LogProblem, LogQuery, query_parameters};
 use route::Route;
 pub(crate) use wire::{AdminResourceView, AdminResourcesView};
-
-/// Who a request is from.
-#[derive(Clone, Copy)]
-pub enum Caller<'a> {
-    /// A User, signed in so.
-    User(&'a User, SignedInWith),
-    /// Someone with a setup credential, by its SHA-256: only `PUT
-    /// /v1/oidc` takes it.
-    Setup(Digest),
-    /// Anyone: only `GET /v1/installation` and `POST /v1/tool-sign-ins`.
-    Anyone,
-}
 
 /// How the installation signs people in, as the API needs it.
 pub struct Signing {
@@ -166,21 +169,12 @@ fn took_too_long(error: &DbError) -> bool {
         )
 }
 
-/// `401`: not signed in, or with a credential that signs nobody in.
-fn not_signed_in() -> Answer {
-    Answer::error(
-        StatusCode::UNAUTHORIZED,
-        "not-signed-in",
-        "not signed in: sign in with `vibe sign-in`, then ask again",
-    )
-}
-
 fn no_resource() -> Answer {
-    Answer::not_found("no such Resource: list them at /v1/resources")
+    ApiError::NoResource.answer()
 }
 
 fn no_application() -> Answer {
-    Answer::not_found("no such Application: create it with POST /v1/applications")
+    ApiError::NoApplication.answer()
 }
 
 /// `403` `not-shared`: the asker can neither open the Application nor is
@@ -281,10 +275,59 @@ impl Api {
             .is_some_and(|group| user.is_in(&group))
     }
 
-    /// Answers one request of `caller`; `request` is its id.
+    /// Who a request is from: its `Authorization` header decides alone when
+    /// there is one (a tool credential that is alive signs its User in, its
+    /// Groups read again first when it came from a sign-in and is due; a
+    /// setup credential can only connect OIDC; anything else signs nobody
+    /// in, whatever stand-in headers come with it); else `stated`, the
+    /// stand-in's.
+    pub(crate) async fn identify(
+        &self,
+        headers: &HeaderMap,
+        stated: SignedIn,
+    ) -> Result<Caller, Unidentified> {
+        match tool_credentials::presented(headers) {
+            Presented::Absent => match stated {
+                SignedIn::User(user) => Ok(Caller::User(user, SignedInWith::Otherwise)),
+                SignedIn::NotSignedIn | SignedIn::Malformed(_) => Err(Unidentified::NotSignedIn),
+            },
+            Presented::Present(None) => Err(Unidentified::NotSignedIn),
+            Presented::Setup(digest) => Ok(Caller::Setup(digest)),
+            Presented::Present(Some(digest)) => match self.credentials.user_of(digest).await {
+                Ok(Some(found)) if !found.due => Ok(Caller::User(
+                    found.user,
+                    SignedInWith::ToolCredential(digest),
+                )),
+                Ok(Some(_)) => self
+                    .renewed(digest)
+                    .await
+                    .map(|user| Caller::User(user, SignedInWith::ToolCredential(digest))),
+                Ok(None) => Err(Unidentified::NotSignedIn),
+                Err(error) => Err(Unidentified::Database(error)),
+            },
+        }
+    }
+
+    /// The User of a tool credential from a sign-in found due, its Groups
+    /// read again (crate::oidc::sessions); else the refusal: `401` when it
+    /// ended, `503` when the provider (or the connection) cannot be asked.
+    async fn renewed(&self, digest: Digest) -> Result<User, Unidentified> {
+        let outcome = match &self.signing.oidc {
+            Some(oidc) => oidc.renew_tool(*digest.bytes()).await,
+            None => Renewed::Unavailable,
+        };
+        match outcome {
+            Renewed::User(user) => Ok(user),
+            Renewed::None => Err(Unidentified::NotSignedIn),
+            Renewed::Unavailable => Err(Unidentified::SignInUnreachable),
+        }
+    }
+
+    /// Answers one request of `user`; `request` is its id. The paths routed
+    /// by axum ([`routes`]) never come here.
     pub async fn handle<B>(
         &self,
-        caller: Caller<'_>,
+        user: &User,
         request: &str,
         method: &Method,
         path: &str,
@@ -296,18 +339,9 @@ impl Api {
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
         let route = Route::of(path);
-        // A setup credential is good for one thing only: nothing else is
-        // read of a request made with it.
-        if let Caller::Setup(_) = caller
-            && !(matches!(route, Some(Route::Oidc)) && method == Method::PUT)
-        {
-            return oidc_connection::setup_refused();
-        }
-        // Someone not signed in sends a short body, or none. The requests of
-        // "Resources and Grants in full" take 64 KiB whoever sends them,
-        // which is checked before the administrators' (CONTRACT.md, "Who
-        // may"), so it comes before the caller is known too.
-        let signed_in = matches!(caller, Caller::User(..));
+        // The requests of "Resources and Grants in full" take 64 KiB whoever
+        // sends them, which is checked before the administrators'
+        // (CONTRACT.md, "Who may").
         let small = matches!(
             route,
             Some(
@@ -322,58 +356,26 @@ impl Api {
                     | Route::AdminResource(_)
             )
         );
-        let limit = if small || !signed_in {
+        let limit = if small {
             MAX_BODY_BYTES_NOT_SIGNED_IN
         } else {
             MAX_BODY_BYTES
         };
         let body = match crate::body::read(body, limit, BODY_READ_TIMEOUT).await {
             Ok(body) => body,
-            Err(crate::body::ReadFailure::TooLarge | crate::body::ReadFailure::Unreadable)
-                if small || !signed_in =>
-            {
-                return Answer::error(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "too-large",
-                    "the body is larger than 64 KiB: send what this path takes",
-                );
-            }
             Err(crate::body::ReadFailure::TooLarge | crate::body::ReadFailure::Unreadable) => {
-                return Answer::error(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "too-large",
-                    "the body is larger than 16 MiB: send a smaller bundle",
-                );
+                let bound = if small { Bound::Small } else { Bound::Bundle };
+                return ApiError::TooLarge(bound).answer();
             }
-            Err(crate::body::ReadFailure::TimedOut) => {
-                return Answer::error(
-                    StatusCode::REQUEST_TIMEOUT,
-                    "timed-out",
-                    "the body did not arrive in time: send it again",
-                );
-            }
+            Err(crate::body::ReadFailure::TimedOut) => return ApiError::TimedOut.answer(),
         };
         let Some(route) = route else {
             return Answer::not_found(
                 "the API has no such path: its paths are /v1/me, /v1/installation, /v1/tool-credentials, /v1/tool-credentials/current, /v1/tool-sign-ins, /v1/oidc, /v1/applications, /v1/applications/<name>, /v1/applications/<name>/versions, /v1/applications/<name>/versions/<number>, /v1/applications/<name>/go-back, /v1/applications/<name>/logs, /v1/applications/<name>/contributors, /v1/applications/<name>/sharing, /v1/applications/<name>/disable, /v1/applications/<name>/enable, /v1/admin/applications, /v1/admin/resources, /v1/admin/resources/<name>, /v1/resources, /v1/resources/<name>, /v1/resources/<name>/grants, /v1/resources/<name>/grants/<group>, /v1/admin/grants, /v1/resources/<name>/structure, /v1/resources/<name>/connection, /v1/outbound-hosts, /v1/outbound-hosts/<entry> and /v1/operation-log",
             );
         };
-        match route {
-            Route::Installation => return self.installation(method),
-            Route::ToolSignIns => return self.tool_sign_ins(method, &body).await,
-            _ => {}
-        }
-        let (user, with) = match caller {
-            Caller::User(user, with) => (user, with),
-            Caller::Setup(digest) => return self.connect_with_setup(digest, &body).await,
-            Caller::Anyone => return not_signed_in(),
-        };
         if route.for_administrators(method) && !self.is_administrator(user) {
-            return Answer::error(
-                StatusCode::FORBIDDEN,
-                "not-an-administrator",
-                "only Platform administrators may do this: ask one",
-            );
+            return ApiError::NotAnAdministrator.answer();
         }
         let answer = match route {
             Route::Resources => self.resources_route(user, method, &body).await,
@@ -385,9 +387,6 @@ impl Api {
             Route::AdminGrants => Ok(self.admin_grants(method, query).await),
             Route::OutboundHosts => Ok(self.outbound_hosts(method)),
             Route::OutboundEntry(entry) => Ok(self.outbound_entry(user, method, entry).await),
-            Route::Me => Ok(self.me(user, method)),
-            Route::ToolCredentials => Ok(self.make_credential(user, with, method, &body).await),
-            Route::CurrentToolCredential => self.end_credential(with, method).await,
             Route::Grants(name) => self.grants(user, method, name, &body).await,
             Route::GrantRevoke(name, group) => {
                 Ok(self.revoke_grant(user, method, name, group, &body).await)
@@ -412,11 +411,62 @@ impl Api {
                 self.change_list(user, method, name, List::SharedWith, &body)
                     .await
             }
-            Route::Oidc => self.oidc(user, method, &body).await,
-            Route::Installation | Route::ToolSignIns => Ok(not_signed_in()),
         };
         answer.unwrap_or_else(|error| Answer::unavailable(&error))
     }
+}
+
+/// What the routes of the API that axum routes need of the program: the API
+/// itself, and who is calling ([`Callers`]).
+pub(crate) trait ApiHost: Callers {
+    fn api(&self) -> &Api;
+}
+
+/// The paths of the API that axum routes (ADR 0030), each registered once,
+/// with the methods it takes and the gate it goes through. Every other
+/// method of a path here is `405` with `Allow`, after who is calling and the
+/// body, as the contract orders; `HEAD` is never taken. A path that is not
+/// here is not answered by this router.
+pub(crate) fn routes<H: ApiHost>(host: Arc<H>) -> Router {
+    let route = |policy: Policy| ApiRoute::new(&host, policy);
+    let router = Router::new()
+        .route(
+            "/v1/me",
+            route(Policy::Signed).get(credentials::me::<H>).finish(),
+        )
+        .route(
+            "/v1/installation",
+            route(Policy::Anyone)
+                .get(credentials::installation::<H>)
+                .finish(),
+        )
+        .route(
+            "/v1/tool-sign-ins",
+            route(Policy::Anyone)
+                .post(credentials::tool_sign_ins::<H>)
+                .finish(),
+        )
+        .route(
+            "/v1/tool-credentials",
+            route(Policy::Signed)
+                .post(credentials::make_credential::<H>)
+                .finish(),
+        )
+        .route(
+            "/v1/tool-credentials/current",
+            route(Policy::Signed)
+                .delete(credentials::end_credential::<H>)
+                .finish(),
+        )
+        .route(
+            "/v1/oidc",
+            route(Policy::SignedOrSetupFor(Method::PUT))
+                .administrators()
+                .get(credentials::oidc_read::<H>)
+                .put(credentials::oidc_connect::<H>)
+                .finish(),
+        );
+    router.with_state(host)
 }
 
 #[cfg(test)]

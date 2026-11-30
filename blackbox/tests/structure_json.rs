@@ -62,7 +62,7 @@ const JSON_MACRO: [(&str, usize); 65] = [
     ("crates/vibe/src/answer.rs", 1),
     ("crates/vibe/src/api/admin.rs", 2),
     ("crates/vibe/src/api/applications.rs", 3),
-    ("crates/vibe/src/api/credentials.rs", 2),
+    ("crates/vibe/src/api/credentials.rs", 1),
     ("crates/vibe/src/api/outbound.rs", 2),
     ("crates/vibe/src/api/resources.rs", 14),
     ("crates/vibe/src/app_logs.rs", 1),
@@ -127,9 +127,11 @@ const JSON_MACRO: [(&str, usize); 65] = [
 ];
 
 /// The words `Value` and `Map` by file.
-const VALUE_AND_MAP: [(&str, usize); 48] = [
+const VALUE_AND_MAP: [(&str, usize); 49] = [
     ("crates/vibe/src/api/admin.rs", 2),
+    ("crates/vibe/src/api/error.rs", 1),
     ("crates/vibe/src/api/forms.rs", 1),
+    ("crates/vibe/src/api/inputs.rs", 1),
     ("crates/vibe/src/api/query.rs", 17),
     ("crates/vibe/src/app_logs.rs", 3),
     ("crates/vibe/src/check.rs", 12),
@@ -141,11 +143,10 @@ const VALUE_AND_MAP: [(&str, usize); 48] = [
     ("crates/vibe/src/gateway/storage.rs", 45),
     ("crates/vibe/src/gateway/transaction.rs", 10),
     ("crates/vibe/src/log.rs", 15),
-    ("crates/vibe/src/oidc/connection.rs", 7),
+    ("crates/vibe/src/oidc/connection.rs", 2),
     ("crates/vibe/src/oidc/provider.rs", 11),
     ("crates/vibe/src/oidc/sessions.rs", 2),
     ("crates/vibe/src/oidc/token.rs", 33),
-    ("crates/vibe/src/oidc/tool.rs", 6),
     ("crates/vibe/src/outbound/request.rs", 20),
     ("crates/vibe/src/own_db/history.rs", 31),
     ("crates/vibe/src/own_db/migrate.rs", 1),

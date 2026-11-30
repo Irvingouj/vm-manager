@@ -4,15 +4,15 @@
 //! through `axum::serve`: the connection, its bounds and its tasks stay in
 //! [`crate::server`].
 //!
-//! **Batch 0, the strangler.** Each of the three surfaces the platform
-//! routes itself (the API at `api.<domain>`, the Dashboard at
-//! `dashboard.<domain>`, OIDC's sign-in at `auth.<domain>`) has a router whose
-//! only route is its fallback, and the fallback is the old path,
+//! **The strangler.** Each of the three surfaces the platform routes itself
+//! (the API at `api.<domain>`, the Dashboard at `dashboard.<domain>`, OIDC's
+//! sign-in at `auth.<domain>`) has a router whose fallback is the old path,
 //! [`Ingress::handle`]. A request's span, its `request` record and the
-//! request id header are still made there, once, as before: nothing an
-//! outsider can observe changes. What is left to the next batches is in
-//! ADR 0030: the span and the record move here when a surface's identity is an
-//! extractor and the old path no longer writes them for it.
+//! request id header are made there, once, as before, for every path the
+//! old path still answers. The API's router has routes of its own
+//! ([`crate::api::routes`], batches 1 and 2): for those, [`record_request`]
+//! makes the span, writes the same record and sets the same header, once,
+//! around the route. What is left to the next batches is in ADR 0030.
 //!
 //! **What axum adds is taken off again.** A router, as the top of a request,
 //! gives an answer whose body has an exact size a `content-length` it had not
@@ -41,15 +41,20 @@ use axum::Router;
 use axum::body::Body;
 use axum::extract::Request;
 use axum::handler::Handler as AxumHandler;
-use axum::http::Method;
 use axum::http::header::{CONTENT_LENGTH, HOST};
+use axum::http::{Method, StatusCode};
+use axum::middleware::{Next, from_fn};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
+use hyper::HeaderMap;
 use hyper::body::{Frame, Incoming, SizeHint};
 use tower::ServiceExt;
 
-use crate::ingress::{self, Ingress};
+use crate::api::{self, Api, ApiHost, Caller, Callers, RequestFacts, Unidentified};
+use crate::ingress::{self, Ingress, Known, finish_as_it_is};
 use crate::origin::{API_NAME, AUTH_NAME, DASHBOARD_NAME};
+use crate::sign_in::{SignIn, SignedIn};
+use crate::user::User;
 
 /// Which surface a request's `Host` names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,7 +137,11 @@ impl hyper::body::Body for Said {
 /// answer's body saying again the size the old body said.
 fn restore(method: &Method, mut response: Response) -> Response {
     let Some(handled) = response.extensions_mut().remove::<Handled>() else {
-        // Not the old path's answer (a router's own: none yet).
+        // Not the old path's answer: a route's own, which takes axum's
+        // finishing, but for a `204`, which never has a `content-length`.
+        if response.status() == StatusCode::NO_CONTENT {
+            response.headers_mut().remove(CONTENT_LENGTH);
+        }
         return response;
     };
     if !handled.had_content_length {
@@ -144,7 +153,7 @@ fn restore(method: &Method, mut response: Response) -> Response {
     response
 }
 
-/// The three routers, each with `fallback` as its only route.
+/// The three routers, each with `fallback` for the paths it has no route of.
 #[derive(Clone)]
 struct Routers {
     api: Router,
@@ -152,29 +161,31 @@ struct Routers {
     auth: Router,
 }
 
-/// One surface's router: no route yet, only the old path as its fallback,
+/// `routes`, with the old path as the fallback of the paths they do not have,
 /// noted by [`note_handled`].
-fn surface_router<H, T>(fallback: H) -> Router
+fn with_fallback<H, T>(routes: Router, fallback: H) -> Router
 where
     H: AxumHandler<T, ()>,
     T: 'static,
 {
-    Router::new().fallback_service(ServiceExt::<Request>::map_response(
+    routes.fallback_service(ServiceExt::<Request>::map_response(
         fallback.with_state(()),
         note_handled,
     ))
 }
 
 impl Routers {
-    fn new<H, T>(fallback: H) -> Self
+    /// The routers: the API's with `api` as its routes, the others with
+    /// none.
+    fn new<H, T>(fallback: H, api: Router) -> Self
     where
         H: AxumHandler<T, ()> + Clone,
         T: 'static,
     {
         Self {
-            api: surface_router(fallback.clone()),
-            dashboard: surface_router(fallback.clone()),
-            auth: surface_router(fallback),
+            api: with_fallback(api, fallback.clone()),
+            dashboard: with_fallback(Router::new(), fallback.clone()),
+            auth: with_fallback(Router::new(), fallback),
         }
     }
 
@@ -213,10 +224,16 @@ impl Hosts {
     /// The service over `ingress`.
     pub fn new(ingress: Arc<Ingress>) -> Self {
         let old = Arc::clone(&ingress);
-        let routers = Routers::new(move |request: Request| {
-            let ingress = Arc::clone(&old);
-            async move { ingress.handle(request).await.into_response() }
-        });
+        // The record layer is on the routes only, not on the fallback: the
+        // old path writes its own.
+        let api = api::routes(Arc::clone(&ingress)).route_layer(from_fn(record_request));
+        let routers = Routers::new(
+            move |request: Request| {
+                let ingress = Arc::clone(&old);
+                async move { ingress.handle(request).await.into_response() }
+            },
+            api,
+        );
         Self { ingress, routers }
     }
 
@@ -229,6 +246,62 @@ impl Hosts {
             })
             .await
     }
+}
+
+/// What the routes of the API ask of the program: who is calling is read as
+/// the old path reads it.
+impl Callers for Ingress {
+    fn sign_in(&self) -> &dyn SignIn {
+        &*self.sign_in
+    }
+
+    fn identify(
+        &self,
+        headers: &HeaderMap,
+        stated: SignedIn,
+    ) -> impl Future<Output = Result<Caller, Unidentified>> + Send {
+        self.api.identify(headers, stated)
+    }
+
+    fn is_administrator(&self, user: &User) -> bool {
+        self.api.is_administrator(user)
+    }
+}
+
+impl ApiHost for Ingress {
+    fn api(&self) -> &Api {
+        &self.api
+    }
+}
+
+/// The layer around the routes of the API: what [`Ingress::handle`] does
+/// around every request it answers, once, for a request a route answers. It
+/// makes the request's id, opens its span (every record made while the
+/// request is served carries the id), and, after the answer is made, writes
+/// the `request` record and names the request on the answer.
+async fn record_request(mut request: Request, next: Next) -> Response {
+    let id: Arc<str> = uuid::Uuid::new_v4().to_string().into();
+    let span = crate::log::request_span(&id);
+    // What the gate learns of who asked, for the record.
+    let facts = Arc::new(RequestFacts::default());
+    request.extensions_mut().insert(Arc::clone(&facts));
+    // The method and the path are copied because the request moves into the
+    // route: once a request, for its record.
+    let method = request.method().as_str().to_owned();
+    let path = request.uri().path().to_owned();
+    let served = async move {
+        let response = next.run(request).await;
+        let known = Known {
+            request: &id,
+            application: None,
+            version: None,
+            user: facts.user(),
+            method: &method,
+            path: &path,
+        };
+        finish_as_it_is(&known, response)
+    };
+    tracing::Instrument::instrument(served, span).await
 }
 
 /// What ADR 0030 and the design study assume of axum, written from its
@@ -648,7 +721,7 @@ mod pipeline_tests {
     }
 
     async fn asked(method: Method, path: &str) -> Response {
-        let routers = Routers::new(old);
+        let routers = Routers::new(old, Router::new());
         let request = Request::builder()
             .method(method)
             .uri(path)
@@ -720,13 +793,73 @@ mod pipeline_tests {
         assert_eq!(text(response).await, "streamed");
     }
 
+    /// The API's router with two routes of its own, as `Hosts::new` builds
+    /// it (the record layer on the routes only).
+    fn with_routes() -> Routers {
+        let routes = Router::new()
+            .route(
+                "/v1/empty",
+                axum::routing::get(|| async { StatusCode::NO_CONTENT }),
+            )
+            .route("/v1/said", axum::routing::get(|| async { "said" }))
+            .route_layer(from_fn(record_request));
+        Routers::new(old, routes)
+    }
+
+    async fn through_routes(method: Method, path: &str) -> Response {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(HOST, "api.example.test")
+            .body(Body::empty())
+            .expect("a request");
+        with_routes()
+            .answer("example.test", request, |_| async {
+                panic!("an API request went the direct way")
+            })
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_route_of_the_api_names_its_request_and_takes_axums_finishing() {
+        let response = through_routes(Method::GET, "/v1/said").await;
+        let id = response.headers()[ingress::REQUEST_ID_HEADER]
+            .to_str()
+            .expect("text");
+        assert!(uuid::Uuid::parse_str(id).is_ok(), "{id}");
+        assert_eq!(response.headers()[CONTENT_LENGTH], "4");
+        assert_eq!(text(response).await, "said");
+        // `HEAD` of a route: axum's own finishing, the size and no body.
+        let response = through_routes(Method::HEAD, "/v1/said").await;
+        assert_eq!(response.headers()[CONTENT_LENGTH], "4");
+        assert!(text(response).await.is_empty());
+        // A `204` never has a `content-length`.
+        let response = through_routes(Method::GET, "/v1/empty").await;
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert!(response.headers().get(CONTENT_LENGTH).is_none());
+        assert!(response.headers().contains_key(ingress::REQUEST_ID_HEADER));
+    }
+
+    #[tokio::test]
+    async fn a_path_without_a_route_goes_to_the_old_path_which_names_its_own_request() {
+        let response = through_routes(Method::GET, "/v1/applications").await;
+        // The stand-in for the old path answers, with the old rules: no
+        // header of the new layer, and what axum would add taken off.
+        assert!(response.headers().get(ingress::REQUEST_ID_HEADER).is_none());
+        assert!(response.headers().get(CONTENT_LENGTH).is_none());
+        assert_eq!(text(response).await, "streamed");
+    }
+
     #[tokio::test]
     async fn an_applications_request_never_enters_a_router() {
-        let routers = Routers::new(|_: Request| async {
-            panic!("an Application's request entered a router");
-            #[expect(unreachable_code, reason = "gives the closure its response type")]
-            Response::new(Body::empty())
-        });
+        let routers = Routers::new(
+            |_: Request| async {
+                panic!("an Application's request entered a router");
+                #[expect(unreachable_code, reason = "gives the closure its response type")]
+                Response::new(Body::empty())
+            },
+            Router::new(),
+        );
         for host in [
             Some("notes.example.test"),
             Some("x.api.example.test"),

@@ -211,7 +211,23 @@ struct Asked {
     administrators_group: String,
 }
 
-const FORM: &str = r#"{ "issuer": "<URL>", "client_id": "<id>", "client_secret": "<secret>", "administrators_group": "<Group>", "groups_claim": "<claim>" (optional), "scopes": "<scope> <scope> ..." (optional) }"#;
+/// The body of `PUT /v1/oidc`, read: an object with exactly these members.
+/// It holds the client secret, so it has no `Debug`, and no message about it
+/// repeats anything of it.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectionBody {
+    issuer: String,
+    client_id: String,
+    client_secret: String,
+    administrators_group: String,
+    groups_claim: Option<String>,
+    scopes: Option<String>,
+}
+
+/// What the body `PUT /v1/oidc` takes looks like, for the answer to one that
+/// does not.
+pub const FORM: &str = r#"{ "issuer": "<URL>", "client_id": "<id>", "client_secret": "<secret>", "administrators_group": "<Group>", "groups_claim": "<claim>" (optional), "scopes": "<scope> <scope> ..." (optional) }"#;
 
 fn malformed(problem: &str) -> Answer {
     Answer::error(
@@ -221,32 +237,15 @@ fn malformed(problem: &str) -> Answer {
     )
 }
 
-/// The body of `PUT /v1/oidc`, read; the refusal when it is not one. No
+/// The body of `PUT /v1/oidc`, checked; the refusal when it is not valid. No
 /// message repeats anything of the body: it holds the client secret.
-fn read_body(body: &[u8]) -> Result<Asked, Answer> {
-    let value: Value = serde_json::from_slice(body).map_err(|_| malformed("it is not JSON"))?;
-    let Value::Object(object) = value else {
-        return Err(malformed("it is not a JSON object"));
-    };
-    let required = |key: &'static str| -> Result<&str, Answer> {
-        object
-            .get(key)
-            .and_then(Value::as_str)
-            .ok_or_else(|| malformed(&format!("{key} is missing, or is not a string")))
-    };
-    let optional = |key: &'static str| -> Result<Option<&str>, Answer> {
-        match object.get(key) {
-            None | Some(Value::Null) => Ok(None),
-            Some(Value::String(text)) => Ok(Some(text.as_str())),
-            Some(_) => Err(malformed(&format!("{key} is not a string"))),
-        }
-    };
-    let issuer = required("issuer")?;
-    let client_id = required("client_id")?;
-    let client_secret = required("client_secret")?;
-    let administrators_group = required("administrators_group")?;
-    let groups_claim = optional("groups_claim")?;
-    let scopes = optional("scopes")?;
+fn check_body(body: &ConnectionBody) -> Result<Asked, Answer> {
+    let issuer = body.issuer.as_str();
+    let client_id = body.client_id.as_str();
+    let client_secret = body.client_secret.as_str();
+    let administrators_group = body.administrators_group.as_str();
+    let groups_claim = body.groups_claim.as_deref();
+    let scopes = body.scopes.as_deref();
     if !crate::resources::fits_text(client_id, MAX_CLIENT_ID) {
         return Err(malformed(
             "client_id must be 1 to 256 bytes without control characters",
@@ -298,14 +297,11 @@ fn invalid_issuer(why: impl std::fmt::Display) -> Answer {
     )
 }
 
-/// The setup credential named was not the live one: `401`.
-pub fn setup_refused() -> Answer {
-    Answer::error(
-        StatusCode::UNAUTHORIZED,
-        "not-signed-in",
-        "the setup credential is used up, replaced or expired: run `vibe setup` again",
-    )
-}
+/// The setup credential named was not the live one when the connection was
+/// stored (used up, replaced or expired in between): the caller answers `401`.
+#[derive(Debug, thiserror::Error)]
+#[error("the setup credential is not the live one")]
+pub struct SetupUsedUp;
 
 impl Oidc {
     /// Takes the connection the platform database holds into use, at
@@ -336,10 +332,10 @@ impl Oidc {
     /// `PUT /v1/oidc`, once who asks has been let through and the program
     /// can take a connection: the body (`400`), the provider (`422`), then
     /// the connection stored and put in use. A refusal changes nothing.
-    pub async fn connect(&self, body: &[u8], by: By<'_>) -> Answer {
-        let asked = match read_body(body) {
+    pub async fn connect(&self, body: ConnectionBody, by: By<'_>) -> Result<Answer, SetupUsedUp> {
+        let asked = match check_body(&body) {
             Ok(asked) => asked,
-            Err(refused) => return refused,
+            Err(refused) => return Ok(refused),
         };
         let connected = match Connected::new(asked.settings, &asked.administrators_group) {
             Ok(connected) => connected,
@@ -348,17 +344,17 @@ impl Oidc {
                     "oidc-connect-failed",
                     json!({ "error": message.to_string() }),
                 );
-                return Answer::error(
+                return Ok(Answer::error(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "unavailable",
                     "the platform could not prepare its calls to the identity provider: try again shortly",
-                );
+                ));
             }
         };
         // The provider is asked first; the configuration fetched is kept
         // by the provider that goes into use.
         if let Err(problem) = connected.provider.configuration(None).await {
-            return Answer::error(
+            return Ok(Answer::error(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "identity-provider-unusable",
                 &format!(
@@ -366,7 +362,7 @@ impl Oidc {
                     connected.settings.issuer,
                     problem.reason()
                 ),
-            );
+            ));
         }
         let Some(sealed) = self.client_secrets.seal_bytes(
             connected
@@ -378,16 +374,16 @@ impl Oidc {
             &binding(),
         ) else {
             log::record("randomness-failed", json!({ "for": "the OIDC connection" }));
-            return Answer::error(
+            return Ok(Answer::error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "unavailable",
                 "the platform could not seal the client secret: try again shortly",
-            );
+            ));
         };
         let stored = match store(&self.database, &connected, &sealed, by).await {
             Ok(Some(stored)) => stored,
-            Ok(None) => return setup_refused(),
-            Err(error) => return Answer::unavailable(&error),
+            Ok(None) => return Err(SetupUsedUp),
+            Err(error) => return Ok(Answer::unavailable(&error)),
         };
         log::record(
             "oidc-connected",
@@ -400,7 +396,7 @@ impl Oidc {
         );
         let view = stored.view();
         self.live.set(stored.generation, Arc::new(connected));
-        Answer::json(StatusCode::OK, &view)
+        Ok(Answer::json(StatusCode::OK, &view))
     }
 }
 

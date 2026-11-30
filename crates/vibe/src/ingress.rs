@@ -3,12 +3,14 @@
 //! In order (blackbox/CONTRACT.md, "Responses the program itself gives"):
 //! a request id; the `Host`; a malformed stand-in sign-in ([`SignIn`]);
 //! then who the User is. On the platform's API (`api.<domain>`, [`Api`]),
-//! `GET /v1/installation` and `POST /v1/tool-sign-ins` are anyone's; else
-//! an `Authorization` header, when there is one, decides alone: a tool
+//! the paths axum routes (crate::hosts, `GET /v1/me` and the others in
+//! `api::routes`) do not come here; for the others an `Authorization`
+//! header, when there is one, decides alone ([`Api::identify`]): a tool
 //! credential ([`ToolCredentials`]) that is alive signs its User in (its
 //! Groups read again first when it came from a sign-in and is due), a
-//! setup credential can only connect OIDC, and anything else is the `401`
-//! of anyone not signed in, whatever stand-in headers come with it. With
+//! setup credential can only connect OIDC (a route of axum's), and anything
+//! else is the `401` of anyone not signed in, whatever stand-in headers
+//! come with it. With
 //! OIDC connected ([`Oidc`]) the sign-in address
 //! (`auth.<domain>`) and every Application's `/_vm/session` are its, and
 //! on an Application's address (`<application>.<domain>`) only that
@@ -51,32 +53,32 @@ use std::time::Duration;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::Body;
-use hyper::header::{
-    CONTENT_LENGTH, CONTENT_TYPE, HOST, HeaderName, HeaderValue, SET_COOKIE, TRANSFER_ENCODING,
-};
+use hyper::header::{CONTENT_LENGTH, HOST, HeaderName, HeaderValue, SET_COOKIE, TRANSFER_ENCODING};
 use hyper::{HeaderMap, Method, Request, Response, StatusCode};
 use openworkers_core::{HttpMethod, HttpRequest, RequestBody};
 use serde_json::json;
 use tokio::sync::{mpsc, watch};
 use tokio_postgres::error::SqlState;
 
-use crate::answer::Answer;
-use crate::api::{Api, Caller, SignedInWith};
+use crate::api::{Api, ApiError, Caller, answered};
 use crate::app_logs::{Collected, Logs};
 use crate::cookies;
 use crate::gateway::Transactions;
 use crate::log;
-use crate::oidc::sessions::{Current, Outcome as Renewed};
+use crate::oidc::sessions::Current;
 use crate::oidc::{Oidc, SESSION_PATH, asks_for_a_page, pages, signs_in_to};
 use crate::origin::{API_NAME, AUTH_NAME, DASHBOARD_NAME, Public, from_another_origin};
 use crate::registry::{Found, Registry, check_name};
 use crate::resources::{READ_BACK_WAIT, Resources};
 use crate::runner::{AnswerBody, InFlight, Outcome, RequestRunner};
 use crate::sent::{Sent, SentControl, SentStream};
-use crate::sign_in::{RESERVED_HEADER_PREFIX, SignIn, SignedIn, remove_reserved_headers};
+use crate::sign_in::{
+    RESERVED_HEADER_PREFIX, SignIn, SignedIn, malformed_refusal, not_signed_in_refusal,
+    remove_reserved_headers,
+};
 use crate::task::OwnedTask;
-use crate::tool_credentials::{self, Digest, Presented, ToolCredentials};
-use crate::user::User;
+use crate::theme::own;
+use crate::tool_credentials::{self, ToolCredentials};
 
 /// The header that names a request, in every answer and every record.
 pub const REQUEST_ID_HEADER: &str = "x-vm-request-id";
@@ -154,13 +156,13 @@ pub struct Ingress {
 }
 
 /// What the request record knows.
-struct Known<'a> {
-    request: &'a str,
-    application: Option<&'a str>,
-    version: Option<u64>,
-    user: Option<&'a str>,
-    method: &'a str,
-    path: &'a str,
+pub(crate) struct Known<'a> {
+    pub(crate) request: &'a str,
+    pub(crate) application: Option<&'a str>,
+    pub(crate) version: Option<u64>,
+    pub(crate) user: Option<&'a str>,
+    pub(crate) method: &'a str,
+    pub(crate) path: &'a str,
 }
 
 impl Ingress {
@@ -293,61 +295,39 @@ impl Ingress {
         };
         let stated = self.sign_in.user_of(&parts);
         if let SignedIn::Malformed(_) = stated {
-            return finish(
-                &known,
-                own(
-                    StatusCode::BAD_REQUEST,
-                    "Bad request: the sign-in is malformed.\n",
-                ),
-            );
+            return finish(&known, malformed_refusal());
         }
         let name = name_under(&host, &self.domain);
         if name == Some(API_NAME) {
-            let anyone = matches!(parts.uri.path(), "/v1/installation" | "/v1/tool-sign-ins");
             // On the API an `Authorization` header decides alone; the
             // stand-in's headers beside it count for nothing.
-            let signed = if anyone {
-                Signed::Anyone
-            } else {
-                match tool_credentials::presented(&parts.headers) {
-                    Presented::Absent => match stated {
-                        SignedIn::User(user) => Signed::User(user, SignedInWith::Otherwise),
-                        SignedIn::NotSignedIn | SignedIn::Malformed(_) => {
-                            return finish(&known, not_signed_in());
-                        }
-                    },
-                    Presented::Present(None) => return finish(&known, not_signed_in()),
-                    Presented::Setup(digest) => Signed::Setup(digest),
-                    Presented::Present(Some(digest)) => {
-                        match self.credentials.user_of(digest).await {
-                            Ok(Some(found)) if !found.due => {
-                                Signed::User(found.user, SignedInWith::ToolCredential(digest))
-                            }
-                            Ok(Some(_)) => match self.renewed(digest).await {
-                                Ok(user) => {
-                                    Signed::User(user, SignedInWith::ToolCredential(digest))
-                                }
-                                Err(answer) => return finish(&known, *answer),
-                            },
-                            Ok(None) => return finish(&known, not_signed_in()),
-                            Err(error) => {
-                                let answer = Answer::unavailable(&error);
-                                return finish(&known, api_response(answer));
-                            }
-                        }
-                    }
+            let signed = match self.api.identify(&parts.headers, stated).await {
+                Ok(signed) => signed,
+                Err(refused) => {
+                    let response = match refused.answer() {
+                        Some(answer) => answered(answer),
+                        None => not_signed_in_refusal(),
+                    };
+                    return finish(&known, response);
                 }
             };
-            let (caller, user) = match &signed {
-                Signed::User(user, with) => (Caller::User(user, *with), Some(user.id.as_str())),
-                Signed::Setup(digest) => (Caller::Setup(*digest), None),
-                Signed::Anyone => (Caller::Anyone, None),
+            // A setup credential is good for one thing only, which is not
+            // here (`PUT /v1/oidc` is routed in crate::hosts): nothing is
+            // read of a request made with it.
+            let user = match &signed {
+                Caller::User(user, _) => user,
+                Caller::Setup(_) => {
+                    return finish(&known, answered(ApiError::SetupRefused.answer()));
+                }
             };
-            let known = Known { user, ..known };
+            let known = Known {
+                user: Some(user.id.as_str()),
+                ..known
+            };
             let answer = self
                 .api
                 .handle(
-                    caller,
+                    user,
                     &id,
                     &parts.method,
                     parts.uri.path(),
@@ -355,7 +335,7 @@ impl Ingress {
                     body,
                 )
                 .await;
-            return finish(&known, api_response(answer));
+            return finish(&known, answered(answer));
         }
         let user = match self.oidc.as_ref().filter(|o| o.connected().is_some()) {
             Some(oidc) => {
@@ -378,7 +358,7 @@ impl Ingress {
                     Current::None => {
                         let answer = oidc
                             .not_signed_in(&parts, name, port)
-                            .unwrap_or_else(not_signed_in);
+                            .unwrap_or_else(not_signed_in_refusal);
                         return finish(&known, answer);
                     }
                     Current::Unavailable => return finish(&known, unavailable()),
@@ -388,7 +368,7 @@ impl Ingress {
             None => match stated {
                 SignedIn::User(user) => user,
                 SignedIn::NotSignedIn | SignedIn::Malformed(_) => {
-                    return finish(&known, not_signed_in());
+                    return finish(&known, not_signed_in_refusal());
                 }
             },
         };
@@ -770,34 +750,6 @@ impl Ingress {
     }
 }
 
-/// Who a request to the API is from, once Ingress has looked.
-enum Signed {
-    User(User, SignedInWith),
-    Setup(Digest),
-    Anyone,
-}
-
-impl Ingress {
-    /// The User of a tool credential from a sign-in found due, its Groups
-    /// read again (crate::oidc::sessions); else the answer: `401` when it
-    /// ended, `503` when the provider (or the connection) cannot be asked.
-    async fn renewed(&self, digest: Digest) -> Result<User, Box<Response<Full<Bytes>>>> {
-        let outcome = match &self.oidc {
-            Some(oidc) => oidc.renew_tool(*digest.bytes()).await,
-            None => Renewed::Unavailable,
-        };
-        match outcome {
-            Renewed::User(user) => Ok(user),
-            Renewed::None => Err(Box::new(not_signed_in())),
-            Renewed::Unavailable => Err(Box::new(api_response(Answer::error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "unavailable",
-                "the company's sign-in cannot be asked for your Groups just now: try again shortly",
-            )))),
-        }
-    }
-}
-
 /// The one label a lower-case `host` has under `domain` (`api` for
 /// `api.<domain>`); `None` for the domain itself, for a deeper name and for
 /// another domain.
@@ -878,12 +830,6 @@ fn disabled(application: &str) -> Response<Full<Bytes>> {
     response
 }
 
-/// The `401` of anyone not signed in, whatever was asked for and however
-/// the sign-in failed.
-fn not_signed_in() -> Response<Full<Bytes>> {
-    own(StatusCode::UNAUTHORIZED, "Not signed in.\n")
-}
-
 /// `503`: whether the request is signed in cannot be known now.
 fn unavailable() -> Response<Full<Bytes>> {
     let mut response = own(
@@ -891,33 +837,6 @@ fn unavailable() -> Response<Full<Bytes>> {
         "Unavailable: the sign-in cannot be checked just now. Try again shortly.\n",
     );
     crate::theme::retry_after(response.headers_mut());
-    response
-}
-
-/// An answer of the API as an HTTP response.
-fn api_response(answer: Answer) -> Response<Full<Bytes>> {
-    let mut response = Response::new(Full::new(answer.body));
-    *response.status_mut() = answer.status;
-    if answer.status != StatusCode::NO_CONTENT {
-        response
-            .headers_mut()
-            .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    }
-    if answer.status == StatusCode::SERVICE_UNAVAILABLE {
-        crate::theme::retry_after(response.headers_mut());
-    }
-    response
-}
-
-/// One of the program's own answers.
-fn own(status: StatusCode, text: &'static str) -> Response<Full<Bytes>> {
-    let mut response = Response::new(Full::new(Bytes::from_static(text.as_bytes())));
-    *response.status_mut() = status;
-    response.headers_mut().insert(
-        CONTENT_TYPE,
-        HeaderValue::from_static("text/plain; charset=utf-8"),
-    );
-    crate::theme::own_headers(response.headers_mut());
     response
 }
 
@@ -967,6 +886,12 @@ fn copy_headers(headers: &mut HeaderMap, in_flight: &InFlight, code: Vec<(String
 
 /// Writes the request record, then names the request on its answer.
 fn finish<B: Into<Sent>>(known: &Known<'_>, response: Response<B>) -> Response<Sent> {
+    finish_as_it_is(known, response).map(Into::into)
+}
+
+/// [`finish`] for an answer whose body is already what it is sent as
+/// (crate::hosts's, for the routes axum answers).
+pub(crate) fn finish_as_it_is<B>(known: &Known<'_>, response: Response<B>) -> Response<B> {
     log::record(
         "request",
         json!({
@@ -979,7 +904,7 @@ fn finish<B: Into<Sent>>(known: &Known<'_>, response: Response<B>) -> Response<S
             "status": response.status().as_u16(),
         }),
     );
-    let mut response = response.map(Into::into);
+    let mut response = response;
     if let Ok(id) = HeaderValue::from_str(known.request) {
         response
             .headers_mut()

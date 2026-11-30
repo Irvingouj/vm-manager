@@ -17,9 +17,11 @@
 //! code: Ingress removes every header under [`RESERVED_HEADER_PREFIX`],
 //! whichever sign-in is in use ([`remove_reserved_headers`]).
 
-use hyper::HeaderMap;
+use bytes::Bytes;
+use http_body_util::Full;
 use hyper::header::HeaderValue;
 use hyper::http::request::Parts;
+use hyper::{HeaderMap, Response, StatusCode};
 
 use crate::user::User;
 
@@ -32,6 +34,21 @@ pub const STAND_IN_USER_HEADER: &str = "x-vm-stand-in-user";
 
 /// The stand-in sign-in's header for the User's Groups, comma-separated.
 pub const STAND_IN_GROUPS_HEADER: &str = "x-vm-stand-in-groups";
+
+/// The `400` a request is answered, in plain text, when its sign-in is
+/// malformed. Built here, once.
+pub fn malformed_refusal() -> Response<Full<Bytes>> {
+    crate::theme::own(
+        StatusCode::BAD_REQUEST,
+        "Bad request: the sign-in is malformed.\n",
+    )
+}
+
+/// The `401` a request is answered, in plain text, when nobody is signed in,
+/// however the sign-in failed. Built here, once.
+pub fn not_signed_in_refusal() -> Response<Full<Bytes>> {
+    crate::theme::own(StatusCode::UNAUTHORIZED, "Not signed in.\n")
+}
 
 /// The longest stand-in header value accepted, in bytes.
 pub const MAX_STAND_IN_VALUE_BYTES: usize = 256;
