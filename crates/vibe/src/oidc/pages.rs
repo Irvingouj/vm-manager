@@ -34,7 +34,13 @@ use crate::theme::{self, Icon, Layout, Mark, NoticeAttrs, Place, Role};
 /// computer (browsers hold the redirects of a form's submission to
 /// `form-action` too).
 fn policy_with_port(port: u16) -> String {
-    format!("{} http://127.0.0.1:{port}", theme::OWN_POLICY)
+    let tool = crate::origin::Address {
+        scheme: crate::origin::Scheme::Http,
+        host: crate::origin::Host::Loopback,
+        port: Some(port),
+        path: "",
+    };
+    format!("{} {}", theme::OWN_POLICY, tool.text())
 }
 
 fn own(status: StatusCode, content_type: &'static str, body: Bytes) -> Response<Full<Bytes>> {

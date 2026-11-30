@@ -72,7 +72,7 @@ use crate::gateway::Transactions;
 use crate::log;
 use crate::oidc::sessions::Current;
 use crate::oidc::{Oidc, asks_for_a_page, pages, signs_in_to};
-use crate::origin::{AUTH_NAME, Public, from_another_origin};
+use crate::origin::{AUTH_NAME, Address, Host, Public, Scheme, from_another_origin};
 use crate::registry::{ApplicationName, ForRequest, Found, Registry};
 use crate::resources::{Resources, read_back_deadline};
 use crate::runner::{AnswerBody, InFlight, Outcome, RequestRunner};
@@ -579,10 +579,16 @@ impl Ingress {
         let path_and_query = parts.uri.path_and_query().map_or("/", |p| p.as_str());
         let request = HttpRequest {
             method: http_method,
-            url: format!(
-                "http://{}.{}{}",
-                serving.application, self.domain, path_and_query
-            ),
+            url: Address {
+                scheme: Scheme::Http,
+                host: Host::Under {
+                    label: serving.application.as_str(),
+                    domain: &self.domain,
+                },
+                port: None,
+                path: path_and_query,
+            }
+            .text(),
             headers: for_application(&parts.headers),
             body,
         };

@@ -83,9 +83,11 @@ use crate::calendar::Timestamp;
 use crate::open::{ObjectOnly, Open, lenient};
 use crate::oplog::{LoggedEntry, OperationLog};
 use crate::platform_db::{Cause, DbError, OpenError, PlatformDatabase, seconds_text};
+use crate::registry::ApplicationName;
 use crate::runner;
 use crate::sign_in::RESERVED_HEADER_PREFIX;
 use crate::structure::TableName;
+use crate::user::UserId;
 use postgres::Local;
 use run::{Base, Brought, Held, Live, Served, Size};
 
@@ -926,7 +928,9 @@ fn one_request() -> Size {
 /// The request of `vibe request`, as the command line gives it.
 struct Wanted<'a> {
     path: &'a str,
-    user: &'a str,
+    /// A test User of the project's file, found there before anything
+    /// started.
+    user: UserId,
     method: Method,
     headers: &'a [(HeaderName, HeaderValue)],
     body: Bytes,
@@ -938,9 +942,11 @@ pub(super) async fn request(args: &RequestArgs) -> Result<Done, Ending> {
     let project = project_path(args.project.as_deref(), WHO.command)?;
     check_local_state(&project, WHO.command)?;
     let file = run::test_users_of(&project, WHO.command)?;
-    if file.user(&args.user).is_none() {
+    let Some(found) = file.user(&args.user) else {
         return Err(run::no_such_test_user(&file, &args.user));
-    }
+    };
+    // Copied once a command, out of the file it was found in.
+    let user = found.id.clone();
     let body = match (&args.data, &args.data_file) {
         (Some(text), _) => Bytes::copy_from_slice(text.as_bytes()),
         (None, Some(path)) => read_data_file(path)?,
@@ -953,7 +959,7 @@ pub(super) async fn request(args: &RequestArgs) -> Result<Done, Ending> {
     };
     let wanted = Wanted {
         path: &args.path,
-        user: &args.user,
+        user,
         method,
         headers: &args.header,
         body,
@@ -1117,8 +1123,8 @@ async fn request_alone(
     let done = async {
         let brought =
             run::bring_up(base, &pg, &live, file, &packages, progress, Start::Resume).await?;
-        let Some(user) = file.user(wanted.user) else {
-            return Err(run::no_such_test_user(file, wanted.user));
+        let Some(user) = file.user(wanted.user.as_str()) else {
+            return Err(run::no_such_test_user(file, wanted.user.as_str()));
         };
         let asked = run::Asked {
             path: wanted.path,
@@ -1161,7 +1167,7 @@ fn request_output(
     let mut warnings = brought.said.warnings.clone();
     warnings.extend(served.warnings.iter().cloned());
     let output = RequestOutput {
-        application: brought.application.as_str(),
+        application: &brought.application,
         as_user: asked.user.id.as_str(),
         body: shown.text.as_deref(),
         body_base64: shown.base64.as_deref(),
@@ -1189,7 +1195,7 @@ fn request_output(
 /// What `vibe request --json` prints.
 #[derive(Serialize)]
 struct RequestOutput<'a> {
-    application: &'a str,
+    application: &'a ApplicationName,
     #[serde(rename = "as")]
     as_user: &'a str,
     /// The body as text; null when it is not text.
@@ -1487,7 +1493,7 @@ async fn reset_alone(
 /// What `vibe local reset` prints.
 fn reset_output(brought: &Brought) -> Result<Done, Ending> {
     let output = ResetOutput {
-        application: brought.application.as_str(),
+        application: &brought.application,
         migrations_applied: &brought.migrations_applied,
         notes: &brought.said.notes,
         reset: true,
@@ -1518,7 +1524,7 @@ fn reset_output(brought: &Brought) -> Result<Done, Ending> {
 /// What `vibe local reset --json` prints.
 #[derive(Serialize)]
 struct ResetOutput<'a> {
-    application: &'a str,
+    application: &'a ApplicationName,
     migrations_applied: &'a [String],
     notes: &'a [Notice],
     reset: bool,
@@ -1682,7 +1688,7 @@ fn in_words(output: &RequestOutput<'_>, shown: &Shown) -> String {
         Theirs::from(output.as_user),
         Theirs::from(output.method),
         Theirs::from(output.path),
-        Theirs::from(output.application),
+        Theirs::from(output.application.as_str()),
         output.version,
         Theirs::from(output.request_id)
     );

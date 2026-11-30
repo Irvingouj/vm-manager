@@ -494,9 +494,22 @@ fn resolve(from: &Uri, location: &str) -> Option<Uri> {
         return location.parse().ok();
     }
     let path = location.starts_with('/').then_some(location)?;
-    let authority = from.authority()?.as_str();
-    format!("{}://{authority}{path}", from.scheme_str()?)
-        .parse()
+    let scheme = from.scheme()?;
+    let authority = from.authority()?;
+    // `Uri`'s parser refuses an address longer than `u16::MAX - 1` bytes
+    // (`http::uri::MAX_LEN`); its builder does not count: the same bound
+    // here, so that a relative `Location` is taken exactly as its absolute
+    // text was before the builder wrote it.
+    let length = scheme.as_str().len() + "://".len() + authority.as_str().len() + path.len();
+    if length > usize::from(u16::MAX - 1) {
+        return None;
+    }
+    // The parts are the `Bytes` of `from`: a count raised, no copy.
+    Uri::builder()
+        .scheme(scheme.clone())
+        .authority(authority.clone())
+        .path_and_query(path)
+        .build()
         .ok()
 }
 
@@ -808,6 +821,45 @@ mod tests {
     use hyper::StatusCode;
 
     use super::*;
+
+    /// A relative `Location` is taken as the text `<scheme>://<authority>
+    /// <path>` parsed whole was, which the builder now writes: the same
+    /// address, the same refusals, the same bound on the length.
+    #[test]
+    fn a_relative_location_resolves_as_its_absolute_text_parsed() {
+        let from: Uri = "https://mirror.example:8443/a/b?c=d".parse().unwrap();
+        let long = format!("/{}", "x".repeat(70_000));
+        let at_bound = format!(
+            "/{}",
+            "x".repeat(65_534 - "https://mirror.example:8443/".len())
+        );
+        for location in [
+            "/next",
+            "/next?x=1",
+            "//evil.example/x",
+            "/a/../b",
+            "/a#frag",
+            "/a b",
+            "/\u{e9}",
+            "next",
+            "",
+            long.as_str(),
+            at_bound.as_str(),
+        ] {
+            let by_text: Option<Uri> = location
+                .starts_with('/')
+                .then(|| format!("https://mirror.example:8443{location}"))
+                .and_then(|text| text.parse().ok());
+            let resolved = resolve(&from, location);
+            assert_eq!(
+                resolved.as_ref().map(ToString::to_string),
+                by_text.as_ref().map(ToString::to_string),
+                "{location:.40}"
+            );
+        }
+        assert!(resolve(&from, &at_bound).is_some());
+        assert!(resolve(&from, &long).is_none());
+    }
 
     fn uri() -> String {
         "https://m.example/a".to_owned()

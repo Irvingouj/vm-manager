@@ -18,6 +18,7 @@ use crate::oidc::connection::{
 use crate::oidc::tool::TakeBody;
 use crate::platform_db::DbError;
 use crate::setup;
+use crate::sign_in::SignInWay;
 use crate::tool_credentials::{MadeView, MakeError};
 
 /// `GET /v1/me`.
@@ -32,7 +33,7 @@ struct MeView<'a> {
 #[derive(Serialize)]
 pub(crate) struct InstallationView<'a> {
     pub(crate) domain: &'a str,
-    pub(crate) sign_in: &'static str,
+    pub(crate) sign_in: SignInWay,
     pub(crate) sign_in_address: Option<String>,
 }
 
@@ -189,14 +190,14 @@ impl Api {
         let connected = self.signing.oidc.as_ref().and_then(|o| o.connected());
         let (sign_in, address) = match connected {
             Some(_) => (
-                "oidc",
+                SignInWay::Oidc,
                 Some(self.signing.public.origin(
                     &format!("{}.{}", crate::origin::AUTH_NAME, self.domain),
                     None,
                 )),
             ),
-            None if self.signing.stand_in => ("stand-in", None),
-            None => ("none", None),
+            None if self.signing.stand_in => (SignInWay::StandIn, None),
+            None => (SignInWay::Nobody, None),
         };
         InstallationView {
             domain: &self.domain,

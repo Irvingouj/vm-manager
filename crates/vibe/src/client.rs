@@ -177,18 +177,42 @@ mod tests {
 
     use super::*;
 
-    /// A server that reads one request and writes `reply` whole.
-    async fn serving(reply: Vec<u8>) -> std::net::SocketAddr {
+    /// A server that reads one request and writes `reply` whole, ended
+    /// with this value.
+    struct Serving {
+        address: std::net::SocketAddr,
+        _task: Aborted,
+    }
+
+    /// The server's handle, aborted when dropped. Not `crate::task`'s
+    /// `OwnedTask`: `client` comes before `task` in the module order
+    /// (docs/architecture/module-map.md).
+    struct Aborted(tokio::task::JoinHandle<()>);
+
+    impl Drop for Aborted {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
+    async fn serving(reply: Vec<u8>) -> Serving {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        tokio::spawn(async move {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test: the handle is held by `Aborted`, which ends the server with the test"
+        )]
+        let task = Aborted(tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut seen = [0_u8; 1024];
             drop(stream.read(&mut seen).await);
             stream.write_all(&reply).await.unwrap();
             drop(stream.shutdown().await);
-        });
-        address
+        }));
+        Serving {
+            address,
+            _task: task,
+        }
     }
 
     fn request() -> hyper::Request<Full<Bytes>> {
@@ -200,8 +224,8 @@ mod tests {
     }
 
     async fn call(reply: &str, max: usize) -> Result<Answered, Whole> {
-        let address = serving(reply.as_bytes().to_vec()).await;
-        let stream = TcpStream::connect(address).await.unwrap();
+        let server = serving(reply.as_bytes().to_vec()).await;
+        let stream = TcpStream::connect(server.address).await.unwrap();
         tokio::time::timeout(
             Duration::from_secs(5),
             exchange_whole(stream, request(), max),
@@ -233,11 +257,11 @@ mod tests {
 
     #[tokio::test]
     async fn the_head_bounds_are_the_callers() {
-        let address = serving(
+        let server = serving(
             b"HTTP/1.1 200 OK\r\na: 1\r\nb: 2\r\nc: 3\r\ncontent-length: 0\r\n\r\n".to_vec(),
         )
         .await;
-        let stream = TcpStream::connect(address).await.unwrap();
+        let stream = TcpStream::connect(server.address).await.unwrap();
         let Handshaken {
             mut sender,
             connection,

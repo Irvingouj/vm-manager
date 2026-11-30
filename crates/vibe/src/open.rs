@@ -72,6 +72,63 @@ impl Open {
         Self(Value::Object(object))
     }
 
+    /// `self`, an object, with `inner` moved in as its member `name` (put
+    /// in place of one of that name); anything else is left as it is. The
+    /// one member of an answer too large to be written again: a query's
+    /// rows, put into the answer `Open::from_typed` made of the rest
+    /// (`executor::Rows::into_wire`).
+    #[must_use]
+    pub fn with_member(mut self, name: &str, inner: Open) -> Self {
+        if let Value::Object(object) = &mut self.0 {
+            object.insert(name.to_owned(), inner.0);
+        }
+        self
+    }
+
+    /// The boolean cell `true`.
+    pub const TRUE: Self = Self(Value::Bool(true));
+
+    /// The boolean cell `false`.
+    pub const FALSE: Self = Self(Value::Bool(false));
+
+    /// A whole number cell.
+    pub fn integer(value: i64) -> Self {
+        Self(Value::from(value))
+    }
+
+    /// A number cell (`serde_json::Number::from_f64` refuses what is not
+    /// finite).
+    pub fn number(value: serde_json::Number) -> Self {
+        Self(Value::Number(value))
+    }
+
+    /// A text cell, moved in.
+    pub fn text(value: String) -> Self {
+        Self(Value::String(value))
+    }
+
+    /// An array of `items`, each moved in: a row of cells, or the rows of an
+    /// answer. Nothing is written again (`Open` is its value, so the vector
+    /// is reused where it can be).
+    pub fn array(items: Vec<Open>) -> Self {
+        Self(Value::Array(items.into_iter().map(|item| item.0).collect()))
+    }
+
+    /// Cell `at` of a row (an array), read as [`CellRead`].
+    pub fn cell(&self, at: usize) -> CellRead<'_> {
+        CellRead::of(self.0.get(at))
+    }
+
+    /// Each cell of a row (an array) read as [`CellRead`]; none when it is
+    /// no array.
+    pub fn cells(&self) -> impl Iterator<Item = CellRead<'_>> {
+        self.0
+            .as_array()
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .map(|cell| CellRead::of(Some(cell)))
+    }
+
     /// Whether it is JSON `null`.
     pub fn is_null(&self) -> bool {
         self.0.is_null()
@@ -148,8 +205,31 @@ pub fn read_any_str<T: DeserializeOwned>(text: &str) -> Result<T, serde_json::Er
 ///
 /// The text in cell `cell` of row `row`; `None` when there is none or it is
 /// no text.
-pub fn cell_text(rows: &[Value], row: usize, cell: usize) -> Option<String> {
-    rows.get(row)?.get(cell)?.as_str().map(str::to_owned)
+pub fn cell_text(rows: &[Open], row: usize, cell: usize) -> Option<String> {
+    match rows.get(row)?.cell(cell) {
+        CellRead::Text(text) => Some(text.to_owned()),
+        CellRead::Null | CellRead::Other => None,
+    }
+}
+
+/// A cell of a row, as a reader of text cells sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CellRead<'a> {
+    Text(&'a str),
+    /// SQL null.
+    Null,
+    /// No such cell, or a cell of another type.
+    Other,
+}
+
+impl<'a> CellRead<'a> {
+    fn of(cell: Option<&'a Value>) -> Self {
+        match cell {
+            Some(Value::String(text)) => Self::Text(text),
+            Some(Value::Null) => Self::Null,
+            _ => Self::Other,
+        }
+    }
 }
 
 /// What a cell holds, read as a boolean.
@@ -170,10 +250,10 @@ impl Flag {
 
 /// The boolean in cell `cell` of row `row`: [`Flag::Missing`] when there is
 /// none or it is no boolean.
-pub fn cell_flag(rows: &[Value], row: usize, cell: usize) -> Flag {
+pub fn cell_flag(rows: &[Open], row: usize, cell: usize) -> Flag {
     match rows
         .get(row)
-        .and_then(|r| r.get(cell))
+        .and_then(|r| r.0.get(cell))
         .and_then(Value::as_bool)
     {
         Some(true) => Flag::Yes,
@@ -184,12 +264,14 @@ pub fn cell_flag(rows: &[Value], row: usize, cell: usize) -> Flag {
 
 /// The first row's cells as text, a cell that is none empty; empty when
 /// there is no row.
-pub fn first_row_texts(rows: &[Value]) -> Vec<String> {
+pub fn first_row_texts(rows: &[Open]) -> Vec<String> {
     rows.first()
-        .and_then(Value::as_array)
         .map(|row| {
-            row.iter()
-                .map(|cell| cell.as_str().unwrap_or_default().to_owned())
+            row.cells()
+                .map(|cell| match cell {
+                    CellRead::Text(text) => text.to_owned(),
+                    CellRead::Null | CellRead::Other => String::new(),
+                })
                 .collect()
         })
         .unwrap_or_default()

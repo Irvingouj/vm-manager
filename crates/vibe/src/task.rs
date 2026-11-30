@@ -13,7 +13,12 @@ impl OwnedTask {
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
-        Self(Some(tokio::spawn(future)))
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the one place the program starts a task: its handle is held by the owner returned (AGENTS.md, rule 6)"
+        )]
+        let handle = tokio::spawn(future);
+        Self(Some(handle))
     }
 
     /// Whether the task has ended: an owner that keeps many drops the ended

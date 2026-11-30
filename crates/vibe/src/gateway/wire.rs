@@ -670,7 +670,7 @@ enum Extras {
     },
     NoGrant {
         resource: String,
-        user: String,
+        user: crate::user::UserId,
         needed: AccessLevel,
         held: Option<AccessLevel>,
         contact: String,
@@ -703,7 +703,7 @@ pub struct Refusal {
 /// ask. A struct, so that two names are never in the wrong order.
 pub(super) struct Asked<'a> {
     pub(super) resource: &'a str,
-    pub(super) user: &'a str,
+    pub(super) user: &'a crate::user::UserId,
     pub(super) contact: &'a str,
 }
 
@@ -811,7 +811,8 @@ impl Refusal {
             Reason::NoGrant,
             Extras::NoGrant {
                 resource: asked.resource.to_owned(),
-                user: asked.user.to_owned(),
+                // Copied once, into the refusal Application code receives.
+                user: asked.user.clone(),
                 needed,
                 held,
                 contact: asked.contact.to_owned(),

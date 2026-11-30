@@ -296,7 +296,7 @@ pub(super) struct ProjectMigration {
 /// Everything needed to send the Version, made on the machine.
 struct Ready {
     kept: Kept,
-    name: String,
+    name: ApplicationName,
     description: Option<String>,
     existing: Option<Existing>,
     /// The request's body, at most [`MAX_VERSION_BYTES`].
@@ -541,7 +541,8 @@ async fn prepared(
         kept,
         // The names only, once, for what is printed.
         added: added.iter().map(|m| m.name.clone()).collect(),
-        name: manifest.name,
+        // Refused already by `application`, step 4, when it is no name.
+        name: manifest_name(&manifest)?,
         description: manifest.description,
         existing,
         body,
@@ -662,8 +663,10 @@ async fn pull_again(
         return Ok(Again::Left);
     };
     let storage = kind == ResourceKind::Storage;
-    if ResourceName::check(name).is_err()
-        || registry.access_of(name).is_none()
+    let Ok(typed) = ResourceName::new(name) else {
+        return Ok(Again::Left);
+    };
+    if registry.access_of(name).is_none()
         || if storage {
             !check::is_storage_pulled(project, name)
         } else {
@@ -672,7 +675,7 @@ async fn pull_again(
     {
         return Ok(Again::Left);
     }
-    let pull = Pull::prepare(project, name, "vibe deploy", By::Deploy)?;
+    let pull = Pull::prepare(project, &typed, "vibe deploy", By::Deploy)?;
     match pull.fetch(kept).await {
         Ok(pulled) => Ok(Again::Pulled {
             fingerprint: pulled.fingerprint,
@@ -719,19 +722,24 @@ fn definition_fingerprint(project: &Path, name: &str) -> Option<Fingerprint> {
     )
 }
 
+/// The Manifest's name as an Application's: the SDK's tooling checks it,
+/// and a name it gave that the platform does not take ends the deploy.
+fn manifest_name(manifest: &Manifest) -> Result<ApplicationName, Ending> {
+    ApplicationName::new(&manifest.name).map_err(|_| {
+        tool_failed(
+            "the SDK's tooling (manifest)",
+            "gave a name the platform does not take",
+            &WHO,
+        )
+    })
+}
+
 /// Step 4: the Application of the Manifest's name, when there is one, of
 /// which the User must be a Contributor; and its latest Version's
 /// migrations, which are the ones applied (also after going back, when
 /// another Version serves).
 async fn application(kept: &Kept, manifest: &Manifest) -> Result<Option<Existing>, Ending> {
-    let name = &manifest.name;
-    if ApplicationName::check(name).is_err() {
-        return Err(tool_failed(
-            "the SDK's tooling (manifest)",
-            "gave a name the platform does not take",
-            &WHO,
-        ));
-    }
+    let name = &manifest_name(manifest)?;
     let application: ApplicationView<'static> = match call(
         kept,
         Method::GET,
@@ -1580,7 +1588,7 @@ fn deployed(
 #[derive(Serialize)]
 struct DeployOutput<'a> {
     address: &'a str,
-    application: &'a str,
+    application: &'a ApplicationName,
     created: bool,
     /// Null when the Application is not disabled.
     disabled: &'a Option<DisabledView<'a>>,

@@ -88,93 +88,79 @@ const OLD_VALIDATORS: [&str; 3] = ["check_name", "is_resource_name", "is_group"]
 /// Word functions that remain: an enum or a bool turned into a word by hand.
 ///
 /// - `authz` 2: `AccessLevel::word` and `Actor::word`, held by `HAND_SETS`;
-/// - `dashboard/admin_pages.rs` 2: `level_label` and `outcome_label` return
-///   the capitalized label of a case for a person on a page ("Read",
-///   "Allowed"), a second spelling beside the wire word that is the enum's own
-///   (`kind_words` returns a label of an `Option<ResourceKind>` and is not a
-///   set);
 /// - `structure/standin.rs` 1: `action_words`, the SQL text of a referential
-///   `Action` for a Drizzle definition (a second word of the same variant,
-///   TypeScript's).
+///   `Action` for a Drizzle definition (`SET NULL`, ...): a second word of
+///   the same variant in another language, where `words!` gives one word a
+///   variant (`Action`'s own are the catalog's codes).
 ///
 /// (`tool/sharing.rs`'s `Change::path` was the fifth: it is now the
-/// `ApiPath` of the change, built from the API's one table.)
+/// `ApiPath` of the change, built from the API's one table.
+/// `dashboard/admin_pages.rs`'s `level_label` and `outcome_label` were two
+/// more, a capitalized second spelling of the wire word: since 2026-11-30 a
+/// page shows `theme::label(word)`, the word with its first letter capital,
+/// the same bytes.)
 const WORD_FUNCTIONS: &[(&str, usize)] = &[
     ("crates/authz/src/lib.rs", 2),
-    ("crates/vibe/src/dashboard/admin_pages.rs", 2),
     ("crates/vibe/src/structure/standin.rs", 1),
 ];
 
 /// Matches on a text with literal arms that remain, each a reader of a
-/// grammar or of other people's words that is not a set of ours (13 files, 20):
+/// grammar or of other people's words that is not a set of ours (4 files, 6),
+/// each re-read on 2026-11-30 with what keeps it:
 ///
-/// - `calendar.rs` 2: RFC 3339's `Z`/`z` and `+`/`-`;
-/// - `config.rs` 1: a URL scheme (`http`/`https`, `url`'s word for it),
-///   parsed once into `Settings`, with an error naming the variable (`VIBE_LOG`'s
-///   level is `LogLevel`, a `words!` set, since the closing pass);
-/// - `gateway/fetch.rs` 2: HTTP method and scheme texts of an Application's
-///   outbound call, an open protocol set;
+/// - `calendar.rs` 2: RFC 3339's `Z`/`z` and `+`/`-`, inside the one parser
+///   of a timestamp's text. ADR 0039 keeps the calendar by hand: `time` 0.3
+///   (read from source) holds years -9999..9999 and its `Rfc3339` writer
+///   errors outside 0..9999, where `timestamptz` reaches year 294276;
 /// - `log.rs` 1: the two events written whatever `VIBE_LOG` says
-///   (`listening`, `log-level-unreadable`), by the types' own `EVENT`
-///   constants' text;
-/// - `outbound/request.rs` 3: HTTP methods and header names of other people's
-///   protocol;
-/// - `own_db/history.rs` 1, `own_db/provision.rs` 1: Postgres's own names
-///   (`json`/`jsonb`, a setting's unit);
-/// - `storage/mod.rs` 1: a file extension to its content type (an open registry);
-/// - `structure/catalogs.rs` 2: Postgres catalog texts (`t`/`true`) read from
-///   `pg_catalog`;
-/// - `tool/browser.rs` 1: a URL scheme;
-/// - `tool/data_loss.rs` 2: Postgres type names;
-/// - `tool/local/rows.rs` 1: the local database's own type names;
-/// - `tool/mod.rs` 1: the `--identity` values of the tool before clap reads
-///   them (`none`, `stand-in`, `oidc`), kept in one reader beside its help.
+///   (`listening`, `log-level-unreadable`). The layer is handed the event's
+///   name as text by `tracing` and decides there; `Listening` is a type of
+///   `main.rs`, above every module, so `log` cannot name its `EVENT`, and
+///   `structure_log.rs` requires each `EVENT` to be a literal written once;
+/// - `storage/mod.rs` 1: a file extension to its content type. The table is
+///   the contract's (blackbox/CONTRACT.md, "Content type without one given":
+///   these 19 extensions, `application/octet-stream` for any other, `text/*`
+///   with `charset=utf-8` where it says so); `mime_guess` (not a dependency)
+///   maps hundreds more and writes no charset, so it would answer other
+///   bytes (rule 13);
+/// - `tool/data_loss.rs` 2: Postgres type names in the SQL parser's tree
+///   (`pg_query`'s `TypeName.names`, `String` nodes: the crate has no enum
+///   for a type), matched with the type's modifiers (`varchar` with and
+///   without a length); a `words!` set of them would make `text` a word of a
+///   set, which 38 other lines of the program write as a literal (`grep -rn
+///   '"text"' crates/vibe/src`, 2026-11-30).
+///
+/// Gone since 2026-11-30: `config.rs` and `tool/browser.rs` (a URL scheme is
+/// `scheme::Scheme::of`), `gateway/fetch.rs` and `outbound/request.rs`
+/// (`http::Method` and `http::header`'s names), `own_db/history.rs` (the
+/// `JsonType` set), `own_db/provision.rs` (`SqlState`'s constants),
+/// `structure/catalogs.rs` (a catalog's boolean read by `executor::PgBool`),
+/// `tool/local/rows.rs` (`pg_query::NodeEnum`) and `tool/mod.rs`
+/// (`sign_in::SignInWay`, the set the API writes).
 const HAND_READERS: &[(&str, usize)] = &[
     ("crates/vibe/src/calendar.rs", 2),
-    ("crates/vibe/src/config.rs", 1),
-    ("crates/vibe/src/gateway/fetch.rs", 2),
     ("crates/vibe/src/log.rs", 1),
-    ("crates/vibe/src/outbound/request.rs", 3),
-    ("crates/vibe/src/own_db/history.rs", 1),
-    ("crates/vibe/src/own_db/provision.rs", 1),
     ("crates/vibe/src/storage/mod.rs", 1),
-    ("crates/vibe/src/structure/catalogs.rs", 2),
-    ("crates/vibe/src/tool/browser.rs", 1),
     ("crates/vibe/src/tool/data_loss.rs", 2),
-    ("crates/vibe/src/tool/local/rows.rs", 1),
-    ("crates/vibe/src/tool/mod.rs", 1),
 ];
 
-/// Words of a set compared by hand that remain (6 files, 11). The detector
+/// Words of a set compared by hand that remain: none since 2026-11-30. The detector
 /// does not count a list of a name and what a local binding or a field holds
 /// (query pairs, form fields, connection parameters: `[("limit", args.limit)]`,
 /// `("x", value.clone())`); a table of a word and anything else (a literal, a
 /// variant, a call, `Some(..)`, a struct, `.into()` or `.to_owned()` of
-/// those) is a hand map and is counted. Each row is a word of a set that is a
-/// protocol word here, not the set's value. `own_db/history.rs`'s `postgres`,
+/// those) is a hand map and is counted. `own_db/history.rs`'s `postgres`,
 /// a value of Postgres's `IntervalStyle` setting, is no row any more: it is
 /// not one of our sets' words, and the detector read it as one only while it
 /// sat in a tuple; it is a `Setting` now.
 ///
-/// - `config.rs` 2: `http`/`https`, the URL schemes of an issuer address
-///   (`url`'s words, not a set of ours);
-/// - `outbound/request.rs` 1: the `host` header of an Application's outbound
-///   request (other people's protocol);
-/// - `structure/catalogs.rs` 2: the catalog text `t` (`pg_catalog` booleans);
-/// - `tool/browser.rs` 2: the URL schemes `http`/`https` the tool opens;
-/// - `tool/mod.rs` 1: the `--identity` word `none`, read in the one reader
-///   beside the tool's help before clap;
-/// - `tool/sharing.rs` 3: the clap argument ids `user`, `email`, `group`
-///   (`ENTRY_ARGS` and `Given`), which are names of arguments, not an
-///   `EntryKind`'s words.
-const WORD_LITERALS: &[(&str, usize)] = &[
-    ("crates/vibe/src/config.rs", 2),
-    ("crates/vibe/src/outbound/request.rs", 1),
-    ("crates/vibe/src/structure/catalogs.rs", 2),
-    ("crates/vibe/src/tool/browser.rs", 2),
-    ("crates/vibe/src/tool/mod.rs", 1),
-    ("crates/vibe/src/tool/sharing.rs", 3),
-];
+/// The last six went on 2026-11-30: the URL schemes of `config.rs` and
+/// `tool/browser.rs` are `scheme::Scheme`'s, the `host` header of
+/// `outbound/request.rs` is `http::header::HOST`, the catalog's `t` is
+/// `executor::PgBool`'s, the tool's sign-in words are `sign_in::SignInWay`'s
+/// and the tool's sharing flags are `api::wire::ShareKind`'s (the
+/// Dashboard's sharing form's set, moved below both).
+const WORD_LITERALS: &[(&str, usize)] = &[];
 
 /// Functions with two or more name parameters of a text type that remain:
 /// none. (`usage.rs`'s `Usage::count(application, user)` was the last: the
@@ -236,64 +222,77 @@ const NAMED_TEXT_PARAMETERS: &[(&str, usize)] = &[
 ];
 
 /// Fields of text type named like an Application, a Resource, a Group or a
-/// User that remain (24 files, 86; 26 files, 88 before the second closing
-/// pass; 30 files, 103 before the closing pass). The tool's own arguments of `vibe admin`
-/// and `vibe pull` that a clap `value_parser` already validated are typed
-/// (`ResourceName`, `Group`, `ApplicationName`, `UserId`), and so are
-/// `own_db/migrate.rs`'s `Work.application` and the resources, structure,
-/// registry and storage rows. What is left, by place:
+/// User that remain (22 files, 58 since the pass of 2026-11-30 that typed the
+/// views; 24 files, 86 before it; 30 files, 103 before the closing pass).
 ///
-/// - the wire views of `api/wire.rs` 18 and `api/applications.rs` 3: views
-///   the tool deserializes and only shows or prints (`GrantView`, `GrantSet`,
-///   `ResourceView`, `VersionView`, `NamedView`, ...; `MeView` and the
-///   credential's `MadeView` are written by the server only and hold a
-///   `UserId`). They are text so that the tool reads an
-///   answer exactly as before, whatever name it holds (a typed view would make
-///   the tool fail to parse an answer it printed: an exit code is contract).
-///   The server fills them from the types with `as_str()`. Each is one
-///   struct for both sides (ADR 0029: the writer and the reader share the
-///   type), so the server cannot hold the newtype without the tool reading
-///   it as one; splitting each into a server view and a tool view would be
-///   two types a shape, which rule 15 refuses;
-///   `NoGrant.resource` and `GrantBody.group` are written by one side only;
+/// Typed in that pass: the views a request's path or body names, so that
+/// every value the server can hold in them passes the type's reader, and the
+/// tool now checks what it reads (the same bytes on the wire): `NoGrant`,
+/// `VersionView`, `GoneBackView`, `LocationChangedView`, `GrantSet`,
+/// `GrantRevoked`, `GroupGrantsView`, `StructureView`,
+/// `StorageStructureView` and `GrantBody` (`api/wire.rs`), `RemovedDeclaredBy`
+/// (the registry's names, read with `ApplicationName::shaped`'s rule through
+/// `application_name::shaped_member`), `ListChange`, `oplog::Pull.user`, the
+/// gateway's `Asked.user`, the tool's outputs filled from a typed value
+/// (`GoBackOutput`, `SwitchOutput`, `PullOutput`, `TestUsersGrant.resource`,
+/// `DeployOutput`, `RequestOutput`, `ResetOutput`), `vibe request`'s
+/// `Wanted.user` (the test User found in the file), `Pull`'s name, the local
+/// run's control file (`ControlFile`, `Found`) and `storage.json`
+/// (`StorageFileRead`, `StorageFileOnDisk`). What is left, each read again
+/// on 2026-11-30:
+///
+/// - stored rows listed as written, which may break the rule because a row
+///   made by hand is kept and listed (`ResourceName::from_stored`, called by
+///   `resources/mod.rs` for every Resource loaded; `Group::from_stored`, by
+///   `resources/read_back.rs` for every Grant; `registry::Named::OddUser` and
+///   `OddGroup` for a list's entries): `api/wire.rs` 5 (`NamedView.user`,
+///   `NamedView.group`, `AdminGrant.group`, `GrantView.group`,
+///   `GroupGrantView.resource`), `api/applications.rs` 2 (`KeptView.user`
+///   and `.group`, the same entries in the program's log). A typed view would
+///   make the tool refuse an answer that lists such a row;
 /// - request bodies the route refuses with its own reason after the body's
 ///   other refusals (`api/forms.rs` 3: `GrantIn.group`, `EntryIn.user`,
-///   `EntryIn.group` become a type in `into_asked`, with `entry-bounds`);
+///   `EntryIn.group` become a type in `into_asked`, with `entry-bounds`); a
+///   typed member would make serde refuse it first, as `malformed`;
 /// - filters and forms as typed: `api/queries.rs` 6 (`LogParams`,
-///   `LogQuery`, an admin's filter on the Operation log: an invalid value
-///   must match nothing, as before), `dashboard/admin.rs` 5 (the `group` of
-///   the Resource page's query, the revoke's query, the revoke's form, the
-///   Grant form's reading and its one-field reading: `ResourceParams`,
-///   `RevokeParams`, `GrantFields`, `GrantRead`, `GroupField`; the text typed
-///   is shown again beside the refusal of an invalid one, which a `Group`
-///   cannot hold) and `dashboard/admin_pages.rs`
-///   4 (the forms' fields and the admin's typed filter);
-/// - history as written: `oplog.rs` 8 (`Entry.resource` as Application code
-///   sent it, because a refused operation on a non-name is logged with that
-///   text; `Pull.user`, `Filter` (an admin's filter as typed) and
-///   `LoggedEntry`, read back from the log's columns as they were written;
-///   `Entry.application` and `Entry.user` are typed), `app_logs.rs` 1
-///   (`LoggedEntry.user`, read back), `own_db/history.rs` 4 (the Change
-///   history's rows and key as recorded);
-/// - the Resource or User a refusal names as Application code sent it:
-///   `gateway/args.rs` 1, `gateway/transaction.rs` 2, `gateway/wire.rs` 2
-///   (`Extras::NoGrant`, `Asked`);
-/// - (the identity label's user, `Label.user` and `Who.user_id`, is a
-///   `UserId` from the request, the migrator's sender and the local run's
-///   loader alike);
+///   `LogQuery`: an admin's filter on the Operation log, which also holds
+///   refused operations on a text that is no name, `oplog::Entry.resource`),
+///   `dashboard/admin.rs` 5 (`ResourceParams`, `RevokeParams`, `GrantFields`,
+///   `GrantRead`, `GroupField`: the text typed is shown again beside the
+///   refusal of an invalid one, which a `Group` cannot hold) and
+///   `dashboard/admin_pages.rs` 4 (`Typed`, the admin's filter as typed, and
+///   `GrantForm.group`);
+/// - history as written: `oplog.rs` 7 (`Entry.resource` as Application code
+///   sent it, logged with that text when the operation is refused; `Filter`,
+///   the filter above; `LoggedEntry`, read back from the log's columns),
+///   `app_logs.rs` 1 (`EntryView.user`, read back from `user_id`),
+///   `own_db/history.rs` 4 (the Change history's rows and key as recorded);
+/// - the Resource a refusal names as Application code sent it:
+///   `gateway/args.rs` 1, `gateway/transaction.rs` 2, `gateway/wire.rs` 1
+///   (`Asked.resource`; the refusal repeats the text, which may be no name);
 /// - `ingress.rs` 2: `Known.user` and `Answered.user`, the `user` of the
 ///   `request` record, one shape for every surface: `hosts::record` fills it
 ///   from `log::RequestFacts`, which holds the id as text because `log` is
-///   below `user` in the module order (`module-map.md`) and cannot name a
-///   `UserId`; Ingress fills it from `in_flight.user.id`;
-/// - the tool's arguments and outputs with no local parser (`tool/versions.rs`,
-///   `tool/logs.rs`, `tool/sharing.rs`, `tool/local/*`, `tool/deploy.rs`,
-///   `tool/wire.rs`): an invalid name is sent to the server, which refuses it
-///   with its own reason (read from the code: no `value_parser`; no
-///   black-box test pins it, so a local refusal would change an exit code), and
-///   `tool/pull.rs`'s `StorageFileRead`/`StorageFileOnDisk` are the project's
-///   own file's text;
-/// - `storage/directory.rs`'s `MarkerFile.resource` is a file's text (a marker
+///   above `user` in the module order (`module-map.md`: `log` is listed
+///   before `user`, so it cannot name a `UserId`);
+/// - the tool's arguments with no local parser and the outputs that echo
+///   them (`tool/versions.rs` 2, `tool/logs.rs` 3, `tool/sharing.rs` 2,
+///   `tool/local/mod.rs` 1 `RequestArgs.user`, `tool/wire.rs` 2
+///   `VersionsOutput` and `ChangedOutput`): an invalid name is sent to the
+///   server, whose path reader refuses it (`api/inputs.rs` `AppName::read`
+///   gives `ApiError::NoApplication`, after the tool's own sign-in check), or
+///   is looked up and refused as `no-such-test-user`; a clap `value_parser`
+///   would end with clap's usage error (exit 2) before either, which changes
+///   the exit code and the reason;
+/// - `tool/local/dev.rs` 1: `Wanted.user`, the id as a command sent it to
+///   `vibe dev`, looked up in its own test Users file and refused naming that
+///   text (`run::no_such_test_user`);
+/// - `tool/deploy.rs` 1: `PulledResource.resource`, a declared name as the
+///   project's manifest wrote it, listed in the output even when it is no
+///   name (`Again::Left`);
+/// - `tool/wire.rs` 1: `TestUsersGrant.group`, the constant
+///   `test_users::BUILDER`, a `&'static str` of the program's;
+/// - `storage/directory.rs` 1: `MarkerFile.resource`, a file's text (a marker
 ///   naming a non-name must still read as "marked for another");
 /// - `authz/src/lib.rs` 1: the authz crate holds no vibe type.
 ///
@@ -306,29 +305,27 @@ const NAMED_TEXT_PARAMETERS: &[(&str, usize)] = &[
 /// `groups`, which this table does not scan for.
 const NAMED_FIELDS_AS_TEXT: &[(&str, usize)] = &[
     ("crates/authz/src/lib.rs", 1),
-    ("crates/vibe/src/api/applications.rs", 3),
+    ("crates/vibe/src/api/applications.rs", 2),
     ("crates/vibe/src/api/forms.rs", 3),
     ("crates/vibe/src/api/queries.rs", 6),
-    ("crates/vibe/src/api/wire.rs", 18),
+    ("crates/vibe/src/api/wire.rs", 5),
     ("crates/vibe/src/app_logs.rs", 1),
     ("crates/vibe/src/dashboard/admin.rs", 5),
     ("crates/vibe/src/dashboard/admin_pages.rs", 4),
     ("crates/vibe/src/gateway/args.rs", 1),
     ("crates/vibe/src/gateway/transaction.rs", 2),
-    ("crates/vibe/src/gateway/wire.rs", 2),
+    ("crates/vibe/src/gateway/wire.rs", 1),
     ("crates/vibe/src/ingress.rs", 2),
-    ("crates/vibe/src/oplog.rs", 8),
+    ("crates/vibe/src/oplog.rs", 7),
     ("crates/vibe/src/own_db/history.rs", 4),
     ("crates/vibe/src/storage/directory.rs", 1),
-    ("crates/vibe/src/tool/deploy.rs", 2),
-    ("crates/vibe/src/tool/local/control.rs", 2),
+    ("crates/vibe/src/tool/deploy.rs", 1),
     ("crates/vibe/src/tool/local/dev.rs", 1),
-    ("crates/vibe/src/tool/local/mod.rs", 4),
+    ("crates/vibe/src/tool/local/mod.rs", 1),
     ("crates/vibe/src/tool/logs.rs", 3),
-    ("crates/vibe/src/tool/pull.rs", 2),
     ("crates/vibe/src/tool/sharing.rs", 2),
     ("crates/vibe/src/tool/versions.rs", 2),
-    ("crates/vibe/src/tool/wire.rs", 7),
+    ("crates/vibe/src/tool/wire.rs", 3),
 ];
 
 // ---------------------------------------------------------------------------

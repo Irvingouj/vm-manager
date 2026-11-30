@@ -465,10 +465,13 @@ impl OwnDatabases {
             .await;
         match created {
             Ok(()) => Ok(()),
+            // Made meanwhile by another: `duplicate_database` (42P04), or
+            // the catalog's `unique_violation` (23505) when two make it at once.
             Err(error)
-                if error
-                    .code()
-                    .is_some_and(|c| matches!(c.code(), "42P04" | "23505")) =>
+                if error.code().is_some_and(|c| {
+                    *c == tokio_postgres::error::SqlState::DUPLICATE_DATABASE
+                        || *c == tokio_postgres::error::SqlState::UNIQUE_VIOLATION
+                }) =>
             {
                 Ok(())
             }

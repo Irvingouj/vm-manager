@@ -530,6 +530,10 @@ async fn came(method: &Method, uri: &str, headers: &[(&str, &str)], body: &[u8])
         .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
         .collect();
     let body = body.to_vec();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: the handle is awaited below, and a panic of the route is read from it as `Came::Reached`"
+    )]
     let task = tokio::spawn(async move {
         let headers: Vec<(&str, &str)> = headers
             .iter()

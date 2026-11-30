@@ -712,7 +712,7 @@ async fn switch(args: &SwitchArgs, switch: Switch) -> Result<Done, Ending> {
     }
     Ok(Done::of(
         &SwitchOutput {
-            application: name,
+            application: &args.application,
             address: &application.address,
             disabled: application.disabled.as_ref(),
             changed: *changed,
@@ -1626,13 +1626,13 @@ async fn grant(args: &GrantArgs) -> Result<Done, Ending> {
         Method::POST,
         &ApiPath::Access(args.resource.as_str()).target(),
         &GrantBody {
-            group: args.group.as_str(),
+            group: &args.group,
             access: args.access,
         },
     )
     .await?;
-    let resource = Theirs::from(&*answer.resource);
-    let group = Theirs::from(&*answer.group);
+    let resource = Theirs::from(answer.resource.as_str());
+    let group = Theirs::from(answer.group.as_str());
     let access = answer.access.word();
     let mut words = String::new();
     match (answer.changed, answer.was) {

@@ -330,6 +330,10 @@ mod tests {
         };
         let lookups = Arc::clone(lookups);
         let application = application.clone();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test: the handle is awaited below for the lookup's answer"
+        )]
         let call = tokio::spawn(async move {
             lookups
                 .resolve(&application, "x.example.com", 443, 16, soon(50), resolver)

@@ -656,6 +656,16 @@ pub fn icon(icon: Icon, words: &str) -> Markup {
     }
 }
 
+/// A set's word as a page shows it to a person: its first letter capital
+/// (`read` is "Read", `allowed` "Allowed"). The one label of a word, so that
+/// a page never spells a set's cases a second time.
+pub fn label(word: &str) -> String {
+    let mut chars = word.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    })
+}
+
 /// `icon` as a mark that carries meaning by itself: an image with a name
 /// (`role="img"`, `aria-label` of `name`, the platform's own words), with
 /// `class` beside `i` for its colour.

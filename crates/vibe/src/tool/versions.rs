@@ -251,7 +251,7 @@ pub(super) async fn go_back(args: &GoBackArgs) -> Result<Done, Ending> {
     });
     Ok(Done::of(
         &GoBackOutput {
-            application: name,
+            application: &gone.application,
             address: &application.address,
             serving_version: gone.serving_version,
             was: gone.was,

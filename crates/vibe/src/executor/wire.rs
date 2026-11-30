@@ -22,7 +22,6 @@ use postgres_protocol::message::backend::{
     DataRowBody, ErrorResponseBody, Header, Message, RowDescriptionBody,
 };
 use postgres_protocol::message::frontend;
-use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::{Instant, timeout, timeout_at};
@@ -32,6 +31,7 @@ use super::{
     Failure, Finish, IdentityKey, Isolation, Label, LabelActor, Level, Limit, Limits, Param, Rows,
     Target, Values, identity,
 };
+use crate::open::Open;
 
 /// The largest message other than a row that is read. A larger one is a
 /// protocol error and the connection is closed.
@@ -1186,7 +1186,7 @@ struct Reading {
     host_left: u8,
     columns: Option<Vec<(String, u32)>>,
     values: Values,
-    rows: Vec<Value>,
+    rows: Vec<Open>,
     /// The count in the statement's command tag.
     affected: Option<u64>,
     bytes: usize,
@@ -1316,16 +1316,17 @@ impl Reading {
                         Values::Typed => decode(*oid, text),
                         // Copied out of the message buffer, as `decode` does:
                         // the answer outlives it.
-                        Values::Text => Value::String(String::from_utf8_lossy(text).into_owned()),
+                        Values::Text => Open::text(String::from_utf8_lossy(text).into_owned()),
                     },
                     None => return Step::Broken,
                 },
-                Ok(Some(None)) => Value::Null,
+                // SQL null.
+                Ok(Some(None)) => Open::default(),
                 Ok(None) | Err(_) => return Step::Broken,
             };
             values.push(value);
         }
-        self.rows.push(Value::Array(values));
+        self.rows.push(Open::array(values));
         Step::Go
     }
 
@@ -1385,7 +1386,9 @@ fn database_error(body: &ErrorResponseBody) -> Failure {
 }
 
 words! {
-    /// A `bool` as Postgres's text format writes it.
+    /// A `bool` as Postgres's text format writes it: the one reader of a
+    /// boolean the server printed (a typed cell here, a catalog's flag in
+    /// `structure::catalogs`).
     PgBool {
         True => "t",
         False => "f",
@@ -1397,20 +1400,23 @@ words! {
 /// boolean; `int2`, `int4`, `float4` and `float8` as numbers; `json` and
 /// `jsonb` parsed; anything else, or a value that does not read as its type
 /// says (a float that is not finite), as the text itself.
-fn decode(type_oid: u32, text: &[u8]) -> Value {
+fn decode(type_oid: u32, text: &[u8]) -> Open {
     let text = String::from_utf8_lossy(text);
     let typed = match type_oid {
-        oid::BOOL => PgBool::of(&text).map(|read| Value::Bool(read == PgBool::True)),
-        oid::INT2 | oid::INT4 => text.parse::<i64>().ok().map(Value::from),
+        oid::BOOL => PgBool::of(&text).map(|read| match read {
+            PgBool::True => Open::TRUE,
+            PgBool::False => Open::FALSE,
+        }),
+        oid::INT2 | oid::INT4 => text.parse::<i64>().ok().map(Open::integer),
         oid::FLOAT4 | oid::FLOAT8 => text
             .parse::<f64>()
             .ok()
             .and_then(serde_json::Number::from_f64)
-            .map(Value::Number),
+            .map(Open::number),
         oid::JSON | oid::JSONB => crate::open::read_any_str(&text).ok(),
         _ => None,
     };
-    typed.unwrap_or_else(|| Value::String(text.into_owned()))
+    typed.unwrap_or_else(|| Open::text(text.into_owned()))
 }
 
 #[cfg(test)]
@@ -1428,18 +1434,22 @@ mod tests {
 
     #[test]
     fn values_are_decoded_as_the_contract_says() {
-        assert_eq!(decode(16, b"t"), Value::Bool(true));
-        assert_eq!(decode(21, b"-12"), serde_json::json!(-12));
-        assert_eq!(decode(701, b"-0.25"), serde_json::json!(-0.25));
-        assert_eq!(decode(701, b"NaN"), serde_json::json!("NaN"));
+        let open = |value: serde_json::Value| Open::from(value);
+        assert_eq!(decode(16, b"t"), open(serde_json::json!(true)));
+        assert_eq!(decode(21, b"-12"), open(serde_json::json!(-12)));
+        assert_eq!(decode(701, b"-0.25"), open(serde_json::json!(-0.25)));
+        assert_eq!(decode(701, b"NaN"), open(serde_json::json!("NaN")));
         assert_eq!(
             decode(20, b"9007199254740993"),
-            serde_json::json!("9007199254740993")
+            open(serde_json::json!("9007199254740993"))
         );
-        assert_eq!(decode(3802, br#"{"a": 1}"#), serde_json::json!({ "a": 1 }));
+        assert_eq!(
+            decode(3802, br#"{"a": 1}"#),
+            open(serde_json::json!({ "a": 1 }))
+        );
         assert_eq!(
             decode(25, "h\u{e9}".as_bytes()),
-            serde_json::json!("h\u{e9}")
+            open(serde_json::json!("h\u{e9}"))
         );
     }
 }

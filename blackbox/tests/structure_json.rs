@@ -65,12 +65,7 @@ const JSON_MACRO: [(&str, usize); 0] = [];
 /// `COLLATE` is not visited; the unit test
 /// `the_crates_typed_walk_misses_calls_the_check_must_see` shows each, and
 /// fails when a version of the crate visits them; a check that must fail
-/// closed walks the tree whole, as JSON),
-/// `structure/catalogs.rs` and
-/// `executor/{mod,wire}.rs` (a query's rows, whose cells are built from the
-/// column's type as they are decoded, and which reach the gateway as one
-/// `Open` (`Rows::into_wire`), moved in: a typed shape around them would be
-/// serialised again, a copy of every cell on the request's path), and
+/// closed walks the tree whole, as JSON), and
 /// `engine/host.rs` (the vendored runtime's `OperationsHandler`, whose
 /// `handle_binding_invoke` takes the arguments as a `serde_json::Value` and
 /// answers `InvokeResult::Value`: the one place a value crosses between the
@@ -85,13 +80,24 @@ const JSON_MACRO: [(&str, usize); 0] = [];
 /// (`tool/data_loss.rs` and `tool/test_users.rs` do not appear: the first's
 /// visitor trait names only serde's own `Value`, which the count leaves out;
 /// the second holds its tree as its own `Json` type.)
-const VALUE_AND_MAP: [(&str, usize); 6] = [
+/// Since 2026-11-30 a query's rows are `Open` too: `executor/{mod,wire}.rs`
+/// (16) and `structure/catalogs.rs` (7) are off the table. A cell is made by
+/// `Open::boolean`, `integer`, `number`, `text` or `default` (null) as it is
+/// decoded, a row by `Open::array`, and the answer is a typed head
+/// (`RowsHead`, through `Open::from_typed`) with the rows moved in by
+/// `Open::with_member`; the catalogs read a cell with `Open::cell` and
+/// `cells` (`CellRead`). Measured before deciding (a scratch crate outside
+/// the tree, serde_json 1.0.154, opt-level 3, 20 runs, 10,000 rows of 10
+/// text cells of 80 bytes, the executor's row limit and about its 8 MiB):
+/// moving the rows into the answer took 1.9 µs (median), a typed shape
+/// serialised into a value (`serde_json::to_value`, a copy of every cell)
+/// 1.6 ms and a second 8 MB held at once, and typed cells moved into values
+/// by one conversion 1.9 ms. `Open` holds the cell as the value it is, so
+/// the rows are moved, as before, and nothing is written twice.
+const VALUE_AND_MAP: [(&str, usize); 3] = [
     ("crates/vibe/src/api/error.rs", 1),
     ("crates/vibe/src/check.rs", 11),
     ("crates/vibe/src/engine/host.rs", 3),
-    ("crates/vibe/src/executor/mod.rs", 6),
-    ("crates/vibe/src/executor/wire.rs", 10),
-    ("crates/vibe/src/structure/catalogs.rs", 7),
 ];
 
 /// `.get("` by file, in files that mention `serde_json`: `check.rs` (the
@@ -104,11 +110,9 @@ const GET_BY_NAME: [(&str, usize); 1] = [("crates/vibe/src/check.rs", 9)];
 const POINTER: [(&str, usize); 0] = [];
 
 /// `.as_object(` and `.as_array(` by file, in files that mention
-/// `serde_json` or `Value`.
-const AS_OBJECT_OR_ARRAY: [(&str, usize); 2] = [
-    ("crates/vibe/src/check.rs", 1),
-    ("crates/vibe/src/structure/catalogs.rs", 2),
-];
+/// `serde_json` or `Value`. (`structure/catalogs.rs` 2 went on 2026-11-30:
+/// it reads a row's cells with `Open::cell` and `Open::cells`.)
+const AS_OBJECT_OR_ARRAY: [(&str, usize); 1] = [("crates/vibe/src/check.rs", 1)];
 
 /// Indexing by a string literal (`x["key"]`) by file, in files that
 /// mention `serde_json` or `Value`.
@@ -929,15 +933,18 @@ const VALUE_METHODS: [&str; 8] = [
 /// `.as_str()` by file in the gateway, none on a `Value`: `String`,
 /// `HeaderName`, a target's text, `NotPlaced`'s own `as_str` and a
 /// `UserId`'s (`user::UserId::as_str`, the User the Application runs for);
-/// `outbound/request.rs`'s are `HeaderName`'s (the headers the platform
-/// sets, the credentials a redirect drops). `args.rs` and `wire.rs`, which
-/// hold the arguments and the answers (an `Open` each), have none.
+/// `outbound/request.rs`'s are `HeaderName`'s (a `proxy-` header the
+/// platform sets) and a method's (`http::Method::as_str`, matched in any
+/// case). `args.rs` and `wire.rs`, which hold the arguments and the answers
+/// (an `Open` each), have none. Since 2026-11-30 a header the platform sets
+/// or drops is compared as `http`'s `HeaderName` and a method is
+/// `http::Method`: `fetch.rs` 9 to 7, `outbound/request.rs` 3 to 2.
 const GATEWAY_AS_STR: [(&str, usize); 4] = [
-    ("crates/vibe/src/gateway/fetch.rs", 9),
+    ("crates/vibe/src/gateway/fetch.rs", 7),
     // 3 (5 before): the identity label holds the `UserId` itself.
     ("crates/vibe/src/gateway/mod.rs", 3),
     ("crates/vibe/src/gateway/storage.rs", 1),
-    ("crates/vibe/src/outbound/request.rs", 3),
+    ("crates/vibe/src/outbound/request.rs", 2),
 ];
 
 /// `.get(` by file in the gateway, literal or not: a `HashMap`, a `OnceCell`,

@@ -1173,6 +1173,124 @@ fn a_host_and_port_are_split_by_host_port() {
     );
 }
 
+/// The writers of text that a URL's text could be put together in: a format
+/// macro, `concat!`, and `push_str`.
+const TEXT_WRITERS: [&str; 6] = [
+    "format!(",
+    "write!(",
+    "writeln!(",
+    "format_args!(",
+    "concat!(",
+    "push_str(",
+];
+
+/// The string literals of the call that opens at `open` (the index of its
+/// `(`), up to the parenthesis that closes it; `None` when it does not close.
+fn call_literals(chars: &[char], open: usize) -> Option<Vec<String>> {
+    let mut depth = 0_usize;
+    let mut literals = Vec::new();
+    let mut i = open;
+    while i < chars.len() {
+        match chars[i] {
+            '"' => {
+                let mut text = String::new();
+                i += 1;
+                while i < chars.len() && chars[i] != '"' {
+                    if chars[i] == '\\' {
+                        i += 1;
+                    }
+                    if let Some(c) = chars.get(i) {
+                        text.push(*c);
+                    }
+                    i += 1;
+                }
+                literals.push(text);
+            }
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(literals);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// How many calls of [`TEXT_WRITERS`] in `code` hold a literal with `://`:
+/// a URL's text put together by hand.
+fn url_writers(code: &str) -> usize {
+    let chars: Vec<char> = code.chars().collect();
+    let text: String = chars.iter().collect();
+    let mut found = 0;
+    for writer in TEXT_WRITERS {
+        for (at, _) in text.match_indices(writer) {
+            // A writer of its own name, not the end of a longer one
+            // (`my_format!(`).
+            let before = text[..at].chars().next_back();
+            if before.is_some_and(|c| c.is_alphanumeric() || c == '_') {
+                continue;
+            }
+            let open = text[..at + writer.len() - 1].chars().count();
+            if call_literals(&chars, open)
+                .is_some_and(|literals| literals.iter().any(|l| l.contains("://")))
+            {
+                found += 1;
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn the_reader_of_url_writers_reads_what_it_should() {
+    for (code, expected) in [
+        (r#"let a = format!("{scheme}://{host}");"#, 1),
+        (r#"let a = format!("http://{}.{}{}", a, b, c);"#, 1),
+        (r#"write!(out, "https://{h}")?;"#, 1),
+        (r#"text.push_str("://");"#, 1),
+        (r#"let a = concat!("http", "://", "x");"#, 1),
+        (r#"let a = format!("{} {}", f(x), "://");"#, 1),
+        (r#"let a = format!("{} {}", policy, address.text());"#, 0),
+        (r#"let a = format!("{host}:{port}");"#, 0),
+        (r#"if s.starts_with("https://") {}"#, 0),
+        (r#"let a = my_format!("https://{x}");"#, 0),
+        (r#"let a = format!("a \" b {}", "x");"#, 0),
+    ] {
+        assert_eq!(url_writers(code), expected, "{code}");
+    }
+}
+
+/// Where a URL's text is still put together outside `origin::Address`: the
+/// texts for a person that show the form of an address (`https://<host>`),
+/// which are sentences, not addresses.
+const URL_WRITERS_ALLOWED: [(&str, usize); 1] = [
+    // `invalid_issuer`'s message of the `invalid-issuer` refusal: "give
+    // https://<host>..., or http:// on a loopback host", the form of an
+    // issuer said to a person, with `{why}` in it; no address is written.
+    ("crates/vibe/src/oidc/connection.rs", 1),
+];
+
+#[test]
+fn an_address_is_written_by_origin_address() {
+    let mut found = BTreeMap::new();
+    for (file, code) in outside("crates/vibe/src/origin.rs") {
+        let n = url_writers(&code);
+        if n > 0 {
+            found.insert(file, n);
+        }
+    }
+    hold(
+        "a URL's text put together by a format macro or push_str",
+        "Write it with `crate::origin::Address` (AGENTS.md, rule 21): a scheme, a host, a port and a path, in one writer",
+        &found,
+        &URL_WRITERS_ALLOWED,
+    );
+}
+
 /// A file mode written by hand: an octal literal of three or four digits
 /// (`0o600`, `0o6_00`, `0o640_u32`) anywhere, and any number written in the
 /// call of `mode(` or `from_mode(` (`.mode(384)`, `from_mode(0x180)`): a

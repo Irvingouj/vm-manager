@@ -104,19 +104,21 @@ pub struct HistoryAnswer {
     pub changes: u64,
 }
 
-/// What a column of the table is, as far as a read of the history cares.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ColumnKind {
-    Json,
-    Jsonb,
-    /// Any other type.
-    Other,
+words! {
+    /// A column's type, where a read of the history cares about it: the
+    /// word the statement of `table` writes for it, which is the type's
+    /// qualified name, cast to in `shape_statement`.
+    JsonType {
+        Json => "pg_catalog.json",
+        Jsonb => "pg_catalog.jsonb",
+    }
 }
 
 /// The table as it is now.
 struct Table {
-    /// Its columns in order: name, and whether it is `json` or `jsonb`.
-    columns: Vec<(String, ColumnKind)>,
+    /// Its columns in order: name, and whether it is `json` or `jsonb`
+    /// (none for any other type).
+    columns: Vec<(String, Option<JsonType>)>,
     /// The names of its primary key's columns; empty when it has none.
     key: Vec<String>,
 }
@@ -457,8 +459,8 @@ async fn describe(
         held,
         &Statement::fixed(
             "SELECT (c.oid IS NOT NULL)::text, a.attname::text,
-                CASE a.atttypid WHEN 'pg_catalog.json'::pg_catalog.regtype THEN 'json'
-                                WHEN 'pg_catalog.jsonb'::pg_catalog.regtype THEN 'jsonb' END,
+                CASE a.atttypid WHEN 'pg_catalog.json'::pg_catalog.regtype THEN 'pg_catalog.json'
+                                WHEN 'pg_catalog.jsonb'::pg_catalog.regtype THEN 'pg_catalog.jsonb' END,
                 coalesce(a.attnum = ANY (i.indkey::pg_catalog.int2[]), false)::text
            FROM (SELECT pg_catalog.to_regclass(pg_catalog.format('%I.%I', $1::pg_catalog.text,
                                                                  $2::pg_catalog.text)) AS oid) t
@@ -496,11 +498,7 @@ async fn describe(
         let Some(name) = rows.text_at(row, 1) else {
             continue;
         };
-        let json = match rows.text_at(row, 2).as_deref() {
-            Some("json") => ColumnKind::Json,
-            Some("jsonb") => ColumnKind::Jsonb,
-            _ => ColumnKind::Other,
-        };
+        let json = rows.text_at(row, 2).as_deref().and_then(JsonType::of);
         if rows.text_at(row, 3).is_some_and(|k| k == "true") {
             table.key.push(name.clone());
         }
@@ -641,16 +639,12 @@ fn shape_statement(relation: &Statement, table: &Table) -> Statement {
         table.columns.iter().map(|(name, json)| {
             let column = Ident::quote(name);
             match json {
-                ColumnKind::Other => sql!("vm_r.{column}", column = column),
-                ColumnKind::Json | ColumnKind::Jsonb => sql!(
+                None => sql!("vm_r.{column}", column = column),
+                Some(kind) => sql!(
                     "CASE WHEN (vm_u.e OPERATOR(pg_catalog.->) 'z') OPERATOR(pg_catalog.?) {name} \
-                     THEN 'null'::pg_catalog.{kind} ELSE vm_r.{column} END AS {column}",
+                     THEN 'null'::{kind} ELSE vm_r.{column} END AS {column}",
                     name = Literal::quote(name),
-                    kind = if *json == ColumnKind::Jsonb {
-                        "jsonb"
-                    } else {
-                        "json"
-                    },
+                    kind = kind.word(),
                     column = column,
                 ),
             }
@@ -685,11 +679,11 @@ fn answer(
     let mut changes = Vec::with_capacity(count);
     for k in kept {
         let old = match k.old {
-            Some(_) => Open::from(rows.next()?),
+            Some(_) => rows.next()?,
             None => Open::default(),
         };
         let new = match k.new {
-            Some(_) => Open::from(rows.next()?),
+            Some(_) => rows.next()?,
             None => Open::default(),
         };
         changes.push(ChangeView {
@@ -877,7 +871,7 @@ pub(crate) mod testing {
         let shaped = Rows {
             columns: vec!["id".to_owned(), "name".to_owned()],
             types: vec![23, 25],
-            rows: shaped,
+            rows: shaped.into_iter().map(Open::from).collect(),
             affected: None,
         };
         answer(

@@ -52,6 +52,7 @@ use bytes::Bytes;
 use http_body_util::Full;
 use hyper::Response;
 
+use crate::api::wire::ShareKind;
 use crate::api::{AdminRead, ListChanged, MAX_ENTRY_BYTES, Which};
 use crate::ingress::Ingress;
 use crate::origin::AUTH_NAME;
@@ -546,16 +547,6 @@ words! {
     ShareAction {
         Share => "share",
         Unshare => "unshare",
-    }
-}
-
-words! {
-    /// What the sharing form's `kind` says an entry is.
-    ShareKind {
-        Email => "email",
-        User => "user",
-        Group => "group",
-        Everyone => "everyone",
     }
 }
 

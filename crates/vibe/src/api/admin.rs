@@ -513,7 +513,7 @@ impl Api {
         Ok(Answer::json(
             StatusCode::OK,
             &GroupGrantsView {
-                group: Cow::Borrowed(group.as_str()),
+                group: Cow::Borrowed(group),
                 grants,
             },
         ))

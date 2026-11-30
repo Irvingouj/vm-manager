@@ -49,15 +49,15 @@
 
 use std::collections::BTreeMap;
 
-use serde_json::Value;
 use tokio::time::Instant;
 
 use super::{
     Action, Column, Enum, Failed, ForeignKey, Generated, Identity, Key, Kind, MAX_BYTES, Relation,
     Scalar, Structure, Type,
 };
-use crate::executor::{Failure, Finish, Isolation, Level, Limit, Param, Pool, Rows};
+use crate::executor::{Failure, Finish, Isolation, Level, Limit, Param, PgBool, Pool, Rows};
 use crate::log;
+use crate::open::{CellRead, Open};
 use crate::resource_name::ResourceName;
 
 /// Sets what the session reads under, for this transaction only: an empty
@@ -117,7 +117,7 @@ const COLUMNS: &str = "SELECT a.attrelid::pg_catalog.text, a.attnum::pg_catalog.
             pg_catalog.format_type(a.atttypid, a.atttypmod), \
             a.atttypid::pg_catalog.text, a.atttypmod::pg_catalog.text, t.typtype::pg_catalog.text, \
             e.oid::pg_catalog.text, e.typtype::pg_catalog.text, \
-            a.attnotnull::pg_catalog.text, a.attidentity::pg_catalog.text, \
+            a.attnotnull, a.attidentity::pg_catalog.text, \
             a.attgenerated::pg_catalog.text, pg_catalog.pg_get_expr(d.adbin, d.adrelid) \
        FROM pg_catalog.pg_attribute a \
        JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) a.attrelid \
@@ -161,7 +161,7 @@ const CONSTRAINTS: &str = "SELECT k.conrelid::pg_catalog.text, k.conname::pg_cat
                                                AND a.attnum OPERATOR(pg_catalog.=) u.attnum \
                 ORDER BY u.i))::pg_catalog.text, \
             k.confupdtype::pg_catalog.text, k.confdeltype::pg_catalog.text, \
-            k.confrelid::pg_catalog.text, COALESCE(fc.relispartition::pg_catalog.text, 'false') \
+            k.confrelid::pg_catalog.text, COALESCE(fc.relispartition, false) \
        FROM pg_catalog.pg_constraint k \
        JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) k.conrelid \
        JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) c.relnamespace \
@@ -304,10 +304,11 @@ fn taken(rows: &Rows) -> usize {
     rows.rows
         .iter()
         .map(|row| {
-            let values = row.as_array().map_or(&[][..], Vec::as_slice);
-            values.iter().fold(2_usize, |sum, value| {
-                sum.saturating_add(4)
-                    .saturating_add(value.as_str().map_or(0, str::len))
+            row.cells().fold(2_usize, |sum, cell| {
+                sum.saturating_add(4).saturating_add(match cell {
+                    CellRead::Text(text) => text.len(),
+                    CellRead::Null | CellRead::Other => 0,
+                })
             })
         })
         .fold(0_usize, usize::saturating_add)
@@ -321,27 +322,35 @@ fn unreadable(what: &str) -> Failed {
 }
 
 /// The text in column `at` of `row`, `None` for SQL null.
-fn cell(row: &Value, at: usize) -> Result<Option<&str>, Failed> {
-    match row.as_array().and_then(|values| values.get(at)) {
-        Some(Value::String(text)) => Ok(Some(text)),
-        Some(Value::Null) => Ok(None),
-        _ => Err(unreadable("a row of another shape")),
+fn cell(row: &Open, at: usize) -> Result<Option<&str>, Failed> {
+    match row.cell(at) {
+        CellRead::Text(text) => Ok(Some(text)),
+        CellRead::Null => Ok(None),
+        CellRead::Other => Err(unreadable("a row of another shape")),
     }
 }
 
 /// The text in column `at`, which is never null.
-fn text(row: &Value, at: usize) -> Result<&str, Failed> {
+fn text(row: &Open, at: usize) -> Result<&str, Failed> {
     cell(row, at)?.ok_or_else(|| unreadable("a null where there is none"))
 }
 
-fn number<T: std::str::FromStr>(row: &Value, at: usize) -> Result<T, Failed> {
+/// The boolean in column `at`, as Postgres prints one (`t`, `f`), which is
+/// never null.
+fn flag(row: &Open, at: usize) -> Result<bool, Failed> {
+    PgBool::of(text(row, at)?)
+        .map(|read| read == PgBool::True)
+        .ok_or_else(|| unreadable("a boolean that is none"))
+}
+
+fn number<T: std::str::FromStr>(row: &Open, at: usize) -> Result<T, Failed> {
     text(row, at)?
         .parse()
         .map_err(|_| unreadable("a number that is none"))
 }
 
 /// A JSON array of texts in column `at`.
-fn texts(row: &Value, at: usize) -> Result<Vec<String>, Failed> {
+fn texts(row: &Open, at: usize) -> Result<Vec<String>, Failed> {
     crate::open::read_any_str(text(row, at)?).map_err(|_| unreadable("a list that is none"))
 }
 
@@ -449,7 +458,7 @@ impl Built {
                     array,
                     modifier,
                 },
-                not_null: matches!(text(row, 9)?, "true" | "t"),
+                not_null: flag(row, 9)?,
                 identity,
                 generated,
                 expression: cell(row, 12)?.map(str::to_owned),
@@ -490,7 +499,7 @@ impl Built {
                 // of the definition and the fingerprint. A partition is
                 // kept as before (it is not listed itself).
                 let confrelid: u32 = number(row, 9)?;
-                let partition = matches!(cell(row, 10)?, Some("true" | "t"));
+                let partition = flag(row, 10)?;
                 if !partition && !self.by_oid.contains_key(&confrelid) {
                     continue;
                 }

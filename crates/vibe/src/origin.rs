@@ -51,20 +51,8 @@ pub fn reserved_names_text() -> String {
     RESERVED_NAMES.join(", ")
 }
 
-words! {
-    /// The URL schemes this program speaks: `https` or `http`, one set for
-    /// the public address (`--public-scheme`), an Application's outbound
-    /// call (https only), the OIDC provider and its issuer, and the tool's
-    /// downloads and redirects. Decided: the sets are and must stay the
-    /// same two words (every one of those places refuses a URL of any other
-    /// scheme), so there is one type; a place that takes only one of them
-    /// says so beside its test (`outbound::target` takes `Https` only).
-    #[derive(clap::ValueEnum)]
-    Scheme {
-        Https => "https",
-        Http => "http",
-    }
-}
+/// The URL schemes the program speaks; the set's home is `crate::scheme`.
+pub use crate::scheme::Scheme;
 
 impl Scheme {
     /// The port a browser leaves out of an address of this scheme.
@@ -73,6 +61,63 @@ impl Scheme {
             Self::Https => HTTPS_PORT,
             Self::Http => 80,
         }
+    }
+}
+
+/// The host of an [`Address`]: a name the program holds, a label under a
+/// domain, or this computer's loopback address.
+#[derive(Clone, Copy, Debug)]
+pub enum Host<'a> {
+    /// A whole name (`app.example.test`, `auth.example.test`).
+    Name(&'a str),
+    /// `<label>.<domain>`: an Application's name under the installation's
+    /// domain, or under `localhost` for the local run.
+    Under { label: &'a str, domain: &'a str },
+    /// `127.0.0.1`: the tool on this computer.
+    Loopback,
+}
+
+/// The text of an address, `<scheme>://<host>[:<port>]<path>`: the one
+/// writer of a URL's text in the program (AGENTS.md, rule 21;
+/// `blackbox/tests/structure_classes.rs` fails on a `format!` of `://`
+/// anywhere else). Every part is the program's own: a typed scheme, a host
+/// it made or validated, a port it holds, and a path it built (empty, or
+/// beginning with `/`). The port is written when it is given, whatever it is;
+/// [`Public::origin`] leaves out the scheme's own before it asks.
+///
+/// Written by hand and not through `url::Url`, whose writer normalises
+/// (a capital letter in a name, a path's `..`), and whose parser would turn a
+/// host it refuses into no address at all: the bytes here are compared with
+/// an `Origin` header and handed to Application code as they were before
+/// (the tests below pin them).
+#[derive(Clone, Copy, Debug)]
+pub struct Address<'a> {
+    pub scheme: Scheme,
+    pub host: Host<'a>,
+    pub port: Option<u16>,
+    pub path: &'a str,
+}
+
+impl Address<'_> {
+    /// The address's text.
+    pub fn text(&self) -> String {
+        let mut text = String::from(self.scheme.word());
+        text.push_str("://");
+        match self.host {
+            Host::Name(name) => text.push_str(name),
+            Host::Under { label, domain } => {
+                text.push_str(label);
+                text.push('.');
+                text.push_str(domain);
+            }
+            Host::Loopback => text.push_str("127.0.0.1"),
+        }
+        if let Some(port) = self.port {
+            text.push(':');
+            text.push_str(&port.to_string());
+        }
+        text.push_str(self.path);
+        text
     }
 }
 
@@ -137,11 +182,13 @@ impl Public {
             Port::Fixed(port) => Some(port),
             Port::OfTheHost => host_port,
         };
-        let scheme = self.scheme.word();
-        match port.filter(|p| *p != self.scheme.default_port()) {
-            Some(port) => format!("{scheme}://{host}:{port}"),
-            None => format!("{scheme}://{host}"),
+        Address {
+            scheme: self.scheme,
+            host: Host::Name(host),
+            port: port.filter(|p| *p != self.scheme.default_port()),
+            path: "",
         }
+        .text()
     }
 }
 
@@ -277,6 +324,110 @@ mod tests {
             "https://app.example.test"
         );
         assert!(url::Url::parse("https://a b.example").is_err());
+    }
+
+    /// The bytes of every origin the origin rule compares, and of every other
+    /// address the program writes, exactly as `format!` wrote them before
+    /// `Address` was their one writer.
+    #[test]
+    fn the_addresses_are_written_byte_for_byte() {
+        let origins = [
+            (
+                Public::new(Scheme::Https, 443),
+                "app.example.test",
+                None,
+                "https://app.example.test",
+            ),
+            (
+                Public::new(Scheme::Https, 8443),
+                "app.example.test",
+                None,
+                "https://app.example.test:8443",
+            ),
+            (
+                Public::new(Scheme::Http, 80),
+                "auth.example.test",
+                Some(9),
+                "http://auth.example.test",
+            ),
+            (
+                Public::new(Scheme::Http, 443),
+                "auth.example.test",
+                None,
+                "http://auth.example.test:443",
+            ),
+            (
+                Public::new(Scheme::Https, 80),
+                "App.Example.Test",
+                None,
+                "https://App.Example.Test:80",
+            ),
+            (
+                Public::local(),
+                "app.localhost",
+                Some(3000),
+                "http://app.localhost:3000",
+            ),
+            (
+                Public::local(),
+                "app.localhost",
+                Some(80),
+                "http://app.localhost",
+            ),
+            (
+                Public::local(),
+                "app.localhost",
+                Some(443),
+                "http://app.localhost:443",
+            ),
+            (
+                Public::local(),
+                "app.localhost",
+                None,
+                "http://app.localhost",
+            ),
+        ];
+        for (public, host, port, written) in origins {
+            assert_eq!(public.origin(host, port), written);
+            let scheme = public.scheme().word();
+            let by_format = match match public.port {
+                Port::Fixed(fixed) => Some(fixed),
+                Port::OfTheHost => port,
+            }
+            .filter(|p| *p != public.scheme().default_port())
+            {
+                Some(port) => format!("{scheme}://{host}:{port}"),
+                None => format!("{scheme}://{host}"),
+            };
+            assert_eq!(public.origin(host, port), by_format);
+        }
+        let under = Address {
+            scheme: Scheme::Http,
+            host: Host::Under {
+                label: "notes",
+                domain: "example.test",
+            },
+            port: None,
+            path: "/a/b?c=d",
+        };
+        assert_eq!(under.text(), "http://notes.example.test/a/b?c=d");
+        let local = Address {
+            scheme: Scheme::Http,
+            host: Host::Under {
+                label: "notes",
+                domain: "localhost",
+            },
+            port: Some(80),
+            path: "",
+        };
+        assert_eq!(local.text(), "http://notes.localhost:80");
+        let tool = Address {
+            scheme: Scheme::Http,
+            host: Host::Loopback,
+            port: Some(49152),
+            path: "/?grant=abc",
+        };
+        assert_eq!(tool.text(), "http://127.0.0.1:49152/?grant=abc");
     }
 
     #[test]

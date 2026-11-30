@@ -17,7 +17,8 @@ use crate::answer::{ErrorBody, ErrorWords};
 use crate::api::wire::{DisabledView, EntryView};
 use crate::calendar::Timestamp;
 use crate::open::{Open, OpenError};
-use crate::resources::ResourceKind;
+use crate::registry::ApplicationName;
+use crate::resources::{ResourceKind, ResourceName};
 use crate::structure::Unsupported;
 use authz::AccessLevel;
 
@@ -224,7 +225,7 @@ pub(super) struct VersionOutput<'a> {
 /// the Application, that and its warning.
 #[derive(Debug, PartialEq, Serialize)]
 pub(super) struct GoBackOutput<'a> {
-    pub application: &'a str,
+    pub application: &'a ApplicationName,
     pub address: &'a str,
     pub serving_version: u64,
     pub was: u64,
@@ -259,7 +260,7 @@ pub(super) struct VisibleTo<'a> {
 /// projection of the API's answer.
 #[derive(Debug, PartialEq, Serialize)]
 pub(super) struct SwitchOutput<'a> {
-    pub application: &'a str,
+    pub application: &'a ApplicationName,
     pub address: &'a str,
     pub disabled: Option<&'a DisabledView<'a>>,
     pub changed: bool,
@@ -289,7 +290,7 @@ pub(super) struct ListedResourceOutput<'a> {
 /// What `vibe pull --json` prints.
 #[derive(Debug, PartialEq, Serialize)]
 pub(super) struct PullOutput<'a> {
-    pub resource: &'a str,
+    pub resource: &'a ResourceName,
     /// A database's; null for a Storage Resource.
     pub fingerprint: Option<&'a str>,
     pub your_access: AccessLevel,
@@ -320,8 +321,9 @@ pub(super) struct TestUsersDone {
 /// The Builder's own Grant, as copied into the test Users file.
 #[derive(Debug, PartialEq, Serialize)]
 pub(super) struct TestUsersGrant {
+    /// `test_users::BUILDER`, a constant of the program's.
     pub group: &'static str,
-    pub resource: String,
+    pub resource: ResourceName,
     pub access: AccessLevel,
 }
 
@@ -341,6 +343,8 @@ mod tests {
     use crate::answer::ErrorWords;
     use crate::api::wire::{DisabledView, EntryView};
     use crate::open::Open;
+    use crate::registry::ApplicationName;
+    use crate::resources::ResourceName;
 
     fn wire_of(done: &super::Done) -> serde_json::Value {
         serde_json::to_value(&done.json).expect("a report is written")
@@ -577,8 +581,9 @@ mod tests {
     #[test]
     fn vibe_go_back_prints_the_warning_only_when_the_application_is_disabled() {
         let undone = [std::borrow::Cow::Borrowed("0002_b")];
+        let shop = ApplicationName::from("shop");
         let plain = GoBackOutput {
-            application: "shop",
+            application: &shop,
             address: "shop.example.test",
             serving_version: 1,
             was: 2,
@@ -626,8 +631,9 @@ mod tests {
 
     #[test]
     fn disable_prints_no_serving_version_and_enable_prints_it_null_or_a_number() {
+        let shop = ApplicationName::from("shop");
         let output = |serving_version| SwitchOutput {
-            application: "shop",
+            application: &shop,
             address: "shop.example.test",
             disabled: None,
             changed: true,
@@ -680,13 +686,15 @@ mod tests {
             changed: true,
             grant: TestUsersGrant {
                 group: "builders",
-                resource: "orders".to_owned(),
+                resource: "orders".into(),
                 access: AccessLevel::Read,
             },
         };
+        let orders = ResourceName::from("orders");
+        let files = ResourceName::from("files");
         let database = Done::of(
             &PullOutput {
-                resource: "orders",
+                resource: &orders,
                 fingerprint: Some("ff"),
                 your_access: AccessLevel::Read,
                 files: vec![PulledFile {
@@ -706,7 +714,7 @@ mod tests {
         );
         let storage = Done::of(
             &PullOutput {
-                resource: "files",
+                resource: &files,
                 fingerprint: None,
                 your_access: AccessLevel::Write,
                 files: Vec::new(),

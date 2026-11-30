@@ -434,7 +434,7 @@ fn mirror(read: Reader<'_>) -> Result<Option<String>, ConfigError> {
         .map_err(|_| ConfigError::NotUtf8 { variable })?;
     let usable = match url::Url::parse(&text) {
         Ok(url) => {
-            matches!(url.scheme(), "http" | "https")
+            crate::scheme::Scheme::of(url.scheme()).is_some()
                 && url.has_host()
                 && url.fragment().is_none()
                 && below_mirror(&text, "a/b")

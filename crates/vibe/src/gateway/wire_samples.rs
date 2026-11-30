@@ -41,8 +41,9 @@ mod tests {
             registered,
         };
         let plain = kinds(ResourceKind::Postgres, None, None);
+        let user = crate::user::UserId::from("u-1");
         let of =
-            |reason, kinds| Refusal::of(reason, AccessLevel::Write, "devops", "u-1", None, kinds);
+            |reason, kinds| Refusal::of(reason, AccessLevel::Write, "devops", &user, None, kinds);
         let mut all = vec![
             Refusal::no_request(),
             Refusal::unknown_operation("nope"),
@@ -334,7 +335,7 @@ mod tests {
                     Rows {
                         columns: columns.into_iter().map(str::to_owned).collect(),
                         types,
-                        rows,
+                        rows: rows.into_iter().map(crate::open::Open::from).collect(),
                         affected,
                     }
                     .into_wire(

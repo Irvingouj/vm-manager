@@ -561,7 +561,13 @@ impl Oidc {
         if !self.confirm(awaiting.id, Some(&grant.digest())).await? {
             return Ok(pages::tool_over(&self.domain));
         }
-        let location = format!("http://127.0.0.1:{port}/?grant={}", grant.expose());
+        let location = crate::origin::Address {
+            scheme: crate::origin::Scheme::Http,
+            host: crate::origin::Host::Loopback,
+            port: Some(port),
+            path: &format!("/?grant={}", grant.expose()),
+        }
+        .text();
         Ok(pages::see_other(&location))
     }
 

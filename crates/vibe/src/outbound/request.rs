@@ -14,7 +14,8 @@
 
 use std::borrow::Cow;
 
-use hyper::header::{HeaderName, HeaderValue};
+use hyper::Method;
+use hyper::header::{self, HeaderName, HeaderValue};
 use serde::Deserialize;
 use serde::de::{self, Deserializer, IgnoredAny, IntoDeserializer, MapAccess, SeqAccess, Visitor};
 
@@ -123,40 +124,55 @@ pub enum BodyArg {
 /// and the address a secret.
 pub struct Args {
     pub url: String,
-    pub method: &'static str,
+    pub method: Method,
     pub headers: Vec<(HeaderName, HeaderValue)>,
     pub redirect: Redirect,
     pub body: BodyArg,
 }
 
-const METHODS: [&str; 7] = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
+/// The methods a call may name, `http`'s own.
+const METHODS: [Method; 7] = [
+    Method::GET,
+    Method::HEAD,
+    Method::POST,
+    Method::PUT,
+    Method::PATCH,
+    Method::DELETE,
+    Method::OPTIONS,
+];
+
+/// `keep-alive`, which `http` names no constant for.
+pub const KEEP_ALIVE: HeaderName = HeaderName::from_static("keep-alive");
 
 /// Headers the platform sets itself: given by the code, they are dropped.
 pub fn platform_sets(name: &HeaderName) -> bool {
-    matches!(
-        name.as_str(),
-        "host"
-            | "connection"
-            | "content-length"
-            | "transfer-encoding"
-            | "upgrade"
-            | "te"
-            | "trailer"
-            | "keep-alive"
-            | "expect"
-    ) || name.as_str().starts_with("proxy-")
+    [
+        header::HOST,
+        header::CONNECTION,
+        header::CONTENT_LENGTH,
+        header::TRANSFER_ENCODING,
+        header::UPGRADE,
+        header::TE,
+        header::TRAILER,
+        KEEP_ALIVE,
+        header::EXPECT,
+    ]
+    .contains(name)
+        || name.as_str().starts_with("proxy-")
 }
 
 /// The method a redirect goes on with, and whether its body is dropped:
 /// `303`, and `301` or `302` after a `POST`, go on as `GET` (a `HEAD` stays
 /// one) with no body; every other redirect sends the method and the body
 /// again.
-pub fn after_redirect(status: u16, method: &'static str) -> Redirected {
-    let (method, body) = match (status, method) {
-        (303, "HEAD") => ("HEAD", BodyAfter::Dropped),
-        (303, _) => ("GET", BodyAfter::Dropped),
-        (301 | 302, "POST") => ("GET", BodyAfter::Dropped),
-        (_, method) => (method, BodyAfter::Sent),
+pub fn after_redirect(status: u16, method: &Method) -> Redirected {
+    let (method, body) = match status {
+        303 if *method == Method::HEAD => (Method::HEAD, BodyAfter::Dropped),
+        303 => (Method::GET, BodyAfter::Dropped),
+        301 | 302 if *method == Method::POST => (Method::GET, BodyAfter::Dropped),
+        // One of `METHODS`, a variant with no allocation: the clone copies
+        // a tag.
+        _ => (method.clone(), BodyAfter::Sent),
     };
     Redirected { method, body }
 }
@@ -173,16 +189,18 @@ pub enum BodyAfter {
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Redirected {
-    pub method: &'static str,
+    pub method: Method,
     pub body: BodyAfter,
 }
 
 /// Whether a redirect to another host or port keeps this header.
 pub fn credential(name: &HeaderName) -> bool {
-    matches!(
-        name.as_str(),
-        "authorization" | "cookie" | "proxy-authorization"
-    )
+    [
+        header::AUTHORIZATION,
+        header::COOKIE,
+        header::PROXY_AUTHORIZATION,
+    ]
+    .contains(name)
 }
 
 // ------------------------------------------------------------ member readers
@@ -193,14 +211,14 @@ fn url_member<'de, D: Deserializer<'de>>(d: D) -> Result<Given<&'de str>, D::Err
 }
 
 /// The method, one of [`METHODS`] in any case; `null` is none.
-fn method_member<'de, D: Deserializer<'de>>(d: D) -> Result<Given<&'static str>, D::Error> {
+fn method_member<'de, D: Deserializer<'de>>(d: D) -> Result<Given<Method>, D::Error> {
     Ok(match Option::<&'de str>::deserialize(d) {
         Ok(None) => None,
         Ok(Some(given)) => Some(
             METHODS
                 .iter()
-                .find(|known| known.eq_ignore_ascii_case(given))
-                .copied()
+                .find(|known| known.as_str().eq_ignore_ascii_case(given))
+                .cloned()
                 .ok_or(Problem::MethodWord),
         ),
         Err(_) => Some(Err(Problem::MethodType)),
@@ -563,7 +581,7 @@ struct Wire<'a> {
     #[serde(default, deserialize_with = "url_member", borrow)]
     url: Given<&'a str>,
     #[serde(default, deserialize_with = "method_member")]
-    method: Given<&'static str>,
+    method: Given<Method>,
     #[serde(default, deserialize_with = "redirect_member")]
     redirect: Given<Redirect>,
     #[serde(default, deserialize_with = "headers_member")]
@@ -584,7 +602,7 @@ pub fn read(args: &Open) -> Result<Args, Problem> {
     if url.len() > ADDRESS_BYTES {
         return Err(Problem::UrlLong);
     }
-    let method = got(wire.method)?.unwrap_or("GET");
+    let method = got(wire.method)?.unwrap_or(Method::GET);
     let redirect = got(wire.redirect)?.unwrap_or(Redirect::Follow);
     let headers = got(wire.headers)?.unwrap_or_default();
     let body = got(wire.body)?.unwrap_or(BodyArg::None);
@@ -1039,7 +1057,7 @@ mod tests {
     fn a_call_with_nothing_but_an_address_is_a_get_that_follows() {
         let args =
             read(&json!({ "url": "https://a.example/" })).unwrap_or_else(|e| panic!("{e:?}"));
-        assert_eq!(args.method, "GET");
+        assert_eq!(args.method, Method::GET);
         assert_eq!(args.redirect, Redirect::Follow);
         assert!(args.headers.is_empty());
         assert!(matches!(args.body, BodyArg::None));
@@ -1050,7 +1068,7 @@ mod tests {
         for method in ["get", "Head", "POST", "put", "PATCH", "delete", "options"] {
             let args = read(&json!({ "url": "https://a.example/", "method": method }))
                 .unwrap_or_else(|e| panic!("{method}: {e:?}"));
-            assert_eq!(args.method, method.to_ascii_uppercase());
+            assert_eq!(args.method.as_str(), method.to_ascii_uppercase());
         }
         for method in ["TRACE", "CONNECT", "FOO", "", "GET "] {
             assert!(
@@ -1133,69 +1151,24 @@ mod tests {
 
     #[test]
     fn a_redirect_changes_the_method_and_drops_the_body_as_the_contract_says() {
-        assert_eq!(
-            after_redirect(303, "POST"),
-            Redirected {
-                method: "GET",
-                body: BodyAfter::Dropped
-            }
-        );
-        assert_eq!(
-            after_redirect(303, "PUT"),
-            Redirected {
-                method: "GET",
-                body: BodyAfter::Dropped
-            }
-        );
-        assert_eq!(
-            after_redirect(303, "HEAD"),
-            Redirected {
-                method: "HEAD",
-                body: BodyAfter::Dropped
-            }
-        );
-        assert_eq!(
-            after_redirect(301, "POST"),
-            Redirected {
-                method: "GET",
-                body: BodyAfter::Dropped
-            }
-        );
-        assert_eq!(
-            after_redirect(302, "POST"),
-            Redirected {
-                method: "GET",
-                body: BodyAfter::Dropped
-            }
-        );
-        assert_eq!(
-            after_redirect(301, "GET"),
-            Redirected {
-                method: "GET",
-                body: BodyAfter::Sent
-            }
-        );
-        assert_eq!(
-            after_redirect(302, "PUT"),
-            Redirected {
-                method: "PUT",
-                body: BodyAfter::Sent
-            }
-        );
-        assert_eq!(
-            after_redirect(307, "POST"),
-            Redirected {
-                method: "POST",
-                body: BodyAfter::Sent
-            }
-        );
-        assert_eq!(
-            after_redirect(308, "DELETE"),
-            Redirected {
-                method: "DELETE",
-                body: BodyAfter::Sent
-            }
-        );
+        let cases = [
+            (303, Method::POST, Method::GET, BodyAfter::Dropped),
+            (303, Method::PUT, Method::GET, BodyAfter::Dropped),
+            (303, Method::HEAD, Method::HEAD, BodyAfter::Dropped),
+            (301, Method::POST, Method::GET, BodyAfter::Dropped),
+            (302, Method::POST, Method::GET, BodyAfter::Dropped),
+            (301, Method::GET, Method::GET, BodyAfter::Sent),
+            (302, Method::PUT, Method::PUT, BodyAfter::Sent),
+            (307, Method::POST, Method::POST, BodyAfter::Sent),
+            (308, Method::DELETE, Method::DELETE, BodyAfter::Sent),
+        ];
+        for (status, from, method, body) in cases {
+            assert_eq!(
+                after_redirect(status, &from),
+                Redirected { method, body },
+                "{status} {from}"
+            );
+        }
     }
 
     #[test]

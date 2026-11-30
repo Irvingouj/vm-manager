@@ -76,7 +76,7 @@ pub struct Entry<'a> {
 #[derive(Clone, Copy, Debug)]
 pub struct Pull<'a> {
     pub request: &'a str,
-    pub user: &'a str,
+    pub user: &'a crate::user::UserId,
     pub resource: &'a ResourceName,
 }
 
@@ -308,7 +308,7 @@ impl OperationLog {
                      VALUES ($1, $2, NULL, NULL, $3, 'user', false, 'structure', NULL,
                              'unfinished')
                      RETURNING id",
-                    &[&request, &user, &resource.as_str()],
+                    &[&request, &user.as_str(), &resource.as_str()],
                 )
                 .await?;
             column(&row, "id")
@@ -332,7 +332,7 @@ impl OperationLog {
                                                 reason)
                      VALUES ($1, $2, NULL, NULL, $3, 'user', false, 'structure', NULL,
                              'refused', 'no-grant')",
-                    &[&request, &user, &resource.as_str()],
+                    &[&request, &user.as_str(), &resource.as_str()],
                 )
                 .await?;
             Ok(())

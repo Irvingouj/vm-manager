@@ -28,7 +28,7 @@ use super::versions::signed_in_for;
 use super::wire::{ChangedOutput, VisibleTo};
 use super::{Done, Ending, Exit, Output, call, not_success, shaped};
 use crate::api::MAX_ENTRY_BYTES;
-use crate::api::wire::{ApplicationView, ChangeBody, ChangedView, EntryBody, EntryView};
+use crate::api::wire::{ApplicationView, ChangeBody, ChangedView, EntryBody, EntryView, ShareKind};
 use crate::api_path::ApiPath;
 use crate::open::Open;
 use crate::resources::fits_text;
@@ -164,7 +164,15 @@ fn entry_text(text: &str) -> Result<String, Rejected> {
     Ok(text.to_owned())
 }
 
-const ENTRY_ARGS: [&str; 4] = ["user", "email", "group", "everyone"];
+/// The arguments that name an entry, in the order the command line's help
+/// and the group of required arguments list them: each word is the
+/// argument's clap id and its long flag.
+const ENTRY_FLAGS: [ShareKind; 4] = [
+    ShareKind::User,
+    ShareKind::Email,
+    ShareKind::Group,
+    ShareKind::Everyone,
+];
 
 impl<L: List> clap::Args for ChangeArgs<L> {
     fn augment_args(cmd: clap::Command) -> clap::Command {
@@ -184,27 +192,33 @@ impl<L: List> clap::Args for ChangeArgs<L> {
                     .required(true),
             )
             .arg(named(
-                "user",
+                ShareKind::User.word(),
                 "ID",
                 "A person, by their user id (vibe whoami shows it)",
             ))
             .arg(named(
-                "email",
+                ShareKind::Email.word(),
                 "ADDRESS",
                 "A person, by their email address: the one who signed in here with it",
             ))
-            .arg(named("group", "GROUP", "A Group, by its name"));
-        let entries: &[&str] = if Self::ENTRIES == Entries::PeopleAndEveryone {
+            .arg(named(
+                ShareKind::Group.word(),
+                "GROUP",
+                "A Group, by its name",
+            ));
+        let everyone = Self::ENTRIES == Entries::PeopleAndEveryone;
+        if everyone {
             cmd = cmd.arg(
-                Arg::new("everyone")
-                    .long("everyone")
+                Arg::new(ShareKind::Everyone.word())
+                    .long(ShareKind::Everyone.word())
                     .help("Everyone who can sign in to the installation")
                     .action(ArgAction::SetTrue),
             );
-            &ENTRY_ARGS
-        } else {
-            ENTRY_ARGS.get(..3).unwrap_or(&[])
-        };
+        }
+        let entries = ENTRY_FLAGS
+            .iter()
+            .filter(|flag| everyone || **flag != ShareKind::Everyone)
+            .map(|flag| flag.word());
         cmd.arg(
             Arg::new("json")
                 .long("json")
@@ -233,11 +247,12 @@ impl<L: List> FromArgMatches for ChangeArgs<L> {
         // Each entry with where it stood on the command line, then put in
         // that order.
         let mut placed: Vec<(usize, Given)> = Vec::new();
-        for (id, make) in [
-            ("user", Given::User as fn(String) -> Given),
-            ("email", Given::Email),
-            ("group", Given::Group),
+        for (flag, make) in [
+            (ShareKind::User, Given::User as fn(String) -> Given),
+            (ShareKind::Email, Given::Email),
+            (ShareKind::Group, Given::Group),
         ] {
+            let id = flag.word();
             if let (Some(indices), Some(values)) =
                 (matches.indices_of(id), matches.get_many::<String>(id))
             {
@@ -245,8 +260,8 @@ impl<L: List> FromArgMatches for ChangeArgs<L> {
             }
         }
         if Self::ENTRIES == Entries::PeopleAndEveryone
-            && matches.get_flag("everyone")
-            && let Some(index) = matches.index_of("everyone")
+            && matches.get_flag(ShareKind::Everyone.word())
+            && let Some(index) = matches.index_of(ShareKind::Everyone.word())
         {
             placed.push((index, Given::Everyone));
         }

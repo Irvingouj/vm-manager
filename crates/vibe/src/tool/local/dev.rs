@@ -758,7 +758,7 @@ impl Front {
 
     /// `http://<application>.localhost:<port>/`.
     fn address(&self, application: &ApplicationName) -> String {
-        format!("{}/", control::local_origin(application, self.port))
+        control::local_address(application, self.port, "/")
     }
 
     /// One line of output: `json` with `--json`, else `words`.
@@ -1154,7 +1154,7 @@ impl Front {
                 let target = request.uri().path_and_query().map_or("/", |p| p.as_str());
                 return page::redirect(
                     StatusCode::TEMPORARY_REDIRECT,
-                    &format!("{}{target}", control::local_origin(&application, self.port)),
+                    &control::local_address(&application, self.port, target),
                 )
                 .map(Sent::from);
             }
@@ -1320,7 +1320,7 @@ impl Front {
         request: Request<Incoming>,
         application: &ApplicationName,
     ) -> Response<Full<Bytes>> {
-        let own_origin = control::local_origin(application, self.port);
+        let own_origin = control::local_address(application, self.port, "");
         if let Some(origin) = request.headers().get(ORIGIN)
             && !origin
                 .as_bytes()

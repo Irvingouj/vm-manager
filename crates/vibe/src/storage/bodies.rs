@@ -562,6 +562,10 @@ mod tests {
             // The 17th waits; the request ends under it.
             let waiting_bodies = Arc::clone(&bodies);
             let program = open();
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "test: the handle is awaited below, within WAIT, for the place it got"
+            )]
             let waiting = tokio::spawn(async move {
                 let program = program;
                 waiting_bodies.guard(&program, &app("a")).await

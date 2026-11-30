@@ -35,6 +35,20 @@ pub const STAND_IN_USER_HEADER: &str = "x-vm-stand-in-user";
 /// The stand-in sign-in's header for the User's Groups, comma-separated.
 pub const STAND_IN_GROUPS_HEADER: &str = "x-vm-stand-in-groups";
 
+words! {
+    /// How people sign in to the installation: the `sign_in` member of
+    /// `GET /v1/installation`, written by the API, shown by the Dashboard's
+    /// installation page and read by the tool's `sign-in`.
+    SignInWay {
+        /// OIDC is connected.
+        Oidc => "oidc",
+        /// The development stand-in, OIDC not connected.
+        StandIn => "stand-in",
+        /// Neither: nobody can sign in.
+        Nobody => "none",
+    }
+}
+
 /// The `400` a request is answered, in plain text, when its sign-in is
 /// malformed. Built here, once.
 pub fn malformed_refusal() -> Response<Full<Bytes>> {

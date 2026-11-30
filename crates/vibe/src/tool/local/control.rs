@@ -55,6 +55,7 @@ use super::postgres::Local;
 use super::{Reading, Wanted};
 use crate::hidden::HiddenText;
 use crate::open::Open;
+use crate::origin::{Address, Host, Scheme};
 use crate::registry::ApplicationName;
 use crate::structure::TableName;
 
@@ -110,22 +111,30 @@ impl ControlSecret {
 /// A `vibe dev` found running: where it listens and its secret.
 pub(super) struct Found {
     port: u16,
-    application: String,
+    application: ApplicationName,
     secret: ControlSecret,
 }
 
-/// `http://<application>.localhost:<port>`: the origin of the local run's own
-/// address, the one place it is written. The program made both parts (a
-/// validated name and a port it listens on); no operator text is in it, so it
-/// is written by hand and not through `url::Url`.
-pub(super) fn local_origin(application: &impl std::fmt::Display, port: u16) -> String {
-    format!("http://{application}.localhost:{port}")
+/// `http://<application>.localhost:<port><path>`: an address of the local
+/// run's own, `path` empty for its origin. Written by `origin::Address`, the
+/// one writer of an address.
+pub(super) fn local_address(application: &ApplicationName, port: u16, path: &str) -> String {
+    Address {
+        scheme: Scheme::Http,
+        host: Host::Under {
+            label: application.as_str(),
+            domain: "localhost",
+        },
+        port: Some(port),
+        path,
+    }
+    .text()
 }
 
 impl Found {
     /// Its address: `http://<application>.localhost:<port>/`.
     pub(super) fn address(&self) -> String {
-        format!("{}/", local_origin(&self.application, self.port))
+        local_address(&self.application, self.port, "/")
     }
 
     /// Whether `other` is the same file of the same `vibe dev`: a rename
@@ -174,7 +183,8 @@ pub(super) fn write(
         crate::random::hex::<8>().map_err(|_| WriteFailed::NoRandomness(NoRandomness::System))?
     ));
     let text = serde_json::to_string(&ControlFile {
-        application: application.as_str().to_owned(),
+        // An `Arc`'s count raised, no copy.
+        application: ApplicationName::clone(application),
         port,
         // A copy made on purpose, once, to be written to the file.
         secret: secret.0.clone(),
@@ -257,7 +267,10 @@ fn read(local: &Local) -> Option<Found> {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ControlFile {
-    application: String,
+    /// The local run's Application, which the tool takes from the project
+    /// with `ApplicationName::shaped`: read with the same rule.
+    #[serde(deserialize_with = "crate::application_name::shaped_member")]
+    application: ApplicationName,
     port: u16,
     #[serde(serialize_with = "crate::hidden::store")]
     secret: HiddenText,
@@ -369,7 +382,7 @@ impl Sent {
 /// in hex (they are bytes).
 pub(super) fn request_body(wanted: &Wanted<'_>) -> RequestBody {
     RequestBody {
-        as_user: wanted.user.to_owned(),
+        as_user: wanted.user.as_str().to_owned(),
         body: crate::hex::encode(&wanted.body),
         headers: wanted
             .headers
@@ -470,7 +483,7 @@ async fn exchange(found: &Found, sent: &Sent) -> Result<(StatusCode, Bytes), Unr
         .uri(sent.path().as_str())
         .header(
             HOST,
-            format!("{}.localhost:{}", found.application, found.port),
+            format!("{}.localhost:{}", found.application.as_str(), found.port),
         )
         .header(SECRET_HEADER, secret)
         .header(CONTENT_TYPE, "application/json")

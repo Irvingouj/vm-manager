@@ -508,26 +508,35 @@ async fn split(file: &RowsFile, name: &str) -> Result<Vec<Owned>, Ending> {
         standins::statements(&text).map(|list| {
             list.into_iter()
                 .map(|statement| {
-                    let types = pg_query::parse(statement.text, 0)
+                    // Each top-level statement's node, as the parser's own
+                    // `statement_types` reads them (by `NodeEnum`, not by
+                    // its names for them).
+                    let kinds: Vec<StatementKind> = pg_query::parse(statement.text, 0)
                         .map(|parsed| {
                             parsed
-                                .statement_types()
+                                .protobuf
+                                .stmts
                                 .iter()
-                                .map(|t| (*t).to_owned())
-                                .collect::<Vec<String>>()
+                                .filter_map(|raw| raw.stmt.as_ref()?.node.as_ref())
+                                .map(|node| match node {
+                                    pg_query::NodeEnum::TransactionStmt(_) => {
+                                        StatementKind::Transaction
+                                    }
+                                    pg_query::NodeEnum::InsertStmt(_)
+                                    | pg_query::NodeEnum::UpdateStmt(_)
+                                    | pg_query::NodeEnum::DeleteStmt(_)
+                                    | pg_query::NodeEnum::MergeStmt(_) => StatementKind::Counts,
+                                    _ => StatementKind::Other,
+                                })
+                                .collect()
                         })
                         .unwrap_or_default();
                     Owned {
                         text: statement.text.to_owned(),
                         first_line: statement.first_line.to_owned(),
-                        kind: if types.iter().any(|t| t == "TransactionStmt") {
+                        kind: if kinds.contains(&StatementKind::Transaction) {
                             StatementKind::Transaction
-                        } else if types.iter().any(|t| {
-                            matches!(
-                                t.as_str(),
-                                "InsertStmt" | "UpdateStmt" | "DeleteStmt" | "MergeStmt"
-                            )
-                        }) {
+                        } else if kinds.contains(&StatementKind::Counts) {
                             StatementKind::Counts
                         } else {
                             StatementKind::Other

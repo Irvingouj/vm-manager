@@ -280,7 +280,7 @@ pub(super) async fn switch_then_405<H: ApiHost>(
 /// What a change of a list of an Application says in the program's log.
 #[derive(Serialize)]
 pub(crate) struct ListChange<'a> {
-    application: &'a str,
+    application: &'a ApplicationName,
     by: &'a str,
     added: Vec<KeptView<'a>>,
     removed: Vec<KeptView<'a>>,
@@ -483,7 +483,7 @@ impl Api {
             && (!added.is_empty() || !removed.is_empty())
         {
             let what = ListChange {
-                application: name.as_str(),
+                application: name,
                 by: user.id.as_str(),
                 added: added.iter().map(KeptView::of).collect(),
                 removed: removed.iter().map(KeptView::of).collect(),
@@ -617,7 +617,7 @@ impl Api {
                 Ok(Answer::json(
                     StatusCode::OK,
                     &GoneBackView {
-                        application: Cow::Borrowed(name.as_str()),
+                        application: Cow::Borrowed(name),
                         serving_version: to.map_or(0, VersionNumber::get),
                         was: from.get(),
                         migrations_not_undone: migrations_not_undone
@@ -757,8 +757,9 @@ mod record_tests {
             entry(Kept::Group("g".into()), None),
         ];
         let removed = [entry(Kept::Everyone, None)];
+        let notes = crate::registry::ApplicationName::from("notes");
         let what = || ListChange {
-            application: "notes",
+            application: &notes,
             by: "u1",
             added: added.iter().map(KeptView::of).collect(),
             removed: removed.iter().map(KeptView::of).collect(),

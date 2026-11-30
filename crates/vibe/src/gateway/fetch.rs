@@ -22,7 +22,8 @@ use std::time::Duration;
 use bytes::Bytes;
 use http_body_util::BodyExt;
 use hyper::header::{
-    CONTENT_LENGTH, HOST, HeaderMap, HeaderName, HeaderValue, LOCATION, USER_AGENT,
+    CONNECTION, CONTENT_ENCODING, CONTENT_LANGUAGE, CONTENT_LENGTH, CONTENT_LOCATION, CONTENT_TYPE,
+    HOST, HeaderMap, HeaderName, HeaderValue, LOCATION, TRANSFER_ENCODING, USER_AGENT,
 };
 use hyper::{Method, Request};
 use openworkers_runtime_v8::runtime::stream_manager::{StreamChunk, StreamId, StreamManager};
@@ -204,7 +205,7 @@ struct Work {
     activity: Activity,
     log: Arc<OperationLog>,
     calls: Arc<Calls>,
-    method: &'static str,
+    method: Method,
     headers: Vec<(HeaderName, HeaderValue)>,
     redirect: Redirect,
     body: Payloads,
@@ -598,7 +599,7 @@ enum Next {
     Answer,
     Follow {
         to: Result<Target, Option<String>>,
-        method: &'static str,
+        method: Method,
         drop_body: bool,
     },
     Fail(Failed),
@@ -758,13 +759,13 @@ impl Work {
                     if drop_body {
                         self.body = Payloads::None;
                         self.headers.retain(|(name, _)| {
-                            !matches!(
-                                name.as_str(),
-                                "content-type"
-                                    | "content-encoding"
-                                    | "content-language"
-                                    | "content-location"
-                            )
+                            ![
+                                CONTENT_TYPE,
+                                CONTENT_ENCODING,
+                                CONTENT_LANGUAGE,
+                                CONTENT_LOCATION,
+                            ]
+                            .contains(name)
                         });
                     }
                     match to {
@@ -889,7 +890,9 @@ impl Work {
     /// The request for this hop.
     fn build(&self, payload: Payload) -> Option<Request<Payload>> {
         let mut builder = Request::builder()
-            .method(Method::from_bytes(self.method.as_bytes()).ok()?)
+            // One of the seven methods `request::read` takes, a variant with
+            // no allocation: the clone copies a tag.
+            .method(self.method.clone())
             .uri(self.target.target())
             .header(HOST, self.target.authority());
         let mut sets_agent = false;
@@ -934,7 +937,7 @@ impl Work {
                     return Next::Fail(limit(LimitWord::Redirects));
                 }
                 let request::Redirected { method, body } =
-                    request::after_redirect(status, self.method);
+                    request::after_redirect(status, &self.method);
                 // The `Next` below keeps a bool, which is not ours to retype here.
                 let drop_body = body == request::BodyAfter::Dropped;
                 if !drop_body && matches!(self.body, Payloads::Stream { .. }) {
@@ -963,7 +966,7 @@ impl Work {
         } = head;
         let status = response.status();
         let (parts, body) = response.into_parts();
-        let no_body = self.method == "HEAD" || matches!(status.as_u16(), 204 | 205 | 304);
+        let no_body = self.method == Method::HEAD || matches!(status.as_u16(), 204 | 205 | 304);
         let length = parts
             .headers
             .get(CONTENT_LENGTH)
@@ -998,10 +1001,7 @@ impl Work {
             .headers
             .iter()
             .filter(|(name, _)| {
-                !matches!(
-                    name.as_str(),
-                    "connection" | "transfer-encoding" | "keep-alive"
-                )
+                ![CONNECTION, TRANSFER_ENCODING, request::KEEP_ALIVE].contains(name)
             })
             .map(|(name, value)| FetchedHeader {
                 name: name.as_str(),

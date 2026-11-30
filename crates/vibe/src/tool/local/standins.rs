@@ -258,7 +258,7 @@ fn read_storage(project: &Path, name: &ResourceName) -> Option<StorageFile> {
     let text = String::from_utf8(bytes).ok()?;
     let body = super::super::pull::read_storage_file(text.as_bytes())?;
     if body.generated.as_deref() != Some(super::super::pull::STORAGE_GENERATED)
-        || body.resource.as_deref() != Some(name.as_str())
+        || body.resource.as_ref() != Some(name)
     {
         return None;
     }

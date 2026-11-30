@@ -33,6 +33,7 @@ use crate::oplog::{LoggedEntry, Outcome};
 use crate::registry::{AdminApplication, DeclaredAccess};
 use crate::resource_name::ResourceName;
 use crate::resources::{Group, ResourceKind};
+use crate::sign_in::SignInWay;
 use crate::theme::{self, Icon, Layout, Mark, NoticeAttrs, Role};
 use authz::AccessLevel;
 
@@ -788,7 +789,7 @@ fn filter_form(typed: &Typed, error: Option<(LogFilter, &str)>) -> Markup {
                             option value="" selected[typed.outcome.is_empty()] { "Any" }
                             @for outcome in Outcome::ALL {
                                 option value=(outcome.word()) selected[typed.outcome == outcome.word()] {
-                                    (outcome_label(*outcome))
+                                    (theme::label(outcome.word()))
                                 }
                             }
                         }
@@ -822,33 +823,18 @@ fn filter_form(typed: &Typed, error: Option<(LogFilter, &str)>) -> Markup {
 }
 
 /// The mark of an outcome: its drawing, its colour and its word.
-/// An Access level's name as the page capitalizes it.
-fn level_label(level: AccessLevel) -> &'static str {
-    match level {
-        AccessLevel::Structure => "Structure",
-        AccessLevel::Read => "Read",
-        AccessLevel::Write => "Write",
-    }
-}
-
-/// An outcome's name as the page capitalizes it.
-fn outcome_label(outcome: Outcome) -> &'static str {
-    match outcome {
-        Outcome::Allowed => "Allowed",
-        Outcome::Refused => "Refused",
-        Outcome::Failed => "Failed",
-        Outcome::Unfinished => "Unfinished",
-    }
-}
-
 fn outcome_mark(outcome: Outcome) -> Markup {
-    let (icon, word) = match outcome {
-        Outcome::Allowed => (Icon::Check, "Allowed"),
-        Outcome::Refused => (Icon::Cross, "Refused"),
-        Outcome::Failed => (Icon::Warn, "Failed"),
-        Outcome::Unfinished => (Icon::Pending, "Unfinished"),
+    let icon = match outcome {
+        Outcome::Allowed => Icon::Check,
+        Outcome::Refused => Icon::Cross,
+        Outcome::Failed => Icon::Warn,
+        Outcome::Unfinished => Icon::Pending,
     };
-    theme::named(icon, word, &format!("mark {}", outcome.word()))
+    theme::named(
+        icon,
+        &theme::label(outcome.word()),
+        &format!("mark {}", outcome.word()),
+    )
 }
 
 /// The entries, newest first, with the links to older and newest ones.
@@ -1048,7 +1034,7 @@ fn entry_html(
 pub(crate) fn installation(
     viewer: &Viewer<'_>,
     domain: &str,
-    sign_in: &str,
+    sign_in: SignInWay,
     address: Option<&str>,
     connection: Option<&Stored>,
 ) -> Answer {
@@ -1057,18 +1043,12 @@ pub(crate) fn installation(
         dl.facts.big {
             dt { "Domain" }
             dd data-vm-domain { code { (domain) } }
-            @match sign_in {
-                "oidc" => {
-                    dt { "Sign-in" }
-                    dd data-vm-sign-in="oidc" { "OIDC, at " code { (address.unwrap_or_default()) } }
-                }
-                "stand-in" => {
-                    dt { "Sign-in" }
-                    dd data-vm-sign-in="stand-in" { "The stand-in, for tests and the local run: OIDC is not connected." }
-                }
-                _ => {
-                    dt { "Sign-in" }
-                    dd data-vm-sign-in="none" { "Nobody can sign in: OIDC is not connected." }
+            dt { "Sign-in" }
+            dd data-vm-sign-in=(sign_in.word()) {
+                @match sign_in {
+                    SignInWay::Oidc => { "OIDC, at " code { (address.unwrap_or_default()) } }
+                    SignInWay::StandIn => { "The stand-in, for tests and the local run: OIDC is not connected." }
+                    SignInWay::Nobody => { "Nobody can sign in: OIDC is not connected." }
                 }
             }
             @if let Some(connection) = connection {
@@ -1437,7 +1417,7 @@ fn grant_form(resource_name: &str, kind: ResourceKind, form: &GrantForm) -> Mark
                     {
                         @for level in levels {
                             option value=(level.word()) selected[form.access.as_deref() == Some(level.word())] {
-                                (level_label(level))
+                                (theme::label(level.word()))
                             }
                         }
                     }

@@ -101,7 +101,7 @@ use theirs::Theirs;
 use wire::{Amendable, Report};
 
 use crate::registry::is_dns_label;
-use crate::sign_in::MAX_STAND_IN_VALUE_BYTES;
+use crate::sign_in::{MAX_STAND_IN_VALUE_BYTES, SignInWay};
 
 /// What `vibe --help` says about exit codes.
 pub const EXIT_CODES: &str = "\
@@ -1179,27 +1179,30 @@ async fn sign_in(args: &SignInArgs) -> Result<Done, Ending> {
         return Err(not_success(at, &reply));
     }
     let installation: InstallationAnswer = shaped(at, json_of(at, reply.json)?)?;
-    let (made, through_browser) = match (installation.sign_in.as_str(), &args.stand_in_user) {
-        ("none", _) => {
+    // Read as text and then as a word, so that a word this tool does not
+    // know is said as such (below), not as an answer of another shape.
+    let way = SignInWay::of(&installation.sign_in);
+    let (made, through_browser) = match (way, &args.stand_in_user) {
+        (Some(SignInWay::Nobody), _) => {
             return Err(sign_in_refused(format!(
                 "the installation at {} ({}) has no sign-in yet: OIDC is not connected. A Platform administrator connects it with `vibe admin connect-oidc`; then run this command again",
                 at, args.domain
             )));
         }
-        ("stand-in", None) => {
+        (Some(SignInWay::StandIn), None) => {
             return Err(sign_in_refused(format!(
                 "the installation at {} ({}) takes the stand-in sign-in only, which needs --stand-in-user <id>: run the command again with it",
                 at, args.domain
             )));
         }
-        ("stand-in", Some(user)) => (stand_in(args, user).await?, false),
-        ("oidc", Some(_)) => {
+        (Some(SignInWay::StandIn), Some(user)) => (stand_in(args, user).await?, false),
+        (Some(SignInWay::Oidc), Some(_)) => {
             return Err(sign_in_refused(format!(
                 "the installation at {} ({}) signs in through the browser (OIDC), not with --stand-in-user: run the command again without --stand-in-user and --stand-in-groups",
                 at, args.domain
             )));
         }
-        ("oidc", None) => {
+        (Some(SignInWay::Oidc), None) => {
             let address = installation
                 .sign_in_address
                 .as_deref()
@@ -1217,7 +1220,7 @@ async fn sign_in(args: &SignInArgs) -> Result<Done, Ending> {
             .await?;
             (shaped::<Made>(at, answer)?, true)
         }
-        (_, _) => {
+        (None, _) => {
             return Err(unexpected(at, "it names a sign-in this tool does not know"));
         }
     };

@@ -857,7 +857,8 @@ impl ApiError {
                     .collect(),
             }),
             Self::NoGrant { resource, contact } => Extras::NoGrant(NoGrant {
-                resource: resource.as_str().to_owned(),
+                // Copied once, into the refusal's body.
+                resource: Some(resource.clone()),
                 contact: contact.clone(),
             }),
             _ => Extras::Nothing(NoExtras {}),

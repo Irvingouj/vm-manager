@@ -51,6 +51,8 @@ disallowed-methods = [
   { path = "rand::rng", reason = "the one source of randomness is crate::random (AGENTS.md, rule 19)", allow-invalid = true },
   { path = "tokio::fs::rename", reason = "a file lands through crate::disk::write_atomic (AGENTS.md, rule 22)", allow-invalid = true },
   { path = "tokio::fs::set_permissions", reason = "a mode is a named one of crate::disk (AGENTS.md, rule 22)", allow-invalid = true },
+  { path = "tokio::task::spawn", reason = "every spawned task has an owner (AGENTS.md, rule 6): crate::task::OwnedTask::spawn, or a JoinSet its owner holds; task.rs, the home, says so with #[expect]" },
+  { path = "tokio::task::spawn_local", reason = "every spawned task has an owner (AGENTS.md, rule 6): a JoinSet its owner holds (JoinSet::spawn_local)" },
   { path = "tokio::sync::mpsc::unbounded_channel", reason = "unbounded: use tokio::sync::mpsc::channel with a stated bound" },
   { path = "std::sync::mpsc::channel", reason = "unbounded: use std::sync::mpsc::sync_channel with a stated bound" },
   { path = "futures::channel::mpsc::unbounded", reason = "unbounded: use futures::channel::mpsc::channel with a stated bound", allow-invalid = true },

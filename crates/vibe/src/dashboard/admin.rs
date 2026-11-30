@@ -624,7 +624,7 @@ impl Ingress {
     /// with OIDC the connection as `GET /v1/oidc` reads it.
     pub(super) async fn installation_page(&self, viewer: &Viewer<'_>) -> Answer {
         let facts = self.api.installation_facts();
-        let connection = if facts.sign_in == "oidc" {
+        let connection = if facts.sign_in == crate::sign_in::SignInWay::Oidc {
             match self.api.oidc_connection().await {
                 Ok(connection) => connection,
                 Err(error) => return self.unavailable(viewer, &error),

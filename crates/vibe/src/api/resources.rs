@@ -579,7 +579,8 @@ impl Api {
                 // Only the first 100 are copied; the rest are counted.
                 if declared.len() < 100 {
                     declared.push(RemovedDeclaredBy {
-                        application: typed.as_str().to_owned(),
+                        // An `Arc`'s count raised, no copy.
+                        application: crate::registry::ApplicationName::clone(&typed),
                         version: serving.version,
                         access: declaration.level,
                     });
@@ -1074,7 +1075,7 @@ impl Api {
             return Ok(Answer::json(
                 StatusCode::OK,
                 &LocationChangedView {
-                    resource: Cow::Borrowed(name.as_str()),
+                    resource: Cow::Borrowed(name),
                     location: location_now,
                     changed: false,
                     files_moved: false,
@@ -1155,7 +1156,7 @@ impl Api {
                 Ok(Answer::json(
                     StatusCode::OK,
                     &LocationChangedView {
-                        resource: Cow::Borrowed(name.as_str()),
+                        resource: Cow::Borrowed(name),
                         location: AdminLocation {
                             backend: Backend::Directory,
                             directory: new_path.to_string_lossy().into_owned(),
@@ -1191,7 +1192,7 @@ impl Api {
                 Ok(Answer::json(
                     StatusCode::OK,
                     &LocationChangedView {
-                        resource: Cow::Borrowed(name.as_str()),
+                        resource: Cow::Borrowed(name),
                         location: AdminLocation {
                             backend: Backend::Directory,
                             directory: new_path.to_string_lossy().into_owned(),
@@ -1309,8 +1310,8 @@ impl Api {
             GrantWritten::Written(change) => Ok(Answer::json(
                 StatusCode::OK,
                 &GrantSet {
-                    resource: Cow::Borrowed(resource.name.as_str()),
-                    group: Cow::Borrowed(group.as_str()),
+                    resource: Cow::Borrowed(&resource.name),
+                    group: Cow::Borrowed(&group),
                     access: level,
                     changed: change.changed,
                     was: change.was,
@@ -1346,8 +1347,8 @@ impl Api {
             GrantWritten::Written(change) => Ok(Answer::json(
                 StatusCode::OK,
                 &GrantRevoked {
-                    resource: Cow::Borrowed(resource.name.as_str()),
-                    group: Cow::Borrowed(group.as_str()),
+                    resource: Cow::Borrowed(&resource.name),
+                    group: Cow::Borrowed(&group),
                     changed: change.changed,
                     was: change.was,
                 },
@@ -1377,7 +1378,7 @@ impl Api {
         let resource = self.found(name).await?;
         let pull = Pull {
             request,
-            user: user.id.as_str(),
+            user: &user.id,
             resource: name,
         };
         match self
@@ -1432,7 +1433,7 @@ impl Api {
             let answer = Answer::json(
                 StatusCode::OK,
                 &StorageStructureView {
-                    resource: Cow::Borrowed(name.as_str()),
+                    resource: Cow::Borrowed(name),
                     kind: ResourceKind::Storage,
                     your_access: held,
                     contact: Cow::Owned(resource.contact().to_string()),
@@ -1497,7 +1498,7 @@ impl Api {
             let answer = Answer::json(
                 StatusCode::OK,
                 &StructureView {
-                    resource: Cow::Borrowed(name.as_str()),
+                    resource: Cow::Borrowed(name),
                     kind: ResourceKind::Postgres,
                     fingerprint: Cow::Borrowed(pulled.fingerprint.as_str()),
                     your_access: held,

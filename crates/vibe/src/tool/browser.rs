@@ -62,6 +62,7 @@ use crate::oidc::path::OidcPattern;
 use crate::oidc::tool::{check_code, shown_code};
 use crate::oidc::under_way::MAX_MACHINE;
 use crate::open::Open;
+use crate::scheme::Scheme;
 use maud::html;
 
 use crate::theme::{self, Icon, Layout, Mark, Place};
@@ -104,7 +105,7 @@ pub async fn sign_in(
     let deadline = Instant::now() + timeout;
     let base = Url::parse(sign_in_address)
         .ok()
-        .filter(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
+        .filter(|u| Scheme::of(u.scheme()).is_some() && u.host_str().is_some())
         .ok_or_else(|| unexpected(*at, "the sign-in address it gave is not one"))?;
     let verifier = Secret::random().ok_or_else(|| {
         Ending::new(
@@ -652,6 +653,10 @@ mod port_tests {
     async fn meet(head: String, said: Said) -> (String, Option<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test: the handle is awaited below for the text the browser got"
+        )]
         let client = tokio::spawn(async move {
             let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
             stream.write_all(head.as_bytes()).await.unwrap();

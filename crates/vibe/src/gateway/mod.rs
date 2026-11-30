@@ -224,7 +224,7 @@ impl Refusal {
         reason: authz::Reason,
         needed: AccessLevel,
         name: &str,
-        user: &str,
+        user: &crate::user::UserId,
         resource: Option<&Resource>,
         kinds: Kinds,
     ) -> Self {
@@ -309,7 +309,8 @@ impl Refusal {
                     needed,
                     held,
                     format!(
-                        "the User {user:?} holds {holds} on {name:?} through their Groups and this operation needs {:?}: ask {contact} for access",
+                        "the User {:?} holds {holds} on {name:?} through their Groups and this operation needs {:?}: ask {contact} for access",
+                        user.as_str(),
                         needed.word()
                     ),
                 )
@@ -965,7 +966,7 @@ impl PlatformGateway {
                         reason,
                         needed,
                         name,
-                        in_flight.user.id.as_str(),
+                        &in_flight.user.id,
                         resource.as_deref(),
                         kinds,
                     )),

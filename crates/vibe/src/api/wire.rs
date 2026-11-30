@@ -31,8 +31,8 @@ use crate::answer::{ErrorBody, NoExtras, RefusalReason};
 use crate::calendar::{Day, Timestamp};
 use crate::open::Open;
 pub(crate) use crate::own_db::Recorded;
-use crate::registry::{DeclaredAccess, Entry, Named, VersionRecord};
-use crate::resources::{Logins, ResourceKind, Warning};
+use crate::registry::{ApplicationName, DeclaredAccess, Entry, Named, VersionRecord};
+use crate::resources::{Group, Logins, ResourceKind, ResourceName, Warning};
 use authz::AccessLevel;
 
 /// The members a refusal has beside `reason` and `message`, by what it is
@@ -152,11 +152,13 @@ pub(crate) struct LoginFailure {
     pub why: String,
 }
 
-/// `no-grant`: the Resource and whom to ask for a Grant on it.
+/// `no-grant`: the Resource and whom to ask for a Grant on it. The server
+/// always writes the Resource (the name of the request's path); a reader
+/// finds `None` where the member is absent.
 #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct NoGrant {
-    pub resource: String,
+    pub resource: Option<ResourceName>,
     pub contact: String,
 }
 
@@ -338,7 +340,7 @@ pub(crate) struct SwitchedView<'a> {
 /// (jsonb), passed through; a reader names the shape it needs of them.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct VersionView<'a> {
-    pub application: Cow<'a, str>,
+    pub application: Cow<'a, ApplicationName>,
     pub number: u64,
     pub declared_access: Open,
     pub git_commit: Cow<'a, str>,
@@ -354,7 +356,7 @@ impl<'a> VersionView<'a> {
         // The registry holds the stored members as they were read; they are
         // copied once here, into the answer, for one Version answered.
         Self {
-            application: Cow::Borrowed(version.application.as_str()),
+            application: Cow::Borrowed(&version.application),
             number: version.number,
             declared_access: version.declared_access.clone(),
             git_commit: Cow::Borrowed(&version.git_commit),
@@ -394,7 +396,7 @@ pub(crate) struct ListedApplicationsView<'a> {
 /// What `POST /v1/applications/<name>/go-back` answers.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct GoneBackView<'a> {
-    pub application: Cow<'a, str>,
+    pub application: Cow<'a, ApplicationName>,
     pub serving_version: u64,
     pub was: u64,
     pub migrations_not_undone: Vec<Cow<'a, str>>,
@@ -578,7 +580,9 @@ pub(crate) struct AdminChangedView {
 /// An Application that declares a Resource that was removed.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct RemovedDeclaredBy {
-    pub application: String,
+    /// A name of the registry's, which may be one of the platform's own.
+    #[serde(deserialize_with = "crate::application_name::shaped_member")]
+    pub application: ApplicationName,
     pub version: u64,
     pub access: AccessLevel,
 }
@@ -599,7 +603,7 @@ pub(crate) struct RemoveView<'a> {
 /// The answer of a change of a Storage Resource's location.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct LocationChangedView<'a> {
-    pub resource: Cow<'a, str>,
+    pub resource: Cow<'a, ResourceName>,
     pub location: AdminLocation,
     pub changed: bool,
     pub files_moved: bool,
@@ -625,8 +629,8 @@ pub(crate) struct GrantsView<'a> {
 /// The answer of giving a Group a Grant.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct GrantSet<'a> {
-    pub resource: Cow<'a, str>,
-    pub group: Cow<'a, str>,
+    pub resource: Cow<'a, ResourceName>,
+    pub group: Cow<'a, Group>,
     pub access: AccessLevel,
     pub changed: bool,
     /// What the Group held before; null for nothing.
@@ -636,8 +640,8 @@ pub(crate) struct GrantSet<'a> {
 /// The answer of revoking a Group's Grant.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct GrantRevoked<'a> {
-    pub resource: Cow<'a, str>,
-    pub group: Cow<'a, str>,
+    pub resource: Cow<'a, ResourceName>,
+    pub group: Cow<'a, Group>,
     pub changed: bool,
     pub was: Option<AccessLevel>,
 }
@@ -655,7 +659,7 @@ pub(crate) struct GroupGrantView {
 /// `GET /v1/admin/grants?group=<group>`.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct GroupGrantsView<'a> {
-    pub group: Cow<'a, str>,
+    pub group: Cow<'a, Group>,
     pub grants: Vec<GroupGrantView>,
 }
 
@@ -665,7 +669,7 @@ pub(crate) use crate::structure::Unsupported;
 /// `GET /v1/resources/<name>/structure` of a database Resource.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct StructureView<'a> {
-    pub resource: Cow<'a, str>,
+    pub resource: Cow<'a, ResourceName>,
     pub kind: ResourceKind,
     pub fingerprint: Cow<'a, str>,
     pub your_access: Option<AccessLevel>,
@@ -680,7 +684,7 @@ pub(crate) struct StructureView<'a> {
 /// structure, so the answer is the Resource and the User's Grant.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct StorageStructureView<'a> {
-    pub resource: Cow<'a, str>,
+    pub resource: Cow<'a, ResourceName>,
     pub kind: ResourceKind,
     pub your_access: Option<AccessLevel>,
     pub contact: Cow<'a, str>,
@@ -793,7 +797,7 @@ pub(crate) struct LoginsBody {
 /// The body of `POST /v1/resources/<name>/grants`.
 #[derive(Debug, PartialEq, Serialize)]
 pub(crate) struct GrantBody<'a> {
-    pub group: &'a str,
+    pub group: &'a Group,
     pub access: AccessLevel,
 }
 
@@ -822,6 +826,20 @@ pub(crate) struct VersionBody<'a> {
 pub(crate) struct MigrationBody<'a> {
     pub name: &'a str,
     pub sql: &'a str,
+}
+
+words! {
+    /// How a person names an entry of a list (a person by email or by user
+    /// id, a Group, everyone): the Dashboard's sharing form's `kind`, and
+    /// the tool's flags (`--email`, `--user`, `--group`, `--everyone`, each
+    /// the clap argument's id). The members of [`EntryBody`] are the same
+    /// words.
+    ShareKind {
+        Email => "email",
+        User => "user",
+        Group => "group",
+        Everyone => "everyone",
+    }
 }
 
 /// An entry of a change of a list as the tool sends it: exactly one of a
@@ -946,7 +964,7 @@ mod tests {
             answered(
                 "no-grant",
                 Extras::NoGrant(NoGrant {
-                    resource: "orders".into(),
+                    resource: Some("orders".into()),
                     contact: "the data team".into(),
                 })
             ),
@@ -1054,7 +1072,7 @@ mod tests {
     fn no_grant_names_the_resource_and_the_contact() {
         let wire = round_trip("no-grant", || {
             Extras::NoGrant(NoGrant {
-                resource: "orders".into(),
+                resource: Some("orders".into()),
                 contact: "the data team".into(),
             })
         });
@@ -1834,8 +1852,9 @@ mod view_tests {
             AccessLevel::Read,
             AccessLevel::Write,
         ] {
+            let devs = Group::from("devs");
             let body = GrantBody {
-                group: "devs",
+                group: &devs,
                 access,
             };
             assert_eq!(

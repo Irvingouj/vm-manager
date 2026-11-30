@@ -104,7 +104,7 @@ struct Generated {
 /// ([`Pull::fetch`]).
 pub(super) struct Pull<'a> {
     project: &'a Path,
-    name: &'a str,
+    name: &'a ResourceName,
     /// The command, as its messages name it: `vibe pull`, `vibe deploy`.
     command: &'a str,
     folder: PathBuf,
@@ -170,11 +170,11 @@ impl<'a> Pull<'a> {
     /// reason there), and what is done with the test Users file.
     pub(super) fn prepare(
         project: &'a Path,
-        name: &'a str,
+        name: &'a ResourceName,
         command: &'a str,
         by: By,
     ) -> Result<Self, Ending> {
-        let folder = resource_folder(project, name);
+        let folder = resource_folder(project, name.as_str());
         let database = [
             Generated {
                 shown: format!("resources/{name}/schema.ts"),
@@ -239,13 +239,13 @@ impl<'a> Pull<'a> {
     pub(super) async fn fetch(self, kept: &Kept) -> Result<Pulled, Ending> {
         let answered: StructureAnswer<'static> = shaped(
             kept.at(),
-            get_signed_in(kept, &ApiPath::Structure(self.name).target()).await?,
+            get_signed_in(kept, &ApiPath::Structure(self.name.as_str()).target()).await?,
         )?;
         let (resource, kind) = match &answered {
             StructureAnswer::Database(view) => (&view.resource, view.kind),
             StructureAnswer::Storage(view) => (&view.resource, view.kind),
         };
-        if resource != self.name {
+        if **resource != *self.name {
             return Err(unexpected(
                 kept.at(),
                 "its answer is not the structure of the Resource asked for",
@@ -330,8 +330,8 @@ impl<'a> Pull<'a> {
         } else {
             Relations::Without
         };
-        let link = link(name, relations);
-        let standin = standin_file(name, fingerprint.as_str(), &contact, &standin_sql);
+        let link = link(name.as_str(), relations);
+        let standin = standin_file(name.as_str(), fingerprint.as_str(), &contact, &standin_sql);
         let files = database;
         let contents = [schema_ts.as_bytes(), link.as_bytes(), standin.as_bytes()];
         // Checked just before writing: a file made meanwhile by someone
@@ -481,7 +481,7 @@ impl<'a> Pull<'a> {
 /// pull, which never touches it).
 fn wrote_test_users(
     project: &Path,
-    name: &str,
+    name: &ResourceName,
     access: AccessLevel,
     test_users: Option<TestUsersFile>,
     made: DevFile,
@@ -491,17 +491,7 @@ fn wrote_test_users(
         Some(file) => file,
         None => return Ok(None),
     };
-    // Only a pull has a test Users file, and its name was checked before
-    // anything was asked (`PullArgs.resource` is a `ResourceName`), so this
-    // refusal is never met.
-    let resource = ResourceName::new(name).map_err(|_| {
-        Ending::new(
-            Exit::Failed,
-            "tool-failed",
-            format!("{name} is not a Resource's name"),
-        )
-    })?;
-    let changed = test_users.copy_grant(&resource, access) || made == DevFile::New;
+    let changed = test_users.copy_grant(name, access) || made == DevFile::New;
     if changed {
         let text = test_users.text().map_err(|_| {
             Ending::new(
@@ -519,7 +509,8 @@ fn wrote_test_users(
         changed,
         grant: TestUsersGrant {
             group: test_users::BUILDER,
-            resource: name.to_owned(),
+            // Copied once, into what the command prints.
+            resource: name.clone(),
             access,
         },
     }))
@@ -528,7 +519,7 @@ fn wrote_test_users(
 pub(super) async fn pull(args: &PullArgs) -> Result<Done, Ending> {
     let project = project_of(args.project.as_deref(), "vibe pull")?;
     let name = &args.resource;
-    let pull = Pull::prepare(&project, name.as_str(), "vibe pull", By::Pull)?;
+    let pull = Pull::prepare(&project, name, "vibe pull", By::Pull)?;
     let place = Place::from_environment().map_err(|problem| Ending::credential_file(&problem))?;
     let kept = read_kept(&place)?;
     let pulled = pull.fetch(&kept).await?;
@@ -582,7 +573,7 @@ pub(super) async fn pull(args: &PullArgs) -> Result<Done, Ending> {
     }
     Ok(Done::of(
         &PullOutput {
-            resource: name.as_str(),
+            resource: name,
             fingerprint: pulled.fingerprint.as_ref().map(Fingerprint::as_str),
             your_access: pulled.your_access,
             files: pulled
@@ -678,12 +669,12 @@ fn link(name: &str, relations: Relations) -> String {
 /// The text of `storage.json` (blackbox/CONTRACT.md, "Pulling a Storage
 /// Resource, checking and deploying"): the four fields, two spaces a level,
 /// and a line end.
-fn storage_file(name: &str, contact: &str) -> Result<String, Ending> {
+fn storage_file(name: &ResourceName, contact: &str) -> Result<String, Ending> {
     let body = StorageFileOnDisk {
         contact: contact.to_owned(),
         generated: STORAGE_GENERATED.to_owned(),
         kind: "storage".to_owned(),
-        resource: name.to_owned(),
+        resource: name,
     };
     let mut text = serde_json::to_string_pretty(&body)
         .map_err(|error| Ending::from(crate::open::OpenError::from(error)))?;
@@ -713,8 +704,10 @@ pub(super) fn read_storage_file(bytes: &[u8]) -> Option<StorageFileRead> {
 pub(super) struct StorageFileRead {
     #[serde(default, deserialize_with = "crate::open::lenient")]
     pub generated: Option<String>,
+    /// A text that is no Resource's name reads as not there, as a member
+    /// that is not text does: no Resource is named by it.
     #[serde(default, deserialize_with = "crate::open::lenient")]
-    pub resource: Option<String>,
+    pub resource: Option<ResourceName>,
     #[serde(default, deserialize_with = "crate::open::lenient")]
     pub contact: Option<String>,
 }
@@ -722,11 +715,11 @@ pub(super) struct StorageFileRead {
 /// `resources/<name>/storage.json`, as `vibe pull` writes it. It is read
 /// by [`read_storage_file`], which takes more than this writes.
 #[derive(Serialize)]
-pub(super) struct StorageFileOnDisk {
+pub(super) struct StorageFileOnDisk<'a> {
     pub contact: String,
     pub generated: String,
     pub kind: String,
-    pub resource: String,
+    pub resource: &'a ResourceName,
 }
 
 /// That none of the files this pull writes, nor `resources`, nor
@@ -735,7 +728,7 @@ pub(super) struct StorageFileOnDisk {
 /// inside the project only. What is not there is not a link.
 fn no_link<'f>(
     project: &Path,
-    name: &str,
+    name: &ResourceName,
     files: impl IntoIterator<Item = &'f Generated>,
     writes: Writes,
     command: &str,
@@ -952,9 +945,19 @@ mod storage_file_tests {
         for text in [&plain, &extra, &kind_not_text] {
             assert!(storage_generated(text.as_bytes()), "{text}");
             let read = read_storage_file(text.as_bytes()).expect("read");
-            assert_eq!(read.resource.as_deref(), Some("files"));
+            assert_eq!(
+                read.resource
+                    .as_ref()
+                    .map(crate::resources::ResourceName::as_str),
+                Some("files")
+            );
             assert!(read.contact.is_some(), "{text}");
         }
+        // A `resource` that is no Resource's name reads as not there.
+        let odd =
+            format!(r#"{{"generated":"{STORAGE_GENERATED}","resource":"Files","contact":"c"}}"#);
+        let read = read_storage_file(odd.as_bytes()).expect("read");
+        assert_eq!(read.resource, None);
         let contact_not_text =
             format!(r#"{{"generated":"{STORAGE_GENERATED}","resource":"files","contact":7}}"#);
         let read = read_storage_file(contact_not_text.as_bytes()).expect("read");

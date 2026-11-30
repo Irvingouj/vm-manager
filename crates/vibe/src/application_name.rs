@@ -129,6 +129,21 @@ impl std::fmt::Display for ApplicationName {
 
 sql_name!(ApplicationName, ApplicationName::shaped);
 
+/// Reads a member with [`ApplicationName::shaped`]'s rule, for a name of
+/// something that is there and may be one of the platform's own: an
+/// Application of the registry as a view lists it (the registry loads its
+/// rows with `shaped`), the local run's own Application (the tool takes a
+/// project's name with `shaped`). `#[serde(deserialize_with =
+/// "crate::application_name::shaped_member")]`; the type's own `Deserialize`
+/// is [`ApplicationName::new`]'s.
+pub fn shaped_member<'de, D>(deserializer: D) -> Result<ApplicationName, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let text = String::deserialize(deserializer)?;
+    ApplicationName::shaped(&text).map_err(serde::de::Error::custom)
+}
+
 #[cfg(test)]
 impl From<&str> for ApplicationName {
     fn from(text: &str) -> Self {

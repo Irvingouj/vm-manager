@@ -17,8 +17,9 @@ The package `vibe` (`crates/vibe`) is one crate: the platform program (`vibe ser
 - `clock`: the one reader of the system clock, microseconds and milliseconds since 1970, an error when it cannot be read.
 - `throttle`: "at most once in this time": when something was last done.
 - `wait`: waiting for something outside the program (a process, a server, a lock, a file): `until(deadline, pause, probe)`, the one polling loop; what happens inside the program wakes its waiter instead.
-- `open`: the one type for a JSON value of no fixed shape, always a member of a typed shape (ADR 0029).
+- `open`: the one type for a JSON value of no fixed shape, always a member of a typed shape (ADR 0029); a query's cells and rows are made of it (`Open::text`, `integer`, `number`, `TRUE`, `FALSE`, `array`), read by `Open::cell` (`CellRead`) and moved into an answer by `Open::with_member`.
 - `words`: the one macro for a closed set of words (`words!`), used by the modules that have one; its `Stored` and `UnknownWord` read a set that lives in another crate (ADR 0036). The names with rules have one home each: `application_name::ApplicationName` (re-exported by `registry`), `resource_name::ResourceName` and `resource_name::Group` (re-exported by `resources`).
+- `scheme`: the URL schemes the program speaks (`Scheme`: `https`, `http`), one set, which `origin` re-exports and `config` reads a scheme by.
 - `hidden`: a value never shown: the one secret type, overwritten when dropped, and the one comparison of secrets.
 - `config`: the one configuration: the environment read once into typed settings (a path, a key that does not print, a level, a pair of files), each a value or an error that names the variable and never its value; no other module reads the environment (ADR 0035).
 - `log`: the program's log, one JSON record per line.
@@ -36,9 +37,9 @@ The package `vibe` (`crates/vibe`) is one crate: the platform program (`vibe ser
 - `host_port`: `host[:port]` split in two, the one splitter, which keeps an IPv6 address in brackets whole.
 - `user`: a User, as the platform knows one (`UserId`, and `ProviderGroup`, a Group as the identity provider sent it, kept apart from `resource_name::Group`).
 - `version_number`: a Version's number (positive, never 0) and `GoBack`, the two numbers of a going back, named (ADR 0036).
-- `task`: a spawned task and the value that owns it.
+- `task`: a spawned task and the value that owns it; the one place the program calls `tokio::spawn` (`clippy.toml` bans it elsewhere).
 - `statement`: a statement without its values, for the Operation log.
-- `origin`: the addresses a browser reaches, the names under the domain that are the platform's own, and the rule that refuses a request from another origin.
+- `origin`: the addresses a browser reaches and the one writer of an address's text (`Address`), the names under the domain that are the platform's own, and the rule that refuses a request from another origin.
 - `application_name`: an Application's name, its subdomain, and the one rule of it (`ApplicationName`, `is_dns_label`); `registry` re-exports it.
 - `boundary`: the messages shared by the program and an Application's engine, and the words both read (`HostCall`, `PlatformCall`, `FetchCall`, `PrintLevel`, `Activity`; the gateway re-exports `HostCall` and `Activity`).
 - `cookies`: the platform's cookies, kept from Application code.
@@ -48,7 +49,7 @@ The package `vibe` (`crates/vibe`) is one crate: the platform program (`vibe ser
 - `trust`: the certificate authorities the program trusts for the HTTPS connections it makes.
 - `migration_text`: a migration's text split into single statements, and the rules on it.
 - `check`: the statement check, Application SQL's hygiene before it is sent.
-- `sign_in`: who a request's User is, by the development stand-in or the local run's choice.
+- `sign_in`: who a request's User is, by the development stand-in or the local run's choice; how people sign in to the installation (`SignInWay`, which `GET /v1/installation` writes and the tool reads).
 - `shares`: what one Application may hold of a bound the program shares out.
 - `open_files`: the limit on open files, raised at start.
 - `own_tls`: the program serving HTTPS itself.
@@ -136,6 +137,9 @@ The first three are three mechanisms on purpose (`task-pool.md`, "Looked at and 
 | The tool's signed request, JSON of an accepted answer, the API's error body | `tool::{call, json_of, error_words}` |
 | The tool's kept sign-in, a time's day, a project's resource folders | `tool::{signed_in, day_of, resource_folder, resources_folder}` |
 | The names under the domain the platform keeps (`api`, `auth`, `dashboard`, and the reserved ones) | `origin` |
+| A URL's text, `<scheme>://<host>[:<port>]<path>` (an origin compared with `Origin`, an Application's `request.url`, the local run's address, the tool's loopback redirect and its policy) | `origin::Address` (`blackbox/tests/structure_classes.rs` fails on a format macro or `push_str` of `://` elsewhere); a `Uri` made of another's parts is `http`'s `Uri::builder` |
+| The URL schemes the program speaks | `scheme::Scheme` (re-exported by `origin`) |
+| An Application's name read with the rule of `shaped` (a name that may be one of the platform's own) | `application_name::shaped_member` (`#[serde(deserialize_with = ..)]`) |
 | An API answer and the error body's shape | `answer::Answer` |
 | A refusal of the axum-routed API: its status, `reason`, `Allow` on a `405`, `Retry-After` on a `503` | `api::ApiError` (`api/error.rs`); an `Answer` as a response, `api::answered` |
 | Who is calling the API, and the bounded, timed read of its body before routing decides anything | `api::Api::identify` and the gate of `api/extract.rs` (`Signed`, `Administrator`, `Connecting`) |

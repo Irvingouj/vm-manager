@@ -124,6 +124,7 @@ pub mod resource_name;
 pub mod resources;
 pub mod route_table;
 pub mod runner;
+pub mod scheme;
 pub mod sent;
 pub mod server;
 pub mod setup;

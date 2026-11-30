@@ -45,13 +45,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use parking_lot::Mutex;
-use serde_json::{Map, Value};
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::time::Instant;
 
 use crate::log;
 use crate::platform_db::{Cause, sql};
 pub use identity::{IdentityKey, LabelActor, RewriteToken, identity};
+pub use wire::PgBool;
 use wire::{Connection, Exchange, WireError};
 
 pub use crate::platform_db::Password;
@@ -215,13 +215,15 @@ pub enum Values {
     Text,
 }
 
-/// A result's columns and rows; each row is a JSON array.
+/// A result's columns and rows; each row is an `Open` array of cells, each
+/// cell made from its column's type as it is decoded (`Open::boolean`,
+/// `Open::text`, ..., `wire::decode`).
 #[derive(Debug)]
 pub struct Rows {
     pub columns: Vec<String>,
     /// The type (its OID) of each column, in the order of `columns`.
     pub types: Vec<u32>,
-    pub rows: Vec<Value>,
+    pub rows: Vec<crate::open::Open>,
     /// The count in Postgres's command tag (`INSERT 0 3`, `UPDATE 2`,
     /// `SELECT 5`), if it gave one.
     pub affected: Option<u64>,
@@ -256,21 +258,38 @@ impl Rows {
     /// [`Affected::Included`], and `types` when the values are
     /// [`Values::Text`], as Application code receives it.
     pub fn into_wire(self, affected: Affected, values: Values) -> crate::open::Open {
-        let mut wire = Map::with_capacity(5);
-        wire.insert("row_count".into(), self.rows.len().into());
-        if affected == Affected::Included {
-            let count = self
-                .affected
-                .unwrap_or_else(|| u64::try_from(self.rows.len()).unwrap_or(u64::MAX));
-            wire.insert("rows_affected".into(), count.into());
-        }
-        wire.insert("columns".into(), self.columns.into());
-        if values == Values::Text {
-            wire.insert("types".into(), self.types.into());
-        }
-        wire.insert("rows".into(), Value::Array(self.rows));
-        crate::open::Open::from(Value::Object(wire))
+        let rows_affected = (affected == Affected::Included).then(|| {
+            self.affected
+                .unwrap_or_else(|| u64::try_from(self.rows.len()).unwrap_or(u64::MAX))
+        });
+        let head = RowsHead {
+            row_count: self.rows.len(),
+            rows_affected,
+            columns: &self.columns,
+            types: (values == Values::Text).then_some(self.types.as_slice()),
+        };
+        // The names and types are written again (a few short texts); the
+        // rows, up to the byte limit, are moved in, never written again (a
+        // copy of every cell measured 1.6 ms and a second 8 MB at the
+        // limits: structure_json.rs, `VALUE_AND_MAP`). A struct of numbers
+        // and texts always writes; the default (`null`) is never reached.
+        crate::open::Open::from_typed(&head)
+            .unwrap_or_default()
+            .with_member("rows", crate::open::Open::array(self.rows))
     }
+}
+
+/// What a query answers Application code, but its rows: `{ row_count,
+/// rows_affected?, columns, types? }`, and `rows` moved in after
+/// (`Rows::into_wire`).
+#[derive(serde::Serialize)]
+struct RowsHead<'a> {
+    row_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rows_affected: Option<u64>,
+    columns: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    types: Option<&'a [u32]>,
 }
 
 /// Whether a statement's answer says how many rows it affected.
