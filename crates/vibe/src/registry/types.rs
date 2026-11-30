@@ -269,12 +269,72 @@ impl List {
         }
     }
 
+    /// The list a stored word names, exactly as [`List::stored`] writes it.
+    fn of_stored(word: &str) -> Result<Self, DbError> {
+        match word {
+            "contributors" => Ok(Self::Contributors),
+            "shared_with" => Ok(Self::SharedWith),
+            _ => Err(DbError::unexpected("an entry of an unknown list")),
+        }
+    }
+
     /// The most entries it holds.
     pub(super) fn bound(self) -> i64 {
         match self {
             Self::Contributors => MAX_CONTRIBUTORS,
             Self::SharedWith => MAX_SHARED_WITH,
         }
+    }
+}
+
+impl<'a> tokio_postgres::types::FromSql<'a> for List {
+    /// A column of text (`application_entries.list`), read through
+    /// [`List::of_stored`]: the one place its words are read.
+    fn from_sql(
+        ty: &tokio_postgres::types::Type,
+        raw: &'a [u8],
+    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        let word = <&str as tokio_postgres::types::FromSql>::from_sql(ty, raw)?;
+        Ok(Self::of_stored(word)?)
+    }
+
+    fn accepts(ty: &tokio_postgres::types::Type) -> bool {
+        <&str as tokio_postgres::types::FromSql>::accepts(ty)
+    }
+}
+
+/// What kind of name an entry holds, as `application_entries.kind` stores it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EntryKind {
+    User,
+    Group,
+    Everyone,
+}
+
+impl EntryKind {
+    fn of_stored(word: &str) -> Result<Self, DbError> {
+        match word {
+            "user" => Ok(Self::User),
+            "group" => Ok(Self::Group),
+            "everyone" => Ok(Self::Everyone),
+            _ => Err(DbError::unexpected("an entry of a list of an unknown kind")),
+        }
+    }
+}
+
+impl<'a> tokio_postgres::types::FromSql<'a> for EntryKind {
+    /// A column of text, read through [`EntryKind::of_stored`]: the one place
+    /// its words are read.
+    fn from_sql(
+        ty: &tokio_postgres::types::Type,
+        raw: &'a [u8],
+    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        let word = <&str as tokio_postgres::types::FromSql>::from_sql(ty, raw)?;
+        Ok(Self::of_stored(word)?)
+    }
+
+    fn accepts(ty: &tokio_postgres::types::Type) -> bool {
+        <&str as tokio_postgres::types::FromSql>::accepts(ty)
     }
 }
 
@@ -299,12 +359,11 @@ impl Named {
         }
     }
 
-    pub(super) fn of_stored(kind: &str, name: String) -> Result<Self, DbError> {
+    pub(super) fn of_stored(kind: EntryKind, name: String) -> Self {
         match kind {
-            "user" => Ok(Self::User(name)),
-            "group" => Ok(Self::Group(name)),
-            "everyone" => Ok(Self::Everyone),
-            _ => Err(DbError::unexpected("an entry of a list of an unknown kind")),
+            EntryKind::User => Self::User(name),
+            EntryKind::Group => Self::Group(name),
+            EntryKind::Everyone => Self::Everyone,
         }
     }
 

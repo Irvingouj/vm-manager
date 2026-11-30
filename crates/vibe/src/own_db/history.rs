@@ -29,12 +29,12 @@
 
 use serde_json::{Map, Value};
 use tokio::time::Instant;
-use tokio_postgres::Client;
+use tokio_postgres::{Client, Row};
 
 use super::OwnDatabases;
 use crate::executor::{self, Failure, Held, Label, Level, Limit, Param, Rows, Values};
 use crate::log;
-use crate::platform_db::{DbError, quote_identifier, quote_literal, rfc3339};
+use crate::platform_db::{DbError, FromRow, column, quote_identifier, quote_literal, rfc3339};
 
 /// The most bytes of `old` and `new` (as `jsonb` text) a read takes from
 /// the platform database: an answer larger than the operation's byte
@@ -82,6 +82,45 @@ enum Which {
     Structure,
 }
 
+/// A [`Kept`] with the size of what the changes up to it are of `old` and
+/// `new` (`running`).
+struct Running {
+    running: i64,
+    change: Kept,
+}
+
+impl FromRow for Running {
+    type Error = DbError;
+
+    fn from_row(row: &Row) -> Result<Self, DbError> {
+        Ok(Self {
+            running: column(row, "running")?,
+            change: Kept::from_row(row)?,
+        })
+    }
+}
+
+impl FromRow for Kept {
+    type Error = DbError;
+
+    fn from_row(row: &Row) -> Result<Self, DbError> {
+        Ok(Self {
+            id: column(row, "id")?,
+            at: column(row, "at_text")?,
+            kind: column(row, "kind")?,
+            key: column(row, "key")?,
+            changed: column(row, "changed")?,
+            user_id: column(row, "user_id")?,
+            actor: column(row, "actor")?,
+            request: column(row, "request")?,
+            migration: column(row, "migration")?,
+            structure: column(row, "structure")?,
+            old: column(row, "old_doc")?,
+            new: column(row, "new_doc")?,
+        })
+    }
+}
+
 /// One change as the platform database holds it, for the answer.
 struct Kept {
     id: String,
@@ -106,8 +145,9 @@ struct Kept {
 macro_rules! changes_query {
     ($filter:literal) => {
         concat!(
-            "SELECT y.id::text, y.at_text, y.kind, y.key::text, y.changed::text, y.user_id, y.actor,
-                    y.request, y.migration, y.structure::text, y.old_doc, y.new_doc, y.running
+            "SELECT y.id::text AS id, y.at_text, y.kind, y.key::text AS key, y.changed::text AS changed,
+                    y.user_id, y.actor,
+                    y.request, y.migration, y.structure::text AS structure, y.old_doc, y.new_doc, y.running
                FROM (SELECT x.*, sum(x.size) OVER (ORDER BY x.id DESC) AS running
                        FROM (SELECT h.id, ",
             rfc3339!("h.at"),
@@ -319,24 +359,11 @@ impl OwnDatabases {
             .await?;
         let mut kept = Vec::with_capacity(rows.len());
         for row in &rows {
-            let running: i64 = row.try_get(12)?;
+            let Running { running, change } = Running::from_row(row)?;
             if running > ANSWER_BYTES {
                 return Ok(None);
             }
-            kept.push(Kept {
-                id: row.try_get(0)?,
-                at: row.try_get(1)?,
-                kind: row.try_get(2)?,
-                key: row.try_get(3)?,
-                changed: row.try_get(4)?,
-                user_id: row.try_get(5)?,
-                actor: row.try_get(6)?,
-                request: row.try_get(7)?,
-                migration: row.try_get(8)?,
-                structure: row.try_get(9)?,
-                old: row.try_get(10)?,
-                new: row.try_get(11)?,
-            });
+            kept.push(change);
         }
         Ok(Some(kept))
     }
@@ -500,10 +527,38 @@ async fn as_captured(
     captured
         .rows
         .first()
-        .and_then(|row| row.get(0))
+        .and_then(|cells| cells.get(0))
         .and_then(Value::as_str)
         .map(str::to_owned)
         .ok_or(Failure::Unavailable)
+}
+
+/// A row of [`recorded`]'s statement, as the JSON object the tool shows.
+struct RecordedChange(Value);
+
+impl FromRow for RecordedChange {
+    type Error = DbError;
+
+    fn from_row(row: &Row) -> Result<Self, DbError> {
+        let text = |value: Option<String>| value.map_or(Value::Null, Value::String);
+        let json = |value: Option<Value>| value.unwrap_or(Value::Null);
+        let mut change = Map::with_capacity(14);
+        change.insert("id".into(), text(column(row, "id")?));
+        change.insert("at".into(), text(column(row, "at")?));
+        change.insert("schema".into(), text(column(row, "schema_name")?));
+        change.insert("table".into(), text(column(row, "table_name")?));
+        change.insert("kind".into(), text(column(row, "kind")?));
+        change.insert("key".into(), json(column(row, "key")?));
+        change.insert("old".into(), json(column(row, "old")?));
+        change.insert("new".into(), json(column(row, "new")?));
+        change.insert("changed".into(), json(column(row, "changed")?));
+        change.insert("user_id".into(), text(column(row, "user_id")?));
+        change.insert("actor".into(), text(column(row, "actor")?));
+        change.insert("request".into(), text(column(row, "request")?));
+        change.insert("migration".into(), text(column(row, "migration")?));
+        change.insert("structure".into(), json(column(row, "structure")?));
+        Ok(Self(Value::Object(change)))
+    }
 }
 
 /// The statement that reads `$1`, an array of `{"j": row, "z": [json-null
@@ -610,13 +665,13 @@ pub async fn recorded(
             client
                 .query(
                     concat!(
-                        "SELECT id::text, ",
+                        "SELECT id::text AS id, ",
                         rfc3339!("at"),
-                        ", schema_name, table_name, kind, key, old, new, changed, user_id,
+                        " AS at, schema_name, table_name, kind, key, old, new, changed, user_id,
                            actor, request, migration, structure
                          FROM change_history
                          WHERE ($1::text IS NULL OR (schema_name = $1 AND table_name = $2))
-                         ORDER BY at DESC, id DESC
+                         ORDER BY change_history.at DESC, change_history.id DESC
                          LIMIT $3"
                     ),
                     &[&schema, &name, &limit],
@@ -627,30 +682,7 @@ pub async fn recorded(
         .await?;
     let mut changes = Vec::with_capacity(rows.len());
     for row in &rows {
-        let get_text = |at: usize| -> Result<Value, DbError> {
-            Ok(row
-                .try_get::<_, Option<String>>(at)?
-                .map_or(Value::Null, Value::String))
-        };
-        let get_json = |at: usize| -> Result<Value, DbError> {
-            Ok(row.try_get::<_, Option<Value>>(at)?.unwrap_or(Value::Null))
-        };
-        let mut change = Map::with_capacity(14);
-        change.insert("id".into(), get_text(0)?);
-        change.insert("at".into(), get_text(1)?);
-        change.insert("schema".into(), get_text(2)?);
-        change.insert("table".into(), get_text(3)?);
-        change.insert("kind".into(), get_text(4)?);
-        change.insert("key".into(), get_json(5)?);
-        change.insert("old".into(), get_json(6)?);
-        change.insert("new".into(), get_json(7)?);
-        change.insert("changed".into(), get_json(8)?);
-        change.insert("user_id".into(), get_text(9)?);
-        change.insert("actor".into(), get_text(10)?);
-        change.insert("request".into(), get_text(11)?);
-        change.insert("migration".into(), get_text(12)?);
-        change.insert("structure".into(), get_json(13)?);
-        changes.push(Value::Object(change));
+        changes.push(RecordedChange::from_row(row)?.0);
     }
     Ok(changes)
 }

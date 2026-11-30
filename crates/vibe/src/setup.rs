@@ -48,7 +48,8 @@ pub async fn make(database: &PlatformDatabase) -> Result<Option<Made>, DbError> 
                         "INSERT INTO setup_credentials (digest, expires_at)
                          VALUES ($1, now() + $2::bigint * interval '1 second')
                          RETURNING ",
-                        rfc3339!("expires_at")
+                        rfc3339!("expires_at"),
+                        " AS expires_at"
                     ),
                     &[&digest.as_slice(), &LIFETIME_SECONDS],
                 )
@@ -58,7 +59,7 @@ pub async fn make(database: &PlatformDatabase) -> Result<Option<Made>, DbError> 
         })
         .await?;
     let expires_at: String = row
-        .try_get(0)
+        .try_get("expires_at")
         .map_err(|_| DbError::unexpected("the setup credential's end"))?;
     Ok(Some(Made {
         credential,

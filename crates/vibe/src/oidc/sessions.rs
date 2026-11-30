@@ -73,7 +73,7 @@ use super::token::Claims;
 use crate::credentials::seal::Sealer;
 use crate::credentials::secret::Secret;
 use crate::log;
-use crate::platform_db::{DbError, PlatformDatabase, rfc3339};
+use crate::platform_db::{DbError, FromRow, PlatformDatabase, column, rfc3339};
 use crate::tool_credentials::end_by_digest;
 use crate::user::User;
 
@@ -185,20 +185,82 @@ pub struct Sessions {
     tasks: Mutex<JoinSet<()>>,
 }
 
-fn unexpected(what: &'static str) -> impl Fn(tokio_postgres::Error) -> DbError {
-    move |_| DbError::unexpected(what)
+/// A session by the columns `id`, `user_id`, `groups` and `due`.
+impl FromRow for Found {
+    type Error = DbError;
+
+    fn from_row(row: &Row) -> Result<Self, DbError> {
+        Ok(Self {
+            id: column(row, "id")?,
+            user: User {
+                id: column(row, "user_id")?,
+                groups: column(row, "groups")?,
+            },
+            due: column(row, "due")?,
+        })
+    }
 }
 
-fn found(row: &Row) -> Result<Found, DbError> {
-    let bad = unexpected("a session");
-    Ok(Found {
-        id: row.try_get(0).map_err(&bad)?,
-        user: User {
-            id: row.try_get(1).map_err(&bad)?,
-            groups: row.try_get(2).map_err(&bad)?,
-        },
-        due: row.try_get(3).map_err(&bad)?,
-    })
+/// A one-time code by the columns `session_id`, `application`,
+/// `state_digest` and `fresh`.
+impl FromRow for TakenCode {
+    type Error = DbError;
+
+    fn from_row(row: &Row) -> Result<Self, DbError> {
+        Ok(Self {
+            session: column(row, "session_id")?,
+            application: column(row, "application")?,
+            state_digest: column(row, "state_digest")?,
+            fresh: column(row, "fresh")?,
+        })
+    }
+}
+
+/// What a renewal reads of a session or a tool credential: `user_id`,
+/// `groups`, `due`, `refresh_token` and `digest`.
+impl FromRow for RenewalState {
+    type Error = DbError;
+
+    fn from_row(row: &Row) -> Result<Self, DbError> {
+        let digest: Vec<u8> = column(row, "digest")?;
+        Ok(Self {
+            user: User {
+                id: column(row, "user_id")?,
+                groups: column(row, "groups")?,
+            },
+            due: column(row, "due")?,
+            refresh_token: column(row, "refresh_token")?,
+            digest: <[u8; 32]>::try_from(digest.as_slice())
+                .map_err(|_| DbError::unexpected("a session's digest"))?,
+        })
+    }
+}
+
+/// `/me`'s columns: the User and the session's times.
+struct UserRecord {
+    id: String,
+    name: Option<String>,
+    email: Option<String>,
+    groups: Vec<String>,
+    first_sign_in: String,
+    session_started: String,
+    session_renewed: String,
+}
+
+impl FromRow for UserRecord {
+    type Error = DbError;
+
+    fn from_row(row: &Row) -> Result<Self, DbError> {
+        Ok(Self {
+            id: column(row, "id")?,
+            name: column(row, "name")?,
+            email: column(row, "email")?,
+            groups: column(row, "groups")?,
+            first_sign_in: column(row, "first_sign_in")?,
+            session_started: column(row, "session_started")?,
+            session_renewed: column(row, "session_renewed")?,
+        })
+    }
 }
 
 impl Sessions {
@@ -296,7 +358,7 @@ impl Sessions {
                     )
                     .await?;
                 transaction.commit().await?;
-                row.try_get(0)
+                row.try_get("id")
                     .map_err(|_| DbError::unexpected("a session's id"))
             })
             .await
@@ -312,7 +374,7 @@ impl Sessions {
                 client
                     .query_opt(
                         "SELECT id, user_id, groups,
-                                renewed_at + $2::bigint * interval '1 second' <= now()
+                                renewed_at + $2::bigint * interval '1 second' <= now() AS due
                          FROM sessions WHERE digest = $1 AND ends_at > now()",
                         &[&digest.as_slice(), &renewal],
                     )
@@ -320,7 +382,7 @@ impl Sessions {
                     .map_err(DbError::from)
             })
             .await?;
-        row.as_ref().map(found).transpose()
+        row.as_ref().map(Found::from_row).transpose()
     }
 
     /// The session of an Application's cookie, if it is that Application's
@@ -338,7 +400,7 @@ impl Sessions {
                 client
                     .query_opt(
                         "SELECT s.id, s.user_id, s.groups,
-                                s.renewed_at + $3::bigint * interval '1 second' <= now()
+                                s.renewed_at + $3::bigint * interval '1 second' <= now() AS due
                          FROM application_sessions a JOIN sessions s ON s.id = a.session_id
                          WHERE a.digest = $1 AND a.application = $2 AND s.ends_at > now()",
                         &[&digest.as_slice(), &application, &renewal],
@@ -347,7 +409,7 @@ impl Sessions {
                     .map_err(DbError::from)
             })
             .await?;
-        row.as_ref().map(found).transpose()
+        row.as_ref().map(Found::from_row).transpose()
     }
 
     /// The session as it is now: renewed first when it is due.
@@ -489,7 +551,7 @@ impl Sessions {
                     .query_opt(
                         "DELETE FROM session_codes WHERE digest = $1
                          RETURNING session_id, application, state_digest,
-                                   made_at > now() - $2::bigint * interval '1 second'",
+                                   made_at > now() - $2::bigint * interval '1 second' AS fresh",
                         &[&code.as_slice(), &CODE_SECONDS],
                     )
                     .await
@@ -497,13 +559,7 @@ impl Sessions {
             })
             .await?;
         let Some(row) = row else { return Ok(None) };
-        let bad = unexpected("a one-time code");
-        Ok(Some(TakenCode {
-            session: row.try_get(0).map_err(&bad)?,
-            application: row.try_get(1).map_err(&bad)?,
-            state_digest: row.try_get(2).map_err(&bad)?,
-            fresh: row.try_get(3).map_err(&bad)?,
-        }))
+        Ok(Some(TakenCode::from_row(&row)?))
     }
 
     /// Begins `application`'s session from `session` under the cookie whose
@@ -551,11 +607,11 @@ impl Sessions {
                         concat!(
                             "SELECT u.id, u.name, u.email, s.groups, ",
                             rfc3339!("u.first_sign_in"),
-                            ", ",
+                            " AS first_sign_in, ",
                             rfc3339!("s.started_at"),
-                            ", ",
+                            " AS session_started, ",
                             rfc3339!("s.renewed_at"),
-                            " FROM sessions s JOIN users u ON u.id = s.user_id
+                            " AS session_renewed FROM sessions s JOIN users u ON u.id = s.user_id
                               WHERE s.id = $1 AND s.ends_at > now()"
                         ),
                         &[&session],
@@ -565,15 +621,15 @@ impl Sessions {
             })
             .await?;
         let Some(row) = row else { return Ok(None) };
-        let bad = unexpected("a User's record");
+        let record = UserRecord::from_row(&row)?;
         Ok(Some(json!({
-            "id": row.try_get::<_, String>(0).map_err(&bad)?,
-            "name": row.try_get::<_, Option<String>>(1).map_err(&bad)?,
-            "email": row.try_get::<_, Option<String>>(2).map_err(&bad)?,
-            "groups": row.try_get::<_, Vec<String>>(3).map_err(&bad)?,
-            "first_sign_in": row.try_get::<_, String>(4).map_err(&bad)?,
-            "session_started": row.try_get::<_, String>(5).map_err(&bad)?,
-            "session_renewed": row.try_get::<_, String>(6).map_err(&bad)?,
+            "id": record.id,
+            "name": record.name,
+            "email": record.email,
+            "groups": record.groups,
+            "first_sign_in": record.first_sign_in,
+            "session_started": record.session_started,
+            "session_renewed": record.session_renewed,
         })))
     }
 }
@@ -668,7 +724,7 @@ impl Renewal {
                 Subject::Session(session) => client
                     .query_opt(
                         "SELECT user_id, groups,
-                                    renewed_at + $2::bigint * interval '1 second' <= now(),
+                                    renewed_at + $2::bigint * interval '1 second' <= now() AS due,
                                     refresh_token, digest
                              FROM sessions WHERE id = $1 AND ends_at > now()",
                         &[&session, &renewal],
@@ -678,7 +734,7 @@ impl Renewal {
                 Subject::Tool(digest) => client
                     .query_opt(
                         "SELECT user_id, groups,
-                                    renewed_at + $2::bigint * interval '1 second' <= now(),
+                                    renewed_at + $2::bigint * interval '1 second' <= now() AS due,
                                     refresh_token, digest
                              FROM tool_credentials
                              WHERE digest = $1 AND expires_at > now() AND from_sign_in",
@@ -689,18 +745,7 @@ impl Renewal {
             })
             .await?;
         let Some(row) = row else { return Ok(None) };
-        let bad = unexpected("a session");
-        let digest: Vec<u8> = row.try_get(4).map_err(&bad)?;
-        Ok(Some(RenewalState {
-            user: User {
-                id: row.try_get(0).map_err(&bad)?,
-                groups: row.try_get(1).map_err(&bad)?,
-            },
-            due: row.try_get(2).map_err(&bad)?,
-            refresh_token: row.try_get(3).map_err(&bad)?,
-            digest: <[u8; 32]>::try_from(digest.as_slice())
-                .map_err(|_| DbError::unexpected("a session's digest"))?,
-        }))
+        Ok(Some(RenewalState::from_row(&row)?))
     }
 
     /// Records a renewal; `false` when the session or the tool credential

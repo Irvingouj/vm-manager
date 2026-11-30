@@ -8,13 +8,14 @@ use tokio_postgres::{Client, Row};
 
 use crate::credentials::NotServed;
 use crate::log;
-use crate::platform_db::{DbError, column, rfc3339};
+use crate::platform_db::{DbError, FromRow, all, column, rfc3339};
 use crate::storage::{Directory, Location};
 
 use super::connection::sealed;
 use super::resource::{Database, Granted, Grants, Resource, Unserved};
 use super::{
-    READ_BACK_WAIT, RESOURCE_COLUMNS, ResourceKind, Resources, is_resource_name, level_of,
+    READ_BACK_WAIT, RESOURCE_COLUMNS, ResourceKind, Resources, StoredLevel, StoredResource,
+    is_resource_name,
 };
 
 /// What a reading of a Resource's row found.
@@ -63,11 +64,11 @@ impl Resources {
                 let Some(found) = found else {
                     return Ok(None);
                 };
-                let id: i64 = column(&found, 0)?;
+                let id: i64 = column(&found, "id")?;
                 let grants = transaction
                     .query(
                         &format!(
-                            "SELECT group_name, access, revision, granted_by, {}
+                            "SELECT group_name, access, revision, granted_by, {} AS granted_at
                                FROM grants WHERE resource_id = $1",
                             rfc3339!("granted_at")
                         ),
@@ -82,7 +83,7 @@ impl Resources {
         let Some((row, grants)) = read else {
             return Ok(None);
         };
-        let resource = self.resource_of(&row)?;
+        let resource = self.resource_of(StoredResource::from_row(&row)?)?;
         // At most once a minute, as any operation that meets it.
         resource.mention_unserved(false);
         if let Some(directory) = resource.storage() {
@@ -96,7 +97,7 @@ impl Resources {
             .grants
             .write()
             .unwrap_or_else(PoisonError::into_inner) = Grants::Known {
-            grants: grants_of(&grants)?,
+            grants: grants_of(all::<StoredGrant>(&grants)?),
             revision,
         };
         let resource = Arc::new(resource);
@@ -173,15 +174,15 @@ impl Resources {
                 );
                 let storage_before = resource.storage();
                 let pending = resource.pending_location();
-                let row_location: Option<std::path::PathBuf> =
-                    if row.kind == ResourceKind::Storage.name() {
-                        sealed::open_location(&row.connection).map(|location| {
-                            let Location::Directory { directory } = location;
-                            std::path::PathBuf::from(directory)
-                        })
-                    } else {
-                        None
-                    };
+                let row_location: Option<std::path::PathBuf> = if row.kind == ResourceKind::Storage
+                {
+                    sealed::open_location(&row.connection).map(|location| {
+                        let Location::Directory { directory } = location;
+                        std::path::PathBuf::from(directory)
+                    })
+                } else {
+                    None
+                };
                 // A location change whose answer was lost: when the row
                 // holds another place than the one it was to, the change
                 // did not land, and exactly what it made there is undone
@@ -297,7 +298,7 @@ impl Resources {
     /// turn, so what memory holds does not change between this and the
     /// install.
     fn reach_of(&self, resource: &Resource, row: &StoredRow) -> Option<ReachRead> {
-        if row.kind == ResourceKind::Storage.name() {
+        if row.kind == ResourceKind::Storage {
             let location = sealed::open_location(&row.connection)?;
             let Location::Directory { directory } = location;
             let path = std::path::PathBuf::from(directory);
@@ -315,7 +316,7 @@ impl Resources {
             );
             return Some(ReachRead::Storage(backend));
         }
-        if row.kind != ResourceKind::Postgres.name() {
+        if row.kind != ResourceKind::Postgres {
             return None;
         }
         let unserved = |problem: NotServed| {
@@ -376,7 +377,7 @@ impl Resources {
                 let rows = transaction
                     .query(
                         &format!(
-                            "SELECT group_name, access, revision, granted_by, {}
+                            "SELECT group_name, access, revision, granted_by, {} AS granted_at
                                FROM grants WHERE resource_id = $1",
                             rfc3339!("granted_at")
                         ),
@@ -385,13 +386,8 @@ impl Resources {
                     .await?;
                 transaction.commit().await?;
                 Ok(Some(StoredRow {
-                    connection: found.try_get(0)?,
-                    description: found.try_get(1)?,
-                    owner: found.try_get(2)?,
-                    contact: found.try_get(3)?,
-                    kind: found.try_get(4)?,
-                    grants_revision: found.try_get(5)?,
-                    grants: grants_of(&rows)?,
+                    grants: grants_of(all::<StoredGrant>(&rows)?),
+                    ..StoredRow::from_row(&found)?
                 }))
             })
             .await?;
@@ -410,6 +406,24 @@ pub(super) enum ReachRead {
     Storage(Directory),
 }
 
+impl FromRow for StoredRow {
+    type Error = DbError;
+
+    /// Its columns `connection`, `description`, `owner`, `contact`, `kind`
+    /// and `grants_revision`; its Grants are read from other rows.
+    fn from_row(row: &Row) -> Result<Self, DbError> {
+        Ok(Self {
+            connection: column(row, "connection")?,
+            description: column(row, "description")?,
+            owner: column(row, "owner")?,
+            contact: column(row, "contact")?,
+            kind: column(row, "kind")?,
+            grants_revision: column(row, "grants_revision")?,
+            grants: BTreeMap::new(),
+        })
+    }
+}
+
 /// A Resource's row as the read-back finds it.
 #[derive(Debug)]
 struct StoredRow {
@@ -417,7 +431,7 @@ struct StoredRow {
     description: String,
     owner: String,
     contact: String,
-    kind: String,
+    kind: ResourceKind,
     grants_revision: i64,
     grants: BTreeMap<String, Granted>,
 }
@@ -432,32 +446,51 @@ pub(super) fn unknown(event: &str, resource: &str, error: &DbError) {
 }
 
 /// The Grants of rows `group_name, access, revision`, by Group.
-fn grants_of(rows: &[Row]) -> Result<BTreeMap<String, Granted>, DbError> {
-    let mut grants = BTreeMap::new();
-    for row in rows {
-        let (group, granted) = granted_of(row, 0)?;
-        // Copied: memory keeps its own Grants; once per Grant read back.
-        grants.insert(group.to_owned(), granted);
-    }
-    Ok(grants)
+fn grants_of(stored: Vec<StoredGrant>) -> BTreeMap<String, Granted> {
+    stored
+        .into_iter()
+        .map(|StoredGrant { group, granted }| (group, granted))
+        .collect()
 }
 
-/// A Grant read from a row: group, access, revision, who and when from
-/// column `at` on.
-pub(super) fn granted_of(row: &Row, at: usize) -> Result<(&str, Granted), DbError> {
-    let group: &str = column(row, at)?;
-    let level = level_of(column(row, at + 1)?)
-        .ok_or_else(|| DbError::unexpected("a Grant of an unknown Access level"))?;
-    let revision = column(row, at + 2)?;
-    let granted_by: Option<String> = column(row, at + 3)?;
-    let granted_at: Option<String> = column(row, at + 4)?;
-    Ok((
-        group,
-        Granted {
-            level,
-            revision,
-            granted_by: granted_by.map(Arc::from),
-            granted_at: granted_at.map(Arc::from),
-        },
-    ))
+/// A Grant as the columns `group_name`, `access`, `revision`, `granted_by`
+/// and `granted_at` hold it, with its Group.
+pub(super) struct StoredGrant {
+    pub(super) group: String,
+    pub(super) granted: Granted,
+}
+
+impl FromRow for StoredGrant {
+    type Error = DbError;
+
+    fn from_row(row: &Row) -> Result<Self, DbError> {
+        let granted_by: Option<String> = column(row, "granted_by")?;
+        let granted_at: Option<String> = column(row, "granted_at")?;
+        Ok(Self {
+            group: column(row, "group_name")?,
+            granted: Granted {
+                level: StoredLevel::from_row(row)?.0,
+                revision: column(row, "revision")?,
+                granted_by: granted_by.map(Arc::from),
+                granted_at: granted_at.map(Arc::from),
+            },
+        })
+    }
+}
+
+/// A [`StoredGrant`] with the Resource it is of (`resource_id`).
+pub(super) struct GrantOfResource {
+    pub(super) resource: i64,
+    pub(super) grant: StoredGrant,
+}
+
+impl FromRow for GrantOfResource {
+    type Error = DbError;
+
+    fn from_row(row: &Row) -> Result<Self, DbError> {
+        Ok(Self {
+            resource: column(row, "resource_id")?,
+            grant: StoredGrant::from_row(row)?,
+        })
+    }
 }

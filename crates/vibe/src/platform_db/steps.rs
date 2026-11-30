@@ -662,9 +662,12 @@ async fn next_step(client: &mut Client, steps: &[Step], known: i32) -> Result<Ne
         )
         .await?;
     let newest: i32 = transaction
-        .query_one("SELECT coalesce(max(number), 0) FROM structure_steps", &[])
+        .query_one(
+            "SELECT coalesce(max(number), 0) AS newest FROM structure_steps",
+            &[],
+        )
         .await
-        .and_then(|row| row.try_get(0))?;
+        .and_then(|row| row.try_get("newest"))?;
     let next = if newest > known {
         Next::Newer(newest)
     } else if let Some(step) = steps.iter().find(|s| s.number == newest + 1) {
@@ -743,7 +746,10 @@ mod tests {
                 let rows = c
                     .query("SELECT number FROM structure_steps ORDER BY number", &[])
                     .await?;
-                Ok(rows.iter().map(|r| r.get::<_, i32>(0)).collect())
+                Ok(rows
+                    .iter()
+                    .map(|r| r.try_get::<_, i32>("number"))
+                    .collect::<Result<Vec<_>, _>>()?)
             })
             .await
             .unwrap()
@@ -795,7 +801,7 @@ mod tests {
                 let row = c
                     .query_one("SELECT text, author FROM notes WHERE id = 1", &[])
                     .await?;
-                Ok((row.get(0), row.get(1)))
+                Ok((row.try_get("text")?, row.try_get("author")?))
             })
             .await
             .unwrap();

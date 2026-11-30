@@ -93,7 +93,7 @@ use crate::credentials::{
 };
 use crate::executor::{self, IdentityKey, Levels, Password, Source, Target};
 use crate::log;
-use crate::platform_db::{DatabaseAddress, DbError, PlatformDatabase};
+use crate::platform_db::{DatabaseAddress, DbError, FromRow, PlatformDatabase};
 
 use self::known::{FACTS, Facts, Known, Secret, Unusable};
 use self::structure::Occasion;
@@ -260,18 +260,67 @@ SELECT x.s FROM (
 
 /// The own database's keys, read as the platform's role.
 async fn read_key(client: &impl GenericClient) -> Result<IdentityKey, Problem> {
-    let row: Row = client
+    let row = client
         .query_one("SELECT k1, k2 FROM vm.keys", &[])
         .await
         .map_err(|e| Problem::postgres(steps::KEYS, &e))?;
-    key_of(&row)
+    key_of(KeyParts::from_row(&row).map_err(|_| Problem::internal(steps::KEYS))?)
 }
 
-fn key_of(row: &Row) -> Result<IdentityKey, Problem> {
-    let unreadable = || Problem::internal(steps::KEYS);
-    let k1: &[u8] = row.try_get(0).map_err(|_| unreadable())?;
-    let k2: &[u8] = row.try_get(1).map_err(|_| unreadable())?;
-    IdentityKey::from_parts(k1, k2).ok_or_else(unreadable)
+/// An own database that is ready, with its sealed passwords as the columns
+/// `name` (the Application's), `application_id`, `platform_password` and
+/// `runtime_password` hold them.
+struct StoredOwn {
+    name: String,
+    number: i64,
+    platform: Option<String>,
+    runtime: Option<String>,
+}
+
+impl FromRow for StoredOwn {
+    type Error = tokio_postgres::Error;
+
+    fn from_row(row: &Row) -> Result<Self, tokio_postgres::Error> {
+        Ok(Self {
+            name: row.try_get("name")?,
+            number: row.try_get("application_id")?,
+            platform: row.try_get("platform_password")?,
+            runtime: row.try_get("runtime_password")?,
+        })
+    }
+}
+
+/// The column `platform_password` of an own database's row.
+struct StoredPassword(Option<String>);
+
+impl FromRow for StoredPassword {
+    type Error = tokio_postgres::Error;
+
+    fn from_row(row: &Row) -> Result<Self, tokio_postgres::Error> {
+        row.try_get("platform_password").map(Self)
+    }
+}
+
+/// The two halves of an own database's identity key: `k1` and `k2`.
+struct KeyParts {
+    k1: Vec<u8>,
+    k2: Vec<u8>,
+}
+
+impl FromRow for KeyParts {
+    type Error = tokio_postgres::Error;
+
+    fn from_row(row: &Row) -> Result<Self, tokio_postgres::Error> {
+        Ok(Self {
+            k1: row.try_get("k1")?,
+            k2: row.try_get("k2")?,
+        })
+    }
+}
+
+fn key_of(parts: KeyParts) -> Result<IdentityKey, Problem> {
+    let KeyParts { k1, k2 } = parts;
+    IdentityKey::from_parts(&k1, &k2).ok_or_else(|| Problem::internal(steps::KEYS))
 }
 
 /// The runtime pools held, with when each was last used.
@@ -366,10 +415,13 @@ impl OwnDatabases {
         let mut known = HashMap::with_capacity(rows.len());
         let mut unusable: HashMap<Arc<str>, Arc<Unusable>> = HashMap::new();
         for row in &rows {
-            let name: &str = row.try_get(0)?;
-            let number: i64 = row.try_get(1)?;
-            let stored_platform: Option<String> = row.try_get(2)?;
-            let stored_runtime: Option<String> = row.try_get(3)?;
+            let StoredOwn {
+                name,
+                number,
+                platform: stored_platform,
+                runtime: stored_runtime,
+            } = StoredOwn::from_row(row)?;
+            let name = name.as_str();
             let opened = match &vault {
                 None => Opened::NoKey,
                 Some(vault) => {
@@ -490,7 +542,12 @@ impl OwnDatabases {
                             )
                             .await?;
                         match row {
-                            Some(row) => row.try_get(0).map(Some).map_err(DbError::from),
+                            // What was just stored is not NULL: a NULL here
+                            // is an error, as it always was.
+                            Some(row) => row
+                                .try_get::<_, String>("platform_password")
+                                .map(Some)
+                                .map_err(DbError::from),
                             None => Ok(None),
                         }
                     })
@@ -508,9 +565,9 @@ impl OwnDatabases {
                                 )
                                 .await?;
                             match row {
-                                Some(row) => {
-                                    row.try_get::<_, Option<String>>(0).map_err(DbError::from)
-                                }
+                                Some(row) => StoredPassword::from_row(&row)
+                                    .map(|stored| stored.0)
+                                    .map_err(DbError::from),
                                 None => Ok(None),
                             }
                         })
@@ -590,7 +647,7 @@ impl OwnDatabases {
             let Some((_, known)) = self.known(name) else {
                 continue;
             };
-            match Facts::of(row) {
+            match Facts::from_row(row) {
                 Ok(facts) if !facts.earlier() && !facts.open() => {
                     known.in_form.store(true, Ordering::Release);
                 }

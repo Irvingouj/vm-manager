@@ -79,7 +79,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 use tokio_postgres::{Client, Config, NoTls};
 
 use crate::log;
-use crate::platform_db::{DbError, PlatformDatabase};
+use crate::platform_db::{DbError, FromRow, PlatformDatabase, column};
 
 /// The most changes one batch holds.
 pub const BATCH_ROWS: i64 = 1_000;
@@ -119,7 +119,7 @@ const RETRY_AFTER: Duration = Duration::from_secs(1);
 
 /// The greatest id in the outbox now: the mark a read is given, and
 /// served by once a batch has shipped an id at least as great.
-const MARK: &str = "SELECT pg_catalog.max(b.id) FROM vm.outbox b";
+const MARK: &str = "SELECT pg_catalog.max(b.id) AS mark FROM vm.outbox b";
 
 /// The next batch of the outbox, oldest first: the ids, and the rows as
 /// one JSON array (of `json_build_object` of each), cut at [`BATCH_ROWS`]
@@ -127,13 +127,13 @@ const MARK: &str = "SELECT pg_catalog.max(b.id) FROM vm.outbox b";
 /// as `json`, which is text, not `jsonb`: a batch of 1,000 rows is read in
 /// about half the time (research part H).
 const READ_BATCH: &str = "
-SELECT pg_catalog.array_agg(x.id ORDER BY x.id),
+SELECT pg_catalog.array_agg(x.id ORDER BY x.id) AS ids,
        pg_catalog.json_agg(pg_catalog.json_build_object(
            'id', x.id, 'at', x.at, 'schema_name', x.schema_name, 'table_name', x.table_name,
            'kind', x.kind, 'key', x.key, 'old', x.old, 'new', x.new, 'changed', x.changed,
            'user_id', x.user_id, 'actor', x.actor, 'request', x.request,
            'migration', x.migration, 'structure', x.structure, 'json_nulls', x.json_nulls)
-           ORDER BY x.id)::text
+           ORDER BY x.id)::text AS batch
   FROM (SELECT o.*,
                pg_catalog.sum(o.size) OVER (ORDER BY o.id)
                  - pg_catalog.first_value(o.size) OVER (ORDER BY o.id) AS past_first
@@ -615,8 +615,26 @@ async fn read_mark(client: &Client) -> Result<Option<i64>, DbError> {
     client
         .query_one(MARK, &[])
         .await
-        .and_then(|row| row.try_get(0))
+        .and_then(|row| row.try_get("mark"))
         .map_err(DbError::from)
+}
+
+/// [`READ_BATCH`]'s answer: the ids (`ids`) and the rows as one JSON text
+/// (`batch`); both null when the outbox is empty.
+struct Batch {
+    ids: Option<Vec<i64>>,
+    rows: Option<String>,
+}
+
+impl FromRow for Batch {
+    type Error = DbError;
+
+    fn from_row(row: &tokio_postgres::Row) -> Result<Self, DbError> {
+        Ok(Self {
+            ids: column(row, "ids")?,
+            rows: column(row, "batch")?,
+        })
+    }
 }
 
 /// The next batch of the outbox, oldest first.
@@ -624,7 +642,8 @@ async fn read_batch(client: &Client) -> Result<(Option<Vec<i64>>, Option<String>
     let row = client
         .query_one(READ_BATCH, &[&BATCH_ROWS, &BATCH_BYTES])
         .await?;
-    Ok((row.try_get(0)?, row.try_get(1)?))
+    let Batch { ids, rows } = Batch::from_row(&row)?;
+    Ok((ids, rows))
 }
 
 /// Deletes the changes shipped, by their ids.

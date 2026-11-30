@@ -54,7 +54,7 @@ impl Sealer {
                 let row = client
                     .query_one("SELECT key FROM storage_cursor_key", &[])
                     .await?;
-                row.try_get::<_, &[u8]>(0)
+                row.try_get::<_, &[u8]>("key")
                     .map(Self::new)
                     .map_err(DbError::from)
             })

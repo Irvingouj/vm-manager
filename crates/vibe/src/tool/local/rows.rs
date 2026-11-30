@@ -61,7 +61,7 @@ use super::standins::{self, Standin};
 use super::{PgFailed, database_failed};
 use crate::executor::{Failure, Label, Level, Values};
 use crate::own_db::{Migration, Problem};
-use crate::platform_db::{Cause, Connection, DatabaseAddress, DbError, quote_identifier};
+use crate::platform_db::{Cause, Connection, DatabaseAddress, DbError, FromRow, quote_identifier};
 
 /// The folder of the project's test rows.
 const FOLDER: &str = "test-rows";
@@ -529,7 +529,7 @@ async fn database_oid(memory: &Connection, database: &str, name: &str) -> Result
         ),
     )
     .await?;
-    row.and_then(|row| row.try_get::<_, u32>(0).ok())
+    row.and_then(|row| row.try_get::<_, u32>("oid").ok())
         .ok_or_else(|| {
             PgFailed::new(STEP, WHAT, Cause::Server(None))
                 .said(format!("the database {database} is not there"))
@@ -562,12 +562,19 @@ async fn last(memory: &Connection, key: &str, name: &str) -> Result<Option<Last>
         ),
     )
     .await?;
-    Ok(row.and_then(|row| {
-        Some(Last {
-            database: row.try_get(0).ok()?,
-            sha256: row.try_get(1).ok()?,
+    Ok(row.and_then(|row| Last::from_row(&row).ok()))
+}
+
+impl FromRow for Last {
+    type Error = tokio_postgres::Error;
+
+    /// The columns `database` and `sha256` of the record of the test rows.
+    fn from_row(row: &tokio_postgres::Row) -> Result<Self, tokio_postgres::Error> {
+        Ok(Self {
+            database: row.try_get("database")?,
+            sha256: row.try_get("sha256")?,
         })
-    }))
+    }
 }
 
 /// Remembers that `key`'s database `oid` holds the rows of the file of
@@ -720,7 +727,7 @@ async fn application_number(
                 )
                 .await
                 .map_err(DbError::from)
-                .map(|row| row.and_then(|row| row.try_get::<_, i64>(0).ok()))
+                .map(|row| row.and_then(|row| row.try_get::<_, i64>("id").ok()))
         })
         .await
         .map_err(|e| {
@@ -886,11 +893,11 @@ async fn remake(
         .run(async |client: &mut tokio_postgres::Client| {
             client
                 .query_one(
-                    "SELECT coalesce(max(id), 0) + 1 FROM change_history WHERE application = $1",
+                    "SELECT coalesce(max(id), 0) + 1 AS next FROM change_history WHERE application = $1",
                     &[&target.application],
                 )
                 .await
-                .and_then(|row| row.try_get(0))
+                .and_then(|row| row.try_get("next"))
                 .map_err(DbError::from)
         })
         .await

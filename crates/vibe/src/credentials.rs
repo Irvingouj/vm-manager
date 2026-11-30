@@ -50,7 +50,7 @@ use tokio_postgres::Client;
 use tokio_postgres::error::SqlState;
 
 use crate::log;
-use crate::platform_db::{DbError, PlatformDatabase};
+use crate::platform_db::{DbError, FromRow, PlatformDatabase, column};
 use key::{InstallationKey, KeyProblem};
 use seal::{Sealer, Use};
 use secret::digest;
@@ -275,8 +275,10 @@ impl Vault {
                     transaction.commit().await?;
                     return Ok(Attempted::AlreadySealed);
                 };
-                let name: String = row.try_get(0)?;
-                let stored: Vec<u8> = row.try_get(1)?;
+                let ResourceRow {
+                    name,
+                    connection: stored,
+                } = ResourceRow::from_row(&row)?;
                 if seal::is_sealed(&stored) {
                     transaction.commit().await?;
                     return Ok(Attempted::AlreadySealed);
@@ -336,12 +338,12 @@ impl Vault {
                     return Ok(Attempted::AlreadySealed);
                 };
                 let mut sealed_any = false;
-                for (index, which) in [
-                    (0_usize, Password::Platform),
-                    (1, Password::Runtime),
-                    (2, Password::Owner),
+                let passwords = OwnPasswords::from_row(&row)?;
+                for (which, stored) in [
+                    (Password::Platform, passwords.platform),
+                    (Password::Runtime, passwords.runtime),
+                    (Password::Owner, passwords.owner),
                 ] {
-                    let stored: Option<String> = row.try_get(index)?;
                     let Some(stored) = stored else {
                         continue;
                     };
@@ -498,7 +500,7 @@ async fn resource_ids(database: &PlatformDatabase) -> Result<Vec<i64>, DbError> 
         })
         .await?;
     rows.iter()
-        .map(|row| row.try_get::<_, i64>(0).map_err(DbError::from))
+        .map(|row| row.try_get::<_, i64>("id").map_err(DbError::from))
         .collect()
 }
 
@@ -517,8 +519,48 @@ async fn own_database_ids(database: &PlatformDatabase) -> Result<Vec<i64>, DbErr
         })
         .await?;
     rows.iter()
-        .map(|row| row.try_get::<_, i64>(0).map_err(DbError::from))
+        .map(|row| {
+            row.try_get::<_, i64>("application_id")
+                .map_err(DbError::from)
+        })
         .collect()
+}
+
+/// A Resource's `name` and its stored `connection`.
+struct ResourceRow {
+    name: String,
+    connection: Vec<u8>,
+}
+
+impl FromRow for ResourceRow {
+    type Error = DbError;
+
+    fn from_row(row: &tokio_postgres::Row) -> Result<Self, DbError> {
+        Ok(Self {
+            name: column(row, "name")?,
+            connection: column(row, "connection")?,
+        })
+    }
+}
+
+/// An own database's three stored passwords, by the columns `platform_password`,
+/// `runtime_password` and `owner_password` ([`Password::column`]).
+struct OwnPasswords {
+    platform: Option<String>,
+    runtime: Option<String>,
+    owner: Option<String>,
+}
+
+impl FromRow for OwnPasswords {
+    type Error = DbError;
+
+    fn from_row(row: &tokio_postgres::Row) -> Result<Self, DbError> {
+        Ok(Self {
+            platform: column(row, "platform_password")?,
+            runtime: column(row, "runtime_password")?,
+            owner: column(row, "owner_password")?,
+        })
+    }
 }
 
 /// Which password of an own database this is.

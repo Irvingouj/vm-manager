@@ -147,7 +147,7 @@ const VALUE_AND_MAP: [(&str, usize); 48] = [
     ("crates/vibe/src/oidc/token.rs", 33),
     ("crates/vibe/src/oidc/tool.rs", 6),
     ("crates/vibe/src/outbound/request.rs", 20),
-    ("crates/vibe/src/own_db/history.rs", 32),
+    ("crates/vibe/src/own_db/history.rs", 31),
     ("crates/vibe/src/own_db/migrate.rs", 1),
     ("crates/vibe/src/own_db/structure.rs", 3),
     ("crates/vibe/src/own_tls.rs", 2),

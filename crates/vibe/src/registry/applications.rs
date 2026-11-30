@@ -1,17 +1,99 @@
 use std::collections::HashMap;
 
 use serde_json::Value;
-use tokio_postgres::Client;
+use tokio_postgres::{Client, Row};
 
-use crate::platform_db::{DbError, column, rfc3339};
+use crate::platform_db::{DbError, FromRow, all, column, rfc3339};
 use crate::user::User;
 
 use super::Registry;
 use super::rows::{Key, Person, added_to, number_of, person_of, record_of, removed_from};
 use super::types::{
-    ApplicationRecord, Asked, Change, Changed, Created, List, ListedApplication, Listing, Lists,
-    Named, ShownApplication, ShownPerson, Standing, declared_of,
+    ApplicationRecord, Asked, Change, Changed, Created, EntryKind, List, ListedApplication,
+    Listing, Lists, Named, ShownApplication, ShownPerson, Standing, declared_of,
 };
+
+impl FromRow for ListedApplication {
+    type Error = DbError;
+
+    fn from_row(row: &Row) -> Result<Self, DbError> {
+        Ok(Self {
+            name: column(row, "name")?,
+            description: column(row, "description")?,
+            serving_version: column::<Option<i32>>(row, "serving_version")?
+                .map(number_of)
+                .transpose()?,
+            contributor: column(row, "contributor")?,
+            disabled_since: column(row, "disabled_since")?,
+        })
+    }
+}
+
+/// An Application's `name` and what the Dashboard shows of it.
+struct ShownRow {
+    name: String,
+    shown: ShownApplication,
+}
+
+impl FromRow for ShownRow {
+    type Error = DbError;
+
+    fn from_row(row: &Row) -> Result<Self, DbError> {
+        let kinds: Vec<EntryKind> = column(row, "kinds")?;
+        let entries: Vec<String> = column(row, "names")?;
+        let people: Vec<Option<String>> = column(row, "people")?;
+        let emails: Vec<Option<String>> = column(row, "emails")?;
+        let mut contributors = Vec::with_capacity(kinds.len());
+        for (((kind, name), person), email) in
+            kinds.into_iter().zip(entries).zip(people).zip(emails)
+        {
+            contributors.push(ShownPerson {
+                named: Named::of_stored(kind, name),
+                name: person,
+                email,
+            });
+        }
+        Ok(Self {
+            name: column(row, "name")?,
+            shown: ShownApplication {
+                declared: column::<Option<Value>>(row, "declared_access")?
+                    .map(|stored| declared_of(&stored))
+                    .unwrap_or_default(),
+                contributors_count: column(row, "contributors_count")?,
+                contributors,
+            },
+        })
+    }
+}
+
+impl FromRow for Standing {
+    type Error = DbError;
+
+    fn from_row(row: &Row) -> Result<Self, DbError> {
+        Ok(Self {
+            contributor: column(row, "contributor")?,
+            can_open: column(row, "can_open")?,
+        })
+    }
+}
+
+/// An Application's `id` and whether the User asking is a Contributor of it
+/// (`is_contributor`).
+struct Locked {
+    id: i64,
+    contributor: bool,
+}
+
+impl FromRow for Locked {
+    type Error = DbError;
+
+    fn from_row(row: &Row) -> Result<Self, DbError> {
+        Ok(Self {
+            id: column(row, "id")?,
+            contributor: column(row, "is_contributor")?,
+        })
+    }
+}
 
 impl Registry {
     /// Creates the Application `name`, with `creator` as its first
@@ -43,7 +125,7 @@ impl Registry {
                     )
                     .await?;
                 let Some(made) = made else { return Ok(None) };
-                record_of(client, Key::Id(column(&made, 0)?)).await
+                record_of(client, Key::Id(column(&made, "application_id")?)).await
             })
             .await;
         let created = match created {
@@ -143,17 +225,7 @@ impl Registry {
                     .map_err(DbError::from)
             })
             .await?;
-        rows.iter()
-            .map(|row| {
-                Ok(ListedApplication {
-                    name: column(row, 0)?,
-                    description: column(row, 1)?,
-                    serving_version: column::<Option<i32>>(row, 2)?.map(number_of).transpose()?,
-                    contributor: column(row, 3)?,
-                    disabled_since: column(row, 4)?,
-                })
-            })
-            .collect()
+        all(&rows)
     }
 
     /// What the Dashboard shows of each of the Applications `names` besides
@@ -175,7 +247,8 @@ impl Registry {
                     .query(
                         "SELECT a.name, v.declared_access,
                                 (SELECT count(*) FROM application_entries e
-                                  WHERE e.application_id = a.id AND e.list = 'contributors'),
+                                  WHERE e.application_id = a.id AND e.list = 'contributors')
+                                  AS contributors_count,
                                 c.kinds, c.names, c.people, c.emails
                          FROM applications a
                          LEFT JOIN versions v ON v.application_id = a.id
@@ -199,30 +272,8 @@ impl Registry {
             .await?;
         let mut shown = HashMap::with_capacity(rows.len());
         for row in &rows {
-            let kinds: Vec<&str> = column(row, 3)?;
-            let entries: Vec<String> = column(row, 4)?;
-            let people: Vec<Option<String>> = column(row, 5)?;
-            let emails: Vec<Option<String>> = column(row, 6)?;
-            let mut contributors = Vec::with_capacity(kinds.len());
-            for (((kind, name), person), email) in
-                kinds.into_iter().zip(entries).zip(people).zip(emails)
-            {
-                contributors.push(ShownPerson {
-                    named: Named::of_stored(kind, name)?,
-                    name: person,
-                    email,
-                });
-            }
-            shown.insert(
-                column::<String>(row, 0)?,
-                ShownApplication {
-                    declared: column::<Option<Value>>(row, 1)?
-                        .map(|stored| declared_of(&stored))
-                        .unwrap_or_default(),
-                    contributors_count: column(row, 2)?,
-                    contributors,
-                },
-            );
+            let ShownRow { name, shown: one } = ShownRow::from_row(row)?;
+            shown.insert(name, one);
         }
         Ok(shown)
     }
@@ -239,9 +290,9 @@ impl Registry {
                         concat!(
                             "SELECT ",
                             is_contributor!("a.id", "$2", "$3"),
-                            ", ",
+                            " AS contributor, ",
                             can_open!("a.id", "$2", "$3"),
-                            " FROM applications a WHERE a.name = $1"
+                            " AS can_open FROM applications a WHERE a.name = $1"
                         ),
                         &[&name, &user.id, &user.groups],
                     )
@@ -249,13 +300,7 @@ impl Registry {
                     .map_err(DbError::from)
             })
             .await?;
-        row.map(|row| {
-            Ok(Standing {
-                contributor: column(&row, 0)?,
-                can_open: column(&row, 1)?,
-            })
-        })
-        .transpose()
+        row.as_ref().map(Standing::from_row).transpose()
     }
 
     /// Changes one list of `name` as `by` asks, who must be a Contributor:
@@ -279,7 +324,7 @@ impl Registry {
                         concat!(
                             "SELECT a.id, ",
                             is_contributor!("a.id", "$2", "$3"),
-                            " FROM applications a WHERE a.name = $1 FOR UPDATE OF a"
+                            " AS is_contributor FROM applications a WHERE a.name = $1 FOR UPDATE OF a"
                         ),
                         &[&name, &by.id, &by.groups],
                     )
@@ -287,8 +332,8 @@ impl Registry {
                 let Some(found) = found else {
                     return Ok(Changed::NoSuchApplication);
                 };
-                let id: i64 = column(&found, 0)?;
-                if !column::<bool>(&found, 1)? {
+                let Locked { id, contributor } = Locked::from_row(&found)?;
+                if !contributor {
                     return Ok(Changed::NotAContributor);
                 }
                 let mut resolved: [Vec<Named>; 2] = [Vec::new(), Vec::new()];
@@ -320,12 +365,12 @@ impl Registry {
                 let added = added_to(&transaction, id, list, &add, &by.id).await?;
                 let counted = transaction
                     .query_one(
-                        "SELECT count(*) FROM application_entries
+                        "SELECT count(*) AS count FROM application_entries
                          WHERE application_id = $1 AND list = $2",
                         &[&id, &list],
                     )
                     .await?;
-                let count: i64 = column(&counted, 0)?;
+                let count: i64 = column(&counted, "count")?;
                 if contributors && count == 0 {
                     return Ok(Changed::LastContributor(removed));
                 }

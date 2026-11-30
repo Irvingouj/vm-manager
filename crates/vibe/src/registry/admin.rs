@@ -2,11 +2,11 @@ use serde_json::Value;
 use tokio_postgres::{Client, Row};
 
 use crate::log;
-use crate::platform_db::{DbError, column, rfc3339};
+use crate::platform_db::{DbError, FromRow, all, column, rfc3339};
 
 use super::Registry;
 use super::rows::{Key, disabled_of, number_of, record_of};
-use super::types::{ApplicationRecord, Disabled, Entry, Found, MAX_CONTRIBUTORS, Named};
+use super::types::{ApplicationRecord, Disabled, Entry, EntryKind, Found, MAX_CONTRIBUTORS, Named};
 
 impl Registry {
     /// Disables `name` (`disable`) as the Platform administrator `by`, or
@@ -54,7 +54,10 @@ impl Registry {
                     )
                     .await
             }?;
-            let generation: Option<i64> = row.as_ref().map(|row| column(row, 0)).transpose()?;
+            let generation: Option<i64> = row
+                .as_ref()
+                .map(|row| column(row, "disabled_generation"))
+                .transpose()?;
             let record = record_of(&transaction, Key::Name(name)).await?;
             transaction.commit().await?;
             Ok((generation, record))
@@ -113,13 +116,17 @@ impl Registry {
                         "WITH p AS (SELECT (now() AT TIME ZONE 'UTC')::date - 29 AS from_day)
                          SELECT a.name, a.description, a.serving_version, a.created_by, ",
                         rfc3339!("a.created_at"),
-                        ", (SELECT max(n.number) FROM versions n WHERE n.application_id = a.id),
+                        " AS created_at,
+                           (SELECT max(n.number) FROM versions n WHERE n.application_id = a.id)
+                             AS latest_version,
                            v.declared_access, ",
                         rfc3339!("a.disabled_at"),
-                        ", a.disabled_by,
-                           c.kinds, c.names, c.people, c.emails, c.added_by, c.added_at,
-                           s.everyone, s.groups, s.people,
-                           to_char(p.from_day, 'YYYY-MM-DD'), u.requests, u.users
+                        " AS disabled_at, a.disabled_by,
+                           c.kinds, c.names AS entry_names, c.people AS contributor_people,
+                           c.emails AS contributor_emails, c.added_by AS contributor_added_by,
+                           c.added_at AS contributor_added_at,
+                           s.everyone, s.groups, s.people AS shared_people,
+                           to_char(p.from_day, 'YYYY-MM-DD') AS usage_from, u.requests, u.users
                          FROM p, applications a
                          LEFT JOIN versions v ON v.application_id = a.id
                                              AND v.number = a.serving_version
@@ -166,7 +173,7 @@ impl Registry {
             Ok(rows) => rows?,
             Err(_) => return Err(DbError::timed_out("reading every Application", limit_time)),
         };
-        rows.iter().map(admin_application_of).collect()
+        all(&rows)
     }
 }
 
@@ -196,45 +203,53 @@ pub struct AdminApplication {
     pub users: i64,
 }
 
-fn admin_application_of(row: &Row) -> Result<AdminApplication, DbError> {
-    let kinds: Vec<&str> = column(row, 9)?;
-    let names: Vec<String> = column(row, 10)?;
-    let people: Vec<Option<String>> = column(row, 11)?;
-    let emails: Vec<Option<String>> = column(row, 12)?;
-    let added_by: Vec<String> = column(row, 13)?;
-    let added_at: Vec<String> = column(row, 14)?;
-    let mut contributors = Vec::with_capacity(kinds.len());
-    for (((((kind, name), person), email), by), at) in kinds
-        .into_iter()
-        .zip(names)
-        .zip(people)
-        .zip(emails)
-        .zip(added_by)
-        .zip(added_at)
-    {
-        contributors.push(Entry {
-            named: Named::of_stored(kind, name)?,
-            name: person,
-            email,
-            added_by: by,
-            added_at: at,
-        });
+impl FromRow for AdminApplication {
+    type Error = DbError;
+
+    fn from_row(row: &Row) -> Result<Self, DbError> {
+        let kinds: Vec<EntryKind> = column(row, "kinds")?;
+        let names: Vec<String> = column(row, "entry_names")?;
+        let people: Vec<Option<String>> = column(row, "contributor_people")?;
+        let emails: Vec<Option<String>> = column(row, "contributor_emails")?;
+        let added_by: Vec<String> = column(row, "contributor_added_by")?;
+        let added_at: Vec<String> = column(row, "contributor_added_at")?;
+        let mut contributors = Vec::with_capacity(kinds.len());
+        for (((((kind, name), person), email), by), at) in kinds
+            .into_iter()
+            .zip(names)
+            .zip(people)
+            .zip(emails)
+            .zip(added_by)
+            .zip(added_at)
+        {
+            contributors.push(Entry {
+                named: Named::of_stored(kind, name),
+                name: person,
+                email,
+                added_by: by,
+                added_at: at,
+            });
+        }
+        Ok(Self {
+            name: column(row, "name")?,
+            description: column(row, "description")?,
+            serving_version: column::<Option<i32>>(row, "serving_version")?
+                .map(number_of)
+                .transpose()?,
+            created_by: column(row, "created_by")?,
+            created_at: column(row, "created_at")?,
+            latest_version: column::<Option<i32>>(row, "latest_version")?
+                .map(number_of)
+                .transpose()?,
+            declared_access: column(row, "declared_access")?,
+            disabled: disabled_of(column(row, "disabled_at")?, column(row, "disabled_by")?),
+            contributors,
+            everyone: column(row, "everyone")?,
+            groups: column(row, "groups")?,
+            people: column(row, "shared_people")?,
+            usage_from: column(row, "usage_from")?,
+            requests: column(row, "requests")?,
+            users: column(row, "users")?,
+        })
     }
-    Ok(AdminApplication {
-        name: column(row, 0)?,
-        description: column(row, 1)?,
-        serving_version: column::<Option<i32>>(row, 2)?.map(number_of).transpose()?,
-        created_by: column(row, 3)?,
-        created_at: column(row, 4)?,
-        latest_version: column::<Option<i32>>(row, 5)?.map(number_of).transpose()?,
-        declared_access: column(row, 6)?,
-        disabled: disabled_of(column(row, 7)?, column(row, 8)?),
-        contributors,
-        everyone: column(row, 15)?,
-        groups: column(row, 16)?,
-        people: column(row, 17)?,
-        usage_from: column(row, 18)?,
-        requests: column(row, 19)?,
-        users: column(row, 20)?,
-    })
 }
