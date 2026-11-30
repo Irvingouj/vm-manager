@@ -42,6 +42,7 @@ use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
 use crate::executor::Pool;
+use crate::resource_name::ResourceName;
 
 pub use definition::FIRST_LINE;
 pub use standin::{ident as quoted_ident, literal as quoted_literal};
@@ -111,13 +112,13 @@ impl<'de> serde::Deserialize<'de> for Fingerprint {
 
 /// The second line of the definition of `resource`'s structure, whose
 /// fingerprint is `fingerprint` (without its line end).
-pub fn second_line(resource: &str, fingerprint: &str) -> String {
+pub fn second_line(resource: &ResourceName, fingerprint: &str) -> String {
     format!("// Resource: {resource}  Fingerprint: {fingerprint}")
 }
 
 /// The fingerprint the second line of a definition of `resource` gives
 /// ([`second_line`]), when it gives one.
-pub fn fingerprint_in(definition: &str, resource: &str) -> Option<Fingerprint> {
+pub fn fingerprint_in(definition: &str, resource: &ResourceName) -> Option<Fingerprint> {
     let line = definition.lines().nth(1)?;
     let fingerprint = line.strip_prefix(second_line(resource, "").as_str())?;
     Fingerprint::new(fingerprint).ok()
@@ -181,7 +182,7 @@ pub const BUSY: &str = "busy";
 /// Pulls the structure of `resource` through `pool`, within [`PULL_TIME`].
 pub async fn pull(
     pool: &Pool,
-    resource: &str,
+    resource: &ResourceName,
     read_role: &str,
     write_role: Option<&str>,
 ) -> Result<Pulled, Failed> {
@@ -199,7 +200,7 @@ pub async fn pull(
     // up when the wait is (a pull past its time, or its request's future
     // dropped): it stops by itself at the deadline. The name is copied for
     // the thread: a few bytes, once a pull.
-    let resource = resource.to_owned();
+    let resource = resource.clone();
     let building = tokio::task::spawn_blocking(move || build(&structure, &resource, deadline));
     let built = tokio::time::timeout_at(deadline, building)
         .await
@@ -213,7 +214,11 @@ pub async fn pull(
 }
 
 /// The fingerprint and the definition of `structure`.
-fn build(structure: &Structure, resource: &str, deadline: Instant) -> Result<Pulled, Failed> {
+fn build(
+    structure: &Structure,
+    resource: &ResourceName,
+    deadline: Instant,
+) -> Result<Pulled, Failed> {
     let fingerprint = structure.fingerprint();
     let (schema_ts, unsupported) = definition::write(
         structure,
@@ -457,6 +462,7 @@ impl std::io::Write for Hashing {
 #[cfg(test)]
 mod fingerprint_tests {
     use super::{Fingerprint, NotAFingerprint, fingerprint_in, second_line};
+    use crate::resource_name::ResourceName;
 
     #[test]
     fn a_fingerprint_is_sha256_and_64_lower_case_hex_digits_and_no_other_text() {
@@ -494,14 +500,24 @@ mod fingerprint_tests {
     #[test]
     fn a_definition_gives_the_fingerprint_its_second_line_holds_and_serde_takes_the_same_rule() {
         let fingerprint = format!("sha256:{}", "b".repeat(64));
-        let definition = format!("// first\n{}\nrest", second_line("orders", &fingerprint));
+        let definition = format!(
+            "// first\n{}\nrest",
+            second_line(&ResourceName::from("orders"), &fingerprint)
+        );
         assert_eq!(
-            fingerprint_in(&definition, "orders").map(Fingerprint::into_string),
+            fingerprint_in(&definition, &ResourceName::from("orders"))
+                .map(Fingerprint::into_string),
             Some(fingerprint.clone())
         );
-        assert_eq!(fingerprint_in(&definition, "other"), None);
         assert_eq!(
-            fingerprint_in("// first\n// Resource: orders  Fingerprint: ff\n", "orders"),
+            fingerprint_in(&definition, &ResourceName::new("other").expect("a name")),
+            None
+        );
+        assert_eq!(
+            fingerprint_in(
+                "// first\n// Resource: orders  Fingerprint: ff\n",
+                &ResourceName::from("orders")
+            ),
             None
         );
         let read: Result<Fingerprint, _> = serde_json::from_str(&format!("\"{fingerprint}\""));

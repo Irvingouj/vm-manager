@@ -120,6 +120,7 @@ pub mod platform_db;
 pub mod query;
 pub mod random;
 pub mod registry;
+pub mod resource_name;
 pub mod resources;
 pub mod route_table;
 pub mod runner;

@@ -19,10 +19,12 @@ use super::wire::{
 };
 use super::{ADMIN_READ_TIME, Api, ApiHost, MAX_GRANTS_LISTED, took_too_long};
 use crate::answer::Answer;
+use crate::calendar::Timestamp;
 use crate::log;
 use crate::oplog::LoggedEntry;
 use crate::platform_db::DbError;
 use crate::registry::{AdminApplication, DeclaredAccess};
+use crate::resource_name::ResourceName;
 use crate::resources::{self, ResourceKind};
 use crate::storage::directory::{Problem, Refused};
 
@@ -36,13 +38,13 @@ const MAX_ADMIN_LIST_BYTES: usize = 4 * 1024 * 1024;
 /// it, and every Grant `GET /v1/resources/<name>/grants` answers (up to
 /// 1,000), for the Dashboard's page of it.
 pub(crate) struct AdminResourcePage {
-    pub name: String,
+    pub name: ResourceName,
     pub kind: ResourceKind,
     pub description: String,
     pub owner: String,
     pub contact: String,
     pub created_by: String,
-    pub created_at: String,
+    pub created_at: Timestamp,
     pub usable: bool,
     pub problem: Option<&'static str>,
     pub logins: Option<resources::Logins>,
@@ -64,7 +66,7 @@ impl AdminResourcePage {
             owner: self.owner.clone(),
             contact: self.contact.clone(),
             created_by: self.created_by.clone(),
-            created_at: self.created_at.clone(),
+            created_at: self.created_at,
             usable: self.usable,
             problem: self.problem.map(str::to_owned),
             logins: self.logins,
@@ -78,7 +80,7 @@ impl AdminResourcePage {
                     group: entry.group.clone(),
                     access: entry.level,
                     granted_by: entry.granted_by.as_deref().map(str::to_owned),
-                    granted_at: entry.granted_at.as_deref().map(str::to_owned),
+                    granted_at: entry.granted_at,
                 })
                 .collect(),
             grants_more: self.grants_more + (self.grants.len() - shown),
@@ -91,7 +93,7 @@ pub(crate) enum AdminResourceRead {
     Found(Box<AdminResourcePage>),
     NoSuchResource,
     /// The Grants on this Resource cannot be told now.
-    Unknown(String),
+    Unknown(ResourceName),
     Failed(DbError),
 }
 
@@ -189,7 +191,7 @@ pub(super) async fn resource<H: ApiHost>(
     State(host): State<Arc<H>>,
     Named(ResourcePath(name)): Named<ResourcePath>,
 ) -> Result<Answer, ApiError> {
-    host.api().admin_resource(name.as_str()).await
+    host.api().admin_resource(&name).await
 }
 
 /// `GET /v1/admin/grants?group=<group>`, by a Platform administrator.
@@ -285,7 +287,7 @@ impl Api {
             .into_iter()
             .filter(|r| after.is_none_or(|after| r.name.as_str() > after))
             .collect();
-        let deadline = tokio::time::Instant::now() + resources::READ_BACK_WAIT;
+        let deadline = resources::read_back_deadline();
         let mut remaining = all.into_iter().peekable();
         let mut views: Vec<AdminResourceView> = Vec::new();
         // The envelope's own bytes, and one comma between Resources.
@@ -327,7 +329,7 @@ impl Api {
     }
 
     /// `GET /v1/admin/resources/<name>`.
-    pub(super) async fn admin_resource(&self, name: &str) -> Result<Answer, ApiError> {
+    pub(super) async fn admin_resource(&self, name: &ResourceName) -> Result<Answer, ApiError> {
         match self.read_admin_resource(name).await {
             AdminResourceRead::Found(read) => Ok(Answer::json(StatusCode::OK, &read.view())),
             AdminResourceRead::NoSuchResource => Err(ApiError::NoResource),
@@ -339,7 +341,7 @@ impl Api {
     /// One Resource as `GET /v1/admin/resources/<name>` answers it and
     /// every Grant `GET /v1/resources/<name>/grants` answers, from the same
     /// readings the API makes; the Dashboard's page of it.
-    pub(crate) async fn read_admin_resource(&self, name: &str) -> AdminResourceRead {
+    pub(crate) async fn read_admin_resource(&self, name: &ResourceName) -> AdminResourceRead {
         let resource = match self.resources.find(name).await {
             Ok(Some(resource)) => resource,
             Ok(None) => return AdminResourceRead::NoSuchResource,
@@ -347,10 +349,7 @@ impl Api {
         };
         match self
             .resources
-            .read_back(
-                &resource,
-                tokio::time::Instant::now() + resources::READ_BACK_WAIT,
-            )
+            .read_back(&resource, resources::read_back_deadline())
             .await
         {
             resources::ReadBack::Known => {}
@@ -385,7 +384,7 @@ impl Api {
             owner: resource.owner().to_string(),
             contact: resource.contact().to_string(),
             created_by: resource.created_by.clone(),
-            created_at: resource.created_at.clone(),
+            created_at: resource.created_at,
             usable,
             problem,
             logins: resource.logins(),
@@ -435,7 +434,7 @@ impl Api {
                 group: entry.group.clone(),
                 access: entry.level,
                 granted_by: entry.granted_by.as_deref().map(str::to_owned),
-                granted_at: entry.granted_at.as_deref().map(str::to_owned),
+                granted_at: entry.granted_at,
             })
             .collect();
         AdminResourceView {
@@ -445,7 +444,7 @@ impl Api {
             owner: resource.owner().to_string(),
             contact: resource.contact().to_string(),
             created_by: resource.created_by.clone(),
-            created_at: resource.created_at.clone(),
+            created_at: resource.created_at,
             usable,
             problem: problem.map(str::to_owned),
             logins: resource.logins(),
@@ -465,7 +464,7 @@ impl Api {
     ) -> Result<Answer, ApiError> {
         let group = query?.group();
         let group = &group;
-        let deadline = tokio::time::Instant::now() + resources::READ_BACK_WAIT;
+        let deadline = resources::read_back_deadline();
         let mut grants = Vec::new();
         for resource in self.resources.list() {
             match self.resources.read_back(&resource, deadline).await {
@@ -484,14 +483,14 @@ impl Api {
                     kind: resource.kind,
                     access: entry.level,
                     granted_by: entry.granted_by.map(|who| who.to_string()),
-                    granted_at: entry.granted_at.map(|when| when.to_string()),
+                    granted_at: entry.granted_at,
                 });
             }
         }
         Ok(Answer::json(
             StatusCode::OK,
             &GroupGrantsView {
-                group: Cow::Borrowed(group.as_str()),
+                group: Cow::Borrowed(group),
                 grants,
             },
         ))
@@ -659,7 +658,7 @@ impl Api {
             description: application.description.as_deref().map(Cow::Borrowed),
             address: Cow::Owned(format!("{}.{}", application.name, self.domain)),
             created_by: Cow::Borrowed(&application.created_by),
-            created_at: Cow::Borrowed(&application.created_at),
+            created_at: application.created_at,
             serving_version: application.serving_version,
             latest_version: application.latest_version,
             // At most MAX_DECLARED_LISTED entries, copied from the page read:

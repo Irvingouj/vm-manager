@@ -45,6 +45,7 @@ use crate::origin::Public;
 use crate::platform_db::DbError;
 use crate::platform_db::PlatformDatabase;
 use crate::registry::Registry;
+use crate::resource_name::ResourceName;
 use crate::resources::{ResourceKind, Resources};
 use crate::route_table;
 use crate::sign_in::SignedIn;
@@ -159,7 +160,7 @@ fn took_too_long(error: &DbError) -> bool {
 impl Api {
     /// Each registered Resource's kind, by name: for the pages that show a
     /// Resource's mark. From memory.
-    pub(crate) fn resource_kinds(&self) -> BTreeMap<String, ResourceKind> {
+    pub(crate) fn resource_kinds(&self) -> BTreeMap<ResourceName, ResourceKind> {
         self.resources
             .list()
             .into_iter()

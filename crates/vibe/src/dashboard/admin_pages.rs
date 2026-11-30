@@ -20,13 +20,16 @@ use hyper::StatusCode;
 use maud::{Markup, html};
 use url::form_urlencoded;
 
-use super::pages::{self, Person, Records, Viewer, disabled_mark, not_deployed, thousands, when};
+use super::pages::{
+    self, Person, Records, Viewer, disabled_mark, not_deployed, thousands, when, when_second,
+};
 use super::path::{DashboardPath, DashboardPattern};
-use crate::api::{AdminResourceView, LogQuery};
+use crate::api::{AdminResourceView, LogFilter, LogQuery};
 use crate::credentials::NotServed;
 use crate::oidc::connection::Stored;
 use crate::oplog::{LoggedEntry, Outcome};
 use crate::registry::{AdminApplication, DeclaredAccess};
+use crate::resource_name::ResourceName;
 use crate::resources::ResourceKind;
 use crate::theme::{self, Icon, Layout, Mark, NoticeAttrs, Role};
 use authz::AccessLevel;
@@ -264,8 +267,8 @@ pub(crate) fn confirm_disable(viewer: &Viewer<'_>, application: &AdminApplicatio
         Some(disabled) => html! {
             div.confirm data-vm-confirm=(name) {
                 (theme::state_title(Mark::Info, Icon::Lock, format!("{name} is disabled already")))
-                p data-vm-disabled=(disabled.since) data-vm-disabled-by=(disabled.by) {
-                    "Disabled on " time datetime=(disabled.since) { (when(&disabled.since)) }
+                p data-vm-disabled=(disabled.since.text()) data-vm-disabled-by=(disabled.by) {
+                    "Disabled on " time datetime=(disabled.since.text()) { (when(disabled.since)) }
                     " by " code.id { (disabled.by) } ". It is enabled again on its page."
                 }
                 div.actions {
@@ -451,7 +454,7 @@ fn admin_card(
     html! {
         article.app.card data-vm-application=(name) data-vm-serving=(serving)
             data-vm-requests=(application.requests) data-vm-users=(application.users)
-            data-vm-disabled=[application.disabled.as_ref().map(|d| d.since.as_str())]
+            data-vm-disabled=[application.disabled.as_ref().map(|d| d.since.text())]
         {
             div.text {
                 div.app-head {
@@ -504,14 +507,14 @@ fn admin_card(
                     @if let Some(disabled) = &application.disabled {
                         dt { "Disabled" }
                         dd data-vm-disabled-by=(disabled.by) {
-                            "on " time datetime=(disabled.since) { (when(&disabled.since)) }
+                            "on " time datetime=(disabled.since.text()) { (when(disabled.since)) }
                             " by " code.id { (disabled.by) }
                         }
                     }
                     dt { "Made" }
                     dd {
                         "by " code.id { (application.created_by) } " on "
-                        time datetime=(application.created_at) { (when(&application.created_at)) }
+                        time datetime=(application.created_at.text()) { (when(application.created_at)) }
                     }
                 }
                 h3.over { "Declared access" }
@@ -606,7 +609,7 @@ pub(crate) enum LogShown<'a> {
         earlier: Option<i64>,
     },
     /// A filter refused: (field, words in plain text).
-    Malformed { field: &'static str, words: String },
+    Malformed { field: LogFilter, words: String },
     /// The reading passed its 10 seconds.
     TooLong,
     /// Two readings run already.
@@ -615,15 +618,15 @@ pub(crate) enum LogShown<'a> {
 
 /// An address of the Operation log with these filters (the empty ones
 /// left out), and `before`.
-fn log_address(filters: &[(&str, &str)], before: Option<i64>) -> String {
+fn log_address(filters: &[(LogFilter, &str)], before: Option<i64>) -> String {
     let mut query = form_urlencoded::Serializer::new(String::new());
     for (name, value) in filters {
         if !value.is_empty() {
-            query.append_pair(name, value);
+            query.append_pair(name.word(), value);
         }
     }
     if let Some(before) = before {
-        query.append_pair("before", &before.to_string());
+        query.append_pair(LogFilter::Before.word(), &before.to_string());
     }
     let query = query.finish();
     if query.is_empty() {
@@ -634,15 +637,15 @@ fn log_address(filters: &[(&str, &str)], before: Option<i64>) -> String {
 }
 
 /// The filters of a reading, as an address carries them.
-fn asked_filters(asked: &LogQuery) -> Vec<(&'static str, &str)> {
+fn asked_filters(asked: &LogQuery) -> Vec<(LogFilter, &str)> {
     [
-        ("user", asked.user.as_deref()),
-        ("application", asked.application.as_deref()),
-        ("resource", asked.resource.as_deref()),
-        ("host", asked.host.as_deref()),
-        ("outcome", asked.outcome.as_deref()),
-        ("since", asked.since.as_deref()),
-        ("until", asked.until.as_deref()),
+        (LogFilter::User, asked.user.as_deref()),
+        (LogFilter::Application, asked.application.as_deref()),
+        (LogFilter::Resource, asked.resource.as_deref()),
+        (LogFilter::Host, asked.host.as_deref()),
+        (LogFilter::Outcome, asked.outcome.as_deref()),
+        (LogFilter::Since, asked.since_asked.as_deref()),
+        (LogFilter::Until, asked.until_asked.as_deref()),
     ]
     .into_iter()
     .filter_map(|(name, value)| value.map(|v| (name, v)))
@@ -650,15 +653,15 @@ fn asked_filters(asked: &LogQuery) -> Vec<(&'static str, &str)> {
 }
 
 /// The filters typed, as an address carries them.
-fn typed_filters(typed: &Typed) -> Vec<(&'static str, &str)> {
+fn typed_filters(typed: &Typed) -> Vec<(LogFilter, &str)> {
     vec![
-        ("user", typed.user.as_str()),
-        ("application", typed.application.as_str()),
-        ("resource", typed.resource.as_str()),
-        ("host", typed.host.as_str()),
-        ("outcome", typed.outcome.as_str()),
-        ("since", typed.since.as_str()),
-        ("until", typed.until.as_str()),
+        (LogFilter::User, typed.user.as_str()),
+        (LogFilter::Application, typed.application.as_str()),
+        (LogFilter::Resource, typed.resource.as_str()),
+        (LogFilter::Host, typed.host.as_str()),
+        (LogFilter::Outcome, typed.outcome.as_str()),
+        (LogFilter::Since, typed.since.as_str()),
+        (LogFilter::Until, typed.until.as_str()),
     ]
 }
 
@@ -667,7 +670,7 @@ pub(crate) fn operation_log(
     viewer: &Viewer<'_>,
     typed: &Typed,
     shown: &LogShown<'_>,
-    kinds: &BTreeMap<String, ResourceKind>,
+    kinds: &BTreeMap<ResourceName, ResourceKind>,
 ) -> Answer {
     let field_error = match shown {
         LogShown::Malformed { field, words } => Some((*field, words.as_str())),
@@ -687,7 +690,7 @@ pub(crate) fn operation_log(
                     (entries_html(asked, entries, *earlier, kinds))
                 }
                 LogShown::Malformed { field, words } => {
-                    @if *field == "before" {
+                    @if *field == LogFilter::Before {
                         p.notice.error data-vm-field-error="before" role="alert" {
                             (Mark::Error.svg())
                             span {
@@ -720,11 +723,11 @@ pub(crate) fn operation_log(
 
 /// The filter form, each field holding what was typed; `error`, beside its
 /// field.
-fn filter_form(typed: &Typed, error: Option<(&str, &str)>) -> Markup {
-    let error_of = |field: &str| -> Markup {
+fn filter_form(typed: &Typed, error: Option<(LogFilter, &str)>) -> Markup {
+    let error_of = |field: LogFilter| -> Markup {
         match error {
             Some((f, words)) if f == field => html! {
-                p.field-error id={(field) "-error"} data-vm-field-error=(field) {
+                p.field-error id={(field.word()) "-error"} data-vm-field-error=(field.word()) {
                     (Icon::Warn.svg())
                     span { (words) }
                 }
@@ -732,22 +735,23 @@ fn filter_form(typed: &Typed, error: Option<(&str, &str)>) -> Markup {
             _ => html! {},
         }
     };
-    let invalid = |field: &str| -> bool { matches!(error, Some((f, _)) if f == field) };
-    let described =
-        |field: &str| -> Option<String> { invalid(field).then(|| format!("{field}-error")) };
+    let invalid = |field: LogFilter| -> bool { matches!(error, Some((f, _)) if f == field) };
+    let described = |field: LogFilter| -> Option<String> {
+        invalid(field).then(|| format!("{}-error", field.word()))
+    };
     html! {
         form.card.filters data-vm-form="operation-log" method="get" action=(DashboardPattern::OperationLog.word()) {
             div.filter-grid {
                 @for (field, label, value) in [
-                    ("user", "User id", &typed.user),
-                    ("application", "Application", &typed.application),
-                    ("resource", "Resource", &typed.resource),
-                    ("host", "Host", &typed.host),
+                    (LogFilter::User, "User id", &typed.user),
+                    (LogFilter::Application, "Application", &typed.application),
+                    (LogFilter::Resource, "Resource", &typed.resource),
+                    (LogFilter::Host, "Host", &typed.host),
                 ] {
                     div.field {
-                        label for={"f-" (field)} { (label) }
+                        label for={"f-" (field.word())} { (label) }
                         div.control {
-                            input id={"f-" (field)} type="text" name=(field) value=(value) autocomplete="off" spellcheck="false"
+                            input id={"f-" (field.word())} type="text" name=(field.word()) value=(value) autocomplete="off" spellcheck="false"
                                 aria-invalid=[invalid(field).then_some("true")]
                                 aria-describedby=[described(field)];
                         }
@@ -758,8 +762,8 @@ fn filter_form(typed: &Typed, error: Option<(&str, &str)>) -> Markup {
                     label for="f-outcome" { "Outcome" }
                     div.control {
                         select id="f-outcome" name="outcome"
-                            aria-invalid=[invalid("outcome").then_some("true")]
-                            aria-describedby=[described("outcome")]
+                            aria-invalid=[invalid(LogFilter::Outcome).then_some("true")]
+                            aria-describedby=[described(LogFilter::Outcome)]
                         {
                             option value="" selected[typed.outcome.is_empty()] { "Any" }
                             @for outcome in Outcome::ALL {
@@ -770,16 +774,16 @@ fn filter_form(typed: &Typed, error: Option<(&str, &str)>) -> Markup {
                         }
                         (theme::chevron())
                     }
-                    (error_of("outcome"))
+                    (error_of(LogFilter::Outcome))
                 }
                 @for (field, label, value) in [
-                    ("since", "From (UTC)", &typed.since),
-                    ("until", "Before (UTC)", &typed.until),
+                    (LogFilter::Since, "From (UTC)", &typed.since),
+                    (LogFilter::Until, "Before (UTC)", &typed.until),
                 ] {
                     div.field {
-                        label for={"f-" (field)} { (label) }
+                        label for={"f-" (field.word())} { (label) }
                         div.control {
-                            input id={"f-" (field)} type="datetime-local" step="1" name=(field) value=(value)
+                            input id={"f-" (field.word())} type="datetime-local" step="1" name=(field.word()) value=(value)
                                 aria-invalid=[invalid(field).then_some("true")]
                                 aria-describedby=[described(field)];
                         }
@@ -832,7 +836,7 @@ fn entries_html(
     asked: &LogQuery,
     entries: &[LoggedEntry],
     earlier: Option<i64>,
-    kinds: &BTreeMap<String, ResourceKind>,
+    kinds: &BTreeMap<ResourceName, ResourceKind>,
 ) -> Markup {
     let filters = asked_filters(asked);
     html! {
@@ -848,13 +852,13 @@ fn entries_html(
                         @for (at, (name, value)) in filters.iter().enumerate() {
                             @if at > 0 { ", " }
                             (match *name {
-                                "user" => "User id",
-                                "application" => "Application",
-                                "resource" => "Resource",
-                                "host" => "Host",
-                                "outcome" => "Outcome",
-                                "since" => "From",
-                                _ => "Before",
+                                LogFilter::User => "User id",
+                                LogFilter::Application => "Application",
+                                LogFilter::Resource => "Resource",
+                                LogFilter::Host => "Host",
+                                LogFilter::Outcome => "Outcome",
+                                LogFilter::Since => "From",
+                                LogFilter::Until | LogFilter::Before | LogFilter::Limit => "Before",
                             })
                             " " code { (value) }
                         }
@@ -891,8 +895,8 @@ fn entries_html(
 
 /// The address narrowing to `kind` = `value`: the other filters kept,
 /// `before` dropped.
-fn filter_url(filters: &[(&str, &str)], kind: &str, value: &str) -> String {
-    let mut narrowed: Vec<(&str, &str)> = filters
+fn filter_url(filters: &[(LogFilter, &str)], kind: LogFilter, value: &str) -> String {
+    let mut narrowed: Vec<(LogFilter, &str)> = filters
         .iter()
         .filter(|(name, _)| *name != kind)
         .copied()
@@ -903,26 +907,23 @@ fn filter_url(filters: &[(&str, &str)], kind: &str, value: &str) -> String {
 
 /// A link narrowing to `kind` = `value`: the other filters kept,
 /// `before` dropped.
-fn filter_link(filters: &[(&str, &str)], kind: &str, value: &str) -> Markup {
+fn filter_link(filters: &[(LogFilter, &str)], kind: LogFilter, value: &str) -> Markup {
     html! {
-        a data-vm-filter=(kind) href=(filter_url(filters, kind, value)) { (value) }
+        a data-vm-filter=(kind.word()) href=(filter_url(filters, kind, value)) { (value) }
     }
 }
 
 /// One entry: what is seen first, and the rest one step away.
 fn entry_html(
-    filters: &[(&str, &str)],
+    filters: &[(LogFilter, &str)],
     entry: &LoggedEntry,
-    kinds: &BTreeMap<String, ResourceKind>,
+    kinds: &BTreeMap<ResourceName, ResourceKind>,
 ) -> Markup {
     let id = entry.id;
     let outcome = entry.outcome;
-    let time = entry.time.as_str();
+    let time = entry.time.text();
     // To the second: `YYYY-MM-DD HH:MM:SS`.
-    let shown_time = match (time.get(..10), time.get(11..19)) {
-        (Some(day), Some(second)) => format!("{day} {second}"),
-        _ => time.to_owned(),
-    };
+    let shown_time = when_second(entry.time);
     let dash = "\u{2014}";
     html! {
         li.entry data-vm-entry=(id) data-vm-outcome=(outcome.word()) data-vm-time=(time) {
@@ -931,7 +932,7 @@ fn entry_html(
                 time datetime=(time) { (shown_time) }
                 @match entry.user.as_deref() {
                     Some(user) => {
-                        span { (theme::icon(Icon::Person, "User")) (filter_link(filters, "user", user)) }
+                        span { (theme::icon(Icon::Person, "User")) (filter_link(filters, LogFilter::User, user)) }
                     }
                     None => {
                         span { (theme::icon(Icon::Person, "No User")) span.soft { (dash) } }
@@ -941,7 +942,7 @@ fn entry_html(
                     Some(application) => {
                         span {
                             (theme::icon(Icon::Window, "Application"))
-                            (filter_link(filters, "application", application))
+                            (filter_link(filters, LogFilter::Application, application))
                             @if let Some(version) = entry.version {
                                 " " span.soft { "v" (version) }
                             }
@@ -957,7 +958,7 @@ fn entry_html(
                     (Some(host), _) => {
                         span {
                             (theme::icon(Icon::Outbound, "Host"))
-                            a data-vm-filter="host" href=(filter_url(filters, "host", host)) { "\u{2192} " (host) }
+                            a data-vm-filter=(LogFilter::Host.word()) href=(filter_url(filters, LogFilter::Host, host)) { "\u{2192} " (host) }
                         }
                     }
                     (None, Some(resource)) => {
@@ -972,7 +973,7 @@ fn entry_html(
                         });
                         span {
                             (theme::icon(kind_icon(kind), "Resource"))
-                            (filter_link(filters, "resource", resource))
+                            (filter_link(filters, LogFilter::Resource, resource))
                         }
                     }
                     (None, None) => {
@@ -1077,7 +1078,7 @@ pub(crate) fn installation(
                     }
                     dt { "Connected" }
                     dd {
-                        "on " time datetime=(connection.connected_at) { (when(&connection.connected_at)) } " by "
+                        "on " time datetime=(connection.connected_at.text()) { (when(connection.connected_at)) } " by "
                         @if connection.connected_by == "setup-credential" {
                             "the setup credential"
                         } @else {
@@ -1121,7 +1122,7 @@ pub(crate) fn outbound(viewer: &Viewer<'_>, entries: &[crate::outbound::Kept]) -
                                 code.name { (kept.host()) }
                                 span.more {
                                     "added by " code.id { (kept.added_by()) } " on "
-                                    time datetime=(kept.added_at()) { (when(kept.added_at())) }
+                                    time datetime=(kept.added_at().text()) { (when(kept.added_at())) }
                                 }
                             }
                         }
@@ -1159,7 +1160,7 @@ pub(crate) fn resources(
                 }
             }
         }
-        (pager(RESOURCES_PATH, after, read.next.as_deref()))
+        (pager(RESOURCES_PATH, after, read.next.as_ref().map(ResourceName::as_str)))
     };
     section_page(
         StatusCode::OK,
@@ -1251,7 +1252,7 @@ fn resource_card(view: &AdminResourceView) -> Markup {
                         dt { "Registered" }
                         dd {
                             "by " code.id { (view.created_by) } " on "
-                            time datetime=(view.created_at) { (when(&view.created_at)) }
+                            time datetime=(view.created_at.text()) { (when(view.created_at)) }
                         }
                     }
                     a data-vm-operation-log href={(DashboardPattern::OperationLog.word()) "?resource=" (theme::query_value(name))} {
@@ -1347,14 +1348,14 @@ pub(crate) fn resource_page(
 /// when (or "not recorded"), and the link that confirms its revoke.
 fn grant_row(resource_name: &str, grant: &crate::resources::GrantEntry) -> Markup {
     let access = grant.level.word();
-    let recorded = match (grant.granted_by.as_deref(), grant.granted_at.as_deref()) {
+    let recorded = match (grant.granted_by.as_deref(), grant.granted_at) {
         (Some(by), Some(at)) => Some((by, at)),
         _ => None,
     };
     html! {
         li.grant-row data-vm-grant=(grant.group) data-vm-access=(access)
             data-vm-granted-by=[recorded.map(|(by, _)| by)]
-            data-vm-granted-at=[recorded.map(|(_, at)| at)]
+            data-vm-granted-at=[recorded.map(|(_, at)| at.text())]
         {
             span.grant-name {
                 (theme::icon(Icon::Group, "The Group"))
@@ -1363,13 +1364,13 @@ fn grant_row(resource_name: &str, grant: &crate::resources::GrantEntry) -> Marku
             span.lv-pill { (access) }
             span.grant-who {
                 @if let Some((by, at)) = recorded {
-                    "set by " code.id { (by) } " on " time datetime=(at) { (when(at)) }
+                    "set by " code.id { (by) } " on " time datetime=(at.text()) { (when(at)) }
                 } @else {
                     "not recorded"
                 }
             }
             a.btn.quiet.danger data-vm-revoke
-                href={(DashboardPath::Revoke(resource_name)) "?group=" (theme::path_segment(&grant.group))}
+                href={(DashboardPath::Revoke(resource_name)) "?group=" (theme::path_segment(grant.group.as_str()))}
                 aria-label={"Revoke " (grant.group)}
             {
                 (Icon::Cross.svg())
@@ -1458,9 +1459,9 @@ fn unusable_words(problem: &str, name: &str) -> Markup {
 fn resource_details(read: &crate::api::AdminResourcePage) -> Markup {
     let held: Option<Vec<&str>> = read.logins.as_ref().map(|logins| {
         [
-            ("read", logins.read),
-            ("write", logins.write),
-            ("structure", logins.structure),
+            (AccessLevel::Read.word(), logins.read),
+            (AccessLevel::Write.word(), logins.write),
+            (AccessLevel::Structure.word(), logins.structure),
         ]
         .into_iter()
         .filter_map(|(login, has)| has.then_some(login))
@@ -1477,7 +1478,7 @@ fn resource_details(read: &crate::api::AdminResourcePage) -> Markup {
                 dt { "Registered" }
                 dd {
                     "by " code.id { (read.created_by) } " on "
-                    time datetime=(read.created_at) { (when(&read.created_at)) }
+                    time datetime=(read.created_at.text()) { (when(read.created_at)) }
                 }
                 @if let Some(held) = &held {
                     dt { "Logins" }
@@ -1493,7 +1494,7 @@ fn resource_details(read: &crate::api::AdminResourcePage) -> Markup {
                     dd data-vm-location { (location.directory) }
                 }
             }
-            a data-vm-operation-log href={(DashboardPattern::OperationLog.word()) "?resource=" (theme::query_value(&read.name))} {
+            a data-vm-operation-log href={(DashboardPattern::OperationLog.word()) "?resource=" (theme::query_value(read.name.as_str()))} {
                 (Icon::Log.svg())
                 "Its Operation log"
             }
@@ -1682,7 +1683,7 @@ pub(crate) fn revoke_malformed(viewer: &Viewer<'_>, name: &str) -> Answer {
 
 /// `503` while the Grants on a Resource cannot be told: no Grant on a
 /// guess.
-pub(crate) fn grants_unknown(viewer: &Viewer<'_>, resource: &str) -> Answer {
+pub(crate) fn grants_unknown(viewer: &Viewer<'_>, resource: &ResourceName) -> Answer {
     section_page(
         StatusCode::SERVICE_UNAVAILABLE,
         viewer,
@@ -1703,6 +1704,7 @@ mod tests {
 
     use super::*;
     use crate::api::AdminResourcesView;
+    use crate::calendar::Timestamp;
     use crate::user::User;
     use serde_json::json;
 
@@ -1711,7 +1713,7 @@ mod tests {
             name: "shop".to_owned(),
             description: None,
             created_by: "u".to_owned(),
-            created_at: "2026-01-01T00:00:00Z".to_owned(),
+            created_at: Timestamp::test("2026-01-01T00:00:00Z"),
             serving_version: Some(1),
             latest_version: Some(1),
             declared_access: Some(declared),
@@ -1807,16 +1809,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn confirm_revoke_encodes_the_name_in_its_links() {
+    async fn confirm_revoke_links_to_the_resource() {
         let user = administrator();
         let page = crate::api::AdminResourcePage {
-            name: ODD.to_owned(),
+            name: crate::resource_name::ResourceName::from("orders"),
             kind: crate::resources::ResourceKind::Postgres,
             description: String::new(),
             owner: String::new(),
             contact: String::new(),
             created_by: String::new(),
-            created_at: String::new(),
+            created_at: Timestamp::test("2026-01-01T00:00:00Z"),
             usable: true,
             problem: None,
             logins: None,
@@ -1825,7 +1827,7 @@ mod tests {
             grants_more: 0,
         };
         let held = crate::resources::GrantEntry {
-            group: "staff".to_owned(),
+            group: "staff".into(),
             level: authz::AccessLevel::Read,
             granted_by: None,
             granted_at: None,
@@ -1838,10 +1840,8 @@ mod tests {
                 held,
             ))
             .await;
-            assert!(html.contains("a%20b%2F%22%3Cc"), "{html}");
-            assert!(html.contains("a b/&quot;&lt;c"), "{html}");
+            assert!(html.contains("/admin/resources/orders\""), "{html}");
             assert!(!html.contains(ODD), "{html}");
-            assert!(!html.contains("\"<c"), "{html}");
         }
     }
 
@@ -1904,7 +1904,7 @@ mod tests {
 
     /// What the pager of a list at `path` is for each of the four ways a
     /// page can have a place before it and a place after it.
-    fn expected_pagers(path: &str) -> [Option<String>; 4] {
+    fn expected_pagers(path: &str, next: &str) -> [Option<String>; 4] {
         let wrap = |inside: String| {
             Some(format!(
                 "<nav class=\"pages\" aria-label=\"Pages\">{inside}</nav>"
@@ -1913,12 +1913,8 @@ mod tests {
         [
             None,
             wrap(first_page(path)),
-            wrap(next_page(path, "b+c%26d%C3%A9")),
-            wrap(format!(
-                "{}{}",
-                first_page(path),
-                next_page(path, "b+c%26d%C3%A9")
-            )),
+            wrap(next_page(path, next)),
+            wrap(format!("{}{}", first_page(path), next_page(path, next))),
         ]
     }
 
@@ -1937,7 +1933,7 @@ mod tests {
             sign_out: None,
             admin: true,
         };
-        let expected = expected_pagers("/admin/applications");
+        let expected = expected_pagers("/admin/applications", "b+c%26d%C3%A9");
         let cases = [
             (None, None),
             (Some("a"), None),
@@ -1964,17 +1960,17 @@ mod tests {
             sign_out: None,
             admin: true,
         };
-        let expected = expected_pagers("/admin/resources");
+        let expected = expected_pagers("/admin/resources", "b_c");
         let cases = [
             (None, None),
             (Some("a"), None),
-            (None, Some(NEXT)),
-            (Some("a"), Some(NEXT)),
+            (None, Some("b_c")),
+            (Some("a"), Some("b_c")),
         ];
         for ((after, next), expected) in cases.into_iter().zip(expected) {
             let read = AdminResourcesView {
                 resources: Vec::new(),
-                next: next.map(str::to_owned),
+                next: next.map(crate::resource_name::ResourceName::from),
             };
             let (status, html) = html_of(resources(&viewer, &read, after)).await;
             assert_eq!(status, StatusCode::OK);

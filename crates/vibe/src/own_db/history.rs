@@ -35,10 +35,11 @@ use tokio_postgres::{Client, Row};
 
 use super::OwnDatabases;
 use crate::application_name::ApplicationName;
+use crate::calendar::Timestamp;
 use crate::executor::{self, Failure, Finish, Held, Label, Level, Limit, Param, Rows, Values};
 use crate::log;
 use crate::open::Open;
-use crate::platform_db::{DbError, FromRow, Ident, Literal, Statement, column, rfc3339, sql};
+use crate::platform_db::{DbError, FromRow, Ident, Literal, Statement, column, sql};
 
 /// The most bytes of `old` and `new` (as `jsonb` text) a read takes from
 /// the platform database: an answer larger than the operation's byte
@@ -154,7 +155,7 @@ impl FromRow for Kept {
 /// One change as the platform database holds it, for the answer.
 struct Kept {
     id: String,
-    at: String,
+    at: Timestamp,
     kind: ChangeKind,
     key: Option<String>,
     changed: Option<String>,
@@ -179,9 +180,7 @@ macro_rules! changes_query {
                     y.user_id, y.actor,
                     y.request, y.migration, y.structure::text AS structure, y.old_doc, y.new_doc, y.running
                FROM (SELECT x.*, sum(x.size) OVER (ORDER BY x.id DESC) AS running
-                       FROM (SELECT h.id, ",
-            rfc3339!("h.at"),
-            " AS at_text, h.kind, h.key, h.changed, h.user_id, h.actor, h.request,
+                       FROM (SELECT h.id, h.at AS at_text, h.kind, h.key, h.changed, h.user_id, h.actor, h.request,
                                     h.migration, h.structure,
                                     CASE WHEN h.old IS NULL THEN NULL ELSE jsonb_build_object(
                                         'j', h.old, 'z', coalesce(h.json_nulls -> 'old', '[]'::jsonb))::text END AS old_doc,
@@ -563,7 +562,7 @@ async fn as_captured(
 #[derive(Debug, Serialize)]
 pub struct RecordedChange {
     pub actor: Option<String>,
-    pub at: Option<String>,
+    pub at: Option<Timestamp>,
     pub changed: Open,
     pub id: Option<String>,
     pub key: Open,
@@ -705,7 +704,7 @@ struct ChangesView<'a> {
 struct ChangeView<'a> {
     actor: String,
     application: &'a str,
-    at: String,
+    at: Timestamp,
     changed: Open,
     id: String,
     key: Open,
@@ -744,16 +743,12 @@ pub async fn recorded(
         .run(async |client: &mut Client| {
             client
                 .query(
-                    concat!(
-                        "SELECT id::text AS id, ",
-                        rfc3339!("at"),
-                        " AS at, schema_name, table_name, kind, key, old, new, changed, user_id,
+                    "SELECT id::text AS id, at, schema_name, table_name, kind, key, old, new, changed, user_id,
                            actor, request, migration, structure
                          FROM change_history
                          WHERE ($1::text IS NULL OR (schema_name = $1 AND table_name = $2))
                          ORDER BY change_history.at DESC, change_history.id DESC
-                         LIMIT $3"
-                    ),
+                         LIMIT $3",
                     &[&schema, &name, &limit],
                 )
                 .await
@@ -789,7 +784,7 @@ pub(crate) mod testing {
     pub(crate) fn samples() -> Vec<Value> {
         let kept = |id: &str, kind: ChangeKind, actor: &str| Kept {
             id: id.to_owned(),
-            at: "2026-11-29T10:00:00.000000Z".to_owned(),
+            at: Timestamp::test("2026-11-29T10:00:00.000000Z"),
             kind,
             key: Some(r#"{"id": 1}"#.to_owned()),
             changed: None,

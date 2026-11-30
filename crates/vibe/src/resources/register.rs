@@ -6,8 +6,9 @@ use parking_lot::{Mutex, RwLock};
 use tokio::sync::Semaphore;
 use tokio_postgres::{Client, Row};
 
+use crate::calendar::Timestamp;
 use crate::log;
-use crate::platform_db::{Count, DbError, FromRow, Id, column, rfc3339};
+use crate::platform_db::{Count, DbError, FromRow, Id, column};
 use crate::storage::Location;
 use crate::storage::directory::HeldPath;
 
@@ -19,7 +20,7 @@ use super::resource::{
 };
 use super::{
     Inserted, LocationChanged, MAX_RESOURCES, Registered, Removed, Replaced, ResourceKind,
-    Resources,
+    ResourceName, Resources,
 };
 
 /// The texts of a Resource's row: `description`, `owner` and `contact`.
@@ -44,7 +45,7 @@ impl FromRow for StoredTexts {
 /// What registering a Resource answers: its `id` and `created_at`.
 struct InsertedRow {
     id: i64,
-    created_at: String,
+    created_at: Timestamp,
 }
 
 impl FromRow for InsertedRow {
@@ -59,8 +60,8 @@ impl FromRow for InsertedRow {
 }
 
 impl Resources {
-    /// Registers `new`, by `by`. The name must have passed
-    /// [`is_resource_name`]. Does not connect to the database.
+    /// Registers `new`, by `by`. The name is a
+    /// [`ResourceName`]. Does not connect to the database.
     ///
     /// A database Resource's connection is sealed in the program before the
     /// `INSERT` that carries it is built (crate::credentials): in one
@@ -113,19 +114,15 @@ impl Resources {
                             })?;
                         transaction
                             .query_opt(
-                                concat!(
-                                    "INSERT INTO resources (id, name, kind, description, owner,
+                                "INSERT INTO resources (id, name, kind, description, owner,
                                                             contact, connection, created_by)
                                      OVERRIDING SYSTEM VALUE
                                      VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
                                      ON CONFLICT (name) DO NOTHING
-                                     RETURNING id, ",
-                                    rfc3339!("created_at"),
-                                    " AS created_at"
-                                ),
+                                     RETURNING id, created_at",
                                 &[
                                     &id,
-                                    &new.name,
+                                    &new.name.as_str(),
                                     &kind_name,
                                     &new.description,
                                     &new.owner,
@@ -142,17 +139,13 @@ impl Resources {
                         })?;
                         transaction
                             .query_opt(
-                                concat!(
-                                    "INSERT INTO resources (name, kind, description, owner,
+                                "INSERT INTO resources (name, kind, description, owner,
                                                             contact, connection, created_by)
                                      VALUES ($1, $2, $3, $4, $5, $6, $7)
                                      ON CONFLICT (name) DO NOTHING
-                                     RETURNING id, ",
-                                    rfc3339!("created_at"),
-                                    " AS created_at"
-                                ),
+                                     RETURNING id, created_at",
                                 &[
-                                    &new.name,
+                                    &new.name.as_str(),
                                     &kind_name,
                                     &new.description,
                                     &new.owner,
@@ -231,7 +224,7 @@ impl Resources {
     pub async fn change_texts(
         &self,
         id: i64,
-        resource_name: &str,
+        resource_name: &ResourceName,
         description: Option<&str>,
         owner: Option<&str>,
         contact: Option<&str>,
@@ -244,7 +237,7 @@ impl Resources {
                     .query_opt(
                         "SELECT description, owner, contact FROM resources
                           WHERE id = $1 AND name = $2 FOR NO KEY UPDATE",
-                        &[&id, &resource_name],
+                        &[&id, &resource_name.as_str()],
                     )
                     .await?;
                 let Some(row) = found else {
@@ -264,7 +257,7 @@ impl Resources {
                         "UPDATE resources
                             SET description = $2, owner = $3, contact = $4
                           WHERE id = $1 AND name = $5",
-                        &[&id, &description, &owner, &contact, &resource_name],
+                        &[&id, &description, &owner, &contact, &resource_name.as_str()],
                     )
                     .await?;
                 transaction.commit().await?;
@@ -285,7 +278,7 @@ impl Resources {
     pub async fn replace_connection(
         &self,
         id: i64,
-        resource_name: &str,
+        resource_name: &ResourceName,
         expected: Option<&Connection>,
         new: &Connection,
     ) -> Result<Replaced, DbError> {
@@ -300,7 +293,7 @@ impl Resources {
                     .query_opt(
                         "SELECT connection FROM resources
                           WHERE id = $1 AND name = $2 FOR NO KEY UPDATE",
-                        &[&id, &resource_name],
+                        &[&id, &resource_name.as_str()],
                     )
                     .await?;
                 let Some(row) = found else {
@@ -352,7 +345,7 @@ impl Resources {
     pub async fn change_location(
         &self,
         id: i64,
-        resource_name: &str,
+        resource_name: &ResourceName,
         expected: &std::path::Path,
         new: &Location,
     ) -> Result<LocationChanged, DbError> {
@@ -368,7 +361,7 @@ impl Resources {
                 let found = transaction
                     .query_opt(
                         "SELECT connection FROM resources WHERE id = $1 AND name = $2 FOR NO KEY UPDATE",
-                        &[&id, &resource_name],
+                        &[&id, &resource_name.as_str()],
                     )
                     .await
                     ?;
@@ -394,7 +387,7 @@ impl Resources {
                 transaction
                     .execute(
                         "UPDATE resources SET connection = $2 WHERE id = $1 AND name = $3",
-                        &[&id, &stored_new, &resource_name],
+                        &[&id, &stored_new, &resource_name.as_str()],
                     )
                     .await
                     ?;
@@ -408,7 +401,7 @@ impl Resources {
     /// the row's lock first; the caller lets the Resource go from memory
     /// once this says the row is certainly gone (`forget_removed`). Its
     /// pools close once the last request holding it lets go.
-    pub async fn remove(&self, id: i64, resource_name: &str) -> Result<Removed, DbError> {
+    pub async fn remove(&self, id: i64, resource_name: &ResourceName) -> Result<Removed, DbError> {
         let removed = self
             .database
             .pool()
@@ -417,7 +410,7 @@ impl Resources {
                 let found = transaction
                     .query_opt(
                         "SELECT 1 FROM resources WHERE id = $1 AND name = $2 FOR NO KEY UPDATE",
-                        &[&id, &resource_name],
+                        &[&id, &resource_name.as_str()],
                     )
                     .await?;
                 let Some(_row) = found else {
@@ -453,7 +446,7 @@ impl Resources {
     /// in memory, before this returns; `false` when there was none. Its
     /// pools close once the last request holding it lets go. For the local
     /// run, whose Resources are made again from the project at each run.
-    pub async fn unregister(&self, name: &str) -> Result<bool, DbError> {
+    pub async fn unregister(&self, name: &ResourceName) -> Result<bool, DbError> {
         let removed = self
             .database
             .pool()
@@ -463,11 +456,11 @@ impl Resources {
                     .execute(
                         "DELETE FROM grants WHERE resource_id IN
                            (SELECT id FROM resources WHERE name = $1)",
-                        &[&name],
+                        &[&name.as_str()],
                     )
                     .await?;
                 let removed = transaction
-                    .execute("DELETE FROM resources WHERE name = $1", &[&name])
+                    .execute("DELETE FROM resources WHERE name = $1", &[&name.as_str()])
                     .await?;
                 transaction.commit().await?;
                 Ok(removed > 0)
@@ -523,5 +516,5 @@ impl Resources {
 
 log::record_type! {
     /// A Resource was removed.
-    ResourceRemoved<'a> = "resource-removed", Info { resource: &'a str, by: &'a str }
+    ResourceRemoved<'a> = "resource-removed", Info { resource: &'a ResourceName, by: &'a str }
 }

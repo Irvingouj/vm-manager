@@ -40,6 +40,7 @@ use url::form_urlencoded::{Serializer, byte_serialize};
 use super::http::{Client, Failure};
 use super::settings::Settings;
 use super::token::{self, Claims, Expected, Keys, Refused};
+use crate::calendar::Timestamp;
 use crate::clock::ClockError;
 use crate::credentials::secret::Secret;
 use crate::log;
@@ -288,11 +289,11 @@ impl Provider {
             nonce,
         };
         let keys = self.keys(configuration, Fetch::IfStale, deadline).await?;
-        match judged(id_token, &keys, &expected, crate::clock::unix_seconds()) {
+        match judged(id_token, &keys, &expected, now_seconds()) {
             Err(Refused::UnknownKey) if self.may_ask_again() => {
                 let keys = self.keys(configuration, Fetch::Again, deadline).await?;
                 // The clock is read again, after the wait for the keys.
-                judged(id_token, &keys, &expected, crate::clock::unix_seconds()).map_err(refused)
+                judged(id_token, &keys, &expected, now_seconds()).map_err(refused)
             }
             other => other.map_err(refused),
         }
@@ -443,6 +444,11 @@ fn judged(
 ) -> Result<Claims, Refused> {
     let now = clock.map_err(|_| Refused::Invalid("the system clock cannot be read"))?;
     token::verify(token.expose(), keys, expected, now)
+}
+
+/// The time as the seconds a token's `exp` and `iat` are in.
+fn now_seconds() -> Result<i64, ClockError> {
+    Timestamp::now().map(Timestamp::unix_seconds)
 }
 
 fn refused(refused: Refused) -> Problem {

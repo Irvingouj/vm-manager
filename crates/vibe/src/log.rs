@@ -203,7 +203,7 @@ fn fields_of(fields: &impl Serialize) -> Fields {
 /// returns. If another global subscriber was installed first, the line is
 /// written directly, the same bytes.
 pub fn report<T: Record>(made: &T) {
-    record_with(T::EVENT, T::LEVEL.tracing(), fields_of(made), now_ms());
+    record_with(T::EVENT, T::LEVEL.tracing(), fields_of(made), now());
 }
 
 /// Writes one record by its event's name, at the level the table says.
@@ -215,7 +215,7 @@ pub fn report<T: Record>(made: &T) {
 /// `engine/`: `structure_log.rs` counts those callers by file and fails on
 /// any other); a record of a type is [`report`]ed.
 pub fn record(event: &str, fields: impl Serialize) {
-    record_with(event, level_of(event), fields_of(&fields), now_ms());
+    record_with(event, level_of(event), fields_of(&fields), now());
 }
 
 /// For the tests of a record's type: the line `made` is written as, with
@@ -233,7 +233,7 @@ pub(crate) fn pin<T: Record>(made: &T, level: Severity, line: &str) {
 }
 
 /// A record with its level and the moment given.
-fn record_with(event: &str, level: Level, object: Fields, time_ms: u64) {
+fn record_with(event: &str, level: Level, object: Fields, time: Duration) {
     let mut holder = Some(object);
     if install() {
         // The map goes to the layer through this thread's slot, not as text:
@@ -249,7 +249,7 @@ fn record_with(event: &str, level: Level, object: Fields, time_ms: u64) {
             })
             .ok();
         if holder.is_none() {
-            emit(level, event, time_ms);
+            emit(level, event, time);
             // Whatever the layer did not take (another thread-local
             // subscriber was in charge) does not stay for the next record.
             FIELDS
@@ -259,12 +259,12 @@ fn record_with(event: &str, level: Level, object: Fields, time_ms: u64) {
         }
     }
     if let Some(object) = holder {
-        write_direct(event, time_ms, &object);
+        write_direct(event, time, &object);
     }
 }
 
-fn write_direct(event: &str, time_ms: u64, object: &Fields) {
-    if let Some(line) = assemble(event, time_ms, object) {
+fn write_direct(event: &str, time: Duration, object: &Fields) {
+    if let Some(line) = assemble(event, millis(time), object) {
         write_line(&line);
     }
 }
@@ -386,7 +386,8 @@ fn level_of(event: &str) -> Level {
 
 /// Emits one record as a `tracing` event. The macro needs a constant level,
 /// hence one call per level.
-fn emit(level: Level, event: &str, time_ms: u64) {
+fn emit(level: Level, event: &str, time: Duration) {
+    let time_ms = millis(time);
     macro_rules! at {
         ($level:expr) => {
             tracing::event!(target: TARGET, $level, time_ms, event)
@@ -597,10 +598,15 @@ where
     }
 }
 
-/// Milliseconds since the Unix epoch. A record cannot fail and nothing is
-/// decided on its time, so a clock that cannot be read writes `0`.
-fn now_ms() -> u64 {
-    crate::clock::unix_millis().unwrap_or(0)
+/// The time since the Unix epoch. A record cannot fail and nothing is decided
+/// on its time, so a clock that cannot be read writes `0`.
+fn now() -> Duration {
+    Duration::from_millis(crate::clock::unix_millis().unwrap_or(0))
+}
+
+/// The whole milliseconds of `time`: the log's integer `time_ms`.
+fn millis(time: Duration) -> u64 {
+    u64::try_from(time.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// Runs `body` with a subscriber of the program's layer writing into the
@@ -644,7 +650,12 @@ mod tests {
         } else {
             level_of(event)
         };
-        record_with(event, level, fields_of(&fields), time_ms);
+        record_with(
+            event,
+            level,
+            fields_of(&fields),
+            Duration::from_millis(time_ms),
+        );
     }
 
     /// The line as it was built before the log moved onto `tracing`
@@ -912,7 +923,7 @@ mod tests {
             <T as Record>::EVENT,
             <T as Record>::LEVEL.tracing(),
             fields_of(made),
-            time_ms,
+            Duration::from_millis(time_ms),
         );
     }
 
@@ -1111,7 +1122,7 @@ mod tests {
         for round in 0..2 {
             let started = Instant::now();
             for _ in 0..N {
-                discard(&old_line("request", fields(), now_ms()));
+                discard(&old_line("request", fields(), millis(now())));
             }
             let old = started.elapsed();
             let started = Instant::now();
@@ -1119,7 +1130,7 @@ mod tests {
                 Registry::default().with(Records::new(discard, Level::DEBUG)),
                 || {
                     for _ in 0..N {
-                        record_at("request", fields(), now_ms());
+                        record_at("request", fields(), millis(now()));
                     }
                 },
             );

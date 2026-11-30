@@ -38,14 +38,14 @@ use super::credential_file::{Kept, Place, Secret};
 use super::theirs::Theirs;
 use super::wire::SwitchOutput;
 use super::{
-    Done, Ending, Exit, Output, Reach, a_resource_name, call, day_of, domain, failed,
-    get_signed_in, json_of, not_success, read_kept, refusal, shaped, shell_word, sign_in_expired,
-    signed_in, unwritten,
+    Done, Ending, Exit, Output, Reach, a_resource_name, call, domain, failed, get_signed_in,
+    json_of, not_success, read_kept, refusal, shaped, shell_word, sign_in_expired, signed_in,
+    unwritten,
 };
-use crate::api::{EntriesView, LogParams, MAX_ENTRY_BYTES};
+use crate::api::{EntriesView, LogFilter, LogParams, MAX_ENTRY_BYTES};
 use crate::api_path::shape::{GroupQuery, Joined, LimitQuery, PageQuery};
 use crate::api_path::{ApiPath, ApiTarget};
-use crate::calendar::rfc3339_micros;
+use crate::calendar::Timestamp;
 use crate::config::Login;
 use crate::credentials::NotServed;
 use crate::hidden::HiddenText;
@@ -419,13 +419,9 @@ fn user_id(text: &str) -> Result<String, Rejected> {
 }
 
 fn time(text: &str) -> Result<String, Rejected> {
-    if rfc3339_micros(text).is_some() {
-        Ok(text.to_owned())
-    } else {
-        Err(Rejected::Fixed(
-            "not a time: RFC 3339 with a date, a time and an offset, such as 2026-11-21T10:00:00Z or 2026-11-21T11:00:00+01:00, up to microseconds",
-        ))
-    }
+    Timestamp::parse_asked(text).map(|_| text.to_owned()).ok_or(Rejected::Fixed(
+        "not a time: RFC 3339 with a date, a time and an offset, such as 2026-11-21T10:00:00Z or 2026-11-21T11:00:00+01:00, up to microseconds",
+    ))
 }
 
 /// What the command line cannot check alone: `--since` before `--until`.
@@ -434,8 +430,8 @@ pub fn usage_problem(args: &AdminArgs) -> Option<&'static str> {
     let AdminCommand::OperationLog(args) = &args.command else {
         return None;
     };
-    let since = args.since.as_deref().and_then(rfc3339_micros)?;
-    let until = args.until.as_deref().and_then(rfc3339_micros)?;
+    let since = Timestamp::parse_asked(args.since.as_deref()?)?;
+    let until = Timestamp::parse_asked(args.until.as_deref()?)?;
     (since >= until).then_some("--since must be before --until")
 }
 
@@ -587,7 +583,7 @@ fn application_block(words: &mut String, application: &AdminApplicationView<'_>)
         say!(
             words,
             "  disabled since {} by {}",
-            Theirs::from(&*disabled.since),
+            disabled.since.text(),
             Theirs::from(&*disabled.by)
         );
     }
@@ -649,7 +645,7 @@ fn application_block(words: &mut String, application: &AdminApplicationView<'_>)
 /// and by id; a Group as a Group; everyone.
 fn entry_words(entry: &EntryView<'_>) -> String {
     let text = |text: Option<&Cow<'_, str>>| text.map(|text| Theirs::from(&**text));
-    if let Some(id) = text(entry.named.user.as_ref()) {
+    if let Some(id) = entry.named.user.as_ref().map(|id| Theirs::from(&**id)) {
         let name = text(entry.name.as_ref().and_then(Option::as_ref));
         let email = text(entry.email.as_ref().and_then(Option::as_ref));
         return match (name, email) {
@@ -659,7 +655,12 @@ fn entry_words(entry: &EntryView<'_>) -> String {
             (None, None) => id.to_string(),
         };
     }
-    if let Some(group) = text(entry.named.group.as_ref()) {
+    if let Some(group) = entry
+        .named
+        .group
+        .as_ref()
+        .map(|group| Theirs::from(&**group))
+    {
         return format!("the Group {group}");
     }
     "everyone".to_owned()
@@ -688,7 +689,10 @@ async fn switch(args: &SwitchArgs, switch: Switch) -> Result<Done, Ending> {
     let mut words = String::new();
     if disable {
         let (since, by) = match &application.disabled {
-            Some(disabled) => (Theirs::from(&*disabled.since), Theirs::from(&*disabled.by)),
+            Some(disabled) => (
+                Theirs::from(&*disabled.since.text()),
+                Theirs::from(&*disabled.by),
+            ),
             None => (Theirs::from(""), Theirs::from("")),
         };
         if *changed {
@@ -733,13 +737,13 @@ async fn switch(args: &SwitchArgs, switch: Switch) -> Result<Done, Ending> {
 async fn operation_log(args: &OperationLogArgs) -> Result<Done, Ending> {
     let kept = signed_in()?;
     let filters = [
-        ("user", args.user.clone()),
-        ("application", args.application.clone()),
-        ("resource", args.resource.clone()),
-        ("host", args.host.clone()),
-        ("outcome", args.outcome.clone()),
-        ("since", args.since.clone()),
-        ("until", args.until.clone()),
+        (LogFilter::User.word(), args.user.clone()),
+        (LogFilter::Application.word(), args.application.clone()),
+        (LogFilter::Resource.word(), args.resource.clone()),
+        (LogFilter::Host.word(), args.host.clone()),
+        (LogFilter::Outcome.word(), args.outcome.clone()),
+        (LogFilter::Since.word(), args.since.clone()),
+        (LogFilter::Until.word(), args.until.clone()),
     ];
     let [
         (_, user),
@@ -786,8 +790,8 @@ async fn operation_log(args: &OperationLogArgs) -> Result<Done, Ending> {
     }
     if let Some(earlier) = page.earlier {
         let mut again: Vec<(&str, Option<String>)> = filters.to_vec();
-        again.push(("limit", args.limit.map(|n| n.to_string())));
-        again.push(("before", Some(earlier.to_string())));
+        again.push((LogFilter::Limit.word(), args.limit.map(|n| n.to_string())));
+        again.push((LogFilter::Before.word(), Some(earlier.to_string())));
         say!(
             words,
             "Older entries match: vibe admin operation-log{}",
@@ -807,7 +811,7 @@ fn entry_line(words: &mut String, entry: &LoggedEntry) {
     let mut line = format!(
         "{} {} {} {}",
         entry.id,
-        Theirs::from(entry.time.as_str()),
+        Theirs::from(entry.time.text().as_str()),
         entry.outcome.word(),
         or_dash(entry.user.as_deref()),
     );
@@ -1204,7 +1208,7 @@ async fn resources(args: &ResourcesArgs) -> Result<Done, Ending> {
                 say!(
                     words,
                     "More Resources follow: vibe admin resources --after {}",
-                    shell_word(next)
+                    shell_word(next.as_str())
                 );
             }
             Ok(Done::of(&page, words)?)
@@ -1233,9 +1237,9 @@ fn resource_block(words: &mut String, resource: &AdminResourceView) {
     if let Some(logins) = &resource.logins {
         let mut held: Vec<&str> = Vec::new();
         for (has, shown) in [
-            (logins.read, "read"),
-            (logins.write, "write"),
-            (logins.structure, "structure"),
+            (logins.read, AccessLevel::Read.word()),
+            (logins.write, AccessLevel::Write.word()),
+            (logins.structure, AccessLevel::Structure.word()),
         ] {
             if has {
                 held.push(shown);
@@ -1684,14 +1688,14 @@ fn grant_line(
     group: &Theirs,
     access: &str,
     by: Option<&str>,
-    at: Option<&str>,
+    at: Option<Timestamp>,
 ) {
     match (by, at) {
         (Some(by), Some(at)) => say!(
             words,
             "  {group}  {access}  set by {} on {}",
             Theirs::from(by),
-            Theirs::from(day_of(at))
+            at.day()
         ),
         _ => say!(words, "  {group}  {access}  not recorded"),
     }
@@ -1729,7 +1733,7 @@ async fn grants(args: &GrantsArgs) -> Result<Done, Ending> {
                         &Theirs::from(&*grant.group),
                         grant.access.word(),
                         grant.granted_by.as_deref(),
-                        grant.granted_at.as_deref(),
+                        grant.granted_at,
                     );
                 }
                 if answer.grants_more > 0 {
@@ -1766,7 +1770,7 @@ async fn grants(args: &GrantsArgs) -> Result<Done, Ending> {
                         &Theirs::from(what.as_str()),
                         grant.access.word(),
                         grant.granted_by.as_deref(),
-                        grant.granted_at.as_deref(),
+                        grant.granted_at,
                     );
                 }
             }
@@ -2015,17 +2019,17 @@ mod application_view_tests {
 
     fn page() -> serde_json::Value {
         json!({"applications": [{"name": "shop", "description": null,
-            "address": "shop.example.test", "created_by": "u0", "created_at": "t",
+            "address": "shop.example.test", "created_by": "u0", "created_at": "2026-01-01T00:00:00.000000Z",
             "serving_version": 3, "latest_version": 3,
             "declared_access": {"resources": {
                 "files": {"kind": "storage", "access": "write"},
                 "orders": {"access": "read"}}},
             "declared_more": 2,
             "contributors": [{"user": "u1", "name": "Ada", "email": null,
-                "added_by": "u0", "added_at": "t"}, {"group": "devs",
-                "added_by": "u0", "added_at": "t"}],
+                "added_by": "u0", "added_at": "2026-01-01T00:00:00.000000Z"}, {"group": "devs",
+                "added_by": "u0", "added_at": "2026-01-01T00:00:00.000000Z"}],
             "shared_with": {"everyone": false, "groups": 1, "people": 2},
-            "disabled": {"since": "t0", "by": "admin"},
+            "disabled": {"since": "2026-01-01T00:00:00.000000Z", "by": "admin"},
             "usage": {"days": 30, "from": "t1", "requests": 5, "users": 2}}],
             "next": "shop"})
     }
@@ -2043,7 +2047,7 @@ mod application_view_tests {
         application_block(&mut words, application);
         assert_eq!(
             words,
-            "shop  shop.example.test\n  disabled since t0 by admin\n  serving Version 3\n  declares files (storage) write, orders (postgres) read, and 2 more\n  Contributors: Ada (u1), the Group devs\n  shared with 1 Group and 2 people\n  5 requests by 2 Users in the last 30 days\n"
+            "shop  shop.example.test\n  disabled since 2026-01-01T00:00:00.000000Z by admin\n  serving Version 3\n  declares files (storage) write, orders (postgres) read, and 2 more\n  Contributors: Ada (u1), the Group devs\n  shared with 1 Group and 2 people\n  5 requests by 2 Users in the last 30 days\n"
         );
         assert_eq!(page.next.as_deref(), Some("shop"));
     }
@@ -2119,11 +2123,11 @@ mod resource_view_tests {
     fn resource() -> serde_json::Value {
         json!({"name": "orders", "kind": "postgres", "description": "the orders",
             "owner": "ops", "contact": "ops@example.test", "created_by": "u0",
-            "created_at": "t", "usable": false, "problem": "no-secret-key",
+            "created_at": "2026-01-01T00:00:00.000000Z", "usable": false, "problem": "no-secret-key",
             "logins": {"read": true, "write": false, "structure": true},
             "location": null,
             "grants": [{"group": "devs", "access": "write", "granted_by": "u0",
-                "granted_at": "t"}], "grants_more": 2})
+                "granted_at": "2026-01-01T00:00:00.000000Z"}], "grants_more": 2})
     }
 
     /// Every answer the tool reads here is the API's type: an answer that
@@ -2154,7 +2158,15 @@ mod resource_view_tests {
         let page: AdminResourcesView =
             shaped(at(), json!({"resources": [resource()], "next": "x"}))
                 .unwrap_or_else(|_| unreachable!());
-        assert_eq!((page.resources.len(), page.next.as_deref()), (1, Some("x")));
+        assert_eq!(
+            (
+                page.resources.len(),
+                page.next
+                    .as_ref()
+                    .map(crate::resource_name::ResourceName::as_str)
+            ),
+            (1, Some("x"))
+        );
         let mut changed = resource();
         changed["warnings"] = json!([]);
         let changed: AdminChangedView = shaped(at(), changed).unwrap_or_else(|_| unreachable!());

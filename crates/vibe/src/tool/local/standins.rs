@@ -43,7 +43,8 @@ use super::{NoRandomness, PgFailed, Start};
 use crate::platform_db::{
     Cause, Connection, DatabaseAddress, Ident, Literal, Statement as SqlText, Verbatim, sql,
 };
-use crate::resources::{NewReach, NewResource, Resources};
+use crate::resource_name::ResourceName;
+use crate::resources::{NewReach, NewResource, ResourceKind, Resources};
 use crate::storage::directory::{MARKER, STAGING};
 use crate::storage::{Directory, Location, Root, Storage};
 
@@ -58,7 +59,7 @@ const STATEMENT_WAIT: Duration = Duration::from_secs(30);
 
 /// A pulled Resource's `standin.sql`, read.
 pub(super) struct StandinFile {
-    pub resource: String,
+    pub resource: ResourceName,
     pub contact: String,
     /// The fingerprint and the SHA-256 of the file: what the database is
     /// marked with.
@@ -75,14 +76,14 @@ pub(super) struct Pulled {
     /// The Storage Resources whose `storage.json` is there but is not the
     /// tool's (unreadable, not generated, a link): their folders are kept
     /// and they are not registered for the run.
-    pub unusable: Vec<String>,
+    pub unusable: Vec<ResourceName>,
     /// `stand-in-not-pulled` and the like.
     pub warnings: Vec<Notice>,
 }
 
 /// A pulled Storage Resource's `storage.json`, read.
 pub(super) struct StorageFile {
-    pub resource: String,
+    pub resource: ResourceName,
     pub contact: String,
 }
 
@@ -90,13 +91,13 @@ pub(super) struct StorageFile {
 /// whole listing, as the local run read it before Storage (a cap here would
 /// leave a pulled Resource silently without its stand-in), and the one
 /// listing both [`pulled`] and [`has_storage_pull`] use, so that they agree.
-fn resource_folders(project: &Path) -> Vec<String> {
-    let mut names: Vec<String> = fs::read_dir(resources_folder(project))
+fn resource_folders(project: &Path) -> Vec<ResourceName> {
+    let mut names: Vec<ResourceName> = fs::read_dir(resources_folder(project))
         .map(|entries| {
             entries
                 .flatten()
                 .filter_map(|entry| entry.file_name().into_string().ok())
-                .filter(|name| crate::resources::ResourceName::check(name).is_ok())
+                .filter_map(|name| ResourceName::new(&name).ok())
                 .collect()
         })
         .unwrap_or_default();
@@ -129,7 +130,7 @@ pub(super) fn pulled(project: &Path, kinds: &BTreeMap<String, String>, command: 
         // The kind the Manifest declares decides a folder holding both
         // kinds' files; a folder it does not declare is a Storage Resource
         // when its `storage.json` is there, and a database otherwise.
-        let storage = match kinds.get(&name).map(String::as_str) {
+        let storage = match kinds.get(name.as_str()).map(String::as_str) {
             Some(kind) => {
                 crate::resources::ResourceKind::of(kind)
                     == Some(crate::resources::ResourceKind::Storage)
@@ -156,7 +157,7 @@ pub(super) fn pulled(project: &Path, kinds: &BTreeMap<String, String>, command: 
             }
             continue;
         }
-        if !super::super::check::is_pulled(project, &name) {
+        if !super::super::check::is_pulled(project, name.as_str()) {
             continue;
         }
         match read(project, &name) {
@@ -181,28 +182,28 @@ pub(super) fn pulled(project: &Path, kinds: &BTreeMap<String, String>, command: 
 pub(super) fn pulled_names(
     project: &Path,
     kinds: &BTreeMap<String, String>,
-) -> Vec<(String, String)> {
+) -> Vec<(ResourceName, ResourceKind)> {
     let pulled = pulled(project, kinds, "");
-    let mut names: Vec<(String, String)> = pulled
+    let mut names: Vec<(ResourceName, ResourceKind)> = pulled
         .files
         .into_iter()
-        .map(|file| (file.resource, "postgres".to_owned()))
+        .map(|file| (file.resource, ResourceKind::Postgres))
         .collect();
     names.extend(
         pulled
             .storages
             .into_iter()
-            .map(|file| (file.resource, "storage".to_owned())),
+            .map(|file| (file.resource, ResourceKind::Storage)),
     );
-    names.sort();
+    names.sort_by(|a, b| a.0.cmp(&b.0));
     names
 }
 
 /// Whether `resources/<name>/storage.json` is there at all, a link
 /// included: what tells a Storage pull in a folder the Manifest does not
 /// declare.
-fn has_storage_file(project: &Path, name: &str) -> bool {
-    fs::symlink_metadata(resource_folder(project, name).join("storage.json")).is_ok()
+fn has_storage_file(project: &Path, name: &ResourceName) -> bool {
+    fs::symlink_metadata(resource_folder(project, name.as_str()).join("storage.json")).is_ok()
 }
 
 /// How a Storage Resource's `storage.json` stands.
@@ -214,8 +215,8 @@ enum StorageState {
     Ready(StorageFile),
 }
 
-fn storage_state(project: &Path, name: &str) -> StorageState {
-    let path = resource_folder(project, name).join("storage.json");
+fn storage_state(project: &Path, name: &ResourceName) -> StorageState {
+    let path = resource_folder(project, name.as_str()).join("storage.json");
     match fs::symlink_metadata(&path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return StorageState::Missing,
         // A link is not a file the tool wrote, and is never followed.
@@ -234,8 +235,8 @@ fn storage_state(project: &Path, name: &str) -> StorageState {
 /// `resources/<name>/storage.json`, when the tool wrote it: the tool's
 /// `generated`, this Resource's name and a contact, from a regular file no
 /// link leads to.
-fn read_storage(project: &Path, name: &str) -> Option<StorageFile> {
-    let path = resource_folder(project, name).join("storage.json");
+fn read_storage(project: &Path, name: &ResourceName) -> Option<StorageFile> {
+    let path = resource_folder(project, name.as_str()).join("storage.json");
     // Bounded whatever the file says it holds; no link is followed (one
     // swapped in after the check only reads bytes, never a folder).
     let file = fs::File::open(&path).ok()?;
@@ -253,19 +254,19 @@ fn read_storage(project: &Path, name: &str) -> Option<StorageFile> {
     let text = String::from_utf8(bytes).ok()?;
     let body = super::super::pull::read_storage_file(text.as_bytes())?;
     if body.generated.as_deref() != Some(super::super::pull::STORAGE_GENERATED)
-        || body.resource.as_deref() != Some(name)
+        || body.resource.as_deref() != Some(name.as_str())
     {
         return None;
     }
     Some(StorageFile {
-        resource: name.to_owned(),
+        resource: name.clone(),
         contact: body.contact?,
     })
 }
 
 /// `resources/<name>/standin.sql`, when the tool wrote it.
-fn read(project: &Path, name: &str) -> Option<StandinFile> {
-    let path = resource_folder(project, name).join("standin.sql");
+fn read(project: &Path, name: &ResourceName) -> Option<StandinFile> {
+    let path = resource_folder(project, name.as_str()).join("standin.sql");
     let meta = fs::symlink_metadata(&path).ok()?;
     if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
         return None;
@@ -282,7 +283,7 @@ fn read(project: &Path, name: &str) -> Option<StandinFile> {
     let contact = lines.next()?.strip_prefix("-- Contact: ")?.to_owned();
     let digest = crate::hex::sha256(text.as_bytes());
     Some(StandinFile {
-        resource: name.to_owned(),
+        resource: name.clone(),
         contact,
         mark: format!("{fingerprint} {digest}"),
         text,
@@ -337,7 +338,7 @@ pub(super) fn statements(text: &str) -> Option<Vec<Statement<'_>>> {
 
 /// A stand-in, ready: what its Resource is registered with.
 pub(super) struct Standin {
-    pub resource: String,
+    pub resource: ResourceName,
     pub contact: String,
     pub database: String,
     pub read: (String, Secret),
@@ -346,8 +347,8 @@ pub(super) struct Standin {
 }
 
 /// The name of the stand-in database of `resource`.
-fn database_of(resource: &str) -> String {
-    let digest = Sha256::digest(resource.as_bytes());
+fn database_of(resource: &ResourceName) -> String {
+    let digest = Sha256::digest(resource.as_str().as_bytes());
     let hex = crate::hex::encode(digest.get(..8).unwrap_or(&digest));
     format!("standin_{hex}")
 }
@@ -433,7 +434,7 @@ enum Stop {
 }
 
 impl Stop {
-    fn ending(&self, resource: &str, command: &str) -> Ending {
+    fn ending(&self, resource: &ResourceName, command: &str) -> Ending {
         match self {
             Self::Pg(failed) => failed.ending(command),
             Self::NoRandomness(why) => Ending::new(
@@ -767,13 +768,13 @@ pub(super) async fn register_storages(
     storage: &Storage,
     resources: &Arc<Resources>,
     pulled: &[StorageFile],
-    unusable: &[String],
+    unusable: &[ResourceName],
     start: Start,
     command: &str,
-) -> Result<Vec<(String, bool)>, Ending> {
+) -> Result<Vec<(ResourceName, bool)>, Ending> {
     // Copied: the plan owns its names on its own thread; once a bring-up.
-    let make: Vec<String> = pulled.iter().map(|file| file.resource.clone()).collect();
-    let keep: Vec<String> = unusable.to_vec();
+    let make: Vec<ResourceName> = pulled.iter().map(|file| file.resource.clone()).collect();
+    let keep: Vec<ResourceName> = unusable.to_vec();
     // Set when the wait ends, or the run is dropped: the work stops before
     // its next step (blackbox/CONTRACT.md, "Storage: The local loop": a
     // link ... and what a `local-state` timeout may say).
@@ -804,7 +805,7 @@ pub(super) async fn register_storages(
         }
     };
     drop(guard);
-    let planned: BTreeMap<String, (PathBuf, bool)> = planned
+    let planned: BTreeMap<ResourceName, (PathBuf, bool)> = planned
         .into_iter()
         .map(|(name, folder, made)| (name, (folder, made)))
         .collect();
@@ -910,7 +911,7 @@ fn state_stopped(command: &str) -> Ending {
 
 /// One Storage Resource's folder, planned: its name, its path, and whether
 /// this run makes it because it was not there.
-type Planned = (String, PathBuf, bool);
+type Planned = (ResourceName, PathBuf, bool);
 
 /// The local state's Storage folders, off the async worker: the `make`
 /// ones made (and, with [`Start::Fresh`], emptied but for their marks), the `keep`
@@ -923,8 +924,8 @@ type Planned = (String, PathBuf, bool);
 /// step boundary, because the wait ended.
 fn plan(
     project: &Path,
-    make: Vec<String>,
-    keep: &[String],
+    make: Vec<ResourceName>,
+    keep: &[ResourceName],
     start: Start,
     command: &str,
     stopped: &AtomicBool,
@@ -945,7 +946,7 @@ fn plan(
     // Each Storage Resource's folder too, before anything of the state is
     // read, made or removed.
     for name in make.iter().chain(keep.iter()) {
-        let folder = root.join(name);
+        let folder = root.join(name.as_str());
         if super::link_at(&folder) {
             return Err(super::link_in_local_state(
                 &super::shown_path(project, &folder),
@@ -979,9 +980,11 @@ fn plan(
             return Ok(None);
         }
         let name = entry.file_name().into_string().ok();
-        let ours = name
-            .as_ref()
-            .is_some_and(|name| make.contains(name) || keep.contains(name));
+        let ours = name.as_ref().is_some_and(|name| {
+            make.iter()
+                .chain(keep)
+                .any(|ours| ours.as_str() == name.as_str())
+        });
         if ours {
             continue;
         }
@@ -1012,7 +1015,7 @@ fn plan(
         if stop() {
             return Ok(None);
         }
-        let folder = root.join(&name);
+        let folder = root.join(name.as_str());
         // Re-checked just before it is made or emptied, the root too (a
         // link swapped in is not made through).
         if super::link_at(&root) {

@@ -14,7 +14,7 @@ use hyper::{Method, StatusCode};
 
 use super::argument::Rejected;
 use super::theirs::Theirs;
-use super::{Done, Ending, Output, call, day_of, get_signed_in, not_success, shaped, signed_in};
+use super::{Done, Ending, Output, call, get_signed_in, not_success, shaped, signed_in};
 use crate::api::wire::{OutboundAddedView, OutboundHostsView, OutboundRemovedView};
 use crate::api_path::ApiPath;
 use crate::open::Open;
@@ -82,7 +82,7 @@ pub async fn list(_args: &OutboundArgs) -> Result<Done, Ending> {
     for entry in &page.hosts {
         let host = Theirs::from(&*entry.host);
         let by = Theirs::from(&*entry.added_by);
-        let day = Theirs::from(day_of(&entry.added_at));
+        let day = entry.added_at.day();
         say!(words, "{host}   added by {by} on {day}");
     }
     Ok(Done::of(&page, words)?)
@@ -225,13 +225,13 @@ mod view_tests {
     fn the_outbound_answers_are_read_as_the_apis_types() {
         let list: OutboundHostsView<'static> = shaped(
             at(),
-            json!({"hosts": [{"host": "a.example.com", "added_by": "u0", "added_at": "t"}]}),
+            json!({"hosts": [{"host": "a.example.com", "added_by": "u0", "added_at": "2026-01-01T00:00:00.000000Z"}]}),
         )
         .unwrap_or_else(|_| unreachable!());
         assert_eq!(list.hosts.len(), 1);
         let added: OutboundAddedView<'static> = shaped(
             at(),
-            json!({"host": "a", "added_by": "u0", "added_at": "t", "changed": true}),
+            json!({"host": "a", "added_by": "u0", "added_at": "2026-01-01T00:00:00.000000Z", "changed": true}),
         )
         .unwrap_or_else(|_| unreachable!());
         assert!(added.changed);

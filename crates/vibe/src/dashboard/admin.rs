@@ -23,11 +23,12 @@ pub(crate) use crate::api::LogParams;
 use crate::api::{
     AdminRead, AdminResourceRead, LogFilter, LogProblem, LogQuery, MAX_ADMIN_PAGE, Which,
 };
-use crate::calendar::{self, rfc3339_micros};
+use crate::calendar::Timestamp;
 use crate::page_input::{
     FormError, FormProblem as Unread, PageForm, fields_of, read_pairs_leaving_repeats,
 };
 use crate::registry::{ApplicationName, Switch};
+use crate::resource_name::ResourceName;
 use crate::resources::GrantWritten;
 
 type Answer = Response<Full<Bytes>>;
@@ -326,7 +327,12 @@ impl Ingress {
         if let Err(error) = self.registry.probe().await {
             return self.unavailable(viewer, &error);
         }
-        let read = match self.api.read_admin_resource(name).await {
+        // The path's name as it was sent, made a `ResourceName` once, here:
+        // text that is no name is a Resource that is not there.
+        let Ok(typed) = ResourceName::new(name) else {
+            return admin_pages::no_resource(viewer, name);
+        };
+        let read = match self.api.read_admin_resource(&typed).await {
             AdminResourceRead::Found(read) => read,
             AdminResourceRead::NoSuchResource => return admin_pages::no_resource(viewer, name),
             AdminResourceRead::Unknown(resource) => {
@@ -356,7 +362,11 @@ impl Ingress {
         name: &str,
         body: PageForm,
     ) -> Answer {
-        let Some(resource) = (match self.resources.find(name).await {
+        // The path's name as it was sent, made a `ResourceName` once, here.
+        let Ok(typed) = ResourceName::new(name) else {
+            return admin_pages::no_resource(viewer, name);
+        };
+        let Some(resource) = (match self.resources.find(&typed).await {
             Ok(found) => found,
             Err(error) => return self.unavailable(viewer, &error),
         }) else {
@@ -484,7 +494,11 @@ impl Ingress {
         if let Err(error) = self.registry.probe().await {
             return self.unavailable(viewer, &error);
         }
-        let read = match self.api.read_admin_resource(name).await {
+        // The path's name as it was sent, made a `ResourceName` once, here.
+        let Ok(typed) = ResourceName::new(name) else {
+            return admin_pages::no_resource(viewer, name);
+        };
+        let read = match self.api.read_admin_resource(&typed).await {
             AdminResourceRead::Found(read) => read,
             AdminResourceRead::NoSuchResource => return admin_pages::no_resource(viewer, name),
             AdminResourceRead::Unknown(resource) => {
@@ -500,17 +514,18 @@ impl Ingress {
         else {
             return admin_pages::revoke_malformed(viewer, name);
         };
-        let held = read
-            .grants
-            .iter()
-            .find(|grant| grant.group == group.as_str());
+        let held = read.grants.iter().find(|grant| grant.group == group);
         admin_pages::confirm_revoke(viewer, &read, &group, held)
     }
 
     /// `POST /admin/resources/<name>/revoke`: the change `DELETE
     /// /v1/resources/<name>/grants/<group>` makes, through the same write.
     pub(super) async fn revoke(&self, viewer: &Viewer<'_>, name: &str, body: PageForm) -> Answer {
-        let Some(resource) = (match self.resources.find(name).await {
+        // The path's name as it was sent, made a `ResourceName` once, here.
+        let Ok(typed) = ResourceName::new(name) else {
+            return admin_pages::no_resource(viewer, name);
+        };
+        let Some(resource) = (match self.resources.find(&typed).await {
             Ok(found) => found,
             Err(error) => return self.unavailable(viewer, &error),
         }) else {
@@ -644,7 +659,7 @@ fn typed(params: &LogParams) -> Typed {
     ] {
         let Some(value) = value else { continue };
         let held = as_rfc3339(value)
-            .and_then(|t| rfc3339_micros(&t))
+            .and_then(|t| Timestamp::parse_asked(&t))
             .map(datetime_local);
         match held {
             Some(held) => *slot = held,
@@ -680,32 +695,32 @@ fn asked(params: LogParams) -> Result<LogQuery, LogProblem> {
 /// browser's `datetime-local` field sends it (`YYYY-MM-DDTHH:MM`, with
 /// seconds, with a fraction of up to six digits), read as UTC.
 fn as_rfc3339(text: &str) -> Option<String> {
-    if rfc3339_micros(text).is_some() {
+    if Timestamp::parse_asked(text).is_some() {
         return Some(text.to_owned());
     }
     [format!("{text}Z"), format!("{text}:00Z")]
         .into_iter()
-        .find(|t| rfc3339_micros(t).is_some())
+        .find(|t| Timestamp::parse_asked(t).is_some())
 }
 
-/// Microseconds since 1970 as a `datetime-local` field holds them, in UTC:
+/// A time as a `datetime-local` field holds it, in UTC:
 /// `YYYY-MM-DDTHH:MM:SS`, to the second, its fraction cut (not rounded):
 /// the field shows no finer time, and none fits it at 320 pixels.
-fn datetime_local(micros: i64) -> String {
-    let calendar::Civil {
+fn datetime_local(time: Timestamp) -> String {
+    let crate::calendar::Civil {
         year,
         month,
         day,
         hour,
         minute,
         second,
-    } = calendar::civil(micros.div_euclid(1_000_000));
+    } = time.civil();
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}")
 }
 
 /// The field a refused filter is beside, and words saying what was wrong
 /// and what is taken.
-fn field_error(problem: &LogProblem, typed: &Typed) -> (&'static str, String) {
+fn field_error(problem: &LogProblem, typed: &Typed) -> (LogFilter, String) {
     let quoted = |text: &str| {
         if text.is_empty() {
             String::new()
@@ -715,50 +730,52 @@ fn field_error(problem: &LogProblem, typed: &Typed) -> (&'static str, String) {
     };
     match problem {
         LogProblem::Repeated(name) => (
-            *name,
+            // A repeated name that is no filter (nothing the page's query names
+            // is not one) is shown beside no field, as before.
+            LogFilter::of(name).unwrap_or(LogFilter::Limit),
             "This filter is given twice in the address: give it once.".to_owned(),
         ),
         LogProblem::Order => (
-            LogFilter::Until.word(),
+            LogFilter::Until,
             "\u{201c}Before\u{201d} must be later than \u{201c}From\u{201d}.".to_owned(),
         ),
         LogProblem::Value(LogFilter::User) => (
-            LogFilter::User.word(),
+            LogFilter::User,
             "A user id is 1 to 256 bytes, without control characters.".to_owned(),
         ),
         LogProblem::Value(LogFilter::Application) => (
-            LogFilter::Application.word(),
+            LogFilter::Application,
             "An Application's name is 1 to 63 lower-case letters, digits and hyphens.".to_owned(),
         ),
         LogProblem::Value(LogFilter::Resource) => (
-            LogFilter::Resource.word(),
+            LogFilter::Resource,
             "A Resource's name is lower-case letters, digits and underscores.".to_owned(),
         ),
         LogProblem::Value(LogFilter::Outcome) => (
-            LogFilter::Outcome.word(),
+            LogFilter::Outcome,
             "Choose an outcome: allowed, refused, failed or unfinished.".to_owned(),
         ),
         LogProblem::Value(LogFilter::Host) => (
-            LogFilter::Host.word(),
+            LogFilter::Host,
             "A host is a name or an address, with its port when it is not 443, as the list writes one (api.example.com, api.example.com:8443, [2001:db8::7])."
                 .to_owned(),
         ),
         LogProblem::Value(LogFilter::Since) => (
-            LogFilter::Since.word(),
+            LogFilter::Since,
             format!(
                 "The time{} cannot be read: give a day and a time in UTC, such as 2026-11-21T09:30.",
                 quoted(&typed.since_typed)
             ),
         ),
         LogProblem::Value(LogFilter::Until) => (
-            LogFilter::Until.word(),
+            LogFilter::Until,
             format!(
                 "The time{} cannot be read: give a day and a time in UTC, such as 2026-11-21T09:30.",
                 quoted(&typed.until_typed)
             ),
         ),
         LogProblem::Value(LogFilter::Before | LogFilter::Limit) => (
-            LogFilter::Before.word(),
+            LogFilter::Before,
             "This address does not name a place in the Operation log.".to_owned(),
         ),
     }
@@ -832,15 +849,24 @@ mod tests {
 
     #[test]
     fn a_time_is_held_as_a_datetime_local_field_holds_it_in_utc_to_the_second() {
-        let micros = rfc3339_micros("2026-11-21T10:00:05.123456+01:00").unwrap_or_default();
-        assert_eq!(datetime_local(micros), "2026-11-21T09:00:05");
+        let at = |text| Timestamp::parse_asked(text).unwrap_or(Timestamp::from_unix_seconds(0));
+        assert_eq!(
+            datetime_local(at("2026-11-21T10:00:05.123456+01:00")),
+            "2026-11-21T09:00:05"
+        );
         // The fraction is cut, not rounded.
-        let micros = rfc3339_micros("2026-11-21T09:00:05.999999Z").unwrap_or_default();
-        assert_eq!(datetime_local(micros), "2026-11-21T09:00:05");
-        let micros = rfc3339_micros("2024-02-29T23:59:59Z").unwrap_or_default();
-        assert_eq!(datetime_local(micros), "2024-02-29T23:59:59");
-        let micros = rfc3339_micros("1970-01-01T00:00:00Z").unwrap_or_default();
-        assert_eq!(datetime_local(micros), "1970-01-01T00:00:00");
+        assert_eq!(
+            datetime_local(at("2026-11-21T09:00:05.999999Z")),
+            "2026-11-21T09:00:05"
+        );
+        assert_eq!(
+            datetime_local(at("2024-02-29T23:59:59Z")),
+            "2024-02-29T23:59:59"
+        );
+        assert_eq!(
+            datetime_local(at("1970-01-01T00:00:00Z")),
+            "1970-01-01T00:00:00"
+        );
     }
 }
 

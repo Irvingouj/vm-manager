@@ -1,13 +1,16 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
+use crate::calendar::Timestamp;
 use crate::open::Open;
 use authz::AccessLevel;
 use serde::{Deserialize, Serialize};
 
 use crate::own_db::Migration;
+use crate::platform_db::DbError;
+use crate::resource_name::Group;
 use crate::resources::ResourceKind;
-use crate::user::User;
+use crate::user::{User, UserId};
 
 pub use crate::application_name::{ApplicationName, NameProblem, is_dns_label};
 
@@ -52,8 +55,8 @@ pub const MAX_SHARED_WITH: i64 = 1000;
 pub struct Lists {
     /// The Application's `lists_generation` this was read at.
     pub(super) generation: i64,
-    pub(super) users: HashSet<String>,
-    pub(super) groups: HashSet<String>,
+    pub(super) users: HashSet<UserId>,
+    pub(super) groups: HashSet<Group>,
     pub(super) everyone: bool,
 }
 
@@ -89,7 +92,7 @@ impl Lists {
     fn open_to(&self, user: &User) -> bool {
         self.everyone
             || self.users.contains(user.id.as_str())
-            || user.groups.iter().any(|g| self.groups.contains(g))
+            || user.groups.iter().any(|g| self.groups.contains(g.as_str()))
     }
 }
 
@@ -255,9 +258,9 @@ sql_words!(EntryKind, "an entry of a list of an unknown kind");
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Named {
     /// A person, by their user id.
-    User(String),
+    User(UserId),
     /// A Group.
-    Group(String),
+    Group(Group),
     /// Every User who can sign in (shared with only).
     Everyone,
 }
@@ -266,25 +269,33 @@ impl Named {
     /// The kind and the name as stored.
     pub(super) fn stored(&self) -> (EntryKind, &str) {
         match self {
-            Self::User(id) => (EntryKind::User, id),
-            Self::Group(group) => (EntryKind::Group, group),
+            Self::User(id) => (EntryKind::User, id.as_str()),
+            Self::Group(group) => (EntryKind::Group, group.as_str()),
             Self::Everyone => (EntryKind::Everyone, ""),
         }
     }
 
-    pub(super) fn of_stored(kind: EntryKind, name: String) -> Self {
+    /// The entry a row stores. A stored name that fails its type's rule
+    /// (no write of the program stores one: every entry is made from a
+    /// `UserId` or a `Group`) fails the read of its row as an unexpected
+    /// answer, as a stored word outside a set does.
+    pub(super) fn of_stored(kind: EntryKind, name: String) -> Result<Self, DbError> {
         match kind {
-            EntryKind::User => Self::User(name),
-            EntryKind::Group => Self::Group(name),
-            EntryKind::Everyone => Self::Everyone,
+            EntryKind::User => UserId::from_owned(name)
+                .map(Self::User)
+                .map_err(|_| DbError::unexpected("an entry of a list that names no User id")),
+            EntryKind::Group => Group::from_owned(name)
+                .map(Self::Group)
+                .map_err(|_| DbError::unexpected("an entry of a list that names no Group")),
+            EntryKind::Everyone => Ok(Self::Everyone),
         }
     }
 
     /// Whether it names `user` (them, one of their Groups, or everyone).
     pub fn names(&self, user: &User) -> bool {
         match self {
-            Self::User(id) => id == user.id.as_str(),
-            Self::Group(group) => user.is_in(group),
+            Self::User(id) => id.as_str() == user.id.as_str(),
+            Self::Group(group) => user.is_in(group.as_str()),
             Self::Everyone => true,
         }
     }
@@ -299,8 +310,7 @@ pub struct Entry {
     pub name: Option<String>,
     pub email: Option<String>,
     pub added_by: String,
-    /// RFC 3339, UTC.
-    pub added_at: String,
+    pub added_at: Timestamp,
 }
 
 /// An Application as the registry reports it.
@@ -318,8 +328,7 @@ pub struct ApplicationRecord {
     /// The highest-numbered Version; `None` when there is none.
     pub latest_version: Option<u64>,
     pub created_by: String,
-    /// RFC 3339, UTC.
-    pub created_at: String,
+    pub created_at: Timestamp,
     /// Since when, and by whom, it is disabled; `None` when it is not.
     pub disabled: Option<Disabled>,
 }
@@ -328,7 +337,7 @@ pub struct ApplicationRecord {
 /// Platform administrator.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Disabled {
-    pub since: String,
+    pub since: Timestamp,
     pub by: String,
 }
 
@@ -353,7 +362,7 @@ pub struct ListedApplication {
     /// Whether the User the list is for is a Contributor of it.
     pub contributor: bool,
     /// Since when it is disabled; `None` when it is not.
-    pub disabled_since: Option<String>,
+    pub disabled_since: Option<Timestamp>,
 }
 
 /// Which of the Applications a User contributes to or can open
@@ -480,7 +489,7 @@ pub enum Changed {
 /// A Version as the registry reports it; the bundle itself is not in it.
 #[derive(Debug)]
 pub struct VersionRecord {
-    pub application: String,
+    pub application: ApplicationName,
     pub number: u64,
     pub declared_access: Open,
     pub git_commit: String,
@@ -491,8 +500,7 @@ pub struct VersionRecord {
     /// structure it was built against; `{}` for a Version sent without.
     pub structures: Open,
     pub created_by: String,
-    /// RFC 3339, UTC.
-    pub created_at: String,
+    pub created_at: Timestamp,
 }
 
 /// What a Version is sent with.
@@ -831,9 +839,9 @@ mod lists_tests {
     fn a_list_names_a_user_by_id_by_group_or_everyone() {
         let mut lists = Lists::default();
         for n in 0..1000 {
-            lists.add(&Named::User(format!("user-{n}")));
+            lists.add(&Named::User(format!("user-{n}").as_str().into()));
         }
-        lists.add(&Named::Group("builders".to_owned()));
+        lists.add(&Named::Group("builders".into()));
         assert!(lists.open_to(&user("user-999", &[])));
         assert!(!lists.open_to(&user("user-1000", &[])));
         assert!(lists.open_to(&user("someone", &["x", "builders"])));

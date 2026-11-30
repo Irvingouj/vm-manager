@@ -109,7 +109,7 @@ use crate::own_db::{HistoryRead, OwnDatabases};
 use crate::platform_db::Verbatim;
 use crate::registry::ApplicationName;
 use crate::resources::ResourceKind;
-use crate::resources::{READ_BACK_WAIT, Resource, Resources};
+use crate::resources::{Resource, Resources, read_back_deadline};
 use crate::runner::InFlight;
 use crate::statement;
 
@@ -1093,7 +1093,7 @@ impl PlatformGateway {
                 // complete either way.
                 reply.send(task(work).await).ok();
                 if let Some((resources, resource)) = read_back {
-                    let deadline = tokio::time::Instant::now() + READ_BACK_WAIT;
+                    let deadline = read_back_deadline();
                     resources.read_back(&resource, deadline).await;
                 }
                 drop(permit);
@@ -1497,7 +1497,7 @@ impl Work {
                 outcome: oplog::Outcome::Failed,
                 error: Some(APPLICATION_DISABLED),
                 rows: None,
-                duration_ms: None,
+                duration: None,
                 began_nothing: false,
             };
             if let Err(error) = self.log.finish(id, &ending).await {
@@ -1551,7 +1551,7 @@ impl Work {
             .unwrap_or(Err(Failure::Limit(crate::executor::Limit::Time))),
             None => Err(Failure::Unavailable),
         };
-        let duration_ms = Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+        let duration = Some(started.elapsed());
         let (changes, answer, error) = match read {
             Ok(read) => (Some(read.changes), Said::changes(read.answer), None),
             Err(failure) => {
@@ -1571,7 +1571,7 @@ impl Work {
             },
             error: error.as_deref(),
             rows: changes,
-            duration_ms,
+            duration,
             began_nothing: false,
         };
         if let Err(error) = self.log.finish(id, &ending).await {
@@ -1607,7 +1607,7 @@ impl Work {
             outcome: oplog::Outcome::Failed,
             error: Some(transaction::ended_why(&self.in_flight)),
             rows: None,
-            duration_ms: None,
+            duration: None,
             began_nothing: false,
         };
         // The request may have ended while the entry was written: then
@@ -1658,9 +1658,7 @@ impl Work {
 
     /// How the operation's entry is completed, from its outcome.
     fn ending_of<'o>(&self, outcome: &'o Outcome) -> Ending<'o> {
-        let duration_ms = outcome
-            .duration
-            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let duration = outcome.duration;
         match &outcome.result {
             Ok(rows) => Ending {
                 outcome: oplog::Outcome::Allowed,
@@ -1674,7 +1672,7 @@ impl Work {
                         u64::try_from(rows.rows.len()).ok()
                     }
                 },
-                duration_ms,
+                duration,
                 began_nothing: false,
             },
             Err(failure) => Ending {
@@ -1685,7 +1683,7 @@ impl Work {
                     Failure::Unavailable => FailureKind::Unavailable.word(),
                 }),
                 rows: None,
-                duration_ms,
+                duration,
                 began_nothing: false,
             },
         }

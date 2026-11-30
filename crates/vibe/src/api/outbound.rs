@@ -64,7 +64,7 @@ impl Api {
             .map(|kept| OutboundHostView {
                 host: Cow::Borrowed(kept.host()),
                 added_by: Cow::Borrowed(kept.added_by()),
-                added_at: Cow::Borrowed(kept.added_at()),
+                added_at: kept.added_at(),
             })
             .collect();
         Answer::json(StatusCode::OK, &OutboundHostsView { hosts })
@@ -90,7 +90,7 @@ impl Api {
                     &OutboundAddedView {
                         host: Cow::Borrowed(put.kept.host()),
                         added_by: Cow::Borrowed(put.kept.added_by()),
-                        added_at: Cow::Borrowed(put.kept.added_at()),
+                        added_at: put.kept.added_at(),
                         changed: put.changed,
                     },
                 ))

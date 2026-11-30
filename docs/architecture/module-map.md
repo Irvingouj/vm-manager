@@ -14,10 +14,10 @@ The package `vibe` (`crates/vibe`) is one crate: the platform program (`vibe ser
 ## The order
 
 <!-- module-order:begin -->
-- `clock`: the one reader of the system clock, seconds and milliseconds since 1970, an error when it cannot be read.
+- `clock`: the one reader of the system clock, microseconds and milliseconds since 1970, an error when it cannot be read.
 - `throttle`: "at most once in this time": when something was last done.
 - `open`: the one type for a JSON value of no fixed shape, always a member of a typed shape (ADR 0029).
-- `words`: the one macro for a closed set of words (`words!`), used by the modules that have one; its `Stored` and `UnknownWord` read a set that lives in another crate (ADR 0036). The names with rules have one home each: `application_name::ApplicationName` (re-exported by `registry`), `resources::ResourceName` and `resources::Group`.
+- `words`: the one macro for a closed set of words (`words!`), used by the modules that have one; its `Stored` and `UnknownWord` read a set that lives in another crate (ADR 0036). The names with rules have one home each: `application_name::ApplicationName` (re-exported by `registry`), `resource_name::ResourceName` and `resource_name::Group` (re-exported by `resources`).
 - `hidden`: a value never shown: the one secret type, overwritten when dropped, and the one comparison of secrets.
 - `config`: the one configuration: the environment read once into typed settings (a path, a key that does not print, a level, a pair of files), each a value or an error that names the variable and never its value; no other module reads the environment (ADR 0035).
 - `log`: the program's log, one JSON record per line.
@@ -26,7 +26,7 @@ The package `vibe` (`crates/vibe`) is one crate: the platform program (`vibe ser
 - `disk`: the modes of the program's files and folders by name, and the one write that lands whole or not at all.
 - `http_drive`: driving a hyper client connection beside the answer read from it.
 - `client`: the parts of an HTTP/1.1 client call: TLS with the trust passed in, hyper's handshake, one request and its answer read whole to a bound.
-- `calendar`: dates: seconds to a civil date and back, RFC 3339 written and read.
+- `calendar`: points in time and lengths of time: `Timestamp` (from the clock, a `timestamptz` column, RFC 3339 text; written as JSON in one form), `Interval` (a `Duration` bound as a Postgres `interval`), seconds to a civil date and back.
 - `body`: reading a bounded request body within a time bound.
 - `percent`: percent-encoding and strict percent-decoding of UTF-8 text.
 - `query`: the one reader of a query's or a form's text as a serde type (`+` a space, a broken escape refused anywhere, a parameter named twice refused, the others ignored), generic over the caller's error; the API's `ApiQuery` and the pages' `PageQuery` and `PageForm` call it (ADR 0030).
@@ -53,6 +53,7 @@ The package `vibe` (`crates/vibe`) is one crate: the platform program (`vibe ser
 - `own_tls`: the program serving HTTPS itself.
 - `engine`: the engine that runs Application code.
 - `platform_db`: the platform database: connecting, its structure in numbered steps, a bounded pool.
+- `resource_name`: a Resource's name and a Group's name, each with its one rule (`ResourceName`, `Group`); `resources` re-exports them (ADR 0036).
 - `answer`: an answer of the API, and the one shape of an error's body.
 - `credentials`: the installation's key and what it seals.
 - `executor`: the Database executor: bounded pools to shared databases, the limits of one statement.
@@ -121,7 +122,7 @@ The first three are three mechanisms on purpose (`task-pool.md`, "Looked at and 
 | A Resource's kind read from its name | `resources::ResourceKind::of` |
 | The reserved names as a refusal says them | `origin::reserved_names_text` |
 | The `as` argument of a gateway call | `gateway::read_actor` |
-| Calendar arithmetic (civil date of seconds, RFC 3339 written and read) | `calendar::{civil, rfc3339, rfc3339_micros}` |
+| A point in time (the clock, a column, RFC 3339 text and its one JSON form); calendar arithmetic | `calendar::{Timestamp, Interval, civil, rfc3339}` |
 | Reading a bounded body within the caller's timeout | `body::read` |
 | The largest form body the Dashboard and tool sign-in read, and the time to send it | `body::MAX_FORM_BYTES`, `page_input::FORM_READ_TIMEOUT` |
 | Text of 1 to N bytes with no control characters | `resources::fits_text` |

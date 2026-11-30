@@ -49,6 +49,7 @@ use tokio::task::JoinHandle;
 use x509_parser::prelude::{FromDer, GeneralName, X509Certificate, X509Error};
 use zeroize::Zeroizing;
 
+use crate::calendar::{Seconds, Timestamp};
 use crate::hidden::Hidden;
 use crate::log;
 
@@ -208,8 +209,8 @@ log::record_type! {
     /// nothing of the key.
     TlsCertificateLoaded = "tls-certificate-loaded", Info {
         names: Vec<String>,
-        not_before: String,
-        not_after: String,
+        not_before: Seconds,
+        not_after: Seconds,
         fingerprint_sha256: String,
         valid_now: bool,
     }
@@ -346,8 +347,8 @@ fn check(files: &Files, domain: &str, read: &Contents) -> Result<Loaded, Problem
         ))
     })?;
     let validity = parsed.validity();
-    let not_before = validity.not_before.timestamp();
-    let not_after = validity.not_after.timestamp();
+    let not_before = Timestamp::from_unix_seconds(validity.not_before.timestamp());
+    let not_after = Timestamp::from_unix_seconds(validity.not_after.timestamp());
     let fingerprint = crate::hex::sha256(first.as_ref());
     drop(parsed);
 
@@ -403,11 +404,11 @@ fn check(files: &Files, domain: &str, read: &Contents) -> Result<Loaded, Problem
 
     // Only a report (`valid_now`): a clock that cannot be read reads 0, and
     // no certificate is then valid now.
-    let now = crate::clock::unix_seconds().unwrap_or(0);
+    let now = Timestamp::now().unwrap_or(Timestamp::from_unix_seconds(0));
     let record = TlsCertificateLoaded {
         names,
-        not_before: crate::calendar::rfc3339(not_before),
-        not_after: crate::calendar::rfc3339(not_after),
+        not_before: Seconds(not_before),
+        not_after: Seconds(not_after),
         fingerprint_sha256: fingerprint,
         valid_now: not_before <= now && now <= not_after,
     };
@@ -853,8 +854,8 @@ mod tests {
         pin(
             &TlsCertificateLoaded {
                 names: vec!["*.vibe.test".into(), "vibe.test".into()],
-                not_before: "2026-01-01T00:00:00Z".into(),
-                not_after: "2027-01-01T00:00:00Z".into(),
+                not_before: Seconds(Timestamp::test("2026-01-01T00:00:00Z")),
+                not_after: Seconds(Timestamp::test("2027-01-01T00:00:00Z")),
                 fingerprint_sha256: "ab".into(),
                 valid_now: true,
             },

@@ -89,8 +89,8 @@ pub struct Metadata {
     pub key: String,
     pub size: u64,
     pub content_type: String,
-    /// Seconds since the Unix epoch: the time of the file's last change.
-    pub modified: i64,
+    /// The time of the file's last change, to the second.
+    pub modified: crate::calendar::Timestamp,
 }
 
 /// A file opened by a get, as the host reads its bytes: its metadata,

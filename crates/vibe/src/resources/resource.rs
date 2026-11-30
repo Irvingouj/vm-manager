@@ -8,6 +8,7 @@ use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, SemaphorePermit};
 
+use crate::calendar::Timestamp;
 use crate::credentials::NotServed;
 use crate::executor;
 use crate::log;
@@ -16,12 +17,12 @@ use crate::throttle::Throttle;
 
 use super::connection::{Connection, HeldPools, Pools};
 use super::read_back::ReachRead;
-use super::{Group, PendingLocation, ResourceKind, Resources};
+use super::{Group, PendingLocation, ResourceKind, ResourceName, Resources};
 
 /// A Resource being registered.
 #[derive(Debug)]
 pub struct NewResource {
-    pub name: String,
+    pub name: ResourceName,
     pub description: String,
     pub owner: String,
     pub contact: String,
@@ -98,26 +99,26 @@ pub(super) struct Granted {
     /// (blackbox/CONTRACT.md, "Resources and Grants in full: Grants in
     /// full"); `None` for a Grant from before that stage.
     pub(super) granted_by: Option<Arc<str>>,
-    pub(super) granted_at: Option<Arc<str>>,
+    pub(super) granted_at: Option<Timestamp>,
 }
 
 /// One Grant as the API shows it: its Group, level, who set it last and
 /// when.
 #[derive(Clone, Debug)]
 pub struct GrantEntry {
-    pub group: String,
+    pub group: Group,
     pub level: AccessLevel,
     pub granted_by: Option<Arc<str>>,
-    pub granted_at: Option<Arc<str>>,
+    pub granted_at: Option<Timestamp>,
 }
 
 impl GrantEntry {
-    fn of(group: &str, granted: &Granted) -> Self {
+    fn of(group: &Group, granted: &Granted) -> Self {
         Self {
             group: group.to_owned(),
             level: granted.level,
             granted_by: granted.granted_by.as_ref().map(Arc::clone),
-            granted_at: granted.granted_at.as_ref().map(Arc::clone),
+            granted_at: granted.granted_at,
         }
     }
 }
@@ -129,7 +130,7 @@ pub(super) enum Grants {
     /// memory saw: the row's `grants_revision`, raised by every write of
     /// its Grants, a revoke included.
     Known {
-        grants: BTreeMap<String, Granted>,
+        grants: BTreeMap<Group, Granted>,
         revision: i64,
     },
     /// Forgotten: a write of a Grant whose answer was lost may still land.
@@ -149,13 +150,12 @@ pub(super) enum Grants {
 #[derive(Debug)]
 pub struct Resource {
     pub(super) id: i64,
-    pub name: String,
+    pub name: ResourceName,
     /// Its description, owner and contact: changed in place, so that the
     /// very next refusal names the new contact.
     pub(super) texts: RwLock<Texts>,
     pub created_by: String,
-    /// RFC 3339, UTC.
-    pub created_at: String,
+    pub created_at: Timestamp,
     pub kind: ResourceKind,
     /// A database's pools, one per login (a connection of one never serves
     /// the other); or a place of files' backend.
@@ -262,7 +262,7 @@ impl Resource {
         }
         drop(state);
         log::report(&ResourceUnusable {
-            resource: &self.name,
+            resource: self.name.as_str(),
             problem: problem.word(),
         });
     }
@@ -479,7 +479,7 @@ impl Resource {
         let list: Vec<authz::Grant<'_>> = grants
             .iter()
             .map(|(group, granted)| authz::Grant {
-                group,
+                group: group.as_str(),
                 level: granted.level,
             })
             .collect();
@@ -532,7 +532,7 @@ impl Resource {
             Grants::Known { grants, .. } => Some(
                 grants
                     .get(group.as_str())
-                    .map(|granted| GrantEntry::of(group.as_str(), granted)),
+                    .map(|granted| GrantEntry::of(group, granted)),
             ),
             Grants::LetGo => Some(None),
             Grants::Unknown { .. } => None,
@@ -554,7 +554,7 @@ impl Resource {
                     Some(current) if current.revision >= granted.revision => {}
                     Some(current) => *current = granted,
                     None => {
-                        grants.insert(group.as_str().to_owned(), granted);
+                        grants.insert(group.clone(), granted);
                     }
                 }
                 *known = (*known).max(revision);
@@ -635,7 +635,7 @@ impl Resource {
     /// `unknown` is one less when they become known, under the same lock.
     pub(super) fn install_read(
         &self,
-        read: BTreeMap<String, Granted>,
+        read: BTreeMap<Group, Granted>,
         texts: (String, String, String),
         reach: Option<ReachRead>,
         revision: i64,
@@ -783,7 +783,7 @@ impl Drop for GrantUnsettled<'_> {
         if self.armed {
             self.resources.write_failed(self.resource);
             log::report(&GrantUnsettledRecord {
-                resource: &self.resource.name,
+                resource: self.resource.name.as_str(),
                 group: self.group.as_str(),
                 asked: self.asked,
                 access: self.access,
@@ -815,7 +815,7 @@ log::record_type! {
 
 log::record_type! {
     /// A Resource's location change is in force.
-    ResourceLocationChanged<'a> = "resource-location-changed", Info { resource: &'a str, by: &'a str }
+    ResourceLocationChanged<'a> = "resource-location-changed", Info { resource: &'a ResourceName, by: &'a str }
 }
 
 log::record_type! {

@@ -190,7 +190,11 @@ pub(super) async fn load(
     };
     let stems =
         stems.map_err(|not_a_file| failed(&not_a_file.file, "", &not_a_file.to_string(), name))?;
-    let mut known: Vec<String> = pulled.files.iter().map(|f| f.resource.clone()).collect();
+    let mut known: Vec<String> = pulled
+        .files
+        .iter()
+        .map(|f| f.resource.as_str().to_owned())
+        .collect();
     known.extend(
         pulled
             .warnings

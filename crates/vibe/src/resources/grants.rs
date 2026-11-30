@@ -3,14 +3,15 @@ use std::sync::Arc;
 use authz::AccessLevel;
 use tokio_postgres::Client;
 
+use crate::calendar::Timestamp;
 use crate::log;
-use crate::platform_db::{Count, DbError, FromRow, rfc3339};
+use crate::platform_db::{Count, DbError, FromRow};
 
 use super::read_back::ReadBack;
 use super::resource::{GrantUnsettled, Granted, Resource};
 use super::{
-    GrantChange, GrantWritten, MAX_GRANTS, READ_BACK_WAIT, Resources, StoredLevel, WRITE_ROW_WAIT,
-    WRITE_TURN_WAIT, WrittenGrant,
+    GrantChange, GrantWritten, MAX_GRANTS, Resources, StoredLevel, WRITE_ROW_WAIT, WRITE_TURN_WAIT,
+    WrittenGrant, read_back_deadline,
 };
 use super::{Group, ResourceName};
 
@@ -25,8 +26,8 @@ impl FromRow for Revision {
     }
 }
 
-/// A row of one column `granted_at` (RFC 3339, UTC).
-struct GrantedAt(String);
+/// A row of one column `granted_at`.
+struct GrantedAt(Timestamp);
 
 impl FromRow for GrantedAt {
     type Error = DbError;
@@ -55,10 +56,7 @@ impl Resources {
             return Ok(GrantWritten::Unknown);
         };
         if !found.grants_known() {
-            match self
-                .read_back_locked(&found, tokio::time::Instant::now() + READ_BACK_WAIT)
-                .await
-            {
+            match self.read_back_locked(&found, read_back_deadline()).await {
                 ReadBack::Known => {}
                 ReadBack::Removed => return Ok(GrantWritten::NoSuchResource),
                 ReadBack::Unknown => return Ok(GrantWritten::Unknown),
@@ -99,7 +97,7 @@ impl Resources {
                     .query_opt(
                         "SELECT grants_revision FROM resources
                           WHERE id = $1 AND name = $2 FOR NO KEY UPDATE",
-                        &[&resource.id, &resource.name],
+                        &[&resource.id, &resource.name.as_str()],
                     )
                     .await?;
                 if locked.is_none() {
@@ -143,18 +141,14 @@ impl Resources {
                 let Revision(revision) = Revision::from_row(&next)?;
                 let row = transaction
                     .query_one(
-                        concat!(
-                            "INSERT INTO grants
+                        "INSERT INTO grants
                                  (resource_id, group_name, access, revision, granted_by, granted_at)
                              VALUES ($1, $2, $3, $4, $5, now())
                              ON CONFLICT (resource_id, group_name) DO UPDATE
                              SET access = EXCLUDED.access, revision = EXCLUDED.revision,
                                  granted_by = EXCLUDED.granted_by,
                                  granted_at = EXCLUDED.granted_at
-                             RETURNING ",
-                            rfc3339!("granted_at"),
-                            " AS granted_at"
-                        ),
+                             RETURNING granted_at",
                         &[&resource.id, &group.as_str(), &access, &revision, &by],
                     )
                     .await?;
@@ -187,12 +181,12 @@ impl Resources {
                         level,
                         revision,
                         granted_by: by.map(Arc::from),
-                        granted_at: Some(Arc::from(granted_at)),
+                        granted_at: Some(granted_at),
                     },
                     revision,
                 );
                 log::report(&GrantSet {
-                    resource: &resource.name,
+                    resource: resource.name.as_str(),
                     group: group.as_str(),
                     access,
                     was: was.map(AccessLevel::word),
@@ -252,7 +246,7 @@ impl Resources {
                     .query_opt(
                         "SELECT grants_revision FROM resources
                           WHERE id = $1 AND name = $2 FOR NO KEY UPDATE",
-                        &[&resource.id, &resource.name],
+                        &[&resource.id, &resource.name.as_str()],
                     )
                     .await?;
                 if locked.is_none() {
@@ -300,7 +294,7 @@ impl Resources {
                     Some(was) => {
                         resource.uninstall(group, revision);
                         log::report(&GrantRevoked {
-                            resource: &resource.name,
+                            resource: resource.name.as_str(),
                             group: group.as_str(),
                             was: was.word(),
                             by,
@@ -351,10 +345,7 @@ impl Resources {
             return Ok(GrantWritten::Busy);
         };
         if !resource.grants_known() {
-            match self
-                .read_back_locked(resource, tokio::time::Instant::now() + READ_BACK_WAIT)
-                .await
-            {
+            match self.read_back_locked(resource, read_back_deadline()).await {
                 ReadBack::Known => {}
                 ReadBack::Removed => return Ok(GrantWritten::NoSuchResource),
                 ReadBack::Unknown => return Ok(GrantWritten::Unknown),

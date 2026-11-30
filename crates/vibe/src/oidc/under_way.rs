@@ -38,6 +38,9 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use sha2::{Digest, Sha256};
 
+use std::time::Duration;
+
+use crate::calendar::Timestamp;
 use crate::credentials::key::{InstallationKey, KeyProblem};
 use crate::credentials::seal::{Sealer, Use};
 use crate::credentials::secret::Secret;
@@ -52,11 +55,11 @@ pub const MAX_STEP_ONE_STATE: usize = 128;
 /// is `/`.
 pub const MAX_NEXT: usize = 1024;
 
-/// How long a sign-in may stay under way, in seconds.
-pub const MAX_AGE_SECONDS: u64 = 10 * 60;
+/// How long a sign-in may stay under way.
+pub const MAX_AGE: Duration = Duration::from_secs(10 * 60);
 
 /// A clock this much behind the one that sealed a `state` still takes it.
-const CLOCK_SKEW_SECONDS: u64 = 60;
+const CLOCK_SKEW: Duration = Duration::from_secs(60);
 
 /// The longest sealed `state` read, as text: more than any this platform
 /// makes.
@@ -143,12 +146,23 @@ fn verifier_of(seed: &[u8; SEED_BYTES]) -> Secret {
     derived(b"vm: the PKCE verifier of a sign-in\0", seed)
 }
 
-/// Seconds since 1970; `None` when the clock cannot be read, and the caller
-/// then refuses (a sign-in is never begun or judged at the time 0).
-fn now_seconds() -> Option<u64> {
-    crate::clock::unix_seconds()
-        .ok()
-        .and_then(|s| u64::try_from(s).ok())
+/// Now; `None` when the clock cannot be read, and the caller then refuses
+/// (a sign-in is never begun or judged at the time 0).
+fn now() -> Option<Timestamp> {
+    Timestamp::now().ok()
+}
+
+/// When a sign-in began, as the layouts hold it: whole seconds since 1970 (8
+/// bytes, big-endian, written and read where each layout is).
+fn began_seconds(began: Timestamp) -> u64 {
+    u64::try_from(began.unix_seconds()).unwrap_or_default()
+}
+
+/// [`began_seconds`] read back. A word past what an `i64` of seconds holds is
+/// the farthest time there is, which is after any clock plus the skew: the
+/// state is too old, as it always was.
+fn began_of(word: u64) -> Timestamp {
+    Timestamp::from_unix_seconds(i64::try_from(word).unwrap_or(i64::MAX))
 }
 
 impl UnderWay {
@@ -187,14 +201,14 @@ impl States {
         port: Option<u16>,
         machine: &str,
     ) -> Option<Begun> {
-        self.begin_tool_at(now_seconds(), browser, challenge, port, machine)
+        self.begin_tool_at(now(), browser, challenge, port, machine)
     }
 
     /// [`States::begin_tool`] at `now` (`None`: the clock could not be
     /// read, and nothing is begun).
     fn begin_tool_at(
         &self,
-        now: Option<u64>,
+        now: Option<Timestamp>,
         browser: &[u8; 32],
         challenge: &[u8; 32],
         port: Option<u16>,
@@ -232,14 +246,14 @@ impl States {
         application: &ApplicationName,
         next: &str,
     ) -> Option<Begun> {
-        self.begin_at(now_seconds(), browser, state, application, next)
+        self.begin_at(now(), browser, state, application, next)
     }
 
     /// [`States::begin`] at `now` (`None`: the clock could not be read, and
     /// nothing is begun).
     fn begin_at(
         &self,
-        now: Option<u64>,
+        now: Option<Timestamp>,
         browser: &[u8; 32],
         state: &str,
         application: &ApplicationName,
@@ -269,14 +283,14 @@ impl States {
     /// The sign-in a `state` holds, in the browser whose sign-in-address
     /// cookie has the SHA-256 `browser` (`None`: it has none).
     pub fn open(&self, text: &str, browser: Option<&[u8; 32]>) -> Result<Opened, NotTaken> {
-        self.open_at(now_seconds(), text, browser)
+        self.open_at(now(), text, browser)
     }
 
     /// [`States::open`] at `now` (`None`: the clock could not be read, which
     /// is [`NotTaken::NoClock`] once the `state` has opened).
     fn open_at(
         &self,
-        now: Option<u64>,
+        now: Option<Timestamp>,
         text: &str,
         browser: Option<&[u8; 32]>,
     ) -> Result<Opened, NotTaken> {
@@ -303,9 +317,11 @@ impl States {
             let under_way = layout.into_under_way().ok_or(NotTaken::Unreadable)?;
             (began, Opened::Application(under_way))
         };
-        let now = now.ok_or(NotTaken::NoClock)?;
-        let too_old = now.saturating_sub(began) > MAX_AGE_SECONDS
-            || began > now.saturating_add(CLOCK_SKEW_SECONDS);
+        // Whole seconds, as the age always was judged: a state of 600 s and
+        // 999 ms is not yet too old.
+        let now = Timestamp::from_unix_seconds(now.ok_or(NotTaken::NoClock)?.unix_seconds());
+        let too_old = began.until(now).is_some_and(|age| age > MAX_AGE)
+            || now.plus(CLOCK_SKEW).is_none_or(|latest| began > latest);
         if too_old {
             return Err(NotTaken::TooOld);
         }
@@ -318,7 +334,7 @@ impl States {
 /// length (1) || name || next`. `T` is the text's type: borrowed where it is
 /// written, owned where it is read back.
 struct ApplicationLayout<T> {
-    began: u64,
+    began: Timestamp,
     seed: HiddenKey<SEED_BYTES>,
     state: T,
     application: T,
@@ -337,7 +353,7 @@ impl<T: AsRef<str>> ApplicationLayout<T> {
         let name_length = u8::try_from(application.len()).ok()?;
         let mut plain =
             Vec::with_capacity(8 + SEED_BYTES + 2 + state.len() + application.len() + next.len());
-        plain.extend_from_slice(&self.began.to_be_bytes());
+        plain.extend_from_slice(&began_seconds(self.began).to_be_bytes());
         plain.extend_from_slice(self.seed.expose());
         plain.push(state_length);
         plain.extend_from_slice(state.as_bytes());
@@ -360,7 +376,7 @@ impl ApplicationLayout<String> {
         let (application, next) = rest.split_at_checked(usize::from(*name_length))?;
         // Owned text out of the opened bytes: once a callback, each bounded.
         Some(Self {
-            began: u64::from_be_bytes(*began),
+            began: began_of(u64::from_be_bytes(*began)),
             seed: Hidden::new(*seed),
             state: String::from_utf8(state.to_vec()).ok()?,
             application: String::from_utf8(application.to_vec()).ok()?,
@@ -384,7 +400,7 @@ impl ApplicationLayout<String> {
 /// read: `began (8) || seed (32) || challenge (32) || port (2, big-endian,
 /// 0 for none) || machine`.
 struct ToolLayout<T> {
-    began: u64,
+    began: Timestamp,
     seed: HiddenKey<SEED_BYTES>,
     challenge: [u8; 32],
     port: u16,
@@ -395,7 +411,7 @@ impl<T: AsRef<str>> ToolLayout<T> {
     fn write(&self) -> Vec<u8> {
         let machine = self.machine.as_ref();
         let mut plain = Vec::with_capacity(8 + SEED_BYTES + 32 + 2 + machine.len());
-        plain.extend_from_slice(&self.began.to_be_bytes());
+        plain.extend_from_slice(&began_seconds(self.began).to_be_bytes());
         plain.extend_from_slice(self.seed.expose());
         plain.extend_from_slice(&self.challenge);
         plain.extend_from_slice(&self.port.to_be_bytes());
@@ -412,7 +428,7 @@ impl ToolLayout<String> {
         let (port, machine) = rest.split_first_chunk::<2>()?;
         // Owned text out of the opened bytes: once a callback, at most 64.
         Some(Self {
-            began: u64::from_be_bytes(*began),
+            began: began_of(u64::from_be_bytes(*began)),
             seed: Hidden::new(*seed),
             challenge: *challenge,
             port: u16::from_be_bytes(*port),
@@ -432,7 +448,13 @@ impl ToolLayout<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{CLOCK_SKEW_SECONDS, MAX_AGE_SECONDS, NotTaken, Opened, States};
+    use super::{CLOCK_SKEW, MAX_AGE, NotTaken, Opened, States};
+    use crate::calendar::Timestamp;
+
+    /// The time `seconds` after the epoch.
+    fn at(seconds: u64) -> Timestamp {
+        Timestamp::from_unix_seconds(i64::try_from(seconds).unwrap_or_default())
+    }
     use crate::credentials::key::InstallationKey;
 
     const BROWSER: [u8; 32] = [7; 32];
@@ -447,11 +469,35 @@ mod tests {
         crate::registry::ApplicationName::new("shop").expect("a name")
     }
 
-    fn begun(states: &States, at: u64) -> String {
+    fn begun(states: &States, now: u64) -> String {
         let begun = states
-            .begin_at(Some(at), &BROWSER, "s", &shop(), "/")
+            .begin_at(Some(at(now)), &BROWSER, "s", &shop(), "/")
             .expect("a sign-in begins");
         begun.state.expose().to_owned()
+    }
+
+    #[test]
+    fn the_age_is_judged_in_whole_seconds_and_a_word_past_i64_is_too_old() {
+        let states = states();
+        let state = begun(&states, NOW);
+        let after = |micros: i64| {
+            Timestamp::from_unix_micros(i64::try_from(NOW).unwrap_or(0) * 1_000_000 + micros)
+        };
+        let max = i64::try_from(MAX_AGE.as_micros()).unwrap_or(0);
+        for (late, taken) in [(max, true), (max + 999_000, true), (max + 1_000_000, false)] {
+            let opened = states.open_at(Some(after(late)), &state, Some(&BROWSER));
+            assert_eq!(opened.is_ok(), taken, "{late} microseconds after");
+            if !taken {
+                assert!(matches!(opened, Err(NotTaken::TooOld)));
+            }
+        }
+        let plain = application_bytes(u64::MAX, "s", "shop", "/");
+        let sealed = states.sealer.seal_bytes(plain, &BROWSER).unwrap();
+        let text = URL_SAFE_NO_PAD.encode(sealed);
+        assert!(matches!(
+            states.open_at(Some(at(NOW)), &text, Some(&BROWSER)),
+            Err(NotTaken::TooOld)
+        ));
     }
 
     #[test]
@@ -485,15 +531,23 @@ mod tests {
         let states = states();
         let state = begun(&states, NOW);
         assert!(matches!(
-            states.open_at(Some(NOW + 5), &state, Some(&BROWSER)),
+            states.open_at(Some(at(NOW + 5)), &state, Some(&BROWSER)),
             Ok(Opened::Application(_))
         ));
         assert!(matches!(
-            states.open_at(Some(NOW + MAX_AGE_SECONDS + 1), &state, Some(&BROWSER)),
+            states.open_at(
+                Some(at(NOW + MAX_AGE.as_secs() + 1)),
+                &state,
+                Some(&BROWSER)
+            ),
             Err(NotTaken::TooOld)
         ));
         assert!(matches!(
-            states.open_at(Some(NOW - CLOCK_SKEW_SECONDS - 1), &state, Some(&BROWSER)),
+            states.open_at(
+                Some(at(NOW - CLOCK_SKEW.as_secs() - 1)),
+                &state,
+                Some(&BROWSER)
+            ),
             Err(NotTaken::TooOld)
         ));
     }
@@ -536,7 +590,7 @@ mod tests {
         let plain = application_bytes(NOW, "step-one", "shop", "/orders?x=1");
         let sealed = states.sealer.seal_bytes(plain, &BROWSER).unwrap();
         let text = URL_SAFE_NO_PAD.encode(sealed);
-        match states.open_at(Some(NOW + 1), &text, Some(&BROWSER)) {
+        match states.open_at(Some(at(NOW + 1)), &text, Some(&BROWSER)) {
             Ok(Opened::Application(under_way)) => {
                 assert_eq!(under_way.state, "step-one");
                 assert_eq!(under_way.application, shop());
@@ -554,7 +608,7 @@ mod tests {
         let sealed = states.sealer.seal_bytes(plain, &BROWSER).unwrap();
         let text = URL_SAFE_NO_PAD.encode(sealed);
         assert!(matches!(
-            states.open_at(Some(NOW), &text, Some(&BROWSER)),
+            states.open_at(Some(at(NOW)), &text, Some(&BROWSER)),
             Ok(Opened::Application(_))
         ));
         // A layout that is cut short is not read.
@@ -563,7 +617,7 @@ mod tests {
         let sealed = states.sealer.seal_bytes(plain, &BROWSER).unwrap();
         let text = URL_SAFE_NO_PAD.encode(sealed);
         assert!(matches!(
-            states.open_at(Some(NOW), &text, Some(&BROWSER)),
+            states.open_at(Some(at(NOW)), &text, Some(&BROWSER)),
             Err(NotTaken::Unreadable)
         ));
     }
@@ -575,7 +629,7 @@ mod tests {
             let plain = tool_bytes(NOW, &[9; 32], port, "my laptop");
             let sealed = states.tool.seal_bytes(plain, &BROWSER).unwrap();
             let text = format!("t.{}", URL_SAFE_NO_PAD.encode(sealed));
-            match states.open_at(Some(NOW + 1), &text, Some(&BROWSER)) {
+            match states.open_at(Some(at(NOW + 1)), &text, Some(&BROWSER)) {
                 Ok(Opened::Tool(under_way)) => {
                     assert_eq!(under_way.challenge, [9; 32]);
                     assert_eq!(under_way.port, expected);
@@ -592,7 +646,7 @@ mod tests {
     fn a_begun_state_is_laid_out_as_documented() {
         let states = states();
         let begun = states
-            .begin_at(Some(NOW), &BROWSER, "step-one", &shop(), "/orders")
+            .begin_at(Some(at(NOW)), &BROWSER, "step-one", &shop(), "/orders")
             .unwrap();
         let sealed = URL_SAFE_NO_PAD.decode(begun.state.expose()).unwrap();
         let plain = states.sealer.open_bytes(&sealed, &BROWSER).unwrap();
@@ -604,7 +658,7 @@ mod tests {
         assert_eq!(begun.nonce.expose(), super::nonce_of(&seed).expose());
 
         let begun = states
-            .begin_tool_at(Some(NOW), &BROWSER, &[5; 32], Some(4000), "box")
+            .begin_tool_at(Some(at(NOW)), &BROWSER, &[5; 32], Some(4000), "box")
             .unwrap();
         let encoded = begun.state.expose().strip_prefix("t.").unwrap();
         let sealed = URL_SAFE_NO_PAD.decode(encoded).unwrap();
@@ -614,7 +668,7 @@ mod tests {
         expected[8..40].copy_from_slice(&seed);
         assert_eq!(plain, expected);
         let begun = states
-            .begin_tool_at(Some(NOW), &BROWSER, &[5; 32], None, "box")
+            .begin_tool_at(Some(at(NOW)), &BROWSER, &[5; 32], None, "box")
             .unwrap();
         let sealed = URL_SAFE_NO_PAD
             .decode(begun.state.expose().strip_prefix("t.").unwrap())

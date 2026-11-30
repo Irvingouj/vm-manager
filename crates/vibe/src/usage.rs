@@ -27,6 +27,7 @@ use crate::task::OwnedTask;
 use parking_lot::Mutex;
 use tokio_postgres::Client;
 
+use crate::calendar::Timestamp;
 use crate::log;
 use crate::platform_db::{DbError, PlatformDatabase};
 use crate::throttle::Throttle;
@@ -111,8 +112,7 @@ impl Usage {
 
 /// Today, UTC, as days since 1970-01-01; `None` with a clock before 1970.
 fn today() -> Option<i32> {
-    let seconds = crate::clock::unix_seconds().ok()?;
-    i32::try_from(seconds / 86_400).ok()
+    i32::try_from(Timestamp::now().ok()?.unix_days()).ok()
 }
 
 /// The task that writes the counts: ended when this is dropped.

@@ -163,8 +163,12 @@ pub struct SignInArgs {
     #[arg(long)]
     pub no_browser: bool,
     /// How long to wait for the sign-in in the browser, in seconds.
-    #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(10..=600))]
-    pub timeout: u64,
+    #[arg(
+        long,
+        default_value = "300",
+        value_parser = clap::builder::TypedValueParser::map(clap::value_parser!(u64).range(10..=600), std::time::Duration::from_secs)
+    )]
+    pub timeout: std::time::Duration,
     #[command(flatten)]
     pub output: Output,
 }
@@ -987,11 +991,6 @@ fn a_resource_name(text: &str) -> Result<String, Rejected> {
     }
 }
 
-/// The day of an RFC 3339 time: its first ten bytes when it has them.
-fn day_of(time: &str) -> &str {
-    time.get(..10).unwrap_or(time)
-}
-
 /// The folder of the resource `name` in `project`.
 fn resource_folder(project: &Path, name: &str) -> PathBuf {
     resources_folder(project).join(name)
@@ -1213,7 +1212,7 @@ async fn sign_in(args: &SignInArgs) -> Result<Done, Ending> {
                 } else {
                     browser::Opening::Browser
                 },
-                std::time::Duration::from_secs(args.timeout),
+                args.timeout,
             )
             .await?;
             (shaped::<Made>(at, answer)?, true)
@@ -1431,7 +1430,7 @@ async fn resources() -> Result<Done, Ending> {
             .resources
             .iter()
             .map(|read| ListedResourceOutput {
-                name: &read.face.name,
+                name: read.face.name.as_str(),
                 kind: read.face.kind,
                 description: &read.face.description,
                 owner: &read.face.owner,

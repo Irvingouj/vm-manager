@@ -19,6 +19,8 @@
 //! share, and [`STYLE`] its one `PreEscaped`. [`own_headers`] gives the
 //! platform's own answers their shared security and caching headers.
 
+use std::time::Duration;
+
 use bytes::Bytes;
 use http_body_util::Full;
 use hyper::header::{
@@ -31,8 +33,8 @@ use maud::{DOCTYPE, Markup, PreEscaped, Render, html};
 /// The policy every answer of the platform's own carries.
 pub const OWN_POLICY: &str = "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
-/// How long a `503` asks to wait, in seconds.
-const RETRY_AFTER_SECONDS: &str = "10";
+/// How long a `503` asks to wait (`Retry-After` is its whole seconds).
+const RETRY_AFTER_WAIT: Duration = Duration::from_secs(10);
 
 /// `segment` as one path segment of a link: percent-encoded. A name of
 /// `[a-z0-9-]` is unchanged. The attribute that holds it is escaped by
@@ -74,7 +76,7 @@ pub fn own(status: StatusCode, text: &'static str) -> Response<Full<Bytes>> {
 /// A `503` asks to try again: the one `retry-after` of the program's own
 /// answers.
 pub fn retry_after(headers: &mut HeaderMap) {
-    headers.insert(RETRY_AFTER, HeaderValue::from_static(RETRY_AFTER_SECONDS));
+    headers.insert(RETRY_AFTER, HeaderValue::from(RETRY_AFTER_WAIT.as_secs()));
 }
 
 /// The stylesheet: the tokens of THEME.md for light and for dark, the type

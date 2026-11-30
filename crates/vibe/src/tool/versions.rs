@@ -122,7 +122,7 @@ pub(super) async fn versions(args: &VersionsArgs) -> Result<Done, Ending> {
             "  Version {}  commit {}  deployed {} by {}{mark}",
             version.number,
             Theirs::from(&*version.git_commit),
-            Theirs::from(&*version.created_at),
+            version.created_at.text(),
             Theirs::from(&*version.created_by)
         )
         .ok();
@@ -154,7 +154,7 @@ pub(super) async fn versions(args: &VersionsArgs) -> Result<Done, Ending> {
                 .map(|v| VersionOutput {
                     number: v.number,
                     git_commit: &v.git_commit,
-                    deployed_at: &v.created_at,
+                    deployed_at: v.created_at,
                     deployed_by: &v.created_by,
                     serving: Some(v.number) == serving,
                 })
@@ -284,7 +284,7 @@ mod tests {
         json!({"application": "shop", "number": 2,
             "declared_access": {"resources": {}}, "git_commit": "abc",
             "bundle_sha256": "ff", "migrations": [], "structures": {},
-            "created_by": "u0", "created_at": "t"})
+            "created_by": "u0", "created_at": "2026-01-01T00:00:00.000000Z"})
     }
 
     /// The API's Versions are read as the API's type, its stored members
@@ -300,10 +300,10 @@ mod tests {
             (
                 first.number,
                 &*first.git_commit,
-                &*first.created_at,
+                first.created_at.text(),
                 &*first.created_by
             ),
-            (2, "abc", "t", "u0")
+            (2, "abc", "2026-01-01T00:00:00.000000Z".to_owned(), "u0")
         );
     }
 

@@ -84,10 +84,11 @@ use parking_lot::{Mutex, RwLock};
 use tokio::sync::Semaphore;
 use tokio_postgres::{Client, Row};
 
+use crate::calendar::Timestamp;
 use crate::credentials::{NotServed, Vault};
 use crate::executor;
 use crate::log;
-use crate::platform_db::{DbError, FromRow, PlatformDatabase, column, rfc3339};
+use crate::platform_db::{DbError, FromRow, PlatformDatabase, column};
 use crate::storage::{Directory, Files, Location};
 
 use self::connection::sealed;
@@ -115,13 +116,13 @@ sql_words!(
 /// connection ([`Resources::resource_of`]).
 pub(crate) struct StoredResource {
     id: i64,
-    name: String,
+    name: ResourceName,
     description: String,
     owner: String,
     contact: String,
     connection: Vec<u8>,
     created_by: String,
-    created_at: String,
+    created_at: Timestamp,
     kind: ResourceKind,
     grants_revision: i64,
 }
@@ -158,67 +159,6 @@ impl FromRow for StoredLevel {
 /// `AccessLevel::of`, the one place its words are read; a word it does not
 /// know fails the read.
 pub(crate) type StoredLevel = crate::words::Stored<AccessLevel>;
-
-/// A text that is no Resource's name.
-#[derive(Debug, PartialEq, Eq, thiserror::Error)]
-#[error("not 1 to 63 lower-case letters, digits and underscores, starting with a letter")]
-pub struct NotAResourceName;
-
-/// A Resource's name: 1 to 63 lower-case letters, digits and underscores,
-/// starting with a letter. The field is private, so a value of this type is
-/// a name that passed [`ResourceName::new`], the one place the rule is
-/// written.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize)]
-#[serde(transparent)]
-pub struct ResourceName(String);
-
-impl ResourceName {
-    pub fn new(text: &str) -> Result<Self, NotAResourceName> {
-        Self::check(text)?;
-        Ok(Self(text.to_owned()))
-    }
-
-    /// Whether `text` is a Resource's name, without making one (no
-    /// allocation): for a test that keeps no proof.
-    pub fn check(text: &str) -> Result<(), NotAResourceName> {
-        let mut bytes = text.bytes();
-        let fits = bytes.next().is_some_and(|b| b.is_ascii_lowercase())
-            && text.len() <= crate::platform_db::IDENTIFIER_BYTES
-            && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
-        if fits { Ok(()) } else { Err(NotAResourceName) }
-    }
-
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    #[must_use]
-    pub fn into_string(self) -> String {
-        self.0
-    }
-}
-
-impl std::fmt::Display for ResourceName {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-sql_name!(ResourceName, ResourceName::new);
-
-impl AsRef<str> for ResourceName {
-    fn as_ref(&self) -> &str {
-        &self.0
-    }
-}
-
-impl<'de> serde::Deserialize<'de> for ResourceName {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let text = String::deserialize(d)?;
-        Self::new(&text).map_err(serde::de::Error::custom)
-    }
-}
 
 mod check;
 mod connection;
@@ -337,7 +277,7 @@ enum WrittenGrant {
     Changed {
         was: Option<AccessLevel>,
         revision: i64,
-        granted_at: String,
+        granted_at: Timestamp,
     },
     Unchanged {
         was: Option<AccessLevel>,
@@ -350,71 +290,7 @@ enum WrittenGrant {
     NoSuchResource,
 }
 
-/// A text that is no Group's name.
-#[derive(Debug, PartialEq, Eq, thiserror::Error)]
-#[error("not 1 to 256 bytes of UTF-8 without a control character")]
-pub struct NotAGroup;
-
-/// A Group's name, as a Grant holds it: 1 to 256 bytes, no control character.
-/// The field is private; [`Group::new`] is the one place the rule is
-/// written.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize)]
-#[serde(transparent)]
-pub struct Group(String);
-
-impl Group {
-    pub fn new(text: &str) -> Result<Self, NotAGroup> {
-        Self::check(text)?;
-        Ok(Self(text.to_owned()))
-    }
-
-    /// Whether `text` is a Group, without making one (no allocation).
-    pub fn check(text: &str) -> Result<(), NotAGroup> {
-        if fits_text(text, 256) {
-            Ok(())
-        } else {
-            Err(NotAGroup)
-        }
-    }
-
-    /// The Group of a text already owned (what a path's decoding made).
-    pub fn from_owned(text: String) -> Result<Self, NotAGroup> {
-        Self::check(&text)?;
-        Ok(Self(text))
-    }
-
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    #[must_use]
-    pub fn into_string(self) -> String {
-        self.0
-    }
-}
-
-impl std::fmt::Display for Group {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-sql_name!(Group, Group::new);
-
-impl AsRef<str> for Group {
-    fn as_ref(&self) -> &str {
-        &self.0
-    }
-}
-
-impl<'de> serde::Deserialize<'de> for Group {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let text = String::deserialize(d)?;
-        Self::from_owned(text).map_err(serde::de::Error::custom)
-    }
-}
-
+pub use crate::resource_name::{Group, NotAGroup, NotAResourceName, ResourceName};
 pub use crate::user::fits_text;
 
 /// Whether a Resource of `kind` takes `level`: a Storage Resource has
@@ -436,7 +312,7 @@ pub struct Resources {
     /// Storage Resource's directory is reached.
     root: Option<Arc<crate::storage::Root>>,
     /// By name. Held only for a lookup or an insert, never across an await.
-    all: RwLock<BTreeMap<String, Arc<Resource>>>,
+    all: RwLock<BTreeMap<ResourceName, Arc<Resource>>>,
     /// The number of forgettings of Grants so far, each one's `epoch`.
     forgotten: AtomicU64,
     /// How many Resources in memory have their Grants forgotten now: one
@@ -463,6 +339,12 @@ pub const READ_BACKS: usize = 4;
 /// API request's) may take together.
 pub const READ_BACK_WAIT: Duration = Duration::from_secs(1);
 
+/// The moment a read back that begins now must end by: [`READ_BACK_WAIT`] from
+/// now. The one place the limit is added to the clock.
+pub fn read_back_deadline() -> tokio::time::Instant {
+    tokio::time::Instant::now() + READ_BACK_WAIT
+}
+
 /// The program's one bound on readings at once ([`READ_BACKS`]), given to
 /// the registry and the Resources.
 pub fn read_backs() -> Arc<Semaphore> {
@@ -474,9 +356,7 @@ pub fn read_backs() -> Arc<Semaphore> {
 macro_rules! RESOURCE_COLUMNS {
     () => {
         concat!(
-            "r.id, r.name, r.description, r.owner, r.contact, r.connection, r.created_by, ",
-            rfc3339!("r.created_at"),
-            " AS created_at, r.kind, r.grants_revision"
+            "r.id, r.name, r.description, r.owner, r.contact, r.connection, r.created_by, r.created_at, r.kind, r.grants_revision"
         )
     };
 }
@@ -525,13 +405,9 @@ impl Resources {
                     .await?;
                 let grants = transaction
                     .query(
-                        concat!(
-                            "SELECT g.resource_id, g.group_name, g.access, g.revision,
-                                    g.granted_by, ",
-                            rfc3339!("g.granted_at"),
-                            " AS granted_at
-                               FROM grants g"
-                        ),
+                        "SELECT g.resource_id, g.group_name, g.access, g.revision,
+                                    g.granted_by, g.granted_at
+                               FROM grants g",
                         &[],
                     )
                     .await?;
@@ -554,7 +430,7 @@ impl Resources {
             unknown: AtomicUsize::new(0),
             reading_back,
         };
-        let mut read: BTreeMap<i64, BTreeMap<String, Granted>> = BTreeMap::new();
+        let mut read: BTreeMap<i64, BTreeMap<Group, Granted>> = BTreeMap::new();
         for row in &grants {
             let GrantOfResource { resource, grant } = GrantOfResource::from_row(row)?;
             read.entry(resource)
@@ -722,9 +598,9 @@ log::record_type! {
     /// (`resource` with `error`, the database's own words).
     GrantsUnknown<'a> = "grants-unknown", Warn {
         #[serde(skip_serializing_if = "Option::is_none")]
-        resources: Option<Vec<String>>,
+        resources: Option<Vec<ResourceName>>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        resource: Option<&'a str>,
+        resource: Option<&'a ResourceName>,
         #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     }
@@ -732,7 +608,7 @@ log::record_type! {
 
 impl<'a> GrantsUnknown<'a> {
     /// Several Resources.
-    pub(crate) fn of_many(resources: Vec<String>) -> Self {
+    pub(crate) fn of_many(resources: Vec<ResourceName>) -> Self {
         Self {
             resources: Some(resources),
             resource: None,
@@ -741,7 +617,7 @@ impl<'a> GrantsUnknown<'a> {
     }
 
     /// One Resource.
-    pub(crate) fn of_one(resource: &'a str) -> Self {
+    pub(crate) fn of_one(resource: &'a ResourceName) -> Self {
         Self {
             resources: None,
             resource: Some(resource),
@@ -750,7 +626,7 @@ impl<'a> GrantsUnknown<'a> {
     }
 
     /// One Resource whose read back failed with `error`.
-    pub(crate) fn failed(resource: &'a str, error: String) -> Self {
+    pub(crate) fn failed(resource: &'a ResourceName, error: String) -> Self {
         Self {
             resources: None,
             resource: Some(resource),
@@ -835,54 +711,6 @@ mod tests {
     }
 
     #[test]
-    fn resource_names_are_lower_case_letters_digits_and_underscores_from_a_letter() {
-        let longest = format!("a{}", "b".repeat(62));
-        for name in ["a", "devops", "x9_", "a_1_b", longest.as_str()] {
-            assert_eq!(
-                ResourceName::new(name).map(ResourceName::into_string),
-                Ok(name.to_owned()),
-                "{name}"
-            );
-        }
-        let too_long = format!("a{}", "b".repeat(63));
-        for name in [
-            "",
-            "Devops",
-            "1a",
-            "_a",
-            "dev-ops",
-            "dev ops",
-            "dévops",
-            too_long.as_str(),
-        ] {
-            assert_eq!(ResourceName::new(name), Err(NotAResourceName), "{name}");
-        }
-    }
-
-    /// The rule of a Group, as `is_group` had it before the Group became a
-    /// type.
-    #[test]
-    fn a_group_is_one_to_256_bytes_without_a_control_character() {
-        let longest = "g".repeat(256);
-        for name in ["a", "devs", "ops team", "dévs", "a-b/c", longest.as_str()] {
-            assert_eq!(
-                Group::new(name).map(Group::into_string),
-                Ok(name.to_owned()),
-                "{name}"
-            );
-        }
-        let too_long = "g".repeat(257);
-        for name in ["", "a\nb", "a\u{7}", "\t", too_long.as_str()] {
-            assert_eq!(Group::new(name), Err(NotAGroup), "{name:?}");
-            assert_eq!(
-                Group::from_owned(name.to_owned()),
-                Err(NotAGroup),
-                "{name:?}"
-            );
-        }
-    }
-
-    #[test]
     fn a_reading_is_taken_only_in_its_forgetting_and_with_every_revision_since() {
         let unknown = Grants::Unknown { seen: 3, epoch: 7 };
         assert!(reading_wins(&unknown, 7, 3));
@@ -923,8 +751,8 @@ mod tests {
         }
         let key = crate::credentials::key::InstallationKey::random().unwrap();
         let vault = Vault::new(&key).unwrap();
-        let stored = sealed::seal(&connection, &vault, 7, "devops").unwrap();
-        let opened = sealed::open(&stored, &vault, 7, "devops").unwrap();
+        let stored = sealed::seal(&connection, &vault, 7, &"devops".into()).unwrap();
+        let opened = sealed::open(&stored, &vault, 7, &"devops".into()).unwrap();
         assert_eq!(opened.port, 6543);
         assert_eq!(opened.read.role, "secret_role");
         assert_eq!(
@@ -935,12 +763,12 @@ mod tests {
             opened.structure.map(|s| s.role).as_deref(),
             Some("secret_structure")
         );
-        assert!(sealed::open(b"not what was stored", &vault, 7, "devops").is_none());
+        assert!(sealed::open(b"not what was stored", &vault, 7, &"devops".into()).is_none());
         // A value sealed for one row does not open in another.
-        assert!(sealed::open(&stored, &vault, 8, "devops").is_none());
-        assert!(sealed::open(&stored, &vault, 7, "ledger").is_none());
+        assert!(sealed::open(&stored, &vault, 8, &"devops".into()).is_none());
+        assert!(sealed::open(&stored, &vault, 7, &"ledger".into()).is_none());
         // What was stored before this ticket, in clear, does not open.
         let older = br#"{"host":"h","port":1,"database":"d","read":{"role":"r","password":"p"}}"#;
-        assert!(sealed::open(older, &vault, 7, "devops").is_none());
+        assert!(sealed::open(older, &vault, 7, &"devops".into()).is_none());
     }
 }
