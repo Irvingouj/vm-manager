@@ -39,19 +39,6 @@ use crate::log;
 /// (blackbox/CONTRACT.md, "One Postgres version").
 pub const POSTGRES_MAJOR: u32 = 18;
 
-/// `created_at` and the like as RFC 3339 in UTC, with microseconds, for
-/// the tables' queries.
-macro_rules! rfc3339 {
-    ($column:literal) => {
-        concat!(
-            "to_char(",
-            $column,
-            " AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')"
-        )
-    };
-}
-pub(crate) use rfc3339;
-
 /// Why a step on Postgres failed, as a value kept from where the failure
 /// was seen (not read back out of a message).
 #[derive(Clone, Debug, PartialEq, Eq)]

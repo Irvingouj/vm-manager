@@ -4,7 +4,7 @@ use tokio_postgres::types::Json;
 use tokio_postgres::{Client, Row};
 
 use crate::own_db::{NotToTheEnd, Problem, continues};
-use crate::platform_db::{DbError, FromRow, column, rfc3339};
+use crate::platform_db::{DbError, FromRow, column};
 use crate::user::User;
 
 use super::Registry;
@@ -250,8 +250,7 @@ impl Registry {
                 }
                 let row = transaction
                     .query_one(
-                        concat!(
-                            "WITH sent AS (
+                        "WITH sent AS (
                                 INSERT INTO versions (application_id, number, bundle, bundle_sha256,
                                                       declared_access, git_commit, created_by,
                                                       migrations, structures)
@@ -270,11 +269,8 @@ impl Registry {
                             SELECT (SELECT a.name FROM applications a WHERE a.id = $1)
                                      AS application,
                                    number, declared_access, git_commit, bundle_sha256, migrations,
-                                   created_by, ",
-                            rfc3339!("created_at"),
-                            " AS created_at, structures,
-                             (SELECT serving_generation FROM serving) AS serving_generation FROM sent"
-                        ),
+                                   created_by, created_at, structures,
+                             (SELECT serving_generation FROM serving) AS serving_generation FROM sent",
                         &[
                             &id,
                             &&*bundle,
@@ -451,17 +447,13 @@ impl Registry {
             .run(async |client: &mut Client| {
                 client
                     .query(
-                        concat!(
-                            "SELECT a.name AS application, v.number, v.declared_access, v.git_commit,
-                                    v.bundle_sha256, v.created_by, ",
-                            rfc3339!("v.created_at"),
-                            " AS created_at, v.migrations, v.structures FROM applications a
+                        "SELECT a.name AS application, v.number, v.declared_access, v.git_commit,
+                                    v.bundle_sha256, v.created_by, v.created_at, v.migrations, v.structures FROM applications a
                               LEFT JOIN LATERAL (
                                   SELECT * FROM versions n WHERE n.application_id = a.id
                                   ORDER BY n.number DESC LIMIT $2) v ON true
                               WHERE a.name = $1
-                              ORDER BY v.number"
-                        ),
+                              ORDER BY v.number",
                         &[&name, &limit],
                     )
                     .await
@@ -495,14 +487,10 @@ impl Registry {
             .run(async |client: &mut Client| {
                 client
                     .query_opt(
-                        concat!(
-                            "SELECT a.name AS application, v.number, v.declared_access, v.git_commit,
-                                    v.bundle_sha256, v.created_by, ",
-                            rfc3339!("v.created_at"),
-                            " AS created_at, v.migrations, v.structures FROM applications a
+                        "SELECT a.name AS application, v.number, v.declared_access, v.git_commit,
+                                    v.bundle_sha256, v.created_by, v.created_at, v.migrations, v.structures FROM applications a
                               JOIN versions v ON v.application_id = a.id
-                              WHERE a.name = $1 AND v.number = $2"
-                        ),
+                              WHERE a.name = $1 AND v.number = $2",
                         &[&name, &number],
                     )
                     .await

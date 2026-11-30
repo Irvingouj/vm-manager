@@ -17,7 +17,7 @@
 //!
 //! **Bounds.** At most [`MAX_AWAITING`] sign-ins awaiting an answer for
 //! each User: the oldest goes when one more is made. Each awaits at most
-//! [`AWAIT_SECONDS`]; every older one is deleted whenever one is made, so
+//! [`AWAIT`]; every older one is deleted whenever one is made, so
 //! the table holds at most five for each User who signed in at the
 //! provider in the last ten minutes. [`MAX_WRONG_CODES`] wrong check codes
 //! end a sign-in. The form's body is read up to
@@ -47,13 +47,16 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio_postgres::Client;
 
+use std::time::Duration;
+
 use super::connection::Connected;
 use super::pages::{self, Person};
 use super::provider::Tokens;
 use super::sessions::log_database;
 use super::under_way::{MAX_MACHINE, ToolUnderWay};
-use super::{Oidc, SIGN_IN_COOKIE_SECONDS};
+use super::{Oidc, SIGN_IN_COOKIE_LIFETIME};
 use crate::answer::{Answer, RefusalReason};
+use crate::calendar::Interval;
 use crate::cookies;
 use crate::credentials::secret::{Secret, digest, looks_random, same};
 use crate::log;
@@ -65,7 +68,7 @@ use crate::user::{User, UserId};
 pub const MAX_AWAITING: i64 = 5;
 
 /// How long a sign-in of the tool awaits an answer, in seconds.
-pub const AWAIT_SECONDS: i64 = 600;
+pub const AWAIT: Duration = Duration::from_secs(600);
 
 /// The wrong check codes that end a sign-in.
 pub const MAX_WRONG_CODES: i32 = 5;
@@ -340,7 +343,7 @@ impl Oidc {
             return pages::unavailable(&self.domain, None);
         };
         let authorization = self.authorization(connected, &configuration, &begun, port);
-        let cookie = self.sign_in_cookie(&browser, SIGN_IN_COOKIE_SECONDS);
+        let cookie = self.sign_in_cookie(&browser, SIGN_IN_COOKIE_LIFETIME);
         pages::redirect(authorization.as_str(), cookie.into_iter().collect())
     }
 
@@ -383,8 +386,8 @@ impl Oidc {
                 transaction
                     .execute(
                         "DELETE FROM tool_sign_ins
-                         WHERE made_at <= now() - $1::bigint * interval '1 second'",
-                        &[&AWAIT_SECONDS],
+                         WHERE made_at <= now() - $1::interval",
+                        &[&Interval(AWAIT)],
                     )
                     .await?;
                 transaction
@@ -495,8 +498,8 @@ impl Oidc {
                         "SELECT id, browser, challenge, port, machine, user_id, name, email
                          FROM tool_sign_ins
                          WHERE digest = $1 AND NOT confirmed
-                           AND made_at > now() - $2::bigint * interval '1 second'",
-                        &[&sign_in.as_slice(), &AWAIT_SECONDS],
+                           AND made_at > now() - $2::interval",
+                        &[&sign_in.as_slice(), &Interval(AWAIT)],
                     )
                     .await
                     .map_err(DbError::from)
@@ -748,9 +751,9 @@ impl Oidc {
                                 refresh_token
                          FROM tool_sign_ins
                          WHERE challenge = $1 AND confirmed
-                           AND made_at > now() - $2::bigint * interval '1 second'
+                           AND made_at > now() - $2::interval
                          ORDER BY id LIMIT $3",
-                        &[&challenge.as_slice(), &AWAIT_SECONDS, &MAX_SAME_CHALLENGE],
+                        &[&challenge.as_slice(), &Interval(AWAIT), &MAX_SAME_CHALLENGE],
                     )
                     .await
                     .map_err(DbError::from)

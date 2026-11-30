@@ -13,7 +13,7 @@ use serde::{Deserialize, Deserializer};
 use super::forms::MAX_ENTRY_BYTES;
 use super::inputs::{Limit, plain_number};
 use crate::app_logs;
-use crate::calendar::rfc3339_micros;
+use crate::calendar::Timestamp;
 use crate::oplog;
 use crate::registry::ApplicationName;
 use crate::resources::{self, Group, ResourceName};
@@ -216,8 +216,12 @@ pub(crate) struct LogQuery {
     /// The host of a `fetch`, as the list writes it.
     pub host: Option<String>,
     pub outcome: Option<String>,
-    pub since: Option<String>,
-    pub until: Option<String>,
+    pub since: Option<Timestamp>,
+    pub until: Option<Timestamp>,
+    /// `since` and `until` as they were asked, echoed by the Dashboard's page
+    /// and its links.
+    pub since_asked: Option<String>,
+    pub until_asked: Option<String>,
     pub before: Option<i64>,
     pub limit: i64,
 }
@@ -325,17 +329,19 @@ impl LogQuery {
         }
         let mut times = [None, None];
         for (at, filter) in [(0, LogFilter::Since), (1, LogFilter::Until)] {
-            if let Some(time) = found.remove(&filter) {
-                let Some(micros) = rfc3339_micros(&time) else {
+            if let Some(text) = found.remove(&filter) {
+                let Some(time) = Timestamp::parse_asked(&text) else {
                     return Err(LogProblem::Value(filter));
                 };
                 if let Some(slot) = times.get_mut(at) {
-                    *slot = Some(micros);
+                    *slot = Some(time);
                 }
                 if at == 0 {
                     asked.since = Some(time);
+                    asked.since_asked = Some(text);
                 } else {
                     asked.until = Some(time);
+                    asked.until_asked = Some(text);
                 }
             }
         }
@@ -360,8 +366,8 @@ impl LogQuery {
             resource: self.resource.as_deref(),
             host: self.host.as_deref(),
             outcome: self.outcome.as_deref(),
-            since: self.since.as_deref(),
-            until: self.until.as_deref(),
+            since: self.since,
+            until: self.until,
             before: self.before,
             limit: self.limit,
         }

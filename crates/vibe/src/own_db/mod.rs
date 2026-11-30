@@ -154,11 +154,11 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a password given to the migration role is valid (`VALID
 /// UNTIL`): past it, should the program have been stopped before closing
 /// the role again, the password no longer logs in.
-const LOGIN_VALID: &str = "60 seconds";
+const LOGIN_VALID: Duration = Duration::from_secs(60);
 
-/// How long ending one of the migration role's sessions is waited for, in
-/// milliseconds (`pg_terminate_backend`'s second argument).
-const TERMINATE_WAIT_MS: i64 = 2000;
+/// How long ending one of the migration role's sessions is waited for
+/// (`pg_terminate_backend`'s second argument is its whole milliseconds).
+const TERMINATE_WAIT: Duration = Duration::from_secs(2);
 
 /// After a cancel, how long the statement has to come back with
 /// Postgres's answer before the connection is dropped (which rolls back).

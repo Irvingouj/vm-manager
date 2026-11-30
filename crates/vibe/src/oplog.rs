@@ -19,9 +19,8 @@
 
 use std::time::Duration;
 
-use crate::platform_db::{
-    DbError, FromRow, PlatformDatabase, Statement, all, column, rfc3339, sql,
-};
+use crate::calendar::Timestamp;
+use crate::platform_db::{DbError, FromRow, PlatformDatabase, Statement, all, column, sql};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio_postgres::Client;
@@ -30,10 +29,7 @@ use tokio_postgres::Client;
 macro_rules! ENTRY_COLUMNS {
     () => {
         concat!(
-            "id, ",
-            rfc3339!("time"),
-            " AS time",
-            ", request, user_id, application, version, resource, operation,
+            "id, time, request, user_id, application, version, resource, operation,
                statement, outcome, reason, error, rows, duration_ms,
                actor, own_database, transaction_id, host"
         )
@@ -88,8 +84,9 @@ pub struct Ending<'a> {
     pub error: Option<&'a str>,
     /// Rows, when it ran to its end.
     pub rows: Option<u64>,
-    /// When the statement was sent.
-    pub duration_ms: Option<u64>,
+    /// How long the statement took, from when it was sent; written as whole
+    /// milliseconds (`duration_ms`).
+    pub duration: Option<Duration>,
     /// A `begin` that began nothing: its entry's `transaction` becomes null.
     pub began_nothing: bool,
 }
@@ -225,11 +222,7 @@ impl OperationLog {
             .map(i64::try_from)
             .transpose()
             .map_err(too_large)?;
-        let duration = ending
-            .duration_ms
-            .map(i64::try_from)
-            .transpose()
-            .map_err(too_large)?;
+        let duration = ending.duration.map(millis_of).transpose()?;
         self.write(async |client: &mut Client| {
             client
                 .execute(
@@ -259,12 +252,9 @@ impl OperationLog {
         &self,
         id: i64,
         reason: &str,
-        duration_ms: Option<u64>,
+        duration: Option<Duration>,
     ) -> Result<(), DbError> {
-        let duration = duration_ms
-            .map(i64::try_from)
-            .transpose()
-            .map_err(too_large)?;
+        let duration = duration.map(millis_of).transpose()?;
         self.write(async |client: &mut Client| {
             client
                 .execute(
@@ -396,11 +386,11 @@ impl OperationLog {
         }
         if let Some(since) = &filter.since {
             params.push(since);
-            conditions.push(sql!("time >= ${at}::text::timestamptz", at = params.len()));
+            conditions.push(sql!("time >= ${at}", at = params.len()));
         }
         if let Some(until) = &filter.until {
             params.push(until);
-            conditions.push(sql!("time < ${at}::text::timestamptz", at = params.len()));
+            conditions.push(sql!("time < ${at}", at = params.len()));
         }
         if let Some(before) = &filter.before {
             params.push(before);
@@ -512,10 +502,10 @@ pub struct Filter<'a> {
     /// The host of a `fetch`, exactly as the list writes it.
     pub host: Option<&'a str>,
     pub outcome: Option<&'a str>,
-    /// RFC 3339, checked: entries at or after it.
-    pub since: Option<&'a str>,
-    /// RFC 3339, checked: entries before it.
-    pub until: Option<&'a str>,
+    /// Entries at or after it.
+    pub since: Option<Timestamp>,
+    /// Entries before it.
+    pub until: Option<Timestamp>,
     /// Entries whose `id` is below it.
     pub before: Option<i64>,
     /// How many at most: 1 to [`MAX_READ`].
@@ -631,7 +621,7 @@ sql_words!(Outcome, "an outcome the Operation log does not know");
 pub struct LoggedEntry {
     pub id: i64,
     /// RFC 3339.
-    pub time: String,
+    pub time: Timestamp,
     /// `null` when no request was in flight.
     pub request: Option<String>,
     /// `null` when no request was in flight.
@@ -666,6 +656,11 @@ fn version_of(version: u64) -> Result<i32, DbError> {
     i32::try_from(version).map_err(too_large)
 }
 
+/// The whole milliseconds of `duration`, as the `duration_ms` column holds them.
+fn millis_of(duration: Duration) -> Result<i64, DbError> {
+    i64::try_from(duration.as_millis()).map_err(too_large)
+}
+
 fn too_large<E>(_: E) -> DbError {
     DbError::unexpected("a number too large for the Operation log")
 }
@@ -674,12 +669,14 @@ fn too_large<E>(_: E) -> DbError {
 #[cfg(test)]
 pub(crate) mod testing {
     use super::{Actor, LoggedEntry, Outcome};
+    use crate::calendar::Timestamp;
 
     /// A refused `query` on the Resource `orders` of Version 3 of `crm`.
     pub(crate) fn refused() -> LoggedEntry {
         LoggedEntry {
             id: 41,
-            time: "2026-11-29T10:11:12.345678Z".to_owned(),
+            time: Timestamp::parse("2026-11-29T10:11:12.345678Z")
+                .unwrap_or(Timestamp::from_unix_seconds(0)),
             request: Some("req-1".to_owned()),
             user: Some("ada".to_owned()),
             application: Some("crm".to_owned()),

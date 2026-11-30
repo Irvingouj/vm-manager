@@ -6,8 +6,9 @@ use parking_lot::{Mutex, RwLock};
 use tokio::sync::Semaphore;
 use tokio_postgres::{Client, Row};
 
+use crate::calendar::Timestamp;
 use crate::log;
-use crate::platform_db::{Count, DbError, FromRow, Id, column, rfc3339};
+use crate::platform_db::{Count, DbError, FromRow, Id, column};
 use crate::storage::Location;
 use crate::storage::directory::HeldPath;
 
@@ -44,7 +45,7 @@ impl FromRow for StoredTexts {
 /// What registering a Resource answers: its `id` and `created_at`.
 struct InsertedRow {
     id: i64,
-    created_at: String,
+    created_at: Timestamp,
 }
 
 impl FromRow for InsertedRow {
@@ -113,16 +114,12 @@ impl Resources {
                             })?;
                         transaction
                             .query_opt(
-                                concat!(
-                                    "INSERT INTO resources (id, name, kind, description, owner,
+                                "INSERT INTO resources (id, name, kind, description, owner,
                                                             contact, connection, created_by)
                                      OVERRIDING SYSTEM VALUE
                                      VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
                                      ON CONFLICT (name) DO NOTHING
-                                     RETURNING id, ",
-                                    rfc3339!("created_at"),
-                                    " AS created_at"
-                                ),
+                                     RETURNING id, created_at",
                                 &[
                                     &id,
                                     &new.name,
@@ -142,15 +139,11 @@ impl Resources {
                         })?;
                         transaction
                             .query_opt(
-                                concat!(
-                                    "INSERT INTO resources (name, kind, description, owner,
+                                "INSERT INTO resources (name, kind, description, owner,
                                                             contact, connection, created_by)
                                      VALUES ($1, $2, $3, $4, $5, $6, $7)
                                      ON CONFLICT (name) DO NOTHING
-                                     RETURNING id, ",
-                                    rfc3339!("created_at"),
-                                    " AS created_at"
-                                ),
+                                     RETURNING id, created_at",
                                 &[
                                     &new.name,
                                     &kind_name,

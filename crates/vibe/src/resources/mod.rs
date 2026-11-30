@@ -84,10 +84,11 @@ use parking_lot::{Mutex, RwLock};
 use tokio::sync::Semaphore;
 use tokio_postgres::{Client, Row};
 
+use crate::calendar::Timestamp;
 use crate::credentials::{NotServed, Vault};
 use crate::executor;
 use crate::log;
-use crate::platform_db::{DbError, FromRow, PlatformDatabase, column, rfc3339};
+use crate::platform_db::{DbError, FromRow, PlatformDatabase, column};
 use crate::storage::{Directory, Files, Location};
 
 use self::connection::sealed;
@@ -121,7 +122,7 @@ pub(crate) struct StoredResource {
     contact: String,
     connection: Vec<u8>,
     created_by: String,
-    created_at: String,
+    created_at: Timestamp,
     kind: ResourceKind,
     grants_revision: i64,
 }
@@ -332,7 +333,7 @@ enum WrittenGrant {
     Changed {
         was: Option<AccessLevel>,
         revision: i64,
-        granted_at: String,
+        granted_at: Timestamp,
     },
     Unchanged {
         was: Option<AccessLevel>,
@@ -453,6 +454,12 @@ pub const READ_BACKS: usize = 4;
 /// API request's) may take together.
 pub const READ_BACK_WAIT: Duration = Duration::from_secs(1);
 
+/// The moment a read back that begins now must end by: [`READ_BACK_WAIT`] from
+/// now. The one place the limit is added to the clock.
+pub fn read_back_deadline() -> tokio::time::Instant {
+    tokio::time::Instant::now() + READ_BACK_WAIT
+}
+
 /// The program's one bound on readings at once ([`READ_BACKS`]), given to
 /// the registry and the Resources.
 pub fn read_backs() -> Arc<Semaphore> {
@@ -464,9 +471,7 @@ pub fn read_backs() -> Arc<Semaphore> {
 macro_rules! RESOURCE_COLUMNS {
     () => {
         concat!(
-            "r.id, r.name, r.description, r.owner, r.contact, r.connection, r.created_by, ",
-            rfc3339!("r.created_at"),
-            " AS created_at, r.kind, r.grants_revision"
+            "r.id, r.name, r.description, r.owner, r.contact, r.connection, r.created_by, r.created_at, r.kind, r.grants_revision"
         )
     };
 }
@@ -515,13 +520,9 @@ impl Resources {
                     .await?;
                 let grants = transaction
                     .query(
-                        concat!(
-                            "SELECT g.resource_id, g.group_name, g.access, g.revision,
-                                    g.granted_by, ",
-                            rfc3339!("g.granted_at"),
-                            " AS granted_at
-                               FROM grants g"
-                        ),
+                        "SELECT g.resource_id, g.group_name, g.access, g.revision,
+                                    g.granted_by, g.granted_at
+                               FROM grants g",
                         &[],
                     )
                     .await?;

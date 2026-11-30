@@ -14,7 +14,7 @@ The package `vibe` (`crates/vibe`) is one crate: the platform program (`vibe ser
 ## The order
 
 <!-- module-order:begin -->
-- `clock`: the one reader of the system clock, seconds and milliseconds since 1970, an error when it cannot be read.
+- `clock`: the one reader of the system clock, microseconds and milliseconds since 1970, an error when it cannot be read.
 - `throttle`: "at most once in this time": when something was last done.
 - `open`: the one type for a JSON value of no fixed shape, always a member of a typed shape (ADR 0029).
 - `words`: the one macro for a closed set of words (`words!`), used by the modules that have one; its `Stored` and `UnknownWord` read a set that lives in another crate (ADR 0036). The names with rules have one home each: `registry::ApplicationName`, `resources::ResourceName` and `resources::Group`.
@@ -26,7 +26,7 @@ The package `vibe` (`crates/vibe`) is one crate: the platform program (`vibe ser
 - `disk`: the modes of the program's files and folders by name, and the one write that lands whole or not at all.
 - `http_drive`: driving a hyper client connection beside the answer read from it.
 - `client`: the parts of an HTTP/1.1 client call: TLS with the trust passed in, hyper's handshake, one request and its answer read whole to a bound.
-- `calendar`: dates: seconds to a civil date and back, RFC 3339 written and read.
+- `calendar`: points in time and lengths of time: `Timestamp` (from the clock, a `timestamptz` column, RFC 3339 text; written as JSON in one form), `Interval` (a `Duration` bound as a Postgres `interval`), seconds to a civil date and back.
 - `body`: reading a bounded request body within a time bound.
 - `percent`: percent-encoding and strict percent-decoding of UTF-8 text.
 - `host_port`: `host[:port]` split in two, the one splitter, which keeps an IPv6 address in brackets whole.
@@ -117,7 +117,7 @@ The first three are three mechanisms on purpose (`task-pool.md`, "Looked at and 
 | A Resource's kind read from its name | `resources::ResourceKind::of` |
 | The reserved names as a refusal says them | `origin::reserved_names_text` |
 | The `as` argument of a gateway call | `gateway::read_actor` |
-| Calendar arithmetic (civil date of seconds, RFC 3339 written and read) | `calendar::{civil, rfc3339, rfc3339_micros}` |
+| A point in time (the clock, a column, RFC 3339 text and its one JSON form); calendar arithmetic | `calendar::{Timestamp, Interval, civil, rfc3339}` |
 | Reading a bounded body within the caller's timeout | `body::read` |
 | The largest form body the Dashboard and tool sign-in read, and the time to send it | `body::MAX_FORM_BYTES`, `page_input::FORM_READ_TIMEOUT` |
 | Text of 1 to N bytes with no control characters | `resources::fits_text` |

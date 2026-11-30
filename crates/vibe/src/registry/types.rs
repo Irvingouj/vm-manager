@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
+use crate::calendar::Timestamp;
 use crate::open::Open;
 use authz::AccessLevel;
 use serde::{Deserialize, Serialize};
@@ -390,8 +391,7 @@ pub struct Entry {
     pub name: Option<String>,
     pub email: Option<String>,
     pub added_by: String,
-    /// RFC 3339, UTC.
-    pub added_at: String,
+    pub added_at: Timestamp,
 }
 
 /// An Application as the registry reports it.
@@ -409,8 +409,7 @@ pub struct ApplicationRecord {
     /// The highest-numbered Version; `None` when there is none.
     pub latest_version: Option<u64>,
     pub created_by: String,
-    /// RFC 3339, UTC.
-    pub created_at: String,
+    pub created_at: Timestamp,
     /// Since when, and by whom, it is disabled; `None` when it is not.
     pub disabled: Option<Disabled>,
 }
@@ -419,7 +418,7 @@ pub struct ApplicationRecord {
 /// Platform administrator.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Disabled {
-    pub since: String,
+    pub since: Timestamp,
     pub by: String,
 }
 
@@ -444,7 +443,7 @@ pub struct ListedApplication {
     /// Whether the User the list is for is a Contributor of it.
     pub contributor: bool,
     /// Since when it is disabled; `None` when it is not.
-    pub disabled_since: Option<String>,
+    pub disabled_since: Option<Timestamp>,
 }
 
 /// Which of the Applications a User contributes to or can open
@@ -582,8 +581,7 @@ pub struct VersionRecord {
     /// structure it was built against; `{}` for a Version sent without.
     pub structures: Open,
     pub created_by: String,
-    /// RFC 3339, UTC.
-    pub created_at: String,
+    pub created_at: Timestamp,
 }
 
 /// What a Version is sent with.

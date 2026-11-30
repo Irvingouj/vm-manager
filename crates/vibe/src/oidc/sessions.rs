@@ -72,10 +72,11 @@ use tokio_postgres::{Client, Row};
 use super::connection::Live;
 use super::provider::Problem;
 use super::token::Claims;
+use crate::calendar::{Interval, Timestamp, whole_seconds};
 use crate::credentials::seal::Sealer;
 use crate::credentials::secret::Secret;
 use crate::log;
-use crate::platform_db::{DbError, FromRow, PlatformDatabase, column, rfc3339};
+use crate::platform_db::{DbError, FromRow, PlatformDatabase, column};
 use crate::tool_credentials::end_by_digest;
 use crate::user::{User, UserId};
 
@@ -83,7 +84,7 @@ use crate::user::{User, UserId};
 pub const MAX_SESSIONS: i64 = 20;
 
 /// How long a one-time code is good for, in seconds.
-pub const CODE_SECONDS: i64 = 60;
+pub const CODE_LIFETIME: Duration = Duration::from_secs(60);
 
 /// The longest a renewal may take with the provider, from its start: the
 /// configuration, the token endpoint and the keys together.
@@ -130,7 +131,7 @@ pub struct TakenCode {
     pub session: i64,
     pub application: String,
     pub state_digest: Vec<u8>,
-    /// Whether it was at most [`CODE_SECONDS`] old.
+    /// Whether it was at most [`CODE_LIFETIME`] old.
     pub fresh: bool,
 }
 
@@ -154,7 +155,7 @@ struct Renewal {
     database: Arc<PlatformDatabase>,
     live: Arc<Live>,
     sealer: Sealer,
-    renewal_seconds: i64,
+    renewal: Duration,
     /// The renewals under way, by what is renewed: where each one's
     /// outcome comes. At most [`MAX_RENEWALS`]; an entry goes when its task
     /// ends, however it ends ([`Entry`]).
@@ -178,7 +179,7 @@ impl Drop for Entry {
 pub struct Sessions {
     database: Arc<PlatformDatabase>,
     renewal: Arc<Renewal>,
-    lifetime_seconds: i64,
+    lifetime: Duration,
     /// The renewals' tasks, owned here (see the module's text).
     tasks: Mutex<JoinSet<()>>,
 }
@@ -242,9 +243,9 @@ struct UserRecord {
     name: Option<String>,
     email: Option<String>,
     groups: Vec<String>,
-    first_sign_in: String,
-    session_started: String,
-    session_renewed: String,
+    first_sign_in: Timestamp,
+    session_started: Timestamp,
+    session_renewed: Timestamp,
 }
 
 impl FromRow for UserRecord {
@@ -271,17 +272,16 @@ impl Sessions {
         renewal: Duration,
         lifetime: Duration,
     ) -> Self {
-        let seconds = |d: Duration| i64::try_from(d.as_secs()).unwrap_or(i64::MAX).max(1);
         Self {
             renewal: Arc::new(Renewal {
                 database: Arc::clone(&database),
                 live,
                 sealer,
-                renewal_seconds: seconds(renewal),
+                renewal: whole_seconds(renewal),
                 under_way: Mutex::new(HashMap::new()),
             }),
             database,
-            lifetime_seconds: seconds(lifetime),
+            lifetime: whole_seconds(lifetime),
             tasks: Mutex::new(JoinSet::new()),
         }
     }
@@ -317,7 +317,7 @@ impl Sessions {
             ),
             None => None,
         };
-        let lifetime = self.lifetime_seconds;
+        let lifetime = Interval(self.lifetime);
         self.database
             .pool()
             .run(async |client: &mut Client| {
@@ -338,7 +338,7 @@ impl Sessions {
                 let row = transaction
                     .query_one(
                         "INSERT INTO sessions (digest, user_id, groups, refresh_token, ends_at)
-                         VALUES ($1, $2, $3, $4, now() + $5::bigint * interval '1 second')
+                         VALUES ($1, $2, $3, $4, now() + $5::interval)
                          RETURNING id",
                         &[
                             &digest.as_slice(),
@@ -366,7 +366,7 @@ impl Sessions {
 
     /// The platform session of a cookie, if it has not ended.
     pub async fn platform(&self, digest: &[u8; 32]) -> Result<Option<Found>, DbError> {
-        let renewal = self.renewal.renewal_seconds;
+        let renewal = Interval(self.renewal.renewal);
         let row = self
             .database
             .pool()
@@ -374,7 +374,7 @@ impl Sessions {
                 client
                     .query_opt(
                         "SELECT id, user_id, groups,
-                                renewed_at + $2::bigint * interval '1 second' <= now() AS due
+                                renewed_at + $2::interval <= now() AS due
                          FROM sessions WHERE digest = $1 AND ends_at > now()",
                         &[&digest.as_slice(), &renewal],
                     )
@@ -392,7 +392,7 @@ impl Sessions {
         digest: &[u8; 32],
         application: &str,
     ) -> Result<Option<Found>, DbError> {
-        let renewal = self.renewal.renewal_seconds;
+        let renewal = Interval(self.renewal.renewal);
         let row = self
             .database
             .pool()
@@ -400,7 +400,7 @@ impl Sessions {
                 client
                     .query_opt(
                         "SELECT s.id, s.user_id, s.groups,
-                                s.renewed_at + $3::bigint * interval '1 second' <= now() AS due
+                                s.renewed_at + $3::interval <= now() AS due
                          FROM application_sessions a JOIN sessions s ON s.id = a.session_id
                          WHERE a.digest = $1 AND a.application = $2 AND s.ends_at > now()",
                         &[&digest.as_slice(), &application, &renewal],
@@ -520,8 +520,8 @@ impl Sessions {
                 client
                     .execute(
                         "DELETE FROM session_codes
-                         WHERE made_at < now() - $1::bigint * interval '1 second'",
-                        &[&CODE_SECONDS],
+                         WHERE made_at < now() - $1::interval",
+                        &[&Interval(CODE_LIFETIME)],
                     )
                     .await?;
                 client
@@ -547,8 +547,8 @@ impl Sessions {
                     .query_opt(
                         "DELETE FROM session_codes WHERE digest = $1
                          RETURNING session_id, application, state_digest,
-                                   made_at > now() - $2::bigint * interval '1 second' AS fresh",
-                        &[&code.as_slice(), &CODE_SECONDS],
+                                   made_at > now() - $2::interval AS fresh",
+                        &[&code.as_slice(), &Interval(CODE_LIFETIME)],
                     )
                     .await
                     .map_err(DbError::from)
@@ -600,16 +600,8 @@ impl Sessions {
             .run(async |client: &mut Client| {
                 client
                     .query_opt(
-                        concat!(
-                            "SELECT u.id, u.name, u.email, s.groups, ",
-                            rfc3339!("u.first_sign_in"),
-                            " AS first_sign_in, ",
-                            rfc3339!("s.started_at"),
-                            " AS session_started, ",
-                            rfc3339!("s.renewed_at"),
-                            " AS session_renewed FROM sessions s JOIN users u ON u.id = s.user_id
-                              WHERE s.id = $1 AND s.ends_at > now()"
-                        ),
+                        "SELECT u.id, u.name, u.email, s.groups, u.first_sign_in AS first_sign_in, s.started_at AS session_started, s.renewed_at AS session_renewed FROM sessions s JOIN users u ON u.id = s.user_id
+                              WHERE s.id = $1 AND s.ends_at > now()",
                         &[&session],
                     )
                     .await
@@ -712,7 +704,7 @@ impl Renewal {
     }
 
     async fn renewal_state(&self, subject: Subject) -> Result<Option<RenewalState>, DbError> {
-        let renewal = self.renewal_seconds;
+        let renewal = Interval(self.renewal);
         let row = self
             .database
             .pool()
@@ -720,7 +712,7 @@ impl Renewal {
                 Subject::Session(session) => client
                     .query_opt(
                         "SELECT user_id, groups,
-                                    renewed_at + $2::bigint * interval '1 second' <= now() AS due,
+                                    renewed_at + $2::interval <= now() AS due,
                                     refresh_token, digest
                              FROM sessions WHERE id = $1 AND ends_at > now()",
                         &[&session, &renewal],
@@ -730,7 +722,7 @@ impl Renewal {
                 Subject::Tool(digest) => client
                     .query_opt(
                         "SELECT user_id, groups,
-                                    renewed_at + $2::bigint * interval '1 second' <= now() AS due,
+                                    renewed_at + $2::interval <= now() AS due,
                                     refresh_token, digest
                              FROM tool_credentials
                              WHERE digest = $1 AND expires_at > now() AND from_sign_in",

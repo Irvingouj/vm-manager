@@ -6,9 +6,10 @@ use tokio::time::Instant;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::{Client, Row};
 
+use crate::calendar::Finite;
 use crate::credentials::NotServed;
 use crate::log;
-use crate::platform_db::{DbError, FromRow, all, column, rfc3339};
+use crate::platform_db::{DbError, FromRow, all, column};
 use crate::storage::{Directory, Location};
 use crate::throttle::Throttle;
 
@@ -68,12 +69,8 @@ impl Resources {
                 let id: i64 = column(&found, "id")?;
                 let grants = transaction
                     .query(
-                        concat!(
-                            "SELECT group_name, access, revision, granted_by, ",
-                            rfc3339!("granted_at"),
-                            " AS granted_at
-                               FROM grants WHERE resource_id = $1"
-                        ),
+                        "SELECT group_name, access, revision, granted_by, granted_at
+                               FROM grants WHERE resource_id = $1",
                         &[&id],
                     )
                     .await?;
@@ -367,12 +364,8 @@ impl Resources {
                 };
                 let rows = transaction
                     .query(
-                        concat!(
-                            "SELECT group_name, access, revision, granted_by, ",
-                            rfc3339!("granted_at"),
-                            " AS granted_at
-                               FROM grants WHERE resource_id = $1"
-                        ),
+                        "SELECT group_name, access, revision, granted_by, granted_at
+                               FROM grants WHERE resource_id = $1",
                         &[&id],
                     )
                     .await?;
@@ -468,14 +461,14 @@ impl FromRow for StoredGrant {
 
     fn from_row(row: &Row) -> Result<Self, DbError> {
         let granted_by: Option<String> = column(row, "granted_by")?;
-        let granted_at: Option<String> = column(row, "granted_at")?;
+        let granted_at = column::<Finite>(row, "granted_at")?.0;
         Ok(Self {
             group: column(row, "group_name")?,
             granted: Granted {
                 level: StoredLevel::from_row(row)?.0,
                 revision: column(row, "revision")?,
                 granted_by: granted_by.map(Arc::from),
-                granted_at: granted_at.map(Arc::from),
+                granted_at,
             },
         })
     }

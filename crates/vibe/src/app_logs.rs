@@ -61,8 +61,9 @@ use tokio_postgres::types::Json;
 
 use crate::open::Open;
 
+use crate::calendar::Timestamp;
 use crate::log;
-use crate::platform_db::{DbError, FromRow, PlatformDatabase, all, column, rfc3339};
+use crate::platform_db::{DbError, FromRow, PlatformDatabase, all, column};
 use crate::runner::InFlight;
 
 /// Entries waiting for the writer. When full, an entry is dropped and
@@ -246,8 +247,8 @@ fn cut(text: &mut String, bytes: usize) -> bool {
 pub struct Entry {
     application: Arc<str>,
     version: u64,
-    /// Microseconds since the Unix epoch; 0 when the clock cannot be read.
-    time_us: i64,
+    /// When the request ended; the epoch when the clock cannot be read.
+    made_at: Timestamp,
     request: Arc<str>,
     user: String,
     method: Method,
@@ -361,7 +362,7 @@ impl Logs {
         self.keep(Entry {
             application: Arc::clone(&in_flight.application),
             version: in_flight.version,
-            time_us: crate::clock::unix_micros().unwrap_or(0),
+            made_at: Timestamp::now().unwrap_or(Timestamp::from_unix_seconds(0)),
             request: Arc::clone(&in_flight.request),
             // Copied: the entry outlives the request. The User's id is at
             // most 256 bytes; the path is as long as the request's head
@@ -436,18 +437,14 @@ pub async fn read(
                 Some((after, _)) => {
                     client
                         .query(
-                            concat!(
-                                "SELECT e.id, ",
-                                rfc3339!("e.made_at"),
-                                " AS made_at, e.request, e.version, e.user_id, e.method, e.path,
+                            "SELECT e.id, e.made_at, e.request, e.version, e.user_id, e.method, e.path,
                                        e.status, e.printed, e.uncaught, e.truncated,
                                        e.dropped_before
                                      FROM log_entries e
                                      JOIN applications a ON a.id = e.application_id
                                      WHERE a.name = $1 AND e.id > $2
                                        AND ($3::text IS NULL OR e.request = $3)
-                                     ORDER BY e.id LIMIT $4"
-                            ),
+                                     ORDER BY e.id LIMIT $4",
                             &[&application, after, &request, &limit],
                         )
                         .await
@@ -455,10 +452,7 @@ pub async fn read(
                 None => {
                     client
                         .query(
-                            concat!(
-                                "SELECT * FROM (SELECT e.id, ",
-                                rfc3339!("e.made_at"),
-                                " AS made_at, e.request, e.version, e.user_id, e.method, e.path,
+                            "SELECT * FROM (SELECT e.id, e.made_at, e.request, e.version, e.user_id, e.method, e.path,
                                        e.status, e.printed, e.uncaught, e.truncated,
                                        e.dropped_before
                                      FROM log_entries e
@@ -466,8 +460,7 @@ pub async fn read(
                                      WHERE a.name = $1
                                        AND ($2::text IS NULL OR e.request = $2)
                                      ORDER BY e.id DESC LIMIT $3) newest
-                                     ORDER BY id"
-                            ),
+                                     ORDER BY id",
                             &[&application, &request, &limit],
                         )
                         .await
@@ -537,7 +530,7 @@ pub struct Page {
 pub struct EntryView {
     #[serde(serialize_with = "as_text")]
     id: i64,
-    time: String,
+    time: Timestamp,
     request: String,
     version: u64,
     user: String,
@@ -581,7 +574,7 @@ fn as_text<S: serde::Serializer>(id: &i64, serializer: S) -> Result<S::Ok, S::Er
 struct Row<'a> {
     application: &'a str,
     version: u64,
-    time_us: i64,
+    made_at: Timestamp,
     request: &'a str,
     user_id: &'a str,
     method: &'a str,
@@ -612,11 +605,10 @@ fn storable(text: &str) -> Cow<'_, str> {
 
 impl<'a> Row<'a> {
     fn of(entry: &'a Entry) -> Self {
-        let time_us = entry.time_us;
         Self {
             application: &entry.application,
             version: entry.version,
-            time_us,
+            made_at: entry.made_at,
             request: &entry.request,
             user_id: &entry.user,
             method: entry.method.as_str(),
@@ -726,15 +718,15 @@ async fn write(database: &PlatformDatabase, batch: &[Entry], due: &[&str]) -> Re
                                               method, path, status, printed, uncaught,
                                               truncated, dropped_before)
                      SELECT a.id, r.version,
-                            to_timestamp(r.time_us::double precision / 1000000),
+                            r.made_at,
                             r.request, r.user_id, r.method, r.path, r.status, r.printed,
                             r.uncaught, r.truncated, r.dropped_before
                      FROM ROWS FROM (jsonb_to_recordset($1::jsonb) AS (
-                              application text, version integer, time_us bigint,
+                              application text, version integer, made_at timestamptz,
                               request text, user_id text, method text, path text,
                               status integer, printed jsonb, uncaught jsonb,
                               truncated boolean, dropped_before bigint))
-                          WITH ORDINALITY AS r(application, version, time_us, request,
+                          WITH ORDINALITY AS r(application, version, made_at, request,
                               user_id, method, path, status, printed, uncaught, truncated,
                               dropped_before, ord)
                      JOIN applications a ON a.name = r.application

@@ -19,6 +19,7 @@ use super::wire::{
 };
 use super::{ADMIN_READ_TIME, Api, ApiHost, MAX_GRANTS_LISTED, took_too_long};
 use crate::answer::Answer;
+use crate::calendar::Timestamp;
 use crate::log;
 use crate::oplog::LoggedEntry;
 use crate::platform_db::DbError;
@@ -42,7 +43,7 @@ pub(crate) struct AdminResourcePage {
     pub owner: String,
     pub contact: String,
     pub created_by: String,
-    pub created_at: String,
+    pub created_at: Timestamp,
     pub usable: bool,
     pub problem: Option<&'static str>,
     pub logins: Option<resources::Logins>,
@@ -64,7 +65,7 @@ impl AdminResourcePage {
             owner: self.owner.clone(),
             contact: self.contact.clone(),
             created_by: self.created_by.clone(),
-            created_at: self.created_at.clone(),
+            created_at: self.created_at,
             usable: self.usable,
             problem: self.problem.map(str::to_owned),
             logins: self.logins,
@@ -78,7 +79,7 @@ impl AdminResourcePage {
                     group: entry.group.clone(),
                     access: entry.level,
                     granted_by: entry.granted_by.as_deref().map(str::to_owned),
-                    granted_at: entry.granted_at.as_deref().map(str::to_owned),
+                    granted_at: entry.granted_at,
                 })
                 .collect(),
             grants_more: self.grants_more + (self.grants.len() - shown),
@@ -282,7 +283,7 @@ impl Api {
             .into_iter()
             .filter(|r| after.is_none_or(|after| r.name.as_str() > after))
             .collect();
-        let deadline = tokio::time::Instant::now() + resources::READ_BACK_WAIT;
+        let deadline = resources::read_back_deadline();
         let mut remaining = all.into_iter().peekable();
         let mut views: Vec<AdminResourceView> = Vec::new();
         // The envelope's own bytes, and one comma between Resources.
@@ -344,10 +345,7 @@ impl Api {
         };
         match self
             .resources
-            .read_back(
-                &resource,
-                tokio::time::Instant::now() + resources::READ_BACK_WAIT,
-            )
+            .read_back(&resource, resources::read_back_deadline())
             .await
         {
             resources::ReadBack::Known => {}
@@ -382,7 +380,7 @@ impl Api {
             owner: resource.owner().to_string(),
             contact: resource.contact().to_string(),
             created_by: resource.created_by.clone(),
-            created_at: resource.created_at.clone(),
+            created_at: resource.created_at,
             usable,
             problem,
             logins: resource.logins(),
@@ -432,7 +430,7 @@ impl Api {
                 group: entry.group.clone(),
                 access: entry.level,
                 granted_by: entry.granted_by.as_deref().map(str::to_owned),
-                granted_at: entry.granted_at.as_deref().map(str::to_owned),
+                granted_at: entry.granted_at,
             })
             .collect();
         AdminResourceView {
@@ -442,7 +440,7 @@ impl Api {
             owner: resource.owner().to_string(),
             contact: resource.contact().to_string(),
             created_by: resource.created_by.clone(),
-            created_at: resource.created_at.clone(),
+            created_at: resource.created_at,
             usable,
             problem: problem.map(str::to_owned),
             logins: resource.logins(),
@@ -462,7 +460,7 @@ impl Api {
     ) -> Result<Answer, ApiError> {
         let group = query?.group();
         let group = &group;
-        let deadline = tokio::time::Instant::now() + resources::READ_BACK_WAIT;
+        let deadline = resources::read_back_deadline();
         let mut grants = Vec::new();
         for resource in self.resources.list() {
             match self.resources.read_back(&resource, deadline).await {
@@ -481,7 +479,7 @@ impl Api {
                     kind: resource.kind,
                     access: entry.level,
                     granted_by: entry.granted_by.map(|who| who.to_string()),
-                    granted_at: entry.granted_at.map(|when| when.to_string()),
+                    granted_at: entry.granted_at,
                 });
             }
         }
@@ -655,7 +653,7 @@ impl Api {
             description: application.description.as_deref().map(Cow::Borrowed),
             address: Cow::Owned(format!("{}.{}", application.name, self.domain)),
             created_by: Cow::Borrowed(&application.created_by),
-            created_at: Cow::Borrowed(&application.created_at),
+            created_at: application.created_at,
             serving_version: application.serving_version,
             latest_version: application.latest_version,
             // At most MAX_DECLARED_LISTED entries, copied from the page read:

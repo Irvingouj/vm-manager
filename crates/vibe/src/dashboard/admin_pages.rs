@@ -20,7 +20,9 @@ use hyper::StatusCode;
 use maud::{Markup, html};
 use url::form_urlencoded;
 
-use super::pages::{self, Person, Records, Viewer, disabled_mark, not_deployed, thousands, when};
+use super::pages::{
+    self, Person, Records, Viewer, disabled_mark, not_deployed, thousands, when, when_second,
+};
 use crate::api::{AdminResourceView, LogQuery};
 use crate::credentials::NotServed;
 use crate::oidc::connection::Stored;
@@ -253,8 +255,8 @@ pub(crate) fn confirm_disable(viewer: &Viewer<'_>, application: &AdminApplicatio
         Some(disabled) => html! {
             div.confirm data-vm-confirm=(name) {
                 (theme::state_title(Mark::Info, Icon::Lock, format!("{name} is disabled already")))
-                p data-vm-disabled=(disabled.since) data-vm-disabled-by=(disabled.by) {
-                    "Disabled on " time datetime=(disabled.since) { (when(&disabled.since)) }
+                p data-vm-disabled=(disabled.since.text()) data-vm-disabled-by=(disabled.by) {
+                    "Disabled on " time datetime=(disabled.since.text()) { (when(disabled.since)) }
                     " by " code.id { (disabled.by) } ". It is enabled again on its page."
                 }
                 div.actions {
@@ -440,7 +442,7 @@ fn admin_card(
     html! {
         article.app.card data-vm-application=(name) data-vm-serving=(serving)
             data-vm-requests=(application.requests) data-vm-users=(application.users)
-            data-vm-disabled=[application.disabled.as_ref().map(|d| d.since.as_str())]
+            data-vm-disabled=[application.disabled.as_ref().map(|d| d.since.text())]
         {
             div.text {
                 div.app-head {
@@ -493,14 +495,14 @@ fn admin_card(
                     @if let Some(disabled) = &application.disabled {
                         dt { "Disabled" }
                         dd data-vm-disabled-by=(disabled.by) {
-                            "on " time datetime=(disabled.since) { (when(&disabled.since)) }
+                            "on " time datetime=(disabled.since.text()) { (when(disabled.since)) }
                             " by " code.id { (disabled.by) }
                         }
                     }
                     dt { "Made" }
                     dd {
                         "by " code.id { (application.created_by) } " on "
-                        time datetime=(application.created_at) { (when(&application.created_at)) }
+                        time datetime=(application.created_at.text()) { (when(application.created_at)) }
                     }
                 }
                 h3.over { "Declared access" }
@@ -630,8 +632,8 @@ fn asked_filters(asked: &LogQuery) -> Vec<(&'static str, &str)> {
         ("resource", asked.resource.as_deref()),
         ("host", asked.host.as_deref()),
         ("outcome", asked.outcome.as_deref()),
-        ("since", asked.since.as_deref()),
-        ("until", asked.until.as_deref()),
+        ("since", asked.since_asked.as_deref()),
+        ("until", asked.until_asked.as_deref()),
     ]
     .into_iter()
     .filter_map(|(name, value)| value.map(|v| (name, v)))
@@ -890,12 +892,9 @@ fn entry_html(
 ) -> Markup {
     let id = entry.id;
     let outcome = entry.outcome;
-    let time = entry.time.as_str();
+    let time = entry.time.text();
     // To the second: `YYYY-MM-DD HH:MM:SS`.
-    let shown_time = match (time.get(..10), time.get(11..19)) {
-        (Some(day), Some(second)) => format!("{day} {second}"),
-        _ => time.to_owned(),
-    };
+    let shown_time = when_second(entry.time);
     let dash = "\u{2014}";
     html! {
         li.entry data-vm-entry=(id) data-vm-outcome=(outcome.word()) data-vm-time=(time) {
@@ -1048,7 +1047,7 @@ pub(crate) fn installation(
                     }
                     dt { "Connected" }
                     dd {
-                        "on " time datetime=(connection.connected_at) { (when(&connection.connected_at)) } " by "
+                        "on " time datetime=(connection.connected_at.text()) { (when(connection.connected_at)) } " by "
                         @if connection.connected_by == "setup-credential" {
                             "the setup credential"
                         } @else {
@@ -1092,7 +1091,7 @@ pub(crate) fn outbound(viewer: &Viewer<'_>, entries: &[crate::outbound::Kept]) -
                                 code.name { (kept.host()) }
                                 span.more {
                                     "added by " code.id { (kept.added_by()) } " on "
-                                    time datetime=(kept.added_at()) { (when(kept.added_at())) }
+                                    time datetime=(kept.added_at().text()) { (when(kept.added_at())) }
                                 }
                             }
                         }
@@ -1222,7 +1221,7 @@ fn resource_card(view: &AdminResourceView) -> Markup {
                         dt { "Registered" }
                         dd {
                             "by " code.id { (view.created_by) } " on "
-                            time datetime=(view.created_at) { (when(&view.created_at)) }
+                            time datetime=(view.created_at.text()) { (when(view.created_at)) }
                         }
                     }
                     a data-vm-operation-log href={"/admin/operation-log?resource=" (theme::query_value(name))} {
@@ -1318,14 +1317,14 @@ pub(crate) fn resource_page(
 /// when (or "not recorded"), and the link that confirms its revoke.
 fn grant_row(resource_name: &str, grant: &crate::resources::GrantEntry) -> Markup {
     let access = grant.level.word();
-    let recorded = match (grant.granted_by.as_deref(), grant.granted_at.as_deref()) {
+    let recorded = match (grant.granted_by.as_deref(), grant.granted_at) {
         (Some(by), Some(at)) => Some((by, at)),
         _ => None,
     };
     html! {
         li.grant-row data-vm-grant=(grant.group) data-vm-access=(access)
             data-vm-granted-by=[recorded.map(|(by, _)| by)]
-            data-vm-granted-at=[recorded.map(|(_, at)| at)]
+            data-vm-granted-at=[recorded.map(|(_, at)| at.text())]
         {
             span.grant-name {
                 (theme::icon(Icon::Group, "The Group"))
@@ -1334,7 +1333,7 @@ fn grant_row(resource_name: &str, grant: &crate::resources::GrantEntry) -> Marku
             span.lv-pill { (access) }
             span.grant-who {
                 @if let Some((by, at)) = recorded {
-                    "set by " code.id { (by) } " on " time datetime=(at) { (when(at)) }
+                    "set by " code.id { (by) } " on " time datetime=(at.text()) { (when(at)) }
                 } @else {
                     "not recorded"
                 }
@@ -1451,7 +1450,7 @@ fn resource_details(read: &crate::api::AdminResourcePage) -> Markup {
                 dt { "Registered" }
                 dd {
                     "by " code.id { (read.created_by) } " on "
-                    time datetime=(read.created_at) { (when(&read.created_at)) }
+                    time datetime=(read.created_at.text()) { (when(read.created_at)) }
                 }
                 @if let Some(held) = &held {
                     dt { "Logins" }
@@ -1677,6 +1676,7 @@ mod tests {
 
     use super::*;
     use crate::api::AdminResourcesView;
+    use crate::calendar::Timestamp;
     use crate::user::User;
     use serde_json::json;
 
@@ -1685,7 +1685,7 @@ mod tests {
             name: "shop".to_owned(),
             description: None,
             created_by: "u".to_owned(),
-            created_at: "2026-01-01T00:00:00Z".to_owned(),
+            created_at: Timestamp::test("2026-01-01T00:00:00Z"),
             serving_version: Some(1),
             latest_version: Some(1),
             declared_access: Some(declared),
@@ -1790,7 +1790,7 @@ mod tests {
             owner: String::new(),
             contact: String::new(),
             created_by: String::new(),
-            created_at: String::new(),
+            created_at: Timestamp::test("2026-01-01T00:00:00Z"),
             usable: true,
             problem: None,
             logins: None,

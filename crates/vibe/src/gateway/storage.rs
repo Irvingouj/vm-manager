@@ -43,7 +43,7 @@
 //! type, size or the cursor.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use authz::AccessLevel;
 use bytes::Bytes;
@@ -59,7 +59,7 @@ use super::{
     APPLICATION_DISABLED, Activity, Busy, Decision, Dispatched, Failed, On, OperationLogFailed,
     OperationsBusy, PlatformGateway, Refusal, Said, Target, malformed,
 };
-use crate::calendar::rfc3339;
+use crate::calendar::Seconds;
 use crate::log;
 use crate::oplog::{Ending, Entry, Operation, OperationLog, Outcome};
 use crate::resources::ResourceKind;
@@ -364,7 +364,7 @@ pub(super) fn info_of(metadata: &Metadata) -> wire::Info<'_> {
         key: metadata.key.as_str(),
         size: metadata.size,
         content_type: &metadata.content_type,
-        last_modified: rfc3339(metadata.modified),
+        last_modified: Seconds(metadata.modified),
     }
 }
 
@@ -453,7 +453,7 @@ impl StorageWork {
         // Handed to the directory: `duration_ms` runs from here, the
         // waits for a place and for a file thread included.
         let started = tokio::time::Instant::now();
-        let elapsed = || Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+        let elapsed = || Some(started.elapsed());
         // An operation that opens a body holds the place it took at its
         // decision, or waits for one among those open at once, up to
         // [`WAIT`], then fails `unavailable` and touches nothing — and is
@@ -621,7 +621,7 @@ impl StorageWork {
         backend: &dyn Backend,
         checked: Checked,
         id: i64,
-        elapsed: impl Fn() -> Option<u64>,
+        elapsed: impl Fn() -> Option<Duration>,
         guard: Option<Arc<Guard>>,
     ) -> Said {
         let deadline = tokio::time::Instant::from_std(self.until.deadline());
@@ -641,11 +641,11 @@ impl StorageWork {
             () = stopped => None,
             done = tokio::time::timeout_at(deadline, call) => Some(done.unwrap_or(Err(Failure::Time))),
         };
-        let duration_ms = elapsed();
+        let duration = elapsed();
         let Some(done) = ran else {
             // Disabled meanwhile: given up.
             self.until.give_up();
-            self.finish(id, &failed_ending(APPLICATION_DISABLED, duration_ms))
+            self.finish(id, &failed_ending(APPLICATION_DISABLED, duration))
                 .await;
             return Said::refusal(&Refusal::application_disabled());
         };
@@ -663,7 +663,7 @@ impl StorageWork {
                     outcome: Outcome::Allowed,
                     error: None,
                     rows: Some(1),
-                    duration_ms,
+                    duration,
                     began_nothing: false,
                 };
                 self.finish(id, &ended).await;
@@ -686,7 +686,7 @@ impl StorageWork {
                     outcome: Outcome::Allowed,
                     error: None,
                     rows,
-                    duration_ms,
+                    duration,
                     began_nothing: false,
                 };
                 self.finish(id, &ending).await;
@@ -694,7 +694,7 @@ impl StorageWork {
             }
             Err(failure) => {
                 let failed = failed(failure);
-                self.finish(id, &failed_ending(failed.entry_word(), duration_ms))
+                self.finish(id, &failed_ending(failed.entry_word(), duration))
                     .await;
                 Said::failure(&failed)
             }
@@ -744,7 +744,7 @@ impl StorageWork {
         resource: Arc<crate::resources::Resource>,
         put: PutWork,
         id: i64,
-        elapsed: impl Fn() -> Option<u64>,
+        elapsed: impl Fn() -> Option<Duration>,
         guard: Option<Arc<Guard>>,
     ) -> Said {
         let given_up = self.in_flight.bodies.given_up();
@@ -804,7 +804,7 @@ impl StorageWork {
                 _ => None,
             },
         };
-        let duration_ms = elapsed();
+        let duration = elapsed();
         let Some(answer) = answer else {
             // The request ended (its own time, or a disable): the put is
             // given up, exactly as a statement still running then is
@@ -814,7 +814,7 @@ impl StorageWork {
             // registry and what is left is what the Resource's next load
             // clears).
             let error = ended_why(&self.in_flight);
-            self.finish(id, &failed_ending(error, duration_ms)).await;
+            self.finish(id, &failed_ending(error, duration)).await;
             drop(guard);
             return Failed::unavailable().into();
         };
@@ -827,7 +827,7 @@ impl StorageWork {
                     outcome: Outcome::Allowed,
                     error: None,
                     rows: Some(1),
-                    duration_ms,
+                    duration,
                     began_nothing: false,
                 };
                 self.finish(id, &ending).await;
@@ -841,12 +841,12 @@ impl StorageWork {
             // it, whichever arm of the select came first.
             Ok(Err(Failure::Stopped)) => {
                 let error = ended_why(&self.in_flight);
-                self.finish(id, &failed_ending(error, duration_ms)).await;
+                self.finish(id, &failed_ending(error, duration)).await;
                 Failed::unavailable().into()
             }
             Ok(Err(failure)) => {
                 let failed = failed(failure);
-                self.finish(id, &failed_ending(failed.entry_word(), duration_ms))
+                self.finish(id, &failed_ending(failed.entry_word(), duration))
                     .await;
                 Said::failure(&failed)
             }
@@ -860,7 +860,7 @@ impl StorageWork {
                 } else {
                     FailureKind::Unavailable.word()
                 };
-                self.finish(id, &failed_ending(error, duration_ms)).await;
+                self.finish(id, &failed_ending(error, duration)).await;
                 Failed::unavailable().into()
             }
         }
@@ -998,12 +998,12 @@ fn body_pump(
     })
 }
 
-fn failed_ending(error: &str, duration_ms: Option<u64>) -> Ending<'_> {
+fn failed_ending(error: &str, duration: Option<Duration>) -> Ending<'_> {
     Ending {
         outcome: Outcome::Failed,
         error: Some(error),
         rows: None,
-        duration_ms,
+        duration,
         began_nothing: false,
     }
 }

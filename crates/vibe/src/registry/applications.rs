@@ -3,7 +3,8 @@ use std::collections::HashMap;
 use tokio_postgres::types::Json;
 use tokio_postgres::{Client, Row};
 
-use crate::platform_db::{DbError, FromRow, all, column, rfc3339};
+use crate::calendar::Finite;
+use crate::platform_db::{DbError, FromRow, all, column};
 use crate::user::User;
 
 use super::Registry;
@@ -25,7 +26,7 @@ impl FromRow for ListedApplication {
                 .map(number_of)
                 .transpose()?,
             contributor: column(row, "contributor")?,
-            disabled_since: column(row, "disabled_since")?,
+            disabled_since: column::<Finite>(row, "disabled_since")?.0,
         })
     }
 }
@@ -215,9 +216,7 @@ impl Registry {
                     .query(
                         concat!(
                             "SELECT name, description, serving_version, contributor, disabled_since FROM (
-                               SELECT a.name, a.description, a.serving_version, ",
-                            rfc3339!("a.disabled_at"),
-                            " AS disabled_since, ",
+                               SELECT a.name, a.description, a.serving_version, a.disabled_at AS disabled_since, ",
                             is_contributor!("a.id", "$1", "$2"),
                             " AS contributor FROM applications a
                               WHERE a.id IN (SELECT e.application_id FROM application_entries e

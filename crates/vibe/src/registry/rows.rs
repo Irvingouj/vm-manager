@@ -4,10 +4,11 @@ use serde::Deserialize;
 use tokio_postgres::types::Json;
 use tokio_postgres::{GenericClient, Row};
 
+use crate::calendar::{Finite, Timestamp};
 use crate::open::{ObjectOnly, Open};
 
 use crate::own_db::Recorded;
-use crate::platform_db::{DbError, FromRow, all, column, rfc3339};
+use crate::platform_db::{DbError, FromRow, all, column};
 
 use super::types::{
     ApplicationRecord, Declared, Disabled, Entry, EntryKind, Kept, List, Lists, Named, Serving,
@@ -30,12 +31,8 @@ pub(super) async fn record_of<C: GenericClient>(
     macro_rules! application_where {
         ($condition:literal) => {
             concat!(
-                "SELECT a.id, a.name, a.description, a.serving_version, a.created_by, ",
-                rfc3339!("a.created_at"),
-                " AS created_at, (SELECT max(v.number) FROM versions v WHERE v.application_id = a.id)
-                   AS latest_version, a.lists_generation, ",
-                rfc3339!("a.disabled_at"),
-                " AS disabled_at, a.disabled_by
+                "SELECT a.id, a.name, a.description, a.serving_version, a.created_by, a.created_at, (SELECT max(v.number) FROM versions v WHERE v.application_id = a.id)
+                   AS latest_version, a.lists_generation, a.disabled_at, a.disabled_by
                   FROM applications a WHERE ",
                 $condition
             )
@@ -58,14 +55,10 @@ pub(super) async fn record_of<C: GenericClient>(
     let mut record = ApplicationRecord::from_row(&row)?;
     let rows = client
         .query(
-            concat!(
-                "SELECT e.list, e.kind, e.name AS entry_name, u.name AS person_name,
-                        u.email AS person_email, e.added_by, ",
-                rfc3339!("e.added_at"),
-                " AS added_at FROM application_entries e
+            "SELECT e.list, e.kind, e.name AS entry_name, u.name AS person_name,
+                        u.email AS person_email, e.added_by, e.added_at FROM application_entries e
                   LEFT JOIN users u ON e.kind = 'user' AND u.id = e.name
-                  WHERE e.application_id = $1 ORDER BY e.id"
-            ),
+                  WHERE e.application_id = $1 ORDER BY e.id",
             &[&id],
         )
         .await?;
@@ -100,7 +93,10 @@ impl FromRow for ApplicationRecord {
                 .transpose()?,
             created_by: column(row, "created_by")?,
             created_at: column(row, "created_at")?,
-            disabled: disabled_of(column(row, "disabled_at")?, column(row, "disabled_by")?),
+            disabled: disabled_of(
+                column::<Finite>(row, "disabled_at")?.0,
+                column(row, "disabled_by")?,
+            ),
         })
     }
 }
@@ -124,7 +120,7 @@ impl FromRow for ListedEntry {
 }
 
 /// A disable in force from its two columns, both set or both null.
-pub(super) fn disabled_of(since: Option<String>, by: Option<String>) -> Option<Disabled> {
+pub(super) fn disabled_of(since: Option<Timestamp>, by: Option<String>) -> Option<Disabled> {
     Some(Disabled {
         since: since?,
         by: by?,
@@ -194,8 +190,7 @@ pub(super) async fn removed_from<C: GenericClient>(
     let (kinds, names) = arrays(entries);
     let rows = client
         .query(
-            concat!(
-                "WITH asked AS (SELECT * FROM unnest($3::text[], $4::text[]) AS t (kind, name)),
+            "WITH asked AS (SELECT * FROM unnest($3::text[], $4::text[]) AS t (kind, name)),
                  gone AS (
                     DELETE FROM application_entries e USING asked
                     WHERE e.application_id = $1 AND e.list = $2
@@ -203,11 +198,8 @@ pub(super) async fn removed_from<C: GenericClient>(
                     RETURNING e.id, e.kind, e.name, e.added_by, e.added_at
                  )
                  SELECT g.kind, g.name AS entry_name, u.name AS person_name,
-                        u.email AS person_email, g.added_by, ",
-                rfc3339!("g.added_at"),
-                " AS added_at FROM gone g LEFT JOIN users u ON g.kind = 'user' AND u.id = g.name
-                  ORDER BY g.id"
-            ),
+                        u.email AS person_email, g.added_by, g.added_at FROM gone g LEFT JOIN users u ON g.kind = 'user' AND u.id = g.name
+                  ORDER BY g.id",
             &[&id, &list, &kinds, &names],
         )
         .await?;
@@ -231,8 +223,7 @@ pub(super) async fn added_to<C: GenericClient>(
     let (kinds, names) = arrays(entries);
     let rows = client
         .query(
-            concat!(
-                "WITH added AS (
+            "WITH added AS (
                     INSERT INTO application_entries (application_id, list, kind, name, added_by)
                     SELECT $1, $2, t.kind, t.name, $5
                     FROM unnest($3::text[], $4::text[]) WITH ORDINALITY AS t (kind, name, n)
@@ -241,11 +232,8 @@ pub(super) async fn added_to<C: GenericClient>(
                     RETURNING id, kind, name, added_by, added_at
                  )
                  SELECT a.kind, a.name AS entry_name, u.name AS person_name,
-                        u.email AS person_email, a.added_by, ",
-                rfc3339!("a.added_at"),
-                " AS added_at FROM added a LEFT JOIN users u ON a.kind = 'user' AND u.id = a.name
-                  ORDER BY a.id"
-            ),
+                        u.email AS person_email, a.added_by, a.added_at FROM added a LEFT JOIN users u ON a.kind = 'user' AND u.id = a.name
+                  ORDER BY a.id",
             &[&id, &list, &kinds, &names, &by],
         )
         .await?;

@@ -57,7 +57,7 @@ use crate::origin::AUTH_NAME;
 use crate::page_input::{FormError, FormProblem as Unread, PageForm};
 use crate::registry::ApplicationName;
 use crate::registry::{Asked, Change, Changed, List, Listing, Named};
-use crate::resources::{READ_BACK_WAIT, Resource};
+use crate::resources::{Resource, read_back_deadline};
 use crate::user::User;
 use pages::{Notice, Refusal, Viewer};
 use routes::Standing;
@@ -188,7 +188,7 @@ impl Ingress {
                     contributors: Vec::new(),
                     declared: shown.map(|s| &s.declared),
                     seen: &seen,
-                    disabled: listed.disabled_since.as_deref(),
+                    disabled: listed.disabled_since,
                     admin: None,
                 }
             })
@@ -282,7 +282,7 @@ impl Ingress {
                 .collect(),
             declared,
             seen: &seen,
-            disabled: record.disabled.as_ref().map(|d| d.since.as_str()),
+            disabled: record.disabled.as_ref().map(|d| d.since),
             admin: usage.map(|(requests, users)| pages::AdminSees {
                 requests,
                 users,
@@ -394,11 +394,11 @@ impl Ingress {
 
     /// The User's standing with each of `names`, from the Grants in memory:
     /// those memory does not know now are read back first, as the API's
-    /// paths read them, all within one limit ([`READ_BACK_WAIT`]); each is
+    /// paths read them, all within one limit ([`crate::resources::READ_BACK_WAIT`]); each is
     /// read at most once.
     async fn seen<'n>(&self, user: &User, names: BTreeSet<&'n str>) -> BTreeMap<&'n str, Seen> {
         let groups = user.group_names();
-        let deadline = tokio::time::Instant::now() + READ_BACK_WAIT;
+        let deadline = read_back_deadline();
         let mut seen = BTreeMap::new();
         for name in names {
             let Some(resource) = self.resources.get(name) else {

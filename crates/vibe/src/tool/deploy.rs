@@ -110,8 +110,8 @@ pub struct DeployArgs {
     pub allow_data_loss: bool,
     /// The longest the deploy may take on this machine, in seconds (1 to
     /// 3600; 300 without it). Sending the Version has its own end.
-    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=3600))]
-    pub timeout: Option<u64>,
+    #[arg(long, value_parser = clap::builder::TypedValueParser::map(clap::value_parser!(u64).range(1..=3600), std::time::Duration::from_secs))]
+    pub timeout: Option<std::time::Duration>,
     #[command(flatten)]
     pub output: Output,
 }
@@ -184,7 +184,7 @@ pub(super) async fn deploy(args: &DeployArgs) -> Result<Done, Ending> {
     // ends: a signal ends the work on the machine, and the sending.
     let mut signals = Signals::listen(&WHO)?;
     let own = Scratch::make(&WHO).map_err(|e| own_folder_failed(&e, &WHO))?;
-    let limit = args.timeout.map_or(DEFAULT_TIMEOUT, Duration::from_secs);
+    let limit = args.timeout.unwrap_or(DEFAULT_TIMEOUT);
     let stage = Cell::new(Stage::Check(check::Stage::SignIn));
     let prepared = match signals
         .within(limit, prepared(&project, &own.path, args, &stage))
@@ -1584,7 +1584,7 @@ mod view_tests {
             json!({"name": "shop", "description": null, "address": "shop.example.test",
                 "contributors": [], "shared_with": [], "contributor": true,
                 "serving_version": 2, "latest_version": 3, "created_by": "u0",
-                "created_at": "t", "disabled": null}),
+                "created_at": "2026-01-01T00:00:00.000000Z", "disabled": null}),
         )
         .unwrap_or_else(|_| unreachable!());
         assert_eq!(
@@ -1600,7 +1600,7 @@ mod view_tests {
             json!({"application": "shop", "number": 3, "declared_access": {"resources": {}},
                 "git_commit": "abc", "bundle_sha256": "ff",
                 "migrations": [{"name": "0001_a", "sha256": "cd"}], "structures": {},
-                "created_by": "u0", "created_at": "t"}),
+                "created_by": "u0", "created_at": "2026-01-01T00:00:00.000000Z"}),
         )
         .unwrap_or_else(|_| unreachable!());
         let migrations: Vec<Recorded> = version.migrations.to().unwrap_or_default();
@@ -1612,7 +1612,7 @@ mod view_tests {
             at(),
             json!({"application": "shop", "number": 3, "declared_access": {},
                 "git_commit": "abc", "bundle_sha256": "ff", "migrations": [1],
-                "structures": {}, "created_by": "u0", "created_at": "t"}),
+                "structures": {}, "created_by": "u0", "created_at": "2026-01-01T00:00:00.000000Z"}),
         )
         .unwrap_or_else(|_| unreachable!());
         assert!(odd.migrations.to::<Vec<Recorded>>().is_err());

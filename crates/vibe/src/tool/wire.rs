@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use super::Done;
 use crate::answer::{ErrorBody, ErrorWords};
 use crate::api::wire::{DisabledView, EntryView};
+use crate::calendar::Timestamp;
 use crate::open::{Open, OpenError};
 use crate::resources::ResourceKind;
 use crate::structure::Unsupported;
@@ -213,7 +214,7 @@ pub(super) struct VersionsOutput<'a> {
 pub(super) struct VersionOutput<'a> {
     pub number: u64,
     pub git_commit: &'a str,
-    pub deployed_at: &'a str,
+    pub deployed_at: Timestamp,
     pub deployed_by: &'a str,
     pub serving: bool,
 }
@@ -326,6 +327,7 @@ pub(super) struct TestUsersGrant {
 
 #[cfg(test)]
 mod tests {
+    use crate::calendar::Timestamp;
     use serde_json::json;
 
     use super::Done;
@@ -547,7 +549,7 @@ mod tests {
 
     fn entry_view() -> EntryView<'static> {
         serde_json::from_value(json!({"user": "u1", "name": null,
-            "added_by": "u0", "added_at": "t"}))
+            "added_by": "u0", "added_at": "2026-01-01T00:00:00.000000Z"}))
         .expect("read")
     }
 
@@ -561,14 +563,14 @@ mod tests {
             versions: vec![VersionOutput {
                 number: 2,
                 git_commit: "abc",
-                deployed_at: "t",
+                deployed_at: Timestamp::test("2026-01-01T00:00:00Z"),
                 deployed_by: "u0",
                 serving: true,
             }],
         };
         assert_eq!(
             printed(&output),
-            r#"{"address":"shop.example.test","application":"shop","latest_version":null,"serving_version":2,"versions":[{"deployed_at":"t","deployed_by":"u0","git_commit":"abc","number":2,"serving":true}]}"#
+            r#"{"address":"shop.example.test","application":"shop","latest_version":null,"serving_version":2,"versions":[{"deployed_at":"2026-01-01T00:00:00.000000Z","deployed_by":"u0","git_commit":"abc","number":2,"serving":true}]}"#
         );
     }
 
@@ -589,7 +591,7 @@ mod tests {
             r#"{"address":"shop.example.test","application":"shop","disabled":null,"migrations_not_undone":["0002_b"],"serving_version":1,"was":2}"#
         );
         let disabled = DisabledView {
-            since: "t0".into(),
+            since: Timestamp::test("2026-01-01T00:00:00Z"),
             by: "admin".into(),
         };
         let with = GoBackOutput {
@@ -599,7 +601,7 @@ mod tests {
         };
         assert_eq!(
             printed(&with),
-            r#"{"address":"shop.example.test","application":"shop","disabled":{"by":"admin","since":"t0"},"migrations_not_undone":["0002_b"],"serving_version":1,"warnings":[{"message":"m","reason":"application-disabled"}],"was":2}"#
+            r#"{"address":"shop.example.test","application":"shop","disabled":{"by":"admin","since":"2026-01-01T00:00:00.000000Z"},"migrations_not_undone":["0002_b"],"serving_version":1,"warnings":[{"message":"m","reason":"application-disabled"}],"was":2}"#
         );
     }
 
@@ -618,7 +620,7 @@ mod tests {
         };
         assert_eq!(
             printed(&output),
-            r#"{"added":[{"added_at":"t","added_by":"u0","name":null,"user":"u1"}],"address":"shop.example.test","application":"shop","removed":[],"visible_to":{"contributors":[{"added_at":"t","added_by":"u0","name":null,"user":"u1"}],"shared_with":null}}"#
+            r#"{"added":[{"added_at":"2026-01-01T00:00:00.000000Z","added_by":"u0","name":null,"user":"u1"}],"address":"shop.example.test","application":"shop","removed":[],"visible_to":{"contributors":[{"added_at":"2026-01-01T00:00:00.000000Z","added_by":"u0","name":null,"user":"u1"}],"shared_with":null}}"#
         );
     }
 

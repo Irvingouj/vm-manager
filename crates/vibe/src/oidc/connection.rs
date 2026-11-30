@@ -33,9 +33,10 @@ use super::Oidc;
 use super::provider::Provider;
 use super::settings::{self, DEFAULT_GROUPS_CLAIM, Settings};
 use crate::answer::{Answer, RefusalReason};
+use crate::calendar::Timestamp;
 use crate::credentials::secret::ClientSecret;
 use crate::log;
-use crate::platform_db::{DbError, FromRow, PlatformDatabase, column, rfc3339};
+use crate::platform_db::{DbError, FromRow, PlatformDatabase, column};
 use crate::trust::ConfigError;
 
 /// The longest client id taken, in bytes.
@@ -68,8 +69,7 @@ pub struct Stored {
     pub groups_claim: String,
     pub scopes: Vec<String>,
     pub administrators_group: String,
-    /// RFC 3339, UTC.
-    pub connected_at: String,
+    pub connected_at: Timestamp,
     pub connected_by: String,
     pub generation: i64,
 }
@@ -93,9 +93,7 @@ impl Stored {
 macro_rules! COLUMNS {
     () => {
         concat!(
-            "issuer, client_id, client_secret, groups_claim, scopes, administrators_group, ",
-            rfc3339!("connected_at"),
-            " AS connected_at, connected_by, generation"
+            "issuer, client_id, client_secret, groups_claim, scopes, administrators_group, connected_at, connected_by, generation"
         )
     };
 }

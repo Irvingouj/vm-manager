@@ -3,6 +3,7 @@ use std::sync::atomic::Ordering;
 
 use tokio_postgres::{Client, Config, Row};
 
+use crate::calendar::{Interval, Timestamp};
 use crate::credentials::{
     NotServed, Password as WhichPassword, open_own_password, seal_own_password,
 };
@@ -13,7 +14,7 @@ use super::known::{FACTS, Facts, Known, Names, REPLACEMENT_EVERY, Secret, verifi
 use super::problem::{Problem, steps};
 use super::{
     CLOSE_TIMEOUT, CONNECT_TIMEOUT, FORM, LOGIN_VALID, MAX_IDENTIFIER, MIGRATION_TIMEOUT,
-    MIGRATIONS_LOCK, OwnDatabases, PLATFORM_SCHEMA, SETUP_TIMEOUT, TAKE_OVER_VM, TERMINATE_WAIT_MS,
+    MIGRATIONS_LOCK, OwnDatabases, PLATFORM_SCHEMA, SETUP_TIMEOUT, TAKE_OVER_VM, TERMINATE_WAIT,
     vm_grants,
 };
 
@@ -732,14 +733,13 @@ impl OwnDatabases {
             .pool()
             .run(async |client: &mut Client| {
                 let transaction = client.transaction().await?;
-                let until: String = transaction
+                let until: Timestamp = transaction
                     .query_one(
-                        "SELECT (pg_catalog.clock_timestamp() + $1::text::pg_catalog.interval)::pg_catalog.text AS until",
-                        &[&LOGIN_VALID],
+                        "SELECT pg_catalog.clock_timestamp() + $1::pg_catalog.interval AS until",
+                        &[&Interval(LOGIN_VALID)],
                     )
                     .await
-                    .and_then(|row| row.try_get("until"))
-                    ?;
+                    .and_then(|row| row.try_get("until"))?;
                 transaction
                     .batch_execute(
                         sql!(
@@ -749,12 +749,13 @@ impl OwnDatabases {
                             owner = Ident::quote(&names.owner),
                             database = Ident::quote(&names.database),
                             verifier = Literal::quote(&verifier),
-                            until = Literal::quote(&until),
+                            // `VALID UNTIL` takes the ISO 8601 text of the instant (checked
+                            // against Postgres 18: the same instant in any session time zone).
+                            until = Literal::quote(&until.text()),
                         )
                         .sql(),
                     )
-                    .await
-                    ?;
+                    .await?;
                 transaction.commit().await.map_err(DbError::from)
             })
             .await
@@ -790,7 +791,10 @@ impl OwnDatabases {
             .query(
                 "SELECT pg_catalog.pg_terminate_backend(s.pid, $2)
                    FROM pg_catalog.pg_stat_activity s WHERE s.usename = $1",
-                &[&names.owner, &TERMINATE_WAIT_MS],
+                &[
+                    &names.owner,
+                    &i64::try_from(TERMINATE_WAIT.as_millis()).unwrap_or(i64::MAX),
+                ],
             )
             .await
             .map_err(|e| Problem::postgres(steps::MIGRATION_ROLE_SESSIONS, &e))?;

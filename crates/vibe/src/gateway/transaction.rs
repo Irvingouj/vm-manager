@@ -445,7 +445,7 @@ impl Opened {
                 .err()
                 .map(|_| FailureKind::Unavailable.word()),
             rows: None,
-            duration_ms: began_in.as_ref().ok().map(|d| millis(*d)),
+            duration: began_in.as_ref().ok().copied(),
             began_nothing: began_in.is_err(),
         };
         if let Err(failure) = self.log.finish(entry, &ending).await {
@@ -486,7 +486,7 @@ impl Opened {
                 Finish::Rollback
             })
             .await;
-        let duration_ms = Some(millis(started.elapsed()));
+        let duration = Some(started.elapsed());
         // What it committed is shipped to the Change history once it is
         // answered: asked for now, not waited for (blackbox/CONTRACT.md,
         // "Shipping: When").
@@ -503,7 +503,7 @@ impl Opened {
             outcome,
             error,
             rows: None,
-            duration_ms,
+            duration,
             began_nothing: false,
         };
         if let Err(failure) = self.log.finish(entry, &ending).await {
@@ -534,8 +534,4 @@ impl Opened {
             error: error.to_string(),
         });
     }
-}
-
-fn millis(duration: Duration) -> u64 {
-    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }

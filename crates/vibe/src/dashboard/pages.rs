@@ -37,6 +37,7 @@ use hyper::{Response, StatusCode};
 use maud::{Markup, html};
 
 use super::Seen;
+use crate::calendar::{Civil, Timestamp};
 use crate::registry::{Declaration, Declared, MAX_SHARED_WITH, Named};
 use crate::theme::{self, Icon, Layout, Mark, NoticeAttrs, Place, Role, own_headers, retry_after};
 use crate::user::User;
@@ -205,7 +206,7 @@ pub(crate) struct Block<'a> {
     /// Since when a Platform administrator has disabled it (RFC 3339);
     /// `None` when it is not disabled. Who did is shown to a Platform
     /// administrator only ([`Block::admin`]).
-    pub disabled: Option<&'a str>,
+    pub disabled: Option<Timestamp>,
     /// What its own page shows a Platform administrator besides; `None`
     /// for anyone else, and on the list.
     pub admin: Option<AdminSees<'a>>,
@@ -400,7 +401,7 @@ fn application_element(block: &Block<'_>, shown: Shown, content: &Markup) -> Mar
             data-vm-relation=(block.relation.word())
             data-vm-serving=(serving)
             data-vm-attention=(attention(block).word())
-            data-vm-disabled=[since]
+            data-vm-disabled=[since.map(Timestamp::text)]
             data-vm-disabled[block.disabled.is_some() && !whole]
             data-vm-disabled-by=[by]
         {
@@ -409,13 +410,21 @@ fn application_element(block: &Block<'_>, shown: Shown, content: &Markup) -> Mar
     }
 }
 
-/// An RFC 3339 time as a person reads it: `2026-11-21 16:25 UTC`; the
-/// time as it is when it is not of that form.
-pub(super) fn when(rfc3339: &str) -> String {
-    match (rfc3339.get(..10), rfc3339.get(11..16)) {
-        (Some(day), Some(minute)) if rfc3339.ends_with('Z') => format!("{day} {minute} UTC"),
-        _ => rfc3339.to_owned(),
-    }
+/// A time as a person reads it: `2026-11-21 16:25 UTC`.
+pub(super) fn when(time: Timestamp) -> String {
+    let Civil { hour, minute, .. } = time.civil();
+    format!("{} {hour:02}:{minute:02} UTC", time.day())
+}
+
+/// A time to the second: `2026-11-21 16:25:07`.
+pub(super) fn when_second(time: Timestamp) -> String {
+    let Civil {
+        hour,
+        minute,
+        second,
+        ..
+    } = time.civil();
+    format!("{} {hour:02}:{minute:02}:{second:02}", time.day())
 }
 
 /// The mark of an Application a Platform administrator has disabled: a
@@ -598,7 +607,7 @@ fn whole(block: &Block<'_>, people: &Markup, notice: Option<Notice>) -> Markup {
             p.desc data-vm-description { (description) }
         }
         @if let Some(since) = block.disabled {
-            @let at = html! { time datetime=(since) { (when(since)) } };
+            @let at = html! { time datetime=(since.text()) { (when(since)) } };
             @match (disabled_by, notice) {
                 // A Platform administrator who has just disabled it: the
                 // notice of the change says when and by whom, once.
@@ -1169,7 +1178,7 @@ mod tests {
             contributors: Vec::new(),
             declared: None,
             seen,
-            disabled: disabled.then_some("2026-01-01T00:00:00Z"),
+            disabled: disabled.then_some(Timestamp::test("2026-01-01T00:00:00Z")),
             admin: Some(AdminSees {
                 requests: 1,
                 users: 1,

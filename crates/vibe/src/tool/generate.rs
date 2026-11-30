@@ -91,8 +91,8 @@ pub struct GenerateArgs {
     pub empty: bool,
     /// The longest the command may take, in seconds (1 to 3600; 300 without
     /// it).
-    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=3600))]
-    pub timeout: Option<u64>,
+    #[arg(long, value_parser = clap::builder::TypedValueParser::map(clap::value_parser!(u64).range(1..=3600), Duration::from_secs))]
+    pub timeout: Option<Duration>,
     #[command(flatten)]
     pub output: Output,
 }
@@ -181,7 +181,7 @@ pub(super) async fn generate(args: &GenerateArgs) -> Result<Done, Ending> {
     // ends: a signal ends the deciding below, and nothing after.
     let mut signals = Signals::listen(&WHO)?;
     let own = Scratch::make(&WHO).map_err(|e| own_folder_failed(&e, &WHO))?;
-    let limit = args.timeout.map_or(DEFAULT_TIMEOUT, Duration::from_secs);
+    let limit = args.timeout.unwrap_or(DEFAULT_TIMEOUT);
     let stage = Cell::new(Stage::Node);
     let decided = match signals
         .within(limit, decided(&project, &own.path, args, &stage))

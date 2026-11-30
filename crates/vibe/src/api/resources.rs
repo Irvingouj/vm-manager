@@ -213,7 +213,7 @@ impl<'a> ResourceView<'a> {
             owner: Cow::Owned(resource.owner().to_string()),
             contact: Cow::Owned(resource.contact().to_string()),
             created_by: Cow::Borrowed(&resource.created_by),
-            created_at: Cow::Borrowed(&resource.created_at),
+            created_at: resource.created_at,
         }
     }
 }
@@ -532,10 +532,7 @@ impl Api {
         let resource = self.found(name).await?;
         match self
             .resources
-            .read_back(
-                &resource,
-                tokio::time::Instant::now() + resources::READ_BACK_WAIT,
-            )
+            .read_back(&resource, resources::read_back_deadline())
             .await
         {
             resources::ReadBack::Known => {}
@@ -587,10 +584,7 @@ impl Api {
         if !resource.grants_known() {
             match self
                 .resources
-                .read_back_locked(
-                    resource,
-                    tokio::time::Instant::now() + resources::READ_BACK_WAIT,
-                )
+                .read_back_locked(resource, resources::read_back_deadline())
                 .await
             {
                 resources::ReadBack::Known => {}
@@ -695,10 +689,7 @@ impl Api {
         if !resource.grants_known() {
             match self
                 .resources
-                .read_back_locked(
-                    resource,
-                    tokio::time::Instant::now() + resources::READ_BACK_WAIT,
-                )
+                .read_back_locked(resource, resources::read_back_deadline())
                 .await
             {
                 resources::ReadBack::Known => {}
@@ -756,10 +747,7 @@ impl Api {
         // the turn this write still holds.
         match self
             .resources
-            .read_back_locked(
-                resource,
-                tokio::time::Instant::now() + resources::READ_BACK_WAIT,
-            )
+            .read_back_locked(resource, resources::read_back_deadline())
             .await
         {
             resources::ReadBack::Known => {}
@@ -799,10 +787,7 @@ impl Api {
         if !resource.grants_known() {
             match self
                 .resources
-                .read_back(
-                    resource,
-                    tokio::time::Instant::now() + resources::READ_BACK_WAIT,
-                )
+                .read_back(resource, resources::read_back_deadline())
                 .await
             {
                 resources::ReadBack::Known => {}
@@ -925,10 +910,7 @@ impl Api {
             // the reading found (a row gone is the write that finds no row).
             let reading = self
                 .resources
-                .read_back_locked(
-                    resource,
-                    tokio::time::Instant::now() + resources::READ_BACK_WAIT,
-                )
+                .read_back_locked(resource, resources::read_back_deadline())
                 .await;
             if reading == resources::ReadBack::Removed {
                 return Err(ApiError::NoResource);
@@ -986,10 +968,7 @@ impl Api {
         }
         match self
             .resources
-            .read_back_locked(
-                resource,
-                tokio::time::Instant::now() + resources::READ_BACK_WAIT,
-            )
+            .read_back_locked(resource, resources::read_back_deadline())
             .await
         {
             resources::ReadBack::Known => {}
@@ -1056,10 +1035,7 @@ impl Api {
         if !resource.grants_known() {
             match self
                 .resources
-                .read_back_locked(
-                    &resource,
-                    tokio::time::Instant::now() + resources::READ_BACK_WAIT,
-                )
+                .read_back_locked(&resource, resources::read_back_deadline())
                 .await
             {
                 resources::ReadBack::Known => {}
@@ -1247,10 +1223,7 @@ impl Api {
                 self.resources.write_failed(&resource);
                 let state = self
                     .resources
-                    .read_back_locked(
-                        &resource,
-                        tokio::time::Instant::now() + resources::READ_BACK_WAIT,
-                    )
+                    .read_back_locked(&resource, resources::read_back_deadline())
                     .await;
                 if state == resources::ReadBack::Removed {
                     // The row is gone: the new directory is not the
@@ -1267,10 +1240,7 @@ impl Api {
         let resource = self.found(name).await?;
         match self
             .resources
-            .read_back(
-                &resource,
-                tokio::time::Instant::now() + resources::READ_BACK_WAIT,
-            )
+            .read_back(&resource, resources::read_back_deadline())
             .await
         {
             resources::ReadBack::Known => {}
@@ -1287,7 +1257,7 @@ impl Api {
                     group: Cow::Borrowed(&entry.group),
                     access: entry.level,
                     granted_by: entry.granted_by.as_deref().map(Cow::Borrowed),
-                    granted_at: entry.granted_at.as_deref().map(Cow::Borrowed),
+                    granted_at: entry.granted_at,
                 })
                 .collect(),
             grants_more,
@@ -1395,10 +1365,7 @@ impl Api {
         };
         match self
             .resources
-            .read_back(
-                &resource,
-                tokio::time::Instant::now() + resources::READ_BACK_WAIT,
-            )
+            .read_back(&resource, resources::read_back_deadline())
             .await
         {
             resources::ReadBack::Known => {}
@@ -1454,12 +1421,12 @@ impl Api {
                     contact: Cow::Owned(resource.contact().to_string()),
                 },
             );
-            let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let took = started.elapsed();
             let ending = Ending {
                 outcome: Outcome::Allowed,
                 error: None,
                 rows: None,
-                duration_ms: Some(duration_ms),
+                duration: Some(took),
                 began_nothing: false,
             };
             if let Err(error) = self.log.finish(id, &ending).await {
@@ -1482,7 +1449,7 @@ impl Api {
                 outcome: Outcome::Failed,
                 error: Some(structure::BUSY),
                 rows: None,
-                duration_ms: None,
+                duration: None,
                 began_nothing: false,
             };
             if let Err(error) = self.log.finish(id, &ending).await {
@@ -1502,7 +1469,7 @@ impl Api {
             // Resource was answered above.
             None => Err(structure::Failed::Unavailable),
         };
-        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let took = started.elapsed();
         let answer = pulled.and_then(|pulled| {
             let answer = Answer::json(
                 StatusCode::OK,
@@ -1529,14 +1496,14 @@ impl Api {
                 outcome: Outcome::Allowed,
                 error: None,
                 rows: None,
-                duration_ms: Some(duration_ms),
+                duration: Some(took),
                 began_nothing: false,
             },
             Err(failed) => Ending {
                 outcome: Outcome::Failed,
                 error: Some(failed.word()),
                 rows: None,
-                duration_ms: (*failed != structure::Failed::Unavailable).then_some(duration_ms),
+                duration: (*failed != structure::Failed::Unavailable).then_some(took),
                 began_nothing: false,
             },
         };
@@ -1564,7 +1531,7 @@ impl Api {
         &self,
     ) -> Result<Vec<Arc<resources::Resource>>, GrantsUnknown> {
         let all = self.resources.list();
-        let deadline = tokio::time::Instant::now() + resources::READ_BACK_WAIT;
+        let deadline = resources::read_back_deadline();
         let mut known = Vec::with_capacity(all.len());
         for resource in all {
             match self.resources.read_back(&resource, deadline).await {
