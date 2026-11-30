@@ -1,10 +1,10 @@
 //! The routes of the sign-in address (`auth.<domain>`) and of an
 //! Application's `/_vm/session`, built the one way (ADR 0030): each is
 //! registered once in [`routes`] or [`session_routes`] through
-//! [`PageRoute`], which takes the methods it has (`GET` also answers
+//! [`PageRoute`] (crate::page_routes), which takes the methods it has (`GET` also answers
 //! `HEAD`, as it always did) and refuses every other with the sign-in
 //! address's `405` page. What this address refuses before any route decides
-//! is in [`gate`], in the contract's order: a request from another origin
+//! is in [`SignInAddress`]'s `admit`, in the contract's order: a request from another origin
 //! (`403`, plain text), then, when OIDC is not connected, the `404` page; the
 //! stand-in's headers are read, and a malformed one refused, by the service
 //! that routes (crate::hosts) before a request comes here.
@@ -13,35 +13,31 @@
 //! that is no page of a route's own is a [`PageError`], written in its one
 //! `IntoResponse`, and the words and statuses are the pages' as they were.
 
+use std::future::Future;
+use std::marker::PhantomData;
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::{Request, State};
-use axum::handler::Handler;
+use axum::extract::State;
 use axum::http::request::Parts;
-use axum::http::{Method, StatusCode};
-use axum::middleware::{Next, from_fn, from_fn_with_state};
+use axum::http::{Extensions, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{MethodFilter, MethodRouter};
 use bytes::Bytes;
 use http_body_util::Full;
-use tower::Layer;
 
-use super::connection::Connected;
+use super::tool::ToolParams;
 use super::{CallbackParams, Oidc, SessionParams, SignInParams, pages};
 use crate::origin::{Reached, from_another_origin};
 use crate::page_input::{At, FormError, PageForm, PageQuery};
+use crate::page_routes::{self, Refusal, Surface};
 
 type Answer = hyper::Response<Full<Bytes>>;
 
-/// What the routes of the sign-in address ask of the program: the OIDC
-/// in use, and the few facts the gate decides on. Implemented by [`Oidc`],
-/// and by a scripted one in the tests.
+/// What the routes of the sign-in address ask of the program: the few facts
+/// the gate decides on, and the steps, each handed what its route read.
+/// Implemented by [`Oidc`] (a step answers `None` when no connection is in
+/// use), and by a scripted one in the tests.
 pub(crate) trait SignInHost: Send + Sync + 'static {
-    /// The OIDC sign-in the handlers call. A test that reaches it fails:
-    /// what needs the database is pinned by the black-box files.
-    fn oidc(&self) -> &Oidc;
-
     /// Whether a connection is in use.
     fn is_connected(&self) -> bool;
 
@@ -53,13 +49,51 @@ pub(crate) trait SignInHost: Send + Sync + 'static {
 
     /// The installation's domain, which every page names.
     fn domain(&self) -> &str;
+
+    /// Step 2: `GET /sign-in`.
+    fn sign_in(
+        &self,
+        parts: &Parts,
+        port: Option<u16>,
+        params: SignInParams,
+    ) -> impl Future<Output = Option<Answer>> + Send;
+
+    /// Step 3: `GET /callback`.
+    fn callback(
+        &self,
+        parts: &Parts,
+        port: Option<u16>,
+        params: CallbackParams,
+    ) -> impl Future<Output = Option<Answer>> + Send;
+
+    /// `GET /tool`, with its query as the route read it.
+    fn tool_begin(
+        &self,
+        parts: &Parts,
+        port: Option<u16>,
+        query: Result<ToolParams, FormError>,
+    ) -> impl Future<Output = Option<Answer>> + Send;
+
+    /// `POST /tool`.
+    fn tool_answer(&self, parts: &Parts, form: PageForm) -> impl Future<Output = Answer> + Send;
+
+    /// `GET /me`.
+    fn me(&self, parts: &Parts) -> impl Future<Output = Answer> + Send;
+
+    /// `POST /sign-out`.
+    fn sign_out(&self, parts: &Parts) -> impl Future<Output = Answer> + Send;
+
+    /// Step 4: `GET /_vm/session` of the Application `application`.
+    fn session(
+        &self,
+        parts: &Parts,
+        application: &str,
+        port: Option<u16>,
+        params: SessionParams,
+    ) -> impl Future<Output = Answer> + Send;
 }
 
 impl SignInHost for Oidc {
-    fn oidc(&self) -> &Oidc {
-        self
-    }
-
     fn is_connected(&self) -> bool {
         self.connected().is_some()
     }
@@ -74,6 +108,58 @@ impl SignInHost for Oidc {
 
     fn domain(&self) -> &str {
         &self.domain
+    }
+
+    async fn sign_in(
+        &self,
+        parts: &Parts,
+        port: Option<u16>,
+        params: SignInParams,
+    ) -> Option<Answer> {
+        let connected = self.connected()?;
+        Some(Oidc::sign_in(self, &connected, parts, port, params).await)
+    }
+
+    async fn callback(
+        &self,
+        parts: &Parts,
+        port: Option<u16>,
+        params: CallbackParams,
+    ) -> Option<Answer> {
+        let connected = self.connected()?;
+        Some(self.callback_step(&connected, parts, port, params).await)
+    }
+
+    async fn tool_begin(
+        &self,
+        parts: &Parts,
+        port: Option<u16>,
+        query: Result<ToolParams, FormError>,
+    ) -> Option<Answer> {
+        let connected = self.connected()?;
+        Some(Oidc::tool_begin(self, &connected, parts, port, query).await)
+    }
+
+    fn tool_answer(&self, parts: &Parts, form: PageForm) -> impl Future<Output = Answer> + Send {
+        Oidc::tool_answer(self, parts, form)
+    }
+
+    fn me(&self, parts: &Parts) -> impl Future<Output = Answer> + Send {
+        Oidc::me(self, parts)
+    }
+
+    fn sign_out(&self, parts: &Parts) -> impl Future<Output = Answer> + Send {
+        Oidc::sign_out(self, parts)
+    }
+
+    fn session(
+        &self,
+        parts: &Parts,
+        application: &str,
+        port: Option<u16>,
+        params: SessionParams,
+    ) -> impl Future<Output = Answer> + Send {
+        self.session_step(parts, application, port, params)
     }
 }
 
@@ -142,17 +228,37 @@ impl IntoResponse for PageError {
     }
 }
 
-/// What the sign-in address refuses before its routes decide anything: a
-/// request from another origin, then, with no connection in use, `404`.
-async fn gate<H: SignInHost>(State(host): State<Arc<H>>, request: Request, next: Next) -> Response {
-    let port = request.extensions().get::<Reached>().and_then(|r| r.port);
-    if from_another_origin(request.method(), request.headers(), &host.auth_origin(port)) {
-        return PageError::AnotherOrigin.into_response();
+/// The sign-in address as a [`Surface`]: its gate is the origin rule, then
+/// `404` with no connection in use; its `405` page says no `Allow` (the
+/// contract gives none here).
+pub(crate) struct SignInAddress<H>(PhantomData<fn() -> H>);
+
+type PageRoute<H> = page_routes::PageRoute<SignInAddress<H>>;
+
+impl<H: SignInHost> Surface for SignInAddress<H> {
+    type Host = H;
+    type Error = PageError;
+    const SAYS_ALLOW: bool = false;
+
+    fn refused(host: &H, _: &Extensions, refusal: Refusal) -> PageError {
+        match refusal {
+            Refusal::NotFound => not_found_of(host),
+            Refusal::MethodNotAllowed { .. } => PageError::MethodNotAllowed {
+                domain: host.domain().to_owned(),
+            },
+        }
     }
-    if !host.is_connected() {
-        return not_found_of(&*host).into_response();
+
+    async fn admit(host: &H, parts: &mut Parts) -> Result<(), Response> {
+        let port = parts.extensions.get::<Reached>().and_then(|r| r.port);
+        if from_another_origin(&parts.method, &parts.headers, &host.auth_origin(port)) {
+            return Err(PageError::AnotherOrigin.into_response());
+        }
+        if !host.is_connected() {
+            return Err(not_found_of(host).into_response());
+        }
+        Ok(())
     }
-    without_allow(request, next).await
 }
 
 fn not_found_of<H: SignInHost>(host: &H) -> PageError {
@@ -162,9 +268,20 @@ fn not_found_of<H: SignInHost>(host: &H) -> PageError {
     }
 }
 
-/// The connection in use, which a route that talks to the provider needs.
-fn connected_of<H: SignInHost>(host: &H) -> Result<Arc<Connected>, PageError> {
-    host.oidc().connected().ok_or_else(|| not_found_of(host))
+/// A query that is read, or the pages' refusals in their order: with no
+/// connection in use the `404` page, else, for a query that is not as the
+/// page takes it, the `400` page.
+fn read_unless_unconnected<H: SignInHost, T>(
+    host: &H,
+    query: Result<PageQuery<T>, FormError>,
+    again: Option<String>,
+) -> Result<T, PageError> {
+    if !host.is_connected() {
+        return Err(not_found_of(host));
+    }
+    query
+        .map(|PageQuery(q)| q)
+        .map_err(|_| bad_query(host, again))
 }
 
 fn bad_query<H: SignInHost>(host: &H, again: Option<String>) -> PageError {
@@ -174,55 +291,12 @@ fn bad_query<H: SignInHost>(host: &H, again: Option<String>) -> PageError {
     }
 }
 
-/// A route of the sign-in address, built the one way: the methods it takes
-/// (`reading` is `GET` and `HEAD`), and the refusal of every other.
-pub(crate) struct PageRoute<H> {
-    router: MethodRouter<Arc<H>>,
-}
-
-impl<H: SignInHost> PageRoute<H> {
-    fn new() -> Self {
-        Self {
-            router: MethodRouter::new(),
-        }
-    }
-
-    /// `GET` and `HEAD`, which answer alike (`HEAD` without the body).
-    fn reading<T: 'static>(mut self, handler: impl Handler<T, Arc<H>>) -> Self {
-        self.router = self
-            .router
-            .on(MethodFilter::GET.or(MethodFilter::HEAD), handler);
-        self
-    }
-
-    fn posting<T: 'static>(mut self, handler: impl Handler<T, Arc<H>>) -> Self {
-        self.router = self.router.on(MethodFilter::POST, handler);
-        self
-    }
-
-    /// The route, with every method it does not take refused.
-    fn finish(self) -> MethodRouter<Arc<H>> {
-        self.finish_with(refuse_method::<H>)
-    }
-
-    /// The route, with every method it does not take answered by `refusal`.
-    fn finish_with<T: 'static>(self, refusal: impl Handler<T, Arc<H>>) -> MethodRouter<Arc<H>> {
-        self.router.fallback(refusal)
-    }
-}
-
-async fn refuse_method<H: SignInHost>(State(host): State<Arc<H>>, _: Method) -> PageError {
-    PageError::MethodNotAllowed {
-        domain: host.domain().to_owned(),
-    }
-}
-
 async fn no_such_page<H: SignInHost>(State(host): State<Arc<H>>) -> PageError {
     not_found_of(&*host)
 }
 
-/// The sign-in address's paths, each with the methods it takes, behind
-/// [`gate`]; any other path is `404`.
+/// The sign-in address's paths, each with the methods it takes, behind its
+/// gate; any other path is `404`.
 pub(crate) fn routes<H: SignInHost>(host: Arc<H>) -> Router {
     let pages = Router::new()
         .route("/sign-in", PageRoute::new().reading(sign_in::<H>).finish())
@@ -247,9 +321,7 @@ pub(crate) fn routes<H: SignInHost>(host: Arc<H>) -> Router {
         )
         .fallback(no_such_page::<H>)
         .with_state(Arc::clone(&host));
-    // The gate is outside the router, so that it decides before the path and
-    // the method do, on every path.
-    Router::new().fallback_service(from_fn_with_state(host, gate::<H>).layer(pages))
+    page_routes::gated::<SignInAddress<H>>(host, pages)
 }
 
 /// `/_vm/session` of an Application's address (and the Dashboard's): its
@@ -264,15 +336,7 @@ pub(crate) fn session_routes<H: SignInHost>(host: Arc<H>) -> Router {
                 .finish_with(session_needs_a_get::<H>),
         )
         .with_state(host);
-    Router::new().fallback_service(from_fn(without_allow).layer(session))
-}
-
-/// What axum names on an answer it gives for a method a path does not take
-/// (`Allow`) is not said by the sign-in address's pages.
-async fn without_allow(request: Request, next: Next) -> Response {
-    let mut response = next.run(request).await;
-    response.headers_mut().remove(axum::http::header::ALLOW);
-    response
+    page_routes::without_allow(session)
 }
 
 async fn sign_in<H: SignInHost>(
@@ -283,59 +347,64 @@ async fn sign_in<H: SignInHost>(
     // once a request, bounded by hyper's own limit on a head.
     parts: Parts,
 ) -> Result<Answer, PageError> {
-    let connected = connected_of(&*host)?;
-    let PageQuery(params) = query.map_err(|_| bad_query(&*host, None))?;
-    Ok(host
-        .oidc()
-        .sign_in(&connected, &parts, at.port, params)
-        .await)
+    let params = read_unless_unconnected(&*host, query, None)?;
+    host.sign_in(&parts, at.port, params)
+        .await
+        .ok_or_else(|| not_found_of(&*host))
 }
 
 async fn callback<H: SignInHost>(
     State(host): State<Arc<H>>,
     at: At,
     query: Result<PageQuery<CallbackParams>, FormError>,
+    // Cloned: the head, once a request, for the cookies and address the step reads.
     parts: Parts,
 ) -> Result<Answer, PageError> {
-    let connected = connected_of(&*host)?;
-    let PageQuery(params) = query.map_err(|_| bad_query(&*host, None))?;
-    Ok(host
-        .oidc()
-        .callback_step(&connected, &parts, at.port, params)
-        .await)
+    let params = read_unless_unconnected(&*host, query, None)?;
+    host.callback(&parts, at.port, params)
+        .await
+        .ok_or_else(|| not_found_of(&*host))
 }
 
 async fn tool_begin<H: SignInHost>(
     State(host): State<Arc<H>>,
     at: At,
-    query: Result<PageQuery<super::tool::ToolParams>, FormError>,
+    query: Result<PageQuery<ToolParams>, FormError>,
+    // Cloned: the head, once a request, for the cookies and address the step reads.
     parts: Parts,
 ) -> Result<Answer, PageError> {
-    let connected = connected_of(&*host)?;
-    Ok(host
-        .oidc()
-        .tool_begin(&connected, &parts, at.port, query.map(|PageQuery(q)| q))
-        .await)
+    host.tool_begin(&parts, at.port, query.map(|PageQuery(q)| q))
+        .await
+        .ok_or_else(|| not_found_of(&*host))
 }
 
 async fn tool_answer<H: SignInHost>(
     State(host): State<Arc<H>>,
+    // Cloned: the head, once a request, for the cookies and address the step reads.
     parts: Parts,
     form: PageForm,
 ) -> Answer {
-    host.oidc().tool_answer(&parts, form).await
+    host.tool_answer(&parts, form).await
 }
 
-async fn me<H: SignInHost>(State(host): State<Arc<H>>, parts: Parts) -> Answer {
-    host.oidc().me(&parts).await
+async fn me<H: SignInHost>(
+    State(host): State<Arc<H>>,
+    // Cloned: the head, once a request, for the cookies and address the step reads.
+    parts: Parts,
+) -> Answer {
+    host.me(&parts).await
 }
 
 async fn sign_out_form<H: SignInHost>(State(host): State<Arc<H>>) -> Answer {
     pages::sign_out_form(host.domain())
 }
 
-async fn sign_out<H: SignInHost>(State(host): State<Arc<H>>, parts: Parts) -> Answer {
-    host.oidc().sign_out(&parts).await
+async fn sign_out<H: SignInHost>(
+    State(host): State<Arc<H>>,
+    // Cloned: the head, once a request, for the cookies and address the step reads.
+    parts: Parts,
+) -> Answer {
+    host.sign_out(&parts).await
 }
 
 /// `GET <application address>/_vm/session`: the Application is the one whose
@@ -344,6 +413,7 @@ async fn session<H: SignInHost>(
     State(host): State<Arc<H>>,
     at: At,
     query: Result<PageQuery<SessionParams>, FormError>,
+    // Cloned: the head, once a request, for the cookies and address the step reads.
     parts: Parts,
 ) -> Result<Answer, PageError> {
     let Some(name) = at.name else {
@@ -351,10 +421,7 @@ async fn session<H: SignInHost>(
     };
     let again = format!("{}/", host.app_origin(&name, at.port));
     let PageQuery(params) = query.map_err(|_| bad_query(&*host, Some(again)))?;
-    Ok(host
-        .oidc()
-        .session_step(&parts, &name, at.port, params)
-        .await)
+    Ok(host.session(&parts, &name, at.port, params).await)
 }
 
 async fn session_needs_a_get<H: SignInHost>(

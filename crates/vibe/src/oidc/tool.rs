@@ -135,8 +135,8 @@ struct Asked {
 }
 
 /// The query of `GET /tool`, as the address holds it.
-#[derive(serde::Deserialize)]
-pub(super) struct ToolParams {
+#[derive(Debug, serde::Deserialize)]
+pub(crate) struct ToolParams {
     challenge: Option<String>,
     port: Option<String>,
     machine: Option<String>,

@@ -77,12 +77,14 @@ impl serde::de::Error for FormError {
     }
 }
 
-/// The net under a route that took a [`PageQuery`] without catching its
-/// refusal: every route of the pages takes it as a `Result` and says its own
-/// words, so this is not written for a person.
+/// What axum needs of a rejection (`FromRequestParts::Rejection` is
+/// `IntoResponse`), and nothing a person should read: every route of the
+/// pages takes a [`PageQuery`] or a [`Name`] as a `Result` and says its own
+/// words, which `structure_http` holds, so a route that took one bare is a
+/// defect and answers `500`, not the `400` of a page nobody wrote.
 impl IntoResponse for FormError {
     fn into_response(self) -> Response {
-        (StatusCode::BAD_REQUEST, "Bad request.\n").into_response()
+        (StatusCode::INTERNAL_SERVER_ERROR, "Unavailable.\n").into_response()
     }
 }
 
@@ -106,6 +108,34 @@ pub fn read_pairs<T: DeserializeOwned>(text: &str) -> Result<T, FormError> {
             .map(|(key, value)| (key, Text(value))),
     );
     T::deserialize(reader)
+}
+
+/// `text` read as `T` when it is refused for a field given twice: the page
+/// that shows what was typed beside the refusal reads it again with every
+/// field given twice left out, so the other fields keep their values. Gives
+/// what was read and the fields left out, in the order they were found; a
+/// query refused for another reason (a broken escape) is the same refusal.
+pub fn read_pairs_leaving_repeats<T: DeserializeOwned>(
+    text: &str,
+) -> Result<(T, Vec<&'static str>), FormError> {
+    let mut left = Vec::new();
+    let mut pairs = pairs_of(text)?;
+    loop {
+        let reader = MapDeserializer::<_, FormError>::new(
+            pairs
+                .iter()
+                // Copied once more only for a query that was refused.
+                .map(|(key, value)| (key.as_str(), Text(value.clone()))),
+        );
+        match T::deserialize(reader) {
+            Ok(read) => return Ok((read, left)),
+            Err(FormError::Twice(name)) if !left.contains(&name) => {
+                left.push(name);
+                pairs.retain(|(key, _)| key != name);
+            }
+            Err(other) => return Err(other),
+        }
+    }
 }
 
 /// A value: text, which is also what an optional member holds when the field
@@ -333,8 +363,10 @@ impl<S: Send + Sync> FromRequest<S> for PageForm {
     }
 }
 
-/// `bytes` read as the fields of `T`.
-fn fields_of<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, FormProblem> {
+/// `bytes` read as the fields of `T`. A page that must read each of its
+/// fields on its own (one given twice is not the others' loss) reads the same
+/// bytes once a field.
+pub fn fields_of<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, FormProblem> {
     let text = std::str::from_utf8(bytes).map_err(|_| FormError::BrokenEscape)?;
     Ok(read_pairs(text)?)
 }

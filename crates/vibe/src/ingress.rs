@@ -258,6 +258,10 @@ impl Ingress {
     /// without one is sent to sign in, anything else is `401`); without, only
     /// `stated`, the stand-in's, counts. The Dashboard's address is signed in
     /// to as an Application's is (crate::dashboard).
+    ///
+    /// The `Err` is boxed because the answer is a whole `Response`, far larger
+    /// than the `User` of the `Ok` (clippy's `result_large_err`); it is read
+    /// once, to be sent.
     pub(crate) async fn signed_in(
         &self,
         parts: &Parts,
@@ -829,7 +833,7 @@ fn disabled(application: &str) -> Response<Full<Bytes>> {
 }
 
 /// `503`: whether the request is signed in cannot be known now.
-fn unavailable() -> Response<Full<Bytes>> {
+pub(crate) fn unavailable() -> Response<Full<Bytes>> {
     let mut response = own(
         StatusCode::SERVICE_UNAVAILABLE,
         "Unavailable: the sign-in cannot be checked just now. Try again shortly.\n",

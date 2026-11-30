@@ -13,31 +13,47 @@ use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
+use super::admin::{AfterParams, LogParams, ResourceParams, RevokeParams};
+use super::pages::Viewer;
 use super::routes::{PageHost, Standing, routes};
-use crate::ingress::Ingress;
+use super::{ListParams, NoticeParams};
 use crate::origin::{Public, Reached};
+use crate::page_input::{FormError, PageForm};
 use crate::sign_in::{SignIn, SignedIn, StandInSignIn, not_signed_in_refusal};
 use crate::user::User;
 
 type Answer = hyper::Response<http_body_util::Full<bytes::Bytes>>;
 
-struct Fake;
+pub(crate) struct Fake;
 
 impl PageHost for Fake {
-    fn ingress(&self) -> &Ingress {
-        unreachable!("a test that reaches the platform's parts needs the database")
-    }
-
     fn sign_in(&self) -> &dyn SignIn {
         &StandInSignIn
     }
 
     async fn signed_in(
         &self,
-        _: &Parts,
+        parts: &Parts,
         stated: SignedIn,
         _: Option<u16>,
     ) -> Result<User, Box<Answer>> {
+        // What the program's own sign-in would answer is told by a header here
+        // (the split between a page and a `401` is `asks_for_a_page`'s, and
+        // pinned in crate::oidc).
+        match parts
+            .headers
+            .get("x-fake-sign-in")
+            .and_then(|v| v.to_str().ok())
+        {
+            Some("unavailable") => return Err(Box::new(crate::ingress::unavailable())),
+            Some("redirect") => {
+                return Err(Box::new(crate::oidc::pages::redirect(
+                    "https://auth.example.test/sign-in",
+                    Vec::new(),
+                )));
+            }
+            _ => {}
+        }
         match stated {
             SignedIn::User(user) => Ok(user),
             SignedIn::NotSignedIn | SignedIn::Malformed(_) => {
@@ -59,6 +75,119 @@ impl PageHost for Fake {
             admin,
         }
     }
+
+    async fn list(
+        &self,
+        _: &Viewer<'_>,
+        query: Result<ListParams, FormError>,
+        _: Option<u16>,
+    ) -> Answer {
+        said_by("list", &format!("{query:?}"))
+    }
+
+    async fn application(
+        &self,
+        _: &Viewer<'_>,
+        name: &str,
+        query: Result<NoticeParams, FormError>,
+        _: Option<u16>,
+    ) -> Answer {
+        said_by("application", &format!("{name} {query:?}"))
+    }
+
+    async fn sharing(&self, _: &Viewer<'_>, name: &str, form: PageForm) -> Answer {
+        said_by(
+            "sharing",
+            &format!("{name} {:?}", form.read::<Probe>().await),
+        )
+    }
+
+    async fn every_application(
+        &self,
+        _: &Viewer<'_>,
+        query: Result<AfterParams, FormError>,
+    ) -> Answer {
+        said_by("every_application", &format!("{query:?}"))
+    }
+
+    async fn operation_log(
+        &self,
+        _: &Viewer<'_>,
+        query: Result<LogParams, FormError>,
+        raw: &str,
+    ) -> Answer {
+        said_by("operation_log", &format!("{query:?} {raw}"))
+    }
+
+    async fn resources(&self, _: &Viewer<'_>, query: Result<AfterParams, FormError>) -> Answer {
+        said_by("resources", &format!("{query:?}"))
+    }
+
+    async fn resource(
+        &self,
+        _: &Viewer<'_>,
+        name: &str,
+        query: Result<ResourceParams, FormError>,
+    ) -> Answer {
+        said_by("resource", &format!("{name} {query:?}"))
+    }
+
+    async fn outbound(&self, _: &Viewer<'_>) -> Answer {
+        said_by("outbound", "")
+    }
+
+    async fn installation(&self, _: &Viewer<'_>) -> Answer {
+        said_by("installation", "")
+    }
+
+    async fn confirm_disable(&self, _: &Viewer<'_>, name: &str) -> Answer {
+        said_by("confirm_disable", name)
+    }
+
+    async fn switch(&self, _: &Viewer<'_>, name: &str, disable: bool, form: PageForm) -> Answer {
+        said_by(
+            "switch",
+            &format!("{name} {disable} {:?}", form.bytes().await.map(|b| b.len())),
+        )
+    }
+
+    async fn set_grant(&self, _: &Viewer<'_>, name: &str, form: PageForm) -> Answer {
+        said_by(
+            "set_grant",
+            &format!("{name} {:?}", form.fields::<Probe>().await),
+        )
+    }
+
+    async fn confirm_revoke(
+        &self,
+        _: &Viewer<'_>,
+        name: &str,
+        query: Result<RevokeParams, FormError>,
+    ) -> Answer {
+        said_by("confirm_revoke", &format!("{name} {query:?}"))
+    }
+
+    async fn revoke(&self, _: &Viewer<'_>, name: &str, form: PageForm) -> Answer {
+        said_by(
+            "revoke",
+            &format!("{name} {:?}", form.fields::<Probe>().await),
+        )
+    }
+}
+
+/// What a form's reader is asked for in these tests.
+#[derive(Debug, serde::Deserialize)]
+#[expect(dead_code, reason = "read through Debug, in what a page says")]
+struct Probe {
+    a: Option<String>,
+}
+
+/// What a page says in these tests: which page it is, and what its route
+/// handed it.
+fn said_by(page: &str, what: &str) -> Answer {
+    hyper::Response::new(http_body_util::Full::new(bytes::Bytes::from(format!(
+        "{page} {what}"
+    ))))
 }
 
 struct Said {
@@ -293,5 +422,263 @@ async fn an_administrator_is_sent_on_from_admin_to_the_applications_for_get_and_
         let said = send(method.clone(), "/admin", &[ROOT], vec![]).await;
         assert_eq!(said.status, StatusCode::SEE_OTHER, "{method}");
         assert_eq!(said.headers[header::LOCATION], "/admin/applications");
+    }
+}
+
+/// What the page of a route is handed, for a request that reaches it
+/// as the administrator `root`.
+async fn handed(method: Method, uri: &str, headers: &[(&str, &str)], body: Vec<u8>) -> String {
+    let mut all = vec![ROOT];
+    all.extend_from_slice(headers);
+    let said = send(method, uri, &all, body).await;
+    assert_eq!(said.status, StatusCode::OK, "{uri}: {}", said.text);
+    said.text
+}
+
+#[tokio::test]
+async fn each_route_hands_its_page_what_it_read_and_a_wrong_query_as_an_error_it_names() {
+    let get = Method::GET;
+    // A parameter given twice, and a broken escape, on each page that reads a
+    // query: the page is handed the refusal, naming the field, not a value.
+    for (uri, page, twice) in [
+        ("/?page=1&page=2", "list", "Twice(\"page\")"),
+        (
+            "/applications/notes?changed=a&changed=b",
+            "application notes",
+            "Twice(\"changed\")",
+        ),
+        (
+            "/admin/applications?after=a&after=b",
+            "every_application",
+            "Twice(\"after\")",
+        ),
+        (
+            "/admin/operation-log?user=a&user=b",
+            "operation_log",
+            "Twice(\"user\")",
+        ),
+        (
+            "/admin/resources?after=a&after=b",
+            "resources",
+            "Twice(\"after\")",
+        ),
+        (
+            "/admin/resources/devops?changed=a&changed=b",
+            "resource devops",
+            "Twice(\"changed\")",
+        ),
+        (
+            "/admin/resources/devops/revoke?group=a&group=b",
+            "confirm_revoke devops",
+            "Twice(\"group\")",
+        ),
+    ] {
+        let text = handed(get.clone(), uri, &[], vec![]).await;
+        assert!(
+            text.starts_with(page) && text.contains(twice),
+            "{uri}: {text}"
+        );
+        let broken = uri
+            .split_once('?')
+            .map(|(path, _)| format!("{path}?x=%zz"))
+            .unwrap_or_default();
+        let text = handed(get.clone(), &broken, &[], vec![]).await;
+        assert!(
+            text.starts_with(page) && text.contains("Err(BrokenEscape)"),
+            "{broken}: {text}"
+        );
+        // A query that is fine, and an unknown field, are read.
+        let fine = uri
+            .split_once('?')
+            .map(|(path, _)| format!("{path}?other=1"))
+            .unwrap_or_default();
+        let text = handed(get.clone(), &fine, &[], vec![]).await;
+        assert!(text.contains("Ok("), "{fine}: {text}");
+    }
+    // The query as it was written goes to the Operation log's page whole.
+    let text = handed(
+        get,
+        "/admin/operation-log?user=a&user=b&host=h",
+        &[],
+        vec![],
+    )
+    .await;
+    assert!(text.ends_with("user=a&user=b&host=h"), "{text}");
+}
+
+#[tokio::test]
+async fn a_name_is_the_segment_as_sent_and_never_decoded() {
+    let text = handed(Method::GET, "/applications/n%61tes", &[], vec![]).await;
+    assert!(text.starts_with("application n%61tes"), "{text}");
+}
+
+#[tokio::test]
+async fn a_form_is_read_when_its_page_asks_bounded_and_as_a_form() {
+    let form = ("content-type", "application/x-www-form-urlencoded");
+    let big = vec![b'a'; 4097];
+    // The sharing form is a form: a body that says nothing of it is not one.
+    let text = handed(
+        Method::POST,
+        "/applications/notes/sharing",
+        &[],
+        b"a=1".to_vec(),
+    )
+    .await;
+    assert!(text.contains("Err(NotAForm)"), "{text}");
+    let text = handed(
+        Method::POST,
+        "/applications/notes/sharing",
+        &[form],
+        b"a=1".to_vec(),
+    )
+    .await;
+    assert!(text.contains("Ok(Probe { a: Some(\"1\") })"), "{text}");
+    let text = handed(
+        Method::POST,
+        "/applications/notes/sharing",
+        &[form],
+        b"a=1&a=2".to_vec(),
+    )
+    .await;
+    assert!(text.contains("Twice"), "{text}");
+    // Over 4 KiB is too large, whatever it is declared.
+    for (uri, page) in [
+        ("/applications/notes/sharing", "sharing"),
+        ("/admin/applications/notes/disable", "switch"),
+        ("/admin/applications/notes/enable", "switch"),
+        ("/admin/resources/devops/grants", "set_grant"),
+        ("/admin/resources/devops/revoke", "revoke"),
+    ] {
+        let text = handed(Method::POST, uri, &[form], big.clone()).await;
+        assert!(text.starts_with(page), "{uri}: {text}");
+        if page == "switch" {
+            // The switch reads the bytes whole, to the bound.
+            assert!(text.contains("Err(TooLarge)"), "{uri}: {text}");
+        } else {
+            assert!(text.contains("TooLarge"), "{uri}: {text}");
+        }
+        // 4 KiB itself is taken.
+        let text = handed(Method::POST, uri, &[form], vec![b'a'; 4096]).await;
+        assert!(!text.contains("TooLarge"), "{uri}: {text}");
+    }
+    // The administrators' forms never looked at what the request declared.
+    let text = handed(
+        Method::POST,
+        "/admin/resources/devops/grants",
+        &[],
+        b"a=1".to_vec(),
+    )
+    .await;
+    assert!(text.contains("Ok(Probe"), "{text}");
+}
+
+#[tokio::test]
+async fn what_the_sign_in_answers_is_the_answer_before_the_origin_or_the_page_is_looked_at() {
+    for (how, status) in [
+        ("redirect", StatusCode::FOUND),
+        ("unavailable", StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        for (method, uri) in [
+            (Method::GET, "/"),
+            (Method::POST, "/applications/notes/sharing"),
+            (Method::PUT, "/nowhere"),
+            (Method::GET, "/admin/zzz"),
+        ] {
+            let said = send(
+                method.clone(),
+                uri,
+                &[ADA, ("x-fake-sign-in", how), ("origin", "http://evil.test")],
+                vec![],
+            )
+            .await;
+            assert_eq!(said.status, status, "{how} {method} {uri}");
+            assert!(said.headers.get(header::ALLOW).is_none());
+        }
+    }
+    let said = send(
+        Method::GET,
+        "/",
+        &[ADA, ("x-fake-sign-in", "unavailable")],
+        vec![],
+    )
+    .await;
+    assert!(said.headers.contains_key(header::RETRY_AFTER));
+}
+
+#[tokio::test]
+async fn which_paths_are_the_administrators_is_the_path_as_sent() {
+    // Under `/admin` as written (an empty segment, dots, a trailing slash):
+    // the administrators' page, whatever follows.
+    for uri in [
+        "/admin//x",
+        "/admin/../",
+        "/admin/..",
+        "/admin/%2e%2e/x",
+        "/admin/",
+    ] {
+        let said = send(Method::GET, uri, &[ADA], vec![]).await;
+        assert_eq!(said.status, StatusCode::FORBIDDEN, "{uri}");
+        assert!(said.text.contains("not-an-administrator"), "{uri}");
+    }
+    // Not under it as written (another case, an escaped letter): an
+    // ordinary path, which this Dashboard has no page of.
+    for uri in [
+        "/Admin",
+        "/%61dmin",
+        "/%61dmin/applications",
+        "/ADMIN/applications",
+        "/adminx",
+    ] {
+        let said = send(Method::GET, uri, &[ADA], vec![]).await;
+        assert_eq!(said.status, StatusCode::NOT_FOUND, "{uri}");
+    }
+}
+
+#[tokio::test]
+async fn another_origin_is_refused_by_each_post_route_and_by_get_and_head_on_their_own() {
+    let evil = ("origin", "http://evil.test");
+    for (uri, _) in PATHS {
+        // A POST, whether the route takes it or not.
+        let said = send(Method::POST, uri, &[ROOT, evil], vec![]).await;
+        assert_eq!(said.status, StatusCode::FORBIDDEN, "POST {uri}");
+        assert!(
+            said.text
+                .starts_with("Refused: this request comes from another origin")
+        );
+    }
+    // `GET` and `HEAD` carry the origin only when the browser sends one:
+    // `Sec-Fetch-Site` says it is another's, unless it is a navigation.
+    for method in [Method::GET, Method::HEAD] {
+        for (uri, _) in PATHS {
+            let said = send(
+                method.clone(),
+                uri,
+                &[ROOT, ("sec-fetch-site", "cross-site")],
+                vec![],
+            )
+            .await;
+            assert_eq!(said.status, StatusCode::FORBIDDEN, "{method} {uri}");
+            let said = send(
+                method.clone(),
+                uri,
+                &[
+                    ROOT,
+                    ("sec-fetch-site", "cross-site"),
+                    ("sec-fetch-mode", "navigate"),
+                    ("sec-fetch-dest", "document"),
+                ],
+                vec![],
+            )
+            .await;
+            assert_ne!(said.status, StatusCode::FORBIDDEN, "{method} {uri}");
+            let said = send(
+                method.clone(),
+                uri,
+                &[ROOT, ("sec-fetch-site", "same-origin")],
+                vec![],
+            )
+            .await;
+            assert_ne!(said.status, StatusCode::FORBIDDEN, "{method} {uri}");
+        }
     }
 }

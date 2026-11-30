@@ -30,6 +30,7 @@ The package `vibe` (`crates/vibe`) is one crate: the platform program (`vibe ser
 - `origin`: the addresses a browser reaches, the names under the domain that are the platform's own, and the rule that refuses a request from another origin.
 - `theme`: the one theme of every page of the platform's own.
 - `page_input`: what a page of the platform's own takes in: a query and a form's body, read strictly as a serde type (`PageQuery`, `PageForm`).
+- `page_routes`: the one way the Dashboard's and the sign-in address's routes are built: `PageRoute` (the methods a route takes, `405` for the rest), the gate outside the router, and `Surface`, which each surface fills in with its host, its refusals and whether its `405` says `Allow`.
 - `trust`: the certificate authorities the program trusts for the HTTPS connections it makes.
 - `migration_text`: a migration's text split into single statements, and the rules on it.
 - `check`: the statement check, Application SQL's hygiene before it is sent.
@@ -122,8 +123,9 @@ The first three are three mechanisms on purpose (`task-pool.md`, "Looked at and 
 | Who is calling the API, and the bounded, timed read of its body before routing decides anything | `api::Api::identify` and the gate of `api/extract.rs` (`Signed`, `Administrator`, `Connecting`) |
 | A request's JSON body, its query and the names in its path, read for the API | `api::extract::{ApiJson, ApiJsonOrEmpty}`, `api/inputs.rs` (`ApiQuery`, `Named`, `RawSegment`) |
 | A query and a form's body of a page of the platform's own, strictly read as a serde type; the name in a path | `page_input::{PageQuery, PageForm, Name}` |
-| Who is signed in at the Dashboard, the origin rule and the administrators' gate before its routes decide anything, its `405`/`404`/`403` pages | `dashboard::routes::{gate, PageRoute, PageError}` |
-| The origin rule and "is OIDC connected" before the sign-in address's routes decide anything, its pages' refusals | `oidc::routes::{gate, PageRoute, PageError}` |
+| How a route of the Dashboard or the sign-in address is built and gated (the methods, the `Allow`, the gate outside the router) | `page_routes::{PageRoute, Surface, gated}` |
+| Who is signed in at the Dashboard, the origin rule and the administrators' gate before its routes decide anything, its `405`/`404`/`403` pages | `dashboard::routes::{Dashboard (admit), PageError}` |
+| The origin rule and "is OIDC connected" before the sign-in address's routes decide anything, its pages' refusals | `oidc::routes::{SignInAddress (admit), PageError}` |
 | Where a request arrived (the `Host`, the name under the domain, the port), read once | `origin::Reached`, put in the request by `hosts` |
 | An answer of the platform's own in plain text | `theme::own` |
 | The plain-text sentences a request is refused with when its sign-in is malformed or nobody is signed in | `sign_in::{MALFORMED_REFUSAL, NOT_SIGNED_IN_REFUSAL}` |

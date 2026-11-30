@@ -1,10 +1,10 @@
 //! The Dashboard's routes (`dashboard.<domain>`), built the one way (ADR
-//! 0030): each is registered once in [`routes`] through [`PageRoute`], which
+//! 0030): each is registered once in [`routes`] through [`PageRoute`] (crate::page_routes), which
 //! takes the methods it has (`GET` also answers `HEAD`, the page without its
 //! body) and refuses every other with the `405` page and its `Allow`.
 //!
 //! **What this address refuses before any route decides**, in the order the
-//! contract gives ([`gate`], a layer on the whole router, so on a path the
+//! contract gives (`Dashboard`'s `admit`, behind a layer on the whole router, so on a path the
 //! Dashboard has no page of too): who is signed in (a page without a session
 //! is sent to sign in, anything else is `401`, `503` while the sign-in
 //! cannot be checked), the origin rule (`403`, plain text), then, for a path
@@ -23,19 +23,16 @@
 //! `IntoResponse`.
 
 use std::future::Future;
+use std::marker::PhantomData;
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::{FromRequestParts, Request, State};
-use axum::handler::Handler;
+use axum::extract::{FromRequestParts, RawQuery, State};
 use axum::http::request::Parts;
-use axum::http::{Method, StatusCode};
-use axum::middleware::{Next, from_fn_with_state};
+use axum::http::{Extensions, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{MethodFilter, MethodRouter};
 use bytes::Bytes;
 use http_body_util::Full;
-use tower::Layer;
 
 use super::admin::{AfterParams, LogParams, ResourceParams, RevokeParams, is_admin_path};
 use super::admin_pages;
@@ -43,7 +40,8 @@ use super::pages::{self, Viewer};
 use super::{ListParams, NoticeParams};
 use crate::ingress::Ingress;
 use crate::origin::{DASHBOARD_NAME, Reached, from_another_origin};
-use crate::page_input::{At, EmptyName, FormError, Name, PageForm, PageQuery, Visited};
+use crate::page_input::{At, FormError, Name, PageForm, PageQuery, Visited};
+use crate::page_routes::{self, Refusal, Surface};
 use crate::sign_in::{SignIn, SignedIn};
 use crate::theme::own;
 use crate::user::User;
@@ -80,10 +78,6 @@ impl Standing {
 /// origin rule. Implemented by the program's ingress, and by a scripted one
 /// in the tests.
 pub(crate) trait PageHost: Send + Sync + 'static {
-    /// The program, which the handlers call. A test that reaches it fails:
-    /// what needs the database is pinned by the black-box files.
-    fn ingress(&self) -> &Ingress;
-
     /// The sign-in the program uses: the stand-in's headers, or the local
     /// run's.
     fn sign_in(&self) -> &dyn SignIn;
@@ -103,13 +97,101 @@ pub(crate) trait PageHost: Send + Sync + 'static {
 
     /// Whom a page is for.
     fn standing(&self, user: User, port: Option<u16>) -> impl Future<Output = Standing> + Send;
+
+    // The pages, one a route. Each is handed what its route read (a query
+    // as a `Result`, a name, a form not yet read) and answers; the program's
+    // own answer them (`Ingress`), and a test's records what it was handed.
+
+    /// `GET /`.
+    fn list(
+        &self,
+        viewer: &Viewer<'_>,
+        query: Result<ListParams, FormError>,
+        port: Option<u16>,
+    ) -> impl Future<Output = Answer> + Send;
+    /// `GET /applications/{name}`.
+    fn application(
+        &self,
+        viewer: &Viewer<'_>,
+        name: &str,
+        query: Result<NoticeParams, FormError>,
+        port: Option<u16>,
+    ) -> impl Future<Output = Answer> + Send;
+    /// `POST /applications/{name}/sharing`.
+    fn sharing(
+        &self,
+        viewer: &Viewer<'_>,
+        name: &str,
+        form: PageForm,
+    ) -> impl Future<Output = Answer> + Send;
+    /// `GET /admin/applications`.
+    fn every_application(
+        &self,
+        viewer: &Viewer<'_>,
+        query: Result<AfterParams, FormError>,
+    ) -> impl Future<Output = Answer> + Send;
+    /// `GET /admin/operation-log`, with the query as it was written.
+    fn operation_log(
+        &self,
+        viewer: &Viewer<'_>,
+        query: Result<LogParams, FormError>,
+        raw: &str,
+    ) -> impl Future<Output = Answer> + Send;
+    /// `GET /admin/resources`.
+    fn resources(
+        &self,
+        viewer: &Viewer<'_>,
+        query: Result<AfterParams, FormError>,
+    ) -> impl Future<Output = Answer> + Send;
+    /// `GET /admin/resources/{name}`.
+    fn resource(
+        &self,
+        viewer: &Viewer<'_>,
+        name: &str,
+        query: Result<ResourceParams, FormError>,
+    ) -> impl Future<Output = Answer> + Send;
+    /// `GET /admin/outbound`.
+    fn outbound(&self, viewer: &Viewer<'_>) -> impl Future<Output = Answer> + Send;
+    /// `GET /admin/installation`.
+    fn installation(&self, viewer: &Viewer<'_>) -> impl Future<Output = Answer> + Send;
+    /// `GET /admin/applications/{name}/disable`.
+    fn confirm_disable(
+        &self,
+        viewer: &Viewer<'_>,
+        name: &str,
+    ) -> impl Future<Output = Answer> + Send;
+    /// `POST /admin/applications/{name}/disable` (`disable`) and `.../enable`.
+    fn switch(
+        &self,
+        viewer: &Viewer<'_>,
+        name: &str,
+        disable: bool,
+        form: PageForm,
+    ) -> impl Future<Output = Answer> + Send;
+    /// `POST /admin/resources/{name}/grants`.
+    fn set_grant(
+        &self,
+        viewer: &Viewer<'_>,
+        name: &str,
+        form: PageForm,
+    ) -> impl Future<Output = Answer> + Send;
+    /// `GET /admin/resources/{name}/revoke`.
+    fn confirm_revoke(
+        &self,
+        viewer: &Viewer<'_>,
+        name: &str,
+        query: Result<RevokeParams, FormError>,
+    ) -> impl Future<Output = Answer> + Send;
+    /// `POST /admin/resources/{name}/revoke`.
+    fn revoke(
+        &self,
+        viewer: &Viewer<'_>,
+        name: &str,
+        form: PageForm,
+    ) -> impl Future<Output = Answer> + Send;
 }
 
 impl PageHost for Ingress {
-    fn ingress(&self) -> &Ingress {
-        self
-    }
-
     fn sign_in(&self) -> &dyn SignIn {
         &*self.sign_in
     }
@@ -129,6 +211,121 @@ impl PageHost for Ingress {
 
     fn standing(&self, user: User, port: Option<u16>) -> impl Future<Output = Standing> + Send {
         Ingress::standing(self, user, port)
+    }
+
+    fn list(
+        &self,
+        viewer: &Viewer<'_>,
+        query: Result<ListParams, FormError>,
+        port: Option<u16>,
+    ) -> impl Future<Output = Answer> + Send {
+        Ingress::list(self, viewer, query, port)
+    }
+
+    fn application(
+        &self,
+        viewer: &Viewer<'_>,
+        name: &str,
+        query: Result<NoticeParams, FormError>,
+        port: Option<u16>,
+    ) -> impl Future<Output = Answer> + Send {
+        Ingress::application(self, viewer, name, query, port)
+    }
+
+    fn sharing(
+        &self,
+        viewer: &Viewer<'_>,
+        name: &str,
+        form: PageForm,
+    ) -> impl Future<Output = Answer> + Send {
+        Ingress::sharing(self, viewer, name, form)
+    }
+
+    fn every_application(
+        &self,
+        viewer: &Viewer<'_>,
+        query: Result<AfterParams, FormError>,
+    ) -> impl Future<Output = Answer> + Send {
+        Ingress::every_application_page(self, viewer, query)
+    }
+
+    fn operation_log(
+        &self,
+        viewer: &Viewer<'_>,
+        query: Result<LogParams, FormError>,
+        raw: &str,
+    ) -> impl Future<Output = Answer> + Send {
+        Ingress::operation_log_page(self, viewer, query, raw)
+    }
+
+    fn resources(
+        &self,
+        viewer: &Viewer<'_>,
+        query: Result<AfterParams, FormError>,
+    ) -> impl Future<Output = Answer> + Send {
+        Ingress::resources_page(self, viewer, query)
+    }
+
+    fn resource(
+        &self,
+        viewer: &Viewer<'_>,
+        name: &str,
+        query: Result<ResourceParams, FormError>,
+    ) -> impl Future<Output = Answer> + Send {
+        Ingress::resource_page(self, viewer, name, query)
+    }
+
+    fn outbound(&self, viewer: &Viewer<'_>) -> impl Future<Output = Answer> + Send {
+        Ingress::outbound_page(self, viewer)
+    }
+
+    fn installation(&self, viewer: &Viewer<'_>) -> impl Future<Output = Answer> + Send {
+        Ingress::installation_page(self, viewer)
+    }
+
+    fn confirm_disable(
+        &self,
+        viewer: &Viewer<'_>,
+        name: &str,
+    ) -> impl Future<Output = Answer> + Send {
+        Ingress::confirm_disable(self, viewer, name)
+    }
+
+    fn switch(
+        &self,
+        viewer: &Viewer<'_>,
+        name: &str,
+        disable: bool,
+        form: PageForm,
+    ) -> impl Future<Output = Answer> + Send {
+        Ingress::switch(self, viewer, name, disable, form)
+    }
+
+    fn set_grant(
+        &self,
+        viewer: &Viewer<'_>,
+        name: &str,
+        form: PageForm,
+    ) -> impl Future<Output = Answer> + Send {
+        Ingress::set_grant(self, viewer, name, form)
+    }
+
+    fn confirm_revoke(
+        &self,
+        viewer: &Viewer<'_>,
+        name: &str,
+        query: Result<RevokeParams, FormError>,
+    ) -> impl Future<Output = Answer> + Send {
+        Ingress::confirm_revoke(self, viewer, name, query)
+    }
+
+    fn revoke(
+        &self,
+        viewer: &Viewer<'_>,
+        name: &str,
+        form: PageForm,
+    ) -> impl Future<Output = Answer> + Send {
+        Ingress::revoke(self, viewer, name, form)
     }
 }
 
@@ -206,103 +403,61 @@ impl<S: Send + Sync> FromRequestParts<S> for Stand {
     }
 }
 
-/// What the Dashboard refuses before its routes decide anything: nobody
-/// signed in, a request from another origin, and, under `/admin`, anyone who
-/// is not a Platform administrator.
-async fn gate<H: PageHost>(State(host): State<Arc<H>>, request: Request, next: Next) -> Response {
-    let (mut parts, body) = request.into_parts();
-    let port = parts.extensions.get::<Reached>().and_then(|r| r.port);
-    // Copied: the host, once a request, to name the Dashboard's own origin.
-    let own_host = parts
-        .extensions
-        .get::<Reached>()
-        .map(|r| r.host.clone())
-        .unwrap_or_default();
-    let stated = host.sign_in().user_of(&parts);
-    let user = match host.signed_in(&parts, stated, port).await {
-        Ok(user) => user,
-        Err(refusal) => return (*refusal).map(axum::body::Body::new),
-    };
-    if let Some(visited) = parts.extensions.get::<Arc<Visited>>() {
-        visited.know_user(&user.id);
-    }
-    if from_another_origin(
-        &parts.method,
-        &parts.headers,
-        &host.own_origin(&own_host, port),
-    ) {
-        return PageError::AnotherOrigin.into_response();
-    }
-    let standing = Arc::new(host.standing(user, port).await);
-    if is_admin_path(parts.uri.path()) && !standing.admin {
-        return PageError::NotAnAdministrator(standing).into_response();
-    }
-    parts.extensions.insert(standing);
-    let mut response = next.run(Request::from_parts(parts, body)).await;
-    // axum names the methods of a path on any answer it gives for a method
-    // the path does not take; only the `405` page says them (the way the
-    // contract writes them).
-    if response.status() != StatusCode::METHOD_NOT_ALLOWED {
-        response.headers_mut().remove(axum::http::header::ALLOW);
-    }
-    response
-}
+/// The Dashboard as a [`Surface`]: its gate is who is signed in, the origin
+/// rule, and, under `/admin`, whether the person is a Platform administrator;
+/// its `405` page says `Allow`.
+pub(crate) struct Dashboard<H>(PhantomData<fn() -> H>);
 
-/// A route of the Dashboard, built the one way: the methods it takes
-/// (`reading` is `GET` and `HEAD`), and the refusal of every other with the
-/// `405` page and the `Allow` those methods make.
-pub(crate) struct PageRoute<H> {
-    router: MethodRouter<Arc<H>>,
-    reads: bool,
-    posts: bool,
-}
+type PageRoute<H> = page_routes::PageRoute<Dashboard<H>>;
 
-impl<H: PageHost> PageRoute<H> {
-    fn new() -> Self {
-        Self {
-            router: MethodRouter::new(),
-            reads: false,
-            posts: false,
+impl<H: PageHost> Surface for Dashboard<H> {
+    type Host = H;
+    type Error = PageError;
+    const SAYS_ALLOW: bool = true;
+
+    fn refused(_: &H, extensions: &Extensions, refusal: Refusal) -> PageError {
+        let Some(standing) = extensions.get::<Arc<Standing>>() else {
+            return PageError::NoGate;
+        };
+        // Shared, not copied.
+        let standing = Arc::clone(standing);
+        match refusal {
+            Refusal::NotFound => PageError::NotFound(standing),
+            Refusal::MethodNotAllowed { allow } => PageError::MethodNotAllowed { standing, allow },
         }
     }
 
-    /// `GET` and `HEAD`, which answer alike (`HEAD` without the body).
-    fn reading<T: 'static>(mut self, handler: impl Handler<T, Arc<H>>) -> Self {
-        self.router = self
-            .router
-            .on(MethodFilter::GET.or(MethodFilter::HEAD), handler);
-        self.reads = true;
-        self
-    }
-
-    fn posting<T: 'static>(mut self, handler: impl Handler<T, Arc<H>>) -> Self {
-        self.router = self.router.on(MethodFilter::POST, handler);
-        self.posts = true;
-        self
-    }
-
-    /// The route, with every method it does not take refused with the `Allow`
-    /// of the ones it does.
-    fn finish(self) -> MethodRouter<Arc<H>> {
-        let allow = match (self.reads, self.posts) {
-            (true, false) => "GET, HEAD",
-            (false, true) => "POST",
-            (true, true) => "GET, HEAD, POST",
-            (false, false) => "",
+    /// Nobody signed in, a request from another origin, and, under `/admin`,
+    /// anyone who is not a Platform administrator, in that order.
+    async fn admit(host: &H, parts: &mut Parts) -> Result<(), Response> {
+        let port = parts.extensions.get::<Reached>().and_then(|r| r.port);
+        // Copied: the host, once a request, to name the Dashboard's own origin.
+        let own_host = parts
+            .extensions
+            .get::<Reached>()
+            .map(|r| r.host.clone())
+            .unwrap_or_default();
+        let stated = host.sign_in().user_of(parts);
+        let user = match host.signed_in(parts, stated, port).await {
+            Ok(user) => user,
+            Err(refusal) => return Err((*refusal).map(axum::body::Body::new)),
         };
-        self.router.fallback(
-            move |stand: Stand, empty: EmptyName, _: Method| async move {
-                // A path with no name in it is no page of the Dashboard's.
-                if empty.0 {
-                    PageError::NotFound(stand.0)
-                } else {
-                    PageError::MethodNotAllowed {
-                        standing: stand.0,
-                        allow,
-                    }
-                }
-            },
-        )
+        if let Some(visited) = parts.extensions.get::<Arc<Visited>>() {
+            visited.know_user(&user.id);
+        }
+        if from_another_origin(
+            &parts.method,
+            &parts.headers,
+            &host.own_origin(&own_host, port),
+        ) {
+            return Err(PageError::AnotherOrigin.into_response());
+        }
+        let standing = Arc::new(host.standing(user, port).await);
+        if is_admin_path(parts.uri.path()) && !standing.admin {
+            return Err(PageError::NotAnAdministrator(standing).into_response());
+        }
+        parts.extensions.insert(standing);
+        Ok(())
     }
 }
 
@@ -374,7 +529,7 @@ pub(crate) fn routes<H: PageHost>(host: Arc<H>) -> Router {
         .with_state(Arc::clone(&host));
     // The gate is outside the router, so that it decides before the path and
     // the method do, on every path.
-    Router::new().fallback_service(from_fn_with_state(host, gate::<H>).layer(pages))
+    page_routes::gated::<Dashboard<H>>(host, pages)
 }
 
 /// A name in the path that cannot be read (never: the route has `{name}`) is
@@ -391,8 +546,7 @@ async fn list<H: PageHost>(
     query: Result<PageQuery<ListParams>, FormError>,
 ) -> Answer {
     let viewer = stand.0.viewer();
-    host.ingress()
-        .list(&viewer, query.map(|PageQuery(q)| q), at.port)
+    host.list(&viewer, query.map(|PageQuery(q)| q), at.port)
         .await
 }
 
@@ -406,7 +560,6 @@ async fn application<H: PageHost>(
     let name = named(name, &stand)?;
     let viewer = stand.0.viewer();
     Ok(host
-        .ingress()
         .application(&viewer, &name, query.map(|PageQuery(q)| q), at.port)
         .await)
 }
@@ -419,7 +572,7 @@ async fn sharing<H: PageHost>(
 ) -> Result<Answer, PageError> {
     let name = named(name, &stand)?;
     let viewer = stand.0.viewer();
-    Ok(host.ingress().sharing(&viewer, &name, form).await)
+    Ok(host.sharing(&viewer, &name, form).await)
 }
 
 /// `GET /admin`: on to the Applications.
@@ -433,20 +586,23 @@ async fn every_application<H: PageHost>(
     query: Result<PageQuery<AfterParams>, FormError>,
 ) -> Answer {
     let viewer = stand.0.viewer();
-    host.ingress()
-        .every_application_page(&viewer, query.map(|PageQuery(q)| q))
+    host.every_application(&viewer, query.map(|PageQuery(q)| q))
         .await
 }
 
 async fn operation_log<H: PageHost>(
     State(host): State<Arc<H>>,
     stand: Stand,
+    RawQuery(raw): RawQuery,
     query: Result<PageQuery<LogParams>, FormError>,
 ) -> Answer {
     let viewer = stand.0.viewer();
-    host.ingress()
-        .operation_log_page(&viewer, query.map(|PageQuery(q)| q))
-        .await
+    host.operation_log(
+        &viewer,
+        query.map(|PageQuery(q)| q),
+        raw.as_deref().unwrap_or(""),
+    )
+    .await
 }
 
 async fn resources<H: PageHost>(
@@ -455,9 +611,7 @@ async fn resources<H: PageHost>(
     query: Result<PageQuery<AfterParams>, FormError>,
 ) -> Answer {
     let viewer = stand.0.viewer();
-    host.ingress()
-        .resources_page(&viewer, query.map(|PageQuery(q)| q))
-        .await
+    host.resources(&viewer, query.map(|PageQuery(q)| q)).await
 }
 
 async fn resource<H: PageHost>(
@@ -469,19 +623,18 @@ async fn resource<H: PageHost>(
     let name = named(name, &stand)?;
     let viewer = stand.0.viewer();
     Ok(host
-        .ingress()
-        .resource_page(&viewer, &name, query.map(|PageQuery(q)| q))
+        .resource(&viewer, &name, query.map(|PageQuery(q)| q))
         .await)
 }
 
 async fn outbound<H: PageHost>(State(host): State<Arc<H>>, stand: Stand) -> Answer {
     let viewer = stand.0.viewer();
-    host.ingress().outbound_page(&viewer).await
+    host.outbound(&viewer).await
 }
 
 async fn installation<H: PageHost>(State(host): State<Arc<H>>, stand: Stand) -> Answer {
     let viewer = stand.0.viewer();
-    host.ingress().installation_page(&viewer).await
+    host.installation(&viewer).await
 }
 
 async fn confirm_disable<H: PageHost>(
@@ -491,7 +644,7 @@ async fn confirm_disable<H: PageHost>(
 ) -> Result<Answer, PageError> {
     let name = named(name, &stand)?;
     let viewer = stand.0.viewer();
-    Ok(host.ingress().confirm_disable(&viewer, &name).await)
+    Ok(host.confirm_disable(&viewer, &name).await)
 }
 
 async fn disable<H: PageHost>(
@@ -502,7 +655,7 @@ async fn disable<H: PageHost>(
 ) -> Result<Answer, PageError> {
     let name = named(name, &stand)?;
     let viewer = stand.0.viewer();
-    Ok(host.ingress().switch(&viewer, &name, true, form).await)
+    Ok(host.switch(&viewer, &name, true, form).await)
 }
 
 async fn enable<H: PageHost>(
@@ -513,7 +666,7 @@ async fn enable<H: PageHost>(
 ) -> Result<Answer, PageError> {
     let name = named(name, &stand)?;
     let viewer = stand.0.viewer();
-    Ok(host.ingress().switch(&viewer, &name, false, form).await)
+    Ok(host.switch(&viewer, &name, false, form).await)
 }
 
 async fn set_grant<H: PageHost>(
@@ -524,7 +677,7 @@ async fn set_grant<H: PageHost>(
 ) -> Result<Answer, PageError> {
     let name = named(name, &stand)?;
     let viewer = stand.0.viewer();
-    Ok(host.ingress().set_grant(&viewer, &name, form).await)
+    Ok(host.set_grant(&viewer, &name, form).await)
 }
 
 async fn confirm_revoke<H: PageHost>(
@@ -536,7 +689,6 @@ async fn confirm_revoke<H: PageHost>(
     let name = named(name, &stand)?;
     let viewer = stand.0.viewer();
     Ok(host
-        .ingress()
         .confirm_revoke(&viewer, &name, query.map(|PageQuery(q)| q))
         .await)
 }
@@ -549,5 +701,5 @@ async fn revoke<H: PageHost>(
 ) -> Result<Answer, PageError> {
     let name = named(name, &stand)?;
     let viewer = stand.0.viewer();
-    Ok(host.ingress().revoke(&viewer, &name, form).await)
+    Ok(host.revoke(&viewer, &name, form).await)
 }

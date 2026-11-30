@@ -28,9 +28,13 @@
 //! header axum added, and for `HEAD` a body that is empty but says the size
 //! the old body said.
 //!
-//! **An Application's request never enters axum.** A request for any other
-//! host (an Application's, or one with no usable `Host`, which the old path
-//! refuses) goes straight to [`Ingress::handle`] with its own body, as it
+//! **An Application's request never enters axum, but one path.** With OIDC
+//! connected, a request for `/_vm/session` (any method) on an address under the
+//! domain that has a name, an Application's or the Dashboard's, is answered by
+//! the session router ([`crate::oidc::routes::session_routes`]), which does not
+//! read its body: it is handed over wrapped as it came and dropped unread. Every
+//! other request of an Application (and one with no usable `Host`, which the old
+//! path refuses) goes straight to [`Ingress::handle`] with its own body, as it
 //! does today: its body is fed from the connection only when the code asks
 //! (ADR 0030, decision of 2026-11-22), and no layer may hold it.
 //!
@@ -318,23 +322,20 @@ impl Hosts {
         // whole router: the stand-in's headers are read first (a malformed
         // one is refused before anything else), and the record is written
         // around it all.
-        let paged = |router: Router| {
-            router
-                .layer(from_fn_with_state(
-                    Arc::clone(&ingress),
-                    refuse_a_malformed_stand_in,
-                ))
-                .layer(from_fn(record_page_request))
-        };
-        let dashboard = paged(dashboard::routes::routes(Arc::clone(&ingress)));
+        let dashboard = paged(
+            Arc::clone(&ingress),
+            dashboard::routes::routes(Arc::clone(&ingress)),
+        );
         let auth = ingress
             .oidc
             .as_ref()
-            .map(|oidc| paged(oidc::routes::routes(Arc::clone(oidc))));
-        let session = ingress
-            .oidc
-            .as_ref()
-            .map(|oidc| paged(oidc::routes::session_routes(Arc::clone(oidc))));
+            .map(|oidc| paged(Arc::clone(&ingress), oidc::routes::routes(Arc::clone(oidc))));
+        let session = ingress.oidc.as_ref().map(|oidc| {
+            paged(
+                Arc::clone(&ingress),
+                oidc::routes::session_routes(Arc::clone(oidc)),
+            )
+        });
         let routers = Routers::new(
             move |request: Request| {
                 let ingress = Arc::clone(&old);
@@ -421,16 +422,37 @@ async fn record_request(mut request: Request, next: Next) -> Response {
     tracing::Instrument::instrument(served, span).await
 }
 
+/// What a page's layer asks of the program: the sign-in in use, whose
+/// stand-in headers it reads.
+pub(crate) trait StandsIn: Send + Sync + 'static {
+    fn stands_in(&self) -> &dyn SignIn;
+}
+
+impl StandsIn for Ingress {
+    fn stands_in(&self) -> &dyn SignIn {
+        &*self.sign_in
+    }
+}
+
+/// The layers every router of the pages has, from the inside out: the
+/// stand-in's headers are read first (a malformed one is refused before
+/// anything else), and the record is written around it all.
+pub(crate) fn paged<H: StandsIn>(host: Arc<H>, router: Router) -> Router {
+    router
+        .layer(from_fn_with_state(host, refuse_a_malformed_stand_in::<H>))
+        .layer(from_fn(record_page_request))
+}
+
 /// What the pages' routers do before anything else: a stand-in sign-in that
 /// is malformed is `400`, whatever the address and the path (the old path
 /// reads the stand-in's headers before it looks at the address).
-async fn refuse_a_malformed_stand_in(
-    State(ingress): State<Arc<Ingress>>,
+async fn refuse_a_malformed_stand_in<H: StandsIn>(
+    State(host): State<Arc<H>>,
     request: Request,
     next: Next,
 ) -> Response {
     let (parts, body) = request.into_parts();
-    if let SignedIn::Malformed(_) = ingress.sign_in.user_of(&parts) {
+    if let SignedIn::Malformed(_) = host.stands_in().user_of(&parts) {
         return crate::sign_in::malformed_refusal().map(Body::new);
     }
     next.run(Request::from_parts(parts, body)).await
@@ -835,6 +857,198 @@ mod surface_tests {
         assert_eq!(of(Some("api.other.test")), Surface::Application);
         assert_eq!(of(Some("")), Surface::Application);
         assert_eq!(of(None), Surface::Application);
+    }
+
+    fn reached(values: &[&[u8]]) -> Option<Reached> {
+        let mut headers = hyper::HeaderMap::new();
+        for value in values {
+            headers.append(
+                HOST,
+                HeaderValue::from_bytes(value).expect("a header value"),
+            );
+        }
+        reached_of(&headers, "example.test")
+    }
+
+    fn surface_of(values: &[&[u8]]) -> Surface {
+        Surface::reaching(reached(values).as_ref())
+    }
+
+    // The same reading the old path made of the `Host` (`host_name`,
+    // `name_under`): these are what a crafted value comes to.
+    #[test]
+    fn with_two_host_headers_the_first_decides() {
+        assert_eq!(
+            surface_of(&[b"api.example.test", b"notes.example.test"]),
+            Surface::Api
+        );
+        assert_eq!(
+            surface_of(&[b"notes.example.test", b"api.example.test"]),
+            Surface::Application
+        );
+    }
+
+    #[test]
+    fn a_trailing_dot_or_a_deeper_or_other_name_is_an_applications() {
+        for value in [
+            &b"api.example.test."[..],
+            b"dashboard.example.test.",
+            b"a.api.example.test",
+            b"apiexample.test",
+            b"api.example.test.evil.test",
+            b"api.example.test:abc",
+        ] {
+            assert_eq!(surface_of(&[value]), Surface::Application, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn a_port_is_the_digits_after_the_last_colon_and_is_not_part_of_the_name() {
+        assert_eq!(
+            reached(&[b"api.example.test:8443"]).and_then(|r| r.port),
+            Some(8443)
+        );
+        assert_eq!(surface_of(&[b"auth.example.test:8443"]), Surface::Auth);
+        // Too large for a port, or empty: no port, still that host.
+        for value in [&b"api.example.test:99999"[..], b"api.example.test:"] {
+            let found = reached(&[value]).expect("a host");
+            assert_eq!(
+                (found.host.as_str(), found.port),
+                ("api.example.test", None)
+            );
+            assert_eq!(Surface::reaching(Some(&found)), Surface::Api);
+        }
+    }
+
+    #[test]
+    fn the_name_is_read_in_lower_case_and_trimmed_and_a_value_that_is_no_text_is_none() {
+        let found = reached(&[b"  DASHBOARD.Example.TEST:80 "]).expect("a host");
+        assert_eq!(found.host, "dashboard.example.test");
+        assert_eq!(found.name.as_deref(), Some("dashboard"));
+        assert_eq!(found.port, Some(80));
+        assert!(reached(&[b"\xff\xfe.example.test"]).is_none());
+        assert!(reached(&[b" "]).is_none());
+        assert!(reached(&[b":8080"]).is_none());
+        assert!(reached(&[]).is_none());
+        assert_eq!(Surface::reaching(None), Surface::Application);
+    }
+}
+
+/// What the layers every router of the pages has do around the real routes
+/// of the Dashboard (with the test's host): which `request` record is
+/// written, for whom, and the id header.
+#[cfg(test)]
+mod page_layer_tests {
+    use super::*;
+    use crate::dashboard::routes::routes;
+    use crate::dashboard::routes_tests::Fake;
+    use crate::sign_in::StandInSignIn;
+    use http_body_util::BodyExt;
+
+    impl StandsIn for Fake {
+        fn stands_in(&self) -> &dyn SignIn {
+            &StandInSignIn
+        }
+    }
+
+    /// The status, the id header and the `request` records one request makes.
+    fn go(method: &str, uri: &str, headers: &[(&str, String)]) -> (StatusCode, bool, Vec<String>) {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .extension(Reached {
+                host: "dashboard.example.test".to_owned(),
+                name: Some("dashboard".to_owned()),
+                port: None,
+            });
+        for (name, value) in headers {
+            request = request.header(*name, value.as_str());
+        }
+        let request = request.body(Body::empty()).expect("a request");
+        let mut done = None;
+        let lines = crate::log::captured_in_tests(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a runtime");
+            done = Some(runtime.block_on(async {
+                let router = paged(Arc::new(Fake), routes(Arc::new(Fake)));
+                let response = router.oneshot(request).await.expect("infallible");
+                let status = response.status();
+                let id = response.headers().contains_key("x-vm-request-id");
+                drop(response.into_body().collect().await);
+                (status, id)
+            }));
+        });
+        let (status, id) = done.expect("an answer");
+        let records = lines
+            .into_iter()
+            .filter(|line| line.contains(r#""event":"request""#))
+            .collect();
+        (status, id, records)
+    }
+
+    #[test]
+    fn a_refusal_of_the_gate_after_the_sign_in_knows_the_user_and_before_it_does_not() {
+        let ada = ("x-vm-stand-in-user", "ada".to_owned());
+        // 403 (another origin): the User is known.
+        let (status, id, records) = go(
+            "POST",
+            "/",
+            &[ada.clone(), ("origin", "http://evil.test".to_owned())],
+        );
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(id);
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert!(
+            records[0].contains(r#""user":"ada""#) && records[0].contains(r#""status":403"#),
+            "{}",
+            records[0]
+        );
+        // 403 for an administrator's page (not one): the User is known too.
+        let (status, _, records) = go("GET", "/admin", std::slice::from_ref(&ada));
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(records[0].contains(r#""user":"ada""#), "{}", records[0]);
+        // 404 and 405 of a route: the User is known.
+        for (method, uri, wanted) in [("GET", "/nowhere", 404), ("PUT", "/", 405)] {
+            let (status, _, records) = go(method, uri, std::slice::from_ref(&ada));
+            assert_eq!(status.as_u16(), wanted);
+            assert!(records[0].contains(r#""user":"ada""#), "{}", records[0]);
+        }
+        // 401: nobody is known.
+        let (status, id, records) = go("GET", "/", &[]);
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(id);
+        assert!(
+            records[0].contains(r#""user":null"#) && records[0].contains(r#""status":401"#),
+            "{}",
+            records[0]
+        );
+        // 401 even from another origin: the sign-in is asked first.
+        let (status, _, records) = go("POST", "/", &[("origin", "http://evil.test".to_owned())]);
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(records[0].contains(r#""user":null"#), "{}", records[0]);
+    }
+
+    #[test]
+    fn a_malformed_stand_in_is_400_before_the_gate_whatever_the_path_and_is_recorded_without_a_user()
+     {
+        for (method, uri) in [
+            ("GET", "/"),
+            ("POST", "/applications/notes/sharing"),
+            ("GET", "/nowhere"),
+            ("GET", "/admin/x"),
+        ] {
+            let (status, id, records) = go(method, uri, &[("x-vm-stand-in-user", "a".repeat(300))]);
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{method} {uri}");
+            assert!(id, "{method} {uri}");
+            assert_eq!(records.len(), 1);
+            assert!(
+                records[0].contains(r#""user":null"#) && records[0].contains(r#""status":400"#),
+                "{}",
+                records[0]
+            );
+        }
     }
 }
 

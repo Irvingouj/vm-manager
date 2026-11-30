@@ -1,8 +1,8 @@
 //! The real `routes()` of the sign-in address, and the route of an
 //! Application's `/_vm/session`, with a host that knows whether OIDC is
 //! connected and nothing else: what is answered before a handler reaches
-//! the provider or the database (`oidc()` is never reached here, so a test
-//! that reaches it fails). What needs them is pinned by the black-box files
+//! the provider or the database (a step here says what its route handed it).
+//! What needs them is pinned by the black-box files
 //! (`oidc_sign_in`, `oidc_sign_out`, `oidc_origin`, `oidc_cookies`,
 //! `oidc_under_way`, `tool_sign_in`, `tool_browser_sign_in`).
 
@@ -13,19 +13,18 @@ use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
-use super::Oidc;
 use super::routes::{SignInHost, routes, session_routes};
+use super::tool::ToolParams;
+use super::{CallbackParams, SessionParams, SignInParams};
 use crate::origin::{Public, Reached};
+use crate::page_input::{FormError, PageForm};
+use axum::http::request::Parts;
 
 struct Fake {
     connected: bool,
 }
 
 impl SignInHost for Fake {
-    fn oidc(&self) -> &Oidc {
-        unreachable!("a test that reaches the provider or the database needs them")
-    }
-
     fn is_connected(&self) -> bool {
         self.connected
     }
@@ -41,6 +40,61 @@ impl SignInHost for Fake {
     fn domain(&self) -> &str {
         "example.test"
     }
+
+    async fn sign_in(&self, _: &Parts, _: Option<u16>, params: SignInParams) -> Option<Answer> {
+        Some(said_by("sign_in", &format!("{params:?}")))
+    }
+
+    async fn callback(&self, _: &Parts, _: Option<u16>, params: CallbackParams) -> Option<Answer> {
+        Some(said_by("callback", &format!("{params:?}")))
+    }
+
+    async fn tool_begin(
+        &self,
+        _: &Parts,
+        _: Option<u16>,
+        query: Result<ToolParams, FormError>,
+    ) -> Option<Answer> {
+        Some(said_by("tool_begin", &format!("{query:?}")))
+    }
+
+    async fn tool_answer(&self, _: &Parts, form: PageForm) -> Answer {
+        said_by("tool_answer", &format!("{:?}", form.read::<Probe>().await))
+    }
+
+    async fn me(&self, _: &Parts) -> Answer {
+        said_by("me", "")
+    }
+
+    async fn sign_out(&self, _: &Parts) -> Answer {
+        said_by("sign_out", "")
+    }
+
+    async fn session(
+        &self,
+        _: &Parts,
+        application: &str,
+        _: Option<u16>,
+        params: SessionParams,
+    ) -> Answer {
+        said_by("session", &format!("{application} {params:?}"))
+    }
+}
+
+type Answer = hyper::Response<http_body_util::Full<bytes::Bytes>>;
+
+#[derive(Debug, serde::Deserialize)]
+#[expect(dead_code, reason = "read through Debug, in what a step says")]
+struct Probe {
+    a: Option<String>,
+}
+
+/// What a step says in these tests: which step it is, and what its route
+/// handed it.
+fn said_by(step: &str, what: &str) -> Answer {
+    hyper::Response::new(http_body_util::Full::new(bytes::Bytes::from(format!(
+        "{step} {what}"
+    ))))
 }
 
 struct Said {
@@ -56,6 +110,17 @@ async fn send(
     headers: &[(&str, &str)],
     name: &str,
 ) -> Said {
+    send_body(router, method, uri, headers, name, Vec::new()).await
+}
+
+async fn send_body(
+    router: axum::Router,
+    method: Method,
+    uri: &str,
+    headers: &[(&str, &str)],
+    name: &str,
+    body: Vec<u8>,
+) -> Said {
     let mut request = Request::builder()
         .method(method)
         .uri(uri)
@@ -67,7 +132,7 @@ async fn send(
     for (header, value) in headers {
         request = request.header(*header, *value);
     }
-    let request = request.body(Body::empty()).expect("a request");
+    let request = request.body(Body::from(body)).expect("a request");
     let response = router.oneshot(request).await.expect("infallible");
     let (parts, body) = response.into_parts();
     let bytes = body.collect().await.expect("a body").to_bytes();
@@ -208,5 +273,142 @@ async fn an_applications_session_step_takes_only_a_get_and_says_so_with_the_way_
         // The way on is the Application's own address.
         assert!(said.text.contains("http://notes.example.test/"), "{method}");
         assert!(said.headers.get(header::ALLOW).is_none(), "{method}");
+    }
+}
+
+#[tokio::test]
+async fn a_query_given_twice_or_with_a_broken_escape_is_the_400_page_of_a_failed_sign_in() {
+    for (uri, name) in [
+        ("/sign-in?state=a&state=b", "auth"),
+        ("/sign-in?application=notes&x=%zz", "auth"),
+        ("/callback?code=a&code=b", "auth"),
+        ("/callback?state=%zz", "auth"),
+        ("/_vm/session?code=a&code=b", "notes"),
+        ("/_vm/session?next=%", "notes"),
+    ] {
+        let router = if name == "auth" {
+            auth(true)
+        } else {
+            session_routes(Arc::new(Fake { connected: true }))
+        };
+        let said = send(router, Method::GET, uri, &[], name).await;
+        assert_eq!(said.status, StatusCode::BAD_REQUEST, "{uri}");
+        assert!(
+            said.text
+                .contains("a parameter is given twice, or has a % that is not an escape"),
+            "{uri}: {}",
+            said.text
+        );
+        assert!(said.headers.get(header::ALLOW).is_none(), "{uri}");
+    }
+    // An Application's own address is the way on, for a session step.
+    let router = session_routes(Arc::new(Fake { connected: true }));
+    let said = send(
+        router,
+        Method::GET,
+        "/_vm/session?code=a&code=b",
+        &[],
+        "notes",
+    )
+    .await;
+    assert!(said.text.contains("http://notes.example.test/"));
+}
+
+#[tokio::test]
+async fn a_query_that_is_read_reaches_its_step_with_over_long_values_marked() {
+    let said = send(
+        auth(true),
+        Method::GET,
+        "/sign-in?application=notes&state=s&other=1",
+        &[],
+        "auth",
+    )
+    .await;
+    assert_eq!(said.status, StatusCode::OK);
+    assert!(
+        said.text.contains("Short(\"notes\")") && said.text.contains("next: None"),
+        "{}",
+        said.text
+    );
+    let long = "a".repeat(4097);
+    let said = send(
+        auth(true),
+        Method::GET,
+        &format!("/callback?iss={long}&code=c"),
+        &[],
+        "auth",
+    )
+    .await;
+    assert!(said.text.contains("iss: Some(TooLong)"), "{}", said.text);
+    // The tool's page says its own words for a query it cannot read: the route
+    // hands the refusal on.
+    let said = send(auth(true), Method::GET, "/tool?port=1&port=2", &[], "auth").await;
+    assert!(
+        said.text.starts_with("tool_begin Err(Twice"),
+        "{}",
+        said.text
+    );
+    let said = send(auth(true), Method::GET, "/tool?port=%zz", &[], "auth").await;
+    assert!(
+        said.text.starts_with("tool_begin Err(BrokenEscape"),
+        "{}",
+        said.text
+    );
+}
+
+#[tokio::test]
+async fn the_tool_form_is_read_as_a_form_within_4_kib() {
+    let form = ("content-type", "application/x-www-form-urlencoded");
+    let post = |headers: Vec<(&'static str, &'static str)>, body: Vec<u8>| async move {
+        send_body(auth(true), Method::POST, "/tool", &headers, "auth", body)
+            .await
+            .text
+    };
+    assert!(
+        post(vec![], b"a=1".to_vec())
+            .await
+            .contains("Err(NotAForm)")
+    );
+    assert!(post(vec![form], b"a=1".to_vec()).await.contains("Ok(Probe"));
+    assert!(
+        post(vec![form], b"a=1&a=2".to_vec())
+            .await
+            .contains("Twice")
+    );
+    assert!(
+        post(vec![form], vec![b'a'; 4097])
+            .await
+            .contains("TooLarge")
+    );
+    assert!(
+        !post(vec![form], vec![b'a'; 4096])
+            .await
+            .contains("TooLarge")
+    );
+}
+
+#[tokio::test]
+async fn a_cross_origin_post_is_refused_by_each_post_route() {
+    for path in ["/tool", "/sign-out", "/sign-in", "/callback", "/me"] {
+        let said = send(
+            auth(true),
+            Method::POST,
+            path,
+            &[("origin", "http://evil.test")],
+            "auth",
+        )
+        .await;
+        assert_eq!(said.status, StatusCode::FORBIDDEN, "{path}");
+    }
+    for method in [Method::GET, Method::HEAD] {
+        let said = send(
+            auth(true),
+            method.clone(),
+            "/me",
+            &[("sec-fetch-site", "cross-site")],
+            "auth",
+        )
+        .await;
+        assert_eq!(said.status, StatusCode::FORBIDDEN, "{method}");
     }
 }

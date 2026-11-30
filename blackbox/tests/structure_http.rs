@@ -77,24 +77,19 @@ const BUILT: [(&str, &str, usize); 8] = [
 /// The same for the pages: what builds a router, by file and form. A new
 /// place is a review finding: a route of the Dashboard or of the sign-in
 /// address is registered in that surface's `routes()`, through its
-/// `PageRoute`.
-const PAGES_BUILT: [(&str, &str, usize); 12] = [
-    ("crates/vibe/src/dashboard/routes.rs", ".fallback(", 2),
-    (
-        "crates/vibe/src/dashboard/routes.rs",
-        ".fallback_service(",
-        1,
-    ),
+/// `PageRoute` (crate::page_routes).
+const PAGES_BUILT: [(&str, &str, usize); 11] = [
+    ("crates/vibe/src/dashboard/routes.rs", ".fallback(", 1),
     ("crates/vibe/src/dashboard/routes.rs", ".route(", 14),
-    ("crates/vibe/src/dashboard/routes.rs", "MethodRouter", 4),
-    ("crates/vibe/src/dashboard/routes.rs", "Router::new(", 2),
-    ("crates/vibe/src/dashboard/routes.rs", "axum::routing", 1),
-    ("crates/vibe/src/oidc/routes.rs", ".fallback(", 2),
-    ("crates/vibe/src/oidc/routes.rs", ".fallback_service(", 2),
+    ("crates/vibe/src/dashboard/routes.rs", "Router::new(", 1),
+    ("crates/vibe/src/oidc/routes.rs", ".fallback(", 1),
     ("crates/vibe/src/oidc/routes.rs", ".route(", 6),
-    ("crates/vibe/src/oidc/routes.rs", "MethodRouter", 5),
-    ("crates/vibe/src/oidc/routes.rs", "Router::new(", 4),
-    ("crates/vibe/src/oidc/routes.rs", "axum::routing", 1),
+    ("crates/vibe/src/oidc/routes.rs", "Router::new(", 2),
+    ("crates/vibe/src/page_routes.rs", ".fallback(", 2),
+    ("crates/vibe/src/page_routes.rs", ".fallback_service(", 2),
+    ("crates/vibe/src/page_routes.rs", "MethodRouter", 5),
+    ("crates/vibe/src/page_routes.rs", "Router::new(", 2),
+    ("crates/vibe/src/page_routes.rs", "axum::routing", 1),
 ];
 
 /// The forms that build or wrap a router, which `BUILT` is counted over.
@@ -433,4 +428,104 @@ fn the_hand_readers_are_found_where_they_are_written() {
     assert_eq!(found["== Method::"], 1);
     assert_eq!(found[".method =="], 1);
     assert!(!found.contains_key("percent::decode"));
+}
+
+/// The routes a surface of pages registers: each `.route(` of its `routes()`
+/// takes a `PageRoute::new(..)` as its method router, and nothing else (a
+/// bare `get(..)` or `post(..)` would skip the refusal of every other method
+/// and the `Allow`). Gives what is registered some other way.
+fn routes_not_built_by_a_page_route(code: &str) -> Vec<String> {
+    let mut chunks = code.split(".route(");
+    chunks.next();
+    chunks
+        .filter(|chunk| {
+            !chunk
+                .split_once(',')
+                .is_some_and(|(_, after)| after.trim_start().starts_with("PageRoute::new("))
+        })
+        .map(|chunk| chunk.lines().take(2).collect::<Vec<_>>().join(" "))
+        .collect()
+}
+
+#[test]
+fn every_route_of_the_pages_is_built_by_a_page_route() {
+    let mut seen = 0;
+    for (file, code) in sources() {
+        if file != "crates/vibe/src/dashboard/routes.rs" && file != "crates/vibe/src/oidc/routes.rs"
+        {
+            continue;
+        }
+        let bare = routes_not_built_by_a_page_route(&code);
+        assert!(
+            bare.is_empty(),
+            "{file}: a route is not built by `PageRoute::new(` ({bare:?}): a route of a surface \
+             of pages takes its methods from `PageRoute` (crates/vibe/src/page_routes.rs), which \
+             refuses every other method."
+        );
+        seen += code.matches(".route(").count();
+    }
+    assert_eq!(
+        seen, 20,
+        "the routes of the pages were counted where they are written"
+    );
+}
+
+#[test]
+fn a_route_built_by_hand_is_found() {
+    let code = r#"
+        Router::new()
+            .route("/a", PageRoute::new().reading(a::<H>).finish())
+            .route("/b", get(b::<H>))
+            .route(
+                "/c",
+                post(c),
+            )
+    "#;
+    assert_eq!(routes_not_built_by_a_page_route(code).len(), 2);
+}
+
+/// The extractors of the pages whose refusal is a `FormError` nobody wrote
+/// words for: where a handler takes one, it takes it as a `Result`, so the
+/// route says its own. Gives the ones taken bare.
+fn extractors_taken_bare(code: &str) -> Vec<String> {
+    let mut bare = Vec::new();
+    for line in code.lines() {
+        let line = line.trim();
+        // A parameter of a handler: `name: Type,`.
+        let Some((_, kind)) = line.split_once(": ") else {
+            continue;
+        };
+        let kind = kind.trim_end_matches(',');
+        if (kind.starts_with("PageQuery<") || kind == "Name") && !line.contains("Result<") {
+            bare.push(line.to_owned());
+        }
+    }
+    bare
+}
+
+#[test]
+fn a_query_or_a_name_is_taken_as_a_result_so_the_route_says_its_own_words() {
+    for (file, code) in sources() {
+        if file != "crates/vibe/src/dashboard/routes.rs" && file != "crates/vibe/src/oidc/routes.rs"
+        {
+            continue;
+        }
+        let bare = extractors_taken_bare(&code);
+        assert!(
+            bare.is_empty(),
+            "{file}: {bare:?} taken without a `Result`: a `FormError` that nobody caught is a \
+             `500` (crates/vibe/src/page_input.rs); take it as `Result<_, FormError>`."
+        );
+    }
+}
+
+#[test]
+fn a_bare_extractor_is_found() {
+    assert_eq!(
+        extractors_taken_bare(
+            "    query: PageQuery<ListParams>,\n    name: Name,\n    ok: Result<Name, FormError>,\n    q: Result<PageQuery<A>, FormError>,\n"
+        )
+        .len(),
+        2
+    );
 }

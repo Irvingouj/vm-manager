@@ -41,7 +41,7 @@ mod admin_pages;
 mod pages;
 pub(crate) mod routes;
 #[cfg(test)]
-mod routes_tests;
+pub(crate) mod routes_tests;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -411,13 +411,13 @@ impl Ingress {
 }
 
 /// The query of `GET /`.
-#[derive(serde::Deserialize)]
+#[derive(Debug, serde::Deserialize)]
 pub(crate) struct ListParams {
     page: Option<String>,
 }
 
 /// The query of an Application's page.
-#[derive(serde::Deserialize)]
+#[derive(Debug, serde::Deserialize)]
 pub(crate) struct NoticeParams {
     changed: Option<String>,
 }
