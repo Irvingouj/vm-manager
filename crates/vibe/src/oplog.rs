@@ -301,8 +301,8 @@ impl OperationLog {
         request: &str,
         user: &str,
         resource: &str,
-        reason: &str,
     ) -> Result<(), DbError> {
+        // The one refusal of a pull, which the asker has no Grant for.
         self.write(async |client: &mut Client| {
             client
                 .execute(
@@ -310,8 +310,8 @@ impl OperationLog {
                                                 actor, own_database, operation, statement, outcome,
                                                 reason)
                      VALUES ($1, $2, NULL, NULL, $3, 'user', false, 'structure', NULL,
-                             'refused', $4)",
-                    &[&request, &user, &resource, &reason],
+                             'refused', 'no-grant')",
+                    &[&request, &user, &resource],
                 )
                 .await?;
             Ok(())

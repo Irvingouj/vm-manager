@@ -132,7 +132,7 @@ const VALUE_AND_MAP: [(&str, usize); 49] = [
     ("crates/vibe/src/api/error.rs", 1),
     ("crates/vibe/src/api/forms.rs", 1),
     ("crates/vibe/src/api/inputs.rs", 1),
-    ("crates/vibe/src/api/query.rs", 17),
+    ("crates/vibe/src/api/queries.rs", 16),
     ("crates/vibe/src/app_logs.rs", 3),
     ("crates/vibe/src/check.rs", 12),
     ("crates/vibe/src/dashboard/admin.rs", 8),
@@ -180,9 +180,7 @@ const VALUE_AND_MAP: [(&str, usize); 49] = [
 ];
 
 /// `.get("` by file, in files that mention `serde_json`.
-const GET_BY_NAME: [(&str, usize); 19] = [
-    ("crates/vibe/src/api/admin.rs", 1),
-    ("crates/vibe/src/api/forms.rs", 9),
+const GET_BY_NAME: [(&str, usize); 17] = [
     ("crates/vibe/src/check.rs", 9),
     ("crates/vibe/src/dashboard/admin.rs", 2),
     ("crates/vibe/src/gateway/mod.rs", 17),
@@ -221,8 +219,7 @@ const AS_OBJECT_OR_ARRAY: [(&str, usize); 9] = [
 
 /// Indexing by a string literal (`x["key"]`) by file, in files that
 /// mention `serde_json` or `Value`.
-const INDEX_BY_NAME: [(&str, usize); 7] = [
-    ("crates/vibe/src/api/admin.rs", 1),
+const INDEX_BY_NAME: [(&str, usize); 6] = [
     ("crates/vibe/src/dashboard/admin.rs", 3),
     ("crates/vibe/src/tool/data_loss.rs", 1),
     ("crates/vibe/src/tool/local/dev.rs", 8),

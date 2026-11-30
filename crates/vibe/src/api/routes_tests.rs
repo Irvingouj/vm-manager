@@ -258,3 +258,324 @@ async fn a_refusal_at_the_gate_carries_the_json_content_type_but_the_plain_401_i
         "text/plain; charset=utf-8"
     );
 }
+
+/// Each route whose refusal of a method is the plain one (no lookup comes
+/// first), with the methods it takes as `Allow` lists them, asked by a
+/// Platform administrator so that the administrators' paths answer too.
+/// The routes with a lookup before `405` (an Application, a Resource, its
+/// Grants, `disable` and `enable`) need the platform's parts for that, and
+/// are held by black-box tests (`blackbox/tests/api_*.rs`, `resources_*.rs`);
+/// what is answered before the lookup is tested below.
+const PLAIN: [(&str, &str); 13] = [
+    ("/v1/applications", "GET, POST"),
+    ("/v1/admin/applications", "GET"),
+    ("/v1/admin/resources", "GET"),
+    ("/v1/admin/resources/orders", "GET"),
+    ("/v1/admin/grants", "GET"),
+    ("/v1/operation-log", "GET"),
+    ("/v1/resources", "GET, POST"),
+    ("/v1/resources/orders/grants/devs", "DELETE"),
+    ("/v1/resources/orders/connection", "PUT"),
+    ("/v1/resources/orders/location", "PUT"),
+    ("/v1/outbound-hosts", "GET"),
+    ("/v1/outbound-hosts/api.example.com", "PUT, DELETE"),
+    ("/v1/admin/resources/a", "GET"),
+];
+
+#[tokio::test]
+async fn every_plain_route_refuses_other_methods_with_the_exact_allow_head_and_options_among_them()
+{
+    for (path, allow) in PLAIN {
+        for method in [Method::HEAD, Method::OPTIONS, Method::PATCH, Method::TRACE] {
+            let said = send(method.clone(), path, &[ROOT], Vec::new()).await;
+            assert_eq!(
+                said.status,
+                StatusCode::METHOD_NOT_ALLOWED,
+                "{method} {path}"
+            );
+            assert_eq!(said.headers[header::ALLOW], allow, "{method} {path}");
+            if method == Method::HEAD {
+                assert!(said.text.is_empty(), "{path}");
+            } else {
+                assert_eq!(reason(&said), "method-not-allowed", "{method} {path}");
+            }
+        }
+    }
+}
+
+/// The administrators' paths, whatever the method.
+const FOR_ADMINISTRATORS: [&str; 15] = [
+    "/v1/admin/applications",
+    "/v1/admin/resources",
+    "/v1/admin/resources/orders",
+    "/v1/admin/grants",
+    "/v1/operation-log",
+    "/v1/resources/orders/grants",
+    "/v1/resources/orders/grants/devs",
+    "/v1/resources/orders/connection",
+    "/v1/resources/orders/location",
+    "/v1/outbound-hosts/api.example.com",
+    "/v1/applications/a/disable",
+    "/v1/applications/a/enable",
+    "/v1/oidc",
+    "/v1/resources",
+    "/v1/admin/resources/a",
+];
+
+#[tokio::test]
+async fn an_administrators_path_refuses_who_is_not_one_whatever_the_method_and_before_the_body() {
+    for path in FOR_ADMINISTRATORS {
+        for method in [
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::DELETE,
+            Method::PATCH,
+            Method::HEAD,
+            Method::OPTIONS,
+        ] {
+            // `GET /v1/resources` is for anyone signed in.
+            if path == "/v1/resources" && method == Method::GET {
+                continue;
+            }
+            let said = send(method.clone(), path, &[ADA], b"not json".to_vec()).await;
+            assert_eq!(said.status, StatusCode::FORBIDDEN, "{method} {path}");
+            // A `HEAD` answer has no body.
+            if method != Method::HEAD {
+                assert_eq!(reason(&said), "not-an-administrator", "{method} {path}");
+            }
+        }
+    }
+    // `PATCH` and `DELETE` of one Resource are the administrators' too; the
+    // other methods of it are told to anyone after the Resource is found.
+    for method in [Method::PATCH, Method::DELETE] {
+        let said = send(method.clone(), "/v1/resources/orders", &[ADA], Vec::new()).await;
+        assert_eq!(
+            (said.status, reason(&said)),
+            (StatusCode::FORBIDDEN, "not-an-administrator"),
+            "{method}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn nobody_signed_in_is_told_so_before_anything_of_the_path_on_every_route() {
+    for path in FOR_ADMINISTRATORS.into_iter().chain([
+        "/v1/applications",
+        "/v1/applications/a",
+        "/v1/resources/orders/structure",
+    ]) {
+        let said = send(Method::GET, path, &[], Vec::new()).await;
+        assert_eq!(said.status, StatusCode::UNAUTHORIZED, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn a_body_past_its_bound_is_413_first_and_the_bound_is_16_mib_or_64_kib_by_the_path() {
+    // 64 KiB on the paths of "Resources and Grants in full", whoever sends.
+    let past_small = vec![b' '; 64 * 1024 + 1];
+    for (method, path) in [
+        (Method::POST, "/v1/resources"),
+        (Method::PATCH, "/v1/resources/orders"),
+        (Method::POST, "/v1/resources/orders/grants"),
+        (Method::PUT, "/v1/resources/orders/connection"),
+        (Method::PUT, "/v1/resources/orders/location"),
+        (Method::GET, "/v1/admin/resources"),
+    ] {
+        for who in [ADA, ROOT] {
+            let said = send(method.clone(), path, &[who], past_small.clone()).await;
+            assert_eq!(
+                (said.status, reason(&said)),
+                (StatusCode::PAYLOAD_TOO_LARGE, "too-large"),
+                "{method} {path}"
+            );
+            assert!(said.text.contains("64 KiB"), "{path}: {}", said.text);
+        }
+    }
+    // 16 MiB on a bundle's path, for a User; 64 KiB is no bound there.
+    let said = send(Method::POST, "/v1/applications", &[ADA], past_small).await;
+    assert_eq!(
+        (said.status, reason(&said)),
+        (StatusCode::BAD_REQUEST, "malformed")
+    );
+    let past_bundle = vec![b' '; 16 * 1024 * 1024 + 1];
+    for path in ["/v1/applications", "/v1/applications/a/versions"] {
+        let said = send(Method::POST, path, &[ADA], past_bundle.clone()).await;
+        assert_eq!(
+            (said.status, reason(&said)),
+            (StatusCode::PAYLOAD_TOO_LARGE, "too-large"),
+            "{path}"
+        );
+        assert!(said.text.contains("16 MiB"), "{path}: {}", said.text);
+    }
+}
+
+#[tokio::test]
+async fn a_path_the_api_does_not_have_is_404_after_who_is_calling_and_the_bound() {
+    for path in [
+        "/v1/nothing",
+        "/v1/",
+        "/v1",
+        "/v2/applications",
+        "/v1/applications/",
+        "/v1/applications/a/b",
+        "/v1/applications/a/versions/1/x",
+        "/v1/resources/orders/other",
+    ] {
+        let said = send(Method::GET, path, &[ADA], Vec::new()).await;
+        assert_eq!(
+            (said.status, reason(&said)),
+            (StatusCode::NOT_FOUND, "not-found"),
+            "{path}"
+        );
+        assert!(said.text.contains("/v1/me"), "{path}: it lists the paths");
+        let said = send(Method::GET, path, &[], Vec::new()).await;
+        assert_eq!(said.status, StatusCode::UNAUTHORIZED, "{path}");
+    }
+    let said = send(
+        Method::POST,
+        "/v1/nothing",
+        &[ADA],
+        vec![b' '; 16 * 1024 * 1024 + 1],
+    )
+    .await;
+    assert_eq!(said.status, StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test]
+async fn a_name_no_one_can_have_is_not_found_before_the_method_is_told() {
+    for method in [Method::GET, Method::PATCH, Method::PUT, Method::HEAD] {
+        let said = send(
+            method.clone(),
+            "/v1/applications/Bad_Name",
+            &[ADA],
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(said.status, StatusCode::NOT_FOUND, "{method}");
+        if method != Method::HEAD {
+            assert_eq!(reason(&said), "not-found", "{method}");
+        }
+    }
+    // A Resource's own paths for anyone: GET and the methods it does not take.
+    for method in [Method::GET, Method::PUT, Method::POST, Method::HEAD] {
+        let said = send(method.clone(), "/v1/resources/BAD", &[ADA], Vec::new()).await;
+        assert_eq!(said.status, StatusCode::NOT_FOUND, "{method}");
+    }
+    let said = send(Method::DELETE, "/v1/resources/BAD", &[ROOT], Vec::new()).await;
+    assert_eq!(said.status, StatusCode::NOT_FOUND);
+    let said = send(Method::GET, "/v1/admin/resources/BAD", &[ROOT], Vec::new()).await;
+    assert_eq!(said.status, StatusCode::NOT_FOUND);
+    let said = send(
+        Method::GET,
+        "/v1/resources/BAD/structure",
+        &[ADA],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(said.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn an_entry_of_the_outbound_list_is_decoded_once_and_a_broken_one_is_400() {
+    for uri in [
+        "/v1/outbound-hosts/%zz",
+        "/v1/outbound-hosts/a%2Fb",
+        "/v1/outbound-hosts/%FF",
+    ] {
+        for method in [Method::PUT, Method::DELETE] {
+            let said = send(method, uri, &[ROOT], Vec::new()).await;
+            assert_eq!(
+                (said.status, reason(&said)),
+                (StatusCode::BAD_REQUEST, "malformed"),
+                "{uri}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_body_of_a_route_that_reads_it_first_is_strict() {
+    for body in [
+        &br#"{"name":"a","other":1}"#[..],
+        br#"{"name":"a","name":"b"}"#,
+        br#"["a"]"#,
+        br#""a""#,
+        b"null",
+        b"",
+        br#"{"name":"a"} {"name":"b"}"#,
+    ] {
+        let said = send(Method::POST, "/v1/applications", &[ADA], body.to_vec()).await;
+        assert_eq!(
+            (said.status, reason(&said)),
+            (StatusCode::BAD_REQUEST, "malformed"),
+            "{}",
+            String::from_utf8_lossy(body)
+        );
+    }
+    // A registration holds a password: nothing of it is in the answer.
+    let said = send(
+        Method::POST,
+        "/v1/resources",
+        &[ROOT],
+        br#"{"name":"d","kind":"postgres","description":"d","owner":"o","contact":"c","connection":{"host":"h","port":5432,"database":"d","read":{"role":"r","password":"secret-password","x":1}}}"#.to_vec(),
+    )
+    .await;
+    assert_eq!(
+        (said.status, reason(&said)),
+        (StatusCode::BAD_REQUEST, "malformed")
+    );
+    assert!(said.text.contains("connection.read.x"), "{}", said.text);
+    assert!(!said.text.contains("secret-password"), "{}", said.text);
+}
+
+/// Every body the API reads is an object, each member once, no member the
+/// type does not have: for each type, one that is valid in its first member
+/// and what else it is refused for.
+fn strict<T: serde::de::DeserializeOwned + extract::Sends>(member: &str) {
+    use super::error::BodyProblem;
+    let name = member
+        .split('"')
+        .nth(1)
+        .expect("a member is written as \"name\":value")
+        .to_owned();
+    let problem = |body: String| match extract::ApiJson::<T>::read(body.as_bytes()) {
+        Err(super::error::ApiError::Malformed { problem, .. }) => Some(problem),
+        Err(_) | Ok(_) => None,
+    };
+    assert_eq!(
+        problem(format!("{{{member},\"zzz\":1}}")),
+        Some(BodyProblem::Unknown("zzz".to_owned())),
+        "{name}: a member it does not have"
+    );
+    assert_eq!(
+        problem(format!("{{{member},{member}}}")),
+        Some(BodyProblem::Twice(name.clone())),
+        "{name}: a member twice"
+    );
+    for body in [
+        format!("[{{{member}}}]"),
+        "\"a\"".to_owned(),
+        "null".to_owned(),
+    ] {
+        assert_eq!(problem(body), Some(BodyProblem::NotAnObject), "{name}");
+    }
+    assert_eq!(problem(String::new()), Some(BodyProblem::NotJson), "{name}");
+}
+
+#[test]
+fn every_body_type_is_refused_for_an_unknown_member_a_repeated_one_and_a_non_object() {
+    strict::<forms::CreateIn>(r#""name":"a""#);
+    strict::<forms::VersionIn>(r#""bundle":"x""#);
+    strict::<forms::ChangeIn<false>>(r#""add":[]"#);
+    strict::<forms::ChangeIn<true>>(r#""remove":[]"#);
+    strict::<forms::GoBackIn>(r#""from":3"#);
+    strict::<forms::RegisterIn>(r#""name":"d""#);
+    strict::<forms::PatchIn>(r#""owner":"o""#);
+    strict::<forms::LoginsIn>(r#""host":"h""#);
+    strict::<forms::LocationIn>(r#""backend":"directory""#);
+    strict::<forms::GrantIn>(r#""group":"g""#);
+    assert!(extract::ApiJson::<extract::NoMembers>::read(br#"{"a":1}"#).is_err());
+    assert!(extract::ApiJson::<extract::NoMembers>::read(b"{}").is_ok());
+    assert!(extract::ApiJson::<extract::NoMembers>::read(b"[]").is_err());
+}

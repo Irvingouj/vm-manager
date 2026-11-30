@@ -6,7 +6,7 @@ use hyper::StatusCode;
 use serde::Serialize;
 use serde_json::json;
 
-use super::error::ApiError;
+use super::error::{ApiError, Sealing};
 use super::extract::{
     Administrator, ApiJson, ApiJsonOrEmpty, Connecting, NoMembers, Sends, Signed,
 };
@@ -194,7 +194,7 @@ impl Api {
             return Err(ApiError::StandInSignIn);
         }
         if self.signing.oidc.is_none() {
-            return Err(ApiError::NoSecretKey);
+            return Err(ApiError::NoSecretKey(Sealing::Oidc));
         }
         Ok(())
     }

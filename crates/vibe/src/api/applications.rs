@@ -1,29 +1,35 @@
-use std::borrow::Cow;
+//! The Applications' paths of the API (blackbox/CONTRACT.md, "The
+//! platform's API"): a handler for each method of each path, registered in
+//! [`super::routes`], and what each does on the [`Api`].
+//!
+//! Where the contract orders a refusal of the Application first (`404` for
+//! one that is not there, then `405`), the path's wrong-method handler
+//! ([`standing_then_405`] and the like) looks it up before it answers `405`.
 
-use hyper::{Method, StatusCode};
+use std::borrow::Cow;
+use std::sync::Arc;
+
+use axum::extract::State;
+use hyper::StatusCode;
 use serde::Serialize;
 use serde_json::json;
 
-use super::forms::{
-    CONTRIBUTORS_FORM, CREATE_FORM, CreateApplication, FormProblem, GO_BACK_FORM, Object,
-    SHARING_FORM, VERSION_FORM, read_change, read_go_back, read_version,
-};
-use super::query::{logs_query, versions_limit};
+use super::error::{ApiError, Contributing, Taken};
+use super::extract::{Administrator, ApiJson, ApiJsonOrEmpty, NoMembers, Signed, WrongMethod};
+use super::forms::{ChangeIn, CreateIn, FormProblem, GoBackIn, VersionIn, list_form};
+use super::inputs::{ApiQuery, AppName, Named, VersionNumber};
+use super::queries::{LogsQuery, VersionsQuery};
 use super::wire::{
-    ApplicationView, ChangedView, DisabledView, EmailEntry, EmailOnly, EntryView, Extras,
-    GoneBackView, Listed, ListedApplicationView, ListedApplicationsView, MigrationFailed,
-    MigrationRefused, NamedView, SwitchedView, VersionView, VersionsView,
+    ApplicationView, ChangedView, DisabledView, EntryView, GoneBackView, ListedApplicationView,
+    ListedApplicationsView, NamedView, SwitchedView, VersionView, VersionsView,
 };
-use super::{
-    ADMIN_READ_TIME, Api, no_application, not_a_contributor, not_a_contributor_of_lists,
-    not_a_reader_of_versions, not_shared,
-};
+use super::{ADMIN_READ_TIME, Api, ApiHost};
 use crate::answer::Answer;
 use crate::log;
 use crate::platform_db::DbError;
 use crate::registry::{
-    ApplicationRecord, Change, Changed, Created, Entry, List, Listing, MAX_CONTRIBUTORS,
-    MAX_SHARED_WITH, NameProblem, Named, Sent, Standing, WentBack, check_name,
+    ApplicationRecord, Change, Changed, Created, Entry, List, Listing, NameProblem, Sent, Standing,
+    WentBack, check_name,
 };
 use crate::user::User;
 
@@ -57,115 +63,261 @@ impl<'a> KeptView<'a> {
     }
 }
 
-/// Entries in a message: `the person <id>`, `the Group <Group>`,
-/// `everyone`, each quoted as JSON quotes it, joined by commas.
-fn described(entries: &[Entry]) -> String {
-    let mut text = String::new();
-    for (n, entry) in entries.iter().enumerate() {
-        if n > 0 {
-            text.push_str(", ");
-        }
-        match &entry.named {
-            Named::User(id) => text.push_str(&format!("the person {id:?}")),
-            Named::Group(group) => text.push_str(&format!("the Group {group:?}")),
-            Named::Everyone => text.push_str("everyone"),
-        }
-    }
-    text
+/// `GET /v1/applications`.
+pub(super) async fn list<H: ApiHost>(
+    State(host): State<Arc<H>>,
+    signed: Signed,
+) -> Result<Answer, ApiError> {
+    host.api().applications(&signed.user).await
 }
 
-/// What a refused Version's message says of the one serving: that it
-/// still serves when one does, nothing when none does.
-fn still_serves(serving: Option<u64>) -> String {
-    serving
-        .map(|n| format!(" and Version {n} still serves"))
-        .unwrap_or_default()
+/// `POST /v1/applications`.
+pub(super) async fn create<H: ApiHost>(
+    State(host): State<Arc<H>>,
+    signed: Signed,
+    ApiJson(request): ApiJson<CreateIn>,
+) -> Result<Answer, ApiError> {
+    host.api().create_application(&signed.user, request).await
+}
+
+/// `GET /v1/applications/<name>`.
+pub(super) async fn show<H: ApiHost>(
+    State(host): State<Arc<H>>,
+    signed: Signed,
+    Named(AppName(name)): Named<AppName>,
+) -> Result<Answer, ApiError> {
+    host.api().application(&signed.user, &name).await
+}
+
+/// A method a path of an Application does not take: `404` first for an
+/// Application that is not there.
+pub(super) async fn standing_then_405<H: ApiHost>(
+    State(host): State<Arc<H>>,
+    signed: Signed,
+    Named(AppName(name)): Named<AppName>,
+    wrong: WrongMethod,
+) -> ApiError {
+    match host.api().standing(&name, &signed.user).await {
+        Ok(Some(_)) => wrong.error(),
+        Ok(None) => ApiError::NoApplication,
+        Err(error) => error.into(),
+    }
+}
+
+/// `POST /v1/applications/<name>/contributors`.
+pub(super) async fn contributors<H: ApiHost>(
+    State(host): State<Arc<H>>,
+    signed: Signed,
+    Named(AppName(name)): Named<AppName>,
+    body: Result<ApiJson<ChangeIn<false>>, ApiError>,
+) -> Result<Answer, ApiError> {
+    host.api()
+        .changed_list(
+            &signed.user,
+            &name,
+            List::Contributors,
+            body.map(|body| body.0),
+        )
+        .await
+}
+
+/// `POST /v1/applications/<name>/sharing`.
+pub(super) async fn sharing<H: ApiHost>(
+    State(host): State<Arc<H>>,
+    signed: Signed,
+    Named(AppName(name)): Named<AppName>,
+    body: Result<ApiJson<ChangeIn<true>>, ApiError>,
+) -> Result<Answer, ApiError> {
+    host.api()
+        .changed_list(
+            &signed.user,
+            &name,
+            List::SharedWith,
+            body.map(|body| body.0),
+        )
+        .await
+}
+
+/// `GET /v1/applications/<name>/versions`.
+pub(super) async fn versions<H: ApiHost>(
+    State(host): State<Arc<H>>,
+    signed: Signed,
+    Named(AppName(name)): Named<AppName>,
+    query: Result<ApiQuery<VersionsQuery>, ApiError>,
+) -> Result<Answer, ApiError> {
+    host.api()
+        .versions(&signed.user, &name, query.map(|query| query.0))
+        .await
+}
+
+/// `POST /v1/applications/<name>/versions`.
+pub(super) async fn send_version<H: ApiHost>(
+    State(host): State<Arc<H>>,
+    signed: Signed,
+    Named(AppName(name)): Named<AppName>,
+    body: Result<ApiJson<VersionIn>, ApiError>,
+) -> Result<Answer, ApiError> {
+    host.api()
+        .send_version(&signed.user, &name, body.map(|body| body.0))
+        .await
+}
+
+/// `GET /v1/applications/<name>/versions/<number>`. A number that cannot
+/// name a Version is `404` when the asker may read.
+pub(super) async fn version<H: ApiHost>(
+    State(host): State<Arc<H>>,
+    signed: Signed,
+    Named(AppName(name)): Named<AppName>,
+    number: Result<Named<VersionNumber>, ApiError>,
+) -> Result<Answer, ApiError> {
+    let api = host.api();
+    let version = api
+        .readable_version(&signed.user, &name, number.map(|number| number.0.0))
+        .await?;
+    Ok(Answer::json(StatusCode::OK, &VersionView::of(&version)))
+}
+
+/// A method a Version's path does not take. Who may read is decided before
+/// anything is said of a Version, so that its `not-found` tells nobody else
+/// how many there are: to them `405`. To a reader, `404` for a Version that
+/// is not there comes first, as for any path.
+pub(super) async fn version_then_405<H: ApiHost>(
+    State(host): State<Arc<H>>,
+    signed: Signed,
+    Named(AppName(name)): Named<AppName>,
+    number: Result<Named<VersionNumber>, ApiError>,
+    wrong: WrongMethod,
+) -> ApiError {
+    let api = host.api();
+    let Some(standing) = (match api.standing(&name, &signed.user).await {
+        Ok(found) => found,
+        Err(error) => return error.into(),
+    }) else {
+        return ApiError::NoApplication;
+    };
+    if !api.may_read(standing, &signed.user) {
+        return wrong.error();
+    }
+    match api.version_of(&name, number.map(|number| number.0.0)).await {
+        Ok(_) => wrong.error(),
+        Err(error) => error,
+    }
+}
+
+/// `POST /v1/applications/<name>/go-back`.
+pub(super) async fn go_back<H: ApiHost>(
+    State(host): State<Arc<H>>,
+    signed: Signed,
+    Named(AppName(name)): Named<AppName>,
+    body: Result<ApiJson<GoBackIn>, ApiError>,
+) -> Result<Answer, ApiError> {
+    host.api()
+        .go_back(&signed.user, &name, body.map(|body| body.0))
+        .await
+}
+
+/// `GET /v1/applications/<name>/logs`.
+pub(super) async fn logs<H: ApiHost>(
+    State(host): State<Arc<H>>,
+    signed: Signed,
+    Named(AppName(name)): Named<AppName>,
+    query: Result<ApiQuery<LogsQuery>, ApiError>,
+) -> Result<Answer, ApiError> {
+    host.api()
+        .logs(&signed.user, &name, query.map(|query| query.0))
+        .await
+}
+
+/// `POST /v1/applications/<name>/disable`, by a Platform administrator.
+pub(super) async fn disable<H: ApiHost>(
+    State(host): State<Arc<H>>,
+    administrator: Administrator,
+    Named(AppName(name)): Named<AppName>,
+    body: Result<ApiJsonOrEmpty<NoMembers>, ApiError>,
+) -> Result<Answer, ApiError> {
+    host.api()
+        .switched(&administrator.user, &name, true, body)
+        .await
+}
+
+/// `POST /v1/applications/<name>/enable`, by a Platform administrator.
+pub(super) async fn enable<H: ApiHost>(
+    State(host): State<Arc<H>>,
+    administrator: Administrator,
+    Named(AppName(name)): Named<AppName>,
+    body: Result<ApiJsonOrEmpty<NoMembers>, ApiError>,
+) -> Result<Answer, ApiError> {
+    host.api()
+        .switched(&administrator.user, &name, false, body)
+        .await
+}
+
+/// A method `disable` and `enable` do not take: `403` for who is not a
+/// Platform administrator, `404` for an Application that is not there, then
+/// `405`.
+pub(super) async fn switch_then_405<H: ApiHost>(
+    State(host): State<Arc<H>>,
+    _administrator: Administrator,
+    Named(AppName(name)): Named<AppName>,
+    wrong: WrongMethod,
+) -> ApiError {
+    match host.api().existing(&name).await {
+        Ok(()) => wrong.error(),
+        Err(error) => error,
+    }
 }
 
 impl Api {
-    pub(super) async fn applications(
+    pub(super) async fn applications(&self, user: &User) -> Result<Answer, ApiError> {
+        let listed = self.registry.listed_for(user, Listing::All).await?;
+        let view = ListedApplicationsView {
+            applications: listed
+                .iter()
+                .map(|a| ListedApplicationView {
+                    name: Cow::Borrowed(&a.name),
+                    description: a.description.as_deref().map(Cow::Borrowed),
+                    address: Cow::Owned(format!("{}.{}", a.name, self.domain)),
+                    contributor: a.contributor,
+                    serving_version: a.serving_version,
+                    disabled: a.disabled_since.is_some(),
+                })
+                .collect(),
+        };
+        Ok(Answer::json(StatusCode::OK, &view))
+    }
+
+    pub(super) async fn create_application(
         &self,
         user: &User,
-        method: &Method,
-        body: &[u8],
-    ) -> Result<Answer, DbError> {
-        if method == Method::GET {
-            let listed = self.registry.listed_for(user, Listing::All).await?;
-            let view = ListedApplicationsView {
-                applications: listed
-                    .iter()
-                    .map(|a| ListedApplicationView {
-                        name: Cow::Borrowed(&a.name),
-                        description: a.description.as_deref().map(Cow::Borrowed),
-                        address: Cow::Owned(format!("{}.{}", a.name, self.domain)),
-                        contributor: a.contributor,
-                        serving_version: a.serving_version,
-                        disabled: a.disabled_since.is_some(),
-                    })
-                    .collect(),
-            };
-            return Ok(Answer::json(StatusCode::OK, &view));
-        }
-        if method != Method::POST {
-            return Ok(Answer::method_not_allowed(method, "GET or POST"));
-        }
-        let request = match CreateApplication::read(body) {
-            Ok(request) => request,
-            Err(problem) => return Ok(Answer::malformed(&problem.message(), CREATE_FORM)),
-        };
+        request: CreateIn,
+    ) -> Result<Answer, ApiError> {
         match check_name(&request.name) {
             Ok(()) => {}
-            Err(NameProblem::Invalid) => {
-                return Ok(Answer::error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid-name",
-                    "an Application's name is its subdomain: use 1 to 63 lower-case letters, digits and hyphens, not starting or ending with a hyphen, and not starting with xn--",
-                ));
-            }
-            Err(NameProblem::Reserved) => {
-                return Ok(Answer::error(
-                    StatusCode::BAD_REQUEST,
-                    "reserved-name",
-                    &format!(
-                        "this name is one of the platform's own ({}): choose another",
-                        crate::origin::reserved_names_text()
-                    ),
-                ));
-            }
+            Err(NameProblem::Invalid) => return Err(ApiError::InvalidName),
+            Err(NameProblem::Reserved) => return Err(ApiError::ReservedName),
         }
         let created = self
             .registry
             .create_application(&request.name, request.description.as_deref(), &user.id)
             .await?;
-        Ok(match created {
-            Created::Created(application) => {
-                Answer::json(StatusCode::CREATED, &self.view(&application, user))
-            }
-            Created::NameTaken => Answer::error(
-                StatusCode::CONFLICT,
-                "name-taken",
-                "an Application with this name exists: choose another name",
-            ),
-        })
+        match created {
+            Created::Created(application) => Ok(Answer::json(
+                StatusCode::CREATED,
+                &self.view(&application, user),
+            )),
+            Created::NameTaken => Err(ApiError::NameTaken(Taken::Application)),
+        }
     }
 
     /// `GET /v1/applications/<name>`: by whoever can open it, and by a
     /// Platform administrator (blackbox/CONTRACT.md, "Contributors and
     /// sharing: On the platform's API").
-    pub(super) async fn application(
-        &self,
-        user: &User,
-        method: &Method,
-        name: &str,
-    ) -> Result<Answer, DbError> {
+    pub(super) async fn application(&self, user: &User, name: &str) -> Result<Answer, ApiError> {
         let Some(application) = self.find(name).await? else {
-            return Ok(no_application());
+            return Err(ApiError::NoApplication);
         };
-        if method != Method::GET {
-            return Ok(Answer::method_not_allowed(method, "GET"));
-        }
         if !application.can_open(user) && !self.is_administrator(user) {
-            return Ok(not_shared());
+            return Err(ApiError::NotShared);
         }
         Ok(Answer::json(StatusCode::OK, &self.view(&application, user)))
     }
@@ -173,125 +325,69 @@ impl Api {
     /// What `user` may do with `name`; `None` for no such Application,
     /// also for a name no Application can have, without asking the
     /// database.
-    async fn standing(&self, name: &str, user: &User) -> Result<Option<Standing>, DbError> {
+    pub(super) async fn standing(
+        &self,
+        name: &str,
+        user: &User,
+    ) -> Result<Option<Standing>, DbError> {
         if check_name(name).is_err() {
             return Ok(None);
         }
         self.registry.standing(name, user).await
     }
 
+    /// `standing`, or `404`.
+    async fn standing_of(&self, name: &str, user: &User) -> Result<Standing, ApiError> {
+        self.standing(name, user)
+            .await?
+            .ok_or(ApiError::NoApplication)
+    }
+
     /// Whether `user` may read the Application's Versions and its logs: a
     /// Contributor, and a Platform administrator. Someone it is only
     /// shared with uses it and does not read how it is made.
-    fn may_read(&self, standing: Standing, user: &User) -> bool {
+    pub(super) fn may_read(&self, standing: Standing, user: &User) -> bool {
         standing.contributor || self.is_administrator(user)
     }
 
     /// `POST /v1/applications/<name>/contributors` and `.../sharing`
     /// (blackbox/CONTRACT.md, "Contributors and sharing: On the platform's
     /// API"): by a Contributor. Refused, in order: `not-found`,
-    /// `method-not-allowed`, `not-a-contributor`, `malformed`; then the
-    /// change's own refusals ([`Api::list_changed`], which the Dashboard's
-    /// changes go through too).
-    pub(super) async fn change_list(
+    /// `method-not-allowed` (the route's), `not-a-contributor`, `malformed`;
+    /// then the change's own refusals ([`Api::make_change`], which the
+    /// Dashboard's changes go through too).
+    pub(super) async fn changed_list<const SHARING: bool>(
         &self,
         user: &User,
-        method: &Method,
         name: &str,
         list: List,
-        body: &[u8],
-    ) -> Result<Answer, DbError> {
-        let Some(standing) = self.standing(name, user).await? else {
-            return Ok(no_application());
-        };
-        if method != Method::POST {
-            return Ok(Answer::method_not_allowed(method, "POST"));
+        body: Result<ChangeIn<SHARING>, ApiError>,
+    ) -> Result<Answer, ApiError> {
+        let standing = self.standing_of(name, user).await?;
+        if !standing.contributor {
+            return Err(ApiError::NotAContributor(Contributing::Lists));
         }
-        let form = match list {
-            List::Contributors => CONTRIBUTORS_FORM,
-            List::SharedWith => SHARING_FORM,
-        };
-        let made = match self
-            .list_changed(user, name, standing, read_change(body, list))
-            .await?
-        {
-            ListChanged::NoSuchApplication => return Ok(no_application()),
-            ListChanged::NotAContributor => return Ok(not_a_contributor_of_lists()),
-            ListChanged::Malformed(problem) => {
-                return Ok(Answer::malformed(&problem.message(), form));
-            }
-            ListChanged::Made(made) => made,
-        };
-        Ok(match made {
+        let change = body?
+            .into_change(list)
+            .map_err(|problem| ApiError::Invalid {
+                problem,
+                form: list_form(list),
+            })?;
+        match self.make_change(user, name, change).await? {
             Changed::Changed {
                 application,
                 added,
                 removed,
-            } => Answer::json(
+            } => Ok(Answer::json(
                 StatusCode::OK,
                 &ChangedView {
                     application: self.view(&application, user),
                     added: added.iter().map(EntryView::of).collect(),
                     removed: removed.iter().map(EntryView::of).collect(),
                 },
-            ),
-            Changed::SameInBoth(person) => Answer::malformed(
-                &format!(
-                    "the person {person:?} is both in add and in remove (once by user id, once by email)"
-                ),
-                form,
-            ),
-            Changed::NoSuchApplication => no_application(),
-            Changed::NotAContributor => not_a_contributor_of_lists(),
-            Changed::UnknownEmail(email) => Answer::refusal(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "unknown-email",
-                &format!(
-                    "nobody who signed in here has the email {email:?}: name the person by their user id instead (`vibe whoami` shows it to them), or ask them to sign in once; nothing was changed"
-                ),
-                Extras::Email(EmailEntry {
-                    entry: EmailOnly { email },
-                }),
-            ),
-            Changed::AmbiguousEmail(email) => Answer::refusal(
-                StatusCode::CONFLICT,
-                "ambiguous-email",
-                &format!(
-                    "more than one person who signed in here has the email {email:?}: name the one you mean by their user id (`vibe whoami` shows it to them); nothing was changed"
-                ),
-                Extras::Email(EmailEntry {
-                    entry: EmailOnly { email },
-                }),
-            ),
-            Changed::LastContributor(removed) => Answer::refusal(
-                StatusCode::CONFLICT,
-                "last-contributor",
-                &format!(
-                    "removing {} would leave the Application with no Contributor: add another Contributor first (or in the same request); nothing was changed",
-                    described(&removed)
-                ),
-                Extras::Entries(Listed {
-                    entries: removed.iter().map(EntryView::of).collect(),
-                }),
-            ),
-            Changed::TooMany(added) => {
-                let (most, what) = match list {
-                    List::Contributors => (MAX_CONTRIBUTORS, "Contributors"),
-                    List::SharedWith => (MAX_SHARED_WITH, "entries of whom it is shared with"),
-                };
-                Answer::refusal(
-                    StatusCode::CONFLICT,
-                    "too-many",
-                    &format!(
-                        "adding {} would give the Application more than {most} {what}: remove some in the same request, or share with a Group in place of many people; nothing was changed",
-                        described(&added)
-                    ),
-                    Extras::Entries(Listed {
-                        entries: added.iter().map(EntryView::of).collect(),
-                    }),
-                )
-            }
-        })
+            )),
+            refused => Err(ApiError::of_change(refused, list)),
+        }
     }
 
     /// A change of whom `name` is shared with, asked from the Dashboard
@@ -306,27 +402,26 @@ impl Api {
         let Some(standing) = self.standing(name, user).await? else {
             return Ok(ListChanged::NoSuchApplication);
         };
-        self.list_changed(user, name, standing, change).await
-    }
-
-    /// The part of a change of a list after the Application was found: by
-    /// a Contributor, of a change that could be read; made by the registry
-    /// ([`Registry::change`]), and recorded in the program's log when it
-    /// changed something.
-    async fn list_changed(
-        &self,
-        user: &User,
-        name: &str,
-        standing: Standing,
-        change: Result<Change, FormProblem>,
-    ) -> Result<ListChanged, DbError> {
         if !standing.contributor {
             return Ok(ListChanged::NotAContributor);
         }
-        let change = match change {
-            Ok(change) => change,
-            Err(problem) => return Ok(ListChanged::Malformed(problem)),
-        };
+        match change {
+            Ok(change) => Ok(ListChanged::Made(
+                self.make_change(user, name, change).await?,
+            )),
+            Err(problem) => Ok(ListChanged::Malformed(problem)),
+        }
+    }
+
+    /// A change of a list by a Contributor, of a change that could be read:
+    /// made by the registry ([`Registry::change`]), and recorded in the
+    /// program's log when it changed something.
+    async fn make_change(
+        &self,
+        user: &User,
+        name: &str,
+        change: Change,
+    ) -> Result<Changed, DbError> {
         let list = change.list;
         let made = self.registry.change(name, user, change).await?;
         if let Changed::Changed { added, removed, .. } = &made
@@ -346,159 +441,90 @@ impl Api {
                 }),
             );
         }
-        Ok(ListChanged::Made(made))
+        Ok(made)
     }
 
     pub(super) async fn versions(
         &self,
         user: &User,
-        method: &Method,
         name: &str,
-        query: Option<&str>,
-        body: &[u8],
-    ) -> Result<Answer, DbError> {
-        let Some(standing) = self.standing(name, user).await? else {
-            return Ok(no_application());
+        query: Result<VersionsQuery, ApiError>,
+    ) -> Result<Answer, ApiError> {
+        let standing = self.standing_of(name, user).await?;
+        if !self.may_read(standing, user) {
+            return Err(ApiError::NotAContributor(Contributing::ReadVersions));
+        }
+        let limit = query?.limit();
+        let Some(versions) = self.registry.versions(name, limit).await? else {
+            return Err(ApiError::NoApplication);
         };
-        if method == Method::GET {
-            if !self.may_read(standing, user) {
-                return Ok(not_a_reader_of_versions());
-            }
-            let Some(limit) = versions_limit(query) else {
-                return Ok(Answer::error(
-                    StatusCode::BAD_REQUEST,
-                    "malformed",
-                    "the parameters are not the ones asked for: ?limit is a whole number from 1 to 1000, at most once",
-                ));
-            };
-            let Some(versions) = self.registry.versions(name, limit).await? else {
-                return Ok(no_application());
-            };
-            let versions = VersionsView {
-                versions: versions.iter().map(VersionView::of).collect(),
-            };
-            return Ok(Answer::json(StatusCode::OK, &versions));
-        }
-        if method != Method::POST {
-            return Ok(Answer::method_not_allowed(method, "GET or POST"));
-        }
-        if !standing.contributor {
-            return Ok(not_a_contributor());
-        }
-        let version = match read_version(body) {
-            Ok(version) => version,
-            Err(problem) => return Ok(Answer::malformed(&problem.message(), VERSION_FORM)),
+        let versions = VersionsView {
+            versions: versions.iter().map(VersionView::of).collect(),
         };
-        Ok(
-            match self.registry.send_version(name, version, user).await? {
-                Sent::Sent(version) => {
-                    Answer::json(StatusCode::CREATED, &VersionView::of(&version))
-                }
-                Sent::NoSuchApplication => no_application(),
-                Sent::NotAContributor => not_a_contributor(),
-                Sent::Diverged => Answer::error(
-                    StatusCode::CONFLICT,
-                    "migrations-diverged",
-                    "the Version's migrations do not begin with exactly the previous Version's (the same names and texts, in the same order): send the Application's whole history of migrations, with new ones only at the end",
-                ),
-                Sent::MigrationFailed {
-                    migration,
-                    code,
-                    message,
-                    serving,
-                } => Answer::refusal(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "migration-failed",
-                    &format!(
-                        "the migration {migration:?} failed in the database ({code}): nothing was applied{}; correct it and send the Version again",
-                        still_serves(serving)
-                    ),
-                    Extras::MigrationFailed(MigrationFailed {
-                        migration,
-                        code,
-                        database_message: message,
-                    }),
-                ),
-                Sent::MigrationRefused {
-                    migration,
-                    rule,
-                    message,
-                    serving,
-                } => Answer::refusal(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "migration-refused",
-                    &format!(
-                        "the migration {migration:?} breaks the platform's rule {rule}: {message}. Nothing was applied{}",
-                        still_serves(serving)
-                    ),
-                    Extras::MigrationRefused(MigrationRefused {
-                        migration,
-                        rule: rule.to_owned(),
-                    }),
-                ),
-                Sent::Busy => Answer::error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "unavailable",
-                    "too many Versions are being applied at once on the platform: nothing of this one was applied; send it again shortly",
-                ),
-                Sent::OwnDatabaseUnavailable { step, cause } => {
-                    log::record(
-                        "own-database-failed",
-                        json!({ "application": name, "step": step.words, "code": cause.sqlstate() }),
-                    );
-                    Answer::error(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "unavailable",
-                        "the platform could not prepare the Application's own database: nothing was applied; try again shortly",
-                    )
-                }
-                Sent::OwnDatabaseNotServed => Answer::error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "unavailable",
-                    "the Application's own database is not served now, so nothing of this Version was applied or recorded: the program was started without the installation's key, or the own database's passwords cannot be read. A Platform administrator starts the program with VIBE_SECRET_KEY (32 random bytes in base64); with another key, the own database gets new passwords at its next use, and the Version can be sent again",
-                ),
-                Sent::NoSecretKey => Answer::error(
-                    StatusCode::CONFLICT,
-                    "no-secret-key",
-                    "a first Version makes the Application's own database, whose role passwords are sealed under the installation's key, and this program was started without it: start the program with VIBE_SECRET_KEY (32 random bytes in base64, as `openssl rand -base64 32` makes them), then send the Version again",
-                ),
-            },
-        )
+        Ok(Answer::json(StatusCode::OK, &versions))
     }
 
-    pub(super) async fn version(
+    pub(super) async fn send_version(
         &self,
         user: &User,
-        method: &Method,
         name: &str,
-        number: Option<u64>,
-    ) -> Result<Answer, DbError> {
-        // Who may read is decided before anything is said of a Version,
-        // so that its `not-found` tells nobody else how many there are:
-        // to them `method-not-allowed`, then `not-a-contributor`. To a
-        // reader, `not-found` comes first, as for any path.
-        let Some(standing) = self.standing(name, user).await? else {
-            return Ok(no_application());
-        };
-        if !self.may_read(standing, user) {
-            if method != Method::GET {
-                return Ok(Answer::method_not_allowed(method, "GET"));
+        body: Result<VersionIn, ApiError>,
+    ) -> Result<Answer, ApiError> {
+        let standing = self.standing_of(name, user).await?;
+        if !standing.contributor {
+            return Err(ApiError::NotAContributor(Contributing::SendVersion));
+        }
+        let version = body?.into_new().map_err(|problem| ApiError::Invalid {
+            problem,
+            form: super::forms::VERSION_FORM,
+        })?;
+        match self.registry.send_version(name, version, user).await? {
+            Sent::Sent(version) => Ok(Answer::json(
+                StatusCode::CREATED,
+                &VersionView::of(&version),
+            )),
+            Sent::OwnDatabaseUnavailable { step, cause } => {
+                log::record(
+                    "own-database-failed",
+                    json!({ "application": name, "step": step.words, "code": cause.sqlstate() }),
+                );
+                Err(ApiError::of_unsent(Sent::OwnDatabaseUnavailable {
+                    step,
+                    cause,
+                }))
             }
-            return Ok(not_a_reader_of_versions());
+            refused => Err(ApiError::of_unsent(refused)),
         }
-        let version = match number {
-            Some(number) => self.registry.version(name, number).await?,
-            None => None,
-        };
-        let Some(version) = version else {
-            return Ok(Answer::not_found(
-                "no such Version: list the Application's Versions at /v1/applications/<name>/versions",
-            ));
-        };
-        if method != Method::GET {
-            return Ok(Answer::method_not_allowed(method, "GET"));
+    }
+
+    /// The Version `number` of `name`, for one who may read: `404` for a
+    /// number that cannot name one and for one that is not there.
+    pub(super) async fn version_of(
+        &self,
+        name: &str,
+        number: Result<u64, ApiError>,
+    ) -> Result<crate::registry::VersionRecord, ApiError> {
+        let number = number?;
+        self.registry
+            .version(name, number)
+            .await?
+            .ok_or(ApiError::NoVersion)
+    }
+
+    /// `GET /v1/applications/<name>/versions/<number>`: who may read is
+    /// decided before anything is said of a Version, so that its `not-found`
+    /// tells nobody else how many there are.
+    pub(super) async fn readable_version(
+        &self,
+        user: &User,
+        name: &str,
+        number: Result<u64, ApiError>,
+    ) -> Result<crate::registry::VersionRecord, ApiError> {
+        let standing = self.standing_of(name, user).await?;
+        if !self.may_read(standing, user) {
+            return Err(ApiError::NotAContributor(Contributing::ReadVersions));
         }
-        Ok(Answer::json(StatusCode::OK, &VersionView::of(&version)))
+        self.version_of(name, number).await
     }
 
     /// `POST /v1/applications/<name>/go-back` (blackbox/CONTRACT.md,
@@ -507,28 +533,18 @@ impl Api {
     pub(super) async fn go_back(
         &self,
         user: &User,
-        method: &Method,
         name: &str,
-        body: &[u8],
-    ) -> Result<Answer, DbError> {
-        let Some(standing) = self.standing(name, user).await? else {
-            return Ok(no_application());
-        };
-        if method != Method::POST {
-            return Ok(Answer::method_not_allowed(method, "POST"));
-        }
+        body: Result<GoBackIn, ApiError>,
+    ) -> Result<Answer, ApiError> {
+        let standing = self.standing_of(name, user).await?;
         if !standing.contributor {
-            return Ok(Answer::error(
-                StatusCode::FORBIDDEN,
-                "not-a-contributor",
-                "you are not a Contributor of this Application, and only its Contributors may change which Version serves: ask one of them",
-            ));
+            return Err(ApiError::NotAContributor(Contributing::GoBack));
         }
-        let (from, to) = match read_go_back(body) {
-            Ok(asked) => asked,
-            Err(problem) => return Ok(Answer::malformed(&problem.message(), GO_BACK_FORM)),
-        };
-        Ok(match self.registry.go_back(name, from, to).await? {
+        let (from, to) = body?.into_versions().map_err(|problem| ApiError::Invalid {
+            problem,
+            form: super::forms::GO_BACK_FORM,
+        })?;
+        match self.registry.go_back(name, from, to).await? {
             WentBack::WentBack {
                 migrations_not_undone,
             } => {
@@ -536,7 +552,7 @@ impl Api {
                     "went-back",
                     json!({ "application": name, "user": &user.id, "from": from, "to": to }),
                 );
-                Answer::json(
+                Ok(Answer::json(
                     StatusCode::OK,
                     &GoneBackView {
                         application: Cow::Borrowed(name),
@@ -547,26 +563,11 @@ impl Api {
                             .map(|migration| Cow::Borrowed(migration.as_str()))
                             .collect(),
                     },
-                )
+                ))
             }
-            WentBack::ServingChanged(serving) => Answer::error(
-                StatusCode::CONFLICT,
-                "serving-changed",
-                &match serving {
-                    Some(serving) => format!(
-                        "Version {from} is not the serving Version: Version {serving} serves now (someone deployed or went back meanwhile). Look at the Application's Versions, then go back from Version {serving} if that is still what you want; nothing was changed"
-                    ),
-                    None => "the Application has no Version, so none serves and there is nothing to go back from; nothing was changed".to_owned(),
-                },
-            ),
-            WentBack::NoPreviousVersion => Answer::error(
-                StatusCode::CONFLICT,
-                "no-previous-version",
-                &format!(
-                    "Version {from} serves and it is the Application's first: there is no Version before it, so nothing to go back to; nothing was changed"
-                ),
-            ),
-        })
+            WentBack::ServingChanged(serving) => Err(ApiError::ServingChanged { from, serving }),
+            WentBack::NoPreviousVersion => Err(ApiError::NoPreviousVersion { from }),
+        }
     }
 
     /// `GET /v1/applications/<name>/logs` (blackbox/CONTRACT.md, "Logs, on
@@ -574,82 +575,58 @@ impl Api {
     pub(super) async fn logs(
         &self,
         user: &User,
-        method: &Method,
         name: &str,
-        query: Option<&str>,
-    ) -> Result<Answer, DbError> {
-        let Some(standing) = self.standing(name, user).await? else {
-            return Ok(no_application());
-        };
-        if method != Method::GET {
-            return Ok(Answer::method_not_allowed(method, "GET"));
-        }
+        query: Result<LogsQuery, ApiError>,
+    ) -> Result<Answer, ApiError> {
+        let standing = self.standing_of(name, user).await?;
         if !self.may_read(standing, user) {
-            return Ok(Answer::error(
-                StatusCode::FORBIDDEN,
-                "not-a-contributor",
-                "you are not a Contributor of this Application, and only its Contributors and Platform administrators may read its logs: ask one of its Contributors",
-            ));
+            return Err(ApiError::NotAContributor(Contributing::ReadLogs));
         }
-        let Some(query) = logs_query(query) else {
-            return Ok(Answer::error(
-                StatusCode::BAD_REQUEST,
-                "malformed",
-                "the parameters are not the ones asked for: ?limit is a whole number from 1 to 1000, ?after a cursor the API gave (an entry's id, or next), ?request a request's x-vm-request-id; each at most once",
-            ));
-        };
+        let query = query?.into_query();
         let page = self.logs.read(name, &query).await?;
         Ok(Answer::json(StatusCode::OK, &page))
+    }
+
+    /// The Application `name` exists: `404` when it does not, also for a
+    /// name none can have. Within [`ADMIN_READ_TIME`].
+    pub(super) async fn existing(&self, name: &str) -> Result<(), ApiError> {
+        if check_name(name).is_err() {
+            return Err(ApiError::NoApplication);
+        }
+        let found = match tokio::time::timeout(ADMIN_READ_TIME, self.registry.application(name))
+            .await
+        {
+            Ok(found) => found?,
+            Err(_) => {
+                return Err(DbError::timed_out("reading the Application", ADMIN_READ_TIME).into());
+            }
+        };
+        found.map(|_| ()).ok_or(ApiError::NoApplication)
     }
 
     /// `POST /v1/applications/<name>/disable` (`disable`) and `/enable`, by
     /// a Platform administrator (blackbox/CONTRACT.md, "Disabling and
     /// enabling, on the platform's API"). Each read and the write within
     /// [`ADMIN_READ_TIME`].
-    pub(super) async fn disable(
+    pub(super) async fn switched(
         &self,
         user: &User,
-        method: &Method,
         name: &str,
         disable: bool,
-        body: &[u8],
-    ) -> Answer {
-        if check_name(name).is_err() {
-            return no_application();
-        }
-        let found =
-            match tokio::time::timeout(ADMIN_READ_TIME, self.registry.application(name)).await {
-                Ok(Ok(found)) => found,
-                Ok(Err(error)) => return Answer::unavailable(&error),
-                Err(_) => {
-                    return Answer::unavailable(&DbError::timed_out(
-                        "reading the Application",
-                        ADMIN_READ_TIME,
-                    ));
-                }
-            };
-        if found.is_none() {
-            return no_application();
-        }
-        if method != Method::POST {
-            return Answer::method_not_allowed(method, "POST");
-        }
-        if !body.trim_ascii().is_empty()
-            && let Err(problem) = Object::read(body)
-        {
-            return Answer::malformed(&problem.message(), "nothing, or {}");
-        }
-        match self.switch(user, name, disable).await {
-            Ok(Some((application, changed))) => Answer::json(
+        body: Result<ApiJsonOrEmpty<NoMembers>, ApiError>,
+    ) -> Result<Answer, ApiError> {
+        self.existing(name).await?;
+        body?;
+        match self.switch(user, name, disable).await? {
+            Some((application, changed)) => Ok(Answer::json(
                 StatusCode::OK,
                 &SwitchedView {
                     application: self.view(&application, user),
                     changed,
                 },
-            ),
+            )),
             // Gone meanwhile.
-            Ok(None) => no_application(),
-            Err(error) => Answer::unavailable(&error),
+            None => Err(ApiError::NoApplication),
         }
     }
 

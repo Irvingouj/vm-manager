@@ -60,14 +60,14 @@ use serde_json::json;
 use tokio::sync::{mpsc, watch};
 use tokio_postgres::error::SqlState;
 
-use crate::api::{Api, ApiError, Caller, answered};
+use crate::api::Api;
 use crate::app_logs::{Collected, Logs};
 use crate::cookies;
 use crate::gateway::Transactions;
 use crate::log;
 use crate::oidc::sessions::Current;
 use crate::oidc::{Oidc, SESSION_PATH, asks_for_a_page, pages, signs_in_to};
-use crate::origin::{API_NAME, AUTH_NAME, DASHBOARD_NAME, Public, from_another_origin};
+use crate::origin::{AUTH_NAME, DASHBOARD_NAME, Public, from_another_origin};
 use crate::registry::{Found, Registry, check_name};
 use crate::resources::{READ_BACK_WAIT, Resources};
 use crate::runner::{AnswerBody, InFlight, Outcome, RequestRunner};
@@ -298,45 +298,6 @@ impl Ingress {
             return finish(&known, malformed_refusal());
         }
         let name = name_under(&host, &self.domain);
-        if name == Some(API_NAME) {
-            // On the API an `Authorization` header decides alone; the
-            // stand-in's headers beside it count for nothing.
-            let signed = match self.api.identify(&parts.headers, stated).await {
-                Ok(signed) => signed,
-                Err(refused) => {
-                    let response = match refused.answer() {
-                        Some(answer) => answered(answer),
-                        None => not_signed_in_refusal(),
-                    };
-                    return finish(&known, response);
-                }
-            };
-            // A setup credential is good for one thing only, which is not
-            // here (`PUT /v1/oidc` is routed in crate::hosts): nothing is
-            // read of a request made with it.
-            let user = match &signed {
-                Caller::User(user, _) => user,
-                Caller::Setup(_) => {
-                    return finish(&known, answered(ApiError::SetupRefused.answer()));
-                }
-            };
-            let known = Known {
-                user: Some(user.id.as_str()),
-                ..known
-            };
-            let answer = self
-                .api
-                .handle(
-                    user,
-                    &id,
-                    &parts.method,
-                    parts.uri.path(),
-                    parts.uri.query(),
-                    body,
-                )
-                .await;
-            return finish(&known, answered(answer));
-        }
         let user = match self.oidc.as_ref().filter(|o| o.connected().is_some()) {
             Some(oidc) => {
                 if name == Some(AUTH_NAME) {

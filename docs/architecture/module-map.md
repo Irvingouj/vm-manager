@@ -56,11 +56,11 @@ The package `vibe` (`crates/vibe`) is one crate: the platform program (`vibe ser
 - `gateway`: where every operation from Application code enters the host, and is decided.
 - `runner`: the Request runner.
 - `oidc`: OIDC sign-in and sessions.
-- `api`: the platform's API at `api.<domain>`.
+- `api`: the platform's API at `api.<domain>`. Every route is a handler registered once in `api::routes` through `ApiRoute` (`api/mod.rs`); `extract.rs` is the gate and the extractors, `inputs.rs` the path and query extractors, `queries.rs` the query types, `forms.rs` the body types, `error.rs` the refusals, `wire.rs` the shared views, and `applications.rs`, `resources.rs`, `admin.rs`, `outbound.rs`, `credentials.rs` a family of handlers each. There is no hand router (`route.rs`) and no hand query reader (`query.rs`).
 - `platform`: the parts put together, for `vibe serve` and the local run alike.
 - `ingress`: from an HTTP request to an Application and a User, and back.
 - `dashboard`: the Dashboard at `dashboard.<domain>`.
-- `hosts`: the request service the server drives: a request's host names a surface, and that surface's axum router answers it (for now every route falls to `ingress`).
+- `hosts`: the request service the server drives: a request's host names a surface, and that surface's axum router answers it (the API's router answers every path of its own, an unknown one with `404`; the Dashboard's and the sign-in address's fall to `ingress` for now).
 - `server`: the listening socket and the connections.
 - `tool`: the same program run as the Builder's command-line tool.
 <!-- module-order:end -->
@@ -119,7 +119,8 @@ The first three are three mechanisms on purpose (`task-pool.md`, "Looked at and 
 | An API answer and the error body's shape | `answer::Answer` |
 | A refusal of the axum-routed API: its status, `reason`, `Allow` on a `405`, `Retry-After` on a `503` | `api::ApiError` (`api/error.rs`); an `Answer` as a response, `api::answered` |
 | Who is calling the API, and the bounded, timed read of its body before routing decides anything | `api::Api::identify` and the gate of `api/extract.rs` (`Signed`, `Administrator`, `Connecting`) |
-| A request's JSON body, its query and the names in its path, read for the API | `api::extract::{ApiJson, ApiJsonOrEmpty}`, `api/inputs.rs` (`ApiQuery`, `Named`, `RawSegment`) |
+| A request's JSON body, its query and the names in its path, read for the API | `api::extract::{ApiJson, ApiJsonOrEmpty}` and the body types of `api/forms.rs`; `api/inputs.rs` (`ApiQuery`, `Named`, `RawSegment`) and the query types of `api/queries.rs` |
+| Which methods a path of the API takes, and what is refused first (a lookup, who may) | `api::routes` through `api::extract::ApiRoute` (`.administrators()`, `.refusing(..)`, `.small()`) |
 | An answer of the platform's own in plain text | `theme::own` |
 | The plain-text sentences a request is refused with when its sign-in is malformed or nobody is signed in | `sign_in::{MALFORMED_REFUSAL, NOT_SIGNED_IN_REFUSAL}` |
 | The installation's key, sealing, secrets that do not print | `credentials::{key, seal, secret}` |

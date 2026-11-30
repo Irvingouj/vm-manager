@@ -95,6 +95,24 @@ impl RequestFacts {
     }
 }
 
+/// The id of the request, which its record and the entries of the Operation
+/// log it writes carry: set around the routes of the API, read by the one
+/// handler that writes an entry.
+#[derive(Clone, Debug)]
+pub(crate) struct RequestId(pub(crate) Arc<str>);
+
+impl<S: Send + Sync> FromRequestParts<S> for RequestId {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, ApiError> {
+        parts
+            .extensions
+            .get::<Self>()
+            .cloned()
+            .ok_or(ApiError::Internal)
+    }
+}
+
 /// A User the gate found, and how they signed in.
 pub(crate) struct SignedUser {
     pub(crate) user: User,
@@ -137,6 +155,11 @@ impl Policy {
 pub(crate) struct Gate<H> {
     host: Arc<H>,
     policy: Policy,
+    /// The body is read as of someone not signed in (64 KiB) whoever sends
+    /// it: the requests of "Resources and Grants in full".
+    small: bool,
+    /// The methods the route takes, for the answer to another one.
+    allow: Arc<[Method]>,
 }
 
 impl<H> Gate<H> {
@@ -144,6 +167,8 @@ impl<H> Gate<H> {
         Self {
             host: Arc::clone(host),
             policy,
+            small: false,
+            allow: Arc::from([]),
         }
     }
 }
@@ -153,7 +178,43 @@ impl<H> Clone for Gate<H> {
         Self {
             host: Arc::clone(&self.host),
             policy: self.policy.clone(),
+            small: self.small,
+            allow: Arc::clone(&self.allow),
         }
+    }
+}
+
+/// The methods the route takes, as the gate leaves them in the request's
+/// extensions.
+#[derive(Clone)]
+struct Allowed(Arc<[Method]>);
+
+/// A method the route does not take: the refusal, `405` with `Allow`, which
+/// a handler of the refusal answers once it has decided what comes before it
+/// (the contract orders `404` for an unknown Application first on some
+/// paths).
+pub(crate) struct WrongMethod(ApiError);
+
+impl WrongMethod {
+    /// The refusal.
+    pub(crate) fn error(self) -> ApiError {
+        self.0
+    }
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for WrongMethod {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, ApiError> {
+        let allow = parts
+            .extensions
+            .get::<Allowed>()
+            .map(|allowed| Arc::clone(&allowed.0))
+            .ok_or(ApiError::Internal)?;
+        Ok(Self(ApiError::MethodNotAllowed {
+            method: parts.method.clone(),
+            allow,
+        }))
     }
 }
 
@@ -191,8 +252,10 @@ pub(crate) async fn gate<H: Callers>(
     }
     // Someone not signed in sends a short body, or none.
     let (limit, bound) = match identity {
-        Identity::User(_) => (MAX_BODY_BYTES, Bound::Bundle),
-        Identity::Setup(_) | Identity::Anyone => (MAX_BODY_BYTES_NOT_SIGNED_IN, Bound::Small),
+        Identity::User(_) if !gate.small => (MAX_BODY_BYTES, Bound::Bundle),
+        Identity::User(_) | Identity::Setup(_) | Identity::Anyone => {
+            (MAX_BODY_BYTES_NOT_SIGNED_IN, Bound::Small)
+        }
     };
     let bytes = match body::read(body, limit, BODY_READ_TIMEOUT).await {
         Ok(bytes) => bytes,
@@ -203,6 +266,7 @@ pub(crate) async fn gate<H: Callers>(
     };
     parts.extensions.insert(identity);
     parts.extensions.insert(ReadBody(bytes));
+    parts.extensions.insert(Allowed(Arc::clone(&gate.allow)));
     next.run(Request::from_parts(parts, Body::empty())).await
 }
 
@@ -296,7 +360,7 @@ pub(crate) trait Sends {
 pub(crate) struct ApiJson<T>(pub(crate) T);
 
 impl<T: DeserializeOwned + Sends> ApiJson<T> {
-    fn read(body: &[u8]) -> Result<T, ApiError> {
+    pub(crate) fn read(body: &[u8]) -> Result<T, ApiError> {
         let mut reader = serde_json::Deserializer::from_slice(body);
         let read = serde_path_to_error::deserialize::<_, ObjectOnly<T>>(&mut reader);
         let refused = |problem| ApiError::Malformed {
@@ -365,6 +429,8 @@ pub(crate) struct ApiRoute<H> {
     router: MethodRouter<Arc<H>>,
     allow: Vec<Method>,
     administrators: bool,
+    /// A refusal of its own was given ([`ApiRoute::refusing`]).
+    refusing: bool,
 }
 
 impl<H: Callers> ApiRoute<H> {
@@ -375,7 +441,28 @@ impl<H: Callers> ApiRoute<H> {
             router: MethodRouter::new(),
             allow: Vec::new(),
             administrators: false,
+            refusing: false,
         }
+    }
+
+    /// The body is bounded at 64 KiB whoever sends it.
+    pub(crate) fn small(mut self) -> Self {
+        self.gate.small = true;
+        self
+    }
+
+    /// Every method the route does not take, `HEAD` among them, is answered
+    /// by `handler` in place of the plain refusal: for a path where the
+    /// contract orders another refusal first (an Application that is not
+    /// there, a Resource, who may). It answers with an [`ApiError`], taking
+    /// [`WrongMethod`] for the `405` it ends with.
+    pub(crate) fn refusing<T: 'static>(mut self, handler: impl Handler<T, Arc<H>>) -> Self {
+        self.router = self
+            .router
+            .on(MethodFilter::HEAD, handler.clone())
+            .fallback(handler);
+        self.refusing = true;
+        self
     }
 
     /// Every other method is refused, `403` first for who is not a Platform
@@ -401,6 +488,10 @@ impl<H: Callers> ApiRoute<H> {
         self.taking(MethodFilter::DELETE, Method::DELETE, handler)
     }
 
+    pub(crate) fn patch<T: 'static>(self, handler: impl Handler<T, Arc<H>>) -> Self {
+        self.taking(MethodFilter::PATCH, Method::PATCH, handler)
+    }
+
     fn taking<T: 'static>(
         mut self,
         filter: MethodFilter,
@@ -414,24 +505,36 @@ impl<H: Callers> ApiRoute<H> {
 
     /// The route, gated, with every method it does not take refused.
     pub(crate) fn finish(self) -> MethodRouter<Arc<H>> {
-        let allow: Arc<[Method]> = Arc::from(self.allow);
-        let refused = move |method: Method| {
-            let allow = Arc::clone(&allow);
-            async move { ApiError::MethodNotAllowed { method, allow } }
-        };
+        let mut state = self.gate;
+        state.allow = Arc::from(self.allow);
         // axum answers `HEAD` with the `GET` handler when none is given for
         // it: on the API `HEAD` is refused as any other method.
-        let router = if self.administrators {
-            let refused = move |_: Administrator, method: Method| refused(method);
+        let router = if self.refusing {
             self.router
-                .on(MethodFilter::HEAD, refused.clone())
+        } else if self.administrators {
+            let refused = move |_: Administrator, wrong: WrongMethod| async move { wrong.error() };
+            self.router
+                .on(MethodFilter::HEAD, refused)
                 .fallback(refused)
         } else {
+            let refused = move |wrong: WrongMethod| async move { wrong.error() };
             self.router
-                .on(MethodFilter::HEAD, refused.clone())
+                .on(MethodFilter::HEAD, refused)
                 .fallback(refused)
         };
-        router.layer(from_fn_with_state(self.gate, gate::<H>))
+        router.layer(from_fn_with_state(state, gate::<H>))
+    }
+
+    /// What answers a path the API does not have: after who is calling and
+    /// the body, `404`.
+    pub(crate) fn unknown_path(host: &Arc<H>) -> MethodRouter<Arc<H>> {
+        let missing = move || async move { ApiError::NoPath };
+        MethodRouter::new()
+            .fallback(missing)
+            .layer(from_fn_with_state(
+                Gate::new(host, Policy::Signed),
+                gate::<H>,
+            ))
     }
 }
 

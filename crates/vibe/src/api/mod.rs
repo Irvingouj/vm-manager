@@ -35,11 +35,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use bytes::Bytes;
-use hyper::body::Body;
-use hyper::{HeaderMap, Method, StatusCode};
+use hyper::{HeaderMap, Method};
 
-use crate::answer::Answer;
 use crate::app_logs::Logs;
 use crate::oidc::Oidc;
 use crate::oidc::sessions::Outcome as Renewed;
@@ -47,7 +44,7 @@ use crate::oplog::OperationLog;
 use crate::origin::Public;
 use crate::platform_db::DbError;
 use crate::platform_db::PlatformDatabase;
-use crate::registry::{List, Registry};
+use crate::registry::Registry;
 use crate::resources::Resources;
 use crate::sign_in::SignedIn;
 use crate::storage::Storage;
@@ -61,9 +58,8 @@ mod extract;
 mod forms;
 mod inputs;
 mod outbound;
-mod query;
+mod queries;
 mod resources;
-mod route;
 #[cfg(test)]
 mod routes_tests;
 pub(crate) mod wire;
@@ -71,12 +67,11 @@ pub(crate) use admin::{
     AdminRead, AdminResourcePage, AdminResourceRead, EntriesView, MAX_ADMIN_PAGE, Which,
 };
 pub(crate) use applications::ListChanged;
-pub(crate) use error::{ApiError, Bound, Unidentified, answered};
+pub(crate) use error::Unidentified;
 use extract::{ApiRoute, Policy};
-pub(crate) use extract::{Caller, Callers, RequestFacts};
+pub(crate) use extract::{Caller, Callers, RequestFacts, RequestId};
 pub(crate) use forms::{FormProblem, MAX_ENTRY_BYTES, read_version};
-pub(crate) use query::{LOG_FILTERS, LogFilter, LogProblem, LogQuery, query_parameters};
-use route::Route;
+pub(crate) use queries::{LOG_FILTERS, LogFilter, LogProblem, LogQuery, query_parameters};
 pub(crate) use wire::{AdminResourceView, AdminResourcesView};
 
 /// How the installation signs people in, as the API needs it.
@@ -150,15 +145,6 @@ const MAX_GRANTS_LISTED: usize = crate::resources::MAX_GRANTS;
 /// see and stop: Bounds and costs").
 const ADMIN_READ_TIME: Duration = Duration::from_secs(10);
 
-/// `503`: [`ADMIN_READINGS`] readings for Platform administrators run.
-fn readings_busy() -> Answer {
-    Answer::error(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "unavailable",
-        "readings for Platform administrators are running: try again shortly",
-    )
-}
-
 /// Whether a reading failed because it passed its time.
 fn took_too_long(error: &DbError) -> bool {
     use tokio_postgres::error::SqlState;
@@ -167,50 +153,6 @@ fn took_too_long(error: &DbError) -> bool {
             error.code(),
             Some(&SqlState::QUERY_CANCELED | &SqlState::LOCK_NOT_AVAILABLE)
         )
-}
-
-fn no_resource() -> Answer {
-    ApiError::NoResource.answer()
-}
-
-fn no_application() -> Answer {
-    ApiError::NoApplication.answer()
-}
-
-/// `403` `not-shared`: the asker can neither open the Application nor is
-/// a Platform administrator. Names no Contributor.
-fn not_shared() -> Answer {
-    Answer::error(
-        StatusCode::FORBIDDEN,
-        "not-shared",
-        "this Application is not shared with you: ask one of its Contributors to share it with you",
-    )
-}
-
-/// `403` `not-a-contributor` on a list of the Application's.
-fn not_a_contributor_of_lists() -> Answer {
-    Answer::error(
-        StatusCode::FORBIDDEN,
-        "not-a-contributor",
-        "you are not a Contributor of this Application, and only its Contributors may change its Contributors and whom it is shared with: ask one of them",
-    )
-}
-
-/// `403` `not-a-contributor` on reading Versions.
-fn not_a_reader_of_versions() -> Answer {
-    Answer::error(
-        StatusCode::FORBIDDEN,
-        "not-a-contributor",
-        "you are not a Contributor of this Application, and only its Contributors (and Platform administrators) read its Versions: ask one of them",
-    )
-}
-
-fn not_a_contributor() -> Answer {
-    Answer::error(
-        StatusCode::FORBIDDEN,
-        "not-a-contributor",
-        "you are not a Contributor of this Application: ask one of its Contributors to send the Version, or to add you",
-    )
 }
 
 impl Api {
@@ -322,98 +264,6 @@ impl Api {
             Renewed::Unavailable => Err(Unidentified::SignInUnreachable),
         }
     }
-
-    /// Answers one request of `user`; `request` is its id. The paths routed
-    /// by axum ([`routes`]) never come here.
-    pub async fn handle<B>(
-        &self,
-        user: &User,
-        request: &str,
-        method: &Method,
-        path: &str,
-        query: Option<&str>,
-        body: B,
-    ) -> Answer
-    where
-        B: Body<Data = Bytes> + Send,
-        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
-    {
-        let route = Route::of(path);
-        // The requests of "Resources and Grants in full" take 64 KiB whoever
-        // sends them, which is checked before the administrators'
-        // (CONTRACT.md, "Who may").
-        let small = matches!(
-            route,
-            Some(
-                Route::Resources
-                    | Route::Resource(_)
-                    | Route::Connection(_)
-                    | Route::Location(_)
-                    | Route::Grants(_)
-                    | Route::GrantRevoke(..)
-                    | Route::AdminGrants
-                    | Route::AdminResources
-                    | Route::AdminResource(_)
-            )
-        );
-        let limit = if small {
-            MAX_BODY_BYTES_NOT_SIGNED_IN
-        } else {
-            MAX_BODY_BYTES
-        };
-        let body = match crate::body::read(body, limit, BODY_READ_TIMEOUT).await {
-            Ok(body) => body,
-            Err(crate::body::ReadFailure::TooLarge | crate::body::ReadFailure::Unreadable) => {
-                let bound = if small { Bound::Small } else { Bound::Bundle };
-                return ApiError::TooLarge(bound).answer();
-            }
-            Err(crate::body::ReadFailure::TimedOut) => return ApiError::TimedOut.answer(),
-        };
-        let Some(route) = route else {
-            return Answer::not_found(
-                "the API has no such path: its paths are /v1/me, /v1/installation, /v1/tool-credentials, /v1/tool-credentials/current, /v1/tool-sign-ins, /v1/oidc, /v1/applications, /v1/applications/<name>, /v1/applications/<name>/versions, /v1/applications/<name>/versions/<number>, /v1/applications/<name>/go-back, /v1/applications/<name>/logs, /v1/applications/<name>/contributors, /v1/applications/<name>/sharing, /v1/applications/<name>/disable, /v1/applications/<name>/enable, /v1/admin/applications, /v1/admin/resources, /v1/admin/resources/<name>, /v1/resources, /v1/resources/<name>, /v1/resources/<name>/grants, /v1/resources/<name>/grants/<group>, /v1/admin/grants, /v1/resources/<name>/structure, /v1/resources/<name>/connection, /v1/outbound-hosts, /v1/outbound-hosts/<entry> and /v1/operation-log",
-            );
-        };
-        if route.for_administrators(method) && !self.is_administrator(user) {
-            return ApiError::NotAnAdministrator.answer();
-        }
-        let answer = match route {
-            Route::Resources => self.resources_route(user, method, &body).await,
-            Route::Resource(name) => self.resource(user, method, name, &body).await,
-            Route::Connection(name) => self.connection(user, method, name, &body).await,
-            Route::Location(name) => self.location(user, method, name, &body).await,
-            Route::AdminResources => Ok(self.admin_resources(method, query).await),
-            Route::AdminResource(name) => self.admin_resource(method, name).await,
-            Route::AdminGrants => Ok(self.admin_grants(method, query).await),
-            Route::OutboundHosts => Ok(self.outbound_hosts(method)),
-            Route::OutboundEntry(entry) => Ok(self.outbound_entry(user, method, entry).await),
-            Route::Grants(name) => self.grants(user, method, name, &body).await,
-            Route::GrantRevoke(name, group) => {
-                Ok(self.revoke_grant(user, method, name, group, &body).await)
-            }
-            Route::Structure(name) => Ok(self.structure(user, request, method, name).await),
-            Route::OperationLog => Ok(self.operation_log(method, query).await),
-            Route::AdminApplications => Ok(self.every_application(method, query).await),
-            Route::Disable(name, disable) => {
-                Ok(self.disable(user, method, name, disable, &body).await)
-            }
-            Route::Applications => self.applications(user, method, &body).await,
-            Route::Application(name) => self.application(user, method, name).await,
-            Route::Versions(name) => self.versions(user, method, name, query, &body).await,
-            Route::Version(name, number) => self.version(user, method, name, number).await,
-            Route::GoBack(name) => self.go_back(user, method, name, &body).await,
-            Route::Logs(name) => self.logs(user, method, name, query).await,
-            Route::Contributors(name) => {
-                self.change_list(user, method, name, List::Contributors, &body)
-                    .await
-            }
-            Route::Sharing(name) => {
-                self.change_list(user, method, name, List::SharedWith, &body)
-                    .await
-            }
-        };
-        answer.unwrap_or_else(|error| Answer::unavailable(&error))
-    }
 }
 
 /// What the routes of the API that axum routes need of the program: the API
@@ -429,11 +279,9 @@ pub(crate) trait ApiHost: Callers {
 /// here is not answered by this router.
 pub(crate) fn routes<H: ApiHost>(host: Arc<H>) -> Router {
     let route = |policy: Policy| ApiRoute::new(&host, policy);
+    let signed = || route(Policy::Signed);
     let router = Router::new()
-        .route(
-            "/v1/me",
-            route(Policy::Signed).get(credentials::me::<H>).finish(),
-        )
+        .route("/v1/me", signed().get(credentials::me::<H>).finish())
         .route(
             "/v1/installation",
             route(Policy::Anyone)
@@ -448,15 +296,11 @@ pub(crate) fn routes<H: ApiHost>(host: Arc<H>) -> Router {
         )
         .route(
             "/v1/tool-credentials",
-            route(Policy::Signed)
-                .post(credentials::make_credential::<H>)
-                .finish(),
+            signed().post(credentials::make_credential::<H>).finish(),
         )
         .route(
             "/v1/tool-credentials/current",
-            route(Policy::Signed)
-                .delete(credentials::end_credential::<H>)
-                .finish(),
+            signed().delete(credentials::end_credential::<H>).finish(),
         )
         .route(
             "/v1/oidc",
@@ -465,16 +309,201 @@ pub(crate) fn routes<H: ApiHost>(host: Arc<H>) -> Router {
                 .get(credentials::oidc_read::<H>)
                 .put(credentials::oidc_connect::<H>)
                 .finish(),
-        );
+        )
+        .route(
+            "/v1/applications",
+            signed()
+                .get(applications::list::<H>)
+                .post(applications::create::<H>)
+                .finish(),
+        )
+        .route(
+            "/v1/applications/{name}",
+            signed()
+                .get(applications::show::<H>)
+                .refusing(applications::standing_then_405::<H>)
+                .finish(),
+        )
+        .route(
+            "/v1/applications/{name}/versions",
+            signed()
+                .get(applications::versions::<H>)
+                .post(applications::send_version::<H>)
+                .refusing(applications::standing_then_405::<H>)
+                .finish(),
+        )
+        .route(
+            "/v1/applications/{name}/versions/{number}",
+            signed()
+                .get(applications::version::<H>)
+                .refusing(applications::version_then_405::<H>)
+                .finish(),
+        )
+        .route(
+            "/v1/applications/{name}/go-back",
+            signed()
+                .post(applications::go_back::<H>)
+                .refusing(applications::standing_then_405::<H>)
+                .finish(),
+        )
+        .route(
+            "/v1/applications/{name}/logs",
+            signed()
+                .get(applications::logs::<H>)
+                .refusing(applications::standing_then_405::<H>)
+                .finish(),
+        )
+        .route(
+            "/v1/applications/{name}/contributors",
+            signed()
+                .post(applications::contributors::<H>)
+                .refusing(applications::standing_then_405::<H>)
+                .finish(),
+        )
+        .route(
+            "/v1/applications/{name}/sharing",
+            signed()
+                .post(applications::sharing::<H>)
+                .refusing(applications::standing_then_405::<H>)
+                .finish(),
+        )
+        .route(
+            "/v1/applications/{name}/disable",
+            signed()
+                .post(applications::disable::<H>)
+                .refusing(applications::switch_then_405::<H>)
+                .finish(),
+        )
+        .route(
+            "/v1/applications/{name}/enable",
+            signed()
+                .post(applications::enable::<H>)
+                .refusing(applications::switch_then_405::<H>)
+                .finish(),
+        )
+        .route(
+            "/v1/admin/applications",
+            signed()
+                .administrators()
+                .get(admin::applications::<H>)
+                .finish(),
+        )
+        .route(
+            "/v1/admin/resources",
+            signed()
+                .small()
+                .administrators()
+                .get(admin::resources_list::<H>)
+                .finish(),
+        )
+        .route(
+            "/v1/admin/resources/{name}",
+            signed()
+                .small()
+                .administrators()
+                .get(admin::resource::<H>)
+                .finish(),
+        )
+        .route(
+            "/v1/admin/grants",
+            signed()
+                .small()
+                .administrators()
+                .get(admin::grants::<H>)
+                .finish(),
+        )
+        .route(
+            "/v1/operation-log",
+            signed()
+                .administrators()
+                .get(admin::operation_log::<H>)
+                .finish(),
+        )
+        .route(
+            "/v1/resources",
+            signed()
+                .small()
+                .administrators()
+                .get(resources::list::<H>)
+                .post(resources::register::<H>)
+                .finish(),
+        )
+        .route(
+            "/v1/resources/{name}",
+            signed()
+                .small()
+                .get(resources::show::<H>)
+                .patch(resources::patch::<H>)
+                .delete(resources::remove::<H>)
+                .refusing(resources::found_then_405::<H>)
+                .finish(),
+        )
+        .route(
+            "/v1/resources/{name}/grants",
+            signed()
+                .small()
+                .get(resources::grants_list::<H>)
+                .post(resources::grants_give::<H>)
+                .refusing(resources::grants_then_405::<H>)
+                .finish(),
+        )
+        .route(
+            "/v1/resources/{name}/grants/{group}",
+            signed()
+                .small()
+                .administrators()
+                .delete(resources::grant_revoke::<H>)
+                .finish(),
+        )
+        .route(
+            "/v1/resources/{name}/structure",
+            signed()
+                .small()
+                .get(resources::structure::<H>)
+                .refusing(resources::found_then_405::<H>)
+                .finish(),
+        )
+        .route(
+            "/v1/resources/{name}/connection",
+            signed()
+                .small()
+                .administrators()
+                .put(resources::connection::<H>)
+                .finish(),
+        )
+        .route(
+            "/v1/resources/{name}/location",
+            signed()
+                .small()
+                .administrators()
+                .put(resources::location::<H>)
+                .finish(),
+        )
+        .route(
+            "/v1/outbound-hosts",
+            signed().get(outbound::list::<H>).finish(),
+        )
+        .route(
+            "/v1/outbound-hosts/{entry}",
+            signed()
+                .administrators()
+                .put(outbound::add::<H>)
+                .delete(outbound::remove::<H>)
+                .finish(),
+        )
+        .fallback_service(ApiRoute::unknown_path(&host).with_state(Arc::clone(&host)));
     router.with_state(host)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::forms::{CreateApplication, read_resource, read_version};
-    use super::query::LogQuery;
-    use super::route::version_number;
-    use super::*;
+    use super::extract::ApiJson;
+    use super::forms::{CreateIn, RegisterIn, read_version};
+    use super::inputs::{PathName, VersionNumber};
+
+    fn version_number(text: &str) -> Option<u64> {
+        VersionNumber::read(text).map(|number| number.0)
+    }
 
     #[test]
     fn version_numbers_in_paths_are_canonical_decimals_above_zero() {
@@ -496,17 +525,18 @@ mod tests {
     }
 
     #[test]
-    fn bodies_are_objects_with_each_key_once() {
-        assert!(CreateApplication::read(br#"{"name":"a","other":[1]}"#).is_ok());
+    fn bodies_are_objects_with_each_key_once_and_no_other_member() {
+        assert!(ApiJson::<CreateIn>::read(br#"{"name":"a","description":"d"}"#).is_ok());
         for body in [
             &br#"["a"]"#[..],
             br#"{"name":"a","name":"b"}"#,
+            br#"{"name":"a","other":[1]}"#,
             br#"{"name":5}"#,
             br#"{}"#,
             b"{\"name\":\"\xff\"}",
         ] {
             assert!(
-                CreateApplication::read(body).is_err(),
+                ApiJson::<CreateIn>::read(body).is_err(),
                 "{}",
                 String::from_utf8_lossy(body)
             );
@@ -524,79 +554,38 @@ mod tests {
     }
 
     #[test]
-    fn operation_log_limits_are_plain_numbers_from_1_to_1000() {
-        let limit = |query: Option<&str>| LogQuery::read(query).ok().map(|asked| asked.limit);
-        assert_eq!(limit(None), Some(100));
-        assert_eq!(limit(Some("")), Some(100));
-        assert_eq!(limit(Some("limit=1")), Some(1));
-        assert_eq!(limit(Some("limit=1000")), Some(1000));
-        for query in [
-            "limit=0",
-            "limit=1001",
-            "limit=-1",
-            "limit=abc",
-            "limit=",
-            "limit",
-            "limit=01",
-            "limit=5&limit=6",
-        ] {
-            assert_eq!(limit(Some(query)), None, "{query}");
-        }
-    }
-
-    #[test]
     fn a_resource_body_problem_never_repeats_the_body() {
-        let body =
+        let said = |body: &[u8]| {
+            ApiJson::<RegisterIn>::read(body)
+                .err()
+                .map(|error| error.to_string())
+                .unwrap_or_default()
+        };
+        let problem = said(
             br#"{"name":"devops","kind":"postgres","description":"d","owner":"o","contact":"c",
             "connection":{"host":"secret-host","port":"secret-port","database":"secret-db",
-            "read":{"role":"secret-role","password":"secret-password"}}}"#;
-        let problem = read_resource(body)
-            .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
+            "read":{"role":"secret-role","password":"secret-password"}}}"#,
+        );
         assert!(
             problem.contains("port") && !problem.contains("secret"),
             "{problem}"
         );
-        let problem = read_resource(br#""secret-password""#)
-            .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
+        let problem = said(br#""secret-password""#);
         assert!(!problem.contains("secret"), "{problem}");
-        let body =
+        let problem = said(
             br#"{"name":"devops","kind":"postgres","description":"d","owner":"o","contact":"c",
             "connection":{"host":"h","port":5432,"database":"d",
-            "read":{"role":"r","password":"p"},"write":{"role":"secret-role","password":7}}}"#;
-        let problem = read_resource(body)
-            .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
+            "read":{"role":"r","password":"p"},"write":{"role":"secret-role","password":7}}}"#,
+        );
         assert!(
             problem.contains("connection.write") && !problem.contains("secret"),
             "{problem}"
         );
-    }
-
-    #[test]
-    fn paths_are_matched_as_sent() {
-        assert!(matches!(
-            Route::of("/v1/applications"),
-            Some(Route::Applications)
-        ));
-        assert!(matches!(
-            Route::of("/v1/applications/a/versions"),
-            Some(Route::Versions("a"))
-        ));
-        for path in [
-            "/",
-            "/v1",
-            "/v1/",
-            "/v2/applications",
-            "/V1/applications",
-            "/v1/applications/a/b",
-            "/v1/applications/a/versions/1/x",
-        ] {
-            assert!(Route::of(path).is_none(), "{path}");
-        }
+        let problem = said(
+            br#"{"name":"devops","kind":"postgres","description":"d","owner":"o","contact":"c",
+            "connection":{"host":"h","port":5432,"database":"d",
+            "read":{"role":"r","password":"p"},"secret-member":1}}"#,
+        );
+        assert!(!problem.contains("secret-password"), "{problem}");
     }
 }

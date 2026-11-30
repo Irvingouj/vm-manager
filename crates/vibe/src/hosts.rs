@@ -153,7 +153,9 @@ fn restore(method: &Method, mut response: Response) -> Response {
     response
 }
 
-/// The three routers, each with `fallback` for the paths it has no route of.
+/// The three routers: the API's answers every path of its own (an unknown
+/// path is its `404`); the other two have `fallback` for the paths they have
+/// no route of.
 #[derive(Clone)]
 struct Routers {
     api: Router,
@@ -175,15 +177,14 @@ where
 }
 
 impl Routers {
-    /// The routers: the API's with `api` as its routes, the others with
-    /// none.
+    /// The routers: the API's is `api`, the others have no route.
     fn new<H, T>(fallback: H, api: Router) -> Self
     where
         H: AxumHandler<T, ()> + Clone,
         T: 'static,
     {
         Self {
-            api: with_fallback(api, fallback.clone()),
+            api,
             dashboard: with_fallback(Router::new(), fallback.clone()),
             auth: with_fallback(Router::new(), fallback),
         }
@@ -224,9 +225,9 @@ impl Hosts {
     /// The service over `ingress`.
     pub fn new(ingress: Arc<Ingress>) -> Self {
         let old = Arc::clone(&ingress);
-        // The record layer is on the routes only, not on the fallback: the
-        // old path writes its own.
-        let api = api::routes(Arc::clone(&ingress)).route_layer(from_fn(record_request));
+        // The record layer is on every answer of the API, its `404` for a
+        // path it does not have among them.
+        let api = api::routes(Arc::clone(&ingress)).layer(from_fn(record_request));
         let routers = Routers::new(
             move |request: Request| {
                 let ingress = Arc::clone(&old);
@@ -285,6 +286,9 @@ async fn record_request(mut request: Request, next: Next) -> Response {
     // What the gate learns of who asked, for the record.
     let facts = Arc::new(RequestFacts::default());
     request.extensions_mut().insert(Arc::clone(&facts));
+    request
+        .extensions_mut()
+        .insert(api::RequestId(Arc::clone(&id)));
     // The method and the path are copied because the request moves into the
     // route: once a request, for its record.
     let method = request.method().as_str().to_owned();
@@ -725,7 +729,7 @@ mod pipeline_tests {
         let request = Request::builder()
             .method(method)
             .uri(path)
-            .header(HOST, "api.example.test")
+            .header(HOST, "dashboard.example.test")
             .body(Body::empty())
             .expect("a request");
         routers
@@ -794,7 +798,7 @@ mod pipeline_tests {
     }
 
     /// The API's router with two routes of its own, as `Hosts::new` builds
-    /// it (the record layer on the routes only).
+    /// it (the record layer on every answer).
     fn with_routes() -> Routers {
         let routes = Router::new()
             .route(
@@ -802,7 +806,8 @@ mod pipeline_tests {
                 axum::routing::get(|| async { StatusCode::NO_CONTENT }),
             )
             .route("/v1/said", axum::routing::get(|| async { "said" }))
-            .route_layer(from_fn(record_request));
+            .fallback(|| async { StatusCode::NOT_FOUND })
+            .layer(from_fn(record_request));
         Routers::new(old, routes)
     }
 
@@ -841,8 +846,24 @@ mod pipeline_tests {
     }
 
     #[tokio::test]
-    async fn a_path_without_a_route_goes_to_the_old_path_which_names_its_own_request() {
-        let response = through_routes(Method::GET, "/v1/applications").await;
+    async fn a_path_without_a_route_of_the_api_is_its_own_404_and_names_its_request() {
+        let response = through_routes(Method::GET, "/v1/nothing").await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert!(response.headers().contains_key(ingress::REQUEST_ID_HEADER));
+    }
+
+    #[tokio::test]
+    async fn a_path_of_another_surface_without_a_route_goes_to_the_old_path() {
+        let request = Request::builder()
+            .uri("/anything")
+            .header(HOST, "dashboard.example.test")
+            .body(Body::empty())
+            .expect("a request");
+        let response = with_routes()
+            .answer("example.test", request, |_| async {
+                panic!("a request went the direct way")
+            })
+            .await;
         // The stand-in for the old path answers, with the old rules: no
         // header of the new layer, and what axum would add taken off.
         assert!(response.headers().get(ingress::REQUEST_ID_HEADER).is_none());
