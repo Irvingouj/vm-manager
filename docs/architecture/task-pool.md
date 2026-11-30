@@ -142,9 +142,9 @@ A fresh read-only audit of what the rounds had not looked at one by one: configu
 | S5 | `User` has no methods: its Groups' names collected three times, "is in this Group" written three ways; `api/applications.rs` repeats `may_read` inline [A] | done [V]: `User::group_names`, `User::is_in`; `registry/types.rs`'s test against a set is another test and stays |
 | S6 | `oidc/sessions.rs` deletes a tool credential's row with its own copy of `ToolCredentials::end`'s statement; the tool's "XDG folder, else under HOME" twice; `PrivateRanges::as_given` has no caller; `build.rs` answers `Result<_, String>` and no test reads it; the SDK's `hasOwn` twice [A] | done [V]: `tool_credentials::end_by_digest`, `tool::user_folder`, `as_given` gone, `build.rs` has a `thiserror` type and `structure_errors.rs` reads it, one `hasOwn` in `sdk/values.js` |
 | S7 | `module-map.md`, "Who owns which state", omits the own databases' memory and Logs' count of what was dropped [A] | done [read from code by the implementer; the reviewer did not check the rows] |
-| S8 | The harness: lower-case hex written fourteen times; two identical retry loops in `sql.rs`; a stand-in server's accept loop five times; `entry_of`, `entries_of`, `header` in several files [A] | open, after S1 to S7 |
-| S9 | The structure tests each find the repository's root and walk its files by themselves (seven files) [A] | open, after S1 to S7 |
-| S10 | Test-file helpers that are the same lines (`ada_administrator` six times, `lost` four, `reset`, `whole`, and smaller) [A] | open, with S8 where a home exists; `locked` (eight times) belongs beside `memory_cap` and waits for #100 |
+| S8 | The harness: lower-case hex written fourteen times; two identical retry loops in `sql.rs`; a stand-in server's accept loop five times; `entry_of`, `entries_of`, `header` in several files [A] | done [V]: `body::hex` and `sha256_hex`, `sql.rs`'s `with_privilege_retries`, `http::Acceptor`, `http::first_header`, `scenario::entries_for` and `the_one_entry` |
+| S9 | The structure tests each find the repository's root and walk its files by themselves (seven files) [A] | done [V]: `blackbox/tests/support/mod.rs` finds the root and walks the files once; it cuts comments and whole test modules, and what follows a test module is read |
+| S10 | Test-file helpers that are the same lines (`ada_administrator` six times, `lost` four, `reset`, `whole`, and smaller) [A] | done [V] where a home exists (`sessions::ada_administrator`, `lost_answer::assert_lost`, `Local::reset`, `dashboard::whole` and smaller); `locked` (eight times) belongs beside `memory_cap` and waits for #100 |
 
 ## Done by hand where a formal mechanism exists (three audits, 2026-11-29)
 
@@ -186,6 +186,10 @@ The product owner's goal of 2026-11-29: every recurring concern is handled by on
 | H32 | The fixtures repeat helpers (`json()` 24 times, `message()` 29, `sleep` 15, `describeError` 6) | about 77 | one fixture helper package | open |
 
 Looked at by the audits and found to be one mechanism already: status codes and header names (constants), the answer's builder, the decision about another origin, transactions (`client.transaction()`), the migrations' steps, the splitting of SQL (`pg_query`), the Postgres wire's messages (`postgres_protocol`), comparing in constant time (`subtle`), starting and ending a project tool's process, the TLS configurations, DNS off the async threads, clap for every argument outside `main.rs`, no `as` casts.
+
+## Found while measuring (2026-11-29)
+
+- `vendor/openworkers-runtime-v8/build.rs` names `src/runtime/bindings.rs` in `cargo:rerun-if-changed`; that is a folder now (`src/runtime/bindings/`), cargo takes a path that is not there as always changed, and so every `cargo build -p vibe` runs the build script and compiles the runtime and `vibe` again: about 17 seconds for each test file's first use of the program (measured by an agent with `scripts/test-capped.sh postgres_version`, 2026-11-29). One line (`src/runtime/bindings`); `vendor/` is ADR 0024's while #100 is open, so it is theirs to make, or ours when it lands. The harness no longer hands the test crate's `CARGO_PKG_*` and `CARGO_MANIFEST_*` to that build (the second cause of the same rebuild), and `postgres_version.rs` no longer counts the build in the program's 15 seconds.
 
 ## Waiting for a decision (not begun)
 

@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 use blackbox::connection::{SETUP_PREFIX, masked, run_setup};
 use blackbox::local::{Local, Mirror, OUTSIDER, Serving, local_project};
 use blackbox::postgres::{self, Platform, PrivatePostgres};
-use blackbox::program::{Finished, run_vm_to_exit};
+use blackbox::program::{Finished, run_vm_to_exit, vm_binary};
 use blackbox::sql::Sql;
 use blackbox::{DOMAIN, Vm};
 use serde_json::Value;
@@ -191,6 +191,10 @@ fn serve(platform: &Platform) -> (Finished, Duration) {
         "127.0.0.1:0",
         "--stand-in-sign-in",
     ];
+    // The contract's 15 seconds are the program's, not the build's: the
+    // first use of the program in a test file builds it, which is done
+    // here, before the time is taken.
+    vm_binary();
     let began = Instant::now();
     let finished = run_vm_to_exit(args, Some(platform.url()));
     (finished, began.elapsed())

@@ -59,6 +59,20 @@ fn find_or_build() -> Result<PathBuf, String> {
         "vibe",
         "--message-format=json-render-diagnostics",
     ]);
+    // Under `cargo test` this process carries the test crate's own
+    // `CARGO_PKG_*`, `CARGO_MANIFEST_DIR` and `CARGO_MANIFEST_PATH`. Handed
+    // on, they make the build differ from a plain `cargo build -p vibe` and
+    // compile ring, rustls, the runtime and vibe again (about 17 seconds,
+    // measured 2026-11-29) each time the two kinds of build alternate.
+    for (name, _) in std::env::vars_os() {
+        let Some(text) = name.to_str() else { continue };
+        if text.starts_with("CARGO_PKG_")
+            || text == "CARGO_MANIFEST_DIR"
+            || text == "CARGO_MANIFEST_PATH"
+        {
+            command.env_remove(&name);
+        }
+    }
     let finished = run_to_exit(command, BUILD_TIMEOUT)?;
     if !finished.status.is_some_and(|s| s.success()) {
         return Err(format!(
