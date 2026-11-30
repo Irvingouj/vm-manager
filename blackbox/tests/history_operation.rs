@@ -8,7 +8,7 @@
 //!   scalars, `limit` an integer from 1 to 1000 (default 100), `before` a
 //!   string of digits, `values` as for `query`. Anything else, `null` for
 //!   any of them included, is `malformed`, has no Operation log entry and is
-//!   recorded refused `malformed`. Arguments it does not have are ignored.
+//!   recorded refused `malformed`; so is an argument it does not take.
 //! - It is decided as a `query` on the own database: both actors with a
 //!   request in flight, `no-request` without, `log-unavailable` when its
 //!   entry cannot be written.
@@ -218,6 +218,27 @@ fn every_argument_outside_the_rules_is_malformed_has_no_entry_and_is_recorded_re
             cases.push((format!("`{name}` {value}"), with(name, value)));
         }
     }
+    // An argument `history` does not take is `malformed`, each alone and all
+    // together (the host reads an operation's arguments strictly).
+    let unknown: Vec<(&str, Value)> = vec![
+        ("sql", json!("delete from things")),
+        ("params", json!([7])),
+        ("resource", json!("devops")),
+        ("tx", json!("t-1")),
+        ("application", json!("twin")),
+        ("access", json!("write")),
+        ("whatever", json!({ "x": [1, null] })),
+        ("nothing", Value::Null),
+    ];
+    let mut all = base.clone();
+    for (name, value) in &unknown {
+        cases.push((
+            format!("an argument `{name}` it does not take"),
+            with(name, value.clone()),
+        ));
+        all[*name] = value.clone();
+    }
+    cases.push(("every argument it does not take at once".to_owned(), all));
     let calls: Vec<Value> = cases.iter().map(|(_, a)| history_with(a)).collect();
     let (response, answers) = run_for(&own, &alice(), APP, &calls, 30);
     assert_eq!(
@@ -351,31 +372,6 @@ fn every_form_the_rules_allow_is_read() {
             0,
         ),
     ];
-    // Arguments `history` does not have are ignored, each alone and all
-    // together.
-    let unknown: Vec<(&str, Value)> = vec![
-        ("sql", json!("delete from things")),
-        ("params", json!([7])),
-        ("resource", json!("devops")),
-        ("tx", json!("t-1")),
-        ("application", json!("twin")),
-        ("access", json!("write")),
-        ("whatever", json!({ "x": [1, null] })),
-        ("nothing", Value::Null),
-    ];
-    let mut cases = cases;
-    let mut all = json!({ "own": true, "table": "things" });
-    for (name, value) in &unknown {
-        let mut one = json!({ "own": true, "table": "things" });
-        one[*name] = value.clone();
-        all[*name] = value.clone();
-        cases.push(("an argument `history` does not have: ignored", one, 2));
-    }
-    cases.push((
-        "every argument `history` does not have at once: ignored",
-        all,
-        2,
-    ));
     let mut failures = Vec::new();
     for (what, arguments, want) in cases {
         let (_, answer) = read(&own, APP, &alice(), &history_with(&arguments));

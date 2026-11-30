@@ -1,9 +1,10 @@
 //! Operations that fail without being refused (CONTRACT.md, "The SDK:
 //! Refusals and failures"): through Drizzle they reject with
-//! `OperationFailed`, an `Error` that Application code can check with
-//! `instanceof`, whose `kind` is the host's `error.kind`, `code` the
-//! SQLSTATE when `kind` is `database`, and `detail` the host's whole error
-//! object. Escaping `fetch`, it is the program's fixed `500`.
+//! `PlatformError`, an `Error` that Application code can check with
+//! `instanceof`, whose `refused` is false, `code` the host's `error.kind`,
+//! `sqlstate` the SQLSTATE when that kind is `database`, and `detail` the
+//! host's whole error object. Escaping `fetch`, it is the program's fixed
+//! `500`. (The fixtures report `code` as `kind` and `sqlstate` as `code`.)
 //!
 //! The three kinds shown: a unique violation in the database, a statement
 //! the statement check refuses (an `update` whose `sql` fragment calls
@@ -20,37 +21,50 @@ use blackbox::scenario::{Expected, assert_entry, lines};
 use blackbox::sdk::{Sdk, ann};
 use serde_json::{Value, json};
 
-/// Fails unless `caught` is an `OperationFailed` (and an `Error`, and not a
-/// `Refused`) of this kind and code, whose `detail` is an object with this
-/// `kind`. Returns the detail.
+/// Fails unless `caught` is a `PlatformError` (an `Error`, with `refused`
+/// false) whose `code` is this kind and whose `sqlstate` is this code, and
+/// whose `detail` is an object with this `kind`. Returns the detail.
 fn assert_failed(caught: &Value, kind: &str, code: Option<&str>, context: &str) -> Value {
+    assert_eq!(
+        caught["isPlatformError"],
+        json!(true),
+        "{context}: expected `error instanceof PlatformError` to be true in Application code, got {caught}"
+    );
+    assert_eq!(
+        caught["name"], "PlatformError",
+        "{context}: expected error.name \"PlatformError\", got {caught}"
+    );
+    assert_eq!(
+        caught["errorCode"], kind,
+        "{context}: expected error.code {kind:?}, got {caught}"
+    );
     assert_eq!(
         caught["isOperationFailed"],
         json!(true),
-        "{context}: expected `error instanceof OperationFailed` to be true in Application code, got {caught}"
+        "{context}: expected `error.refused` to be false, got {caught}"
     );
     assert_eq!(
         caught["isError"],
         json!(true),
-        "{context}: expected an OperationFailed to be an Error, got {caught}"
+        "{context}: expected a PlatformError to be an Error, got {caught}"
     );
     assert_eq!(
         caught["isRefused"],
         json!(false),
-        "{context}: a failure is not a Refused, got {caught}"
+        "{context}: a failure is not a refusal (`refused` is false), got {caught}"
     );
     assert_eq!(
         caught["kind"], kind,
-        "{context}: expected error.kind {kind:?}, got {caught}"
+        "{context}: expected the fixture's `kind` (error.code) {kind:?}, got {caught}"
     );
     match code {
         Some(code) => assert_eq!(
             caught["code"], code,
-            "{context}: expected error.code, the SQLSTATE, {code:?}, got {caught}"
+            "{context}: expected error.sqlstate, the SQLSTATE, {code:?}, got {caught}"
         ),
         None => assert!(
             caught["code"].is_null(),
-            "{context}: expected no error.code when the kind is not `database`, got {caught}"
+            "{context}: expected no error.sqlstate when the kind is not `database`, got {caught}"
         ),
     }
     let detail = caught["detail"].clone();
@@ -190,7 +204,7 @@ fn an_operation_failed_that_escapes_fetch_is_the_fixed_500() {
     assert_eq!(
         response.status,
         500,
-        "expected an escaped OperationFailed to be the fixed `500`, got\n{}",
+        "expected an escaped failure (a PlatformError) to be the fixed `500`, got\n{}",
         response.describe()
     );
     let ordinary = sdk.get(&ann(), "/throw");

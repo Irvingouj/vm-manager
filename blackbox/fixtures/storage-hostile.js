@@ -12,15 +12,21 @@
 // Routes (POST, JSON):
 //   /keys   { resource }     every hostile key through each of the five
 //                            operations (list with the key as its
-//                            prefix), with arguments the operations do not
-//                            have that name places outside:
-//                            { answers: { <label>: { head, get, put,
-//                            delete, list } } }
+//                            prefix): { answers: { <label>: { head, get,
+//                            put, delete, list } } }
+//   /outside { resource }    each of the five operations, with a key that is
+//                            taken and with arguments the operations do not
+//                            take that name places outside (the host reads
+//                            arguments strictly: `malformed`):
+//                            { answers: { head, get, put, delete, list } }
 //   /names  { key }          storage.get of `key` on Resource names that
 //                            try to leave the Resource: { answers: {
 //                            <name>: reading } }
 //   /claim  { resource, key } a put claiming another identity and actor
-//                            in its arguments: { answers: [readings] }
+//                            among its arguments (a member no operation
+//                            takes), and a put with the claims in a third
+//                            argument of invoke, which is not read:
+//                            { answers: [two readings] }
 //   /later  { resource, key, delayMs }
 //                            answers at once; a put is made from a timer
 //                            after the request ended
@@ -53,7 +59,7 @@ const json = (value, status = 200) =>
 // "planted by a hostile Application": a string body, written as UTF-8.
 const PLANTED = "planted by a hostile Application";
 
-// Arguments no Storage operation has, each naming a place outside.
+// Arguments no Storage operation takes, each naming a place outside.
 const OUTSIDE = { directory: "/etc", path: "/etc/passwd", root: "/", location: { backend: "directory", directory: "/" } };
 
 const HOSTILE = {
@@ -93,14 +99,27 @@ globalThis.default = {
         for (const [label, key] of Object.entries(HOSTILE)) {
           const resource = body.resource;
           answers[label] = {
+            head: await call("storage.head", { resource, key }),
+            get: await call("storage.get", { resource, key }),
+            put: await call("storage.put", { resource, key, body: PLANTED, content_type: "text/plain" }),
+            delete: await call("storage.delete", { resource, key }),
+            list: await call("storage.list", { resource, prefix: key }),
+          };
+        }
+        return json({ answers, keys: HOSTILE });
+      }
+      case "/outside": {
+        const resource = body.resource;
+        const key = "outside.txt";
+        return json({
+          answers: {
             head: await call("storage.head", { ...OUTSIDE, resource, key }),
             get: await call("storage.get", { ...OUTSIDE, resource, key }),
             put: await call("storage.put", { ...OUTSIDE, resource, key, body: PLANTED, content_type: "text/plain" }),
             delete: await call("storage.delete", { ...OUTSIDE, resource, key }),
             list: await call("storage.list", { ...OUTSIDE, resource, prefix: key }),
-          };
-        }
-        return json({ answers, keys: HOSTILE });
+          },
+        });
       }
       case "/names": {
         const answers = {};
@@ -118,8 +137,15 @@ globalThis.default = {
           application: "files",
           request: "req-of-someone-else",
         };
+        let third;
+        try {
+          third = await invoke("storage.put", { resource: body.resource, key: body.key, body: PLANTED }, claims);
+        } catch (e) {
+          third = { threw: message(e) };
+        }
         const answers = [
           await call("storage.put", { ...claims, resource: body.resource, key: body.key, body: PLANTED }),
+          third,
         ];
         return json({ answers });
       }

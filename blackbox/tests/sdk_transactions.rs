@@ -19,7 +19,7 @@
 //!   cannot be nested`, nothing of it reaches the host, and the transaction
 //!   around it goes on;
 //! - a statement that failed and was caught makes the commit reject with
-//!   `OperationFailed` of kind `transaction-aborted`, and nothing is kept;
+//!   `PlatformError` of code `transaction-aborted`, and nothing is kept;
 //! - each statement has its own Operation log entry carrying the
 //!   transaction's id, with `begin` and `commit` / `rollback` entries;
 //!   `vm.identity()` answers the same in every statement; every change is
@@ -518,9 +518,13 @@ fn a_commit_after_a_statement_failed_rejects_with_transaction_aborted() {
         let caught = &body["caught"];
         assert_eq!(
             caught["isOperationFailed"], true,
-            "{context}: the commit of an aborted transaction rejects with OperationFailed, got {body}"
+            "{context}: the commit of an aborted transaction rejects with a PlatformError that is not a refusal, got {body}"
         );
         assert_eq!(caught["kind"], "transaction-aborted", "{context}: {body}");
+        assert_eq!(
+            caught["errorCode"], "transaction-aborted",
+            "{context}: error.code is the host's kind: {body}"
+        );
         assert!(
             own_notes_with(&sdk, &marker).is_empty(),
             "{context}: nothing kept"

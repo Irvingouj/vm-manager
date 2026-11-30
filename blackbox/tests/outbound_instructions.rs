@@ -2,8 +2,8 @@
 //! (CONTRACT.md, "Outbound calls: The instruction file"; ticket "Outbound
 //! calls"): in one short paragraph, that `fetch` to the outside is allowed
 //! only to hosts the Platform administrators listed, over `https`; that
-//! `vibe outbound` shows them; that a call elsewhere rejects with `Refused`
-//! and the reason `host-not-listed`, which the agent reports to the Builder
+//! `vibe outbound` shows them; that a call elsewhere rejects with a `PlatformError`
+//! whose `code` is `host-not-listed`, which the agent reports to the Builder
 //! rather than works around; and how to allow a host for the local run
 //! (`outbound.hosts` in `vibe.dev.json`).
 #![allow(
@@ -35,7 +35,7 @@ fn agents_md_has_one_short_paragraph_on_outbound_calls() {
         ("fetch", "that `fetch` to the outside is what it is about"),
         ("https", "that only `https` is allowed"),
         ("vibe outbound", "that `vibe outbound` shows the hosts"),
-        ("Refused", "that the rejection is a `Refused`"),
+        ("PlatformError", "that the rejection is a `PlatformError`"),
         ("host-not-listed", "the reason"),
         ("outbound.hosts", "how to allow a host for the local run"),
         ("vibe.dev.json", "in which file"),

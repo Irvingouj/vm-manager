@@ -9,8 +9,8 @@
 //!   and nothing is sent: no host call, no Operation log entry, nothing from
 //!   the program in the shared database's server log;
 //! - an Application that declares `vm.history` as a Drizzle table of its
-//!   own and inserts, updates or deletes through it gets `OperationFailed`
-//!   of kind `database`, code `42P01` (there is no `vm.history` since "The
+//!   own and inserts, updates or deletes through it gets `PlatformError`
+//!   (not a refusal) with code `database`, sqlstate `42P01` (there is no `vm.history` since "The
 //!   Change history in the platform database"); one that declares a table
 //!   of `vm` (the outbox among them) and reads or deletes through it gets
 //!   code `42501`; the history is unchanged;
@@ -130,7 +130,7 @@ fn history_forced_on_a_shared_handle_throws_and_sends_nothing() {
 /// CONTRACT.md, "The Change history in the platform database: Through the
 /// SDK": "`vm.history` does not exist, and whatever an Application sends at
 /// the outbox (declared as a Drizzle table of its own, or through the raw
-/// interface) fails with `OperationFailed` of kind `database`, code
+/// interface) fails with `PlatformError` of code `database`, sqlstate
 /// `42501`, and changes nothing"; and "Where it is kept": a statement that
 /// names `vm.history` fails with `42P01`. The outbox is `vm.outbox`; every
 /// table of `vm` is tried, it among them, with a read and a delete (the
@@ -169,11 +169,12 @@ fn writes_through_a_table_declared_over_vm_history_or_the_outbox_fail_and_change
             let (_, body) = sdk.get_ok(&ann(), &format!("/forged?as={actor}&op={op}"));
             let caught = caught_of(&body, &context);
             if !(caught["isOperationFailed"] == true
+                && caught["errorCode"] == "database"
                 && caught["kind"] == "database"
                 && caught["code"] == "42P01")
             {
                 wrong.push(format!(
-                    "  {context}: expected OperationFailed, database, 42P01, got {caught}"
+                    "  {context}: expected a PlatformError (not refused) with code database and sqlstate 42P01, got {caught}"
                 ));
             }
         }
@@ -187,11 +188,12 @@ fn writes_through_a_table_declared_over_vm_history_or_the_outbox_fail_and_change
                 );
                 let caught = caught_of(&body, &context);
                 if !(caught["isOperationFailed"] == true
+                    && caught["errorCode"] == "database"
                     && caught["kind"] == "database"
                     && caught["code"] == "42501")
                 {
                     wrong.push(format!(
-                        "  {context}: expected OperationFailed, database, 42501, got {caught}"
+                        "  {context}: expected a PlatformError (not refused) with code database and sqlstate 42501, got {caught}"
                     ));
                 }
             }
