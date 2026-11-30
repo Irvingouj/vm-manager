@@ -134,11 +134,7 @@ impl Registry {
                     )
                     .await?;
                 let Some(made) = made else { return Ok(None) };
-                record_of(
-                    client.unprepared(),
-                    Key::Id(column(&made, "application_id")?),
-                )
-                .await
+                record_of(client, Key::Id(column(&made, "application_id")?)).await
             })
             .await;
         let created = match created {
@@ -200,7 +196,7 @@ impl Registry {
     ) -> Result<Option<ApplicationRecord>, DbError> {
         self.database
             .pool()
-            .run(async |client: &mut Client| record_of(client.unprepared(), Key::Name(name)).await)
+            .run(async |client: &mut Client| record_of(client, Key::Name(name)).await)
             .await
     }
 

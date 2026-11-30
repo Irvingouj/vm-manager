@@ -1,14 +1,14 @@
 use std::sync::Arc;
 
 use serde::Deserialize;
+use tokio_postgres::Row;
 use tokio_postgres::types::Json;
-use tokio_postgres::{GenericClient, Row};
 
 use crate::calendar::{Finite, Timestamp};
 use crate::open::{ObjectOnly, Open};
 
 use crate::own_db::Recorded;
-use crate::platform_db::{DbError, FromRow, all, column};
+use crate::platform_db::{DbError, FromRow, Prepared, all, column};
 
 use super::types::ApplicationName;
 use super::types::{
@@ -25,7 +25,7 @@ pub(super) enum Key<'a> {
 
 /// The Application by `key`, with both its lists, read on `client` (a
 /// transaction's, to see what it changed): two queries.
-pub(super) async fn record_of<C: GenericClient>(
+pub(super) async fn record_of<C: Prepared>(
     client: &C,
     key: Key<'_>,
 ) -> Result<Option<ApplicationRecord>, DbError> {
@@ -154,10 +154,7 @@ pub(super) enum Person {
 
 /// The person whose email, as last read at their sign-in, is `email`,
 /// letter case ignored (by the index on `lower(email)`); at most two read.
-pub(super) async fn person_of<C: GenericClient>(
-    client: &C,
-    email: &str,
-) -> Result<Person, DbError> {
+pub(super) async fn person_of<C: Prepared>(client: &C, email: &str) -> Result<Person, DbError> {
     let rows = client
         .query(
             "SELECT id FROM users WHERE lower(email) = lower($1) ORDER BY id LIMIT 2",
@@ -182,7 +179,7 @@ fn arrays(entries: &[Named]) -> (Vec<EntryKind>, Vec<&str>) {
 /// Removes `entries` (those there) from the list `list` of the Application
 /// `id`, in one statement; answers the entries removed, as they were kept,
 /// in the order they had been added.
-pub(super) async fn removed_from<C: GenericClient>(
+pub(super) async fn removed_from<C: Prepared>(
     client: &C,
     id: i64,
     list: List,
@@ -214,7 +211,7 @@ pub(super) async fn removed_from<C: GenericClient>(
 /// `id`, as added by `by`, in one statement and in their order (an entry
 /// given twice is added once; one there keeps its row); answers the
 /// entries added, in order.
-pub(super) async fn added_to<C: GenericClient>(
+pub(super) async fn added_to<C: Prepared>(
     client: &C,
     id: i64,
     list: List,

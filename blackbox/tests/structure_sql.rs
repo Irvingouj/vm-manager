@@ -154,7 +154,7 @@ const AFTER_HOLE: [&str; 15] = [
 
 /// A statement that is not a literal, a constant or a typed statement, by
 /// file, function and number of calls (exact), with why.
-const TEXT_ALLOWED: [(&str, &str, usize, &str); 6] = [
+const TEXT_ALLOWED: [(&str, &str, usize, &str); 12] = [
     (
         "crates/vibe/src/executor/wire.rs",
         "encode_host",
@@ -190,6 +190,42 @@ const TEXT_ALLOWED: [(&str, &str, usize, &str); 6] = [
         "next_step",
         1,
         "the numbered steps of the platform database: `Step.sql` is a `&'static str` field (a field of that name elsewhere is another type, so the name is not trusted)",
+    ),
+    (
+        "crates/vibe/src/platform_db/prepared.rs",
+        "batch_execute",
+        2,
+        "`Client` and `Transaction` forward the simple protocol: the text is their caller's, judged there as a sender of its own",
+    ),
+    (
+        "crates/vibe/src/platform_db/prepared.rs",
+        "simple_query",
+        1,
+        "`Client` forwards the simple protocol: the text is its caller's, judged there",
+    ),
+    (
+        "crates/vibe/src/platform_db/prepared.rs",
+        "query_on",
+        2,
+        "sends the statement prepared from the `&'static str` the four methods take (the kept one, and the one prepared again): a `Statement` of `tokio_postgres`, not a text",
+    ),
+    (
+        "crates/vibe/src/platform_db/prepared.rs",
+        "query_one_on",
+        2,
+        "sends the statement prepared from the `&'static str` the four methods take (the kept one, and the one prepared again): a `Statement` of `tokio_postgres`, not a text",
+    ),
+    (
+        "crates/vibe/src/platform_db/prepared.rs",
+        "query_opt_on",
+        2,
+        "sends the statement prepared from the `&'static str` the four methods take (the kept one, and the one prepared again): a `Statement` of `tokio_postgres`, not a text",
+    ),
+    (
+        "crates/vibe/src/platform_db/prepared.rs",
+        "execute_on",
+        2,
+        "sends the statement prepared from the `&'static str` the four methods take (the kept one, and the one prepared again): a `Statement` of `tokio_postgres`, not a text",
     ),
 ];
 
@@ -1231,15 +1267,7 @@ fn tally<'a>(
 
 #[test]
 fn a_statement_is_a_literal_a_constant_or_a_typed_statement() {
-    // `PREPARED_HOME` sends the prepared statements of its four methods,
-    // whose text is a `&'static str` by their signatures.
-    tally(
-        "text",
-        &scanned(),
-        |f| &f.texts,
-        &TEXT_ALLOWED,
-        &[PREPARED_HOME],
-    );
+    tally("text", &scanned(), |f| &f.texts, &TEXT_ALLOWED, &[]);
 }
 
 #[test]
@@ -1293,6 +1321,154 @@ fn nothing_prepares_a_statement_outside_the_clients_own_cache() {
         &PREPARE_ALLOWED,
         &[PREPARED_HOME],
     );
+}
+
+/// The words of every `tokio_postgres` path in `code` (the whole path, and
+/// the whole `{..}` group of an import).
+fn tokio_postgres_words(code: &str) -> Vec<String> {
+    let chars: Vec<char> = code.chars().collect();
+    let name: Vec<char> = "tokio_postgres".chars().collect();
+    let mut words = Vec::new();
+    let mut at = 0;
+    while at + name.len() <= chars.len() {
+        if chars[at..at + name.len()] != name[..] {
+            at += 1;
+            continue;
+        }
+        let mut end = at + name.len();
+        let mut taken = String::new();
+        loop {
+            if chars[end..].starts_with(&[':', ':']) {
+                end += 2;
+                taken.push(' ');
+                if chars.get(end) == Some(&'{') {
+                    let mut depth = 0;
+                    while let Some(c) = chars.get(end) {
+                        match c {
+                            '{' => depth += 1,
+                            '}' => depth -= 1,
+                            _ => {}
+                        }
+                        taken.push(*c);
+                        end += 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    break;
+                }
+                while chars
+                    .get(end)
+                    .is_some_and(|c| c.is_alphanumeric() || *c == '_')
+                {
+                    taken.push(chars[end]);
+                    end += 1;
+                }
+            } else {
+                break;
+            }
+        }
+        words.extend(
+            taken
+                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .filter(|w| !w.is_empty())
+                .map(str::to_owned),
+        );
+        at = end.max(at + 1);
+    }
+    words
+}
+
+/// What only `prepared.rs` may name of `tokio_postgres`: the types that send
+/// a statement. A function elsewhere that takes one of them would send a
+/// fixed text unprepared (a `&Client` of the wrapper coerces to it).
+const SENDERS: [&str; 4] = [
+    "Client",
+    "Transaction",
+    "TransactionBuilder",
+    "GenericClient",
+];
+
+#[test]
+fn nothing_outside_the_clients_home_names_a_tokio_postgres_sender() {
+    let mut files = Vec::new();
+    rust_files(&scan_root().join("crates/vibe/src"), &mut files);
+    let mut problems = Vec::new();
+    for file in files {
+        let shown = file
+            .strip_prefix(scan_root())
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .replace('\\', "/");
+        if shown == PREPARED_HOME {
+            continue;
+        }
+        let code = support::code_of(&fs::read_to_string(&file).unwrap());
+        for word in tokio_postgres_words(&code) {
+            if SENDERS.contains(&word.as_str()) {
+                problems.push(format!("{shown} names `tokio_postgres::{word}`"));
+            }
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn a_tokio_postgres_sender_is_found_by_any_spelling() {
+    let found = |code: &str| {
+        tokio_postgres_words(code)
+            .into_iter()
+            .filter(|w| SENDERS.contains(&w.as_str()))
+            .count()
+    };
+    assert_eq!(found("use tokio_postgres::Client;"), 1);
+    assert_eq!(
+        found("use tokio_postgres::{Config, Row, Transaction as T};"),
+        1
+    );
+    assert_eq!(found("fn a(c: &tokio_postgres::Client) {}"), 1);
+    assert_eq!(found("use tokio_postgres::{GenericClient, Client};"), 2);
+    assert_eq!(
+        found("use tokio_postgres::{Config, NoTls}; use tokio_postgres::Row;"),
+        0
+    );
+    assert_eq!(found("use tokio_postgres::types::{Json, Type};"), 0);
+}
+
+/// A leaked allocation is an unbounded pool of its own (rule 3): nothing in
+/// the program leaks (a test that needs a `&'static str` may, in its test
+/// module, which this does not read).
+#[test]
+fn the_program_leaks_nothing() {
+    let mut files = Vec::new();
+    rust_files(&scan_root().join("crates/vibe/src"), &mut files);
+    let mut problems = Vec::new();
+    for file in files {
+        let shown = file
+            .strip_prefix(scan_root())
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .replace('\\', "/");
+        let code = support::code_of(&fs::read_to_string(&file).unwrap());
+        if leaks(&code) {
+            problems.push(format!("{shown} leaks an allocation"));
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+fn leaks(code: &str) -> bool {
+    code.contains(".leak()") || code.contains("::leak(")
+}
+
+#[test]
+fn a_leak_is_found_by_any_spelling() {
+    assert!(leaks("let t: &'static str = Box::leak(s.into());"));
+    assert!(leaks("let t = String::leak(s);"));
+    assert!(leaks("let t = s.into_boxed_str().leak();"));
+    assert!(!leaks("let t = leaked_total();"));
 }
 
 #[test]

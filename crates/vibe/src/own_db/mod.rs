@@ -84,10 +84,10 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use crate::platform_db::Client;
+use crate::platform_db::{Client, Prepared};
 use parking_lot::{Mutex, RwLock};
 use tokio::task::JoinSet;
-use tokio_postgres::{GenericClient, Row};
+use tokio_postgres::Row;
 
 use crate::application_name::ApplicationName;
 use crate::credentials::{
@@ -271,7 +271,7 @@ SELECT x.s FROM (
 ) x ORDER BY x.o";
 
 /// The own database's keys, read as the platform's role.
-async fn read_key(client: &impl GenericClient) -> Result<IdentityKey, Problem> {
+async fn read_key(client: &impl Prepared) -> Result<IdentityKey, Problem> {
     let row = client
         .query_one("SELECT k1, k2 FROM vm.keys", &[])
         .await
@@ -995,7 +995,7 @@ impl OwnDatabases {
         let names = self.names(known.number)?;
         let read = Problem::within(steps::KEYS, SETUP_TIMEOUT, async {
             let connection = self.connect_platform(&names, known).await?;
-            read_key(connection.client().unprepared()).await
+            read_key(connection.client()).await
         })
         .await??;
         Ok(Arc::clone(known.key.get_or_init(|| Arc::new(read))))

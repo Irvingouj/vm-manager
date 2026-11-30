@@ -4,8 +4,9 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+use crate::platform_db::Transaction;
 use tokio::time::Instant;
-use tokio_postgres::{CancelToken, NoTls, Row, Transaction};
+use tokio_postgres::{CancelToken, NoTls, Row};
 
 use crate::application_name::ApplicationName;
 use crate::executor::{self, IdentityKey};
@@ -66,7 +67,7 @@ impl OwnDatabases {
             let connection = self.connect_platform(&names, known).await?;
             let key = match known.key.get() {
                 Some(key) => Arc::clone(key),
-                None => Arc::new(read_key(connection.client().unprepared()).await?),
+                None => Arc::new(read_key(connection.client()).await?),
             };
             let rows = connection
                 .client()
@@ -406,8 +407,8 @@ impl OwnDatabases {
                 let written = Verbatim::as_written(statement);
                 let (ran, after) = within(deadline, &cancel, async {
                     let (ran, after) = tokio::join!(
-                        transaction.query_typed(written.sql(), &[]),
-                        transaction.query_typed_one(
+                        transaction.unprepared().query_typed(written.sql(), &[]),
+                        transaction.unprepared().query_typed_one(
                             "SELECT vm.transaction_key() AS transaction_key, vm.rewrites_seen() AS rewrites_seen",
                             &[]
                         ),

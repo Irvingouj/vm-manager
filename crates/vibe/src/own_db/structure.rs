@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
-use crate::platform_db::Client;
+use crate::platform_db::Prepared;
+use crate::platform_db::{Access, Client};
 use sha2::{Digest, Sha256};
-use tokio_postgres::GenericClient;
 use tokio_postgres::types::Json;
 
 use crate::application_name::ApplicationName;
@@ -376,7 +376,7 @@ async fn read_structure(client: &mut Client) -> Result<(String, Structure), Prob
     let transaction = client
         .build_transaction()
         .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
-        .read_only(true)
+        .access(Access::ReadOnly)
         .start()
         .await
         .map_err(fail)?;
@@ -437,7 +437,7 @@ impl FromRow for Kept {
 
 /// `vm.structure_state()`, on whichever session.
 pub(super) async fn structure_rows(
-    client: &impl GenericClient,
+    client: &impl Prepared,
 ) -> Result<Structure, tokio_postgres::Error> {
     let rows = client
         .query("SELECT * FROM vm.structure_state()", &[])

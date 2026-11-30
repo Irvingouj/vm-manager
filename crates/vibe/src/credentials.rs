@@ -342,6 +342,7 @@ impl Vault {
                     let sealed = seal_own_password(self, application_id, which, &stored)
                         .ok_or_else(no_randomness)?;
                     transaction
+                        .unprepared()
                         .execute(
                             sql!(
                                 "UPDATE own_databases SET {column} = $2 WHERE application_id = $1",

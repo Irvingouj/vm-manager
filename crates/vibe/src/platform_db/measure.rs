@@ -1,7 +1,7 @@
 //! A measurement, not a check: what a prepared statement saves on one
 //! connection (`cargo test -p vibe --lib prepared_measure -- --ignored`; it
-//! writes `target/prepared-measure.txt`). The statement is
-//! `tool_credentials::user_of`'s.
+//! writes `target/prepared-measure.txt`). The statement has the
+//! shape of `tool_credentials::user_of`'s.
 
 use std::time::{Duration, Instant};
 
@@ -9,12 +9,19 @@ use tokio_postgres::types::ToSql;
 
 use super::{PlatformDatabase, testing};
 
+/// The shape of `tool_credentials::user_of`'s statement, against a table of
+/// this test's own.
 const USER_OF: &str = "SELECT user_id, groups,
         from_sign_in
         AND renewed_at + $2::interval <= now() AS due
- FROM tool_credentials
+ FROM measured
  WHERE digest = $1 AND expires_at > now()
    AND (from_sign_in OR $3)";
+
+const TABLE: &str = "CREATE TABLE measured (
+    digest bytea PRIMARY KEY, user_id text NOT NULL, groups text[] NOT NULL,
+    from_sign_in boolean NOT NULL, renewed_at timestamptz NOT NULL,
+    expires_at timestamptz NOT NULL)";
 
 const CALLS: usize = 5000;
 
@@ -50,6 +57,7 @@ async fn prepared_measure() {
     database
         .pool()
         .run(async |client| {
+            client.batch_execute(TABLE).await?;
             let digest = [7u8; 32];
             let digest = digest.as_slice();
             let renewal = crate::calendar::Interval(Duration::from_secs(60));

@@ -1,147 +1,113 @@
-//! A connection's client, with a prepared statement kept for each fixed text
-//! it sends (ADR 0038, "Prepared statements").
+//! A connection's client and transaction, with a prepared statement kept for
+//! each fixed text they send (ADR 0038, "Decided: prepared statements").
 //!
 //! `tokio_postgres::Client::query("text", ..)` prepares the text on every
 //! call (Parse and Describe, then Bind and Execute: two round trips).
-//! [`Client`] answers the same four methods, `query`, `query_one`,
-//! `query_opt` and `execute`, but takes the text as a `&'static str`, a
-//! literal or a `const`, prepares it once on this connection and sends the
+//! [`Client`] and [`Transaction`] answer the same four methods, `query`,
+//! `query_one`, `query_opt` and `execute` (also as the trait [`Prepared`], for
+//! a helper that runs on either), but take the text as a `&'static str`, a
+//! literal or a `const`, prepare it once on the connection and send the
 //! prepared statement after that (one round trip). A text built at run time
 //! (a [`super::Statement`] or a [`super::Verbatim`], which may hold a
 //! verifier) is not `'static` and does not compile here: it is sent through
-//! [`Client::unprepared`], which prepares it for the one call and keeps
-//! nothing. Everything else of `tokio_postgres::Client` is reached by
-//! `Deref`.
+//! `unprepared()`, which prepares it for the one call and keeps nothing. There
+//! is no `Deref` to the inner client: what a caller may do besides the four
+//! methods is written out below (`batch_execute`, `transaction`, ...), so
+//! nothing reaches `tokio_postgres`'s own senders by accident.
 //!
-//! The cache is the client's own field: it goes with the connection when the
-//! connection is dropped or replaced, and no other connection sees it.
+//! The cache belongs to the connection: [`Client`] holds it in an `Arc` and a
+//! [`Transaction`] it makes holds the same one, so a statement prepared in a
+//! transaction is there for the client afterwards (a prepared statement
+//! outlives a rollback) and the other way round. It goes with the connection
+//! when the connection is dropped or replaced, and no other connection sees
+//! it. Its lock is held only to read or change the map, never across an
+//! `await`.
 //!
 //! Bound: [`MOST_PREPARED`] texts. When it is full a further text is
-//! prepared for the one call and not kept, as it was before this cache.
-//! Every text is a `&'static str` of this program, so the number of texts
-//! that can ever be asked for is the number of statements in the program.
+//! prepared for the one call and not kept, as it was before this cache. Every
+//! text is a `&'static str` of this program, so the number of texts that can
+//! ever be asked for is the number of statements in the program.
 //!
 //! After a migration a prepared `SELECT *` may no longer have the columns it
 //! had: Postgres answers `0A000` ("cached plan must not change result
-//! type"). The text is then forgotten, prepared again and sent once more; the
-//! error came at Bind, before anything was run, so the second send cannot do
-//! a thing twice. A second `0A000` is the caller's error.
+//! type") at Bind, before anything ran. On a [`Client`], for a statement that has
+//! result columns, the text is forgotten, prepared again and sent once more;
+//! a second `0A000` is the caller's error, and when preparing again fails the
+//! first error is the answer.
+//! In a [`Transaction`] there is no second send: Postgres has ended the
+//! transaction with that error (every later statement is refused until the
+//! rollback), so the text is only forgotten, the error returned, and the next
+//! transaction prepares it afresh. A prepare that fails in a transaction ends
+//! it as an unprepared call would have.
 
 use std::collections::HashMap;
-use std::ops::{Deref, DerefMut};
+use std::future::Future;
+use std::sync::Arc;
 
 use parking_lot::Mutex;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::types::ToSql;
-use tokio_postgres::{Error, Row, Statement};
+use tokio_postgres::{Error, GenericClient, IsolationLevel, Row, Statement};
 
 /// The most texts one connection keeps prepared.
 pub(crate) const MOST_PREPARED: usize = 512;
 
 type Params<'a> = &'a [&'a (dyn ToSql + Sync)];
 
-/// A `tokio_postgres::Client` and the statements prepared on it.
-pub struct Client {
-    inner: tokio_postgres::Client,
-    /// At most [`MOST_PREPARED`] entries. Never held across an `await`.
-    prepared: Mutex<HashMap<&'static str, Statement>>,
+/// What the statements prepared on one connection are.
+struct Cache(Mutex<HashMap<&'static str, Statement>>);
+
+impl Cache {
+    fn new() -> Arc<Self> {
+        Arc::new(Self(Mutex::new(HashMap::new())))
+    }
+
+    fn get(&self, text: &'static str) -> Option<Statement> {
+        // A `Statement` is an `Arc` inside: the clone is a cheap handle.
+        self.0.lock().get(text).cloned()
+    }
+
+    /// Keeps `made` for `text` when there is room.
+    fn keep(&self, text: &'static str, made: &Statement) {
+        let mut kept = self.0.lock();
+        if kept.len() < MOST_PREPARED || kept.contains_key(text) {
+            // A `Statement` is an `Arc` inside: the clone is a cheap handle.
+            kept.insert(text, made.clone());
+        }
+    }
+
+    fn forget(&self, text: &'static str) {
+        self.0.lock().remove(text);
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.0.lock().len()
+    }
 }
 
-impl Client {
-    pub(crate) fn new(inner: tokio_postgres::Client) -> Self {
-        Self {
-            inner,
-            prepared: Mutex::new(HashMap::new()),
-        }
-    }
+/// What to do when Postgres refuses a kept statement for its changed table.
+#[derive(Clone, Copy)]
+enum OnChanged {
+    /// Prepare again and send once more (outside a transaction).
+    SendAgain,
+    /// Return the error: the transaction is over (inside one).
+    Fail,
+}
 
-    /// The client as `tokio_postgres` has it: a text sent through it is
-    /// prepared for that call and not kept. For text built at run time.
-    pub(crate) fn unprepared(&self) -> &tokio_postgres::Client {
-        &self.inner
+/// The statement for `text` on `wire`: the kept one, or a new one, kept when
+/// there is room.
+async fn statement<C: GenericClient>(
+    wire: &C,
+    cache: &Cache,
+    text: &'static str,
+) -> Result<Statement, Error> {
+    if let Some(kept) = cache.get(text) {
+        return Ok(kept);
     }
-
-    /// How many texts are prepared on this connection.
-    #[cfg(test)]
-    pub(crate) fn prepared_count(&self) -> usize {
-        self.prepared.lock().len()
-    }
-
-    /// The statement for `text`: the kept one, or a new one, kept when there
-    /// is room.
-    async fn statement(&self, text: &'static str) -> Result<Statement, Error> {
-        if let Some(kept) = self.prepared.lock().get(text) {
-            return Ok(kept.clone());
-        }
-        let made = self.inner.prepare(text).await?;
-        self.keep(text, &made);
-        Ok(made)
-    }
-
-    fn keep(&self, text: &'static str, made: &Statement) {
-        let mut prepared = self.prepared.lock();
-        if prepared.len() < MOST_PREPARED || prepared.contains_key(text) {
-            // A cheap handle on the same statement (an `Arc` inside).
-            prepared.insert(text, made.clone());
-        }
-    }
-
-    /// A new statement for `text`, after the kept one no longer fits the
-    /// table (see the module's text).
-    async fn replaced(&self, text: &'static str) -> Result<Statement, Error> {
-        self.prepared.lock().remove(text);
-        let made = self.inner.prepare(text).await?;
-        self.keep(text, &made);
-        Ok(made)
-    }
-
-    pub async fn query(&self, text: &'static str, params: Params<'_>) -> Result<Vec<Row>, Error> {
-        let statement = self.statement(text).await?;
-        match self.inner.query(&statement, params).await {
-            Err(error) if table_changed(&error) => {
-                let made = self.replaced(text).await?;
-                self.inner.query(&made, params).await
-            }
-            other => other,
-        }
-    }
-
-    pub async fn query_one(&self, text: &'static str, params: Params<'_>) -> Result<Row, Error> {
-        let statement = self.statement(text).await?;
-        match self.inner.query_one(&statement, params).await {
-            Err(error) if table_changed(&error) => {
-                let made = self.replaced(text).await?;
-                self.inner.query_one(&made, params).await
-            }
-            other => other,
-        }
-    }
-
-    pub async fn query_opt(
-        &self,
-        text: &'static str,
-        params: Params<'_>,
-    ) -> Result<Option<Row>, Error> {
-        let statement = self.statement(text).await?;
-        match self.inner.query_opt(&statement, params).await {
-            Err(error) if table_changed(&error) => {
-                let made = self.replaced(text).await?;
-                self.inner.query_opt(&made, params).await
-            }
-            other => other,
-        }
-    }
-
-    pub async fn execute(&self, text: &'static str, params: Params<'_>) -> Result<u64, Error> {
-        let statement = self.statement(text).await?;
-        match self.inner.execute(&statement, params).await {
-            Err(error) if table_changed(&error) => {
-                let made = self.replaced(text).await?;
-                self.inner.execute(&made, params).await
-            }
-            other => other,
-        }
-    }
+    let made = wire.prepare(text).await?;
+    cache.keep(text, &made);
+    Ok(made)
 }
 
 /// Postgres says a kept statement's answer no longer has the columns it had
@@ -150,17 +116,369 @@ fn table_changed(error: &Error) -> bool {
     error.code() == Some(&SqlState::FEATURE_NOT_SUPPORTED)
 }
 
-impl Deref for Client {
-    type Target = tokio_postgres::Client;
+/// Whether a refused statement is sent once more: outside a transaction, and
+/// only when it has result columns (the refusal is about their type; for a
+/// statement without any, `0A000` is something else and the same text would
+/// be refused again).
+fn send_again(on: OnChanged, error: &Error, kept: &Statement) -> bool {
+    again(on, error.code(), kept.columns().len())
+}
 
-    fn deref(&self) -> &Self::Target {
-        &self.inner
+/// [`send_again`] on its parts.
+fn again(on: OnChanged, code: Option<&SqlState>, columns: usize) -> bool {
+    matches!(on, OnChanged::SendAgain)
+        && code == Some(&SqlState::FEATURE_NOT_SUPPORTED)
+        && columns > 0
+}
+
+async fn query_on<C: GenericClient>(
+    wire: &C,
+    cache: &Cache,
+    text: &'static str,
+    params: Params<'_>,
+    on: OnChanged,
+) -> Result<Vec<Row>, Error> {
+    let kept = statement(wire, cache, text).await?;
+    match wire.query(&kept, params).await {
+        Err(error) if table_changed(&error) => {
+            cache.forget(text);
+            if !send_again(on, &error, &kept) {
+                return Err(error);
+            }
+            // A text that cannot be prepared again leaves the first error
+            // as the answer, not the preparing's.
+            let Ok(made) = statement(wire, cache, text).await else {
+                return Err(error);
+            };
+            wire.query(&made, params).await
+        }
+        other => other,
     }
 }
 
-impl DerefMut for Client {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.inner
+async fn query_one_on<C: GenericClient>(
+    wire: &C,
+    cache: &Cache,
+    text: &'static str,
+    params: Params<'_>,
+    on: OnChanged,
+) -> Result<Row, Error> {
+    let kept = statement(wire, cache, text).await?;
+    match wire.query_one(&kept, params).await {
+        Err(error) if table_changed(&error) => {
+            cache.forget(text);
+            if !send_again(on, &error, &kept) {
+                return Err(error);
+            }
+            // A text that cannot be prepared again leaves the first error
+            // as the answer, not the preparing's.
+            let Ok(made) = statement(wire, cache, text).await else {
+                return Err(error);
+            };
+            wire.query_one(&made, params).await
+        }
+        other => other,
+    }
+}
+
+async fn query_opt_on<C: GenericClient>(
+    wire: &C,
+    cache: &Cache,
+    text: &'static str,
+    params: Params<'_>,
+    on: OnChanged,
+) -> Result<Option<Row>, Error> {
+    let kept = statement(wire, cache, text).await?;
+    match wire.query_opt(&kept, params).await {
+        Err(error) if table_changed(&error) => {
+            cache.forget(text);
+            if !send_again(on, &error, &kept) {
+                return Err(error);
+            }
+            // A text that cannot be prepared again leaves the first error
+            // as the answer, not the preparing's.
+            let Ok(made) = statement(wire, cache, text).await else {
+                return Err(error);
+            };
+            wire.query_opt(&made, params).await
+        }
+        other => other,
+    }
+}
+
+async fn execute_on<C: GenericClient>(
+    wire: &C,
+    cache: &Cache,
+    text: &'static str,
+    params: Params<'_>,
+    on: OnChanged,
+) -> Result<u64, Error> {
+    let kept = statement(wire, cache, text).await?;
+    match wire.execute(&kept, params).await {
+        Err(error) if table_changed(&error) => {
+            cache.forget(text);
+            if !send_again(on, &error, &kept) {
+                return Err(error);
+            }
+            // A text that cannot be prepared again leaves the first error
+            // as the answer, not the preparing's.
+            let Ok(made) = statement(wire, cache, text).await else {
+                return Err(error);
+            };
+            wire.execute(&made, params).await
+        }
+        other => other,
+    }
+}
+
+/// What a [`Client`] and a [`Transaction`] both do: a fixed text sent as a
+/// statement prepared once a connection. A helper that runs on either takes
+/// `&impl Prepared`.
+pub trait Prepared: Sync {
+    fn query(
+        &self,
+        text: &'static str,
+        params: Params<'_>,
+    ) -> impl Future<Output = Result<Vec<Row>, Error>> + Send;
+
+    fn query_one(
+        &self,
+        text: &'static str,
+        params: Params<'_>,
+    ) -> impl Future<Output = Result<Row, Error>> + Send;
+
+    fn query_opt(
+        &self,
+        text: &'static str,
+        params: Params<'_>,
+    ) -> impl Future<Output = Result<Option<Row>, Error>> + Send;
+
+    fn execute(
+        &self,
+        text: &'static str,
+        params: Params<'_>,
+    ) -> impl Future<Output = Result<u64, Error>> + Send;
+}
+
+/// A `tokio_postgres::Client` and the statements prepared on its connection.
+pub struct Client {
+    inner: tokio_postgres::Client,
+    cache: Arc<Cache>,
+}
+
+impl Client {
+    pub(crate) fn new(inner: tokio_postgres::Client) -> Self {
+        Self {
+            inner,
+            cache: Cache::new(),
+        }
+    }
+
+    /// The client as `tokio_postgres` has it: a text sent through it is
+    /// prepared for that call and not kept. For text built at run time; no
+    /// caller sends one on a client today (the tests of the cache do), so it
+    /// exists for tests until one does.
+    #[cfg(test)]
+    pub(crate) fn unprepared(&self) -> &tokio_postgres::Client {
+        &self.inner
+    }
+
+    /// How many texts are prepared on this connection.
+    #[cfg(test)]
+    pub(crate) fn prepared_count(&self) -> usize {
+        self.cache.len()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.inner.is_closed()
+    }
+
+    pub fn cancel_token(&self) -> tokio_postgres::CancelToken {
+        self.inner.cancel_token()
+    }
+
+    /// Simple protocol, nothing prepared: for text that is several
+    /// statements, or a command that takes no parameter.
+    pub async fn batch_execute(&self, text: &str) -> Result<(), Error> {
+        self.inner.batch_execute(text).await
+    }
+
+    /// Simple protocol, nothing prepared: the answer's messages.
+    pub async fn simple_query(
+        &self,
+        text: &str,
+    ) -> Result<Vec<tokio_postgres::SimpleQueryMessage>, Error> {
+        self.inner.simple_query(text).await
+    }
+
+    /// A transaction on this connection, sharing its prepared statements.
+    pub async fn transaction(&mut self) -> Result<Transaction<'_>, Error> {
+        let inner = self.inner.transaction().await?;
+        Ok(Transaction {
+            inner,
+            cache: Arc::clone(&self.cache),
+        })
+    }
+
+    /// A transaction with the options `builder` sets.
+    pub fn build_transaction(&mut self) -> TransactionBuilder<'_> {
+        TransactionBuilder {
+            client: self,
+            isolation: None,
+            access: Access::ReadWrite,
+        }
+    }
+
+    pub async fn query(&self, text: &'static str, params: Params<'_>) -> Result<Vec<Row>, Error> {
+        query_on(&self.inner, &self.cache, text, params, OnChanged::SendAgain).await
+    }
+
+    pub async fn query_one(&self, text: &'static str, params: Params<'_>) -> Result<Row, Error> {
+        query_one_on(&self.inner, &self.cache, text, params, OnChanged::SendAgain).await
+    }
+
+    pub async fn query_opt(
+        &self,
+        text: &'static str,
+        params: Params<'_>,
+    ) -> Result<Option<Row>, Error> {
+        query_opt_on(&self.inner, &self.cache, text, params, OnChanged::SendAgain).await
+    }
+
+    pub async fn execute(&self, text: &'static str, params: Params<'_>) -> Result<u64, Error> {
+        execute_on(&self.inner, &self.cache, text, params, OnChanged::SendAgain).await
+    }
+}
+
+impl Prepared for Client {
+    async fn query(&self, text: &'static str, params: Params<'_>) -> Result<Vec<Row>, Error> {
+        Client::query(self, text, params).await
+    }
+
+    async fn query_one(&self, text: &'static str, params: Params<'_>) -> Result<Row, Error> {
+        Client::query_one(self, text, params).await
+    }
+
+    async fn query_opt(
+        &self,
+        text: &'static str,
+        params: Params<'_>,
+    ) -> Result<Option<Row>, Error> {
+        Client::query_opt(self, text, params).await
+    }
+
+    async fn execute(&self, text: &'static str, params: Params<'_>) -> Result<u64, Error> {
+        Client::execute(self, text, params).await
+    }
+}
+
+/// What a transaction may do.
+#[derive(Clone, Copy)]
+pub enum Access {
+    ReadOnly,
+    ReadWrite,
+}
+
+/// How a transaction begins: its isolation level and what it may do.
+pub struct TransactionBuilder<'a> {
+    client: &'a mut Client,
+    isolation: Option<IsolationLevel>,
+    access: Access,
+}
+
+impl<'a> TransactionBuilder<'a> {
+    pub fn isolation_level(mut self, level: IsolationLevel) -> Self {
+        self.isolation = Some(level);
+        self
+    }
+
+    pub fn access(mut self, access: Access) -> Self {
+        self.access = access;
+        self
+    }
+
+    pub async fn start(self) -> Result<Transaction<'a>, Error> {
+        let cache = Arc::clone(&self.client.cache);
+        let mut builder = self
+            .client
+            .inner
+            .build_transaction()
+            .read_only(matches!(self.access, Access::ReadOnly));
+        if let Some(level) = self.isolation {
+            builder = builder.isolation_level(level);
+        }
+        let inner = builder.start().await?;
+        Ok(Transaction { inner, cache })
+    }
+}
+
+/// A `tokio_postgres::Transaction` that prepares a fixed text once a
+/// connection, in the cache of the connection it runs on.
+pub struct Transaction<'a> {
+    inner: tokio_postgres::Transaction<'a>,
+    cache: Arc<Cache>,
+}
+
+impl Transaction<'_> {
+    /// The transaction as `tokio_postgres` has it, for text built at run
+    /// time (prepared for the one call, kept nowhere).
+    pub(crate) fn unprepared(&self) -> &tokio_postgres::Transaction<'_> {
+        &self.inner
+    }
+
+    /// Simple protocol, nothing prepared.
+    pub async fn batch_execute(&self, text: &str) -> Result<(), Error> {
+        self.inner.batch_execute(text).await
+    }
+
+    pub async fn commit(self) -> Result<(), Error> {
+        self.inner.commit().await
+    }
+
+    pub async fn rollback(self) -> Result<(), Error> {
+        self.inner.rollback().await
+    }
+
+    pub async fn query(&self, text: &'static str, params: Params<'_>) -> Result<Vec<Row>, Error> {
+        query_on(&self.inner, &self.cache, text, params, OnChanged::Fail).await
+    }
+
+    pub async fn query_one(&self, text: &'static str, params: Params<'_>) -> Result<Row, Error> {
+        query_one_on(&self.inner, &self.cache, text, params, OnChanged::Fail).await
+    }
+
+    pub async fn query_opt(
+        &self,
+        text: &'static str,
+        params: Params<'_>,
+    ) -> Result<Option<Row>, Error> {
+        query_opt_on(&self.inner, &self.cache, text, params, OnChanged::Fail).await
+    }
+
+    pub async fn execute(&self, text: &'static str, params: Params<'_>) -> Result<u64, Error> {
+        execute_on(&self.inner, &self.cache, text, params, OnChanged::Fail).await
+    }
+}
+
+impl Prepared for Transaction<'_> {
+    async fn query(&self, text: &'static str, params: Params<'_>) -> Result<Vec<Row>, Error> {
+        Transaction::query(self, text, params).await
+    }
+
+    async fn query_one(&self, text: &'static str, params: Params<'_>) -> Result<Row, Error> {
+        Transaction::query_one(self, text, params).await
+    }
+
+    async fn query_opt(
+        &self,
+        text: &'static str,
+        params: Params<'_>,
+    ) -> Result<Option<Row>, Error> {
+        Transaction::query_opt(self, text, params).await
+    }
+
+    async fn execute(&self, text: &'static str, params: Params<'_>) -> Result<u64, Error> {
+        Transaction::execute(self, text, params).await
     }
 }
 
@@ -273,6 +591,125 @@ mod tests {
                 let after = client.query_one(READ, &[]).await?;
                 assert_eq!(after.columns().len(), 2);
                 assert_eq!(client.prepared_count(), 1);
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_text_in_a_transaction_is_prepared_once_for_the_connection() {
+        let database = database().await;
+        database
+            .pool()
+            .run(async |client| {
+                let transaction = client.transaction().await?;
+                for _ in 0..3 {
+                    let row = transaction.query_one("SELECT 7::int8 AS n", &[]).await?;
+                    assert_eq!(row.try_get::<_, i64>("n")?, 7);
+                }
+                transaction.rollback().await?;
+                // The rollback does not take a prepared statement with it, and
+                // the client sends the same one.
+                assert_eq!(client.prepared_count(), 1);
+                client.query_one("SELECT 7::int8 AS n", &[]).await?;
+                assert_eq!(client.prepared_count(), 1);
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    /// A helper that runs on either a client or a transaction.
+    async fn seven(on: &impl Prepared) -> Result<i64, Error> {
+        on.query_one("SELECT 7::int8 AS n", &[]).await?.try_get("n")
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_helper_over_the_trait_is_cached_on_a_client_and_in_a_transaction() {
+        let database = database().await;
+        database
+            .pool()
+            .run(async |client| {
+                assert_eq!(seven(&*client).await?, 7);
+                assert_eq!(client.prepared_count(), 1);
+                let transaction = client.transaction().await?;
+                assert_eq!(seven(&transaction).await?, 7);
+                transaction.commit().await?;
+                assert_eq!(client.prepared_count(), 1);
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refused_plan_in_a_transaction_is_not_sent_again_and_the_next_transaction_works() {
+        let database = database().await;
+        database
+            .pool()
+            .run(async |client| {
+                client
+                    .batch_execute(
+                        "CREATE TABLE widened_in (a int); INSERT INTO widened_in VALUES (1)",
+                    )
+                    .await?;
+                const READ: &str = "SELECT * FROM widened_in";
+                client.query_one(READ, &[]).await?;
+                client
+                    .batch_execute("ALTER TABLE widened_in ADD COLUMN b int DEFAULT 2")
+                    .await?;
+                let transaction = client.transaction().await?;
+                let refused = transaction.query_one(READ, &[]).await.unwrap_err();
+                assert!(table_changed(&refused));
+                // Postgres ended the transaction with that error: nothing
+                // more runs in it.
+                let after = transaction.query_one("SELECT 1 AS n", &[]).await;
+                assert!(after.is_err());
+                transaction.rollback().await?;
+                // READ was forgotten, and the prepare of SELECT 1 was refused in
+                // the ended transaction.
+                assert_eq!(client.prepared_count(), 0);
+                let again = client.transaction().await?;
+                assert_eq!(again.query_one(READ, &[]).await?.columns().len(), 2);
+                again.commit().await?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn a_refused_statement_is_sent_again_only_outside_a_transaction_and_with_columns() {
+        let changed = Some(&SqlState::FEATURE_NOT_SUPPORTED);
+        assert!(again(OnChanged::SendAgain, changed, 2));
+        assert!(
+            !again(OnChanged::SendAgain, changed, 0),
+            "no result columns"
+        );
+        assert!(!again(OnChanged::Fail, changed, 2), "in a transaction");
+        assert!(!again(
+            OnChanged::SendAgain,
+            Some(&SqlState::UNDEFINED_TABLE),
+            2
+        ));
+        assert!(!again(OnChanged::SendAgain, None, 2));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dropped_table_answers_its_own_error_and_is_not_sent_again() {
+        let database = database().await;
+        database
+            .pool()
+            .run(async |client| {
+                client
+                    .batch_execute("CREATE TABLE gone (a int); INSERT INTO gone VALUES (1)")
+                    .await?;
+                const READ: &str = "SELECT * FROM gone";
+                client.query_one(READ, &[]).await?;
+                client.batch_execute("DROP TABLE gone").await?;
+                let error = client.query_one(READ, &[]).await.unwrap_err();
+                assert_eq!(error.code(), Some(&SqlState::UNDEFINED_TABLE));
                 Ok(())
             })
             .await

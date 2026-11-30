@@ -438,7 +438,7 @@ impl OperationLog {
         );
         let read = self.database.pool().run(async |client: &mut Client| {
             let transaction = crate::platform_db::read_only_within(client, limit_time).await?;
-            let rows = transaction.query(sql.sql(), &params).await?;
+            let rows = transaction.unprepared().query(sql.sql(), &params).await?;
             transaction.commit().await?;
             Ok(rows)
         });

@@ -76,11 +76,11 @@ use std::time::Duration;
 use crate::task::OwnedTask;
 use parking_lot::{Mutex, MutexGuard};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
-use tokio_postgres::{Client, Config, NoTls};
+use tokio_postgres::{Config, NoTls};
 
 use crate::application_name::ApplicationName;
 use crate::log;
-use crate::platform_db::{DbError, FromRow, PlatformDatabase, column};
+use crate::platform_db::{Client, DbError, FromRow, PlatformDatabase, column};
 
 /// The most changes one batch holds.
 pub const BATCH_ROWS: i64 = 1_000;
@@ -588,7 +588,7 @@ impl Courier {
         });
         Ok(Line {
             task,
-            client: Some(client),
+            client: Some(Client::new(client)),
             permit: Some(permit),
         })
     }
@@ -599,7 +599,7 @@ impl Courier {
         let settings = crate::platform_db::statement_timeout(STEP_TIMEOUT);
         self.platform
             .pool()
-            .run(async |client: &mut crate::platform_db::Client| {
+            .run(async |client: &mut Client| {
                 let transaction = client.transaction().await?;
                 transaction.batch_execute(settings.sql()).await?;
                 transaction

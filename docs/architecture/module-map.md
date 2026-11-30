@@ -164,7 +164,7 @@ The first three are three mechanisms on purpose (`task-pool.md`, "Looked at and 
 | An Application's name and its rule | `registry::check_name` |
 | A Resource's kind, name rule and access level names | `resources` |
 | Taking a connection to the platform database, with its three timeouts | `platform_db::Pool::run` |
-| A fixed statement prepared once per connection | `platform_db::Client` (`platform_db/prepared.rs`); built-at-run-time text through `Client::unprepared()` |
+| A fixed statement prepared once per connection, in a client or a transaction | `platform_db::Client`, `Transaction` and `Prepared` (`platform_db/prepared.rs`); built-at-run-time text through `Transaction::unprepared()` |
 | The tool's transport to the installation | `tool::client` |
 | Running a child process with a time limit | `tool::child` |
 | The pages' stylesheet and shell, the marks and the notice (`maud::html!`, which escapes), shared own-response headers and policy, `Retry-After` of a 503 (`theme::retry_after`) | `theme` |
