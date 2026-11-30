@@ -256,8 +256,13 @@ fn a_browser_is_ended_with_every_process_and_its_profile_when_the_test_process_i
         panic!("expected the helper to hold a browser and write its record");
     });
     let (profile, processes) = held;
+    // The record lists every process the browser had when it was written,
+    // and a browser's helper processes come and go by themselves: one that
+    // ended on its own before this look is not the harness's failure. What
+    // must hold is that the browser runs before the kill and that nothing of
+    // the record is left after it.
     assert!(
-        processes.iter().all(Process::runs),
+        processes.iter().any(Process::runs),
         "expected the browser running before the kill"
     );
     // SIGKILL to the test process alone: none of its code runs afterwards.
