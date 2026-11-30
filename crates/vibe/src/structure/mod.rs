@@ -97,7 +97,7 @@ pub struct Pulled {
 
 /// A column of a type the definition cannot express: there as a custom
 /// type of TypeScript type `unknown`, and listed.
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, serde::Deserialize)]
 pub struct Unsupported {
     pub schema: String,
     pub table: String,

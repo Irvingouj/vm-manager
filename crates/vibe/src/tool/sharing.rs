@@ -12,20 +12,23 @@
 //! they are sent in the order given, which is the order they are added
 //! in. Text of the installation's reaches words only through [`Theirs`].
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 
 use bytes::Bytes;
 use clap::{Arg, ArgAction, ArgGroup, ArgMatches, FromArgMatches};
 use hyper::{Method, StatusCode};
-use serde_json::{Value, json};
 
 use super::argument::Rejected;
 use super::client::Reply;
 use super::credential_file::Kept;
 use super::theirs::Theirs;
 use super::versions::signed_in_for;
-use super::{Done, Ending, Exit, Output, call, not_success};
+use super::wire::{ChangedOutput, VisibleTo};
+use super::{Done, Ending, Exit, Output, call, not_success, shaped};
 use crate::api::MAX_ENTRY_BYTES;
+use crate::api::wire::{ApplicationView, ChangeBody, ChangedView, EntryBody, EntryView};
+use crate::open::Open;
 use crate::resources::fits_text;
 
 /// `vibe show`.
@@ -73,12 +76,13 @@ enum Given {
 
 impl Given {
     /// The entry as the API takes it.
-    fn json(&self) -> Value {
+    fn body(&self) -> EntryBody {
         match self {
-            Self::User(id) => json!({ "user": id }),
-            Self::Email(address) => json!({ "email": address }),
-            Self::Group(group) => json!({ "group": group }),
-            Self::Everyone => json!({ "everyone": true }),
+            // Copied: the entry is written once, into one request's body.
+            Self::User(id) => EntryBody::User(id.clone()),
+            Self::Email(address) => EntryBody::Email(address.clone()),
+            Self::Group(group) => EntryBody::Group(group.clone()),
+            Self::Everyone => EntryBody::Everyone(true),
         }
     }
 }
@@ -258,15 +262,19 @@ fn refused(kept: &Kept, reply: &Reply) -> Ending {
 
 /// `GET /v1/applications/<name>`: the Application, or the reply that was
 /// not it.
-async fn read(kept: &Kept, name: &str) -> Result<Result<Value, Reply>, Ending> {
-    call(
+async fn read(kept: &Kept, name: &str) -> Result<Result<ApplicationView<'static>, Reply>, Ending> {
+    let answered = call(
         kept,
         Method::GET,
         &format!("/v1/applications/{name}"),
         None,
         &[StatusCode::OK],
     )
-    .await
+    .await?;
+    match answered {
+        Ok(application) => Ok(Ok(shaped(kept.at(), application)?)),
+        Err(reply) => Ok(Err(reply)),
+    }
 }
 
 /// `vibe show`.
@@ -278,52 +286,49 @@ pub(super) async fn show(args: &ShowArgs) -> Result<Done, Ending> {
         Err(reply) => return Err(refused(&kept, &reply)),
     };
     let text = shown(&kept, &application);
-    Ok(Done::passing(application, text))
+    Ok(Done::of(&application, text)?)
 }
 
 /// The words of `vibe show`.
-fn shown(kept: &Kept, application: &Value) -> String {
-    let field = |key: &str| application.get(key).and_then(Value::as_str);
+fn shown(kept: &Kept, application: &ApplicationView<'_>) -> String {
     let mut text = String::new();
     writeln!(
         text,
         "{} ({})",
-        Theirs::from(field("name").unwrap_or("")),
-        Theirs::from(field("address").unwrap_or(""))
+        Theirs::from(&*application.name),
+        Theirs::from(&*application.address)
     )
     .ok();
-    if let Some(description) = field("description").filter(|d| !d.is_empty()) {
+    if let Some(description) = application.description.as_deref().filter(|d| !d.is_empty()) {
         writeln!(text, "  {}", Theirs::from(description)).ok();
     }
-    match application.get("serving_version").and_then(Value::as_u64) {
+    match application.serving_version {
         Some(number) => writeln!(text, "  Serving: Version {number}").ok(),
         None => writeln!(text, "  Serving: no Version yet").ok(),
     };
-    if let Some(disabled) = application.get("disabled").filter(|d| d.is_object()) {
-        let part =
-            |key: &str| Theirs::from(disabled.get(key).and_then(Value::as_str).unwrap_or(""));
+    if let Some(disabled) = &application.disabled {
         writeln!(
             text,
             "  Disabled since {} by {}: its address answers that it is disabled, and none of its code runs. Only a Platform administrator enables it again.",
-            part("since"),
-            part("by")
+            Theirs::from(&*disabled.since),
+            Theirs::from(&*disabled.by)
         )
         .ok();
     }
-    if application.get("contributor") == Some(&Value::Bool(true)) {
+    if application.contributor {
         text.push_str("  You are one of its Contributors.\n");
     }
     text.push_str("  Contributors:\n");
-    for entry in list(application.get("contributors")) {
+    for entry in &application.contributors {
         writeln!(text, "    {}", entry_words(kept, entry)).ok();
     }
-    match application.get("shared_with").and_then(Value::as_array) {
+    match application.shared_with.as_deref() {
         None => {
             text.push_str(
                 "  Whom it is shared with: only its Contributors see that list (and Platform administrators).\n",
             );
         }
-        Some(shared) if shared.is_empty() => {
+        Some([]) => {
             text.push_str("  Shared with nobody: it is visible to its Contributors only.\n");
         }
         Some(shared) => {
@@ -336,11 +341,6 @@ fn shown(kept: &Kept, application: &Value) -> String {
     text
 }
 
-/// The entries of a list as the API answers it; none when it is not one.
-fn list(value: Option<&Value>) -> &[Value] {
-    value.and_then(Value::as_array).map_or(&[], Vec::as_slice)
-}
-
 /// `vibe share`, `vibe unshare`, `vibe contributors add|remove`.
 pub(super) async fn change<const EVERYONE: bool>(
     change: Change,
@@ -348,30 +348,37 @@ pub(super) async fn change<const EVERYONE: bool>(
 ) -> Result<Done, Ending> {
     let name = args.application.as_str();
     let kept = signed_in_for(name)?;
-    let entries: Vec<Value> = args.entries.iter().map(Given::json).collect();
+    let entries: Vec<EntryBody> = args.entries.iter().map(Given::body).collect();
     let body = if change.adds() {
-        json!({ "add": entries })
+        ChangeBody {
+            add: Some(entries),
+            remove: None,
+        }
     } else {
-        json!({ "remove": entries })
+        ChangeBody {
+            add: None,
+            remove: Some(entries),
+        }
     };
     let after = call(
         &kept,
         Method::POST,
         &format!("/v1/applications/{name}/{}", change.path()),
-        Some(Bytes::from(body.to_string())),
+        Some(Bytes::from(Open::from_typed(&body)?.compact())),
         &[StatusCode::OK],
     )
     .await?
     .map_err(|reply| refused(&kept, &reply))?;
-    let added = list(after.get("added"));
-    let removed = list(after.get("removed"));
-    let contributors = list(after.get("contributors"));
+    let after: ChangedView<'static> = shaped(kept.at(), after)?;
+    let ChangedView {
+        application,
+        added,
+        removed,
+    } = &after;
+    let contributors = application.contributors.as_slice();
     // Null to someone who has just taken themselves off the Contributors.
-    let shared_with = after
-        .get("shared_with")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice);
-    let address = after.get("address").and_then(Value::as_str).unwrap_or("");
+    let shared_with = application.shared_with.as_deref();
+    let address = &*application.address;
     let mut text = String::new();
     let what = match change {
         Change::Share => format!("Shared {name} with"),
@@ -399,16 +406,19 @@ pub(super) async fn change<const EVERYONE: bool>(
         contributors,
         shared_with,
     ));
-    Ok(Done::passing(
-        json!({
-            "application": name,
-            "address": address,
-            "added": added,
-            "removed": removed,
-            "visible_to": { "contributors": contributors, "shared_with": shared_with },
-        }),
+    Ok(Done::of(
+        &ChangedOutput {
+            application: name,
+            address,
+            added,
+            removed,
+            visible_to: VisibleTo {
+                contributors,
+                shared_with,
+            },
+        },
         text,
-    ))
+    )?)
 }
 
 /// One entry in words: a person by their name and email when known, and
@@ -416,10 +426,13 @@ pub(super) async fn change<const EVERYONE: bool>(
 /// the installation. With OIDC a person the platform never saw sign in is
 /// said so beside their id (a mistyped id shows there); the stand-in keeps
 /// no record of people, so nothing is said there.
-pub(super) fn entry_words(kept: &Kept, entry: &Value) -> String {
-    let text = |key: &str| entry.get(key).and_then(Value::as_str).map(Theirs::from);
-    if let Some(id) = text("user") {
-        let (name, email) = (text("name"), text("email"));
+pub(super) fn entry_words(kept: &Kept, entry: &EntryView<'_>) -> String {
+    let text = |text: Option<&Cow<'_, str>>| text.map(|text| Theirs::from(&**text));
+    if let Some(id) = text(entry.named.user.as_ref()) {
+        let (name, email) = (
+            text(entry.name.as_ref().and_then(Option::as_ref)),
+            text(entry.email.as_ref().and_then(Option::as_ref)),
+        );
         return match (name, email) {
             (Some(name), Some(email)) => format!("{name} <{email}> ({id})"),
             (Some(name), None) => format!("{name} ({id})"),
@@ -430,10 +443,10 @@ pub(super) fn entry_words(kept: &Kept, entry: &Value) -> String {
             (None, None) => id.to_string(),
         };
     }
-    if let Some(group) = text("group") {
+    if let Some(group) = text(entry.named.group.as_ref()) {
         return format!("the Group {group}");
     }
-    if entry.get("everyone") == Some(&Value::Bool(true)) {
+    if entry.named.everyone == Some(true) {
         return format!(
             "everyone who can sign in to {}",
             Theirs::from(kept.domain.as_str())
@@ -448,10 +461,10 @@ pub(super) fn visible_to_words(
     kept: &Kept,
     name: &str,
     address: &Theirs,
-    contributors: &[Value],
-    shared_with: Option<&[Value]>,
+    contributors: &[EntryView<'_>],
+    shared_with: Option<&[EntryView<'_>]>,
 ) -> String {
-    let named = |entries: &[Value]| {
+    let named = |entries: &[EntryView<'_>]| {
         entries
             .iter()
             .map(|e| entry_words(kept, e))
@@ -494,7 +507,8 @@ mod tests {
     use super::super::client::{Reply, Route};
     use super::super::credential_file::{Kept, Secret};
     use super::super::theirs::Theirs;
-    use super::{REFUSED, entry_text, refused};
+    use super::{REFUSED, entry_text, refused, shaped, shown};
+    use crate::api::wire::{ApplicationView, ChangeBody, ChangedView, EntryBody};
 
     fn kept() -> Kept {
         Kept {
@@ -549,6 +563,72 @@ mod tests {
         assert_eq!(
             entry_text("a\nb").map_err(|e| e.to_string()),
             Err("must hold no control character".to_owned())
+        );
+    }
+
+    fn application_wire() -> serde_json::Value {
+        json!({"name": "shop", "description": "Sells", "address": "shop.example.test",
+            "contributors": [{"user": "u1", "name": "Ada", "email": "a@b.test",
+                "added_by": "u0", "added_at": "t"}],
+            "shared_with": [{"group": "g", "added_by": "u0", "added_at": "t"},
+                {"everyone": true, "added_by": "u0", "added_at": "t"}],
+            "contributor": true, "serving_version": 2, "latest_version": 2,
+            "created_by": "u0", "created_at": "t", "disabled": null})
+    }
+
+    /// An Application as the API answers it is read as the API's own type,
+    /// and told in these words.
+    #[test]
+    fn an_application_is_read_as_the_apis_type_and_told() {
+        let kept = kept();
+        let application: ApplicationView<'static> =
+            shaped(kept.at(), application_wire()).unwrap_or_else(|_| unreachable!());
+        assert_eq!(
+            shown(&kept, &application),
+            "shop (shop.example.test)\n  Sells\n  Serving: Version 2\n  You are one of its Contributors.\n  Contributors:\n    Ada <a@b.test> (u1)\n  Shared with:\n    the Group g\n    everyone who can sign in to example.test\n"
+        );
+        let mut disabled = application_wire();
+        disabled["disabled"] = json!({"since": "t0", "by": "admin"});
+        disabled["shared_with"] = json!(null);
+        let application: ApplicationView<'static> =
+            shaped(kept.at(), disabled).unwrap_or_else(|_| unreachable!());
+        let text = shown(&kept, &application);
+        assert!(text.contains("  Disabled since t0 by admin: its address answers"));
+        assert!(text.contains("only its Contributors see that list"));
+    }
+
+    /// What is not an Application is an unexpected answer, as before: exit
+    /// code 1.
+    #[test]
+    fn an_answer_that_is_not_an_application_is_unexpected() {
+        let kept = kept();
+        for wire in [json!([1]), json!("x"), json!({"name": "shop"}), json!(null)] {
+            let ending = shaped::<ApplicationView<'static>>(kept.at(), wire)
+                .err()
+                .unwrap_or_else(|| unreachable!());
+            assert_eq!(
+                (ending.reason.as_str(), ending.code),
+                ("unexpected-answer", 1)
+            );
+        }
+        let ending = shaped::<ChangedView<'static>>(kept.at(), application_wire())
+            .err()
+            .unwrap_or_else(|| unreachable!());
+        assert_eq!(ending.reason, "unexpected-answer");
+    }
+
+    #[test]
+    fn a_change_is_sent_as_the_entries_it_names() {
+        let body = ChangeBody {
+            add: Some(vec![
+                EntryBody::Email("a@b.test".into()),
+                EntryBody::Everyone(true),
+            ]),
+            remove: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&body).unwrap_or_default(),
+            r#"{"add":[{"email":"a@b.test"},{"everyone":true}]}"#
         );
     }
 }

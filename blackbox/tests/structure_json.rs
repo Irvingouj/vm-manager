@@ -58,13 +58,13 @@ const NOT_READ: [&str; 5] = [
 const OPEN: &str = "crates/vibe/src/open.rs";
 
 /// `json!(` by file.
-const JSON_MACRO: [(&str, usize); 68] = [
+const JSON_MACRO: [(&str, usize); 65] = [
     ("crates/vibe/src/answer.rs", 1),
     ("crates/vibe/src/api/admin.rs", 2),
-    ("crates/vibe/src/api/applications.rs", 4),
+    ("crates/vibe/src/api/applications.rs", 3),
     ("crates/vibe/src/api/credentials.rs", 2),
     ("crates/vibe/src/api/outbound.rs", 2),
-    ("crates/vibe/src/api/resources.rs", 15),
+    ("crates/vibe/src/api/resources.rs", 14),
     ("crates/vibe/src/app_logs.rs", 1),
     ("crates/vibe/src/credentials.rs", 3),
     ("crates/vibe/src/dashboard/admin.rs", 2),
@@ -97,7 +97,6 @@ const JSON_MACRO: [(&str, usize); 68] = [
     ("crates/vibe/src/registry/memory.rs", 1),
     ("crates/vibe/src/registry/mod.rs", 1),
     ("crates/vibe/src/registry/versions.rs", 1),
-    ("crates/vibe/src/resources/check.rs", 2),
     ("crates/vibe/src/resources/grants.rs", 2),
     ("crates/vibe/src/resources/mod.rs", 1),
     ("crates/vibe/src/resources/read_back.rs", 2),
@@ -108,10 +107,10 @@ const JSON_MACRO: [(&str, usize); 68] = [
     ("crates/vibe/src/storage/directory.rs", 3),
     ("crates/vibe/src/storage/files.rs", 2),
     ("crates/vibe/src/structure/catalogs.rs", 2),
-    ("crates/vibe/src/tool/admin.rs", 19),
+    ("crates/vibe/src/tool/admin.rs", 6),
     ("crates/vibe/src/tool/browser.rs", 2),
     ("crates/vibe/src/tool/check.rs", 15),
-    ("crates/vibe/src/tool/deploy.rs", 8),
+    ("crates/vibe/src/tool/deploy.rs", 7),
     ("crates/vibe/src/tool/local/control.rs", 6),
     ("crates/vibe/src/tool/local/dev.rs", 7),
     ("crates/vibe/src/tool/local/mod.rs", 7),
@@ -120,26 +119,21 @@ const JSON_MACRO: [(&str, usize); 68] = [
     ("crates/vibe/src/tool/local/run.rs", 9),
     ("crates/vibe/src/tool/local/standins.rs", 4),
     ("crates/vibe/src/tool/logs.rs", 2),
-    ("crates/vibe/src/tool/mod.rs", 6),
+    ("crates/vibe/src/tool/mod.rs", 4),
     ("crates/vibe/src/tool/new.rs", 1),
-    ("crates/vibe/src/tool/pull.rs", 5),
-    ("crates/vibe/src/tool/sharing.rs", 7),
-    ("crates/vibe/src/tool/versions.rs", 5),
+    ("crates/vibe/src/tool/pull.rs", 1),
     ("crates/vibe/src/usage.rs", 2),
     ("crates/vibe/src/user.rs", 1),
 ];
 
 /// The words `Value` and `Map` by file.
-const VALUE_AND_MAP: [(&str, usize); 54] = [
-    ("crates/vibe/src/api/admin.rs", 10),
-    ("crates/vibe/src/api/applications.rs", 4),
+const VALUE_AND_MAP: [(&str, usize); 48] = [
+    ("crates/vibe/src/api/admin.rs", 2),
     ("crates/vibe/src/api/forms.rs", 1),
     ("crates/vibe/src/api/query.rs", 17),
-    ("crates/vibe/src/api/resources.rs", 5),
     ("crates/vibe/src/app_logs.rs", 3),
     ("crates/vibe/src/check.rs", 12),
     ("crates/vibe/src/dashboard/admin.rs", 8),
-    ("crates/vibe/src/dashboard/admin_pages.rs", 6),
     ("crates/vibe/src/executor/mod.rs", 7),
     ("crates/vibe/src/executor/wire.rs", 11),
     ("crates/vibe/src/gateway/fetch.rs", 23),
@@ -160,17 +154,17 @@ const VALUE_AND_MAP: [(&str, usize); 54] = [
     ("crates/vibe/src/registry/admin.rs", 2),
     ("crates/vibe/src/registry/applications.rs", 2),
     ("crates/vibe/src/registry/rows.rs", 6),
-    ("crates/vibe/src/registry/types.rs", 8),
+    ("crates/vibe/src/registry/types.rs", 6),
     ("crates/vibe/src/registry/versions.rs", 7),
-    ("crates/vibe/src/resources/check.rs", 3),
+    ("crates/vibe/src/resources/check.rs", 2),
     ("crates/vibe/src/storage/directory.rs", 2),
     ("crates/vibe/src/structure/catalogs.rs", 7),
-    ("crates/vibe/src/tool/admin.rs", 76),
+    ("crates/vibe/src/tool/admin.rs", 6),
     ("crates/vibe/src/tool/browser.rs", 3),
     ("crates/vibe/src/tool/check.rs", 27),
     ("crates/vibe/src/tool/client.rs", 2),
     ("crates/vibe/src/tool/data_loss.rs", 4),
-    ("crates/vibe/src/tool/deploy.rs", 19),
+    ("crates/vibe/src/tool/deploy.rs", 15),
     ("crates/vibe/src/tool/local/control.rs", 11),
     ("crates/vibe/src/tool/local/dev.rs", 8),
     ("crates/vibe/src/tool/local/mod.rs", 9),
@@ -179,40 +173,32 @@ const VALUE_AND_MAP: [(&str, usize); 54] = [
     ("crates/vibe/src/tool/local/standins.rs", 9),
     ("crates/vibe/src/tool/logs.rs", 4),
     ("crates/vibe/src/tool/mod.rs", 8),
-    ("crates/vibe/src/tool/outbound.rs", 6),
-    ("crates/vibe/src/tool/pull.rs", 5),
-    ("crates/vibe/src/tool/sharing.rs", 21),
+    ("crates/vibe/src/tool/pull.rs", 3),
     ("crates/vibe/src/tool/test_users.rs", 1),
-    ("crates/vibe/src/tool/versions.rs", 3),
     ("crates/vibe/src/user.rs", 2),
 ];
 
 /// `.get("` by file, in files that mention `serde_json`.
-const GET_BY_NAME: [(&str, usize); 24] = [
+const GET_BY_NAME: [(&str, usize); 19] = [
     ("crates/vibe/src/api/admin.rs", 1),
     ("crates/vibe/src/api/forms.rs", 9),
     ("crates/vibe/src/check.rs", 9),
     ("crates/vibe/src/dashboard/admin.rs", 2),
-    ("crates/vibe/src/dashboard/admin_pages.rs", 3),
     ("crates/vibe/src/gateway/mod.rs", 17),
     ("crates/vibe/src/gateway/storage.rs", 3),
     ("crates/vibe/src/oidc/provider.rs", 5),
     ("crates/vibe/src/oidc/token.rs", 16),
     ("crates/vibe/src/outbound/request.rs", 9),
-    ("crates/vibe/src/registry/types.rs", 3),
     ("crates/vibe/src/storage/directory.rs", 1),
-    ("crates/vibe/src/tool/admin.rs", 43),
+    ("crates/vibe/src/tool/admin.rs", 1),
     ("crates/vibe/src/tool/check.rs", 10),
     ("crates/vibe/src/tool/deploy.rs", 5),
     ("crates/vibe/src/tool/local/control.rs", 6),
     ("crates/vibe/src/tool/local/postgres.rs", 1),
     ("crates/vibe/src/tool/local/run.rs", 2),
     ("crates/vibe/src/tool/local/standins.rs", 3),
-    ("crates/vibe/src/tool/outbound.rs", 4),
     ("crates/vibe/src/tool/pull.rs", 1),
-    ("crates/vibe/src/tool/sharing.rs", 11),
     ("crates/vibe/src/tool/test_users.rs", 13),
-    ("crates/vibe/src/tool/versions.rs", 1),
 ];
 
 /// `.pointer(` by file, in files that mention `serde_json` or `Value`.
@@ -220,14 +206,13 @@ const POINTER: [(&str, usize); 1] = [("crates/vibe/src/tool/check.rs", 1)];
 
 /// `.as_object(` and `.as_array(` by file, in files that mention
 /// `serde_json` or `Value`.
-const AS_OBJECT_OR_ARRAY: [(&str, usize); 10] = [
+const AS_OBJECT_OR_ARRAY: [(&str, usize); 9] = [
     ("crates/vibe/src/check.rs", 1),
     ("crates/vibe/src/gateway/mod.rs", 4),
     ("crates/vibe/src/oidc/token.rs", 2),
     ("crates/vibe/src/outbound/request.rs", 1),
     ("crates/vibe/src/own_db/structure.rs", 1),
     ("crates/vibe/src/structure/catalogs.rs", 2),
-    ("crates/vibe/src/tool/admin.rs", 2),
     ("crates/vibe/src/tool/local/dev.rs", 1),
     ("crates/vibe/src/tool/local/mod.rs", 9),
     ("crates/vibe/src/tool/local/run.rs", 3),

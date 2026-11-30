@@ -17,14 +17,13 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use hyper::StatusCode;
-use serde_json::Value;
 use url::form_urlencoded;
 
 use super::pages::{self, Person, Viewer, disabled_mark, not_deployed, thousands, when};
 use crate::api::{AdminResourceView, LogQuery};
 use crate::oidc::connection::Stored;
 use crate::oplog::{LoggedEntry, Outcome};
-use crate::registry::AdminApplication;
+use crate::registry::{AdminApplication, DeclaredAccess};
 use crate::resources::{ResourceKind, level_name};
 use crate::theme::{self, CHEVRON, Icon, Layout, Mark, escape};
 
@@ -270,7 +269,7 @@ pub(crate) fn confirm_disable(viewer: &Viewer<'_>, application: &AdminApplicatio
 pub(crate) fn every_application(
     viewer: &Viewer<'_>,
     rows: &[AdminApplication],
-    declared: &[(Option<Value>, usize)],
+    declared: &[(Option<DeclaredAccess>, usize)],
     after: Option<&str>,
     next: Option<&str>,
 ) -> Answer {
@@ -382,7 +381,7 @@ pub(crate) fn not_a_place(viewer: &Viewer<'_>) -> Answer {
 fn admin_card(
     out: &mut String,
     application: &AdminApplication,
-    declared: Option<&Value>,
+    declared: Option<&DeclaredAccess>,
     more: usize,
     records: bool,
 ) {
@@ -492,9 +491,7 @@ fn admin_card(
         escape(&when(&application.created_at))
     ).ok();
     out.push_str("<h3 class=\"over\">Declared access</h3>");
-    let resources = declared
-        .and_then(|d| d.get("resources"))
-        .and_then(Value::as_object);
+    let resources = declared.map(|declared| &declared.resources);
     match (application.serving_version, resources) {
         (None, _) => {
             out.push_str("<p class=\"soft\">No Version serves, so it declares nothing.</p>")
@@ -502,16 +499,12 @@ fn admin_card(
         (Some(_), Some(resources)) if !resources.is_empty() => {
             out.push_str("<ul class=\"tags\">");
             for (resource, said) in resources {
-                let access = said.get("access").and_then(Value::as_str).unwrap_or("");
                 // A Declaration stored before Storage existed has no kind:
-                // it is a database's (crate::registry::declared_of).
-                let kind = said
-                    .get("kind")
-                    .and_then(Value::as_str)
-                    .unwrap_or("postgres");
+                // it is a database's (DeclaredAccess::stored).
+                let kind = said.kind.name();
                 let icon = kind_icon(Some(kind));
                 let resource = escape(resource);
-                let access = escape(access);
+                let access = said.access.word();
                 write!(
                     out,
                     "<li data-vm-declared-resource=\"{resource}\" data-vm-kind=\"{kind}\" data-vm-declared=\"{access}\">{}<code>{resource}</code> <span class=\"lv-pill\">{access}</span></li>",
@@ -1241,8 +1234,8 @@ pub(crate) fn no_resource(viewer: &Viewer<'_>, name: &str) -> Answer {
 /// description, whether it is usable and its first 200 Grants.
 fn resource_card(out: &mut String, view: &AdminResourceView) {
     let name = escape(&view.name);
-    let kind = view.kind;
-    let unusable = view.problem.map_or_else(String::new, |problem| {
+    let kind = view.kind.name();
+    let unusable = view.problem.as_deref().map_or_else(String::new, |problem| {
         format!(" data-vm-unusable=\"{}\"", escape(problem))
     });
     let mark = if view.problem.is_some() {
@@ -1273,10 +1266,10 @@ fn resource_card(out: &mut String, view: &AdminResourceView) {
                 out,
                 "<li data-vm-grant=\"{}\" data-vm-access=\"{}\">{}<span class=\"g\">{}</span> <span class=\"lv-pill\">{}</span></li>",
                 escape(&grant.group),
-                grant.access,
+                grant.access.word(),
                 theme::icon(Icon::Group, "The Group"),
                 escape(&grant.group),
-                grant.access,
+                grant.access.word(),
             ).ok();
         }
         out.push_str("</ul>");
@@ -1326,7 +1319,7 @@ pub(crate) fn resource_page(
     form: &GrantForm,
 ) -> Answer {
     let name = escape(&read.name);
-    let kind = read.kind;
+    let kind = read.kind.name();
     let mut main = format!("<h1 class=\"page-title\">{name}</h1>");
     if let Some((changed, group)) = notice {
         main.push_str(&notice_html(changed, group));
@@ -1375,7 +1368,7 @@ pub(crate) fn resource_page(
     // The form that sets one: no heading (the form is named for a screen
     // reader), the same gap between groups as above.
     main.push_str("<div class=\"section\">");
-    main.push_str(&grant_form(&read.name, read.kind, form));
+    main.push_str(&grant_form(&read.name, read.kind.name(), form));
     main.push_str("</div>");
 
     // One step away.

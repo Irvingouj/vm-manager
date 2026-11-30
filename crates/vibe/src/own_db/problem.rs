@@ -20,7 +20,7 @@ impl Migration {
 
 /// A migration as a Version's record or the own database's record holds
 /// it.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Recorded {
     pub name: String,
     pub sha256: String,

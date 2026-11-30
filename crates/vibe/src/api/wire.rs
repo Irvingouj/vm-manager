@@ -14,12 +14,24 @@
 //! when absent). `reason` stays a word in the envelope: a closed enum of
 //! every reason the API says would change the ~120 `Answer::error` call
 //! sites and is left to the batch that introduces the API's error type.
+//!
+//! Beside them, the views of Applications and Versions the API answers
+//! (`*View`) and the bodies the tool sends it (`*Body`): each written by
+//! the API's handlers and read by the tool as the same type. A view's texts
+//! are `Cow`: borrowed from the record when the API writes, owned when the
+//! tool reads. What the hand reader of a body (`forms.rs`) takes is tested
+//! against what the body writes.
+
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-use super::applications::EntryView;
 use crate::answer::{ErrorBody, NoExtras};
 use crate::open::Open;
+pub(crate) use crate::own_db::Recorded;
+use crate::registry::{Access, DeclaredAccess, Entry, Named, VersionRecord};
+use crate::resources::{Logins, ResourceKind, Warning};
 
 /// The members a refusal has beside `reason` and `message`, by what it is
 /// about. The enum is untagged: on the wire it is only the members of the
@@ -146,6 +158,682 @@ pub(crate) struct EmailOnly {
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Listed<'a> {
     pub entries: Vec<EntryView<'a>>,
+}
+
+/// What an entry names: `user`, `group` or `everyone: true`, one of them.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct NamedView<'a> {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<Cow<'a, str>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<Cow<'a, str>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub everyone: Option<bool>,
+}
+
+impl<'a> NamedView<'a> {
+    pub(super) fn of(named: &'a Named) -> Self {
+        let (user, group, everyone) = match named {
+            Named::User(id) => (Some(Cow::Borrowed(id.as_str())), None, None),
+            Named::Group(group) => (None, Some(Cow::Borrowed(group.as_str())), None),
+            Named::Everyone => (None, None, Some(true)),
+        };
+        Self {
+            user,
+            group,
+            everyone,
+        }
+    }
+}
+
+/// A member that is absent, null or text, told apart: `None` when it is
+/// absent (it is not written), `Some(None)` when it is null.
+fn present<'de, 'a, D>(deserializer: D) -> Result<Option<Option<Cow<'a, str>>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(|text| Some(text.map(Cow::Owned)))
+}
+
+/// An entry of a list as the API answers it: what it names; a person's
+/// `name` and `email` (each null when not known); who added it and when.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct EntryView<'a> {
+    #[serde(flatten)]
+    pub named: NamedView<'a>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub name: Option<Option<Cow<'a, str>>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub email: Option<Option<Cow<'a, str>>>,
+    pub added_by: Cow<'a, str>,
+    pub added_at: Cow<'a, str>,
+}
+
+impl<'a> EntryView<'a> {
+    pub(super) fn of(entry: &'a Entry) -> Self {
+        let person = matches!(entry.named, Named::User(_));
+        let text = |text: &'a Option<String>| text.as_deref().map(Cow::Borrowed);
+        Self {
+            named: NamedView::of(&entry.named),
+            name: person.then(|| text(&entry.name)),
+            email: person.then(|| text(&entry.email)),
+            added_by: Cow::Borrowed(&entry.added_by),
+            added_at: Cow::Borrowed(&entry.added_at),
+        }
+    }
+}
+
+/// A disable in force, as the API answers it.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct DisabledView<'a> {
+    pub since: Cow<'a, str>,
+    pub by: Cow<'a, str>,
+}
+
+impl<'a> DisabledView<'a> {
+    pub(super) fn of(disabled: &'a crate::registry::Disabled) -> Self {
+        Self {
+            since: Cow::Borrowed(&disabled.since),
+            by: Cow::Borrowed(&disabled.by),
+        }
+    }
+}
+
+/// An Application as the API answers it (`GET /v1/applications/<name>`,
+/// and the base of what a change of a list and a disable answer).
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ApplicationView<'a> {
+    pub name: Cow<'a, str>,
+    pub description: Option<Cow<'a, str>>,
+    pub address: Cow<'a, str>,
+    pub contributors: Vec<EntryView<'a>>,
+    /// `None` (null) to someone who is neither a Contributor nor a
+    /// Platform administrator.
+    pub shared_with: Option<Vec<EntryView<'a>>>,
+    /// Whether the asker is a Contributor.
+    pub contributor: bool,
+    pub serving_version: Option<u64>,
+    pub latest_version: Option<u64>,
+    pub created_by: Cow<'a, str>,
+    pub created_at: Cow<'a, str>,
+    /// Null when it is not disabled.
+    pub disabled: Option<DisabledView<'a>>,
+}
+
+#[cfg(test)]
+impl ApplicationView<'static> {
+    /// An Application for the tests of the tool's readers, written by the
+    /// API's type: serving `serving`, disabled or not.
+    pub(crate) fn sample(serving: Option<u64>, disabled: bool) -> Self {
+        Self {
+            name: Cow::Borrowed("shop"),
+            description: None,
+            address: Cow::Borrowed("shop.example.test"),
+            contributors: Vec::new(),
+            shared_with: None,
+            contributor: true,
+            serving_version: serving,
+            latest_version: Some(3),
+            created_by: Cow::Borrowed("u0"),
+            created_at: Cow::Borrowed("t"),
+            disabled: disabled.then_some(DisabledView {
+                since: Cow::Borrowed("t0"),
+                by: Cow::Borrowed("admin"),
+            }),
+        }
+    }
+}
+
+/// The answer of a change of a list: the Application as it is after, and
+/// the entries this request added and removed, as kept.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ChangedView<'a> {
+    #[serde(flatten)]
+    pub application: ApplicationView<'a>,
+    pub added: Vec<EntryView<'a>>,
+    pub removed: Vec<EntryView<'a>>,
+}
+
+/// The answer of a disable or an enable: the Application as it is after,
+/// and whether this request changed it.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct SwitchedView<'a> {
+    #[serde(flatten)]
+    pub application: ApplicationView<'a>,
+    pub changed: bool,
+}
+
+/// A Version as the API answers it. `declared_access`, `migrations` and
+/// `structures` are what the platform database stores for the Version
+/// (jsonb), passed through; a reader names the shape it needs of them.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct VersionView<'a> {
+    pub application: Cow<'a, str>,
+    pub number: u64,
+    pub declared_access: Open,
+    pub git_commit: Cow<'a, str>,
+    pub bundle_sha256: Cow<'a, str>,
+    pub migrations: Open,
+    pub structures: Open,
+    pub created_by: Cow<'a, str>,
+    pub created_at: Cow<'a, str>,
+}
+
+impl<'a> VersionView<'a> {
+    pub(super) fn of(version: &'a VersionRecord) -> Self {
+        // The registry holds the stored members as they were read; they are
+        // copied once here, into the answer, for one Version answered.
+        Self {
+            application: Cow::Borrowed(&version.application),
+            number: version.number,
+            declared_access: Open::from(version.declared_access.clone()),
+            git_commit: Cow::Borrowed(&version.git_commit),
+            bundle_sha256: Cow::Borrowed(&version.bundle_sha256),
+            migrations: Open::from(version.migrations.clone()),
+            structures: Open::from(version.structures.clone()),
+            created_by: Cow::Borrowed(&version.created_by),
+            created_at: Cow::Borrowed(&version.created_at),
+        }
+    }
+}
+
+/// `GET /v1/applications/<name>/versions`.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct VersionsView<'a> {
+    pub versions: Vec<VersionView<'a>>,
+}
+
+/// An Application in `GET /v1/applications`.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ListedApplicationView<'a> {
+    pub name: Cow<'a, str>,
+    pub description: Option<Cow<'a, str>>,
+    pub address: Cow<'a, str>,
+    pub contributor: bool,
+    pub serving_version: Option<u64>,
+    /// Whether a Platform administrator has disabled it.
+    pub disabled: bool,
+}
+
+/// `GET /v1/applications`.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ListedApplicationsView<'a> {
+    pub applications: Vec<ListedApplicationView<'a>>,
+}
+
+/// What `POST /v1/applications/<name>/go-back` answers.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct GoneBackView<'a> {
+    pub application: Cow<'a, str>,
+    pub serving_version: u64,
+    pub was: u64,
+    pub migrations_not_undone: Vec<Cow<'a, str>>,
+}
+
+/// One Application of Platform administrators' list of every Application.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct AdminApplicationView<'a> {
+    pub name: Cow<'a, str>,
+    pub description: Option<Cow<'a, str>>,
+    pub address: Cow<'a, str>,
+    pub created_by: Cow<'a, str>,
+    pub created_at: Cow<'a, str>,
+    pub serving_version: Option<u64>,
+    pub latest_version: Option<u64>,
+    /// At most a bounded number of Resources, by name; `declared_more` is
+    /// how many more it declares.
+    pub declared_access: Option<DeclaredAccess>,
+    pub declared_more: usize,
+    pub contributors: Vec<EntryView<'a>>,
+    pub shared_with: SharedCountsView,
+    pub disabled: Option<DisabledView<'a>>,
+    pub usage: UsageView<'a>,
+}
+
+/// How many it is shared with.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct SharedCountsView {
+    pub everyone: bool,
+    pub groups: i64,
+    pub people: i64,
+}
+
+/// An Application's use in the last `days` days.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct UsageView<'a> {
+    pub days: u8,
+    pub from: Cow<'a, str>,
+    pub requests: i64,
+    pub users: i64,
+}
+
+/// `GET /v1/admin/applications`: a page, and the name to ask after it for
+/// the next.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct AdminApplicationsView<'a> {
+    pub applications: Vec<AdminApplicationView<'a>>,
+    pub next: Option<Cow<'a, str>>,
+}
+
+/// The answer of `GET /v1/outbound-hosts`.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct OutboundHostsView<'a> {
+    pub hosts: Vec<OutboundHostView<'a>>,
+}
+
+/// One entry of `GET /v1/outbound-hosts`.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct OutboundHostView<'a> {
+    pub host: Cow<'a, str>,
+    pub added_by: Cow<'a, str>,
+    pub added_at: Cow<'a, str>,
+}
+
+/// The answer of a `PUT /v1/outbound-hosts/<entry>`.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct OutboundAddedView<'a> {
+    pub host: Cow<'a, str>,
+    pub added_by: Cow<'a, str>,
+    pub added_at: Cow<'a, str>,
+    pub changed: bool,
+}
+
+/// The answer of a `DELETE /v1/outbound-hosts/<entry>`.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct OutboundRemovedView<'a> {
+    pub host: Cow<'a, str>,
+    pub changed: bool,
+}
+
+/// A Resource as every signed-in User sees it.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ResourceView<'a> {
+    pub name: Cow<'a, str>,
+    pub kind: ResourceKind,
+    pub description: Cow<'a, str>,
+    pub owner: Cow<'a, str>,
+    pub contact: Cow<'a, str>,
+    pub created_by: Cow<'a, str>,
+    pub created_at: Cow<'a, str>,
+}
+
+/// A Resource as a signed-in User reads it: its public face and the
+/// highest Access level they hold on it through their Groups (null for
+/// none).
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ResourceRead<'a> {
+    #[serde(flatten)]
+    pub face: ResourceView<'a>,
+    pub your_access: Option<Access>,
+}
+
+/// `GET /v1/resources`.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ResourcesView<'a> {
+    pub resources: Vec<ResourceRead<'a>>,
+}
+
+/// The answer of a registration: the Resource, and the warnings of its
+/// check (always there).
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct RegisteredView<'a> {
+    #[serde(flatten)]
+    pub resource: ResourceView<'a>,
+    pub warnings: Cow<'a, [Warning]>,
+}
+
+/// Where a Storage Resource's files are kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Backend {
+    Directory,
+}
+
+/// A Storage Resource's place.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct AdminLocation {
+    pub backend: Backend,
+    pub directory: String,
+}
+
+/// One Grant as a Platform administrator's answer lists it.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct AdminGrant {
+    pub group: String,
+    pub access: Access,
+    pub granted_by: Option<String>,
+    pub granted_at: Option<String>,
+}
+
+/// A Resource as a Platform administrator sees it: `GET
+/// /v1/admin/resources/<name>`, an entry of the list of them, and the base
+/// of what a replacement answers.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct AdminResourceView {
+    pub name: String,
+    pub kind: ResourceKind,
+    pub description: String,
+    pub owner: String,
+    pub contact: String,
+    pub created_by: String,
+    pub created_at: String,
+    pub usable: bool,
+    /// Why it is not usable: a word of the platform's, null when it is.
+    pub problem: Option<String>,
+    /// A database's: which logins it has; null for Storage and for one not
+    /// served.
+    pub logins: Option<Logins>,
+    pub location: Option<AdminLocation>,
+    pub grants: Vec<AdminGrant>,
+    pub grants_more: usize,
+}
+
+/// `GET /v1/admin/resources`: a page, and the name to ask after it for the
+/// next.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct AdminResourcesView {
+    pub resources: Vec<AdminResourceView>,
+    pub next: Option<String>,
+}
+
+/// The answer of a replacement of logins: the administrators' view and the
+/// warnings of the check.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct AdminChangedView {
+    #[serde(flatten)]
+    pub resource: AdminResourceView,
+    pub warnings: Vec<Warning>,
+}
+
+/// An Application that declares a Resource that was removed.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct RemovedDeclaredBy {
+    pub application: String,
+    pub version: u64,
+    pub access: Access,
+}
+
+/// The answer of removing a Resource.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct RemoveView<'a> {
+    pub name: Cow<'a, str>,
+    pub kind: ResourceKind,
+    pub grants_removed: u64,
+    pub declared_by: Vec<RemovedDeclaredBy>,
+    pub declared_by_more: u64,
+    /// A Storage Resource's: whether its directory's marker was cleaned;
+    /// null for a database.
+    pub directory_cleaned: Option<bool>,
+}
+
+/// The answer of a change of a Storage Resource's location.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct LocationChangedView<'a> {
+    pub resource: Cow<'a, str>,
+    pub location: AdminLocation,
+    pub changed: bool,
+    pub files_moved: bool,
+    pub message: Cow<'a, str>,
+}
+
+/// One Grant in `GET /v1/resources/<name>/grants`.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct GrantView<'a> {
+    pub group: Cow<'a, str>,
+    pub access: Access,
+    pub granted_by: Option<Cow<'a, str>>,
+    pub granted_at: Option<Cow<'a, str>>,
+}
+
+/// `GET /v1/resources/<name>/grants`.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct GrantsView<'a> {
+    pub grants: Vec<GrantView<'a>>,
+    pub grants_more: usize,
+}
+
+/// The answer of giving a Group a Grant.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct GrantSet<'a> {
+    pub resource: Cow<'a, str>,
+    pub group: Cow<'a, str>,
+    pub access: Access,
+    pub changed: bool,
+    /// What the Group held before; null for nothing.
+    pub was: Option<Access>,
+}
+
+/// The answer of revoking a Group's Grant.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct GrantRevoked<'a> {
+    pub resource: Cow<'a, str>,
+    pub group: Cow<'a, str>,
+    pub changed: bool,
+    pub was: Option<Access>,
+}
+
+/// One Grant in `GET /v1/admin/grants`.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct GroupGrantView {
+    pub resource: String,
+    pub kind: ResourceKind,
+    pub access: Access,
+    pub granted_by: Option<String>,
+    pub granted_at: Option<String>,
+}
+
+/// `GET /v1/admin/grants?group=<group>`.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct GroupGrantsView<'a> {
+    pub group: Cow<'a, str>,
+    pub grants: Vec<GroupGrantView>,
+}
+
+/// A column a pull types `unknown`, as the structure names it.
+pub(crate) use crate::structure::Unsupported;
+
+/// `GET /v1/resources/<name>/structure` of a database Resource.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct StructureView<'a> {
+    pub resource: Cow<'a, str>,
+    pub kind: ResourceKind,
+    pub fingerprint: Cow<'a, str>,
+    pub your_access: Option<Access>,
+    pub schema_ts: Cow<'a, str>,
+    pub unsupported: Cow<'a, [Unsupported]>,
+    pub standin_sql: Cow<'a, [String]>,
+    pub contact: Cow<'a, str>,
+    pub hidden: u64,
+}
+
+/// `GET /v1/resources/<name>/structure` of a Storage Resource: it has no
+/// structure, so the answer is the Resource and the User's Grant.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct StorageStructureView<'a> {
+    pub resource: Cow<'a, str>,
+    pub kind: ResourceKind,
+    pub your_access: Option<Access>,
+    pub contact: Cow<'a, str>,
+}
+
+/// What `GET /v1/resources/<name>/structure` answers: a database's
+/// structure, or a Storage Resource's name and kind alone. Read by its
+/// `kind` member, so that each answer is read as exactly its own shape.
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(untagged)]
+pub(crate) enum StructureAnswer<'a> {
+    Database(StructureView<'a>),
+    Storage(StorageStructureView<'a>),
+}
+
+impl<'de, 'a> Deserialize<'de> for StructureAnswer<'a> {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        /// The one member that says which shape the answer has.
+        #[derive(Deserialize)]
+        struct Kind {
+            kind: ResourceKind,
+        }
+        let open = Open::deserialize(deserializer)?;
+        let Kind { kind } = open.to().map_err(D::Error::custom)?;
+        match kind {
+            ResourceKind::Postgres => open.to().map(Self::Database).map_err(D::Error::custom),
+            ResourceKind::Storage => open.to().map(Self::Storage).map_err(D::Error::custom),
+        }
+    }
+}
+
+/// One login of a body the tool sends: its role and its password. The
+/// password never prints.
+#[derive(Serialize)]
+pub(crate) struct LoginBody {
+    pub role: String,
+    pub password: String,
+}
+
+impl std::fmt::Debug for LoginBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoginBody")
+            .field("role", &self.role)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A database Resource's connection in the body of a registration.
+#[derive(Debug, Serialize)]
+pub(crate) struct ConnectionBody {
+    pub host: String,
+    pub port: u16,
+    pub database: String,
+    pub read: LoginBody,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub write: Option<LoginBody>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub structure: Option<LoginBody>,
+}
+
+/// A Storage Resource's place in a body the tool sends.
+#[derive(Debug, PartialEq, Serialize)]
+pub(crate) struct LocationBody {
+    pub backend: Backend,
+    pub directory: String,
+}
+
+/// The body of `POST /v1/resources`: a database's has a `connection`, a
+/// Storage Resource's a `location`.
+#[derive(Debug, Serialize)]
+pub(crate) struct RegisterBody {
+    pub name: String,
+    pub kind: ResourceKind,
+    pub description: String,
+    pub owner: String,
+    pub contact: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connection: Option<ConnectionBody>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub location: Option<LocationBody>,
+}
+
+/// The body of `PATCH /v1/resources/<name>`: the members to change.
+#[derive(Debug, PartialEq, Serialize)]
+pub(crate) struct PatchBody {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contact: Option<String>,
+}
+
+/// The body of `PUT /v1/resources/<name>/connection`: the members to
+/// replace. A `write` or `structure` that is `Some(None)` is written null:
+/// the login is dropped.
+#[derive(Debug, Serialize)]
+pub(crate) struct LoginsBody {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read: Option<LoginBody>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub write: Option<Option<LoginBody>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub structure: Option<Option<LoginBody>>,
+}
+
+/// The body of `POST /v1/resources/<name>/grants`.
+#[derive(Debug, PartialEq, Serialize)]
+pub(crate) struct GrantBody<'a> {
+    pub group: &'a str,
+    pub access: Access,
+}
+
+/// The body of `POST /v1/applications`.
+#[derive(Debug, PartialEq, Serialize)]
+pub(crate) struct CreateApplicationBody<'a> {
+    pub name: &'a str,
+    /// Null when there is none.
+    pub description: Option<&'a str>,
+}
+
+/// The body of `POST /v1/applications/<name>/versions`, borrowing what it
+/// holds.
+#[derive(Debug, PartialEq, Serialize)]
+pub(crate) struct VersionBody<'a> {
+    pub bundle: &'a str,
+    /// The Manifest's Declared access, as the project's tooling made it.
+    pub declared_access: Open,
+    pub git_commit: &'a str,
+    pub migrations: Vec<MigrationBody<'a>>,
+    pub structures: &'a BTreeMap<String, String>,
+}
+
+/// A migration of a Version's body.
+#[derive(Debug, PartialEq, Serialize)]
+pub(crate) struct MigrationBody<'a> {
+    pub name: &'a str,
+    pub sql: &'a str,
+}
+
+/// An entry of a change of a list as the tool sends it: exactly one of a
+/// person by id, by email, a Group, or everyone.
+#[derive(Debug, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum EntryBody {
+    User(String),
+    Email(String),
+    Group(String),
+    /// Always `true`: the sharing of an Application with everyone.
+    Everyone(bool),
+}
+
+/// The body of `POST /v1/applications/<name>/contributors` and `.../sharing`
+/// as the tool sends it: the entries to add, or the entries to remove.
+#[derive(Debug, PartialEq, Serialize)]
+pub(crate) struct ChangeBody {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub add: Option<Vec<EntryBody>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remove: Option<Vec<EntryBody>>,
+}
+
+/// The body of `POST /v1/applications/<name>/go-back`: the serving Version
+/// the tool saw, and the one to serve instead.
+#[derive(Debug, PartialEq, Serialize)]
+pub(crate) struct GoBackBody {
+    pub from: u64,
+    pub to: u64,
 }
 
 #[cfg(test)]
@@ -397,5 +1085,1008 @@ mod tests {
         let refusal = read(json!({"error": {"reason": "no-grant", "message": "m", "rule": "x"}}))
             .expect("an envelope");
         assert_eq!(refusal.extras, Extras::NoGrant(NoGrant::default()));
+    }
+}
+
+#[cfg(test)]
+mod entry_tests {
+    use std::borrow::Cow;
+
+    use serde_json::json;
+
+    use super::{EntryView, NamedView, present};
+    use crate::answer::{ErrorBody, ErrorWords};
+    use crate::api::wire::{Extras, Listed, Refusal};
+
+    fn entry(
+        name: Option<Option<&'static str>>,
+        email: Option<Option<&'static str>>,
+    ) -> EntryView<'static> {
+        EntryView {
+            named: NamedView {
+                user: Some(Cow::Borrowed("u1")),
+                group: None,
+                everyone: None,
+            },
+            name: name.map(|n| n.map(Cow::Borrowed)),
+            email: email.map(|n| n.map(Cow::Borrowed)),
+            added_by: Cow::Borrowed("u0"),
+            added_at: Cow::Borrowed("2026-01-01T00:00:00Z"),
+        }
+    }
+
+    /// A member that is null is written null; one that is absent is not
+    /// written; one that is there is text. Read back, each is as it was.
+    #[test]
+    fn a_name_that_is_null_an_email_that_is_absent_and_both_there_round_trip() {
+        let cases = [
+            (
+                entry(Some(None), None),
+                json!({"user": "u1", "name": null,
+                    "added_by": "u0", "added_at": "2026-01-01T00:00:00Z"}),
+            ),
+            (
+                entry(None, Some(None)),
+                json!({"user": "u1", "email": null,
+                    "added_by": "u0", "added_at": "2026-01-01T00:00:00Z"}),
+            ),
+            (
+                entry(Some(Some("Ada")), Some(Some("a@b.test"))),
+                json!({"user": "u1", "name": "Ada", "email": "a@b.test",
+                    "added_by": "u0", "added_at": "2026-01-01T00:00:00Z"}),
+            ),
+        ];
+        for (view, wire) in cases {
+            assert_eq!(serde_json::to_value(&view).expect("written"), wire);
+            let read: EntryView<'static> = serde_json::from_value(wire).expect("read");
+            assert_eq!(read, view);
+        }
+    }
+
+    #[test]
+    fn the_helper_tells_null_from_text_and_a_missing_member_stays_none() {
+        #[derive(serde::Deserialize, Debug, PartialEq)]
+        struct Holder {
+            #[serde(default, deserialize_with = "present")]
+            member: Option<Option<Cow<'static, str>>>,
+        }
+        let read =
+            |wire: serde_json::Value| -> Holder { serde_json::from_value(wire).expect("read") };
+        assert_eq!(read(json!({})).member, None);
+        assert_eq!(read(json!({"member": null})).member, Some(None));
+        assert_eq!(
+            read(json!({"member": "x"})).member,
+            Some(Some(Cow::Borrowed("x")))
+        );
+    }
+
+    #[test]
+    fn last_contributor_and_too_many_carry_their_entries() {
+        for reason in ["last-contributor", "too-many"] {
+            let body = ErrorBody {
+                error: ErrorWords {
+                    reason: reason.to_owned(),
+                    message: "m".to_owned(),
+                    extras: Extras::Entries(Listed {
+                        entries: vec![entry(Some(None), Some(Some("a@b.test")))],
+                    }),
+                },
+            };
+            let wire = serde_json::to_value(&body).expect("written");
+            assert_eq!(
+                wire["error"]["entries"][0],
+                json!({"user": "u1", "name": null, "email": "a@b.test",
+                    "added_by": "u0", "added_at": "2026-01-01T00:00:00Z"})
+            );
+            let read: Refusal = serde_json::from_value(wire).expect("read");
+            assert_eq!(read.reason, reason);
+            assert_eq!(
+                read.extras,
+                Extras::Entries(Listed {
+                    entries: vec![entry(Some(None), Some(Some("a@b.test")))],
+                })
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod view_tests {
+    use std::borrow::Cow;
+    use std::collections::BTreeMap;
+
+    use serde::Serialize;
+    use serde::de::DeserializeOwned;
+    use serde_json::json;
+
+    use super::*;
+    use crate::api::forms::{CreateApplication, read_change, read_go_back, read_version};
+    use crate::registry::{Asked, List};
+
+    fn entry() -> EntryView<'static> {
+        EntryView {
+            named: NamedView {
+                user: Some(Cow::Borrowed("u1")),
+                group: None,
+                everyone: None,
+            },
+            name: Some(Some(Cow::Borrowed("Ada"))),
+            email: Some(None),
+            added_by: Cow::Borrowed("u0"),
+            added_at: Cow::Borrowed("2026-01-01T00:00:00Z"),
+        }
+    }
+
+    fn entry_wire() -> serde_json::Value {
+        json!({"user": "u1", "name": "Ada", "email": null,
+            "added_by": "u0", "added_at": "2026-01-01T00:00:00Z"})
+    }
+
+    fn application() -> ApplicationView<'static> {
+        ApplicationView {
+            name: Cow::Borrowed("shop"),
+            description: None,
+            address: Cow::Borrowed("shop.example.test"),
+            contributors: vec![entry()],
+            shared_with: None,
+            contributor: true,
+            serving_version: Some(2),
+            latest_version: Some(3),
+            created_by: Cow::Borrowed("u0"),
+            created_at: Cow::Borrowed("2026-01-01T00:00:00Z"),
+            disabled: Some(DisabledView {
+                since: Cow::Borrowed("2026-02-01T00:00:00Z"),
+                by: Cow::Borrowed("admin"),
+            }),
+        }
+    }
+
+    fn application_wire() -> serde_json::Value {
+        json!({"name": "shop", "description": null, "address": "shop.example.test",
+            "contributors": [entry_wire()], "shared_with": null, "contributor": true,
+            "serving_version": 2, "latest_version": 3, "created_by": "u0",
+            "created_at": "2026-01-01T00:00:00Z",
+            "disabled": {"since": "2026-02-01T00:00:00Z", "by": "admin"}})
+    }
+
+    /// What `view` writes is `wire`, member for member, and reading `wire`
+    /// gives `view` back.
+    fn round_trip<T>(view: &T, wire: serde_json::Value)
+    where
+        T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug,
+    {
+        assert_eq!(serde_json::to_value(view).expect("written"), wire);
+        let read: T = serde_json::from_value(wire).expect("read");
+        assert_eq!(&read, view);
+    }
+
+    #[test]
+    fn an_application_names_its_members_and_keeps_null_where_it_is_null() {
+        round_trip(&application(), application_wire());
+        // `description`, `shared_with` and `disabled` are null, not absent.
+        let mut bare = application();
+        bare.disabled = None;
+        let wire = serde_json::to_value(&bare).expect("written");
+        assert_eq!(wire["disabled"], json!(null));
+        assert_eq!(wire["description"], json!(null));
+        assert_eq!(wire["shared_with"], json!(null));
+        // An answer without a null member reads as that member being none.
+        let mut thin = application_wire();
+        if let Some(object) = thin.as_object_mut() {
+            object.remove("disabled");
+            object.remove("shared_with");
+            object.remove("description");
+        }
+        let read: ApplicationView<'static> = serde_json::from_value(thin).expect("read");
+        assert_eq!(
+            (read.disabled, read.shared_with, read.description),
+            (None, None, None)
+        );
+    }
+
+    #[test]
+    fn an_application_missing_a_member_it_always_has_is_not_one() {
+        for gone in [
+            "name",
+            "address",
+            "contributors",
+            "contributor",
+            "created_by",
+        ] {
+            let mut wire = application_wire();
+            if let Some(object) = wire.as_object_mut() {
+                object.remove(gone);
+            }
+            assert!(
+                serde_json::from_value::<ApplicationView<'static>>(wire).is_err(),
+                "{gone}"
+            );
+        }
+        for wrong in [json!([]), json!("text"), json!({"name": 3})] {
+            assert!(serde_json::from_value::<ApplicationView<'static>>(wrong).is_err());
+        }
+    }
+
+    #[test]
+    fn a_change_and_a_switch_are_the_application_with_their_own_members_after_it() {
+        let changed = ChangedView {
+            application: application(),
+            added: vec![entry()],
+            removed: vec![],
+        };
+        let mut wire = application_wire();
+        if let Some(object) = wire.as_object_mut() {
+            object.insert("added".into(), json!([entry_wire()]));
+            object.insert("removed".into(), json!([]));
+        }
+        round_trip(&changed, wire);
+        let switched = SwitchedView {
+            application: application(),
+            changed: true,
+        };
+        let mut wire = application_wire();
+        if let Some(object) = wire.as_object_mut() {
+            object.insert("changed".into(), json!(true));
+        }
+        round_trip(&switched, wire);
+        // Written in the order the types declare: the Application's, then
+        // the member of its own.
+        let text = serde_json::to_string(&switched).expect("written");
+        assert!(
+            text.starts_with(r#"{"name":"shop","description":null,"#),
+            "{text}"
+        );
+        assert!(text.ends_with(r#""changed":true}"#), "{text}");
+    }
+
+    #[test]
+    fn a_version_names_its_members_and_holds_the_stored_ones_open() {
+        let version = VersionView {
+            application: Cow::Borrowed("shop"),
+            number: 4,
+            declared_access: Open::from(json!({"resources": {}})),
+            git_commit: Cow::Borrowed("0123456789abcdef0123456789abcdef01234567"),
+            bundle_sha256: Cow::Borrowed("ab"),
+            migrations: Open::from(json!([{"name": "0001_a", "sha256": "cd"}])),
+            structures: Open::from(json!({})),
+            created_by: Cow::Borrowed("u0"),
+            created_at: Cow::Borrowed("2026-01-01T00:00:00Z"),
+        };
+        let wire = json!({"application": "shop", "number": 4,
+            "declared_access": {"resources": {}},
+            "git_commit": "0123456789abcdef0123456789abcdef01234567", "bundle_sha256": "ab",
+            "migrations": [{"name": "0001_a", "sha256": "cd"}], "structures": {},
+            "created_by": "u0", "created_at": "2026-01-01T00:00:00Z"});
+        round_trip(&version, wire.clone());
+        let recorded: Vec<Recorded> = version.migrations.to().expect("read");
+        assert_eq!(
+            recorded,
+            vec![Recorded {
+                name: "0001_a".into(),
+                sha256: "cd".into()
+            }]
+        );
+        round_trip(
+            &VersionsView {
+                versions: vec![version],
+            },
+            json!({"versions": [wire]}),
+        );
+    }
+
+    #[test]
+    fn the_list_of_applications_and_a_go_back_name_their_members() {
+        round_trip(
+            &ListedApplicationsView {
+                applications: vec![ListedApplicationView {
+                    name: Cow::Borrowed("shop"),
+                    description: Some(Cow::Borrowed("d")),
+                    address: Cow::Borrowed("shop.example.test"),
+                    contributor: false,
+                    serving_version: None,
+                    disabled: true,
+                }],
+            },
+            json!({"applications": [{"name": "shop", "description": "d",
+                "address": "shop.example.test", "contributor": false,
+                "serving_version": null, "disabled": true}]}),
+        );
+        round_trip(
+            &GoneBackView {
+                application: Cow::Borrowed("shop"),
+                serving_version: 1,
+                was: 2,
+                migrations_not_undone: vec![Cow::Borrowed("0002_b")],
+            },
+            json!({"application": "shop", "serving_version": 1, "was": 2,
+                "migrations_not_undone": ["0002_b"]}),
+        );
+    }
+
+    #[test]
+    fn the_administrators_list_of_applications_names_its_members() {
+        let declared: DeclaredAccess = serde_json::from_value(json!({"resources": {
+            "orders": {"kind": "postgres", "access": "read"},
+            "files": {"kind": "storage", "access": "write"}}}))
+        .expect("read");
+        let page = AdminApplicationsView {
+            applications: vec![AdminApplicationView {
+                name: Cow::Borrowed("shop"),
+                description: None,
+                address: Cow::Borrowed("shop.example.test"),
+                created_by: Cow::Borrowed("u0"),
+                created_at: Cow::Borrowed("t"),
+                serving_version: Some(1),
+                latest_version: Some(1),
+                declared_access: Some(declared),
+                declared_more: 3,
+                contributors: vec![entry()],
+                shared_with: SharedCountsView {
+                    everyone: false,
+                    groups: 1,
+                    people: 2,
+                },
+                disabled: None,
+                usage: UsageView {
+                    days: 30,
+                    from: Cow::Borrowed("t0"),
+                    requests: 5,
+                    users: 2,
+                },
+            }],
+            next: Some(Cow::Borrowed("shop")),
+        };
+        round_trip(
+            &page,
+            json!({"applications": [{"name": "shop", "description": null,
+                "address": "shop.example.test", "created_by": "u0", "created_at": "t",
+                "serving_version": 1, "latest_version": 1,
+                "declared_access": {"resources": {
+                    "files": {"kind": "storage", "access": "write"},
+                    "orders": {"kind": "postgres", "access": "read"}}},
+                "declared_more": 3, "contributors": [entry_wire()],
+                "shared_with": {"everyone": false, "groups": 1, "people": 2},
+                "disabled": null,
+                "usage": {"days": 30, "from": "t0", "requests": 5, "users": 2}}],
+                "next": "shop"}),
+        );
+    }
+
+    /// A Declaration stored before Storage existed has no kind: it is a
+    /// database's, and is written with the kind.
+    #[test]
+    fn a_declaration_without_a_kind_is_a_databases() {
+        let declared: DeclaredAccess =
+            serde_json::from_value(json!({"resources": {"r": {"access": "read"}}})).expect("read");
+        assert_eq!(
+            serde_json::to_value(&declared).expect("written"),
+            json!({"resources": {"r": {"kind": "postgres", "access": "read"}}})
+        );
+        assert!(
+            serde_json::from_value::<DeclaredAccess>(
+                json!({"resources": {"r": {"kind": "other", "access": "read"}}})
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn the_create_body_is_taken_by_the_hand_reader_with_the_same_values() {
+        for description in [Some("a shop"), None] {
+            let body = CreateApplicationBody {
+                name: "shop",
+                description,
+            };
+            let text = serde_json::to_vec(&body).expect("written");
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&text).expect("read"),
+                json!({"name": "shop", "description": description})
+            );
+            let read = CreateApplication::read(&text).expect("taken");
+            assert_eq!(read.name, "shop");
+            assert_eq!(read.description.as_deref(), description);
+        }
+    }
+
+    #[test]
+    fn the_version_body_is_taken_by_the_hand_reader_with_the_same_values() {
+        let fingerprint = format!("sha256:{}", "a".repeat(64));
+        let structures = BTreeMap::from([("orders".to_owned(), fingerprint)]);
+        let body = VersionBody {
+            bundle: "bundle text",
+            declared_access: Open::from(json!({"resources": {
+                "orders": {"kind": "postgres", "access": "read"}}})),
+            git_commit: "0123456789abcdef0123456789abcdef01234567",
+            migrations: vec![MigrationBody {
+                name: "0001_a",
+                sql: "create table t ()",
+            }],
+            structures: &structures,
+        };
+        let text = serde_json::to_vec(&body).expect("written");
+        let read = read_version(&text).expect("taken");
+        assert_eq!(read.bundle, "bundle text");
+        assert_eq!(read.git_commit, "0123456789abcdef0123456789abcdef01234567");
+        assert_eq!(read.migrations.len(), 1);
+        assert_eq!(read.migrations[0].name, "0001_a");
+        assert_eq!(read.migrations[0].sql, "create table t ()");
+        assert_eq!(read.structures, structures);
+        assert_eq!(
+            serde_json::to_value(&read.declared_access).expect("written"),
+            json!({"resources": {"orders": {"kind": "postgres", "access": "read"}}})
+        );
+        let wire = serde_json::to_value(&body).expect("written");
+        assert_eq!(
+            wire["migrations"],
+            json!([{"name": "0001_a", "sql": "create table t ()"}])
+        );
+        for member in ["bundle", "declared_access", "git_commit", "structures"] {
+            assert!(wire.get(member).is_some(), "{member}");
+        }
+    }
+
+    #[test]
+    fn a_change_body_is_taken_by_the_hand_reader_with_the_same_entries() {
+        let entries = || {
+            vec![
+                EntryBody::User("u1".into()),
+                EntryBody::Email("a@b.test".into()),
+                EntryBody::Group("g".into()),
+                EntryBody::Everyone(true),
+            ]
+        };
+        let add = ChangeBody {
+            add: Some(entries()),
+            remove: None,
+        };
+        let wire = serde_json::to_value(&add).expect("written");
+        assert_eq!(
+            wire,
+            json!({"add": [{"user": "u1"}, {"email": "a@b.test"}, {"group": "g"},
+                {"everyone": true}]})
+        );
+        let change = read_change(
+            &serde_json::to_vec(&add).expect("written"),
+            List::SharedWith,
+        )
+        .expect("taken");
+        assert!(change.remove.is_empty());
+        assert_eq!(change.add.len(), 4);
+        assert_eq!(change.add[0], Asked::Entry(Named::User("u1".into())));
+        assert_eq!(change.add[1], Asked::Email("a@b.test".into()));
+        assert_eq!(change.add[2], Asked::Entry(Named::Group("g".into())));
+        assert_eq!(change.add[3], Asked::Entry(Named::Everyone));
+        let remove = ChangeBody {
+            add: None,
+            remove: Some(vec![EntryBody::Group("g".into())]),
+        };
+        assert_eq!(
+            serde_json::to_value(&remove).expect("written"),
+            json!({"remove": [{"group": "g"}]})
+        );
+        let change = read_change(
+            &serde_json::to_vec(&remove).expect("written"),
+            List::Contributors,
+        )
+        .expect("taken");
+        assert_eq!(change.remove, vec![Asked::Entry(Named::Group("g".into()))]);
+        assert!(change.add.is_empty());
+    }
+
+    #[test]
+    fn the_go_back_body_is_taken_by_the_hand_reader_with_the_same_numbers() {
+        let body = GoBackBody { from: 5, to: 2 };
+        assert_eq!(
+            serde_json::to_value(&body).expect("written"),
+            json!({"from": 5, "to": 2})
+        );
+        let read = read_go_back(&serde_json::to_vec(&body).expect("written")).expect("taken");
+        assert_eq!(read, (5, 2));
+    }
+
+    #[test]
+    fn the_outbound_views_name_their_members() {
+        round_trip(
+            &OutboundHostsView {
+                hosts: vec![OutboundHostView {
+                    host: Cow::Borrowed("api.example.com:8443"),
+                    added_by: Cow::Borrowed("u0"),
+                    added_at: Cow::Borrowed("2026-01-01T00:00:00Z"),
+                }],
+            },
+            json!({"hosts": [{"host": "api.example.com:8443", "added_by": "u0",
+                "added_at": "2026-01-01T00:00:00Z"}]}),
+        );
+        round_trip(
+            &OutboundAddedView {
+                host: Cow::Borrowed("*.example.com"),
+                added_by: Cow::Borrowed("u0"),
+                added_at: Cow::Borrowed("t"),
+                changed: true,
+            },
+            json!({"host": "*.example.com", "added_by": "u0", "added_at": "t", "changed": true}),
+        );
+        round_trip(
+            &OutboundRemovedView {
+                host: Cow::Borrowed("a.example.com"),
+                changed: false,
+            },
+            json!({"host": "a.example.com", "changed": false}),
+        );
+        assert!(
+            serde_json::from_value::<OutboundRemovedView<'static>>(json!({"host": "a"})).is_err()
+        );
+    }
+
+    fn text_of(body: &impl Serialize) -> Vec<u8> {
+        serde_json::to_vec(body).expect("written")
+    }
+
+    fn login(role: &str) -> LoginBody {
+        LoginBody {
+            role: role.to_owned(),
+            password: "pw-".to_owned() + role,
+        }
+    }
+
+    #[test]
+    fn a_login_body_never_prints_its_password() {
+        let shown = format!("{:?}", login("reader"));
+        assert!(shown.contains("reader") && !shown.contains("pw-reader"));
+    }
+
+    #[test]
+    fn the_registration_bodies_are_taken_by_the_hand_reader_with_the_same_values() {
+        use crate::api::forms::{ToRegister, read_resource};
+        let database = RegisterBody {
+            name: "orders".into(),
+            kind: ResourceKind::Postgres,
+            description: "d".into(),
+            owner: "o".into(),
+            contact: "c".into(),
+            connection: Some(ConnectionBody {
+                host: "db.example.test".into(),
+                port: 5432,
+                database: "orders".into(),
+                read: login("reader"),
+                write: Some(login("writer")),
+                structure: None,
+            }),
+            location: None,
+        };
+        let wire = serde_json::to_value(&database).expect("written");
+        assert_eq!(
+            wire,
+            json!({"name": "orders", "kind": "postgres", "description": "d", "owner": "o",
+                "contact": "c", "connection": {"host": "db.example.test", "port": 5432,
+                "database": "orders", "read": {"role": "reader", "password": "pw-reader"},
+                "write": {"role": "writer", "password": "pw-writer"}}})
+        );
+        let Ok(ToRegister::Database(read)) = read_resource(&text_of(&database)) else {
+            panic!("a database is taken");
+        };
+        assert_eq!(
+            (
+                read.name.as_str(),
+                read.description.as_str(),
+                read.owner.as_str()
+            ),
+            ("orders", "d", "o")
+        );
+        assert_eq!(read.contact, "c");
+        let storage = RegisterBody {
+            name: "files".into(),
+            kind: ResourceKind::Storage,
+            description: "d".into(),
+            owner: "o".into(),
+            contact: "c".into(),
+            connection: None,
+            location: Some(LocationBody {
+                backend: Backend::Directory,
+                directory: "/srv/files".into(),
+            }),
+        };
+        assert_eq!(
+            serde_json::to_value(&storage).expect("written")["location"],
+            json!({"backend": "directory", "directory": "/srv/files"})
+        );
+        let Ok(ToRegister::Storage {
+            name, directory, ..
+        }) = read_resource(&text_of(&storage))
+        else {
+            panic!("a storage Resource is taken");
+        };
+        assert_eq!((name.as_str(), directory.as_str()), ("files", "/srv/files"));
+    }
+
+    #[test]
+    fn the_patch_body_writes_only_what_is_set_and_the_hand_reader_agrees() {
+        use crate::api::forms::read_text_change;
+        let body = PatchBody {
+            description: Some("d".into()),
+            owner: None,
+            contact: Some("c".into()),
+        };
+        assert_eq!(
+            serde_json::to_value(&body).expect("written"),
+            json!({"description": "d", "contact": "c"})
+        );
+        let read = read_text_change(&text_of(&body)).expect("taken");
+        assert_eq!(
+            (
+                read.description.as_deref(),
+                read.owner,
+                read.contact.as_deref()
+            ),
+            (Some("d"), None, Some("c"))
+        );
+    }
+
+    #[test]
+    fn the_logins_body_writes_null_for_a_dropped_login_and_the_hand_reader_agrees() {
+        use crate::api::forms::read_logins_change;
+        let body = LoginsBody {
+            host: Some("h.example.test".into()),
+            port: Some(5433),
+            database: None,
+            read: Some(login("reader")),
+            write: Some(None),
+            structure: Some(Some(login("shaper"))),
+        };
+        assert_eq!(
+            serde_json::to_value(&body).expect("written"),
+            json!({"host": "h.example.test", "port": 5433,
+                "read": {"role": "reader", "password": "pw-reader"}, "write": null,
+                "structure": {"role": "shaper", "password": "pw-shaper"}})
+        );
+        let read = read_logins_change(&text_of(&body)).expect("taken");
+        assert_eq!(
+            (read.host.as_deref(), read.port, read.database),
+            (Some("h.example.test"), Some(5433), None)
+        );
+        assert_eq!(read.read.as_ref().map(|login| login.role()), Some("reader"));
+        assert!(matches!(read.write, Some(None)));
+        assert_eq!(
+            read.structure
+                .as_ref()
+                .and_then(Option::as_ref)
+                .map(|l| l.role()),
+            Some("shaper")
+        );
+    }
+
+    #[test]
+    fn the_location_and_grant_bodies_are_taken_by_the_hand_readers() {
+        use crate::api::forms::{read_grant, read_location};
+        let location = LocationBody {
+            backend: Backend::Directory,
+            directory: "/srv/other".into(),
+        };
+        assert_eq!(
+            read_location(&text_of(&location)).expect("taken"),
+            "/srv/other"
+        );
+        for access in [Access::Structure, Access::Read, Access::Write] {
+            let body = GrantBody {
+                group: "devs",
+                access,
+            };
+            assert_eq!(
+                serde_json::to_value(&body).expect("written"),
+                json!({"group": "devs", "access": access.word()})
+            );
+            let (group, level) = read_grant(&text_of(&body)).expect("taken");
+            assert_eq!(group, "devs");
+            assert_eq!(Access::from(level), access);
+        }
+    }
+
+    fn resource_view() -> ResourceView<'static> {
+        ResourceView {
+            name: Cow::Borrowed("orders"),
+            kind: ResourceKind::Postgres,
+            description: Cow::Borrowed("d"),
+            owner: Cow::Borrowed("o"),
+            contact: Cow::Borrowed("c"),
+            created_by: Cow::Borrowed("u0"),
+            created_at: Cow::Borrowed("t"),
+        }
+    }
+
+    fn resource_wire() -> serde_json::Value {
+        json!({"name": "orders", "kind": "postgres", "description": "d", "owner": "o",
+            "contact": "c", "created_by": "u0", "created_at": "t"})
+    }
+
+    #[test]
+    fn a_resource_names_its_members_and_your_access_is_null_when_none() {
+        round_trip(&resource_view(), resource_wire());
+        let mut read = resource_wire();
+        read["your_access"] = json!("read");
+        round_trip(
+            &ResourceRead {
+                face: resource_view(),
+                your_access: Some(Access::Read),
+            },
+            read,
+        );
+        let mut none = resource_wire();
+        none["your_access"] = json!(null);
+        round_trip(
+            &ResourceRead {
+                face: resource_view(),
+                your_access: None,
+            },
+            none.clone(),
+        );
+        round_trip(
+            &ResourcesView {
+                resources: vec![ResourceRead {
+                    face: resource_view(),
+                    your_access: None,
+                }],
+            },
+            json!({"resources": [none]}),
+        );
+        let mut odd = resource_wire();
+        odd["kind"] = json!("redis");
+        assert!(serde_json::from_value::<ResourceView<'static>>(odd).is_err());
+    }
+
+    #[test]
+    fn a_registration_always_has_its_warnings_and_a_warning_omits_absent_evidence() {
+        use crate::resources::{Evidence, WarningReason, Which};
+        let view = RegisteredView {
+            resource: resource_view(),
+            warnings: Cow::Owned(vec![
+                Warning {
+                    reason: WarningReason::ReadLoginCanWrite,
+                    login: Which::Read,
+                    evidence: Some(vec![Evidence::Table]),
+                    message: Cow::Borrowed("m"),
+                },
+                Warning {
+                    reason: WarningReason::LoginSeesNoTable,
+                    login: Which::Write,
+                    evidence: None,
+                    message: Cow::Borrowed("n"),
+                },
+            ]),
+        };
+        let mut wire = resource_wire();
+        wire["warnings"] = json!([
+            {"reason": "read-login-can-write", "login": "read", "evidence": ["table"],
+                "message": "m"},
+            {"reason": "login-sees-no-table", "login": "write", "message": "n"}]);
+        round_trip(&view, wire);
+        let mut without = resource_wire();
+        assert!(
+            serde_json::from_value::<RegisteredView<'static>>(without.clone()).is_err(),
+            "warnings are always there"
+        );
+        without["warnings"] = json!([]);
+        assert!(serde_json::from_value::<RegisteredView<'static>>(without).is_ok());
+    }
+
+    fn admin_resource() -> AdminResourceView {
+        AdminResourceView {
+            name: "orders".into(),
+            kind: ResourceKind::Postgres,
+            description: "d".into(),
+            owner: "o".into(),
+            contact: "c".into(),
+            created_by: "u0".into(),
+            created_at: "t".into(),
+            usable: false,
+            problem: Some("no-secret-key".into()),
+            logins: None,
+            location: Some(AdminLocation {
+                backend: Backend::Directory,
+                directory: "/srv".into(),
+            }),
+            grants: vec![AdminGrant {
+                group: "devs".into(),
+                access: Access::Write,
+                granted_by: None,
+                granted_at: None,
+            }],
+            grants_more: 3,
+        }
+    }
+
+    #[test]
+    fn a_served_resource_has_its_logins_and_no_problem() {
+        let mut served = admin_resource();
+        served.usable = true;
+        served.problem = None;
+        served.logins = Some(Logins {
+            read: true,
+            write: false,
+            structure: true,
+        });
+        served.location = None;
+        let mut wire = admin_resource_wire();
+        wire["usable"] = json!(true);
+        wire["problem"] = json!(null);
+        wire["logins"] = json!({"read": true, "write": false, "structure": true});
+        wire["location"] = json!(null);
+        round_trip(&served, wire);
+    }
+
+    fn admin_resource_wire() -> serde_json::Value {
+        json!({"name": "orders", "kind": "postgres", "description": "d", "owner": "o",
+            "contact": "c", "created_by": "u0", "created_at": "t", "usable": false,
+            "problem": "no-secret-key", "logins": null,
+            "location": {"backend": "directory", "directory": "/srv"},
+            "grants": [{"group": "devs", "access": "write", "granted_by": null,
+                "granted_at": null}], "grants_more": 3})
+    }
+
+    #[test]
+    fn the_administrators_resource_views_name_their_members_and_keep_null() {
+        round_trip(&admin_resource(), admin_resource_wire());
+        round_trip(
+            &AdminResourcesView {
+                resources: vec![admin_resource()],
+                next: None,
+            },
+            json!({"resources": [admin_resource_wire()], "next": null}),
+        );
+        let mut changed = admin_resource_wire();
+        changed["warnings"] = json!([]);
+        round_trip(
+            &AdminChangedView {
+                resource: admin_resource(),
+                warnings: Vec::new(),
+            },
+            changed,
+        );
+        let mut missing = admin_resource_wire();
+        missing.as_object_mut().expect("an object").remove("usable");
+        assert!(serde_json::from_value::<AdminResourceView>(missing).is_err());
+    }
+
+    #[test]
+    fn the_grant_remove_location_and_structure_views_name_their_members() {
+        round_trip(
+            &GrantsView {
+                grants: vec![GrantView {
+                    group: Cow::Borrowed("devs"),
+                    access: Access::Read,
+                    granted_by: Some(Cow::Borrowed("u0")),
+                    granted_at: None,
+                }],
+                grants_more: 0,
+            },
+            json!({"grants": [{"group": "devs", "access": "read", "granted_by": "u0",
+                "granted_at": null}], "grants_more": 0}),
+        );
+        round_trip(
+            &GrantSet {
+                resource: Cow::Borrowed("orders"),
+                group: Cow::Borrowed("devs"),
+                access: Access::Write,
+                changed: true,
+                was: None,
+            },
+            json!({"resource": "orders", "group": "devs", "access": "write",
+                "changed": true, "was": null}),
+        );
+        round_trip(
+            &GrantRevoked {
+                resource: Cow::Borrowed("orders"),
+                group: Cow::Borrowed("devs"),
+                changed: true,
+                was: Some(Access::Structure),
+            },
+            json!({"resource": "orders", "group": "devs", "changed": true,
+                "was": "structure"}),
+        );
+        round_trip(
+            &GroupGrantsView {
+                group: Cow::Borrowed("devs"),
+                grants: vec![GroupGrantView {
+                    resource: "orders".into(),
+                    kind: ResourceKind::Storage,
+                    access: Access::Read,
+                    granted_by: None,
+                    granted_at: None,
+                }],
+            },
+            json!({"group": "devs", "grants": [{"resource": "orders", "kind": "storage",
+                "access": "read", "granted_by": null, "granted_at": null}]}),
+        );
+        round_trip(
+            &RemoveView {
+                name: Cow::Borrowed("files"),
+                kind: ResourceKind::Storage,
+                grants_removed: 2,
+                declared_by: vec![RemovedDeclaredBy {
+                    application: "shop".into(),
+                    version: 4,
+                    access: Access::Write,
+                }],
+                declared_by_more: 1,
+                directory_cleaned: Some(true),
+            },
+            json!({"name": "files", "kind": "storage", "grants_removed": 2,
+                "declared_by": [{"application": "shop", "version": 4, "access": "write"}],
+                "declared_by_more": 1, "directory_cleaned": true}),
+        );
+        round_trip(
+            &LocationChangedView {
+                resource: Cow::Borrowed("files"),
+                location: AdminLocation {
+                    backend: Backend::Directory,
+                    directory: "/srv".into(),
+                },
+                changed: false,
+                files_moved: false,
+                message: Cow::Borrowed("m"),
+            },
+            json!({"resource": "files", "location": {"backend": "directory",
+                "directory": "/srv"}, "changed": false, "files_moved": false,
+                "message": "m"}),
+        );
+        let database = StructureView {
+            resource: Cow::Borrowed("orders"),
+            kind: ResourceKind::Postgres,
+            fingerprint: Cow::Borrowed("ff"),
+            your_access: Some(Access::Read),
+            schema_ts: Cow::Borrowed("export {}"),
+            unsupported: Cow::Owned(vec![Unsupported {
+                schema: "public".into(),
+                table: "t".into(),
+                column: "c".into(),
+                printed: "money".into(),
+            }]),
+            standin_sql: Cow::Owned(vec!["select 1".into()]),
+            contact: Cow::Borrowed("c"),
+            hidden: 0,
+        };
+        let wire = json!({"resource": "orders", "kind": "postgres", "fingerprint": "ff",
+            "your_access": "read", "schema_ts": "export {}",
+            "unsupported": [{"schema": "public", "table": "t", "column": "c",
+                "type": "money"}], "standin_sql": ["select 1"], "contact": "c", "hidden": 0});
+        round_trip(&database, wire.clone());
+        // A structure answer is a database's when it has a fingerprint, and
+        // a storage Resource's when it has not.
+        let read: StructureAnswer<'static> = serde_json::from_value(wire).expect("read");
+        assert!(matches!(read, StructureAnswer::Database(_)));
+        let storage = json!({"resource": "files", "kind": "storage", "your_access": null,
+            "contact": "c"});
+        let read: StructureAnswer<'static> = serde_json::from_value(storage).expect("read");
+        assert!(matches!(read, StructureAnswer::Storage(_)));
+        assert!(serde_json::from_value::<StructureAnswer<'static>>(json!({})).is_err());
+    }
+
+    /// A structure answer is read by its `kind`: a database answer that
+    /// lacks a member is not a database structure, and is not read as a
+    /// storage one either.
+    #[test]
+    fn a_structure_answer_is_read_by_its_kind_as_exactly_its_own_shape() {
+        let database = json!({"resource": "orders", "kind": "postgres", "fingerprint": "ff",
+            "your_access": null, "schema_ts": "", "unsupported": [], "standin_sql": [],
+            "contact": "c", "hidden": 0});
+        let storage = json!({"resource": "files", "kind": "storage", "your_access": "read",
+            "contact": "c"});
+        for (wire, is_database) in [(database.clone(), true), (storage.clone(), false)] {
+            let read: StructureAnswer<'static> =
+                serde_json::from_value(wire.clone()).expect("read");
+            assert_eq!(matches!(read, StructureAnswer::Database(_)), is_database);
+            assert_eq!(serde_json::to_value(&read).expect("written"), wire);
+        }
+        let mut headless = database;
+        headless
+            .as_object_mut()
+            .expect("an object")
+            .remove("fingerprint");
+        assert!(serde_json::from_value::<StructureAnswer<'static>>(headless).is_err());
+        let mut unknown = storage.clone();
+        unknown["kind"] = json!("redis");
+        assert!(serde_json::from_value::<StructureAnswer<'static>>(unknown).is_err());
+        let mut kindless = storage;
+        kindless.as_object_mut().expect("an object").remove("kind");
+        assert!(serde_json::from_value::<StructureAnswer<'static>>(kindless).is_err());
     }
 }

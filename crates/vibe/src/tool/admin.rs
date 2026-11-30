@@ -15,27 +15,37 @@
 //! it is (a projection of it for `disable` and `enable`); in words every
 //! text of the installation's goes through [`Theirs`].
 
+use std::borrow::Cow;
+
+use authz::AccessLevel;
 use bytes::Bytes;
 use hyper::{Method, StatusCode};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::api::wire::{Extras, LoginFailed};
+use crate::api::wire::{
+    AdminApplicationView, AdminApplicationsView, AdminChangedView, AdminResourceView,
+    AdminResourcesView, Backend, ConnectionBody, EntryView, Extras, GrantBody, GrantRevoked,
+    GrantSet, GrantsView, GroupGrantsView, LocationBody, LocationChangedView, LoginBody,
+    LoginFailed, LoginsBody, PatchBody, RegisterBody, RegisteredView, RemoveView, SwitchedView,
+};
 
 use super::argument::{NOT_AN_APPLICATION_NAME, Rejected};
 use super::client::{self, Installation, Sign};
 use super::credential_file::{Kept, Place, Secret};
 use super::theirs::Theirs;
+use super::wire::SwitchOutput;
 use super::{
     Done, Ending, Exit, Output, Reach, a_resource_name, call, day_of, domain, failed,
     get_signed_in, json_of, not_success, read_kept, refusal, shaped, shell_word, sign_in_expired,
-    signed_in, unexpected,
+    signed_in,
 };
 use crate::api::{EntriesView, MAX_ENTRY_BYTES};
 use crate::calendar::rfc3339_micros;
 use crate::credentials::secret::ClientSecret;
 use crate::oplog::LoggedEntry;
-use crate::registry::{NameProblem, check_name};
-use crate::resources::{ResourceKind, is_group};
+use crate::registry::{Access, NameProblem, check_name};
+use crate::resources::{ResourceKind, Warning, WarningReason, is_group, level_name};
 
 /// The variable that holds the client secret.
 const CLIENT_SECRET_VARIABLE: &str = "VIBE_OIDC_CLIENT_SECRET";
@@ -107,8 +117,8 @@ pub struct GrantArgs {
     #[arg(long, value_parser = group_name)]
     pub group: String,
     /// `structure`, `read` or `write`.
-    #[arg(long)]
-    pub access: String,
+    #[arg(long, value_parser = access_level)]
+    pub access: AccessLevel,
     #[command(flatten)]
     pub output: Output,
 }
@@ -192,7 +202,7 @@ pub struct RegisterArgs {
     pub name: String,
     /// postgres or storage.
     #[arg(long, value_parser = kind)]
-    pub kind: String,
+    pub kind: ResourceKind,
     /// What it is for.
     #[arg(long)]
     pub description: String,
@@ -523,11 +533,6 @@ fn options_of(pairs: &[(&str, Option<String>)]) -> String {
     options
 }
 
-/// A text member of `value`, as the installation's.
-fn text(value: &Value, name: &str) -> Theirs {
-    Theirs::from(value.get(name).and_then(Value::as_str).unwrap_or_default())
-}
-
 /// `vibe admin applications`: one page of `GET /v1/admin/applications`.
 async fn applications(args: &ApplicationsArgs) -> Result<Done, Ending> {
     let kept = signed_in()?;
@@ -540,12 +545,9 @@ async fn applications(args: &ApplicationsArgs) -> Result<Done, Ending> {
         &format!("/v1/admin/applications{}", query_of(&asked)),
     )
     .await?;
-    let listed = page
-        .get("applications")
-        .and_then(Value::as_array)
-        .ok_or_else(|| unexpected(kept.at(), "its answer has no list of Applications"))?;
+    let page: AdminApplicationsView<'static> = shaped(kept.at(), page)?;
     let mut words = String::new();
-    if listed.is_empty() {
+    if page.applications.is_empty() {
         // The name given, checked to be one an Application could have, so
         // nothing in it needs escaping; with it, also when the installation
         // has none at all.
@@ -554,14 +556,14 @@ async fn applications(args: &ApplicationsArgs) -> Result<Done, Ending> {
             None => say!(words, "The installation has no Application yet."),
         }
     }
-    for application in listed {
+    for application in &page.applications {
         application_block(&mut words, application);
         words.push('\n');
     }
-    if let Some(next) = page.get("next").and_then(Value::as_str) {
+    if let Some(next) = &page.next {
         let more = [
             ("limit", args.limit.map(|n| n.to_string())),
-            ("after", Some(next.to_owned())),
+            ("after", Some(next.to_string())),
         ];
         say!(
             words,
@@ -569,83 +571,60 @@ async fn applications(args: &ApplicationsArgs) -> Result<Done, Ending> {
             Theirs::from(options_of(&more).as_str())
         );
     }
-    Ok(Done::passing(page, words))
+    Ok(Done::of(&page, words)?)
 }
 
 /// One Application of the list, in words: a block of lines.
-fn application_block(words: &mut String, application: &Value) {
-    let member = |name: &str| application.get(name).unwrap_or(&Value::Null);
+fn application_block(words: &mut String, application: &AdminApplicationView<'_>) {
     say!(
         words,
         "{}  {}",
-        text(application, "name"),
-        text(application, "address")
+        Theirs::from(&*application.name),
+        Theirs::from(&*application.address)
     );
-    if let Some(disabled) = member("disabled").as_object() {
-        let field = |name: &str| {
-            Theirs::from(
-                disabled
-                    .get(name)
-                    .and_then(Value::as_str)
-                    .unwrap_or_default(),
-            )
-        };
+    if let Some(disabled) = &application.disabled {
         say!(
             words,
             "  disabled since {} by {}",
-            field("since"),
-            field("by")
+            Theirs::from(&*disabled.since),
+            Theirs::from(&*disabled.by)
         );
     }
-    match member("serving_version").as_u64() {
+    match application.serving_version {
         Some(number) => say!(words, "  serving Version {number}"),
         None => say!(words, "  no Version serves"),
     }
-    let resources = member("declared_access")
-        .get("resources")
-        .and_then(Value::as_object);
-    match resources {
-        Some(resources) if !resources.is_empty() => {
-            let mut declared = String::new();
-            for (n, (name, resource)) in resources.iter().enumerate() {
+    match application
+        .declared_access
+        .as_ref()
+        .filter(|declared| !declared.resources.is_empty())
+    {
+        Some(declared) => {
+            let mut text = String::new();
+            for (n, (name, resource)) in declared.resources.iter().enumerate() {
                 if n > 0 {
-                    declared.push_str(", ");
+                    text.push_str(", ");
                 }
-                // A Declaration stored before Storage existed has no kind:
-                // it is a database's (crate::registry::declared_of).
-                let kind = resource
-                    .get("kind")
-                    .and_then(Value::as_str)
-                    .unwrap_or("postgres");
                 put!(
-                    declared,
+                    text,
                     "{} ({}) {}",
                     Theirs::from(name.as_str()),
-                    Theirs::from(kind),
-                    text(resource, "access")
+                    resource.kind.name(),
+                    level_name(AccessLevel::from(resource.access))
                 );
             }
-            let more = member("declared_more").as_u64().unwrap_or(0);
-            if more > 0 {
-                put!(declared, ", and {more} more");
+            if application.declared_more > 0 {
+                put!(text, ", and {} more", application.declared_more);
             }
-            say!(words, "  declares {declared}");
+            say!(words, "  declares {text}");
         }
-        _ => say!(words, "  declares no Resource"),
+        None => say!(words, "  declares no Resource"),
     }
-    let contributors: Vec<String> = member("contributors")
-        .as_array()
-        .map(|entries| entries.iter().map(entry_words).collect())
-        .unwrap_or_default();
+    let contributors: Vec<String> = application.contributors.iter().map(entry_words).collect();
     say!(words, "  Contributors: {}", contributors.join(", "));
-    let shared = member("shared_with");
-    let count = |name: &str| shared.get(name).and_then(Value::as_u64).unwrap_or(0);
-    let everyone = shared
-        .get("everyone")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let (groups, people) = (count("groups"), count("people"));
-    if everyone {
+    let shared = &application.shared_with;
+    let (groups, people) = (shared.groups, shared.people);
+    if shared.everyone {
         say!(words, "  shared with everyone");
     } else if groups == 0 && people == 0 {
         say!(words, "  shared with nobody");
@@ -657,36 +636,30 @@ fn application_block(words: &mut String, application: &Value) {
             if people == 1 { "person" } else { "people" }
         );
     }
-    let usage = member("usage");
-    let number = |name: &str| usage.get(name).and_then(Value::as_u64).unwrap_or(0);
     say!(
         words,
         "  {} requests by {} Users in the last 30 days",
-        number("requests"),
-        number("users")
+        application.usage.requests,
+        application.usage.users
     );
 }
 
 /// An entry of a list in words: a person by name and email when known,
 /// and by id; a Group as a Group; everyone.
-fn entry_words(entry: &Value) -> String {
-    if let Some(id) = entry.get("user").and_then(Value::as_str) {
-        let name = entry.get("name").and_then(Value::as_str);
-        let email = entry.get("email").and_then(Value::as_str);
+fn entry_words(entry: &EntryView<'_>) -> String {
+    let text = |text: Option<&Cow<'_, str>>| text.map(|text| Theirs::from(&**text));
+    if let Some(id) = text(entry.named.user.as_ref()) {
+        let name = text(entry.name.as_ref().and_then(Option::as_ref));
+        let email = text(entry.email.as_ref().and_then(Option::as_ref));
         return match (name, email) {
-            (Some(name), Some(email)) => format!(
-                "{} <{}> ({})",
-                Theirs::from(name),
-                Theirs::from(email),
-                Theirs::from(id)
-            ),
-            (Some(name), None) => format!("{} ({})", Theirs::from(name), Theirs::from(id)),
-            (None, Some(email)) => format!("<{}> ({})", Theirs::from(email), Theirs::from(id)),
-            (None, None) => Theirs::from(id).to_string(),
+            (Some(name), Some(email)) => format!("{name} <{email}> ({id})"),
+            (Some(name), None) => format!("{name} ({id})"),
+            (None, Some(email)) => format!("<{email}> ({id})"),
+            (None, None) => id.to_string(),
         };
     }
-    if let Some(group) = entry.get("group").and_then(Value::as_str) {
-        return format!("the Group {}", Theirs::from(group));
+    if let Some(group) = text(entry.named.group.as_ref()) {
+        return format!("the Group {group}");
     }
     "everyone".to_owned()
 }
@@ -705,24 +678,20 @@ async fn switch(args: &SwitchArgs, disable: bool) -> Result<Done, Ending> {
     )
     .await?
     .map_err(|reply| not_success(kept.at(), &reply))?;
-    let changed = answer
-        .get("changed")
-        .and_then(Value::as_bool)
-        .ok_or_else(|| unexpected(kept.at(), "its answer does not say whether it changed"))?;
-    let disabled = answer.get("disabled").cloned().unwrap_or(Value::Null);
-    let serving = answer.get("serving_version").and_then(Value::as_u64);
-    let address = text(&answer, "address");
-    let mut json = serde_json::Map::new();
-    json.insert("application".into(), json!(name));
-    json.insert(
-        "address".into(),
-        answer.get("address").cloned().unwrap_or(Value::Null),
-    );
+    let answer: SwitchedView<'static> = shaped(kept.at(), answer)?;
+    let SwitchedView {
+        application,
+        changed,
+    } = &answer;
+    let serving = application.serving_version;
+    let address = Theirs::from(&*application.address);
     let mut words = String::new();
     if disable {
-        let since = text(&disabled, "since");
-        let by = text(&disabled, "by");
-        if changed {
+        let (since, by) = match &application.disabled {
+            Some(disabled) => (Theirs::from(&*disabled.since), Theirs::from(&*disabled.by)),
+            None => (Theirs::from(""), Theirs::from("")),
+        };
+        if *changed {
             say!(
                 words,
                 "Disabled {name}: {address} answers every request that the Application is disabled, those that were in flight included, and none of its code runs."
@@ -734,7 +703,7 @@ async fn switch(args: &SwitchArgs, disable: bool) -> Result<Done, Ending> {
             );
         }
         say!(words, "vibe admin enable {name} serves it again.");
-    } else if !changed {
+    } else if !*changed {
         say!(words, "{name} was not disabled: nothing changed.");
     } else {
         match serving {
@@ -748,12 +717,16 @@ async fn switch(args: &SwitchArgs, disable: bool) -> Result<Done, Ending> {
             ),
         }
     }
-    json.insert("disabled".into(), disabled);
-    json.insert("changed".into(), json!(changed));
-    if !disable {
-        json.insert("serving_version".into(), json!(serving));
-    }
-    Ok(Done::passing(Value::Object(json), words))
+    Ok(Done::of(
+        &SwitchOutput {
+            application: name,
+            address: &application.address,
+            disabled: application.disabled.as_ref(),
+            changed: *changed,
+            serving_version: (!disable).then_some(serving),
+        },
+        words,
+    )?)
 }
 
 /// `vibe admin operation-log`: one page of `GET /v1/operation-log`.
@@ -1011,13 +984,17 @@ async fn connect_oidc(args: &ConnectOidcArgs) -> Result<Done, Ending> {
 }
 
 /// `--kind`: the two kinds of Resource.
-fn kind(text: &str) -> Result<String, Rejected> {
-    match ResourceKind::of(text) {
-        Some(_) => Ok(text.to_owned()),
-        None => Err(Rejected::Fixed(
-            "a Resource's kind is `postgres` or `storage`",
-        )),
-    }
+fn kind(text: &str) -> Result<ResourceKind, Rejected> {
+    ResourceKind::of(text).ok_or(Rejected::Fixed(
+        "a Resource's kind is `postgres` or `storage`",
+    ))
+}
+
+/// `--access`: one of the three Access levels, as written.
+fn access_level(text: &str) -> Result<AccessLevel, Rejected> {
+    crate::resources::level_of(text).ok_or(Rejected::Fixed(
+        "access is not one of structure, read and write: give one of those",
+    ))
 }
 
 /// `--directory`: an absolute path, as a storage registration needs.
@@ -1049,30 +1026,33 @@ fn password(variable: &str) -> Result<String, Ending> {
 }
 
 /// One login of a body: its role, and its password from `variable`.
-fn login_of(role: &Option<String>, variable: &str) -> Result<Option<Value>, Ending> {
+fn login_of(role: &Option<String>, variable: &str) -> Result<Option<LoginBody>, Ending> {
     match role {
         None => Ok(None),
-        Some(role) => Ok(Some(
-            json!({ "role": role, "password": password(variable)? }),
-        )),
+        // Copied: the role is written once, into one request's body.
+        Some(role) => Ok(Some(LoginBody {
+            role: role.clone(),
+            password: password(variable)?,
+        })),
     }
 }
 
-/// A signed-in request with a JSON body; its answer must be `200` or `201`.
-async fn send_signed_in(
+/// A signed-in request with a JSON body; its answer must be `200` or `201`,
+/// and is read as `T`.
+async fn send_signed_in<T: for<'de> Deserialize<'de>>(
     kept: &Kept,
     method: Method,
     path: &str,
-    body: Value,
-) -> Result<Value, Ending> {
-    let bytes = Bytes::from(serde_json::to_vec(&body).map_err(|_| {
+    body: &impl Serialize,
+) -> Result<T, Ending> {
+    let bytes = Bytes::from(serde_json::to_vec(body).map_err(|_| {
         Ending::new(
             Exit::Failed,
             "unexpected-answer",
             "the request could not be written: run the command again".to_owned(),
         )
     })?);
-    call(
+    let answer = call(
         kept,
         method,
         path,
@@ -1080,7 +1060,8 @@ async fn send_signed_in(
         &[StatusCode::OK, StatusCode::CREATED],
     )
     .await?
-    .map_err(|reply| reply_ending(kept, &reply))
+    .map_err(|reply| reply_ending(kept, &reply))?;
+    shaped(kept.at(), answer)
 }
 
 /// A refusal of the installation: `login-failed` in words, one line for
@@ -1121,35 +1102,26 @@ fn reply_ending(kept: &Kept, reply: &client::Reply) -> Ending {
     )
 }
 
-/// A member of a body, set without indexing.
-fn set(body: &mut Value, name: &str, value: Value) {
-    if let Some(object) = body.as_object_mut() {
-        object.insert(name.to_owned(), value);
-    }
-}
-
 /// `vibe admin resources [<name>]`.
 async fn resources(args: &ResourcesArgs) -> Result<Done, Ending> {
     let kept = signed_in()?;
-    let page = match &args.name {
-        Some(name) => get_signed_in(&kept, &format!("/v1/admin/resources/{name}")).await?,
+    let mut words = String::new();
+    match &args.name {
+        Some(name) => {
+            let page = get_signed_in(&kept, &format!("/v1/admin/resources/{name}")).await?;
+            let view: AdminResourceView = shaped(kept.at(), page)?;
+            resource_block(&mut words, &view);
+            Ok(Done::of(&view, words)?)
+        }
         None => {
             let asked = [
                 ("limit", args.limit.map(|n| n.to_string())),
                 ("after", args.after.clone()),
             ];
-            get_signed_in(&kept, &format!("/v1/admin/resources{}", query_of(&asked))).await?
-        }
-    };
-    let mut words = String::new();
-    match &args.name {
-        Some(_) => resource_block(&mut words, &page),
-        None => {
-            let listed = page
-                .get("resources")
-                .and_then(Value::as_array)
-                .ok_or_else(|| unexpected(kept.at(), "its answer has no list of Resources"))?;
-            if listed.is_empty() {
+            let page =
+                get_signed_in(&kept, &format!("/v1/admin/resources{}", query_of(&asked))).await?;
+            let page: AdminResourcesView = shaped(kept.at(), page)?;
+            if page.resources.is_empty() {
                 match &args.after {
                     Some(after) => say!(words, "No Resource comes after {after}."),
                     None => say!(
@@ -1158,59 +1130,62 @@ async fn resources(args: &ResourcesArgs) -> Result<Done, Ending> {
                     ),
                 }
             }
-            for resource in listed {
+            for resource in &page.resources {
                 resource_block(&mut words, resource);
                 words.push('\n');
             }
-            if let Some(next) = page.get("next").and_then(Value::as_str) {
+            if let Some(next) = &page.next {
                 say!(
                     words,
                     "More Resources follow: vibe admin resources --after {}",
                     shell_word(next)
                 );
             }
+            Ok(Done::of(&page, words)?)
         }
     }
-    Ok(Done::passing(page, words))
 }
 
 /// One Resource in words: its face, its logins, whether it is served, its
 /// place and its Grants. Nothing of a login's value.
-fn resource_block(words: &mut String, resource: &Value) {
-    let name = text(resource, "name");
-    let kind = text(resource, "kind");
-    say!(words, "{name} ({kind})");
-    let description = text(resource, "description");
-    if !description.to_string().is_empty() {
-        say!(words, "  {description}");
+fn resource_block(words: &mut String, resource: &AdminResourceView) {
+    say!(
+        words,
+        "{} ({})",
+        Theirs::from(resource.name.as_str()),
+        resource.kind.name()
+    );
+    if !resource.description.is_empty() {
+        say!(words, "  {}", Theirs::from(resource.description.as_str()));
     }
-    say!(words, "  Owner: {}", text(resource, "owner"));
-    say!(words, "  For access, ask: {}", text(resource, "contact"));
-    if let Some(logins) = resource.get("logins").and_then(Value::as_object) {
+    say!(words, "  Owner: {}", Theirs::from(resource.owner.as_str()));
+    say!(
+        words,
+        "  For access, ask: {}",
+        Theirs::from(resource.contact.as_str())
+    );
+    if let Some(logins) = &resource.logins {
         let mut held: Vec<&str> = Vec::new();
-        for (member, shown) in [
-            ("read", "read"),
-            ("write", "write"),
-            ("structure", "structure"),
+        for (has, shown) in [
+            (logins.read, "read"),
+            (logins.write, "write"),
+            (logins.structure, "structure"),
         ] {
-            if logins.get(member).and_then(Value::as_bool) == Some(true) {
+            if has {
                 held.push(shown);
             }
         }
         say!(words, "  logins: {}", held.join(", "));
     }
-    if let Some(directory) = resource
-        .get("location")
-        .and_then(|location| location.get("directory"))
-        .and_then(Value::as_str)
-    {
-        say!(words, "  location: {}", Theirs::from(directory));
+    if let Some(location) = &resource.location {
+        say!(
+            words,
+            "  location: {}",
+            Theirs::from(location.directory.as_str())
+        );
     }
-    if resource.get("usable").and_then(Value::as_bool) == Some(false) {
-        let problem = resource
-            .get("problem")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown");
+    if !resource.usable {
+        let problem = resource.problem.as_deref().unwrap_or("unknown");
         say!(words, "  not usable: {problem}");
         let remedy = match problem {
             "no-secret-key" => {
@@ -1223,48 +1198,38 @@ fn resource_block(words: &mut String, resource: &Value) {
         };
         say!(words, "  what to do: {remedy}");
     }
-    let (grants, more) = grants_listed(resource);
-    if grants.is_empty() {
+    if resource.grants.is_empty() {
         say!(words, "  no Group holds a Grant");
     } else {
-        for grant in grants {
+        for grant in &resource.grants {
             say!(
                 words,
                 "  {}  {}",
-                text(grant, "group"),
-                text(grant, "access")
+                Theirs::from(grant.group.as_str()),
+                grant.access.word()
             );
         }
-        if more > 0 {
-            say!(words, "  and {more} more");
+        if resource.grants_more > 0 {
+            say!(words, "  and {} more", resource.grants_more);
         }
     }
 }
 
-/// The `grants` an answer lists, and the `grants_more` it did not list.
-fn grants_listed(answer: &Value) -> (&[Value], u64) {
-    let listed = answer
-        .get("grants")
-        .and_then(Value::as_array)
-        .map_or(&[][..], Vec::as_slice);
-    let more = answer
-        .get("grants_more")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    (listed, more)
-}
-
 /// `vibe admin resource register`.
 async fn register(args: &RegisterArgs) -> Result<Done, Ending> {
-    let mut body = json!({
-        "name": args.name,
-        "kind": args.kind,
-        "description": args.description,
-        "owner": args.owner,
-        "contact": args.contact,
-    });
-    match args.kind.as_str() {
-        "postgres" => {
+    let kind = args.kind;
+    // Copied: each text is written once, into one request's body.
+    let mut body = RegisterBody {
+        name: args.name.clone(),
+        kind,
+        description: args.description.clone(),
+        owner: args.owner.clone(),
+        contact: args.contact.clone(),
+        connection: None,
+        location: None,
+    };
+    match kind {
+        ResourceKind::Postgres => {
             let usage = |what: &str| {
                 Ending::new(
                     Exit::Usage,
@@ -1285,21 +1250,19 @@ async fn register(args: &RegisterArgs) -> Result<Done, Ending> {
                     "a database Resource registers with --host, --port, --database and --read-role, not --directory: leave it out".to_owned(),
                 ));
             }
-            let mut connection = json!({
-                "host": host,
-                "port": port,
-                "database": database,
-                "read": { "role": read, "password": password(READ_PASSWORD)? },
+            body.connection = Some(ConnectionBody {
+                host,
+                port,
+                database,
+                read: LoginBody {
+                    role: read,
+                    password: password(READ_PASSWORD)?,
+                },
+                write: login_of(&args.write_role, WRITE_PASSWORD)?,
+                structure: login_of(&args.structure_role, STRUCTURE_PASSWORD)?,
             });
-            if let Some(write) = login_of(&args.write_role, WRITE_PASSWORD)? {
-                set(&mut connection, "write", write);
-            }
-            if let Some(structure) = login_of(&args.structure_role, STRUCTURE_PASSWORD)? {
-                set(&mut connection, "structure", structure);
-            }
-            set(&mut body, "connection", connection);
         }
-        _ => {
+        ResourceKind::Storage => {
             let forbidden = [
                 ("--host", args.host.is_some()),
                 ("--port", args.port.is_some()),
@@ -1325,107 +1288,85 @@ async fn register(args: &RegisterArgs) -> Result<Done, Ending> {
                         .to_owned(),
                 )
             })?;
-            set(
-                &mut body,
-                "location",
-                json!({ "backend": "directory", "directory": directory }),
-            );
+            body.location = Some(LocationBody {
+                backend: Backend::Directory,
+                directory,
+            });
         }
     }
     let kept = signed_in()?;
-    let answer = send_signed_in(&kept, Method::POST, "/v1/resources", body).await?;
+    let answer: RegisteredView<'static> =
+        send_signed_in(&kept, Method::POST, "/v1/resources", &body).await?;
+    let name = Theirs::from(&*answer.resource.name);
     let mut words = String::new();
+    say!(words, "Registered {name}. Every login connected.");
+    say_warnings(&mut words, &answer.warnings);
     say!(
         words,
-        "Registered {}. Every login connected.",
-        text(&answer, "name")
+        "No Group has access until a Platform administrator gives a Grant: vibe admin grant {name} --group <group> --access <level>."
     );
-    say_warnings(&mut words, &answer);
-    say!(
-        words,
-        "No Group has access until a Platform administrator gives a Grant: vibe admin grant {} --group <group> --access <level>.",
-        text(&answer, "name")
-    );
-    Ok(Done::passing(answer, words))
+    Ok(Done::of(&answer, words)?)
 }
 
 /// The warnings of a registration or a replacement, one line each.
-fn say_warnings(words: &mut String, answer: &Value) {
-    let warnings = answer
-        .get("warnings")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    for warning in &warnings {
-        let login = text(warning, "login");
-        let reason = warning
-            .get("reason")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
+fn say_warnings(words: &mut String, warnings: &[Warning]) {
+    for warning in warnings {
+        let login = warning.login.word();
         let evidence = warning
-            .get("evidence")
-            .and_then(Value::as_array)
-            .map(|kinds| {
-                kinds
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            })
-            .unwrap_or_default();
-        let said = match reason {
-            "read-login-can-write" => format!(
-                "the {login} login can write ({}): query still runs in a read-only transaction, and a login that cannot write is what the platform asks for",
-                Theirs::from(evidence.as_str())
+            .evidence
+            .iter()
+            .flatten()
+            .map(|kind| kind.word())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let said = match warning.reason {
+            WarningReason::ReadLoginCanWrite => format!(
+                "the {login} login can write ({evidence}): query still runs in a read-only transaction, and a login that cannot write is what the platform asks for"
             ),
-            "login-sees-no-table" => format!(
+            WarningReason::LoginSeesNoTable => format!(
                 "the {login} login holds a privilege on no table: nothing is listed in a pull"
             ),
-            "structure-login-can-read" => format!(
-                "the {login} login can read rows ({}): it is there so that pulls never use a login that can read rows",
-                Theirs::from(evidence.as_str())
+            WarningReason::StructureLoginCanRead => format!(
+                "the {login} login can read rows ({evidence}): it is there so that pulls never use a login that can read rows"
             ),
-            "probe-incomplete" => format!(
+            WarningReason::ProbeIncomplete => format!(
                 "the probe of the {login} login did not finish: the login connected, and its warning is not known until the next change of the logins"
             ),
-            _ => format!("the {login} login gave a warning"),
         };
-        let message = warning
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        say!(words, "warning: {said}. {}", Theirs::from(message));
+        say!(
+            words,
+            "warning: {said}. {}",
+            Theirs::from(&*warning.message)
+        );
     }
 }
 
 /// `vibe admin resource logins`.
 async fn logins(args: &LoginsArgs) -> Result<Done, Ending> {
-    let mut body = serde_json::Map::new();
-    if let Some(host) = &args.host {
-        body.insert("host".into(), json!(host));
-    }
-    if let Some(port) = args.port {
-        body.insert("port".into(), json!(port));
-    }
-    if let Some(database) = &args.database {
-        body.insert("database".into(), json!(database));
-    }
-    if let Some(read) = login_of(&args.read_role, READ_PASSWORD)? {
-        body.insert("read".into(), read);
-    }
-    if let Some(write) = login_of(&args.write_role, WRITE_PASSWORD)? {
-        body.insert("write".into(), write);
-    }
-    if args.no_write {
-        body.insert("write".into(), Value::Null);
-    }
-    if let Some(structure) = login_of(&args.structure_role, STRUCTURE_PASSWORD)? {
-        body.insert("structure".into(), structure);
-    }
-    if args.no_structure {
-        body.insert("structure".into(), Value::Null);
-    }
-    if body.is_empty() {
+    let body = LoginsBody {
+        host: args.host.clone(),
+        port: args.port,
+        database: args.database.clone(),
+        read: login_of(&args.read_role, READ_PASSWORD)?,
+        // `--no-write` drops the login: written null.
+        write: if args.no_write {
+            Some(None)
+        } else {
+            login_of(&args.write_role, WRITE_PASSWORD)?.map(Some)
+        },
+        structure: if args.no_structure {
+            Some(None)
+        } else {
+            login_of(&args.structure_role, STRUCTURE_PASSWORD)?.map(Some)
+        },
+    };
+    if body.host.is_none()
+        && body.port.is_none()
+        && body.database.is_none()
+        && body.read.is_none()
+        && body.write.is_none()
+        && body.structure.is_none()
+    {
         return Err(Ending::new(
             Exit::Usage,
             "usage",
@@ -1434,44 +1375,38 @@ async fn logins(args: &LoginsArgs) -> Result<Done, Ending> {
     }
     let kept = signed_in()?;
     let path = format!("/v1/admin/resources/{}", args.name);
-    let before = get_signed_in(&kept, &path).await.ok();
-    let was_not_served = before
-        .as_ref()
-        .and_then(|view| view.get("usable"))
-        .and_then(Value::as_bool)
-        != Some(true);
-    let answer = send_signed_in(
+    let before = get_signed_in(&kept, &path)
+        .await
+        .ok()
+        .and_then(|page| AdminResourceView::deserialize(page).ok());
+    let was_not_served = before.map(|view| view.usable) != Some(true);
+    let answer: AdminChangedView = send_signed_in(
         &kept,
         Method::PUT,
         &format!("/v1/resources/{}/connection", args.name),
-        Value::Object(body),
+        &body,
     )
     .await?;
     let mut words = String::new();
-    say_warnings(&mut words, &answer);
+    say_warnings(&mut words, &answer.warnings);
     say!(
         words,
         "The new logins hold from the next operation on, in every Application; no Application is deployed again."
     );
-    if was_not_served && answer.get("usable").and_then(Value::as_bool) == Some(true) {
+    if was_not_served && answer.resource.usable {
         say!(words, "The Resource is served now.");
     }
-    Ok(Done::passing(answer, words))
+    Ok(Done::of(&answer, words)?)
 }
 
 /// `vibe admin resource edit`.
 async fn edit(args: &EditArgs) -> Result<Done, Ending> {
-    let mut body = serde_json::Map::new();
-    for (name, value) in [
-        ("description", &args.description),
-        ("owner", &args.owner),
-        ("contact", &args.contact),
-    ] {
-        if let Some(value) = value {
-            body.insert(name.into(), json!(value));
-        }
-    }
-    if body.is_empty() {
+    let body = PatchBody {
+        description: args.description.clone(),
+        owner: args.owner.clone(),
+        contact: args.contact.clone(),
+    };
+    if body.description.is_none() && body.owner.is_none() && body.contact.is_none() {
         return Err(Ending::new(
             Exit::Usage,
             "usage",
@@ -1479,11 +1414,11 @@ async fn edit(args: &EditArgs) -> Result<Done, Ending> {
         ));
     }
     let kept = signed_in()?;
-    let answer = send_signed_in(
+    let answer: AdminResourceView = send_signed_in(
         &kept,
         Method::PATCH,
         &format!("/v1/resources/{}", args.name),
-        Value::Object(body),
+        &body,
     )
     .await?;
     let mut changed: Vec<&str> = Vec::new();
@@ -1500,45 +1435,40 @@ async fn edit(args: &EditArgs) -> Result<Done, Ending> {
     say!(
         words,
         "{}: {} changed.",
-        text(&answer, "name"),
+        Theirs::from(answer.name.as_str()),
         changed.join(", ")
     );
-    Ok(Done::passing(answer, words))
+    Ok(Done::of(&answer, words)?)
 }
 
 /// `vibe admin resource location`.
 async fn location(args: &LocationArgs) -> Result<Done, Ending> {
     let kept = signed_in()?;
-    let answer = send_signed_in(
+    let answer: LocationChangedView<'static> = send_signed_in(
         &kept,
         Method::PUT,
         &format!("/v1/resources/{}/location", args.name),
-        json!({ "backend": "directory", "directory": args.directory }),
+        &LocationBody {
+            backend: Backend::Directory,
+            directory: args.directory.clone(),
+        },
     )
     .await?;
-    let directory = answer
-        .get("location")
-        .and_then(|location| location.get("directory"))
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    let changed = answer.get("changed").and_then(Value::as_bool) == Some(true);
+    let directory = Theirs::from(answer.location.directory.as_str());
+    let resource = Theirs::from(&*answer.resource);
     let mut words = String::new();
-    if changed {
+    if answer.changed {
         say!(
             words,
-            "{}: its location is now {}; its files were not moved, and the old directory's files stay where they are.",
-            text(&answer, "resource"),
-            Theirs::from(directory)
+            "{resource}: its location is now {directory}; its files were not moved, and the old directory's files stay where they are."
         );
     } else {
         say!(
             words,
-            "{}: it is already on {}; nothing was changed, and its files stay where they are.",
-            text(&answer, "resource"),
-            Theirs::from(directory)
+            "{resource}: it is already on {directory}; nothing was changed, and its files stay where they are."
         );
     }
-    Ok(Done::passing(answer, words))
+    Ok(Done::of(&answer, words)?)
 }
 
 /// `vibe admin resource remove`.
@@ -1552,45 +1482,40 @@ async fn remove(args: &RemoveArgs) -> Result<Done, Ending> {
         ));
     }
     let kept = signed_in()?;
-    let answer = send_signed_in(
+    // The request has no body: it is sent as JSON `null`, as it was.
+    let answer: RemoveView<'static> = send_signed_in(
         &kept,
         Method::DELETE,
         &format!("/v1/resources/{}", args.name),
-        Value::Null,
+        &(),
     )
     .await?;
-    let name = text(&answer, "name");
-    let grants = answer
-        .get("grants_removed")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+    let name = Theirs::from(&*answer.name);
+    let grants = answer.grants_removed;
     let mut words = String::new();
     say!(
         words,
         "{name} removed; {grants} {} went with it.",
         if grants == 1 { "Grant" } else { "Grants" }
     );
-    if let Some(declared) = answer.get("declared_by").and_then(Value::as_array) {
-        for entry in declared {
-            say!(
-                words,
-                "  {} (Version {}, declared at {}) is stopped: operations on {name} are refused, and nothing is deployed again.",
-                text(entry, "application"),
-                entry.get("version").and_then(Value::as_u64).unwrap_or(0),
-                text(entry, "access")
-            );
-        }
-    }
-    if let Some(more) = answer.get("declared_by_more").and_then(Value::as_u64)
-        && more > 0
-    {
+    for entry in &answer.declared_by {
         say!(
             words,
-            "  and {more} more Applications declare it and are stopped."
+            "  {} (Version {}, declared at {}) is stopped: operations on {name} are refused, and nothing is deployed again.",
+            Theirs::from(entry.application.as_str()),
+            entry.version,
+            entry.access.word()
         );
     }
-    if answer.get("kind").and_then(Value::as_str) == Some("storage") {
-        match answer.get("directory_cleaned").and_then(Value::as_bool) {
+    if answer.declared_by_more > 0 {
+        say!(
+            words,
+            "  and {} more Applications declare it and are stopped.",
+            answer.declared_by_more
+        );
+    }
+    if answer.kind == ResourceKind::Storage {
+        match answer.directory_cleaned {
             Some(true) => say!(
                 words,
                 "  Its files were not touched; the directory's `.vibe-resource` and an empty `.vibe-staging/` were removed."
@@ -1602,36 +1527,31 @@ async fn remove(args: &RemoveArgs) -> Result<Done, Ending> {
             None => {}
         }
     }
-    Ok(Done::passing(answer, words))
+    Ok(Done::of(&answer, words)?)
 }
 
 /// `vibe admin grant <resource> --group <group> --access <level>`.
 async fn grant(args: &GrantArgs) -> Result<Done, Ending> {
-    if crate::resources::level_of(&args.access).is_none() {
-        return Err(Ending::new(
-            Exit::Usage,
-            "usage",
-            "access is not one of structure, read and write: give one of those".to_owned(),
-        ));
-    }
     let kept = signed_in()?;
-    let answer = send_signed_in(
+    let answer: GrantSet<'static> = send_signed_in(
         &kept,
         Method::POST,
         &format!("/v1/resources/{}/grants", args.resource),
-        json!({ "group": args.group, "access": args.access }),
+        &GrantBody {
+            group: &args.group,
+            access: Access::from(args.access),
+        },
     )
     .await?;
-    let resource = text(&answer, "resource");
-    let group = text(&answer, "group");
-    let access = text(&answer, "access");
-    let was = answer.get("was").and_then(Value::as_str);
-    let changed = answer.get("changed").and_then(Value::as_bool) == Some(true);
+    let resource = Theirs::from(&*answer.resource);
+    let group = Theirs::from(&*answer.group);
+    let access = answer.access.word();
     let mut words = String::new();
-    match (changed, was) {
+    match (answer.changed, answer.was) {
         (true, Some(was)) => say!(
             words,
-            "The Group {group} held {was} on {resource} and holds {access} from now on, in every Application."
+            "The Group {group} held {} on {resource} and holds {access} from now on, in every Application.",
+            was.word()
         ),
         (true, None) => say!(
             words,
@@ -1642,13 +1562,13 @@ async fn grant(args: &GrantArgs) -> Result<Done, Ending> {
             "The Group {group} already held {access} on {resource}: nothing changed."
         ),
     }
-    Ok(Done::passing(answer, words))
+    Ok(Done::of(&answer, words)?)
 }
 
 /// `vibe admin revoke <resource> --group <group>`.
 async fn revoke(args: &RevokeArgs) -> Result<Done, Ending> {
     let kept = signed_in()?;
-    let answer = send_signed_in(
+    let answer: GrantRevoked<'static> = send_signed_in(
         &kept,
         Method::DELETE,
         &format!(
@@ -1656,33 +1576,35 @@ async fn revoke(args: &RevokeArgs) -> Result<Done, Ending> {
             args.resource,
             crate::percent::encode_segment(&args.group)
         ),
-        Value::Null,
+        &(),
     )
     .await?;
-    let resource = text(&answer, "resource");
-    let group = text(&answer, "group");
-    let changed = answer.get("changed").and_then(Value::as_bool) == Some(true);
+    let resource = Theirs::from(&*answer.resource);
+    let group = Theirs::from(&*answer.group);
     let mut words = String::new();
-    if changed {
-        let was = text(&answer, "was");
-        say!(
+    match (answer.changed, answer.was) {
+        (true, was) => say!(
             words,
-            "The Group {group} no longer holds a Grant on {resource}: it held {was}. This holds from now on in every Application; vibe admin grant gives it again."
-        );
-    } else {
-        say!(
+            "The Group {group} no longer holds a Grant on {resource}: it held {}. This holds from now on in every Application; vibe admin grant gives it again.",
+            was.map_or("", Access::word)
+        ),
+        (false, _) => say!(
             words,
             "The Group {group} held none on {resource}: nothing changed."
-        );
+        ),
     }
-    Ok(Done::passing(answer, words))
+    Ok(Done::of(&answer, words)?)
 }
 
 /// A Grant in words: who set it and when, or `not recorded` for one from
 /// before stage three.
-fn grant_line(words: &mut String, group: &Theirs, access: &Theirs, grant: &Value) {
-    let by = grant.get("granted_by").and_then(Value::as_str);
-    let at = grant.get("granted_at").and_then(Value::as_str);
+fn grant_line(
+    words: &mut String,
+    group: &Theirs,
+    access: &str,
+    by: Option<&str>,
+    at: Option<&str>,
+) {
     match (by, at) {
         (Some(by), Some(at)) => say!(
             words,
@@ -1710,29 +1632,30 @@ async fn grants(args: &GrantsArgs) -> Result<Done, Ending> {
     let asked = asked?;
     let kept = signed_in()?;
     let mut words = String::new();
-    let answer = match asked {
+    match asked {
         Either::Resource(resource) => {
             let answer = get_signed_in(&kept, &format!("/v1/resources/{resource}/grants")).await?;
-            let (listed, more) = grants_listed(&answer);
-            if listed.is_empty() {
+            let answer: GrantsView<'static> = shaped(kept.at(), answer)?;
+            if answer.grants.is_empty() {
                 say!(
                     words,
                     "No Group holds a Grant on {resource}: a Platform administrator gives one with vibe admin grant {resource} --group <group> --access <level>."
                 );
             } else {
-                for grant in listed {
+                for grant in &answer.grants {
                     grant_line(
                         &mut words,
-                        &text(grant, "group"),
-                        &text(grant, "access"),
-                        grant,
+                        &Theirs::from(&*grant.group),
+                        grant.access.word(),
+                        grant.granted_by.as_deref(),
+                        grant.granted_at.as_deref(),
                     );
                 }
-                if more > 0 {
-                    say!(words, "  and {more} more");
+                if answer.grants_more > 0 {
+                    say!(words, "  and {} more", answer.grants_more);
                 }
             }
-            answer
+            Ok(Done::of(&answer, words)?)
         }
         Either::Group(group) => {
             let answer = get_signed_in(
@@ -1743,8 +1666,8 @@ async fn grants(args: &GrantsArgs) -> Result<Done, Ending> {
                 ),
             )
             .await?;
-            let (listed, _) = grants_listed(&answer);
-            if listed.is_empty() {
+            let answer: GroupGrantsView<'static> = shaped(kept.at(), answer)?;
+            if answer.grants.is_empty() {
                 say!(
                     words,
                     "The Group {} holds none: a Platform administrator gives one with vibe admin grant <resource> --group {} --access <level>.",
@@ -1752,25 +1675,27 @@ async fn grants(args: &GrantsArgs) -> Result<Done, Ending> {
                     Theirs::from(group)
                 );
             } else {
-                for grant in listed {
+                for grant in &answer.grants {
                     // The Resource and its kind stand where the Group does:
                     // their escapes are already words, which a second pass
                     // leaves as they are.
-                    let resource = text(grant, "resource");
-                    let kind = text(grant, "kind");
-                    let what = format!("{resource} ({kind})");
+                    let what = format!(
+                        "{} ({})",
+                        Theirs::from(grant.resource.as_str()),
+                        grant.kind.name()
+                    );
                     grant_line(
                         &mut words,
                         &Theirs::from(what.as_str()),
-                        &text(grant, "access"),
-                        grant,
+                        grant.access.word(),
+                        grant.granted_by.as_deref(),
+                        grant.granted_at.as_deref(),
                     );
                 }
             }
-            answer
+            Ok(Done::of(&answer, words)?)
         }
-    };
-    Ok(Done::passing(answer, words))
+    }
 }
 
 /// Which of `grants`' two lists was asked for.
@@ -1990,6 +1915,305 @@ mod tests {
                     "unexpected-answer"
                 );
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod application_view_tests {
+    use std::net::SocketAddr;
+
+    use serde_json::json;
+
+    use super::super::client::{Installation, Route};
+    use super::{application_block, shaped};
+    use crate::api::wire::{AdminApplicationsView, ApplicationView, SwitchedView};
+
+    fn at() -> Installation<'static> {
+        Installation {
+            domain: "example.test",
+            route: Route::Plain(SocketAddr::from(([127, 0, 0, 1], 1))),
+        }
+    }
+
+    fn page() -> serde_json::Value {
+        json!({"applications": [{"name": "shop", "description": null,
+            "address": "shop.example.test", "created_by": "u0", "created_at": "t",
+            "serving_version": 3, "latest_version": 3,
+            "declared_access": {"resources": {
+                "files": {"kind": "storage", "access": "write"},
+                "orders": {"access": "read"}}},
+            "declared_more": 2,
+            "contributors": [{"user": "u1", "name": "Ada", "email": null,
+                "added_by": "u0", "added_at": "t"}, {"group": "devs",
+                "added_by": "u0", "added_at": "t"}],
+            "shared_with": {"everyone": false, "groups": 1, "people": 2},
+            "disabled": {"since": "t0", "by": "admin"},
+            "usage": {"days": 30, "from": "t1", "requests": 5, "users": 2}}],
+            "next": "shop"})
+    }
+
+    /// An Application of the list is told in the words it had: a kind
+    /// stored before Storage existed is a database's.
+    #[test]
+    fn an_application_of_the_list_is_told_in_its_words() {
+        let page: AdminApplicationsView<'static> =
+            shaped(at(), page()).unwrap_or_else(|_| unreachable!());
+        let mut words = String::new();
+        let [application] = page.applications.as_slice() else {
+            unreachable!()
+        };
+        application_block(&mut words, application);
+        assert_eq!(
+            words,
+            "shop  shop.example.test\n  disabled since t0 by admin\n  serving Version 3\n  declares files (storage) write, orders (postgres) read, and 2 more\n  Contributors: Ada (u1), the Group devs\n  shared with 1 Group and 2 people\n  5 requests by 2 Users in the last 30 days\n"
+        );
+        assert_eq!(page.next.as_deref(), Some("shop"));
+    }
+
+    /// An answer without its list, or with a member of the wrong type, is
+    /// an unexpected one, as before; so is a switch that does not say
+    /// whether it changed.
+    #[test]
+    fn answers_of_another_shape_are_unexpected() {
+        for wire in [
+            json!({}),
+            json!({"applications": 3}),
+            json!([]),
+            json!(null),
+        ] {
+            let ending = shaped::<AdminApplicationsView<'static>>(at(), wire)
+                .err()
+                .unwrap_or_else(|| unreachable!());
+            assert_eq!(
+                (ending.reason.as_str(), ending.code),
+                ("unexpected-answer", 1)
+            );
+        }
+        let ending = shaped::<SwitchedView<'static>>(at(), json!({"changed": true}))
+            .err()
+            .unwrap_or_else(|| unreachable!());
+        assert_eq!(ending.reason, "unexpected-answer");
+    }
+
+    /// A disable and an enable, as the API's own type writes them (the
+    /// Application disabled and serving none, and serving again), are read
+    /// back as they were written.
+    #[test]
+    fn a_switched_application_is_read_as_written() {
+        for (serving, disabled, changed) in [
+            (None, true, true),
+            (Some(2), false, true),
+            (None, false, false),
+        ] {
+            let written = SwitchedView {
+                application: ApplicationView::sample(serving, disabled),
+                changed,
+            };
+            let wire = serde_json::to_value(&written).unwrap_or_default();
+            let read: SwitchedView<'static> = shaped(at(), wire).unwrap_or_else(|_| unreachable!());
+            assert_eq!(read, written);
+        }
+    }
+}
+
+#[cfg(test)]
+mod resource_view_tests {
+    use std::net::SocketAddr;
+
+    use serde_json::json;
+
+    use super::super::client::{Installation, Route};
+    use super::{resource_block, say_warnings, shaped};
+    use crate::api::wire::{
+        AdminChangedView, AdminResourceView, AdminResourcesView, GrantRevoked, GrantSet,
+        GrantsView, GroupGrantsView, LocationChangedView, RegisteredView, RemoveView,
+    };
+    use crate::resources::{Evidence, Warning, WarningReason, Which};
+
+    fn at() -> Installation<'static> {
+        Installation {
+            domain: "example.test",
+            route: Route::Plain(SocketAddr::from(([127, 0, 0, 1], 1))),
+        }
+    }
+
+    fn resource() -> serde_json::Value {
+        json!({"name": "orders", "kind": "postgres", "description": "the orders",
+            "owner": "ops", "contact": "ops@example.test", "created_by": "u0",
+            "created_at": "t", "usable": false, "problem": "no-secret-key",
+            "logins": {"read": true, "write": false, "structure": true},
+            "location": null,
+            "grants": [{"group": "devs", "access": "write", "granted_by": "u0",
+                "granted_at": "t"}], "grants_more": 2})
+    }
+
+    /// Every answer the tool reads here is the API's type: an answer that
+    /// is not that shape is an unexpected one (exit code 1), as before.
+    fn unexpected<T: for<'de> serde::Deserialize<'de>>(wire: serde_json::Value) {
+        let ending = shaped::<T>(at(), wire)
+            .err()
+            .unwrap_or_else(|| unreachable!());
+        assert_eq!(
+            (ending.reason.as_str(), ending.code),
+            ("unexpected-answer", 1)
+        );
+    }
+
+    #[test]
+    fn a_resource_is_told_in_the_words_it_had() {
+        let view: AdminResourceView = shaped(at(), resource()).unwrap_or_else(|_| unreachable!());
+        let mut words = String::new();
+        resource_block(&mut words, &view);
+        assert_eq!(
+            words,
+            "orders (postgres)\n  the orders\n  Owner: ops\n  For access, ask: ops@example.test\n  logins: read, structure\n  not usable: no-secret-key\n  what to do: start the program with VIBE_SECRET_KEY, then it is served\n  devs  write\n  and 2 more\n"
+        );
+    }
+
+    #[test]
+    fn the_resource_answers_are_read_as_the_apis_types() {
+        let page: AdminResourcesView =
+            shaped(at(), json!({"resources": [resource()], "next": "x"}))
+                .unwrap_or_else(|_| unreachable!());
+        assert_eq!((page.resources.len(), page.next.as_deref()), (1, Some("x")));
+        let mut changed = resource();
+        changed["warnings"] = json!([]);
+        let changed: AdminChangedView = shaped(at(), changed).unwrap_or_else(|_| unreachable!());
+        assert!(changed.warnings.is_empty());
+        let mut registered = resource();
+        registered["warnings"] = json!([{"reason": "probe-incomplete", "login": "read",
+            "message": "m"}]);
+        let registered: RegisteredView<'static> =
+            shaped(at(), registered).unwrap_or_else(|_| unreachable!());
+        assert_eq!(registered.warnings.len(), 1);
+        let grants: GrantsView<'static> = shaped(
+            at(),
+            json!({"grants": [{"group": "devs", "access": "read", "granted_by": null,
+                "granted_at": null}], "grants_more": 0}),
+        )
+        .unwrap_or_else(|_| unreachable!());
+        assert_eq!(grants.grants.len(), 1);
+        let by_group: GroupGrantsView<'static> = shaped(
+            at(),
+            json!({"group": "devs", "grants": [{"resource": "orders", "kind": "postgres",
+                "access": "read", "granted_by": null, "granted_at": null}]}),
+        )
+        .unwrap_or_else(|_| unreachable!());
+        assert_eq!(by_group.grants.len(), 1);
+        let set: GrantSet<'static> = shaped(
+            at(),
+            json!({"resource": "orders", "group": "devs", "access": "read",
+                "changed": true, "was": null}),
+        )
+        .unwrap_or_else(|_| unreachable!());
+        assert!(set.changed);
+        let revoked: GrantRevoked<'static> = shaped(
+            at(),
+            json!({"resource": "orders", "group": "devs", "changed": false, "was": null}),
+        )
+        .unwrap_or_else(|_| unreachable!());
+        assert!(!revoked.changed);
+        let removed: RemoveView<'static> = shaped(
+            at(),
+            json!({"name": "orders", "kind": "postgres", "grants_removed": 0,
+                "declared_by": [], "declared_by_more": 0, "directory_cleaned": null}),
+        )
+        .unwrap_or_else(|_| unreachable!());
+        assert_eq!(removed.directory_cleaned, None);
+        let moved: LocationChangedView<'static> = shaped(
+            at(),
+            json!({"resource": "files", "location": {"backend": "directory",
+                "directory": "/srv"}, "changed": true, "files_moved": false, "message": "m"}),
+        )
+        .unwrap_or_else(|_| unreachable!());
+        assert!(moved.changed);
+    }
+
+    #[test]
+    fn answers_of_another_shape_are_unexpected() {
+        for wire in [json!({}), json!([]), json!(null), json!({"resources": 3})] {
+            unexpected::<AdminResourcesView>(wire.clone());
+            unexpected::<AdminResourceView>(wire.clone());
+            unexpected::<GrantsView<'static>>(wire.clone());
+            unexpected::<GroupGrantsView<'static>>(wire.clone());
+            unexpected::<RegisteredView<'static>>(wire.clone());
+            unexpected::<AdminChangedView>(wire.clone());
+            unexpected::<RemoveView<'static>>(wire.clone());
+            unexpected::<GrantSet<'static>>(wire.clone());
+            unexpected::<GrantRevoked<'static>>(wire.clone());
+            unexpected::<LocationChangedView<'static>>(wire);
+        }
+        // A word of a closed set the API does not write is not read.
+        let mut odd = resource();
+        odd["kind"] = json!("redis");
+        unexpected::<AdminResourceView>(odd);
+    }
+
+    #[test]
+    fn every_warning_is_said_with_its_login_and_the_installations_message() {
+        let mut words = String::new();
+        let warnings: Vec<Warning> = [
+            WarningReason::ReadLoginCanWrite,
+            WarningReason::LoginSeesNoTable,
+            WarningReason::StructureLoginCanRead,
+            WarningReason::ProbeIncomplete,
+        ]
+        .into_iter()
+        .map(|reason| Warning {
+            reason,
+            login: Which::Write,
+            evidence: Some(vec![Evidence::Table, Evidence::Schema]),
+            message: "the message".into(),
+        })
+        .collect();
+        say_warnings(&mut words, &warnings);
+        let lines: Vec<&str> = words.lines().collect();
+        assert_eq!(lines.len(), 4);
+        for line in &lines {
+            assert!(line.starts_with("warning: the "), "{line}");
+            assert!(line.contains("write login"), "{line}");
+            assert!(line.ends_with(". the message"), "{line}");
+        }
+        assert!(lines[0].contains("can write (table, schema)"));
+        assert!(lines[2].contains("can read rows (table, schema)"));
+    }
+
+    /// Where the tool prints the API's answer again as its view, an answer
+    /// with every member prints as the same JSON: a member the API adds to
+    /// the shared view is printed too.
+    #[test]
+    fn a_printed_view_is_the_answer_it_was_read_from() {
+        use super::Done;
+        let page = json!({"resources": [resource()], "next": "x"});
+        let view: AdminResourcesView =
+            shaped(at(), page.clone()).unwrap_or_else(|_| unreachable!());
+        let done = Done::of(&view, String::new()).unwrap_or_else(|_| unreachable!());
+        let printed: serde_json::Value =
+            serde_json::from_str(&done.json.compact()).unwrap_or_default();
+        assert_eq!(printed, page);
+        let set = json!({"resource": "orders", "group": "devs", "access": "write",
+            "changed": true, "was": "read"});
+        let view: GrantSet<'static> = shaped(at(), set.clone()).unwrap_or_else(|_| unreachable!());
+        let done = Done::of(&view, String::new()).unwrap_or_else(|_| unreachable!());
+        let printed: serde_json::Value =
+            serde_json::from_str(&done.json.compact()).unwrap_or_default();
+        assert_eq!(printed, set);
+    }
+
+    #[test]
+    fn the_arguments_are_parsed_to_their_types() {
+        use authz::AccessLevel;
+        assert_eq!(super::access_level("read").ok(), Some(AccessLevel::Read));
+        assert_eq!(
+            super::kind("storage").ok(),
+            Some(crate::resources::ResourceKind::Storage)
+        );
+        for bad in ["Read", "admin", ""] {
+            assert_eq!(
+                super::access_level(bad).map_err(|e| e.to_string()),
+                Err("access is not one of structure, read and write: give one of those".to_owned())
+            );
         }
     }
 }

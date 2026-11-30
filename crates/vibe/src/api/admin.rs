@@ -1,16 +1,22 @@
+use std::borrow::Cow;
+
 use hyper::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::applications::{DisabledView, EntryView};
 use super::query::{LogQuery, admin_list_query, query_parameters, resource_list_query};
 use super::resources::grants_unknown;
+use super::wire::{
+    AdminApplicationView, AdminApplicationsView, AdminGrant, AdminLocation, AdminResourceView,
+    AdminResourcesView, Backend, DisabledView, EntryView, GroupGrantView, GroupGrantsView,
+    SharedCountsView, UsageView,
+};
 use super::{ADMIN_READ_TIME, Api, MAX_GRANTS_LISTED, no_resource, readings_busy, took_too_long};
 use crate::answer::Answer;
 use crate::log;
 use crate::oplog::LoggedEntry;
 use crate::platform_db::DbError;
-use crate::registry::AdminApplication;
+use crate::registry::{Access, AdminApplication, DeclaredAccess};
 use crate::resources::{self, ResourceKind};
 
 /// The most Grants a Resource's administrator view shows.
@@ -21,18 +27,12 @@ const MAX_ADMIN_LIST_BYTES: usize = 4 * 1024 * 1024;
 
 const ADMIN_RESOURCES_FORM: &str = "?limit=<1 to 100>&after=<a Resource's name>";
 
-#[derive(Serialize)]
-pub(crate) struct AdminResourcesView {
-    pub(crate) resources: Vec<AdminResourceView>,
-    pub(crate) next: Option<String>,
-}
-
 /// One Resource's page: what `GET /v1/admin/resources/<name>` answers of
 /// it, and every Grant `GET /v1/resources/<name>/grants` answers (up to
 /// 1,000), for the Dashboard's page of it.
 pub(crate) struct AdminResourcePage {
     pub name: String,
-    pub kind: &'static str,
+    pub kind: ResourceKind,
     pub description: String,
     pub owner: String,
     pub contact: String,
@@ -61,7 +61,7 @@ impl AdminResourcePage {
             created_by: self.created_by.clone(),
             created_at: self.created_at.clone(),
             usable: self.usable,
-            problem: self.problem,
+            problem: self.problem.map(str::to_owned),
             logins: self.logins,
             location: self.location.as_ref().map(|location| AdminLocation {
                 backend: location.backend,
@@ -71,7 +71,7 @@ impl AdminResourcePage {
                 .iter()
                 .map(|entry| AdminGrant {
                     group: entry.group.clone(),
-                    access: resources::level_name(entry.level),
+                    access: Access::from(entry.level),
                     granted_by: entry.granted_by.as_deref().map(str::to_owned),
                     granted_at: entry.granted_at.as_deref().map(str::to_owned),
                 })
@@ -88,37 +88,6 @@ pub(crate) enum AdminResourceRead {
     /// The Grants on this Resource cannot be told now.
     Unknown(String),
     Failed(DbError),
-}
-
-#[derive(Serialize)]
-pub(crate) struct AdminResourceView {
-    pub(crate) name: String,
-    pub(crate) kind: &'static str,
-    pub(crate) description: String,
-    pub(crate) owner: String,
-    pub(crate) contact: String,
-    pub(crate) created_by: String,
-    pub(crate) created_at: String,
-    pub(crate) usable: bool,
-    pub(crate) problem: Option<&'static str>,
-    pub(crate) logins: Option<resources::Logins>,
-    pub(crate) location: Option<AdminLocation>,
-    pub(crate) grants: Vec<AdminGrant>,
-    pub(crate) grants_more: usize,
-}
-
-#[derive(Serialize)]
-pub(crate) struct AdminLocation {
-    pub(crate) backend: &'static str,
-    pub(crate) directory: String,
-}
-
-#[derive(Serialize)]
-pub(crate) struct AdminGrant {
-    pub(crate) group: String,
-    pub(crate) access: &'static str,
-    pub(crate) granted_by: Option<String>,
-    pub(crate) granted_at: Option<String>,
 }
 
 /// A Storage Resource's problem as "Storage: When the directory cannot be
@@ -144,22 +113,6 @@ const MAX_DECLARED_LISTED: usize = 200;
 /// The most Applications to a page of the list of every Application.
 pub(crate) const MAX_ADMIN_PAGE: u8 = 100;
 
-/// One Grant in `GET /v1/admin/grants`.
-#[derive(Serialize)]
-struct GroupGrantView {
-    resource: String,
-    kind: &'static str,
-    access: &'static str,
-    granted_by: Option<String>,
-    granted_at: Option<String>,
-}
-
-#[derive(Serialize)]
-struct GroupGrantsView<'a> {
-    group: &'a str,
-    grants: Vec<GroupGrantView>,
-}
-
 /// What `GET /v1/operation-log` answers: the page of entries, oldest first,
 /// and the tool reads it as the same type.
 #[derive(Debug, Serialize, Deserialize)]
@@ -169,65 +122,24 @@ pub(crate) struct EntriesView {
     pub(crate) earlier: Option<i64>,
 }
 
-/// One Application of Platform administrators' list of every Application.
-#[derive(Serialize)]
-struct AdminApplicationView<'a> {
-    name: &'a str,
-    description: Option<&'a str>,
-    address: String,
-    created_by: &'a str,
-    created_at: &'a str,
-    serving_version: Option<u64>,
-    latest_version: Option<u64>,
-    /// At most [`MAX_DECLARED_LISTED`] Resources, by name.
-    declared_access: Option<&'a Value>,
-    declared_more: usize,
-    contributors: Vec<EntryView<'a>>,
-    shared_with: SharedCountsView,
-    disabled: Option<DisabledView<'a>>,
-    usage: UsageView<'a>,
-}
-
-#[derive(Serialize)]
-struct SharedCountsView {
-    everyone: bool,
-    groups: i64,
-    people: i64,
-}
-
-#[derive(Serialize)]
-struct UsageView<'a> {
-    days: u8,
-    from: &'a str,
-    requests: i64,
-    users: i64,
-}
-
-#[derive(Serialize)]
-struct AdminApplicationsView<'a> {
-    applications: Vec<AdminApplicationView<'a>>,
-    next: Option<&'a str>,
-}
-
-/// A Declared access as stored, cut to its first [`MAX_DECLARED_LISTED`]
-/// Resources by name (byte order, as the map keeps them), and how many more
-/// it declares.
-fn cut_declared(stored: Option<Value>) -> (Option<Value>, usize) {
-    let mut more = 0;
-    let cut = stored.map(|mut stored| {
-        if let Some(Value::Object(resources)) = stored.get_mut("resources")
-            && resources.len() > MAX_DECLARED_LISTED
-        {
-            more = resources.len() - MAX_DECLARED_LISTED;
-            let kept: serde_json::Map<String, Value> = std::mem::take(resources)
-                .into_iter()
-                .take(MAX_DECLARED_LISTED)
-                .collect();
-            *resources = kept;
-        }
-        stored
-    });
-    (cut, more)
+/// A Declared access as stored, read by the one reader the serving path
+/// reads it with ([`DeclaredAccess::stored`]: an entry it cannot read is
+/// left out), cut to its first [`MAX_DECLARED_LISTED`] Resources by name
+/// (byte order, as the map keeps them), and how many more of the readable
+/// ones it declares.
+fn cut_declared(stored: Option<Value>) -> (Option<DeclaredAccess>, usize) {
+    let Some(stored) = stored else {
+        return (None, 0);
+    };
+    let mut declared = DeclaredAccess::stored(&stored);
+    let more = declared.resources.len().saturating_sub(MAX_DECLARED_LISTED);
+    if more > 0 {
+        declared.resources = std::mem::take(&mut declared.resources)
+            .into_iter()
+            .take(MAX_DECLARED_LISTED)
+            .collect();
+    }
+    (Some(declared), more)
 }
 
 /// Why a reading for Platform administrators answered nothing.
@@ -260,7 +172,7 @@ pub(crate) enum Which<'a> {
 /// more Applications come after them.
 pub(crate) struct EveryApplication {
     pub rows: Vec<AdminApplication>,
-    pub declared: Vec<(Option<Value>, usize)>,
+    pub declared: Vec<(Option<DeclaredAccess>, usize)>,
     pub more: bool,
 }
 
@@ -412,12 +324,12 @@ impl Api {
             ResourceKind::Postgres => (resource.unserved().is_none(), resource.unserved()),
         };
         let location = resource.storage().map(|directory| AdminLocation {
-            backend: "directory",
+            backend: Backend::Directory,
             directory: directory.path().to_string_lossy().into_owned(),
         });
         AdminResourceRead::Found(Box::new(AdminResourcePage {
             name: resource.name.clone(),
-            kind: resource.kind.name(),
+            kind: resource.kind,
             description: resource.description().to_string(),
             owner: resource.owner().to_string(),
             contact: resource.contact().to_string(),
@@ -461,7 +373,7 @@ impl Api {
             ResourceKind::Postgres => (resource.unserved().is_none(), resource.unserved()),
         };
         let location = resource.storage().map(|directory| AdminLocation {
-            backend: "directory",
+            backend: Backend::Directory,
             directory: directory.path().to_string_lossy().into_owned(),
         });
         // Copied once per entry the view shows (at most 200): the view is
@@ -470,21 +382,21 @@ impl Api {
             .iter()
             .map(|entry| AdminGrant {
                 group: entry.group.clone(),
-                access: resources::level_name(entry.level),
+                access: Access::from(entry.level),
                 granted_by: entry.granted_by.as_deref().map(str::to_owned),
                 granted_at: entry.granted_at.as_deref().map(str::to_owned),
             })
             .collect();
         AdminResourceView {
             name: resource.name.clone(),
-            kind: resource.kind.name(),
+            kind: resource.kind,
             description: resource.description().to_string(),
             owner: resource.owner().to_string(),
             contact: resource.contact().to_string(),
             created_by: resource.created_by.clone(),
             created_at: resource.created_at.clone(),
             usable,
-            problem,
+            problem: problem.map(str::to_owned),
             logins: resource.logins(),
             location,
             grants,
@@ -538,14 +450,20 @@ impl Api {
             if let Some(entry) = entry {
                 grants.push(GroupGrantView {
                     resource: resource.name.clone(),
-                    kind: resource.kind.name(),
-                    access: resources::level_name(entry.level),
+                    kind: resource.kind,
+                    access: Access::from(entry.level),
                     granted_by: entry.granted_by.map(|who| who.to_string()),
                     granted_at: entry.granted_at.map(|when| when.to_string()),
                 });
             }
         }
-        Answer::json(StatusCode::OK, &GroupGrantsView { group, grants })
+        Answer::json(
+            StatusCode::OK,
+            &GroupGrantsView {
+                group: Cow::Borrowed(group),
+                grants,
+            },
+        )
     }
 
     /// `GET /v1/operation-log`, by a Platform administrator, with its
@@ -655,7 +573,7 @@ impl Api {
             StatusCode::OK,
             &AdminApplicationsView {
                 applications,
-                next: read.next(),
+                next: read.next().map(Cow::Borrowed),
             },
         )
     }
@@ -700,7 +618,7 @@ impl Api {
         let more = rows.len() > limit;
         rows.truncate(limit);
         // Taken out of what was read, not copied.
-        let declared: Vec<(Option<Value>, usize)> = rows
+        let declared: Vec<(Option<DeclaredAccess>, usize)> = rows
             .iter_mut()
             .map(|application| cut_declared(application.declared_access.take()))
             .collect();
@@ -716,18 +634,20 @@ impl Api {
     fn admin_view<'a>(
         &self,
         application: &'a AdminApplication,
-        declared_access: Option<&'a Value>,
+        declared_access: Option<&DeclaredAccess>,
         declared_more: usize,
     ) -> AdminApplicationView<'a> {
         AdminApplicationView {
-            name: &application.name,
-            description: application.description.as_deref(),
-            address: format!("{}.{}", application.name, self.domain),
-            created_by: &application.created_by,
-            created_at: &application.created_at,
+            name: Cow::Borrowed(&application.name),
+            description: application.description.as_deref().map(Cow::Borrowed),
+            address: Cow::Owned(format!("{}.{}", application.name, self.domain)),
+            created_by: Cow::Borrowed(&application.created_by),
+            created_at: Cow::Borrowed(&application.created_at),
             serving_version: application.serving_version,
             latest_version: application.latest_version,
-            declared_access,
+            // At most MAX_DECLARED_LISTED entries, copied from the page read:
+            // the view owns what it writes.
+            declared_access: declared_access.cloned(),
             declared_more,
             contributors: application.contributors.iter().map(EntryView::of).collect(),
             shared_with: SharedCountsView {
@@ -738,7 +658,7 @@ impl Api {
             disabled: application.disabled.as_ref().map(DisabledView::of),
             usage: UsageView {
                 days: 30,
-                from: &application.usage_from,
+                from: Cow::Borrowed(&application.usage_from),
                 requests: application.requests,
                 users: application.users,
             },
@@ -769,5 +689,69 @@ mod tests {
         let none: Result<EntriesView, _> =
             serde_json::from_str("{\"entries\":[],\"earlier\":null}");
         assert_eq!(none.ok().map(|p| p.earlier), Some(None));
+    }
+}
+
+#[cfg(test)]
+mod declared_tests {
+    use serde_json::json;
+
+    use super::{MAX_DECLARED_LISTED, cut_declared};
+    use crate::resources::ResourceKind;
+
+    /// An old row with every kind of entry: the administrators' answer
+    /// shows what the serving path keeps and nothing else.
+    #[test]
+    fn the_answer_shows_the_entries_the_serving_path_keeps() {
+        let stored = json!({"resources": {
+            "a_no_kind": {"access": "read"},
+            "b_null_kind": {"kind": null, "access": "write"},
+            "c_storage": {"kind": "storage", "access": "structure"},
+            "d_unknown_kind": {"kind": "redis", "access": "read"},
+            "e_bad_access": {"access": "root"},
+            "f_not_an_object": 7}});
+        let (shown, more) = cut_declared(Some(stored));
+        let shown = shown.expect("a Declaration");
+        let kinds: Vec<(&str, ResourceKind)> = shown
+            .resources
+            .iter()
+            .map(|(name, resource)| (name.as_str(), resource.kind))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                ("a_no_kind", ResourceKind::Postgres),
+                ("b_null_kind", ResourceKind::Postgres),
+                ("c_storage", ResourceKind::Storage)
+            ]
+        );
+        assert_eq!(more, 0);
+    }
+
+    #[test]
+    fn a_version_without_a_declaration_shows_none_and_a_bare_one_shows_nothing() {
+        assert_eq!(cut_declared(None), (None, 0));
+        let (shown, more) = cut_declared(Some(json!({})));
+        assert!(shown.expect("a Declaration").resources.is_empty());
+        assert_eq!(more, 0);
+    }
+
+    /// "and N more" counts the readable entries past the cut, never an
+    /// entry that is not shown anyway.
+    #[test]
+    fn more_counts_the_readable_entries_past_the_cut() {
+        let mut resources = serde_json::Map::new();
+        for n in 0..MAX_DECLARED_LISTED + 3 {
+            resources.insert(format!("r{n:04}"), json!({"access": "read"}));
+        }
+        for n in 0..5 {
+            resources.insert(format!("bad{n}"), json!(null));
+        }
+        let (shown, more) = cut_declared(Some(json!({"resources": resources})));
+        assert_eq!(
+            shown.expect("a Declaration").resources.len(),
+            MAX_DECLARED_LISTED
+        );
+        assert_eq!(more, 3);
     }
 }

@@ -497,23 +497,98 @@ pub struct NewVersion {
 
 /// The Resources a Version declares it uses, and how. Read by the API,
 /// which refuses a Resource named twice.
-#[derive(Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct DeclaredAccess {
     pub resources: BTreeMap<String, Resource>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Resource {
+    /// A Declaration stored before Storage existed has none (absent or
+    /// null): it is a database's.
+    #[serde(default = "database", deserialize_with = "kind_or_database")]
     pub kind: ResourceKind,
     pub access: Access,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+/// The kind a stored Declaration without one has.
+fn database() -> ResourceKind {
+    ResourceKind::Postgres
+}
+
+/// A kind that is null is a database's, as one that is absent.
+fn kind_or_database<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<ResourceKind, D::Error> {
+    Ok(Option::<ResourceKind>::deserialize(deserializer)?.unwrap_or_else(database))
+}
+
+/// One entry of a stored Declared access, read so that one that cannot be
+/// read (a non-object, an unknown kind or access word) is `None` and the
+/// others are still read.
+struct StoredEntry(Option<Resource>);
+
+impl<'de> Deserialize<'de> for StoredEntry {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let open = crate::open::Open::deserialize(deserializer)?;
+        Ok(Self(open.to::<Resource>().ok()))
+    }
+}
+
+/// A Declared access as stored: `resources` may be missing.
+#[derive(Deserialize)]
+struct StoredDeclared {
+    #[serde(default)]
+    resources: BTreeMap<String, StoredEntry>,
+}
+
+impl DeclaredAccess {
+    /// The Declared access as stored, read back: the ONE reader of a stored
+    /// Declaration, for the serving path ([`declared_of`]) and for what is
+    /// shown to administrators. A Resource whose entry cannot be read is
+    /// left out: it is then not declared, and so refused. A kind not stored
+    /// (none was, before Storage) is `postgres`. What is not a Declaration
+    /// at all declares nothing.
+    pub fn stored(stored: &Value) -> Self {
+        let read = StoredDeclared::deserialize(stored).ok();
+        Self {
+            resources: read
+                .into_iter()
+                .flat_map(|read| read.resources)
+                .filter_map(|(name, entry)| entry.0.map(|resource| (name, resource)))
+                .collect(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Access {
     Structure,
     Read,
     Write,
+}
+
+impl Access {
+    /// The word on the wire: what serde writes.
+    #[must_use]
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Structure => "structure",
+            Self::Read => "read",
+            Self::Write => "write",
+        }
+    }
+}
+
+impl From<AccessLevel> for Access {
+    fn from(level: AccessLevel) -> Self {
+        match level {
+            AccessLevel::Structure => Self::Structure,
+            AccessLevel::Read => Self::Read,
+            AccessLevel::Write => Self::Write,
+        }
+    }
 }
 
 impl From<Access> for AccessLevel {
@@ -544,27 +619,10 @@ impl DeclaredAccess {
     }
 }
 
-/// The Declared access as stored (`{ "resources": { name: { kind, access }
-/// } }`), read back. A Resource whose entry cannot be read is left out: it is
-/// then not declared, and so refused. A kind not stored (none was, before
-/// Storage) is `postgres`.
+/// What the Authorization decision reads of a stored Declared access
+/// ([`DeclaredAccess::stored`]).
 pub(crate) fn declared_of(stored: &Value) -> Declared {
-    let mut declared = Declared::new();
-    if let Some(resources) = stored.get("resources").and_then(Value::as_object) {
-        for (name, resource) in resources {
-            let access = resource.get("access").and_then(Value::as_str);
-            let kind = match resource.get("kind").and_then(Value::as_str) {
-                None => Some(ResourceKind::Postgres),
-                Some(kind) => ResourceKind::of(kind),
-            };
-            if let Some(level) = access.and_then(crate::resources::level_of)
-                && let Some(kind) = kind
-            {
-                declared.insert(name.clone(), Declaration { kind, level });
-            }
-        }
-    }
-    declared
+    DeclaredAccess::stored(stored).levels()
 }
 
 /// What creating an Application came to.
@@ -630,4 +688,104 @@ pub enum Sent {
     /// own database: a first Version is refused `409` `no-secret-key`, and
     /// nothing of it is kept.
     NoSecretKey,
+}
+
+#[cfg(test)]
+mod access_tests {
+    use authz::AccessLevel;
+
+    use super::Access;
+
+    /// Each Access level has one word, written by serde and by `word`, and
+    /// the Authorization decision's level converts both ways.
+    #[test]
+    fn an_access_is_the_decisions_level_and_one_word() {
+        for (access, level, word) in [
+            (Access::Structure, AccessLevel::Structure, "structure"),
+            (Access::Read, AccessLevel::Read, "read"),
+            (Access::Write, AccessLevel::Write, "write"),
+        ] {
+            assert_eq!(AccessLevel::from(access), level);
+            assert_eq!(Access::from(level), access);
+            assert_eq!(access.word(), word);
+            assert_eq!(
+                serde_json::to_value(access).expect("written"),
+                serde_json::json!(word)
+            );
+            assert_eq!(crate::resources::level_name(level), word);
+            assert_eq!(crate::resources::level_of(word), Some(level));
+            assert_eq!(
+                crate::resources::level_of(word).map(Access::from),
+                Some(access)
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod stored_declared_tests {
+    use authz::AccessLevel;
+    use serde_json::json;
+
+    use super::{Declaration, DeclaredAccess, Resource, declared_of};
+    use crate::resources::ResourceKind;
+
+    fn rows() -> serde_json::Value {
+        json!({"resources": {
+            "a_no_kind": {"access": "read"},
+            "b_null_kind": {"kind": null, "access": "write"},
+            "c_storage": {"kind": "storage", "access": "structure"},
+            "d_unknown_kind": {"kind": "redis", "access": "read"},
+            "e_bad_access": {"kind": "postgres", "access": "root"},
+            "f_not_an_object": 7,
+            "g_extra": {"kind": "postgres", "access": "read", "note": [1]},
+            "h_no_access": {"kind": "storage"}}})
+    }
+
+    /// What the serving path keeps of old rows: the readable entries, with
+    /// the kind a database's where there is none.
+    #[test]
+    fn the_serving_path_keeps_the_readable_entries() {
+        let declared = declared_of(&rows());
+        let words: Vec<(&str, ResourceKind, AccessLevel)> = declared
+            .iter()
+            .map(|(name, Declaration { kind, level })| (name.as_str(), *kind, *level))
+            .collect();
+        assert_eq!(
+            words,
+            vec![
+                ("a_no_kind", ResourceKind::Postgres, AccessLevel::Read),
+                ("b_null_kind", ResourceKind::Postgres, AccessLevel::Write),
+                ("c_storage", ResourceKind::Storage, AccessLevel::Structure),
+                ("g_extra", ResourceKind::Postgres, AccessLevel::Read),
+            ]
+        );
+    }
+
+    /// What administrators are shown is the same read: the same names, the
+    /// same kinds and levels.
+    #[test]
+    fn what_administrators_see_is_the_same_read() {
+        let shown = DeclaredAccess::stored(&rows());
+        let names: Vec<&str> = shown.resources.keys().map(String::as_str).collect();
+        assert_eq!(names, ["a_no_kind", "b_null_kind", "c_storage", "g_extra"]);
+        assert_eq!(shown.levels(), declared_of(&rows()));
+        let Resource { kind, .. } = &shown.resources["b_null_kind"];
+        assert_eq!(*kind, ResourceKind::Postgres);
+    }
+
+    #[test]
+    fn what_is_not_a_declaration_declares_nothing() {
+        for stored in [
+            json!({}),
+            json!({"resources": null}),
+            json!({"resources": []}),
+            json!([]),
+            json!(null),
+            json!("x"),
+        ] {
+            assert!(declared_of(&stored).is_empty(), "{stored}");
+            assert!(DeclaredAccess::stored(&stored).resources.is_empty());
+        }
+    }
 }

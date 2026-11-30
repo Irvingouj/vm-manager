@@ -1,41 +1,13 @@
+use std::borrow::Cow;
+
 use hyper::{Method, StatusCode};
-use serde::Serialize;
 use serde_json::json;
 
 use super::Api;
+use super::wire::{OutboundAddedView, OutboundHostView, OutboundHostsView, OutboundRemovedView};
 use crate::answer::Answer;
 use crate::log;
 use crate::user::User;
-
-/// The answer of `GET /v1/outbound-hosts`.
-#[derive(Serialize)]
-struct OutboundHostsView<'a> {
-    hosts: Vec<OutboundHostView<'a>>,
-}
-
-/// One entry of `GET /v1/outbound-hosts`.
-#[derive(Serialize)]
-struct OutboundHostView<'a> {
-    host: &'a str,
-    added_by: &'a str,
-    added_at: &'a str,
-}
-
-/// The answer of a `PUT /v1/outbound-hosts/<entry>`.
-#[derive(Serialize)]
-struct OutboundAddedView<'a> {
-    host: &'a str,
-    added_by: &'a str,
-    added_at: &'a str,
-    changed: bool,
-}
-
-/// The answer of a `DELETE /v1/outbound-hosts/<entry>`.
-#[derive(Serialize)]
-struct OutboundRemovedView<'a> {
-    host: &'a str,
-    changed: bool,
-}
 
 impl Api {
     /// `GET /v1/outbound-hosts`, by anyone signed in: the list, in the byte
@@ -49,9 +21,9 @@ impl Api {
         let hosts: Vec<OutboundHostView<'_>> = entries
             .iter()
             .map(|kept| OutboundHostView {
-                host: kept.host(),
-                added_by: kept.added_by(),
-                added_at: kept.added_at(),
+                host: Cow::Borrowed(kept.host()),
+                added_by: Cow::Borrowed(kept.added_by()),
+                added_at: Cow::Borrowed(kept.added_at()),
             })
             .collect();
         Answer::json(StatusCode::OK, &OutboundHostsView { hosts })
@@ -105,9 +77,9 @@ impl Api {
                     Answer::json(
                         StatusCode::OK,
                         &OutboundAddedView {
-                            host: put.kept.host(),
-                            added_by: put.kept.added_by(),
-                            added_at: put.kept.added_at(),
+                            host: Cow::Borrowed(put.kept.host()),
+                            added_by: Cow::Borrowed(put.kept.added_by()),
+                            added_at: Cow::Borrowed(put.kept.added_at()),
                             changed: put.changed,
                         },
                     )
@@ -134,7 +106,7 @@ impl Api {
                     Answer::json(
                         StatusCode::OK,
                         &OutboundRemovedView {
-                            host: &removed.host,
+                            host: Cow::Borrowed(&removed.host),
                             changed: removed.changed,
                         },
                     )

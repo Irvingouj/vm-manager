@@ -4,7 +4,7 @@ use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use authz::AccessLevel;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::credentials::NotServed;
@@ -184,7 +184,7 @@ pub(super) struct Texts {
 }
 
 /// Which logins a Resource that is served has, and nothing else of them.
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Logins {
     pub read: bool,
     pub write: bool,

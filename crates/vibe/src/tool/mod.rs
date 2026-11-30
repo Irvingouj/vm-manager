@@ -87,10 +87,13 @@ use hyper::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use self::wire::{ListedResourceOutput, ResourcesOutput};
 use crate::answer::{ErrorBody, ErrorWords, NoExtras};
-use crate::api::wire::Refusal;
+use crate::api::wire::{ListedApplicationsView, Refusal, ResourcesView};
 use crate::open::{Open, OpenError};
 use crate::origin::HTTPS_PORT;
+use crate::registry::Access;
+use crate::resources::ResourceKind;
 use argument::Rejected;
 use client::{Failure, Installation, Reply, Route, Sign};
 use credential_file::{Found, Kept, Place, Secret};
@@ -696,10 +699,15 @@ fn json_line_ordered(value: &Open, order: &[&str]) -> String {
 fn disabled_warning(name: &str) -> Value {
     json!({
         "reason": "application-disabled",
-        "message": format!(
-            "a Platform administrator has disabled the Application {name}: the Version is deployed, and is not served until a Platform administrator enables the Application; until then its address answers that it is disabled. Nothing in the project is wrong: tell the Builder so, who asks their IT"
-        ),
+        "message": disabled_message(name),
     })
+}
+
+/// The words of [`disabled_warning`].
+fn disabled_message(name: &str) -> String {
+    format!(
+        "a Platform administrator has disabled the Application {name}: the Version is deployed, and is not served until a Platform administrator enables the Application; until then its address answers that it is disabled. Nothing in the project is wrong: tell the Builder so, who asks their IT"
+    )
 }
 
 /// Writes a line on standard error, as the command goes; a standard error
@@ -1302,27 +1310,11 @@ async fn whoami() -> Result<Done, Ending> {
     ))
 }
 
-/// A Resource as the tool shows it: its public face and the Builder's
-/// Access level, nothing of its connection or what is inside it.
-#[derive(Deserialize, serde::Serialize)]
-struct ListedResource {
-    name: Theirs,
-    kind: Theirs,
-    description: Theirs,
-    owner: Theirs,
-    contact: Theirs,
-    your_access: Option<Theirs>,
-}
-
-#[derive(Deserialize)]
-struct ResourceList {
-    resources: Vec<ListedResource>,
-}
-
 async fn resources() -> Result<Done, Ending> {
     let place = Place::from_environment().map_err(|problem| Ending::credential_file(&problem))?;
     let kept = read_kept(&place)?;
-    let list: ResourceList = shaped(kept.at(), get_signed_in(&kept, "/v1/resources").await?)?;
+    let list: ResourcesView<'static> =
+        shaped(kept.at(), get_signed_in(&kept, "/v1/resources").await?)?;
     let mut text = String::new();
     if list.resources.is_empty() {
         say!(
@@ -1331,64 +1323,60 @@ async fn resources() -> Result<Done, Ending> {
             kept.domain
         );
     }
-    for r in &list.resources {
-        say!(text, "{} ({})", r.name, r.kind);
-        say!(text, "  {}", r.description);
-        say!(text, "  Owner: {}", r.owner);
-        match &r.your_access {
+    for read in &list.resources {
+        let r = &read.face;
+        let (name, description) = (Theirs::from(&*r.name), Theirs::from(&*r.description));
+        let (owner, contact) = (Theirs::from(&*r.owner), Theirs::from(&*r.contact));
+        say!(text, "{name} ({})", r.kind.name());
+        say!(text, "  {description}");
+        say!(text, "  Owner: {owner}");
+        match read.your_access {
             None => {
-                say!(text, "  Your access: no access: ask {}", r.contact);
+                say!(text, "  Your access: no access: ask {contact}");
             }
             Some(level) => {
                 // A Storage Resource's levels are its own: files, not rows
                 // (blackbox/CONTRACT.md, "The tool and the Dashboard").
-                let meaning = if r.kind.is("storage") {
-                    if level.is("read") {
-                        " (files can be listed and read)"
-                    } else if level.is("write") {
+                let meaning = match (r.kind, level) {
+                    (ResourceKind::Storage, Access::Read) => " (files can be listed and read)",
+                    (ResourceKind::Storage, Access::Write) => {
                         " (files can be listed, read, and also put and deleted)"
-                    } else {
-                        ""
                     }
-                } else if level.is("structure") {
-                    " (its structure only: rows cannot be read at this level)"
-                } else if level.is("read") {
-                    " (rows can be read)"
-                } else if level.is("write") {
-                    " (rows can be read and written)"
-                } else {
-                    ""
+                    (ResourceKind::Storage, Access::Structure) => "",
+                    (ResourceKind::Postgres, Access::Structure) => {
+                        " (its structure only: rows cannot be read at this level)"
+                    }
+                    (ResourceKind::Postgres, Access::Read) => " (rows can be read)",
+                    (ResourceKind::Postgres, Access::Write) => " (rows can be read and written)",
                 };
-                say!(text, "  Your access: {level}{meaning}");
-                say!(text, "  For more, ask: {}", r.contact);
+                say!(text, "  Your access: {}{meaning}", level.word());
+                say!(text, "  For more, ask: {contact}");
             }
         }
         text.push('\n');
     }
-    Ok(Done::passing(json!({ "resources": list.resources }), text))
-}
-
-/// An Application as `GET /v1/applications` lists it.
-#[derive(Deserialize, serde::Serialize)]
-struct ListedApplication {
-    name: Theirs,
-    description: Option<Theirs>,
-    address: Theirs,
-    contributor: bool,
-    serving_version: Option<u64>,
-    /// Whether a Platform administrator has disabled it.
-    disabled: bool,
-}
-
-#[derive(Deserialize)]
-struct ApplicationList {
-    applications: Vec<ListedApplication>,
+    let shown = ResourcesOutput {
+        resources: list
+            .resources
+            .iter()
+            .map(|read| ListedResourceOutput {
+                name: &read.face.name,
+                kind: read.face.kind,
+                description: &read.face.description,
+                owner: &read.face.owner,
+                contact: &read.face.contact,
+                your_access: read.your_access,
+            })
+            .collect(),
+    };
+    Ok(Done::of(&shown, text)?)
 }
 
 async fn applications() -> Result<Done, Ending> {
     let place = Place::from_environment().map_err(|problem| Ending::credential_file(&problem))?;
     let kept = read_kept(&place)?;
-    let list: ApplicationList = shaped(kept.at(), get_signed_in(&kept, "/v1/applications").await?)?;
+    let list: ListedApplicationsView<'static> =
+        shaped(kept.at(), get_signed_in(&kept, "/v1/applications").await?)?;
     let mut text = String::new();
     if list.applications.is_empty() {
         say!(
@@ -1398,11 +1386,11 @@ async fn applications() -> Result<Done, Ending> {
         );
     }
     for a in &list.applications {
-        say!(text, "{}", a.name);
+        say!(text, "{}", Theirs::from(&*a.name));
         if let Some(description) = &a.description {
-            say!(text, "  {description}");
+            say!(text, "  {}", Theirs::from(&**description));
         }
-        say!(text, "  Address: {}", a.address);
+        say!(text, "  Address: {}", Theirs::from(&*a.address));
         if a.contributor {
             text.push_str("  You are a Contributor.\n");
         } else {
@@ -1419,10 +1407,7 @@ async fn applications() -> Result<Done, Ending> {
         }
         text.push('\n');
     }
-    Ok(Done::passing(
-        json!({ "applications": list.applications }),
-        text,
-    ))
+    Ok(Done::of(&list, text)?)
 }
 
 #[cfg(test)]

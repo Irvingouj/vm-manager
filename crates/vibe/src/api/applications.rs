@@ -1,15 +1,19 @@
 use std::borrow::Cow;
 
 use hyper::{Method, StatusCode};
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde_json::json;
 
 use super::forms::{
     CONTRIBUTORS_FORM, CREATE_FORM, CreateApplication, FormProblem, GO_BACK_FORM, Object,
     SHARING_FORM, VERSION_FORM, read_change, read_go_back, read_version,
 };
 use super::query::{logs_query, versions_limit};
-use super::wire::{EmailEntry, EmailOnly, Extras, Listed, MigrationFailed, MigrationRefused};
+use super::wire::{
+    ApplicationView, ChangedView, DisabledView, EmailEntry, EmailOnly, EntryView, Extras,
+    GoneBackView, Listed, ListedApplicationView, ListedApplicationsView, MigrationFailed,
+    MigrationRefused, NamedView, SwitchedView, VersionView, VersionsView,
+};
 use super::{
     ADMIN_READ_TIME, Api, no_application, not_a_contributor, not_a_contributor_of_lists,
     not_a_reader_of_versions, not_shared,
@@ -18,8 +22,8 @@ use crate::answer::Answer;
 use crate::log;
 use crate::platform_db::DbError;
 use crate::registry::{
-    ApplicationRecord, Change, Changed, Created, Disabled, Entry, List, Listing, MAX_CONTRIBUTORS,
-    MAX_SHARED_WITH, NameProblem, Named, Sent, Standing, VersionRecord, WentBack, check_name,
+    ApplicationRecord, Change, Changed, Created, Entry, List, Listing, MAX_CONTRIBUTORS,
+    MAX_SHARED_WITH, NameProblem, Named, Sent, Standing, WentBack, check_name,
 };
 use crate::user::User;
 
@@ -31,107 +35,6 @@ pub(crate) enum ListChanged {
     Malformed(FormProblem),
     /// Asked of the registry: made, or refused by its rules.
     Made(Changed),
-}
-
-/// An Application as the API answers it.
-#[derive(Serialize)]
-struct ApplicationView<'a> {
-    name: &'a str,
-    description: Option<&'a str>,
-    address: String,
-    contributors: Vec<EntryView<'a>>,
-    /// `None` (null) to someone who is neither a Contributor nor a
-    /// Platform administrator.
-    shared_with: Option<Vec<EntryView<'a>>>,
-    /// Whether the asker is a Contributor.
-    contributor: bool,
-    serving_version: Option<u64>,
-    latest_version: Option<u64>,
-    created_by: &'a str,
-    created_at: &'a str,
-    /// Null when it is not disabled.
-    disabled: Option<DisabledView<'a>>,
-}
-
-/// The answer of a change of a list: the Application as it is after, and
-/// the entries this request added and removed, as kept.
-#[derive(Serialize)]
-struct ChangedView<'a> {
-    #[serde(flatten)]
-    application: ApplicationView<'a>,
-    added: Vec<EntryView<'a>>,
-    removed: Vec<EntryView<'a>>,
-}
-
-/// What an entry names: `user`, `group` or `everyone: true`, one of them.
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
-pub(crate) struct NamedView<'a> {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    user: Option<Cow<'a, str>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    group: Option<Cow<'a, str>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    everyone: Option<bool>,
-}
-
-impl<'a> NamedView<'a> {
-    fn of(named: &'a Named) -> Self {
-        let (user, group, everyone) = match named {
-            Named::User(id) => (Some(Cow::Borrowed(id.as_str())), None, None),
-            Named::Group(group) => (None, Some(Cow::Borrowed(group.as_str())), None),
-            Named::Everyone => (None, None, Some(true)),
-        };
-        Self {
-            user,
-            group,
-            everyone,
-        }
-    }
-}
-
-/// A member that is absent, null or text, told apart: `None` when it is
-/// absent (it is not written), `Some(None)` when it is null.
-fn present<'de, 'a, D>(deserializer: D) -> Result<Option<Option<Cow<'a, str>>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Option::<String>::deserialize(deserializer).map(|text| Some(text.map(Cow::Owned)))
-}
-
-/// An entry of a list as the API answers it: what it names; a person's
-/// `name` and `email` (each null when not known); who added it and when.
-#[derive(Debug, PartialEq, Serialize, Deserialize)]
-pub(crate) struct EntryView<'a> {
-    #[serde(flatten)]
-    named: NamedView<'a>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "present"
-    )]
-    name: Option<Option<Cow<'a, str>>>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "present"
-    )]
-    email: Option<Option<Cow<'a, str>>>,
-    added_by: Cow<'a, str>,
-    added_at: Cow<'a, str>,
-}
-
-impl<'a> EntryView<'a> {
-    pub(super) fn of(entry: &'a Entry) -> Self {
-        let person = matches!(entry.named, Named::User(_));
-        let text = |text: &'a Option<String>| text.as_deref().map(Cow::Borrowed);
-        Self {
-            named: NamedView::of(&entry.named),
-            name: person.then(|| text(&entry.name)),
-            email: person.then(|| text(&entry.email)),
-            added_by: Cow::Borrowed(&entry.added_by),
-            added_at: Cow::Borrowed(&entry.added_at),
-        }
-    }
 }
 
 /// An entry as kept, for the program's log: what it names, who added it
@@ -171,83 +74,6 @@ fn described(entries: &[Entry]) -> String {
     text
 }
 
-/// A Version as the API answers it.
-#[derive(Serialize)]
-struct VersionView<'a> {
-    application: &'a str,
-    number: u64,
-    declared_access: &'a Value,
-    git_commit: &'a str,
-    bundle_sha256: &'a str,
-    migrations: &'a Value,
-    structures: &'a Value,
-    created_by: &'a str,
-    created_at: &'a str,
-}
-
-impl<'a> VersionView<'a> {
-    fn of(version: &'a VersionRecord) -> Self {
-        Self {
-            application: &version.application,
-            number: version.number,
-            declared_access: &version.declared_access,
-            git_commit: &version.git_commit,
-            bundle_sha256: &version.bundle_sha256,
-            migrations: &version.migrations,
-            structures: &version.structures,
-            created_by: &version.created_by,
-            created_at: &version.created_at,
-        }
-    }
-}
-
-#[derive(Serialize)]
-struct VersionsView<'a> {
-    versions: Vec<VersionView<'a>>,
-}
-
-/// An Application in `GET /v1/applications`.
-#[derive(Serialize)]
-struct ListedApplicationView<'a> {
-    name: &'a str,
-    description: Option<&'a str>,
-    address: String,
-    contributor: bool,
-    serving_version: Option<u64>,
-    /// Whether a Platform administrator has disabled it.
-    disabled: bool,
-}
-
-#[derive(Serialize)]
-struct ListedApplicationsView<'a> {
-    applications: Vec<ListedApplicationView<'a>>,
-}
-
-/// A disable in force, as the API answers it.
-#[derive(Serialize)]
-pub(super) struct DisabledView<'a> {
-    since: &'a str,
-    by: &'a str,
-}
-
-impl<'a> DisabledView<'a> {
-    pub(super) fn of(disabled: &'a Disabled) -> Self {
-        Self {
-            since: &disabled.since,
-            by: &disabled.by,
-        }
-    }
-}
-
-/// The answer of a disable or an enable: the Application as it is after,
-/// and whether this request changed it.
-#[derive(Serialize)]
-struct SwitchedView<'a> {
-    #[serde(flatten)]
-    application: ApplicationView<'a>,
-    changed: bool,
-}
-
 /// What a refused Version's message says of the one serving: that it
 /// still serves when one does, nothing when none does.
 fn still_serves(serving: Option<u64>) -> String {
@@ -269,9 +95,9 @@ impl Api {
                 applications: listed
                     .iter()
                     .map(|a| ListedApplicationView {
-                        name: &a.name,
-                        description: a.description.as_deref(),
-                        address: format!("{}.{}", a.name, self.domain),
+                        name: Cow::Borrowed(&a.name),
+                        description: a.description.as_deref().map(Cow::Borrowed),
+                        address: Cow::Owned(format!("{}.{}", a.name, self.domain)),
                         contributor: a.contributor,
                         serving_version: a.serving_version,
                         disabled: a.disabled_since.is_some(),
@@ -712,12 +538,15 @@ impl Api {
                 );
                 Answer::json(
                     StatusCode::OK,
-                    &json!({
-                        "application": name,
-                        "serving_version": to,
-                        "was": from,
-                        "migrations_not_undone": migrations_not_undone,
-                    }),
+                    &GoneBackView {
+                        application: Cow::Borrowed(name),
+                        serving_version: to,
+                        was: from,
+                        migrations_not_undone: migrations_not_undone
+                            .iter()
+                            .map(|migration| Cow::Borrowed(migration.as_str()))
+                            .collect(),
+                    },
                 )
             }
             WentBack::ServingChanged(serving) => Answer::error(
@@ -859,120 +688,18 @@ impl Api {
         let contributor = application.is_contributor(asker);
         let sees_sharing = contributor || self.is_administrator(asker);
         ApplicationView {
-            name: &application.name,
-            description: application.description.as_deref(),
-            address: format!("{}.{}", application.name, self.domain),
+            name: Cow::Borrowed(&application.name),
+            description: application.description.as_deref().map(Cow::Borrowed),
+            address: Cow::Owned(format!("{}.{}", application.name, self.domain)),
             contributors: application.contributors.iter().map(EntryView::of).collect(),
             shared_with: sees_sharing
                 .then(|| application.shared_with.iter().map(EntryView::of).collect()),
             contributor,
             serving_version: application.serving_version,
             latest_version: application.latest_version,
-            created_by: &application.created_by,
-            created_at: &application.created_at,
+            created_by: Cow::Borrowed(&application.created_by),
+            created_at: Cow::Borrowed(&application.created_at),
             disabled: application.disabled.as_ref().map(DisabledView::of),
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use std::borrow::Cow;
-
-    use serde_json::json;
-
-    use super::{EntryView, NamedView, present};
-    use crate::answer::{ErrorBody, ErrorWords};
-    use crate::api::wire::{Extras, Listed, Refusal};
-
-    fn entry(
-        name: Option<Option<&'static str>>,
-        email: Option<Option<&'static str>>,
-    ) -> EntryView<'static> {
-        EntryView {
-            named: NamedView {
-                user: Some(Cow::Borrowed("u1")),
-                group: None,
-                everyone: None,
-            },
-            name: name.map(|n| n.map(Cow::Borrowed)),
-            email: email.map(|n| n.map(Cow::Borrowed)),
-            added_by: Cow::Borrowed("u0"),
-            added_at: Cow::Borrowed("2026-01-01T00:00:00Z"),
-        }
-    }
-
-    /// A member that is null is written null; one that is absent is not
-    /// written; one that is there is text. Read back, each is as it was.
-    #[test]
-    fn a_name_that_is_null_an_email_that_is_absent_and_both_there_round_trip() {
-        let cases = [
-            (
-                entry(Some(None), None),
-                json!({"user": "u1", "name": null,
-                    "added_by": "u0", "added_at": "2026-01-01T00:00:00Z"}),
-            ),
-            (
-                entry(None, Some(None)),
-                json!({"user": "u1", "email": null,
-                    "added_by": "u0", "added_at": "2026-01-01T00:00:00Z"}),
-            ),
-            (
-                entry(Some(Some("Ada")), Some(Some("a@b.test"))),
-                json!({"user": "u1", "name": "Ada", "email": "a@b.test",
-                    "added_by": "u0", "added_at": "2026-01-01T00:00:00Z"}),
-            ),
-        ];
-        for (view, wire) in cases {
-            assert_eq!(serde_json::to_value(&view).expect("written"), wire);
-            let read: EntryView<'static> = serde_json::from_value(wire).expect("read");
-            assert_eq!(read, view);
-        }
-    }
-
-    #[test]
-    fn the_helper_tells_null_from_text_and_a_missing_member_stays_none() {
-        #[derive(serde::Deserialize, Debug, PartialEq)]
-        struct Holder {
-            #[serde(default, deserialize_with = "present")]
-            member: Option<Option<Cow<'static, str>>>,
-        }
-        let read =
-            |wire: serde_json::Value| -> Holder { serde_json::from_value(wire).expect("read") };
-        assert_eq!(read(json!({})).member, None);
-        assert_eq!(read(json!({"member": null})).member, Some(None));
-        assert_eq!(
-            read(json!({"member": "x"})).member,
-            Some(Some(Cow::Borrowed("x")))
-        );
-    }
-
-    #[test]
-    fn last_contributor_and_too_many_carry_their_entries() {
-        for reason in ["last-contributor", "too-many"] {
-            let body = ErrorBody {
-                error: ErrorWords {
-                    reason: reason.to_owned(),
-                    message: "m".to_owned(),
-                    extras: Extras::Entries(Listed {
-                        entries: vec![entry(Some(None), Some(Some("a@b.test")))],
-                    }),
-                },
-            };
-            let wire = serde_json::to_value(&body).expect("written");
-            assert_eq!(
-                wire["error"]["entries"][0],
-                json!({"user": "u1", "name": null, "email": "a@b.test",
-                    "added_by": "u0", "added_at": "2026-01-01T00:00:00Z"})
-            );
-            let read: Refusal = serde_json::from_value(wire).expect("read");
-            assert_eq!(read.reason, reason);
-            assert_eq!(
-                read.extras,
-                Extras::Entries(Listed {
-                    entries: vec![entry(Some(None), Some(Some("a@b.test")))],
-                })
-            );
         }
     }
 }
