@@ -57,20 +57,11 @@ const NOT_READ: [&str; 5] = [
 /// The one file that may hold a `Value`: the type `Open`.
 const OPEN: &str = "crates/vibe/src/open.rs";
 
-/// `json!(` by file.
-///
-/// - `oidc/tool.rs`: the tool credential's answer, whose shape is
-///   `api/credentials.rs`'s `MadeView` (the same members, written once there);
-///   the two are one type to make when `oidc` may name it (the secrets of the
-///   credential's `credential` member are the work of another effort that is
-///   in both files now).
-/// - `tool/browser.rs`: the body of `POST /v1/tool-sign-ins`, which carries
-///   the PKCE verifier and the grant, both `Secret`s that have no `Serialize`
-///   by design; written where the poll sends it.
-const JSON_MACRO: [(&str, usize); 2] = [
-    ("crates/vibe/src/oidc/tool.rs", 1),
-    ("crates/vibe/src/tool/browser.rs", 2),
-];
+/// `json!(` by file: none. (The tool credential's answer is
+/// `tool_credentials::MadeView`, written by `api/credentials.rs` and
+/// `oidc/tool.rs` alike; the body of `POST /v1/tool-sign-ins` is
+/// `tool/browser.rs`'s `SignInBody`, its secrets written by `hidden::store`.)
+const JSON_MACRO: [(&str, usize); 0] = [];
 
 /// The words `Value` and `Map` by file.
 ///
@@ -172,9 +163,7 @@ const BARE_READERS: [(&str, usize); 4] = [
 ///   them; `FetchedHeader` is a header pair written as an array without a
 ///   `Clone`).
 /// - `hidden.rs`: `Stored`, the one place a secret is written (`Hidden` has no
-///   `Serialize` by design), and `Hidden`'s own reader. The reader could be
-///   `#[serde(from = "T")]` with a bound; left for the effort on secrets,
-///   which works in this module's neighbours.
+///   `Serialize` by design); `Hidden`'s reader is `#[serde(from = "T")]`.
 /// - `log.rs`: the log's line, written member by member in a fixed order with
 ///   the `request` it was made in.
 /// - `open.rs` is not read: it is the one home, and holds `ObjectOnly`, the
@@ -190,7 +179,7 @@ const HAND_SERDE: [(&str, usize); 8] = [
     ("crates/vibe/src/api/forms.rs", 3),
     ("crates/vibe/src/gateway/args.rs", 2),
     ("crates/vibe/src/gateway/wire.rs", 1),
-    ("crates/vibe/src/hidden.rs", 2),
+    ("crates/vibe/src/hidden.rs", 1),
     ("crates/vibe/src/log.rs", 1),
     ("crates/vibe/src/outbound/request.rs", 9),
     ("crates/vibe/src/tool/data_loss.rs", 4),
@@ -928,10 +917,10 @@ const VALUE_METHODS: [&str; 8] = [
 /// sets, the credentials a redirect drops). `args.rs` and `wire.rs`, which
 /// hold the `Value`s, have none.
 const GATEWAY_AS_STR: [(&str, usize); 5] = [
-    ("crates/vibe/src/gateway/fetch.rs", 10),
-    ("crates/vibe/src/gateway/mod.rs", 6),
-    ("crates/vibe/src/gateway/storage.rs", 2),
-    ("crates/vibe/src/gateway/transaction.rs", 2),
+    ("crates/vibe/src/gateway/fetch.rs", 9),
+    ("crates/vibe/src/gateway/mod.rs", 5),
+    ("crates/vibe/src/gateway/storage.rs", 1),
+    ("crates/vibe/src/gateway/transaction.rs", 1),
     ("crates/vibe/src/outbound/request.rs", 3),
 ];
 

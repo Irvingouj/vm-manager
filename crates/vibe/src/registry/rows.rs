@@ -321,7 +321,7 @@ impl StoredServing {
     /// It as the serving Version of the Application `name`.
     pub(super) fn of(self, name: &ApplicationName) -> Serving {
         Serving {
-            application: Arc::from(name.as_str()),
+            application: name.clone(),
             version: self.version,
             bundle: self.bundle,
             declared: self.declared,

@@ -98,7 +98,11 @@ impl RequestProgram {
             let FetchDecision {
                 decision: Decision { refused, answer },
                 host,
-            } = self.gateway.fetch(&self.in_flight, call.active, &call.args);
+            } = self.gateway.fetch(
+                &self.in_flight,
+                crate::gateway::Activity::of(call.active),
+                &call.args,
+            );
             self.finish_call_bodies(pending);
             self.host_call_to(call.active, "fetch", refused, host.as_deref());
             drop(body_locks);
@@ -132,7 +136,7 @@ impl RequestProgram {
         // one call whose program-side share is already full.
         let Decision { refused, answer } = self.gateway.operate(
             &self.in_flight,
-            call.active,
+            crate::gateway::Activity::of(call.active),
             &call.operation,
             call.args,
             size,

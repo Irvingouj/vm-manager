@@ -853,8 +853,8 @@ const EXPOSE_CALLS: [(&str, usize); 22] = [
     ("crates/vibe/src/oidc/provider.rs", 7),
     // the nonce, compared in constant time with the token's.
     ("crates/vibe/src/oidc/token.rs", 1),
-    // the grant in the tool's redirect, the credential answered once, the sign-in's value.
-    ("crates/vibe/src/oidc/tool.rs", 3),
+    // the grant in the tool's redirect and the sign-in's value (the credential answered once is `MadeView`'s, written by `hidden::store`).
+    ("crates/vibe/src/oidc/tool.rs", 2),
     // the seed a sign-in's nonce, verifier and sealed state are made from.
     ("crates/vibe/src/oidc/under_way.rs", 10),
     // `Password::verifier`: the SCRAM verifier made of the password.
@@ -873,8 +873,8 @@ const EXPOSE_CALLS: [(&str, usize); 22] = [
     ("crates/vibe/src/resources/connection.rs", 1),
     // the random part of the setup credential.
     ("crates/vibe/src/setup.rs", 1),
-    // the verifier and the grant the browser tool sends in a sign-in's body (an HTTP body written by hand, sent once).
-    ("crates/vibe/src/tool/browser.rs", 4),
+    // the grant the browser hands the tool's port, checked for its form (its body is `SignInBody`, written by `hidden::store`).
+    ("crates/vibe/src/tool/browser.rs", 1),
     // the `Bearer` header of the tool's calls (a header's value must be the text).
     ("crates/vibe/src/tool/client.rs", 1),
     // the credential's digest, made when it is checked.
@@ -896,9 +896,7 @@ fn a_secret_is_read_out_only_where_it_is_used() {
 /// `#[serde(serialize_with = ..)]` and `#[serde(with = ..)]` by file: a field
 /// written by a function of its own, which is how a secret could leave
 /// without an `impl Serialize` that calls `expose`.
-const SERDE_WITH: [(&str, usize); 8] = [
-    // `hidden::store` for `MadeView.credential`, the credential answered once to the person who asked for it.
-    ("crates/vibe/src/api/credentials.rs", 1),
+const SERDE_WITH: [(&str, usize); 9] = [
     // `hidden::store` for `LoginBody.password`, sent once in a request's body of the tool.
     ("crates/vibe/src/api/wire.rs", 1),
     // `as_text`: an entry's id written as a string (`collect_str(&i64)`).
@@ -908,18 +906,35 @@ const SERDE_WITH: [(&str, usize); 8] = [
     ("crates/vibe/src/resources/connection.rs", 1),
     // `hidden::store` for `OidcBody.client_secret`, sent once in a request's body.
     ("crates/vibe/src/tool/admin.rs", 1),
+    // `hidden::store` and `hidden::store_any` for `SignInBody.verifier` and `.grant`, the body of
+    // `POST /v1/tool-sign-ins`, sent once (it was a `json!` of `expose`d texts, counted under
+    // `EXPOSE_CALLS` 3 and `JSON_MACRO` 2 until the closing pass: made visible here, not added).
+    ("crates/vibe/src/tool/browser.rs", 2),
     // `hidden::store` for the credential in the tool's file (mode 0600).
     ("crates/vibe/src/tool/credential_file.rs", 1),
     // `hidden::store` for the secret in `dev.json` (mode 0600).
     ("crates/vibe/src/tool/local/control.rs", 1),
     // `hidden::store` for the two passwords in `state.json` (mode 0600).
     ("crates/vibe/src/tool/local/postgres.rs", 2),
+    // `hidden::store` for `MadeView.credential`, the credential answered once to the person who
+    // asked for it, by `POST /v1/tool-credentials` and by a confirmed sign-in of the tool (moved
+    // here from `api/credentials.rs`, where it was counted, so that `oidc/tool.rs` writes the same
+    // type instead of a `json!` of `expose`).
+    ("crates/vibe/src/tool_credentials.rs", 1),
 ];
 
 /// A file with a `serialize_with` that also calls `expose`, with what each
 /// does: `resources/connection.rs`'s `store_password` calls `sealed_form`
 /// only; the `expose` there is `Login::password`, a getter for the checks.
-const SERDE_WITH_AND_EXPOSE: [&str; 1] = ["crates/vibe/src/resources/connection.rs"];
+/// `tool/browser.rs`'s `expose` checks the form of the grant a browser hands
+/// the tool's port, and its `serialize_with`s are `hidden::store`'s.
+/// `tool_credentials.rs`'s `expose` makes a presented credential's digest,
+/// and its `serialize_with` is `hidden::store`'s.
+const SERDE_WITH_AND_EXPOSE: [&str; 3] = [
+    "crates/vibe/src/resources/connection.rs",
+    "crates/vibe/src/tool/browser.rs",
+    "crates/vibe/src/tool_credentials.rs",
+];
 
 #[test]
 fn a_field_is_written_by_a_function_of_its_own_only_where_it_is_listed() {

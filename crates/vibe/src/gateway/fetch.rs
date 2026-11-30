@@ -501,9 +501,7 @@ fn decide(calls: &Calls, target: &Target, from: Option<&str>) -> Option<Refusal>
 fn entry_of<'a>(in_flight: &'a InFlight, activity: Activity, host: Option<&'a str>) -> Entry<'a> {
     Entry {
         request: activity.is_in_flight().then_some(&*in_flight.request),
-        user: activity
-            .is_in_flight()
-            .then_some(in_flight.user.id.as_str()),
+        user: activity.is_in_flight().then_some(&in_flight.user.id),
         application: &in_flight.application,
         version: VersionNumber::new(in_flight.version).ok(),
         resource: None,

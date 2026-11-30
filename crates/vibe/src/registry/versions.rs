@@ -296,7 +296,7 @@ impl Registry {
         match sent {
             Ok(Some((generation, record))) => {
                 let serving = Serving {
-                    application: Arc::from(name.as_str()),
+                    application: name.clone(),
                     version: record.number,
                     bundle,
                     declared,
@@ -379,7 +379,7 @@ impl Registry {
                     .map(|m| m.name)
                     .collect();
                 let serving = Serving {
-                    application: Arc::from(name.as_str()),
+                    application: name.clone(),
                     version: to.get(),
                     bundle,
                     declared,

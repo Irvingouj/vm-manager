@@ -829,7 +829,7 @@ async fn load_own(target: &Target<'_>, file: &RowsFile) -> Result<u64, Ending> {
     let request = format!("test-rows-{request_id}");
     let label = Label {
         user: "test-rows",
-        application: target.application.as_str(),
+        application: target.application,
         request: &request,
         actor: Some("application"),
     };

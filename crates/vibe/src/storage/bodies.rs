@@ -36,6 +36,7 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
+use crate::application_name::ApplicationName;
 use crate::shares::{Kind, Mentions, Place as Shared};
 use crate::task::OwnedTask;
 
@@ -155,7 +156,7 @@ impl Bodies {
     /// over). This is how a put takes its place at its decision, before its
     /// first byte. No record is written: the put goes on to wait for a
     /// place, and is refused only when that wait ends.
-    pub fn try_guard(&self, program: &Open, application: &Arc<str>) -> Option<Guard> {
+    pub fn try_guard(&self, program: &Open, application: &ApplicationName) -> Option<Guard> {
         if self.is_ended() {
             return None;
         }
@@ -186,7 +187,7 @@ impl Bodies {
     /// Application is disabled), so that an operation waiting for a place
     /// is given up with its request, not answered `unavailable` five
     /// seconds later.
-    pub async fn guard(&self, program: &Open, application: &Arc<str>) -> Place {
+    pub async fn guard(&self, program: &Open, application: &ApplicationName) -> Place {
         let deadline = Instant::now() + WAIT;
         let deadline = tokio::time::Instant::from_std(deadline);
         let request = tokio::select! {
@@ -423,8 +424,8 @@ impl Drop for Bodies {
 mod tests {
     use super::*;
 
-    fn app(name: &str) -> Arc<str> {
-        Arc::from(name)
+    fn app(name: &str) -> ApplicationName {
+        ApplicationName::from(name)
     }
 
     fn open() -> Open {
@@ -474,7 +475,7 @@ mod tests {
         let guards: Vec<Guard> = {
             let mut guards = Vec::new();
             for (n, bodies) in requests.iter().enumerate() {
-                let application: Arc<str> = Arc::from(format!("app-{n}"));
+                let application = app(&format!("app-{n}"));
                 for _ in 0..PER_REQUEST {
                     guards.push(
                         bodies

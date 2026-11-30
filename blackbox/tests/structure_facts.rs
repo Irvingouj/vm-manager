@@ -544,3 +544,55 @@ fn the_sdk_types_say_the_hosts_storage_bounds() {
         "the longest content type: sdk/src/types.ts and storage/mod.rs differ"
     );
 }
+
+/// The environment variables the rig reads in Rust and a script sets or reads
+/// in bash, and the words both say about them: `VIBE_TEST_BROWSER`
+/// (`blackbox/src/firefox.rs` and `scripts/gate.sh`, which stops before
+/// anything is built in the tests' own words) and `VIBE_INSTALL_IMAGE`
+/// (`blackbox/src/install.rs` and `scripts/install-gate.sh`, which exports
+/// it). The other variables of the scripts (`VIBE_TEST_SCOPE_CAP`,
+/// `VIBE_TEST_THREADS`, `VIBE_IMAGE`, `VIBE_VERSION`) are read by one script
+/// each and named in no Rust.
+#[test]
+fn the_rig_and_the_scripts_name_their_shared_variables_alike() {
+    let firefox = read("blackbox/src/firefox.rs");
+    let gate = read("scripts/gate.sh");
+    let constant = |name: &str| {
+        let mark = format!("pub const {name}: &str =");
+        let at = firefox
+            .find(&mark)
+            .unwrap_or_else(|| panic!("blackbox/src/firefox.rs: no {mark:?}"));
+        let after = &firefox[at + mark.len()..];
+        let text = after.split_once("\";").unwrap().0;
+        text.split_once('"').unwrap().1.to_owned()
+    };
+    let env = constant("ENV");
+    assert_eq!(env, "VIBE_TEST_BROWSER");
+    assert!(
+        gate.contains(&format!("${{{env}:-}}")),
+        "scripts/gate.sh does not read {env}, the variable blackbox/src/firefox.rs reads"
+    );
+    for (name, script) in [
+        ("NO_BROWSER", "no_browser="),
+        ("WHAT_TO_DO", "what_to_do="),
+        ("NOT_ABSOLUTE", "not_absolute="),
+    ] {
+        let said = quoted(&line_with("scripts/gate.sh", script))
+            .into_iter()
+            .next()
+            .unwrap();
+        assert_eq!(
+            said,
+            constant(name),
+            "scripts/gate.sh's {script} and blackbox/src/firefox.rs's {name} differ"
+        );
+    }
+    assert!(
+        read("blackbox/src/install.rs").contains("std::env::var(\"VIBE_INSTALL_IMAGE\")"),
+        "blackbox/src/install.rs no longer reads VIBE_INSTALL_IMAGE by that name: read it here"
+    );
+    assert!(
+        read("scripts/install-gate.sh").contains("export VIBE_INSTALL_IMAGE"),
+        "scripts/install-gate.sh does not export VIBE_INSTALL_IMAGE, which blackbox/src/install.rs reads"
+    );
+}

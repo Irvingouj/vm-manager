@@ -28,8 +28,9 @@ pub struct Declaration {
 /// Shared, never copied, between the registry and the requests running it.
 #[derive(Debug)]
 pub struct Serving {
-    /// Text: the runner reads it as such (until it is retyped, after #100).
-    pub application: Arc<str>,
+    /// Shared with every request running it (`ApplicationName`'s text is an
+    /// `Arc`'s).
+    pub application: crate::application_name::ApplicationName,
     pub version: u64,
     /// One classic script that registers
     /// `globalThis.default = { fetch(request, ctx) }`.

@@ -110,13 +110,14 @@ pub enum ConfigError {
     NotAnAddress { variable: &'static str },
 }
 
-/// The levels of the log a person can ask for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LogLevel {
-    Error,
-    Warn,
-    Info,
-    Debug,
+words! {
+    /// The levels of the log a person can ask for, as `VIBE_LOG` says them.
+    LogLevel {
+        Error => "error",
+        Warn => "warn",
+        Info => "info",
+        Debug => "debug",
+    }
 }
 
 /// What `VIBE_LOG` says: the least level written, and the value that was
@@ -135,14 +136,14 @@ impl LogSetting {
             least,
             unreadable: None,
         };
-        match given.map(OsStr::to_str) {
-            None | Some(Some("debug")) => level(LogLevel::Debug),
-            Some(Some("error")) => level(LogLevel::Error),
-            Some(Some("warn")) => level(LogLevel::Warn),
-            Some(Some("info")) => level(LogLevel::Info),
-            Some(_) => Self {
+        let Some(given) = given else {
+            return level(LogLevel::Debug);
+        };
+        match given.to_str().and_then(LogLevel::of) {
+            Some(least) => level(least),
+            None => Self {
                 least: LogLevel::Debug,
-                unreadable: given.map(|value| value.to_string_lossy().into_owned()),
+                unreadable: Some(given.to_string_lossy().into_owned()),
             },
         }
     }

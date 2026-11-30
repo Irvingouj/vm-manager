@@ -116,15 +116,6 @@ use crate::runner::InFlight;
 use crate::statement;
 use crate::version_number::VersionNumber;
 
-/// The Application a request runs for, as the type: the one place the
-/// gateway makes it from the runner's text (`InFlight.application` is text
-/// until the runner is retyped, after #100). A Version only serves under a
-/// name the registry made, so `None` is not reached; the caller answers
-/// `unavailable` (or ships nothing) if it were.
-pub(crate) fn application_name(in_flight: &InFlight) -> Option<ApplicationName> {
-    ApplicationName::shaped(&in_flight.application).ok()
-}
-
 /// What an `operations-busy` record says: the one operation that was not run
 /// (its Application and Resource), or the problem in words.
 #[derive(serde::Serialize)]
@@ -134,7 +125,7 @@ pub(crate) enum Busy<'a> {
         problem: &'a str,
     },
     Operation {
-        application: &'a str,
+        application: &'a ApplicationName,
         resource: Option<&'a str>,
         own_database: bool,
     },
@@ -151,7 +142,7 @@ log::record_type! {
 log::record_type! {
     /// An entry of the Operation log could not be written or completed.
     OperationLogFailed<'a> = "operation-log-failed", Error {
-        application: &'a str,
+        application: &'a ApplicationName,
         resource: Option<&'a str>,
         own_database: bool,
         error: String
@@ -444,9 +435,8 @@ impl Decision {
 /// Whether the request an operation was made in is still in flight: an
 /// operation made after it ended is answered `no-request`, its entry written
 /// with no request and no User. The one home of the word; the [`Gateway`]
-/// trait, which the Request runner calls, still takes it as a `bool` (the
-/// runner is not migrated before the work on a process per Application) and
-/// [`PlatformGateway`] converts it once with [`Activity::of`].
+/// trait takes it, and the Request runner, which still holds a `bool` (its
+/// own row, #100's), converts it with [`Activity::of`] where it calls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Activity {
     /// The request is in flight.
@@ -486,7 +476,7 @@ pub trait Gateway: Send + Sync {
     fn operate(
         &self,
         in_flight: &Arc<InFlight>,
-        active: bool,
+        activity: Activity,
         operation: &str,
         args: Value,
         size: u64,
@@ -504,8 +494,13 @@ pub trait Gateway: Send + Sync {
     /// A `fetch` of Application code (blackbox/CONTRACT.md, "Outbound
     /// calls"), decided now and run in a task. A gateway with no outbound
     /// calls refuses it as an operation it does not know.
-    fn fetch(&self, _in_flight: &Arc<InFlight>, active: bool, _args: &Value) -> FetchDecision {
-        let refusal = if active {
+    fn fetch(
+        &self,
+        _in_flight: &Arc<InFlight>,
+        activity: Activity,
+        _args: &Value,
+    ) -> FetchDecision {
+        let refusal = if activity.is_in_flight() {
             Refusal::unknown_operation("fetch")
         } else {
             Refusal::no_request()
@@ -1161,12 +1156,11 @@ impl Gateway for PlatformGateway {
     fn operate(
         &self,
         in_flight: &Arc<InFlight>,
-        active: bool,
+        activity: Activity,
         operation: &str,
         args: Value,
         size: u64,
     ) -> Decision {
-        let activity = Activity::of(active);
         // The engine has already decided this request's limits before it
         // copied or parsed the arguments (vendor/VENDORED.md, patch 17).
         // Here the Gateway decides the Application's share and the
@@ -1243,8 +1237,8 @@ impl Gateway for PlatformGateway {
         Some(Arc::clone(&self.held))
     }
 
-    fn fetch(&self, in_flight: &Arc<InFlight>, active: bool, args: &Value) -> FetchDecision {
-        self.fetch_call(in_flight, Activity::of(active), args)
+    fn fetch(&self, in_flight: &Arc<InFlight>, activity: Activity, args: &Value) -> FetchDecision {
+        self.fetch_call(in_flight, activity, args)
     }
 }
 
@@ -1374,7 +1368,7 @@ impl Work {
             user: self
                 .activity
                 .is_in_flight()
-                .then_some(self.in_flight.user.id.as_str()),
+                .then_some(&self.in_flight.user.id),
             application: &self.in_flight.application,
             version: VersionNumber::new(self.in_flight.version).ok(),
             resource: self.target.name(),
@@ -1431,21 +1425,17 @@ impl Work {
                 }
             }
             On::Own => {
-                own_pool = match application_name(&self.in_flight) {
-                    Some(name) => {
-                        self.own
-                            .pool(
-                                &name,
-                                if self.kind == Kind::Execute {
-                                    Level::Write
-                                } else {
-                                    Level::Read
-                                },
-                            )
-                            .await
-                    }
-                    None => None,
-                };
+                own_pool = self
+                    .own
+                    .pool(
+                        &self.in_flight.application,
+                        if self.kind == Kind::Execute {
+                            Level::Write
+                        } else {
+                            Level::Read
+                        },
+                    )
+                    .await;
                 match &own_pool {
                     Some(pool) => Arc::clone(pool),
                     // A serving Version means a ready own database: reached
@@ -1507,12 +1497,8 @@ impl Work {
         // What a write committed on the own database is shipped to the
         // Change history once it is answered: asked for now, not waited for
         // (blackbox/CONTRACT.md, "Shipping: When").
-        if self.kind == Kind::Execute
-            && matches!(self.target, On::Own)
-            && outcome.result.is_ok()
-            && let Some(name) = application_name(&self.in_flight)
-        {
-            self.own.ship(&name);
+        if self.kind == Kind::Execute && matches!(self.target, On::Own) && outcome.result.is_ok() {
+            self.own.ship(&self.in_flight.application);
         }
         let ending = self.ending_of(&outcome);
         if let Err(error) = self.log.finish(id, &ending).await {
@@ -1541,15 +1527,13 @@ impl Work {
         };
         let started = tokio::time::Instant::now();
         let deadline = started + HISTORY_TIME;
-        let read = match application_name(&self.in_flight) {
-            Some(name) => tokio::time::timeout_at(
-                deadline,
-                self.own.read_history(&name, pool, read, label, deadline),
-            )
-            .await
-            .unwrap_or(Err(Failure::Limit(crate::executor::Limit::Time))),
-            None => Err(Failure::Unavailable),
-        };
+        let read = tokio::time::timeout_at(
+            deadline,
+            self.own
+                .read_history(&self.in_flight.application, pool, read, label, deadline),
+        )
+        .await
+        .unwrap_or(Err(Failure::Limit(crate::executor::Limit::Time)));
         let duration = Some(started.elapsed());
         let (changes, answer, error) = match read {
             Ok(read) => (Some(read.changes), Said::changes(read.answer), None),

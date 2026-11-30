@@ -235,7 +235,7 @@ impl Connection {
             // Copied: each pool owns its target, and this is done once, as
             // the Resource is registered or loaded.
             let target = target(login, self.host.clone(), self.database.clone());
-            let source = Source::Resource(resource.as_str().to_owned());
+            let source = Source::Resource(resource.clone());
             Arc::new(executor::Pool::new(
                 source,
                 Levels::Only(Level::Write),
@@ -246,7 +246,7 @@ impl Connection {
         let structure = self.structure.map(|login| {
             // Copied, as the write login's target is.
             let target = target(login, self.host.clone(), self.database.clone());
-            let source = Source::Resource(resource.as_str().to_owned());
+            let source = Source::Resource(resource.clone());
             Arc::new(executor::Pool::new(
                 source,
                 Levels::Only(Level::Read),
@@ -257,7 +257,7 @@ impl Connection {
         let read = target(self.read, self.host, self.database);
         Pools {
             read: Arc::new(executor::Pool::new(
-                Source::Resource(resource.as_str().to_owned()),
+                Source::Resource(resource.clone()),
                 Levels::Only(Level::Read),
                 read,
                 limits.clone(),

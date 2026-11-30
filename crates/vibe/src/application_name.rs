@@ -2,6 +2,8 @@
 //! (ADR 0036). It lives apart from `registry` so that the modules before the
 //! registry (`own_db`, `gateway`) can hold the type.
 
+use std::sync::Arc;
+
 use serde::{Deserialize, Serialize};
 
 use crate::origin::RESERVED_NAMES;
@@ -35,16 +37,21 @@ pub fn is_dns_label(label: &str) -> bool {
 /// (a name of something that is there, which may be one of the platform's own)
 /// or [`ApplicationName::new`] (a name an Application may be given: not one
 /// of the platform's own either). The rule is written once, here.
+///
+/// The text is shared: a request in flight, the registry's serving entry and
+/// every bound keyed by Application hold the same one, so `clone` is an
+/// `Arc`'s (a count raised, no copy). It reads as the text it holds
+/// (`Deref<Target = str>`, `Borrow<str>` for a map keyed by it).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "String")]
-pub struct ApplicationName(String);
+pub struct ApplicationName(Arc<str>);
 
 impl ApplicationName {
     /// A name an Application may be created with: shaped, and not one of
     /// the platform's own ([`RESERVED_NAMES`]).
     pub fn new(text: &str) -> Result<Self, NameProblem> {
         Self::check(text)?;
-        Ok(Self(text.to_owned()))
+        Ok(Self(Arc::from(text)))
     }
 
     /// Whether `text` is a name [`ApplicationName::new`] takes, without
@@ -71,13 +78,13 @@ impl ApplicationName {
     /// platform's own: what a lookup or a filter names.
     pub fn shaped(text: &str) -> Result<Self, NameProblem> {
         Self::check_shaped(text)?;
-        Ok(Self(text.to_owned()))
+        Ok(Self(Arc::from(text)))
     }
 
     /// Whether it is one of the platform's own names.
     #[must_use]
     pub fn is_reserved(&self) -> bool {
-        RESERVED_NAMES.contains(&self.0.as_str())
+        RESERVED_NAMES.contains(&&*self.0)
     }
 
     #[must_use]
@@ -85,14 +92,31 @@ impl ApplicationName {
         &self.0
     }
 
+    /// The text, owned (a copy: the text is shared).
     #[must_use]
     pub fn into_string(self) -> String {
-        self.0
+        String::from(&*self.0)
     }
 }
 
 impl AsRef<str> for ApplicationName {
     fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for ApplicationName {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+/// A map keyed by `ApplicationName` is looked up by the text a caller holds
+/// (`Hash` and `Eq` are those of the text).
+impl std::borrow::Borrow<str> for ApplicationName {
+    fn borrow(&self) -> &str {
         &self.0
     }
 }

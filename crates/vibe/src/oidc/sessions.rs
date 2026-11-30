@@ -651,7 +651,7 @@ impl Renewal {
             return Outcome::Unavailable;
         };
         let tokens = match connected.provider.refresh(&token, deadline).await {
-            Ok(tokens) if tokens.claims.sub.as_str() == state.user.id => tokens,
+            Ok(tokens) if tokens.claims.sub.as_str() == state.user.id.as_str() => tokens,
             Ok(_) => return self.end_at_renewal(session, "another-sub").await,
             Err(Problem::Unanswered(_)) => return Outcome::Unavailable,
             Err(Problem::Refused) => return self.end_at_renewal(session, "refused").await,

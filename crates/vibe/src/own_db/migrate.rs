@@ -311,7 +311,7 @@ impl OwnDatabases {
             // The migration's own identity, valid in this transaction only.
             let who = executor::identity(
                 work.sender,
-                work.application.as_str(),
+                work.application,
                 "migration",
                 None,
                 Some(&migration.name),
@@ -558,7 +558,7 @@ impl OwnDatabases {
             // before its first statement.
             let recording = executor::identity(
                 work.sender,
-                work.application.as_str(),
+                work.application,
                 "platform",
                 None,
                 Some(&migration.name),
@@ -604,14 +604,8 @@ impl OwnDatabases {
         }
         // The record, under the platform's own identity, which no migration
         // can attach; then read back.
-        let platform = executor::identity(
-            work.sender,
-            work.application.as_str(),
-            "platform",
-            None,
-            None,
-        )
-        .map_err(|_| unwritten())?;
+        let platform = executor::identity(work.sender, work.application, "platform", None, None)
+            .map_err(|_| unwritten())?;
         let ctx = work.key.attach(&transaction_key, &platform);
         within(
             deadline,

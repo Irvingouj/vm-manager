@@ -44,7 +44,6 @@ use bytes::Bytes;
 use http_body_util::Full;
 use hyper::http::request::Parts;
 use hyper::{Response, StatusCode};
-use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use std::time::Duration;
@@ -61,7 +60,7 @@ use crate::cookies;
 use crate::credentials::secret::{Secret, digest, looks_random, same};
 use crate::log;
 use crate::platform_db::{DbError, FromRow, all, column};
-use crate::tool_credentials::{FromSignIn, MakeError, NotSealed};
+use crate::tool_credentials::{FromSignIn, MadeView, MakeError, NotSealed};
 use crate::user::{ProviderGroup, User, UserId};
 
 /// The most sign-ins of the tool awaiting an answer for one User.
@@ -728,13 +727,13 @@ impl Oidc {
         let administrator = user.is_in(&ProviderGroup::borrowed(&connected.administrators));
         Answer::json(
             StatusCode::CREATED,
-            &json!({
-                "credential": made.credential.expose(),
-                "user": user.id,
-                "groups": user.groups,
-                "platform_administrator": administrator,
-                "expires_at": made.expires_at,
-            }),
+            &MadeView {
+                credential: made.credential.hidden(),
+                user: &user.id,
+                groups: &user.groups,
+                platform_administrator: administrator,
+                expires_at: made.expires_at,
+            },
         )
     }
 

@@ -920,7 +920,7 @@ impl OwnDatabases {
             Ok(pool) => pool,
             Err(problem) => {
                 log::report(&crate::executor::OwnDatabaseUnavailable {
-                    application: application.as_str(),
+                    application,
                     problem: problem.step(),
                 });
                 None
@@ -973,7 +973,7 @@ impl OwnDatabases {
         );
         let pool = Arc::new(
             executor::Pool::new(
-                Source::OwnDatabase(Arc::from(key.as_str())),
+                Source::OwnDatabase(ApplicationName::clone(&key)),
                 Levels::Both,
                 target,
                 self.limits.clone(),
