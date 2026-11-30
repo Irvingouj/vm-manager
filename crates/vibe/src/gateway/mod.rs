@@ -414,14 +414,31 @@ impl Decision {
         }
     }
 
-    /// Answered when `answer` is.
+    /// Answered when `answer` is, and never inside the code's call.
+    ///
+    /// The runtime polls a call's answer once while the code's call is still
+    /// running, and settles the call there when the answer is ready
+    /// (`setup_invoke` in the vendored runtime's `bindings/fetch.rs`);
+    /// otherwise it settles it after the code's turn. An answer that waits
+    /// on a task (an Operation log entry written, a transaction's turn) was
+    /// ready at that poll or not as the task's thread happened to run, and
+    /// what the code saw in its own turn depended on it: a stream of its own
+    /// given to a refused `fetch` or put was drained by the glue's pump and
+    /// stayed locked, or was cancelled first and came back unlocked
+    /// (`outbound_streams.rs`, "What a refused call does to the body it was
+    /// given", failed under load). So the first poll of such an answer
+    /// always yields, and it is settled after the code's turn every time.
+    /// An answer known at once is [`Decision::answered`].
     fn pending(
         refused: Option<&'static str>,
         answer: impl Future<Output = Said> + Send + 'static,
     ) -> Self {
         Self {
             refused,
-            answer: Box::pin(async move { answer.await.into_boundary() }),
+            answer: Box::pin(async move {
+                tokio::task::yield_now().await;
+                answer.await.into_boundary()
+            }),
         }
     }
 
@@ -1698,5 +1715,38 @@ impl Work {
             own_database: self.target.name().is_none(),
             error: error.to_string(),
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! When a call is settled does not depend on how fast the work behind
+    //! its answer ran: the runtime's one poll inside the code's call (the
+    //! vendored `setup_invoke`) finds an answer known at once ready, and an
+    //! answer that waits on work not ready, even when that work is done.
+    use std::task::{Context, Waker};
+
+    use super::{Decision, Refusal, Said};
+
+    fn refusal() -> Said {
+        Said::refusal(&Refusal::no_request())
+    }
+
+    #[test]
+    fn an_answer_known_at_once_is_ready_at_the_first_poll() {
+        let mut context = Context::from_waker(Waker::noop());
+        let mut answer = Decision::answered(Some("no-request"), refusal()).answer;
+        assert!(answer.as_mut().poll(&mut context).is_ready());
+    }
+
+    #[test]
+    fn an_answer_that_waits_is_not_ready_at_the_first_poll_though_its_work_is_done() {
+        let mut context = Context::from_waker(Waker::noop());
+        // The work behind it is already done: what a refusal's entry written
+        // before the runtime's first poll looks like.
+        let mut answer =
+            Decision::pending(Some("host-not-listed"), std::future::ready(refusal())).answer;
+        assert!(answer.as_mut().poll(&mut context).is_pending());
+        assert!(answer.as_mut().poll(&mut context).is_ready());
     }
 }
