@@ -234,7 +234,7 @@ impl FromRow for AdminApplication {
             .zip(added_at)
         {
             contributors.push(Entry {
-                named: Named::of_stored(kind, name),
+                named: Named::of_stored(kind, name)?,
                 name: person,
                 email,
                 added_by: by,

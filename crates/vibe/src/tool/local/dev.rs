@@ -86,6 +86,8 @@ use super::{
 use crate::answer::ErrorWords;
 use crate::open::Open;
 use crate::registry::ApplicationName;
+use crate::resource_name::ResourceName;
+use crate::resources::ResourceKind;
 use crate::runner;
 use crate::sent::Sent;
 use crate::server::{self, Handler};
@@ -1247,7 +1249,7 @@ impl Front {
     async fn users(
         &self,
         pulled_names: Pulled,
-    ) -> Result<(TestUsersFile, Vec<(String, String)>), Ending> {
+    ) -> Result<(TestUsersFile, Vec<(ResourceName, ResourceKind)>), Ending> {
         let with_pulled = pulled_names == Pulled::Listed;
         let kinds = if with_pulled {
             self.manifest_kinds().await
@@ -1262,7 +1264,7 @@ impl Front {
             } else {
                 Vec::new()
             };
-            pulled.sort();
+            pulled.sort_by(|a, b| a.0.cmp(&b.0));
             Ok((file, pulled))
         })
         .await

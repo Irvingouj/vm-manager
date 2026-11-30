@@ -1556,7 +1556,7 @@ fn brought_in_words(brought: &Told<'_>) -> String {
             say!(
                 text,
                 "The stand-in of {} was made from its standin.sql.",
-                Theirs::from(standin.resource)
+                Theirs::from(standin.resource.as_str())
             );
         }
     }
@@ -1564,7 +1564,7 @@ fn brought_in_words(brought: &Told<'_>) -> String {
         say!(
             text,
             "The local Storage of {} is at {}.",
-            Theirs::from(storage.resource),
+            Theirs::from(storage.resource.as_str()),
             Theirs::from(storage.directory.as_str())
         );
     }

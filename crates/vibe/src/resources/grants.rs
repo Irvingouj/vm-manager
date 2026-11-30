@@ -99,7 +99,7 @@ impl Resources {
                     .query_opt(
                         "SELECT grants_revision FROM resources
                           WHERE id = $1 AND name = $2 FOR NO KEY UPDATE",
-                        &[&resource.id, &resource.name],
+                        &[&resource.id, &resource.name.as_str()],
                     )
                     .await?;
                 if locked.is_none() {
@@ -192,7 +192,7 @@ impl Resources {
                     revision,
                 );
                 log::report(&GrantSet {
-                    resource: &resource.name,
+                    resource: resource.name.as_str(),
                     group: group.as_str(),
                     access,
                     was: was.map(AccessLevel::word),
@@ -252,7 +252,7 @@ impl Resources {
                     .query_opt(
                         "SELECT grants_revision FROM resources
                           WHERE id = $1 AND name = $2 FOR NO KEY UPDATE",
-                        &[&resource.id, &resource.name],
+                        &[&resource.id, &resource.name.as_str()],
                     )
                     .await?;
                 if locked.is_none() {
@@ -300,7 +300,7 @@ impl Resources {
                     Some(was) => {
                         resource.uninstall(group, revision);
                         log::report(&GrantRevoked {
-                            resource: &resource.name,
+                            resource: resource.name.as_str(),
                             group: group.as_str(),
                             was: was.word(),
                             by,

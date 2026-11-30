@@ -67,6 +67,7 @@ use crate::own_db::{OwnDatabases, Recorded};
 use crate::platform::{Limits, Platform};
 use crate::platform_db::{Connection, DatabaseAddress, DbError, PlatformDatabase, PoolLimits};
 use crate::registry::{NewVersion, Registry, Sent};
+use crate::resource_name::ResourceName;
 use crate::resources::ResourceKind;
 use crate::resources::{self, Login, NewReach, NewResource, Resources};
 use crate::runner;
@@ -579,7 +580,7 @@ pub(super) struct Said {
 #[derive(Serialize)]
 pub(super) struct StandinMade<'a> {
     pub made: bool,
-    pub resource: &'a str,
+    pub resource: &'a ResourceName,
 }
 
 /// A pulled Storage Resource, its local folder, and whether this run made it.
@@ -587,7 +588,7 @@ pub(super) struct StandinMade<'a> {
 pub(super) struct StorageMade<'a> {
     pub directory: String,
     pub made: bool,
-    pub resource: &'a str,
+    pub resource: &'a ResourceName,
 }
 
 /// A file of test rows loaded, and how many rows it changed.
@@ -604,11 +605,11 @@ pub(super) struct Brought {
     /// Those this bring-up applied.
     pub migrations_applied: Vec<String>,
     /// Every pulled Resource, and whether this bring-up made its stand-in.
-    pub standins: Vec<(String, bool)>,
+    pub standins: Vec<(ResourceName, bool)>,
     /// Every pulled Storage Resource, and whether this run made its folder
     /// because it was not there (a reset that empties one that was there
     /// says false).
-    pub storages: Vec<(String, bool)>,
+    pub storages: Vec<(ResourceName, bool)>,
     /// The kind the Manifest declared for each Resource: the page
     /// `/_vm/test-user` shows a Structure Grant as holding nothing on a
     /// Storage Resource.
@@ -928,7 +929,7 @@ async fn standins_of(
     kinds: &std::collections::BTreeMap<String, String>,
     start: Start,
     said: &mut Said,
-) -> Result<(Vec<Standin>, Vec<(String, bool)>), Ending> {
+) -> Result<(Vec<Standin>, Vec<(ResourceName, bool)>), Ending> {
     let name = base.who.command;
     let pulled = pulled(base.project, kinds, base.who).await?;
     said.warnings.extend(pulled.warnings);

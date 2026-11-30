@@ -57,8 +57,9 @@ use crate::origin::AUTH_NAME;
 use crate::page_input::{FormError, FormProblem as Unread, PageForm};
 use crate::registry::ApplicationName;
 use crate::registry::{Asked, Change, Changed, List, Listing, Named};
+use crate::resource_name::Group;
 use crate::resources::{READ_BACK_WAIT, Resource};
-use crate::user::User;
+use crate::user::{User, UserId};
 use pages::{Notice, Refusal, Viewer};
 use routes::Standing;
 
@@ -590,12 +591,17 @@ fn share_form(fields: ShareFields) -> Result<ShareForm, FormProblem> {
     if !crate::resources::fits_text(value, MAX_ENTRY_BYTES) {
         return Err(FormProblem::ValueBounds { what });
     }
-    // Owned: the change is handed to the registry; once a change.
-    let value = value.to_owned();
+    // Owned: the change is handed to the registry; once a change. The text
+    // passed `fits_text`, the rule of a User id and of a Group alike, so the
+    // refusal below is the one that check makes.
     let asked = match kind {
-        Some(ShareKind::Email) => Asked::Email(value),
-        Some(ShareKind::User) => Asked::Entry(Named::User(value)),
-        _ => Asked::Entry(Named::Group(value)),
+        Some(ShareKind::Email) => Asked::Email(value.to_owned()),
+        Some(ShareKind::User) => Asked::Entry(Named::User(
+            UserId::new(value).map_err(|_| FormProblem::ValueBounds { what })?,
+        )),
+        _ => Asked::Entry(Named::Group(
+            Group::new(value).map_err(|_| FormProblem::ValueBounds { what })?,
+        )),
     };
     Ok(ShareForm { share, asked })
 }

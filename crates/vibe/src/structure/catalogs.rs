@@ -58,6 +58,7 @@ use super::{
 };
 use crate::executor::{Failure, Finish, Isolation, Level, Limit, Param, Pool, Rows};
 use crate::log;
+use crate::resource_name::ResourceName;
 
 /// Sets what the session reads under, for this transaction only: an empty
 /// `search_path`, and a `statement_timeout` (`$1`, in milliseconds) that
@@ -191,7 +192,7 @@ const SERVER_MARGIN_MS: u128 = 250;
 /// caller holds the pull to the deadline as a whole.
 pub(super) async fn read(
     pool: &Pool,
-    resource: &str,
+    resource: &ResourceName,
     read_role: &str,
     write_role: Option<&str>,
     deadline: Instant,
@@ -223,7 +224,7 @@ struct Reading<'h, 'p> {
     deadline: Instant,
     /// What is left of [`MAX_BYTES`] for the rows still to come.
     left: usize,
-    resource: &'h str,
+    resource: &'h ResourceName,
     read_role: &'h str,
     write_role: Option<&'h str>,
 }
@@ -286,7 +287,7 @@ impl Reading<'_, '_> {
             Err(Failure::Database { code, .. }) if code == "57014" => Err(Failed::Time),
             Err(Failure::Database { code, .. }) => {
                 log::report(&StructureUnavailable {
-                    resource: self.resource,
+                    resource: self.resource.as_str(),
                     code: &code,
                 });
                 Err(Failed::Unavailable)

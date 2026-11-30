@@ -105,6 +105,13 @@ impl std::fmt::Display for ApplicationName {
 
 sql_name!(ApplicationName, ApplicationName::shaped);
 
+#[cfg(test)]
+impl From<&str> for ApplicationName {
+    fn from(text: &str) -> Self {
+        Self::shaped(text).expect("a test Application name is a name")
+    }
+}
+
 impl TryFrom<String> for ApplicationName {
     type Error = NameProblem;
 

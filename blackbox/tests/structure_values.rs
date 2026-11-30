@@ -150,34 +150,34 @@ const HAND_READERS: &[(&str, usize)] = &[
     ("crates/vibe/src/tool/mod.rs", 1),
 ];
 
-/// Words of a set compared by hand that remain (14 files, 49). They are
-/// names of a query, a form or a command's arguments that also are a word of a
-/// set (`application`, `resource`, `user`, `host`, `since`, `until`, `limit`,
-/// `read`, `write`, `structure`, `group`, `email`): the name of a field in a
-/// table of field and value, not the set's value:
+/// Words of a set that coincide as literals and remain. Each is the name of a
+/// field or a protocol word that happens to equal a word of a set, not the set's
+/// value; the detector counts them so none is added:
 ///
-/// - `api/forms.rs`, `dashboard/admin.rs`, `dashboard/admin_pages.rs`,
-///   `oplog.rs`, `tool/admin.rs`, `tool/sharing.rs`: the field names of the
-///   operation-log filter, the grant form and the sharing arguments, once
-///   each, beside the type that holds them;
-/// - `config.rs`, `tool/browser.rs`, `outbound/request.rs`: a log level or a
-///   URL scheme, read once;
-/// - `executor/wire.rs`, `own_db/history.rs`, `structure/catalogs.rs`,
-///   `tool/local/mod.rs`, `tool/mod.rs`: a Postgres connection parameter, a
-///   catalog text, an output field or an identity word of the tool.
-///
-/// Not individually migrated; the detector counts them so that none is added.
+/// - `config.rs` 4: `error`/`warn` (the log level's own reader) and
+///   `http`/`https` (URL schemes of an issuer);
+/// - `dashboard/admin.rs` 1: the field name `group` that `page_input`'s
+///   `FormError::Twice(&'static str)` reports (owned by `page_input.rs`);
+/// - `executor/wire.rs` 2: tokio-postgres connection parameters `user` and
+///   `database`;
+/// - `oplog.rs` 4: column names of `operation_log`;
+/// - `outbound/request.rs` 1: the `host` header of an Application's request;
+/// - `own_db/history.rs` 1: Postgres's `IntervalStyle` value `postgres`;
+/// - `structure/catalogs.rs` 2: the catalog text `t`;
+/// - `tool/admin.rs` 5: the `error`, `rows` and `limit` members of other list
+///   endpoints' JSON (a member name), and the test JSON;
+/// - `tool/browser.rs` 2: URL schemes; `tool/local/mod.rs` 1: the `changed`
+///   output member; `tool/mod.rs` 1: the `--identity` word `none`;
+/// - `tool/sharing.rs` 3: clap argument ids `user`, `email`, `group`.
 const WORD_LITERALS: &[(&str, usize)] = &[
-    ("crates/vibe/src/api/forms.rs", 2),
     ("crates/vibe/src/config.rs", 4),
     ("crates/vibe/src/dashboard/admin.rs", 1),
-    ("crates/vibe/src/dashboard/admin_pages.rs", 10),
     ("crates/vibe/src/executor/wire.rs", 2),
     ("crates/vibe/src/oplog.rs", 4),
     ("crates/vibe/src/outbound/request.rs", 1),
     ("crates/vibe/src/own_db/history.rs", 1),
     ("crates/vibe/src/structure/catalogs.rs", 2),
-    ("crates/vibe/src/tool/admin.rs", 15),
+    ("crates/vibe/src/tool/admin.rs", 5),
     ("crates/vibe/src/tool/browser.rs", 2),
     ("crates/vibe/src/tool/local/mod.rs", 1),
     ("crates/vibe/src/tool/mod.rs", 1),
@@ -193,31 +193,47 @@ const WORD_LITERALS: &[(&str, usize)] = &[
 const NAME_PARAMETERS: &[(&str, usize)] = &[("crates/vibe/src/usage.rs", 1)];
 
 /// Functions with ONE text parameter named `application`, `resource`,
-/// `group`, `access`, `kind` or `level`, in non-test code, that remain (32
-/// files, 78). The reasons by place:
+/// `group`, `access`, `kind` or `level`, in non-test code, that remain. The
+/// resource/group families of `resources/*`, `structure/*`, `storage/directory.rs`,
+/// `oplog.rs`'s `Pull`, the standins and the dashboard's path names are migrated
+/// to `ResourceName`/`Group` and are no longer here. What is left, by file:
 ///
-/// - bound to SQL, with `as_str()` at the call and the type held by the
-///   callers (`resources/*`, `structure/*`, `storage/*`, `shares.rs`,
-///   `usage.rs`, `app_logs.rs`, `outbound/limits.rs`);
-/// - the runner's text, the callers hold `InFlight`'s `Arc<str>` application
-///   (`gateway/*`, `outbound/wire.rs`, `executor/identity.rs`, `ingress.rs`;
-///   after #100 these take the type: the gateway edge `application_name` makes
-///   it once);
-/// - a page's or a log line's display of a name that failed to validate, so it
-///   cannot be the type (`dashboard/*`, `oidc/mod.rs`'s `not_signed_in`,
-///   `tool/admin.rs`'s `grant_line`, `tool/local/*`, `check.rs`, and
-///   `tool/test_users.rs`'s `copy_grant`, whose resource is the name as the
-///   project's own JSON file spells it; its access is `AccessLevel` now);
-/// - the constructors and readers of the newtypes (`registry/mod.rs`,
-///   `resources/resource.rs`) and `user.rs`'s `is_in`, which compares a
-///   provider's group claim (an open text, not a `Group`).
+/// - `app_logs.rs` 3: `printed(level: &'static str)` is the level of an
+///   Application's console line as the runner prints it (runner text, after
+///   #100); `add`/`take` are keyed by the runner's `Arc<str>`/text application;
+/// - `check.rs` 1: `kind_not_allowed(kind)` names the kind of a declaration the
+///   author wrote, which is not a `ResourceKind` (that is why it is refused);
+/// - `dashboard/admin_pages.rs` 1: `notice_html(.., group)` shows the group as
+///   the form's text after a grant notice, from the redirect's query;
+/// - `dashboard/pages.rs` 3: `refused`, `not_shared`, `no_application` show the
+///   Application name of the address, which may be one that failed the rule
+///   (a page for an unknown name);
+/// - `executor/identity.rs` 1, `gateway/*` 12 (`target_of`, `take`, `release`, `reserve`, `place`, `of_resource`, `log_unavailable*`, the kinds lists), `outbound/limits.rs` 3,
+///   `outbound/wire.rs` 1, `shares.rs` 10, `usage.rs` 1, `storage/bodies.rs` 2,
+///   `storage/files.rs` 2, `storage/directory.rs` 12: keyed by the runner's
+///   shared `Arc<str>` application, taken from `InFlight` (runner text, after
+///   #100, when the runner holds `ApplicationName` and these take it);
+/// - `oidc/mod.rs` 1: `not_signed_in` names the address of the sign-in page
+///   the person asked for (what a request sent);
+/// - `registry/mod.rs` 1: `Which::of_one(application: &str)`, the constructor
+///   that checks the text once at the registry's edge;
+/// - `resources/resource.rs` 1: `GrantUnsettled::new(.., access)`, the
+///   `&'static str` word (from `AccessLevel::word`) that the log record
+///   `GrantUnsettled` writes as its member;
+/// - `storage/cursor.rs` 3: the cursor's MAC is over the bytes of the
+///   resource name as written into the cursor (hash input: the bytes are the
+///   contract);
+/// - `tool/admin.rs` 1: `grant_line` prints what the server answered, as text;
+/// - `tool/test_users.rs` 1: `copy_grant(resource)` is the resource as the
+///   project's own JSON file spells it;
+/// - `user.rs` 1: `is_in(group)` compares a provider's group claim (an open
+///   text, not a `Group`; a `ProviderGroup` type is not made yet).
 ///
-/// Migrating these is follow-up work; none can be transposed with a second
-/// name (that is `NAME_PARAMETERS`).
+/// None can be transposed with a second name (that is `NAME_PARAMETERS`).
 const NAMED_TEXT_PARAMETERS: &[(&str, usize)] = &[
     ("crates/vibe/src/app_logs.rs", 3),
     ("crates/vibe/src/check.rs", 1),
-    ("crates/vibe/src/dashboard/admin_pages.rs", 4),
+    ("crates/vibe/src/dashboard/admin_pages.rs", 1),
     ("crates/vibe/src/dashboard/pages.rs", 3),
     ("crates/vibe/src/executor/identity.rs", 1),
     ("crates/vibe/src/gateway/args.rs", 1),
@@ -229,35 +245,44 @@ const NAMED_TEXT_PARAMETERS: &[(&str, usize)] = &[
     ("crates/vibe/src/outbound/limits.rs", 3),
     ("crates/vibe/src/outbound/wire.rs", 1),
     ("crates/vibe/src/registry/mod.rs", 1),
-    ("crates/vibe/src/resources/connection.rs", 1),
-    ("crates/vibe/src/resources/mod.rs", 2),
-    ("crates/vibe/src/resources/read_back.rs", 2),
-    ("crates/vibe/src/resources/resource.rs", 2),
+    ("crates/vibe/src/resources/resource.rs", 1),
     ("crates/vibe/src/shares.rs", 10),
     ("crates/vibe/src/storage/bodies.rs", 2),
     ("crates/vibe/src/storage/cursor.rs", 3),
     ("crates/vibe/src/storage/directory.rs", 12),
     ("crates/vibe/src/storage/files.rs", 2),
-    ("crates/vibe/src/structure/catalogs.rs", 1),
-    ("crates/vibe/src/structure/definition.rs", 1),
-    ("crates/vibe/src/structure/mod.rs", 4),
     ("crates/vibe/src/tool/admin.rs", 1),
-    ("crates/vibe/src/tool/local/page.rs", 1),
-    ("crates/vibe/src/tool/local/standins.rs", 2),
     ("crates/vibe/src/tool/test_users.rs", 1),
     ("crates/vibe/src/usage.rs", 1),
     ("crates/vibe/src/user.rs", 1),
 ];
 
 /// Fields of text type named like an Application, a Resource, a Group or a
-/// User that remain. Each is one of: a JSON view or request body of the API or
-/// of the tool (the wire's text, which the type at the edge was read from or is
-/// written to: `api/*`, `tool/*`, `dashboard/admin*.rs`, `gateway/wire.rs`,
-/// `gateway/args.rs`); a row of the operation log or the app log read back as
-/// text for display (`oplog.rs`, `app_logs.rs`, `own_db/history.rs`); the
-/// runner's own text (`executor/*`, `registry/types.rs`'s `Serving.application`,
-/// `ingress.rs`, after #100); or the authz crate's own (`authz/src/lib.rs`,
-/// which holds no vibe type). The count only shrinks.
+/// User that remain. Resource and Group names are `ResourceName`/`Group` in
+/// `resources/*`, `structure/*`, `storage/directory.rs`, the standins and the
+/// shared wire views of `api/wire.rs`. What is left, by place:
+///
+/// - the wire text the tool and the API exchange where a malformed value must
+///   still be read and shown or refused with the server's own reason:
+///   `api/wire.rs` 2 (`NoGrant.resource`, `GrantBody.group`), `api/forms.rs` 3,
+///   `api/queries.rs` 6 (the `LogFilter` query members), `api/credentials.rs` 2,
+///   `api/applications.rs` 3, `tool/wire.rs` 7, `tool/*` (CLI arguments as
+///   typed, so an invalid value reaches the server and exits as before);
+/// - the dashboard's forms and filters (`dashboard/admin.rs` 7,
+///   `dashboard/admin_pages.rs` 4): the admin's typed text, which an invalid
+///   value must match nothing of, as before;
+/// - history as written (`oplog.rs` 10: `Entry` carries the runner's
+///   application and user text, and the resource as Application code sent it,
+///   since a refused operation on a non-name is logged with that text;
+///   `Filter` and `LoggedEntry` likewise; `app_logs.rs` 5, `own_db/history.rs`
+///   4, `own_db/migrate.rs` 1);
+/// - the runner's own text, after #100 (`executor/*`, `ingress.rs`,
+///   `gateway/*`, `registry/types.rs`'s `Serving.application`, `shares.rs`);
+/// - `storage/directory.rs` 2: `MarkerFile.resource`, a file's text (a marker
+///   naming a non-name must still read as "marked for another");
+/// - `authz/src/lib.rs` 1: the authz crate holds no vibe type.
+///
+/// The count only shrinks.
 ///
 /// After #100: the runner reads `User.id` as text (`in_flight.user.id.clone()`
 /// is a `String` in `RequestHead`), so `user.rs` holds the field as a `String`
@@ -270,7 +295,7 @@ const NAMED_FIELDS_AS_TEXT: &[(&str, usize)] = &[
     ("crates/vibe/src/api/credentials.rs", 2),
     ("crates/vibe/src/api/forms.rs", 3),
     ("crates/vibe/src/api/queries.rs", 6),
-    ("crates/vibe/src/api/wire.rs", 18),
+    ("crates/vibe/src/api/wire.rs", 2),
     ("crates/vibe/src/app_logs.rs", 5),
     ("crates/vibe/src/dashboard/admin.rs", 7),
     ("crates/vibe/src/dashboard/admin_pages.rs", 4),
@@ -281,22 +306,17 @@ const NAMED_FIELDS_AS_TEXT: &[(&str, usize)] = &[
     ("crates/vibe/src/gateway/transaction.rs", 2),
     ("crates/vibe/src/gateway/wire.rs", 3),
     ("crates/vibe/src/ingress.rs", 2),
-    ("crates/vibe/src/oplog.rs", 11),
+    ("crates/vibe/src/oplog.rs", 10),
     ("crates/vibe/src/own_db/history.rs", 4),
     ("crates/vibe/src/own_db/migrate.rs", 1),
-    ("crates/vibe/src/registry/types.rs", 2),
-    ("crates/vibe/src/resources/read_back.rs", 1),
-    ("crates/vibe/src/resources/resource.rs", 1),
+    ("crates/vibe/src/registry/types.rs", 1),
     ("crates/vibe/src/shares.rs", 1),
     ("crates/vibe/src/storage/directory.rs", 2),
-    ("crates/vibe/src/structure/catalogs.rs", 1),
     ("crates/vibe/src/tool/admin.rs", 10),
     ("crates/vibe/src/tool/deploy.rs", 2),
     ("crates/vibe/src/tool/local/control.rs", 2),
     ("crates/vibe/src/tool/local/dev.rs", 1),
     ("crates/vibe/src/tool/local/mod.rs", 4),
-    ("crates/vibe/src/tool/local/run.rs", 2),
-    ("crates/vibe/src/tool/local/standins.rs", 3),
     ("crates/vibe/src/tool/logs.rs", 3),
     ("crates/vibe/src/tool/pull.rs", 3),
     ("crates/vibe/src/tool/sharing.rs", 2),
@@ -1203,8 +1223,8 @@ fn the_rule_of_a_name_is_its_types_constructor() {
     // The three types exist, each once.
     for (name, home) in [
         ("ApplicationName", "crates/vibe/src/application_name.rs"),
-        ("ResourceName", "crates/vibe/src/resources/mod.rs"),
-        ("Group", "crates/vibe/src/resources/mod.rs"),
+        ("ResourceName", "crates/vibe/src/resource_name.rs"),
+        ("Group", "crates/vibe/src/resource_name.rs"),
     ] {
         let homes: Vec<&String> = parsed
             .iter()

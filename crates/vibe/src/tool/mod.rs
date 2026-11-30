@@ -1409,7 +1409,7 @@ async fn resources() -> Result<Done, Ending> {
             .resources
             .iter()
             .map(|read| ListedResourceOutput {
-                name: &read.face.name,
+                name: read.face.name.as_str(),
                 kind: read.face.kind,
                 description: &read.face.description,
                 owner: &read.face.owner,

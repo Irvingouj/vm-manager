@@ -118,6 +118,7 @@ pub mod platform;
 pub mod platform_db;
 pub mod random;
 pub mod registry;
+pub mod resource_name;
 pub mod resources;
 pub mod runner;
 pub mod sent;

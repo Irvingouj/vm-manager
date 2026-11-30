@@ -9,14 +9,14 @@ use tokio_postgres::{Client, Row};
 use crate::credentials::NotServed;
 use crate::log;
 use crate::platform_db::{DbError, FromRow, all, column, rfc3339};
+use crate::resource_name::{Group, ResourceName};
 use crate::storage::{Directory, Location};
 use crate::throttle::Throttle;
 
 use super::connection::sealed;
 use super::resource::{Database, Granted, Grants, Resource, Unserved};
 use super::{
-    READ_BACK_WAIT, RESOURCE_COLUMNS, ResourceKind, ResourceName, Resources, StoredLevel,
-    StoredResource,
+    READ_BACK_WAIT, RESOURCE_COLUMNS, ResourceKind, Resources, StoredLevel, StoredResource,
 };
 
 /// What a reading of a Resource's row found.
@@ -36,12 +36,9 @@ impl Resources {
     /// its Grants, read under its row's share lock taken without waiting,
     /// and then held in memory. For the API's requests that name a
     /// Resource; operations look in memory only.
-    pub async fn find(&self, name: &str) -> Result<Option<Arc<Resource>>, DbError> {
-        if let Some(found) = self.get(name) {
+    pub async fn find(&self, name: &ResourceName) -> Result<Option<Arc<Resource>>, DbError> {
+        if let Some(found) = self.get(name.as_str()) {
             return Ok(Some(found));
-        }
-        if ResourceName::check(name).is_err() {
-            return Ok(None);
         }
         let read = self
             .database
@@ -59,7 +56,7 @@ impl Resources {
                             RESOURCE_COLUMNS!(),
                             " FROM resources r WHERE r.name = $1 FOR SHARE NOWAIT"
                         ),
-                        &[&name],
+                        &[&name.as_str()],
                     )
                     .await?;
                 let Some(found) = found else {
@@ -425,18 +422,18 @@ struct StoredRow {
     contact: String,
     kind: ResourceKind,
     grants_revision: i64,
-    grants: BTreeMap<String, Granted>,
+    grants: BTreeMap<Group, Granted>,
 }
 
 /// A record of something that could not be read back, without the
 /// database's own words (which could name a role).
-pub(super) fn unknown(resource: &str, error: &DbError) {
+pub(super) fn unknown(resource: &ResourceName, error: &DbError) {
     log::report(&super::GrantsUnknown::failed(resource, error.to_string()));
 }
 
 /// A record of a Resource that could not be found again, without the
 /// database's own words.
-pub(super) fn resource_unknown(resource: &str, error: &DbError) {
+pub(super) fn resource_unknown(resource: &ResourceName, error: &DbError) {
     log::report(&ResourceUnknown {
         resource,
         error: error.to_string(),
@@ -445,11 +442,11 @@ pub(super) fn resource_unknown(resource: &str, error: &DbError) {
 
 log::record_type! {
     /// A Resource's registration could not be read back.
-    ResourceUnknown<'a> = "resource-unknown", Info { resource: &'a str, error: String }
+    ResourceUnknown<'a> = "resource-unknown", Info { resource: &'a ResourceName, error: String }
 }
 
 /// The Grants of rows `group_name, access, revision`, by Group.
-fn grants_of(stored: Vec<StoredGrant>) -> BTreeMap<String, Granted> {
+fn grants_of(stored: Vec<StoredGrant>) -> BTreeMap<Group, Granted> {
     stored
         .into_iter()
         .map(|StoredGrant { group, granted }| (group, granted))
@@ -459,7 +456,7 @@ fn grants_of(stored: Vec<StoredGrant>) -> BTreeMap<String, Granted> {
 /// A Grant as the columns `group_name`, `access`, `revision`, `granted_by`
 /// and `granted_at` hold it, with its Group.
 pub(super) struct StoredGrant {
-    pub(super) group: String,
+    pub(super) group: Group,
     pub(super) granted: Granted,
 }
 

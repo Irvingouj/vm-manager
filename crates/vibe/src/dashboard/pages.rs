@@ -123,8 +123,8 @@ impl<'a> Person<'a> {
     /// `user`, `group` or `everyone`, and the id or the Group.
     pub(super) fn kind(&self) -> (&'static str, Option<&'a str>) {
         match self.named {
-            Named::User(id) => ("user", Some(id)),
-            Named::Group(group) => ("group", Some(group)),
+            Named::User(id) => ("user", Some(id.as_str())),
+            Named::Group(group) => ("group", Some(group.as_str())),
             Named::Everyone => ("everyone", None),
         }
     }
@@ -178,7 +178,7 @@ impl<'a> Person<'a> {
     /// else the email, else the id; the Group; everyone.
     fn object(&self) -> String {
         match self.named {
-            Named::User(id) => self.name.or(self.email).unwrap_or(id).to_owned(),
+            Named::User(id) => self.name.or(self.email).unwrap_or(id.as_str()).to_owned(),
             Named::Group(group) => format!("the Group {group}"),
             Named::Everyone => "everyone".to_owned(),
         }

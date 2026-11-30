@@ -457,7 +457,7 @@ pub(super) async fn change(change: Change, args: &Changed) -> Result<Done, Endin
 /// no record of people, so nothing is said there.
 pub(super) fn entry_words(kept: &Kept, entry: &EntryView<'_>) -> String {
     let text = |text: Option<&Cow<'_, str>>| text.map(|text| Theirs::from(&**text));
-    if let Some(id) = text(entry.named.user.as_ref()) {
+    if let Some(id) = entry.named.user.as_ref().map(|id| Theirs::from(&**id)) {
         let (name, email) = (
             text(entry.name.as_ref().and_then(Option::as_ref)),
             text(entry.email.as_ref().and_then(Option::as_ref)),
@@ -472,7 +472,12 @@ pub(super) fn entry_words(kept: &Kept, entry: &EntryView<'_>) -> String {
             (None, None) => id.to_string(),
         };
     }
-    if let Some(group) = text(entry.named.group.as_ref()) {
+    if let Some(group) = entry
+        .named
+        .group
+        .as_ref()
+        .map(|group| Theirs::from(&**group))
+    {
         return format!("the Group {group}");
     }
     if entry.named.everyone == Some(true) {

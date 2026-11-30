@@ -50,7 +50,7 @@ impl FromRow for ShownRow {
             kinds.into_iter().zip(entries).zip(people).zip(emails)
         {
             contributors.push(ShownPerson {
-                named: Named::of_stored(kind, name),
+                named: Named::of_stored(kind, name)?,
                 name: person,
                 email,
             });
@@ -376,7 +376,8 @@ impl Registry {
                 let mut add = add;
                 if let Some(at) = add.iter().position(|a| remove.contains(a)) {
                     return Ok(Changed::SameInBoth(match add.swap_remove(at) {
-                        Named::User(name) | Named::Group(name) => name,
+                        Named::User(name) => name.into_string(),
+                        Named::Group(name) => name.into_string(),
                         Named::Everyone => "everyone".to_owned(),
                     }));
                 }

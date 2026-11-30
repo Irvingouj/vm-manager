@@ -33,6 +33,26 @@ impl From<&str> for Theirs {
     }
 }
 
+/// A name the installation's answer gave, typed: still `Theirs`, since a Group
+/// or a User id may hold a bidirectional mark, which is printed escaped.
+impl From<&crate::resource_name::ResourceName> for Theirs {
+    fn from(name: &crate::resource_name::ResourceName) -> Self {
+        Self::from(name.as_str())
+    }
+}
+
+impl From<&crate::resource_name::Group> for Theirs {
+    fn from(group: &crate::resource_name::Group) -> Self {
+        Self::from(group.as_str())
+    }
+}
+
+impl From<&crate::user::UserId> for Theirs {
+    fn from(id: &crate::user::UserId) -> Self {
+        Self::from(id.as_str())
+    }
+}
+
 /// Whether `c` is printed escaped rather than as itself, in words and in
 /// JSON alike: a control character (C0, DEL, C1, the line end included), or
 /// a bidirectional mark or override (U+061C, U+200E, U+200F, U+202A to

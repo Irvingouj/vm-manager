@@ -613,7 +613,7 @@ impl Api {
                 Ok(Answer::json(
                     StatusCode::OK,
                     &GoneBackView {
-                        application: Cow::Borrowed(name.as_str()),
+                        application: Cow::Borrowed(name),
                         serving_version: to.map_or(0, VersionNumber::get),
                         was: from.get(),
                         migrations_not_undone: migrations_not_undone

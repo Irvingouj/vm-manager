@@ -710,7 +710,12 @@ fn definition_fingerprint(project: &Path, name: &str) -> Option<Fingerprint> {
         .take(DEFINITION_HEAD_BYTES)
         .read_to_end(&mut head)
         .ok()?;
-    fingerprint_in(&String::from_utf8_lossy(&head), name)
+    // The name is the Manifest's declared Resource: one that is no name has no
+    // definition the program wrote.
+    fingerprint_in(
+        &String::from_utf8_lossy(&head),
+        &crate::resource_name::ResourceName::new(name).ok()?,
+    )
 }
 
 /// Step 4: the Application of the Manifest's name, when there is one, of

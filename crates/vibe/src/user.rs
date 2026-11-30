@@ -73,6 +73,14 @@ impl AsRef<str> for UserId {
     }
 }
 
+/// A set keyed by `UserId` is looked up by the text a caller holds (`Hash`
+/// and `Eq` are those of the text).
+impl std::borrow::Borrow<str> for UserId {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
 impl std::fmt::Display for UserId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)

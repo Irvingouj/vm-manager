@@ -17,7 +17,7 @@ The package `vibe` (`crates/vibe`) is one crate: the platform program (`vibe ser
 - `clock`: the one reader of the system clock, seconds and milliseconds since 1970, an error when it cannot be read.
 - `throttle`: "at most once in this time": when something was last done.
 - `open`: the one type for a JSON value of no fixed shape, always a member of a typed shape (ADR 0029).
-- `words`: the one macro for a closed set of words (`words!`), used by the modules that have one; its `Stored` and `UnknownWord` read a set that lives in another crate (ADR 0036). The names with rules have one home each: `application_name::ApplicationName` (re-exported by `registry`), `resources::ResourceName` and `resources::Group`.
+- `words`: the one macro for a closed set of words (`words!`), used by the modules that have one; its `Stored` and `UnknownWord` read a set that lives in another crate (ADR 0036). The names with rules have one home each: `application_name::ApplicationName` (re-exported by `registry`), `resource_name::ResourceName` and `resource_name::Group` (re-exported by `resources`).
 - `hidden`: a value never shown: the one secret type, overwritten when dropped, and the one comparison of secrets.
 - `config`: the one configuration: the environment read once into typed settings (a path, a key that does not print, a level, a pair of files), each a value or an error that names the variable and never its value; no other module reads the environment (ADR 0035).
 - `log`: the program's log, one JSON record per line.
@@ -50,6 +50,7 @@ The package `vibe` (`crates/vibe`) is one crate: the platform program (`vibe ser
 - `own_tls`: the program serving HTTPS itself.
 - `engine`: the engine that runs Application code.
 - `platform_db`: the platform database: connecting, its structure in numbered steps, a bounded pool.
+- `resource_name`: a Resource's name and a Group's name, each with its one rule (`ResourceName`, `Group`); `resources` re-exports them (ADR 0036).
 - `answer`: an answer of the API, and the one shape of an error's body.
 - `credentials`: the installation's key and what it seals.
 - `executor`: the Database executor: bounded pools to shared databases, the limits of one statement.

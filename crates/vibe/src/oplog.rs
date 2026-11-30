@@ -22,6 +22,7 @@ use std::time::Duration;
 use crate::platform_db::{
     DbError, FromRow, PlatformDatabase, Statement, all, column, rfc3339, sql,
 };
+use crate::resource_name::ResourceName;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio_postgres::Client;
@@ -76,7 +77,7 @@ pub struct Entry<'a> {
 pub struct Pull<'a> {
     pub request: &'a str,
     pub user: &'a str,
-    pub resource: &'a str,
+    pub resource: &'a ResourceName,
 }
 
 /// How an allowed operation ended.
@@ -297,7 +298,7 @@ impl OperationLog {
                      VALUES ($1, $2, NULL, NULL, $3, 'user', false, 'structure', NULL,
                              'unfinished')
                      RETURNING id",
-                    &[&request, &user, &resource],
+                    &[&request, &user, &resource.as_str()],
                 )
                 .await?;
             column(&row, "id")
@@ -321,7 +322,7 @@ impl OperationLog {
                                                 reason)
                      VALUES ($1, $2, NULL, NULL, $3, 'user', false, 'structure', NULL,
                              'refused', 'no-grant')",
-                    &[&request, &user, &resource],
+                    &[&request, &user, &resource.as_str()],
                 )
                 .await?;
             Ok(())

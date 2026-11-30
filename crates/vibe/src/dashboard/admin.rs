@@ -26,6 +26,7 @@ use crate::page_input::{
     FormError, FormProblem as Unread, PageForm, fields_of, read_pairs_leaving_repeats,
 };
 use crate::registry::{ApplicationName, Switch};
+use crate::resource_name::ResourceName;
 use crate::resources::GrantWritten;
 
 type Answer = Response<Full<Bytes>>;
@@ -328,7 +329,12 @@ impl Ingress {
         if let Err(error) = self.registry.probe().await {
             return self.unavailable(viewer, &error);
         }
-        let read = match self.api.read_admin_resource(name).await {
+        // The path's name as it was sent, made a `ResourceName` once, here:
+        // text that is no name is a Resource that is not there.
+        let Ok(typed) = ResourceName::new(name) else {
+            return admin_pages::no_resource(viewer, name);
+        };
+        let read = match self.api.read_admin_resource(&typed).await {
             AdminResourceRead::Found(read) => read,
             AdminResourceRead::NoSuchResource => return admin_pages::no_resource(viewer, name),
             AdminResourceRead::Unknown(resource) => {
@@ -358,7 +364,11 @@ impl Ingress {
         name: &str,
         body: PageForm,
     ) -> Answer {
-        let Some(resource) = (match self.resources.find(name).await {
+        // The path's name as it was sent, made a `ResourceName` once, here.
+        let Ok(typed) = ResourceName::new(name) else {
+            return admin_pages::no_resource(viewer, name);
+        };
+        let Some(resource) = (match self.resources.find(&typed).await {
             Ok(found) => found,
             Err(error) => return self.unavailable(viewer, &error),
         }) else {
@@ -485,7 +495,11 @@ impl Ingress {
         if let Err(error) = self.registry.probe().await {
             return self.unavailable(viewer, &error);
         }
-        let read = match self.api.read_admin_resource(name).await {
+        // The path's name as it was sent, made a `ResourceName` once, here.
+        let Ok(typed) = ResourceName::new(name) else {
+            return admin_pages::no_resource(viewer, name);
+        };
+        let read = match self.api.read_admin_resource(&typed).await {
             AdminResourceRead::Found(read) => read,
             AdminResourceRead::NoSuchResource => return admin_pages::no_resource(viewer, name),
             AdminResourceRead::Unknown(resource) => {
@@ -501,17 +515,18 @@ impl Ingress {
         else {
             return admin_pages::revoke_malformed(viewer, name);
         };
-        let held = read
-            .grants
-            .iter()
-            .find(|grant| grant.group == group.as_str());
+        let held = read.grants.iter().find(|grant| grant.group == group);
         admin_pages::confirm_revoke(viewer, &read, &group, held)
     }
 
     /// `POST /admin/resources/<name>/revoke`: the change `DELETE
     /// /v1/resources/<name>/grants/<group>` makes, through the same write.
     pub(super) async fn revoke(&self, viewer: &Viewer<'_>, name: &str, body: PageForm) -> Answer {
-        let Some(resource) = (match self.resources.find(name).await {
+        // The path's name as it was sent, made a `ResourceName` once, here.
+        let Ok(typed) = ResourceName::new(name) else {
+            return admin_pages::no_resource(viewer, name);
+        };
+        let Some(resource) = (match self.resources.find(&typed).await {
             Ok(found) => found,
             Err(error) => return self.unavailable(viewer, &error),
         }) else {
@@ -725,7 +740,7 @@ fn datetime_local(micros: i64) -> String {
 
 /// The field a refused filter is beside, and words saying what was wrong
 /// and what is taken.
-fn field_error(problem: &LogProblem, typed: &Typed) -> (&'static str, String) {
+fn field_error(problem: &LogProblem, typed: &Typed) -> (LogFilter, String) {
     let quoted = |text: &str| {
         if text.is_empty() {
             String::new()
@@ -735,50 +750,52 @@ fn field_error(problem: &LogProblem, typed: &Typed) -> (&'static str, String) {
     };
     match problem {
         LogProblem::Repeated(name) => (
-            *name,
+            // A repeated name that is no filter (nothing the page's query names
+            // is not one) is shown beside no field, as before.
+            LogFilter::of(name).unwrap_or(LogFilter::Limit),
             "This filter is given twice in the address: give it once.".to_owned(),
         ),
         LogProblem::Order => (
-            LogFilter::Until.word(),
+            LogFilter::Until,
             "\u{201c}Before\u{201d} must be later than \u{201c}From\u{201d}.".to_owned(),
         ),
         LogProblem::Value(LogFilter::User) => (
-            LogFilter::User.word(),
+            LogFilter::User,
             "A user id is 1 to 256 bytes, without control characters.".to_owned(),
         ),
         LogProblem::Value(LogFilter::Application) => (
-            LogFilter::Application.word(),
+            LogFilter::Application,
             "An Application's name is 1 to 63 lower-case letters, digits and hyphens.".to_owned(),
         ),
         LogProblem::Value(LogFilter::Resource) => (
-            LogFilter::Resource.word(),
+            LogFilter::Resource,
             "A Resource's name is lower-case letters, digits and underscores.".to_owned(),
         ),
         LogProblem::Value(LogFilter::Outcome) => (
-            LogFilter::Outcome.word(),
+            LogFilter::Outcome,
             "Choose an outcome: allowed, refused, failed or unfinished.".to_owned(),
         ),
         LogProblem::Value(LogFilter::Host) => (
-            LogFilter::Host.word(),
+            LogFilter::Host,
             "A host is a name or an address, with its port when it is not 443, as the list writes one (api.example.com, api.example.com:8443, [2001:db8::7])."
                 .to_owned(),
         ),
         LogProblem::Value(LogFilter::Since) => (
-            LogFilter::Since.word(),
+            LogFilter::Since,
             format!(
                 "The time{} cannot be read: give a day and a time in UTC, such as 2026-11-21T09:30.",
                 quoted(&typed.since_typed)
             ),
         ),
         LogProblem::Value(LogFilter::Until) => (
-            LogFilter::Until.word(),
+            LogFilter::Until,
             format!(
                 "The time{} cannot be read: give a day and a time in UTC, such as 2026-11-21T09:30.",
                 quoted(&typed.until_typed)
             ),
         ),
         LogProblem::Value(LogFilter::Before | LogFilter::Limit) => (
-            LogFilter::Before.word(),
+            LogFilter::Before,
             "This address does not name a place in the Operation log.".to_owned(),
         ),
     }

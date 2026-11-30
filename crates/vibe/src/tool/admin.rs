@@ -42,7 +42,7 @@ use super::{
     get_signed_in, json_of, not_success, read_kept, refusal, shaped, shell_word, sign_in_expired,
     signed_in,
 };
-use crate::api::{EntriesView, MAX_ENTRY_BYTES};
+use crate::api::{EntriesView, LogFilter, MAX_ENTRY_BYTES};
 use crate::calendar::rfc3339_micros;
 use crate::config::Login;
 use crate::credentials::NotServed;
@@ -660,7 +660,7 @@ fn application_block(words: &mut String, application: &AdminApplicationView<'_>)
 /// and by id; a Group as a Group; everyone.
 fn entry_words(entry: &EntryView<'_>) -> String {
     let text = |text: Option<&Cow<'_, str>>| text.map(|text| Theirs::from(&**text));
-    if let Some(id) = text(entry.named.user.as_ref()) {
+    if let Some(id) = entry.named.user.as_ref().map(|id| Theirs::from(&**id)) {
         let name = text(entry.name.as_ref().and_then(Option::as_ref));
         let email = text(entry.email.as_ref().and_then(Option::as_ref));
         return match (name, email) {
@@ -670,7 +670,12 @@ fn entry_words(entry: &EntryView<'_>) -> String {
             (None, None) => id.to_string(),
         };
     }
-    if let Some(group) = text(entry.named.group.as_ref()) {
+    if let Some(group) = entry
+        .named
+        .group
+        .as_ref()
+        .map(|group| Theirs::from(&**group))
+    {
         return format!("the Group {group}");
     }
     "everyone".to_owned()
@@ -746,17 +751,17 @@ async fn switch(args: &SwitchArgs, switch: Switch) -> Result<Done, Ending> {
 async fn operation_log(args: &OperationLogArgs) -> Result<Done, Ending> {
     let kept = signed_in()?;
     let filters = [
-        ("user", args.user.clone()),
-        ("application", args.application.clone()),
-        ("resource", args.resource.clone()),
-        ("host", args.host.clone()),
-        ("outcome", args.outcome.clone()),
-        ("since", args.since.clone()),
-        ("until", args.until.clone()),
+        (LogFilter::User.word(), args.user.clone()),
+        (LogFilter::Application.word(), args.application.clone()),
+        (LogFilter::Resource.word(), args.resource.clone()),
+        (LogFilter::Host.word(), args.host.clone()),
+        (LogFilter::Outcome.word(), args.outcome.clone()),
+        (LogFilter::Since.word(), args.since.clone()),
+        (LogFilter::Until.word(), args.until.clone()),
     ];
     let mut asked: Vec<(&str, Option<String>)> = filters.to_vec();
-    asked.push(("limit", args.limit.map(|n| n.to_string())));
-    asked.push(("before", args.before.map(|n| n.to_string())));
+    asked.push((LogFilter::Limit.word(), args.limit.map(|n| n.to_string())));
+    asked.push((LogFilter::Before.word(), args.before.map(|n| n.to_string())));
     let answer = get_signed_in(&kept, &format!("/v1/operation-log{}", query_of(&asked))).await?;
     let page: EntriesView = shaped(kept.at(), &answer)?;
     let mut words = String::new();
@@ -777,8 +782,8 @@ async fn operation_log(args: &OperationLogArgs) -> Result<Done, Ending> {
     }
     if let Some(earlier) = page.earlier {
         let mut again: Vec<(&str, Option<String>)> = filters.to_vec();
-        again.push(("limit", args.limit.map(|n| n.to_string())));
-        again.push(("before", Some(earlier.to_string())));
+        again.push((LogFilter::Limit.word(), args.limit.map(|n| n.to_string())));
+        again.push((LogFilter::Before.word(), Some(earlier.to_string())));
         say!(
             words,
             "Older entries match: vibe admin operation-log{}",
@@ -1193,7 +1198,7 @@ async fn resources(args: &ResourcesArgs) -> Result<Done, Ending> {
                 say!(
                     words,
                     "More Resources follow: vibe admin resources --after {}",
-                    shell_word(next)
+                    shell_word(next.as_str())
                 );
             }
             Ok(Done::of(&page, words)?)
@@ -1222,9 +1227,9 @@ fn resource_block(words: &mut String, resource: &AdminResourceView) {
     if let Some(logins) = &resource.logins {
         let mut held: Vec<&str> = Vec::new();
         for (has, shown) in [
-            (logins.read, "read"),
-            (logins.write, "write"),
-            (logins.structure, "structure"),
+            (logins.read, AccessLevel::Read.word()),
+            (logins.write, AccessLevel::Write.word()),
+            (logins.structure, AccessLevel::Structure.word()),
         ] {
             if has {
                 held.push(shown);
@@ -2151,7 +2156,15 @@ mod resource_view_tests {
         let page: AdminResourcesView =
             shaped(at(), json!({"resources": [resource()], "next": "x"}))
                 .unwrap_or_else(|_| unreachable!());
-        assert_eq!((page.resources.len(), page.next.as_deref()), (1, Some("x")));
+        assert_eq!(
+            (
+                page.resources.len(),
+                page.next
+                    .as_ref()
+                    .map(crate::resource_name::ResourceName::as_str)
+            ),
+            (1, Some("x"))
+        );
         let mut changed = resource();
         changed["warnings"] = json!([]);
         let changed: AdminChangedView = shaped(at(), changed).unwrap_or_else(|_| unreachable!());

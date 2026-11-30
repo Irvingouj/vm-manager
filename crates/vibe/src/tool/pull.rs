@@ -228,7 +228,7 @@ impl<'a> Pull<'a> {
             StructureAnswer::Database(view) => (&view.resource, view.kind),
             StructureAnswer::Storage(view) => (&view.resource, view.kind),
         };
-        if **resource != *self.name {
+        if resource.as_str() != self.name {
             return Err(unexpected(
                 kept.at(),
                 "its answer is not the structure of the Resource asked for",
