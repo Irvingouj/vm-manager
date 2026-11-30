@@ -264,15 +264,12 @@ impl PlatformDatabase {
                 )
             })?;
         database.close_to_public(address).await?;
-        log::record(
-            "platform-database",
-            serde_json::json!({
-                "database": address.database(),
-                "server": address.server(),
-                "steps_applied": applied,
-                "structure_step": steps::STEPS.len(),
-            }),
-        );
+        log::report(&PlatformDatabaseOpened {
+            database: address.database(),
+            server: &address.server(),
+            steps_applied: &applied,
+            structure_step: steps::STEPS.len(),
+        });
         Ok(database)
     }
 
@@ -352,14 +349,11 @@ impl PlatformDatabase {
             "REVOKE CONNECT ON DATABASE {} FROM PUBLIC",
             quote_identifier(address.database())
         );
-        log::record(
-            "platform-database-open",
-            serde_json::json!({
-                "database": address.database(),
-                "server": address.server(),
-                "statement": statement,
-            }),
-        );
+        log::report(&PlatformDatabaseOpen {
+            database: address.database(),
+            server: &address.server(),
+            statement: &statement,
+        });
         Err(OpenError::new(
             None,
             format!(
@@ -449,10 +443,10 @@ async fn create_database(address: &DatabaseAddress, limits: &PoolLimits) -> Resu
     .and_then(|r| r);
     match created {
         Ok(()) => {
-            log::record(
-                "platform-database-created",
-                serde_json::json!({ "database": address.database(), "server": address.server() }),
-            );
+            log::report(&PlatformDatabaseCreated {
+                database: address.database(),
+                server: &address.server(),
+            });
             Ok(())
         }
         Err(error)
@@ -679,6 +673,38 @@ pub(crate) async fn read_only_within<'a>(
     let transaction = client.build_transaction().read_only(true).start().await?;
     transaction.batch_execute(&statement_timeout(limit)).await?;
     Ok(transaction)
+}
+
+log::record_type! {
+    /// The platform database was opened and its structure is in step.
+    PlatformDatabaseOpened<'a> = "platform-database", Info {
+        database: &'a str,
+        server: &'a str,
+        steps_applied: &'a [i32],
+        structure_step: usize,
+    }
+}
+
+log::record_type! {
+    /// The platform database was closed to the public.
+    PlatformDatabaseOpen<'a> = "platform-database-open", Info {
+        database: &'a str,
+        server: &'a str,
+        statement: &'a str,
+    }
+}
+
+log::record_type! {
+    /// The platform database was created.
+    PlatformDatabaseCreated<'a> = "platform-database-created", Info {
+        database: &'a str,
+        server: &'a str,
+    }
+}
+
+log::record_type! {
+    /// A statement against the platform database failed.
+    PlatformDatabaseFailed = "platform-database-failed", Error { error: String }
 }
 
 #[cfg(test)]

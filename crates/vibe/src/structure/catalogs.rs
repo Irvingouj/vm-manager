@@ -285,10 +285,10 @@ impl Reading<'_, '_> {
             // query_canceled: the statement_timeout set above.
             Err(Failure::Database { code, .. }) if code == "57014" => Err(Failed::Time),
             Err(Failure::Database { code, .. }) => {
-                log::record(
-                    "structure-unavailable",
-                    serde_json::json!({ "resource": self.resource, "code": code }),
-                );
+                log::report(&StructureUnavailable {
+                    resource: self.resource,
+                    code: &code,
+                });
                 Err(Failed::Unavailable)
             }
             Err(Failure::Unavailable) => Err(Failed::Unavailable),
@@ -315,10 +315,7 @@ fn taken(rows: &Rows) -> usize {
 /// The catalogs answered something this program does not read: a newer
 /// Postgres, or a bug. Unavailable, said once in the program's log.
 fn unreadable(what: &str) -> Failed {
-    log::record(
-        "structure-unreadable",
-        serde_json::json!({ "problem": what }),
-    );
+    log::report(&StructureUnreadable { problem: what });
     Failed::Unavailable
 }
 
@@ -576,4 +573,14 @@ fn action(code: &str) -> Result<Action, Failed> {
         "d" => Ok(Action::SetDefault),
         _ => Err(unreadable("a foreign key action of another kind")),
     }
+}
+
+log::record_type! {
+    /// The database refused the Structure puller's statement.
+    StructureUnavailable<'a> = "structure-unavailable", Warn { resource: &'a str, code: &'a str }
+}
+
+log::record_type! {
+    /// The catalogs answered something this program does not read.
+    StructureUnreadable<'a> = "structure-unreadable", Error { problem: &'a str }
 }

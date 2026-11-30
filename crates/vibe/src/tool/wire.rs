@@ -24,6 +24,60 @@ use crate::structure::Unsupported;
 /// own, passed through as they are.
 pub(super) type Rest = BTreeMap<String, Open>;
 
+/// An item of a report (a problem, a warning or a note): a `reason` and a
+/// `message`, the `check` that found it when a check did, and the members its
+/// reason carries beside them (the contract names them reason by reason:
+/// `resource`, `file`, `line`..), written as they were put in with
+/// [`Notice::with`]. Read back, what it does not name is kept as it is.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(super) struct Notice {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<String>,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub message: String,
+    #[serde(flatten)]
+    pub more: Rest,
+}
+
+impl Notice {
+    /// An item with its `reason` and `message`.
+    pub(super) fn new(reason: &str, message: impl Into<String>) -> Self {
+        Self {
+            check: None,
+            reason: reason.to_owned(),
+            message: message.into(),
+            more: Rest::new(),
+        }
+    }
+
+    /// That `check` found it.
+    pub(super) fn found_by(mut self, check: &str) -> Self {
+        self.check = Some(check.to_owned());
+        self
+    }
+
+    /// The member `name` read as `T`, when it is there and is one.
+    pub(super) fn member<T: serde::de::DeserializeOwned>(&self, name: &str) -> Option<T> {
+        self.more.get(name).and_then(|member| member.to::<T>().ok())
+    }
+
+    /// Whether the member `name` holds `value`.
+    pub(super) fn says(&self, name: &str, value: &(impl Serialize + ?Sized)) -> bool {
+        Open::from_typed(value)
+            .ok()
+            .is_some_and(|wanted| self.more.get(name) == Some(&wanted))
+    }
+
+    /// The member `name`, with `value` (`null` for a `None`).
+    pub(super) fn with(mut self, name: &str, value: &(impl Serialize + ?Sized)) -> Self {
+        self.more
+            .insert(name.to_owned(), Open::from_typed(value).unwrap_or_default());
+        self
+    }
+}
+
 /// An ending's JSON read back to be amended: like [`Report`], but a
 /// `message` that was not there stays not there.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -174,7 +228,7 @@ pub(super) struct GoBackOutput<'a> {
     pub disabled: Option<&'a DisabledView<'a>>,
     /// The `application-disabled` warning, only when it is disabled.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub warnings: Option<[Open; 1]>,
+    pub warnings: Option<[Notice; 1]>,
 }
 
 /// What `vibe share`, `vibe unshare` and `vibe contributors add|remove` print
@@ -273,7 +327,7 @@ mod tests {
 
     use super::Done;
     use super::{
-        BuildFailed, DataLoss, DataLossMigrations, Destroys, MigrationLoss, Report, Rest,
+        BuildFailed, DataLoss, DataLossMigrations, Destroys, MigrationLoss, Notice, Report, Rest,
         UncommittedChanges, error_done,
     };
     use super::{
@@ -537,9 +591,7 @@ mod tests {
         };
         let with = GoBackOutput {
             disabled: Some(&disabled),
-            warnings: Some([Open::from(
-                json!({"reason": "application-disabled", "message": "m"}),
-            )]),
+            warnings: Some([Notice::new("application-disabled", "m")]),
             ..plain
         };
         assert_eq!(

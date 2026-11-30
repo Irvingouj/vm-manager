@@ -189,16 +189,13 @@ impl Resources {
                     },
                     revision,
                 );
-                log::record(
-                    "grant-set",
-                    serde_json::json!({
-                        "resource": &resource.name,
-                        "group": group,
-                        "access": access,
-                        "was": was.map(level_name),
-                        "by": by,
-                    }),
-                );
+                log::report(&GrantSet {
+                    resource: &resource.name,
+                    group,
+                    access,
+                    was: was.map(level_name),
+                    by,
+                });
                 Ok(GrantWritten::Written(GrantChange { changed: true, was }))
             }
             Ok(WrittenGrant::Unchanged { was }) => {
@@ -300,15 +297,12 @@ impl Resources {
                 match was {
                     Some(was) => {
                         resource.uninstall(group, revision);
-                        log::record(
-                            "grant-revoked",
-                            serde_json::json!({
-                                "resource": &resource.name,
-                                "group": group,
-                                "was": level_name(was),
-                                "by": by,
-                            }),
-                        );
+                        log::report(&GrantRevoked {
+                            resource: &resource.name,
+                            group,
+                            was: level_name(was),
+                            by,
+                        });
                         Ok(GrantWritten::Written(GrantChange {
                             changed: true,
                             was: Some(was),
@@ -374,5 +368,26 @@ impl Resources {
             Ok(written) => written,
             Err(_) => Err(DbError::timed_out("the write of the Grant", WRITE_ROW_WAIT)),
         }
+    }
+}
+
+log::record_type! {
+    /// A Group was granted access to a Resource.
+    GrantSet<'a> = "grant-set", Info {
+        resource: &'a str,
+        group: &'a str,
+        access: &'a str,
+        was: Option<&'static str>,
+        by: Option<&'a str>,
+    }
+}
+
+log::record_type! {
+    /// A Group's access to a Resource was revoked.
+    GrantRevoked<'a> = "grant-revoked", Info {
+        resource: &'a str,
+        group: &'a str,
+        was: &'static str,
+        by: Option<&'a str>,
     }
 }

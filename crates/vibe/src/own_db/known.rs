@@ -163,10 +163,10 @@ impl Unusable {
         if !self.said.due(force) {
             return;
         }
-        log::record(
-            "own-database-unusable",
-            serde_json::json!({ "application": application, "problem": self.problem.as_str() }),
-        );
+        log::report(&OwnDatabaseUnusable {
+            application,
+            problem: self.problem.as_str(),
+        });
     }
 }
 
@@ -232,3 +232,11 @@ SELECT a.name, o.form,
   LEFT JOIN pg_catalog.pg_roles ow ON ow.rolname = $1 || '_app_' || o.application_id::text || '_owner'
   LEFT JOIN pg_catalog.pg_database d ON d.datname = $1 || '_app_' || o.application_id::text
  WHERE o.ready AND ($2::bigint IS NULL OR o.application_id = $2)";
+
+log::record_type! {
+    /// An own database cannot be used.
+    OwnDatabaseUnusable<'a> = "own-database-unusable", Warn {
+        application: &'a str,
+        problem: &'a str,
+    }
+}

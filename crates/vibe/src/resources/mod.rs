@@ -535,10 +535,7 @@ impl Resources {
             all.insert(resource.name.clone(), Arc::new(resource));
         }
         if !unknown.is_empty() {
-            log::record(
-                "grants-unknown",
-                serde_json::json!({ "resources": unknown }),
-            );
+            log::report(&GrantsUnknownMany { resources: unknown });
         }
         // The directories, opened together, waited for START_WAIT in all.
         let deadline = tokio::time::Instant::now() + crate::storage::directory::START_WAIT;
@@ -674,6 +671,11 @@ impl Resources {
     pub fn has_vault(&self) -> bool {
         self.vault.is_some()
     }
+}
+
+log::record_type! {
+    /// Resources whose Grants are not known until they are read back.
+    GrantsUnknownMany = "grants-unknown", Warn { resources: Vec<String> }
 }
 
 #[cfg(test)]

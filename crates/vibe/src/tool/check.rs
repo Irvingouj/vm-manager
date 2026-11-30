@@ -68,7 +68,6 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
 
 use super::child::{Kept, Lines, Sink};
 use super::credential_file::Place;
@@ -79,12 +78,14 @@ use super::project_tools::{
 };
 use super::pull::INDEX_FIRST_LINE;
 use super::theirs::Theirs;
+use super::wire::Notice;
 use super::{
     Done, Ending, Exit, Output, get_signed_in, project_of, read_kept, resource_folder,
     resources_folder, shaped,
 };
 use crate::answer::{ErrorWords, NoExtras};
 use crate::api::wire::{ResourceRead, ResourcesView};
+use crate::open::{ObjectOnly, Open, lenient};
 use crate::registry::Access;
 use crate::resources::is_resource_name;
 use crate::structure::FIRST_LINE as SCHEMA_FIRST_LINE;
@@ -250,9 +251,9 @@ pub(super) struct Packages {
 /// What the four checks found.
 #[derive(Default)]
 pub(super) struct Found {
-    pub problems: Vec<Value>,
-    pub warnings: Vec<Value>,
-    pub notes: Vec<Value>,
+    pub problems: Vec<Notice>,
+    pub warnings: Vec<Notice>,
+    pub notes: Vec<Notice>,
 }
 
 /// The Manifest as the SDK's tooling reads it.
@@ -266,7 +267,7 @@ pub(super) struct Manifest {
     /// (`postgres` or `storage`).
     pub kinds: BTreeMap<String, String>,
     /// `{ "resources": { ... } }`, as the tooling answered it.
-    pub declared_access: Value,
+    pub declared_access: Open,
 }
 
 async fn checked(project: &Path, own: &Path, stage: &Cell<Stage>) -> Result<Done, Ending> {
@@ -306,8 +307,8 @@ fn words(message: &str) -> String {
     Theirs::from(message).to_string()
 }
 
-fn message_of(item: &Value) -> &str {
-    item.get("message").and_then(Value::as_str).unwrap_or("")
+fn message_of(item: &Notice) -> &str {
+    &item.message
 }
 
 /// The check's report: `Ok` when there is no problem, else the ending
@@ -337,9 +338,8 @@ pub(super) fn report(found: Found, preface: &str) -> Result<Done, Ending> {
         }
         text.push_str(&format!("{title}:\n"));
         for item in items {
-            let reason = item.get("reason").and_then(Value::as_str).unwrap_or("");
-            let check = item.get("check").and_then(Value::as_str);
-            match check.filter(|_| with_check) {
+            let reason = item.reason.as_str();
+            match item.check.as_deref().filter(|_| with_check) {
                 Some(check) => text.push_str(&format!(
                     "  - [{check}] {reason}: {}\n",
                     words(message_of(item))
@@ -428,73 +428,67 @@ pub(super) async fn manifest(
         )
         .await
         .map_err(|error| tool_failed("node", &format!("cannot be started ({error})"), who))?;
-    let answer: Option<Value> = if ran.out.over {
+    // What the tooling answers (the SDK's own protocol): read as far as the
+    // tool uses it, and no stricter.
+    let answer: Option<ManifestAnswer> = if ran.out.over {
         None
     } else {
-        serde_json::from_slice(ran.out.bytes()).ok()
+        serde_json::from_slice::<Open>(ran.out.bytes())
+            .ok()
+            .map(|open| open.to::<ManifestAnswer>().unwrap_or_default())
     };
     match (ran.status.code(), answer) {
-        (Some(0), Some(mut answer)) => {
+        (Some(0), Some(answer)) => {
             let mut declared = BTreeMap::new();
             let mut kinds = BTreeMap::new();
-            if let Some(Value::Object(resources)) = answer.pointer("/declared_access/resources") {
-                for (name, resource) in resources {
-                    let access = match resource.get("access") {
-                        Some(Value::String(access)) => access.as_str(),
-                        _ => "read",
-                    };
-                    declared.insert(name.clone(), access.to_owned());
-                    let kind = match resource.get("kind") {
-                        Some(Value::String(kind)) => kind.as_str(),
-                        _ => "postgres",
-                    };
-                    kinds.insert(name.clone(), kind.to_owned());
-                }
+            let read = answer
+                .declared_access
+                .as_ref()
+                .and_then(|open| open.to::<ObjectOnly<DeclaredResources>>().ok())
+                .map(|only| only.0)
+                .unwrap_or_default();
+            for (name, resource) in read.resources {
+                declared.insert(name.clone(), resource.access);
+                kinds.insert(name, resource.kind);
             }
-            let mut text = |key: &str| match answer.get_mut(key).map(Value::take) {
-                Some(Value::String(text)) => Some(text),
-                _ => None,
+            let declared_access = match answer.declared_access {
+                Some(open) => open,
+                None => Open::from_typed(&crate::registry::DeclaredAccess::default())?,
             };
-            let name = text("name").unwrap_or_default();
-            let description = text("description");
-            let declared_access = answer
-                .get_mut("declared_access")
-                .map(Value::take)
-                .unwrap_or_else(|| json!({ "resources": {} }));
             Ok(Some(Manifest {
-                name,
-                description,
+                name: answer.name,
+                description: answer.description,
                 declared,
                 kinds,
                 declared_access,
             }))
         }
-        (Some(2), Some(mut answer)) if answer.get("error").is_some_and(Value::is_object) => {
-            let mut error = answer.get_mut("error").map(Value::take).unwrap_or_default();
+        (
+            Some(2),
+            Some(ManifestAnswer {
+                error: Some(error), ..
+            }),
+        ) => {
             let reason = error
-                .get("reason")
-                .and_then(Value::as_str)
-                .unwrap_or("manifest-invalid")
-                .to_owned();
-            let message = error.get("message").and_then(Value::as_str).unwrap_or("");
-            let line = error.get("line").and_then(Value::as_u64);
-            let column = error.get("column").and_then(Value::as_u64);
+                .reason
+                .unwrap_or_else(|| "manifest-invalid".to_owned());
+            let (line, column) = (error.line, error.column);
             let place = match (line, column) {
                 (Some(line), Some(column)) => format!("manifest.ts, line {line}, column {column}"),
                 (Some(line), None) => format!("manifest.ts, line {line}"),
                 _ => "manifest.ts".to_owned(),
             };
-            let message =
-                format!("{place}: {message} Correct manifest.ts, then run vibe check again.");
-            let file = error.get_mut("file").map(Value::take).unwrap_or_default();
-            found.problems.push(json!({
-                "check": "manifest",
-                "reason": reason,
-                "message": message,
-                "file": file,
-                "line": line,
-                "column": column,
-            }));
+            let message = format!(
+                "{place}: {} Correct manifest.ts, then run vibe check again.",
+                error.message
+            );
+            found.problems.push(
+                Notice::new(&reason, message)
+                    .found_by("manifest")
+                    .with("file", &error.file)
+                    .with("line", &line)
+                    .with("column", &column),
+            );
             Ok(None)
         }
         _ => Err(tool_failed(
@@ -507,6 +501,91 @@ pub(super) async fn manifest(
             who,
         )),
     }
+}
+
+/// What the SDK's tooling answers to `manifest`: the Manifest, or, when it
+/// ended with `2`, the `error` it found in it. A member that is not what it
+/// should be is as if it were not there.
+#[derive(Default, Deserialize)]
+struct ManifestAnswer {
+    #[serde(default, deserialize_with = "lenient")]
+    name: String,
+    #[serde(default, deserialize_with = "lenient")]
+    description: Option<String>,
+    /// The `declared_access` as it came; none when it was not there.
+    #[serde(default)]
+    declared_access: Option<Open>,
+    #[serde(default, deserialize_with = "lenient_error")]
+    error: Option<ManifestError>,
+}
+
+/// The Resources of a `declared_access`, each with its access and kind.
+#[derive(Default, Deserialize)]
+struct DeclaredResources {
+    #[serde(default, deserialize_with = "lenient_resources")]
+    resources: BTreeMap<String, DeclaredResource>,
+}
+
+/// One Resource of a `declared_access`: a member that is not text is `read`
+/// and `postgres`.
+struct DeclaredResource {
+    access: String,
+    kind: String,
+}
+
+impl<'de> Deserialize<'de> for DeclaredResource {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Default, Deserialize)]
+        struct Members {
+            #[serde(default, deserialize_with = "lenient")]
+            access: Option<String>,
+            #[serde(default, deserialize_with = "lenient")]
+            kind: Option<String>,
+        }
+        let open = Open::deserialize(deserializer)?;
+        let members = open
+            .to::<ObjectOnly<Members>>()
+            .map(|only| only.0)
+            .unwrap_or_default();
+        Ok(Self {
+            access: members.access.unwrap_or_else(|| "read".to_owned()),
+            kind: members.kind.unwrap_or_else(|| "postgres".to_owned()),
+        })
+    }
+}
+
+/// `resources`, when it is an object of Resources; none when it is not.
+fn lenient_resources<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, DeclaredResource>, D::Error> {
+    Ok(Open::deserialize(deserializer)?
+        .to::<BTreeMap<String, DeclaredResource>>()
+        .unwrap_or_default())
+}
+
+/// The `error` of an answer: only an object is one.
+fn lenient_error<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<ManifestError>, D::Error> {
+    Ok(Open::deserialize(deserializer)?
+        .to::<ObjectOnly<ManifestError>>()
+        .ok()
+        .map(|only| only.0))
+}
+
+/// The `error` the tooling found in the Manifest.
+#[derive(Default, Deserialize)]
+struct ManifestError {
+    #[serde(default, deserialize_with = "lenient")]
+    reason: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    message: String,
+    #[serde(default, deserialize_with = "lenient")]
+    line: Option<u64>,
+    #[serde(default, deserialize_with = "lenient")]
+    column: Option<u64>,
+    #[serde(default)]
+    file: Open,
 }
 
 /// How the first line of a file stands.
@@ -641,12 +720,14 @@ pub(super) fn resources(
             } else {
                 format!("the Resources registered are: {}", names.join(", "))
             };
-            found.problems.push(json!({
-                "check": "resources",
-                "reason": "resource-not-registered",
-                "resource": name,
-                "message": format!("manifest.ts declares the Resource {name}, and no Resource of that name is registered on the installation ({those}): correct the name in manifest.ts, or ask a Platform administrator to register it, then run vibe check again"),
-            }));
+            found.problems.push(
+                Notice::new(
+                    "resource-not-registered",
+                    format!("manifest.ts declares the Resource {name}, and no Resource of that name is registered on the installation ({those}): correct the name in manifest.ts, or ask a Platform administrator to register it, then run vibe check again"),
+                )
+                .found_by("resources")
+                .with("resource", name),
+            );
             continue;
         };
         // The kind the Manifest declares must be the kind the installation
@@ -654,14 +735,16 @@ pub(super) fn resources(
         // checking and deploying"): one problem is enough, as for a
         // Resource nothing of is registered.
         if resource.face.kind.name() != kind {
-            found.problems.push(json!({
-                "check": "resources",
-                "reason": "resource-kind-mismatch",
-                "resource": name,
-                "declared_kind": kind,
-                "registered_kind": resource.face.kind.name(),
-                "message": format!("manifest.ts declares {name} with kind `{kind}`, and the Resource {name} registered on the installation is of kind `{}`: correct `kind` in manifest.ts, or choose another Resource, then run vibe check again", resource.face.kind.name()),
-            }));
+            found.problems.push(
+                Notice::new(
+                    "resource-kind-mismatch",
+                    format!("manifest.ts declares {name} with kind `{kind}`, and the Resource {name} registered on the installation is of kind `{}`: correct `kind` in manifest.ts, or choose another Resource, then run vibe check again", resource.face.kind.name()),
+                )
+                .found_by("resources")
+                .with("resource", name)
+                .with("declared_kind", &kind)
+                .with("registered_kind", &resource.face.kind.name()),
+            );
             continue;
         }
         if is_resource_name(name) {
@@ -673,14 +756,16 @@ pub(super) fn resources(
                 Some(level) => format!("you hold {name} at {level} only"),
                 None => format!("you hold no Grant on {name}"),
             };
-            found.warnings.push(json!({
-                "reason": "own-grant-below-declared",
-                "resource": name,
-                "declared": access,
-                "held": held,
-                "contact": resource.face.contact,
-                "message": format!("manifest.ts declares {name} at {access}, and {holding}: the Application will refuse its operations on {name} at {access} to you, and to every User whose Groups hold no Grant at {access} or above. To use it yourself, ask {} for a Grant at {access}; tell the Builder who will be refused", resource.face.contact),
-            }));
+            found.warnings.push(
+                Notice::new(
+                    "own-grant-below-declared",
+                    format!("manifest.ts declares {name} at {access}, and {holding}: the Application will refuse its operations on {name} at {access} to you, and to every User whose Groups hold no Grant at {access} or above. To use it yourself, ask {} for a Grant at {access}; tell the Builder who will be refused", resource.face.contact),
+                )
+                .with("resource", name)
+                .with("declared", access)
+                .with("held", &held)
+                .with("contact", &resource.face.contact),
+            );
         }
     }
 
@@ -702,11 +787,13 @@ pub(super) fn resources(
         let pulled_database =
             matches!(first_line(&schema, SCHEMA_FIRST_LINE), FirstLine::Generated);
         if pulled_database || matches!(storage_file_state(project, &name), FirstLine::Generated) {
-            found.notes.push(json!({
-                "reason": "pulled-not-declared",
-                "resource": name,
-                "message": format!("resources/{name}/ holds a pulled Resource that manifest.ts does not declare: declare {name} in manifest.ts if the Application uses it, or remove the folder resources/{name}/"),
-            }));
+            found.notes.push(
+                Notice::new(
+                    "pulled-not-declared",
+                    format!("resources/{name}/ holds a pulled Resource that manifest.ts does not declare: declare {name} in manifest.ts if the Application uses it, or remove the folder resources/{name}/"),
+                )
+                .with("resource", &name),
+            );
         }
     }
 }
@@ -764,12 +851,14 @@ fn pulled(project: &Path, name: &str, kind: &str, found: &mut Found) {
     } else {
         format!("run `vibe pull {name}`")
     };
-    found.problems.push(json!({
-        "check": "resources",
-        "reason": "resource-not-pulled",
-        "resource": name,
-        "message": format!("manifest.ts declares {name}, and it is not pulled: {}. To pull it, {fix}, then run vibe check again", wrong.join("; ")),
-    }));
+    found.problems.push(
+        Notice::new(
+            "resource-not-pulled",
+            format!("manifest.ts declares {name}, and it is not pulled: {}. To pull it, {fix}, then run vibe check again", wrong.join("; ")),
+        )
+        .found_by("resources")
+        .with("resource", name),
+    );
 }
 /// The `migrations` check: `drizzle-kit generate` against a copy of
 /// `migrations/` in the check's own folder, and the copy read by the check
@@ -784,13 +873,15 @@ pub(super) async fn migrations(
 ) -> Result<(), Ending> {
     drizzle::copy_migrations(cx, who)?;
     let outcome = drizzle::generate(cx, &packages.drizzle_kit, &[], who).await?;
-    let behind = |message: &str| json!({ "check": "migrations", "reason": "migrations-behind", "message": message });
+    let behind = |message: &str| Notice::new("migrations-behind", message).found_by("migrations");
     match outcome {
-        Outcome::Unreadable { what, stray } => found.problems.push(json!({
-            "check": "migrations",
-            "reason": "migrations-unreadable",
-            "message": drizzle::unreadable_message(&what, stray, &WHO),
-        })),
+        Outcome::Unreadable { what, stray } => found.problems.push(
+            Notice::new(
+                "migrations-unreadable",
+                drizzle::unreadable_message(&what, stray, &WHO),
+            )
+            .found_by("migrations"),
+        ),
         Outcome::Written(_) => found.problems.push(behind(
             "src/db/schema.ts changed since the last migration in migrations/: generating migrations now would write one. Generate it with `vibe generate`, which writes it into migrations/ and stops before one that destroys data (then ask the Builder, as it says), read the SQL it wrote, then run vibe check again",
         )),
@@ -798,11 +889,10 @@ pub(super) async fn migrations(
         Outcome::Asked => found.problems.push(behind(
             "src/db/schema.ts changed since the last migration in migrations/, and drizzle-kit has a question about the change (a table or column renamed, or removed and made anew?) that it cannot ask without a terminal, so `vibe generate` writes nothing for it: make the change in steps, each followed by `vibe generate` (add the new column or table, keeping the old one; copy the values in an empty migration made with `vibe generate --empty`; then remove the old one), then run vibe check again",
         )),
-        Outcome::SchemaFailed(how) => found.problems.push(json!({
-            "check": "migrations",
-            "reason": "own-schema-failed",
-            "message": drizzle::schema_failed(&how, &WHO),
-        })),
+        Outcome::SchemaFailed(how) => found.problems.push(
+            Notice::new("own-schema-failed", drizzle::schema_failed(&how, &WHO))
+                .found_by("migrations"),
+        ),
     }
     Ok(())
 }
@@ -960,41 +1050,41 @@ pub(super) async fn types(
                 error.message.trim_end_matches('.')
             ),
         };
-        found.problems.push(json!({
-            "check": "types",
-            "reason": "type-error",
-            "message": message,
-            "file": error.file,
-            "line": error.line,
-            "column": error.column,
-        }));
+        found.problems.push(
+            Notice::new("type-error", message)
+                .found_by("types")
+                .with("file", &error.file)
+                .with("line", &error.line)
+                .with("column", &error.column),
+        );
     }
     if errors.more > 0 {
         let more = errors.more;
         let s = if more == 1 { "" } else { "s" };
-        found.problems.push(json!({
-            "check": "types",
-            "reason": "type-error",
-            "message": format!("and {more} more type error{s} after these {MAX_TYPE_ERRORS}: correct these first, then run vibe check again to see the rest"),
-            "more": more,
-        }));
+        found.problems.push(
+            Notice::new(
+                "type-error",
+                format!("and {more} more type error{s} after these {MAX_TYPE_ERRORS}: correct these first, then run vibe check again to see the rest"),
+            )
+            .found_by("types")
+            .with("more", &more),
+        );
     }
     if errors.kept.is_empty() && !ran.status.success() {
-        let mut problem = Map::new();
-        problem.insert("check".into(), json!("types"));
-        problem.insert("reason".into(), json!("type-error"));
-        problem.insert(
-            "message".into(),
-            json!(format!(
-                "tsc {} and gave no error it could place ({}): correct what it names, then run vibe check again",
-                ended(ran.status),
-                cx.words(&ran.err.text(), &errors.other.text())
-            )),
+        found.problems.push(
+            Notice::new(
+                "type-error",
+                format!(
+                    "tsc {} and gave no error it could place ({}): correct what it names, then run vibe check again",
+                    ended(ran.status),
+                    cx.words(&ran.err.text(), &errors.other.text())
+                ),
+            )
+            .found_by("types")
+            .with("file", &None::<String>)
+            .with("line", &None::<u64>)
+            .with("column", &None::<u64>),
         );
-        for field in ["file", "line", "column"] {
-            problem.insert(field.into(), Value::Null);
-        }
-        found.problems.push(Value::Object(problem));
     }
     Ok(())
 }
@@ -1013,7 +1103,7 @@ mod report_tests {
     fn a_check_with_no_problem_is_ok_and_has_no_error() {
         let found = Found {
             problems: vec![],
-            warnings: vec![json!({"reason": "w", "message": "careful"})],
+            warnings: vec![super::Notice::new("w", "careful")],
             notes: vec![],
         };
         let done = report(found, "").map_err(|e| e.reason).expect("it passed");
@@ -1027,7 +1117,10 @@ mod report_tests {
     #[test]
     fn a_check_with_problems_ends_with_the_error_beside_the_report() {
         let found = Found {
-            problems: vec![json!({"check": "types", "reason": "type-error", "message": "bad"})],
+            problems: vec![super::Notice {
+                check: Some("types".into()),
+                ..super::Notice::new("type-error", "bad")
+            }],
             warnings: vec![],
             notes: vec![],
         };

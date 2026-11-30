@@ -43,10 +43,16 @@ impl Open {
     /// `Done`, which hands it on to be printed). It fails, with the reason,
     /// where serde does (only a map with keys that are not text), and never
     /// holds `null` in its place.
-    pub fn from_typed(value: &impl Serialize) -> Result<Self, OpenError> {
+    pub fn from_typed(value: &(impl Serialize + ?Sized)) -> Result<Self, OpenError> {
         serde_json::to_value(value)
             .map(Self)
             .map_err(OpenError::from)
+    }
+
+    /// The value it holds, for what hands it on as a value still (the
+    /// gateway's answers to Application code, until the boundary is typed).
+    pub fn into_value(self) -> Value {
+        self.0
     }
 
     /// Whether it is JSON `null`.
@@ -58,6 +64,19 @@ impl Open {
     pub fn compact(&self) -> String {
         self.0.to_string()
     }
+}
+
+/// A member read as `T`, and `T`'s default when it is anything else: for
+/// what a program's own child process or a file answers and the tool takes
+/// no more of than it can use (`#[serde(deserialize_with = "lenient")]`).
+pub fn lenient<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: DeserializeOwned + Default,
+{
+    Ok(Open::deserialize(deserializer)?
+        .to::<T>()
+        .unwrap_or_default())
 }
 
 /// A value could not be written as JSON.

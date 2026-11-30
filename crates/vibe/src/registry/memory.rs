@@ -322,10 +322,7 @@ impl Registry {
     /// known only when the database has the Application (`exists`: it was
     /// found there before the write); a lost creation adds nothing.
     pub(super) fn after_lost(&self, name: &str, exists: bool) {
-        log::record(
-            "application-unknown",
-            serde_json::json!({ "application": name }),
-        );
+        log::report(&ApplicationUnknown { application: name });
         let epoch = self.forgotten.fetch_add(1, Ordering::Relaxed);
         let mut all = self.held.write().unwrap_or_else(PoisonError::into_inner);
         match all.get_mut(name) {
@@ -347,4 +344,9 @@ impl Registry {
             None => {}
         }
     }
+}
+
+log::record_type! {
+    /// An Application's state is not known until it is read back.
+    ApplicationUnknown<'a> = "application-unknown", Warn { application: &'a str }
 }

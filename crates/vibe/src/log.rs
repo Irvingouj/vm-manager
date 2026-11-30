@@ -20,6 +20,7 @@
 //! (`vibe dev` runs for days).
 
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -27,7 +28,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 use serde::ser::{SerializeMap, Serializer};
-use serde_json::{Map, Value};
+use serde_json::value::RawValue;
 use tracing::field::{Field, Visit};
 use tracing::span::Attributes;
 use tracing::{Event, Id, Level, Metadata, Subscriber};
@@ -101,28 +102,115 @@ pub fn to_file(file: File) -> bool {
 /// The target of the events [`record`] emits: the one the layer writes.
 const TARGET: &str = "vibe::record";
 
-/// Writes one record. `fields` should be a JSON object; anything else is
-/// written under `value`.
+/// How serious a record is: what `VIBE_LOG` is compared with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Severity {
+    Error,
+    Warn,
+    Info,
+    Debug,
+}
+
+impl Severity {
+    fn tracing(self) -> Level {
+        match self {
+            Self::Error => Level::ERROR,
+            Self::Warn => Level::WARN,
+            Self::Info => Level::INFO,
+            Self::Debug => Level::DEBUG,
+        }
+    }
+}
+
+/// One kind of record: a type whose members are the record's fields, derived
+/// `Serialize`, made in the module that has something to say. The event's
+/// name and its level are the type's own, so that they cannot disagree.
+///
+/// A type must serialize as an object (a struct with named members, or an
+/// empty one with `{}`); the members `event` and `time_ms` are the log's.
+pub trait Record: Serialize {
+    /// The event's name.
+    fn event(&self) -> &'static str;
+    /// The level the record is written at.
+    fn level(&self) -> Severity;
+}
+
+/// Declares a kind of record and gives it the [`Record`] trait: the type is
+/// the record's fields (derived `Serialize`), the event's name and the level
+/// are stated once beside them.
+macro_rules! record_type {
+    (
+        $(#[$meta:meta])*
+        $name:ident $(<$life:lifetime>)? = $event:literal, $severity:ident {
+            $($(#[$fmeta:meta])* $field:ident: $fty:ty),* $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        #[derive(serde::Serialize)]
+        pub(crate) struct $name $(<$life>)? {
+            $($(#[$fmeta])* pub(crate) $field: $fty),*
+        }
+
+        impl $(<$life>)? $crate::log::Record for $name $(<$life>)? {
+            fn event(&self) -> &'static str {
+                $event
+            }
+            fn level(&self) -> $crate::log::Severity {
+                $crate::log::Severity::$severity
+            }
+        }
+    };
+}
+pub(crate) use record_type;
+
+/// The fields of a record, by name, in byte order, each as the JSON it is.
+type Fields = BTreeMap<String, Box<RawValue>>;
+
+/// `fields` as the members of a record: an object's own, anything else under
+/// `value`; none when it cannot be written as JSON.
+fn fields_of(fields: &impl Serialize) -> Fields {
+    let Ok(text) = serde_json::to_string(fields) else {
+        return Fields::new();
+    };
+    if let Ok(object) = serde_json::from_str::<Fields>(&text) {
+        return object;
+    }
+    let mut object = Fields::new();
+    if let Ok(raw) = RawValue::from_string(text) {
+        object.insert("value".into(), raw);
+    }
+    object
+}
+
+/// Writes the record `made`, at its own level.
 ///
 /// The record is one `tracing` event of target [`TARGET`] carrying the event's
 /// name, `time_ms` (taken here, at the call) and the fields as JSON text. The
 /// program's one layer ([`Records`]) writes it, synchronously, before this
 /// returns. If another global subscriber was installed first, the line is
 /// written directly, the same bytes.
-pub fn record(event: &str, fields: Value) {
-    record_at(event, fields, now_ms());
+pub fn report(made: &impl Record) {
+    record_with(
+        made.event(),
+        made.level().tracing(),
+        fields_of(made),
+        now_ms(),
+    );
 }
 
-/// [`record`] with the moment given.
-fn record_at(event: &str, fields: Value, time_ms: u64) {
-    let object = match fields {
-        Value::Object(object) => object,
-        other => {
-            let mut object = Map::new();
-            object.insert("value".into(), other);
-            object
-        }
-    };
+/// Writes one record by its event's name, at the level the table says.
+/// `fields` is serialized: an object's members are the record's fields,
+/// anything else is written under `value`.
+///
+/// For the code that still names its events (the API, the Dashboard, OIDC,
+/// the gateway, Ingress, credentials, TLS, the runner and the engine); a
+/// record of a type is [`report`]ed.
+pub fn record(event: &str, fields: impl Serialize) {
+    record_with(event, level_of(event), fields_of(&fields), now_ms());
+}
+
+/// A record with its level and the moment given.
+fn record_with(event: &str, level: Level, object: Fields, time_ms: u64) {
     let mut holder = Some(object);
     if install() {
         // The map goes to the layer through this thread's slot, not as text:
@@ -138,7 +226,7 @@ fn record_at(event: &str, fields: Value, time_ms: u64) {
             })
             .ok();
         if holder.is_none() {
-            emit(level_of(event), event, time_ms);
+            emit(level, event, time_ms);
             // Whatever the layer did not take (another thread-local
             // subscriber was in charge) does not stay for the next record.
             FIELDS
@@ -152,7 +240,7 @@ fn record_at(event: &str, fields: Value, time_ms: u64) {
     }
 }
 
-fn write_direct(event: &str, time_ms: u64, object: &Map<String, Value>) {
+fn write_direct(event: &str, time_ms: u64, object: &Fields) {
     if let Some(line) = assemble(event, time_ms, object) {
         write_line(&line);
     }
@@ -160,7 +248,7 @@ fn write_direct(event: &str, time_ms: u64, object: &Map<String, Value>) {
 
 thread_local! {
     /// The fields of the record being made on this thread, for the layer.
-    static FIELDS: RefCell<Option<Map<String, Value>>> = const { RefCell::new(None) };
+    static FIELDS: RefCell<Option<Fields>> = const { RefCell::new(None) };
 }
 
 /// The variable that names the least level written.
@@ -214,12 +302,17 @@ pub fn install() -> bool {
         .unwrap_or_else(PoisonError::into_inner)
         .take();
     if let Some(given) = unreadable {
-        record(
-            "log-level-unreadable",
-            serde_json::json!({ "given": given, "taken": "debug" }),
-        );
+        report(&LevelUnreadable {
+            given: &given,
+            taken: "debug",
+        });
     }
     installed
+}
+
+record_type! {
+    /// The value of `VIBE_LOG` was none of the four levels.
+    LevelUnreadable<'a> = "log-level-unreadable", Info { given: &'a str, taken: &'a str }
 }
 
 /// The span a request is served in: records made inside it (on this task,
@@ -229,8 +322,12 @@ pub fn request_span(id: &str) -> tracing::Span {
     tracing::info_span!(target: TARGET, "request", request = id)
 }
 
-/// The level of a record, from its event name: one table. A name not in it
-/// is INFO, so that a forgotten row never hides a record.
+/// The level of a record made by name (`record`), from its event name: the
+/// table of the events the API, the Dashboard, OIDC, the gateway, Ingress,
+/// credentials, TLS, the runner and the engine still make by name. A name
+/// not in it is INFO, so that a forgotten row never hides a record. A record
+/// of a type has its level in the type ([`Record::level`]); this table goes
+/// when the last of those is a type.
 fn level_of(event: &str) -> Level {
     match event {
         "engine-failed"
@@ -239,29 +336,13 @@ fn level_of(event: &str) -> Level {
         | "operation-log-unwritten"
         | "own-database-failed"
         | "randomness-failed"
-        | "history-not-shipped"
-        | "own-database-structure-not-kept"
-        | "own-database-migration-role-not-closed"
-        | "capture-changed-outside"
-        | "usage-write-failed"
         | "uncaught"
-        | "log-entries-unwritten"
         | "sessions-unavailable"
-        | "storage-unavailable"
-        | "structure-unreadable"
         | "credentials-sealing-incomplete" => Level::ERROR,
-        "accept-failed"
-        | "open-files-limit-low"
-        | "operations-busy"
-        | "share-full"
-        | "usage-dropped"
+        "operations-busy"
         | "set-cookie-dropped"
         | "resource-login-failed"
         | "resource-login-warning"
-        | "grants-unknown"
-        | "grant-unsettled"
-        | "resource-unusable"
-        | "own-database-unusable"
         | "identity-provider-refused"
         | "identity-provider-unanswered"
         | "session-ended"
@@ -269,20 +350,7 @@ fn level_of(event: &str) -> Level {
         | "postgres-version-unsupported"
         | "storage-root-unusable"
         | "oidc-connection-unusable"
-        | "oidc-connect-failed"
-        | "application-unknown"
-        | "shared-database-unavailable"
-        | "own-database-unavailable"
-        | "own-database-not-compared"
-        | "own-databases-not-checked"
-        | "own-database-not-in-form"
-        | "history-not-read"
-        | "storage-busy"
-        | "storage-threads-left"
-        | "platform-database-connection-ended"
-        | "outbound-host-unreadable" => Level::WARN,
-        other if other.ends_with("-unavailable") || other.ends_with("-unreadable") => Level::WARN,
-        "project-looked-at" => Level::DEBUG,
+        | "oidc-connect-failed" => Level::WARN,
         _ => Level::INFO,
     }
 }
@@ -309,7 +377,7 @@ fn emit(level: Level, event: &str, time_ms: u64) {
 struct Line<'a> {
     event: &'a str,
     time_ms: u64,
-    fields: &'a Map<String, Value>,
+    fields: &'a Fields,
 }
 
 impl Serialize for Line<'_> {
@@ -342,7 +410,7 @@ impl Serialize for Line<'_> {
 
 /// The line of a record: the fields' object with `event` and `time_ms`, keys
 /// in byte order, written in one pass.
-fn assemble(event: &str, time_ms: u64, fields: &Map<String, Value>) -> Option<String> {
+fn assemble(event: &str, time_ms: u64, fields: &Fields) -> Option<String> {
     serde_json::to_string(&Line {
         event,
         time_ms,
@@ -404,9 +472,11 @@ impl Visit for Taken<'_> {
             .unwrap_or_default();
         if let Some(request) = self.request {
             // A record that has a `request` of its own keeps it.
-            fields
-                .entry("request")
-                .or_insert_with(|| Value::String(request.to_owned()));
+            if !fields.contains_key("request")
+                && let Ok(id) = serde_json::value::to_raw_value(request)
+            {
+                fields.insert("request".into(), id);
+            }
         }
         self.line = assemble(value, time_ms, &fields);
     }
@@ -509,9 +579,24 @@ mod tests {
     use std::sync::Arc;
     use std::time::Instant;
 
-    use serde_json::json;
+    use serde_json::{Map, Value, json};
 
     use super::*;
+
+    /// A record by its name, with the moment given: the front door the
+    /// tests of the bytes go through.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "the tests hand it the `json!` they built, as the old front door took it"
+    )]
+    fn record_at(event: &str, fields: Value, time_ms: u64) {
+        let level = if event == "project-looked-at" {
+            Level::DEBUG
+        } else {
+            level_of(event)
+        };
+        record_with(event, level, fields_of(&fields), time_ms);
+    }
 
     /// The line as it was built before the log moved onto `tracing`
     /// (`git show HEAD:crates/vibe/src/log.rs`), with the moment given.
@@ -632,10 +717,7 @@ mod tests {
     fn the_direct_path_writes_the_same_bytes() {
         for (event, fields) in samples() {
             let expected = old_line(event, fields.clone(), 42);
-            let fields = match fields {
-                Value::Object(object) => object,
-                other => Map::from_iter([("value".to_owned(), other)]),
-            };
+            let fields = fields_of(&fields);
             assert_eq!(assemble(event, 42, &fields), Some(expected), "{event}");
         }
     }
@@ -733,11 +815,68 @@ mod tests {
     fn each_event_has_its_table_level() {
         assert_eq!(level_of("uncaught"), Level::ERROR);
         assert_eq!(level_of("operations-busy"), Level::WARN);
-        assert_eq!(level_of("structure-unavailable"), Level::WARN);
-        assert_eq!(level_of("storage-unavailable"), Level::ERROR);
         assert_eq!(level_of("listening"), Level::INFO);
         assert_eq!(level_of("a-name-nobody-listed"), Level::INFO);
-        assert_eq!(level_of("project-looked-at"), Level::DEBUG);
+    }
+
+    record_type! {
+        /// A record of a type, for the tests.
+        Sample<'a> = "storage-unavailable", Error {
+            resource: &'a str,
+            problem: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            more: Option<u64>,
+        }
+    }
+
+    #[test]
+    fn a_record_of_a_type_is_written_with_its_name_and_level() {
+        let made = Sample {
+            resource: "files",
+            problem: "gone",
+            more: None,
+        };
+        assert_eq!(made.event(), "storage-unavailable");
+        assert_eq!(made.level(), Severity::Error);
+        let got = captured(|| report_at(&made, 8));
+        assert_eq!(
+            got,
+            vec![old_line(
+                "storage-unavailable",
+                json!({ "resource": "files", "problem": "gone" }),
+                8
+            )]
+        );
+        let got = captured_at(Level::ERROR, || {
+            report_at(
+                &Sample {
+                    resource: "r",
+                    problem: "p",
+                    more: Some(2),
+                },
+                9,
+            );
+        });
+        assert_eq!(
+            got,
+            vec![old_line(
+                "storage-unavailable",
+                json!({ "resource": "r", "problem": "p", "more": 2 }),
+                9
+            )]
+        );
+        assert_eq!(Severity::Warn.tracing(), Level::WARN);
+        assert_eq!(Severity::Info.tracing(), Level::INFO);
+        assert_eq!(Severity::Debug.tracing(), Level::DEBUG);
+    }
+
+    fn report_at(made: &impl Record, time_ms: u64) {
+        record_with(
+            made.event(),
+            made.level().tracing(),
+            fields_of(made),
+            time_ms,
+        );
     }
 
     /// Runs `body` with a layer of the least level given.

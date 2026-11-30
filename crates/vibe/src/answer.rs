@@ -13,7 +13,6 @@
 use bytes::Bytes;
 use hyper::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 
 use crate::log;
 use crate::platform_db::DbError;
@@ -118,10 +117,9 @@ impl Answer {
     }
 
     pub(crate) fn unavailable(error: &DbError) -> Self {
-        log::record(
-            "platform-database-failed",
-            json!({ "error": error.to_string() }),
-        );
+        log::report(&crate::platform_db::PlatformDatabaseFailed {
+            error: error.to_string(),
+        });
         Self::error(
             StatusCode::SERVICE_UNAVAILABLE,
             "unavailable",

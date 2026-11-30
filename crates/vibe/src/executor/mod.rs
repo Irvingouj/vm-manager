@@ -256,6 +256,45 @@ pub struct Rows {
 }
 
 impl Rows {
+    /// The text in cell `at` of the first row (the rows of a statement run
+    /// with [`Values::Text`]); `None` when there is none, or it is no text.
+    pub fn first_text(&self, at: usize) -> Option<String> {
+        self.text_at(0, at)
+    }
+
+    /// The text in cell `cell` of row `row`; `None` when there is none, or
+    /// it is no text.
+    pub fn text_at(&self, row: usize, cell: usize) -> Option<String> {
+        self.rows
+            .get(row)
+            .and_then(|row| row.get(cell))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    }
+
+    /// The boolean in cell `cell` of row `row`; `None` when there is none,
+    /// or it is no boolean.
+    pub fn flag_at(&self, row: usize, cell: usize) -> Option<bool> {
+        self.rows
+            .get(row)
+            .and_then(|row| row.get(cell))
+            .and_then(Value::as_bool)
+    }
+
+    /// The first row's cells as text; a cell that is none is empty. Empty
+    /// when there is no row.
+    pub fn first_texts(&self) -> Vec<String> {
+        self.rows
+            .first()
+            .and_then(Value::as_array)
+            .map(|row| {
+                row.iter()
+                    .map(|cell| cell.as_str().unwrap_or_default().to_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// `{ columns, rows, row_count }`, `rows_affected` when `affected` is
     /// asked for, and `types` when the values are [`Values::Text`], as
     /// Application code receives it.
@@ -580,14 +619,13 @@ impl Pool {
     /// connection.
     fn report(&self, problem: &str) {
         match &self.source {
-            Source::Resource(resource) => log::record(
-                "shared-database-unavailable",
-                serde_json::json!({ "resource": resource, "problem": problem }),
-            ),
-            Source::OwnDatabase(application) => log::record(
-                "own-database-unavailable",
-                serde_json::json!({ "application": &**application, "problem": problem }),
-            ),
+            Source::Resource(resource) => {
+                log::report(&SharedDatabaseUnavailable { resource, problem })
+            }
+            Source::OwnDatabase(application) => log::report(&OwnDatabaseUnavailable {
+                application,
+                problem,
+            }),
         }
     }
 
@@ -863,6 +901,22 @@ fn unavailable() -> Outcome {
     Outcome {
         result: Err(Failure::Unavailable),
         duration: None,
+    }
+}
+
+log::record_type! {
+    /// A shared database could not be used.
+    SharedDatabaseUnavailable<'a> = "shared-database-unavailable", Warn {
+        resource: &'a str,
+        problem: &'a str,
+    }
+}
+
+log::record_type! {
+    /// An own database could not be used.
+    OwnDatabaseUnavailable<'a> = "own-database-unavailable", Warn {
+        application: &'a str,
+        problem: &'a str,
     }
 }
 

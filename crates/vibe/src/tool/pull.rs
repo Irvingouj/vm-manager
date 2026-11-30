@@ -33,7 +33,7 @@ use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
 
 use super::credential_file::{Kept, Place};
 use super::test_users::{self, TestUsersFile};
@@ -560,12 +560,12 @@ fn link(name: &str, relations: bool) -> String {
 /// Resource, checking and deploying"): the four fields, two spaces a level,
 /// and a line end.
 fn storage_file(name: &str, contact: &str) -> String {
-    let body = json!({
-        "generated": STORAGE_GENERATED,
-        "resource": name,
-        "kind": "storage",
-        "contact": contact,
-    });
+    let body = StorageFileOnDisk {
+        contact: contact.to_owned(),
+        generated: STORAGE_GENERATED.to_owned(),
+        kind: "storage".to_owned(),
+        resource: name.to_owned(),
+    };
     let mut text = serde_json::to_string_pretty(&body).unwrap_or_default();
     text.push('\n');
     text
@@ -574,14 +574,31 @@ fn storage_file(name: &str, contact: &str) -> String {
 /// Whether `bytes` are a JSON object whose `generated` is the one the tool
 /// writes: how a `storage.json` shows that the tool wrote it.
 pub(super) fn storage_generated(bytes: &[u8]) -> bool {
-    serde_json::from_slice::<Value>(bytes)
+    #[derive(Deserialize)]
+    struct Mark {
+        generated: Option<String>,
+    }
+    serde_json::from_slice::<Mark>(bytes)
         .ok()
-        .and_then(|body| {
-            body.get("generated")
-                .and_then(Value::as_str)
-                .map(|generated| generated == STORAGE_GENERATED)
-        })
-        .unwrap_or(false)
+        .is_some_and(|mark| mark.generated.as_deref() == Some(STORAGE_GENERATED))
+}
+
+/// `resources/<name>/storage.json`, as `vibe pull` writes it and as the
+/// local run reads it: a file a person may have edited, read as written and
+/// nothing else.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct StorageFileOnDisk {
+    pub contact: String,
+    pub generated: String,
+    #[serde(default = "storage_kind")]
+    pub kind: String,
+    pub resource: String,
+}
+
+/// The `kind` of a `storage.json`.
+fn storage_kind() -> String {
+    "storage".to_owned()
 }
 
 /// That none of the files this pull writes, nor `resources`, nor

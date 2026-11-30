@@ -497,10 +497,15 @@ impl AcceptFailures {
 }
 
 fn say_accept_failed(cause: &str, failures: u64) {
-    log::record(
-        "accept-failed",
-        serde_json::json!({ "error": cause, "failures": failures }),
-    );
+    log::report(&AcceptFailed {
+        error: cause,
+        failures,
+    });
+}
+
+log::record_type! {
+    /// The listener's `accept` failed `failures` times running.
+    AcceptFailed<'a> = "accept-failed", Warn { error: &'a str, failures: u64 }
 }
 
 #[cfg(test)]

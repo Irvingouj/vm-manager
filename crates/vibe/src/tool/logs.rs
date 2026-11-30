@@ -20,8 +20,7 @@ use std::fmt::Write as _;
 use std::io::{self, Write as _};
 use std::time::Duration;
 
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
 
 use super::credential_file::Kept;
 use super::project_tools::{Bounded, Signals, Who};
@@ -69,7 +68,7 @@ const WHO: Who = Who {
 /// One answer of the API.
 #[derive(Deserialize)]
 struct Page {
-    entries: Vec<Value>,
+    entries: Vec<Open>,
     next: String,
 }
 
@@ -105,10 +104,14 @@ pub(super) async fn logs(args: &LogsArgs) -> Result<Done, Ending> {
         "Next: {next} (vibe logs {name} --after {next} prints what comes after these)."
     )
     .ok();
-    Ok(Done::passing(
-        json!({ "application": name, "entries": page.entries, "next": page.next }),
+    Ok(Done::of(
+        &LogsOutput {
+            application: name,
+            entries: &page.entries,
+            next: &page.next,
+        },
         text,
-    ))
+    )?)
 }
 
 /// `--follow`: prints as it goes, until a signal or an ending.
@@ -153,15 +156,35 @@ async fn following(args: &LogsArgs, kept: &Kept) -> Result<(), Ending> {
     }
 }
 
-fn print_entries(name: &str, entries: &[Value], json: bool) -> Result<(), Ending> {
+/// What `vibe logs --json` prints.
+#[derive(Serialize)]
+struct LogsOutput<'a> {
+    application: &'a str,
+    entries: &'a [Open],
+    next: &'a str,
+}
+
+/// An entry with the Application it is of, as a followed line has it.
+#[derive(Serialize)]
+struct WithApplication<'a> {
+    application: &'a str,
+    #[serde(flatten)]
+    entry: &'a Open,
+}
+
+fn print_entries(name: &str, entries: &[Open], json: bool) -> Result<(), Ending> {
     let mut text = String::new();
     for entry in entries {
         if json {
-            let mut object = entry.clone();
-            if let Some(fields) = object.as_object_mut() {
-                fields.insert("application".into(), json!(name));
-            }
-            text.push_str(&json_line(&Open::from(object)));
+            // An entry that is not an object (not the API's shape) is
+            // printed as it is.
+            let line = Open::from_typed(&WithApplication {
+                application: name,
+                entry,
+            })
+            // Cloned once, for an entry that is not of the API's shape.
+            .unwrap_or_else(|_| entry.clone());
+            text.push_str(&json_line(&line));
         } else {
             entry_words(entry, &mut text);
         }
@@ -262,12 +285,12 @@ struct PrintedWords {
 
 /// One entry in words: its first line, its printed lines, its uncaught
 /// errors indented. An entry not of the API's shape is shown as JSON.
-fn entry_words(entry: &Value, text: &mut String) {
-    let Ok(entry) = EntryWords::deserialize(entry) else {
-        // Cloned once, for an entry that is not of the API's shape.
-        text.push_str(&super::json_line(&Open::from(entry.clone())));
+fn entry_words(entry: &Open, text: &mut String) {
+    let Ok(words) = entry.to::<EntryWords>() else {
+        text.push_str(&super::json_line(entry));
         return;
     };
+    let entry = words;
     if entry.dropped_before > 0 {
         writeln!(
             text,

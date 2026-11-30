@@ -71,7 +71,6 @@ use std::time::{Duration, Instant};
 
 use rustix::fs::{AtFlags, CWD, Dev, Dir, FileType, Mode, OFlags, RawMode, Stat, XattrFlags};
 use rustix::io::Errno;
-use serde_json::json;
 
 use super::files::Files;
 use super::key::{self, KEY_BYTES, Key, SEGMENTS};
@@ -497,10 +496,10 @@ impl Directory {
 }
 
 fn say_unavailable(name: &str, problem: Problem) {
-    log::record(
-        "storage-unavailable",
-        json!({ "resource": name, "problem": problem.name() }),
-    );
+    log::report(&StorageUnavailable {
+        resource: name,
+        problem: problem.name(),
+    });
 }
 
 /// What [`Inner::opened`] does once it has looked at the state.
@@ -569,7 +568,9 @@ impl Inner {
             Ok(opened) => {
                 let opened = Arc::new(opened);
                 if let State::Closed { said: Some(_), .. } = &*state {
-                    log::record("storage-available", json!({ "resource": &self.name }));
+                    log::report(&StorageAvailable {
+                        resource: &self.name,
+                    });
                 }
                 *state = State::Open {
                     opened: Arc::clone(&opened),
@@ -670,23 +671,41 @@ fn read_marker(dir: BorrowedFd<'_>) -> Marker {
     {
         return Marker::None;
     }
-    match serde_json::from_str::<serde_json::Value>(&text)
-        .ok()
-        .as_ref()
-        .and_then(|v| v.get("resource"))
-        .and_then(serde_json::Value::as_str)
-    {
-        Some(named) => Marker::Names(named.to_owned()),
-        None => Marker::None,
+    match serde_json::from_str::<MarkerFile>(&text) {
+        Ok(file) => Marker::Names(file.resource),
+        Err(_) => Marker::None,
+    }
+}
+
+/// The marker file's shape: the Resource it names, and a note for a person.
+/// Read leniently (other members are ignored), written with both.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct MarkerFile {
+    resource: String,
+    #[serde(default, skip_deserializing)]
+    written_by: MarkerNote,
+}
+
+/// The fixed note written into every marker.
+#[derive(Default)]
+struct MarkerNote;
+
+impl serde::Serialize for MarkerNote {
+    fn serialize<S: serde::Serializer>(&self, out: S) -> Result<S::Ok, S::Error> {
+        out.serialize_str("vibe: the platform's own file, do not edit")
     }
 }
 
 /// The marker's contents for the Resource `name`.
 fn marker_of(name: &str) -> String {
-    format!(
-        "{}\n",
-        json!({ "resource": name, "written_by": "vibe: the platform's own file, do not edit" })
-    )
+    let file = MarkerFile {
+        resource: name.to_owned(),
+        written_by: MarkerNote,
+    };
+    match serde_json::to_string(&file) {
+        Ok(text) => format!("{text}\n"),
+        Err(_) => String::new(),
+    }
 }
 
 /// The beginning of the name of every staging file this run of the
@@ -2774,6 +2793,16 @@ fn make_staging(opened: &Opened) -> Result<bool, Refused> {
         Err(Errno::EXIST) => Ok(false),
         Err(_) => Err(Refused::NotWritable),
     }
+}
+
+log::record_type! {
+    /// A Resource's storage directory cannot be used.
+    StorageUnavailable<'a> = "storage-unavailable", Error { resource: &'a str, problem: &'a str }
+}
+
+log::record_type! {
+    /// A Resource's storage directory can be used again.
+    StorageAvailable<'a> = "storage-available", Info { resource: &'a str }
 }
 
 #[cfg(test)]

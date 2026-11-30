@@ -63,13 +63,12 @@ use std::time::Duration;
 use bytes::Bytes;
 use hyper::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
 
 use crate::api::wire::{
-    ApplicationView, CreateApplicationBody, Extras, MigrationBody, MigrationFailed,
+    ApplicationView, CreateApplicationBody, DisabledView, Extras, MigrationBody, MigrationFailed,
     MigrationRefused, Recorded, Refusal, VersionBody, VersionView,
 };
-use crate::open::Open;
+use crate::open::{Open, lenient};
 
 use super::check::{self, Found, Manifest, Registry};
 use super::child::{Kept as KeptOutput, Lines, Sink};
@@ -84,7 +83,10 @@ use super::project_tools::{
 use super::pull::Pull;
 use super::sharing::{entry_words, visible_to_words};
 use super::theirs::Theirs;
-use super::wire::{BuildFailed, DataLossMigrations, MigrationLoss, UncommittedChanges, error_done};
+use super::wire::{
+    BuildFailed, DataLossMigrations, MigrationLoss, Notice, UncommittedChanges, VisibleTo,
+    error_done,
+};
 use super::{
     Done, Ending, Exit, Output, call, get_signed_in, not_success, project_of, read_kept, refusal,
     resource_folder, shaped, sign_in_expired,
@@ -292,9 +294,17 @@ struct Ready {
     git_commit: String,
     added: Vec<String>,
     structures: BTreeMap<String, String>,
-    pulled: Vec<Value>,
-    warnings: Vec<Value>,
-    notes: Vec<Value>,
+    pulled: Vec<PulledResource>,
+    warnings: Vec<Notice>,
+    notes: Vec<Notice>,
+}
+
+/// A Resource of a deploy's pull and the files it changed.
+#[derive(Debug, Serialize)]
+struct PulledResource {
+    changed: bool,
+    files: Vec<String>,
+    resource: String,
 }
 
 /// How a declared Resource was pulled again.
@@ -407,7 +417,12 @@ async fn prepared(
             }
             Again::Left => Vec::new(),
         };
-        pulled.push(json!({ "resource": name, "changed": !files.is_empty(), "files": files }));
+        pulled.push(PulledResource {
+            changed: !files.is_empty(),
+            // Copied: the changed files are named again in the notes below.
+            files: files.clone(),
+            resource: name.to_owned(),
+        });
         if !files.is_empty() {
             changed.push((name.to_owned(), files));
         }
@@ -429,12 +444,11 @@ async fn prepared(
                 files.join(" and ")
             )
         };
-        found.notes.push(json!({
-            "reason": "structure-updated",
-            "resource": name,
-            "files": files,
-            "message": said,
-        }));
+        found.notes.push(
+            Notice::new("structure-updated", said)
+                .with("resource", name)
+                .with("files", files),
+        );
     }
     if !found.problems.is_empty() {
         // The check's own ending, which a problem always makes.
@@ -543,13 +557,15 @@ fn storage_not_pulled(name: &str, no_grant: bool, found: &mut Found) {
     } else {
         "its pull did not answer"
     };
-    found.warnings.push(json!({
-        "reason": "storage-not-pulled",
-        "resource": name,
-        "message": format!(
-            "The Storage Resource {name} could not be pulled again ({why}), so resources/{name}/storage.json was used as it is. Pull it again with `vibe pull {name}` when the installation takes it, and deploy again"
-        ),
-    }));
+    found.warnings.push(
+        Notice::new(
+            "storage-not-pulled",
+            format!(
+                "The Storage Resource {name} could not be pulled again ({why}), so resources/{name}/storage.json was used as it is. Pull it again with `vibe pull {name}` when the installation takes it, and deploy again"
+            ),
+        )
+        .with("resource", name),
+    );
 }
 
 /// The warning for a declared database Resource that could not be pulled
@@ -570,21 +586,22 @@ fn not_pulled(name: &str, no_grant: bool, unread: bool, found: &mut Found) {
         "The structure of {name} could not be pulled again ({why}), so the definition in the project, resources/{name}/schema.ts, was used as it is.{fingerprint}"
     );
     if no_grant
-        && let Some(warning) = found.warnings.iter_mut().find(|w| {
-            w.get("reason") == Some(&json!("own-grant-below-declared"))
-                && w.get("resource") == Some(&json!(name))
-        })
-        && let Some(Value::String(message)) = warning.get_mut("message")
+        && let Some(warning) = found
+            .warnings
+            .iter_mut()
+            .find(|w| w.reason == "own-grant-below-declared" && w.says("resource", name))
     {
-        message.push_str(". ");
-        message.push_str(&said);
+        warning.message.push_str(". ");
+        warning.message.push_str(&said);
         return;
     }
-    found.warnings.push(json!({
-        "reason": "structure-not-pulled",
-        "resource": name,
-        "message": format!("{said} Pull it again with `vibe pull {name}` when it answers, and deploy again to build against its structure as it is then"),
-    }));
+    found.warnings.push(
+        Notice::new(
+            "structure-not-pulled",
+            format!("{said} Pull it again with `vibe pull {name}` when it answers, and deploy again to build against its structure as it is then"),
+        )
+        .with("resource", name),
+    );
 }
 
 /// Step 5 for one declared Resource: pulled again when it is registered and
@@ -1108,10 +1125,12 @@ pub(super) async fn bundle(
             )
         }),
         Some(2) => {
-            let answer: Option<Value> = serde_json::from_slice(ran.out.bytes()).ok();
-            let Some(mut error) = answer
-                .and_then(|mut a| a.get_mut("error").map(Value::take))
-                .filter(Value::is_object)
+            let answer: Option<BundleAnswer> = serde_json::from_slice::<Open>(ran.out.bytes())
+                .ok()
+                .and_then(|open| open.to::<BundleAnswer>().ok());
+            let Some(BundleAnswer {
+                error: Some(error), ..
+            }) = answer
             else {
                 return Err(tool_failed(
                     "the SDK's tooling (bundle)",
@@ -1119,14 +1138,11 @@ pub(super) async fn bundle(
                     who,
                 ));
             };
-            let mut errors = match error.get_mut("errors").map(Value::take) {
-                Some(Value::Array(errors)) => errors.into_iter().map(Open::from).collect(),
-                _ => Vec::new(),
-            };
+            let mut errors = error.errors;
             errors.truncate(MAX_BUILD_ERRORS);
             let said = error
-                .get("message")
-                .and_then(Value::as_str)
+                .message
+                .as_deref()
                 .unwrap_or("The project does not build");
             // A deploy checked the types and sends nothing; the local run
             // builds what is there, committed or not.
@@ -1159,6 +1175,33 @@ pub(super) async fn bundle(
     }
 }
 
+/// What the SDK's tooling answers to `bundle` when it ended with `2`: its
+/// `error`, an object (anything else is no answer it understands).
+#[derive(Default, Deserialize)]
+struct BundleAnswer {
+    #[serde(default, deserialize_with = "bundle_error")]
+    error: Option<BundleError>,
+}
+
+/// The `error` of a [`BundleAnswer`]: only an object is one.
+fn bundle_error<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<BundleError>, D::Error> {
+    Ok(Open::deserialize(deserializer)?
+        .to::<crate::open::ObjectOnly<BundleError>>()
+        .ok()
+        .map(|only| only.0))
+}
+
+/// What the bundler found: its words, and its errors as it gave them.
+#[derive(Default, Deserialize)]
+struct BundleError {
+    #[serde(default, deserialize_with = "lenient")]
+    message: Option<String>,
+    #[serde(default, deserialize_with = "lenient")]
+    errors: Vec<Open>,
+}
+
 /// The Version's body, at most [`MAX_VERSION_BYTES`].
 pub(super) fn body(
     bundle: &str,
@@ -1173,7 +1216,7 @@ pub(super) fn body(
     // Manifest, as the tooling made it, once per deploy.
     let body = serde_json::to_vec(&VersionBody {
         bundle,
-        declared_access: Open::from(manifest.declared_access.clone()),
+        declared_access: manifest.declared_access.clone(),
         git_commit,
         migrations: migrations
             .iter()
@@ -1264,7 +1307,7 @@ async fn send(ready: &Ready, creating: &Cell<bool>) -> Result<Done, Ending> {
     }
     let Some(sent) = reply
         .json
-        .and_then(|body| serde_json::from_value::<SentVersion>(body).ok())
+        .and_then(|body| Open::from(body).to::<SentVersion>().ok())
     else {
         return Err(Ending::new(
             Exit::Failed,
@@ -1275,7 +1318,7 @@ async fn send(ready: &Ready, creating: &Cell<bool>) -> Result<Done, Ending> {
             ),
         ));
     };
-    Ok(deployed(ready, application, created, sent.number))
+    deployed(ready, application, created, sent.number)
 }
 
 /// What the installation answered instead of the Version.
@@ -1364,7 +1407,12 @@ pub(super) fn detailed_refusal(reason: &str, message: &str, extras: impl Seriali
 }
 
 /// What a deploy that went live prints.
-fn deployed(ready: &Ready, application: &ApplicationView<'_>, created: bool, number: u64) -> Done {
+fn deployed(
+    ready: &Ready,
+    application: &ApplicationView<'_>,
+    created: bool,
+    number: u64,
+) -> Result<Done, Ending> {
     // A deploy is by a Contributor, to whom it is always answered.
     let shared_with = application.shared_with.as_deref().unwrap_or(&[]);
     let words = |text: &str| Theirs::from(text).to_string();
@@ -1389,7 +1437,7 @@ fn deployed(ready: &Ready, application: &ApplicationView<'_>, created: bool, num
         ".\n"
     });
     let disabled_warning = disabled.then(|| super::disabled_warning(&ready.name));
-    let warnings: Vec<&Value> = ready.warnings.iter().chain(&disabled_warning).collect();
+    let warnings: Vec<&Notice> = ready.warnings.iter().chain(&disabled_warning).collect();
     if ready.added.is_empty() {
         text.push_str("It applied no migration.\n");
     } else {
@@ -1405,38 +1453,54 @@ fn deployed(ready: &Ready, application: &ApplicationView<'_>, created: bool, num
         &application.contributors,
         Some(shared_with),
     ));
-    let notes: Vec<&Value> = ready.notes.iter().collect();
+    let notes: Vec<&Notice> = ready.notes.iter().collect();
     for (title, items) in [("Warnings", &warnings), ("Notes", &notes)] {
         if items.is_empty() {
             continue;
         }
         text.push_str(&format!("{title}:\n"));
         for item in items {
-            let reason = item.get("reason").and_then(Value::as_str).unwrap_or("");
-            let message = item.get("message").and_then(Value::as_str).unwrap_or("");
-            text.push_str(&format!("  - {reason}: {}\n", words(message)));
+            text.push_str(&format!("  - {}: {}\n", item.reason, words(&item.message)));
         }
     }
-    Done::passing(
-        json!({
-            "application": ready.name,
-            "address": application.address,
-            "disabled": application.disabled,
-            "version": number,
-            "created": created,
-            "git_commit": ready.git_commit,
-            "migrations_applied": ready.added,
-            "structures": ready.structures,
-            "pulled": ready.pulled,
-            "visible_to": {
-                "contributors": application.contributors,
-                "shared_with": shared_with,
+    Ok(Done::of(
+        &DeployOutput {
+            address: &application.address,
+            application: &ready.name,
+            created,
+            disabled: &application.disabled,
+            git_commit: &ready.git_commit,
+            migrations_applied: &ready.added,
+            notes: &ready.notes,
+            pulled: &ready.pulled,
+            structures: &ready.structures,
+            version: number,
+            visible_to: VisibleTo {
+                contributors: &application.contributors,
+                shared_with: Some(shared_with),
             },
-            "warnings": warnings,
-            "notes": ready.notes,
-        }),
+            warnings: &warnings,
+        },
         text,
-    )
+    )?)
+}
+
+/// What `vibe deploy --json` prints once the Version is live.
+#[derive(Serialize)]
+struct DeployOutput<'a> {
+    address: &'a str,
+    application: &'a str,
+    created: bool,
+    /// Null when the Application is not disabled.
+    disabled: &'a Option<DisabledView<'a>>,
+    git_commit: &'a str,
+    migrations_applied: &'a [String],
+    notes: &'a [Notice],
+    pulled: &'a [PulledResource],
+    structures: &'a BTreeMap<String, String>,
+    version: u64,
+    visible_to: VisibleTo<'a>,
+    warnings: &'a [&'a Notice],
 }
 
 #[cfg(test)]

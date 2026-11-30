@@ -243,10 +243,9 @@ impl Registry {
             held.insert(name, Held::Known(Arc::new(kept)));
         }
         if !unknown.is_empty() {
-            log::record(
-                "application-unknown",
-                serde_json::json!({ "applications": unknown.iter().map(|n| &**n).collect::<Vec<_>>() }),
-            );
+            log::report(&ApplicationsUnknown {
+                applications: unknown.iter().map(|n| &**n).collect(),
+            });
         }
         Ok(Self {
             database,
@@ -307,6 +306,11 @@ impl Registry {
         names.sort_unstable();
         names
     }
+}
+
+log::record_type! {
+    /// Applications whose state is not known until it is read back.
+    ApplicationsUnknown<'a> = "application-unknown", Warn { applications: Vec<&'a str> }
 }
 
 #[cfg(test)]

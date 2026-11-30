@@ -62,7 +62,7 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
 use hyper::header::{ACCEPT, COOKIE, HOST, HeaderName, HeaderValue, ORIGIN};
 use hyper::{Method, Request, Response, StatusCode};
-use serde_json::{Value, json};
+use serde::Serialize;
 use tokio::net::TcpListener;
 use tokio::sync::{RwLock, RwLockWriteGuard, mpsc, oneshot, watch};
 
@@ -293,13 +293,12 @@ pub(in super::super) async fn dev(args: &DevArgs) -> Result<Done, Ending> {
     });
     let (stop, _) = watch::channel(None::<Why>);
     let mut listening = front.line(
-        &json!({
-            "event": "listening",
-            "url": front.address(&application),
-            "application": &*application,
-            "port": args.port,
-            "version": brought.version,
-        }),
+        &DevEvent::Listening {
+            url: front.address(&application),
+            application: &application,
+            port: args.port,
+            version: brought.version,
+        },
         &format!(
             "vibe dev serves {} at {} (local Version {}), as the test User you choose there. It runs until interrupted (Ctrl-C).",
             Theirs::from(&*application),
@@ -308,7 +307,7 @@ pub(in super::super) async fn dev(args: &DevArgs) -> Result<Done, Ending> {
         ),
     );
     if !looking {
-        listening.push_str(&front.line(&too_many_json(), &too_many_message()));
+        listening.push_str(&front.line(&too_many_event(), &too_many_message()));
     }
     let printed = write_out(listening).await;
     if printed.is_err() {
@@ -642,8 +641,46 @@ fn too_many_message() -> String {
     )
 }
 
-fn too_many_json() -> Value {
-    json!({ "event": "too-many-files", "message": too_many_message() })
+fn too_many_event() -> DevEvent<'static> {
+    DevEvent::TooManyFiles {
+        message: too_many_message(),
+    }
+}
+
+/// A line of `vibe dev --json`: what happened, `event` naming it.
+#[derive(Serialize)]
+#[serde(tag = "event", rename_all = "kebab-case")]
+enum DevEvent<'a> {
+    /// It serves the Application.
+    Listening {
+        url: String,
+        application: &'a str,
+        port: u16,
+        version: u64,
+    },
+    /// The project was brought up again.
+    Rebuilt {
+        application: &'a str,
+        url: String,
+        version: u64,
+        migrations_applied: &'a [String],
+        standins: Vec<run::StandinMade<'a>>,
+        storages: Vec<run::StorageMade<'a>>,
+        test_rows: Vec<run::RowsLoaded<'a>>,
+    },
+    /// The project could not be brought up again.
+    RebuildFailed { error: Option<ErrorWords<Rest>> },
+    /// A request the Application's code was given.
+    Request {
+        #[serde(rename = "as")]
+        as_user: &'a str,
+        method: &'a str,
+        path: &'a str,
+        status: u16,
+        request_id: &'a str,
+    },
+    /// The project has too many files to be looked at.
+    TooManyFiles { message: String },
 }
 
 /// A look at the project, and what it cost.
@@ -656,13 +693,10 @@ struct Looked {
 impl Looked {
     /// Writes it in `vibe.log`.
     fn record(&self) {
-        crate::log::record(
-            "project-looked-at",
-            json!({
-                "entries": self.entries,
-                "micros": u64::try_from(self.took.as_micros()).unwrap_or(u64::MAX),
-            }),
-        );
+        crate::log::report(&ProjectLookedAt {
+            entries: self.entries,
+            micros: u64::try_from(self.took.as_micros()).unwrap_or(u64::MAX),
+        });
     }
 }
 
@@ -703,18 +737,17 @@ impl Front {
     }
 
     /// One line of output: `json` with `--json`, else `words`.
-    fn line(&self, json: &Value, words: &str) -> String {
+    fn line(&self, event: &DevEvent<'_>, words: &str) -> String {
         if self.json {
-            // Cloned once per line, for a line of output.
-            json_line(&Open::from(json.clone()))
+            json_line(&Open::from_typed(event).unwrap_or_default())
         } else {
             format!("{words}\n")
         }
     }
 
     /// Prints a line, after those before it.
-    async fn say(&self, json: Value, words: String) {
-        let line = self.line(&json, &words);
+    async fn say(&self, event: DevEvent<'_>, words: String) {
+        let line = self.line(&event, &words);
         // Bound: LINES waiting; when full, this waits for room up to
         // OUTPUT_WAIT, then the line is not printed (the output takes
         // nothing: it is about to count as closed).
@@ -731,7 +764,7 @@ impl Front {
         let looked = look_at(&self.project).await;
         if looked.look == Look::TooMany {
             if self.looking.swap(false, Ordering::AcqRel) {
-                self.say(too_many_json(), too_many_message()).await;
+                self.say(too_many_event(), too_many_message()).await;
             }
             return None;
         }
@@ -860,16 +893,15 @@ impl Front {
                 self.named(&brought.application).await;
                 let url = self.address(&brought.application);
                 self.say(
-                    json!({
-                        "event": "rebuilt",
-                        "application": brought.application,
-                        "url": url,
-                        "version": brought.version,
-                        "migrations_applied": brought.migrations_applied,
-                        "standins": brought.standins_json(),
-                        "storages": brought.storages_json(),
-                        "test_rows": brought.test_rows_json(),
-                    }),
+                    DevEvent::Rebuilt {
+                        application: &brought.application,
+                        migrations_applied: &brought.migrations_applied,
+                        standins: brought.standins_json(),
+                        storages: brought.storages_json(),
+                        test_rows: brought.test_rows_json(),
+                        version: brought.version,
+                        url: url.clone(),
+                    },
                     rebuilt_words(&brought, &url),
                 )
                 .await;
@@ -883,8 +915,7 @@ impl Front {
                     or_null(error.as_ref().map(|error| error.reason.as_str())),
                     or_null(error.as_ref().map(|error| error.message.as_str()))
                 );
-                self.say(json!({ "event": "rebuild-failed", "error": error }), words)
-                    .await;
+                self.say(DevEvent::RebuildFailed { error }, words).await;
                 state.failed = Some((code, report));
                 None
             }
@@ -947,7 +978,7 @@ impl Front {
             )
             .await;
         }
-        Ok(request_output(&brought, &served, &asked))
+        request_output(&brought, &served, &asked)
     }
 
     /// `vibe local operation-log` or `change-history`, answered here, once
@@ -1022,7 +1053,7 @@ impl Front {
                 state.failed = None;
                 state.last = Some(brought.standing());
                 self.named(&brought.application).await;
-                Ok(reset_output(&brought))
+                reset_output(&brought)
             }
             Err(ending) => {
                 let (code, report) = ending.printed();
@@ -1042,14 +1073,13 @@ impl Front {
         request_id: &str,
     ) {
         self.say(
-            json!({
-                "event": "request",
-                "as": user,
-                "method": method.as_str(),
-                "path": path,
-                "status": status.as_u16(),
-                "request_id": request_id,
-            }),
+            DevEvent::Request {
+                as_user: user,
+                method: method.as_str(),
+                path,
+                status: status.as_u16(),
+                request_id,
+            },
             format!(
                 "{} {} {} as {} (request {})",
                 Theirs::from(method.as_str()),
@@ -1305,12 +1335,15 @@ impl Front {
         let Some(body) = read_body(request.into_body(), control::MAX_SENT_BYTES).await else {
             return page::plain(StatusCode::BAD_REQUEST, "Not read whole.\n".to_owned());
         };
-        let Ok(value) = serde_json::from_slice::<Value>(&body) else {
-            return page::plain(StatusCode::BAD_REQUEST, "Not JSON.\n".to_owned());
-        };
         let asked = match what {
-            "request" => wanted_of(&value).map(Asked::Request),
-            "read" => reading_of(&value).map(Asked::Read),
+            "request" => serde_json::from_slice::<control::RequestBody>(&body)
+                .ok()
+                .and_then(wanted_of)
+                .map(Asked::Request),
+            "read" => serde_json::from_slice::<control::ReadingBody>(&body)
+                .ok()
+                .map(reading_of)
+                .map(Asked::Read),
             "reset" => Some(Asked::Reset),
             _ => return page::not_found(),
         };
@@ -1325,7 +1358,12 @@ impl Front {
         let Ok(Ok((code, done))) = tokio::time::timeout(READ_WAIT, answered).await else {
             return page::unavailable("vibe dev could not do the command in time, or is stopping.");
         };
-        page::json(json!({ "code": code, "json": done.json, "text": done.text }).to_string())
+        let answer = control::ControlAnswer {
+            code,
+            json: done.json,
+            text: done.text,
+        };
+        page::json(serde_json::to_string(&answer).unwrap_or_default())
     }
 
     /// The project brought up to date for a request of the browser: a
@@ -1538,38 +1576,31 @@ fn unhex(text: &str) -> Option<Vec<u8>> {
 }
 
 /// The request a `vibe request` sent.
-fn wanted_of(value: &Value) -> Option<Wanted> {
+fn wanted_of(sent: control::RequestBody) -> Option<Wanted> {
     let mut headers = Vec::new();
-    for pair in value["headers"].as_array()? {
-        let name = HeaderName::from_bytes(pair.get(0)?.as_str()?.as_bytes()).ok()?;
-        let value = HeaderValue::from_bytes(&unhex(pair.get(1)?.as_str()?)?).ok()?;
+    for (name, value) in &sent.headers {
+        let name = HeaderName::from_bytes(name.as_bytes()).ok()?;
+        let value = HeaderValue::from_bytes(&unhex(value)?).ok()?;
         headers.push((name, value));
     }
     Some(Wanted {
-        path: value["path"].as_str()?.to_owned(),
-        user: value["as"].as_str()?.to_owned(),
-        method: Method::from_bytes(value["method"].as_str()?.as_bytes()).ok()?,
+        path: sent.path,
+        user: sent.as_user,
+        method: Method::from_bytes(sent.method.as_bytes()).ok()?,
         headers,
-        body: Bytes::from(unhex(value["body"].as_str()?)?),
+        body: Bytes::from(unhex(&sent.body)?),
     })
 }
 
 /// What a `vibe local` sent.
-fn reading_of(value: &Value) -> Option<Reading> {
-    let limit = u16::try_from(value["limit"].as_u64()?).ok()?;
-    match value["read"].as_str()? {
-        "operation-log" => Some(Reading::OperationLog { limit }),
-        "change-history" => {
-            let table = match &value["table"] {
-                Value::Null => None,
-                pair => Some((
-                    pair.get(0)?.as_str()?.to_owned(),
-                    pair.get(1)?.as_str()?.to_owned(),
-                )),
-            };
-            Some(Reading::ChangeHistory { limit, table })
-        }
-        _ => None,
+fn reading_of(sent: control::ReadingBody) -> Reading {
+    let limit = sent.limit;
+    match sent.read {
+        control::WhatToRead::OperationLog => Reading::OperationLog { limit },
+        control::WhatToRead::ChangeHistory => Reading::ChangeHistory {
+            limit,
+            table: sent.table,
+        },
     }
 }
 
@@ -1622,6 +1653,11 @@ fn rebuilt_words(brought: &Brought, url: &str) -> String {
     }
     words.push('.');
     words
+}
+
+crate::log::record_type! {
+    /// A look at the project, and what it cost.
+    ProjectLookedAt = "project-looked-at", Debug { entries: usize, micros: u64 }
 }
 
 #[cfg(test)]

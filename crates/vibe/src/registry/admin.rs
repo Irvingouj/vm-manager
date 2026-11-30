@@ -81,14 +81,17 @@ impl Registry {
         let changed = generation.is_some();
         if let Some(generation) = generation {
             self.install_disabled(name, disable, generation);
-            log::record(
-                if disable {
-                    "application-disabled"
-                } else {
-                    "application-enabled"
-                },
-                serde_json::json!({ "application": name, "by": by }),
-            );
+            if disable {
+                log::report(&ApplicationDisabled {
+                    application: name,
+                    by,
+                });
+            } else {
+                log::report(&ApplicationEnabled {
+                    application: name,
+                    by,
+                });
+            }
         }
         Ok(Some((record, changed)))
     }
@@ -252,4 +255,14 @@ impl FromRow for AdminApplication {
             users: column(row, "users")?,
         })
     }
+}
+
+log::record_type! {
+    /// An Application was disabled.
+    ApplicationDisabled<'a> = "application-disabled", Info { application: &'a str, by: &'a str }
+}
+
+log::record_type! {
+    /// An Application was enabled again.
+    ApplicationEnabled<'a> = "application-enabled", Info { application: &'a str, by: &'a str }
 }

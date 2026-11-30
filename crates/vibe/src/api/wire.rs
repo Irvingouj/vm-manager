@@ -334,11 +334,11 @@ impl<'a> VersionView<'a> {
         Self {
             application: Cow::Borrowed(&version.application),
             number: version.number,
-            declared_access: Open::from(version.declared_access.clone()),
+            declared_access: version.declared_access.clone(),
             git_commit: Cow::Borrowed(&version.git_commit),
             bundle_sha256: Cow::Borrowed(&version.bundle_sha256),
-            migrations: Open::from(version.migrations.clone()),
-            structures: Open::from(version.structures.clone()),
+            migrations: version.migrations.clone(),
+            structures: version.structures.clone(),
             created_by: Cow::Borrowed(&version.created_by),
             created_at: Cow::Borrowed(&version.created_at),
         }

@@ -123,15 +123,15 @@ pub fn identity(
     request: Option<&str>,
     migration: Option<&str>,
 ) -> String {
-    let text = serde_json::json!({
-        "user_id": user_id,
-        "application": application,
-        "actor": actor,
-        "request": request,
-        "migration": migration,
-    })
-    .to_string();
-    ascii_only(&text)
+    let who = Who {
+        actor,
+        application,
+        migration,
+        request,
+        user_id,
+    };
+    // A struct of text members always writes.
+    ascii_only(&serde_json::to_string(&who).unwrap_or_default())
 }
 
 /// `json` with every character outside ASCII written as JSON's `\uXXXX`
@@ -153,6 +153,16 @@ fn ascii_only(json: &str) -> String {
         }
     }
     out
+}
+
+/// The JSON of [`identity`], its members in byte order.
+#[derive(serde::Serialize)]
+struct Who<'a> {
+    actor: &'a str,
+    application: &'a str,
+    migration: Option<&'a str>,
+    request: Option<&'a str>,
+    user_id: &'a str,
 }
 
 #[cfg(test)]

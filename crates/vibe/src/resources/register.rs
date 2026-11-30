@@ -12,7 +12,7 @@ use crate::storage::directory::HeldPath;
 
 use super::connection::Connection;
 use super::connection::sealed;
-use super::read_back::unknown;
+use super::read_back::resource_unknown;
 use super::resource::{
     Database, Grants, NewReach, NewResource, PULLS_AT_ONCE, Reach, Resource, Texts,
 };
@@ -174,7 +174,7 @@ impl Resources {
                 // Registered before, perhaps by a registration whose answer
                 // was lost: known from this answer on.
                 if let Err(error) = self.find(&new.name).await {
-                    unknown("resource-unknown", &new.name, &error);
+                    resource_unknown(&new.name, &error);
                 }
                 return Ok(Registered::NameTaken);
             }
@@ -277,10 +277,9 @@ impl Resources {
     pub fn write_failed(&self, resource: &Resource) {
         let epoch = self.forgotten.fetch_add(1, Ordering::Relaxed);
         resource.forget(epoch, &self.unknown);
-        log::record(
-            "grants-unknown",
-            serde_json::json!({ "resource": &resource.name }),
-        );
+        log::report(&GrantsUnknownOne {
+            resource: &resource.name,
+        });
     }
 
     /// What replacing a Resource's logins came to.
@@ -510,14 +509,24 @@ impl Resources {
         if removed {
             resource.let_go(&self.unknown);
             if let Some(by) = resource.take_removal() {
-                log::record(
-                    "resource-removed",
-                    serde_json::json!({ "resource": &resource.name, "by": by }),
-                );
+                log::report(&ResourceRemoved {
+                    resource: &resource.name,
+                    by: &by,
+                });
             }
             held
         } else {
             None
         }
     }
+}
+
+log::record_type! {
+    /// A Resource's Grants are not known until they are read back.
+    GrantsUnknownOne<'a> = "grants-unknown", Warn { resource: &'a str }
+}
+
+log::record_type! {
+    /// A Resource was removed.
+    ResourceRemoved<'a> = "resource-removed", Info { resource: &'a str, by: &'a str }
 }
