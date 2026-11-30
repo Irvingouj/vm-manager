@@ -31,6 +31,7 @@ The package `vibe` (`crates/vibe`) is one crate: the platform program (`vibe ser
 - `percent`: percent-encoding and strict percent-decoding of UTF-8 text.
 - `query`: the one reader of a query's or a form's text as a serde type (`+` a space, a broken escape refused anywhere, a parameter named twice refused, the others ignored), generic over the caller's error; the API's `ApiQuery` and the pages' `PageQuery` and `PageForm` call it (ADR 0030).
 - `route_table`: what the API's and the pages' routes are built of: `Taking` (the methods a route takes, the refusal of the others, whether `HEAD` is `GET`'s), `allow_header`, `register` (a path and its forms with an empty segment) and `segment` (a capture as sent, the empty one included) (ADR 0030).
+- `api_path`: the API's paths written once: `ApiPattern` (what the server registers, one variant a route), `ApiPath` (the concrete path a client requests, its parts encoded as segments, `pattern()` the variant it is of) and `shape` (the queries those paths take, the one type the server reads and the tool writes, over `query::write`); `api::routes` and the tool both go through it (ADR 0030).
 - `host_port`: `host[:port]` split in two, the one splitter, which keeps an IPv6 address in brackets whole.
 - `user`: a User, as the platform knows one.
 - `version_number`: a Version's number (positive, never 0) and `GoBack`, the two numbers of a going back, named (ADR 0036).

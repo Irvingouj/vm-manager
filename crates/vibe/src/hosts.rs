@@ -199,7 +199,7 @@ impl Routers {
         // and the Dashboard's, as any: nothing of an Application's request
         // is read for it.
         let step_four = live.oidc_connected
-            && request.uri().path() == crate::oidc::SESSION_PATH
+            && request.uri().path() == crate::oidc::path::OidcPattern::Session.word()
             && reached.as_ref().is_some_and(|r| r.name.is_some())
             && matches!(surface, Surface::Application | Surface::Dashboard);
         let router = match surface {

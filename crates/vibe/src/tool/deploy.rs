@@ -69,6 +69,7 @@ use crate::api::wire::{
     ApplicationView, CreateApplicationBody, DisabledView, Extras, MigrationBody, MigrationFailed,
     MigrationRefused, Recorded, Refusal, VersionBody, VersionView,
 };
+use crate::api_path::ApiPath;
 use crate::open::{Open, lenient};
 
 use super::check::{self, Found, Manifest, Registry};
@@ -729,7 +730,7 @@ async fn application(kept: &Kept, manifest: &Manifest) -> Result<Option<Existing
     let application: ApplicationView<'static> = match call(
         kept,
         Method::GET,
-        &format!("/v1/applications/{name}"),
+        &ApiPath::Application(name).target(),
         None,
         &[StatusCode::OK],
     )
@@ -774,7 +775,7 @@ async fn application(kept: &Kept, manifest: &Manifest) -> Result<Option<Existing
         Some(number) => {
             let version: VersionView<'static> = shaped(
                 kept.at(),
-                get_signed_in(kept, &format!("/v1/applications/{name}/versions/{number}")).await?,
+                get_signed_in(kept, &ApiPath::Version(name, number).target()).await?,
             )?;
             let migrations: Vec<Recorded> = version.migrations.to().map_err(|_| {
                 super::unexpected(kept.at(), "its answer does not have the fields asked for")
@@ -1296,7 +1297,7 @@ async fn create(ready: &Ready) -> Result<ApplicationView<'static>, Ending> {
     let made = call(
         kept,
         Method::POST,
-        "/v1/applications",
+        &ApiPath::Applications.target(),
         Some(Bytes::from(body)),
         &[StatusCode::CREATED],
     )
@@ -1332,7 +1333,7 @@ async fn send(ready: &Ready, creating: &Cell<Origin>) -> Result<Done, Ending> {
     let reply = client::send_waiting(
         &kept.at(),
         Method::POST,
-        &format!("/v1/applications/{}/versions", ready.name),
+        &ApiPath::Versions(&ready.name).target(),
         Sign::Credential(&kept.credential),
         // A cheap clone: `Bytes` shares the one body.
         Some(Bytes::clone(&ready.body)),

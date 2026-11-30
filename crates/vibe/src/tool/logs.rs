@@ -26,7 +26,9 @@ use super::credential_file::Kept;
 use super::project_tools::{Bounded, Signals, Who};
 use super::theirs::Theirs;
 use super::versions::signed_in_for;
-use super::{Done, Ending, Exit, Format, Output, get_signed_in, json_line, shaped};
+use super::{Done, Ending, Exit, Format, Output, get_signed_in, json_line, shaped, unwritten};
+use crate::api_path::ApiPath;
+use crate::api_path::shape::LogsQuery;
 use crate::open::Open;
 
 /// `vibe logs`.
@@ -238,26 +240,13 @@ async fn read(
     after: Option<&str>,
     limit: Option<u16>,
 ) -> Result<Page, Ending> {
-    let mut query = String::new();
-    let mut add = |key: &str, value: &str| {
-        query.push(if query.is_empty() { '?' } else { '&' });
-        query.push_str(key);
-        query.push('=');
-        query.push_str(&crate::percent::encode_segment(value));
+    let query = LogsQuery {
+        limit,
+        after,
+        request,
     };
-    if let Some(limit) = limit {
-        add("limit", &limit.to_string());
-    }
-    if let Some(after) = after {
-        add("after", after);
-    }
-    if let Some(request) = request {
-        add("request", request);
-    }
-    shaped(
-        kept.at(),
-        get_signed_in(kept, &format!("/v1/applications/{name}/logs{query}")).await?,
-    )
+    let target = ApiPath::Logs(name).with_query(&query).map_err(unwritten)?;
+    shaped(kept.at(), get_signed_in(kept, &target).await?)
 }
 
 /// An entry as words are made of it.

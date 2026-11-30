@@ -40,9 +40,11 @@ use super::wire::SwitchOutput;
 use super::{
     Done, Ending, Exit, Output, Reach, a_resource_name, call, day_of, domain, failed,
     get_signed_in, json_of, not_success, read_kept, refusal, shaped, shell_word, sign_in_expired,
-    signed_in,
+    signed_in, unwritten,
 };
-use crate::api::{EntriesView, MAX_ENTRY_BYTES};
+use crate::api::{EntriesView, LogParams, MAX_ENTRY_BYTES};
+use crate::api_path::shape::{GroupQuery, Joined, LimitQuery, PageQuery};
+use crate::api_path::{ApiPath, ApiTarget};
 use crate::calendar::rfc3339_micros;
 use crate::config::Login;
 use crate::credentials::NotServed;
@@ -522,18 +524,6 @@ pub async fn admin(args: &AdminArgs) -> Result<Done, Ending> {
     }
 }
 
-/// A query of `pairs` given, `?a=b&c=d`, or nothing.
-fn query_of(pairs: &[(&str, Option<String>)]) -> String {
-    let mut query = String::new();
-    for (name, value) in pairs {
-        if let Some(value) = value {
-            query.push(if query.is_empty() { '?' } else { '&' });
-            put!(query, "{name}={}", crate::percent::encode_segment(value));
-        }
-    }
-    query
-}
-
 /// The options of `pairs` given, as a command line takes them: ` --a b`.
 fn options_of(pairs: &[(&str, Option<String>)]) -> String {
     let mut options = String::new();
@@ -548,15 +538,14 @@ fn options_of(pairs: &[(&str, Option<String>)]) -> String {
 /// `vibe admin applications`: one page of `GET /v1/admin/applications`.
 async fn applications(args: &ApplicationsArgs) -> Result<Done, Ending> {
     let kept = signed_in()?;
-    let asked = [
-        ("limit", args.limit.map(|n| n.to_string())),
-        ("after", args.after.clone()),
-    ];
-    let page = get_signed_in(
-        &kept,
-        &format!("/v1/admin/applications{}", query_of(&asked)),
-    )
-    .await?;
+    let asked = PageQuery {
+        limit: args.limit,
+        after: args.after.as_deref(),
+    };
+    let target = ApiPath::AdminApplications
+        .with_query(&asked)
+        .map_err(unwritten)?;
+    let page = get_signed_in(&kept, &target).await?;
     let page: AdminApplicationsView<'static> = shaped(kept.at(), page)?;
     let mut words = String::new();
     if page.applications.is_empty() {
@@ -681,16 +670,14 @@ async fn switch(args: &SwitchArgs, switch: Switch) -> Result<Done, Ending> {
     let disable = switch == Switch::Disable;
     let kept = signed_in()?;
     let name = args.application.as_str();
-    let action = if disable { "disable" } else { "enable" };
-    let answer = call(
-        &kept,
-        Method::POST,
-        &format!("/v1/applications/{name}/{action}"),
-        None,
-        &[StatusCode::OK],
-    )
-    .await?
-    .map_err(|reply| not_success(kept.at(), &reply))?;
+    let path = if disable {
+        ApiPath::Disable(name)
+    } else {
+        ApiPath::Enable(name)
+    };
+    let answer = call(&kept, Method::POST, &path.target(), None, &[StatusCode::OK])
+        .await?
+        .map_err(|reply| not_success(kept.at(), &reply))?;
     let answer: SwitchedView<'static> = shaped(kept.at(), answer)?;
     let SwitchedView {
         application,
@@ -754,10 +741,32 @@ async fn operation_log(args: &OperationLogArgs) -> Result<Done, Ending> {
         ("since", args.since.clone()),
         ("until", args.until.clone()),
     ];
-    let mut asked: Vec<(&str, Option<String>)> = filters.to_vec();
-    asked.push(("limit", args.limit.map(|n| n.to_string())));
-    asked.push(("before", args.before.map(|n| n.to_string())));
-    let answer = get_signed_in(&kept, &format!("/v1/operation-log{}", query_of(&asked))).await?;
+    let [
+        (_, user),
+        (_, application),
+        (_, resource),
+        (_, host),
+        (_, outcome),
+        (_, since),
+        (_, until),
+    ] = filters.clone();
+    let asked = Joined {
+        first: LogParams {
+            user,
+            application,
+            resource,
+            host,
+            outcome,
+            since,
+            until,
+            before: args.before.map(|n| n.to_string()),
+        },
+        second: LimitQuery { limit: args.limit },
+    };
+    let target = ApiPath::OperationLog
+        .with_query(&asked)
+        .map_err(unwritten)?;
+    let answer = get_signed_in(&kept, &target).await?;
     let page: EntriesView = shaped(kept.at(), &answer)?;
     let mut words = String::new();
     if page.entries.is_empty() {
@@ -947,7 +956,7 @@ async fn connect_oidc(args: &ConnectOidcArgs) -> Result<Done, Ending> {
             let reply = client::send(
                 &at,
                 Method::PUT,
-                "/v1/oidc",
+                &ApiPath::Oidc.target(),
                 Sign::Credential(&setup),
                 Some(body),
             )
@@ -980,7 +989,7 @@ async fn connect_oidc(args: &ConnectOidcArgs) -> Result<Done, Ending> {
             let reply = client::send(
                 &kept.at(),
                 Method::PUT,
-                "/v1/oidc",
+                &ApiPath::Oidc.target(),
                 Sign::Credential(&kept.credential),
                 Some(body),
             )
@@ -1097,7 +1106,7 @@ fn login_of(role: &Option<String>, login: Login) -> Result<Option<LoginBody>, En
 async fn send_signed_in<T: for<'de> Deserialize<'de>>(
     kept: &Kept,
     method: Method,
-    path: &str,
+    path: &ApiTarget,
     body: &impl Serialize,
 ) -> Result<T, Ending> {
     let bytes = Bytes::from(serde_json::to_vec(body).map_err(|_| {
@@ -1163,18 +1172,20 @@ async fn resources(args: &ResourcesArgs) -> Result<Done, Ending> {
     let mut words = String::new();
     match &args.name {
         Some(name) => {
-            let page = get_signed_in(&kept, &format!("/v1/admin/resources/{name}")).await?;
+            let page = get_signed_in(&kept, &ApiPath::AdminResource(name).target()).await?;
             let view: AdminResourceView = shaped(kept.at(), page)?;
             resource_block(&mut words, &view);
             Ok(Done::of(&view, words)?)
         }
         None => {
-            let asked = [
-                ("limit", args.limit.map(|n| n.to_string())),
-                ("after", args.after.clone()),
-            ];
-            let page =
-                get_signed_in(&kept, &format!("/v1/admin/resources{}", query_of(&asked))).await?;
+            let asked = PageQuery {
+                limit: args.limit,
+                after: args.after.as_deref(),
+            };
+            let target = ApiPath::AdminResources
+                .with_query(&asked)
+                .map_err(unwritten)?;
+            let page = get_signed_in(&kept, &target).await?;
             let page: AdminResourcesView = shaped(kept.at(), page)?;
             if page.resources.is_empty() {
                 match &args.after {
@@ -1370,7 +1381,7 @@ async fn register(args: &RegisterArgs) -> Result<Done, Ending> {
     }
     let kept = signed_in()?;
     let answer: RegisteredView<'static> =
-        send_signed_in(&kept, Method::POST, "/v1/resources", &body).await?;
+        send_signed_in(&kept, Method::POST, &ApiPath::Resources.target(), &body).await?;
     let name = Theirs::from(&*answer.resource.name);
     let mut words = String::new();
     say!(words, "Registered {name}. Every login connected.");
@@ -1448,7 +1459,7 @@ async fn logins(args: &LoginsArgs) -> Result<Done, Ending> {
         ));
     }
     let kept = signed_in()?;
-    let path = format!("/v1/admin/resources/{}", args.name);
+    let path = ApiPath::AdminResource(&args.name).target();
     let before = get_signed_in(&kept, &path)
         .await
         .ok()
@@ -1457,7 +1468,7 @@ async fn logins(args: &LoginsArgs) -> Result<Done, Ending> {
     let answer: AdminChangedView = send_signed_in(
         &kept,
         Method::PUT,
-        &format!("/v1/resources/{}/connection", args.name),
+        &ApiPath::Connection(&args.name).target(),
         &body,
     )
     .await?;
@@ -1491,7 +1502,7 @@ async fn edit(args: &EditArgs) -> Result<Done, Ending> {
     let answer: AdminResourceView = send_signed_in(
         &kept,
         Method::PATCH,
-        &format!("/v1/resources/{}", args.name),
+        &ApiPath::Resource(&args.name).target(),
         &body,
     )
     .await?;
@@ -1521,7 +1532,7 @@ async fn location(args: &LocationArgs) -> Result<Done, Ending> {
     let answer: LocationChangedView<'static> = send_signed_in(
         &kept,
         Method::PUT,
-        &format!("/v1/resources/{}/location", args.name),
+        &ApiPath::Location(&args.name).target(),
         &LocationBody {
             backend: Backend::Directory,
             directory: args.directory.clone(),
@@ -1560,7 +1571,7 @@ async fn remove(args: &RemoveArgs) -> Result<Done, Ending> {
     let answer: RemoveView<'static> = send_signed_in(
         &kept,
         Method::DELETE,
-        &format!("/v1/resources/{}", args.name),
+        &ApiPath::Resource(&args.name).target(),
         &(),
     )
     .await?;
@@ -1610,7 +1621,7 @@ async fn grant(args: &GrantArgs) -> Result<Done, Ending> {
     let answer: GrantSet<'static> = send_signed_in(
         &kept,
         Method::POST,
-        &format!("/v1/resources/{}/grants", args.resource),
+        &ApiPath::Access(&args.resource).target(),
         &GrantBody {
             group: &args.group,
             access: args.access,
@@ -1645,11 +1656,7 @@ async fn revoke(args: &RevokeArgs) -> Result<Done, Ending> {
     let answer: GrantRevoked<'static> = send_signed_in(
         &kept,
         Method::DELETE,
-        &format!(
-            "/v1/resources/{}/grants/{}",
-            args.resource,
-            crate::percent::encode_segment(&args.group)
-        ),
+        &ApiPath::GroupAccess(&args.resource, &args.group).target(),
         &(),
     )
     .await?;
@@ -1708,7 +1715,7 @@ async fn grants(args: &GrantsArgs) -> Result<Done, Ending> {
     let mut words = String::new();
     match asked {
         Either::Resource(resource) => {
-            let answer = get_signed_in(&kept, &format!("/v1/resources/{resource}/grants")).await?;
+            let answer = get_signed_in(&kept, &ApiPath::Access(resource).target()).await?;
             let answer: GrantsView<'static> = shaped(kept.at(), answer)?;
             if answer.grants.is_empty() {
                 say!(
@@ -1732,14 +1739,10 @@ async fn grants(args: &GrantsArgs) -> Result<Done, Ending> {
             Ok(Done::of(&answer, words)?)
         }
         Either::Group(group) => {
-            let answer = get_signed_in(
-                &kept,
-                &format!(
-                    "/v1/admin/grants?group={}",
-                    crate::percent::encode_segment(group)
-                ),
-            )
-            .await?;
+            let target = ApiPath::AdminGrants
+                .with_query(&GroupQuery { group })
+                .map_err(unwritten)?;
+            let answer = get_signed_in(&kept, &target).await?;
             let answer: GroupGrantsView<'static> = shaped(kept.at(), answer)?;
             if answer.grants.is_empty() {
                 say!(

@@ -18,6 +18,7 @@ use super::Ingress;
 use super::admin_pages::GrantNotice;
 use super::admin_pages::{self, LogShown, Section, Typed};
 use super::pages::{self, Notice, Refusal, Viewer};
+use super::path::{DashboardPath, DashboardPattern};
 pub(crate) use crate::api::LogParams;
 use crate::api::{
     AdminRead, AdminResourceRead, LogFilter, LogProblem, LogQuery, MAX_ADMIN_PAGE, Which,
@@ -34,7 +35,11 @@ type Answer = Response<Full<Bytes>>;
 /// Whether `path` is one of the pages of Platform administrators: `/admin`
 /// or under `/admin/`.
 pub(super) fn is_admin_path(path: &str) -> bool {
-    path == "/admin" || path.starts_with("/admin/")
+    let admin = DashboardPattern::Admin.word();
+    path == admin
+        || path
+            .strip_prefix(admin)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// The query of the pages that take an `after`: the name the page of a list
@@ -195,7 +200,11 @@ impl Ingress {
                     (true, Switch::Disable) => Notice::Disabled,
                     (true, Switch::Enable) => Notice::Enabled,
                 };
-                pages::see_other(&format!("/applications/{name}?changed={}", notice.word()))
+                pages::see_other(&format!(
+                    "{}?changed={}",
+                    DashboardPath::Application(name),
+                    notice.word()
+                ))
             }
             Ok(None) => admin_pages::no_application(viewer, name),
             Err(error) => {
@@ -441,7 +450,8 @@ impl Ingress {
                     GrantNotice::Changed
                 };
                 pages::see_other(&format!(
-                    "/admin/resources/{name}?changed={}&group={}",
+                    "{}?changed={}&group={}",
+                    DashboardPath::AdminResource(name),
                     changed.word(),
                     crate::percent::encode_segment(group.as_str())
                 ))
@@ -525,7 +535,8 @@ impl Ingress {
             .await
         {
             Ok(GrantWritten::Written(change)) => pages::see_other(&format!(
-                "/admin/resources/{name}?changed={}&group={}",
+                "{}?changed={}&group={}",
+                DashboardPath::AdminResource(name),
                 if change.changed {
                     GrantNotice::Revoked
                 } else {

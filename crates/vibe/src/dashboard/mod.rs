@@ -39,6 +39,7 @@
 mod admin;
 mod admin_pages;
 mod pages;
+mod path;
 pub(crate) mod routes;
 #[cfg(test)]
 pub(crate) mod routes_tests;
@@ -60,6 +61,7 @@ use crate::registry::{Asked, Change, Changed, List, Listing, Named};
 use crate::resources::{READ_BACK_WAIT, Resource};
 use crate::user::User;
 use pages::{Notice, Refusal, Viewer};
+use path::DashboardPath;
 use routes::Standing;
 
 /// How many Applications a page of the list holds.
@@ -100,9 +102,10 @@ impl Ingress {
                 .ok()
                 .flatten();
             let sign_out = format!(
-                "{}/sign-out",
+                "{}{}",
                 self.public
-                    .origin(&format!("{AUTH_NAME}.{}", self.domain), port)
+                    .origin(&format!("{AUTH_NAME}.{}", self.domain), port),
+                crate::oidc::path::OidcPattern::SignOut.word()
             );
             Standing {
                 user,
@@ -372,7 +375,8 @@ impl Ingress {
                     _ => Notice::Unshared,
                 };
                 return pages::see_other(&format!(
-                    "/applications/{name}?changed={}",
+                    "{}?changed={}",
+                    DashboardPath::Application(name),
                     changed.word()
                 ));
             }

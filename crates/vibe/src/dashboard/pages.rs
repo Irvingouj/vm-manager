@@ -37,6 +37,7 @@ use hyper::{Response, StatusCode};
 use maud::{Markup, html};
 
 use super::Seen;
+use super::path::{DashboardPath, DashboardPattern};
 use crate::registry::{Declaration, Declared, MAX_SHARED_WITH, Named};
 use crate::theme::{self, Icon, Layout, Mark, NoticeAttrs, Place, Role, own_headers, retry_after};
 use crate::user::User;
@@ -265,7 +266,7 @@ pub(super) fn page(
             // the word beside it from 40rem up (hidden from sight, not from
             // a reader who hears it, below that).
             @if viewer.admin {
-                a.btn.quiet.compact.admin-link data-vm-admin href="/admin/applications" {
+                a.btn.quiet.compact.admin-link data-vm-admin href=(DashboardPattern::AdminApplications.word()) {
                     (Icon::Shield.svg())
                     span.word { "Administration" }
                 }
@@ -347,13 +348,13 @@ pub(crate) fn list(
         @if page_number > 1 || more == Next::Page {
             nav.pages aria-label="Pages" {
                 @if page_number > 1 {
-                    a.btn data-vm-previous href={"/?page=" (page_number - 1)} {
+                    a.btn data-vm-previous href={(DashboardPattern::ROOT) "?page=" (page_number - 1)} {
                         (Icon::Back.svg())
                         "Previous page"
                     }
                 }
                 @if more == Next::Page {
-                    a.btn.next data-vm-next href={"/?page=" (page_number + 1)} {
+                    a.btn.next data-vm-next href={(DashboardPattern::ROOT) "?page=" (page_number + 1)} {
                         "Next page"
                         (Icon::Forward.svg())
                     }
@@ -456,11 +457,10 @@ fn open_link(open: &str, name: &str, class: &str) -> Markup {
 /// page), its state (not deployed; a part that will refuse the person),
 /// its description, and the way to open it.
 fn card(block: &Block<'_>) -> Markup {
-    let segment = theme::path_segment(block.name);
     let content = html! {
         div.text {
             div.app-head {
-                h3 { a.name data-vm-details href={"/applications/" (segment)} { (block.name) } }
+                h3 { a.name data-vm-details href=(DashboardPath::Application(block.name)) { (block.name) } }
                 @if block.disabled.is_some() {
                     (disabled_mark())
                 } @else if block.serving.is_none() {
@@ -694,7 +694,6 @@ fn whole(block: &Block<'_>, people: &Markup, notice: Option<Notice>) -> Markup {
 /// usage, the way to its Operation log, and the way to disable it (a link
 /// to the page that confirms it) or the button that enables it.
 fn admin_strip(block: &Block<'_>, admin: &AdminSees<'_>) -> Markup {
-    let segment = theme::path_segment(block.name);
     let query = theme::query_value(block.name);
     html! {
         div.admin-strip {
@@ -707,19 +706,19 @@ fn admin_strip(block: &Block<'_>, admin: &AdminSees<'_>) -> Markup {
                 " " (if admin.users == 1 { "User" } else { "Users" }) " in the last 30 days"
             }
             div.actions {
-                a.btn.quiet.compact data-vm-operation-log href={"/admin/operation-log?application=" (query)} {
+                a.btn.quiet.compact data-vm-operation-log href={(DashboardPattern::OperationLog.word()) "?application=" (query)} {
                     (Icon::Log.svg())
                     "Operation log"
                 }
                 @if block.disabled.is_some() {
-                    form data-vm-form="enable" method="post" action={"/admin/applications/" (segment) "/enable"} {
+                    form data-vm-form="enable" method="post" action=(DashboardPath::Enable(block.name)) {
                         button type="submit" class="primary" {
                             (Icon::Play.svg())
                             "Enable " (block.name)
                         }
                     }
                 } @else {
-                    a.btn.quiet.danger data-vm-disable href={"/admin/applications/" (segment) "/disable"} {
+                    a.btn.quiet.danger data-vm-disable href=(DashboardPath::Disable(block.name)) {
                         (Icon::Stop.svg())
                         "Disable"
                         span.vh { " " (block.name) }
@@ -794,7 +793,7 @@ pub(crate) fn application(
 ) -> Answer {
     // `relation` is `contributor` for a Contributor, whom the forms are for.
     let contributor = block.relation == Relation::Contributor;
-    let action = format!("/applications/{}/sharing", theme::path_segment(block.name));
+    let action = DashboardPath::Sharing(block.name).to_string();
     // The notice of a disable is said where the disable is, in the
     // Application, when it is disabled and its Platform administrator sees
     // by whom ([`whole`]).
@@ -894,7 +893,7 @@ pub(crate) fn application(
     };
     let main = html! {
         nav.crumbs aria-label="Back" {
-            a.btn.quiet.compact.back href="/" {
+            a.btn.quiet.compact.back href=(DashboardPattern::ROOT) {
                 (Icon::Back.svg())
                 "Your Applications"
             }
@@ -1015,7 +1014,7 @@ pub(crate) fn refused(viewer: &Viewer<'_>, application: &str, refusal: &Refusal)
         (theme::state_title(Mark::Error, Icon::Cross, "Not changed"))
         p.said data-vm-error=(reason) role="alert" { (words) }
         div.actions {
-            a.btn.primary data-vm-back href={"/applications/" (theme::path_segment(application))} {
+            a.btn.primary data-vm-back href=(DashboardPath::Application(application)) {
                 (Icon::Back.svg())
                 span.vh { "Back to " }
                 (application)
@@ -1029,7 +1028,7 @@ pub(crate) fn refused(viewer: &Viewer<'_>, application: &str, refusal: &Refusal)
 fn back() -> Markup {
     html! {
         div.actions {
-            a.btn.primary href="/" {
+            a.btn.primary href=(DashboardPattern::ROOT) {
                 (Icon::Back.svg())
                 "Your Applications"
             }
@@ -1125,7 +1124,7 @@ pub(crate) fn bad_page(viewer: &Viewer<'_>) -> Answer {
             (theme::state_title(Mark::Info, Icon::Unknown, "No such page"))
             p { "The pages of the list are numbered from 1 to 10000." }
             div.actions {
-                a.btn.primary href="/" {
+                a.btn.primary href=(DashboardPattern::ROOT) {
                     (Icon::Back.svg())
                     "The first page"
                 }

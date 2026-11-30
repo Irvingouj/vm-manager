@@ -101,14 +101,14 @@ const OLD_VALIDATORS: [&str; 3] = ["check_name", "is_resource_name", "is_group"]
 ///   case, a word for a person on a page, kept with its page (the wire words
 ///   are the enums' own);
 /// - `structure/standin.rs` 1: `action_words`, the Drizzle name of an `Action`
-///   (a second word of the same variant, TypeScript's);
-/// - `tool/sharing.rs` 1: `Change::path`, the route's last segment of four
-///   changes (two variants share each word, so it is not a set of words).
+///   (a second word of the same variant, TypeScript's).
+///
+/// (`tool/sharing.rs`'s `Change::path` was the fifth: it is now the
+/// `ApiPath` of the change, built from the API's one table.)
 const WORD_FUNCTIONS: &[(&str, usize)] = &[
     ("crates/authz/src/lib.rs", 2),
     ("crates/vibe/src/dashboard/admin_pages.rs", 2),
     ("crates/vibe/src/structure/standin.rs", 1),
-    ("crates/vibe/src/tool/sharing.rs", 1),
 ];
 
 /// Matches on a text with literal arms that remain, each a reader of a
@@ -177,7 +177,7 @@ const WORD_LITERALS: &[(&str, usize)] = &[
     ("crates/vibe/src/outbound/request.rs", 1),
     ("crates/vibe/src/own_db/history.rs", 1),
     ("crates/vibe/src/structure/catalogs.rs", 2),
-    ("crates/vibe/src/tool/admin.rs", 15),
+    ("crates/vibe/src/tool/admin.rs", 13),
     ("crates/vibe/src/tool/browser.rs", 2),
     ("crates/vibe/src/tool/local/mod.rs", 1),
     ("crates/vibe/src/tool/mod.rs", 1),

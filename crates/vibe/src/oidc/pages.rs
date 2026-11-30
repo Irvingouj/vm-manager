@@ -25,6 +25,7 @@ use hyper::{Response, StatusCode};
 
 use maud::{Markup, html};
 
+use super::path::OidcPattern;
 use crate::registry::ApplicationName;
 use crate::theme::{self, Icon, Layout, Mark, NoticeAttrs, Place, Role};
 
@@ -236,7 +237,7 @@ pub fn method_not_allowed(at: &str) -> Response<Full<Bytes>> {
 /// The one link of a refusal of a path: to the sign-out page.
 fn sign_out_link() -> Markup {
     html! {
-        div.actions { a.btn href="/sign-out" { "Sign out" } }
+        div.actions { a.btn href=(OidcPattern::SignOut.word()) { "Sign out" } }
     }
 }
 
@@ -249,7 +250,7 @@ pub fn sign_out_form(at: &str) -> Response<Full<Bytes>> {
         &html! { h1 { "Sign out of every Application?" } },
         &html! {
             p.soft { "In this browser only." }
-            form method="post" action="/sign-out" {
+            form method="post" action=(OidcPattern::SignOut.word()) {
                 div.actions {
                     button type="submit" class="primary" {
                         (Icon::Leave.svg())
@@ -457,7 +458,7 @@ pub fn tool_ask(
                 " If someone sent you this address, do not sign in: whoever runs that tool would act as you."
             },
         ))
-        form method="post" action="/tool" {
+        form method="post" action=(OidcPattern::Tool.word()) {
             input type="hidden" name="sign_in" value=(sign_in);
             @if port.is_none() {
                 div.field {

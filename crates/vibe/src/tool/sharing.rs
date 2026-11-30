@@ -29,6 +29,7 @@ use super::wire::{ChangedOutput, VisibleTo};
 use super::{Done, Ending, Exit, Output, call, not_success, shaped};
 use crate::api::MAX_ENTRY_BYTES;
 use crate::api::wire::{ApplicationView, ChangeBody, ChangedView, EntryBody, EntryView};
+use crate::api_path::ApiPath;
 use crate::open::Open;
 use crate::resources::fits_text;
 
@@ -259,10 +260,10 @@ pub enum Change {
 }
 
 impl Change {
-    fn path(self) -> &'static str {
+    fn path(self, name: &str) -> ApiPath<'_> {
         match self {
-            Self::Share | Self::Unshare => "sharing",
-            Self::AddContributors | Self::RemoveContributors => "contributors",
+            Self::Share | Self::Unshare => ApiPath::Sharing(name),
+            Self::AddContributors | Self::RemoveContributors => ApiPath::Contributors(name),
         }
     }
 
@@ -298,7 +299,7 @@ async fn read(kept: &Kept, name: &str) -> Result<Result<ApplicationView<'static>
     let answered = call(
         kept,
         Method::GET,
-        &format!("/v1/applications/{name}"),
+        &ApiPath::Application(name).target(),
         None,
         &[StatusCode::OK],
     )
@@ -392,7 +393,7 @@ pub(super) async fn change(change: Change, args: &Changed) -> Result<Done, Endin
     let after = call(
         &kept,
         Method::POST,
-        &format!("/v1/applications/{name}/{}", change.path()),
+        &change.path(name).target(),
         Some(Bytes::from(Open::from_typed(&body)?.compact())),
         &[StatusCode::OK],
     )

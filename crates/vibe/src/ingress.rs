@@ -212,9 +212,10 @@ impl Ingress {
             }
             .flatten();
             let sign_out = format!(
-                "{}/sign-out",
+                "{}{}",
                 self.public
-                    .origin(&format!("{AUTH_NAME}.{}", self.domain), port)
+                    .origin(&format!("{AUTH_NAME}.{}", self.domain), port),
+                crate::oidc::path::OidcPattern::SignOut.word()
             );
             (name, Some(sign_out))
         } else {

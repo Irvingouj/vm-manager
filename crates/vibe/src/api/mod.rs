@@ -36,6 +36,7 @@ use std::time::Duration;
 use axum::Router;
 use hyper::HeaderMap;
 
+use crate::api_path::ApiPattern;
 use crate::app_logs::Logs;
 use crate::oidc::Oidc;
 use crate::oidc::sessions::Outcome as Renewed;
@@ -283,10 +284,13 @@ impl<H: ApiHost> Table<H> {
     /// Registers `route` at `pattern`, and at every form of it with some of
     /// its captures empty ([`route_table::register`], which the pages' routes
     /// are registered by too). Only what [`ApiRoute::finish`] makes is taken.
-    fn register(&mut self, pattern: &'static str, route: &Finished<H>) {
-        self.paths.push(pattern);
-        self.router =
-            route_table::register(std::mem::take(&mut self.router), pattern, route.router());
+    fn register(&mut self, pattern: ApiPattern, route: &Finished<H>) {
+        self.paths.push(pattern.word());
+        self.router = route_table::register(
+            std::mem::take(&mut self.router),
+            pattern.word(),
+            route.router(),
+        );
     }
 }
 
@@ -307,31 +311,34 @@ fn built<H: ApiHost>(host: Arc<H>) -> (Router, Vec<&'static str>) {
         router: Router::new(),
         paths: Vec::new(),
     };
-    table.register("/v1/me", &route().get(Users, credentials::me::<H>).finish());
     table.register(
-        "/v1/installation",
+        ApiPattern::Me,
+        &route().get(Users, credentials::me::<H>).finish(),
+    );
+    table.register(
+        ApiPattern::Installation,
         &route().get(Anyone, credentials::installation::<H>).finish(),
     );
     table.register(
-        "/v1/tool-sign-ins",
+        ApiPattern::ToolSignIns,
         &route()
             .post(Anyone, credentials::tool_sign_ins::<H>)
             .finish(),
     );
     table.register(
-        "/v1/tool-credentials",
+        ApiPattern::ToolCredentials,
         &route()
             .post(Users, credentials::make_credential::<H>)
             .finish(),
     );
     table.register(
-        "/v1/tool-credentials/current",
+        ApiPattern::CurrentToolCredential,
         &route()
             .delete(Users, credentials::end_credential::<H>)
             .finish(),
     );
     table.register(
-        "/v1/oidc",
+        ApiPattern::Oidc,
         &route()
             .administrators()
             .get(Administrators, credentials::oidc_read::<H>)
@@ -339,21 +346,21 @@ fn built<H: ApiHost>(host: Arc<H>) -> (Router, Vec<&'static str>) {
             .finish(),
     );
     table.register(
-        "/v1/applications",
+        ApiPattern::Applications,
         &route()
             .get(Users, applications::list::<H>)
             .post(Users, applications::create::<H>)
             .finish(),
     );
     table.register(
-        "/v1/applications/{name}",
+        ApiPattern::Application,
         &route()
             .get(Users, applications::show::<H>)
             .refusing(Then::Application)
             .finish(),
     );
     table.register(
-        "/v1/applications/{name}/versions",
+        ApiPattern::Versions,
         &route()
             .get(Users, applications::versions::<H>)
             .post(Users, applications::send_version::<H>)
@@ -361,89 +368,89 @@ fn built<H: ApiHost>(host: Arc<H>) -> (Router, Vec<&'static str>) {
             .finish(),
     );
     table.register(
-        "/v1/applications/{name}/versions/{number}",
+        ApiPattern::Version,
         &route()
             .get(Users, applications::version::<H>)
             .refusing(Then::ApplicationVersion)
             .finish(),
     );
     table.register(
-        "/v1/applications/{name}/go-back",
+        ApiPattern::GoBack,
         &route()
             .post(Users, applications::go_back::<H>)
             .refusing(Then::Application)
             .finish(),
     );
     table.register(
-        "/v1/applications/{name}/logs",
+        ApiPattern::Logs,
         &route()
             .get(Users, applications::logs::<H>)
             .refusing(Then::Application)
             .finish(),
     );
     table.register(
-        "/v1/applications/{name}/contributors",
+        ApiPattern::Contributors,
         &route()
             .post(Users, applications::contributors::<H>)
             .refusing(Then::Application)
             .finish(),
     );
     table.register(
-        "/v1/applications/{name}/sharing",
+        ApiPattern::Sharing,
         &route()
             .post(Users, applications::sharing::<H>)
             .refusing(Then::Application)
             .finish(),
     );
     table.register(
-        "/v1/applications/{name}/disable",
+        ApiPattern::Disable,
         &route()
             .post(Administrators, applications::disable::<H>)
             .refusing(Then::ApplicationSwitch)
             .finish(),
     );
     table.register(
-        "/v1/applications/{name}/enable",
+        ApiPattern::Enable,
         &route()
             .post(Administrators, applications::enable::<H>)
             .refusing(Then::ApplicationSwitch)
             .finish(),
     );
     table.register(
-        "/v1/admin/applications",
+        ApiPattern::AdminApplications,
         &route()
             .get(Administrators, admin::applications::<H>)
             .finish(),
     );
     table.register(
-        "/v1/admin/resources",
+        ApiPattern::AdminResources,
         &route()
             .small()
             .get(Administrators, admin::resources_list::<H>)
             .finish(),
     );
     table.register(
-        "/v1/admin/resources/{name}",
+        ApiPattern::AdminResource,
         &route()
             .small()
             .get(Administrators, admin::resource::<H>)
             .finish(),
     );
     table.register(
-        "/v1/admin/grants",
+        ApiPattern::AdminGrants,
         &route()
             .small()
             .get(Administrators, admin::grants::<H>)
             .finish(),
     );
     table.register(
-        "/v1/operation-log",
+        ApiPattern::OperationLog,
         &route()
             .get(Administrators, admin::operation_log::<H>)
             .finish(),
     );
     table.register(
-        "/v1/resources",
+        ApiPattern::Resources,
         &route()
             .small()
             .administrators()
@@ -452,7 +459,7 @@ fn built<H: ApiHost>(host: Arc<H>) -> (Router, Vec<&'static str>) {
             .finish(),
     );
     table.register(
-        "/v1/resources/{name}",
+        ApiPattern::Resource,
         &route()
             .small()
             .get(Users, resources::show::<H>)
@@ -462,7 +469,7 @@ fn built<H: ApiHost>(host: Arc<H>) -> (Router, Vec<&'static str>) {
             .finish(),
     );
     table.register(
-        "/v1/resources/{name}/grants",
+        ApiPattern::Grants,
         &route()
             .small()
             .administrators()
@@ -472,7 +479,7 @@ fn built<H: ApiHost>(host: Arc<H>) -> (Router, Vec<&'static str>) {
             .finish(),
     );
     table.register(
-        "/v1/resources/{name}/grants/{group}",
+        ApiPattern::Grant,
         &route()
             .small()
             .delete(Administrators, resources::grant_revoke::<H>)
@@ -480,32 +487,32 @@ fn built<H: ApiHost>(host: Arc<H>) -> (Router, Vec<&'static str>) {
     );
     // Not a path of "Resources and Grants in full": 16 MiB, as any other.
     table.register(
-        "/v1/resources/{name}/structure",
+        ApiPattern::Structure,
         &route()
             .get(Users, resources::structure::<H>)
             .refusing(Then::Resource)
             .finish(),
     );
     table.register(
-        "/v1/resources/{name}/connection",
+        ApiPattern::Connection,
         &route()
             .small()
             .put(Administrators, resources::connection::<H>)
             .finish(),
     );
     table.register(
-        "/v1/resources/{name}/location",
+        ApiPattern::Location,
         &route()
             .small()
             .put(Administrators, resources::location::<H>)
             .finish(),
     );
     table.register(
-        "/v1/outbound-hosts",
+        ApiPattern::OutboundHosts,
         &route().get(Users, outbound::list::<H>).finish(),
     );
     table.register(
-        "/v1/outbound-hosts/{entry}",
+        ApiPattern::OutboundHost,
         &route()
             .put(Administrators, outbound::add::<H>)
             .delete(Administrators, outbound::remove::<H>)
