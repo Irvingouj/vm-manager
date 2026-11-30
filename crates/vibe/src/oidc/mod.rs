@@ -121,20 +121,20 @@ pub struct OidcParts {
 /// [`MAX_PARAMETER_BYTES`] is `TooLong` and its text is dropped: it is a
 /// state of its own, so that no check reads it as "not given" by
 /// accident (each use through [`Given`] says what it means there).
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(from = "String")]
 enum Param {
     Short(String),
     TooLong,
 }
 
-impl<'de> serde::Deserialize<'de> for Param {
-    fn deserialize<D: serde::Deserializer<'de>>(reader: D) -> Result<Self, D::Error> {
-        let text = String::deserialize(reader)?;
-        Ok(if text.len() > MAX_PARAMETER_BYTES {
+impl From<String> for Param {
+    fn from(text: String) -> Self {
+        if text.len() > MAX_PARAMETER_BYTES {
             Self::TooLong
         } else {
             Self::Short(text)
-        })
+        }
     }
 }
 
@@ -728,7 +728,13 @@ impl Oidc {
             }
         };
         match self.sessions.record(session).await {
-            Ok(Some(record)) => pages::json(record.to_string()),
+            Ok(Some(record)) => match serde_json::to_string(&record) {
+                Ok(text) => pages::json(text),
+                Err(_) => pages::plain(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Unavailable: try again shortly.\n",
+                ),
+            },
             Ok(None) => pages::plain(StatusCode::UNAUTHORIZED, "Not signed in.\n"),
             Err(error) => {
                 log_database(&error);

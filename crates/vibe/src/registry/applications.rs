@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use crate::platform_db::Client;
+use serde::Deserialize;
 use tokio_postgres::Row;
 use tokio_postgres::types::Json;
 
@@ -39,24 +40,29 @@ struct ShownRow {
     shown: ShownApplication,
 }
 
+/// One Contributor as the one aggregated column `contributors` of
+/// [`Registry::shown`] holds it, in the order of the list.
+#[derive(Deserialize)]
+struct ShownContributorRow {
+    kind: EntryKind,
+    name: String,
+    person: Option<String>,
+    email: Option<String>,
+}
+
 impl FromRow for ShownRow {
     type Error = DbError;
 
     fn from_row(row: &Row) -> Result<Self, DbError> {
-        let kinds: Vec<EntryKind> = column(row, "kinds")?;
-        let entries: Vec<String> = column(row, "names")?;
-        let people: Vec<Option<String>> = column(row, "people")?;
-        let emails: Vec<Option<String>> = column(row, "emails")?;
-        let mut contributors = Vec::with_capacity(kinds.len());
-        for (((kind, name), person), email) in
-            kinds.into_iter().zip(entries).zip(people).zip(emails)
-        {
-            contributors.push(ShownPerson {
-                named: Named::of_stored(kind, name),
-                name: person,
-                email,
-            });
-        }
+        let Json(listed): Json<Vec<ShownContributorRow>> = column(row, "contributors")?;
+        let contributors = listed
+            .into_iter()
+            .map(|one| ShownPerson {
+                named: Named::of_stored(one.kind, one.name),
+                name: one.person,
+                email: one.email,
+            })
+            .collect();
         Ok(Self {
             name: column(row, "name")?,
             shown: ShownApplication {
@@ -259,15 +265,15 @@ impl Registry {
                                 (SELECT count(*) FROM application_entries e
                                   WHERE e.application_id = a.id AND e.list = 'contributors')
                                   AS contributors_count,
-                                c.kinds, c.names, c.people, c.emails
+                                c.contributors
                          FROM applications a
                          LEFT JOIN versions v ON v.application_id = a.id
                                              AND v.number = a.serving_version
                          CROSS JOIN LATERAL (
-                            SELECT coalesce(array_agg(f.kind ORDER BY f.id), '{}') AS kinds,
-                                   coalesce(array_agg(f.name ORDER BY f.id), '{}') AS names,
-                                   coalesce(array_agg(u.name ORDER BY f.id), '{}') AS people,
-                                   coalesce(array_agg(u.email ORDER BY f.id), '{}') AS emails
+                            SELECT coalesce(jsonb_agg(jsonb_build_object(
+                                       'kind', f.kind, 'name', f.name,
+                                       'person', u.name, 'email', u.email)
+                                     ORDER BY f.id), '[]'::jsonb) AS contributors
                             FROM (SELECT e.id, e.kind, e.name FROM application_entries e
                                   WHERE e.application_id = a.id AND e.list = 'contributors'
                                   ORDER BY e.id LIMIT $2) f

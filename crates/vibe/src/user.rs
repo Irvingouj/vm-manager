@@ -1,6 +1,6 @@
 //! The User a request belongs to.
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 
 /// The most bytes a User's id, a Group's name and the other short texts that
 /// people name (an owner, a contact, a client id) have.
@@ -17,8 +17,10 @@ pub fn fits_text(text: &str, max: usize) -> bool {
 /// A User's id: what the identity provider calls them (an OIDC `sub`, the
 /// stand-in's header), 1 to [`MAX_NAME_BYTES`] bytes with no control
 /// character. Made only by [`UserId::new`], so a text that is not one never
-/// reaches a record.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// reaches a record. Written as its text (no copy) and read through
+/// [`UserId::from_owned`].
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String")]
 pub struct UserId(String);
 
 /// A text that is no User's id.
@@ -87,16 +89,11 @@ impl std::fmt::Display for UserId {
     }
 }
 
-impl Serialize for UserId {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.0)
-    }
-}
+impl TryFrom<String> for UserId {
+    type Error = NotAUserId;
 
-impl<'de> Deserialize<'de> for UserId {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let text = String::deserialize(deserializer)?;
-        Self::from_owned(text).map_err(serde::de::Error::custom)
+    fn try_from(text: String) -> Result<Self, NotAUserId> {
+        Self::from_owned(text)
     }
 }
 

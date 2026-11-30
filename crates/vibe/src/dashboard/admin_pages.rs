@@ -1778,7 +1778,7 @@ mod tests {
             created_at: Timestamp::test("2026-01-01T00:00:00Z"),
             serving_version: Some(1),
             latest_version: Some(1),
-            declared_access: Some(declared),
+            declared_access: Some(crate::registry::DeclaredAccess::stored(declared)),
             contributors: Vec::new(),
             everyone: false,
             groups: 0,
@@ -1791,11 +1791,13 @@ mod tests {
     }
 
     fn card_html(application: &AdminApplication) -> String {
-        let declared = application
-            .declared_access
-            .as_ref()
-            .map(crate::registry::DeclaredAccess::stored);
-        admin_card(application, declared.as_ref(), 0, Records::NotKept).into_string()
+        admin_card(
+            application,
+            application.declared_access.as_ref(),
+            0,
+            Records::NotKept,
+        )
+        .into_string()
     }
 
     #[test]

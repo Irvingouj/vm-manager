@@ -21,8 +21,7 @@
 use std::time::Duration;
 
 use bytes::BufMut;
-use serde::de::{self, Visitor};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 use tokio_postgres::types::{FromSql, IsNull, ToSql, Type, to_sql_checked};
 
 use crate::clock;
@@ -30,8 +29,10 @@ use crate::clock;
 /// Seconds from 1970-01-01 to 2000-01-01, the epoch of a Postgres timestamp.
 const POSTGRES_EPOCH_SECONDS: i64 = 946_684_800;
 
-/// A point in time, to the microsecond, in UTC.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// A point in time, to the microsecond, in UTC. Written and read as the text
+/// of [`Timestamp::text`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(into = "Written", try_from = "String")]
 pub struct Timestamp {
     /// Whole seconds since 1970-01-01T00:00:00Z.
     seconds: i64,
@@ -182,12 +183,18 @@ fn year_text(year: i64) -> String {
 
 /// A [`Timestamp`] written to the whole second (`2026-11-19T10:00:00Z`): a
 /// Storage file's `last_modified`, which the filesystem gives in seconds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(into = "Written")]
 pub struct Seconds(pub Timestamp);
 
-impl Serialize for Seconds {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&rfc3339(self.0.seconds))
+/// The text a time or a day is written as (a `serde(into)` target; a newtype
+/// writes as its text).
+#[derive(Serialize)]
+struct Written(String);
+
+impl From<Seconds> for Written {
+    fn from(time: Seconds) -> Self {
+        Self(rfc3339(time.0.seconds))
     }
 }
 
@@ -232,25 +239,24 @@ impl std::fmt::Display for Timestamp {
     }
 }
 
-impl Serialize for Timestamp {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.text())
+/// Written as [`Timestamp::text`] (a `serde(into)`).
+impl From<Timestamp> for Written {
+    fn from(time: Timestamp) -> Self {
+        Self(time.text())
     }
 }
 
-impl<'de> Deserialize<'de> for Timestamp {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Text;
-        impl Visitor<'_> for Text {
-            type Value = Timestamp;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a time as RFC 3339 text")
-            }
-            fn visit_str<E: de::Error>(self, text: &str) -> Result<Timestamp, E> {
-                Timestamp::parse(text).ok_or_else(|| E::custom("not a time as RFC 3339 text"))
-            }
-        }
-        deserializer.deserialize_str(Text)
+/// A text that is no time [`Timestamp::text`] writes.
+#[derive(Debug, thiserror::Error)]
+#[error("not a time as RFC 3339 text")]
+pub struct NotATimestamp;
+
+/// Read as [`Timestamp::parse`] reads (a `serde(try_from)`).
+impl TryFrom<String> for Timestamp {
+    type Error = NotATimestamp;
+
+    fn try_from(text: String) -> Result<Self, NotATimestamp> {
+        Self::parse(&text).ok_or(NotATimestamp)
     }
 }
 
@@ -344,7 +350,8 @@ const POSTGRES_EPOCH_DAYS: i64 = 10_957;
 /// `date` column holds. Read from the column by `FromSql`, written as JSON in
 /// the one form `YYYY-MM-DD` by `Serialize`, read from that text by
 /// `Deserialize`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(into = "Written", try_from = "String")]
 pub struct Day {
     /// Whole days since 1970-01-01, before it negative.
     unix_days: i64,
@@ -380,25 +387,24 @@ impl std::fmt::Display for Day {
     }
 }
 
-impl Serialize for Day {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.text())
+/// Written as [`Day::text`] (a `serde(into)`).
+impl From<Day> for Written {
+    fn from(day: Day) -> Self {
+        Self(day.text())
     }
 }
 
-impl<'de> Deserialize<'de> for Day {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Text;
-        impl Visitor<'_> for Text {
-            type Value = Day;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a day as YYYY-MM-DD text")
-            }
-            fn visit_str<E: de::Error>(self, text: &str) -> Result<Day, E> {
-                Day::parse(text).ok_or_else(|| E::custom("not a day as YYYY-MM-DD text"))
-            }
-        }
-        deserializer.deserialize_str(Text)
+/// A text that is no day `YYYY-MM-DD`.
+#[derive(Debug, thiserror::Error)]
+#[error("not a day as YYYY-MM-DD text")]
+pub struct NotADay;
+
+/// Read as [`Day::parse`] reads (a `serde(try_from)`).
+impl TryFrom<String> for Day {
+    type Error = NotADay;
+
+    fn try_from(text: String) -> Result<Self, NotADay> {
+        Self::parse(&text).ok_or(NotADay)
     }
 }
 

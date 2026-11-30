@@ -207,12 +207,13 @@ pub(super) struct CreateIn {
 /// one, else why not (`invalid-name` or `reserved-name`, which are not
 /// `malformed`: the body is the JSON asked for). The one reading is
 /// [`ApplicationName::new`], made as the body is read.
+#[derive(Deserialize)]
+#[serde(from = "String")]
 struct NameIn(Result<ApplicationName, NameProblem>);
 
-impl<'de> Deserialize<'de> for NameIn {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let text = String::deserialize(deserializer)?;
-        Ok(Self(ApplicationName::new(&text)))
+impl From<String> for NameIn {
+    fn from(text: String) -> Self {
+        Self(ApplicationName::new(&text))
     }
 }
 

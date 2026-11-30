@@ -58,62 +58,63 @@ const NOT_READ: [&str; 5] = [
 const OPEN: &str = "crates/vibe/src/open.rs";
 
 /// `json!(` by file.
-const JSON_MACRO: [(&str, usize); 4] = [
-    ("crates/vibe/src/oidc/connection.rs", 1),
-    ("crates/vibe/src/oidc/sessions.rs", 1),
+///
+/// - `oidc/tool.rs`: the tool credential's answer, whose shape is
+///   `api/credentials.rs`'s `MadeView` (the same members, written once there);
+///   the two are one type to make when `oidc` may name it (the secrets of the
+///   credential's `credential` member are the work of another effort that is
+///   in both files now).
+/// - `tool/browser.rs`: the body of `POST /v1/tool-sign-ins`, which carries
+///   the PKCE verifier and the grant, both `Secret`s that have no `Serialize`
+///   by design; written where the poll sends it.
+const JSON_MACRO: [(&str, usize); 2] = [
     ("crates/vibe/src/oidc/tool.rs", 1),
     ("crates/vibe/src/tool/browser.rs", 2),
 ];
 
 /// The words `Value` and `Map` by file.
 ///
-/// Named exceptions outside the folders another effort owns, each a value of
-/// no fixed shape or an interface an excluded file still uses:
-/// `check.rs` (the SQL parser's whole node tree, walked by node kind),
+/// Named exceptions, each a value of no fixed shape or an interface an
+/// excluded file still uses:
+/// `api/error.rs` (`serde_path_to_error::Segment::Map`, the other crate's
+/// variant, named in a `match`: not a JSON value),
+/// `check.rs` (the SQL parser's whole node tree, walked by node kind: the
+/// crate's own `ParseResult::nodes()` does not visit every kind of node, so
+/// a check that must fail closed walks the tree whole, as JSON),
 /// `structure/catalogs.rs` and
 /// `executor/{mod,wire}.rs` (a query's rows, whose cells have the column's
-/// type), `own_db/history.rs` (the key and answer the gateway passes on),
-/// `registry/admin.rs` (read by the Admin API), `tool/client.rs` and
-/// `tool/mod.rs` (the reply the browser tool still reads as a value),
-/// `tool/data_loss.rs` (the parser's visitor trait names `Value`),
-/// `tool/test_users.rs` (the file a person edits, held as an ordered tree so
-/// unknown members and their order are written back), and the gateway's
+/// type, and which reach the gateway and the engine's boundary as values),
+/// `own_db/history.rs` (the key and answer the gateway passes on),
+/// and the gateway's
 /// `args.rs` (the arguments the engine's boundary hands over, `Args`, and the
 /// history key's map), `wire.rs` (the answer the boundary takes, `Said`),
 /// `mod.rs` and `fetch.rs` (the `Gateway` trait's own signatures), and
 /// `outbound/request.rs` (the one `serde_json::Value` of a `fetch`'s
 /// arguments, which the engine's boundary hands over: `read`'s parameter,
 /// read as the types of that file).
-const VALUE_AND_MAP: [(&str, usize); 22] = [
-    ("crates/vibe/src/api/admin.rs", 2),
+/// (`tool/data_loss.rs` and `tool/test_users.rs` do not appear: the first's
+/// visitor trait names only serde's own `Value`, which the count leaves out;
+/// the second holds its tree as its own `Json` type.)
+const VALUE_AND_MAP: [(&str, usize); 11] = [
     ("crates/vibe/src/api/error.rs", 1),
-    ("crates/vibe/src/api/queries.rs", 8),
     ("crates/vibe/src/check.rs", 11),
-    ("crates/vibe/src/dashboard/admin.rs", 8),
     ("crates/vibe/src/executor/mod.rs", 7),
     ("crates/vibe/src/executor/wire.rs", 10),
     ("crates/vibe/src/gateway/args.rs", 8),
     ("crates/vibe/src/gateway/fetch.rs", 2),
     ("crates/vibe/src/gateway/mod.rs", 6),
     ("crates/vibe/src/gateway/wire.rs", 11),
-    ("crates/vibe/src/oidc/connection.rs", 2),
-    ("crates/vibe/src/oidc/provider.rs", 11),
-    ("crates/vibe/src/oidc/sessions.rs", 2),
-    ("crates/vibe/src/oidc/token.rs", 33),
     ("crates/vibe/src/outbound/request.rs", 1),
     ("crates/vibe/src/own_db/history.rs", 9),
-    ("crates/vibe/src/registry/admin.rs", 2),
     ("crates/vibe/src/structure/catalogs.rs", 7),
-    ("crates/vibe/src/tool/browser.rs", 3),
-    ("crates/vibe/src/tool/client.rs", 2),
-    ("crates/vibe/src/tool/mod.rs", 7),
 ];
 
-/// `.get("` by file, in files that mention `serde_json`.
-const GET_BY_NAME: [(&str, usize); 4] = [
+/// `.get("` by file, in files that mention `serde_json`: `check.rs` (the
+/// parser's tree, above) and `tool/test_users.rs` (the file a person edits,
+/// held as an ordered tree so that unknown members and their order are
+/// written back).
+const GET_BY_NAME: [(&str, usize); 2] = [
     ("crates/vibe/src/check.rs", 9),
-    ("crates/vibe/src/oidc/provider.rs", 5),
-    ("crates/vibe/src/oidc/token.rs", 16),
     ("crates/vibe/src/tool/test_users.rs", 13),
 ];
 
@@ -122,9 +123,8 @@ const POINTER: [(&str, usize); 0] = [];
 
 /// `.as_object(` and `.as_array(` by file, in files that mention
 /// `serde_json` or `Value`.
-const AS_OBJECT_OR_ARRAY: [(&str, usize); 3] = [
+const AS_OBJECT_OR_ARRAY: [(&str, usize); 2] = [
     ("crates/vibe/src/check.rs", 1),
-    ("crates/vibe/src/oidc/token.rs", 2),
     ("crates/vibe/src/structure/catalogs.rs", 2),
 ];
 
@@ -146,15 +146,51 @@ const TO_AND_FROM_VALUE: [(&str, usize); 2] = [
 /// for their effort. `tool/data_loss.rs` and `tool/drizzle.rs` read a big
 /// file as a stream with a visitor, never holding it; `tool/test_users.rs`
 /// reads the file a person edits into its ordered tree.
-const BARE_READERS: [(&str, usize); 8] = [
+const BARE_READERS: [(&str, usize); 4] = [
     ("crates/vibe/src/api/extract.rs", 1),
-    ("crates/vibe/src/oidc/provider.rs", 3),
-    ("crates/vibe/src/oidc/token.rs", 1),
-    ("crates/vibe/src/resources/connection.rs", 2),
-    ("crates/vibe/src/tool/credential_file.rs", 1),
     ("crates/vibe/src/tool/data_loss.rs", 1),
     ("crates/vibe/src/tool/drizzle.rs", 1),
     ("crates/vibe/src/tool/test_users.rs", 2),
+];
+
+/// A hand-written `impl` of `Serialize`, `Deserialize`, `Visitor` or
+/// `DeserializeSeed` by file, outside tests (AGENTS.md rule 15, ADR 0029): a
+/// validating newtype says `#[serde(try_from = "String")]` (or `from`, or
+/// `into`) and a one-member lenient reader says `#[serde(from = "Member<..>")]`;
+/// what is left is where a derive cannot say it, each with its reason:
+///
+/// - `api/forms.rs`: the bounded containers (`UniqueMap`, `AtMost`, their
+///   `Visitor`s): a derive reads the whole before the bound, and these stop at
+///   it (a body of millions of elements never becomes a `Vec`).
+/// - `gateway/*`, `outbound/request.rs`: what Application code hands the
+///   engine's boundary, read to a bound with the member's name in the refusal
+///   (the engine's boundary hands over a `Value`; ADR 0024's rewrite owns
+///   them; `FetchedHeader` is a header pair written as an array without a
+///   `Clone`).
+/// - `hidden.rs`: `Stored`, the one place a secret is written (`Hidden` has no
+///   `Serialize` by design), and `Hidden`'s own reader. The reader could be
+///   `#[serde(from = "T")]` with a bound; left for the effort on secrets,
+///   which works in this module's neighbours.
+/// - `log.rs`: the log's line, written member by member in a fixed order with
+///   the `request` it was made in.
+/// - `open.rs` is not read: it is the one home, and holds `ObjectOnly`, the
+///   reader that refuses a sequence where a derived struct reader would take
+///   one.
+/// - `tool/data_loss.rs`: a big file read as a stream with a visitor, never
+///   held.
+/// - `tool/test_users.rs`: the file a person edits, held as an ordered tree
+///   so that unknown members and their order are written back.
+///
+/// The number must be exact and only goes down.
+const HAND_SERDE: [(&str, usize); 8] = [
+    ("crates/vibe/src/api/forms.rs", 3),
+    ("crates/vibe/src/gateway/args.rs", 2),
+    ("crates/vibe/src/gateway/wire.rs", 1),
+    ("crates/vibe/src/hidden.rs", 2),
+    ("crates/vibe/src/log.rs", 1),
+    ("crates/vibe/src/outbound/request.rs", 9),
+    ("crates/vibe/src/tool/data_loss.rs", 4),
+    ("crates/vibe/src/tool/test_users.rs", 3),
 ];
 
 /// `into_value(` by file: the gateway's `HistoryAnswer` still holds a `Value`
@@ -316,6 +352,70 @@ fn string_indexes(code: &str) -> usize {
     found
 }
 
+/// The trait names whose hand `impl` is counted.
+const SERDE_TRAITS: [&str; 4] = ["Serialize", "Deserialize", "Visitor", "DeserializeSeed"];
+
+/// Collects the `impl`s of the serde traits outside tests, one line each.
+#[derive(Default)]
+struct HandSerde {
+    found: Vec<String>,
+}
+
+/// Whether `attrs` mark an item as test code: `#[test]` or `#[cfg(test)]`.
+fn is_test(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().any(|attribute| {
+        attribute.path().is_ident("test")
+            || (attribute.path().is_ident("cfg")
+                && attribute
+                    .parse_args::<syn::Ident>()
+                    .is_ok_and(|word| word == "test"))
+    })
+}
+
+impl<'ast> syn::visit::Visit<'ast> for HandSerde {
+    fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
+        if !is_test(&item.attrs) {
+            syn::visit::visit_item_mod(self, item);
+        }
+    }
+
+    fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
+        if !is_test(&item.attrs) {
+            syn::visit::visit_item_fn(self, item);
+        }
+    }
+
+    fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
+        if is_test(&item.attrs) {
+            return;
+        }
+        let last = |path: &syn::Path| path.segments.last().map(|s| s.ident.to_string());
+        if let Some((_, path, _)) = &item.trait_
+            && let Some(name) = last(path)
+            && SERDE_TRAITS.contains(&name.as_str())
+        {
+            let own = match &*item.self_ty {
+                syn::Type::Path(of) => last(&of.path).unwrap_or_default(),
+                _ => String::new(),
+            };
+            self.found.push(format!("{name} for {own}"));
+        }
+        syn::visit::visit_item_impl(self, item);
+    }
+}
+
+/// The hand `impl`s of the serde traits in `code`, outside tests.
+fn hand_serde_impls(code: &str) -> Vec<String> {
+    let file = syn::parse_file(code).expect("the source parses");
+    let mut seen = HandSerde::default();
+    syn::visit::Visit::visit_file(&mut seen, &file);
+    seen.found
+}
+
+fn hand_serde(code: &str) -> usize {
+    hand_serde_impls(code).len()
+}
+
 fn to_and_from_value(code: &str) -> usize {
     occurrences(code, "to_value(") + occurrences(code, "from_value(")
 }
@@ -451,6 +551,56 @@ fn no_open_is_taken_back_to_a_value() {
         into_values,
         &INTO_VALUE,
         "Keep it an `Open`; a reader makes a type for what it needs.",
+    );
+}
+
+#[test]
+fn no_serde_impl_is_written_by_hand_where_a_derive_says_it() {
+    check(
+        "a hand `impl` of `Serialize`, `Deserialize`, `Visitor` or `DeserializeSeed`",
+        hand_serde,
+        &HAND_SERDE,
+        "Derive it: a validating newtype says `#[serde(try_from = \"String\")]` (and `into` when \
+         it is written as other than its field), a reader that must not fail on one member \
+         says `#[serde(from = \"Member<..>\")]` (`crate::open::Member`). Write it by hand only \
+         where a derive cannot (a bound checked while reading, a secret's one writer), with its \
+         reason beside the table's row.",
+    );
+}
+
+#[test]
+fn the_hand_serde_counter_counts_what_it_should() {
+    let sample = "\
+        use serde::{Deserialize, Serialize};\n\
+        struct A;\n\
+        impl Serialize for A { fn serialize() {} }\n\
+        impl<'de> serde::Deserialize<'de> for A {\n\
+            fn deserialize() { struct V; impl<'d> serde::de::Visitor<'d> for V {} }\n\
+        }\n\
+        impl<'de> DeserializeSeed<'de> for Seed<'_> {}\n\
+        impl From<String> for A { fn from(_: String) -> Self { A } }\n\
+        impl std::fmt::Display for A {}\n\
+        #[cfg(test)]\n\
+        impl Serialize for B {}\n\
+        #[cfg(test)]\n\
+        mod tests { impl Serialize for C {} }\n\
+        fn f() { impl Serialize for D {} }\n";
+    assert_eq!(
+        hand_serde_impls(sample),
+        [
+            "Serialize for A",
+            "Deserialize for A",
+            "Visitor for V",
+            "DeserializeSeed for Seed",
+            "Serialize for D",
+        ]
+    );
+    // A derive and an attribute are not an impl.
+    assert_eq!(
+        hand_serde(
+            "#[derive(Serialize, Deserialize)]\n#[serde(try_from = \"String\")]\nstruct A(String);"
+        ),
+        0
     );
 }
 

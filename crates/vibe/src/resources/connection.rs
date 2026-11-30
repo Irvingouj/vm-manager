@@ -30,8 +30,8 @@ pub struct Connection {
 /// [`MOST_HOST_BYTES`] bytes with no NUL (a name or an address, as the
 /// database is reached; the outbound list's rules of an entry do not apply
 /// to it). Made only by [`DatabaseHost::new`].
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(transparent)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "String")]
 pub struct DatabaseHost(String);
 
 /// A text that is no database's host.
@@ -69,10 +69,11 @@ impl AsRef<str> for DatabaseHost {
     }
 }
 
-impl<'de> Deserialize<'de> for DatabaseHost {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let text = String::deserialize(deserializer)?;
-        Self::from_owned(text).map_err(serde::de::Error::custom)
+impl TryFrom<String> for DatabaseHost {
+    type Error = NotADatabaseHost;
+
+    fn try_from(text: String) -> Result<Self, NotADatabaseHost> {
+        Self::from_owned(text)
     }
 }
 
@@ -318,7 +319,7 @@ pub(super) mod sealed {
     ) -> Option<Connection> {
         let bound = resource_connection_bound(id, name.as_str());
         let opened = vault.resource_sealer().open_bytes(stored, &bound)?;
-        serde_json::from_slice(&opened).ok()
+        crate::open::read(&opened).ok()
     }
 
     /// A Storage Resource's location, kept as before.
@@ -329,7 +330,7 @@ pub(super) mod sealed {
     }
 
     pub(in crate::resources) fn open_location(stored: &[u8]) -> Option<crate::storage::Location> {
-        serde_json::from_slice(stored).ok()
+        crate::open::read(stored).ok()
     }
 }
 

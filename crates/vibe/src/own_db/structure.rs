@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use crate::open::{Member, ObjectOnly};
 use crate::platform_db::Client;
 use crate::platform_db::Prepared;
 use sha2::{Digest, Sha256};
@@ -319,22 +320,24 @@ struct Kept {
 
 /// A structure as the platform database keeps it (a `jsonb` column): what
 /// is not an object is none, an entry whose digest is not text is left out.
+#[derive(serde::Deserialize)]
+#[serde(from = "StoredDigests")]
 struct StoredStructure(Structure);
 
-impl<'de> serde::Deserialize<'de> for StoredStructure {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        // Held open once, so that an entry that is no text does not fail the
-        // others: bounded by the one stored structure, read when a row loads.
-        let open = crate::open::Open::deserialize(deserializer)?;
-        let entries = open
-            .to::<BTreeMap<String, crate::open::Open>>()
-            .unwrap_or_default();
-        Ok(Self(
-            entries
+/// What the column is read as before it is a [`StoredStructure`].
+type StoredDigests = Member<ObjectOnly<BTreeMap<String, Member<String>>>>;
+
+impl From<StoredDigests> for StoredStructure {
+    /// An entry that is no text does not fail the others.
+    fn from(read: Member<ObjectOnly<BTreeMap<String, Member<String>>>>) -> Self {
+        Self(
+            read.into_is()
+                .map(|only| only.0)
+                .unwrap_or_default()
                 .into_iter()
-                .filter_map(|(table, digest)| Some((table, digest.to::<String>().ok()?)))
+                .filter_map(|(table, digest)| Some((table, digest.into_is()?)))
                 .collect(),
-        ))
+        )
     }
 }
 

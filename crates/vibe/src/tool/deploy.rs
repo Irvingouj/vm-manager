@@ -1392,7 +1392,7 @@ async fn send(ready: &Ready, creating: &Cell<Origin>) -> Result<Done, Ending> {
     }
     let Some(sent) = reply
         .json
-        .and_then(|body| Open::from(body).to_object::<SentVersion>().ok())
+        .and_then(|body| body.to_object::<SentVersion>().ok())
     else {
         return Err(Ending::new(
             Exit::Failed,
@@ -1724,6 +1724,7 @@ mod refusal_tests {
     }
 
     fn refusal(status: StatusCode, json: Option<Value>) -> super::Ending {
+        let json = json.map(crate::open::Open::from);
         refused(&kept(), &Reply { status, json }, Some(2))
     }
 
@@ -1843,13 +1844,13 @@ mod refusal_tests {
         let wire = json!({"error": {"reason": "not-shared", "message": "m"}});
         let reply = Reply {
             status: StatusCode::FORBIDDEN,
-            json: Some(wire),
+            json: Some(wire.into()),
         };
         assert!(super::refusal_is(&reply, RefusalReason::NotShared));
         assert!(!super::refusal_is(&reply, RefusalReason::NotFound));
         let no_envelope = Reply {
             status: StatusCode::FORBIDDEN,
-            json: Some(json!({"error": "not-shared"})),
+            json: Some(json!({"error": "not-shared"}).into()),
         };
         assert!(!super::refusal_is(&no_envelope, RefusalReason::NotShared));
     }

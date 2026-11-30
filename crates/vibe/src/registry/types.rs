@@ -570,18 +570,16 @@ fn kind_or_database<'de, D: serde::Deserializer<'de>>(
 /// One entry of a stored Declared access, read so that one that cannot be
 /// read (a non-object, an unknown kind or access word) is `None` and the
 /// others are still read.
+#[derive(Deserialize)]
+#[serde(from = "EntryRead")]
 struct StoredEntry(Option<Resource>);
 
-impl<'de> Deserialize<'de> for StoredEntry {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        // Held open once so that a failed read leaves the others readable:
-        // bounded by the one stored Declaration, read when a row loads.
-        let open = crate::open::Open::deserialize(deserializer)?;
-        Ok(Self(
-            open.to::<crate::open::ObjectOnly<Resource>>()
-                .ok()
-                .map(|only| only.0),
-        ))
+/// What an entry is read as before it is a [`StoredEntry`].
+type EntryRead = crate::open::Member<crate::open::ObjectOnly<Resource>>;
+
+impl From<EntryRead> for StoredEntry {
+    fn from(read: crate::open::Member<crate::open::ObjectOnly<Resource>>) -> Self {
+        Self(read.into_is().map(|only| only.0))
     }
 }
 
@@ -609,26 +607,25 @@ impl DeclaredAccess {
 /// A Declared access as a row holds it (a `jsonb` column), read as
 /// [`DeclaredAccess::stored`] reads it: whatever the column holds, it is a
 /// Declaration (an empty one when it is not one).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Deserialize)]
+#[serde(from = "DeclarationRead")]
 pub(crate) struct StoredDeclaration(DeclaredAccess);
 
-impl<'de> Deserialize<'de> for StoredDeclaration {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        // Held open once, so that a value that is no Declaration declares
-        // nothing instead of failing the row: bounded by the one stored
-        // Declaration, read when a row loads.
-        let open = Open::deserialize(deserializer)?;
-        let read = open
-            .to::<crate::open::ObjectOnly<StoredDeclared>>()
-            .ok()
-            .map(|only| only.0);
-        Ok(Self(DeclaredAccess {
+/// What the column is read as before it is a [`StoredDeclaration`].
+type DeclarationRead = crate::open::Member<crate::open::ObjectOnly<StoredDeclared>>;
+
+impl From<DeclarationRead> for StoredDeclaration {
+    /// A value that is no Declaration declares nothing instead of failing
+    /// the row.
+    fn from(read: crate::open::Member<crate::open::ObjectOnly<StoredDeclared>>) -> Self {
+        Self(DeclaredAccess {
             resources: read
+                .into_is()
                 .into_iter()
-                .flat_map(|read| read.resources)
+                .flat_map(|only| only.0.resources)
                 .filter_map(|(name, entry)| entry.0.map(|resource| (name, resource)))
                 .collect(),
-        }))
+        })
     }
 }
 
@@ -636,6 +633,11 @@ impl StoredDeclaration {
     /// The Access level of each Resource it declares.
     pub(crate) fn levels(&self) -> Declared {
         self.0.levels()
+    }
+
+    /// The Declared access read.
+    pub(crate) fn into_declared(self) -> DeclaredAccess {
+        self.0
     }
 }
 

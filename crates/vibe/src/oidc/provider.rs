@@ -32,8 +32,9 @@ use tokio::time::Instant;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use bytes::Bytes;
 use hyper::header::HeaderValue;
-use serde_json::Value;
+use serde::Deserialize;
 use url::Url;
 use url::form_urlencoded::{Serializer, byte_serialize};
 
@@ -43,7 +44,9 @@ use super::token::{self, Claims, Expected, Keys, Refused};
 use crate::calendar::Timestamp;
 use crate::clock::ClockError;
 use crate::credentials::secret::Secret;
+use crate::hidden::HiddenText;
 use crate::log;
+use crate::open::{Member, ObjectOnly, read, read_any};
 use crate::origin::Scheme;
 use crate::trust::{ConfigError, Refusal};
 
@@ -104,6 +107,42 @@ pub struct Configuration {
     /// Whether the client authenticates with `client_secret_post`: when
     /// the configuration names only that.
     post_secret: bool,
+}
+
+/// The provider's discovery document (OpenID Connect Discovery 1.0, section
+/// 3) as far as the platform reads it; every other member is ignored, and one
+/// of the wrong type is as one that is missing.
+#[derive(Deserialize)]
+struct Discovery {
+    #[serde(default)]
+    issuer: Member<String>,
+    #[serde(default)]
+    authorization_endpoint: Member<String>,
+    #[serde(default)]
+    token_endpoint: Member<String>,
+    #[serde(default)]
+    jwks_uri: Member<String>,
+    #[serde(default)]
+    token_endpoint_auth_methods_supported: Member<Vec<Member<String>>>,
+}
+
+/// The token endpoint's answer to a call that went through (RFC 6749,
+/// section 5.1, and OpenID Connect Core, section 3.1.3.3): the ID token and,
+/// when it gives one, the refresh token. Both are secrets.
+#[derive(Deserialize)]
+struct TokenAnswer {
+    #[serde(default)]
+    id_token: Member<HiddenText>,
+    #[serde(default)]
+    refresh_token: Member<HiddenText>,
+}
+
+/// The token endpoint's refusal (RFC 6749, section 5.2): its `error` code.
+/// The description and the rest are never read.
+#[derive(Deserialize)]
+struct TokenRefusal {
+    #[serde(default)]
+    error: Member<String>,
 }
 
 /// What a token endpoint answered that holds.
@@ -173,8 +212,8 @@ impl Provider {
             .ok_or(Problem::Unanswered(
                 "the configuration's address cannot be made",
             ))?;
-        let json = self.get_json(&address, "configuration", deadline).await?;
-        let configuration = Arc::new(self.read_configuration(&json)?);
+        let body = self.get_json(&address, "configuration", deadline).await?;
+        let configuration = Arc::new(self.read_configuration(read(&body).ok().as_ref())?);
         *self.configuration.lock() = Some(Kept {
             value: Arc::clone(&configuration),
             at: Instant::now(),
@@ -182,16 +221,20 @@ impl Provider {
         Ok(configuration)
     }
 
-    fn read_configuration(&self, json: &Value) -> Result<Configuration, Problem> {
-        if json.get("issuer").and_then(Value::as_str) != Some(self.settings.issuer.as_str()) {
+    /// The configuration of a discovery document; `None` is an answer that is
+    /// no object, which names no issuer.
+    fn read_configuration(&self, document: Option<&Discovery>) -> Result<Configuration, Problem> {
+        let Some(document) = document.filter(|document| {
+            document.issuer.is().map(String::as_str) == Some(self.settings.issuer.as_str())
+        }) else {
             log_problem("configuration", "another-issuer", None);
             return Err(Problem::Unanswered(
                 "its configuration names another issuer than the connection's",
             ));
-        }
+        };
         let plain = self.settings.plain_http_allowed();
-        let endpoint = |name: &str| -> Option<Url> {
-            let text = json.get(name)?.as_str()?;
+        let endpoint = |member: &Member<String>| -> Option<Url> {
+            let text = member.is()?;
             if text.len() > MAX_ADDRESS_BYTES {
                 return None;
             }
@@ -203,17 +246,21 @@ impl Provider {
                 || (plain && url.scheme() == Scheme::Http.word());
             (scheme_ok && url.host().is_some() && url.fragment().is_none()).then_some(url)
         };
-        let methods: Vec<&str> = json
-            .get("token_endpoint_auth_methods_supported")
-            .and_then(Value::as_array)
-            .map(|m| m.iter().filter_map(Value::as_str).collect())
+        let methods: Vec<&str> = document
+            .token_endpoint_auth_methods_supported
+            .is()
+            .map(|all| {
+                all.iter()
+                    .filter_map(|m| m.is().map(String::as_str))
+                    .collect()
+            })
             .unwrap_or_default();
         let post_secret =
             methods.contains(&"client_secret_post") && !methods.contains(&"client_secret_basic");
         let (Some(authorization_endpoint), Some(token_endpoint), Some(jwks_uri)) = (
-            endpoint("authorization_endpoint"),
-            endpoint("token_endpoint"),
-            endpoint("jwks_uri"),
+            endpoint(&document.authorization_endpoint),
+            endpoint(&document.token_endpoint),
+            endpoint(&document.jwks_uri),
         ) else {
             log_problem("configuration", "lacks-endpoint", None);
             return Err(Problem::Unanswered(
@@ -228,13 +275,14 @@ impl Provider {
         })
     }
 
-    /// `GET` an address that answers JSON.
+    /// `GET` an address that answers JSON: the body, known to be JSON. What
+    /// shape it has is the caller's to read.
     async fn get_json(
         &self,
         address: &Url,
         what: &'static str,
         deadline: Option<Instant>,
-    ) -> Result<Value, Problem> {
+    ) -> Result<Bytes, Problem> {
         let answer = self
             .http
             .get(address, deadline)
@@ -244,10 +292,8 @@ impl Provider {
             log_problem(what, "status", Some(answer.status));
             return Err(Problem::Unanswered("it answered with an error status"));
         }
-        serde_json::from_slice(&answer.body).map_err(|_| {
-            log_problem(what, "not-json", None);
-            Problem::Unanswered("it answered what is not JSON")
-        })
+        ensure_json(&answer.body, what)?;
+        Ok(answer.body)
     }
 
     /// The keys: those kept, unless [`Fetch::Again`], else fetched.
@@ -266,10 +312,10 @@ impl Provider {
             }
             state.asked.mark();
         }
-        let json = self
+        let body = self
             .get_json(&configuration.jwks_uri, "keys", deadline)
             .await?;
-        let Some(keys) = Keys::from_jwks(&json) else {
+        let Some(keys) = Keys::read(&body) else {
             log_problem("keys", "unreadable-keys", None);
             return Err(Problem::Unanswered("its keys cannot be read"));
         };
@@ -393,9 +439,9 @@ impl Provider {
         // every other 4xx is a refusal.
         if (400..500).contains(&answer.status) && answer.status != 408 && answer.status != 429 {
             // The provider's `error` code only, never its description.
-            let error = serde_json::from_slice::<Value>(&answer.body)
+            let error = read::<TokenRefusal>(&answer.body)
                 .ok()
-                .and_then(|v| v.get("error").and_then(Value::as_str).map(error_code));
+                .and_then(|refusal| refusal.error.is().map(|code| error_code(code)));
             log::report(&IdentityProviderRefused {
                 status: answer.status,
                 error,
@@ -408,19 +454,26 @@ impl Provider {
                 "it answered that it cannot answer now (408, 429 or 5xx), or with another status that is no answer",
             ));
         }
-        let json: Value = serde_json::from_slice(&answer.body).map_err(|_| {
+        // Any JSON is an answer; one that is no object, or has no ID token
+        // (or one that is no text), has no ID token.
+        let json: Member<ObjectOnly<TokenAnswer>> = read_any(&answer.body).map_err(|_| {
             log_problem("token", "not-json", None);
             Problem::Unanswered("it answered what is not JSON")
         })?;
-        let Some(id_token) = json.get("id_token").and_then(Value::as_str) else {
+        let Member::Is(ObjectOnly(json)) = json else {
+            log_problem("token", "no-id-token", None);
+            return Err(Problem::NoIdToken);
+        };
+        let Some(id_token) = json.id_token.is() else {
             log_problem("token", "no-id-token", None);
             return Err(Problem::NoIdToken);
         };
         // Held as secrets from here on; once a sign-in or renewal.
-        let id_token = Secret::from_text(id_token.to_owned());
+        let id_token = Secret::from_text(id_token.as_str().to_owned());
         let refresh_token = json
-            .get("refresh_token")
-            .and_then(Value::as_str)
+            .refresh_token
+            .is()
+            .map(HiddenText::as_str)
             .filter(|t| !t.is_empty() && t.len() <= MAX_REFRESH_TOKEN_BYTES)
             .map(|t| Secret::from_text(t.to_owned()));
         let claims = self
@@ -431,6 +484,16 @@ impl Provider {
             refresh_token,
         })
     }
+}
+
+/// Whether `body` is JSON at all; what it holds is for the caller to read.
+fn ensure_json(body: &[u8], what: &'static str) -> Result<(), Problem> {
+    read_any::<serde::de::IgnoredAny>(body)
+        .map(|_| ())
+        .map_err(|_| {
+            log_problem(what, "not-json", None);
+            Problem::Unanswered("it answered what is not JSON")
+        })
 }
 
 /// An `error` code of the provider's as the log may show it: a short
@@ -589,7 +652,7 @@ mod tests {
 
     #[test]
     fn an_unreadable_clock_refuses_the_token_and_a_read_one_goes_on_to_the_token() {
-        let keys = Keys::from_jwks(&json!({ "keys": [] })).expect("a JWKS");
+        let keys = Keys::read(json!({ "keys": [] }).to_string().as_bytes()).expect("a JWKS");
         let token = Secret::from_text("not.a.token".to_owned());
         assert_eq!(
             judged(&token, &keys, &expected(), Err(ClockError)).err(),

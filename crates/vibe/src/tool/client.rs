@@ -30,11 +30,11 @@ use bytes::Bytes;
 use http_body_util::Full;
 use hyper::header::{AUTHORIZATION, CONTENT_TYPE, HOST, HeaderValue};
 use hyper::{Method, Request, StatusCode};
-use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 
 use crate::api_path::ApiTarget;
+use crate::open::Open;
 use crate::origin::HTTPS_PORT;
 
 use super::credential_file::Secret;
@@ -139,7 +139,7 @@ pub enum Sign<'a> {
 pub struct Reply {
     pub status: StatusCode,
     /// The body, when it is JSON (by its content type) and parses.
-    pub json: Option<Value>,
+    pub json: Option<Open>,
 }
 
 /// Why there is no answer.

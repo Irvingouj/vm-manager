@@ -234,7 +234,7 @@ impl Place {
         if u64::try_from(bytes.len()).map_or(true, |n| n > MAX_FILE_BYTES) {
             return Err(garbled());
         }
-        let on_disk: OnDisk = serde_json::from_slice(&bytes).map_err(|_| garbled())?;
+        let on_disk: OnDisk = crate::open::read(&bytes).map_err(|_| garbled())?;
         let route = match (on_disk.connect, on_disk.https) {
             (Some(connect), None) if connect.ip().is_loopback() && connect.port() != 0 => {
                 Route::Plain(connect)

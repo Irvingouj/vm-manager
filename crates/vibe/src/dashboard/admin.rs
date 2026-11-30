@@ -767,42 +767,42 @@ fn field_error(problem: &LogProblem, typed: &Typed) -> (LogFilter, String) {
             LogFilter::Until,
             "\u{201c}Before\u{201d} must be later than \u{201c}From\u{201d}.".to_owned(),
         ),
-        LogProblem::Value(LogFilter::User) => (
+        LogProblem::Unfit(LogFilter::User) => (
             LogFilter::User,
             "A user id is 1 to 256 bytes, without control characters.".to_owned(),
         ),
-        LogProblem::Value(LogFilter::Application) => (
+        LogProblem::Unfit(LogFilter::Application) => (
             LogFilter::Application,
             "An Application's name is 1 to 63 lower-case letters, digits and hyphens.".to_owned(),
         ),
-        LogProblem::Value(LogFilter::Resource) => (
+        LogProblem::Unfit(LogFilter::Resource) => (
             LogFilter::Resource,
             "A Resource's name is lower-case letters, digits and underscores.".to_owned(),
         ),
-        LogProblem::Value(LogFilter::Outcome) => (
+        LogProblem::Unfit(LogFilter::Outcome) => (
             LogFilter::Outcome,
             "Choose an outcome: allowed, refused, failed or unfinished.".to_owned(),
         ),
-        LogProblem::Value(LogFilter::Host) => (
+        LogProblem::Unfit(LogFilter::Host) => (
             LogFilter::Host,
             "A host is a name or an address, with its port when it is not 443, as the list writes one (api.example.com, api.example.com:8443, [2001:db8::7])."
                 .to_owned(),
         ),
-        LogProblem::Value(LogFilter::Since) => (
+        LogProblem::Unfit(LogFilter::Since) => (
             LogFilter::Since,
             format!(
                 "The time{} cannot be read: give a day and a time in UTC, such as 2026-11-21T09:30.",
                 quoted(&typed.since_typed)
             ),
         ),
-        LogProblem::Value(LogFilter::Until) => (
+        LogProblem::Unfit(LogFilter::Until) => (
             LogFilter::Until,
             format!(
                 "The time{} cannot be read: give a day and a time in UTC, such as 2026-11-21T09:30.",
                 quoted(&typed.until_typed)
             ),
         ),
-        LogProblem::Value(LogFilter::Before | LogFilter::Limit) => (
+        LogProblem::Unfit(LogFilter::Before | LogFilter::Limit) => (
             LogFilter::Before,
             "This address does not name a place in the Operation log.".to_owned(),
         ),

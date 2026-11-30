@@ -64,7 +64,7 @@ use parking_lot::Mutex;
 use std::time::Duration;
 
 use crate::platform_db::Client;
-use serde_json::{Value, json};
+use serde::Serialize;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
@@ -239,15 +239,17 @@ impl FromRow for RenewalState {
     }
 }
 
-/// `/me`'s columns: the User and the session's times.
-struct UserRecord {
+/// `/me`'s columns: the User and the session's times, and what `/me`
+/// answers (the members in the order they are written, by name).
+#[derive(Serialize)]
+pub struct UserRecord {
+    email: Option<String>,
+    first_sign_in: Timestamp,
+    groups: Vec<String>,
     id: String,
     name: Option<String>,
-    email: Option<String>,
-    groups: Vec<String>,
-    first_sign_in: Timestamp,
-    session_started: Timestamp,
     session_renewed: Timestamp,
+    session_started: Timestamp,
 }
 
 impl FromRow for UserRecord {
@@ -600,7 +602,7 @@ impl Sessions {
     }
 
     /// `/me`'s answer for a session.
-    pub async fn record(&self, session: i64) -> Result<Option<Value>, DbError> {
+    pub async fn record(&self, session: i64) -> Result<Option<UserRecord>, DbError> {
         let row = self
             .database
             .pool()
@@ -616,16 +618,7 @@ impl Sessions {
             })
             .await?;
         let Some(row) = row else { return Ok(None) };
-        let record = UserRecord::from_row(&row)?;
-        Ok(Some(json!({
-            "id": record.id,
-            "name": record.name,
-            "email": record.email,
-            "groups": record.groups,
-            "first_sign_in": record.first_sign_in,
-            "session_started": record.session_started,
-            "session_renewed": record.session_renewed,
-        })))
+        Ok(Some(UserRecord::from_row(&row)?))
     }
 }
 

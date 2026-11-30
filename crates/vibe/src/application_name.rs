@@ -35,8 +35,8 @@ pub fn is_dns_label(label: &str) -> bool {
 /// (a name of something that is there, which may be one of the platform's own)
 /// or [`ApplicationName::new`] (a name an Application may be given: not one
 /// of the platform's own either). The rule is written once, here.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
-#[serde(transparent)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(try_from = "String")]
 pub struct ApplicationName(String);
 
 impl ApplicationName {
@@ -117,12 +117,5 @@ impl TryFrom<String> for ApplicationName {
 
     fn try_from(text: String) -> Result<Self, NameProblem> {
         Self::new(&text)
-    }
-}
-
-impl<'de> Deserialize<'de> for ApplicationName {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let text = String::deserialize(d)?;
-        Self::new(&text).map_err(serde::de::Error::custom)
     }
 }

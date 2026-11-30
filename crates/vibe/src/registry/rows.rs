@@ -5,7 +5,7 @@ use tokio_postgres::Row;
 use tokio_postgres::types::Json;
 
 use crate::calendar::{Finite, Timestamp};
-use crate::open::{ObjectOnly, Open};
+use crate::open::{Member, ObjectOnly, Open};
 
 use crate::own_db::Recorded;
 use crate::platform_db::{DbError, FromRow, Prepared, all, column};
@@ -273,47 +273,39 @@ pub(super) fn recorded_of(stored: Option<Json<StoredMigrations>>) -> Vec<Recorde
 /// The `migrations` column, read as [`recorded_of`] says: what is not a
 /// list is none, an entry that is not an object or lacks a text reads as
 /// empty.
-#[derive(Debug)]
+#[derive(Debug, Deserialize)]
+#[serde(from = "MigrationsRead")]
 pub(super) struct StoredMigrations(Vec<Recorded>);
 
-impl<'de> Deserialize<'de> for StoredMigrations {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        // Held open once, so that an entry that cannot be read does not fail
-        // the others: bounded by the one stored list, read when a row loads.
-        let open = Open::deserialize(deserializer)?;
-        let entries = open.to::<Vec<Open>>().unwrap_or_default();
-        Ok(Self(
-            entries
-                .iter()
+/// What the column is read as before it is a [`StoredMigrations`].
+type MigrationsRead = Member<Vec<Member<ObjectOnly<StoredMigration>>>>;
+
+impl From<MigrationsRead> for StoredMigrations {
+    /// An entry that cannot be read does not fail the others.
+    fn from(read: Member<Vec<Member<ObjectOnly<StoredMigration>>>>) -> Self {
+        Self(
+            read.into_is()
+                .unwrap_or_default()
+                .into_iter()
                 .map(|entry| {
-                    let read = entry
-                        .to::<ObjectOnly<StoredMigration>>()
-                        .map(|only| only.0)
-                        .unwrap_or_default();
+                    let read = entry.into_is().map(|only| only.0).unwrap_or_default();
                     Recorded {
-                        name: read.name,
-                        sha256: read.sha256,
+                        name: read.name.into_is().unwrap_or_default(),
+                        sha256: read.sha256.into_is().unwrap_or_default(),
                     }
                 })
                 .collect(),
-        ))
+        )
     }
 }
 
 /// One entry of the `migrations` column: a member that is not text is empty.
 #[derive(Default, Deserialize)]
-struct StoredMigration {
-    #[serde(default, deserialize_with = "text_or_empty")]
-    name: String,
-    #[serde(default, deserialize_with = "text_or_empty")]
-    sha256: String,
-}
-
-/// A member's text; empty when it is anything else.
-fn text_or_empty<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
-    Ok(Open::deserialize(deserializer)?
-        .to::<String>()
-        .unwrap_or_default())
+pub(super) struct StoredMigration {
+    #[serde(default)]
+    name: Member<String>,
+    #[serde(default)]
+    sha256: Member<String>,
 }
 
 /// The serving Version of an Application as the columns `serving_number`,
@@ -395,7 +387,14 @@ impl KeptRow {
     }
 }
 
-/// [`KeptRow`] with its two lists as the arrays `kinds` and `names`
+/// One entry of the aggregated column `entries` of an Application read back.
+#[derive(Deserialize)]
+struct EntryRow {
+    kind: EntryKind,
+    name: String,
+}
+
+/// [`KeptRow`] with its two lists as the one aggregated column `entries`
 /// (one Application read back).
 pub(super) struct ReadBack {
     kept: KeptRow,
@@ -406,12 +405,10 @@ impl FromRow for ReadBack {
     type Error = DbError;
 
     fn from_row(row: &Row) -> Result<Self, DbError> {
-        let kinds: Vec<EntryKind> = column(row, "kinds")?;
-        let names: Vec<String> = column(row, "names")?;
-        let entries = kinds
+        let Json(listed): Json<Vec<EntryRow>> = column(row, "entries")?;
+        let entries = listed
             .into_iter()
-            .zip(names)
-            .map(|(kind, name)| Named::of_stored(kind, name))
+            .map(|one| Named::of_stored(one.kind, one.name))
             .collect();
         Ok(Self {
             kept: KeptRow::from_row(row)?,

@@ -82,7 +82,8 @@ impl Extras<'static> {
 
 /// An API refusal as the tool reads it: the envelope, and the extras of its
 /// reason.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(from = "RefusalBody")]
 pub(crate) struct Refusal {
     /// The word as the server wrote it, kept whole: a word a newer server
     /// writes is no [`RefusalReason`] ([`Refusal::is`] is false for every one)
@@ -100,15 +101,18 @@ impl Refusal {
     }
 }
 
-impl<'de> Deserialize<'de> for Refusal {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let ErrorBody { error } = ErrorBody::<Open>::deserialize(deserializer)?;
+/// What a refusal is read as before it is a [`Refusal`].
+type RefusalBody = ErrorBody<Open>;
+
+impl From<RefusalBody> for Refusal {
+    fn from(body: RefusalBody) -> Self {
+        let ErrorBody { error } = body;
         let extras = Extras::of(&error.reason, &error.extras);
-        Ok(Self {
+        Self {
             reason: error.reason,
             message: error.message,
             extras,
-        })
+        }
     }
 }
 
@@ -685,26 +689,28 @@ pub(crate) struct StorageStructureView<'a> {
 /// What `GET /v1/resources/<name>/structure` answers: a database's
 /// structure, or a Storage Resource's name and kind alone. Read by its
 /// `kind` member, so that each answer is read as exactly its own shape.
-#[derive(Debug, PartialEq, Serialize)]
-#[serde(untagged)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged, try_from = "Open")]
 pub(crate) enum StructureAnswer<'a> {
     Database(StructureView<'a>),
     Storage(StorageStructureView<'a>),
 }
 
-impl<'de, 'a> Deserialize<'de> for StructureAnswer<'a> {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        use serde::de::Error;
+impl TryFrom<Open> for StructureAnswer<'_> {
+    type Error = serde_json::Error;
+
+    /// Read by its `kind` member, so that each answer is read as exactly its
+    /// own shape (written untagged, read by the tag).
+    fn try_from(open: Open) -> Result<Self, serde_json::Error> {
         /// The one member that says which shape the answer has.
         #[derive(Deserialize)]
         struct Kind {
             kind: ResourceKind,
         }
-        let open = Open::deserialize(deserializer)?;
-        let Kind { kind } = open.to().map_err(D::Error::custom)?;
+        let Kind { kind } = open.to()?;
         match kind {
-            ResourceKind::Postgres => open.to().map(Self::Database).map_err(D::Error::custom),
-            ResourceKind::Storage => open.to().map(Self::Storage).map_err(D::Error::custom),
+            ResourceKind::Postgres => open.to().map(Self::Database),
+            ResourceKind::Storage => open.to().map(Self::Storage),
         }
     }
 }

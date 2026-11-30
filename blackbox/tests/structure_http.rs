@@ -494,6 +494,14 @@ fn the_readers_read_what_they_should() {
         .map(|(name, _)| name)
         .collect();
     assert_eq!(found, ["A", "B"]);
+    let text = "#[derive(Deserialize)]\n#[serde(try_from = \"String\")]\nstruct T(String);\n\n\
+                #[derive(Deserialize)]\n#[serde(from = \"String\")]\nstruct U(String);\n\n\
+                #[derive(Deserialize)]\n#[serde(deny_unknown_fields)]\nstruct V {}\n";
+    let found: Vec<String> = read_structs(text)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(found, ["V"], "a type read from a text has no members");
 
     let error = "impl E {\n    fn reason(&self) -> &'static str {\n        match self {\n            A | B => \"x-y\",\n            C => \"z\",\n        }\n    }\n}\n";
     let (reasons, function) = reasons_of(error);
@@ -827,7 +835,10 @@ fn read_structs(code: &str) -> Vec<(String, &str)> {
         let to = rest.find("\n}").map_or(rest.len(), |end| end + 2);
         let declaration = &code[from..at + "struct ".len() + to];
         let attributes = &code[from..at];
-        if attributes.contains("derive(") && attributes.contains("Deserialize") {
+        // A type read from a text (`from = "String"`, `try_from = "String"`)
+        // has no members to refuse and holds nothing that is an object.
+        let from_text = attributes.contains("from = \"String\"");
+        if attributes.contains("derive(") && attributes.contains("Deserialize") && !from_text {
             found.push((name, declaration));
         }
     }
@@ -877,20 +888,14 @@ fn every_struct_forms_reads_is_strict_and_one_in_another_is_read_as_an_object() 
 
 /// Where the pages' input is read by hand, by file and form, counted: the
 /// extractors (`page_input.rs`, not under `dashboard/` or `oidc/`) read a
-/// query and a form; the rest of what is here is another reader's
-/// (`oidc/provider.rs` and `oidc/token.rs` read what the identity provider
-/// answers, not a request) or no dispatch at all (`asks_for_a_page` answers
-/// whether a request is one a browser makes for a page). The count only
-/// shrinks.
-const HAND_READ: [(&str, &str, usize); 4] = [
+/// query and a form; the rest of what is here is no dispatch at all
+/// (`asks_for_a_page` answers whether a request is one a browser makes for a
+/// page). What the identity provider answers is read by derived types
+/// (`oidc/provider.rs`, `oidc/token.rs`), not by `serde_json::from_slice`.
+/// The count only shrinks.
+const HAND_READ: [(&str, &str, usize); 2] = [
     ("crates/vibe/src/oidc/mod.rs", ".method ==", 2),
     ("crates/vibe/src/oidc/mod.rs", "== Method::", 2),
-    (
-        "crates/vibe/src/oidc/provider.rs",
-        "serde_json::from_slice",
-        3,
-    ),
-    ("crates/vibe/src/oidc/token.rs", "serde_json::from_slice", 1),
 ];
 
 /// The forms a page's input is not read by.

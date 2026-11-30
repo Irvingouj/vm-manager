@@ -1,6 +1,7 @@
 use crate::platform_db::Client;
-use serde_json::Value;
+use serde::Deserialize;
 use tokio_postgres::Row;
+use tokio_postgres::types::Json;
 
 use crate::calendar::{Day, Finite, Timestamp};
 use crate::log;
@@ -10,8 +11,8 @@ use super::Registry;
 use super::rows::{Key, disabled_of, number_of, record_of};
 use super::types::ApplicationName;
 use super::types::{
-    ApplicationRecord, Disabled, Entry, EntryKind, Found, LostWrite, MAX_CONTRIBUTORS, Named,
-    Switch,
+    ApplicationRecord, DeclaredAccess, Disabled, Entry, EntryKind, Found, LostWrite,
+    MAX_CONTRIBUTORS, Named, StoredDeclaration, Switch,
 };
 
 /// An Application as a disable or an enable left it, and whether it
@@ -153,21 +154,18 @@ impl Registry {
                            (SELECT max(n.number) FROM versions n WHERE n.application_id = a.id)
                              AS latest_version,
                            v.declared_access, a.disabled_at, a.disabled_by,
-                           c.kinds, c.names AS entry_names, c.people AS contributor_people,
-                           c.emails AS contributor_emails, c.added_by AS contributor_added_by,
-                           c.added_at AS contributor_added_at,
+                           c.contributors,
                            s.everyone, s.groups, s.people AS shared_people,
                            p.from_day AS usage_from, u.requests, u.users
                          FROM p, applications a
                          LEFT JOIN versions v ON v.application_id = a.id
                                              AND v.number = a.serving_version
                          CROSS JOIN LATERAL (
-                            SELECT coalesce(array_agg(f.kind ORDER BY f.id), '{}') AS kinds,
-                                   coalesce(array_agg(f.name ORDER BY f.id), '{}') AS names,
-                                   coalesce(array_agg(w.name ORDER BY f.id), '{}') AS people,
-                                   coalesce(array_agg(w.email ORDER BY f.id), '{}') AS emails,
-                                   coalesce(array_agg(f.added_by ORDER BY f.id), '{}') AS added_by,
-                                   coalesce(array_agg(f.added_at ORDER BY f.id), '{}') AS added_at
+                            SELECT coalesce(jsonb_agg(jsonb_build_object(
+                                       'kind', f.kind, 'name', f.name,
+                                       'person', w.name, 'email', w.email,
+                                       'added_by', f.added_by, 'added_at', f.added_at)
+                                     ORDER BY f.id), '[]'::jsonb) AS contributors
                             FROM (SELECT e.id, e.kind, e.name, e.added_by, e.added_at
                                   FROM application_entries e
                                   WHERE e.application_id = a.id AND e.list = 'contributors'
@@ -220,9 +218,10 @@ pub struct AdminApplication {
     pub created_at: Timestamp,
     pub serving_version: Option<u64>,
     pub latest_version: Option<u64>,
-    /// The serving Version's Declared access as it was taken; `None` when
-    /// no Version serves.
-    pub declared_access: Option<Value>,
+    /// The serving Version's Declared access as it was taken, read as the
+    /// one reader of a stored Declaration reads it; `None` when no Version
+    /// serves.
+    pub declared_access: Option<DeclaredAccess>,
     /// In the order of the list.
     pub contributors: Vec<Entry>,
     pub everyone: bool,
@@ -235,33 +234,34 @@ pub struct AdminApplication {
     pub users: i64,
 }
 
+/// One Contributor of an Application as the one aggregated column
+/// `contributors` of [`Registry::every_application`] holds it (the entry's
+/// own columns and the person's name and email), in the order of the list.
+#[derive(Deserialize)]
+struct ContributorRow {
+    kind: EntryKind,
+    name: String,
+    person: Option<String>,
+    email: Option<String>,
+    added_by: String,
+    added_at: Timestamp,
+}
+
 impl FromRow for AdminApplication {
     type Error = DbError;
 
     fn from_row(row: &Row) -> Result<Self, DbError> {
-        let kinds: Vec<EntryKind> = column(row, "kinds")?;
-        let names: Vec<String> = column(row, "entry_names")?;
-        let people: Vec<Option<String>> = column(row, "contributor_people")?;
-        let emails: Vec<Option<String>> = column(row, "contributor_emails")?;
-        let added_by: Vec<String> = column(row, "contributor_added_by")?;
-        let added_at: Vec<Timestamp> = column(row, "contributor_added_at")?;
-        let mut contributors = Vec::with_capacity(kinds.len());
-        for (((((kind, name), person), email), by), at) in kinds
+        let Json(listed): Json<Vec<ContributorRow>> = column(row, "contributors")?;
+        let contributors = listed
             .into_iter()
-            .zip(names)
-            .zip(people)
-            .zip(emails)
-            .zip(added_by)
-            .zip(added_at)
-        {
-            contributors.push(Entry {
-                named: Named::of_stored(kind, name),
-                name: person,
-                email,
-                added_by: by,
-                added_at: at,
-            });
-        }
+            .map(|one| Entry {
+                named: Named::of_stored(one.kind, one.name),
+                name: one.person,
+                email: one.email,
+                added_by: one.added_by,
+                added_at: one.added_at,
+            })
+            .collect();
         Ok(Self {
             name: column(row, "name")?,
             description: column(row, "description")?,
@@ -273,7 +273,8 @@ impl FromRow for AdminApplication {
             latest_version: column::<Option<i32>>(row, "latest_version")?
                 .map(number_of)
                 .transpose()?,
-            declared_access: column(row, "declared_access")?,
+            declared_access: column::<Option<Json<StoredDeclaration>>>(row, "declared_access")?
+                .map(|Json(stored)| stored.into_declared()),
             disabled: disabled_of(
                 column::<Finite>(row, "disabled_at")?.0,
                 column(row, "disabled_by")?,

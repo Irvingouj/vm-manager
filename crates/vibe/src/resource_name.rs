@@ -13,8 +13,10 @@ pub struct NotAResourceName;
 /// starting with a letter. The field is private, so a value of this type is
 /// a name that passed [`ResourceName::new`], the one place the rule is
 /// written.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize)]
-#[serde(transparent)]
+#[derive(
+    Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(try_from = "String")]
 pub struct ResourceName(String);
 
 impl ResourceName {
@@ -78,10 +80,12 @@ impl std::borrow::Borrow<str> for ResourceName {
     }
 }
 
-impl<'de> serde::Deserialize<'de> for ResourceName {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let text = String::deserialize(d)?;
-        Self::new(&text).map_err(serde::de::Error::custom)
+impl TryFrom<String> for ResourceName {
+    type Error = NotAResourceName;
+
+    fn try_from(text: String) -> Result<Self, NotAResourceName> {
+        Self::check(&text)?;
+        Ok(Self(text))
     }
 }
 
@@ -94,8 +98,10 @@ pub struct NotAGroup;
 /// A Group's name, as a Grant holds it: 1 to 256 bytes, no control character.
 /// The field is private; [`Group::new`] is the one place the rule is
 /// written.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize)]
-#[serde(transparent)]
+#[derive(
+    Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(try_from = "String")]
 pub struct Group(String);
 
 impl Group {
@@ -161,10 +167,11 @@ impl std::borrow::Borrow<str> for Group {
     }
 }
 
-impl<'de> serde::Deserialize<'de> for Group {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let text = String::deserialize(d)?;
-        Self::from_owned(text).map_err(serde::de::Error::custom)
+impl TryFrom<String> for Group {
+    type Error = NotAGroup;
+
+    fn try_from(text: String) -> Result<Self, NotAGroup> {
+        Self::from_owned(text)
     }
 }
 

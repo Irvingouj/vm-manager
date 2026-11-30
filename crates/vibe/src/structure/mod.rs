@@ -52,7 +52,8 @@ pub use table_name::TableName;
 /// A structure's fingerprint as a pull gives it: `sha256:` and 64
 /// lower-case hex digits. Made only by [`Fingerprint::new`] (the one rule),
 /// which what is read from outside goes through, and by a pull's own digest.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, serde::Deserialize)]
+#[serde(try_from = "String")]
 pub struct Fingerprint(String);
 
 /// A text that is not `sha256:` and 64 lower-case hex digits.
@@ -99,16 +100,12 @@ impl std::fmt::Display for Fingerprint {
     }
 }
 
-impl Serialize for Fingerprint {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.0)
-    }
-}
+impl TryFrom<String> for Fingerprint {
+    type Error = NotAFingerprint;
 
-impl<'de> serde::Deserialize<'de> for Fingerprint {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let text = String::deserialize(deserializer)?;
-        Self::new(&text).map_err(serde::de::Error::custom)
+    fn try_from(text: String) -> Result<Self, NotAFingerprint> {
+        Self::new(&text)?;
+        Ok(Self(text))
     }
 }
 

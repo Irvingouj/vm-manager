@@ -4,10 +4,11 @@
 //! that is 0 cannot be named and `go_back(from, to)` cannot be called with
 //! its two numbers the wrong way round (ADR 0036).
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 
-/// A Version's number. Never 0.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// A Version's number. Never 0; read and written as the whole number it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "u64")]
 pub struct VersionNumber(u64);
 
 /// A number that is no Version's: 0.
@@ -44,15 +45,11 @@ impl std::fmt::Display for VersionNumber {
     }
 }
 
-impl Serialize for VersionNumber {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_u64(self.0)
-    }
-}
+impl TryFrom<u64> for VersionNumber {
+    type Error = NotAVersionNumber;
 
-impl<'de> Deserialize<'de> for VersionNumber {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Self::new(u64::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+    fn try_from(number: u64) -> Result<Self, NotAVersionNumber> {
+        Self::new(number)
     }
 }
 

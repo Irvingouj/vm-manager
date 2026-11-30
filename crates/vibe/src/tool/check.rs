@@ -86,7 +86,7 @@ use super::{
 use crate::answer::{ErrorWords, NoExtras};
 use crate::api::wire::{ResourceRead, ResourcesView};
 use crate::api_path::ApiPath;
-use crate::open::{ObjectOnly, Open, lenient};
+use crate::open::{Member, ObjectOnly, Open, lenient};
 use crate::resources::{ResourceKind, ResourceName};
 use crate::structure::FIRST_LINE as SCHEMA_FIRST_LINE;
 use authz::AccessLevel;
@@ -532,29 +532,39 @@ struct DeclaredResources {
 
 /// One Resource of a `declared_access`: a member that is not text is `read`
 /// and `postgres`.
+#[derive(Deserialize)]
+#[serde(from = "DeclaredRead")]
 struct DeclaredResource {
     access: String,
     kind: String,
 }
 
-impl<'de> Deserialize<'de> for DeclaredResource {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Default, Deserialize)]
-        struct Members {
-            #[serde(default, deserialize_with = "lenient")]
-            access: Option<String>,
-            #[serde(default, deserialize_with = "lenient")]
-            kind: Option<String>,
+/// The members of a Resource of a `declared_access` that are read; one that
+/// is not text is as missing.
+#[derive(Default, Deserialize)]
+struct DeclaredMembers {
+    #[serde(default)]
+    access: Member<String>,
+    #[serde(default)]
+    kind: Member<String>,
+}
+
+/// What a Resource is read as before it is a [`DeclaredResource`].
+type DeclaredRead = Member<ObjectOnly<DeclaredMembers>>;
+
+impl From<DeclaredRead> for DeclaredResource {
+    fn from(read: DeclaredRead) -> Self {
+        let members = read.into_is().map(|only| only.0).unwrap_or_default();
+        Self {
+            access: members
+                .access
+                .into_is()
+                .unwrap_or_else(|| "read".to_owned()),
+            kind: members
+                .kind
+                .into_is()
+                .unwrap_or_else(|| "postgres".to_owned()),
         }
-        let open = Open::deserialize(deserializer)?;
-        let members = open
-            .to::<ObjectOnly<Members>>()
-            .map(|only| only.0)
-            .unwrap_or_default();
-        Ok(Self {
-            access: members.access.unwrap_or_else(|| "read".to_owned()),
-            kind: members.kind.unwrap_or_else(|| "postgres".to_owned()),
-        })
     }
 }
 

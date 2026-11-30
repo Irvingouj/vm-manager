@@ -6,7 +6,6 @@ use crate::registry::ApplicationName;
 use axum::extract::State;
 use hyper::StatusCode;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use super::error::{ApiError, Unavailable};
 use super::extract::Administrator;
@@ -138,14 +137,13 @@ pub(crate) struct EntriesView {
 /// left out), cut to its first [`MAX_DECLARED_LISTED`] Resources by name
 /// (byte order, as the map keeps them), and how many more of the readable
 /// ones it declares.
-fn cut_declared(stored: Option<Value>) -> CutDeclared {
-    let Some(stored) = stored else {
+fn cut_declared(stored: Option<DeclaredAccess>) -> CutDeclared {
+    let Some(mut declared) = stored else {
         return CutDeclared {
             access: None,
             more: 0,
         };
     };
-    let mut declared = DeclaredAccess::stored(&stored);
     let more = declared.resources.len().saturating_sub(MAX_DECLARED_LISTED);
     if more > 0 {
         declared.resources = std::mem::take(&mut declared.resources)
@@ -738,6 +736,7 @@ mod declared_tests {
     use serde_json::json;
 
     use super::{CutDeclared, MAX_DECLARED_LISTED, cut_declared};
+    use crate::registry::DeclaredAccess;
     use crate::resources::ResourceKind;
 
     /// An old row with every kind of entry: the administrators' answer
@@ -754,7 +753,7 @@ mod declared_tests {
         let CutDeclared {
             access: shown,
             more,
-        } = cut_declared(Some(stored));
+        } = cut_declared(Some(DeclaredAccess::stored(&stored)));
         let shown = shown.expect("a Declaration");
         let kinds: Vec<(&str, ResourceKind)> = shown
             .resources
@@ -780,7 +779,7 @@ mod declared_tests {
         let CutDeclared {
             access: shown,
             more,
-        } = cut_declared(Some(json!({})));
+        } = cut_declared(Some(DeclaredAccess::stored(json!({}))));
         assert!(shown.expect("a Declaration").resources.is_empty());
         assert_eq!(more, 0);
     }
@@ -799,7 +798,9 @@ mod declared_tests {
         let CutDeclared {
             access: shown,
             more,
-        } = cut_declared(Some(json!({"resources": resources})));
+        } = cut_declared(Some(DeclaredAccess::stored(
+            json!({"resources": resources}),
+        )));
         assert_eq!(
             shown.expect("a Declaration").resources.len(),
             MAX_DECLARED_LISTED

@@ -26,7 +26,7 @@ use parking_lot::RwLock;
 
 use crate::platform_db::Client;
 use hyper::StatusCode;
-use serde_json::{Value, json};
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use super::Oidc;
@@ -76,17 +76,30 @@ pub struct Stored {
 
 impl Stored {
     /// What `GET /v1/oidc` and `PUT /v1/oidc` answer: never the secret.
-    pub fn view(&self) -> Value {
-        json!({
-            "issuer": self.issuer,
-            "client_id": self.client_id,
-            "groups_claim": self.groups_claim,
-            "scopes": self.scopes,
-            "administrators_group": self.administrators_group,
-            "connected_at": self.connected_at,
-            "connected_by": self.connected_by,
-        })
+    pub fn view(&self) -> ConnectionView<'_> {
+        ConnectionView {
+            administrators_group: &self.administrators_group,
+            client_id: &self.client_id,
+            connected_at: self.connected_at,
+            connected_by: &self.connected_by,
+            groups_claim: &self.groups_claim,
+            issuer: &self.issuer,
+            scopes: &self.scopes,
+        }
     }
+}
+
+/// What `GET /v1/oidc` and `PUT /v1/oidc` answer (members in the order they
+/// are written, by name).
+#[derive(Serialize)]
+pub struct ConnectionView<'a> {
+    administrators_group: &'a str,
+    client_id: &'a str,
+    connected_at: Timestamp,
+    connected_by: &'a str,
+    groups_claim: &'a str,
+    issuer: &'a str,
+    scopes: &'a [String],
 }
 
 /// The columns [`Stored`] reads, each by its label.

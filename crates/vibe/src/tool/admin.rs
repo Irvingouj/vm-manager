@@ -1011,9 +1011,7 @@ async fn connect_oidc(args: &ConnectOidcArgs) -> Result<Done, Ending> {
     }
     let connection = json_of(at, reply.json)?;
     // Read as far as the words need: a member that is not text is none.
-    let read = Open::from(connection.clone())
-        .to_object::<Connected>()
-        .unwrap_or_default();
+    let read = connection.to_object::<Connected>().unwrap_or_default();
     let text_of = |text: &str| Theirs::from(text);
     let scopes: Vec<Theirs> = read
         .scopes
@@ -1468,7 +1466,7 @@ async fn logins(args: &LoginsArgs) -> Result<Done, Ending> {
     let before = get_signed_in(&kept, &path)
         .await
         .ok()
-        .and_then(|page| AdminResourceView::deserialize(page).ok());
+        .and_then(|page| page.to::<AdminResourceView>().ok());
     let was_not_served = before.map(|view| view.usable) != Some(true);
     let answer: AdminChangedView = send_signed_in(
         &kept,
@@ -1946,7 +1944,7 @@ mod tests {
         fn reply(json: Option<serde_json::Value>) -> Reply {
             Reply {
                 status: StatusCode::UNPROCESSABLE_ENTITY,
-                json,
+                json: json.map(crate::open::Open::from),
             }
         }
 

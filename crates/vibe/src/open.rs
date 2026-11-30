@@ -184,6 +184,62 @@ impl From<&str> for Open {
     }
 }
 
+/// A member of a shape that an outsider fills in (an identity provider's
+/// token, key set, discovery document or answer) and that the program
+/// judges member by member: read as `T`, or present and not a `T` (a number
+/// where text was meant, a `null`), or not there at all. The three are told
+/// apart on purpose: a claim of the wrong type is a refusal where an absent
+/// one is not, and `Option<T>` would take `null` for absent. Never fails to
+/// read, whatever the member holds; use it only where the caller decides what
+/// each case means. A struct holding it says `#[serde(default)]` on the
+/// field, so that an absent member reads as [`Member::Absent`].
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum Member<T> {
+    /// The member, read as `T`.
+    Is(T),
+    /// The member is there and is not a `T`.
+    Other(serde::de::IgnoredAny),
+    /// The member is not there.
+    #[serde(skip_deserializing)]
+    Absent,
+}
+
+// By hand: a derive would ask `T: Default` of every member type, and a
+// `#[serde(default)]` on a member needs only this.
+#[expect(
+    clippy::derivable_impls,
+    reason = "a derived Default asks T: Default, which a member's type (a number, a list) need not have"
+)]
+impl<T> Default for Member<T> {
+    fn default() -> Self {
+        Self::Absent
+    }
+}
+
+impl<T> Member<T> {
+    /// The member when it is there and a `T`.
+    pub fn is(&self) -> Option<&T> {
+        match self {
+            Self::Is(value) => Some(value),
+            Self::Other(_) | Self::Absent => None,
+        }
+    }
+
+    /// The member when it is there and a `T`, taken out.
+    pub fn into_is(self) -> Option<T> {
+        match self {
+            Self::Is(value) => Some(value),
+            Self::Other(_) | Self::Absent => None,
+        }
+    }
+
+    /// Whether the member is not there at all (a `null` is there).
+    pub fn is_absent(&self) -> bool {
+        matches!(self, Self::Absent)
+    }
+}
+
 /// A `T` read only from a JSON object. A derived struct reader also takes a
 /// sequence (its members in order), so a stored `["storage", "read"]` would
 /// be read as a Resource; here it is refused.

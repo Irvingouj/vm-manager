@@ -160,10 +160,11 @@ impl Registry {
                         "SELECT a.lists_generation, a.serving_generation,
                                 v.number AS serving_number, v.bundle AS serving_bundle,
                                 v.declared_access AS serving_declared_access,
-                                ARRAY(SELECT e.kind FROM application_entries e
-                                      WHERE e.application_id = a.id ORDER BY e.id) AS kinds,
-                                ARRAY(SELECT e.name FROM application_entries e
-                                      WHERE e.application_id = a.id ORDER BY e.id) AS names,
+                                (SELECT coalesce(jsonb_agg(jsonb_build_object(
+                                            'kind', e.kind, 'name', e.name) ORDER BY e.id),
+                                          '[]'::jsonb)
+                                   FROM application_entries e
+                                  WHERE e.application_id = a.id) AS entries,
                                 a.disabled_at IS NOT NULL AS disabled, a.disabled_generation
                          FROM applications a
                          LEFT JOIN versions v ON v.application_id = a.id

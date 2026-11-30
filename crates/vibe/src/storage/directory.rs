@@ -673,25 +673,20 @@ fn read_marker(dir: BorrowedFd<'_>) -> Marker {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct MarkerFile {
     resource: String,
-    #[serde(default, skip_deserializing)]
-    written_by: MarkerNote,
+    #[serde(default = "marker_note", skip_deserializing)]
+    written_by: &'static str,
 }
 
 /// The fixed note written into every marker.
-#[derive(Default)]
-struct MarkerNote;
-
-impl serde::Serialize for MarkerNote {
-    fn serialize<S: serde::Serializer>(&self, out: S) -> Result<S::Ok, S::Error> {
-        out.serialize_str("vibe: the platform's own file, do not edit")
-    }
+fn marker_note() -> &'static str {
+    "vibe: the platform's own file, do not edit"
 }
 
 /// The marker's contents for the Resource `name`.
 fn marker_of(name: &ResourceName) -> Result<String, Refused> {
     let file = MarkerFile {
         resource: name.as_str().to_owned(),
-        written_by: MarkerNote,
+        written_by: marker_note(),
     };
     // Text only, so not expected to fail; if it does, nothing is written.
     serde_json::to_string(&file)

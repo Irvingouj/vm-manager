@@ -78,16 +78,23 @@ pub(crate) fn plain_number(text: &str) -> Option<i64> {
 }
 
 /// A whole number written plainly (see [`plain_number`]) from 1 to `MAX`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(try_from = "String")]
 pub(crate) struct Limit<const MAX: i64>(pub(crate) i64);
 
-impl<'de, const MAX: i64> serde::Deserialize<'de> for Limit<MAX> {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let text = String::deserialize(deserializer)?;
+/// A text that is no plain number in the bounds of a [`Limit`].
+#[derive(Debug, thiserror::Error)]
+#[error("not a plain number in its bounds")]
+pub(crate) struct NotALimit;
+
+impl<const MAX: i64> TryFrom<String> for Limit<MAX> {
+    type Error = NotALimit;
+
+    fn try_from(text: String) -> Result<Self, NotALimit> {
         plain_number(&text)
             .filter(|n| (1..=MAX).contains(n))
             .map(Self)
-            .ok_or_else(|| serde::de::Error::custom("not a plain number in its bounds"))
+            .ok_or(NotALimit)
     }
 }
 

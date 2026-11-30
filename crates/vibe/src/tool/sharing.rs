@@ -559,7 +559,7 @@ mod tests {
     }
 
     fn answered(status: StatusCode, reason: &str) -> super::Ending {
-        let json = Some(json!({"error": {"reason": reason, "message": "m"}}));
+        let json = Some(json!({"error": {"reason": reason, "message": "m"}}).into());
         refused(&kept(), &Reply { status, json })
     }
 

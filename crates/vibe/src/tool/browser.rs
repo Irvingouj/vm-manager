@@ -47,7 +47,7 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use parking_lot::Mutex;
-use serde_json::{Value, json};
+use serde_json::json;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, Command};
 use tokio::sync::oneshot;
@@ -62,6 +62,7 @@ use crate::credentials::secret::Secret;
 use crate::oidc::path::OidcPattern;
 use crate::oidc::tool::{check_code, shown_code};
 use crate::oidc::under_way::MAX_MACHINE;
+use crate::open::Open;
 use maud::html;
 
 use crate::theme::{self, Icon, Layout, Mark, Place};
@@ -100,7 +101,7 @@ pub async fn sign_in(
     sign_in_address: &str,
     opening: Opening,
     timeout: Duration,
-) -> Result<Value, Ending> {
+) -> Result<Open, Ending> {
     let deadline = Instant::now() + timeout;
     let base = Url::parse(sign_in_address)
         .ok()
@@ -516,7 +517,7 @@ async fn poll(
     verifier: &Secret,
     grant: Option<&Secret>,
     deadline: Instant,
-) -> Result<Option<Value>, Ending> {
+) -> Result<Option<Open>, Ending> {
     // The body is bytes sent once; it is never printed or kept.
     let body = match grant {
         Some(grant) => json!({ "verifier": verifier.expose(), "grant": grant.expose() }),
@@ -579,7 +580,10 @@ mod poll_tests {
     use super::is_pending;
 
     fn pending(status: StatusCode, json: Option<serde_json::Value>) -> bool {
-        is_pending(&Reply { status, json })
+        is_pending(&Reply {
+            status,
+            json: json.map(crate::open::Open::from),
+        })
     }
 
     #[test]

@@ -84,7 +84,6 @@ use std::process::ExitCode;
 use bytes::Bytes;
 use hyper::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use self::wire::{ListedResourceOutput, ResourcesOutput};
 use crate::answer::{ErrorBody, ErrorWords, NoExtras};
@@ -499,9 +498,9 @@ impl Done {
     /// What the command printed, `json` being content the tool did not make
     /// (the API's answer as it came) or that a later batch of ADR 0029 has
     /// still to type.
-    fn passing(json: Value, text: String) -> Self {
+    fn passing(json: impl Into<Open>, text: String) -> Self {
         Self {
-            json: Open::from(json),
+            json: json.into(),
             text,
         }
     }
@@ -1000,7 +999,7 @@ fn resources_folder(project: &Path) -> PathBuf {
 }
 
 /// `GET <path>` with the kept credential; the answer's JSON on `200`.
-async fn get_signed_in(kept: &Kept, path: &ApiTarget) -> Result<Value, Ending> {
+async fn get_signed_in(kept: &Kept, path: &ApiTarget) -> Result<Open, Ending> {
     call(kept, Method::GET, path, None, &[StatusCode::OK])
         .await?
         .map_err(|reply| not_success(kept.at(), &reply))
@@ -1017,7 +1016,7 @@ async fn call(
     path: &ApiTarget,
     body: Option<Bytes>,
     accepted: &[StatusCode],
-) -> Result<Result<Value, Reply>, Ending> {
+) -> Result<Result<Open, Reply>, Ending> {
     let reply = client::send(
         &kept.at(),
         method,
@@ -1037,26 +1036,43 @@ async fn call(
 }
 
 /// The JSON of an answer, or an unexpected answer when it has none.
-fn json_of(at: Installation<'_>, json: Option<Value>) -> Result<Value, Ending> {
+fn json_of(at: Installation<'_>, json: Option<Open>) -> Result<Open, Ending> {
     json.ok_or_else(|| unexpected(at, "its answer is not JSON"))
+}
+
+/// An answer's JSON that [`shaped`] reads, owned or borrowed (the tests also
+/// give one they wrote as a value).
+trait Held<'a> {
+    fn held(self) -> std::borrow::Cow<'a, Open>;
+}
+
+impl<'a> Held<'a> for Open {
+    fn held(self) -> std::borrow::Cow<'a, Open> {
+        std::borrow::Cow::Owned(self)
+    }
+}
+
+impl<'a> Held<'a> for &'a Open {
+    fn held(self) -> std::borrow::Cow<'a, Open> {
+        std::borrow::Cow::Borrowed(self)
+    }
 }
 
 /// The API's refusal in `reply`, when its body is one: `None` for an answer
 /// that is not JSON, or whose JSON is not the error envelope. It is read
 /// into owned texts, once, at the end of a command.
 fn refusal(reply: &Reply) -> Option<Refusal> {
-    reply
-        .json
-        .as_ref()
-        .and_then(|body| Refusal::deserialize(body).ok())
+    reply.json.as_ref().and_then(|body| body.to().ok())
 }
 
 /// `value` (owned or borrowed) read as `T`, else an unexpected answer.
-fn shaped<T: for<'de> Deserialize<'de>>(
+fn shaped<'a, T: for<'de> Deserialize<'de>>(
     at: Installation<'_>,
-    value: impl std::borrow::Borrow<Value>,
+    value: impl Held<'a>,
 ) -> Result<T, Ending> {
-    T::deserialize(value.borrow())
+    value
+        .held()
+        .to()
         .map_err(|_| unexpected(at, "its answer does not have the fields asked for"))
 }
 
@@ -1577,7 +1593,24 @@ mod refusal_tests {
     }
 
     fn reply(status: StatusCode, json: Option<Value>) -> Reply {
-        Reply { status, json }
+        Reply {
+            status,
+            json: json.map(Open::from),
+        }
+    }
+
+    /// The tests of every module of the tool give `shaped` the answers they
+    /// wrote as values.
+    impl<'a> super::Held<'a> for Value {
+        fn held(self) -> std::borrow::Cow<'a, Open> {
+            std::borrow::Cow::Owned(Open::from(self))
+        }
+    }
+
+    impl<'a> super::Held<'a> for &Value {
+        fn held(self) -> std::borrow::Cow<'a, Open> {
+            std::borrow::Cow::Owned(Open::from(self.clone()))
+        }
     }
 
     /// What a report prints with `--json`, as a value to compare.

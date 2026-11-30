@@ -8,7 +8,7 @@
 
 use std::collections::BTreeMap;
 
-use serde::{Deserialize, Deserializer};
+use serde::Deserialize;
 
 use super::forms::MAX_ENTRY_BYTES;
 use super::inputs::{Limit, plain_number};
@@ -37,14 +37,22 @@ impl VersionsQuery {
 }
 
 /// A cursor of the logs: the decimal digits of an entry's `id`, or `0`.
+#[derive(Deserialize)]
+#[serde(try_from = "String")]
 pub(super) struct Cursor(i64, String);
 
-impl<'de> Deserialize<'de> for Cursor {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let text = String::deserialize(deserializer)?;
+/// A text that is no cursor.
+#[derive(Debug, thiserror::Error)]
+#[error("not a cursor")]
+pub(super) struct NotACursor;
+
+impl TryFrom<String> for Cursor {
+    type Error = NotACursor;
+
+    fn try_from(text: String) -> Result<Self, NotACursor> {
         app_logs::cursor(&text)
             .map(|id| Self(id, text))
-            .ok_or_else(|| serde::de::Error::custom("not a cursor"))
+            .ok_or(NotACursor)
     }
 }
 
@@ -68,16 +76,21 @@ impl LogsQuery {
 }
 
 /// A name a Resource could have, as `?after` takes it.
+#[derive(Deserialize)]
+#[serde(try_from = "String")]
 pub(super) struct ResourceAfter(String);
 
-impl<'de> Deserialize<'de> for ResourceAfter {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let text = String::deserialize(deserializer)?;
-        if ResourceName::check(&text).is_ok() {
-            Ok(Self(text))
-        } else {
-            Err(serde::de::Error::custom("not a name a Resource could have"))
-        }
+/// A text that is no name a Resource could have.
+#[derive(Debug, thiserror::Error)]
+#[error("not a name a Resource could have")]
+pub(super) struct NotAResourceAfter;
+
+impl TryFrom<String> for ResourceAfter {
+    type Error = NotAResourceAfter;
+
+    fn try_from(text: String) -> Result<Self, NotAResourceAfter> {
+        ResourceName::check(&text).map_err(|_| NotAResourceAfter)?;
+        Ok(Self(text))
     }
 }
 
@@ -106,18 +119,21 @@ impl ResourcesPageQuery {
 
 /// A name an Application could have (a reserved one too), as `?after` takes
 /// it.
+#[derive(Deserialize)]
+#[serde(try_from = "String")]
 pub(super) struct ApplicationAfter(String);
 
-impl<'de> Deserialize<'de> for ApplicationAfter {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let text = String::deserialize(deserializer)?;
-        if ApplicationName::check_shaped(&text).is_err() {
-            Err(serde::de::Error::custom(
-                "not a name an Application could have",
-            ))
-        } else {
-            Ok(Self(text))
-        }
+/// A text that is no name an Application could have.
+#[derive(Debug, thiserror::Error)]
+#[error("not a name an Application could have")]
+pub(super) struct NotAnApplicationAfter;
+
+impl TryFrom<String> for ApplicationAfter {
+    type Error = NotAnApplicationAfter;
+
+    fn try_from(text: String) -> Result<Self, NotAnApplicationAfter> {
+        ApplicationName::check_shaped(&text).map_err(|_| NotAnApplicationAfter)?;
+        Ok(Self(text))
     }
 }
 
@@ -140,16 +156,9 @@ impl ApplicationsPageQuery {
 
 /// A Group, as `?group` takes it: 1 to 256 bytes without a control
 /// character.
+#[derive(Deserialize)]
+#[serde(transparent)]
 pub(super) struct GroupParam(Group);
-
-impl<'de> Deserialize<'de> for GroupParam {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let text = String::deserialize(deserializer)?;
-        Group::from_owned(text)
-            .map(Self)
-            .map_err(|_| serde::de::Error::custom("not a Group"))
-    }
-}
 
 /// `GET /v1/admin/grants`: `?group`, one Group.
 pub(super) type GroupQuery = shape::GroupQuery<GroupParam>;
@@ -267,7 +276,7 @@ pub(crate) enum LogProblem {
     /// A parameter given twice, or whose value is not percent-encoded.
     Repeated(&'static str),
     /// A value not taken as the contract's table says (empty included).
-    Value(LogFilter),
+    Unfit(LogFilter),
     /// `since` not before `until`.
     Order,
 }
@@ -278,22 +287,22 @@ impl LogProblem {
         match self {
             Self::Repeated(name) => format!("?{name} is given twice or is not percent-encoded"),
             Self::Order => "?since must be before ?until".into(),
-            Self::Value(LogFilter::User) => {
+            Self::Unfit(LogFilter::User) => {
                 "?user must be a user id of 1 to 256 bytes without control characters".into()
             }
-            Self::Value(LogFilter::Application) => "?application must be a name an Application could have: 1 to 63 lower-case letters, digits and hyphens".into(),
-            Self::Value(LogFilter::Resource) => "?resource must be a name a Resource could have".into(),
-            Self::Value(LogFilter::Host) => format!(
+            Self::Unfit(LogFilter::Application) => "?application must be a name an Application could have: 1 to 63 lower-case letters, digits and hyphens".into(),
+            Self::Unfit(LogFilter::Resource) => "?resource must be a name a Resource could have".into(),
+            Self::Unfit(LogFilter::Host) => format!(
                 "?host must be a call's host with its port when it is not 443, as the list writes one, 1 to {} bytes, a name or an address",
                 crate::outbound::MAX_FILTER_BYTES
             ),
-            Self::Value(LogFilter::Outcome) => "?outcome must be allowed, refused, failed or unfinished".into(),
-            Self::Value(time @ (LogFilter::Since | LogFilter::Until)) => format!(
+            Self::Unfit(LogFilter::Outcome) => "?outcome must be allowed, refused, failed or unfinished".into(),
+            Self::Unfit(time @ (LogFilter::Since | LogFilter::Until)) => format!(
                 "?{} must be RFC 3339 with a date, a time and an offset (Z or ±hh:mm, + written %2B), up to microseconds",
                 time.word()
             ),
-            Self::Value(LogFilter::Before) => "?before must be a positive whole number, written plainly".into(),
-            Self::Value(LogFilter::Limit) => "?limit must be a whole number from 1 to 1000, written plainly".into(),
+            Self::Unfit(LogFilter::Before) => "?before must be a positive whole number, written plainly".into(),
+            Self::Unfit(LogFilter::Limit) => "?limit must be a whole number from 1 to 1000, written plainly".into(),
         }
     }
 }
@@ -310,19 +319,19 @@ impl LogQuery {
         };
         if let Some(user) = found.remove(&LogFilter::User) {
             if !resources::fits_text(&user, MAX_ENTRY_BYTES) {
-                return Err(LogProblem::Value(LogFilter::User));
+                return Err(LogProblem::Unfit(LogFilter::User));
             }
             asked.user = Some(user);
         }
         if let Some(application) = found.remove(&LogFilter::Application) {
             if ApplicationName::check_shaped(&application).is_err() {
-                return Err(LogProblem::Value(LogFilter::Application));
+                return Err(LogProblem::Unfit(LogFilter::Application));
             }
             asked.application = Some(application);
         }
         if let Some(resource) = found.remove(&LogFilter::Resource) {
             if ResourceName::check(&resource).is_err() {
-                return Err(LogProblem::Value(LogFilter::Resource));
+                return Err(LogProblem::Unfit(LogFilter::Resource));
             }
             asked.resource = Some(resource);
         }
@@ -332,13 +341,13 @@ impl LogQuery {
             // no entry matches nothing, and is no fault.)
             let usable = !host.is_empty() && host.len() <= crate::outbound::MAX_FILTER_BYTES;
             if !usable {
-                return Err(LogProblem::Value(LogFilter::Host));
+                return Err(LogProblem::Unfit(LogFilter::Host));
             }
             asked.host = Some(host);
         }
         if let Some(outcome) = found.remove(&LogFilter::Outcome) {
             if oplog::Outcome::of(&outcome).is_none() {
-                return Err(LogProblem::Value(LogFilter::Outcome));
+                return Err(LogProblem::Unfit(LogFilter::Outcome));
             }
             asked.outcome = Some(outcome);
         }
@@ -346,7 +355,7 @@ impl LogQuery {
         for (at, filter) in [(0, LogFilter::Since), (1, LogFilter::Until)] {
             if let Some(text) = found.remove(&filter) {
                 let Some(time) = Timestamp::parse_asked(&text) else {
-                    return Err(LogProblem::Value(filter));
+                    return Err(LogProblem::Unfit(filter));
                 };
                 if let Some(slot) = times.get_mut(at) {
                     *slot = Some(time);
@@ -367,7 +376,7 @@ impl LogQuery {
         }
         if let Some(before) = found.remove(&LogFilter::Before) {
             let Some(before) = plain_number(&before) else {
-                return Err(LogProblem::Value(LogFilter::Before));
+                return Err(LogProblem::Unfit(LogFilter::Before));
             };
             asked.before = Some(before);
         }
