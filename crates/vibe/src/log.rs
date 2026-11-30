@@ -598,6 +598,26 @@ fn now_ms() -> u64 {
     crate::clock::unix_millis().unwrap_or(0)
 }
 
+/// Runs `body` with a subscriber of the program's layer writing into the
+/// returned lines, for this thread only (a test of what a layer records
+/// builds its own current-thread runtime inside `body`).
+#[cfg(test)]
+pub(crate) fn captured_in_tests(body: impl FnOnce()) -> Vec<String> {
+    let lines: std::sync::Arc<Mutex<Vec<String>>> = std::sync::Arc::default();
+    let into = std::sync::Arc::clone(&lines);
+    let subscriber = Registry::default().with(Records::new(
+        move |line: &str| {
+            into.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(line.to_owned());
+        },
+        Level::DEBUG,
+    ));
+    tracing::subscriber::with_default(subscriber, body);
+    let taken = lines.lock().unwrap_or_else(PoisonError::into_inner);
+    taken.clone()
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -643,19 +663,7 @@ mod tests {
     /// Runs `body` with a subscriber of the program's layer writing into
     /// the returned lines, for this thread only.
     fn captured(body: impl FnOnce()) -> Vec<String> {
-        let lines: Lines = Arc::default();
-        let into = Arc::clone(&lines);
-        let subscriber = Registry::default().with(Records::new(
-            move |line: &str| {
-                into.lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push(line.to_owned());
-            },
-            Level::DEBUG,
-        ));
-        tracing::subscriber::with_default(subscriber, body);
-        let taken = lines.lock().unwrap_or_else(PoisonError::into_inner);
-        taken.clone()
+        super::captured_in_tests(body)
     }
 
     fn samples() -> Vec<(&'static str, Value)> {

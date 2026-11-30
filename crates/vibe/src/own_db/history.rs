@@ -537,24 +537,20 @@ impl FromRow for RecordedChange {
 
     fn from_row(row: &Row) -> Result<Self, DbError> {
         // A column that is NULL is JSON `null`, whatever its type.
-        let json = |name: &str| -> Result<Open, DbError> {
-            Ok(column::<Option<Json<Open>>>(row, name)?
-                .map(|Json(open)| open)
-                .unwrap_or_default())
-        };
+        let json = |read: Option<Json<Open>>| read.map(|Json(open)| open).unwrap_or_default();
         Ok(Self {
             actor: column(row, "actor")?,
             at: column(row, "at")?,
-            changed: json("changed")?,
+            changed: json(column(row, "changed")?),
             id: column(row, "id")?,
-            key: json("key")?,
+            key: json(column(row, "key")?),
             kind: column(row, "kind")?,
             migration: column(row, "migration")?,
-            new: json("new")?,
-            old: json("old")?,
+            new: json(column(row, "new")?),
+            old: json(column(row, "old")?),
             request: column(row, "request")?,
             schema: column(row, "schema_name")?,
-            structure: json("structure")?,
+            structure: json(column(row, "structure")?),
             table: column(row, "table_name")?,
             user_id: column(row, "user_id")?,
         })

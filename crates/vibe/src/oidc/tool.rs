@@ -22,7 +22,7 @@
 //! provider in the last ten minutes. [`MAX_WRONG_CODES`] wrong check codes
 //! end a sign-in. The form's body is read up to
 //! [`crate::body::MAX_FORM_BYTES`] within
-//! [`FORM_READ_TIMEOUT`]. `POST /v1/tool-sign-ins` looks at no more than
+//! [`crate::page_input::FORM_READ_TIMEOUT`]. `POST /v1/tool-sign-ins` looks at no more than
 //! [`MAX_SAME_CHALLENGE`] sign-ins of one challenge.
 //!
 //! **What is kept, and how.** The page's `sign_in` value, the browser's
@@ -37,20 +37,15 @@
 //! in eight characters of Crockford's base32 (digits and capital letters
 //! without `I`, `L`, `O` and `U`). The tool shows it; the page never does.
 
-use std::time::Duration;
-
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
 use http_body_util::Full;
-use hyper::body::Body;
-use hyper::header::CONTENT_TYPE;
 use hyper::http::request::Parts;
 use hyper::{Response, StatusCode};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio_postgres::Client;
-use url::form_urlencoded;
 
 use super::connection::Connected;
 use super::pages::{self, Person};
@@ -74,9 +69,6 @@ pub const AWAIT_SECONDS: i64 = 600;
 
 /// The wrong check codes that end a sign-in.
 pub const MAX_WRONG_CODES: i32 = 5;
-
-/// The longest a browser may take to send the body of `POST /tool`.
-pub const FORM_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The most sign-ins of one challenge looked at by `POST /v1/tool-sign-ins`.
 pub const MAX_SAME_CHALLENGE: i64 = 16;
@@ -142,28 +134,25 @@ struct Asked {
     machine: String,
 }
 
+/// The query of `GET /tool`, as the address holds it.
+#[derive(Debug, serde::Deserialize)]
+pub(crate) struct ToolParams {
+    challenge: Option<String>,
+    port: Option<String>,
+    machine: Option<String>,
+}
+
 /// The query of `GET /tool`: a `challenge` of 43 base64url characters, a
 /// `port` of 1024 to 65535 when there is one, a `machine` of at most 64
-/// bytes (control characters dropped); each at most once. Other parameters
-/// are not looked at. `None` when it is not so.
-fn read_query(query: Option<&str>) -> Option<Asked> {
-    let mut challenge = None;
-    let mut port = None;
-    let mut machine = None;
-    for (name, value) in form_urlencoded::parse(query.unwrap_or_default().as_bytes()) {
-        let slot = match name.as_ref() {
-            "challenge" => &mut challenge,
-            "port" => &mut port,
-            "machine" => &mut machine,
-            _ => continue,
-        };
-        if slot.is_some() {
-            return None;
-        }
-        // Owned: percent-decoding makes new text; three short values once
-        // a sign-in.
-        *slot = Some(value.into_owned());
-    }
+/// bytes (control characters dropped); each at most once (the extractor
+/// refuses one given twice). Other parameters are not looked at. `None`
+/// when it is not so.
+fn read_query(given: ToolParams) -> Option<Asked> {
+    let ToolParams {
+        challenge,
+        port,
+        machine,
+    } = given;
     let challenge = challenge?;
     if !looks_random(&challenge) {
         return None;
@@ -260,34 +249,27 @@ enum Answered {
     Decline,
 }
 
+/// The form of `POST /tool`, as the body holds it.
+#[derive(serde::Deserialize)]
+pub(super) struct ToolForm {
+    sign_in: Option<String>,
+    answer: Option<String>,
+    code: Option<String>,
+}
+
 /// The form of `POST /tool`: `sign_in`, `answer` (`confirm` or `decline`)
-/// and `code`, each at most once; `None` when it is not such a form.
-fn read_form(body: &[u8]) -> Option<Posted> {
-    let mut sign_in = None;
-    let mut answer = None;
-    let mut code = None;
-    for (name, value) in form_urlencoded::parse(body) {
-        let slot = match name.as_ref() {
-            "sign_in" => &mut sign_in,
-            "answer" => &mut answer,
-            "code" => &mut code,
-            _ => continue,
-        };
-        if slot.is_some() {
-            return None;
-        }
-        // Owned: decoded text; a few short values once a post.
-        *slot = Some(value.into_owned());
-    }
-    let answer = match answer?.as_str() {
+/// and `code`, each at most once (the reader refuses one given twice);
+/// `None` when it is not such a form.
+fn read_form(form: ToolForm) -> Option<Posted> {
+    let answer = match form.answer?.as_str() {
         "confirm" => Answered::Confirm,
         "decline" => Answered::Decline,
         _ => return None,
     };
     Some(Posted {
-        sign_in: sign_in.filter(|s| !s.is_empty())?,
+        sign_in: form.sign_in.filter(|s| !s.is_empty())?,
         answer,
-        code,
+        code: form.code,
     })
 }
 
@@ -300,8 +282,9 @@ impl Oidc {
         connected: &Connected,
         parts: &Parts,
         port: Option<u16>,
+        query: Result<ToolParams, crate::page_input::FormError>,
     ) -> Page {
-        let Some(asked) = read_query(parts.uri.query()) else {
+        let Some(asked) = query.ok().and_then(read_query) else {
             return pages::tool_failed(
                 &self.domain,
                 StatusCode::BAD_REQUEST,
@@ -430,29 +413,14 @@ impl Oidc {
 
     /// Step 3: `POST /tool`, from the page (its origin was checked
     /// already).
-    pub(super) async fn tool_answer<B>(&self, parts: &Parts, body: B) -> Page
-    where
-        B: Body<Data = Bytes> + Send,
-        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
-    {
-        let form = parts
-            .headers
-            .get(CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| {
-                v.trim_start()
-                    .to_ascii_lowercase()
-                    .starts_with("application/x-www-form-urlencoded")
-            });
-        if !form {
-            return pages::tool_not_a_form(&self.domain);
-        }
-        let Ok(body) =
-            crate::body::read(body, crate::body::MAX_FORM_BYTES, FORM_READ_TIMEOUT).await
-        else {
-            return pages::tool_not_a_form(&self.domain);
-        };
-        let Some(posted) = read_form(&body) else {
+    pub(super) async fn tool_answer(
+        &self,
+        parts: &Parts,
+        form: crate::page_input::PageForm,
+    ) -> Page {
+        // Whatever is wrong with the form (not declared one, over 4 KiB,
+        // late, not as the page sends it) is the one page.
+        let Some(posted) = form.read::<ToolForm>().await.ok().and_then(read_form) else {
             return pages::tool_not_a_form(&self.domain);
         };
         let Some(browser) =

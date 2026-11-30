@@ -62,6 +62,10 @@ const RESULTS_ALLOWED: [(&str, usize); 6] = [
     ("crates/vibe/src/sent.rs", 2),
 ];
 
+/// The files with an `impl serde::de::Error for` (one each): the page
+/// input's `FormError`, which the pages' serde readers need.
+const SERDE_ERROR_IMPLS: [&str; 1] = ["crates/vibe/src/page_input.rs"];
+
 /// `impl From<..> for String` beside an error type, for `main.rs`'s
 /// `Result<(), String>`. Each is marked `TRANSITIONAL` in its doc comment
 /// and goes when `main.rs` is retyped.
@@ -244,10 +248,15 @@ fn a_result_s_error_is_a_type_of_its_own() {
 #[test]
 fn no_error_is_implemented_or_flattened_by_hand() {
     let mut flattened = Vec::new();
+    let mut serde_impls = Vec::new();
     for (file, code) in sources() {
         for line in code.lines() {
             let line = line.trim();
             if !line.starts_with("impl") {
+                continue;
+            }
+            if line.contains("serde::de::Error for ") {
+                serde_impls.push(file.clone());
                 continue;
             }
             assert!(
@@ -260,6 +269,12 @@ fn no_error_is_implemented_or_flattened_by_hand() {
             }
         }
     }
+    assert_eq!(
+        serde_impls, SERDE_ERROR_IMPLS,
+        "`impl serde::de::Error for` is serde's trait for the error a serde reader makes (the \
+         type still derives `thiserror::Error`); only the types named in SERDE_ERROR_IMPLS \
+         have one: a new one is refused."
+    );
     assert_eq!(
         flattened, FLATTENED_ALLOWED,
         "`impl From<..> for String` turns an error into a text nobody can match. The ones \
