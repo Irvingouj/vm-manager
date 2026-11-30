@@ -26,14 +26,12 @@
 
 use std::ffi::OsStr;
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{ErrorKind, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::io::ErrorKind;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
 use rustix::fs::{FlockOperation, flock};
 use rustix::process::{Pid, Signal, kill_process, kill_process_group, test_kill_process};
 
@@ -41,6 +39,7 @@ use super::super::Exit;
 use super::super::child::{self, Kept};
 use super::download::{self, Archive};
 use super::{NoRandomness, PgFailed};
+use crate::hidden::HiddenText;
 use crate::platform_db::{Cause, Connection, DatabaseAddress};
 use tokio_postgres::error::SqlState;
 
@@ -120,23 +119,23 @@ pub(super) fn unavailable(what: &str, command: &str) -> super::super::Ending {
 }
 
 /// A password of the local state's. It has no `Debug` and no `Display`.
-pub(super) struct Secret(String);
+pub(super) struct Secret(HiddenText);
 
 impl Secret {
     pub(super) fn generate() -> Result<Self, NoRandomness> {
-        let mut random = [0u8; 32];
-        getrandom::fill(&mut random).map_err(NoRandomness::Password)?;
-        Ok(Self(crate::hex::encode(&random)))
+        crate::random::hex::<32>()
+            .map(|text| Self(HiddenText::new(text)))
+            .map_err(|_| NoRandomness::Password)
     }
 
     /// A copy, for an address or a role that is given it.
     pub(super) fn copy(&self) -> String {
-        self.0.clone()
+        self.0.as_str().to_owned()
     }
 
     /// Its SCRAM verifier: what Postgres is told instead of the password.
     pub(super) fn verifier(&self) -> String {
-        postgres_protocol::password::scram_sha_256(self.0.as_bytes())
+        postgres_protocol::password::scram_sha_256(self.0.as_str().as_bytes())
     }
 }
 
@@ -372,7 +371,7 @@ impl Local {
                 .create(parent)
                 .map_err(cannot)?;
         }
-        match DirBuilder::new().mode(0o700).create(&self.dir) {
+        match crate::disk::create_private_folder(&self.dir) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {
                 match fs::symlink_metadata(&self.dir) {
@@ -426,12 +425,9 @@ impl Local {
             path: path.clone(),
             what: "opened",
         })?;
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
+        let file = crate::disk::private_file(OpenOptions::new().read(true).write(true))
             .create(true)
             .truncate(false)
-            .mode(0o600)
             // A link at the lock is not followed, nor its target made.
             .custom_flags(nofollow)
             .open(&path)
@@ -516,7 +512,8 @@ impl Local {
                 error,
             })
         };
-        let nofollow = super::nofollow().ok_or_else(|| {
+        // The platform must be able to refuse a link, as the read below does.
+        super::nofollow().ok_or_else(|| {
             StateFailed::State(LocalProblem::KeyNoNofollow { path: path.clone() })
         })?;
         match super::read_plain_file(&path, STATE_BYTES) {
@@ -535,26 +532,29 @@ impl Local {
             Ok(None) => {
                 let key = crate::credentials::key::InstallationKey::random()
                     .ok_or(StateFailed::NoRandomness(NoRandomness::InstallationKey))?;
-                let written = (|| {
-                    let mut file = std::fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .mode(0o600)
-                        // `create_new` refuses an existing name; the flag
-                        // says so for a link too.
-                        .custom_flags(nofollow)
-                        .open(&path)?;
-                    file.write_all(STANDARD.encode(key.expose()).as_bytes())?;
-                    file.write_all(b"\n")?;
-                    file.sync_all()
-                })();
-                written.map_err(|error| {
-                    StateFailed::State(LocalProblem::Io {
-                        path: path.clone(),
-                        what: "written",
-                        error,
-                    })
-                })?;
+                // Made once and never replaced: `write_new_atomic` fails
+                // (`AlreadyExists`) where anything is at the name, a link
+                // too (never followed), as `create_new` with `O_NOFOLLOW`
+                // did; it also works where hard links are refused.
+                let text = key.to_base64_line();
+                let written = crate::disk::write_new_atomic(
+                    &path,
+                    text.as_bytes(),
+                    Some(crate::disk::PRIVATE_FILE),
+                );
+                match written {
+                    Ok(()) => {}
+                    Err(crate::disk::WriteNew::NoRandomness) => {
+                        return Err(StateFailed::NoRandomness(NoRandomness::InstallationKey));
+                    }
+                    Err(crate::disk::WriteNew::Io(error)) => {
+                        return Err(StateFailed::State(LocalProblem::Io {
+                            path: path.clone(),
+                            what: "written",
+                            error,
+                        }));
+                    }
+                }
                 Ok(key)
             }
             Err(error) => Err(unreadable(error)),
@@ -572,6 +572,7 @@ impl Local {
         let path = self.dir.join("state.json");
         let partial = self.dir.join(".state.json.partial");
         let text = serde_json::to_string(&StateFile {
+            // Copies made on purpose, once, to be written to the file.
             platform: state.platform.0.clone(),
             ready: state.ready,
             superuser: state.superuser.0.clone(),
@@ -580,24 +581,23 @@ impl Local {
             path: path.clone(),
             error,
         })?;
-        let nofollow = super::nofollow().ok_or_else(|| LocalProblem::NoNofollow {
+        // The platform must be able to refuse a link, as it was asked to
+        // before. The write itself follows none: its temporary file is made
+        // with `create_new` (an existing name, a link too, is refused,
+        // never followed) and the rename replaces a link at `state.json`
+        // itself, not what it points to.
+        super::nofollow().ok_or_else(|| LocalProblem::NoNofollow {
             path: path.clone(),
             what: "written",
         })?;
-        let written = (|| {
-            fs::remove_file(&partial).ok();
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                // `create_new` refuses an existing name; the flag says so
-                // for a link too.
-                .custom_flags(nofollow)
-                .open(&partial)?;
-            file.write_all(text.as_bytes())?;
-            file.sync_all()?;
-            fs::rename(&partial, &path)
-        })();
+        let written = crate::disk::write_atomic(
+            &path,
+            text.as_bytes(),
+            &crate::disk::Atomic {
+                temporary: &partial,
+                mode: Some(crate::disk::PRIVATE_FILE),
+            },
+        );
         written.map_err(|error| LocalProblem::Io {
             path,
             what: "written",
@@ -634,13 +634,14 @@ impl Local {
         })?;
         // In the command's own folder (private, in TMPDIR), not the project.
         let password_file = own.join(".initdb-password");
-        fs::remove_file(&password_file).ok();
-        let written = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&password_file)
-            .and_then(|mut file| file.write_all(state.superuser.0.as_bytes()));
+        let written = crate::disk::write_atomic(
+            &password_file,
+            state.superuser.0.as_str().as_bytes(),
+            &crate::disk::Atomic {
+                temporary: &own.join(".initdb-password.partial"),
+                mode: Some(crate::disk::PRIVATE_FILE),
+            },
+        );
         if let Err(error) = written {
             fs::remove_file(&password_file).ok();
             return Err(StartFailed::Own(LocalProblem::Io {
@@ -1085,10 +1086,8 @@ impl Server {
             // the file emptied by truncate(1), the next line Postgres wrote
             // was the file's first (76 bytes, no NUL byte). Emptied here,
             // so that a run starts it anew.
-            let log = OpenOptions::new()
-                .append(true)
+            let log = crate::disk::private_file(OpenOptions::new().append(true))
                 .create(true)
-                .mode(0o600)
                 // A link at `postgres.log` is not followed, nor its target
                 // made or shortened.
                 .custom_flags(nofollow)
@@ -1291,10 +1290,29 @@ fn free_port() -> Result<u16, LocalProblem> {
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StateFile {
-    platform: String,
+    #[serde(serialize_with = "crate::hidden::store")]
+    platform: HiddenText,
     #[serde(default)]
     ready: bool,
-    superuser: String,
+    #[serde(serialize_with = "crate::hidden::store")]
+    superuser: HiddenText,
+}
+
+#[cfg(test)]
+mod state_file_bytes {
+    use super::StateFile;
+
+    /// The bytes `state.json` had when its passwords were plain `String`s
+    /// read, and are written as the same bytes.
+    #[test]
+    fn old_bytes_of_state_json_read_and_are_written_again() {
+        let old = r#"{"platform":"p1","ready":true,"superuser":"s1"}"#;
+        let file: StateFile = crate::open::read(old.as_bytes()).expect("read");
+        assert_eq!(file.platform.as_str(), "p1");
+        assert_eq!(file.superuser.as_str(), "s1");
+        assert!(file.ready);
+        assert_eq!(serde_json::to_string(&file).unwrap(), old);
+    }
 }
 
 #[cfg(test)]
@@ -1426,7 +1444,7 @@ mod old_bytes {
         let file: StateFile =
             crate::open::read(br#"{"platform":"p","ready":true,"superuser":"s"}"#).expect("read");
         assert_eq!((file.platform.as_str(), file.ready), ("p", true));
-        assert_eq!(file.superuser, "s");
+        assert_eq!(file.superuser.as_str(), "s");
         assert!(crate::open::read::<StateFile>(br#"["p","s"]"#).is_err());
     }
 }

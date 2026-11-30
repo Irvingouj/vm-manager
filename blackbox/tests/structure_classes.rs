@@ -760,7 +760,7 @@ fn the_scanner_reads_records_exposures_aliases_and_cfgs() {
 /// enum variant's field or a tuple: the type of a secret is `Hidden`. A field
 /// that holds sealed bytes, a hash, a name or a map key is not a secret, and
 /// is listed so that the next one is looked at.
-const BARE_SECRET_FIELDS: [(&str, usize); 21] = [
+const BARE_SECRET_FIELDS: [(&str, usize); 16] = [
     // `MadeView.credential`: the credential answered once, in `api/**` (not edited here).
     ("crates/vibe/src/api/credentials.rs", 1),
     // `GrantsUnknown(String)`: a Resource's name; "Grants" are access, not a secret.
@@ -791,16 +791,6 @@ const BARE_SECRET_FIELDS: [(&str, usize); 21] = [
     ("crates/vibe/src/storage/key.rs", 1),
     // `Metadata.key`: a Storage object's key.
     ("crates/vibe/src/storage/mod.rs", 1),
-    // `OidcBody.client_secret` the tool sends once, in `tool/**` (not edited here).
-    ("crates/vibe/src/tool/admin.rs", 1),
-    // The credential the tool keeps in memory and in its file, in `tool/**`.
-    ("crates/vibe/src/tool/credential_file.rs", 3),
-    // The local run's control secret, in `tool/**` (edits there were refused).
-    ("crates/vibe/src/tool/local/control.rs", 2),
-    // The local Postgres's password, in `tool/**` (edits there were refused).
-    ("crates/vibe/src/tool/local/postgres.rs", 1),
-    // `Made.credential`, in `tool/**`.
-    ("crates/vibe/src/tool/mod.rs", 1),
     // A JSON key named in a refusal: a name, not a secret.
     ("crates/vibe/src/tool/test_users.rs", 4),
 ];
@@ -857,11 +847,11 @@ fn a_macro_that_makes_fields_is_one_the_scanner_reads() {
 /// place is a new line here, and the list only shrinks. `HiddenText::as_str`
 /// is the other reader; it cannot be told from any `as_str` without types and
 /// is not counted.
-const EXPOSE_CALLS: [(&str, usize); 26] = [
+const EXPOSE_CALLS: [(&str, usize); 23] = [
     // `MadeView.credential`: the credential answered once to the person who asked for it.
     ("crates/vibe/src/api/credentials.rs", 1),
-    // `InstallationKey::expose`: hands the key's bytes on to the sealing.
-    ("crates/vibe/src/credentials/key.rs", 1),
+    // `InstallationKey::expose` hands the key's bytes on to the sealing; `to_base64` writes them as text for the local run's file `secret-key` (mode 0600).
+    ("crates/vibe/src/credentials/key.rs", 2),
     // the key the sealing's keys are derived from, and the token that is sealed.
     ("crates/vibe/src/credentials/seal.rs", 2),
     // the two keys the identity tag is a MAC under.
@@ -898,16 +888,10 @@ const EXPOSE_CALLS: [(&str, usize); 26] = [
     ("crates/vibe/src/resources/connection.rs", 1),
     // the random part of the setup credential.
     ("crates/vibe/src/setup.rs", 1),
-    // `OidcBody.client_secret` the tool sends once.
-    ("crates/vibe/src/tool/admin.rs", 1),
-    // the verifier and the grant the browser tool sends in a sign-in's body.
+    // the verifier and the grant the browser tool sends in a sign-in's body (an HTTP body written by hand, sent once).
     ("crates/vibe/src/tool/browser.rs", 4),
-    // the `Bearer` header of the tool's calls.
+    // the `Bearer` header of the tool's calls (a header's value must be the text).
     ("crates/vibe/src/tool/client.rs", 1),
-    // the credential the tool keeps in its file, written by `Kept`.
-    ("crates/vibe/src/tool/credential_file.rs", 1),
-    // the local run's key, written to its file.
-    ("crates/vibe/src/tool/local/postgres.rs", 1),
     // the credential's digest, made when it is checked.
     ("crates/vibe/src/tool_credentials.rs", 1),
 ];
@@ -927,12 +911,20 @@ fn a_secret_is_read_out_only_where_it_is_used() {
 /// `#[serde(serialize_with = ..)]` and `#[serde(with = ..)]` by file: a field
 /// written by a function of its own, which is how a secret could leave
 /// without an `impl Serialize` that calls `expose`.
-const SERDE_WITH: [(&str, usize); 2] = [
+const SERDE_WITH: [(&str, usize); 6] = [
     // `as_text`: an entry's id written as a string (`collect_str(&i64)`).
     ("crates/vibe/src/app_logs.rs", 1),
     // `store_password`: a Resource's login written through `sealed_form`, the
     // named place a secret is stored (`SEALED_CALLERS`).
     ("crates/vibe/src/resources/connection.rs", 1),
+    // `hidden::store` for `OidcBody.client_secret`, sent once in a request's body.
+    ("crates/vibe/src/tool/admin.rs", 1),
+    // `hidden::store` for the credential in the tool's file (mode 0600).
+    ("crates/vibe/src/tool/credential_file.rs", 1),
+    // `hidden::store` for the secret in `dev.json` (mode 0600).
+    ("crates/vibe/src/tool/local/control.rs", 1),
+    // `hidden::store` for the two passwords in `state.json` (mode 0600).
+    ("crates/vibe/src/tool/local/postgres.rs", 2),
 ];
 
 /// A file with a `serialize_with` that also calls `expose`, with what each
@@ -962,11 +954,7 @@ fn a_field_is_written_by_a_function_of_its_own_only_where_it_is_listed() {
 }
 
 /// `include!`: code outside the scan.
-const INCLUDES: [(&str, usize); 1] = [
-    // `tool/template.rs`: the versions `build.rs` writes to `OUT_DIR`
-    // (`versions.rs`, constants of the fixture projects' template).
-    ("crates/vibe/src/tool/template.rs", 1),
-];
+const INCLUDES: [(&str, usize); 0] = [];
 
 #[test]
 fn no_code_is_included_that_the_scan_does_not_read() {
@@ -1113,12 +1101,8 @@ fn the_sign_in_state_is_laid_out_in_one_type_each() {
 /// Randomness named outside `random`, through any path, alias or glob:
 /// `getrandom`, `rand`, `OsRng`, `SystemRandom`, `Uuid::new_v4` and its
 /// kin, a literal `/dev/urandom`.
-const RANDOMNESS_OUTSIDE: [(&str, usize); 5] = [
-    // The tool's local run and project tools: `tool/**`, not edited here (edits were refused).
-    ("crates/vibe/src/tool/local/control.rs", 2),
-    ("crates/vibe/src/tool/local/download.rs", 2),
-    ("crates/vibe/src/tool/local/mod.rs", 2),
-    ("crates/vibe/src/tool/local/postgres.rs", 1),
+const RANDOMNESS_OUTSIDE: [(&str, usize); 1] = [
+    // The project tools: `tool/project_tools.rs`, not edited yet.
     ("crates/vibe/src/tool/project_tools.rs", 1),
 ];
 
@@ -1145,11 +1129,8 @@ const BY_HAND_CONVERSIONS: [&str; 4] = [
 
 /// Where a conversion is still written by hand: the percent decoder, the one
 /// home of reading hex digits, strict about them, which a crate is not
-/// (`percent_decode` passes a broken escape on), and the tool's local run.
-const BY_HAND_ALLOWED: [(&str, usize); 2] = [
-    ("crates/vibe/src/percent.rs", 1),
-    ("crates/vibe/src/tool/local/dev.rs", 1),
-];
+/// (`percent_decode` passes a broken escape on).
+const BY_HAND_ALLOWED: [(&str, usize); 1] = [("crates/vibe/src/percent.rs", 1)];
 
 #[test]
 fn conversions_are_a_crate_s_or_a_home_s_and_not_written_again() {
@@ -1165,14 +1146,13 @@ fn conversions_are_a_crate_s_or_a_home_s_and_not_written_again() {
 /// Where a `host:port` is still taken apart by hand (`split_once(':')`,
 /// `rsplitn(2, ':')`, `find(':')`, in any form with a `":"`): `host_port::split`
 /// is the one.
-const COLON_SPLITS_ALLOWED: [(&str, usize); 4] = [
+const COLON_SPLITS_ALLOWED: [(&str, usize); 3] = [
     // `host_name`: keeps what `host_port::split` would change (ADR 0033, `host_name_is_what_it_was`).
     ("crates/vibe/src/ingress.rs", 1),
     // The Postgres address's strict parser: its refusals differ from `split`'s on purpose (ADR 0033).
     ("crates/vibe/src/platform_db/address.rs", 1),
-    // `tool/**`, not edited here (edits were refused).
-    ("crates/vibe/src/tool/local/dev.rs", 2),
-    // `tool/**`, not edited here.
+    // `header` of `vibe request`: splits an HTTP header line `name: value` at its first colon.
+    // It is no `host:port`; `host_port::split` cuts at the last colon and knows brackets.
     ("crates/vibe/src/tool/local/mod.rs", 1),
 ];
 
@@ -1244,16 +1224,9 @@ fn the_reader_of_octal_modes_reads_what_it_should() {
 }
 
 /// Where a mode is still an octal literal and where a file is still written
-/// by hand beside `disk`: the tool's local run and the project tools
-/// (`tool/**`, not edited here).
-const OCTAL_MODES_ALLOWED: [(&str, usize); 6] = [
-    ("crates/vibe/src/tool/local/control.rs", 1),
-    ("crates/vibe/src/tool/local/download.rs", 2),
-    ("crates/vibe/src/tool/local/postgres.rs", 6),
-    ("crates/vibe/src/tool/local/run.rs", 1),
-    ("crates/vibe/src/tool/project_tools.rs", 1),
-    ("crates/vibe/src/tool/new.rs", 0),
-];
+/// by hand beside `disk`: the project tools (`tool/project_tools.rs`, not
+/// edited yet).
+const OCTAL_MODES_ALLOWED: [(&str, usize); 1] = [("crates/vibe/src/tool/project_tools.rs", 1)];
 
 #[test]
 fn a_mode_is_a_name_from_disk_and_not_an_octal_literal() {
@@ -1280,12 +1253,7 @@ fn a_mode_is_a_name_from_disk_and_not_an_octal_literal() {
 
 /// Where a `rename` is called by hand, through any path, alias or glob of
 /// `std::fs` or `tokio::fs`: `disk::write_atomic` is the one.
-const ATOMIC_WRITES_ALLOWED: [(&str, usize); 3] = [
-    // `tool/**`, not edited here (edits were refused).
-    ("crates/vibe/src/tool/local/control.rs", 1),
-    ("crates/vibe/src/tool/local/download.rs", 1),
-    ("crates/vibe/src/tool/local/postgres.rs", 1),
-];
+const ATOMIC_WRITES_ALLOWED: [(&str, usize); 0] = [];
 
 #[test]
 fn a_file_lands_through_write_atomic_and_not_a_rename_written_again() {
@@ -1301,12 +1269,8 @@ fn a_file_lands_through_write_atomic_and_not_a_rename_written_again() {
 
 /// Where a mode is set by hand whatever its argument: `set_permissions`,
 /// `from_mode`, `.mode(..)`, `.set_mode(..)`. A mode is a named one of `disk`.
-const MODE_CALLS_ALLOWED: [(&str, usize); 5] = [
-    // `tool/**`: not edited here (edits were refused).
-    ("crates/vibe/src/tool/local/control.rs", 1),
-    ("crates/vibe/src/tool/local/download.rs", 2),
-    ("crates/vibe/src/tool/local/postgres.rs", 6),
-    ("crates/vibe/src/tool/local/run.rs", 1),
+const MODE_CALLS_ALLOWED: [(&str, usize); 1] = [
+    // `tool/project_tools.rs`: not edited yet.
     ("crates/vibe/src/tool/project_tools.rs", 1),
 ];
 
@@ -1323,10 +1287,9 @@ fn a_mode_is_set_by_disk_and_by_nothing_else() {
 
 /// Where a lock of `std::sync` is still named (a path, a glob, an alias, a
 /// renamed import) or a poisoned one recovered by hand: files this change may
-/// not edit (the engine, the runner, the gateway, the log layer, the tool's
-/// local run). `clippy.toml` cannot ban the types until this table is empty.
-const STD_LOCKS_ALLOWED: [(&str, usize); 11] = [
-    // engine/, runner/, gateway/, log.rs, tool/local/: files this change may not edit.
+/// not edit (the engine, the runner, the gateway, the log layer). `clippy.toml` cannot ban the types until this table is empty.
+const STD_LOCKS_ALLOWED: [(&str, usize); 8] = [
+    // engine/, runner/, gateway/, log.rs: files this change may not edit.
     ("crates/vibe/src/engine/host.rs", 11),
     ("crates/vibe/src/engine/mod.rs", 39),
     ("crates/vibe/src/gateway/calls.rs", 6),
@@ -1335,9 +1298,6 @@ const STD_LOCKS_ALLOWED: [(&str, usize); 11] = [
     ("crates/vibe/src/log.rs", 9),
     ("crates/vibe/src/runner/host.rs", 13),
     ("crates/vibe/src/runner/mod.rs", 4),
-    ("crates/vibe/src/tool/local/dev.rs", 5),
-    ("crates/vibe/src/tool/local/download.rs", 5),
-    ("crates/vibe/src/tool/local/run.rs", 8),
 ];
 
 #[test]
@@ -1385,11 +1345,13 @@ const THROTTLES_ALLOWED: [(&str, usize); 18] = [
     ("crates/vibe/src/structure/definition.rs", 1),
     // A deadline.
     ("crates/vibe/src/structure/mod.rs", 1),
-    // A deadline of the sign-in.
+    // A deadline of the sign-in (`now >= deadline`, twice).
     ("crates/vibe/src/tool/browser.rs", 2),
-    // `tool/**`, not edited here.
+    // A measured duration against a threshold to say it is slow (`took > SLOW_LOOK`), not a mark.
     ("crates/vibe/src/tool/local/dev.rs", 1),
+    // A file's age against the time after which a killed download's leftover is removed (`age > STALE_AFTER`), read from the file's mtime: not a mark of the tool's own.
     ("crates/vibe/src/tool/local/download.rs", 1),
+    // Deadlines waited for (`now >= deadline` in `gone` and in `ready`) and how long a connection retry has waited (`waited < READY_WAIT`, `waited < REFUSED_WAIT`): none is an "at most once" mark.
     ("crates/vibe/src/tool/local/postgres.rs", 4),
 ];
 
@@ -1432,12 +1394,7 @@ fn a_hidden_value_has_no_equality_and_no_blanket_serialize() {
 /// A client handshake, a TLS connector, http2, `hyper_util`'s client or a
 /// `rustls` client connection named outside `client`, through any path or
 /// alias.
-const CLIENT_OUTSIDE: [(&str, usize); 3] = [
-    // `tool/**`, not edited here: the tool's own handshake and TLS connector.
-    ("crates/vibe/src/tool/client.rs", 2),
-    ("crates/vibe/src/tool/local/control.rs", 1),
-    ("crates/vibe/src/tool/local/download.rs", 2),
-];
+const CLIENT_OUTSIDE: [(&str, usize); 0] = [];
 
 #[test]
 fn an_http_client_call_is_made_of_the_client_module() {

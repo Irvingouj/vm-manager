@@ -20,9 +20,8 @@
 //! - **what an error says.** [`Handshake`] and [`BodyError`] are mapped by
 //!   the caller into its own kinds.
 //!
-//! Left outside, as the same shape written in the tool (`tool/client.rs`,
-//! `tool/local/download.rs`, `tool/local/control.rs`, which this change does
-//! not touch): `structure_classes.rs` counts them.
+//! The tool's calls (`tool/client.rs`, `tool/local/download.rs`,
+//! `tool/local/control.rs`) are made of the same parts.
 
 use std::io;
 use std::sync::Arc;

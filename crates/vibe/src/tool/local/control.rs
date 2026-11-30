@@ -37,15 +37,13 @@
 //! [`MAX_ANSWER_BYTES`]; the caller bounds the time.
 
 use std::fs::{self, OpenOptions};
-use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::time::Duration;
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::Full;
 use hyper::header::{CONTENT_TYPE, HOST, HeaderValue};
 use hyper::{Method, Request, StatusCode};
-use hyper_util::rt::TokioIo;
 use rustix::fs::{FlockOperation, flock};
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
@@ -55,6 +53,7 @@ use super::super::{Done, Ending, Exit};
 use super::NoRandomness;
 use super::postgres::Local;
 use super::{Reading, Wanted};
+use crate::hidden::HiddenText;
 use crate::open::Open;
 
 /// The file, in `.vibe/local/`.
@@ -89,20 +88,20 @@ const CONNECT_WAIT: Duration = Duration::from_secs(5);
 /// The secret of one `vibe dev`. It does not print: no `Debug`, no
 /// `Display`; it leaves only through [`ControlSecret::matches`] and the
 /// file.
-pub(super) struct ControlSecret(String);
+pub(super) struct ControlSecret(HiddenText);
 
 impl ControlSecret {
     /// 32 bytes of the system's randomness, as 64 lower-case hex digits.
     pub(super) fn generate() -> Result<Self, NoRandomness> {
-        let mut random = [0u8; 32];
-        getrandom::fill(&mut random).map_err(NoRandomness::System)?;
-        Ok(Self(crate::hex::encode(&random)))
+        crate::random::hex::<32>()
+            .map(|text| Self(HiddenText::new(text)))
+            .map_err(|_| NoRandomness::System)
     }
 
     /// Whether `given` is the secret, in a time that does not depend on
     /// where they differ.
     pub(super) fn matches(&self, given: &[u8]) -> bool {
-        crate::credentials::secret::same(self.0.as_bytes(), given)
+        crate::hidden::same(self.0.as_str().as_bytes(), given)
     }
 }
 
@@ -124,7 +123,7 @@ impl Found {
     pub(super) fn same(&self, other: &Self) -> bool {
         self.port == other.port
             && self.application == other.application
-            && self.secret.matches(other.secret.0.as_bytes())
+            && self.secret.0.same(&other.secret.0)
     }
 }
 
@@ -160,31 +159,26 @@ pub(super) fn write(
     application: &str,
     secret: &ControlSecret,
 ) -> Result<(), WriteFailed> {
-    let mut random = [0u8; 8];
-    getrandom::fill(&mut random).map_err(|e| WriteFailed::NoRandomness(NoRandomness::System(e)))?;
-    let partial = local
-        .dir
-        .join(format!("{FILE}.{}", crate::hex::encode(&random)));
+    let partial = local.dir.join(format!(
+        "{FILE}.{}",
+        crate::random::hex::<8>().map_err(|_| WriteFailed::NoRandomness(NoRandomness::System))?
+    ));
     let text = serde_json::to_string(&ControlFile {
         application: application.to_owned(),
         port,
+        // A copy made on purpose, once, to be written to the file.
         secret: secret.0.clone(),
     })
     .map_err(|e| WriteFailed::Io(std::io::Error::other(e)))?;
-    let written = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&partial)
-        .and_then(|mut file| {
-            file.write_all(text.as_bytes())?;
-            file.sync_all()
-        })
-        .and_then(|()| fs::rename(&partial, local.dir.join(FILE)));
-    written.map_err(|error| {
-        fs::remove_file(&partial).ok();
-        WriteFailed::Io(error)
-    })
+    crate::disk::write_atomic(
+        &local.dir.join(FILE),
+        text.as_bytes(),
+        &crate::disk::Atomic {
+            temporary: &partial,
+            mode: Some(crate::disk::PRIVATE_FILE),
+        },
+    )
+    .map_err(WriteFailed::Io)
 }
 
 /// Removes the file: `vibe dev` ends, or a command that took the project's
@@ -236,7 +230,7 @@ fn read(local: &Local) -> Option<Found> {
     let bytes = super::read_plain_file(&local.dir.join(FILE), MAX_FILE_BYTES).ok()??;
     let file: ControlFile = crate::open::read(&bytes).ok()?;
     let secret = file.secret;
-    if secret.len() != 64 || !secret.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if secret.as_str().len() != 64 || !secret.as_str().bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     Some(Found {
@@ -255,7 +249,8 @@ fn read(local: &Local) -> Option<Found> {
 struct ControlFile {
     application: String,
     port: u16,
-    secret: String,
+    #[serde(serialize_with = "crate::hidden::store")]
+    secret: HiddenText,
 }
 
 /// What `vibe request` sends `vibe dev`: the request, its headers' values
@@ -424,11 +419,7 @@ async fn exchange(found: &Found, sent: &Sent) -> Result<(StatusCode, Bytes), Unr
     .await
     .map_err(|_| Unreached)?
     .map_err(|_| Unreached)?;
-    let (mut sender, connection) =
-        hyper::client::conn::http1::handshake::<_, Full<Bytes>>(TokioIo::new(stream))
-            .await
-            .map_err(|_| Unreached)?;
-    let mut secret = HeaderValue::from_str(&found.secret.0).map_err(|_| Unreached)?;
+    let mut secret = HeaderValue::from_str(found.secret.0.as_str()).map_err(|_| Unreached)?;
     // Never shown, should the request ever be printed.
     secret.set_sensitive(true);
     let request = Request::builder()
@@ -442,28 +433,13 @@ async fn exchange(found: &Found, sent: &Sent) -> Result<(StatusCode, Bytes), Unr
         .header(CONTENT_TYPE, "application/json")
         .body(Full::new(Bytes::from(sent.body().map_err(|_| Unreached)?)))
         .map_err(|_| Unreached)?;
-    let exchange = async {
-        let response = sender.send_request(request).await.map_err(|_| Unreached)?;
-        let status = response.status();
-        let body = Limited::new(response.into_body(), MAX_ANSWER_BYTES)
-            .collect()
-            .await
-            .map_err(|_| Unreached)?
-            .to_bytes();
-        Ok::<_, Unreached>((status, body))
-    };
-    // The connection is driven here, beside the exchange, and dropped with
-    // it: no task of its own.
-    tokio::pin!(connection);
-    tokio::pin!(exchange);
-    let mut driven = false;
-    loop {
-        tokio::select! {
-            biased;
-            done = &mut exchange => return done,
-            _ = &mut connection, if !driven => driven = true,
-        }
-    }
+    // The connection is driven beside the exchange and dropped with it: no
+    // task of its own.
+    let answered = crate::client::exchange_whole(stream, request, MAX_ANSWER_BYTES)
+        .await
+        .map_err(|_| Unreached)?;
+    let status = StatusCode::from_u16(answered.status).map_err(|_| Unreached)?;
+    Ok((status, answered.body))
 }
 
 #[cfg(test)]
@@ -474,10 +450,9 @@ mod tests {
     /// The sentences are those of the HEAD writers (they returned a `String` as the error).
     #[test]
     fn the_file_that_finds_vibe_dev_says_what_it_said() {
-        let error = getrandom::Error::UNSUPPORTED;
         assert_eq!(
-            WriteFailed::NoRandomness(NoRandomness::System(error)).to_string(),
-            format!("the system gave no randomness ({error})")
+            WriteFailed::NoRandomness(NoRandomness::System).to_string(),
+            "the system gave no randomness"
         );
         assert_eq!(
             WriteFailed::Io(std::io::Error::other("no")).to_string(),
@@ -505,7 +480,7 @@ mod old_bytes {
         let text = format!(r#"{{"application":"shop","port":8080,"secret":"{secret}"}}"#);
         let file: ControlFile = crate::open::read(text.as_bytes()).expect("read");
         assert_eq!((file.application.as_str(), file.port), ("shop", 8080));
-        assert_eq!(file.secret, secret);
+        assert_eq!(file.secret.as_str(), secret);
         assert!(crate::open::read::<ControlFile>(br#"["shop",8080,"s"]"#).is_err());
     }
 }
