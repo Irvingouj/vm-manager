@@ -16,7 +16,7 @@
 //!   read by the fixture `board`, and `ops`, written by it) and a fixture
 //!   project installed as an Application with the Manifest's name;
 //! - the descriptions the fixtures give of values inside the Application
-//!   (`fixtures/sdk/board/src/describe.ts`), built here to compare with
+//!   (`fixtures/sdk/_helpers/index.ts`), built here to compare with
 //!   ([`d`]).
 
 use std::collections::HashMap;
@@ -701,7 +701,7 @@ pub const TSCONFIG: &str = r#"{
 }
 "#;
 
-/// Descriptions of values as `fixtures/sdk/board/src/describe.ts` gives
+/// Descriptions of values as `fixtures/sdk/_helpers/index.ts` gives
 /// them, to compare with.
 pub mod d {
     use serde_json::{Map, Value, json};
