@@ -122,7 +122,7 @@ pub fn identity(
     actor: &str,
     request: Option<&str>,
     migration: Option<&str>,
-) -> String {
+) -> Result<String, IdentityUnwritten> {
     let who = Who {
         actor,
         application,
@@ -130,8 +130,15 @@ pub fn identity(
         request,
         user_id,
     };
-    // A struct of text members always writes.
-    ascii_only(&serde_json::to_string(&who).unwrap_or_default())
+    Ok(ascii_only(&serde_json::to_string(&who)?))
+}
+
+/// The identity could not be written as JSON (it holds text members only, so
+/// not expected): the operation is not attached to one and is not sent.
+#[derive(Debug, thiserror::Error)]
+pub enum IdentityUnwritten {
+    #[error("the identity could not be written as JSON ({0})")]
+    NotWritten(#[from] serde_json::Error),
 }
 
 /// `json` with every character outside ASCII written as JSON's `\uXXXX`
@@ -179,7 +186,7 @@ mod tests {
     #[test]
     fn the_tag_is_bound_to_the_transaction_and_the_identity() {
         let key = IdentityKey::from_parts(&[1; 32], &[2; 32]).unwrap();
-        let who = identity("alice", "board", "user", Some("r1"), None);
+        let who = identity("alice", "board", "user", Some("r1"), None).expect("written");
         let ctx = key.attach("10/1/5", &who);
         assert_eq!(ctx.len(), 64 + who.len());
         assert!(ctx.ends_with(&who));
@@ -191,7 +198,7 @@ mod tests {
     #[test]
     fn a_rewrite_token_is_not_the_attached_identity_and_never_prints() {
         let key = IdentityKey::from_parts(&[1; 32], &[2; 32]).unwrap();
-        let who = identity("alice", "board", "migration", None, Some("0001_x"));
+        let who = identity("alice", "board", "migration", None, Some("0001_x")).expect("written");
         let token = key.rewrite_token("10/1/5", &who);
         assert_eq!(format!("{token:?}"), "RewriteToken(<hidden>)");
         assert!(token.as_parameter().ends_with(&who));
@@ -204,7 +211,7 @@ mod tests {
 
     #[test]
     fn the_identity_is_ascii_json() {
-        let who = identity("zoë 😀", "board", "migration", None, Some("0001_x"));
+        let who = identity("zoë 😀", "board", "migration", None, Some("0001_x")).expect("written");
         assert!(who.is_ascii(), "{who}");
         let back: serde_json::Value = serde_json::from_str(&who).unwrap();
         assert_eq!(back["user_id"], "zoë 😀");

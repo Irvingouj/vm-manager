@@ -433,9 +433,9 @@ pub(super) async fn manifest(
     let answer: Option<ManifestAnswer> = if ran.out.over {
         None
     } else {
-        serde_json::from_slice::<Open>(ran.out.bytes())
+        crate::open::read_any::<Open>(ran.out.bytes())
             .ok()
-            .map(|open| open.to::<ManifestAnswer>().unwrap_or_default())
+            .map(|open| open.to_object::<ManifestAnswer>().unwrap_or_default())
     };
     match (ran.status.code(), answer) {
         (Some(0), Some(answer)) => {

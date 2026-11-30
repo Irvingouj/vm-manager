@@ -38,6 +38,13 @@ impl Open {
         T::deserialize(&self.0)
     }
 
+    /// The value read as a `T` from an object only (a struct target: a
+    /// struct's derived reader would take a sequence too). The reader of a
+    /// struct from content the program did not just make.
+    pub fn to_object<T: DeserializeOwned>(&self) -> Result<T, serde_json::Error> {
+        self.to::<ObjectOnly<T>>().map(|only| only.0)
+    }
+
     /// `value` written as JSON and held open: the one place a typed value
     /// the program made becomes a value of no fixed shape (the tool's
     /// `Done`, which hands it on to be printed). It fails, with the reason,
@@ -77,6 +84,61 @@ where
     Ok(Open::deserialize(deserializer)?
         .to::<T>()
         .unwrap_or_default())
+}
+
+/// `bytes` read as a `T` from a JSON object, and from nothing else: the
+/// one reader of a file or an answer the program does not make in the same
+/// breath (ADR 0029). A derived struct reader also takes a sequence (its
+/// members in order), which would read `["storage", "read"]` as a
+/// Resource; this refuses it. Trailing characters are refused as
+/// `serde_json` does. For a `T` that is a list or a scalar, [`read_any`].
+pub fn read<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, serde_json::Error> {
+    serde_json::from_slice::<ObjectOnly<T>>(bytes).map(|only| only.0)
+}
+
+/// [`read`] of text.
+pub fn read_str<T: DeserializeOwned>(text: &str) -> Result<T, serde_json::Error> {
+    serde_json::from_str::<ObjectOnly<T>>(text).map(|only| only.0)
+}
+
+/// `bytes` read as a `T` that is not an object (a list, a text, an
+/// [`Open`]): the same reader, with no object required.
+pub fn read_any<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, serde_json::Error> {
+    serde_json::from_slice(bytes)
+}
+
+/// [`read_any`] of text.
+pub fn read_any_str<T: DeserializeOwned>(text: &str) -> Result<T, serde_json::Error> {
+    serde_json::from_str(text)
+}
+
+/// The cells of the rows a database answered, each row a JSON array: what a
+/// cell of the rows holds is the column's type, so a cell is read here, as
+/// text or as a flag, and never by walking the value.
+///
+/// The text in cell `cell` of row `row`; `None` when there is none or it is
+/// no text.
+pub fn cell_text(rows: &[Value], row: usize, cell: usize) -> Option<String> {
+    rows.get(row)?.get(cell)?.as_str().map(str::to_owned)
+}
+
+/// The boolean in cell `cell` of row `row`; `None` when there is none or it
+/// is no boolean.
+pub fn cell_flag(rows: &[Value], row: usize, cell: usize) -> Option<bool> {
+    rows.get(row)?.get(cell)?.as_bool()
+}
+
+/// The first row's cells as text, a cell that is none empty; empty when
+/// there is no row.
+pub fn first_row_texts(rows: &[Value]) -> Vec<String> {
+    rows.first()
+        .and_then(Value::as_array)
+        .map(|row| {
+            row.iter()
+                .map(|cell| cell.as_str().unwrap_or_default().to_owned())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// A value could not be written as JSON.
@@ -126,7 +188,31 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for ObjectOnly<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::Open;
+    use super::{Open, read, read_any, read_str};
+
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    struct Pair(String, String);
+
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    struct Named {
+        name: String,
+    }
+
+    #[test]
+    fn read_takes_an_object_and_no_sequence() {
+        assert_eq!(
+            read::<Named>(br#"{"name":"a","extra":1}"#).ok(),
+            Some(Named { name: "a".into() })
+        );
+        assert!(read::<Named>(br#"["a"]"#).is_err());
+        assert!(read_str::<Named>(r#"{"name":"a"} x"#).is_err());
+        assert!(read::<Pair>(br#"["a","b"]"#).is_err());
+        assert_eq!(
+            read_any::<Pair>(br#"["a","b"]"#).ok(),
+            Some(Pair("a".into(), "b".into()))
+        );
+    }
+
     use serde::{Deserialize, Serialize};
     use serde_json::{Value, json};
 

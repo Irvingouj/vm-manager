@@ -243,9 +243,9 @@ impl Registry {
             held.insert(name, Held::Known(Arc::new(kept)));
         }
         if !unknown.is_empty() {
-            log::report(&ApplicationsUnknown {
-                applications: unknown.iter().map(|n| &**n).collect(),
-            });
+            log::report(&ApplicationUnknown::of_many(
+                unknown.iter().map(|n| &**n).collect(),
+            ));
         }
         Ok(Self {
             database,
@@ -309,8 +309,32 @@ impl Registry {
 }
 
 log::record_type! {
-    /// Applications whose state is not known until it is read back.
-    ApplicationsUnknown<'a> = "application-unknown", Warn { applications: Vec<&'a str> }
+    /// State is not known until it is read back: of several Applications
+    /// (`applications`) or of one (`application`).
+    ApplicationUnknown<'a> = "application-unknown", Warn {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        applications: Option<Vec<&'a str>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        application: Option<&'a str>,
+    }
+}
+
+impl<'a> ApplicationUnknown<'a> {
+    /// Several Applications.
+    pub(crate) fn of_many(applications: Vec<&'a str>) -> Self {
+        Self {
+            applications: Some(applications),
+            application: None,
+        }
+    }
+
+    /// One Application.
+    pub(crate) fn of_one(application: &'a str) -> Self {
+        Self {
+            applications: None,
+            application: Some(application),
+        }
+    }
 }
 
 #[cfg(test)]

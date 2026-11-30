@@ -671,7 +671,7 @@ fn read_marker(dir: BorrowedFd<'_>) -> Marker {
     {
         return Marker::None;
     }
-    match serde_json::from_str::<MarkerFile>(&text) {
+    match crate::open::read_str::<MarkerFile>(&text) {
         Ok(file) => Marker::Names(file.resource),
         Err(_) => Marker::None,
     }
@@ -697,15 +697,15 @@ impl serde::Serialize for MarkerNote {
 }
 
 /// The marker's contents for the Resource `name`.
-fn marker_of(name: &str) -> String {
+fn marker_of(name: &str) -> Result<String, Refused> {
     let file = MarkerFile {
         resource: name.to_owned(),
         written_by: MarkerNote,
     };
-    match serde_json::to_string(&file) {
-        Ok(text) => format!("{text}\n"),
-        Err(_) => String::new(),
-    }
+    // Text only, so not expected to fail; if it does, nothing is written.
+    serde_json::to_string(&file)
+        .map(|text| format!("{text}\n"))
+        .map_err(|_| Refused::NotWritable)
 }
 
 /// The beginning of the name of every staging file this run of the
@@ -2752,6 +2752,7 @@ fn probe(opened: &Opened) -> Result<(), Refused> {
 }
 
 fn write_marker(opened: &Opened, name: &str) -> Result<(), Refused> {
+    let text = marker_of(name)?;
     let fd = match rustix::fs::openat(
         &opened.fd,
         MARKER,
@@ -2764,7 +2765,7 @@ fn write_marker(opened: &Opened, name: &str) -> Result<(), Refused> {
     };
     let mut file = std::fs::File::from(fd);
     let written = file
-        .write_all(marker_of(name).as_bytes())
+        .write_all(text.as_bytes())
         .and_then(|()| file.sync_all());
     if written.is_err() {
         drop(file);
@@ -2846,5 +2847,21 @@ mod root_tests {
             String::from(RootProblem::NotAbsolute),
             "the storage root must be an absolute path"
         );
+    }
+}
+
+#[cfg(test)]
+mod old_bytes {
+    use super::{MarkerFile, marker_of};
+
+    /// The exact bytes v0.1.4's writer made: `json!(..)` and a line end.
+    const V0_1_4: &str =
+        "{\"resource\":\"files\",\"written_by\":\"vibe: the platform's own file, do not edit\"}\n";
+
+    #[test]
+    fn old_bytes_of_v0_1_4_read_and_are_written_again() {
+        let file: MarkerFile = crate::open::read_str(V0_1_4).expect("read");
+        assert_eq!(file.resource, "files");
+        assert_eq!(marker_of("files").ok().as_deref(), Some(V0_1_4));
     }
 }

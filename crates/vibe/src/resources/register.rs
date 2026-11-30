@@ -277,9 +277,7 @@ impl Resources {
     pub fn write_failed(&self, resource: &Resource) {
         let epoch = self.forgotten.fetch_add(1, Ordering::Relaxed);
         resource.forget(epoch, &self.unknown);
-        log::report(&GrantsUnknownOne {
-            resource: &resource.name,
-        });
+        log::report(&super::GrantsUnknown::of_one(&resource.name));
     }
 
     /// What replacing a Resource's logins came to.
@@ -519,11 +517,6 @@ impl Resources {
             None
         }
     }
-}
-
-log::record_type! {
-    /// A Resource's Grants are not known until they are read back.
-    GrantsUnknownOne<'a> = "grants-unknown", Warn { resource: &'a str }
 }
 
 log::record_type! {

@@ -439,10 +439,7 @@ struct StoredRow {
 /// A record of something that could not be read back, without the
 /// database's own words (which could name a role).
 pub(super) fn unknown(resource: &str, error: &DbError) {
-    log::report(&GrantsUnknownRead {
-        resource,
-        error: error.to_string(),
-    });
+    log::report(&super::GrantsUnknown::failed(resource, error.to_string()));
 }
 
 /// A record of a Resource that could not be found again, without the
@@ -457,11 +454,6 @@ pub(super) fn resource_unknown(resource: &str, error: &DbError) {
 log::record_type! {
     /// A Resource's registration could not be read back.
     ResourceUnknown<'a> = "resource-unknown", Info { resource: &'a str, error: String }
-}
-
-log::record_type! {
-    /// A read back of a Resource's Grants failed.
-    GrantsUnknownRead<'a> = "grants-unknown", Warn { resource: &'a str, error: String }
 }
 
 /// The Grants of rows `group_name, access, revision`, by Group.

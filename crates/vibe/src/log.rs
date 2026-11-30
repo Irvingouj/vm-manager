@@ -130,14 +130,17 @@ impl Severity {
 /// empty one with `{}`); the members `event` and `time_ms` are the log's.
 pub trait Record: Serialize {
     /// The event's name.
-    fn event(&self) -> &'static str;
+    const EVENT: &'static str;
     /// The level the record is written at.
-    fn level(&self) -> Severity;
+    const LEVEL: Severity;
 }
 
 /// Declares a kind of record and gives it the [`Record`] trait: the type is
 /// the record's fields (derived `Serialize`), the event's name and the level
-/// are stated once beside them.
+/// are stated once beside them. The macro expands to a plain `#[derive(Serialize)]`
+/// struct and a two-constant `impl Record`; it is kept because some fifty
+/// types are made so, and one spelling keeps them alike (`structure_log.rs`
+/// reads `= "name", Level {` and `const EVENT` both).
 macro_rules! record_type {
     (
         $(#[$meta:meta])*
@@ -152,12 +155,8 @@ macro_rules! record_type {
         }
 
         impl $(<$life>)? $crate::log::Record for $name $(<$life>)? {
-            fn event(&self) -> &'static str {
-                $event
-            }
-            fn level(&self) -> $crate::log::Severity {
-                $crate::log::Severity::$severity
-            }
+            const EVENT: &'static str = $event;
+            const LEVEL: $crate::log::Severity = $crate::log::Severity::$severity;
         }
     };
 }
@@ -167,12 +166,17 @@ pub(crate) use record_type;
 type Fields = BTreeMap<String, Box<RawValue>>;
 
 /// `fields` as the members of a record: an object's own, anything else under
-/// `value`; none when it cannot be written as JSON.
+/// `value`; when it cannot be written as JSON, the one member `unwritten`
+/// says so (the record is never empty and silent).
 fn fields_of(fields: &impl Serialize) -> Fields {
     let Ok(text) = serde_json::to_string(fields) else {
-        return Fields::new();
+        let mut object = Fields::new();
+        if let Ok(raw) = RawValue::from_string("\"the fields could not be serialized\"".into()) {
+            object.insert("unwritten".into(), raw);
+        }
+        return object;
     };
-    if let Ok(object) = serde_json::from_str::<Fields>(&text) {
+    if let Ok(object) = crate::open::read_str::<Fields>(&text) {
         return object;
     }
     let mut object = Fields::new();
@@ -189,13 +193,8 @@ fn fields_of(fields: &impl Serialize) -> Fields {
 /// program's one layer ([`Records`]) writes it, synchronously, before this
 /// returns. If another global subscriber was installed first, the line is
 /// written directly, the same bytes.
-pub fn report(made: &impl Record) {
-    record_with(
-        made.event(),
-        made.level().tracing(),
-        fields_of(made),
-        now_ms(),
-    );
+pub fn report<T: Record>(made: &T) {
+    record_with(T::EVENT, T::LEVEL.tracing(), fields_of(made), now_ms());
 }
 
 /// Writes one record by its event's name, at the level the table says.
@@ -312,7 +311,7 @@ pub fn install() -> bool {
 
 record_type! {
     /// The value of `VIBE_LOG` was none of the four levels.
-    LevelUnreadable<'a> = "log-level-unreadable", Info { given: &'a str, taken: &'a str }
+    LevelUnreadable<'a> = "log-level-unreadable", Warn { given: &'a str, taken: &'a str }
 }
 
 /// The span a request is served in: records made inside it (on this task,
@@ -325,8 +324,9 @@ pub fn request_span(id: &str) -> tracing::Span {
 /// The level of a record made by name (`record`), from its event name: the
 /// table of the events the API, the Dashboard, OIDC, the gateway, Ingress,
 /// credentials, TLS, the runner and the engine still make by name. A name
-/// not in it is INFO, so that a forgotten row never hides a record. A record
-/// of a type has its level in the type ([`Record::level`]); this table goes
+/// not in it is INFO (`structure_log.rs` fails on a name made by name that
+/// has no row, so none is forgotten silently). A record
+/// of a type has its level in the type ([`Record::LEVEL`]); this table goes
 /// when the last of those is a type.
 fn level_of(event: &str) -> Level {
     match event {
@@ -351,6 +351,30 @@ fn level_of(event: &str) -> Level {
         | "storage-root-unusable"
         | "oidc-connection-unusable"
         | "oidc-connect-failed" => Level::WARN,
+        // Every name still made by name has its row, the INFO ones too:
+        // `structure_log.rs` fails on a name that has none, so a forgotten
+        // row is a failing test and not a record at the wrong level.
+        "credentials-sealed"
+        | "credentials-sealed-old-copies"
+        | "host-call"
+        | "listening"
+        | "oidc-connected"
+        | "outbound-host-added"
+        | "outbound-host-removed"
+        | "printed"
+        | "request"
+        | "resource-changed"
+        | "resource-location-changed"
+        | "resource-logins-replaced"
+        | "resource-registered"
+        | "resource-removed"
+        | "tls-certificate-loaded"
+        | "tool-credential-ended"
+        | "tool-sign-in-ended"
+        | "went-back"
+        | "contributors-changed"
+        | "sharing-changed" => Level::INFO,
+        // A name that is in none of the rows (a new type is a type).
         _ => Level::INFO,
     }
 }
@@ -821,7 +845,7 @@ mod tests {
 
     record_type! {
         /// A record of a type, for the tests.
-        Sample<'a> = "storage-unavailable", Error {
+        Sample<'a> = "sample-recorded", Error {
             resource: &'a str,
             problem: &'a str,
             #[serde(skip_serializing_if = "Option::is_none")]
@@ -836,13 +860,13 @@ mod tests {
             problem: "gone",
             more: None,
         };
-        assert_eq!(made.event(), "storage-unavailable");
-        assert_eq!(made.level(), Severity::Error);
+        assert_eq!(<Sample as Record>::EVENT, "sample-recorded");
+        assert_eq!(<Sample as Record>::LEVEL, Severity::Error);
         let got = captured(|| report_at(&made, 8));
         assert_eq!(
             got,
             vec![old_line(
-                "storage-unavailable",
+                "sample-recorded",
                 json!({ "resource": "files", "problem": "gone" }),
                 8
             )]
@@ -860,7 +884,7 @@ mod tests {
         assert_eq!(
             got,
             vec![old_line(
-                "storage-unavailable",
+                "sample-recorded",
                 json!({ "resource": "r", "problem": "p", "more": 2 }),
                 9
             )]
@@ -870,10 +894,10 @@ mod tests {
         assert_eq!(Severity::Debug.tracing(), Level::DEBUG);
     }
 
-    fn report_at(made: &impl Record, time_ms: u64) {
+    fn report_at<T: Record>(made: &T, time_ms: u64) {
         record_with(
-            made.event(),
-            made.level().tracing(),
+            <T as Record>::EVENT,
+            <T as Record>::LEVEL.tracing(),
             fields_of(made),
             time_ms,
         );

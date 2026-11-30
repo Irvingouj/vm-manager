@@ -392,7 +392,7 @@ impl Ending {
             None => (self.body()?, join(&self.message.words())),
         };
         let value = Open::from_typed(value)?;
-        let json = match json.to::<Amendable>() {
+        let json = match json.to_object::<Amendable>() {
             Ok(mut report) => {
                 report.error.message = report.error.message.map(|message| join(&message));
                 report.error.extras.insert(field.to_owned(), value);

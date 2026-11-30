@@ -62,6 +62,9 @@ pub enum Cause {
     Server(Option<SqlState>),
     /// The server (or the program that makes it) did not start, or ended.
     Ended,
+    /// Something the program had to send could not be written as JSON (it
+    /// holds text only, so not expected): nothing was sent.
+    Unwritten,
 }
 
 impl Cause {
@@ -72,6 +75,7 @@ impl Cause {
             Self::Connection => "connection",
             Self::Server(_) => "server",
             Self::Ended => "ended",
+            Self::Unwritten => "unwritten",
         }
     }
 

@@ -205,6 +205,10 @@ impl OwnDatabases {
     async fn run(&self, work: &Work<'_>, learnt: &Learnt, last: bool) -> Result<Ran, Problem> {
         let deadline = work.deadline;
         let timed_out = || Problem::timed_out(steps::MIGRATE, MIGRATION_TIMEOUT);
+        let unwritten = || Problem::Unavailable {
+            step: steps::MIGRATE,
+            cause: crate::platform_db::Cause::Unwritten,
+        };
         let unavailable = |e: &tokio_postgres::Error| Problem::postgres(steps::MIGRATE, e);
         let mut connection = tokio::time::timeout_at(
             deadline,
@@ -292,7 +296,8 @@ impl OwnDatabases {
                 "migration",
                 None,
                 Some(&migration.name),
-            );
+            )
+            .map_err(|_| unwritten())?;
             let ctx = work.key.attach(&transaction_key, &who);
             within(
                 deadline,
@@ -535,7 +540,8 @@ impl OwnDatabases {
                 "platform",
                 None,
                 Some(&migration.name),
-            );
+            )
+            .map_err(|_| unwritten())?;
             let ctx = work.key.attach(&transaction_key, &recording);
             within(
                 deadline,
@@ -576,7 +582,8 @@ impl OwnDatabases {
         }
         // The record, under the platform's own identity, which no migration
         // can attach; then read back.
-        let platform = executor::identity(work.sender, work.application, "platform", None, None);
+        let platform = executor::identity(work.sender, work.application, "platform", None, None)
+            .map_err(|_| unwritten())?;
         let ctx = work.key.attach(&transaction_key, &platform);
         within(
             deadline,

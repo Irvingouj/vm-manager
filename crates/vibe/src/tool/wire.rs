@@ -72,8 +72,11 @@ impl Notice {
 
     /// The member `name`, with `value` (`null` for a `None`).
     pub(super) fn with(mut self, name: &str, value: &(impl Serialize + ?Sized)) -> Self {
-        self.more
-            .insert(name.to_owned(), Open::from_typed(value).unwrap_or_default());
+        // A value that cannot be written as JSON (only a map with keys that
+        // are not text) is shown as the words that say so, never as `null`.
+        let written =
+            Open::from_typed(value).unwrap_or_else(|_| Open::from("could not be written as JSON"));
+        self.more.insert(name.to_owned(), written);
         self
     }
 }

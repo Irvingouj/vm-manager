@@ -94,15 +94,13 @@ const JSON_MACRO: [(&str, usize); 19] = [
 /// `tool/data_loss.rs` (the parser's visitor trait names `Value`),
 /// `tool/test_users.rs` (the file a person edits, held as an ordered tree so
 /// unknown members and their order are written back).
-const VALUE_AND_MAP: [(&str, usize); 27] = [
+const VALUE_AND_MAP: [(&str, usize); 23] = [
     ("crates/vibe/src/api/admin.rs", 2),
     ("crates/vibe/src/api/error.rs", 1),
-    ("crates/vibe/src/api/forms.rs", 1),
-    ("crates/vibe/src/api/inputs.rs", 1),
-    ("crates/vibe/src/api/query.rs", 17),
-    ("crates/vibe/src/check.rs", 12),
+    ("crates/vibe/src/api/query.rs", 9),
+    ("crates/vibe/src/check.rs", 11),
     ("crates/vibe/src/dashboard/admin.rs", 8),
-    ("crates/vibe/src/executor/mod.rs", 10),
+    ("crates/vibe/src/executor/mod.rs", 7),
     ("crates/vibe/src/executor/wire.rs", 11),
     ("crates/vibe/src/gateway/fetch.rs", 23),
     ("crates/vibe/src/gateway/mod.rs", 76),
@@ -119,9 +117,7 @@ const VALUE_AND_MAP: [(&str, usize); 27] = [
     ("crates/vibe/src/structure/catalogs.rs", 7),
     ("crates/vibe/src/tool/browser.rs", 3),
     ("crates/vibe/src/tool/client.rs", 2),
-    ("crates/vibe/src/tool/data_loss.rs", 4),
     ("crates/vibe/src/tool/mod.rs", 7),
-    ("crates/vibe/src/tool/test_users.rs", 1),
 ];
 
 /// `.get("` by file, in files that mention `serde_json`.
@@ -161,6 +157,28 @@ const INDEX_BY_NAME: [(&str, usize); 3] = [
 
 /// `to_value(` and `from_value(` by file.
 const TO_AND_FROM_VALUE: [(&str, usize); 1] = [("crates/vibe/src/check.rs", 1)];
+
+/// A `serde_json` reader called by name, by file. The API's extractors and
+/// forms read the request's body by their own rules (a streaming reader that
+/// bounds depth and size); the gateway, OIDC and the credentials' files wait
+/// for their effort. `tool/data_loss.rs` and `tool/drizzle.rs` read a big
+/// file as a stream with a visitor, never holding it; `tool/test_users.rs`
+/// reads the file a person edits into its ordered tree.
+const BARE_READERS: [(&str, usize); 9] = [
+    ("crates/vibe/src/api/extract.rs", 1),
+    ("crates/vibe/src/api/forms.rs", 12),
+    ("crates/vibe/src/oidc/provider.rs", 3),
+    ("crates/vibe/src/oidc/token.rs", 1),
+    ("crates/vibe/src/resources/connection.rs", 2),
+    ("crates/vibe/src/tool/credential_file.rs", 1),
+    ("crates/vibe/src/tool/data_loss.rs", 1),
+    ("crates/vibe/src/tool/drizzle.rs", 1),
+    ("crates/vibe/src/tool/test_users.rs", 2),
+];
+
+/// `into_value(` by file: the gateway's `HistoryAnswer` still holds a `Value`
+/// (the one site, `own_db/history.rs`, goes when the gateway holds `Open`).
+const INTO_VALUE: [(&str, usize); 1] = [("crates/vibe/src/own_db/history.rs", 1)];
 
 /// The program's source that is read: its path from the repository's root
 /// and its text without comments and without its test module.
@@ -222,7 +240,29 @@ fn json_macros(code: &str) -> usize {
 }
 
 fn values_and_maps(code: &str) -> usize {
-    words(code, "Value") + words(code, "Map")
+    // serde's own associated type (`type Value = ..;`, `Self::Value`,
+    // `<V as Visitor>::Value`) is not a `serde_json::Value`.
+    let serdes = occurrences(code, "type Value =")
+        + occurrences(code, "Self::Value")
+        + occurrences(code, ">::Value");
+    (words(code, "Value") + words(code, "Map")).saturating_sub(serdes)
+}
+
+/// A `serde_json` reader called by name: `from_slice`, `from_str`,
+/// `from_reader` or `Deserializer::from_*`. A struct read from JSON goes
+/// through `crate::open::read` (an object only: a derived reader also takes a
+/// sequence), a list or an `Open` through `read_any`, the member of a held
+/// value through `Open::to_object`.
+fn bare_readers(code: &str) -> usize {
+    occurrences(code, "serde_json::from_slice")
+        + occurrences(code, "serde_json::from_str")
+        + occurrences(code, "serde_json::from_reader")
+        + occurrences(code, "serde_json::Deserializer::from_")
+}
+
+/// `into_value(`: an `Open` taken back to a `Value`.
+fn into_values(code: &str) -> usize {
+    occurrences(code, ".into_value(") + occurrences(code, "Open::into_value")
 }
 
 fn gets_by_name(code: &str) -> usize {
@@ -412,6 +452,28 @@ fn no_member_is_indexed_by_a_name() {
 }
 
 #[test]
+fn no_reader_is_called_by_name() {
+    check(
+        "`serde_json::from_slice`, `from_str`, `from_reader`",
+        bare_readers,
+        &BARE_READERS,
+        "Read through `crate::open::read` (a struct, from an object only), `read_any` (a list or \
+         an `Open`) or `Open::to_object`: one reader, so that no site forgets to refuse a \
+         sequence.",
+    );
+}
+
+#[test]
+fn no_open_is_taken_back_to_a_value() {
+    check(
+        "`into_value(`",
+        into_values,
+        &INTO_VALUE,
+        "Keep it an `Open`; a reader makes a type for what it needs.",
+    );
+}
+
+#[test]
 fn no_type_goes_through_a_value() {
     check(
         "`to_value(` and `from_value(`",
@@ -440,6 +502,24 @@ fn the_counters_count_what_they_should() {
     assert_eq!(gets_by_name(sample), 2);
     assert_eq!(gets_by_name("let h = headers.get(\"x\");"), 0);
     assert_eq!(to_and_from_value(sample), 2);
+    assert_eq!(
+        bare_readers("serde_json::from_slice(b); serde_json::from_str(t); crate::open::read(b)"),
+        2
+    );
+    assert_eq!(
+        bare_readers("serde_json::Deserializer::from_slice(b); serde_json::from_reader(r)"),
+        2
+    );
+    assert_eq!(
+        into_values("a.into_value(); map(Open::into_value); t.columns.into_values()"),
+        2
+    );
+    // serde's own `Value` is not ours.
+    assert_eq!(
+        values_and_maps("impl Visitor<'_> for V { type Value = (); fn f() -> Self::Value {} }"),
+        0
+    );
+    assert_eq!(values_and_maps("fn f(x: &Value) {}"), 1);
     assert_eq!(words("HeaderMap Values MapOf _Value Value_", "Map"), 0);
 }
 

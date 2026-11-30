@@ -597,7 +597,7 @@ fn answer(application: &str, kept: Vec<Kept>, shaped: Rows, values: Values) -> O
     let mut rows = shaped.rows.into_iter();
     let count = kept.len();
     let parse = |text: Option<String>| {
-        text.and_then(|t| serde_json::from_str::<Open>(&t).ok())
+        text.and_then(|t| crate::open::read_any_str::<Open>(&t).ok())
             .unwrap_or_default()
     };
     let mut changes = Vec::with_capacity(count);

@@ -991,7 +991,7 @@ async fn connect_oidc(args: &ConnectOidcArgs) -> Result<Done, Ending> {
     let connection = json_of(at, reply.json)?;
     // Read as far as the words need: a member that is not text is none.
     let read = Open::from(connection.clone())
-        .to::<Connected>()
+        .to_object::<Connected>()
         .unwrap_or_default();
     let text_of = |text: &str| Theirs::from(text);
     let scopes: Vec<Theirs> = read

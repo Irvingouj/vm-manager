@@ -341,7 +341,7 @@ fn number<T: std::str::FromStr>(row: &Value, at: usize) -> Result<T, Failed> {
 
 /// A JSON array of texts in column `at`.
 fn texts(row: &Value, at: usize) -> Result<Vec<String>, Failed> {
-    serde_json::from_str(text(row, at)?).map_err(|_| unreadable("a list that is none"))
+    crate::open::read_any_str(text(row, at)?).map_err(|_| unreadable("a list that is none"))
 }
 
 /// The structure as it is put together from the rows.

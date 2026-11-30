@@ -265,34 +265,19 @@ impl Rows {
     /// The text in cell `cell` of row `row`; `None` when there is none, or
     /// it is no text.
     pub fn text_at(&self, row: usize, cell: usize) -> Option<String> {
-        self.rows
-            .get(row)
-            .and_then(|row| row.get(cell))
-            .and_then(Value::as_str)
-            .map(str::to_owned)
+        crate::open::cell_text(&self.rows, row, cell)
     }
 
     /// The boolean in cell `cell` of row `row`; `None` when there is none,
     /// or it is no boolean.
     pub fn flag_at(&self, row: usize, cell: usize) -> Option<bool> {
-        self.rows
-            .get(row)
-            .and_then(|row| row.get(cell))
-            .and_then(Value::as_bool)
+        crate::open::cell_flag(&self.rows, row, cell)
     }
 
     /// The first row's cells as text; a cell that is none is empty. Empty
     /// when there is no row.
     pub fn first_texts(&self) -> Vec<String> {
-        self.rows
-            .first()
-            .and_then(Value::as_array)
-            .map(|row| {
-                row.iter()
-                    .map(|cell| cell.as_str().unwrap_or_default().to_owned())
-                    .collect()
-            })
-            .unwrap_or_default()
+        crate::open::first_row_texts(&self.rows)
     }
 
     /// `{ columns, rows, row_count }`, `rows_affected` when `affected` is

@@ -78,7 +78,7 @@ use super::test_users::TestUsersFile;
 use super::theirs::Theirs;
 use super::wire::{Notice, error_done};
 use super::{Done, Ending, Exit, Output, project_of};
-use crate::open::{Open, lenient};
+use crate::open::{ObjectOnly, Open, lenient};
 use crate::oplog::{LoggedEntry, OperationLog};
 use crate::platform_db::{Cause, DbError, OpenError, PlatformDatabase, seconds_text};
 use crate::runner;
@@ -835,6 +835,7 @@ impl PgFailed {
             Cause::Server(Some(code)) => format!("it refused (SQLSTATE {})", code.code()),
             Cause::Server(None) => "it answered what the program did not expect".to_owned(),
             Cause::Ended => "it did not start, or it ended".to_owned(),
+            Cause::Unwritten => "what is sent to it could not be written as JSON".to_owned(),
         };
         let said = self
             .said
@@ -1688,7 +1689,13 @@ fn in_words(output: &RequestOutput<'_>, shown: &Shown) -> String {
         output.version,
         Theirs::from(output.request_id)
     );
-    let printed = output.printed.to::<Vec<PrintedLine>>().unwrap_or_default();
+    let printed = output
+        .printed
+        .to::<Vec<ObjectOnly<PrintedLine>>>()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|line| line.0)
+        .collect::<Vec<_>>();
     if !printed.is_empty() {
         say!(text, "Printed:");
         for line in &printed {

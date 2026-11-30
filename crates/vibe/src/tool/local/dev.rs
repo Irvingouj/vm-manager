@@ -614,7 +614,11 @@ async fn jobs(
 
 /// The error a command's report holds.
 fn error_of(report: &Done) -> Option<ErrorWords<Rest>> {
-    report.json.to::<Report>().ok().map(|report| report.error)
+    report
+        .json
+        .to_object::<Report>()
+        .ok()
+        .map(|report| report.error)
 }
 
 /// `Done` again: what is printed is kept and sent.
@@ -739,7 +743,9 @@ impl Front {
     /// One line of output: `json` with `--json`, else `words`.
     fn line(&self, event: &DevEvent<'_>, words: &str) -> String {
         if self.json {
-            json_line(&Open::from_typed(event).unwrap_or_default())
+            // An event that cannot be written as JSON is said as its words,
+            // one JSON text, so that a reader of the lines still gets JSON.
+            json_line(&Open::from_typed(event).unwrap_or_else(|_| Open::from(words)))
         } else {
             format!("{words}\n")
         }
@@ -1335,12 +1341,18 @@ impl Front {
         let Some(body) = read_body(request.into_body(), control::MAX_SENT_BYTES).await else {
             return page::plain(StatusCode::BAD_REQUEST, "Not read whole.\n".to_owned());
         };
+        // Whatever the command, a body that is not JSON is refused first.
+        let Ok(sent) = crate::open::read_any::<Open>(&body) else {
+            return page::plain(StatusCode::BAD_REQUEST, "Not JSON.\n".to_owned());
+        };
         let asked = match what {
-            "request" => serde_json::from_slice::<control::RequestBody>(&body)
+            "request" => sent
+                .to_object::<control::RequestBody>()
                 .ok()
                 .and_then(wanted_of)
                 .map(Asked::Request),
-            "read" => serde_json::from_slice::<control::ReadingBody>(&body)
+            "read" => sent
+                .to_object::<control::ReadingBody>()
                 .ok()
                 .map(reading_of)
                 .map(Asked::Read),
@@ -1363,7 +1375,10 @@ impl Front {
             json: done.json,
             text: done.text,
         };
-        page::json(serde_json::to_string(&answer).unwrap_or_default())
+        match serde_json::to_string(&answer) {
+            Ok(text) => page::json(text),
+            Err(_) => page::unavailable("vibe dev could not write its answer."),
+        }
     }
 
     /// The project brought up to date for a request of the browser: a

@@ -247,13 +247,15 @@ fn read_storage(project: &Path, name: &str) -> Option<StorageFile> {
         return None;
     }
     let text = String::from_utf8(bytes).ok()?;
-    let body: super::super::pull::StorageFileOnDisk = serde_json::from_str(&text).ok()?;
-    if body.generated != super::super::pull::STORAGE_GENERATED || body.resource != name {
+    let body = super::super::pull::read_storage_file(text.as_bytes())?;
+    if body.generated.as_deref() != Some(super::super::pull::STORAGE_GENERATED)
+        || body.resource.as_deref() != Some(name)
+    {
         return None;
     }
     Some(StorageFile {
         resource: name.to_owned(),
-        contact: body.contact,
+        contact: body.contact?,
     })
 }
 

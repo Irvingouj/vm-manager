@@ -938,7 +938,7 @@ pub(super) fn project_migrations(
             )));
         }
     };
-    let journal: Journal = serde_json::from_slice(&journal).map_err(|e| {
+    let journal: Journal = crate::open::read(&journal).map_err(|e| {
         unreadable(format!(
             "migrations/meta/_journal.json is not a journal ({e})"
         ))
@@ -1125,9 +1125,9 @@ pub(super) async fn bundle(
             )
         }),
         Some(2) => {
-            let answer: Option<BundleAnswer> = serde_json::from_slice::<Open>(ran.out.bytes())
+            let answer: Option<BundleAnswer> = crate::open::read_any::<Open>(ran.out.bytes())
                 .ok()
-                .and_then(|open| open.to::<BundleAnswer>().ok());
+                .and_then(|open| open.to_object::<BundleAnswer>().ok());
             let Some(BundleAnswer {
                 error: Some(error), ..
             }) = answer
@@ -1307,7 +1307,7 @@ async fn send(ready: &Ready, creating: &Cell<bool>) -> Result<Done, Ending> {
     }
     let Some(sent) = reply
         .json
-        .and_then(|body| Open::from(body).to::<SentVersion>().ok())
+        .and_then(|body| Open::from(body).to_object::<SentVersion>().ok())
     else {
         return Err(Ending::new(
             Exit::Failed,

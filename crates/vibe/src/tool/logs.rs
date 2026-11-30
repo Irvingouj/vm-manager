@@ -286,7 +286,7 @@ struct PrintedWords {
 /// One entry in words: its first line, its printed lines, its uncaught
 /// errors indented. An entry not of the API's shape is shown as JSON.
 fn entry_words(entry: &Open, text: &mut String) {
-    let Ok(words) = entry.to::<EntryWords>() else {
+    let Ok(words) = entry.to_object::<EntryWords>() else {
         text.push_str(&super::json_line(entry));
         return;
     };

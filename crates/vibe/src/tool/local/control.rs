@@ -140,6 +140,13 @@ pub(super) enum WriteFailed {
     Lost,
 }
 
+/// What is sent to `vibe dev` could not be written as JSON.
+#[derive(Debug, thiserror::Error)]
+enum SendFailed {
+    #[error("the request to vibe dev could not be written as JSON ({0})")]
+    NotWritten(#[from] serde_json::Error),
+}
+
 /// A `vibe dev` that did not answer: it could not be reached, or its answer
 /// could not be read.
 #[derive(Debug, thiserror::Error)]
@@ -227,7 +234,7 @@ fn read(local: &Local) -> Option<Found> {
     // file after the command's check; a pipe or a device is not waited on;
     // only a regular file is read, at most its first `MAX_FILE_BYTES`.
     let bytes = super::read_plain_file(&local.dir.join(FILE), MAX_FILE_BYTES).ok()??;
-    let file: ControlFile = serde_json::from_slice(&bytes).ok()?;
+    let file: ControlFile = crate::open::read(&bytes).ok()?;
     let secret = file.secret;
     if secret.len() != 64 || !secret.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
@@ -240,7 +247,9 @@ fn read(local: &Local) -> Option<Found> {
 }
 
 /// `.vibe/local/dev.json`: where `vibe dev` listens and its secret. A file
-/// on disk, read as written and nothing else.
+/// the tool writes and the tool reads, so it is read strictly (no member
+/// the tool does not write); every file v0.1.4 wrote reads
+/// (`old_bytes_of_v0_1_4_read`).
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ControlFile {
@@ -307,13 +316,12 @@ impl Sent {
         }
     }
 
-    fn body(&self) -> String {
-        match self {
-            // A struct of text and numbers always writes.
-            Self::Request(body) => serde_json::to_string(body).unwrap_or_default(),
-            Self::Reading(body) => serde_json::to_string(body).unwrap_or_default(),
+    fn body(&self) -> Result<String, SendFailed> {
+        Ok(match self {
+            Self::Request(body) => serde_json::to_string(body)?,
+            Self::Reading(body) => serde_json::to_string(body)?,
             Self::Reset => "{}".to_owned(),
-        }
+        })
     }
 }
 
@@ -384,7 +392,7 @@ fn not_now(status: StatusCode, who: &Who) -> Ending {
 
 /// What `vibe dev` sent back, as the command's result.
 fn answered(body: &[u8], who: &Who) -> Result<Done, Ending> {
-    let answer: ControlAnswer = serde_json::from_slice(body).map_err(|_| {
+    let answer: ControlAnswer = crate::open::read(body).map_err(|_| {
         Ending::new(
             Exit::Failed,
             "failed",
@@ -432,7 +440,7 @@ async fn exchange(found: &Found, sent: &Sent) -> Result<(StatusCode, Bytes), Unr
         )
         .header(SECRET_HEADER, secret)
         .header(CONTENT_TYPE, "application/json")
-        .body(Full::new(Bytes::from(sent.body())))
+        .body(Full::new(Bytes::from(sent.body().map_err(|_| Unreached)?)))
         .map_err(|_| Unreached)?;
     let exchange = async {
         let response = sender.send_request(request).await.map_err(|_| Unreached)?;
@@ -483,5 +491,21 @@ mod tests {
             Unreached.to_string(),
             "the running vibe dev could not be reached, or its answer could not be read"
         );
+    }
+}
+
+#[cfg(test)]
+mod old_bytes {
+    use super::ControlFile;
+
+    /// The exact bytes v0.1.4's writer made (`json!(..).to_string()`).
+    #[test]
+    fn old_bytes_of_v0_1_4_read() {
+        let secret = "ab".repeat(32);
+        let text = format!(r#"{{"application":"shop","port":8080,"secret":"{secret}"}}"#);
+        let file: ControlFile = crate::open::read(text.as_bytes()).expect("read");
+        assert_eq!((file.application.as_str(), file.port), ("shop", 8080));
+        assert_eq!(file.secret, secret);
+        assert!(crate::open::read::<ControlFile>(br#"["shop",8080,"s"]"#).is_err());
     }
 }
