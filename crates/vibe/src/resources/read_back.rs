@@ -15,8 +15,8 @@ use crate::throttle::Throttle;
 use super::connection::sealed;
 use super::resource::{Database, Granted, Grants, Resource, Unserved};
 use super::{
-    READ_BACK_WAIT, RESOURCE_COLUMNS, ResourceKind, Resources, StoredLevel, StoredResource,
-    is_resource_name,
+    READ_BACK_WAIT, RESOURCE_COLUMNS, ResourceKind, ResourceName, Resources, StoredLevel,
+    StoredResource,
 };
 
 /// What a reading of a Resource's row found.
@@ -40,7 +40,7 @@ impl Resources {
         if let Some(found) = self.get(name) {
             return Ok(Some(found));
         }
-        if !is_resource_name(name) {
+        if ResourceName::new(name).is_err() {
             return Ok(None);
         }
         let read = self

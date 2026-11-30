@@ -401,8 +401,8 @@ fn relation_text(
         extra.push(format!(
             "$pg.foreignKey({{ name: {}, columns: [{columns}], foreignColumns: [{referred}] }}).onDelete({}).onUpdate({})",
             literal(&foreign.name, Form::String),
-            literal(foreign.on_delete.name(), Form::String),
-            literal(foreign.on_update.name(), Form::String),
+            literal(foreign.on_delete.word(), Form::String),
+            literal(foreign.on_update.word(), Form::String),
         ));
     }
     if relation.kind == Kind::Table && !extra.is_empty() {

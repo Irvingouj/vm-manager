@@ -110,22 +110,14 @@ pub fn remove_platform_cookies(headers: &mut HeaderMap) {
     }
 }
 
-/// Why a `Set-Cookie` of an Application's is dropped.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Dropped {
-    /// It names one of the platform's cookies.
-    PlatformName,
-    /// It has a `Domain` attribute: it would be sent to the other
-    /// Applications.
-    Domain,
-}
-
-impl Dropped {
-    pub fn reason(self) -> &'static str {
-        match self {
-            Self::PlatformName => "platform-name",
-            Self::Domain => "domain",
-        }
+words! {
+    /// Why a `Set-Cookie` of an Application's is dropped.
+    Dropped {
+        /// It names one of the platform's cookies.
+        PlatformName => "platform-name",
+        /// It has a `Domain` attribute: it would be sent to the other
+        /// Applications.
+        Domain => "domain",
     }
 }
 

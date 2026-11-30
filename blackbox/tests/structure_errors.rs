@@ -52,19 +52,14 @@ const NOT_READ: [&str; 5] = [
 /// The `FromSql` impls of an enum that reads itself from a column (AGENTS.md,
 /// rule 16; ADR 0032): the trait fixes `Box<dyn Error + Sync + Send>` as the
 /// error of `from_sql`, and what the box holds is a `DbError` (or nothing, for
-/// a total reader). One each: `oplog.rs` 2 (`Actor`, `Outcome`),
-/// `resources/mod.rs` 2 (`StoredLevel`, `ResourceKind`), `registry/types.rs` 2
-/// (`List`, `EntryKind`), `own_db/migrate.rs` 1 (`CaptureRule`), `own_db/history.rs` 1
-/// (`ChangeKind`). They stay
-/// while the trait is that.
-const RESULTS_ALLOWED: [(&str, usize); 7] = [
+/// a total reader). Since ADR 0036 every such enum is made by `words!` and
+/// `sql_words!`, and the two impls that read and write a column of words are
+/// written once, in `words.rs`: `Stored`'s (2) and the macro's own copy that
+/// delegates to it (2), 4. They stay while the trait is that.
+const RESULTS_ALLOWED: [(&str, usize); 3] = [
     ("crates/vibe/src/ingress.rs", 2),
-    ("crates/vibe/src/oplog.rs", 2),
-    ("crates/vibe/src/own_db/history.rs", 1),
-    ("crates/vibe/src/own_db/migrate.rs", 1),
-    ("crates/vibe/src/registry/types.rs", 2),
-    ("crates/vibe/src/resources/mod.rs", 2),
     ("crates/vibe/src/sent.rs", 2),
+    ("crates/vibe/src/words.rs", 4),
 ];
 
 /// The files with an `impl serde::de::Error for` (one each): the page

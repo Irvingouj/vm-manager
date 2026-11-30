@@ -10,8 +10,9 @@ use super::read_back::ReadBack;
 use super::resource::{GrantUnsettled, Granted, Resource};
 use super::{
     GrantChange, GrantWritten, MAX_GRANTS, READ_BACK_WAIT, Resources, StoredLevel, WRITE_ROW_WAIT,
-    WRITE_TURN_WAIT, WrittenGrant, level_name,
+    WRITE_TURN_WAIT, WrittenGrant,
 };
+use super::{Group, ResourceName};
 
 /// A row of one column `revision` (the next of `grant_revisions`).
 struct Revision(i64);
@@ -43,11 +44,11 @@ impl Resources {
     /// calls [`Resources::set_grant`].
     pub async fn grant(
         &self,
-        resource: &str,
-        group: &str,
+        resource: &ResourceName,
+        group: &Group,
         level: AccessLevel,
     ) -> Result<GrantWritten, DbError> {
-        let Some(found) = self.get(resource) else {
+        let Some(found) = self.get(resource.as_str()) else {
             return Ok(GrantWritten::NoSuchResource);
         };
         let Some(_turn) = found.writing(WRITE_TURN_WAIT).await else {
@@ -63,7 +64,7 @@ impl Resources {
                 ReadBack::Unknown => return Ok(GrantWritten::Unknown),
             }
         }
-        self.set_grant(&found, group, level, None).await
+        self.set_grant(&found, group.as_str(), level, None).await
     }
 
     /// Sets `group`'s Grant on `resource` to `level` as `by`, in the
@@ -81,7 +82,7 @@ impl Resources {
         level: AccessLevel,
         by: Option<&str>,
     ) -> Result<GrantWritten, DbError> {
-        let access = level_name(level);
+        let access = level.word();
         // Armed before the statement is sent: a future given up, or an
         // answer lost, forgets what memory knows of the Resource and writes
         // the record of who asked.
@@ -193,7 +194,7 @@ impl Resources {
                     resource: &resource.name,
                     group,
                     access,
-                    was: was.map(level_name),
+                    was: was.map(AccessLevel::word),
                     by,
                 });
                 Ok(GrantWritten::Written(GrantChange { changed: true, was }))
@@ -300,7 +301,7 @@ impl Resources {
                         log::report(&GrantRevoked {
                             resource: &resource.name,
                             group,
-                            was: level_name(was),
+                            was: was.word(),
                             by,
                         });
                         Ok(GrantWritten::Written(GrantChange {

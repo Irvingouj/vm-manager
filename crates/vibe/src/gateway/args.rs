@@ -319,14 +319,11 @@ fn storage_own<'de, D: Deserializer<'de>>(d: D) -> Result<Given<()>, D::Error> {
     Ok(Some(Err(Problem::StorageOwn)))
 }
 
-/// Who a statement runs as: the words of [`crate::gateway::vocabulary::OperationActor`].
+/// Who a statement runs as: the words of [`authz::Actor`].
 fn actor_member<'de, D: Deserializer<'de>>(d: D) -> Result<Given<authz::Actor>, D::Error> {
-    use super::vocabulary::OperationActor;
-    Ok(Some(match OperationActor::deserialize(d) {
-        Ok(OperationActor::User) => Ok(authz::Actor::User),
-        Ok(OperationActor::Application) => Ok(authz::Actor::Application),
-        Err(_) => Err(Problem::Actor),
-    }))
+    Ok(Some(
+        authz::Actor::deserialize(d).map_err(|_| Problem::Actor),
+    ))
 }
 
 /// How the values of a result come: `"text"`.
@@ -482,19 +479,12 @@ impl<'a> Call<'a> {
     }
 }
 
-#[derive(Deserialize)]
-enum AccessWord {
-    #[serde(rename = "read")]
-    Read,
-    #[serde(rename = "write")]
-    Write,
-}
-
+/// The level a transaction asks for: `read` or `write`; `structure` is a
+/// level, but a transaction cannot ask for it.
 fn access_member<'de, D: Deserializer<'de>>(d: D) -> Result<Given<authz::AccessLevel>, D::Error> {
-    Ok(Some(match AccessWord::deserialize(d) {
-        Ok(AccessWord::Read) => Ok(authz::AccessLevel::Read),
-        Ok(AccessWord::Write) => Ok(authz::AccessLevel::Write),
-        Err(_) => Err(Problem::Access),
+    Ok(Some(match authz::AccessLevel::deserialize(d) {
+        Ok(level @ (authz::AccessLevel::Read | authz::AccessLevel::Write)) => Ok(level),
+        Ok(authz::AccessLevel::Structure) | Err(_) => Err(Problem::Access),
     }))
 }
 

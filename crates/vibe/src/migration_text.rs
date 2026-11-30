@@ -45,11 +45,34 @@ pub const BREAKPOINT: &str = "--> statement-breakpoint";
 /// The longest excerpt of a statement a message quotes, in characters.
 const EXCERPT: usize = 80;
 
+words! {
+    /// A rule of the platform's a migration can break, as the answer names
+    /// it (blackbox/CONTRACT.md): the rules of its text (this module's), of
+    /// how it runs (`own_db`'s) and of the checks `own_db_schema.sql` writes
+    /// (`vm.capture_problems()`), one set.
+    MigrationRule {
+        Unparseable => "unparseable",
+        CopyStream => "copy-stream",
+        TransactionControl => "transaction-control",
+        RewriteUnsteady => "rewrite-unsteady",
+        CaptureChanged => "capture-changed",
+        JsonCast => "json-cast",
+        RewriteRowSecurity => "rewrite-row-security",
+        RewriteWithoutKey => "rewrite-without-key",
+        CaptureMissing => "capture-missing",
+        Deferrable => "deferrable",
+        InVm => "in-vm",
+        SecurityDefiner => "security-definer",
+        IndexCode => "index-code",
+        TypeCode => "type-code",
+    }
+}
+
 /// A rule of the platform's broken by a migration's text.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Refusal {
-    /// As the answer names it: `transaction-control` or `unparseable`.
-    pub rule: &'static str,
+    /// `transaction-control`, `copy-stream` or `unparseable`.
+    pub rule: MigrationRule,
     /// What was found, where, and what to do instead.
     pub message: String,
 }
@@ -87,7 +110,7 @@ impl From<Unparseable> for Refusal {
             ),
         };
         Self {
-            rule: "unparseable",
+            rule: MigrationRule::Unparseable,
             message,
         }
     }
@@ -123,7 +146,7 @@ pub fn statements(sql: &str) -> Result<Vec<Range<usize>>, Refusal> {
                 )
             };
             return Err(Refusal {
-                rule: "copy-stream",
+                rule: MigrationRule::CopyStream,
                 message: format!(
                     "the statement on line {} ({}) is {direction}: the platform sends a migration statement by statement and has no stream of rows to give or take; {instead}",
                     line_of(sql, here),
@@ -133,7 +156,7 @@ pub fn statements(sql: &str) -> Result<Vec<Range<usize>>, Refusal> {
         }
         if let Some(NodeEnum::TransactionStmt(control)) = &statement.node {
             return Err(Refusal {
-                rule: "transaction-control",
+                rule: MigrationRule::TransactionControl,
                 message: format!(
                     "the statement on line {} ({}) is {}: it controls the transaction. The platform applies all of a Version's migrations in one transaction that it begins and commits itself, so that the Version applies whole or not at all; remove the statement (a migration that fails is undone with everything else of the Version)",
                     line_of(sql, here),
@@ -307,7 +330,7 @@ mod tests {
     use super::*;
 
     fn rule(sql: &str) -> Option<&'static str> {
-        statements(sql).err().map(|r| r.rule)
+        statements(sql).err().map(|r| r.rule.word())
     }
 
     fn texts(sql: &str) -> Vec<&str> {
@@ -386,7 +409,7 @@ mod tests {
         let refused =
             statements("SELECT 1;\n--> statement-breakpoint\nSELECT 2;\nCREATE TABLE ( broken;")
                 .unwrap_err();
-        assert_eq!(refused.rule, "unparseable");
+        assert_eq!(refused.rule, MigrationRule::Unparseable);
         assert!(
             refused.message.contains("syntax error"),
             "{}",

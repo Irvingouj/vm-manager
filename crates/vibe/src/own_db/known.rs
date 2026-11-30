@@ -161,7 +161,7 @@ impl Unusable {
         }
         log::report(&OwnDatabaseUnusable {
             application,
-            problem: self.problem.as_str(),
+            problem: self.problem.word(),
         });
     }
 }

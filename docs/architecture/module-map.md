@@ -17,7 +17,7 @@ The package `vibe` (`crates/vibe`) is one crate: the platform program (`vibe ser
 - `clock`: the one reader of the system clock, seconds and milliseconds since 1970, an error when it cannot be read.
 - `throttle`: "at most once in this time": when something was last done.
 - `open`: the one type for a JSON value of no fixed shape, always a member of a typed shape (ADR 0029).
-- `words`: the one macro for a closed set of words (`words!`), used by the modules that have one.
+- `words`: the one macro for a closed set of words (`words!`), used by the modules that have one; its `Stored` and `UnknownWord` read a set that lives in another crate (ADR 0036). The names with rules have one home each: `registry::ApplicationName`, `resources::ResourceName` and `resources::Group`.
 - `hidden`: a value never shown: the one secret type, overwritten when dropped, and the one comparison of secrets.
 - `config`: the one configuration: the environment read once into typed settings (a path, a key that does not print, a level, a pair of files), each a value or an error that names the variable and never its value; no other module reads the environment (ADR 0035).
 - `log`: the program's log, one JSON record per line.
@@ -31,6 +31,7 @@ The package `vibe` (`crates/vibe`) is one crate: the platform program (`vibe ser
 - `percent`: percent-encoding and strict percent-decoding of UTF-8 text.
 - `host_port`: `host[:port]` split in two, the one splitter, which keeps an IPv6 address in brackets whole.
 - `user`: a User, as the platform knows one.
+- `version_number`: a Version's number (positive, never 0) and `GoBack`, the two numbers of a going back, named (ADR 0036).
 - `task`: a spawned task and the value that owns it.
 - `statement`: a statement without its values, for the Operation log.
 - `boundary`: the messages shared by the program and an Application's engine.

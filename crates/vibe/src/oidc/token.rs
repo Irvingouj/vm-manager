@@ -15,6 +15,7 @@ use ring::signature::{self, RsaPublicKeyComponents, UnparsedPublicKey};
 use serde_json::{Map, Value};
 
 use crate::credentials::secret::{Secret, same};
+use crate::user::UserId;
 
 /// The clock difference allowed on `exp`, `nbf` and `iat`, in seconds.
 pub const CLOCK_SKEW: i64 = 30;
@@ -64,6 +65,15 @@ fn base64url(value: Option<&Value>) -> Option<Vec<u8>> {
     URL_SAFE_NO_PAD.decode(value?.as_str()?).ok()
 }
 
+words! {
+    /// A JWK's `kty` (RFC 7517) that a key is taken for; any other is a key
+    /// this program does not use.
+    KeyType {
+        Rsa => "RSA",
+        Ec => "EC",
+    }
+}
+
 fn key_of(entry: &Map<String, Value>) -> Option<Key> {
     if entry.get("use").is_some_and(|u| u.as_str() != Some("sig")) {
         return None;
@@ -75,12 +85,12 @@ fn key_of(entry: &Map<String, Value>) -> Option<Key> {
             .filter(|t| t.len() <= MAX_CLAIM_BYTES)
             .map(str::to_owned)
     };
-    let material = match entry.get("kty").and_then(Value::as_str)? {
-        "RSA" => Material::Rsa {
+    let material = match KeyType::of(entry.get("kty").and_then(Value::as_str)?)? {
+        KeyType::Rsa => Material::Rsa {
             n: base64url(entry.get("n"))?,
             e: base64url(entry.get("e"))?,
         },
-        "EC" => {
+        KeyType::Ec => {
             if entry.get("crv").and_then(Value::as_str) != Some("P-256") {
                 return None;
             }
@@ -95,7 +105,6 @@ fn key_of(entry: &Map<String, Value>) -> Option<Key> {
             point.extend_from_slice(&y);
             Material::P256(point)
         }
-        _ => return None,
     };
     Some(Key {
         kid: text("kid"),
@@ -116,7 +125,7 @@ pub struct Expected<'a> {
 
 /// What the platform reads of a token that holds.
 pub struct Claims {
-    pub sub: String,
+    pub sub: UserId,
     pub name: Option<String>,
     pub email: Option<String>,
     pub groups: Vec<String>,
@@ -134,21 +143,15 @@ pub enum Refused {
     Invalid(&'static str),
 }
 
-/// The algorithms taken.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Alg {
-    Rs256,
-    Es256,
+words! {
+    /// The algorithms taken, by their JWS names.
+    Alg {
+        Rs256 => "RS256",
+        Es256 => "ES256",
+    }
 }
 
 impl Alg {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Rs256 => "RS256",
-            Self::Es256 => "ES256",
-        }
-    }
-
     fn fits(self, material: &Material) -> bool {
         matches!(
             (self, material),
@@ -222,7 +225,7 @@ pub fn verify(
     let mut candidates = keys
         .0
         .iter()
-        .filter(|k| alg.fits(&k.material) && k.alg.as_deref().is_none_or(|a| a == alg.name()));
+        .filter(|k| alg.fits(&k.material) && k.alg.as_deref().is_none_or(|a| a == alg.word()));
     let key = match kid {
         Some(Some(kid)) => candidates
             .find(|k| k.kid.as_deref() == Some(kid))
@@ -325,9 +328,8 @@ fn read_claims(claims: &Map<String, Value>, groups_claim: &str) -> Result<Claims
     let sub = claims
         .get("sub")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty() && s.len() <= MAX_CLAIM_BYTES && !s.chars().any(char::is_control))
-        .ok_or(Refused::Invalid("its sub is missing, empty or too long"))?
-        .to_owned();
+        .and_then(|s| UserId::new(s).ok())
+        .ok_or(Refused::Invalid("its sub is missing, empty or too long"))?;
     Ok(Claims {
         sub,
         name: short_text(claims, "name"),

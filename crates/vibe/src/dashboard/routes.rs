@@ -444,7 +444,7 @@ impl<H: PageHost> Surface for Dashboard<H> {
             Err(refusal) => return Err((*refusal).map(axum::body::Body::new)),
         };
         if let Some(visited) = parts.extensions.get::<Arc<Visited>>() {
-            visited.know_user(&user.id);
+            visited.know_user(user.id.as_str());
         }
         if from_another_origin(
             &parts.method,

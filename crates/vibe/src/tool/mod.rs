@@ -92,9 +92,9 @@ use crate::api::wire::{ListedApplicationsView, Refusal, ResourcesView};
 use crate::hidden::HiddenText;
 use crate::open::{Open, OpenError};
 use crate::origin::HTTPS_PORT;
-use crate::registry::Access;
 use crate::resources::ResourceKind;
 use argument::Rejected;
+use authz::AccessLevel;
 use client::{Failure, Installation, Reply, Route, Sign};
 use credential_file::{Found, Kept, Place, Secret};
 use theirs::Theirs;
@@ -310,6 +310,12 @@ struct Ending {
 }
 
 impl Ending {
+    /// Whether the installation refused for `reason` (a word a newer
+    /// installation writes is none of them).
+    fn refused_for(&self, reason: crate::answer::RefusalReason) -> bool {
+        crate::answer::RefusalReason::of(&self.reason) == Some(reason)
+    }
+
     fn new(code: impl Into<Exit>, reason: &str, message: String) -> Self {
         Self {
             code: code.into().number(),
@@ -870,7 +876,7 @@ fn sign_in_again(kept: &Kept) -> String {
 fn not_signed_in() -> Ending {
     Ending::new(
         Exit::NotSignedIn,
-        "not-signed-in",
+        crate::answer::RefusalReason::NotSignedIn.word(),
         "not signed in: run `vibe sign-in --domain <domain>` (it opens the browser, or shows an address to open; --port <n> for HTTPS on another port than 443, --connect <ip:port> for an installation on this machine over plain HTTP), then run this command again".into(),
     )
 }
@@ -961,7 +967,7 @@ fn signed_in() -> Result<Kept, Ending> {
 /// A command-line argument that names a Resource, or the words that refuse
 /// it.
 fn a_resource_name(text: &str) -> Result<String, Rejected> {
-    if crate::resources::is_resource_name(text) {
+    if crate::resources::ResourceName::new(text).is_ok() {
         Ok(text.to_owned())
     } else {
         Err(Rejected::Fixed(
@@ -1368,7 +1374,7 @@ async fn resources() -> Result<Done, Ending> {
         let r = &read.face;
         let (name, description) = (Theirs::from(&*r.name), Theirs::from(&*r.description));
         let (owner, contact) = (Theirs::from(&*r.owner), Theirs::from(&*r.contact));
-        say!(text, "{name} ({})", r.kind.name());
+        say!(text, "{name} ({})", r.kind.word());
         say!(text, "  {description}");
         say!(text, "  Owner: {owner}");
         match read.your_access {
@@ -1379,16 +1385,18 @@ async fn resources() -> Result<Done, Ending> {
                 // A Storage Resource's levels are its own: files, not rows
                 // (blackbox/CONTRACT.md, "The tool and the Dashboard").
                 let meaning = match (r.kind, level) {
-                    (ResourceKind::Storage, Access::Read) => " (files can be listed and read)",
-                    (ResourceKind::Storage, Access::Write) => {
+                    (ResourceKind::Storage, AccessLevel::Read) => " (files can be listed and read)",
+                    (ResourceKind::Storage, AccessLevel::Write) => {
                         " (files can be listed, read, and also put and deleted)"
                     }
-                    (ResourceKind::Storage, Access::Structure) => "",
-                    (ResourceKind::Postgres, Access::Structure) => {
+                    (ResourceKind::Storage, AccessLevel::Structure) => "",
+                    (ResourceKind::Postgres, AccessLevel::Structure) => {
                         " (its structure only: rows cannot be read at this level)"
                     }
-                    (ResourceKind::Postgres, Access::Read) => " (rows can be read)",
-                    (ResourceKind::Postgres, Access::Write) => " (rows can be read and written)",
+                    (ResourceKind::Postgres, AccessLevel::Read) => " (rows can be read)",
+                    (ResourceKind::Postgres, AccessLevel::Write) => {
+                        " (rows can be read and written)"
+                    }
                 };
                 say!(text, "  Your access: {}{meaning}", level.word());
                 say!(text, "  For more, ask: {contact}");

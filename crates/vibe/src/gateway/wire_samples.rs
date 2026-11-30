@@ -161,9 +161,9 @@ mod tests {
     /// What the host's own check says of each name of a corpus: the length
     /// bounds, the characters, the hyphens, `xn--`, and each reserved name.
     /// `sdk/check.js` holds the SDK's `checkName` to every verdict, so that the
-    /// two checks (`registry::check_name`, `tooling/manifest.ts`) cannot drift.
+    /// two checks (`registry::ApplicationName::new`, `tooling/manifest.ts`) cannot drift.
     fn names() -> Vec<Value> {
-        use crate::registry::{NameProblem, check_name};
+        use crate::registry::{ApplicationName, NameProblem};
         let long = |n: usize| "a".repeat(n);
         let mut corpus: Vec<String> = [
             "incident-board",
@@ -211,8 +211,8 @@ mod tests {
         corpus
             .into_iter()
             .map(|name| {
-                let verdict = match check_name(&name) {
-                    Ok(()) => "valid",
+                let verdict = match ApplicationName::new(&name) {
+                    Ok(_) => "valid",
                     Err(NameProblem::Invalid) => "invalid",
                     Err(NameProblem::Reserved) => "reserved",
                 };

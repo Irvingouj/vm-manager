@@ -21,6 +21,7 @@
 //! by Logs' writer ([`Logs::settled`]); the changes, shipped to the Change
 //! history ([`OwnDatabases::ship_and_wait`]).
 
+use crate::answer::RefusalReason;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -971,7 +972,14 @@ async fn standins_of(
         // rows) and the Resource owns what it is registered with; once a
         // bring-up.
         let connection = resources::Connection::new(
-            LOOPBACK.to_owned(),
+            resources::DatabaseHost::new(LOOPBACK).map_err(|_| {
+                database_failed(
+                    "stand-in-register",
+                    "making the stand-ins the Resources of the run",
+                    &DbError::unexpected("the loopback address is not a host"),
+                    name,
+                )
+            })?,
             pg.port,
             standin.database.clone(),
             Login::new(standin.read.0.clone(), standin.read.1.copy()),
@@ -1016,8 +1024,8 @@ async fn standins_of(
     )
     .await?;
     for grant in &file.grants {
-        let level = resources::level_of(&grant.access);
-        let Some(resource) = resources.get(&grant.resource) else {
+        let level = Some(grant.access);
+        let Some(resource) = resources.get(grant.resource.as_str()) else {
             said.notes.push(
                 Notice::new(
                     "grant-without-resource",
@@ -1026,8 +1034,8 @@ async fn standins_of(
                         test_users::FILE, grant.group, grant.resource, grant.resource
                     ),
                 )
-                .with("resource", &grant.resource)
-                .with("group", &grant.group),
+                .with("resource", grant.resource.as_str())
+                .with("group", grant.group.as_str()),
             );
             continue;
         };
@@ -1041,8 +1049,8 @@ async fn standins_of(
                         test_users::FILE, grant.group, grant.resource
                     ),
                 )
-                .with("resource", &grant.resource)
-                .with("group", &grant.group),
+                .with("resource", grant.resource.as_str())
+                .with("group", grant.group.as_str()),
             );
             continue;
         };
@@ -1058,9 +1066,9 @@ async fn standins_of(
                         test_users::FILE, grant.group, grant.resource
                     ),
                 )
-                .with("resource", &grant.resource)
-                .with("group", &grant.group)
-                .with("access", &grant.access),
+                .with("resource", grant.resource.as_str())
+                .with("group", grant.group.as_str())
+                .with("access", &grant.access.word()),
             );
             continue;
         }
@@ -1094,10 +1102,13 @@ async fn local_version(
             None
         }
         Some(record) => match record.latest_version {
-            Some(number) => registry
-                .version(&manifest.name, number)
-                .await
-                .map_err(failed)?,
+            Some(number) => match crate::version_number::VersionNumber::new(number) {
+                Ok(number) => registry
+                    .version(&manifest.name, number)
+                    .await
+                    .map_err(failed)?,
+                Err(_) => None,
+            },
             None => None,
         },
     };
@@ -1140,7 +1151,8 @@ async fn local_version(
     // The local run's Builder, in no Group: the Contributor who created
     // the local Application.
     let builder = crate::user::User {
-        id: BUILDER.to_owned(),
+        id: crate::user::UserId::new(BUILDER)
+            .map_err(|_| tool_failed(name, "the local run's Builder is not a user id", who))?,
         groups: Vec::new(),
     };
     match registry
@@ -1193,7 +1205,7 @@ pub(super) fn migration_failed(migration: &str, code: &str, message: &str, name:
         "The migration {migration} failed in the local own database: {message} (SQLSTATE {code}). Nothing was changed: the local own database is as it was. Correct src/db/schema.ts or the migration while it is not deployed, then run {name} again"
     );
     deploy::detailed_refusal(
-        "migration-failed",
+        RefusalReason::MigrationFailed.word(),
         &said,
         Extras::MigrationFailed(MigrationFailed {
             migration: migration.to_owned(),
@@ -1208,7 +1220,7 @@ pub(super) fn migration_refused(migration: &str, rule: &str, message: &str, name
         "The migration {migration} breaks the platform's rule {rule}: {message}. Nothing was applied, locally as at a deploy. Correct the migration while it is not deployed, then run {name} again"
     );
     deploy::detailed_refusal(
-        "migration-refused",
+        RefusalReason::MigrationRefused.word(),
         &said,
         Extras::MigrationRefused(MigrationRefused {
             migration: migration.to_owned(),
@@ -1294,7 +1306,12 @@ pub(super) async fn serve_and_collect(
     request.extensions_mut().insert(ChosenTestUser(User {
         // Copied: the request owns its User; once a request.
         id: asked.user.id.clone(),
-        groups: asked.user.groups.clone(),
+        groups: asked
+            .user
+            .groups
+            .iter()
+            .map(|g| g.as_str().to_owned())
+            .collect(),
     }));
     let response = live.ingress.handle(request).await;
     let given_to_code = response.extensions().get::<GivenToCode>().is_some();

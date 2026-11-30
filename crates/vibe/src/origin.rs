@@ -51,21 +51,16 @@ pub fn reserved_names_text() -> String {
     RESERVED_NAMES.join(", ")
 }
 
-/// `https` or `http`, as `--public-scheme` says.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
-pub enum Scheme {
-    Https,
-    Http,
+words! {
+    /// `https` or `http`, as `--public-scheme` says.
+    #[derive(clap::ValueEnum)]
+    Scheme {
+        Https => "https",
+        Http => "http",
+    }
 }
 
 impl Scheme {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Https => "https",
-            Self::Http => "http",
-        }
-    }
-
     /// The port a browser leaves out of an address of this scheme.
     fn default_port(self) -> u16 {
         match self {
@@ -127,7 +122,7 @@ impl Public {
             Port::Fixed(port) => Some(port),
             Port::OfTheHost => host_port,
         };
-        let scheme = self.scheme.as_str();
+        let scheme = self.scheme.word();
         match port.filter(|p| *p != self.scheme.default_port()) {
             Some(port) => format!("{scheme}://{host}:{port}"),
             None => format!("{scheme}://{host}"),

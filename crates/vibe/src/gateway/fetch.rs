@@ -31,14 +31,14 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::time::Instant;
 
 use super::transaction::ended_why;
-use super::vocabulary::{FailureKind, LimitWord, OperationActor, Reason};
+use super::vocabulary::{FailureKind, LimitWord, Reason};
 use super::wire::{Fetched, Stream, Why};
 use super::{
     Activity, Busy, Decision, Failed, MALFORMED, OperationLogFailed, Operations, OperationsBusy,
     PlatformGateway, Refusal, Said,
 };
 use crate::log;
-use crate::oplog::{Ending, Entry, OperationLog};
+use crate::oplog::{Actor, Ending, Entry, Operation, OperationLog, Outcome};
 use crate::outbound::request::{self, Args, BodyArg, Redirect};
 use crate::outbound::target::{self, Target};
 use crate::outbound::wire::{self, Failed as Exchanged, NotConnected, Payload};
@@ -506,8 +506,8 @@ fn entry_of<'a>(in_flight: &'a InFlight, activity: Activity, host: Option<&'a st
         application: &in_flight.application,
         version: in_flight.version,
         resource: None,
-        actor: OperationActor::User.word(),
-        operation: "fetch",
+        actor: Actor::User,
+        operation: Operation::Fetch,
         statement: None,
         transaction: None,
         host,
@@ -525,7 +525,7 @@ fn unlogged(in_flight: &InFlight, error: &crate::platform_db::DbError) {
 
 fn failed_ending(error: &str, duration_ms: Option<u64>) -> Ending<'_> {
     Ending {
-        outcome: "failed",
+        outcome: Outcome::Failed,
         error: Some(error),
         rows: None,
         duration_ms,
@@ -717,7 +717,7 @@ impl Work {
                 }
                 Next::Answer => {
                     let ended = Ending {
-                        outcome: "allowed",
+                        outcome: Outcome::Allowed,
                         error: None,
                         rows: None,
                         duration_ms: elapsed(),
@@ -743,7 +743,7 @@ impl Work {
                     drop_body,
                 } => {
                     let ended = Ending {
-                        outcome: "allowed",
+                        outcome: Outcome::Allowed,
                         error: None,
                         rows: None,
                         duration_ms: elapsed(),

@@ -80,6 +80,7 @@ use super::{
     GivenUp, Kind, ListQuery, Metadata, OPERATION_TIME, Op, PAGE, Page, Position, Source,
     Unreachable, Until, content_type_of, is_content_type,
 };
+use crate::answer::RefusalReason;
 use crate::disk;
 use crate::log;
 use crate::random;
@@ -134,31 +135,19 @@ impl Opened {
     }
 }
 
-/// Why a Resource's directory cannot be used: the `problem` of
-/// `storage-unavailable`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("{}", self.name())]
-pub enum Problem {
-    OutsideStorageRoot,
-    Link,
-    Missing,
-    NotADirectory,
-    NotMarked,
-    MarkedForAnother,
-    NoAnswer,
-}
-
-impl Problem {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::OutsideStorageRoot => "outside-storage-root",
-            Self::Link => "link",
-            Self::Missing => "missing",
-            Self::NotADirectory => "not-a-directory",
-            Self::NotMarked => "not-marked",
-            Self::MarkedForAnother => "marked-for-another",
-            Self::NoAnswer => "no-answer",
-        }
+words! {
+    /// Why a Resource's directory cannot be used: the `problem` of
+    /// `storage-unavailable`.
+    #[derive(thiserror::Error)]
+    #[error("{}", self.word())]
+    Problem {
+        OutsideStorageRoot => "outside-storage-root",
+        Link => "link",
+        Missing => "missing",
+        NotADirectory => "not-a-directory",
+        NotMarked => "not-marked",
+        MarkedForAnother => "marked-for-another",
+        NoAnswer => "no-answer",
     }
 }
 
@@ -442,11 +431,11 @@ impl Directory {
     /// Why the directory cannot be used as the program last found it;
     /// `None` when it was usable at the last look (one that has not been
     /// looked at yet is not usable until its opening).
-    pub fn problem(&self) -> Option<&'static str> {
+    pub fn problem(&self) -> Option<Problem> {
         let state = self.inner.state.lock();
         match &*state {
             State::Open { .. } => None,
-            State::Closed { problem, .. } => Some(problem.name()),
+            State::Closed { problem, .. } => Some(*problem),
         }
     }
 
@@ -494,7 +483,7 @@ impl Directory {
 fn say_unavailable(name: &str, problem: Problem) {
     log::report(&StorageUnavailable {
         resource: name,
-        problem: problem.name(),
+        problem: problem.word(),
     });
 }
 
@@ -2019,7 +2008,8 @@ fn holds_a_file(
 
 /// Why a directory cannot be registered (blackbox/CONTRACT.md,
 /// "Registering a Storage Resource"), in the table's order. No message
-/// holds the directory's path.
+/// holds the directory's path. Its words are the API's refusal reasons
+/// ([`Refused::reason`]), written once in `answer::RefusalReason`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("{}", self.message())]
 pub enum Refused {
@@ -2037,17 +2027,18 @@ pub enum Refused {
 }
 
 impl Refused {
-    pub fn reason(self) -> &'static str {
+    /// The `reason` an answer gives for it.
+    pub fn reason(self) -> RefusalReason {
         match self {
-            Self::NotConfigured => "storage-not-configured",
-            Self::Outside => "outside-storage-root",
-            Self::Link => "directory-link",
-            Self::Missing => "directory-missing",
-            Self::NotADirectory => "not-a-directory",
-            Self::NotWritable => "directory-not-writable",
-            Self::Unusable => "directory-unusable",
-            Self::InUse => "directory-in-use",
-            Self::Busy => "unavailable",
+            Self::NotConfigured => RefusalReason::StorageNotConfigured,
+            Self::Outside => RefusalReason::OutsideStorageRoot,
+            Self::Link => RefusalReason::DirectoryLink,
+            Self::Missing => RefusalReason::DirectoryMissing,
+            Self::NotADirectory => RefusalReason::NotADirectory,
+            Self::NotWritable => RefusalReason::DirectoryNotWritable,
+            Self::Unusable => RefusalReason::DirectoryUnusable,
+            Self::InUse => RefusalReason::DirectoryInUse,
+            Self::Busy => RefusalReason::Unavailable,
         }
     }
 
@@ -2375,12 +2366,12 @@ impl Root {
     /// What is wrong with the root now, if anything: `missing` or
     /// `not-a-directory` (`storage-root-unusable`). Blocking: called at
     /// start, before the program's runtime serves.
-    pub fn problem(&self) -> Option<&'static str> {
+    pub fn problem(&self) -> Option<Problem> {
         match std::fs::metadata(&self.path) {
             Ok(meta) if meta.is_dir() => None,
-            Ok(_) => Some("not-a-directory"),
-            Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => Some("not-a-directory"),
-            Err(_) => Some("missing"),
+            Ok(_) => Some(Problem::NotADirectory),
+            Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => Some(Problem::NotADirectory),
+            Err(_) => Some(Problem::Missing),
         }
     }
 

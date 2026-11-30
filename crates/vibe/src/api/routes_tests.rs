@@ -39,7 +39,7 @@ impl Callers for Callers4 {
                 Presented::Setup(digest) => Ok(Caller::Setup(digest)),
                 Presented::Present(Some(digest)) => Ok(Caller::User(
                     User {
-                        id: "tool".to_owned(),
+                        id: "tool".into(),
                         groups: Vec::new(),
                     },
                     SignedInWith::ToolCredential(digest),

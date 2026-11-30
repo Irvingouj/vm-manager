@@ -67,7 +67,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
-use hyper::header::{HeaderName, HeaderValue};
+use hyper::header::{CONTENT_LENGTH, HOST, HeaderName, HeaderValue};
 use hyper::{Method, Uri};
 use serde::{Deserialize, Serialize};
 
@@ -287,7 +287,7 @@ fn header(text: &str) -> Result<(HeaderName, HeaderValue), Rejected> {
     let name = HeaderName::from_bytes(name.trim().as_bytes())
         .map_err(|_| Rejected::Fixed("not a header's name"))?;
     let lower = name.as_str();
-    if lower == "host" || lower == "content-length" || lower.starts_with(RESERVED_HEADER_PREFIX) {
+    if name == HOST || name == CONTENT_LENGTH || lower.starts_with(RESERVED_HEADER_PREFIX) {
         return Err(Rejected::HeaderIsTheTools {
             name: lower.to_owned(),
         });
@@ -1162,7 +1162,7 @@ fn request_output(
     warnings.extend(served.warnings.iter().cloned());
     let output = RequestOutput {
         application: &brought.application,
-        as_user: &asked.user.id,
+        as_user: asked.user.id.as_str(),
         body: shown.text.as_deref(),
         body_base64: shown.base64.as_deref(),
         body_truncated: shown.truncated,

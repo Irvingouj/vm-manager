@@ -302,13 +302,27 @@ pub(super) enum Sent {
     Reset,
 }
 
+words! {
+    /// The commands `vibe dev` takes: the last segment of the path under
+    /// [`CONTROL_PATH`].
+    Command {
+        Request => "request",
+        Read => "read",
+        Reset => "reset",
+    }
+}
+
+/// The path a command is sent to, before its [`Command`] word.
+pub(super) const CONTROL_PATH: &str = "/_vm/control/";
+
 impl Sent {
-    fn path(&self) -> &'static str {
-        match self {
-            Self::Request(_) => "/_vm/control/request",
-            Self::Reading(_) => "/_vm/control/read",
-            Self::Reset => "/_vm/control/reset",
-        }
+    fn path(&self) -> String {
+        let command = match self {
+            Self::Request(_) => Command::Request,
+            Self::Reading(_) => Command::Read,
+            Self::Reset => Command::Reset,
+        };
+        format!("{CONTROL_PATH}{}", command.word())
     }
 
     fn body(&self) -> Result<String, SendFailed> {
@@ -424,7 +438,7 @@ async fn exchange(found: &Found, sent: &Sent) -> Result<(StatusCode, Bytes), Unr
     secret.set_sensitive(true);
     let request = Request::builder()
         .method(Method::POST)
-        .uri(sent.path())
+        .uri(sent.path().as_str())
         .header(
             HOST,
             format!("{}.localhost:{}", found.application, found.port),

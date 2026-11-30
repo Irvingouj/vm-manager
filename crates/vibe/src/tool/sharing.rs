@@ -12,6 +12,7 @@
 //! they are sent in the order given, which is the order they are added
 //! in. Text of the installation's reaches words only through [`Theirs`].
 
+use crate::answer::RefusalReason;
 use std::borrow::Cow;
 use std::fmt::Write as _;
 
@@ -258,19 +259,19 @@ impl Change {
 
 /// The reasons a refusal ends with exit code `3`; any other refusal is a
 /// failure (`1`).
-const REFUSED: [&str; 6] = [
-    "not-a-contributor",
-    "not-shared",
-    "not-found",
-    "unknown-email",
-    "ambiguous-email",
-    "last-contributor",
+const REFUSED: [RefusalReason; 6] = [
+    RefusalReason::NotAContributor,
+    RefusalReason::NotShared,
+    RefusalReason::NotFound,
+    RefusalReason::UnknownEmail,
+    RefusalReason::AmbiguousEmail,
+    RefusalReason::LastContributor,
 ];
 
 /// The API's refusal, with the exit code the contract gives its reason.
 fn refused(kept: &Kept, reply: &Reply) -> Ending {
     let mut ending = not_success(kept.at(), reply);
-    let listed = REFUSED.contains(&ending.reason.as_str());
+    let listed = REFUSED.iter().any(|reason| ending.refused_for(*reason));
     if ending.code == Exit::Refused.number() && !listed {
         ending.code = Exit::Failed.number();
     }
@@ -539,6 +540,7 @@ mod tests {
     use super::super::credential_file::{Kept, Secret};
     use super::super::theirs::Theirs;
     use super::{REFUSED, entry_text, refused, shaped, shown};
+    use crate::answer::RefusalReason;
     use crate::api::wire::{ApplicationView, ChangeBody, ChangedView, EntryBody};
 
     fn kept() -> Kept {
@@ -563,12 +565,16 @@ mod tests {
     #[test]
     fn the_reasons_it_knows_are_refusals_and_the_others_are_failures() {
         for reason in REFUSED {
-            let ending = answered(StatusCode::CONFLICT, reason);
-            assert_eq!((ending.reason.as_str(), ending.code), (reason, 3));
+            let ending = answered(StatusCode::CONFLICT, reason.word());
+            assert_eq!((ending.reason.as_str(), ending.code), (reason.word(), 3));
         }
         assert_eq!(answered(StatusCode::CONFLICT, "something-else").code, 1);
         assert_eq!(
-            answered(StatusCode::SERVICE_UNAVAILABLE, "not-found").code,
+            answered(
+                StatusCode::SERVICE_UNAVAILABLE,
+                RefusalReason::NotFound.word()
+            )
+            .code,
             1
         );
         let none = refused(

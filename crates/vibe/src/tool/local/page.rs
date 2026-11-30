@@ -23,7 +23,9 @@ use hyper::{Response, StatusCode};
 use super::super::test_users::{TestUser, TestUsersFile};
 use super::super::wire::Rest;
 use crate::answer::ErrorWords;
+use crate::resources::{Group, ResourceKind};
 use crate::theme::{self, Icon, Layout, Mark, NoticeAttrs, Place, Role};
+use authz::AccessLevel;
 use maud::{Markup, html};
 
 /// The cookie that holds the chosen test User.
@@ -246,25 +248,18 @@ pub(super) fn failed(error: Option<&ErrorWords<Rest>>) -> Response<Full<Bytes>> 
 /// nothing on a Storage Resource (blackbox/CONTRACT.md, "Storage: The local
 /// loop").
 fn access(file: &TestUsersFile, user: &TestUser, resource: &str, kind: &str) -> &'static str {
-    let rank = |access: &str| match access {
-        "structure" => 1,
-        "read" => 2,
-        "write" => 3,
-        _ => 0,
-    };
     let best = file
         .grants
         .iter()
-        .filter(|g| g.resource == resource && user.groups.contains(&g.group))
-        .map(|g| rank(&g.access))
-        .max()
-        .unwrap_or(0);
+        .filter(|g| g.resource.as_str() == resource && user.groups.contains(&g.group))
+        .map(|g| g.access)
+        .max();
     match best {
-        1 if kind == "storage" => "none",
-        1 => "structure",
-        2 => "read",
-        3 => "write",
-        _ => "none",
+        Some(AccessLevel::Structure) if ResourceKind::of(kind) == Some(ResourceKind::Storage) => {
+            "none"
+        }
+        Some(level) => level.word(),
+        None => "none",
     }
 }
 
@@ -335,7 +330,7 @@ pub(super) fn chooser(
                                     @if user.groups.is_empty() {
                                         "no Group"
                                     } @else {
-                                        (user.groups.join(", "))
+                                        (user.groups.iter().map(Group::as_str).collect::<Vec<_>>().join(", "))
                                     }
                                 }
                                 @for (resource, kind) in pulled {

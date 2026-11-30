@@ -589,16 +589,30 @@ fn what_a_body_type_gets_wrong_is_found_in_a_sibling_nested_and_unbounded_struct
 
 #[test]
 fn a_reason_has_one_writer_among_the_files_of_the_api() {
-    let sources = api_sources();
-    let error = sources
+    let api = api_sources();
+    let error = api
         .iter()
         .find(|(file, _)| file == ERROR_RS)
         .map(|(_, code)| code.as_str())
         .unwrap();
-    let (reasons, function) = reasons_of(error);
+    let (_, function) = reasons_of(error);
+    // The words are `answer::RefusalReason`'s, written once by `words!`.
+    let answer = crate::sources()
+        .into_iter()
+        .find(|(file, _)| file == "crates/vibe/src/answer.rs")
+        .map(|(_, code)| code)
+        .unwrap();
+    let block = answer.split("RefusalReason {").nth(1).unwrap();
+    let block = &block[..block.find('}').unwrap()];
+    let reasons: Vec<String> = block
+        .split('"')
+        .skip(1)
+        .step_by(2)
+        .map(str::to_owned)
+        .collect();
     assert!(reasons.len() >= 12, "{reasons:?}");
-    assert!(sources.len() >= 10, "{}", sources.len());
-    for (file, code) in &sources {
+    assert!(api.len() >= 10, "{}", api.len());
+    for (file, code) in &api {
         if NAMES_REASONS.contains(&file.as_str()) {
             continue;
         }

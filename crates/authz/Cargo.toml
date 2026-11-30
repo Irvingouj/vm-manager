@@ -7,8 +7,10 @@ license.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
-# No dependencies: it knows nothing of HTTP, Postgres or V8.
+# It knows nothing of HTTP, Postgres or V8; `serde` is only the derive that
+# writes and reads the words of a level and an actor.
 [dependencies]
+serde.workspace = true
 
 [lints]
 workspace = true

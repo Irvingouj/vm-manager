@@ -22,10 +22,11 @@ use url::form_urlencoded;
 
 use super::pages::{self, Person, Records, Viewer, disabled_mark, not_deployed, thousands, when};
 use crate::api::{AdminResourceView, LogQuery};
+use crate::credentials::NotServed;
 use crate::oidc::connection::Stored;
 use crate::oplog::{LoggedEntry, Outcome};
 use crate::registry::{AdminApplication, DeclaredAccess};
-use crate::resources::{ResourceKind, level_name};
+use crate::resources::ResourceKind;
 use crate::theme::{self, Icon, Layout, Mark, NoticeAttrs, Role};
 
 type Answer = hyper::Response<http_body_util::Full<bytes::Bytes>>;
@@ -36,16 +37,16 @@ const RESOURCES_PATH: &str = "/admin/resources";
 /// The mark of a Resource of `kind`: a Storage Resource's is files', a
 /// database's a cylinder (blackbox/CONTRACT.md, "The tool and the
 /// Dashboard": a Storage Resource is never marked to be a database).
-fn kind_icon(kind: Option<&str>) -> Icon {
-    match kind.and_then(ResourceKind::of) {
+fn kind_icon(kind: Option<ResourceKind>) -> Icon {
+    match kind {
         Some(ResourceKind::Storage) => Icon::File,
         _ => Icon::Database,
     }
 }
 
 /// A Resource's kind in words, where a page says it.
-fn kind_words(kind: Option<&str>) -> &'static str {
-    match kind.and_then(ResourceKind::of) {
+fn kind_words(kind: Option<ResourceKind>) -> &'static str {
+    match kind {
         Some(ResourceKind::Storage) => "Storage",
         _ => "Postgres",
     }
@@ -510,10 +511,10 @@ fn admin_card(
                             @for (resource, said) in resources {
                                 // A Declaration stored before Storage existed has no
                                 // kind: it is a database's (DeclaredAccess::stored).
-                                @let kind = said.kind.name();
+                                @let kind = said.kind;
                                 @let access = said.access.word();
                                 li data-vm-declared-resource=(resource)
-                                    data-vm-kind=(ResourceKind::of(kind).map_or(kind, |k| k.name()))
+                                    data-vm-kind=(kind.word())
                                     data-vm-declared=(access)
                                 {
                                     (kind_icon(Some(kind)).svg())
@@ -655,7 +656,7 @@ pub(crate) fn operation_log(
     viewer: &Viewer<'_>,
     typed: &Typed,
     shown: &LogShown<'_>,
-    kinds: &BTreeMap<String, &'static str>,
+    kinds: &BTreeMap<String, ResourceKind>,
 ) -> Answer {
     let field_error = match shown {
         LogShown::Malformed { field, words } => Some((*field, words.as_str())),
@@ -804,7 +805,7 @@ fn entries_html(
     asked: &LogQuery,
     entries: &[LoggedEntry],
     earlier: Option<i64>,
-    kinds: &BTreeMap<String, &'static str>,
+    kinds: &BTreeMap<String, ResourceKind>,
 ) -> Markup {
     let filters = asked_filters(asked);
     html! {
@@ -885,7 +886,7 @@ fn filter_link(filters: &[(&str, &str)], kind: &str, value: &str) -> Markup {
 fn entry_html(
     filters: &[(&str, &str)],
     entry: &LoggedEntry,
-    kinds: &BTreeMap<String, &'static str>,
+    kinds: &BTreeMap<String, ResourceKind>,
 ) -> Markup {
     let id = entry.id;
     let outcome = entry.outcome;
@@ -938,7 +939,7 @@ fn entry_html(
                         @let kind = kinds.get(resource).copied().or_else(|| {
                             Some(entry.operation.as_str())
                                 .filter(|operation| operation.starts_with("storage."))
-                                .map(|_| "storage")
+                                .map(|_| ResourceKind::Storage)
                         });
                         span {
                             (theme::icon(kind_icon(kind), "Resource"))
@@ -1175,10 +1176,10 @@ pub(crate) fn no_resource(viewer: &Viewer<'_>, name: &str) -> Answer {
 /// description, whether it is usable and its first 200 Grants.
 fn resource_card(view: &AdminResourceView) -> Markup {
     let name = view.name.as_str();
-    let kind = view.kind.name();
+    let kind = view.kind;
     html! {
         li {
-            article.card.res-card data-vm-resource=(name) data-vm-kind=(kind) data-vm-unusable=[view.problem.as_deref()] {
+            article.card.res-card data-vm-resource=(name) data-vm-kind=(kind.word()) data-vm-unusable=[view.problem.as_deref()] {
                 h2 {
                     (kind_icon(Some(kind)).svg())
                     a.name data-vm-details href={(RESOURCES_PATH) "/" (theme::path_segment(name))} { code { (name) } }
@@ -1251,17 +1252,17 @@ pub(crate) fn resource_page(
     viewer: &Viewer<'_>,
     read: &crate::api::AdminResourcePage,
     status: StatusCode,
-    notice: Option<(&str, &str)>,
+    notice: Option<(GrantNotice, &str)>,
     form: &GrantForm,
 ) -> Answer {
     let name = read.name.as_str();
-    let kind = read.kind.name();
+    let kind = read.kind;
     let main = html! {
         (page_title(name))
         @if let Some((changed, group)) = notice {
             (notice_html(changed, group))
         }
-        article.card.res-card data-vm-resource=(name) data-vm-kind=(kind) {
+        article.card.res-card data-vm-resource=(name) data-vm-kind=(kind.word()) {
             p.over { (kind_words(Some(kind))) }
             @if !read.description.is_empty() {
                 p.desc { (read.description) }
@@ -1316,7 +1317,7 @@ pub(crate) fn resource_page(
 /// One Grant of a Resource's page: the Group, its level, who set it and
 /// when (or "not recorded"), and the link that confirms its revoke.
 fn grant_row(resource_name: &str, grant: &crate::resources::GrantEntry) -> Markup {
-    let access = level_name(grant.level);
+    let access = grant.level.word();
     let recorded = match (grant.granted_by.as_deref(), grant.granted_at.as_deref()) {
         (Some(by), Some(at)) => Some((by, at)),
         _ => None,
@@ -1350,9 +1351,9 @@ fn grant_row(resource_name: &str, grant: &crate::resources::GrantEntry) -> Marku
 }
 
 /// The form that sets a Grant on a Resource.
-fn grant_form(resource_name: &str, kind: &str, form: &GrantForm) -> Markup {
+fn grant_form(resource_name: &str, kind: ResourceKind, form: &GrantForm) -> Markup {
     let segment = theme::path_segment(resource_name);
-    let levels: &[(&str, &str)] = if kind == "storage" {
+    let levels: &[(&str, &str)] = if kind == ResourceKind::Storage {
         &[("read", "Read"), ("write", "Write")]
     } else {
         &[
@@ -1413,15 +1414,15 @@ fn field_error(field: &str, words: &str) -> Markup {
 /// What is wrong with a Resource that is not usable, in words for a person,
 /// and what puts it right.
 fn unusable_words(problem: &str, name: &str) -> Markup {
-    match problem {
-        "no-secret-key" => {
+    match NotServed::of(problem) {
+        Some(NotServed::NoSecretKey) => {
             html! { "Not usable: the program was started without its key. Start it with VIBE_SECRET_KEY and the Resource is served." }
         }
-        "does-not-open" | "not-sealed" => html! {
+        Some(NotServed::DoesNotOpen | NotServed::NotSealed) => html! {
             "Not usable: its logins cannot be read. Supply them again with " code { "vibe admin resource logins " (name) } "."
         },
-        other => html! {
-            "Not usable: the directory cannot be used (" (other) "). Fix the directory beneath the storage root."
+        None => html! {
+            "Not usable: the directory cannot be used (" (problem) "). Fix the directory beneath the storage root."
         },
     }
 }
@@ -1474,31 +1475,32 @@ fn resource_details(read: &crate::api::AdminResourcePage) -> Markup {
     }
 }
 
+words! {
+    /// What a change of a Grant led to: `?changed=` of the address it
+    /// redirects to and the page's `data-vm-notice`.
+    GrantNotice {
+        Granted => "granted",
+        Changed => "changed",
+        Revoked => "revoked",
+        Nothing => "nothing",
+    }
+}
+
 /// The notice of `?changed=` on a Resource's page.
-fn notice_html(changed: &str, group: &str) -> Markup {
-    let (value, words) = match changed {
-        "granted" => (
-            "granted",
-            html! { "The Group " code { (group) } " was given access." },
-        ),
-        "changed" => (
-            "changed",
-            html! { "The Group " code { (group) } "'s access was changed." },
-        ),
-        "revoked" => (
-            "revoked",
-            html! { "The Group " code { (group) } "'s access was revoked." },
-        ),
-        _ => (
-            "nothing",
-            html! { "The Group " code { (group) } " already held it: nothing changed." },
-        ),
+fn notice_html(changed: GrantNotice, group: &str) -> Markup {
+    let words = match changed {
+        GrantNotice::Granted => html! { "The Group " code { (group) } " was given access." },
+        GrantNotice::Changed => html! { "The Group " code { (group) } "'s access was changed." },
+        GrantNotice::Revoked => html! { "The Group " code { (group) } "'s access was revoked." },
+        GrantNotice::Nothing => {
+            html! { "The Group " code { (group) } " already held it: nothing changed." }
+        }
     };
     theme::notice(
         Mark::Info,
         NoticeAttrs {
             role: Some(Role::Status),
-            notice: Some(value),
+            notice: Some(changed.word()),
             ..NoticeAttrs::default()
         },
         words,
@@ -1518,7 +1520,7 @@ pub(crate) fn confirm_revoke(
     let title = format!("Revoke {group} on {name}");
     let main = match held {
         Some(grant) => {
-            let level = level_name(grant.level);
+            let level = grant.level.word();
             html! {
                 div.confirm data-vm-confirm=(name) data-vm-group=(group) {
                     (theme::state_title(Mark::Warn, Icon::Stop, format!("Revoke {group} on {name}?")))
@@ -1769,7 +1771,7 @@ mod tests {
             group_error: None,
             access_error: None,
         };
-        let html = grant_form(ODD, "postgres", &form).into_string();
+        let html = grant_form(ODD, ResourceKind::Postgres, &form).into_string();
         assert!(
             html.contains("/admin/resources/a%20b%2F%22%3Cc/grants"),
             "{html}"

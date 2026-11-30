@@ -44,10 +44,10 @@ use super::{
     project_of, read_kept, resource_folder, shaped, unexpected, write_whole,
 };
 use crate::api::wire::{StorageStructureView, StructureAnswer, StructureView};
-use crate::registry::Access;
 use crate::resources::ResourceKind;
 use crate::structure::Unsupported;
-use crate::structure::{FIRST_LINE as SCHEMA_FIRST_LINE, is_fingerprint};
+use crate::structure::{FIRST_LINE as SCHEMA_FIRST_LINE, Fingerprint};
+use authz::AccessLevel;
 
 /// `vibe pull`.
 #[derive(clap::Args)]
@@ -130,14 +130,14 @@ pub(super) enum Kind {
 pub(super) struct Pulled {
     /// `Some` for a database, with its fingerprint; `None` for a Storage
     /// Resource, which has no structure.
-    pub fingerprint: Option<String>,
+    pub fingerprint: Option<Fingerprint>,
     /// Whether the Resource is a Storage Resource (its words say so).
     pub storage: bool,
     /// A database's `hidden`: relations no login of the Resource reaches.
     hidden: Option<u64>,
     /// Whom to ask, as the Resource's answer names them.
     contact: Theirs,
-    your_access: Access,
+    your_access: AccessLevel,
     unsupported: Vec<Unsupported>,
     /// Each file, by its path relative to the project, and whether it was
     /// written.
@@ -276,17 +276,18 @@ impl<'a> Pull<'a> {
             ..
         } = answered;
         let (fingerprint, schema_ts) = (fingerprint.into_owned(), schema_ts.into_owned());
+        let fingerprint = Fingerprint::new(&fingerprint).ok();
         let (contact, standin_sql) = (contact.into_owned(), standin_sql.into_owned());
         let unsupported = unsupported.into_owned();
         let definition_shape = schema_ts
             .strip_prefix(SCHEMA_FIRST_LINE)
             .is_some_and(|rest| rest.starts_with('\n'));
-        if !is_fingerprint(&fingerprint) || !definition_shape {
+        let Some(fingerprint) = fingerprint.filter(|_| definition_shape) else {
             return Err(unexpected(
                 kept.at(),
                 "its answer is not the structure of the Resource asked for",
             ));
-        }
+        };
 
         let Some(your_access) = your_access else {
             return Err(unexpected(
@@ -313,7 +314,7 @@ impl<'a> Pull<'a> {
             Relations::Without
         };
         let link = link(name, relations);
-        let standin = standin_file(name, &fingerprint, &contact, &standin_sql);
+        let standin = standin_file(name, fingerprint.as_str(), &contact, &standin_sql);
         let files = database;
         let contents = [schema_ts.as_bytes(), link.as_bytes(), standin.as_bytes()];
         // Checked just before writing: a file made meanwhile by someone
@@ -392,7 +393,7 @@ impl<'a> Pull<'a> {
             ..
         } = answered;
         let contact = contact.into_owned();
-        let Some(your_access @ (Access::Read | Access::Write)) = your_access else {
+        let Some(your_access @ (AccessLevel::Read | AccessLevel::Write)) = your_access else {
             return Err(unexpected(
                 kept.at(),
                 "its answer's access is not one of read and write",
@@ -450,7 +451,7 @@ impl<'a> Pull<'a> {
 fn wrote_test_users(
     project: &Path,
     name: &str,
-    access: Access,
+    access: AccessLevel,
     test_users: Option<TestUsersFile>,
     made: DevFile,
     command: &str,
@@ -501,7 +502,11 @@ pub(super) async fn pull(args: &PullArgs) -> Result<Done, Ending> {
             pulled.your_access.word()
         )
     } else {
-        let fingerprint = pulled.fingerprint.as_deref().unwrap_or("null");
+        let fingerprint = pulled
+            .fingerprint
+            .as_ref()
+            .map(Fingerprint::as_str)
+            .unwrap_or("null");
         format!(
             "Pulled the structure of {name} (your access: {}; fingerprint {fingerprint}).\n",
             pulled.your_access.word(),
@@ -534,7 +539,7 @@ pub(super) async fn pull(args: &PullArgs) -> Result<Done, Ending> {
     Ok(Done::of(
         &PullOutput {
             resource: name,
-            fingerprint: pulled.fingerprint.as_deref(),
+            fingerprint: pulled.fingerprint.as_ref().map(Fingerprint::as_str),
             your_access: pulled.your_access,
             files: pulled
                 .files

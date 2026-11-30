@@ -91,7 +91,7 @@ const VALUE_AND_MAP: [(&str, usize); 22] = [
     ("crates/vibe/src/check.rs", 11),
     ("crates/vibe/src/dashboard/admin.rs", 8),
     ("crates/vibe/src/executor/mod.rs", 7),
-    ("crates/vibe/src/executor/wire.rs", 11),
+    ("crates/vibe/src/executor/wire.rs", 10),
     ("crates/vibe/src/gateway/args.rs", 8),
     ("crates/vibe/src/gateway/fetch.rs", 2),
     ("crates/vibe/src/gateway/mod.rs", 6),
@@ -757,14 +757,16 @@ const VALUE_METHODS: [&str; 8] = [
 ];
 
 /// `.as_str()` by file in the gateway, none on a `Value`: `String`,
-/// `HeaderName`, a target's text and `NotPlaced`'s own `as_str`;
+/// `HeaderName`, a target's text, `NotPlaced`'s own `as_str` and a
+/// `UserId`'s (`user::UserId::as_str`, the User the Application runs for);
 /// `outbound/request.rs`'s are `HeaderName`'s (the headers the platform
 /// sets, the credentials a redirect drops). `args.rs` and `wire.rs`, which
 /// hold the `Value`s, have none.
-const GATEWAY_AS_STR: [(&str, usize); 4] = [
+const GATEWAY_AS_STR: [(&str, usize); 5] = [
     ("crates/vibe/src/gateway/fetch.rs", 10),
-    ("crates/vibe/src/gateway/mod.rs", 2),
+    ("crates/vibe/src/gateway/mod.rs", 6),
     ("crates/vibe/src/gateway/storage.rs", 2),
+    ("crates/vibe/src/gateway/transaction.rs", 2),
     ("crates/vibe/src/outbound/request.rs", 3),
 ];
 

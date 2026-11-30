@@ -64,6 +64,7 @@ use bytes::Bytes;
 use hyper::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 
+use crate::answer::RefusalReason;
 use crate::api::wire::{
     ApplicationView, CreateApplicationBody, DisabledView, Extras, MigrationBody, MigrationFailed,
     MigrationRefused, Recorded, Refusal, VersionBody, VersionView,
@@ -92,9 +93,9 @@ use super::{
     resource_folder, shaped, sign_in_expired,
 };
 use crate::migration_text;
-use crate::registry::check_name;
-use crate::resources::is_resource_name;
-use crate::structure::fingerprint_in;
+use crate::registry::ApplicationName;
+use crate::resources::{ResourceKind, ResourceName};
+use crate::structure::{Fingerprint, fingerprint_in};
 
 /// `vibe deploy`.
 #[derive(clap::Args)]
@@ -223,11 +224,11 @@ pub(super) async fn deploy(args: &DeployArgs) -> Result<Done, Ending> {
     let sent = match signals.within(sending, send(&ready, &created)).await {
         Bounded::Ended(sent) => sent,
         Bounded::TimedOut => Err(maybe_live(
-            "unreachable",
+            Unsure::Unreachable,
             &format!("it did not answer within {} s", sending.as_secs()),
         )),
         Bounded::Interrupted(signal) => Err(maybe_live(
-            "interrupted",
+            Unsure::Interrupted,
             &format!("vibe deploy was interrupted ({signal}) while sending the Version"),
         )),
     };
@@ -240,11 +241,19 @@ pub(super) async fn deploy(args: &DeployArgs) -> Result<Done, Ending> {
     })
 }
 
+words! {
+    /// The endings of a deploy that cannot say whether the Version went live.
+    Unsure {
+        Unreachable => "unreachable",
+        Interrupted => "interrupted",
+    }
+}
+
 /// An ending after this deploy created the Application and before a
 /// Version of it was taken: the Application stays, and the error says so
 /// (`"created": true` beside its reason, and a sentence after its message).
 fn created_stays(ending: Ending, name: &str) -> Ending {
-    let unsure = ending.reason == "unreachable" || ending.reason == "interrupted";
+    let unsure = Unsure::of(&ending.reason).is_some();
     let sentence = if unsure {
         format!(
             "This deploy created the Application {name}, which stays: unless the Version went live, {name} now exists with no Version (nothing is at its address), and the next vibe deploy will send its first Version."
@@ -259,10 +268,10 @@ fn created_stays(ending: Ending, name: &str) -> Ending {
 
 /// An ending while the Version was being sent: it may or may not have gone
 /// live.
-fn maybe_live(reason: &str, why: &str) -> Ending {
+fn maybe_live(reason: Unsure, why: &str) -> Ending {
     Ending::new(
         Exit::Failed,
-        reason,
+        reason.word(),
         format!(
             "no answer the tool understands came back for the Version ({why}): it may or may not have gone live. Look with vibe applications (the Application's serving Version) before deploying again"
         ),
@@ -293,7 +302,7 @@ struct Ready {
     body: Bytes,
     git_commit: String,
     added: Vec<String>,
-    structures: BTreeMap<String, String>,
+    structures: BTreeMap<String, Fingerprint>,
     pulled: Vec<PulledResource>,
     warnings: Vec<Notice>,
     notes: Vec<Notice>,
@@ -312,7 +321,7 @@ enum Again {
     /// Pulled: its fingerprint (none for a Storage Resource, which has no
     /// structure), and the files written.
     Pulled {
-        fingerprint: Option<String>,
+        fingerprint: Option<Fingerprint>,
         files: Vec<String>,
     },
     /// Not pulled: the User holds no Grant on it.
@@ -651,8 +660,8 @@ async fn pull_again(
     let Some(kind) = registry.kind_of(name) else {
         return Ok(Again::Left);
     };
-    let storage = kind == "storage";
-    if !is_resource_name(name)
+    let storage = kind == ResourceKind::Storage;
+    if ResourceName::new(name).is_err()
         || registry.access_of(name).is_none()
         || if storage {
             !check::is_storage_pulled(project, name)
@@ -675,29 +684,33 @@ async fn pull_again(
         // A Storage Resource not pulled again uses the `storage.json` of the
         // project, with a warning of its own: nothing of a structure, which
         // it has none of.
-        Err(ending) if storage && ending.reason == "no-grant" => Ok(Again::StorageNotPulled {
-            why: NotPulled::NoGrant,
-        }),
-        Err(ending) if storage && ending.reason == "structure-unavailable" => {
+        Err(ending) if storage && ending.refused_for(RefusalReason::NoGrant) => {
+            Ok(Again::StorageNotPulled {
+                why: NotPulled::NoGrant,
+            })
+        }
+        Err(ending) if storage && ending.refused_for(RefusalReason::StructureUnavailable) => {
             Ok(Again::StorageNotPulled {
                 why: NotPulled::Unavailable,
             })
         }
-        Err(ending) if ending.reason == "no-grant" => Ok(Again::NoGrant),
-        Err(ending) if ending.reason == "structure-unavailable" => Ok(Again::Unavailable),
+        Err(ending) if ending.refused_for(RefusalReason::NoGrant) => Ok(Again::NoGrant),
+        Err(ending) if ending.refused_for(RefusalReason::StructureUnavailable) => {
+            Ok(Again::Unavailable)
+        }
         Err(ending) => Err(ending),
     }
 }
 
 /// The fingerprint the second line of `resources/<name>/schema.ts` gives.
-fn definition_fingerprint(project: &Path, name: &str) -> Option<String> {
+fn definition_fingerprint(project: &Path, name: &str) -> Option<Fingerprint> {
     let mut head = Vec::new();
     File::open(resource_folder(project, name).join("schema.ts"))
         .ok()?
         .take(DEFINITION_HEAD_BYTES)
         .read_to_end(&mut head)
         .ok()?;
-    fingerprint_in(&String::from_utf8_lossy(&head), name).map(str::to_owned)
+    fingerprint_in(&String::from_utf8_lossy(&head), name)
 }
 
 /// Step 4: the Application of the Manifest's name, when there is one, of
@@ -706,7 +719,7 @@ fn definition_fingerprint(project: &Path, name: &str) -> Option<String> {
 /// another Version serves).
 async fn application(kept: &Kept, manifest: &Manifest) -> Result<Option<Existing>, Ending> {
     let name = &manifest.name;
-    if check_name(name).is_err() {
+    if ApplicationName::new(name).is_err() {
         return Err(tool_failed(
             "the SDK's tooling (manifest)",
             "gave a name the platform does not take",
@@ -726,10 +739,13 @@ async fn application(kept: &Kept, manifest: &Manifest) -> Result<Option<Existing
         Err(reply) if reply.status == StatusCode::NOT_FOUND => return Ok(None),
         // It exists, and the User cannot open it: none of its Contributors
         // is named, as the API names none.
-        Err(reply) if reply.status == StatusCode::FORBIDDEN && refusal_is(&reply, "not-shared") => {
+        Err(reply)
+            if reply.status == StatusCode::FORBIDDEN
+                && refusal_is(&reply, RefusalReason::NotShared) =>
+        {
             return Err(Ending::new(
                 Exit::Refused,
-                "not-a-contributor",
+                RefusalReason::NotAContributor.word(),
                 format!(
                     "An Application named {name} exists on the installation and is not shared with you, so you cannot deploy to it. Choose another `name` in manifest.ts (it becomes the address), commit, then run vibe deploy again; or, if that Application is meant to be this project, ask whoever maintains it to make you a Contributor. Nothing was built or sent"
                 ),
@@ -746,7 +762,7 @@ async fn application(kept: &Kept, manifest: &Manifest) -> Result<Option<Existing
         // The words of entries are escaped already ([`entry_words`]).
         return Err(Ending::new(
             Exit::Refused,
-            "not-a-contributor",
+            RefusalReason::NotAContributor.word(),
             format!(
                 "The installation already has an Application named {name}, and you are not one of its Contributors ({}), so you cannot deploy to it. Ask one of them to make you a Contributor, or choose another `name` in manifest.ts (it becomes the address), commit, then run vibe deploy again; nothing was built or sent",
                 names.join(", ")
@@ -1008,7 +1024,7 @@ fn too_large(who: &Who) -> Ending {
             who.command
         )
     };
-    Ending::new(Exit::Failed, "too-large", message)
+    Ending::new(Exit::Failed, RefusalReason::TooLarge.word(), message)
 }
 
 /// Step 7: no migration this Version adds destroys data, as
@@ -1123,7 +1139,7 @@ fn continues(latest: &[Recorded], migrations: &[ProjectMigration]) -> Result<(),
         };
         return Err(Ending::theirs(
             Exit::Failed,
-            "migrations-diverged",
+            RefusalReason::MigrationsDiverged.word(),
             &format!(
                 "The project's migrations do not continue the Application's latest Version's (its migrations are the ones applied, also after going back): {why}. Bring migrations/ in line with the repository's history (a deployed migration is never changed or removed; another Contributor's migrations may not be pulled into your copy yet: git pull), then run vibe deploy again; nothing was sent"
             ),
@@ -1243,7 +1259,7 @@ pub(super) fn body(
     manifest: &Manifest,
     git_commit: &str,
     migrations: &[ProjectMigration],
-    structures: &BTreeMap<String, String>,
+    structures: &BTreeMap<String, Fingerprint>,
     who: &Who,
 ) -> Result<Bytes, Ending> {
     // The one copy of what is sent: the bundle and the migrations, written
@@ -1290,8 +1306,8 @@ async fn create(ready: &Ready) -> Result<ApplicationView<'static>, Ending> {
 }
 
 /// Whether `reply` is the API's refusal with this `reason`.
-fn refusal_is(reply: &client::Reply, reason: &str) -> bool {
-    refusal(reply).is_some_and(|refusal| refusal.reason == reason)
+fn refusal_is(reply: &client::Reply, reason: RefusalReason) -> bool {
+    refusal(reply).is_some_and(|refusal| refusal.is(reason))
 }
 
 /// What `POST .../versions` answers.
@@ -1324,7 +1340,9 @@ async fn send(ready: &Ready, creating: &Cell<Origin>) -> Result<Done, Ending> {
     )
     .await
     .map_err(|failure| match failure {
-        Failure::Unreachable(why) | Failure::Unexpected(why) => maybe_live("unreachable", &why),
+        Failure::Unreachable(why) | Failure::Unexpected(why) => {
+            maybe_live(Unsure::Unreachable, &why)
+        }
         // The handshake failed, or the authorities could not be read:
         // nothing of the Version was sent.
         refused @ (Failure::Certificate(_) | Failure::CaFile(_)) => {
@@ -1359,9 +1377,11 @@ async fn send(ready: &Ready, creating: &Cell<Origin>) -> Result<Done, Ending> {
 /// What the installation answered instead of the Version.
 fn refused(kept: &Kept, reply: &client::Reply, serving: Option<u64>) -> Ending {
     let refusal = refusal(reply);
-    let reason = refusal.as_ref().map(|refusal| refusal.reason.as_str());
+    let reason = refusal
+        .as_ref()
+        .and_then(|refusal| RefusalReason::of(&refusal.reason));
     match (reply.status, reason) {
-        (StatusCode::UNPROCESSABLE_ENTITY, Some("migration-failed")) => {
+        (StatusCode::UNPROCESSABLE_ENTITY, Some(RefusalReason::MigrationFailed)) => {
             let failed = match refusal.map(|refusal| refusal.extras) {
                 Some(Extras::MigrationFailed(failed)) => failed,
                 _ => MigrationFailed::default(),
@@ -1378,12 +1398,12 @@ fn refused(kept: &Kept, reply: &client::Reply, serving: Option<u64>) -> Ending {
                 "The migration {migration} failed in the Application's own database: {database} (SQLSTATE {code}). Nothing was changed: the Application's own database is as it was.{serving} The rows already there may not fit what the migration does (a column made NOT NULL over rows without a value, say): tell the Builder, correct src/db/schema.ts or the migration while it is not deployed, commit, then run vibe deploy again"
             );
             detailed_refusal(
-                "migration-failed",
+                RefusalReason::MigrationFailed.word(),
                 &message,
                 Extras::MigrationFailed(failed),
             )
         }
-        (StatusCode::UNPROCESSABLE_ENTITY, Some("migration-refused")) => {
+        (StatusCode::UNPROCESSABLE_ENTITY, Some(RefusalReason::MigrationRefused)) => {
             let (said, refused) = match refusal {
                 Some(Refusal {
                     message,
@@ -1398,7 +1418,7 @@ fn refused(kept: &Kept, reply: &client::Reply, serving: Option<u64>) -> Ending {
                 "The installation refused the Version: {said}{ended} Correct the migration while it is not deployed, commit, then run vibe deploy again"
             );
             detailed_refusal(
-                "migration-refused",
+                RefusalReason::MigrationRefused.word(),
                 &message,
                 Extras::MigrationRefused(refused),
             )
@@ -1532,7 +1552,7 @@ struct DeployOutput<'a> {
     migrations_applied: &'a [String],
     notes: &'a [Notice],
     pulled: &'a [PulledResource],
-    structures: &'a BTreeMap<String, String>,
+    structures: &'a BTreeMap<String, Fingerprint>,
     version: u64,
     visible_to: VisibleTo<'a>,
     warnings: &'a [&'a Notice],
@@ -1648,6 +1668,7 @@ mod refusal_tests {
     use super::super::credential_file::{Kept, Secret};
     use super::super::theirs::Theirs;
     use super::refused;
+    use crate::answer::RefusalReason;
 
     fn kept() -> Kept {
         Kept {
@@ -1764,13 +1785,13 @@ mod refusal_tests {
             status: StatusCode::FORBIDDEN,
             json: Some(wire),
         };
-        assert!(super::refusal_is(&reply, "not-shared"));
-        assert!(!super::refusal_is(&reply, "not-found"));
+        assert!(super::refusal_is(&reply, RefusalReason::NotShared));
+        assert!(!super::refusal_is(&reply, RefusalReason::NotFound));
         let no_envelope = Reply {
             status: StatusCode::FORBIDDEN,
             json: Some(json!({"error": "not-shared"})),
         };
-        assert!(!super::refusal_is(&no_envelope, "not-shared"));
+        assert!(!super::refusal_is(&no_envelope, RefusalReason::NotShared));
     }
 
     /// The Application a deploy created stays: its sentence, and `created`
@@ -1819,11 +1840,13 @@ mod refusal_tests {
     fn another_refusal_is_told_by_its_reason_and_what_is_no_envelope_is_unexpected() {
         let other = refusal(
             StatusCode::CONFLICT,
-            Some(json!({"error": {"reason": "migrations-diverged", "message": "m"}})),
+            Some(
+                json!({"error": {"reason": RefusalReason::MigrationsDiverged.word(), "message": "m"}}),
+            ),
         );
         assert_eq!(
             (other.reason.as_str(), other.code),
-            ("migrations-diverged", 1)
+            (RefusalReason::MigrationsDiverged.word(), 1)
         );
         for json in [None, Some(json!({"error": "text"})), Some(json!([]))] {
             let ending = refusal(StatusCode::UNPROCESSABLE_ENTITY, json);

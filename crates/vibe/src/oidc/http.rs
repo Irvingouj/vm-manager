@@ -26,6 +26,7 @@ use tokio::net::TcpStream;
 use tokio::time::Instant;
 use url::Url;
 
+use crate::origin::Scheme;
 use crate::trust::{ConfigError, Refusal};
 
 /// The longest one call to the identity provider may take, all of it.
@@ -122,7 +123,7 @@ impl Client {
     ) -> Result<Answer, Failure> {
         let host = url.host_str().ok_or(Failure::Unreachable)?;
         let host = host.trim_start_matches('[').trim_end_matches(']');
-        let tls = url.scheme() == "https";
+        let tls = url.scheme() == Scheme::Https.word();
         let port = url.port_or_known_default().ok_or(Failure::Unreachable)?;
         let stream = TcpStream::connect((host, port))
             .await

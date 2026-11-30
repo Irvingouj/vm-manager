@@ -367,7 +367,7 @@ impl Logs {
             // most 256 bytes; the path is as long as the request's head
             // allows; a method is a constant but for one that is not
             // standard.
-            user: in_flight.user.id.clone(),
+            user: in_flight.user.id.as_str().to_owned(),
             method: method.clone(),
             path: path.to_owned(),
             status: status.as_u16(),

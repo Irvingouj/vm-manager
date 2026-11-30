@@ -247,7 +247,7 @@ impl RequestRunner {
         let head = RequestHead {
             request: in_flight.request.to_string(),
             version: version.clone(),
-            user_id: in_flight.user.id.clone(),
+            user_id: in_flight.user.id.as_str().to_owned(),
             groups: in_flight.user.groups.clone(),
             method: request.method,
             url: request.url,

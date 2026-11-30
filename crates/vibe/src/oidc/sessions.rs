@@ -77,7 +77,7 @@ use crate::credentials::secret::Secret;
 use crate::log;
 use crate::platform_db::{DbError, FromRow, PlatformDatabase, column, rfc3339};
 use crate::tool_credentials::end_by_digest;
-use crate::user::User;
+use crate::user::{User, UserId};
 
 /// The most sessions a User holds.
 pub const MAX_SESSIONS: i64 = 20;
@@ -191,7 +191,8 @@ impl FromRow for Found {
         Ok(Self {
             id: column(row, "id")?,
             user: User {
-                id: column(row, "user_id")?,
+                id: UserId::from_owned(column(row, "user_id")?)
+                    .map_err(|_| DbError::unexpected("a stored user id"))?,
                 groups: column(row, "groups")?,
             },
             due: column(row, "due")?,
@@ -223,7 +224,8 @@ impl FromRow for RenewalState {
         let digest: Vec<u8> = column(row, "digest")?;
         Ok(Self {
             user: User {
-                id: column(row, "user_id")?,
+                id: UserId::from_owned(column(row, "user_id")?)
+                    .map_err(|_| DbError::unexpected("a stored user id"))?,
                 groups: column(row, "groups")?,
             },
             due: column(row, "due")?,
@@ -327,7 +329,7 @@ impl Sessions {
                         "INSERT INTO users (id, name, email) VALUES ($1, $2, $3)
                          ON CONFLICT (id) DO UPDATE
                              SET name = excluded.name, email = excluded.email, updated_at = now()",
-                        &[&claims.sub, &claims.name, &claims.email],
+                        &[&claims.sub.as_str(), &claims.name, &claims.email],
                     )
                     .await?;
                 transaction
@@ -340,7 +342,7 @@ impl Sessions {
                          RETURNING id",
                         &[
                             &digest.as_slice(),
-                            &claims.sub,
+                            &claims.sub.as_str(),
                             &claims.groups,
                             &sealed,
                             &lifetime,
@@ -352,7 +354,7 @@ impl Sessions {
                         "DELETE FROM sessions WHERE user_id = $1 AND id IN (
                              SELECT id FROM sessions WHERE user_id = $1
                              ORDER BY id DESC OFFSET $2)",
-                        &[&claims.sub, &MAX_SESSIONS],
+                        &[&claims.sub.as_str(), &MAX_SESSIONS],
                     )
                     .await?;
                 transaction.commit().await?;
@@ -781,7 +783,7 @@ impl Renewal {
                 transaction
                     .execute(
                         "UPDATE users SET name = $2, email = $3, updated_at = now() WHERE id = $1",
-                        &[&claims.sub, &claims.name, &claims.email],
+                        &[&claims.sub.as_str(), &claims.name, &claims.email],
                     )
                     .await?;
                 transaction.commit().await?;

@@ -43,6 +43,7 @@ use super::token::{self, Claims, Expected, Keys, Refused};
 use crate::clock::ClockError;
 use crate::credentials::secret::Secret;
 use crate::log;
+use crate::origin::Scheme;
 use crate::trust::{ConfigError, Refusal};
 
 /// How long the configuration and the keys are kept.
@@ -183,7 +184,8 @@ impl Provider {
             // An endpoint's scheme follows the issuer's: `http` only under
             // an `http` (loopback) issuer; under an `https` one every
             // endpoint is `https`, on a loopback host too.
-            let scheme_ok = url.scheme() == "https" || (plain && url.scheme() == "http");
+            let scheme_ok = url.scheme() == Scheme::Https.word()
+                || (plain && url.scheme() == Scheme::Http.word());
             (scheme_ok && url.host().is_some() && url.fragment().is_none()).then_some(url)
         };
         let methods: Vec<&str> = json

@@ -29,11 +29,12 @@ use super::wire::{
     EmailEntry, EmailOnly, EntryView, Extras, Listed, LoginFailed, LoginFailure, MigrationFailed,
     MigrationRefused, NoGrant,
 };
-use crate::answer::{Answer, NoExtras};
+use crate::answer::{Answer, NoExtras, RefusalReason};
 use crate::platform_db::DbError;
 use crate::registry::{Changed, Entry, List, MAX_CONTRIBUTORS, MAX_SHARED_WITH, Named, Sent};
 use crate::resources::Failure;
 use crate::storage::directory::Refused;
+use crate::version_number::VersionNumber;
 
 /// How large a body may be on the path it came to: what the answer says of
 /// the bound it passed.
@@ -422,10 +423,13 @@ pub(crate) enum ApiError {
     TooManyEntries { list: List, added: Vec<Entry> },
     /// `409`: the serving Version is not the one the request saw.
     #[error("the serving Version changed")]
-    ServingChanged { from: u64, serving: Option<u64> },
+    ServingChanged {
+        from: VersionNumber,
+        serving: Option<u64>,
+    },
     /// `409`: there is no Version before the serving one.
     #[error("no previous Version")]
-    NoPreviousVersion { from: u64 },
+    NoPreviousVersion { from: VersionNumber },
     /// `409`: a list holds the most it may.
     #[error("too many")]
     TooMany(Full),
@@ -593,55 +597,55 @@ impl ApiError {
     }
 
     /// The `reason`: a word, the same on every installation.
-    pub(crate) fn reason(&self) -> &'static str {
+    pub(crate) fn reason(&self) -> RefusalReason {
         match self {
-            Self::NotSignedIn | Self::SetupRefused => "not-signed-in",
-            Self::NotAnAdministrator => "not-an-administrator",
-            Self::NotWithAToolCredential => "not-with-a-tool-credential",
-            Self::NotShared => "not-shared",
-            Self::NotAContributor(_) => "not-a-contributor",
-            Self::NoGrant { .. } => "no-grant",
+            Self::NotSignedIn | Self::SetupRefused => RefusalReason::NotSignedIn,
+            Self::NotAnAdministrator => RefusalReason::NotAnAdministrator,
+            Self::NotWithAToolCredential => RefusalReason::NotWithAToolCredential,
+            Self::NotShared => RefusalReason::NotShared,
+            Self::NotAContributor(_) => RefusalReason::NotAContributor,
+            Self::NoGrant { .. } => RefusalReason::NoGrant,
             Self::NoToolCredential
             | Self::OidcNotConnected
             | Self::NoPath
             | Self::NoApplication
             | Self::NoResource
-            | Self::NoVersion => "not-found",
-            Self::StandInSignIn => "stand-in-sign-in",
-            Self::NoSecretKey(_) => "no-secret-key",
-            Self::SignInNotConfirmed => "sign-in-not-confirmed",
-            Self::MethodNotAllowed { .. } => "method-not-allowed",
+            | Self::NoVersion => RefusalReason::NotFound,
+            Self::StandInSignIn => RefusalReason::StandInSignIn,
+            Self::NoSecretKey(_) => RefusalReason::NoSecretKey,
+            Self::SignInNotConfirmed => RefusalReason::SignInNotConfirmed,
+            Self::MethodNotAllowed { .. } => RefusalReason::MethodNotAllowed,
             Self::Malformed { .. }
             | Self::Invalid { .. }
             | Self::BadQuery(_)
-            | Self::BadSegment(_) => "malformed",
-            Self::InvalidName | Self::InvalidResourceName => "invalid-name",
-            Self::ReservedName => "reserved-name",
-            Self::NameTaken(_) => "name-taken",
-            Self::Diverged => "migrations-diverged",
-            Self::MigrationFailed { .. } => "migration-failed",
-            Self::MigrationRefused { .. } => "migration-refused",
-            Self::UnknownEmail(_) => "unknown-email",
-            Self::AmbiguousEmail(_) => "ambiguous-email",
-            Self::LastContributor(_) => "last-contributor",
-            Self::TooManyEntries { .. } | Self::TooMany(_) => "too-many",
-            Self::ServingChanged { .. } => "serving-changed",
-            Self::NoPreviousVersion { .. } => "no-previous-version",
-            Self::ChecksBusy => "busy",
-            Self::LoginFailed(_) => "login-failed",
+            | Self::BadSegment(_) => RefusalReason::Malformed,
+            Self::InvalidName | Self::InvalidResourceName => RefusalReason::InvalidName,
+            Self::ReservedName => RefusalReason::ReservedName,
+            Self::NameTaken(_) => RefusalReason::NameTaken,
+            Self::Diverged => RefusalReason::MigrationsDiverged,
+            Self::MigrationFailed { .. } => RefusalReason::MigrationFailed,
+            Self::MigrationRefused { .. } => RefusalReason::MigrationRefused,
+            Self::UnknownEmail(_) => RefusalReason::UnknownEmail,
+            Self::AmbiguousEmail(_) => RefusalReason::AmbiguousEmail,
+            Self::LastContributor(_) => RefusalReason::LastContributor,
+            Self::TooManyEntries { .. } | Self::TooMany(_) => RefusalReason::TooMany,
+            Self::ServingChanged { .. } => RefusalReason::ServingChanged,
+            Self::NoPreviousVersion { .. } => RefusalReason::NoPreviousVersion,
+            Self::ChecksBusy => RefusalReason::Busy,
+            Self::LoginFailed(_) => RefusalReason::LoginFailed,
             Self::StorageRefused(refused) => refused.reason(),
-            Self::ConnectionIncomplete(_) => "connection-incomplete",
-            Self::ChangedMeanwhile(_) => "changed-meanwhile",
-            Self::WrongKind(_) => "wrong-kind",
-            Self::PullFailed(PullFailed::TooLarge(_)) => "structure-too-large",
-            Self::PullFailed(_) => "structure-unavailable",
-            Self::TooLarge(_) => "too-large",
-            Self::TimedOut => "timed-out",
+            Self::ConnectionIncomplete(_) => RefusalReason::ConnectionIncomplete,
+            Self::ChangedMeanwhile(_) => RefusalReason::ChangedMeanwhile,
+            Self::WrongKind(_) => RefusalReason::WrongKind,
+            Self::PullFailed(PullFailed::TooLarge(_)) => RefusalReason::StructureTooLarge,
+            Self::PullFailed(_) => RefusalReason::StructureUnavailable,
+            Self::TooLarge(_) => RefusalReason::TooLarge,
+            Self::TimedOut => RefusalReason::TimedOut,
             Self::Unavailable(_)
             | Self::Database(_)
             | Self::SignInUnreachable
-            | Self::NoRandomness => "unavailable",
-            Self::Internal => "internal",
+            | Self::NoRandomness => RefusalReason::Unavailable,
+            Self::Internal => RefusalReason::Internal,
         }
     }
 
@@ -844,7 +848,7 @@ impl ApiError {
                     .iter()
                     .map(|failure| LoginFailure {
                         login: failure.login.word().to_owned(),
-                        why: failure.why.to_owned(),
+                        why: failure.why.word().to_owned(),
                     })
                     .collect(),
             }),
@@ -1055,7 +1059,7 @@ mod tests {
         ];
         for (error, status, reason) in refused {
             assert_eq!(error.status().as_u16(), status, "{error}");
-            assert_eq!(error.reason(), reason, "{error}");
+            assert_eq!(error.reason().word(), reason, "{error}");
         }
         let empty = answered(Answer {
             status: StatusCode::NO_CONTENT,

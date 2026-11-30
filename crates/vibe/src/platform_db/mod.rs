@@ -193,6 +193,12 @@ impl From<tokio_postgres::Error> for DbError {
                 message: inner.message.clone(),
             };
         }
+        // A word outside a stored set of words (`words::Stored`).
+        if let Some(word) = std::error::Error::source(&error)
+            .and_then(|source| source.downcast_ref::<crate::words::UnknownWord>())
+        {
+            return Self::unexpected(word.0);
+        }
         match error.as_db_error() {
             Some(db) => Self {
                 cause,

@@ -27,8 +27,7 @@
 //! itself past that); the statements in the own database are cut at the
 //! same deadline. Nothing is answered unless all of it is.
 
-use serde::de::IntoDeserializer;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Map, Value};
 use tokio::time::Instant;
 use tokio_postgres::types::Json;
@@ -59,30 +58,10 @@ words! {
     }
 }
 
-impl ChangeKind {
-    /// The kind a word names, read by serde from the word the variant is
-    /// renamed to, so that the words are written once.
-    fn of(word: &str) -> Result<Self, DbError> {
-        Self::deserialize(IntoDeserializer::<serde::de::value::Error>::into_deserializer(word))
-            .map_err(|_| DbError::unexpected("a kind of change the Change history does not know"))
-    }
-}
-
-impl<'a> tokio_postgres::types::FromSql<'a> for ChangeKind {
-    /// A column of text, read through [`ChangeKind::of`]: the one place its
-    /// words are read.
-    fn from_sql(
-        ty: &tokio_postgres::types::Type,
-        raw: &'a [u8],
-    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
-        let word = <&str as tokio_postgres::types::FromSql>::from_sql(ty, raw)?;
-        Ok(Self::of(word)?)
-    }
-
-    fn accepts(ty: &tokio_postgres::types::Type) -> bool {
-        <&str as tokio_postgres::types::FromSql>::accepts(ty)
-    }
-}
+sql_words!(
+    ChangeKind,
+    "a kind of change the Change history does not know"
+);
 
 /// What a `history` call asks for, its arguments read.
 #[derive(Debug)]

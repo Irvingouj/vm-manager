@@ -55,7 +55,8 @@ use crate::api::{AdminRead, ListChanged, MAX_ENTRY_BYTES, Which};
 use crate::ingress::Ingress;
 use crate::origin::AUTH_NAME;
 use crate::page_input::{FormError, FormProblem as Unread, PageForm};
-use crate::registry::{Asked, Change, Changed, List, Listing, Named, check_name};
+use crate::registry::ApplicationName;
+use crate::registry::{Asked, Change, Changed, List, Listing, Named};
 use crate::resources::{READ_BACK_WAIT, Resource};
 use crate::user::User;
 use pages::{Notice, Refusal, Viewer};
@@ -92,7 +93,12 @@ impl Ingress {
     pub(crate) async fn standing(&self, user: User, port: Option<u16>) -> Standing {
         let admin = self.api.is_administrator(&user);
         if self.oidc.as_ref().is_some_and(|o| o.connected().is_some()) {
-            let name = self.registry.person_name(&user.id).await.ok().flatten();
+            let name = self
+                .registry
+                .person_name(user.id.as_str())
+                .await
+                .ok()
+                .flatten();
             let sign_out = format!(
                 "{}/sign-out",
                 self.public
@@ -200,7 +206,7 @@ impl Ingress {
         port: Option<u16>,
     ) -> Answer {
         let user = viewer.user;
-        if check_name(name).is_err() {
+        if ApplicationName::new(name).is_err() {
             return pages::no_application(viewer, name);
         }
         let record = match self.registry.application(name).await {
@@ -356,11 +362,14 @@ impl Ingress {
             ListChanged::Malformed(problem) => Refusal::Malformed(problem.to_string()),
             ListChanged::Made(Changed::Changed { added, removed, .. }) => {
                 let changed = match (added.is_empty(), removed.is_empty()) {
-                    (true, true) => "nothing",
-                    _ if share => "shared",
-                    _ => "unshared",
+                    (true, true) => Notice::Nothing,
+                    _ if share => Notice::Shared,
+                    _ => Notice::Unshared,
                 };
-                return pages::see_other(&format!("/applications/{name}?changed={changed}"));
+                return pages::see_other(&format!(
+                    "/applications/{name}?changed={}",
+                    changed.word()
+                ));
             }
             ListChanged::Made(Changed::UnknownEmail(email)) => Refusal::UnknownEmail(email),
             ListChanged::Made(Changed::AmbiguousEmail(email)) => Refusal::AmbiguousEmail(email),
@@ -457,13 +466,9 @@ enum Notices {
 /// that is not read, is ignored. `disabled` and `enabled` are a Platform
 /// administrator's (`Notices::Administrator`) only.
 fn notice_of(query: Option<NoticeParams>, notices: Notices) -> Option<Notice> {
-    match query?.changed?.as_str() {
-        "shared" => Some(Notice::Shared),
-        "unshared" => Some(Notice::Unshared),
-        "nothing" => Some(Notice::Nothing),
-        "disabled" if notices == Notices::Administrator => Some(Notice::Disabled),
-        "enabled" if notices == Notices::Administrator => Some(Notice::Enabled),
-        _ => None,
+    match Notice::of(query?.changed?.as_str())? {
+        Notice::Disabled | Notice::Enabled if notices != Notices::Administrator => None,
+        notice => Some(notice),
     }
 }
 
@@ -522,6 +527,24 @@ struct ShareFields {
     value: Option<String>,
 }
 
+words! {
+    /// What the sharing form's `action` says.
+    ShareAction {
+        Share => "share",
+        Unshare => "unshare",
+    }
+}
+
+words! {
+    /// What the sharing form's `kind` says an entry is.
+    ShareKind {
+        Email => "email",
+        User => "user",
+        Group => "group",
+        Everyone => "everyone",
+    }
+}
+
 /// The share and unshare forms: `action`, `kind` and `value` (surrounding
 /// white space dropped; not looked at for `everyone`). The words say what was
 /// wrong.
@@ -531,26 +554,27 @@ fn share_form(fields: ShareFields) -> Result<ShareForm, FormProblem> {
         kind,
         value,
     } = fields;
-    let share = match action.as_deref() {
-        Some("share") => true,
-        Some("unshare") => false,
-        Some(_) => return Err(FormProblem::NeitherAction),
+    let share = match action.as_deref().map(ShareAction::of) {
+        Some(Some(ShareAction::Share)) => true,
+        Some(Some(ShareAction::Unshare)) => false,
+        Some(None) => return Err(FormProblem::NeitherAction),
         None => return Err(FormProblem::NoAction),
     };
     let Some(kind) = kind else {
         return Err(FormProblem::NoKind);
     };
-    if kind == "everyone" {
+    let kind = ShareKind::of(&kind);
+    if kind == Some(ShareKind::Everyone) {
         return Ok(ShareForm {
             share,
             asked: Asked::Entry(Named::Everyone),
         });
     }
-    let what = match kind.as_str() {
-        "email" => "email address",
-        "user" => "user id",
-        "group" => "Group",
-        _ => {
+    let what = match kind {
+        Some(ShareKind::Email) => "email address",
+        Some(ShareKind::User) => "user id",
+        Some(ShareKind::Group) => "Group",
+        Some(ShareKind::Everyone) | None => {
             return Err(FormProblem::UnknownKind);
         }
     };
@@ -563,9 +587,9 @@ fn share_form(fields: ShareFields) -> Result<ShareForm, FormProblem> {
     }
     // Owned: the change is handed to the registry; once a change.
     let value = value.to_owned();
-    let asked = match kind.as_str() {
-        "email" => Asked::Email(value),
-        "user" => Asked::Entry(Named::User(value)),
+    let asked = match kind {
+        Some(ShareKind::Email) => Asked::Email(value),
+        Some(ShareKind::User) => Asked::Entry(Named::User(value)),
         _ => Asked::Entry(Named::Group(value)),
     };
     Ok(ShareForm { share, asked })
