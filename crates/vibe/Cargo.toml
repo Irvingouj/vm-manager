@@ -66,6 +66,7 @@ thiserror.workspace = true
 
 [build-dependencies]
 flate2.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tar.workspace = true
 # The build's own error type (build.rs).

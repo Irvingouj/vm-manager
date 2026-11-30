@@ -125,7 +125,7 @@ The SDK wraps this later; Application authors never write it by hand. Fixture Ap
 
 ### Refusal reasons
 
-Kebab-case strings, the same everywhere a refusal is reported (to Application code, in the log, later in the Operation log and in the tool's output). Known so far: `no-request`, `unknown-operation`, `not-own-database`, `not-declared`, `not-registered`, `declared-lower`, `no-grant`, `log-unavailable`; and, from the ticket on a write whose answer is lost, `grants-unknown`.
+Kebab-case strings, the same everywhere a refusal is reported (to Application code, in the log, later in the Operation log and in the tool's output). Known so far: `no-request`, `unknown-operation`, `not-own-database`, `not-declared`, `not-registered`, `declared-lower`, `no-grant`, `log-unavailable`; and, from the ticket on a write whose answer is lost, `grants-unknown`. Later tickets added `application-disabled` and, for an outbound request, `not-https`, `platform-itself`, `host-not-listed` and `address-not-allowed` (their sections say when). The whole set is what the SDK's type `Refusal` names, and a test holds the two equal (`blackbox/tests/structure_facts.rs`).
 
 ## The platform database (ticket: Applications and their Versions live in the platform database)
 

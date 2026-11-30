@@ -57,9 +57,24 @@ export declare function defineManifest<const M extends Manifest>(manifest: M): M
 /** How much of a Resource a Grant opens; each level includes the one before. */
 export type AccessLevel = "structure" | "read" | "write";
 
+/**
+ * What a refused `fetch` says besides its reason (blackbox/CONTRACT.md,
+ * "Outbound calls: Who may call what"). Every refusal of a `fetch` has
+ * `host`; one at a redirect also has `redirected_from`.
+ */
+interface OutboundDetail {
+  /**
+   * The host the call is to, with its port when that is not 443, as an entry
+   * of the list is written; null when the address has no host.
+   */
+  readonly host: string | null;
+  /** The host that sent the redirect, when the refused call was one a redirect led to. */
+  readonly redirected_from?: string;
+}
+
 /** Which condition refused the operation, and what else the host said about it. */
 export type Refusal =
-  | { readonly reason: "no-request" }
+  | ({ readonly reason: "no-request" } & Partial<OutboundDetail>)
   | { readonly reason: "unknown-operation" }
   | { readonly reason: "not-own-database"; readonly resource: string }
   | {
@@ -93,8 +108,17 @@ export type Refusal =
       readonly contact: string;
     }
   | { readonly reason: "grants-unknown"; readonly resource: string }
-  | { readonly reason: "log-unavailable"; readonly resource?: string }
-  | { readonly reason: "application-disabled" };
+  | ({ readonly reason: "log-unavailable"; readonly resource?: string } & Partial<OutboundDetail>)
+  | ({ readonly reason: "application-disabled" } & Partial<OutboundDetail>)
+  // The four of a `fetch` to the outside, in the order the host decides them.
+  /** The address is not `https:`, has a user or password, or is not an address. */
+  | ({ readonly reason: "not-https" } & OutboundDetail)
+  /** The host is the installation's own domain or a name beneath it. */
+  | ({ readonly reason: "platform-itself" } & OutboundDetail)
+  /** No entry of the Platform administrators' list allows the host and port. */
+  | ({ readonly reason: "host-not-listed" } & OutboundDetail)
+  /** The host is, or resolves to, an address that is not of the public Internet. */
+  | ({ readonly reason: "address-not-allowed" } & OutboundDetail);
 
 /**
  * An operation the platform refused. Escaping `fetch`, it becomes the
@@ -109,10 +133,46 @@ export declare class Refused extends Error {
   readonly fix: string;
 }
 
+/**
+ * Which kind of failure the host reported (blackbox/CONTRACT.md: "Operations
+ * on a shared database", "Transactions", "Storage" and "Outbound calls").
+ * `database` has a SQLSTATE `code`; `limit` names the `limit` that ended it.
+ */
+export type OperationErrorKind =
+  | "body-failed"
+  | "body-not-replayable"
+  | "database"
+  | "full"
+  | "invalid-key"
+  | "key-conflict"
+  | "limit"
+  | "malformed"
+  | "no-transaction"
+  | "not-reachable"
+  | "read-only-resource"
+  | "redirect"
+  | "statement"
+  | "transaction-aborted"
+  | "unavailable"
+  | "unreachable";
+
+/** What a `limit` failure's `limit` names: the bound that ended the operation. */
+export type LimitWord =
+  | "arguments"
+  | "bytes"
+  | "calls"
+  | "headers"
+  | "redirects"
+  | "rows"
+  | "time"
+  | "transactions";
+
 /** The host's error for an operation that failed without being refused. */
 export interface OperationError {
-  /** `database`, `statement`, `limit`, `unavailable`, `malformed`, ... */
-  readonly kind: string;
+  /** What kind of failure; the other fields depend on it. */
+  readonly kind: OperationErrorKind;
+  /** The bound that ended the operation, when `kind` is `limit`. */
+  readonly limit?: LimitWord;
   readonly [detail: string]: unknown;
 }
 
@@ -125,8 +185,8 @@ export interface OperationError {
 export declare class OperationFailed extends Error {
   private constructor();
   readonly name: "OperationFailed";
-  /** The host's `error.kind`. */
-  readonly kind: string;
+  /** The host's `error.kind` (`unknown` when the host's answer had none the SDK could read). */
+  readonly kind: OperationErrorKind | "unknown";
   /** The SQLSTATE, when `kind` is `database`. */
   readonly code: string | undefined;
   /** The host's whole error object. */

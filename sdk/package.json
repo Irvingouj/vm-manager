@@ -13,6 +13,16 @@
     "./package.json": "./package.json"
   },
   "types": "./index.d.ts",
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "errors.js",
+    "history.js",
+    "runtime.js",
+    "storage.js",
+    "values.js",
+    "tooling"
+  ],
   "scripts": {
     "test": "node check.js"
   },
