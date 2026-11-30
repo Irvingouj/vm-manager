@@ -1,7 +1,6 @@
-//! The inputs of the paths the next batches move (ADR 0030): the query and
-//! the path's segments, as extractors written once. No route takes them
-//! yet, so the program does not build them in until one does; the tests drive
-//! them through a router (`oneshot`, no socket).
+//! The inputs of the API's paths, as extractors written once (ADR 0030):
+//! the query and the path's segments. The tests drive them through a router
+//! (`oneshot`, no socket).
 //!
 //! [`ApiQuery`] reads a query as a map of text for serde. [`Named`] and
 //! [`RawSegment`] read a segment of the path from the path as it was sent:
@@ -17,28 +16,21 @@ use serde::de::DeserializeOwned;
 use serde::de::value::MapDeserializer;
 
 use super::error::ApiError;
+use super::extract::Emptied;
 
 /// The query, read as `T`: split on `&` and `=`, each key and each value
-/// percent-decoded strictly by [`crate::percent`] (`+` is a space, as a form
-/// writes one), then read by serde's own map reader. A broken escape, in any
-/// key or value, is refused. A parameter given twice that `T` names is
-/// refused (serde's `duplicate field`); one `T` does not name is ignored,
+/// percent-decoded strictly by [`crate::percent`], then read by serde's own
+/// map reader. **One rule on every route:** `+` is a space, as a form writes
+/// one (the readers of the Application's logs and Versions before read it as
+/// a `+`; every other reader of a query read it as a space). A broken
+/// escape, in any key or value, a parameter `T` does not name included, is
+/// refused. A parameter given twice that `T` names is refused (serde's
+/// `duplicate field`); a well-written one `T` does not name is ignored,
 /// with whatever it holds. A pair without `=` has the empty value, and an
 /// empty key names nothing. A value arrives as text: a number is a
-/// [`PlainNumber`], or a type of its own with a `Deserialize` that reads text.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the routes that take a query move in the next batches"
-    )
-)]
+/// [`Limit`], or a type of its own with a `Deserialize` that reads text.
 pub(crate) struct ApiQuery<T>(pub(crate) T);
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "read by ApiQuery, which no route takes yet")
-)]
 fn pairs_of(query: &str) -> Option<Vec<(String, String)>> {
     query
         .split('&')
@@ -57,15 +49,15 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequestParts<S> for ApiQuery<T> {
 
     async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, ApiError> {
         let query = parts.uri.query().unwrap_or("");
-        let pairs = pairs_of(query).ok_or(ApiError::BadQuery(
-            "a key or a value of the query has a broken escape",
-        ))?;
+        let pairs = pairs_of(query).ok_or_else(|| {
+            ApiError::BadQuery("a key or a value of the query has a broken escape".to_owned())
+        })?;
         let reader = MapDeserializer::<_, serde::de::value::Error>::new(
             pairs.into_iter().map(|(key, value)| (key, Text(value))),
         );
         T::deserialize(reader).map(Self).map_err(|_| {
             ApiError::BadQuery(
-                "a parameter of the query is given twice or is not written as the path takes it",
+                "a parameter of the query is given twice, is missing or is not written as the path takes it".to_owned(),
             )
         })
     }
@@ -73,10 +65,6 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequestParts<S> for ApiQuery<T> {
 
 /// A value of the query: text, which is also what an optional member holds
 /// when the parameter is there (serde's own string reader refuses `Option`).
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "read by ApiQuery, which no route takes yet")
-)]
 struct Text(String);
 
 impl<'de, E: serde::de::Error> serde::de::IntoDeserializer<'de, E> for Text {
@@ -88,16 +76,8 @@ impl<'de, E: serde::de::Error> serde::de::IntoDeserializer<'de, E> for Text {
 }
 
 /// What a visitor makes (serde's own type, nothing of JSON).
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "read by ApiQuery, which no route takes yet")
-)]
 type Read<'de, V> = <V as serde::de::Visitor<'de>>::Value;
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "read by ApiQuery, which no route takes yet")
-)]
 struct TextReader<E>(String, std::marker::PhantomData<E>);
 
 impl<'de, E: serde::de::Error> serde::Deserializer<'de> for TextReader<E> {
@@ -120,36 +100,45 @@ impl<'de, E: serde::de::Error> serde::Deserializer<'de> for TextReader<E> {
 
 /// A whole number written plainly in a query: digits, no sign, no leading
 /// zero, above 0, at most 18 digits (`01`, `+1` and `-1` are refused).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the routes that take a number move in the next batches"
-    )
-)]
-pub(crate) struct PlainNumber(pub(crate) i64);
+pub(crate) fn plain_number(text: &str) -> Option<i64> {
+    let canonical = !text.is_empty()
+        && !text.starts_with('0')
+        && text.len() <= 18
+        && text.bytes().all(|b| b.is_ascii_digit());
+    canonical.then(|| text.parse().ok()).flatten()
+}
 
-impl<'de> serde::Deserialize<'de> for PlainNumber {
+/// A whole number written plainly (see [`plain_number`]) from 1 to `MAX`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Limit<const MAX: i64>(pub(crate) i64);
+
+impl<'de, const MAX: i64> serde::Deserialize<'de> for Limit<MAX> {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let text = String::deserialize(deserializer)?;
-        super::query::plain_number(&text)
+        plain_number(&text)
+            .filter(|n| (1..=MAX).contains(n))
             .map(Self)
-            .ok_or_else(|| serde::de::Error::custom("not a plain number"))
+            .ok_or_else(|| serde::de::Error::custom("not a plain number in its bounds"))
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the routes that take a segment of the path move in the next batches"
-    )
-)]
 /// A segment of the path as it was sent: the part of the path where the
 /// route's pattern has `{capture}`, nothing decoded.
+///
+/// On a route that stands for the path with a segment empty ([`Emptied`]),
+/// that segment is the empty one, and the positions are those of the pattern
+/// it stands for.
 fn segment<'p>(parts: &'p Parts, capture: &str) -> Option<&'p str> {
-    let pattern = parts.extensions.get::<MatchedPath>()?.as_str();
+    let twin = parts.extensions.get::<Emptied>();
+    if let Some(twin) = twin
+        && twin.captures.iter().any(|empty| empty == capture)
+    {
+        return Some("");
+    }
+    let pattern = match twin {
+        Some(twin) => twin.pattern.as_ref(),
+        None => parts.extensions.get::<MatchedPath>()?.as_str(),
+    };
     let at = pattern.split('/').position(|written| {
         written
             .strip_prefix('{')
@@ -159,13 +148,6 @@ fn segment<'p>(parts: &'p Parts, capture: &str) -> Option<&'p str> {
     parts.uri.path().split('/').nth(at)
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the routes that take a segment of the path move in the next batches"
-    )
-)]
 /// A name in the path: read as sent (`%61` is not `a`), and only a name can
 /// be one.
 pub(crate) trait PathName: Sized {
@@ -179,13 +161,6 @@ pub(crate) trait PathName: Sized {
     fn missing() -> ApiError;
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the routes that take a segment of the path move in the next batches"
-    )
-)]
 /// A [`PathName`] as an extractor.
 pub(crate) struct Named<N>(pub(crate) N);
 
@@ -200,13 +175,6 @@ impl<S: Send + Sync, N: PathName> FromRequestParts<S> for Named<N> {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the routes that take a segment of the path move in the next batches"
-    )
-)]
 /// An Application's name, `{name}`.
 pub(crate) struct AppName(pub(crate) String);
 
@@ -224,13 +192,6 @@ impl PathName for AppName {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the routes that take a segment of the path move in the next batches"
-    )
-)]
 /// A Resource's name, `{name}`.
 pub(crate) struct ResourceName(pub(crate) String);
 
@@ -246,33 +207,44 @@ impl PathName for ResourceName {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the routes that take a segment of the path move in the next batches"
-    )
-)]
+/// A Version's number, `{number}`: digits, no sign, no leading zero, above 0.
+pub(crate) struct VersionNumber(pub(crate) u64);
+
+impl PathName for VersionNumber {
+    const CAPTURE: &'static str = "number";
+
+    fn read(text: &str) -> Option<Self> {
+        let canonical =
+            !text.is_empty() && !text.starts_with('0') && text.bytes().all(|b| b.is_ascii_digit());
+        canonical.then(|| text.parse().ok()).flatten().map(Self)
+    }
+
+    fn missing() -> ApiError {
+        ApiError::NoVersion
+    }
+}
+
 /// A segment that may hold a `%` escape (a Group, an outbound entry),
 /// decoded strictly, once, from the path as sent.
 pub(crate) trait Escaped: Sized {
     /// The capture's name in the route's pattern.
     const CAPTURE: &'static str;
 
-    /// What is said of a segment that cannot be one (`400`).
-    const WORDS: &'static str;
+    /// What is said of a segment that is not percent-encoded as it must be
+    /// (`400`).
+    const BROKEN: &'static str;
 
-    /// The value, when the decoded text can be one.
-    fn read(decoded: String) -> Option<Self>;
+    /// The value, when the decoded text can be one; else what is said of it
+    /// (`400`).
+    fn read(decoded: String) -> Result<Self, WhatIsWrong>;
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the routes that take a segment of the path move in the next batches"
-    )
-)]
+/// What is wrong with a segment that is percent-encoded as it must be, in
+/// the words of the answer.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct WhatIsWrong(pub(crate) String);
+
 /// An [`Escaped`] segment as an extractor.
 pub(crate) struct RawSegment<E>(pub(crate) E);
 
@@ -280,32 +252,42 @@ impl<S: Send + Sync, E: Escaped> FromRequestParts<S> for RawSegment<E> {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, ApiError> {
-        let refused = ApiError::BadSegment(E::WORDS);
         let written = segment(parts, E::CAPTURE).ok_or(ApiError::Internal)?;
-        let decoded = crate::percent::decode(written, false).ok_or(refused)?;
+        let decoded = crate::percent::decode(written, false)
+            .ok_or_else(|| ApiError::BadSegment(E::BROKEN.to_owned()))?;
         E::read(decoded)
             .map(Self)
-            .ok_or(ApiError::BadSegment(E::WORDS))
+            .map_err(|WhatIsWrong(words)| ApiError::BadSegment(words))
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the routes that take a segment of the path move in the next batches"
-    )
-)]
 /// A Group's name, `{group}`.
 pub(crate) struct Group(pub(crate) String);
 
 impl Escaped for Group {
     const CAPTURE: &'static str = "group";
-    const WORDS: &'static str =
-        "the Group in the path is not a Group, or is not written as a path segment";
+    const BROKEN: &'static str = "the Group in the path is not percent-encoded UTF-8: send it percent-encoded as one path segment";
 
-    fn read(decoded: String) -> Option<Self> {
-        crate::resources::is_group(&decoded).then_some(Self(decoded))
+    fn read(decoded: String) -> Result<Self, WhatIsWrong> {
+        if crate::resources::is_group(&decoded) {
+            Ok(Self(decoded))
+        } else {
+            Err(WhatIsWrong("the Group in the path is not 1 to 256 bytes of UTF-8 without a control character: send the Group percent-encoded as one path segment".to_owned()))
+        }
+    }
+}
+
+/// An entry of the outbound list, `{entry}`.
+pub(crate) struct Host(pub(crate) crate::outbound::Entry);
+
+impl Escaped for Host {
+    const CAPTURE: &'static str = "entry";
+    const BROKEN: &'static str = "the entry is not percent-encoded as a path segment: encode it, such as api.example.com%3A8443";
+
+    fn read(decoded: String) -> Result<Self, WhatIsWrong> {
+        crate::outbound::Entry::parse(&decoded)
+            .map(Self)
+            .map_err(|problem| WhatIsWrong(crate::outbound::problem_words(problem)))
     }
 }
 
@@ -420,13 +402,13 @@ mod tests {
     #[test]
     fn a_plain_number_is_digits_without_sign_or_leading_zero() {
         #[derive(Deserialize)]
-        struct Limit {
-            limit: PlainNumber,
+        struct Asked {
+            limit: Limit<1000>,
         }
         let read = |text: &str| {
             let pairs = vec![("limit".to_owned(), Text(text.to_owned()))];
             let reader = MapDeserializer::<_, serde::de::value::Error>::new(pairs.into_iter());
-            Limit::deserialize(reader).map(|l| l.limit.0).ok()
+            Asked::deserialize(reader).map(|l| l.limit.0).ok()
         };
         assert_eq!(read("5"), Some(5));
         for refused in [
@@ -438,6 +420,7 @@ mod tests {
             "1.5",
             "1e3",
             "1234567890123456789",
+            "1001",
         ] {
             assert_eq!(read(refused), None, "{refused}");
         }

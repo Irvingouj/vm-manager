@@ -11,7 +11,7 @@
 //! [`NoExtras`].
 
 use bytes::Bytes;
-use hyper::{Method, StatusCode};
+use hyper::StatusCode;
 use serde::{Deserialize, Serialize};
 
 use crate::log;
@@ -93,26 +93,6 @@ impl Answer {
                     extras,
                 },
             },
-        )
-    }
-
-    pub(crate) fn not_found(message: &str) -> Self {
-        Self::error(StatusCode::NOT_FOUND, "not-found", message)
-    }
-
-    pub(crate) fn method_not_allowed(method: &Method, allowed: &str) -> Self {
-        Self::error(
-            StatusCode::METHOD_NOT_ALLOWED,
-            "method-not-allowed",
-            &format!("this path does not take {method}: use {allowed}"),
-        )
-    }
-
-    pub(crate) fn malformed(problem: &str, form: &str) -> Self {
-        Self::error(
-            StatusCode::BAD_REQUEST,
-            "malformed",
-            &format!("the body is not the JSON asked for ({problem}): send {form}"),
         )
     }
 

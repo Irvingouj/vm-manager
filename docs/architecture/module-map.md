@@ -58,11 +58,11 @@ The package `vibe` (`crates/vibe`) is one crate: the platform program (`vibe ser
 - `gateway`: where every operation from Application code enters the host, and is decided.
 - `runner`: the Request runner.
 - `oidc`: OIDC sign-in and sessions.
-- `api`: the platform's API at `api.<domain>`.
+- `api`: the platform's API at `api.<domain>`. Every route is a handler registered once in `api::routes` through `ApiRoute` (`api/mod.rs`); `extract.rs` is the gate and the extractors, `inputs.rs` the path and query extractors, `queries.rs` the query types, `forms.rs` the body types, `error.rs` the refusals, `wire.rs` the shared views, and `applications.rs`, `resources.rs`, `admin.rs`, `outbound.rs`, `credentials.rs` a family of handlers each. There is no hand router (`route.rs`) and no hand query reader (`query.rs`).
 - `platform`: the parts put together, for `vibe serve` and the local run alike.
 - `ingress`: from an HTTP request to an Application and a User, and back.
 - `dashboard`: the Dashboard at `dashboard.<domain>`.
-- `hosts`: the request service the server drives: a request's host names a surface, and that surface's axum router answers it (the Dashboard's, the sign-in address's and step 4's `/_vm/session` answer every path themselves; the API's has the paths not moved yet fall to `ingress`).
+- `hosts`: the request service the server drives: a request's host names a surface, and that surface's axum router answers it. The API's, the Dashboard's, the sign-in address's and step 4's `/_vm/session` routers answer every path themselves (the API's an unknown path with its own `404`); what none of them has falls to `ingress` only for the Applications' addresses.
 - `server`: the listening socket and the connections.
 - `tool`: the same program run as the Builder's command-line tool.
 <!-- module-order:end -->
@@ -121,7 +121,8 @@ The first three are three mechanisms on purpose (`task-pool.md`, "Looked at and 
 | An API answer and the error body's shape | `answer::Answer` |
 | A refusal of the axum-routed API: its status, `reason`, `Allow` on a `405`, `Retry-After` on a `503` | `api::ApiError` (`api/error.rs`); an `Answer` as a response, `api::answered` |
 | Who is calling the API, and the bounded, timed read of its body before routing decides anything | `api::Api::identify` and the gate of `api/extract.rs` (`Signed`, `Administrator`, `Connecting`) |
-| A request's JSON body, its query and the names in its path, read for the API | `api::extract::{ApiJson, ApiJsonOrEmpty}`, `api/inputs.rs` (`ApiQuery`, `Named`, `RawSegment`) |
+| A request's JSON body, its query and the names in its path, read for the API | `api::extract::{ApiJson, ApiJsonOrEmpty}` (the handler calls `read`) and the body types of `api/forms.rs` (`AtMost` bounds a list while it is read); `api/inputs.rs` (`ApiQuery`, `Named`, `RawSegment`) and the query types of `api/queries.rs` |
+| Which methods a path of the API takes, who may call each, and what is refused first (a lookup) | `api::routes` through `api::extract::ApiRoute` (`.get(Who, handler)` and its kin, `.administrators()`, `.refusing(..)`, `.small()`), each path registered by `routed` (which also registers the forms with an empty segment); `Who` is `Anyone`, `Users`, `Administrators` or `SetupOrAdministrators`, and an administrators' handler takes the proof `Administrator` first |
 | A query and a form's body of a page of the platform's own, strictly read as a serde type; the name in a path | `page_input::{PageQuery, PageForm, Name}` |
 | How a route of the Dashboard or the sign-in address is built and gated (the methods, the `Allow`, the gate outside the router) | `page_routes::{PageRoute, Surface, gated}` |
 | Who is signed in at the Dashboard, the origin rule and the administrators' gate before its routes decide anything, its `405`/`404`/`403` pages | `dashboard::routes::{Dashboard (admit), PageError}` |

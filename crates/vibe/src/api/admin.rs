@@ -1,17 +1,23 @@
 use std::borrow::Cow;
+use std::sync::Arc;
 
-use hyper::{Method, StatusCode};
+use axum::extract::State;
+use hyper::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::query::{LogQuery, admin_list_query, query_parameters, resource_list_query};
-use super::resources::grants_unknown;
+use super::error::{ApiError, Unavailable};
+use super::extract::Administrator;
+use super::inputs::{ApiQuery, Named, ResourceName};
+use super::queries::{
+    ApplicationsPageQuery, GroupQuery, LogQuery, OperationLogQuery, ResourcesPageQuery,
+};
 use super::wire::{
     AdminApplicationView, AdminApplicationsView, AdminGrant, AdminLocation, AdminResourceView,
     AdminResourcesView, Backend, DisabledView, EntryView, GroupGrantView, GroupGrantsView,
     SharedCountsView, UsageView,
 };
-use super::{ADMIN_READ_TIME, Api, MAX_GRANTS_LISTED, no_resource, readings_busy, took_too_long};
+use super::{ADMIN_READ_TIME, Api, ApiHost, MAX_GRANTS_LISTED, took_too_long};
 use crate::answer::Answer;
 use crate::log;
 use crate::oplog::LoggedEntry;
@@ -24,8 +30,6 @@ const MAX_GRANTS_SHOWN: usize = 200;
 
 /// The most one page of `GET /v1/admin/resources` may hold.
 const MAX_ADMIN_LIST_BYTES: usize = 4 * 1024 * 1024;
-
-const ADMIN_RESOURCES_FORM: &str = "?limit=<1 to 100>&after=<a Resource's name>";
 
 /// One Resource's page: what `GET /v1/admin/resources/<name>` answers of
 /// it, and every Grant `GET /v1/resources/<name>/grants` answers (up to
@@ -157,6 +161,61 @@ pub(crate) enum AdminRead {
     Failed(#[source] DbError),
 }
 
+impl From<AdminRead> for ApiError {
+    fn from(error: AdminRead) -> Self {
+        match error {
+            AdminRead::Busy => Self::Unavailable(Unavailable::ReadingsBusy),
+            AdminRead::TooLong(_) => Self::Unavailable(Unavailable::ReadingTookTooLong),
+            AdminRead::Failed(error) => Self::Database(error),
+        }
+    }
+}
+
+/// `GET /v1/admin/resources`, by a Platform administrator.
+pub(super) async fn resources_list<H: ApiHost>(
+    _administrator: Administrator,
+    State(host): State<Arc<H>>,
+    page: Result<ApiQuery<ResourcesPageQuery>, ApiError>,
+) -> Result<Answer, ApiError> {
+    host.api().admin_resources(page.map(|page| page.0)).await
+}
+
+/// `GET /v1/admin/resources/<name>`, by a Platform administrator.
+pub(super) async fn resource<H: ApiHost>(
+    _administrator: Administrator,
+    State(host): State<Arc<H>>,
+    Named(ResourceName(name)): Named<ResourceName>,
+) -> Result<Answer, ApiError> {
+    host.api().admin_resource(&name).await
+}
+
+/// `GET /v1/admin/grants?group=<group>`, by a Platform administrator.
+pub(super) async fn grants<H: ApiHost>(
+    _administrator: Administrator,
+    State(host): State<Arc<H>>,
+    query: Result<ApiQuery<GroupQuery>, ApiError>,
+) -> Result<Answer, ApiError> {
+    host.api().admin_grants(query.map(|query| query.0)).await
+}
+
+/// `GET /v1/operation-log`, by a Platform administrator.
+pub(super) async fn operation_log<H: ApiHost>(
+    _administrator: Administrator,
+    State(host): State<Arc<H>>,
+    query: Result<ApiQuery<OperationLogQuery>, ApiError>,
+) -> Result<Answer, ApiError> {
+    host.api().operation_log(query.map(|query| query.0)).await
+}
+
+/// `GET /v1/admin/applications`, by a Platform administrator.
+pub(super) async fn applications<H: ApiHost>(
+    _administrator: Administrator,
+    State(host): State<Arc<H>>,
+    page: Result<ApiQuery<ApplicationsPageQuery>, ApiError>,
+) -> Result<Answer, ApiError> {
+    host.api().every_application(page.map(|page| page.0)).await
+}
+
 /// Which Applications a reading of every Application reads.
 #[derive(Clone, Copy)]
 pub(crate) enum Which<'a> {
@@ -191,24 +250,17 @@ impl EveryApplication {
 impl Api {
     /// `GET /v1/admin/resources` (blackbox/CONTRACT.md, "Resources and
     /// Grants in full: Listing, for administrators").
-    pub(super) async fn admin_resources(&self, method: &Method, query: Option<&str>) -> Answer {
-        if *method != Method::GET {
-            return Answer::method_not_allowed(method, "GET");
-        }
-        let (after, limit) = match resource_list_query(query) {
-            Ok(query) => query,
-            Err(problem) => {
-                return Answer::malformed(&problem.message(), ADMIN_RESOURCES_FORM);
-            }
-        };
+    pub(super) async fn admin_resources(
+        &self,
+        page: Result<ResourcesPageQuery, ApiError>,
+    ) -> Result<Answer, ApiError> {
+        let (after, limit) = page?.into_page();
         match self.read_admin_resources(after.as_deref(), limit).await {
-            Ok(read) => Answer::json(StatusCode::OK, &read),
-            Err(AdminResourceRead::Unknown(name)) => grants_unknown(&name),
-            Err(AdminResourceRead::Failed(error)) => Answer::unavailable(&error),
+            Ok(read) => Ok(Answer::json(StatusCode::OK, &read)),
+            Err(AdminResourceRead::Unknown(name)) => Err(ApiError::grants_unknown(&name)),
+            Err(AdminResourceRead::Failed(error)) => Err(error.into()),
             Err(AdminResourceRead::NoSuchResource | AdminResourceRead::Found(_)) => {
-                Answer::unavailable(&DbError::unexpected(
-                    "a list of Resources is not one Resource",
-                ))
+                Err(DbError::unexpected("a list of Resources is not one Resource").into())
             }
         }
     }
@@ -269,20 +321,13 @@ impl Api {
     }
 
     /// `GET /v1/admin/resources/<name>`.
-    pub(super) async fn admin_resource(
-        &self,
-        method: &Method,
-        name: &str,
-    ) -> Result<Answer, DbError> {
-        if *method != Method::GET {
-            return Ok(Answer::method_not_allowed(method, "GET"));
+    pub(super) async fn admin_resource(&self, name: &str) -> Result<Answer, ApiError> {
+        match self.read_admin_resource(name).await {
+            AdminResourceRead::Found(read) => Ok(Answer::json(StatusCode::OK, &read.view())),
+            AdminResourceRead::NoSuchResource => Err(ApiError::NoResource),
+            AdminResourceRead::Unknown(name) => Err(ApiError::grants_unknown(&name)),
+            AdminResourceRead::Failed(error) => Err(error.into()),
         }
-        Ok(match self.read_admin_resource(name).await {
-            AdminResourceRead::Found(read) => Answer::json(StatusCode::OK, &read.view()),
-            AdminResourceRead::NoSuchResource => no_resource(),
-            AdminResourceRead::Unknown(name) => grants_unknown(&name),
-            AdminResourceRead::Failed(error) => Answer::unavailable(&error),
-        })
     }
 
     /// One Resource as `GET /v1/admin/resources/<name>` answers it and
@@ -408,44 +453,24 @@ impl Api {
     /// "Resources and Grants in full: The Grants of a Group"): every Grant
     /// the Group holds, by Resource's name, from memory; a Resource whose
     /// Grants are not known is read back, and `503` while it still is not.
-    pub(super) async fn admin_grants(&self, method: &Method, query: Option<&str>) -> Answer {
-        if *method != Method::GET {
-            return Answer::method_not_allowed(method, "GET");
-        }
-        let named = match query_parameters(query, &["group"]) {
-            Ok(found) => found,
-            Err(_) => {
-                return Answer::error(
-                    StatusCode::BAD_REQUEST,
-                    "malformed",
-                    "?group is given twice or is not percent-encoded: send one Group, percent-encoded",
-                );
-            }
-        };
-        let Some(group) = named.get("group") else {
-            return Answer::error(
-                StatusCode::BAD_REQUEST,
-                "malformed",
-                "?group is missing: give one Group, percent-encoded",
-            );
-        };
-        if !resources::is_group(group) {
-            return Answer::error(
-                StatusCode::BAD_REQUEST,
-                "malformed",
-                "?group is not 1 to 256 bytes of UTF-8 without a control character: give one Group",
-            );
-        }
+    pub(super) async fn admin_grants(
+        &self,
+        query: Result<GroupQuery, ApiError>,
+    ) -> Result<Answer, ApiError> {
+        let group = query?.group();
+        let group = &group;
         let deadline = tokio::time::Instant::now() + resources::READ_BACK_WAIT;
         let mut grants = Vec::new();
         for resource in self.resources.list() {
             match self.resources.read_back(&resource, deadline).await {
                 resources::ReadBack::Known => {}
                 resources::ReadBack::Removed => continue,
-                resources::ReadBack::Unknown => return grants_unknown(&resource.name),
+                resources::ReadBack::Unknown => {
+                    return Err(ApiError::grants_unknown(&resource.name));
+                }
             }
             let Some(entry) = resource.grant_named(group) else {
-                return grants_unknown(&resource.name);
+                return Err(ApiError::grants_unknown(&resource.name));
             };
             if let Some(entry) = entry {
                 grants.push(GroupGrantView {
@@ -457,39 +482,31 @@ impl Api {
                 });
             }
         }
-        Answer::json(
+        Ok(Answer::json(
             StatusCode::OK,
             &GroupGrantsView {
                 group: Cow::Borrowed(group),
                 grants,
             },
-        )
+        ))
     }
 
     /// `GET /v1/operation-log`, by a Platform administrator, with its
     /// filters (blackbox/CONTRACT.md, "What Platform administrators see and
     /// stop: Reading the Operation log").
-    pub(super) async fn operation_log(&self, method: &Method, query: Option<&str>) -> Answer {
-        if method != Method::GET {
-            return Answer::method_not_allowed(method, "GET");
-        }
-        let asked = match LogQuery::read(query) {
-            Ok(asked) => asked,
-            Err(problem) => {
-                return Answer::error(StatusCode::BAD_REQUEST, "malformed", &problem.message());
-            }
-        };
+    pub(super) async fn operation_log(
+        &self,
+        query: Result<OperationLogQuery, ApiError>,
+    ) -> Result<Answer, ApiError> {
+        let asked = query?
+            .into_asked()
+            .map_err(|problem| ApiError::BadQuery(problem.message()))?;
         match self.read_operation_log(&asked).await {
-            Ok((entries, earlier)) => {
-                Answer::json(StatusCode::OK, &EntriesView { entries, earlier })
-            }
-            Err(AdminRead::Busy) => readings_busy(),
-            Err(AdminRead::TooLong(_)) => Answer::error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "unavailable",
-                "the reading took too long (more than 10 seconds in the platform database) and was ended: narrow it, with since and until or another filter, and read again",
-            ),
-            Err(AdminRead::Failed(error)) => Answer::unavailable(&error),
+            Ok((entries, earlier)) => Ok(Answer::json(
+                StatusCode::OK,
+                &EntriesView { entries, earlier },
+            )),
+            Err(error) => Err(error.into()),
         }
     }
 
@@ -541,24 +558,19 @@ impl Api {
 
     /// `GET /v1/admin/applications`, by a Platform administrator
     /// (blackbox/CONTRACT.md, "Every Application, on the platform's API").
-    pub(super) async fn every_application(&self, method: &Method, query: Option<&str>) -> Answer {
-        if method != Method::GET {
-            return Answer::method_not_allowed(method, "GET");
-        }
-        let (after, limit) = match admin_list_query(query) {
-            Ok(asked) => asked,
-            Err(problem) => {
-                return Answer::error(StatusCode::BAD_REQUEST, "malformed", &problem.message());
-            }
-        };
+    pub(super) async fn every_application(
+        &self,
+        page: Result<ApplicationsPageQuery, ApiError>,
+    ) -> Result<Answer, ApiError> {
+        let (after, limit) = page?.into_page();
         let read = match self
             .read_every_application(Which::After(after.as_deref()), limit)
             .await
         {
             Ok(read) => read,
-            Err(AdminRead::Busy) => return readings_busy(),
+            Err(AdminRead::Busy) => return Err(ApiError::Unavailable(Unavailable::ReadingsBusy)),
             Err(AdminRead::TooLong(error) | AdminRead::Failed(error)) => {
-                return Answer::unavailable(&error);
+                return Err(error.into());
             }
         };
         let applications = read
@@ -569,13 +581,13 @@ impl Api {
                 self.admin_view(application, declared_access.as_ref(), *declared_more)
             })
             .collect();
-        Answer::json(
+        Ok(Answer::json(
             StatusCode::OK,
             &AdminApplicationsView {
                 applications,
                 next: read.next().map(Cow::Borrowed),
             },
-        )
+        ))
     }
 
     /// One reading of every Application for Platform administrators, as

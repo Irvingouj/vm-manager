@@ -1,20 +1,34 @@
+//! The Resources' paths of the API (blackbox/CONTRACT.md, "Resources and
+//! Grants in full"): a handler for each method of each path, registered in
+//! [`super::routes`], and what each does on the [`Api`].
+//!
+//! Where the contract orders a refusal first (a Resource that is not there
+//! is `404` before a method the path does not take is `405`), the path's
+//! wrong-method handler ([`found_then_405`], [`grants_then_405`]) looks it up
+//! before it answers `405`.
+
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use hyper::{Method, StatusCode};
+use axum::extract::State;
+use hyper::StatusCode;
 use serde_json::json;
 
+use super::error::{
+    ApiError, Full, Meanwhile, PullFailed, Sealing, Stopped, Taken, Unavailable, WrongKind,
+};
+use super::extract::{Administrator, ApiJson, RequestId, Signed, WrongMethod};
 use super::forms::{
-    GRANT_FORM, LOCATION_FORM, LOGINS_FORM, PATCH_FORM, RESOURCE_FORM, ToRegister, read_grant,
-    read_location, read_logins_change, read_resource, read_text_change,
+    FormProblem, GRANT_FORM, GrantIn, LOGINS_FORM, LocationIn, LoginsIn, PATCH_FORM, PatchIn,
+    RESOURCE_FORM, RegisterIn, ToRegister,
 };
+use super::inputs::{Group, Named, RawSegment, ResourceName};
 use super::wire::{
-    AdminChangedView, AdminLocation, Backend, Extras, GrantRevoked, GrantSet, GrantView,
-    GrantsView, LocationChangedView, LoginFailed, LoginFailure, NoGrant, RegisteredView,
-    RemoveView, RemovedDeclaredBy, ResourceRead, ResourceView, ResourcesView, StorageStructureView,
-    StructureView,
+    AdminChangedView, AdminLocation, Backend, GrantRevoked, GrantSet, GrantView, GrantsView,
+    LocationChangedView, RegisteredView, RemoveView, RemovedDeclaredBy, ResourceRead, ResourceView,
+    ResourcesView, StorageStructureView, StructureView,
 };
-use super::{Api, MAX_GRANTS_LISTED, no_resource};
+use super::{Api, ApiHost, MAX_GRANTS_LISTED};
 use crate::answer::Answer;
 use crate::log;
 use crate::oplog::Ending;
@@ -36,64 +50,151 @@ const CHECK_WHOLE: std::time::Duration = std::time::Duration::from_secs(10);
 /// to the platform database.
 const WRITE_TURN_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// `409 too-many`: a 1,001st Resource.
-fn too_many() -> Answer {
-    Answer::error(
-        StatusCode::CONFLICT,
-        "too-many",
-        "the installation holds the 1,000 Resources it may hold: remove one before registering another",
-    )
+/// `GET /v1/resources`, by anyone signed in.
+pub(super) async fn list<H: ApiHost>(
+    State(host): State<Arc<H>>,
+    signed: Signed,
+) -> Result<Answer, ApiError> {
+    host.api().resources_list(&signed.user).await
 }
 
-/// `503 busy`: two checks are running already.
-fn checks_busy() -> Answer {
-    Answer::error(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "busy",
-        "two checks of a Resource's logins are running now: nothing was connected or stored; try again shortly",
-    )
+/// `POST /v1/resources`, by a Platform administrator.
+pub(super) async fn register<H: ApiHost>(
+    administrator: Administrator,
+    State(host): State<Arc<H>>,
+    body: ApiJson<RegisterIn>,
+) -> Result<Answer, ApiError> {
+    let body = body.read()?;
+    host.api()
+        .register_resource(&administrator.user, body)
+        .await
 }
 
-/// `422 login-failed`: every login that failed, in the order read, write,
-/// structure, and nothing of what it holds.
-fn login_failed(failures: &[resources::Failure]) -> Answer {
-    let failed: Vec<LoginFailure> = failures
-        .iter()
-        .map(|failure| LoginFailure {
-            login: failure.login.word().to_owned(),
-            why: failure.why.to_owned(),
-        })
-        .collect();
-    let named: Vec<&str> = failures.iter().map(|f| f.login.word()).collect();
-    let message = format!(
-        "the {} login of the Resource cannot be used: nothing was stored. Look at the role and its password at the shared database, and at the host and port; then register the Resource again",
-        named.join(", ")
-    );
-    Answer::refusal(
-        StatusCode::UNPROCESSABLE_ENTITY,
-        "login-failed",
-        &message,
-        Extras::LoginFailed(LoginFailed { failed }),
-    )
+/// `GET /v1/resources/<name>`, by anyone signed in.
+pub(super) async fn show<H: ApiHost>(
+    State(host): State<Arc<H>>,
+    signed: Signed,
+    Named(ResourceName(name)): Named<ResourceName>,
+) -> Result<Answer, ApiError> {
+    host.api().resource(&signed.user, &name).await
 }
 
-/// `503 unavailable`: another change of the Resource holds its turn; nothing
-/// was sent.
-fn busy_resource() -> Answer {
-    Answer::error(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "unavailable",
-        "another change of this Resource is running now: nothing was changed; try again shortly",
-    )
+/// A method a path of a Resource does not take, where `404` for a Resource
+/// that is not there comes first.
+pub(super) async fn found_then_405<H: ApiHost>(
+    State(host): State<Arc<H>>,
+    Named(ResourceName(name)): Named<ResourceName>,
+    wrong: WrongMethod,
+) -> ApiError {
+    match host.api().found(&name).await {
+        Ok(_) => wrong.error(),
+        Err(error) => error,
+    }
 }
 
-/// `409 too-many`: a 1,001st Grant for a Group that held none.
-fn too_many_grants() -> Answer {
-    Answer::error(
-        StatusCode::CONFLICT,
-        "too-many",
-        "the Resource holds the 1,000 Grants it may hold: revoke one that is no longer needed before giving another",
-    )
+/// `PATCH /v1/resources/<name>`, by a Platform administrator.
+pub(super) async fn patch<H: ApiHost>(
+    administrator: Administrator,
+    State(host): State<Arc<H>>,
+    Named(ResourceName(name)): Named<ResourceName>,
+    body: ApiJson<PatchIn>,
+) -> Result<Answer, ApiError> {
+    let api = host.api();
+    let resource = api.found(&name).await?;
+    api.patch_resource(&administrator.user, &resource, body)
+        .await
+}
+
+/// `DELETE /v1/resources/<name>`, by a Platform administrator.
+pub(super) async fn remove<H: ApiHost>(
+    administrator: Administrator,
+    State(host): State<Arc<H>>,
+    Named(ResourceName(name)): Named<ResourceName>,
+) -> Result<Answer, ApiError> {
+    let api = host.api();
+    let resource = api.found(&name).await?;
+    api.remove_resource(&administrator.user, &resource).await
+}
+
+/// `PUT /v1/resources/<name>/connection`, by a Platform administrator.
+pub(super) async fn connection<H: ApiHost>(
+    administrator: Administrator,
+    State(host): State<Arc<H>>,
+    Named(ResourceName(name)): Named<ResourceName>,
+    body: ApiJson<LoginsIn>,
+) -> Result<Answer, ApiError> {
+    host.api()
+        .connection(&administrator.user, &name, body)
+        .await
+}
+
+/// `PUT /v1/resources/<name>/location`, by a Platform administrator.
+pub(super) async fn location<H: ApiHost>(
+    administrator: Administrator,
+    State(host): State<Arc<H>>,
+    Named(ResourceName(name)): Named<ResourceName>,
+    body: ApiJson<LocationIn>,
+) -> Result<Answer, ApiError> {
+    host.api().location(&administrator.user, &name, body).await
+}
+
+/// `GET /v1/resources/<name>/grants`, by a Platform administrator.
+pub(super) async fn grants_list<H: ApiHost>(
+    _administrator: Administrator,
+    State(host): State<Arc<H>>,
+    Named(ResourceName(name)): Named<ResourceName>,
+) -> Result<Answer, ApiError> {
+    host.api().grants_listed(&name).await
+}
+
+/// `POST /v1/resources/<name>/grants`, by a Platform administrator.
+pub(super) async fn grants_give<H: ApiHost>(
+    administrator: Administrator,
+    State(host): State<Arc<H>>,
+    Named(ResourceName(name)): Named<ResourceName>,
+    body: ApiJson<GrantIn>,
+) -> Result<Answer, ApiError> {
+    host.api()
+        .grant_given(&administrator.user, &name, body)
+        .await
+}
+
+/// A method the Grants' path does not take: `403` for who is not a Platform
+/// administrator, then `404` for a Resource that is not there, then `405`.
+pub(super) async fn grants_then_405<H: ApiHost>(
+    _administrator: Administrator,
+    State(host): State<Arc<H>>,
+    Named(ResourceName(name)): Named<ResourceName>,
+    wrong: WrongMethod,
+) -> ApiError {
+    match host.api().found(&name).await {
+        Ok(_) => wrong.error(),
+        Err(error) => error,
+    }
+}
+
+/// `DELETE /v1/resources/<name>/grants/<group>`, by a Platform
+/// administrator. The Group is read after the Resource is found: `404`
+/// comes before a Group written wrongly.
+pub(super) async fn grant_revoke<H: ApiHost>(
+    administrator: Administrator,
+    State(host): State<Arc<H>>,
+    Named(ResourceName(name)): Named<ResourceName>,
+    group: Result<RawSegment<Group>, ApiError>,
+) -> Result<Answer, ApiError> {
+    host.api()
+        .revoke_grant(&administrator.user, &name, group.map(|group| group.0))
+        .await
+}
+
+/// `GET /v1/resources/<name>/structure`, by anyone signed in.
+pub(super) async fn structure<H: ApiHost>(
+    State(host): State<Arc<H>>,
+    signed: Signed,
+    Named(ResourceName(name)): Named<ResourceName>,
+    request: RequestId,
+) -> Result<Answer, ApiError> {
+    host.api().structure(&signed.user, &request.0, &name).await
 }
 
 impl<'a> ResourceView<'a> {
@@ -122,85 +223,45 @@ impl<'a> ResourceRead<'a> {
     }
 }
 
-/// `409` `name-taken`.
-fn name_taken() -> Answer {
-    Answer::error(
-        StatusCode::CONFLICT,
-        "name-taken",
-        "a Resource with this name is registered: choose another name",
-    )
-}
-
-/// A Storage registration refused by its directory's checks.
-fn storage_refused(refused: storage::directory::Refused) -> Answer {
-    use storage::directory::Refused;
-    let status = match refused {
-        Refused::InUse => StatusCode::CONFLICT,
-        Refused::Busy => StatusCode::SERVICE_UNAVAILABLE,
-        _ => StatusCode::UNPROCESSABLE_ENTITY,
-    };
-    Answer::error(status, refused.reason(), refused.message())
-}
-
 /// The Grants of a Resource cannot be told now; the Resource's name.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
 pub(crate) struct GrantsUnknown(pub(crate) String);
 
-/// `503` `unavailable`: the Grants on the Resource `name` are not known now
-/// (crate::resources), and nothing is said on a guess.
-pub(super) fn grants_unknown(name: &str) -> Answer {
-    Answer::error(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "unavailable",
-        &format!(
-            "the platform is finding out the Grants on the Resource {name} after a change of them whose answer was lost: try again shortly"
-        ),
-    )
-}
-
 impl Api {
-    pub(super) async fn resources_route(
-        &self,
-        user: &User,
-        method: &Method,
-        body: &[u8],
-    ) -> Result<Answer, DbError> {
-        if method == Method::GET {
-            // Grants memory does not know now are read back, without
-            // waiting; the User's access to a Resource is never guessed.
-            let all = match self.known_resources().await {
-                Ok(all) => all,
-                Err(GrantsUnknown(name)) => return Ok(grants_unknown(&name)),
-            };
-            let groups = user.group_names();
-            let mut resources = Vec::with_capacity(all.len());
-            for resource in &all {
-                match ResourceRead::of(resource, &groups) {
-                    Some(read) => resources.push(read),
-                    None => return Ok(grants_unknown(&resource.name)),
-                }
-            }
-            let resources = ResourcesView { resources };
-            return Ok(Answer::json(StatusCode::OK, &resources));
-        }
-        if method != Method::POST {
-            return Ok(Answer::method_not_allowed(method, "GET or POST"));
-        }
-        let new = match read_resource(body) {
-            Ok(new) => new,
-            Err(problem) => return Ok(Answer::malformed(&problem.message(), RESOURCE_FORM)),
+    /// The Resources, as the User may read them.
+    async fn resources_list(&self, user: &User) -> Result<Answer, ApiError> {
+        // Grants memory does not know now are read back, without
+        // waiting; the User's access to a Resource is never guessed.
+        let all = match self.known_resources().await {
+            Ok(all) => all,
+            Err(GrantsUnknown(name)) => return Err(ApiError::grants_unknown(&name)),
         };
+        let groups = user.group_names();
+        let mut resources = Vec::with_capacity(all.len());
+        for resource in &all {
+            match ResourceRead::of(resource, &groups) {
+                Some(read) => resources.push(read),
+                None => return Err(ApiError::grants_unknown(&resource.name)),
+            }
+        }
+        let resources = ResourcesView { resources };
+        Ok(Answer::json(StatusCode::OK, &resources))
+    }
+
+    /// `POST /v1/resources`: the body read, the name checked, then the
+    /// registration in the order the contract gives.
+    async fn register_resource(&self, user: &User, body: RegisterIn) -> Result<Answer, ApiError> {
+        let new = body.into_register().map_err(|problem| ApiError::Invalid {
+            problem,
+            form: RESOURCE_FORM,
+        })?;
         let name = match &new {
             ToRegister::Database(new) => &new.name,
             ToRegister::Storage { name, .. } => name,
         };
         if !is_resource_name(name) {
-            return Ok(Answer::error(
-                StatusCode::BAD_REQUEST,
-                "invalid-name",
-                "a Resource's name is 1 to 63 lower-case letters, digits and underscores, starting with a letter",
-            ));
+            return Err(ApiError::InvalidResourceName);
         }
         let new = match new {
             ToRegister::Database(new) => {
@@ -209,20 +270,16 @@ impl Api {
                 // without: nothing is registered (blackbox/CONTRACT.md,
                 // "Resources and Grants in full: At start").
                 if !self.resources.has_vault() {
-                    return Ok(Answer::error(
-                        StatusCode::CONFLICT,
-                        "no-secret-key",
-                        "a database Resource's logins are sealed under the installation's key, and this program was started without it: start the program with VIBE_SECRET_KEY (32 random bytes in base64, as `openssl rand -base64 32` makes them), then register the Resource again",
-                    ));
+                    return Err(ApiError::NoSecretKey(Sealing::Registration));
                 }
                 // Name taken and too many, from memory, before any check
                 // (CONTRACT.md, "Registering a database, checked: Order of
                 // refusals").
                 if self.resources.get(&new.name).is_some() {
-                    return Ok(name_taken());
+                    return Err(ApiError::NameTaken(Taken::Resource));
                 }
                 if self.resources.list().len() >= resources::MAX_RESOURCES {
-                    return Ok(too_many());
+                    return Err(ApiError::TooMany(Full::Resources));
                 }
                 new
             }
@@ -242,7 +299,7 @@ impl Api {
         // runs while another two do (CONTRACT.md, "Registering a database,
         // checked"; "Bounds").
         let Ok(_checking) = self.checks.try_acquire() else {
-            return Ok(checks_busy());
+            return Err(ApiError::ChecksBusy);
         };
         let checked = match &new.reach {
             NewReach::Database(connection) => match tokio::time::timeout(
@@ -256,10 +313,7 @@ impl Api {
                     failures: connection
                         .logins()
                         .into_iter()
-                        .map(|login| resources::Failure {
-                            login,
-                            why: "timed-out",
-                        })
+                        .map(resources::Failure::timed_out)
                         .collect(),
                     warnings: Vec::new(),
                 },
@@ -277,7 +331,7 @@ impl Api {
                     }),
                 );
             }
-            return Ok(login_failed(&checked.failures));
+            return Err(ApiError::LoginFailed(checked.failures));
         }
         Ok(match self.resources.register(new, &user.id).await? {
             Registered::Registered(resource) => {
@@ -307,8 +361,8 @@ impl Api {
                     },
                 )
             }
-            Registered::NameTaken => name_taken(),
-            Registered::TooMany => too_many(),
+            Registered::NameTaken => return Err(ApiError::NameTaken(Taken::Resource)),
+            Registered::TooMany => return Err(ApiError::TooMany(Full::Resources)),
         })
     }
 
@@ -325,15 +379,17 @@ impl Api {
         owner: String,
         contact: String,
         directory: &str,
-    ) -> Result<Answer, DbError> {
+    ) -> Result<Answer, ApiError> {
         if self.resources.find(&name).await?.is_some() {
-            return Ok(name_taken());
+            return Err(ApiError::NameTaken(Taken::Resource));
         }
         if self.resources.list().len() >= resources::MAX_RESOURCES {
-            return Ok(too_many());
+            return Err(ApiError::TooMany(Full::Resources));
         }
         let Some(root) = &self.storage.root else {
-            return Ok(storage_refused(storage::directory::Refused::NotConfigured));
+            return Err(ApiError::StorageRefused(
+                storage::directory::Refused::NotConfigured,
+            ));
         };
         // Read inside the checks, under the claims' lock: not a copy made
         // now, before another registration is in memory.
@@ -345,7 +401,7 @@ impl Api {
             .await
         {
             Ok(prepared) => prepared,
-            Err(refused) => return Ok(storage_refused(refused)),
+            Err(refused) => return Err(ApiError::StorageRefused(refused)),
         };
         // Given back when this function ends, or when the request is given
         // up while the insert is on its way: no claim is held for it.
@@ -385,11 +441,11 @@ impl Api {
             }
             Ok(Registered::NameTaken) => {
                 root.undo(&self.storage.files, prepared).await;
-                Ok(name_taken())
+                Err(ApiError::NameTaken(Taken::Resource))
             }
             Ok(Registered::TooMany) => {
                 root.undo(&self.storage.files, prepared).await;
-                Ok(too_many())
+                Err(ApiError::TooMany(Full::Resources))
             }
             Err(error) => {
                 // The insert may still land. Read it back: the claim is
@@ -408,27 +464,19 @@ impl Api {
                     Ok(_) => root.undo(&self.storage.files, prepared).await,
                     Err(_) => {}
                 }
-                Err(error)
+                Err(error.into())
             }
         }
     }
 
-    pub(super) async fn resource(
-        &self,
-        user: &User,
-        method: &Method,
-        name: &str,
-        body: &[u8],
-    ) -> Result<Answer, DbError> {
-        let Some(resource) = self.resources.find(name).await? else {
-            return Ok(no_resource());
-        };
-        match *method {
-            Method::GET => {}
-            Method::PATCH => return self.patch_resource(user, &resource, body).await,
-            Method::DELETE => return self.remove_resource(user, &resource).await,
-            _ => return Ok(Answer::method_not_allowed(method, "GET, PATCH or DELETE")),
-        }
+    /// The Resource `name`, or the refusal: `404` when it is not there.
+    pub(super) async fn found(&self, name: &str) -> Result<Arc<resources::Resource>, ApiError> {
+        self.resources.find(name).await?.ok_or(ApiError::NoResource)
+    }
+
+    /// `GET /v1/resources/<name>`.
+    async fn resource(&self, user: &User, name: &str) -> Result<Answer, ApiError> {
+        let resource = self.found(name).await?;
         match self
             .resources
             .read_back(
@@ -438,13 +486,13 @@ impl Api {
             .await
         {
             resources::ReadBack::Known => {}
-            resources::ReadBack::Removed => return Ok(no_resource()),
-            resources::ReadBack::Unknown => return Ok(grants_unknown(name)),
+            resources::ReadBack::Removed => return Err(ApiError::NoResource),
+            resources::ReadBack::Unknown => return Err(ApiError::grants_unknown(name)),
         }
-        Ok(match ResourceRead::of(&resource, &user.group_names()) {
-            Some(read) => Answer::json(StatusCode::OK, &read),
-            None => grants_unknown(name),
-        })
+        match ResourceRead::of(&resource, &user.group_names()) {
+            Some(read) => Ok(Answer::json(StatusCode::OK, &read)),
+            None => Err(ApiError::grants_unknown(name)),
+        }
     }
 
     /// `DELETE /v1/resources/<name>` (blackbox/CONTRACT.md, "Resources and
@@ -457,7 +505,7 @@ impl Api {
         &self,
         user: &User,
         resource: &resources::Resource,
-    ) -> Result<Answer, DbError> {
+    ) -> Result<Answer, ApiError> {
         let mut declared: Vec<RemovedDeclaredBy> = Vec::new();
         let mut declaring: u64 = 0;
         for name in self.registry.serving_names() {
@@ -479,11 +527,9 @@ impl Api {
         let declared_by_more =
             declaring.saturating_sub(u64::try_from(declared.len()).unwrap_or(u64::MAX));
         let Some(_turn) = resource.writing(WRITE_TURN_WAIT).await else {
-            return Ok(Answer::error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "unavailable",
-                "another change of this Resource is running now: nothing was removed; try again shortly",
-            ));
+            return Err(ApiError::Unavailable(Unavailable::ResourceBusy(
+                Stopped::Removing,
+            )));
         };
         if !resource.grants_known() {
             match self
@@ -495,8 +541,10 @@ impl Api {
                 .await
             {
                 resources::ReadBack::Known => {}
-                resources::ReadBack::Removed => return Ok(no_resource()),
-                resources::ReadBack::Unknown => return Ok(grants_unknown(&resource.name)),
+                resources::ReadBack::Removed => return Err(ApiError::NoResource),
+                resources::ReadBack::Unknown => {
+                    return Err(ApiError::grants_unknown(&resource.name));
+                }
             }
         }
         // Recorded before the statement is sent: a request given up while
@@ -524,11 +572,11 @@ impl Api {
                 resource.clear_removal();
                 self.resources.forget_removed(resource);
                 unsettled.settled();
-                return Ok(no_resource());
+                return Err(ApiError::NoResource);
             }
             // The guard forgets what memory knows: the commit may land. If
             // it does, a reading finds no row and owes the record.
-            Err(error) => return Ok(Answer::unavailable(&error)),
+            Err(error) => return Err(error.into()),
         };
         resource.clear_removal();
         let held = self.resources.forget_removed(resource);
@@ -574,22 +622,23 @@ impl Api {
         &self,
         user: &User,
         resource: &resources::Resource,
-        body: &[u8],
-    ) -> Result<Answer, DbError> {
-        let change = match read_text_change(body) {
-            Ok(change) => change,
-            Err(problem) => return Ok(Answer::malformed(&problem.message(), PATCH_FORM)),
-        };
+        body: ApiJson<PatchIn>,
+    ) -> Result<Answer, ApiError> {
+        let change = body
+            .read()?
+            .into_change()
+            .map_err(|problem| ApiError::Invalid {
+                problem,
+                form: PATCH_FORM,
+            })?;
         // One write of this Resource at a time, from before the row's
         // transaction to memory; a future given up here forgets what memory
         // knows (H1's guard). The check that the program knows it is made
         // under this turn.
         let Some(_turn) = resource.writing(WRITE_TURN_WAIT).await else {
-            return Ok(Answer::error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "unavailable",
-                "another change of this Resource is running now: nothing was changed; try again shortly",
-            ));
+            return Err(ApiError::Unavailable(Unavailable::ResourceBusy(
+                Stopped::Changing,
+            )));
         };
         if !resource.grants_known() {
             match self
@@ -601,8 +650,10 @@ impl Api {
                 .await
             {
                 resources::ReadBack::Known => {}
-                resources::ReadBack::Removed => return Ok(no_resource()),
-                resources::ReadBack::Unknown => return Ok(grants_unknown(&resource.name)),
+                resources::ReadBack::Removed => return Err(ApiError::NoResource),
+                resources::ReadBack::Unknown => {
+                    return Err(ApiError::grants_unknown(&resource.name));
+                }
             }
         }
         let mut unsettled = resources::Unsettled::new(&self.resources, resource);
@@ -630,11 +681,11 @@ impl Api {
                 // Certain: no row. Memory lets it go; the guard is disarmed.
                 self.resources.forget_removed(resource);
                 unsettled.settled();
-                return Ok(no_resource());
+                return Err(ApiError::NoResource);
             }
             // The guard forgets what memory knows: the commit may land
             // after this answer.
-            Err(error) => return Ok(Answer::unavailable(&error)),
+            Err(error) => return Err(error.into()),
         };
         resource.set_texts(
             std::sync::Arc::from(description),
@@ -659,13 +710,13 @@ impl Api {
             .await
         {
             resources::ReadBack::Known => {}
-            resources::ReadBack::Removed => return Ok(no_resource()),
-            resources::ReadBack::Unknown => return Ok(grants_unknown(&resource.name)),
+            resources::ReadBack::Removed => return Err(ApiError::NoResource),
+            resources::ReadBack::Unknown => return Err(ApiError::grants_unknown(&resource.name)),
         }
-        Ok(match self.admin_resource_view(resource) {
-            Some(view) => Answer::json(StatusCode::OK, &view),
-            None => grants_unknown(&resource.name),
-        })
+        match self.admin_resource_view(resource) {
+            Some(view) => Ok(Answer::json(StatusCode::OK, &view)),
+            None => Err(ApiError::grants_unknown(&resource.name)),
+        }
     }
 
     /// `PUT /v1/resources/<name>/connection`: the checks on the logins
@@ -677,18 +728,17 @@ impl Api {
         &self,
         user: &User,
         resource: &resources::Resource,
-        body: &[u8],
-    ) -> Result<Answer, DbError> {
-        let change = match read_logins_change(body) {
-            Ok(change) => change,
-            Err(problem) => return Ok(Answer::malformed(&problem.message(), LOGINS_FORM)),
-        };
+        body: ApiJson<LoginsIn>,
+    ) -> Result<Answer, ApiError> {
+        let change = body
+            .read()?
+            .into_change()
+            .map_err(|problem| ApiError::Invalid {
+                problem,
+                form: LOGINS_FORM,
+            })?;
         if !self.resources.has_vault() {
-            return Ok(Answer::error(
-                StatusCode::CONFLICT,
-                "no-secret-key",
-                "a database Resource's logins are sealed under the installation's key, and this program was started without it: start the program with VIBE_SECRET_KEY, then replace its logins",
-            ));
+            return Err(ApiError::NoSecretKey(Sealing::Replacement));
         }
         // A replacement of a Resource the program is still finding out reads
         // its row back first, within the contract's 1 second; when it still
@@ -703,8 +753,10 @@ impl Api {
                 .await
             {
                 resources::ReadBack::Known => {}
-                resources::ReadBack::Removed => return Ok(no_resource()),
-                resources::ReadBack::Unknown => return Ok(grants_unknown(&resource.name)),
+                resources::ReadBack::Removed => return Err(ApiError::NoResource),
+                resources::ReadBack::Unknown => {
+                    return Err(ApiError::grants_unknown(&resource.name));
+                }
             }
         }
         let current = resource.connection();
@@ -748,15 +800,7 @@ impl Api {
                     missing.push("read");
                 }
                 if !missing.is_empty() {
-                    return Ok(Answer::error(
-                        StatusCode::CONFLICT,
-                        "connection-incomplete",
-                        &format!(
-                            "the Resource is not served, so a whole connection is needed: {} {} missing. Give the host, the port, the database and the read login, and the write and structure logins it should have",
-                            missing.join(", "),
-                            if missing.len() == 1 { "is" } else { "are" },
-                        ),
-                    ));
+                    return Err(ApiError::ConnectionIncomplete(missing));
                 }
                 resources::Connection::new(
                     change.host.clone().unwrap_or_default(),
@@ -791,17 +835,14 @@ impl Api {
             only
         };
         let Ok(_checking) = self.checks.try_acquire() else {
-            return Ok(checks_busy());
+            return Err(ApiError::ChecksBusy);
         };
         let checked = match tokio::time::timeout(CHECK_WHOLE, new.check_logins(&only)).await {
             Ok(checked) => checked,
             Err(_) => resources::Checked {
                 failures: only
                     .iter()
-                    .map(|login| resources::Failure {
-                        login: *login,
-                        why: "timed-out",
-                    })
+                    .map(|login| resources::Failure::timed_out(*login))
                     .collect(),
                 warnings: Vec::new(),
             },
@@ -817,17 +858,15 @@ impl Api {
                     }),
                 );
             }
-            return Ok(login_failed(&checked.failures));
+            return Err(ApiError::LoginFailed(checked.failures));
         }
         // The check holds no lock; the turn is taken after it, before the
         // row's transaction, and held until memory is what was written. The
         // check that the program knows the Resource is repeated under it.
         let Some(_turn) = resource.writing(WRITE_TURN_WAIT).await else {
-            return Ok(Answer::error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "unavailable",
-                "another change of this Resource is running now: nothing was changed; try again shortly",
-            ));
+            return Err(ApiError::Unavailable(Unavailable::ResourceBusy(
+                Stopped::Changing,
+            )));
         };
         if !resource.grants_known() {
             // The logins were checked on what memory held before the
@@ -841,13 +880,9 @@ impl Api {
                 )
                 .await;
             if reading == resources::ReadBack::Removed {
-                return Ok(no_resource());
+                return Err(ApiError::NoResource);
             }
-            return Ok(Answer::error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "unavailable",
-                "the Resource's logins changed while they were being checked: nothing was changed; ask again",
-            ));
+            return Err(ApiError::Unavailable(Unavailable::LoginsMovedWhileChecked));
         }
         let mut unsettled = resources::Unsettled::new(&self.resources, resource);
         let written = match tokio::time::timeout(
@@ -872,21 +907,17 @@ impl Api {
             Ok(resources::Replaced::NoSuchResource) => {
                 self.resources.forget_removed(resource);
                 unsettled.settled();
-                return Ok(no_resource());
+                return Err(ApiError::NoResource);
             }
             Ok(resources::Replaced::ChangedMeanwhile) => {
                 // Certain: another write's logins are the ones the row has;
                 // nothing of this one was written.
                 unsettled.settled();
-                return Ok(Answer::error(
-                    StatusCode::CONFLICT,
-                    "changed-meanwhile",
-                    "the Resource's logins changed between this replacement's check and its write: nothing was changed; ask again",
-                ));
+                return Err(ApiError::ChangedMeanwhile(Meanwhile::Logins));
             }
             // The guard forgets what memory knows: the commit may land
             // after this answer.
-            Err(error) => return Ok(Answer::unavailable(&error)),
+            Err(error) => return Err(error.into()),
         }
         self.resources.install_connection(resource, new);
         unsettled.settled();
@@ -917,42 +948,32 @@ impl Api {
             .await
         {
             resources::ReadBack::Known => {}
-            resources::ReadBack::Removed => return Ok(no_resource()),
-            resources::ReadBack::Unknown => return Ok(grants_unknown(&resource.name)),
+            resources::ReadBack::Removed => return Err(ApiError::NoResource),
+            resources::ReadBack::Unknown => return Err(ApiError::grants_unknown(&resource.name)),
         }
-        Ok(match self.admin_resource_view(resource) {
-            Some(view) => Answer::json(
+        match self.admin_resource_view(resource) {
+            Some(view) => Ok(Answer::json(
                 StatusCode::OK,
                 &AdminChangedView {
                     resource: view,
                     warnings: checked.warnings,
                 },
-            ),
-            None => grants_unknown(&resource.name),
-        })
+            )),
+            None => Err(ApiError::grants_unknown(&resource.name)),
+        }
     }
 
     /// `PUT /v1/resources/<name>/connection` (blackbox/CONTRACT.md,
     /// "Resources and Grants in full: Replacing a Resource's logins").
-    pub(super) async fn connection(
+    async fn connection(
         &self,
         user: &User,
-        method: &Method,
         name: &str,
-        body: &[u8],
-    ) -> Result<Answer, DbError> {
-        if *method != Method::PUT {
-            return Ok(Answer::method_not_allowed(method, "PUT"));
-        }
-        let Some(resource) = self.resources.find(name).await? else {
-            return Ok(no_resource());
-        };
+        body: ApiJson<LoginsIn>,
+    ) -> Result<Answer, ApiError> {
+        let resource = self.found(name).await?;
         if resource.kind == ResourceKind::Storage {
-            return Ok(Answer::error(
-                StatusCode::CONFLICT,
-                "wrong-kind",
-                "this is a Storage Resource: its place is changed with `vibe admin resource location`",
-            ));
+            return Err(ApiError::WrongKind(WrongKind::IsStorage));
         }
         self.replace_logins(user, &resource, body).await
     }
@@ -964,41 +985,28 @@ impl Api {
     /// takes the row's lock first; memory takes the new directory once the
     /// row is written; the old directory's marker and empty staging are
     /// removed, never a file.
-    pub(super) async fn location(
+    async fn location(
         &self,
         user: &User,
-        method: &Method,
         name: &str,
-        body: &[u8],
-    ) -> Result<Answer, DbError> {
-        if *method != Method::PUT {
-            return Ok(Answer::method_not_allowed(method, "PUT"));
-        }
-        let Some(resource) = self.resources.find(name).await? else {
-            return Ok(no_resource());
-        };
+        body: ApiJson<LocationIn>,
+    ) -> Result<Answer, ApiError> {
+        let resource = self.found(name).await?;
         if resource.kind != ResourceKind::Storage {
-            return Ok(Answer::error(
-                StatusCode::CONFLICT,
-                "wrong-kind",
-                "this is a database Resource, which has no location: its logins are replaced with PUT /v1/resources/<name>/connection",
-            ));
+            return Err(ApiError::WrongKind(WrongKind::IsDatabase));
         }
-        let directory = match read_location(body) {
-            Ok(directory) => directory,
-            Err(problem) => return Ok(Answer::malformed(&problem.message(), LOCATION_FORM)),
-        };
+        let directory = body.read()?.directory();
         let Some(root) = &self.storage.root else {
-            return Ok(storage_refused(storage::directory::Refused::NotConfigured));
+            return Err(ApiError::StorageRefused(
+                storage::directory::Refused::NotConfigured,
+            ));
         };
         // One write of this Resource at a time; the check that the program
         // knows it is made under that turn, in the reading this write is.
         let Some(_turn) = resource.writing(WRITE_TURN_WAIT).await else {
-            return Ok(Answer::error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "unavailable",
-                "another change of this Resource is running now: nothing was changed; try again shortly",
-            ));
+            return Err(ApiError::Unavailable(Unavailable::ResourceBusy(
+                Stopped::Changing,
+            )));
         };
         if !resource.grants_known() {
             match self
@@ -1010,12 +1018,12 @@ impl Api {
                 .await
             {
                 resources::ReadBack::Known => {}
-                resources::ReadBack::Removed => return Ok(no_resource()),
-                resources::ReadBack::Unknown => return Ok(grants_unknown(name)),
+                resources::ReadBack::Removed => return Err(ApiError::NoResource),
+                resources::ReadBack::Unknown => return Err(ApiError::grants_unknown(name)),
             }
         }
         let Some(current) = resource.storage() else {
-            return Ok(no_resource());
+            return Err(ApiError::NoResource);
         };
         let location_now = AdminLocation {
             backend: Backend::Directory,
@@ -1066,7 +1074,7 @@ impl Api {
             .await
         {
             Ok(prepared) => prepared,
-            Err(refused) => return Ok(storage_refused(refused)),
+            Err(refused) => return Err(ApiError::StorageRefused(refused)),
         };
         let new = storage::Location::Directory {
             directory: prepared.directory.to_string_lossy().into_owned(),
@@ -1177,18 +1185,14 @@ impl Api {
                     resource.clear_location_change();
                 }
                 root.undo(&self.storage.files, prepared).await;
-                Ok(Answer::error(
-                    StatusCode::CONFLICT,
-                    "changed-meanwhile",
-                    "the Resource's location changed between this change's finding and its write: nothing was changed; ask again",
-                ))
+                Err(ApiError::ChangedMeanwhile(Meanwhile::Location))
             }
             Ok(resources::LocationChanged::NoSuchResource) => {
                 unsettled.settled();
                 resource.clear_location_change();
                 root.undo(&self.storage.files, prepared).await;
                 self.resources.forget_removed(&resource);
-                Ok(no_resource())
+                Err(ApiError::NoResource)
             }
             Err(error) => {
                 // The answer is lost: memory forgets, and the row is read
@@ -1210,70 +1214,74 @@ impl Api {
                     // Resource's; what the change made there goes.
                     root.undo(&self.storage.files, prepared).await;
                 }
-                Ok(Answer::unavailable(&error))
+                Err(error.into())
             }
         }
     }
 
-    pub(super) async fn grants(
+    /// `GET /v1/resources/<name>/grants`.
+    async fn grants_listed(&self, name: &str) -> Result<Answer, ApiError> {
+        let resource = self.found(name).await?;
+        match self
+            .resources
+            .read_back(
+                &resource,
+                tokio::time::Instant::now() + resources::READ_BACK_WAIT,
+            )
+            .await
+        {
+            resources::ReadBack::Known => {}
+            resources::ReadBack::Removed => return Err(ApiError::NoResource),
+            resources::ReadBack::Unknown => return Err(ApiError::grants_unknown(name)),
+        }
+        let Some((grants, grants_more)) = resource.grants_page(MAX_GRANTS_LISTED) else {
+            return Err(ApiError::grants_unknown(name));
+        };
+        let view = GrantsView {
+            grants: grants
+                .iter()
+                .map(|entry| GrantView {
+                    group: Cow::Borrowed(&entry.group),
+                    access: Access::from(entry.level),
+                    granted_by: entry.granted_by.as_deref().map(Cow::Borrowed),
+                    granted_at: entry.granted_at.as_deref().map(Cow::Borrowed),
+                })
+                .collect(),
+            grants_more,
+        };
+        Ok(Answer::json(StatusCode::OK, &view))
+    }
+
+    /// `POST /v1/resources/<name>/grants`: the Resource found first, then
+    /// the body read.
+    async fn grant_given(
         &self,
         user: &User,
-        method: &Method,
         name: &str,
-        body: &[u8],
-    ) -> Result<Answer, DbError> {
-        let Some(resource) = self.resources.find(name).await? else {
-            return Ok(no_resource());
-        };
-        if method == Method::GET {
-            match self
-                .resources
-                .read_back(
-                    &resource,
-                    tokio::time::Instant::now() + resources::READ_BACK_WAIT,
-                )
-                .await
-            {
-                resources::ReadBack::Known => {}
-                resources::ReadBack::Removed => return Ok(no_resource()),
-                resources::ReadBack::Unknown => return Ok(grants_unknown(name)),
-            }
-            let Some((grants, grants_more)) = resource.grants_page(MAX_GRANTS_LISTED) else {
-                return Ok(grants_unknown(name));
-            };
-            let view = GrantsView {
-                grants: grants
-                    .iter()
-                    .map(|entry| GrantView {
-                        group: Cow::Borrowed(&entry.group),
-                        access: Access::from(entry.level),
-                        granted_by: entry.granted_by.as_deref().map(Cow::Borrowed),
-                        granted_at: entry.granted_at.as_deref().map(Cow::Borrowed),
-                    })
-                    .collect(),
-                grants_more,
-            };
-            return Ok(Answer::json(StatusCode::OK, &view));
-        }
-        if method != Method::POST {
-            return Ok(Answer::method_not_allowed(method, "GET or POST"));
-        }
-        let (group, level) = match read_grant(body) {
-            Ok(grant) => grant,
-            Err(problem) => return Ok(Answer::malformed(&problem.message(), GRANT_FORM)),
-        };
+        body: ApiJson<GrantIn>,
+    ) -> Result<Answer, ApiError> {
+        let resource = self.found(name).await?;
+        let (group, level) = body
+            .read()?
+            .into_grant()
+            .map_err(|problem| ApiError::Invalid {
+                problem,
+                form: GRANT_FORM,
+            })?;
         if !resources::level_allowed(resource.kind, level) {
-            return Ok(Answer::malformed(
-                "access is not read or write: a Storage Resource has two levels, read and write",
-                GRANT_FORM,
-            ));
+            return Err(ApiError::Invalid {
+                problem: FormProblem::Fixed(
+                    "access is not read or write: a Storage Resource has two levels, read and write",
+                ),
+                form: GRANT_FORM,
+            });
         }
         let granted = self
             .resources
             .write_grant(&resource, &group, Some(level), &user.id)
             .await?;
-        Ok(match granted {
-            GrantWritten::Written(change) => Answer::json(
+        match granted {
+            GrantWritten::Written(change) => Ok(Answer::json(
                 StatusCode::OK,
                 &GrantSet {
                     resource: Cow::Borrowed(&resource.name),
@@ -1282,12 +1290,14 @@ impl Api {
                     changed: change.changed,
                     was: change.was.map(Access::from),
                 },
-            ),
-            GrantWritten::TooMany => too_many_grants(),
-            GrantWritten::NoSuchResource => no_resource(),
-            GrantWritten::Unknown => grants_unknown(&resource.name),
-            GrantWritten::Busy => busy_resource(),
-        })
+            )),
+            GrantWritten::TooMany => Err(ApiError::TooMany(Full::Grants)),
+            GrantWritten::NoSuchResource => Err(ApiError::NoResource),
+            GrantWritten::Unknown => Err(ApiError::grants_unknown(&resource.name)),
+            GrantWritten::Busy => Err(ApiError::Unavailable(Unavailable::ResourceBusy(
+                Stopped::Changing,
+            ))),
+        }
     }
 
     /// `DELETE /v1/resources/<name>/grants/<group>`
@@ -1295,50 +1305,20 @@ impl Api {
     /// Grant"): the Group decoded after the path is split (so a `%2F` is
     /// one segment), `404` before it is looked at, then one transaction
     /// under the Resource's write turn that answers what it held.
-    pub(super) async fn revoke_grant(
+    async fn revoke_grant(
         &self,
         user: &User,
-        method: &Method,
         name: &str,
-        written: &str,
-        _body: &[u8],
-    ) -> Answer {
-        if *method != Method::DELETE {
-            return Answer::method_not_allowed(method, "DELETE");
-        }
-        let Some(resource) = (match self.resources.find(name).await {
-            Ok(found) => found,
-            Err(error) => return Answer::unavailable(&error),
-        }) else {
-            return no_resource();
-        };
-        let group = match crate::percent::decode(written, false) {
-            Some(group) if resources::is_group(&group) => group,
-            Some(_) => {
-                return Answer::error(
-                    StatusCode::BAD_REQUEST,
-                    "malformed",
-                    "the Group in the path is not 1 to 256 bytes of UTF-8 without a control character: send the Group percent-encoded as one path segment",
-                );
-            }
-            None => {
-                return Answer::error(
-                    StatusCode::BAD_REQUEST,
-                    "malformed",
-                    "the Group in the path is not percent-encoded UTF-8: send it percent-encoded as one path segment",
-                );
-            }
-        };
-        let revoked = match self
+        group: Result<Group, ApiError>,
+    ) -> Result<Answer, ApiError> {
+        let resource = self.found(name).await?;
+        let Group(group) = group?;
+        let revoked = self
             .resources
             .write_grant(&resource, &group, None, &user.id)
-            .await
-        {
-            Ok(revoked) => revoked,
-            Err(error) => return Answer::unavailable(&error),
-        };
+            .await?;
         match revoked {
-            GrantWritten::Written(change) => Answer::json(
+            GrantWritten::Written(change) => Ok(Answer::json(
                 StatusCode::OK,
                 &GrantRevoked {
                     resource: Cow::Borrowed(&resource.name),
@@ -1346,11 +1326,13 @@ impl Api {
                     changed: change.changed,
                     was: change.was.map(Access::from),
                 },
-            ),
-            GrantWritten::TooMany => too_many_grants(),
-            GrantWritten::NoSuchResource => no_resource(),
-            GrantWritten::Unknown => grants_unknown(&resource.name),
-            GrantWritten::Busy => busy_resource(),
+            )),
+            GrantWritten::TooMany => Err(ApiError::TooMany(Full::Grants)),
+            GrantWritten::NoSuchResource => Err(ApiError::NoResource),
+            GrantWritten::Unknown => Err(ApiError::grants_unknown(&resource.name)),
+            GrantWritten::Busy => Err(ApiError::Unavailable(Unavailable::ResourceBusy(
+                Stopped::Changing,
+            ))),
         }
     }
 
@@ -1361,21 +1343,8 @@ impl Api {
     /// database, and completed after; the pull (crate::structure) within its
     /// time and bytes. A Storage Resource answers what a pull needs of it:
     /// its name, kind, the User's Grant and whom to ask, and no structure.
-    pub(super) async fn structure(
-        &self,
-        user: &User,
-        request: &str,
-        method: &Method,
-        name: &str,
-    ) -> Answer {
-        let resource = match self.resources.find(name).await {
-            Ok(Some(resource)) => resource,
-            Ok(None) => return no_resource(),
-            Err(error) => return Answer::unavailable(&error),
-        };
-        if method != Method::GET {
-            return Answer::method_not_allowed(method, "GET");
-        }
+    async fn structure(&self, user: &User, request: &str, name: &str) -> Result<Answer, ApiError> {
+        let resource = self.found(name).await?;
         match self
             .resources
             .read_back(
@@ -1385,8 +1354,8 @@ impl Api {
             .await
         {
             resources::ReadBack::Known => {}
-            resources::ReadBack::Removed => return no_resource(),
-            resources::ReadBack::Unknown => return grants_unknown(name),
+            resources::ReadBack::Removed => return Err(ApiError::NoResource),
+            resources::ReadBack::Unknown => return Err(ApiError::grants_unknown(name)),
         }
         let groups = user.group_names();
         let decided = resource.with_grants(|grants| {
@@ -1405,28 +1374,16 @@ impl Api {
             (decision, authz::held(&groups, grants))
         });
         let Some((decision, held)) = decided else {
-            return grants_unknown(name);
+            return Err(ApiError::grants_unknown(name));
         };
         if let authz::Decision::Refuse(_) = decision {
-            if let Err(error) = self
-                .log
-                .refused_structure(request, &user.id, name, "no-grant")
-                .await
-            {
-                return Answer::unavailable(&error);
+            if let Err(error) = self.log.refused_structure(request, &user.id, name).await {
+                return Err(error.into());
             }
-            let contact = resource.contact();
-            return Answer::refusal(
-                StatusCode::FORBIDDEN,
-                "no-grant",
-                &format!(
-                    "you hold no Grant on the Resource {name}: ask {contact} for one, and do not build against {name} until you have it"
-                ),
-                Extras::NoGrant(NoGrant {
-                    resource: name.to_owned(),
-                    contact: contact.as_ref().to_owned(),
-                }),
-            );
+            return Err(ApiError::NoGrant {
+                resource: name.to_owned(),
+                contact: resource.contact().as_ref().to_owned(),
+            });
         }
         // A Storage Resource has no structure to pull: the answer is the
         // Resource and the User's Grant, and nothing of a database
@@ -1435,7 +1392,7 @@ impl Api {
         if resource.kind == ResourceKind::Storage {
             let id = match self.log.begin_structure(request, &user.id, name).await {
                 Ok(id) => id,
-                Err(error) => return Answer::unavailable(&error),
+                Err(error) => return Err(error.into()),
             };
             // From the entry written to the answer, as a database's pull is
             // measured; there is no file work in it.
@@ -1463,19 +1420,19 @@ impl Api {
                     json!({ "resource": name, "error": error.to_string() }),
                 );
             }
-            return answer;
+            return Ok(answer);
         }
         // Taken before the entry is written and anything is sent; held to the
         // end of this function, or given back as its future is dropped.
         let pulling = resource.pulling();
         let id = match self.log.begin_structure(request, &user.id, name).await {
             Ok(id) => id,
-            Err(error) => return Answer::unavailable(&error),
+            Err(error) => return Err(error.into()),
         };
         let Some(_pulling) = pulling else {
             let ending = Ending {
                 outcome: "failed",
-                error: Some("busy"),
+                error: Some(structure::BUSY),
                 rows: None,
                 duration_ms: None,
                 began_nothing: false,
@@ -1486,14 +1443,7 @@ impl Api {
                     json!({ "resource": name, "error": error.to_string() }),
                 );
             }
-            return Answer::error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "structure-unavailable",
-                &format!(
-                    "{} pulls of the structure of {name} are running now: try again shortly",
-                    resources::PULLS_AT_ONCE
-                ),
-            );
+            return Err(ApiError::PullFailed(PullFailed::Busy(name.to_owned())));
         };
         let started = tokio::time::Instant::now();
         let pulled = match resource.structure_and_roles() {
@@ -1548,28 +1498,13 @@ impl Api {
                 json!({ "resource": name, "error": error.to_string() }),
             );
         }
-        answer.unwrap_or_else(|failed| match failed {
-            structure::Failed::TooLarge => Answer::error(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "structure-too-large",
-                &format!(
-                    "the structure of {name} is larger than the 4 MiB a pull answers: ask its owner whether part of it can be kept in another database, or another Resource registered for the part you build against"
-                ),
-            ),
-            structure::Failed::Time => Answer::error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "structure-unavailable",
-                &format!(
-                    "reading the structure of {name} took longer than the 10 seconds a pull has: try again shortly; if it goes on, tell its owner"
-                ),
-            ),
-            structure::Failed::Unavailable => Answer::error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "structure-unavailable",
-                &format!(
-                    "the shared database of {name} cannot be reached or does not take the platform's login now: try again shortly; if it goes on, tell its owner"
-                ),
-            ),
+        answer.map_err(|failed| {
+            let name = name.to_owned();
+            ApiError::PullFailed(match failed {
+                structure::Failed::TooLarge => PullFailed::TooLarge(name),
+                structure::Failed::Time => PullFailed::Time(name),
+                structure::Failed::Unavailable => PullFailed::Unreachable(name),
+            })
         })
     }
 

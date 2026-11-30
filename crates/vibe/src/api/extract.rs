@@ -1,7 +1,7 @@
 //! What a handler of the axum-routed API is given, written once (ADR 0030).
 //!
 //! **Who is calling, and the body, before routing decides anything.** The
-//! [`gate`] is a layer on a route (with the route's [`Policy`]): in the
+//! [`gate`] is a layer on a route (with what each of its methods lets in, [`Level`]): in the
 //! order the contract gives it, it reads the stand-in's headers (`400` when
 //! malformed), finds who is calling ([`Callers::identify`], the readers of
 //! `Authorization` and the stand-in staying where they were), refuses a
@@ -14,9 +14,9 @@
 //! [`ReadBody`]. The extractors read them: [`Signed`], [`Administrator`],
 //! [`Connecting`] (who calls), [`ApiJson`] and [`ApiJsonOrEmpty`] (the
 //! body), [`ApiQuery`] (the query), [`Named`] and [`Escaped`] (a segment of
-//! the path). Each refuses with an [`ApiError`], so a handler that takes
-//! `Result<ApiJson<T>, ApiError>` decides when the body's problem is
-//! answered (the contract orders some refusals before a body's).
+//! the path). Each refuses with an [`ApiError`]. A body is not parsed when
+//! it is taken: a handler asks ([`ApiJson::read`]) when the contract's
+//! order has come to it.
 //!
 //! **Why not `axum::Json`, `Query` and `Path`** (ADR 0030, "What stays by
 //! hand"): `Json` answers `415` and `422` and its text can repeat a value;
@@ -95,6 +95,24 @@ impl RequestFacts {
     }
 }
 
+/// The id of the request, which its record and the entries of the Operation
+/// log it writes carry: set around the routes of the API, read by the one
+/// handler that writes an entry.
+#[derive(Clone, Debug)]
+pub(crate) struct RequestId(pub(crate) Arc<str>);
+
+impl<S: Send + Sync> FromRequestParts<S> for RequestId {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, ApiError> {
+        parts
+            .extensions
+            .get::<Self>()
+            .cloned()
+            .ok_or(ApiError::Internal)
+    }
+}
+
 /// A User the gate found, and how they signed in.
 pub(crate) struct SignedUser {
     pub(crate) user: User,
@@ -114,85 +132,227 @@ pub(crate) enum Identity {
 #[derive(Clone)]
 pub(crate) struct ReadBody(Bytes);
 
-/// What a route lets in.
-#[derive(Clone, Debug)]
-pub(crate) enum Policy {
+/// Who a method of a route lets in, in the order of strictness: what the
+/// contract says of the method, written where the route is registered
+/// ([`ApiRoute::get`] and its kin take it) and enforced by the [`gate`], so
+/// that no handler is trusted to remember it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Level {
     /// Anyone: no `Authorization` is read, no sign-in asked for. The body
     /// is read as of someone not signed in (64 KiB).
     Anyone,
     /// A signed-in User; the setup credential is refused.
-    Signed,
-    /// A signed-in User, or someone with the setup credential when the
-    /// method is this one.
-    SignedOrSetupFor(Method),
+    Users,
+    /// A Platform administrator.
+    Administrators,
+    /// A Platform administrator, or someone with the setup credential.
+    SetupOrAdministrators,
 }
 
-impl Policy {
-    fn takes_setup(&self, method: &Method) -> bool {
-        matches!(self, Self::SignedOrSetupFor(only) if only == method)
+impl Level {
+    /// Whether the method needs a User who is a Platform administrator
+    /// (the setup credential aside).
+    fn needs_administrator(self) -> bool {
+        matches!(self, Self::Administrators | Self::SetupOrAdministrators)
     }
+
+    /// How strict, for the level a method has that the route does not name
+    /// (the setup credential is never taken for a method that is not named).
+    fn strictness(self) -> u8 {
+        match self {
+            Self::Anyone => 0,
+            Self::Users => 1,
+            Self::Administrators | Self::SetupOrAdministrators => 2,
+        }
+    }
+}
+
+/// A [`Level`] as a type, so that the handler registered under it can be
+/// checked against it when the program is built ([`Takes`]).
+pub(crate) trait Who {
+    const LEVEL: Level;
+}
+
+/// Anyone may.
+pub(crate) struct Anyone;
+/// Any signed-in User may.
+pub(crate) struct Users;
+/// Only a Platform administrator may.
+pub(crate) struct Administrators;
+/// A Platform administrator, or the setup credential, may.
+pub(crate) struct SetupOrAdministrators;
+
+impl Who for Anyone {
+    const LEVEL: Level = Level::Anyone;
+}
+impl Who for Users {
+    const LEVEL: Level = Level::Users;
+}
+impl Who for Administrators {
+    const LEVEL: Level = Level::Administrators;
+}
+impl Who for SetupOrAdministrators {
+    const LEVEL: Level = Level::SetupOrAdministrators;
+}
+
+/// A handler whose arguments are what [`Who`] `W` is allowed to hand it: one
+/// registered for the administrators takes the proof that the gate found
+/// one, [`Administrator`], as its first argument, and one for the setup
+/// credential takes [`Connecting`]. A handler that does not cannot be
+/// registered under that policy (the program does not build), and a handler
+/// that takes a proof under a weaker policy is answered `500` by the proof
+/// (the gate never wrote it).
+pub(crate) trait Takes<W> {}
+
+impl<T> Takes<Anyone> for T {}
+impl<T> Takes<Users> for T {}
+
+macro_rules! takes_first {
+    ($who:ty, $proof:ty) => {
+        impl<M> Takes<$who> for (M, $proof) {}
+        impl<M, A> Takes<$who> for (M, $proof, A) {}
+        impl<M, A, B> Takes<$who> for (M, $proof, A, B) {}
+        impl<M, A, B, C> Takes<$who> for (M, $proof, A, B, C) {}
+        impl<M, A, B, C, D> Takes<$who> for (M, $proof, A, B, C, D) {}
+        impl<M, A, B, C, D, E> Takes<$who> for (M, $proof, A, B, C, D, E) {}
+    };
+}
+takes_first!(Administrators, Administrator);
+takes_first!(SetupOrAdministrators, Connecting);
+
+/// The level the gate proved for the request's method, left in its
+/// extensions for the proofs to read.
+#[derive(Clone, Copy)]
+struct Proven(Level);
+
+/// A segment of the path the route's pattern has `{capture}` for, written
+/// empty: a route that stands for the path with that segment empty, which
+/// the contract's lookups answer as they answer a name nobody has
+/// (`/v1/applications//disable`). `pattern` is the route's with its
+/// captures, whose positions the segments are read at.
+#[derive(Clone)]
+pub(crate) struct Emptied {
+    pub(crate) pattern: Arc<str>,
+    pub(crate) captures: Arc<[String]>,
 }
 
 /// The state of the gate on one route.
 pub(crate) struct Gate<H> {
     host: Arc<H>,
-    policy: Policy,
-}
-
-impl<H> Gate<H> {
-    pub(crate) fn new(host: &Arc<H>, policy: Policy) -> Self {
-        Self {
-            host: Arc::clone(host),
-            policy,
-        }
-    }
+    /// What each method it takes lets in.
+    rules: Arc<[(Method, Level)]>,
+    /// What every other method lets in: where the refusal of the method
+    /// comes after who may.
+    others: Level,
+    /// The body is read as of someone not signed in (64 KiB) whoever sends
+    /// it: the requests of "Resources and Grants in full".
+    small: bool,
 }
 
 impl<H> Clone for Gate<H> {
     fn clone(&self) -> Self {
         Self {
             host: Arc::clone(&self.host),
-            policy: self.policy.clone(),
+            rules: Arc::clone(&self.rules),
+            others: self.others,
+            small: self.small,
         }
     }
 }
 
-/// The layer of a route: who is calling, then the body. See the module's
-/// text for the order.
+impl<H> Gate<H> {
+    fn level_of(&self, method: &Method) -> Level {
+        self.rules
+            .iter()
+            .find(|(taken, _)| taken == method)
+            .map_or(self.others, |(_, level)| *level)
+    }
+
+    /// Whether the route asks who is calling at all.
+    fn reads_identity(&self) -> bool {
+        self.others != Level::Anyone || self.rules.iter().any(|(_, l)| *l != Level::Anyone)
+    }
+
+    fn allow(&self) -> Arc<[Method]> {
+        self.rules
+            .iter()
+            .map(|(method, _)| method.clone())
+            .collect()
+    }
+}
+
+/// The methods the route takes, as the gate leaves them in the request's
+/// extensions.
+#[derive(Clone)]
+struct Allowed(Arc<[Method]>);
+
+/// A method the route does not take: the refusal, `405` with `Allow`, which
+/// a handler of the refusal answers once it has decided what comes before it
+/// (the contract orders `404` for an unknown Application first on some
+/// paths).
+pub(crate) struct WrongMethod(ApiError);
+
+impl WrongMethod {
+    /// The refusal.
+    pub(crate) fn error(self) -> ApiError {
+        self.0
+    }
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for WrongMethod {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, ApiError> {
+        let allow = parts
+            .extensions
+            .get::<Allowed>()
+            .map(|allowed| Arc::clone(&allowed.0))
+            .ok_or(ApiError::Internal)?;
+        Ok(Self(ApiError::MethodNotAllowed {
+            method: parts.method.clone(),
+            allow,
+        }))
+    }
+}
+
+/// The layer of a route: who is calling, then the body, then who may. See
+/// the module's text for the order.
 pub(crate) async fn gate<H: Callers>(
     State(gate): State<Gate<H>>,
     request: Request,
     next: Next,
 ) -> Response {
     let (mut parts, body) = request.into_parts();
+    let level = gate.level_of(&parts.method);
     let stated = gate.host.sign_in().user_of(&parts);
     if let SignedIn::Malformed(_) = stated {
         return crate::sign_in::malformed_refusal().map(Body::new);
     }
-    let identity = match gate.policy {
-        Policy::Anyone => Identity::Anyone,
-        Policy::Signed | Policy::SignedOrSetupFor(_) => {
-            match gate.host.identify(&parts.headers, stated).await {
-                Ok(Caller::User(user, with)) => {
-                    if let Some(facts) = parts.extensions.get::<Arc<RequestFacts>>() {
-                        facts.know_user(&user.id);
-                    }
-                    Identity::User(Arc::new(SignedUser { user, with }))
+    let identity = if gate.reads_identity() {
+        match gate.host.identify(&parts.headers, stated).await {
+            Ok(Caller::User(user, with)) => {
+                if let Some(facts) = parts.extensions.get::<Arc<RequestFacts>>() {
+                    facts.know_user(&user.id);
                 }
-                Ok(Caller::Setup(digest)) => Identity::Setup(digest),
-                Err(refused) => return refused.into_response(),
+                Identity::User(Arc::new(SignedUser { user, with }))
             }
+            Ok(Caller::Setup(digest)) => Identity::Setup(digest),
+            Err(refused) => return refused.into_response(),
         }
+    } else {
+        Identity::Anyone
     };
     // A setup credential is good for one thing only: nothing else is read
     // of a request made with it.
-    if matches!(identity, Identity::Setup(_)) && !gate.policy.takes_setup(&parts.method) {
+    if matches!(identity, Identity::Setup(_)) && level != Level::SetupOrAdministrators {
         return ApiError::SetupRefused.into_response();
     }
     // Someone not signed in sends a short body, or none.
     let (limit, bound) = match identity {
-        Identity::User(_) => (MAX_BODY_BYTES, Bound::Bundle),
-        Identity::Setup(_) | Identity::Anyone => (MAX_BODY_BYTES_NOT_SIGNED_IN, Bound::Small),
+        Identity::User(_) if !gate.small => (MAX_BODY_BYTES, Bound::Bundle),
+        Identity::User(_) | Identity::Setup(_) | Identity::Anyone => {
+            (MAX_BODY_BYTES_NOT_SIGNED_IN, Bound::Small)
+        }
     };
     let bytes = match body::read(body, limit, BODY_READ_TIMEOUT).await {
         Ok(bytes) => bytes,
@@ -201,13 +361,22 @@ pub(crate) async fn gate<H: Callers>(
         }
         Err(ReadFailure::TimedOut) => return ApiError::TimedOut.into_response(),
     };
+    // Who may, before anything of the path, the body or the method.
+    if level.needs_administrator()
+        && let Identity::User(user) = &identity
+        && !gate.host.is_administrator(&user.user)
+    {
+        return ApiError::NotAnAdministrator.into_response();
+    }
     parts.extensions.insert(identity);
     parts.extensions.insert(ReadBody(bytes));
+    parts.extensions.insert(Allowed(gate.allow()));
+    parts.extensions.insert(Proven(level));
     next.run(Request::from_parts(parts, Body::empty())).await
 }
 
 /// A User signed in. Without one the answer is `401`: a route that takes
-/// this has a [`Policy`] that lets no one else in, so this is the net.
+/// this has a [`Level`] that lets no one else in, so this is the net.
 pub(crate) struct Signed(Arc<SignedUser>);
 
 impl std::ops::Deref for Signed {
@@ -229,7 +398,8 @@ impl<S: Send + Sync> FromRequestParts<S> for Signed {
     }
 }
 
-/// A User signed in who is a Platform administrator.
+/// A User signed in who is a Platform administrator: the proof that the gate
+/// found one, written only when the method's [`Level`] is for them.
 pub(crate) struct Administrator(Signed);
 
 impl std::ops::Deref for Administrator {
@@ -240,15 +410,16 @@ impl std::ops::Deref for Administrator {
     }
 }
 
-impl<H: Callers> FromRequestParts<Arc<H>> for Administrator {
+impl<S: Send + Sync> FromRequestParts<S> for Administrator {
     type Rejection = ApiError;
 
-    async fn from_request_parts(parts: &mut Parts, host: &Arc<H>) -> Result<Self, ApiError> {
+    async fn from_request_parts(parts: &mut Parts, host: &S) -> Result<Self, ApiError> {
         let signed = Signed::from_request_parts(parts, host).await?;
-        if host.is_administrator(&signed.user) {
-            Ok(Self(signed))
-        } else {
-            Err(ApiError::NotAnAdministrator)
+        match parts.extensions.get::<Proven>() {
+            Some(Proven(level)) if level.needs_administrator() => Ok(Self(signed)),
+            // The route was registered with a handler that asks for the
+            // proof under a policy that gives none.
+            _ => Err(ApiError::Internal),
         }
     }
 }
@@ -260,10 +431,10 @@ pub(crate) enum Connecting {
     Administrator(Administrator),
 }
 
-impl<H: Callers> FromRequestParts<Arc<H>> for Connecting {
+impl<S: Send + Sync> FromRequestParts<S> for Connecting {
     type Rejection = ApiError;
 
-    async fn from_request_parts(parts: &mut Parts, host: &Arc<H>) -> Result<Self, ApiError> {
+    async fn from_request_parts(parts: &mut Parts, host: &S) -> Result<Self, ApiError> {
         if let Some(Identity::Setup(digest)) = parts.extensions.get::<Identity>() {
             return Ok(Self::Setup(*digest));
         }
@@ -288,16 +459,24 @@ pub(crate) trait Sends {
     const FORM: &'static str;
 }
 
-/// A JSON object read as `T`: only an object (never a sequence standing in
-/// for one), each member of the struct once, no member the struct does not
-/// have (what [`Sends`] holds of `T`), whatever the `content-type` says. A
-/// problem is `400` `malformed` and names the member (its path, as `a.b[2]`)
-/// and the place, never a value.
-pub(crate) struct ApiJson<T>(pub(crate) T);
+/// The body of the request, bounded and read, **not parsed**: a handler
+/// asks for the `T` with [`ApiJson::read`] when the contract's order has
+/// come to it (after who may and what is looked up), so a body that is
+/// large or wrong costs nothing to someone who is refused first. There is
+/// no way to a `T` that does not go through `read`.
+pub(crate) struct ApiJson<T> {
+    bytes: Bytes,
+    of: std::marker::PhantomData<fn() -> T>,
+}
 
 impl<T: DeserializeOwned + Sends> ApiJson<T> {
-    fn read(body: &[u8]) -> Result<T, ApiError> {
-        let mut reader = serde_json::Deserializer::from_slice(body);
+    /// `bytes` read as a `T`: only an object (never a sequence standing in
+    /// for one), each member of the struct once, no member the struct does
+    /// not have (what [`Sends`] holds of `T`), whatever the `content-type`
+    /// says. A problem is `400` `malformed` and names the member (its path,
+    /// as `a.b[2]`) and the place, never a value.
+    pub(crate) fn parse(bytes: &[u8]) -> Result<T, ApiError> {
+        let mut reader = serde_json::Deserializer::from_slice(bytes);
         let read = serde_path_to_error::deserialize::<_, ObjectOnly<T>>(&mut reader);
         let refused = |problem| ApiError::Malformed {
             problem,
@@ -312,6 +491,11 @@ impl<T: DeserializeOwned + Sends> ApiJson<T> {
             Err(error) => Err(refused(BodyProblem::of(error.inner(), error.path()))),
         }
     }
+
+    /// The body as a `T`.
+    pub(crate) fn read(self) -> Result<T, ApiError> {
+        Self::parse(&self.bytes)
+    }
 }
 
 impl<S: Send + Sync, T: DeserializeOwned + Sends> FromRequestParts<S> for ApiJson<T> {
@@ -322,25 +506,33 @@ impl<S: Send + Sync, T: DeserializeOwned + Sends> FromRequestParts<S> for ApiJso
             .extensions
             .get::<ReadBody>()
             .ok_or(ApiError::Internal)?;
-        Self::read(&body.0).map(Self)
+        Ok(Self {
+            bytes: body.0.clone(),
+            of: std::marker::PhantomData,
+        })
     }
 }
 
 /// [`ApiJson`], or nothing when the body is empty or only white space.
-pub(crate) struct ApiJsonOrEmpty<T>(pub(crate) Option<T>);
+pub(crate) struct ApiJsonOrEmpty<T>(ApiJson<T>);
+
+impl<T: DeserializeOwned + Sends> ApiJsonOrEmpty<T> {
+    /// The body as a `T`, or `None` when it is empty.
+    pub(crate) fn read(self) -> Result<Option<T>, ApiError> {
+        if self.0.bytes.iter().all(u8::is_ascii_whitespace) {
+            return Ok(None);
+        }
+        self.0.read().map(Some)
+    }
+}
 
 impl<S: Send + Sync, T: DeserializeOwned + Sends> FromRequestParts<S> for ApiJsonOrEmpty<T> {
     type Rejection = ApiError;
 
-    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, ApiError> {
-        let body = parts
-            .extensions
-            .get::<ReadBody>()
-            .ok_or(ApiError::Internal)?;
-        if body.0.iter().all(u8::is_ascii_whitespace) {
-            return Ok(Self(None));
-        }
-        ApiJson::<T>::read(&body.0).map(|json| Self(Some(json)))
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, ApiError> {
+        ApiJson::<T>::from_request_parts(parts, state)
+            .await
+            .map(Self)
     }
 }
 
@@ -350,9 +542,9 @@ impl<S: Send + Sync, T: DeserializeOwned + Sends> FromRequestParts<S> for ApiJso
 #[serde(deny_unknown_fields)]
 pub(crate) struct NoMembers {}
 
-/// A route of the API, built the one way: the methods it takes, the gate
-/// (who is calling, then the body) of its [`Policy`] on every one of them,
-/// and the refusal of every other method, `HEAD` among them, with `Allow`.
+/// A route of the API, built the one way: for each method it takes, who may
+/// ([`Who`]) and the handler, behind the gate that enforces it, and the
+/// refusal of every other method, `HEAD` among them, with `Allow`.
 /// `routes()` is made of nothing else (`structure_http.rs` holds it), so a
 /// route cannot be open, cannot skip the body's bound, and cannot serve `HEAD`
 /// through `GET` (axum does when no `HEAD` is given).
@@ -361,77 +553,158 @@ pub(crate) struct NoMembers {}
 /// contract orders; for a path that is the administrators' (`administrators`)
 /// it is the `403` of one who is not that comes first, whatever the method.
 pub(crate) struct ApiRoute<H> {
-    gate: Gate<H>,
+    host: Arc<H>,
     router: MethodRouter<Arc<H>>,
-    allow: Vec<Method>,
-    administrators: bool,
+    rules: Vec<(Method, Level)>,
+    others: Option<Level>,
+    small: bool,
+    /// A refusal of its own was given ([`ApiRoute::refusing`]).
+    refusing: bool,
 }
 
 impl<H: Callers> ApiRoute<H> {
-    /// A route that takes no method yet, behind `policy`'s gate.
-    pub(crate) fn new(host: &Arc<H>, policy: Policy) -> Self {
+    /// A route that takes no method yet.
+    pub(crate) fn new(host: &Arc<H>) -> Self {
         Self {
-            gate: Gate::new(host, policy),
+            host: Arc::clone(host),
             router: MethodRouter::new(),
-            allow: Vec::new(),
-            administrators: false,
+            rules: Vec::new(),
+            others: None,
+            small: false,
+            refusing: false,
         }
     }
 
-    /// Every other method is refused, `403` first for who is not a Platform
-    /// administrator.
-    pub(crate) fn administrators(mut self) -> Self {
-        self.administrators = true;
+    /// The body is bounded at 64 KiB whoever sends it.
+    pub(crate) fn small(mut self) -> Self {
+        self.small = true;
         self
     }
 
-    pub(crate) fn get<T: 'static>(self, handler: impl Handler<T, Arc<H>>) -> Self {
-        self.taking(MethodFilter::GET, Method::GET, handler)
+    /// Every method the route does not take, `HEAD` among them, is answered
+    /// by `handler` in place of the plain refusal: for a path where the
+    /// contract orders another refusal first (an Application that is not
+    /// there, a Resource). It answers with an [`ApiError`], taking
+    /// [`WrongMethod`] for the `405` it ends with. Who may is still the
+    /// gate's: [`ApiRoute::administrators`] decides it for these methods.
+    pub(crate) fn refusing<T: 'static>(mut self, handler: impl Handler<T, Arc<H>>) -> Self {
+        self.router = self
+            .router
+            .on(MethodFilter::HEAD, handler.clone())
+            .fallback(handler);
+        self.refusing = true;
+        self
     }
 
-    pub(crate) fn post<T: 'static>(self, handler: impl Handler<T, Arc<H>>) -> Self {
-        self.taking(MethodFilter::POST, Method::POST, handler)
+    /// Every other method is refused `403` first for who is not a Platform
+    /// administrator (and the setup credential is refused `401` there).
+    pub(crate) fn administrators(mut self) -> Self {
+        self.others = Some(Level::Administrators);
+        self
     }
 
-    pub(crate) fn put<T: 'static>(self, handler: impl Handler<T, Arc<H>>) -> Self {
-        self.taking(MethodFilter::PUT, Method::PUT, handler)
+    pub(crate) fn get<W: Who, T: Takes<W> + 'static>(
+        self,
+        who: W,
+        handler: impl Handler<T, Arc<H>>,
+    ) -> Self {
+        self.taking(MethodFilter::GET, Method::GET, who, handler)
     }
 
-    pub(crate) fn delete<T: 'static>(self, handler: impl Handler<T, Arc<H>>) -> Self {
-        self.taking(MethodFilter::DELETE, Method::DELETE, handler)
+    pub(crate) fn post<W: Who, T: Takes<W> + 'static>(
+        self,
+        who: W,
+        handler: impl Handler<T, Arc<H>>,
+    ) -> Self {
+        self.taking(MethodFilter::POST, Method::POST, who, handler)
     }
 
-    fn taking<T: 'static>(
+    pub(crate) fn put<W: Who, T: Takes<W> + 'static>(
+        self,
+        who: W,
+        handler: impl Handler<T, Arc<H>>,
+    ) -> Self {
+        self.taking(MethodFilter::PUT, Method::PUT, who, handler)
+    }
+
+    pub(crate) fn delete<W: Who, T: Takes<W> + 'static>(
+        self,
+        who: W,
+        handler: impl Handler<T, Arc<H>>,
+    ) -> Self {
+        self.taking(MethodFilter::DELETE, Method::DELETE, who, handler)
+    }
+
+    pub(crate) fn patch<W: Who, T: Takes<W> + 'static>(
+        self,
+        who: W,
+        handler: impl Handler<T, Arc<H>>,
+    ) -> Self {
+        self.taking(MethodFilter::PATCH, Method::PATCH, who, handler)
+    }
+
+    fn taking<W: Who, T: 'static>(
         mut self,
         filter: MethodFilter,
         method: Method,
+        _who: W,
         handler: impl Handler<T, Arc<H>>,
     ) -> Self {
         self.router = self.router.on(filter, handler);
-        self.allow.push(method);
+        self.rules.push((method, W::LEVEL));
         self
+    }
+
+    /// The level the methods not taken have: the one named, else the least
+    /// strict of the methods taken (the setup credential counting as an
+    /// administrator: no method that is not taken lets it in).
+    fn others(&self) -> Level {
+        self.others.unwrap_or_else(|| {
+            self.rules
+                .iter()
+                .map(|(_, level)| match level {
+                    Level::SetupOrAdministrators => Level::Administrators,
+                    other => *other,
+                })
+                .min_by_key(|level| level.strictness())
+                .unwrap_or(Level::Users)
+        })
     }
 
     /// The route, gated, with every method it does not take refused.
     pub(crate) fn finish(self) -> MethodRouter<Arc<H>> {
-        let allow: Arc<[Method]> = Arc::from(self.allow);
-        let refused = move |method: Method| {
-            let allow = Arc::clone(&allow);
-            async move { ApiError::MethodNotAllowed { method, allow } }
+        let state = Gate {
+            host: Arc::clone(&self.host),
+            others: self.others(),
+            rules: Arc::from(self.rules),
+            small: self.small,
         };
         // axum answers `HEAD` with the `GET` handler when none is given for
         // it: on the API `HEAD` is refused as any other method.
-        let router = if self.administrators {
-            let refused = move |_: Administrator, method: Method| refused(method);
+        let router = if self.refusing {
             self.router
-                .on(MethodFilter::HEAD, refused.clone())
-                .fallback(refused)
         } else {
+            let refused = move |wrong: WrongMethod| async move { wrong.error() };
             self.router
-                .on(MethodFilter::HEAD, refused.clone())
+                .on(MethodFilter::HEAD, refused)
                 .fallback(refused)
         };
-        router.layer(from_fn_with_state(self.gate, gate::<H>))
+        router.layer(from_fn_with_state(state, gate::<H>))
+    }
+
+    /// What answers a path the API does not have: after who is calling and
+    /// the body, `404`.
+    pub(crate) fn unknown_path(host: &Arc<H>) -> MethodRouter<Arc<H>> {
+        let missing = move || async move { ApiError::NoPath };
+        let state = Gate {
+            host: Arc::clone(host),
+            rules: Arc::from([]),
+            others: Level::Users,
+            small: false,
+        };
+        MethodRouter::new()
+            .fallback(missing)
+            .layer(from_fn_with_state(state, gate::<H>))
     }
 }
 
@@ -440,7 +713,6 @@ mod tests {
     use axum::Router;
     use axum::body::Body;
     use axum::http::{Request, StatusCode, header};
-    use axum::middleware::from_fn_with_state;
     use axum::routing::{MethodFilter, on};
     use http_body_util::BodyExt;
     use serde::Deserialize;
@@ -514,53 +786,62 @@ mod tests {
         "read"
     }
 
-    async fn put_admin(
-        who: Connecting,
-        body: Result<ApiJson<Member>, ApiError>,
-    ) -> Result<String, ApiError> {
+    /// Takes the proof of an administrator, wired to a route that proves none.
+    async fn weak(_: Administrator) -> &'static str {
+        "read"
+    }
+
+    async fn put_admin(who: Connecting, body: ApiJson<Member>) -> Result<String, ApiError> {
         let by = match who {
             Connecting::Setup(_) => "setup",
             Connecting::Administrator(_) => "administrator",
         };
-        Ok(format!("{by}:{}", body?.0.name))
+        Ok(format!("{by}:{}", body.read()?.name))
     }
 
-    async fn named(ApiJson(member): ApiJson<Member>) -> String {
-        member.name
+    async fn named(body: ApiJson<Member>) -> Result<String, ApiError> {
+        Ok(body.read()?.name)
     }
 
-    async fn maybe(ApiJsonOrEmpty(body): ApiJsonOrEmpty<NoMembers>) -> &'static str {
-        if body.is_some() { "object" } else { "empty" }
+    async fn maybe(body: ApiJsonOrEmpty<NoMembers>) -> Result<&'static str, ApiError> {
+        Ok(if body.read()?.is_some() {
+            "object"
+        } else {
+            "empty"
+        })
     }
 
-    /// A conflict that comes before the body's problem is answered.
-    async fn deferred(body: Result<ApiJson<Member>, ApiError>) -> Result<String, ApiError> {
-        Err(ApiError::StandInSignIn)?;
-        Ok(body?.0.name)
+    /// A check that comes before the body is read: the body's problem is
+    /// never answered, as it is parsed by `read` only.
+    async fn checks_first(_body: ApiJson<Member>) -> Result<String, ApiError> {
+        Err(ApiError::StandInSignIn)
     }
 
     /// Reached without the gate.
-    async fn ungated(ApiJson(member): ApiJson<Member>) -> String {
-        member.name
+    async fn ungated(body: ApiJson<Member>) -> Result<String, ApiError> {
+        Ok(body.read()?.name)
     }
 
     fn router() -> Router {
         let host = Arc::new(Fake);
-        let route = |policy: Policy| ApiRoute::new(&host, policy);
+        let route = || ApiRoute::new(&host);
         Router::new()
-            .route("/me", route(Policy::Signed).get(who).finish())
-            .route("/open", route(Policy::Anyone).get(open).finish())
+            .route("/me", route().get(Users, who).finish())
+            .route("/open", route().get(Anyone, open).finish())
             .route(
                 "/admin",
-                route(Policy::SignedOrSetupFor(Method::PUT))
+                route()
                     .administrators()
-                    .get(read_admin)
-                    .put(put_admin)
+                    .get(Administrators, read_admin)
+                    .put(SetupOrAdministrators, put_admin)
                     .finish(),
             )
-            .route("/named", route(Policy::Signed).post(named).finish())
-            .route("/maybe", route(Policy::Signed).post(maybe).finish())
-            .route("/deferred", route(Policy::Signed).post(deferred).finish())
+            // An administrators' handler under a weaker level: it does not
+            // build in `routes()` (`Takes`), and here the proof is the net.
+            .route("/weak", route().get(Users, weak).finish())
+            .route("/named", route().post(Users, named).finish())
+            .route("/maybe", route().post(Users, maybe).finish())
+            .route("/checks", route().post(Users, checks_first).finish())
             .route("/ungated", on(MethodFilter::POST, ungated))
             .with_state(host)
     }
@@ -855,10 +1136,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_handler_that_takes_the_body_as_a_result_decides_when_its_problem_is_answered() {
-        let answer = send(Method::POST, "/deferred", &[ADA], b"[".to_vec()).await;
+    async fn a_body_is_parsed_only_when_the_handler_reads_it() {
+        // The handler refuses before reading: the body's problem is never
+        // met, and the handler cannot have the member without `read`.
+        let answer = send(Method::POST, "/checks", &[ADA], b"[".to_vec()).await;
         assert_eq!(answer.status, StatusCode::CONFLICT);
         assert_eq!(reason(&answer), "stand-in-sign-in");
+        let answer = send(Method::POST, "/named", &[ADA], b"[".to_vec()).await;
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn a_proof_under_a_weaker_level_is_a_500_never_a_guess() {
+        let answer = send(Method::GET, "/weak", &[ROOT], Vec::new()).await;
+        assert_eq!(answer.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(reason(&answer), "internal");
     }
 
     #[tokio::test]
@@ -915,16 +1207,11 @@ mod tests {
             }
         }
         let host = Arc::new(Fake);
-        let route = on(MethodFilter::GET, open).fallback(lookup_then_refuse);
-        let router = Router::new()
-            .route(
-                "/apps/{name}",
-                route.layer(from_fn_with_state(
-                    Gate::new(&host, Policy::Signed),
-                    gate::<Fake>,
-                )),
-            )
-            .with_state(host);
+        let route = ApiRoute::new(&host)
+            .get(Users, open)
+            .refusing(lookup_then_refuse)
+            .finish();
+        let router = Router::new().route("/apps/{name}", route).with_state(host);
         for (uri, expected) in [
             ("/apps/known", 405),
             ("/apps/unknown", 404),

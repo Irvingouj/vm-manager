@@ -57,6 +57,16 @@ pub struct Failure {
     pub why: &'static str,
 }
 
+impl Failure {
+    /// A login whose check was ended at its bound.
+    pub fn timed_out(login: Which) -> Self {
+        Self {
+            login,
+            why: "timed-out",
+        }
+    }
+}
+
 /// Why a login gives a warning.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
