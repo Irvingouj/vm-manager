@@ -122,10 +122,34 @@ pub fn cell_text(rows: &[Value], row: usize, cell: usize) -> Option<String> {
     rows.get(row)?.get(cell)?.as_str().map(str::to_owned)
 }
 
-/// The boolean in cell `cell` of row `row`; `None` when there is none or it
-/// is no boolean.
-pub fn cell_flag(rows: &[Value], row: usize, cell: usize) -> Option<bool> {
-    rows.get(row)?.get(cell)?.as_bool()
+/// What a cell holds, read as a boolean.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flag {
+    Yes,
+    No,
+    /// There is no such cell, or it is no boolean.
+    Missing,
+}
+
+impl Flag {
+    /// Whether it is `true`: a missing cell is not.
+    pub fn is_yes(self) -> bool {
+        self == Self::Yes
+    }
+}
+
+/// The boolean in cell `cell` of row `row`: [`Flag::Missing`] when there is
+/// none or it is no boolean.
+pub fn cell_flag(rows: &[Value], row: usize, cell: usize) -> Flag {
+    match rows
+        .get(row)
+        .and_then(|r| r.get(cell))
+        .and_then(Value::as_bool)
+    {
+        Some(true) => Flag::Yes,
+        Some(false) => Flag::No,
+        None => Flag::Missing,
+    }
 }
 
 /// The first row's cells as text, a cell that is none empty; empty when

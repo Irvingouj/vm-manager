@@ -45,7 +45,7 @@ use tokio::time::Instant;
 use super::vocabulary::{FailureKind, LimitWord, Reason};
 use super::wire::Begun;
 use super::{Failed, On, OperationLogFailed, Refusal, Said, Work, actor_name};
-use crate::executor::{Held, Isolation, Label, Level, Pool};
+use crate::executor::{Finish, Held, Isolation, Label, Level, Pool};
 use crate::log;
 use crate::oplog::{Ending, Entry, OperationLog};
 use crate::own_db::OwnDatabases;
@@ -232,7 +232,7 @@ pub(super) enum Command {
     },
     /// `tx.commit` (`commit`) or `tx.rollback`.
     End {
-        commit: bool,
+        finish: Finish,
         reply: oneshot::Sender<Said>,
     },
 }
@@ -307,7 +307,7 @@ pub(super) async fn run(
         On::Own => {
             own_pool = opened
                 .own
-                .pool(&opened.in_flight.application, opened.level == Level::Write)
+                .pool(&opened.in_flight.application, opened.level)
                 .await;
             if let Some(pool) = &own_pool {
                 Arc::clone(pool)
@@ -354,16 +354,16 @@ pub(super) async fn run(
                 match after {
                     After::Abandoned => held.halt().await,
                     _ if held.is_open() => {
-                        held.end(false).await.ok();
+                        held.finish(Finish::Rollback).await.ok();
                     }
                     _ => {}
                 }
                 reply.send(answer).ok();
                 return;
             }
-            Command::End { commit, reply } => {
+            Command::End { finish, reply } => {
                 commands.close();
-                reply.send(opened.end(held, commit).await).ok();
+                reply.send(opened.end(held, finish).await).ok();
                 return;
             }
         }
@@ -371,7 +371,7 @@ pub(super) async fn run(
     // Ended by the host while no statement ran.
     commands.close();
     opened.rolled_back_by_host(why).await;
-    held.end(false).await.ok();
+    held.finish(Finish::Rollback).await.ok();
 }
 
 impl Opened {
@@ -457,20 +457,27 @@ impl Opened {
     /// `ROLLBACK`, logged as `commit` or `rollback`. Committing a
     /// transaction Postgres has aborted rolls it back and answers
     /// `transaction-aborted`.
-    async fn end(&self, held: Held<'_>, commit: bool) -> Said {
+    async fn end(&self, held: Held<'_>, finish: Finish) -> Said {
+        let commit = finish == Finish::Commit;
         let operation = if commit { "commit" } else { "rollback" };
         let entry = match self.log.begin(&self.entry(operation, Some(&self.id))).await {
             Ok(entry) => entry,
             Err(failure) => {
                 self.unlogged(&failure);
                 // Not committed: nothing is done that cannot be logged.
-                held.end(false).await.ok();
+                held.finish(Finish::Rollback).await.ok();
                 return Said::refusal(&Refusal::log_unavailable(self.target.name()));
             }
         };
         let aborted = commit && held.aborted();
         let started = Instant::now();
-        let ended = held.end(commit && !aborted).await;
+        let ended = held
+            .finish(if commit && !aborted {
+                Finish::Commit
+            } else {
+                Finish::Rollback
+            })
+            .await;
         let duration_ms = Some(millis(started.elapsed()));
         // What it committed is shipped to the Change history once it is
         // answered: asked for now, not waited for (blackbox/CONTRACT.md,

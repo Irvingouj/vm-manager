@@ -76,9 +76,9 @@ use rustix::io::Errno;
 use super::files::Files;
 use super::key::{self, KEY_BYTES, Key, SEGMENTS};
 use super::{
-    Backend, CHUNK, CONTENT_TYPE_ATTRIBUTE, CONTENT_TYPE_BYTES, FILE_BYTES, Failure, GivenUp,
-    ListQuery, Metadata, OPERATION_TIME, Op, PAGE, Page, Position, Source, Unreachable, Until,
-    content_type_of, is_content_type,
+    Backend, CHUNK, CONTENT_TYPE_ATTRIBUTE, CONTENT_TYPE_BYTES, Delimiter, FILE_BYTES, Failure,
+    GivenUp, Kind, ListQuery, Metadata, OPERATION_TIME, Op, PAGE, Page, Position, Source,
+    Unreachable, Until, content_type_of, is_content_type,
 };
 use crate::disk;
 use crate::log;
@@ -403,11 +403,12 @@ impl Directory {
     }
 
     /// Removes from this directory exactly what a change made there: the
-    /// marker when `marker`, the staging folder when `staging` (only when
-    /// it is empty). Never a file that was there before. At most `within`
-    /// in all, opening the directory first when it is not open.
-    pub async fn undo_made(&self, marker: bool, staging: bool, within: Duration) -> bool {
-        if !marker && !staging {
+    /// marker and the staging folder as `made` says (the staging folder only
+    /// when it is empty). Never a file that was there before. At most
+    /// `within` in all, opening the directory first when it is not open.
+    pub async fn undo_made(&self, made: Made, within: Duration) -> bool {
+        let (marker, staging) = (made.marker(), made.staging());
+        if made == Made::Neither {
             return true;
         }
         let deadline = tokio::time::Instant::now() + within;
@@ -1658,17 +1659,17 @@ fn delete(opened: &Opened, key: &Key, until: &Until) -> Result<(), Failure> {
 #[derive(PartialEq, Eq)]
 struct Entry {
     name: String,
-    folder: bool,
+    kind: Kind,
 }
 
 /// The bytes a name is ordered by in a list: a folder's name with `/`.
-fn order_of(name: &[u8], folder: bool) -> impl Iterator<Item = &u8> {
-    name.iter().chain(folder.then_some(&b'/'))
+fn order_of(name: &[u8], kind: Kind) -> impl Iterator<Item = &u8> {
+    name.iter().chain((kind == Kind::Folder).then_some(&b'/'))
 }
 
 impl Entry {
     fn order(&self) -> impl Iterator<Item = &u8> {
-        order_of(self.name.as_bytes(), self.folder)
+        order_of(self.name.as_bytes(), self.kind)
     }
 }
 
@@ -1709,7 +1710,7 @@ struct Lister<'q> {
     dev: Dev,
     page: Page,
     /// The last name passed, answered or not (a folder passed whole is
-    /// `folder: true`): where the next page starts.
+    /// `kind` a folder): where the next page starts.
     passed: Option<Position>,
     /// When the list stops looking and answers what it has
     /// ([`super::LOOK_TIME`] from its start).
@@ -1720,7 +1721,7 @@ struct Lister<'q> {
 
 /// The kind of a folder's entry: a regular file, a folder, or something
 /// passed over (a link, a FIFO, a device).
-fn kind_of(dir: BorrowedFd<'_>, name: &std::ffi::CStr, given: FileType) -> Option<bool> {
+fn kind_of(dir: BorrowedFd<'_>, name: &std::ffi::CStr, given: FileType) -> Option<Kind> {
     let kind = if given == FileType::Unknown {
         let stat = rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).ok()?;
         FileType::from_raw_mode(stat.st_mode)
@@ -1728,8 +1729,8 @@ fn kind_of(dir: BorrowedFd<'_>, name: &std::ffi::CStr, given: FileType) -> Optio
         given
     };
     match kind {
-        FileType::RegularFile => Some(false),
-        FileType::Directory => Some(true),
+        FileType::RegularFile => Some(Kind::File),
+        FileType::Directory => Some(Kind::Folder),
         _ => None,
     }
 }
@@ -1756,16 +1757,16 @@ fn smallest(
         if !bytes.starts_with(begins.as_bytes()) || !key::is_segment(bytes) {
             continue;
         }
-        let Some(folder) = kind_of(dir, entry.file_name(), entry.file_type()) else {
+        let Some(kind) = kind_of(dir, entry.file_name(), entry.file_type()) else {
             continue;
         };
-        if from.is_some_and(|f| !f.admits(order_of(bytes, folder))) {
+        if from.is_some_and(|f| !f.admits(order_of(bytes, kind))) {
             continue;
         }
         if kept.len() >= want
             && kept
                 .peek()
-                .is_some_and(|top| order_of(bytes, folder).cmp(top.order()).is_ge())
+                .is_some_and(|top| order_of(bytes, kind).cmp(top.order()).is_ge())
         {
             left = true;
             continue;
@@ -1773,7 +1774,7 @@ fn smallest(
         let Ok(name) = String::from_utf8(bytes.to_vec()) else {
             continue;
         };
-        kept.push(Entry { name, folder });
+        kept.push(Entry { name, kind });
         if kept.len() > want {
             kept.pop();
             left = true;
@@ -1784,7 +1785,7 @@ fn smallest(
 
 /// Whether every key that begins with `folder` is at or before `position`.
 fn passed(position: &Position, folder: &str) -> bool {
-    (position.folder && folder.starts_with(&position.last))
+    (position.kind == Kind::Folder && folder.starts_with(&position.last))
         || (position.last.as_bytes() > folder.as_bytes() && !position.last.starts_with(folder))
 }
 
@@ -1792,7 +1793,7 @@ fn passed(position: &Position, folder: &str) -> bool {
 /// from the position a page starts after.
 fn from_of(position: Option<&Position>, base: &str) -> Option<From> {
     let rest = position?.last.strip_prefix(base)?;
-    let folder = position.is_some_and(|p| p.folder);
+    let folder = position.is_some_and(|p| p.kind == Kind::Folder);
     Some(match rest.split_once('/') {
         // The folder `seg/` answered whole.
         Some((segment, "")) if folder => From {
@@ -1853,9 +1854,9 @@ impl Lister<'_> {
         self.page.files.len() + self.page.folders.len() >= self.query.limit
     }
 
-    /// `last` (a key, or a folder with `/` when `folder`) was passed.
-    fn pass(&mut self, last: String, folder: bool) {
-        self.passed = Some(Position { last, folder });
+    /// `last` (a key, or a folder with `/` when `kind` is a folder) was passed.
+    fn pass(&mut self, last: String, kind: Kind) {
+        self.passed = Some(Position { last, kind });
     }
 
     /// Lists the folder `dir`, whose keys begin with `base`, its names
@@ -1895,7 +1896,7 @@ impl Lister<'_> {
 
     /// One entry of a folder. Answers whether the page is done.
     fn item(&mut self, dir: BorrowedFd<'_>, base: &str, entry: &Entry) -> Result<bool, Failure> {
-        if entry.folder {
+        if entry.kind == Kind::Folder {
             let folder = format!("{base}{}/", entry.name);
             if self
                 .query
@@ -1907,20 +1908,20 @@ impl Lister<'_> {
             }
             // No key can be inside: past the bounds of a key.
             if folder.len() >= KEY_BYTES || folder.matches('/').count() >= SEGMENTS {
-                self.pass(folder, true);
+                self.pass(folder, Kind::Folder);
                 return Ok(false);
             }
             let fd = match open_folder(dir, &entry.name, self.dev) {
                 Ok(Step::Folder(fd)) => fd,
                 Ok(_) | Err(Failure::NotReachable(_) | Failure::Unavailable) => {
-                    self.pass(folder, true);
+                    self.pass(folder, Kind::Folder);
                     return Ok(false);
                 }
                 Err(failure) => return Err(failure),
             };
-            if self.query.delimiter {
+            if self.query.delimiter == Delimiter::Slash {
                 if !holds_a_file(fd.as_fd(), &folder, self.dev, self.until, 0)? {
-                    self.pass(folder, true);
+                    self.pass(folder, Kind::Folder);
                     return Ok(false);
                 }
                 if self.full() {
@@ -1928,13 +1929,13 @@ impl Lister<'_> {
                     return Ok(true);
                 }
                 self.page.folders.push(folder.clone());
-                self.pass(folder, true);
+                self.pass(folder, Kind::Folder);
                 return Ok(false);
             }
             if self.visit(fd.as_fd(), &folder, "")? {
                 return Ok(true);
             }
-            self.pass(folder, true);
+            self.pass(folder, Kind::Folder);
             return Ok(false);
         }
         let key = format!("{base}{}", entry.name);
@@ -1942,7 +1943,7 @@ impl Lister<'_> {
             return Ok(false);
         }
         if key::check(&key).is_err() {
-            self.pass(key, false);
+            self.pass(key, Kind::File);
             return Ok(false);
         }
         if self.full() {
@@ -1959,7 +1960,7 @@ impl Lister<'_> {
             Ok(None) | Err(Failure::NotReachable(_) | Failure::Unavailable) => {}
             Err(failure) => return Err(failure),
         }
-        self.pass(key, false);
+        self.pass(key, Kind::File);
         Ok(false)
     }
 }
@@ -1990,14 +1991,14 @@ fn holds_a_file(
             continue;
         };
         match kind_of(dir, entry.file_name(), entry.file_type()) {
-            Some(false) => {
+            Some(Kind::File) => {
                 if key::check(&format!("{base}{name}")).is_ok()
                     && let Ok(Some(_)) = open_file(dir, name, dev)
                 {
                     return Ok(true);
                 }
             }
-            Some(true) => {
+            Some(Kind::Folder) => {
                 let inner = format!("{base}{name}/");
                 if inner.len() >= KEY_BYTES {
                     continue;
@@ -2114,13 +2115,34 @@ pub const CLAIMS: usize = 64;
 /// The longest the checks of a registration may take.
 const CHECK_TIME: Duration = Duration::from_secs(10);
 
+/// What a check made in a directory: its marker, its staging folder, both,
+/// or neither (each was there already).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Made {
+    Neither,
+    Marker,
+    Staging,
+    Both,
+}
+
+impl Made {
+    /// Whether the marker was made.
+    pub fn marker(self) -> bool {
+        matches!(self, Self::Marker | Self::Both)
+    }
+
+    /// Whether the staging folder was made.
+    pub fn staging(self) -> bool {
+        matches!(self, Self::Staging | Self::Both)
+    }
+}
+
 /// What a registration found and made, until it is registered or undone.
 pub struct Prepared {
     /// The directory as it is kept (`<root>/<segments>`), never printed.
     pub directory: PathBuf,
     pub opened: Arc<Opened>,
-    made_marker: bool,
-    made_staging: bool,
+    made: Made,
     claim: u64,
 }
 
@@ -2134,8 +2156,8 @@ impl Prepared {
     /// What the check made in the directory: the marker, the staging
     /// folder, or neither, so that a change that did not land removes
     /// exactly those and nothing that was there before.
-    pub fn made(&self) -> (bool, bool) {
-        (self.made_marker, self.made_staging)
+    pub fn made(&self) -> Made {
+        self.made
     }
 }
 
@@ -2450,15 +2472,14 @@ impl Root {
     fn undo_now(&self, prepared: Prepared) {
         let Prepared {
             opened,
-            made_marker,
-            made_staging,
+            made,
             claim,
             ..
         } = prepared;
-        if made_marker {
+        if made.marker() {
             rustix::fs::unlinkat(&opened.fd, MARKER, AtFlags::empty()).ok();
         }
-        if made_staging {
+        if made.staging() {
             rustix::fs::unlinkat(&opened.fd, STAGING, AtFlags::REMOVEDIR).ok();
         }
         rustix::fs::fsync(&opened.fd).ok();
@@ -2594,8 +2615,12 @@ impl Root {
         Ok(Prepared {
             directory: path,
             opened: Arc::new(opened),
-            made_marker,
-            made_staging,
+            made: match (made_marker, made_staging) {
+                (false, false) => Made::Neither,
+                (true, false) => Made::Marker,
+                (false, true) => Made::Staging,
+                (true, true) => Made::Both,
+            },
             claim,
         })
     }

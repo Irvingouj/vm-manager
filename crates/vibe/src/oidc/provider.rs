@@ -74,6 +74,15 @@ pub enum Problem {
     Invalid(&'static str),
 }
 
+/// Whether the provider's keys are fetched whatever is kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fetch {
+    /// Those kept are used while they are fresh.
+    IfStale,
+    /// Fetched again.
+    Again,
+}
+
 impl Problem {
     /// What went wrong, as a page may say it: the platform's own words.
     pub fn reason(self) -> &'static str {
@@ -224,16 +233,17 @@ impl Provider {
         })
     }
 
-    /// The keys: those kept, unless `again`, else fetched.
+    /// The keys: those kept, unless [`Fetch::Again`], else fetched.
     async fn keys(
         &self,
         configuration: &Configuration,
-        again: bool,
+        fetch: Fetch,
         deadline: Option<Instant>,
     ) -> Result<Arc<Keys>, Problem> {
         {
             let state = self.keys.lock();
-            if !again && let Some(kept) = state.kept.as_ref().filter(|k| k.at.elapsed() < KEPT_FOR)
+            if fetch == Fetch::IfStale
+                && let Some(kept) = state.kept.as_ref().filter(|k| k.at.elapsed() < KEPT_FOR)
             {
                 return Ok(Arc::clone(&kept.value));
             }
@@ -275,10 +285,10 @@ impl Provider {
             groups_claim: &self.settings.groups_claim,
             nonce,
         };
-        let keys = self.keys(configuration, false, deadline).await?;
+        let keys = self.keys(configuration, Fetch::IfStale, deadline).await?;
         match judged(id_token, &keys, &expected, crate::clock::unix_seconds()) {
             Err(Refused::UnknownKey) if self.may_ask_again() => {
-                let keys = self.keys(configuration, true, deadline).await?;
+                let keys = self.keys(configuration, Fetch::Again, deadline).await?;
                 // The clock is read again, after the wait for the keys.
                 judged(id_token, &keys, &expected, crate::clock::unix_seconds()).map_err(refused)
             }

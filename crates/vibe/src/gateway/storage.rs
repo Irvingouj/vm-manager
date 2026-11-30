@@ -56,7 +56,7 @@ use super::transaction::ended_why;
 use super::vocabulary::{FailureKind, LimitWord};
 use super::wire::{self, Stream};
 use super::{
-    APPLICATION_DISABLED, Busy, Decision, Dispatched, Failed, On, OperationLogFailed,
+    APPLICATION_DISABLED, Activity, Busy, Decision, Dispatched, Failed, On, OperationLogFailed,
     OperationsBusy, PlatformGateway, Refusal, Said, Target, actor_name, malformed,
 };
 use crate::calendar::rfc3339;
@@ -66,8 +66,8 @@ use crate::resources::ResourceKind;
 use crate::runner::InFlight;
 use crate::storage::bodies::Place;
 use crate::storage::{
-    BODY_FAILED, Backend, FILE_BYTES, Failure, Guard, Key, ListQuery, Metadata, OPERATION_TIME,
-    Opened, Page, Read, Source, Storage, Until, key as keys,
+    BODY_FAILED, Backend, Delimiter, FILE_BYTES, Failure, Guard, Key, ListQuery, Metadata,
+    OPERATION_TIME, Opened, Page, Read, Source, Storage, Until, key as keys,
 };
 use crate::task::OwnedTask;
 
@@ -162,7 +162,7 @@ fn statement(op: Op, asked: &Asked) -> String {
             prefix, delimiter, ..
         } => {
             let mut statement = format!("list {}", keys::quoted(prefix));
-            if *delimiter {
+            if *delimiter == Delimiter::Slash {
                 statement.push_str(" delimiter \"/\"");
             }
             statement
@@ -178,14 +178,14 @@ impl PlatformGateway {
         &self,
         op: Op,
         in_flight: &Arc<InFlight>,
-        active: bool,
+        activity: Activity,
         args: Args,
         held: Option<CallGuard>,
     ) -> Decision {
         let read = match read_storage(op.shape(), args, &self.storage.cursors) {
             Ok(read) => read,
             // With no request in flight nothing is answered but that.
-            Err(_) if !active => return Decision::refused(&Refusal::no_request()),
+            Err(_) if activity.has_ended() => return Decision::refused(&Refusal::no_request()),
             Err(problem) => return malformed(problem.words()),
         };
         // A stream the arguments name must be one of this request's — a
@@ -193,7 +193,9 @@ impl PlatformGateway {
         // is none of the kinds a put takes: `malformed`, before anything is
         // decided, as the order has it (the code reaching past the glue
         // cannot make the host write from a stream it does not have).
-        if active && let Asked::Put { body, .. } = &read.asked {
+        if activity.is_in_flight()
+            && let Asked::Put { body, .. } = &read.asked
+        {
             let streams = in_flight.streams.get();
             let known = match body {
                 PutBody::Native(id) => streams.is_some_and(|streams| streams.is_host_fed(*id)),
@@ -213,7 +215,7 @@ impl PlatformGateway {
             Target::Resource(&read.resource),
             ResourceKind::Storage,
             in_flight,
-            active,
+            activity,
         );
         // A put holds its place among the bodies open at once from its
         // decision on, before its first byte ("Storage: Bounds"), and a
@@ -265,7 +267,7 @@ impl PlatformGateway {
         let work = StorageWork {
             op,
             in_flight: Arc::clone(in_flight),
-            active,
+            activity,
             actor: read.actor,
             target: on,
             statement: statement(op, &read.asked),
@@ -278,7 +280,7 @@ impl PlatformGateway {
             storage: Arc::clone(&self.storage),
             until: Until::new(decided + OPERATION_TIME),
         };
-        if !active {
+        if activity.has_ended() {
             return self.refused_unawaited_with(work, StorageWork::run);
         }
         let refused = work.refusal.as_ref().map(|r| r.reason);
@@ -290,7 +292,7 @@ impl PlatformGateway {
 pub(super) struct StorageWork {
     op: Op,
     in_flight: Arc<InFlight>,
-    active: bool,
+    activity: Activity,
     actor: authz::Actor,
     target: On,
     statement: String,
@@ -375,8 +377,14 @@ pub(super) fn info_of(metadata: &Metadata) -> wire::Info<'_> {
 impl StorageWork {
     fn entry(&self) -> Entry<'_> {
         Entry {
-            request: self.active.then_some(&*self.in_flight.request),
-            user: self.active.then_some(self.in_flight.user.id.as_str()),
+            request: self
+                .activity
+                .is_in_flight()
+                .then_some(&*self.in_flight.request),
+            user: self
+                .activity
+                .is_in_flight()
+                .then_some(self.in_flight.user.id.as_str()),
             application: &self.in_flight.application,
             version: self.in_flight.version,
             resource: self.target.name(),
@@ -624,10 +632,10 @@ impl StorageWork {
     ) -> Said {
         let deadline = tokio::time::Instant::from_std(self.until.deadline());
         let stop = Arc::clone(&self.in_flight.stop);
-        let active = self.active;
+        let activity = self.activity;
         let until = self.until.clone();
         let stopped = async move {
-            if active {
+            if activity.is_in_flight() {
                 stop.stopped().await;
             } else {
                 std::future::pending::<()>().await;

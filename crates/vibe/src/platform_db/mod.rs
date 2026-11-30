@@ -407,12 +407,23 @@ async fn public_may_connect(client: &Client) -> Result<bool, DbError> {
 /// backslash in a literal is an ordinary character.
 pub(crate) const CONFORMING_STRINGS: &str = "-c standard_conforming_strings=on";
 
+/// What a connection of the program's own looks names up by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SearchPath {
+    /// The database's and the role's own.
+    Usual,
+    /// Set in the startup packet to the catalog alone (`pg_catalog,
+    /// pg_temp`), which no setting of the database's or the role's
+    /// overrides.
+    Pinned,
+}
+
 /// The startup options of a connection of the program's own: always the
-/// conforming strings; the search path pinned to the catalog when `pinned`;
-/// the server ending a statement or a lock wait at `limit` when there is one.
-pub(crate) fn startup_options(pinned: bool, limit: Option<Duration>) -> String {
+/// conforming strings; the search path as `search_path` says; the server
+/// ending a statement or a lock wait at `limit` when there is one.
+pub(crate) fn startup_options(search_path: SearchPath, limit: Option<Duration>) -> String {
     let mut options = CONFORMING_STRINGS.to_owned();
-    if pinned {
+    if search_path == SearchPath::Pinned {
         options.push_str(" -c search_path=pg_catalog,pg_temp");
     }
     if let Some(limit) = limit {
@@ -424,7 +435,7 @@ pub(crate) fn startup_options(pinned: bool, limit: Option<Duration>) -> String {
 
 fn config(address: &DatabaseAddress, limits: &PoolLimits) -> tokio_postgres::Config {
     let mut config = address.config(limits.connect);
-    config.options(startup_options(false, Some(limits.operation)));
+    config.options(startup_options(SearchPath::Usual, Some(limits.operation)));
     config
 }
 
@@ -808,19 +819,19 @@ mod tests {
     fn startup_options_always_set_conforming_strings() {
         let two = Duration::from_secs(2);
         assert_eq!(
-            startup_options(false, Some(two)),
+            startup_options(SearchPath::Usual, Some(two)),
             "-c standard_conforming_strings=on -c statement_timeout=2000 -c lock_timeout=2000"
         );
         assert_eq!(
-            startup_options(true, None),
+            startup_options(SearchPath::Pinned, None),
             "-c standard_conforming_strings=on -c search_path=pg_catalog,pg_temp"
         );
         assert_eq!(
-            startup_options(true, Some(two)),
+            startup_options(SearchPath::Pinned, Some(two)),
             "-c standard_conforming_strings=on -c search_path=pg_catalog,pg_temp -c statement_timeout=2000 -c lock_timeout=2000"
         );
         assert_eq!(
-            startup_options(false, None),
+            startup_options(SearchPath::Usual, None),
             "-c standard_conforming_strings=on"
         );
     }

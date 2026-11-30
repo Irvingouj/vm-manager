@@ -250,7 +250,7 @@ fn incomplete(which: Which) -> Warning {
 
 /// The probe's one row as the booleans the warnings are made of.
 fn fill(rows: &crate::executor::Rows) -> Probed {
-    let get = |at: usize| rows.flag_at(0, at).unwrap_or(false);
+    let get = |at: usize| rows.flag_at(0, at).is_yes();
     Probed {
         superuser: get(0),
         write_membership: get(1),

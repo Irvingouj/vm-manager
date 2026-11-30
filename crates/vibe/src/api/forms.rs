@@ -435,13 +435,20 @@ impl Sends for RegisterIn {
     const FORM: &'static str = RESOURCE_FORM;
 }
 
+/// Whether a text may have line ends among its control characters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LineEnds {
+    Allowed,
+    Refused,
+}
+
 /// Bounds of a text of a Resource, as "Registering a database, checked:
 /// What the fields take" gives them.
 fn text_bounds(
     value: &str,
     min: usize,
     max: usize,
-    line_ends: bool,
+    line_ends: LineEnds,
     field: &'static str,
 ) -> Result<(), FormProblem> {
     const SIZE: &str = " is not within its bounds";
@@ -456,7 +463,7 @@ fn text_bounds(
     }
     if value
         .chars()
-        .any(|c| c.is_control() && !(line_ends && (c == '\n' || c == '\r')))
+        .any(|c| c.is_control() && !(line_ends == LineEnds::Allowed && (c == '\n' || c == '\r')))
     {
         return Err(FormProblem::Fixed(match field {
             "description" => "description has a control character other than a line end",
@@ -486,9 +493,15 @@ impl RegisterIn {
     /// The Resource the body asks to register, its fields within their
     /// bounds and the members of its kind there and none of the other's.
     pub(super) fn into_register(self) -> Result<ToRegister, FormProblem> {
-        text_bounds(&self.description, 0, 2_048, true, "description")?;
-        text_bounds(&self.owner, 1, 256, false, "owner")?;
-        text_bounds(&self.contact, 1, 256, false, "contact")?;
+        text_bounds(
+            &self.description,
+            0,
+            2_048,
+            LineEnds::Allowed,
+            "description",
+        )?;
+        text_bounds(&self.owner, 1, 256, LineEnds::Refused, "owner")?;
+        text_bounds(&self.contact, 1, 256, LineEnds::Refused, "contact")?;
         match self.kind {
             ResourceKind::Postgres => {
                 if self.location.is_some() {
@@ -807,13 +820,13 @@ impl PatchIn {
             ));
         }
         if let Some(text) = &self.description {
-            text_bounds(text, 0, 2_048, true, "description")?;
+            text_bounds(text, 0, 2_048, LineEnds::Allowed, "description")?;
         }
         if let Some(text) = &self.owner {
-            text_bounds(text, 1, 256, false, "owner")?;
+            text_bounds(text, 1, 256, LineEnds::Refused, "owner")?;
         }
         if let Some(text) = &self.contact {
-            text_bounds(text, 1, 256, false, "contact")?;
+            text_bounds(text, 1, 256, LineEnds::Refused, "contact")?;
         }
         Ok(TextChange {
             description: self.description,

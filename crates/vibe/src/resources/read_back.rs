@@ -86,7 +86,7 @@ impl Resources {
         };
         let resource = self.resource_of(StoredResource::from_row(&row)?)?;
         // At most once a minute, as any operation that meets it.
-        resource.mention_unserved(false);
+        resource.mention_unserved(log::Mention::OncePerMinute);
         if let Some(directory) = resource.storage() {
             // Its own bound: one Resource, on an API request.
             directory
@@ -188,13 +188,7 @@ impl Resources {
                     row_location
                         .as_ref()
                         .filter(|path| **path != pending.path)
-                        .map(|_| {
-                            (
-                                pending.path.clone(),
-                                pending.made_marker,
-                                pending.made_staging,
-                            )
-                        })
+                        .map(|_| (pending.path.clone(), pending.made))
                 });
                 // A reading that finds the row forgets who asked for a
                 // removal: it did not land.
@@ -239,7 +233,7 @@ impl Resources {
                         });
                     }
                 }
-                if let Some((path, marker, staging)) = stale {
+                if let Some((path, made)) = stale {
                     resource.clear_location_change();
                     if let Some(root) = &self.root {
                         let backend = Directory::new(
@@ -249,7 +243,7 @@ impl Resources {
                             &self.files,
                         );
                         let left = deadline.saturating_duration_since(Instant::now());
-                        backend.undo_made(marker, staging, left).await;
+                        backend.undo_made(made, left).await;
                     }
                 }
             }

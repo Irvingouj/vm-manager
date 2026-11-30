@@ -19,6 +19,7 @@ use super::routes::{PageHost, Standing, routes};
 use super::{ListParams, NoticeParams};
 use crate::origin::{Public, Reached};
 use crate::page_input::{FormError, PageForm};
+use crate::registry::Switch;
 use crate::sign_in::{SignIn, SignedIn, StandInSignIn, not_signed_in_refusal};
 use crate::user::User;
 
@@ -144,7 +145,8 @@ impl PageHost for Fake {
         said_by("confirm_disable", name)
     }
 
-    async fn switch(&self, _: &Viewer<'_>, name: &str, disable: bool, form: PageForm) -> Answer {
+    async fn switch(&self, _: &Viewer<'_>, name: &str, switch: Switch, form: PageForm) -> Answer {
+        let disable = switch == Switch::Disable;
         said_by(
             "switch",
             &format!("{name} {disable} {:?}", form.bytes().await.map(|b| b.len())),

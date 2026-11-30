@@ -251,9 +251,9 @@ impl Rows {
         crate::open::cell_text(&self.rows, row, cell)
     }
 
-    /// The boolean in cell `cell` of row `row`; `None` when there is none,
-    /// or it is no boolean.
-    pub fn flag_at(&self, row: usize, cell: usize) -> Option<bool> {
+    /// The boolean in cell `cell` of row `row`: [`Flag::Missing`] when there
+    /// is none, or it is no boolean.
+    pub fn flag_at(&self, row: usize, cell: usize) -> crate::open::Flag {
         crate::open::cell_flag(&self.rows, row, cell)
     }
 
@@ -264,12 +264,12 @@ impl Rows {
     }
 
     /// `{ columns, rows, row_count }`, `rows_affected` when `affected` is
-    /// asked for, and `types` when the values are [`Values::Text`], as
-    /// Application code receives it.
-    pub fn into_wire(self, affected: bool, values: Values) -> Value {
+    /// [`Affected::Included`], and `types` when the values are
+    /// [`Values::Text`], as Application code receives it.
+    pub fn into_wire(self, affected: Affected, values: Values) -> Value {
         let mut wire = Map::with_capacity(5);
         wire.insert("row_count".into(), self.rows.len().into());
-        if affected {
+        if affected == Affected::Included {
             let count = self
                 .affected
                 .unwrap_or_else(|| u64::try_from(self.rows.len()).unwrap_or(u64::MAX));
@@ -282,6 +282,15 @@ impl Rows {
         wire.insert("rows".into(), Value::Array(self.rows));
         Value::Object(wire)
     }
+}
+
+/// Whether a statement's answer says how many rows it affected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Affected {
+    /// `rows_affected` is written (an `execute`).
+    Included,
+    /// It is not (a `query`).
+    Omitted,
 }
 
 /// Which limit ended a statement.
@@ -429,10 +438,10 @@ impl Pool {
             self.report("no connection was free in time");
             return Some(unavailable());
         };
-        let (mut connection, reused) = match self.take_idle() {
-            Some(connection) => (connection, true),
+        let (mut connection, taken) = match self.take_idle() {
+            Some(connection) => (connection, Taken::Idle),
             None => match self.open().await {
-                Ok(connection) => (connection, false),
+                Ok(connection) => (connection, Taken::New),
                 Err(_) => return Some(unavailable()),
             },
         };
@@ -453,7 +462,7 @@ impl Pool {
             self.halt(connection).await;
             return None;
         };
-        if run.stale && reused {
+        if run.left == wire::Left::Stale && taken == Taken::Idle {
             // An idle connection the server had closed: the statement did
             // not reach it (and nothing is committed without the host's own
             // COMMIT), so it goes once more on a new one.
@@ -479,7 +488,7 @@ impl Pool {
         if let Some(process_id) = run.stuck {
             drop(connection);
             self.terminate(process_id).await;
-        } else if run.reusable {
+        } else if run.left.is_reusable() {
             self.give_back(connection);
         }
         Some(Outcome {
@@ -522,18 +531,19 @@ impl Pool {
             self.report("no connection was free in time");
             return Err(Cause::TimedOut(checkout));
         };
-        let (connection, reused) = match self.take_idle() {
-            Some(connection) => (connection, true),
-            None => (self.open_or_cause().await?, false),
+        let (connection, taken) = match self.take_idle() {
+            Some(connection) => (connection, Taken::Idle),
+            None => (self.open_or_cause().await?, Taken::New),
         };
         Ok(Held {
             pool: self,
             _permit: permit,
             level,
             connection: Some(connection),
-            reused,
-            begun: false,
-            aborted: false,
+            stage: match taken {
+                Taken::Idle => Stage::Reused,
+                Taken::New => Stage::Opened,
+            },
         })
     }
 
@@ -609,7 +619,7 @@ impl Pool {
 /// A connection held by one transaction, from its begin to its end
 /// (blackbox/CONTRACT.md, "Transactions"), with one of its pool's permits:
 /// between them it runs nothing but that transaction's statements, one at a
-/// time (each takes `&mut self`). Whoever holds it ends it: [`Held::end`]
+/// time (each takes `&mut self`). Whoever holds it ends it: [`Held::finish`]
 /// (the connection goes back to its pool only shown clean, as after any
 /// operation), [`Held::halt`] when it was left in the middle of a
 /// statement, or [`Held::release`] before it was begun. Dropped otherwise,
@@ -620,11 +630,45 @@ pub struct Held<'p> {
     level: Level,
     /// `None` once given up: the transaction is over.
     connection: Option<Connection>,
-    /// Taken from the idle ones: the server may have closed it meanwhile.
-    reused: bool,
-    begun: bool,
-    /// A statement Postgres refused left the transaction aborted.
-    aborted: bool,
+    stage: Stage,
+}
+
+/// Where a connection came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Taken {
+    /// One of the idle ones: the server may have closed it meanwhile.
+    Idle,
+    /// A new one.
+    New,
+}
+
+/// Where a held connection is in its transaction. A transaction is begun
+/// once, and then a statement Postgres refused leaves it aborted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    /// Taken from the idle ones, nothing begun: the server may have closed
+    /// it meanwhile.
+    Reused,
+    /// A new connection, nothing begun.
+    Opened,
+    /// A `BEGIN` was tried, and the transaction is open (or was given up).
+    Begun,
+    /// Begun, and a statement Postgres refused left the transaction aborted.
+    Aborted,
+}
+
+impl Stage {
+    /// Whether a `BEGIN` was tried.
+    fn is_begun(self) -> bool {
+        matches!(self, Self::Begun | Self::Aborted)
+    }
+}
+
+/// How a transaction ends: `COMMIT`, or `ROLLBACK`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Finish {
+    Commit,
+    Rollback,
 }
 
 impl fmt::Debug for Held<'_> {
@@ -633,7 +677,7 @@ impl fmt::Debug for Held<'_> {
             .field("pool", &self.pool)
             .field("level", &self.level)
             .field("open", &self.connection.is_some())
-            .field("aborted", &self.aborted)
+            .field("stage", &self.stage)
             .finish_non_exhaustive()
     }
 }
@@ -671,15 +715,15 @@ impl Held<'_> {
         let Some(connection) = self.connection.as_mut() else {
             return Err(Cause::Connection);
         };
-        self.begun = true;
+        let was_reused = self.stage == Stage::Reused;
+        self.stage = Stage::Begun;
         let mut began = connection.begin_transaction(&begin, limit).await;
-        if matches!(began, Err(Exchange::Stale)) && self.reused {
+        if matches!(began, Err(Exchange::Stale)) && was_reused {
             self.connection = None;
             let mut fresh = self.pool.open_or_cause().await?;
             began = fresh.begin_transaction(&begin, limit).await;
             self.connection = Some(fresh);
         }
-        self.reused = false;
         match began {
             Ok(()) => Ok(started.elapsed()),
             Err(exchange) => {
@@ -710,15 +754,15 @@ impl Held<'_> {
         let Some(connection) = self.connection.as_mut() else {
             return Err(Failure::Unavailable);
         };
-        self.begun = true;
+        let was_reused = self.stage == Stage::Reused;
+        self.stage = Stage::Begun;
         let mut began = connection.begin_plain(Level::Read, isolation, limit).await;
-        if matches!(began, Err(Exchange::Stale)) && self.reused {
+        if matches!(began, Err(Exchange::Stale)) && was_reused {
             self.connection = None;
             let mut fresh = self.pool.open().await?;
             began = fresh.begin_plain(Level::Read, isolation, limit).await;
             self.connection = Some(fresh);
         }
-        self.reused = false;
         began.map_err(|_| {
             self.connection = None;
             self.pool.report("a transaction could not be begun");
@@ -754,7 +798,7 @@ impl Held<'_> {
 
     /// Whether Postgres has the transaction aborted: a statement failed.
     pub fn aborted(&self) -> bool {
-        self.aborted
+        self.stage == Stage::Aborted
     }
 
     /// Runs `sql` in the transaction, under the pool's limits, its time cut
@@ -797,8 +841,13 @@ impl Held<'_> {
             self.pool
                 .report("the connection failed during a statement in a transaction");
         }
-        if run.reusable {
-            self.aborted = run.aborted;
+        if run.left.is_reusable() {
+            self.stage = match (run.left, self.stage) {
+                (wire::Left::Aborted, _) => Stage::Aborted,
+                // Not aborted any more; a statement does not begin it.
+                (_, Stage::Aborted) => Stage::Begun,
+                (_, stage) => stage,
+            };
         } else {
             self.connection = None;
             if let Some(process_id) = run.stuck {
@@ -813,25 +862,41 @@ impl Held<'_> {
         }
     }
 
-    /// Ends the transaction: `COMMIT` when `commit`, else `ROLLBACK`, with
+    /// Ends the transaction: `COMMIT` for [`Finish::Commit`], else `ROLLBACK`, with
     /// `DISCARD ALL`, within the grace period. The connection goes back to
     /// its pool only if both were answered without error and it is idle;
     /// otherwise it is closed. A `COMMIT` Postgres refused is its failure.
-    pub async fn end(mut self, commit: bool) -> Result<(), Failure> {
+    pub async fn finish(mut self, finish: Finish) -> Result<(), Failure> {
         let Some(mut connection) = self.connection.take() else {
             return Err(Failure::Unavailable);
         };
         // A read-write transaction on an own database is committed only
         // after the check (blackbox/CONTRACT.md, "What a migration leaves
         // behind").
-        let checked = self.pool.key.is_some() && self.level == Level::Write;
+        let checking = if self.pool.key.is_some() && self.level == Level::Write {
+            wire::Checking::Checked
+        } else {
+            wire::Checking::Unchecked
+        };
         let (ending, clean) = connection
-            .end_transaction(commit, checked, self.pool.limits.grace)
+            .end_transaction(finish, checking, self.pool.limits.grace)
             .await;
         if clean {
             self.pool.give_back(connection);
         }
         ending
+    }
+
+    /// [`Held::finish`] with the ending as a `bool` (`true` commits): the
+    /// local run's (`tool/local/rows.rs`, not migrated yet) is the one caller
+    /// left. Removed with it.
+    pub async fn end(self, commit: bool) -> Result<(), Failure> {
+        self.finish(if commit {
+            Finish::Commit
+        } else {
+            Finish::Rollback
+        })
+        .await
     }
 
     /// Ends a transaction whose connection was left in an unknown state (a
@@ -852,7 +917,7 @@ impl Held<'_> {
     /// Lets go of a connection on which nothing was begun: back to its pool.
     pub fn release(mut self) {
         if let Some(connection) = self.connection.take()
-            && !self.begun
+            && !self.stage.is_begun()
         {
             self.pool.give_back(connection);
         }

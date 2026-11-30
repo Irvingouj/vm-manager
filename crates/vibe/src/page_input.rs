@@ -93,8 +93,10 @@ fn pairs_of(text: &str) -> Result<Vec<(String, String)>, FormError> {
     text.split('&')
         .map(|pair| {
             let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-            let key = crate::percent::decode(key, true).ok_or(FormError::BrokenEscape)?;
-            let value = crate::percent::decode(value, true).ok_or(FormError::BrokenEscape)?;
+            let key = crate::percent::decode_with(key, crate::percent::Plus::Space)
+                .ok_or(FormError::BrokenEscape)?;
+            let value = crate::percent::decode_with(value, crate::percent::Plus::Space)
+                .ok_or(FormError::BrokenEscape)?;
             Ok((key, value))
         })
         .collect()

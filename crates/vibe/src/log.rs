@@ -44,6 +44,29 @@ pub const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 /// (a [`crate::throttle::Throttle`] asked with it).
 pub const MENTION_EVERY: Duration = Duration::from_secs(60);
 
+/// How often a record of a problem that lasts is written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mention {
+    /// At most once in [`MENTION_EVERY`] for the same problem.
+    OncePerMinute,
+    /// Now, whatever was written before (the start's record, for each).
+    Always,
+}
+
+impl Mention {
+    /// Whether a record is written now, as asked of `said`; marks it when it
+    /// is.
+    pub fn claim(self, said: &crate::throttle::Throttle) -> bool {
+        match self {
+            Self::OncePerMinute => said.claim(MENTION_EVERY),
+            Self::Always => {
+                said.mark();
+                true
+            }
+        }
+    }
+}
+
 /// A file records go to, and how much is in it.
 struct Sink {
     file: File,

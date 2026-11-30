@@ -10,7 +10,8 @@ use super::Registry;
 use super::rows::{Key, Person, added_to, number_of, person_of, record_of, removed_from};
 use super::types::{
     ApplicationRecord, Asked, Change, Changed, Created, EntryKind, List, ListedApplication,
-    Listing, Lists, Named, ShownApplication, ShownPerson, Standing, StoredDeclaration,
+    Listing, Lists, ListsWrittenBy, LostWrite, Named, ShownApplication, ShownPerson, Standing,
+    StoredDeclaration,
 };
 
 impl FromRow for ListedApplication {
@@ -70,9 +71,14 @@ impl FromRow for Standing {
     type Error = DbError;
 
     fn from_row(row: &Row) -> Result<Self, DbError> {
-        Ok(Self {
-            contributor: column(row, "contributor")?,
-            can_open: column(row, "can_open")?,
+        let contributor: bool = column(row, "contributor")?;
+        let can_open: bool = column(row, "can_open")?;
+        Ok(if contributor {
+            Self::Contributor
+        } else if can_open {
+            Self::Opens
+        } else {
+            Self::Neither
         })
     }
 }
@@ -132,13 +138,13 @@ impl Registry {
             Ok(created) => created,
             Err(error) => {
                 // It may have been made without the answer arriving.
-                self.after_lost(name, false);
+                self.after_lost(name, LostWrite::OfCreation);
                 return Err(error);
             }
         };
         Ok(match created {
             Some(application) => {
-                self.install_lists(name, Lists::of(&application), true);
+                self.install_lists(name, Lists::of(&application), ListsWrittenBy::Creation);
                 Created::Created(Box::new(application))
             }
             None => Created::NameTaken,
@@ -403,7 +409,7 @@ impl Registry {
                 added,
                 removed,
             }) => {
-                self.install_lists(name, Lists::of(&application), false);
+                self.install_lists(name, Lists::of(&application), ListsWrittenBy::Change);
                 Ok(Changed::Changed {
                     application,
                     added,
@@ -414,7 +420,7 @@ impl Registry {
             Err(error) => {
                 // The commit may have happened without its answer arriving
                 // (the Application was found under its lock).
-                self.after_lost(name, true);
+                self.after_lost(name, LostWrite::OfExisting);
                 Err(error)
             }
         }

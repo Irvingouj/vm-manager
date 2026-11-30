@@ -142,7 +142,11 @@ impl Ingress {
             Ok(listed) => listed,
             Err(error) => return self.unavailable(viewer, &error),
         };
-        let more = listed.len() > usize::try_from(PAGE_SIZE).unwrap_or(usize::MAX);
+        let more = if listed.len() > usize::try_from(PAGE_SIZE).unwrap_or(usize::MAX) {
+            pages::Next::Page
+        } else {
+            pages::Next::End
+        };
         listed.truncate(usize::try_from(PAGE_SIZE).unwrap_or(usize::MAX));
         let names: Vec<&str> = listed.iter().map(|a| a.name.as_str()).collect();
         let shown = if names.is_empty() {
@@ -292,8 +296,14 @@ impl Ingress {
             viewer,
             &block,
             shared.as_deref(),
-            contributor,
-            notice_of(query.ok(), administrator),
+            notice_of(
+                query.ok(),
+                if administrator {
+                    Notices::Administrator
+                } else {
+                    Notices::Anyone
+                },
+            ),
         )
     }
 
@@ -436,16 +446,23 @@ fn page_of(query: Result<ListParams, FormError>) -> Option<i64> {
         .filter(|n| (1..=MAX_PAGE).contains(n))
 }
 
+/// Whose notices are read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Notices {
+    Anyone,
+    Administrator,
+}
+
 /// `?changed=`: the notice a change leads to; any other value, or a query
 /// that is not read, is ignored. `disabled` and `enabled` are a Platform
-/// administrator's (`admin`) only.
-fn notice_of(query: Option<NoticeParams>, admin: bool) -> Option<Notice> {
+/// administrator's (`Notices::Administrator`) only.
+fn notice_of(query: Option<NoticeParams>, notices: Notices) -> Option<Notice> {
     match query?.changed?.as_str() {
         "shared" => Some(Notice::Shared),
         "unshared" => Some(Notice::Unshared),
         "nothing" => Some(Notice::Nothing),
-        "disabled" if admin => Some(Notice::Disabled),
-        "enabled" if admin => Some(Notice::Enabled),
+        "disabled" if notices == Notices::Administrator => Some(Notice::Disabled),
+        "enabled" if notices == Notices::Administrator => Some(Notice::Enabled),
         _ => None,
     }
 }

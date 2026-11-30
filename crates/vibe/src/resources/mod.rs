@@ -254,11 +254,10 @@ pub use resource::{GrantEntry, Logins, NewReach, NewResource, PULLS_AT_ONCE, Res
 pub(crate) struct PendingLocation {
     pub by: String,
     pub path: std::path::PathBuf,
-    /// What the change made in the new directory: its marker and its
+    /// What the change made in the new directory: its marker and/or its
     /// staging folder. A change found not to have landed removes exactly
     /// those, and nothing that was there before it.
-    pub made_marker: bool,
-    pub made_staging: bool,
+    pub made: crate::storage::Made,
 }
 
 /// What changing a Storage Resource's location came to.
@@ -514,7 +513,7 @@ impl Resources {
         for row in &resources {
             let resource = this.resource_of(StoredResource::from_row(row)?)?;
             // One record for each database Resource not served, at start.
-            resource.mention_unserved(true);
+            resource.mention_unserved(log::Mention::Always);
             let grants = read.remove(&resource.id).unwrap_or_default();
             // A Grant is not a credential and needs no key: a Resource that
             // is not served remembers its Grants as any other does, and a

@@ -35,7 +35,7 @@ use crate::open::ObjectOnly;
 use crate::own_db::HistoryRead;
 use crate::platform_db::IDENTIFIER_BYTES;
 use crate::storage::cursor::Sealer;
-use crate::storage::{DEFAULT_PAGE, PAGE, Position, is_content_type};
+use crate::storage::{DEFAULT_PAGE, Delimiter, PAGE, Position, is_content_type};
 
 /// What Application code passed an operation, as the engine's boundary hands
 /// it over (`crate::boundary` keeps a `serde_json::Value`): the one type the
@@ -826,9 +826,9 @@ fn content_type_checked<'de, D: Deserializer<'de>>(d: D) -> Result<Given<String>
     }))
 }
 
-fn delimiter_member<'de, D: Deserializer<'de>>(d: D) -> Result<Given<bool>, D::Error> {
+fn delimiter_member<'de, D: Deserializer<'de>>(d: D) -> Result<Given<Delimiter>, D::Error> {
     Ok(Some(match String::deserialize(d) {
-        Ok(d) if d == "/" => Ok(true),
+        Ok(d) if d == "/" => Ok(Delimiter::Slash),
         _ => Err(Problem::Delimiter),
     }))
 }
@@ -890,7 +890,7 @@ struct ListWireArgs {
     #[serde(default, deserialize_with = "prefix_member")]
     prefix: Given<String>,
     #[serde(default, deserialize_with = "delimiter_member")]
-    delimiter: Given<bool>,
+    delimiter: Given<Delimiter>,
     #[serde(default, deserialize_with = "page_member")]
     limit: Given<usize>,
     #[serde(default, deserialize_with = "cursor_member")]
@@ -918,7 +918,7 @@ pub enum Asked {
     },
     List {
         prefix: String,
-        delimiter: bool,
+        delimiter: Delimiter,
         limit: usize,
         after: Option<Position>,
     },
@@ -979,7 +979,7 @@ pub fn read_storage(shape: Shape, args: Args, cursors: &Sealer) -> Result<Storag
             let cursor = got(wire.cursor)?;
             let resource = resource.ok_or(Malformed(Problem::StorageResource))?;
             let prefix = prefix.unwrap_or_default();
-            let delimiter = delimiter.unwrap_or(false);
+            let delimiter = delimiter.unwrap_or(Delimiter::Unset);
             let after = match cursor {
                 None => None,
                 Some(cursor) => Some(

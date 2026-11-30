@@ -11,6 +11,8 @@
 use hyper::HeaderMap;
 use hyper::header::{COOKIE, HeaderValue};
 
+use crate::origin::Scheme;
+
 /// The session cookie over `http`.
 pub const SESSION: &str = "vm-session";
 /// The session cookie over `https`.
@@ -23,14 +25,20 @@ pub const SIGN_IN_SECURE: &str = "__Host-vm-sign-in";
 /// Every name of the platform's, which Application code never sees nor sets.
 pub const PLATFORM_NAMES: [&str; 4] = [SESSION, SESSION_SECURE, SIGN_IN, SIGN_IN_SECURE];
 
-/// The session cookie's name with or without `Secure`.
-pub fn session_name(secure: bool) -> &'static str {
-    if secure { SESSION_SECURE } else { SESSION }
+/// The session cookie's name over `scheme`.
+pub fn session_name(scheme: Scheme) -> &'static str {
+    match scheme {
+        Scheme::Https => SESSION_SECURE,
+        Scheme::Http => SESSION,
+    }
 }
 
-/// The sign-in cookie's name with or without `Secure`.
-pub fn sign_in_name(secure: bool) -> &'static str {
-    if secure { SIGN_IN_SECURE } else { SIGN_IN }
+/// The sign-in cookie's name over `scheme`.
+pub fn sign_in_name(scheme: Scheme) -> &'static str {
+    match scheme {
+        Scheme::Https => SIGN_IN_SECURE,
+        Scheme::Http => SIGN_IN,
+    }
 }
 
 /// The name and the value of one `name=value` pair of a `Cookie` header,
@@ -146,10 +154,13 @@ pub fn judge_set_cookie(value: &[u8]) -> Option<Dropped> {
 }
 
 /// A `Set-Cookie` value of the platform's: `HttpOnly; SameSite=Lax; Path=/`,
-/// no `Domain`, `Secure` when `secure`, living `max_age` seconds (`0`
+/// no `Domain`, `Secure` over [`Scheme::Https`], living `max_age` seconds (`0`
 /// clears it).
-pub fn set_cookie(name: &str, value: &str, max_age: u64, secure: bool) -> Option<HeaderValue> {
-    let secure = if secure { "; Secure" } else { "" };
+pub fn set_cookie(name: &str, value: &str, max_age: u64, scheme: Scheme) -> Option<HeaderValue> {
+    let secure = match scheme {
+        Scheme::Https => "; Secure",
+        Scheme::Http => "",
+    };
     let text = format!("{name}={value}; Max-Age={max_age}; Path=/; HttpOnly; SameSite=Lax{secure}");
     let mut header = HeaderValue::from_str(&text).ok()?;
     header.set_sensitive(true);

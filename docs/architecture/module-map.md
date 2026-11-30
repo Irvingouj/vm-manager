@@ -34,8 +34,8 @@ The package `vibe` (`crates/vibe`) is one crate: the platform program (`vibe ser
 - `task`: a spawned task and the value that owns it.
 - `statement`: a statement without its values, for the Operation log.
 - `boundary`: the messages shared by the program and an Application's engine.
-- `cookies`: the platform's cookies, kept from Application code.
 - `origin`: the addresses a browser reaches, the names under the domain that are the platform's own, and the rule that refuses a request from another origin.
+- `cookies`: the platform's cookies, kept from Application code.
 - `theme`: the one theme of every page of the platform's own, and the markup they share (the shell, the marks, the notice), written in `maud::html!` (ADR 0035).
 - `page_input`: what a page of the platform's own takes in: a query and a form's body, read strictly as a serde type (`PageQuery`, `PageForm`).
 - `page_routes`: the one way the Dashboard's and the sign-in address's routes are built: `PageRoute` (the methods a route takes, `405` for the rest), the gate outside the router, and `Surface`, which each surface fills in with its host, its refusals and whether its `405` says `Allow`.

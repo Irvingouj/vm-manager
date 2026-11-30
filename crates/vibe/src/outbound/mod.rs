@@ -44,6 +44,26 @@ pub struct Itself {
     pub local: bool,
 }
 
+/// Whose list of hosts a call may go to, and who changes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListOf {
+    /// An installation's: the Platform administrators'.
+    Installation,
+    /// The local run's: `outbound` of `vibe.dev.json`.
+    LocalRun,
+}
+
+impl Itself {
+    /// Whose list this is.
+    pub fn list_of(&self) -> ListOf {
+        if self.local {
+            ListOf::LocalRun
+        } else {
+            ListOf::Installation
+        }
+    }
+}
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;

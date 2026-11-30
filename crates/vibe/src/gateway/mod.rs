@@ -100,7 +100,9 @@ use args::{Args, Begin, Call, Target, read_end, read_history};
 use vocabulary::{FailureKind, LimitWord, Reason};
 
 use crate::check;
-use crate::executor::{Failure, Held, Label, Level, Outcome, Param, Pool, Values};
+use crate::executor::{
+    Affected, Failure, Finish, Held, Label, Level, Outcome, Param, Pool, Values,
+};
 use crate::log;
 use crate::oplog::{Ending, Entry, OperationLog};
 use crate::own_db::{HistoryRead, OwnDatabases};
@@ -423,6 +425,39 @@ impl Decision {
     }
 }
 
+/// Whether the request an operation was made in is still in flight: an
+/// operation made after it ended is answered `no-request`, its entry written
+/// with no request and no User. The one home of the word; the [`Gateway`]
+/// trait, which the Request runner calls, still takes it as a `bool` (the
+/// runner is not migrated before the work on a process per Application) and
+/// [`PlatformGateway`] converts it once with [`Activity::of`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Activity {
+    /// The request is in flight.
+    InFlight,
+    /// The request has ended.
+    Ended,
+}
+
+impl Activity {
+    /// The runner's answer to "is the request in flight", as a variant.
+    pub const fn of(in_flight: bool) -> Self {
+        if in_flight {
+            Self::InFlight
+        } else {
+            Self::Ended
+        }
+    }
+
+    pub const fn is_in_flight(self) -> bool {
+        matches!(self, Self::InFlight)
+    }
+
+    pub const fn has_ended(self) -> bool {
+        matches!(self, Self::Ended)
+    }
+}
+
 /// Decides and runs the operations Application code asks for.
 pub trait Gateway: Send + Sync {
     /// One operation, for the request that `in_flight` is; `active` says
@@ -562,14 +597,14 @@ impl PlatformGateway {
         // `None` for an `sql` call: the statement says what it is.
         kind: Option<Kind>,
         in_flight: &Arc<InFlight>,
-        active: bool,
+        activity: Activity,
         args: &Args,
         held: Option<Guard>,
     ) -> Decision {
         let call = match Call::read(args) {
             Ok(call) => call,
             // With no request in flight nothing is answered but that.
-            Err(_) if !active => return Decision::refused(&Refusal::no_request()),
+            Err(_) if activity.has_ended() => return Decision::refused(&Refusal::no_request()),
             Err(problem) => return malformed(problem.words()),
         };
         // Parsed once, here, on the thread that runs the engine's call: the
@@ -586,16 +621,16 @@ impl PlatformGateway {
         });
         let target = match call.target {
             Target::Tx(_) => {
-                return self.in_transaction(kind, in_flight, active, call, parsed, held);
+                return self.in_transaction(kind, in_flight, activity, call, parsed, held);
             }
             target => target,
         };
         let actor = call.actor;
-        let (on, refusal) = self.decide(kind.needed(), actor, target, in_flight, active);
+        let (on, refusal) = self.decide(kind.needed(), actor, target, in_flight, activity);
         let work = self.work(
-            kind, in_flight, active, actor, on, call, parsed, refusal, held,
+            kind, in_flight, activity, actor, on, call, parsed, refusal, held,
         );
-        if !active {
+        if activity.has_ended() {
             // Refused (`no-request` comes first). Answered at once: the
             // runtime may not settle a call made while no event runs, as
             // at the script's top level. Its entry is written meanwhile.
@@ -615,7 +650,7 @@ impl PlatformGateway {
         &self,
         kind: Kind,
         in_flight: &Arc<InFlight>,
-        active: bool,
+        activity: Activity,
         call: Call<'_>,
         parsed: statement::Parsed,
         held: Option<Guard>,
@@ -626,7 +661,7 @@ impl PlatformGateway {
         };
         // A transaction belongs to the request in flight; with none, there
         // is nothing to look it up in.
-        if !active {
+        if activity.has_ended() {
             return Decision::refused(&Refusal::no_request());
         }
         let Some(found) = in_flight.transactions.find(id) else {
@@ -643,13 +678,13 @@ impl PlatformGateway {
         // In a `write` transaction a `query` runs as the write login in a
         // read-write transaction, where it could write: it needs `write`.
         let needed = kind.needed().max(found.access);
-        let (on, refusal) = self.decide(needed, found.actor, target, in_flight, active);
+        let (on, refusal) = self.decide(needed, found.actor, target, in_flight, activity);
         let work = Work {
             transaction: Some(Arc::clone(&found.id)),
             ..self.work(
                 kind,
                 in_flight,
-                active,
+                activity,
                 found.actor,
                 on,
                 call,
@@ -674,20 +709,21 @@ impl PlatformGateway {
     fn begin(
         &self,
         in_flight: &Arc<InFlight>,
-        active: bool,
+        activity: Activity,
         args: &Args,
         held: Option<Guard>,
     ) -> Decision {
         let begin = match Begin::read(args) {
             Ok(begin) => begin,
-            Err(_) if !active => return Decision::refused(&Refusal::no_request()),
+            Err(_) if activity.has_ended() => return Decision::refused(&Refusal::no_request()),
             Err(problem) => return malformed(problem.words()),
         };
-        let (on, refusal) = self.decide(begin.access, begin.actor, begin.target, in_flight, active);
+        let (on, refusal) =
+            self.decide(begin.access, begin.actor, begin.target, in_flight, activity);
         let work = Work {
             kind: Kind::Begin(begin.access),
             in_flight: Arc::clone(in_flight),
-            active,
+            activity,
             actor: begin.actor,
             target: on,
             sql: String::new(),
@@ -702,7 +738,7 @@ impl PlatformGateway {
             log: Arc::clone(&self.log),
             own: Arc::clone(&self.own),
         };
-        if !active {
+        if activity.has_ended() {
             return self.refused_unawaited(work);
         }
         if let Some(refusal) = &work.refusal {
@@ -755,7 +791,7 @@ impl PlatformGateway {
         Decision::pending(None, answer)
     }
 
-    /// `tx.commit` (`commit`) or `tx.rollback`: handed to the transaction's
+    /// `tx.commit` ([`Finish::Commit`]) or `tx.rollback`: handed to the transaction's
     /// task, after the statements made before it. The call's guard does
     /// not travel: only the transaction's id does, so the host has let
     /// go of the call's arguments when this returns, and the call stops
@@ -763,18 +799,18 @@ impl PlatformGateway {
     fn end(
         &self,
         in_flight: &Arc<InFlight>,
-        active: bool,
+        activity: Activity,
         args: &Args,
         // Dropped when this returns, unread: the call stops counting then.
         _held: Option<Guard>,
-        commit: bool,
+        finish: Finish,
     ) -> Decision {
         let id = match read_end(args) {
             Ok(id) => id,
-            Err(_) if !active => return Decision::refused(&Refusal::no_request()),
+            Err(_) if activity.has_ended() => return Decision::refused(&Refusal::no_request()),
             Err(problem) => return malformed(problem.words()),
         };
-        if !active {
+        if activity.has_ended() {
             return Decision::refused(&Refusal::no_request());
         }
         if in_flight.stop.is_stopped() {
@@ -784,7 +820,7 @@ impl PlatformGateway {
             return no_transaction();
         };
         hand_over(&found.commands, |reply| transaction::Command::End {
-            commit,
+            finish,
             reply,
         })
     }
@@ -795,21 +831,21 @@ impl PlatformGateway {
     fn history(
         &self,
         in_flight: &Arc<InFlight>,
-        active: bool,
+        activity: Activity,
         args: &Args,
         held: Option<Guard>,
     ) -> Decision {
         let (actor, read) = match read_history(args) {
             Ok(read) => read,
-            Err(_) if !active => return Decision::refused(&Refusal::no_request()),
+            Err(_) if activity.has_ended() => return Decision::refused(&Refusal::no_request()),
             Err(problem) => return malformed(problem.words()),
         };
-        let (on, refusal) = self.decide(AccessLevel::Read, actor, Target::Own, in_flight, active);
+        let (on, refusal) = self.decide(AccessLevel::Read, actor, Target::Own, in_flight, activity);
         let statement = format!("history \"{}\".\"{}\"", read.schema, read.table);
         let work = Work {
             kind: Kind::History,
             in_flight: Arc::clone(in_flight),
-            active,
+            activity,
             actor,
             target: on,
             sql: String::new(),
@@ -824,7 +860,7 @@ impl PlatformGateway {
             log: Arc::clone(&self.log),
             own: Arc::clone(&self.own),
         };
-        if !active {
+        if activity.has_ended() {
             return self.refused_unawaited(work);
         }
         let refused = work.refusal.as_ref().map(|r| r.reason);
@@ -840,7 +876,7 @@ impl PlatformGateway {
         actor: authz::Actor,
         target: Target<'_>,
         in_flight: &InFlight,
-        active: bool,
+        activity: Activity,
     ) -> (On, Option<Refusal>) {
         self.decide_kind(
             needed,
@@ -848,7 +884,7 @@ impl PlatformGateway {
             target,
             ResourceKind::Postgres,
             in_flight,
-            active,
+            activity,
         )
     }
 
@@ -860,11 +896,11 @@ impl PlatformGateway {
         target: Target<'_>,
         kind: ResourceKind,
         in_flight: &InFlight,
-        active: bool,
+        activity: Activity,
     ) -> (On, Option<Refusal>) {
-        let (on, refusal) = self.decide_access(needed, actor, target, kind, in_flight, active);
+        let (on, refusal) = self.decide_access(needed, actor, target, kind, in_flight, activity);
         // Disabled: refused before every other check but `no-request`.
-        if active && in_flight.stop.is_stopped() {
+        if activity.is_in_flight() && in_flight.stop.is_stopped() {
             return (on, Some(Refusal::application_disabled()));
         }
         (on, refusal)
@@ -878,13 +914,13 @@ impl PlatformGateway {
         target: Target<'_>,
         kind: ResourceKind,
         in_flight: &InFlight,
-        active: bool,
+        activity: Activity,
     ) -> (On, Option<Refusal>) {
         let groups = in_flight.user.group_names();
         match target {
             Target::Own | Target::Tx(_) => {
                 let decision = authz::decide(&Question {
-                    request_in_flight: active,
+                    request_in_flight: activity.is_in_flight(),
                     actor,
                     own_database: true,
                     groups: &groups,
@@ -915,7 +951,7 @@ impl PlatformGateway {
                 let resource = found.filter(|r| r.kind == kind);
                 let decide = |grants: &[authz::Grant<'_>]| {
                     authz::decide(&Question {
-                        request_in_flight: active,
+                        request_in_flight: activity.is_in_flight(),
                         actor,
                         own_database: false,
                         groups: &groups,
@@ -973,7 +1009,7 @@ impl PlatformGateway {
         &self,
         kind: Kind,
         in_flight: &Arc<InFlight>,
-        active: bool,
+        activity: Activity,
         actor: authz::Actor,
         target: On,
         call: Call<'_>,
@@ -989,7 +1025,7 @@ impl PlatformGateway {
         Work {
             kind,
             in_flight: Arc::clone(in_flight),
-            active,
+            activity,
             actor,
             target,
             sql,
@@ -1118,6 +1154,7 @@ impl Gateway for PlatformGateway {
         args: Value,
         size: u64,
     ) -> Decision {
+        let activity = Activity::of(active);
         // The engine has already decided this request's limits before it
         // copied or parsed the arguments (vendor/VENDORED.md, patch 17).
         // Here the Gateway decides the Application's share and the
@@ -1139,20 +1176,20 @@ impl Gateway for PlatformGateway {
         };
         if let Some(op) = storage::Op::of(operation) {
             // Owned: a put's body is moved on, never copied.
-            return self.storage(op, in_flight, active, Args::of(args), held);
+            return self.storage(op, in_flight, activity, Args::of(args), held);
         }
         let args = &Args::of(args);
         match operation {
-            "query" => self.on_database(Some(Kind::Query), in_flight, active, args, held),
-            "execute" => self.on_database(Some(Kind::Execute), in_flight, active, args, held),
+            "query" => self.on_database(Some(Kind::Query), in_flight, activity, args, held),
+            "execute" => self.on_database(Some(Kind::Execute), in_flight, activity, args, held),
             // The host says whether the statement reads or writes (the SDK
             // reads no SQL): a `query` for a SELECT, an `execute` otherwise.
-            "sql" => self.on_database(None, in_flight, active, args, held),
-            "history" => self.history(in_flight, active, args, held),
-            "tx.begin" => self.begin(in_flight, active, args, held),
-            "tx.commit" => self.end(in_flight, active, args, held, true),
-            "tx.rollback" => self.end(in_flight, active, args, held, false),
-            _ if !active => Decision::refused(&Refusal::no_request()),
+            "sql" => self.on_database(None, in_flight, activity, args, held),
+            "history" => self.history(in_flight, activity, args, held),
+            "tx.begin" => self.begin(in_flight, activity, args, held),
+            "tx.commit" => self.end(in_flight, activity, args, held, Finish::Commit),
+            "tx.rollback" => self.end(in_flight, activity, args, held, Finish::Rollback),
+            _ if activity.has_ended() => Decision::refused(&Refusal::no_request()),
             _ if in_flight.stop.is_stopped() => Decision::refused(&Refusal::application_disabled()),
             // Nothing the Application passes is read: who is asking is the
             // request in flight.
@@ -1178,7 +1215,7 @@ impl Gateway for PlatformGateway {
     }
 
     fn fetch(&self, in_flight: &Arc<InFlight>, active: bool, args: &Value) -> FetchDecision {
-        self.fetch_call(in_flight, active, args)
+        self.fetch_call(in_flight, Activity::of(active), args)
     }
 }
 
@@ -1280,7 +1317,7 @@ fn actor_name(actor: authz::Actor) -> &'static str {
 struct Work {
     kind: Kind,
     in_flight: Arc<InFlight>,
-    active: bool,
+    activity: Activity,
     actor: authz::Actor,
     target: On,
     sql: String,
@@ -1308,8 +1345,14 @@ struct Work {
 impl Work {
     fn entry(&self) -> Entry<'_> {
         Entry {
-            request: self.active.then_some(&*self.in_flight.request),
-            user: self.active.then_some(self.in_flight.user.id.as_str()),
+            request: self
+                .activity
+                .is_in_flight()
+                .then_some(&*self.in_flight.request),
+            user: self
+                .activity
+                .is_in_flight()
+                .then_some(self.in_flight.user.id.as_str()),
             application: &self.in_flight.application,
             version: self.in_flight.version,
             resource: self.target.name(),
@@ -1344,7 +1387,7 @@ impl Work {
                 // database (blackbox/CONTRACT.md, "Resources and Grants in
                 // full: At start").
                 if resource.unserved().is_some() {
-                    resource.mention_unserved(false);
+                    resource.mention_unserved(log::Mention::OncePerMinute);
                     return self.failed_unsent(Failed::unavailable()).await;
                 }
                 match self.kind {
@@ -1370,7 +1413,11 @@ impl Work {
                     .own
                     .pool(
                         &self.in_flight.application,
-                        matches!(self.kind, Kind::Execute),
+                        if self.kind == Kind::Execute {
+                            Level::Write
+                        } else {
+                            Level::Read
+                        },
                     )
                     .await;
                 match &own_pool {
@@ -1407,9 +1454,9 @@ impl Work {
         // Given up when the Application is disabled meanwhile: what runs is
         // cancelled and the entry says why.
         let stop = Arc::clone(&self.in_flight.stop);
-        let active = self.active;
+        let activity = self.activity;
         let stopped = async move {
-            if active {
+            if activity.is_in_flight() {
                 stop.stopped().await;
             } else {
                 std::future::pending::<()>().await;
@@ -1604,7 +1651,14 @@ impl Work {
     /// What Application code receives, from the operation's outcome.
     fn answer_of(&self, outcome: Outcome) -> Said {
         match outcome.result {
-            Ok(rows) => Said::rows(rows.into_wire(self.kind == Kind::Execute, self.values)),
+            Ok(rows) => Said::rows(rows.into_wire(
+                if self.kind == Kind::Execute {
+                    Affected::Included
+                } else {
+                    Affected::Omitted
+                },
+                self.values,
+            )),
             Err(failure) => Said::failure(&Failed::of_executor(&failure)),
         }
     }

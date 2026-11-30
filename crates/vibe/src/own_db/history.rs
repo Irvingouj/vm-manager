@@ -35,7 +35,7 @@ use tokio_postgres::types::Json;
 use tokio_postgres::{Client, Row};
 
 use super::OwnDatabases;
-use crate::executor::{self, Failure, Held, Label, Level, Limit, Param, Rows, Values};
+use crate::executor::{self, Failure, Finish, Held, Label, Level, Limit, Param, Rows, Values};
 use crate::log;
 use crate::open::Open;
 use crate::platform_db::{DbError, FromRow, column, quote_identifier, quote_literal, rfc3339};
@@ -105,11 +105,19 @@ pub struct HistoryAnswer {
     pub changes: u64,
 }
 
+/// What a column of the table is, as far as a read of the history cares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ColumnKind {
+    Json,
+    Jsonb,
+    /// Any other type.
+    Other,
+}
+
 /// The table as it is now.
 struct Table {
-    /// Its columns in order: name, and whether it is `json` (`Some(false)`)
-    /// or `jsonb` (`Some(true)`).
-    columns: Vec<(String, Option<bool>)>,
+    /// Its columns in order: name, and whether it is `json` or `jsonb`.
+    columns: Vec<(String, ColumnKind)>,
     /// The names of its primary key's columns; empty when it has none.
     key: Vec<String>,
 }
@@ -279,7 +287,7 @@ impl OwnDatabases {
         let read_whole = self.read_in(application, &mut held, read, deadline).await;
         // Read-only: nothing to keep. A connection a limit already ended is
         // given up either way.
-        held.end(false).await.ok();
+        held.finish(Finish::Rollback).await.ok();
         read_whole
     }
 
@@ -477,9 +485,9 @@ async fn describe(
             continue;
         };
         let json = match rows.text_at(row, 2).as_deref() {
-            Some("json") => Some(false),
-            Some("jsonb") => Some(true),
-            _ => None,
+            Some("json") => ColumnKind::Json,
+            Some("jsonb") => ColumnKind::Jsonb,
+            _ => ColumnKind::Other,
         };
         if rows.text_at(row, 3).is_some_and(|k| k == "true") {
             table.key.push(name.clone());
@@ -614,12 +622,16 @@ fn shape_statement(relation: &str, table: &Table) -> String {
         .map(|(name, json)| {
             let column = quote_identifier(name);
             match json {
-                None => format!("vm_r.{column}"),
-                Some(binary) => format!(
+                ColumnKind::Other => format!("vm_r.{column}"),
+                ColumnKind::Json | ColumnKind::Jsonb => format!(
                     "CASE WHEN (vm_u.e OPERATOR(pg_catalog.->) 'z') OPERATOR(pg_catalog.?) {name} \
                      THEN 'null'::pg_catalog.{kind} ELSE vm_r.{column} END AS {column}",
                     name = quote_literal(name),
-                    kind = if *binary { "jsonb" } else { "json" },
+                    kind = if *json == ColumnKind::Jsonb {
+                        "jsonb"
+                    } else {
+                        "json"
+                    },
                 ),
             }
         })
