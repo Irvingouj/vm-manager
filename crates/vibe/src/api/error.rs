@@ -32,6 +32,7 @@ use super::wire::{
 use crate::answer::{Answer, NoExtras, RefusalReason};
 use crate::platform_db::DbError;
 use crate::registry::{Changed, Entry, List, MAX_CONTRIBUTORS, MAX_SHARED_WITH, Named, Sent};
+use crate::resource_name::ResourceName;
 use crate::resources::Failure;
 use crate::storage::directory::Refused;
 use crate::version_number::VersionNumber;
@@ -268,7 +269,7 @@ pub(crate) enum Unavailable {
     /// Another change of the Resource holds its turn.
     ResourceBusy(Stopped),
     /// The Grants on the Resource (its name) are not known now.
-    GrantsUnknown(String),
+    GrantsUnknown(ResourceName),
     /// The Resource's logins changed while they were being checked.
     LoginsMovedWhileChecked,
 }
@@ -293,13 +294,13 @@ pub(crate) enum Meanwhile {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PullFailed {
     /// The pulls that may run at once run.
-    Busy(String),
+    Busy(ResourceName),
     /// The structure is larger than a pull answers.
-    TooLarge(String),
+    TooLarge(ResourceName),
     /// The pull took longer than it has.
-    Time(String),
+    Time(ResourceName),
     /// The shared database cannot be reached or does not take the login.
-    Unreachable(String),
+    Unreachable(ResourceName),
 }
 
 /// Why the API refuses a request.
@@ -325,7 +326,10 @@ pub(crate) enum ApiError {
     NotAContributor(Contributing),
     /// `403`: the asker holds no Grant on the Resource.
     #[error("no Grant")]
-    NoGrant { resource: String, contact: String },
+    NoGrant {
+        resource: ResourceName,
+        contact: String,
+    },
     /// `404`: the request was not signed in with a tool credential.
     #[error("no tool credential to end")]
     NoToolCredential,
@@ -533,8 +537,8 @@ impl ApiError {
     }
 
     /// The Grants of the Resource `name` are not known now.
-    pub(crate) fn grants_unknown(name: &str) -> Self {
-        Self::Unavailable(Unavailable::GrantsUnknown(name.to_owned()))
+    pub(crate) fn grants_unknown(name: &ResourceName) -> Self {
+        Self::Unavailable(Unavailable::GrantsUnknown(name.clone()))
     }
 
     /// The status the answer has.
@@ -853,7 +857,7 @@ impl ApiError {
                     .collect(),
             }),
             Self::NoGrant { resource, contact } => Extras::NoGrant(NoGrant {
-                resource: resource.clone(),
+                resource: resource.as_str().to_owned(),
                 contact: contact.clone(),
             }),
             _ => Extras::Nothing(NoExtras {}),
@@ -926,10 +930,9 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let mut response = self.answer().into_response();
         if let Self::MethodNotAllowed { allow, .. } = &self {
-            let methods: Vec<&str> = allow.iter().map(Method::as_str).collect();
-            if let Ok(value) = HeaderValue::from_str(&methods.join(", ")) {
-                response.headers_mut().insert(ALLOW, value);
-            }
+            response
+                .headers_mut()
+                .insert(ALLOW, crate::route_table::allow_header(allow));
         }
         response
     }

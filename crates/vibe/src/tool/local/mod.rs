@@ -1162,7 +1162,7 @@ fn request_output(
     let mut warnings = brought.said.warnings.clone();
     warnings.extend(served.warnings.iter().cloned());
     let output = RequestOutput {
-        application: &brought.application,
+        application: brought.application.as_str(),
         as_user: asked.user.id.as_str(),
         body: shown.text.as_deref(),
         body_base64: shown.base64.as_deref(),
@@ -1488,7 +1488,7 @@ async fn reset_alone(
 /// What `vibe local reset` prints.
 fn reset_output(brought: &Brought) -> Result<Done, Ending> {
     let output = ResetOutput {
-        application: &brought.application,
+        application: brought.application.as_str(),
         migrations_applied: &brought.migrations_applied,
         notes: &brought.said.notes,
         reset: true,
@@ -1557,7 +1557,7 @@ fn brought_in_words(brought: &Told<'_>) -> String {
             say!(
                 text,
                 "The stand-in of {} was made from its standin.sql.",
-                Theirs::from(standin.resource)
+                Theirs::from(standin.resource.as_str())
             );
         }
     }
@@ -1565,7 +1565,7 @@ fn brought_in_words(brought: &Told<'_>) -> String {
         say!(
             text,
             "The local Storage of {} is at {}.",
-            Theirs::from(storage.resource),
+            Theirs::from(storage.resource.as_str()),
             Theirs::from(storage.directory.as_str())
         );
     }

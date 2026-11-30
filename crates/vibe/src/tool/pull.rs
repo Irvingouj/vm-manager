@@ -228,7 +228,7 @@ impl<'a> Pull<'a> {
             StructureAnswer::Database(view) => (&view.resource, view.kind),
             StructureAnswer::Storage(view) => (&view.resource, view.kind),
         };
-        if **resource != *self.name {
+        if resource.as_str() != self.name {
             return Err(unexpected(
                 kept.at(),
                 "its answer is not the structure of the Resource asked for",
@@ -460,7 +460,7 @@ fn wrote_test_users(
         Some(file) => file,
         None => return Ok(None),
     };
-    let changed = test_users.copy_grant(name, access.word()) || made == DevFile::New;
+    let changed = test_users.copy_grant(name, access) || made == DevFile::New;
     if changed {
         let text = test_users.text().map_err(|_| {
             Ending::new(

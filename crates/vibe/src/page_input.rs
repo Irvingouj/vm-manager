@@ -24,22 +24,22 @@
 //! and `422` where each page says its own words.
 
 use std::convert::Infallible;
-use std::marker::PhantomData;
 use std::time::Duration;
 
 use axum::body::Body;
-use axum::extract::{FromRequest, FromRequestParts, MatchedPath, Request};
+use axum::extract::{FromRequest, FromRequestParts, Request};
 use axum::http::HeaderMap;
 use axum::http::StatusCode;
 use axum::http::header::CONTENT_TYPE;
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
-use serde::de::value::MapDeserializer;
-use serde::de::{DeserializeOwned, Visitor};
+use serde::de::DeserializeOwned;
 
 use crate::body::{self, MAX_FORM_BYTES, ReadFailure};
 use crate::origin::Reached;
+use crate::query::Unread;
+use crate::route_table::segment;
 
 /// The longest a browser may take to send the body of a form.
 pub const FORM_READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -88,28 +88,18 @@ impl IntoResponse for FormError {
     }
 }
 
-/// The pairs of `text`, split on `&` and `=` and decoded strictly.
-fn pairs_of(text: &str) -> Result<Vec<(String, String)>, FormError> {
-    text.split('&')
-        .map(|pair| {
-            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-            let key = crate::percent::decode_with(key, crate::percent::Plus::Space)
-                .ok_or(FormError::BrokenEscape)?;
-            let value = crate::percent::decode_with(value, crate::percent::Plus::Space)
-                .ok_or(FormError::BrokenEscape)?;
-            Ok((key, value))
-        })
-        .collect()
+impl From<crate::query::BrokenEscape> for FormError {
+    fn from(_: crate::query::BrokenEscape) -> Self {
+        Self::BrokenEscape
+    }
 }
 
 /// `text` read as `T`: see the module's text.
 pub fn read_pairs<T: DeserializeOwned>(text: &str) -> Result<T, FormError> {
-    let reader = MapDeserializer::<_, FormError>::new(
-        pairs_of(text)?
-            .into_iter()
-            .map(|(key, value)| (key, Text(value))),
-    );
-    T::deserialize(reader)
+    crate::query::read(text).map_err(|unread| match unread {
+        Unread::BrokenEscape(broken) => FormError::from(broken),
+        Unread::Fields { error, .. } => error,
+    })
 }
 
 /// `text` read as `T` when it is refused for a field given twice: the page
@@ -121,15 +111,10 @@ pub fn read_pairs_leaving_repeats<T: DeserializeOwned>(
     text: &str,
 ) -> Result<(T, Vec<&'static str>), FormError> {
     let mut left = Vec::new();
-    let mut pairs = pairs_of(text)?;
+    let mut pairs = crate::query::pairs_of(text)?;
     loop {
-        let reader = MapDeserializer::<_, FormError>::new(
-            pairs
-                .iter()
-                // Copied once more only for a query that was refused.
-                .map(|(key, value)| (key.as_str(), Text(value.clone()))),
-        );
-        match T::deserialize(reader) {
+        // Copied once more only for a query that was refused.
+        match crate::query::deserialize(pairs.iter().cloned()) {
             Ok(read) => return Ok((read, left)),
             Err(FormError::Twice(name)) if !left.contains(&name) => {
                 left.push(name);
@@ -137,41 +122,6 @@ pub fn read_pairs_leaving_repeats<T: DeserializeOwned>(
             }
             Err(other) => return Err(other),
         }
-    }
-}
-
-/// A value: text, which is also what an optional member holds when the field
-/// is there (serde's own string reader refuses `Option`).
-struct Text(String);
-
-impl<'de, E: serde::de::Error> serde::de::IntoDeserializer<'de, E> for Text {
-    type Deserializer = TextReader<E>;
-
-    fn into_deserializer(self) -> TextReader<E> {
-        TextReader(self.0, PhantomData)
-    }
-}
-
-/// What a visitor makes (serde's own type, nothing of JSON).
-type Read<'de, V> = <V as Visitor<'de>>::Value;
-
-struct TextReader<E>(String, PhantomData<E>);
-
-impl<'de, E: serde::de::Error> serde::Deserializer<'de> for TextReader<E> {
-    type Error = E;
-
-    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<Read<'de, V>, E> {
-        visitor.visit_string(self.0)
-    }
-
-    fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<Read<'de, V>, E> {
-        visitor.visit_some(self)
-    }
-
-    serde::forward_to_deserialize_any! {
-        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
-        bytes byte_buf unit unit_struct newtype_struct seq tuple tuple_struct
-        map struct enum identifier ignored_any
     }
 }
 
@@ -227,20 +177,7 @@ impl<S: Send + Sync> FromRequestParts<S> for Name {
     type Rejection = FormError;
 
     async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, FormError> {
-        let pattern = parts
-            .extensions
-            .get::<MatchedPath>()
-            .ok_or(FormError::Wrong)?
-            .as_str();
-        let at = pattern
-            .split('/')
-            .position(|written| written == "{name}")
-            .ok_or(FormError::Wrong)?;
-        parts
-            .uri
-            .path()
-            .split('/')
-            .nth(at)
+        segment(parts, "name")
             // A name that is nothing is none (`/applications//sharing`).
             .filter(|segment| !segment.is_empty())
             // Copied: the name, once a request.
@@ -259,37 +196,7 @@ impl<S: Send + Sync> FromRequestParts<S> for EmptyName {
     type Rejection = Infallible;
 
     async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Infallible> {
-        let at = parts.extensions.get::<MatchedPath>().and_then(|matched| {
-            matched
-                .as_str()
-                .split('/')
-                .position(|written| written == "{name}")
-        });
-        Ok(Self(at.is_some_and(|at| {
-            parts.uri.path().split('/').nth(at) == Some("")
-        })))
-    }
-}
-
-/// Who asked, once the gate of a surface knows: for the `request` record,
-/// which the service that routes writes after the answer is made (also when
-/// the request was refused later).
-#[derive(Debug, Default)]
-pub struct Visited {
-    user: std::sync::OnceLock<String>,
-}
-
-impl Visited {
-    /// The id of the User who asked, once known.
-    pub fn user(&self) -> Option<&str> {
-        self.user.get().map(String::as_str)
-    }
-
-    /// Notes the User. A second is never found for one request, and the
-    /// first stays if one were.
-    pub fn know_user(&self, id: &str) {
-        // Once a request, for its record: a copy of the id.
-        self.user.get_or_init(|| id.to_owned());
+        Ok(Self(segment(parts, "name") == Some("")))
     }
 }
 

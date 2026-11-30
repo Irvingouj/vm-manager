@@ -17,12 +17,12 @@ use crate::throttle::Throttle;
 
 use super::connection::{Connection, HeldPools, Pools};
 use super::read_back::ReachRead;
-use super::{PendingLocation, ResourceKind, Resources};
+use super::{Group, PendingLocation, ResourceKind, ResourceName, Resources};
 
 /// A Resource being registered.
 #[derive(Debug)]
 pub struct NewResource {
-    pub name: String,
+    pub name: ResourceName,
     pub description: String,
     pub owner: String,
     pub contact: String,
@@ -106,14 +106,14 @@ pub(super) struct Granted {
 /// when.
 #[derive(Clone, Debug)]
 pub struct GrantEntry {
-    pub group: String,
+    pub group: Group,
     pub level: AccessLevel,
     pub granted_by: Option<Arc<str>>,
     pub granted_at: Option<Timestamp>,
 }
 
 impl GrantEntry {
-    fn of(group: &str, granted: &Granted) -> Self {
+    fn of(group: &Group, granted: &Granted) -> Self {
         Self {
             group: group.to_owned(),
             level: granted.level,
@@ -130,7 +130,7 @@ pub(super) enum Grants {
     /// memory saw: the row's `grants_revision`, raised by every write of
     /// its Grants, a revoke included.
     Known {
-        grants: BTreeMap<String, Granted>,
+        grants: BTreeMap<Group, Granted>,
         revision: i64,
     },
     /// Forgotten: a write of a Grant whose answer was lost may still land.
@@ -150,7 +150,7 @@ pub(super) enum Grants {
 #[derive(Debug)]
 pub struct Resource {
     pub(super) id: i64,
-    pub name: String,
+    pub name: ResourceName,
     /// Its description, owner and contact: changed in place, so that the
     /// very next refusal names the new contact.
     pub(super) texts: RwLock<Texts>,
@@ -262,7 +262,7 @@ impl Resource {
         }
         drop(state);
         log::report(&ResourceUnusable {
-            resource: &self.name,
+            resource: self.name.as_str(),
             problem: problem.word(),
         });
     }
@@ -479,7 +479,7 @@ impl Resource {
         let list: Vec<authz::Grant<'_>> = grants
             .iter()
             .map(|(group, granted)| authz::Grant {
-                group,
+                group: group.as_str(),
                 level: granted.level,
             })
             .collect();
@@ -527,11 +527,11 @@ impl Resource {
 
     /// The Grant `group` holds, if any; `None` while memory does not know
     /// them.
-    pub fn grant_named(&self, group: &str) -> Option<Option<GrantEntry>> {
+    pub fn grant_named(&self, group: &Group) -> Option<Option<GrantEntry>> {
         match &*self.grants.read() {
             Grants::Known { grants, .. } => Some(
                 grants
-                    .get(group)
+                    .get(group.as_str())
                     .map(|granted| GrantEntry::of(group, granted)),
             ),
             Grants::LetGo => Some(None),
@@ -543,18 +543,18 @@ impl Resource {
     /// already has a later revision for it, and the Resource's counter
     /// `revision`; over forgotten Grants it only raises `seen`, since a
     /// lost write may have gone further.
-    pub(super) fn install(&self, group: &str, granted: Granted, revision: i64) {
+    pub(super) fn install(&self, group: &Group, granted: Granted, revision: i64) {
         let mut grants = self.grants.write();
         match &mut *grants {
             Grants::Known {
                 grants,
                 revision: known,
             } => {
-                match grants.get_mut(group) {
+                match grants.get_mut(group.as_str()) {
                     Some(current) if current.revision >= granted.revision => {}
                     Some(current) => *current = granted,
                     None => {
-                        grants.insert(group.to_owned(), granted);
+                        grants.insert(group.clone(), granted);
                     }
                 }
                 *known = (*known).max(revision);
@@ -566,14 +566,14 @@ impl Resource {
 
     /// Takes what a revoke committed: `group` is gone, and the Resource's
     /// counter is `revision`; over forgotten Grants it only raises `seen`.
-    pub(super) fn uninstall(&self, group: &str, revision: i64) {
+    pub(super) fn uninstall(&self, group: &Group, revision: i64) {
         let mut grants = self.grants.write();
         match &mut *grants {
             Grants::Known {
                 grants,
                 revision: known,
             } => {
-                grants.remove(group);
+                grants.remove(group.as_str());
                 *known = (*known).max(revision);
             }
             Grants::Unknown { seen, .. } => *seen = (*seen).max(revision),
@@ -635,7 +635,7 @@ impl Resource {
     /// `unknown` is one less when they become known, under the same lock.
     pub(super) fn install_read(
         &self,
-        read: BTreeMap<String, Granted>,
+        read: BTreeMap<Group, Granted>,
         texts: (String, String, String),
         reach: Option<ReachRead>,
         revision: i64,
@@ -736,7 +736,7 @@ impl Drop for Unsettled<'_> {
 pub(super) struct GrantUnsettled<'a> {
     resources: &'a Resources,
     resource: &'a Resource,
-    group: &'a str,
+    group: &'a Group,
     /// `set` or `revoke`.
     asked: &'static str,
     access: Option<&'static str>,
@@ -748,7 +748,7 @@ impl<'a> GrantUnsettled<'a> {
     pub(super) fn new(
         resources: &'a Resources,
         resource: &'a Resource,
-        group: &'a str,
+        group: &'a Group,
         asked: &'static str,
         access: Option<&'static str>,
         by: Option<&'a str>,
@@ -783,8 +783,8 @@ impl Drop for GrantUnsettled<'_> {
         if self.armed {
             self.resources.write_failed(self.resource);
             log::report(&GrantUnsettledRecord {
-                resource: &self.resource.name,
-                group: self.group,
+                resource: self.resource.name.as_str(),
+                group: self.group.as_str(),
                 asked: self.asked,
                 access: self.access,
                 by: self.by,
@@ -815,7 +815,7 @@ log::record_type! {
 
 log::record_type! {
     /// A Resource's location change is in force.
-    ResourceLocationChanged<'a> = "resource-location-changed", Info { resource: &'a str, by: &'a str }
+    ResourceLocationChanged<'a> = "resource-location-changed", Info { resource: &'a ResourceName, by: &'a str }
 }
 
 log::record_type! {

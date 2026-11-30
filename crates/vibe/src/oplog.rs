@@ -21,6 +21,7 @@ use std::time::Duration;
 
 use crate::calendar::Timestamp;
 use crate::platform_db::{DbError, FromRow, PlatformDatabase, Statement, all, column, sql};
+use crate::resource_name::ResourceName;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio_postgres::Client;
@@ -72,7 +73,7 @@ pub struct Entry<'a> {
 pub struct Pull<'a> {
     pub request: &'a str,
     pub user: &'a str,
-    pub resource: &'a str,
+    pub resource: &'a ResourceName,
 }
 
 /// How an allowed operation ended.
@@ -287,7 +288,7 @@ impl OperationLog {
                      VALUES ($1, $2, NULL, NULL, $3, 'user', false, 'structure', NULL,
                              'unfinished')
                      RETURNING id",
-                    &[&request, &user, &resource],
+                    &[&request, &user, &resource.as_str()],
                 )
                 .await?;
             column(&row, "id")
@@ -311,7 +312,7 @@ impl OperationLog {
                                                 reason)
                      VALUES ($1, $2, NULL, NULL, $3, 'user', false, 'structure', NULL,
                              'refused', 'no-grant')",
-                    &[&request, &user, &resource],
+                    &[&request, &user, &resource.as_str()],
                 )
                 .await?;
             Ok(())
@@ -571,6 +572,21 @@ words! {
 }
 
 sql_words!(Operation, "an operation the Operation log does not know");
+
+impl Operation {
+    /// Whether it is an operation on a Storage Resource (`storage.*`).
+    #[must_use]
+    pub fn is_storage(self) -> bool {
+        matches!(
+            self,
+            Self::StorageHead
+                | Self::StorageGet
+                | Self::StoragePut
+                | Self::StorageDelete
+                | Self::StorageList
+        )
+    }
+}
 
 words! {
     /// Who an entry's operation acted as, as the Operation log writes it

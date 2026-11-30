@@ -10,7 +10,7 @@ use super::error::{ApiError, Unavailable};
 use super::extract::Administrator;
 use super::inputs::{ApiQuery, Named, ResourcePath};
 use super::queries::{
-    ApplicationsPageQuery, GroupQuery, LogQuery, OperationLogQuery, ResourcesPageQuery,
+    ApplicationsPageQuery, GroupQuery, LogParams, LogQuery, OperationLogLimit, ResourcesPageQuery,
 };
 use super::wire::{
     AdminApplicationView, AdminApplicationsView, AdminGrant, AdminLocation, AdminResourceView,
@@ -24,6 +24,7 @@ use crate::log;
 use crate::oplog::LoggedEntry;
 use crate::platform_db::DbError;
 use crate::registry::{AdminApplication, DeclaredAccess};
+use crate::resource_name::ResourceName;
 use crate::resources::{self, ResourceKind};
 use crate::storage::directory::{Problem, Refused};
 
@@ -37,7 +38,7 @@ const MAX_ADMIN_LIST_BYTES: usize = 4 * 1024 * 1024;
 /// it, and every Grant `GET /v1/resources/<name>/grants` answers (up to
 /// 1,000), for the Dashboard's page of it.
 pub(crate) struct AdminResourcePage {
-    pub name: String,
+    pub name: ResourceName,
     pub kind: ResourceKind,
     pub description: String,
     pub owner: String,
@@ -92,7 +93,7 @@ pub(crate) enum AdminResourceRead {
     Found(Box<AdminResourcePage>),
     NoSuchResource,
     /// The Grants on this Resource cannot be told now.
-    Unknown(String),
+    Unknown(ResourceName),
     Failed(DbError),
 }
 
@@ -190,7 +191,7 @@ pub(super) async fn resource<H: ApiHost>(
     State(host): State<Arc<H>>,
     Named(ResourcePath(name)): Named<ResourcePath>,
 ) -> Result<Answer, ApiError> {
-    host.api().admin_resource(name.as_str()).await
+    host.api().admin_resource(&name).await
 }
 
 /// `GET /v1/admin/grants?group=<group>`, by a Platform administrator.
@@ -206,9 +207,12 @@ pub(super) async fn grants<H: ApiHost>(
 pub(super) async fn operation_log<H: ApiHost>(
     _administrator: Administrator,
     State(host): State<Arc<H>>,
-    query: Result<ApiQuery<OperationLogQuery>, ApiError>,
+    filters: Result<ApiQuery<LogParams>, ApiError>,
+    limit: Result<ApiQuery<OperationLogLimit>, ApiError>,
 ) -> Result<Answer, ApiError> {
-    host.api().operation_log(query.map(|query| query.0)).await
+    host.api()
+        .operation_log(filters.map(|f| f.0), limit.map(|l| l.0))
+        .await
 }
 
 /// `GET /v1/admin/applications`, by a Platform administrator.
@@ -325,7 +329,7 @@ impl Api {
     }
 
     /// `GET /v1/admin/resources/<name>`.
-    pub(super) async fn admin_resource(&self, name: &str) -> Result<Answer, ApiError> {
+    pub(super) async fn admin_resource(&self, name: &ResourceName) -> Result<Answer, ApiError> {
         match self.read_admin_resource(name).await {
             AdminResourceRead::Found(read) => Ok(Answer::json(StatusCode::OK, &read.view())),
             AdminResourceRead::NoSuchResource => Err(ApiError::NoResource),
@@ -337,7 +341,7 @@ impl Api {
     /// One Resource as `GET /v1/admin/resources/<name>` answers it and
     /// every Grant `GET /v1/resources/<name>/grants` answers, from the same
     /// readings the API makes; the Dashboard's page of it.
-    pub(crate) async fn read_admin_resource(&self, name: &str) -> AdminResourceRead {
+    pub(crate) async fn read_admin_resource(&self, name: &ResourceName) -> AdminResourceRead {
         let resource = match self.resources.find(name).await {
             Ok(Some(resource)) => resource,
             Ok(None) => return AdminResourceRead::NoSuchResource,
@@ -497,10 +501,11 @@ impl Api {
     /// stop: Reading the Operation log").
     pub(super) async fn operation_log(
         &self,
-        query: Result<OperationLogQuery, ApiError>,
+        filters: Result<LogParams, ApiError>,
+        limit: Result<OperationLogLimit, ApiError>,
     ) -> Result<Answer, ApiError> {
-        let asked = query?
-            .into_asked()
+        let asked = filters?
+            .into_asked(&limit?)
             .map_err(|problem| ApiError::BadQuery(problem.message()))?;
         match self.read_operation_log(&asked).await {
             Ok((entries, earlier)) => Ok(Answer::json(

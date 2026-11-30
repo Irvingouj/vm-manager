@@ -10,15 +10,17 @@ use crate::open::{ObjectOnly, Open};
 use crate::own_db::Recorded;
 use crate::platform_db::{DbError, FromRow, all, column};
 
+use super::types::ApplicationName;
 use super::types::{
     ApplicationRecord, Declared, Disabled, Entry, EntryKind, Kept, List, Lists, Named, Serving,
     StoredDeclaration, VersionRecord,
 };
+use crate::user::UserId;
 
 /// How an Application is looked up.
 #[derive(Clone, Copy)]
 pub(super) enum Key<'a> {
-    Name(&'a str),
+    Name(&'a ApplicationName),
     Id(i64),
 }
 
@@ -41,7 +43,7 @@ pub(super) async fn record_of<C: GenericClient>(
     let row = match key {
         Key::Name(name) => {
             client
-                .query_opt(application_where!("a.name = $1"), &[&name])
+                .query_opt(application_where!("a.name = $1"), &[&name.as_str()])
                 .await
         }
         Key::Id(id) => {
@@ -135,7 +137,7 @@ impl FromRow for Entry {
     fn from_row(row: &Row) -> Result<Self, DbError> {
         let kind: EntryKind = column(row, "kind")?;
         Ok(Self {
-            named: Named::of_stored(kind, column(row, "entry_name")?),
+            named: Named::of_stored(kind, column(row, "entry_name")?)?,
             name: column(row, "person_name")?,
             email: column(row, "person_email")?,
             added_by: column(row, "added_by")?,
@@ -146,7 +148,7 @@ impl FromRow for Entry {
 
 /// Who the platform knows by an email.
 pub(super) enum Person {
-    One(String),
+    One(UserId),
     Nobody,
     Several,
 }
@@ -165,7 +167,10 @@ pub(super) async fn person_of<C: GenericClient>(
         .await?;
     Ok(match rows.as_slice() {
         [] => Person::Nobody,
-        [one] => Person::One(column(one, "id")?),
+        [one] => Person::One(
+            UserId::from_owned(column::<String>(one, "id")?)
+                .map_err(|_| DbError::unexpected("a person whose id is no User id"))?,
+        ),
         _ => Person::Several,
     })
 }
@@ -323,9 +328,9 @@ pub(super) struct StoredServing {
 
 impl StoredServing {
     /// It as the serving Version of the Application `name`.
-    pub(super) fn of(self, name: &str) -> Serving {
+    pub(super) fn of(self, name: &ApplicationName) -> Serving {
         Serving {
-            application: Arc::from(name),
+            application: Arc::from(name.as_str()),
             version: self.version,
             bundle: self.bundle,
             declared: self.declared,
@@ -379,7 +384,7 @@ impl FromRow for KeptRow {
 
 impl KeptRow {
     /// What memory keeps of the Application `name`, with its `lists`.
-    pub(super) fn into_kept(self, name: &str, mut lists: Lists) -> Kept {
+    pub(super) fn into_kept(self, name: &ApplicationName, mut lists: Lists) -> Kept {
         lists.generation = self.generation;
         Kept {
             lists: Arc::new(lists),
@@ -408,7 +413,7 @@ impl FromRow for ReadBack {
             .into_iter()
             .zip(names)
             .map(|(kind, name)| Named::of_stored(kind, name))
-            .collect();
+            .collect::<Result<_, DbError>>()?;
         Ok(Self {
             kept: KeptRow::from_row(row)?,
             entries,
@@ -418,7 +423,7 @@ impl FromRow for ReadBack {
 
 impl ReadBack {
     /// What memory keeps of the Application `name`.
-    pub(super) fn into_kept(self, name: &str) -> Kept {
+    pub(super) fn into_kept(self, name: &ApplicationName) -> Kept {
         let mut lists = Lists::default();
         for entry in &self.entries {
             lists.add(entry);
@@ -462,7 +467,7 @@ impl FromRow for LoadedEntry {
     fn from_row(row: &Row) -> Result<Self, DbError> {
         Ok(Self {
             application: column(row, "application_id")?,
-            named: Named::of_stored(column(row, "kind")?, column(row, "name")?),
+            named: Named::of_stored(column(row, "kind")?, column(row, "name")?)?,
         })
     }
 }

@@ -30,6 +30,8 @@ use super::{CallbackParams, Oidc, SessionParams, SignInParams, pages};
 use crate::origin::{Reached, from_another_origin};
 use crate::page_input::{At, FormError, PageForm, PageQuery};
 use crate::page_routes::{self, Refusal, Surface};
+use crate::registry::ApplicationName;
+use crate::route_table::Routed;
 
 type Answer = hyper::Response<Full<Bytes>>;
 
@@ -45,7 +47,7 @@ pub(crate) trait SignInHost: Send + Sync + 'static {
     fn auth_origin(&self, port: Option<u16>) -> String;
 
     /// An Application's address as a browser reaches it, with `port`.
-    fn app_origin(&self, application: &str, port: Option<u16>) -> String;
+    fn app_origin(&self, application: &ApplicationName, port: Option<u16>) -> String;
 
     /// The installation's domain, which every page names.
     fn domain(&self) -> &str;
@@ -87,7 +89,7 @@ pub(crate) trait SignInHost: Send + Sync + 'static {
     fn session(
         &self,
         parts: &Parts,
-        application: &str,
+        application: &ApplicationName,
         port: Option<u16>,
         params: SessionParams,
     ) -> impl Future<Output = Answer> + Send;
@@ -102,7 +104,7 @@ impl SignInHost for Oidc {
         Oidc::auth_origin(self, port)
     }
 
-    fn app_origin(&self, application: &str, port: Option<u16>) -> String {
+    fn app_origin(&self, application: &ApplicationName, port: Option<u16>) -> String {
         Oidc::app_origin(self, application, port)
     }
 
@@ -155,7 +157,7 @@ impl SignInHost for Oidc {
     fn session(
         &self,
         parts: &Parts,
-        application: &str,
+        application: &ApplicationName,
         port: Option<u16>,
         params: SessionParams,
     ) -> impl Future<Output = Answer> + Send {
@@ -299,20 +301,20 @@ async fn no_such_page<H: SignInHost>(State(host): State<Arc<H>>) -> PageError {
 /// gate; any other path is `404`.
 pub(crate) fn routes<H: SignInHost>(host: Arc<H>) -> Router {
     let pages = Router::new()
-        .route("/sign-in", PageRoute::new().reading(sign_in::<H>).finish())
-        .route(
+        .routed("/sign-in", PageRoute::new().reading(sign_in::<H>).finish())
+        .routed(
             "/callback",
             PageRoute::new().reading(callback::<H>).finish(),
         )
-        .route(
+        .routed(
             "/tool",
             PageRoute::new()
                 .reading(tool_begin::<H>)
                 .posting(tool_answer::<H>)
                 .finish(),
         )
-        .route("/me", PageRoute::new().reading(me::<H>).finish())
-        .route(
+        .routed("/me", PageRoute::new().reading(me::<H>).finish())
+        .routed(
             "/sign-out",
             PageRoute::new()
                 .reading(sign_out_form::<H>)
@@ -329,7 +331,7 @@ pub(crate) fn routes<H: SignInHost>(host: Arc<H>) -> Router {
 /// and `HEAD` is the `400` page of a failed sign-in.
 pub(crate) fn session_routes<H: SignInHost>(host: Arc<H>) -> Router {
     let session = Router::new()
-        .route(
+        .routed(
             super::SESSION_PATH,
             PageRoute::new()
                 .reading(session::<H>)
@@ -416,7 +418,7 @@ async fn session<H: SignInHost>(
     // Cloned: the head, once a request, for the cookies and address the step reads.
     parts: Parts,
 ) -> Result<Answer, PageError> {
-    let Some(name) = at.name else {
+    let Some(name) = at.name.as_deref().and_then(super::signs_in_to) else {
         return Err(not_found_of(&*host));
     };
     let again = format!("{}/", host.app_origin(&name, at.port));
@@ -428,7 +430,7 @@ async fn session_needs_a_get<H: SignInHost>(
     State(host): State<Arc<H>>,
     at: At,
 ) -> Result<Answer, PageError> {
-    let Some(name) = at.name else {
+    let Some(name) = at.name.as_deref().and_then(super::signs_in_to) else {
         return Err(not_found_of(&*host));
     };
     Err(PageError::OnlyAGet {

@@ -533,11 +533,6 @@ const STRUCTS: &[(&str, usize, &str)] = &[
         "`Question`: the facts the Authorization decision is asked, each independent (a request in flight, the own database, the Resource registered) and read by a pure function whose table is tested over all combinations",
     ),
     (
-        "crates/vibe/src/api/extract.rs",
-        1,
-        "`ApiRoute`: builder switches (`small` body bound, `refusing` its own refusal), independent and not a state",
-    ),
-    (
         "crates/vibe/src/hosts.rs",
         1,
         "`Live`: what is connected (OIDC) and what is served (the Dashboard), two independent facts of the start",
@@ -551,11 +546,6 @@ const STRUCTS: &[(&str, usize, &str)] = &[
         "crates/vibe/src/own_db/known.rs",
         1,
         "`Facts`: the columns of one row the platform database answers (a role is the platform's, owns the database, can log in), each independent",
-    ),
-    (
-        "crates/vibe/src/page_routes.rs",
-        1,
-        "`PageRoute`: which methods the builder was given (`reads`, `posts`), a set of independent members",
     ),
     (
         "crates/vibe/src/resources/check.rs",

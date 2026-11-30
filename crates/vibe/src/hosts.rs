@@ -8,11 +8,12 @@
 //! (`dashboard.<domain>`, with `vibe serve`) and OIDC's sign-in address
 //! (`auth.<domain>`, while OIDC is connected) are routed by axum alone: their
 //! routers answer every path of theirs (the API's an unknown path with its own
-//! `404`), and their layers make the span, write the `request` record and set
-//! the request id header ([`record_request`] for the API,
-//! [`record_page_request`] for the pages), after a malformed stand-in sign-in
-//! is refused ([`refuse_a_malformed_stand_in`] for the pages; the API's gate
-//! does it for itself). Step 4 of a sign-in, `/_vm/session`, is OIDC's on any
+//! `404`), and one layer ([`record`], the same for each surface; the surface
+//! only says what a request with no randomness is answered with) makes the
+//! span, writes the `request` record and sets the request id header, after a
+//! malformed stand-in sign-in is refused ([`refuse_a_malformed_stand_in`] for
+//! the pages; the API's gate does it for itself, through the same
+//! [`crate::sign_in::stated`]). Step 4 of a sign-in, `/_vm/session`, is OIDC's on any
 //! address under the domain but the API's: it is routed here, by its path, to
 //! [`crate::oidc::routes::session_routes`], before the Dashboard's or an
 //! Application's own handling of the request. What the old path
@@ -22,7 +23,7 @@
 //!
 //! **A `204` has no `content-length`.** A router gives an answer whose body
 //! has an exact size a `content-length` it had not; a `204` never has one,
-//! so it is taken off ([`restore`]).
+//! so it is taken off ([`no_length_on_no_content`]).
 //!
 //! **An Application's request never enters axum, but one path.** With OIDC
 //! connected, a request for `/_vm/session` (any method) on an address under the
@@ -46,19 +47,19 @@ use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::http::header::{CONTENT_LENGTH, HOST};
-use axum::middleware::{Next, from_fn, from_fn_with_state};
+use axum::middleware::{Next, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use hyper::HeaderMap;
 use hyper::body::Incoming;
 use tower::ServiceExt;
 
-use crate::api::{self, Api, ApiHost, Caller, Callers, RequestFacts, Unidentified};
+use crate::api::{self, Api, ApiHost, Caller, Callers, Unidentified};
 use crate::dashboard;
 use crate::ingress::{self, Ingress, Known, finish_as_it_is};
+use crate::log::RequestFacts;
 use crate::oidc;
 use crate::origin::{API_NAME, AUTH_NAME, DASHBOARD_NAME, Reached};
-use crate::page_input::Visited;
 use crate::sign_in::{SignIn, SignedIn};
 use crate::user::User;
 
@@ -114,9 +115,11 @@ struct Live {
 }
 
 /// `response`, after a router gave it back: a `204` never has a
-/// `content-length`, which axum's finishing adds to an answer whose body has
-/// an exact size.
-fn restore(mut response: Response) -> Response {
+/// `content-length` (the contract's, "An answer that has no body on the wire
+/// has none"), which axum's finishing adds to an answer whose body has an
+/// exact size. No router falls through to the old path any more, so this is
+/// all that is left of what once put an old-path answer back as it was.
+fn no_length_on_no_content(mut response: Response) -> Response {
     if response.status() == StatusCode::NO_CONTENT {
         response.headers_mut().remove(CONTENT_LENGTH);
     }
@@ -219,7 +222,7 @@ impl Routers {
         }
         // A router's error is `Infallible`.
         match router.clone().oneshot(request.map(Body::new)).await {
-            Ok(response) => restore(response),
+            Ok(response) => no_length_on_no_content(response),
             Err(never) => match never {},
         }
     }
@@ -236,7 +239,8 @@ impl Hosts {
     pub fn new(ingress: Arc<Ingress>) -> Self {
         // The record layer is on every answer of the API, its `404` for a
         // path it does not have among them.
-        let api = api::routes(Arc::clone(&ingress)).layer(from_fn(record_request));
+        let api =
+            api::routes(Arc::clone(&ingress)).layer(from_fn_with_state(Surfaced::Api, record));
         // The pages answer every path of theirs, so their layers wrap the
         // whole router: the stand-in's headers are read first (a malformed
         // one is refused before anything else), and the record is written
@@ -304,18 +308,40 @@ impl ApiHost for Ingress {
     }
 }
 
-/// The layer around the routes of the API: what [`Ingress::handle`] does
-/// around every request it answers, once, for a request a route answers. It
-/// makes the request's id, opens its span (every record made while the
-/// request is served carries the id), and, after the answer is made, writes
-/// the `request` record and names the request on the answer.
-async fn record_request(mut request: Request, next: Next) -> Response {
-    // No randomness is no id: the API answers `503` `unavailable` in its
-    // envelope (rule 19). `api::ApiError` is private to `api`, so the answer
-    // is the one for what cannot be asked just now, `Unidentified`'s: the
-    // same status and reason, another sentence.
+/// The one thing that differs between the surfaces for the layer that writes
+/// the `request` record ([`record`]): what a request is answered with when
+/// there is no randomness for its id.
+#[derive(Clone, Copy, Debug)]
+enum Surfaced {
+    Api,
+    Pages,
+}
+
+impl Surfaced {
+    /// The answer for a request that could not be given an id (rule 19). The
+    /// API answers `503` `unavailable` in its envelope (`api::ApiError` is
+    /// private to `api`, so the answer is the one for what cannot be asked
+    /// just now, `Unidentified`'s: the same status and reason, another
+    /// sentence); a page answers as it does when the sign-in cannot be
+    /// checked, the plain `503`.
+    fn without_an_id(self) -> Response {
+        match self {
+            Self::Api => Unidentified::SignInUnreachable.into_response(),
+            Self::Pages => crate::ingress::unavailable().map(Body::new),
+        }
+    }
+}
+
+/// The one layer around the routes of every surface axum routes (the API's
+/// and each of the pages'): what [`Ingress::handle`] does around every
+/// request it answers, once, for a request a route answers. It makes the
+/// request's id, opens its span (every record made while the request is
+/// served carries the id), and, after the answer is made, writes the
+/// `request` record and names the request on the answer. The User of the
+/// record is what the surface's gate left in [`RequestFacts`].
+async fn record(State(surface): State<Surfaced>, mut request: Request, next: Next) -> Response {
     let Ok(id) = crate::random::uuid() else {
-        return Unidentified::SignInUnreachable.into_response();
+        return surface.without_an_id();
     };
     let id: Arc<str> = id.to_string().into();
     let span = crate::log::request_span(&id);
@@ -362,7 +388,7 @@ impl StandsIn for Ingress {
 pub(crate) fn paged<H: StandsIn>(host: Arc<H>, router: Router) -> Router {
     router
         .layer(from_fn_with_state(host, refuse_a_malformed_stand_in::<H>))
-        .layer(from_fn(record_page_request))
+        .layer(from_fn_with_state(Surfaced::Pages, record))
 }
 
 /// What the pages' routers do before anything else: a stand-in sign-in that
@@ -374,41 +400,10 @@ async fn refuse_a_malformed_stand_in<H: StandsIn>(
     next: Next,
 ) -> Response {
     let (parts, body) = request.into_parts();
-    if let SignedIn::Malformed(_) = host.stands_in().user_of(&parts) {
-        return crate::sign_in::malformed_refusal().map(Body::new);
+    if let Err(refusal) = crate::sign_in::stated(host.stands_in(), &parts) {
+        return (*refusal).map(Body::new);
     }
     next.run(Request::from_parts(parts, body)).await
-}
-
-/// [`record_request`] for the pages: the same span, record and header, the
-/// User from what the surface's gate learned ([`Visited`]).
-async fn record_page_request(mut request: Request, next: Next) -> Response {
-    // No randomness is no id: a page answers as it does when the sign-in
-    // cannot be checked, the plain `503` (rule 19).
-    let Ok(id) = crate::random::uuid() else {
-        return crate::ingress::unavailable().map(Body::new);
-    };
-    let id: Arc<str> = id.to_string().into();
-    let span = crate::log::request_span(&id);
-    let visited = Arc::new(Visited::default());
-    request.extensions_mut().insert(Arc::clone(&visited));
-    // The method and the path are copied because the request moves into the
-    // route: once a request, for its record.
-    let method = request.method().as_str().to_owned();
-    let path = request.uri().path().to_owned();
-    let served = async move {
-        let response = next.run(request).await;
-        let known = Known {
-            request: &id,
-            application: None,
-            version: None,
-            user: visited.user(),
-            method: &method,
-            path: &path,
-        };
-        finish_as_it_is(&known, response)
-    };
-    tracing::Instrument::instrument(served, span).await
 }
 
 /// What ADR 0030 and the design study assume of axum, written from its
@@ -1012,7 +1007,7 @@ mod pipeline_tests {
             )
             .route("/v1/said", axum::routing::get(|| async { "said" }))
             .fallback(|| async { StatusCode::NOT_FOUND })
-            .layer(from_fn(record_request));
+            .layer(from_fn_with_state(Surfaced::Api, record));
         Routers::new(routes)
     }
 

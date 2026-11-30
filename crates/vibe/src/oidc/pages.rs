@@ -25,6 +25,7 @@ use hyper::{Response, StatusCode};
 
 use maud::{Markup, html};
 
+use crate::registry::ApplicationName;
 use crate::theme::{self, Icon, Layout, Mark, NoticeAttrs, Place, Role};
 
 /// What the page of a sign-in of the tool with a port lets its form lead
@@ -162,7 +163,7 @@ pub fn no_application(at: &str, name: &str) -> Response<Full<Bytes>> {
 /// beside whom they are signed in as.
 pub fn not_shared(
     at: &str,
-    application: &str,
+    application: &ApplicationName,
     id: &str,
     name: Option<&str>,
     sign_out: Option<&str>,
@@ -173,7 +174,7 @@ pub fn not_shared(
         "Not shared with you",
         &theme::state_title(Mark::Info, Icon::Lock, "Not shared with you"),
         &html! {
-            p { "To open " code { (application) } ", ask one of its Contributors to share it with you." }
+            p { "To open " code { (application.as_str()) } ", ask one of its Contributors to share it with you." }
             (signed_in_as(id, name, sign_out))
         },
     )
@@ -188,7 +189,7 @@ pub fn not_shared(
 /// trying again shortly changes nothing.
 pub fn disabled(
     at: &str,
-    application: &str,
+    application: &ApplicationName,
     id: &str,
     name: Option<&str>,
     sign_out: Option<&str>,
@@ -199,8 +200,8 @@ pub fn disabled(
         "Disabled",
         &theme::state_title(Mark::Warn, Icon::Lock, "This Application is disabled"),
         &html! {
-            div data-vm-disabled=(application) {
-                p { "A Platform administrator has stopped " code { (application) } "." }
+            div data-vm-disabled=(application.as_str()) {
+                p { "A Platform administrator has stopped " code { (application.as_str()) } "." }
                 p.soft { "Nothing you did caused this, and you cannot undo it: ask your company's IT (its Platform administrators)." }
             }
             (signed_in_as(id, name, sign_out))

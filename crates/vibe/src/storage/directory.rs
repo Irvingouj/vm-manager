@@ -84,6 +84,7 @@ use crate::answer::RefusalReason;
 use crate::disk;
 use crate::log;
 use crate::random;
+use crate::resource_name::ResourceName;
 use bytes::{Bytes, BytesMut};
 use openworkers_runtime_v8::runtime::stream_manager::StreamChunk;
 use rustix::io::{pread, pwrite};
@@ -172,7 +173,7 @@ enum State {
 
 struct Inner {
     /// The Resource's name, which its marker must hold.
-    name: String,
+    name: ResourceName,
     /// The directory, as registered. Never printed. Used for nothing but
     /// opening it and looking whether it still names the one held.
     path: PathBuf,
@@ -207,7 +208,7 @@ impl Clone for Directory {
 impl std::fmt::Debug for Directory {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Directory")
-            .field("resource", &self.inner.name)
+            .field("resource", &self.inner.name.as_str())
             .finish_non_exhaustive()
     }
 }
@@ -236,10 +237,15 @@ impl Directory {
     /// The Resource `name` on `path`, not opened yet: unavailable until
     /// [`Directory::opening`] has opened it. At start, and for a Resource
     /// read from the platform database.
-    pub fn new(name: &str, path: &Path, root: Option<Arc<Root>>, files: &Arc<Files>) -> Self {
+    pub fn new(
+        name: &ResourceName,
+        path: &Path,
+        root: Option<Arc<Root>>,
+        files: &Arc<Files>,
+    ) -> Self {
         Self {
             inner: Arc::new(Inner {
-                name: name.to_owned(),
+                name: name.clone(),
                 path: path.to_owned(),
                 root,
                 state: Mutex::new(State::Closed {
@@ -301,7 +307,7 @@ impl Directory {
     /// The Resource `name`, just registered on `path`, which registration
     /// opened and marked.
     pub fn registered(
-        name: &str,
+        name: &ResourceName,
         path: &Path,
         opened: Arc<Opened>,
         root: Option<Arc<Root>>,
@@ -309,7 +315,7 @@ impl Directory {
     ) -> Self {
         Self {
             inner: Arc::new(Inner {
-                name: name.to_owned(),
+                name: name.clone(),
                 path: path.to_owned(),
                 root,
                 state: Mutex::new(State::Open {
@@ -480,9 +486,9 @@ impl Directory {
     }
 }
 
-fn say_unavailable(name: &str, problem: Problem) {
+fn say_unavailable(name: &ResourceName, problem: Problem) {
     log::report(&StorageUnavailable {
-        resource: name,
+        resource: name.as_str(),
         problem: problem.word(),
     });
 }
@@ -554,7 +560,7 @@ impl Inner {
                 let opened = Arc::new(opened);
                 if let State::Closed { said: Some(_), .. } = &*state {
                     log::report(&StorageAvailable {
-                        resource: &self.name,
+                        resource: self.name.as_str(),
                     });
                 }
                 *state = State::Open {
@@ -606,7 +612,7 @@ impl Inner {
 /// storage root `root` one component at a time following no link, as a
 /// registration reaches it; checks its marker and empties its staging of
 /// what a crash left (making it if it is not there).
-fn open(root: Option<&Root>, path: &Path, name: &str) -> Result<Opened, Problem> {
+fn open(root: Option<&Root>, path: &Path, name: &ResourceName) -> Result<Opened, Problem> {
     let root = root.ok_or(Problem::OutsideStorageRoot)?;
     let segments = path
         .to_str()
@@ -621,7 +627,7 @@ fn open(root: Option<&Root>, path: &Path, name: &str) -> Result<Opened, Problem>
     let opened = walked.opened;
     match read_marker(opened.fd.as_fd()) {
         Marker::None => return Err(Problem::NotMarked),
-        Marker::Names(marked) if marked != name => return Err(Problem::MarkedForAnother),
+        Marker::Names(marked) if marked != name.as_str() => return Err(Problem::MarkedForAnother),
         Marker::Names(_) => {}
     }
     empty_staging(&opened);
@@ -682,9 +688,9 @@ impl serde::Serialize for MarkerNote {
 }
 
 /// The marker's contents for the Resource `name`.
-fn marker_of(name: &str) -> Result<String, Refused> {
+fn marker_of(name: &ResourceName) -> Result<String, Refused> {
     let file = MarkerFile {
-        resource: name.to_owned(),
+        resource: name.as_str().to_owned(),
         written_by: MarkerNote,
     };
     // Text only, so not expected to fail; if it does, nothing is written.
@@ -2387,14 +2393,14 @@ impl Root {
     pub async fn prepare(
         self: &Arc<Self>,
         files: &Files,
-        name: &str,
+        name: &ResourceName,
         directory: &str,
         own: Option<&Path>,
         taken: impl Fn() -> Vec<Taken> + Send + 'static,
     ) -> Result<Prepared, Refused> {
         let root = Arc::clone(self);
         let undoing = Arc::clone(self);
-        let name = name.to_owned();
+        let name = name.clone();
         let directory = directory.to_owned();
         let own = own.and_then(|path| path.to_str().and_then(segments_of));
         let deadline = Instant::now() + CHECK_TIME;
@@ -2484,7 +2490,7 @@ impl Root {
 
     fn check_and_mark(
         &self,
-        name: &str,
+        name: &ResourceName,
         directory: &str,
         own: Option<&[String]>,
         taken: &dyn Fn() -> Vec<Taken>,
@@ -2564,7 +2570,7 @@ impl Root {
             return Err(Refused::Busy);
         }
         let made_marker = match read_marker(opened.fd.as_fd()) {
-            Marker::Names(marked) if marked == name => false,
+            Marker::Names(marked) if marked == name.as_str() => false,
             Marker::Names(_) => return Err(Refused::InUse),
             Marker::None => {
                 if rustix::fs::statat(&opened.fd, MARKER, AtFlags::SYMLINK_NOFOLLOW).is_ok() {
@@ -2755,7 +2761,7 @@ fn probe(opened: &Opened) -> Result<(), Refused> {
     }
 }
 
-fn write_marker(opened: &Opened, name: &str) -> Result<(), Refused> {
+fn write_marker(opened: &Opened, name: &ResourceName) -> Result<(), Refused> {
     let text = marker_of(name)?;
     let fd = match rustix::fs::openat(
         &opened.fd,
@@ -2857,6 +2863,7 @@ mod root_tests {
 #[cfg(test)]
 mod old_bytes {
     use super::{MarkerFile, marker_of};
+    use crate::resource_name::ResourceName;
 
     /// The exact bytes v0.1.4's writer made: `json!(..)` and a line end.
     const V0_1_4: &str =
@@ -2866,6 +2873,11 @@ mod old_bytes {
     fn old_bytes_of_v0_1_4_read_and_are_written_again() {
         let file: MarkerFile = crate::open::read_str(V0_1_4).expect("read");
         assert_eq!(file.resource, "files");
-        assert_eq!(marker_of("files").ok().as_deref(), Some(V0_1_4));
+        assert_eq!(
+            marker_of(&ResourceName::new("files").expect("a name"))
+                .ok()
+                .as_deref(),
+            Some(V0_1_4)
+        );
     }
 }

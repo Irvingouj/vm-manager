@@ -23,13 +23,15 @@ use url::form_urlencoded;
 use super::pages::{
     self, Person, Records, Viewer, disabled_mark, not_deployed, thousands, when, when_second,
 };
-use crate::api::{AdminResourceView, LogQuery};
+use crate::api::{AdminResourceView, LogFilter, LogQuery};
 use crate::credentials::NotServed;
 use crate::oidc::connection::Stored;
 use crate::oplog::{LoggedEntry, Outcome};
 use crate::registry::{AdminApplication, DeclaredAccess};
+use crate::resource_name::ResourceName;
 use crate::resources::ResourceKind;
 use crate::theme::{self, Icon, Layout, Mark, NoticeAttrs, Role};
+use authz::AccessLevel;
 
 type Answer = hyper::Response<http_body_util::Full<bytes::Bytes>>;
 
@@ -597,7 +599,7 @@ pub(crate) enum LogShown<'a> {
         earlier: Option<i64>,
     },
     /// A filter refused: (field, words in plain text).
-    Malformed { field: &'static str, words: String },
+    Malformed { field: LogFilter, words: String },
     /// The reading passed its 10 seconds.
     TooLong,
     /// Two readings run already.
@@ -606,15 +608,15 @@ pub(crate) enum LogShown<'a> {
 
 /// An address of the Operation log with these filters (the empty ones
 /// left out), and `before`.
-fn log_address(filters: &[(&str, &str)], before: Option<i64>) -> String {
+fn log_address(filters: &[(LogFilter, &str)], before: Option<i64>) -> String {
     let mut query = form_urlencoded::Serializer::new(String::new());
     for (name, value) in filters {
         if !value.is_empty() {
-            query.append_pair(name, value);
+            query.append_pair(name.word(), value);
         }
     }
     if let Some(before) = before {
-        query.append_pair("before", &before.to_string());
+        query.append_pair(LogFilter::Before.word(), &before.to_string());
     }
     let query = query.finish();
     if query.is_empty() {
@@ -625,15 +627,15 @@ fn log_address(filters: &[(&str, &str)], before: Option<i64>) -> String {
 }
 
 /// The filters of a reading, as an address carries them.
-fn asked_filters(asked: &LogQuery) -> Vec<(&'static str, &str)> {
+fn asked_filters(asked: &LogQuery) -> Vec<(LogFilter, &str)> {
     [
-        ("user", asked.user.as_deref()),
-        ("application", asked.application.as_deref()),
-        ("resource", asked.resource.as_deref()),
-        ("host", asked.host.as_deref()),
-        ("outcome", asked.outcome.as_deref()),
-        ("since", asked.since_asked.as_deref()),
-        ("until", asked.until_asked.as_deref()),
+        (LogFilter::User, asked.user.as_deref()),
+        (LogFilter::Application, asked.application.as_deref()),
+        (LogFilter::Resource, asked.resource.as_deref()),
+        (LogFilter::Host, asked.host.as_deref()),
+        (LogFilter::Outcome, asked.outcome.as_deref()),
+        (LogFilter::Since, asked.since_asked.as_deref()),
+        (LogFilter::Until, asked.until_asked.as_deref()),
     ]
     .into_iter()
     .filter_map(|(name, value)| value.map(|v| (name, v)))
@@ -641,15 +643,15 @@ fn asked_filters(asked: &LogQuery) -> Vec<(&'static str, &str)> {
 }
 
 /// The filters typed, as an address carries them.
-fn typed_filters(typed: &Typed) -> Vec<(&'static str, &str)> {
+fn typed_filters(typed: &Typed) -> Vec<(LogFilter, &str)> {
     vec![
-        ("user", typed.user.as_str()),
-        ("application", typed.application.as_str()),
-        ("resource", typed.resource.as_str()),
-        ("host", typed.host.as_str()),
-        ("outcome", typed.outcome.as_str()),
-        ("since", typed.since.as_str()),
-        ("until", typed.until.as_str()),
+        (LogFilter::User, typed.user.as_str()),
+        (LogFilter::Application, typed.application.as_str()),
+        (LogFilter::Resource, typed.resource.as_str()),
+        (LogFilter::Host, typed.host.as_str()),
+        (LogFilter::Outcome, typed.outcome.as_str()),
+        (LogFilter::Since, typed.since.as_str()),
+        (LogFilter::Until, typed.until.as_str()),
     ]
 }
 
@@ -658,7 +660,7 @@ pub(crate) fn operation_log(
     viewer: &Viewer<'_>,
     typed: &Typed,
     shown: &LogShown<'_>,
-    kinds: &BTreeMap<String, ResourceKind>,
+    kinds: &BTreeMap<ResourceName, ResourceKind>,
 ) -> Answer {
     let field_error = match shown {
         LogShown::Malformed { field, words } => Some((*field, words.as_str())),
@@ -678,7 +680,7 @@ pub(crate) fn operation_log(
                     (entries_html(asked, entries, *earlier, kinds))
                 }
                 LogShown::Malformed { field, words } => {
-                    @if *field == "before" {
+                    @if *field == LogFilter::Before {
                         p.notice.error data-vm-field-error="before" role="alert" {
                             (Mark::Error.svg())
                             span {
@@ -711,11 +713,11 @@ pub(crate) fn operation_log(
 
 /// The filter form, each field holding what was typed; `error`, beside its
 /// field.
-fn filter_form(typed: &Typed, error: Option<(&str, &str)>) -> Markup {
-    let error_of = |field: &str| -> Markup {
+fn filter_form(typed: &Typed, error: Option<(LogFilter, &str)>) -> Markup {
+    let error_of = |field: LogFilter| -> Markup {
         match error {
             Some((f, words)) if f == field => html! {
-                p.field-error id={(field) "-error"} data-vm-field-error=(field) {
+                p.field-error id={(field.word()) "-error"} data-vm-field-error=(field.word()) {
                     (Icon::Warn.svg())
                     span { (words) }
                 }
@@ -723,22 +725,23 @@ fn filter_form(typed: &Typed, error: Option<(&str, &str)>) -> Markup {
             _ => html! {},
         }
     };
-    let invalid = |field: &str| -> bool { matches!(error, Some((f, _)) if f == field) };
-    let described =
-        |field: &str| -> Option<String> { invalid(field).then(|| format!("{field}-error")) };
+    let invalid = |field: LogFilter| -> bool { matches!(error, Some((f, _)) if f == field) };
+    let described = |field: LogFilter| -> Option<String> {
+        invalid(field).then(|| format!("{}-error", field.word()))
+    };
     html! {
         form.card.filters data-vm-form="operation-log" method="get" action="/admin/operation-log" {
             div.filter-grid {
                 @for (field, label, value) in [
-                    ("user", "User id", &typed.user),
-                    ("application", "Application", &typed.application),
-                    ("resource", "Resource", &typed.resource),
-                    ("host", "Host", &typed.host),
+                    (LogFilter::User, "User id", &typed.user),
+                    (LogFilter::Application, "Application", &typed.application),
+                    (LogFilter::Resource, "Resource", &typed.resource),
+                    (LogFilter::Host, "Host", &typed.host),
                 ] {
                     div.field {
-                        label for={"f-" (field)} { (label) }
+                        label for={"f-" (field.word())} { (label) }
                         div.control {
-                            input id={"f-" (field)} type="text" name=(field) value=(value) autocomplete="off" spellcheck="false"
+                            input id={"f-" (field.word())} type="text" name=(field.word()) value=(value) autocomplete="off" spellcheck="false"
                                 aria-invalid=[invalid(field).then_some("true")]
                                 aria-describedby=[described(field)];
                         }
@@ -749,31 +752,28 @@ fn filter_form(typed: &Typed, error: Option<(&str, &str)>) -> Markup {
                     label for="f-outcome" { "Outcome" }
                     div.control {
                         select id="f-outcome" name="outcome"
-                            aria-invalid=[invalid("outcome").then_some("true")]
-                            aria-describedby=[described("outcome")]
+                            aria-invalid=[invalid(LogFilter::Outcome).then_some("true")]
+                            aria-describedby=[described(LogFilter::Outcome)]
                         {
-                            @for (value, words) in [
-                                ("", "Any"),
-                                ("allowed", "Allowed"),
-                                ("refused", "Refused"),
-                                ("failed", "Failed"),
-                                ("unfinished", "Unfinished"),
-                            ] {
-                                option value=(value) selected[typed.outcome == value] { (words) }
+                            option value="" selected[typed.outcome.is_empty()] { "Any" }
+                            @for outcome in Outcome::ALL {
+                                option value=(outcome.word()) selected[typed.outcome == outcome.word()] {
+                                    (outcome_label(*outcome))
+                                }
                             }
                         }
                         (theme::chevron())
                     }
-                    (error_of("outcome"))
+                    (error_of(LogFilter::Outcome))
                 }
                 @for (field, label, value) in [
-                    ("since", "From (UTC)", &typed.since),
-                    ("until", "Before (UTC)", &typed.until),
+                    (LogFilter::Since, "From (UTC)", &typed.since),
+                    (LogFilter::Until, "Before (UTC)", &typed.until),
                 ] {
                     div.field {
-                        label for={"f-" (field)} { (label) }
+                        label for={"f-" (field.word())} { (label) }
                         div.control {
-                            input id={"f-" (field)} type="datetime-local" step="1" name=(field) value=(value)
+                            input id={"f-" (field.word())} type="datetime-local" step="1" name=(field.word()) value=(value)
                                 aria-invalid=[invalid(field).then_some("true")]
                                 aria-describedby=[described(field)];
                         }
@@ -792,6 +792,25 @@ fn filter_form(typed: &Typed, error: Option<(&str, &str)>) -> Markup {
 }
 
 /// The mark of an outcome: its drawing, its colour and its word.
+/// An Access level's name as the page capitalizes it.
+fn level_label(level: AccessLevel) -> &'static str {
+    match level {
+        AccessLevel::Structure => "Structure",
+        AccessLevel::Read => "Read",
+        AccessLevel::Write => "Write",
+    }
+}
+
+/// An outcome's name as the page capitalizes it.
+fn outcome_label(outcome: Outcome) -> &'static str {
+    match outcome {
+        Outcome::Allowed => "Allowed",
+        Outcome::Refused => "Refused",
+        Outcome::Failed => "Failed",
+        Outcome::Unfinished => "Unfinished",
+    }
+}
+
 fn outcome_mark(outcome: Outcome) -> Markup {
     let (icon, word) = match outcome {
         Outcome::Allowed => (Icon::Check, "Allowed"),
@@ -807,7 +826,7 @@ fn entries_html(
     asked: &LogQuery,
     entries: &[LoggedEntry],
     earlier: Option<i64>,
-    kinds: &BTreeMap<String, ResourceKind>,
+    kinds: &BTreeMap<ResourceName, ResourceKind>,
 ) -> Markup {
     let filters = asked_filters(asked);
     html! {
@@ -823,13 +842,13 @@ fn entries_html(
                         @for (at, (name, value)) in filters.iter().enumerate() {
                             @if at > 0 { ", " }
                             (match *name {
-                                "user" => "User id",
-                                "application" => "Application",
-                                "resource" => "Resource",
-                                "host" => "Host",
-                                "outcome" => "Outcome",
-                                "since" => "From",
-                                _ => "Before",
+                                LogFilter::User => "User id",
+                                LogFilter::Application => "Application",
+                                LogFilter::Resource => "Resource",
+                                LogFilter::Host => "Host",
+                                LogFilter::Outcome => "Outcome",
+                                LogFilter::Since => "From",
+                                LogFilter::Until | LogFilter::Before | LogFilter::Limit => "Before",
                             })
                             " " code { (value) }
                         }
@@ -866,8 +885,8 @@ fn entries_html(
 
 /// The address narrowing to `kind` = `value`: the other filters kept,
 /// `before` dropped.
-fn filter_url(filters: &[(&str, &str)], kind: &str, value: &str) -> String {
-    let mut narrowed: Vec<(&str, &str)> = filters
+fn filter_url(filters: &[(LogFilter, &str)], kind: LogFilter, value: &str) -> String {
+    let mut narrowed: Vec<(LogFilter, &str)> = filters
         .iter()
         .filter(|(name, _)| *name != kind)
         .copied()
@@ -878,17 +897,17 @@ fn filter_url(filters: &[(&str, &str)], kind: &str, value: &str) -> String {
 
 /// A link narrowing to `kind` = `value`: the other filters kept,
 /// `before` dropped.
-fn filter_link(filters: &[(&str, &str)], kind: &str, value: &str) -> Markup {
+fn filter_link(filters: &[(LogFilter, &str)], kind: LogFilter, value: &str) -> Markup {
     html! {
-        a data-vm-filter=(kind) href=(filter_url(filters, kind, value)) { (value) }
+        a data-vm-filter=(kind.word()) href=(filter_url(filters, kind, value)) { (value) }
     }
 }
 
 /// One entry: what is seen first, and the rest one step away.
 fn entry_html(
-    filters: &[(&str, &str)],
+    filters: &[(LogFilter, &str)],
     entry: &LoggedEntry,
-    kinds: &BTreeMap<String, ResourceKind>,
+    kinds: &BTreeMap<ResourceName, ResourceKind>,
 ) -> Markup {
     let id = entry.id;
     let outcome = entry.outcome;
@@ -903,7 +922,7 @@ fn entry_html(
                 time datetime=(time) { (shown_time) }
                 @match entry.user.as_deref() {
                     Some(user) => {
-                        span { (theme::icon(Icon::Person, "User")) (filter_link(filters, "user", user)) }
+                        span { (theme::icon(Icon::Person, "User")) (filter_link(filters, LogFilter::User, user)) }
                     }
                     None => {
                         span { (theme::icon(Icon::Person, "No User")) span.soft { (dash) } }
@@ -913,7 +932,7 @@ fn entry_html(
                     Some(application) => {
                         span {
                             (theme::icon(Icon::Window, "Application"))
-                            (filter_link(filters, "application", application))
+                            (filter_link(filters, LogFilter::Application, application))
                             @if let Some(version) = entry.version {
                                 " " span.soft { "v" (version) }
                             }
@@ -929,20 +948,22 @@ fn entry_html(
                     (Some(host), _) => {
                         span {
                             (theme::icon(Icon::Outbound, "Host"))
-                            a data-vm-filter="host" href=(filter_url(filters, "host", host)) { "\u{2192} " (host) }
+                            a data-vm-filter=(LogFilter::Host.word()) href=(filter_url(filters, LogFilter::Host, host)) { "\u{2192} " (host) }
                         }
                     }
                     (None, Some(resource)) => {
                         // Its registered kind; a Storage operation tells its own
                         // when the Resource is no longer registered.
                         @let kind = kinds.get(resource).copied().or_else(|| {
-                            Some(entry.operation.as_str())
-                                .filter(|operation| operation.starts_with("storage."))
+                            // A word this program does not know (a newer
+                            // program's) names no kind.
+                            crate::oplog::Operation::of(&entry.operation)
+                                .filter(|operation| operation.is_storage())
                                 .map(|_| ResourceKind::Storage)
                         });
                         span {
                             (theme::icon(kind_icon(kind), "Resource"))
-                            (filter_link(filters, "resource", resource))
+                            (filter_link(filters, LogFilter::Resource, resource))
                         }
                     }
                     (None, None) => {
@@ -1129,7 +1150,7 @@ pub(crate) fn resources(
                 }
             }
         }
-        (pager(RESOURCES_PATH, after, read.next.as_deref()))
+        (pager(RESOURCES_PATH, after, read.next.as_ref().map(ResourceName::as_str)))
     };
     section_page(
         StatusCode::OK,
@@ -1339,7 +1360,7 @@ fn grant_row(resource_name: &str, grant: &crate::resources::GrantEntry) -> Marku
                 }
             }
             a.btn.quiet.danger data-vm-revoke
-                href={(RESOURCES_PATH) "/" (theme::path_segment(resource_name)) "/revoke?group=" (theme::path_segment(&grant.group))}
+                href={(RESOURCES_PATH) "/" (theme::path_segment(resource_name)) "/revoke?group=" (theme::path_segment(grant.group.as_str()))}
                 aria-label={"Revoke " (grant.group)}
             {
                 (Icon::Cross.svg())
@@ -1352,15 +1373,11 @@ fn grant_row(resource_name: &str, grant: &crate::resources::GrantEntry) -> Marku
 /// The form that sets a Grant on a Resource.
 fn grant_form(resource_name: &str, kind: ResourceKind, form: &GrantForm) -> Markup {
     let segment = theme::path_segment(resource_name);
-    let levels: &[(&str, &str)] = if kind == ResourceKind::Storage {
-        &[("read", "Read"), ("write", "Write")]
-    } else {
-        &[
-            ("structure", "Structure"),
-            ("read", "Read"),
-            ("write", "Write"),
-        ]
-    };
+    // The levels the kind takes, lowest first: the enum's own list.
+    let levels = AccessLevel::ALL
+        .iter()
+        .copied()
+        .filter(|level| crate::resources::level_allowed(kind, *level));
     let described = |help: &'static str, error: &'static str, words: Option<&str>| -> String {
         if words.is_some() {
             format!("{help} {error}")
@@ -1387,8 +1404,10 @@ fn grant_form(resource_name: &str, kind: ResourceKind, form: &GrantForm) -> Mark
                         aria-describedby=(described("access-help", "access-error", form.access_error.as_deref()))
                         aria-invalid=[form.access_error.is_some().then_some("true")]
                     {
-                        @for (value, words) in levels {
-                            option value=(value) selected[form.access.as_deref() == Some(*value)] { (words) }
+                        @for level in levels {
+                            option value=(level.word()) selected[form.access.as_deref() == Some(level.word())] {
+                                (level_label(level))
+                            }
                         }
                     }
                     (theme::chevron())
@@ -1431,9 +1450,9 @@ fn unusable_words(problem: &str, name: &str) -> Markup {
 fn resource_details(read: &crate::api::AdminResourcePage) -> Markup {
     let held: Option<Vec<&str>> = read.logins.as_ref().map(|logins| {
         [
-            ("read", logins.read),
-            ("write", logins.write),
-            ("structure", logins.structure),
+            (AccessLevel::Read.word(), logins.read),
+            (AccessLevel::Write.word(), logins.write),
+            (AccessLevel::Structure.word(), logins.structure),
         ]
         .into_iter()
         .filter_map(|(login, has)| has.then_some(login))
@@ -1466,7 +1485,7 @@ fn resource_details(read: &crate::api::AdminResourcePage) -> Markup {
                     dd data-vm-location { (location.directory) }
                 }
             }
-            a data-vm-operation-log href={"/admin/operation-log?resource=" (theme::query_value(&read.name))} {
+            a data-vm-operation-log href={"/admin/operation-log?resource=" (theme::query_value(read.name.as_str()))} {
                 (Icon::Log.svg())
                 "Its Operation log"
             }
@@ -1511,9 +1530,10 @@ fn notice_html(changed: GrantNotice, group: &str) -> Markup {
 pub(crate) fn confirm_revoke(
     viewer: &Viewer<'_>,
     read: &crate::api::AdminResourcePage,
-    group: &str,
+    group: &crate::resources::Group,
     held: Option<&crate::resources::GrantEntry>,
 ) -> Answer {
+    let group = group.as_str();
     let name = read.name.as_str();
     let segment = theme::path_segment(name);
     let title = format!("Revoke {group} on {name}");
@@ -1655,7 +1675,7 @@ pub(crate) fn revoke_malformed(viewer: &Viewer<'_>, name: &str) -> Answer {
 
 /// `503` while the Grants on a Resource cannot be told: no Grant on a
 /// guess.
-pub(crate) fn grants_unknown(viewer: &Viewer<'_>, resource: &str) -> Answer {
+pub(crate) fn grants_unknown(viewer: &Viewer<'_>, resource: &ResourceName) -> Answer {
     section_page(
         StatusCode::SERVICE_UNAVAILABLE,
         viewer,
@@ -1781,10 +1801,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn confirm_revoke_encodes_the_name_in_its_links() {
+    async fn confirm_revoke_links_to_the_resource() {
         let user = administrator();
         let page = crate::api::AdminResourcePage {
-            name: ODD.to_owned(),
+            name: crate::resource_name::ResourceName::from("orders"),
             kind: crate::resources::ResourceKind::Postgres,
             description: String::new(),
             owner: String::new(),
@@ -1799,17 +1819,21 @@ mod tests {
             grants_more: 0,
         };
         let held = crate::resources::GrantEntry {
-            group: "staff".to_owned(),
+            group: "staff".into(),
             level: authz::AccessLevel::Read,
             granted_by: None,
             granted_at: None,
         };
         for held in [Some(&held), None] {
-            let (_, html) = html_of(confirm_revoke(&odd_viewer(&user), &page, "staff", held)).await;
-            assert!(html.contains("a%20b%2F%22%3Cc"), "{html}");
-            assert!(html.contains("a b/&quot;&lt;c"), "{html}");
+            let (_, html) = html_of(confirm_revoke(
+                &odd_viewer(&user),
+                &page,
+                &crate::resources::Group::new("staff").expect("a group"),
+                held,
+            ))
+            .await;
+            assert!(html.contains("/admin/resources/orders\""), "{html}");
             assert!(!html.contains(ODD), "{html}");
-            assert!(!html.contains("\"<c"), "{html}");
         }
     }
 
@@ -1872,7 +1896,7 @@ mod tests {
 
     /// What the pager of a list at `path` is for each of the four ways a
     /// page can have a place before it and a place after it.
-    fn expected_pagers(path: &str) -> [Option<String>; 4] {
+    fn expected_pagers(path: &str, next: &str) -> [Option<String>; 4] {
         let wrap = |inside: String| {
             Some(format!(
                 "<nav class=\"pages\" aria-label=\"Pages\">{inside}</nav>"
@@ -1881,22 +1905,15 @@ mod tests {
         [
             None,
             wrap(first_page(path)),
-            wrap(next_page(path, "b+c%26d%C3%A9")),
-            wrap(format!(
-                "{}{}",
-                first_page(path),
-                next_page(path, "b+c%26d%C3%A9")
-            )),
+            wrap(next_page(path, next)),
+            wrap(format!("{}{}", first_page(path), next_page(path, next))),
         ]
     }
 
     const NEXT: &str = "b c&d\u{e9}";
 
     fn administrator() -> User {
-        User {
-            id: "ada".into(),
-            groups: vec![],
-        }
+        User::new("ada".into(), vec![])
     }
 
     #[tokio::test]
@@ -1908,7 +1925,7 @@ mod tests {
             sign_out: None,
             admin: true,
         };
-        let expected = expected_pagers("/admin/applications");
+        let expected = expected_pagers("/admin/applications", "b+c%26d%C3%A9");
         let cases = [
             (None, None),
             (Some("a"), None),
@@ -1935,17 +1952,17 @@ mod tests {
             sign_out: None,
             admin: true,
         };
-        let expected = expected_pagers("/admin/resources");
+        let expected = expected_pagers("/admin/resources", "b_c");
         let cases = [
             (None, None),
             (Some("a"), None),
-            (None, Some(NEXT)),
-            (Some("a"), Some(NEXT)),
+            (None, Some("b_c")),
+            (Some("a"), Some("b_c")),
         ];
         for ((after, next), expected) in cases.into_iter().zip(expected) {
             let read = AdminResourcesView {
                 resources: Vec::new(),
-                next: next.map(str::to_owned),
+                next: next.map(crate::resource_name::ResourceName::from),
             };
             let (status, html) = html_of(resources(&viewer, &read, after)).await;
             assert_eq!(status, StatusCode::OK);

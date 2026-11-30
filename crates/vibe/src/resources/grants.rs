@@ -62,7 +62,7 @@ impl Resources {
                 ReadBack::Unknown => return Ok(GrantWritten::Unknown),
             }
         }
-        self.set_grant(&found, group.as_str(), level, None).await
+        self.set_grant(&found, group, level, None).await
     }
 
     /// Sets `group`'s Grant on `resource` to `level` as `by`, in the
@@ -76,7 +76,7 @@ impl Resources {
     pub async fn set_grant(
         &self,
         resource: &Resource,
-        group: &str,
+        group: &Group,
         level: AccessLevel,
         by: Option<&str>,
     ) -> Result<GrantWritten, DbError> {
@@ -97,7 +97,7 @@ impl Resources {
                     .query_opt(
                         "SELECT grants_revision FROM resources
                           WHERE id = $1 AND name = $2 FOR NO KEY UPDATE",
-                        &[&resource.id, &resource.name],
+                        &[&resource.id, &resource.name.as_str()],
                     )
                     .await?;
                 if locked.is_none() {
@@ -107,7 +107,7 @@ impl Resources {
                     .query_opt(
                         "SELECT access FROM grants
                           WHERE resource_id = $1 AND group_name = $2",
-                        &[&resource.id, &group],
+                        &[&resource.id, &group.as_str()],
                     )
                     .await?
                     .map(|row| StoredLevel::from_row(&row))
@@ -149,7 +149,7 @@ impl Resources {
                                  granted_by = EXCLUDED.granted_by,
                                  granted_at = EXCLUDED.granted_at
                              RETURNING granted_at",
-                        &[&resource.id, &group, &access, &revision, &by],
+                        &[&resource.id, &group.as_str(), &access, &revision, &by],
                     )
                     .await?;
                 let GrantedAt(granted_at) = GrantedAt::from_row(&row)?;
@@ -186,8 +186,8 @@ impl Resources {
                     revision,
                 );
                 log::report(&GrantSet {
-                    resource: &resource.name,
-                    group,
+                    resource: resource.name.as_str(),
+                    group: group.as_str(),
                     access,
                     was: was.map(AccessLevel::word),
                     by,
@@ -230,7 +230,7 @@ impl Resources {
     pub async fn revoke_grant(
         &self,
         resource: &Resource,
-        group: &str,
+        group: &Group,
         by: Option<&str>,
     ) -> Result<GrantWritten, DbError> {
         let mut unsettled = GrantUnsettled::new(self, resource, group, "revoke", None, by);
@@ -246,7 +246,7 @@ impl Resources {
                     .query_opt(
                         "SELECT grants_revision FROM resources
                           WHERE id = $1 AND name = $2 FOR NO KEY UPDATE",
-                        &[&resource.id, &resource.name],
+                        &[&resource.id, &resource.name.as_str()],
                     )
                     .await?;
                 if locked.is_none() {
@@ -257,7 +257,7 @@ impl Resources {
                         "DELETE FROM grants
                           WHERE resource_id = $1 AND group_name = $2
                           RETURNING access",
-                        &[&resource.id, &group],
+                        &[&resource.id, &group.as_str()],
                     )
                     .await?;
                 let Some(row) = removed else {
@@ -294,8 +294,8 @@ impl Resources {
                     Some(was) => {
                         resource.uninstall(group, revision);
                         log::report(&GrantRevoked {
-                            resource: &resource.name,
-                            group,
+                            resource: resource.name.as_str(),
+                            group: group.as_str(),
                             was: was.word(),
                             by,
                         });
@@ -337,7 +337,7 @@ impl Resources {
     pub async fn write_grant(
         &self,
         resource: &Resource,
-        group: &str,
+        group: &Group,
         level: Option<AccessLevel>,
         by: &str,
     ) -> Result<GrantWritten, DbError> {

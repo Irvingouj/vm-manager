@@ -62,7 +62,7 @@ pub enum ContributorsCommand {
 impl ContributorsArgs {
     pub(super) fn json(&self) -> bool {
         match &self.command {
-            ContributorsCommand::Add(args) | ContributorsCommand::Remove(args) => args.json,
+            ContributorsCommand::Add(args) | ContributorsCommand::Remove(args) => args.json(),
         }
     }
 }
@@ -92,6 +92,13 @@ impl Given {
 /// entries, in the order given. `EVERYONE` is whether `--everyone` is
 /// taken (the sharing's, not the Contributors').
 pub struct ChangeArgs<const EVERYONE: bool> {
+    changed: Changed,
+}
+
+/// What a change needs of its arguments, whichever list it is for: the
+/// part of [`ChangeArgs`] that does not depend on the bool the command line
+/// is typed by.
+pub(super) struct Changed {
     application: String,
     entries: Vec<Given>,
     json: bool,
@@ -116,7 +123,12 @@ impl<const EVERYONE: bool> ChangeArgs<EVERYONE> {
     };
 
     pub(super) fn json(&self) -> bool {
-        self.json
+        self.changed.json
+    }
+
+    /// What [`change`] reads of the arguments.
+    pub(super) fn changed(&self) -> &Changed {
+        &self.changed
     }
 }
 
@@ -223,9 +235,11 @@ impl<const EVERYONE: bool> FromArgMatches for ChangeArgs<EVERYONE> {
         }
         placed.sort_by_key(|(index, _)| *index);
         Ok(Self {
-            application,
-            entries: placed.into_iter().map(|(_, given)| given).collect(),
-            json: matches.get_flag("json"),
+            changed: Changed {
+                application,
+                entries: placed.into_iter().map(|(_, given)| given).collect(),
+                json: matches.get_flag("json"),
+            },
         })
     }
 
@@ -359,26 +373,9 @@ fn shown(kept: &Kept, application: &ApplicationView<'_>) -> String {
     text
 }
 
-/// What a change needs of its arguments, whichever list it is for.
-#[derive(Clone, Copy)]
-pub(super) struct Changed<'a> {
-    application: &'a str,
-    entries: &'a [Given],
-}
-
-impl<const EVERYONE: bool> ChangeArgs<EVERYONE> {
-    /// What [`change`] reads of the arguments.
-    pub(super) fn changed(&self) -> Changed<'_> {
-        Changed {
-            application: &self.application,
-            entries: &self.entries,
-        }
-    }
-}
-
 /// `vibe share`, `vibe unshare`, `vibe contributors add|remove`.
-pub(super) async fn change(change: Change, args: Changed<'_>) -> Result<Done, Ending> {
-    let name = args.application;
+pub(super) async fn change(change: Change, args: &Changed) -> Result<Done, Ending> {
+    let name = args.application.as_str();
     let kept = signed_in_for(name)?;
     let entries: Vec<EntryBody> = args.entries.iter().map(Given::body).collect();
     let body = if change.adds() {
@@ -460,7 +457,7 @@ pub(super) async fn change(change: Change, args: Changed<'_>) -> Result<Done, En
 /// no record of people, so nothing is said there.
 pub(super) fn entry_words(kept: &Kept, entry: &EntryView<'_>) -> String {
     let text = |text: Option<&Cow<'_, str>>| text.map(|text| Theirs::from(&**text));
-    if let Some(id) = text(entry.named.user.as_ref()) {
+    if let Some(id) = entry.named.user.as_ref().map(|id| Theirs::from(&**id)) {
         let (name, email) = (
             text(entry.name.as_ref().and_then(Option::as_ref)),
             text(entry.email.as_ref().and_then(Option::as_ref)),
@@ -475,7 +472,12 @@ pub(super) fn entry_words(kept: &Kept, entry: &EntryView<'_>) -> String {
             (None, None) => id.to_string(),
         };
     }
-    if let Some(group) = text(entry.named.group.as_ref()) {
+    if let Some(group) = entry
+        .named
+        .group
+        .as_ref()
+        .map(|group| Theirs::from(&**group))
+    {
         return format!("the Group {group}");
     }
     if entry.named.everyone == Some(true) {

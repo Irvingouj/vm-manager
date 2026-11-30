@@ -23,6 +23,8 @@ use hyper::{Response, StatusCode};
 use super::super::test_users::{TestUser, TestUsersFile};
 use super::super::wire::Rest;
 use crate::answer::ErrorWords;
+use crate::registry::ApplicationName;
+use crate::resource_name::ResourceName;
 use crate::resources::{Group, ResourceKind};
 use crate::theme::{self, Icon, Layout, Mark, NoticeAttrs, Place, Role};
 use authz::AccessLevel;
@@ -247,17 +249,20 @@ pub(super) fn failed(error: Option<&ErrorWords<Rest>>) -> Response<Full<Bytes>> 
 /// the highest of its Groups', or `none`. A Grant at `structure` holds
 /// nothing on a Storage Resource (blackbox/CONTRACT.md, "Storage: The local
 /// loop").
-fn access(file: &TestUsersFile, user: &TestUser, resource: &str, kind: &str) -> &'static str {
+fn access(
+    file: &TestUsersFile,
+    user: &TestUser,
+    resource: &ResourceName,
+    kind: ResourceKind,
+) -> &'static str {
     let best = file
         .grants
         .iter()
-        .filter(|g| g.resource.as_str() == resource && user.groups.contains(&g.group))
+        .filter(|g| g.resource == *resource && user.groups.contains(&g.group))
         .map(|g| g.access)
         .max();
     match best {
-        Some(AccessLevel::Structure) if ResourceKind::of(kind) == Some(ResourceKind::Storage) => {
-            "none"
-        }
+        Some(AccessLevel::Structure) if kind == ResourceKind::Storage => "none",
         Some(level) => level.word(),
         None => "none",
     }
@@ -276,9 +281,9 @@ pub(super) enum Said<'a> {
 /// and a check.
 pub(super) fn chooser(
     status: StatusCode,
-    application: &str,
+    application: &ApplicationName,
     file: &TestUsersFile,
-    pulled: &[(String, String)],
+    pulled: &[(ResourceName, ResourceKind)],
     chosen: Option<&str>,
     next: &str,
     said: &Said<'_>,
@@ -334,7 +339,7 @@ pub(super) fn chooser(
                                     }
                                 }
                                 @for (resource, kind) in pulled {
-                                    li { code { (resource) } " " (access(file, user, resource, kind)) }
+                                    li { code { (resource) } " " (access(file, user, resource, *kind)) }
                                 }
                             }
                         }

@@ -29,7 +29,7 @@ use std::sync::Arc;
 use axum::Router;
 use axum::extract::{FromRequestParts, RawQuery, State};
 use axum::http::request::Parts;
-use axum::http::{Extensions, StatusCode};
+use axum::http::{Extensions, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use http_body_util::Full;
@@ -39,10 +39,12 @@ use super::admin_pages;
 use super::pages::{self, Viewer};
 use super::{ListParams, NoticeParams};
 use crate::ingress::Ingress;
+use crate::log::RequestFacts;
 use crate::origin::{DASHBOARD_NAME, Reached, from_another_origin};
-use crate::page_input::{At, FormError, Name, PageForm, PageQuery, Visited};
+use crate::page_input::{At, FormError, Name, PageForm, PageQuery};
 use crate::page_routes::{self, Refusal, Surface};
 use crate::registry::Switch;
+use crate::route_table::Routed;
 use crate::sign_in::{SignIn, SignedIn};
 use crate::theme::own;
 use crate::user::User;
@@ -348,7 +350,7 @@ pub(crate) enum PageError {
     #[error("method not allowed")]
     MethodNotAllowed {
         standing: Arc<Standing>,
-        allow: &'static str,
+        allow: HeaderValue,
     },
     /// The gate found no one: a route that is reached without it. Never
     /// written for a person.
@@ -438,13 +440,16 @@ impl<H: PageHost> Surface for Dashboard<H> {
             .get::<Reached>()
             .map(|r| r.host.clone())
             .unwrap_or_default();
+        // Read again, not refused again: a malformed stand-in header was
+        // refused by `hosts` before this layer ran (`sign_in::stated`, the one
+        // copy of that refusal), so what is read here is never `Malformed`.
         let stated = host.sign_in().user_of(parts);
         let user = match host.signed_in(parts, stated, port).await {
             Ok(user) => user,
             Err(refusal) => return Err((*refusal).map(axum::body::Body::new)),
         };
-        if let Some(visited) = parts.extensions.get::<Arc<Visited>>() {
-            visited.know_user(user.id.as_str());
+        if let Some(facts) = parts.extensions.get::<Arc<RequestFacts>>() {
+            facts.know_user(user.id.as_str());
         }
         if from_another_origin(
             &parts.method,
@@ -470,56 +475,56 @@ async fn no_such_page(stand: Stand) -> PageError {
 /// any other path is the `404` page.
 pub(crate) fn routes<H: PageHost>(host: Arc<H>) -> Router {
     let pages = Router::new()
-        .route("/", PageRoute::new().reading(list::<H>).finish())
-        .route(
+        .routed("/", PageRoute::new().reading(list::<H>).finish())
+        .routed(
             "/applications/{name}",
             PageRoute::new().reading(application::<H>).finish(),
         )
-        .route(
+        .routed(
             "/applications/{name}/sharing",
             PageRoute::new().posting(sharing::<H>).finish(),
         )
-        .route("/admin", PageRoute::new().reading(admin_root::<H>).finish())
-        .route(
+        .routed("/admin", PageRoute::new().reading(admin_root::<H>).finish())
+        .routed(
             "/admin/applications",
             PageRoute::new().reading(every_application::<H>).finish(),
         )
-        .route(
+        .routed(
             "/admin/operation-log",
             PageRoute::new().reading(operation_log::<H>).finish(),
         )
-        .route(
+        .routed(
             "/admin/resources",
             PageRoute::new().reading(resources::<H>).finish(),
         )
-        .route(
+        .routed(
             "/admin/resources/{name}",
             PageRoute::new().reading(resource::<H>).finish(),
         )
-        .route(
+        .routed(
             "/admin/outbound",
             PageRoute::new().reading(outbound::<H>).finish(),
         )
-        .route(
+        .routed(
             "/admin/installation",
             PageRoute::new().reading(installation::<H>).finish(),
         )
-        .route(
+        .routed(
             "/admin/applications/{name}/disable",
             PageRoute::new()
                 .reading(confirm_disable::<H>)
                 .posting(disable::<H>)
                 .finish(),
         )
-        .route(
+        .routed(
             "/admin/applications/{name}/enable",
             PageRoute::new().posting(enable::<H>).finish(),
         )
-        .route(
+        .routed(
             "/admin/resources/{name}/grants",
             PageRoute::new().posting(set_grant::<H>).finish(),
         )
-        .route(
+        .routed(
             "/admin/resources/{name}/revoke",
             PageRoute::new()
                 .reading(confirm_revoke::<H>)

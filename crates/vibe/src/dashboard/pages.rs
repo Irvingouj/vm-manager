@@ -124,8 +124,8 @@ impl<'a> Person<'a> {
     /// `user`, `group` or `everyone`, and the id or the Group.
     pub(super) fn kind(&self) -> (&'static str, Option<&'a str>) {
         match self.named {
-            Named::User(id) => ("user", Some(id)),
-            Named::Group(group) => ("group", Some(group)),
+            Named::User(id) => ("user", Some(id.as_str())),
+            Named::Group(group) => ("group", Some(group.as_str())),
             Named::Everyone => ("everyone", None),
         }
     }
@@ -179,7 +179,7 @@ impl<'a> Person<'a> {
     /// else the email, else the id; the Group; everyone.
     fn object(&self) -> String {
         match self.named {
-            Named::User(id) => self.name.or(self.email).unwrap_or(id).to_owned(),
+            Named::User(id) => self.name.or(self.email).unwrap_or(id.as_str()).to_owned(),
             Named::Group(group) => format!("the Group {group}"),
             Named::Everyone => "everyone".to_owned(),
         }
@@ -1108,7 +1108,7 @@ pub(crate) fn not_found(viewer: &Viewer<'_>) -> Answer {
 }
 
 /// `405`, with `allow`.
-pub(crate) fn method_not_allowed(viewer: &Viewer<'_>, allow: &'static str) -> Answer {
+pub(crate) fn method_not_allowed(viewer: &Viewer<'_>, allow: HeaderValue) -> Answer {
     let mut response = page(
         StatusCode::METHOD_NOT_ALLOWED,
         viewer,
@@ -1119,9 +1119,7 @@ pub(crate) fn method_not_allowed(viewer: &Viewer<'_>, allow: &'static str) -> An
             (back())
         },
     );
-    response
-        .headers_mut()
-        .insert(ALLOW, HeaderValue::from_static(allow));
+    response.headers_mut().insert(ALLOW, allow);
     response
 }
 
@@ -1208,10 +1206,7 @@ mod tests {
     }
 
     fn user() -> User {
-        User {
-            id: "ada".into(),
-            groups: vec![],
-        }
+        User::new("ada".into(), vec![])
     }
 
     #[test]

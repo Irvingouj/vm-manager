@@ -9,6 +9,7 @@ use crate::user::User;
 
 use super::Registry;
 use super::rows::{Key, Person, added_to, number_of, person_of, record_of, removed_from};
+use super::types::ApplicationName;
 use super::types::{
     ApplicationRecord, Asked, Change, Changed, Created, EntryKind, List, ListedApplication,
     Listing, Lists, ListsWrittenBy, LostWrite, Named, ShownApplication, ShownPerson, Standing,
@@ -50,7 +51,7 @@ impl FromRow for ShownRow {
             kinds.into_iter().zip(entries).zip(people).zip(emails)
         {
             contributors.push(ShownPerson {
-                named: Named::of_stored(kind, name),
+                named: Named::of_stored(kind, name)?,
                 name: person,
                 email,
             });
@@ -108,7 +109,7 @@ impl Registry {
     /// nobody. The name must have passed [`ApplicationName::new`].
     pub async fn create_application(
         &self,
-        name: &str,
+        name: &ApplicationName,
         description: Option<&str>,
         creator: &str,
     ) -> Result<Created, DbError> {
@@ -128,7 +129,7 @@ impl Registry {
                             (application_id, list, kind, name, added_by, added_at)
                         SELECT id, 'contributors', 'user', $3, $3, created_at FROM created
                         RETURNING application_id",
-                        &[&name, &description, &creator],
+                        &[&name.as_str(), &description, &creator],
                     )
                     .await?;
                 let Some(made) = made else { return Ok(None) };
@@ -166,7 +167,7 @@ impl Registry {
     /// records the migrations it applied by name and text, and a new Version
     /// is compared with the newest, which is kept. Going back to a forgotten
     /// Version is not possible, and the local run never goes back.
-    pub async fn forget_versions(&self, name: &str, keep: u32) -> Result<u64, DbError> {
+    pub async fn forget_versions(&self, name: &ApplicationName, keep: u32) -> Result<u64, DbError> {
         let keep = i32::try_from(keep).unwrap_or(i32::MAX);
         self.database
             .pool()
@@ -179,7 +180,7 @@ impl Registry {
                             AND v.number IS DISTINCT FROM a.serving_version
                             AND v.number <= (SELECT max(number) FROM versions
                                               WHERE application_id = a.id) - $2",
-                        &[&name, &keep],
+                        &[&name.as_str(), &keep],
                     )
                     .await
                     .map_err(DbError::from)
@@ -188,7 +189,10 @@ impl Registry {
     }
 
     /// The Application `name`, if there is one, with both its lists.
-    pub async fn application(&self, name: &str) -> Result<Option<ApplicationRecord>, DbError> {
+    pub async fn application(
+        &self,
+        name: &ApplicationName,
+    ) -> Result<Option<ApplicationRecord>, DbError> {
         self.database
             .pool()
             .run(async |client: &mut Client| record_of(client, Key::Name(name)).await)
@@ -285,7 +289,11 @@ impl Registry {
 
     /// What `user` may do with `name`; `None` when there is no such
     /// Application. One query.
-    pub async fn standing(&self, name: &str, user: &User) -> Result<Option<Standing>, DbError> {
+    pub async fn standing(
+        &self,
+        name: &ApplicationName,
+        user: &User,
+    ) -> Result<Option<Standing>, DbError> {
         let row = self
             .database
             .pool()
@@ -299,7 +307,7 @@ impl Registry {
                             can_open!("a.id", "$2", "$3"),
                             " AS can_open FROM applications a WHERE a.name = $1"
                         ),
-                        &[&name, &user.id.as_str(), &user.groups],
+                        &[&name.as_str(), &user.id.as_str(), &user.groups],
                     )
                     .await
                     .map_err(DbError::from)
@@ -315,7 +323,12 @@ impl Registry {
     /// the list as the change leaves it. Every entry asked by email is
     /// resolved first; then what is removed, then what is added; then the
     /// list is counted. Any refusal rolls everything back.
-    pub async fn change(&self, name: &str, by: &User, change: Change) -> Result<Changed, DbError> {
+    pub async fn change(
+        &self,
+        name: &ApplicationName,
+        by: &User,
+        change: Change,
+    ) -> Result<Changed, DbError> {
         let list = change.list;
         let bound = change.list.bound();
         let contributors = change.list == List::Contributors;
@@ -331,7 +344,7 @@ impl Registry {
                             is_contributor!("a.id", "$2", "$3"),
                             " AS is_contributor FROM applications a WHERE a.name = $1 FOR UPDATE OF a"
                         ),
-                        &[&name, &by.id.as_str(), &by.groups],
+                        &[&name.as_str(), &by.id.as_str(), &by.groups],
                     )
                     .await?;
                 let Some(found) = found else {
@@ -362,7 +375,8 @@ impl Registry {
                 let mut add = add;
                 if let Some(at) = add.iter().position(|a| remove.contains(a)) {
                     return Ok(Changed::SameInBoth(match add.swap_remove(at) {
-                        Named::User(name) | Named::Group(name) => name,
+                        Named::User(name) => name.into_string(),
+                        Named::Group(name) => name.into_string(),
                         Named::Everyone => "everyone".to_owned(),
                     }));
                 }

@@ -18,6 +18,7 @@ use super::Ingress;
 use super::admin_pages::GrantNotice;
 use super::admin_pages::{self, LogShown, Section, Typed};
 use super::pages::{self, Notice, Refusal, Viewer};
+pub(crate) use crate::api::LogParams;
 use crate::api::{
     AdminRead, AdminResourceRead, LogFilter, LogProblem, LogQuery, MAX_ADMIN_PAGE, Which,
 };
@@ -26,6 +27,7 @@ use crate::page_input::{
     FormError, FormProblem as Unread, PageForm, fields_of, read_pairs_leaving_repeats,
 };
 use crate::registry::{ApplicationName, Switch};
+use crate::resource_name::ResourceName;
 use crate::resources::GrantWritten;
 
 type Answer = Response<Full<Bytes>>;
@@ -57,20 +59,8 @@ pub(crate) struct RevokeParams {
     group: Option<String>,
 }
 
-/// The filters of the Operation log's page, each as the form holds it:
-/// [`LogFilter`] by name.
-#[derive(Debug, Default, serde::Deserialize)]
-pub(crate) struct LogParams {
-    user: Option<String>,
-    application: Option<String>,
-    resource: Option<String>,
-    host: Option<String>,
-    outcome: Option<String>,
-    since: Option<String>,
-    until: Option<String>,
-    before: Option<String>,
-}
-
+// The filters of the Operation log's page are the API's own struct
+// ([`LogParams`], one for both readings of the log).
 /// The form of a revoking, as the body holds it.
 #[derive(serde::Deserialize)]
 struct GrantFields {
@@ -122,7 +112,7 @@ impl Ingress {
             Err(_) => return admin_pages::not_a_place(viewer),
         };
         if let Some(after) = &after
-            && ApplicationName::shaped(after).is_err()
+            && ApplicationName::check_shaped(after).is_err()
         {
             return admin_pages::not_a_place(viewer);
         }
@@ -151,7 +141,7 @@ impl Ingress {
     /// `GET /admin/applications/<name>/disable`: the page that confirms
     /// it, with its usage from a reading of every Application.
     pub(super) async fn confirm_disable(&self, viewer: &Viewer<'_>, name: &str) -> Answer {
-        if ApplicationName::new(name).is_err() {
+        if ApplicationName::check(name).is_err() {
             return admin_pages::no_application(viewer, name);
         }
         match self.api.read_every_application(Which::Named(name), 1).await {
@@ -196,7 +186,10 @@ impl Ingress {
                 );
             }
         }
-        match self.api.switch(viewer.user, name, switch).await {
+        let Ok(typed) = ApplicationName::new(name) else {
+            return admin_pages::no_application(viewer, name);
+        };
+        match self.api.switch(viewer.user, &typed, switch).await {
             Ok(Some((_, changed))) => {
                 let notice = match (changed, switch) {
                     (false, _) => Notice::Nothing,
@@ -290,7 +283,7 @@ impl Ingress {
             Err(_) => return admin_pages::resources_not_a_place(viewer),
         };
         if let Some(after) = &after
-            && crate::resources::ResourceName::new(after).is_err()
+            && crate::resources::ResourceName::check(after).is_err()
         {
             return admin_pages::resources_not_a_place(viewer);
         }
@@ -325,7 +318,12 @@ impl Ingress {
         if let Err(error) = self.registry.probe().await {
             return self.unavailable(viewer, &error);
         }
-        let read = match self.api.read_admin_resource(name).await {
+        // The path's name as it was sent, made a `ResourceName` once, here:
+        // text that is no name is a Resource that is not there.
+        let Ok(typed) = ResourceName::new(name) else {
+            return admin_pages::no_resource(viewer, name);
+        };
+        let read = match self.api.read_admin_resource(&typed).await {
             AdminResourceRead::Found(read) => read,
             AdminResourceRead::NoSuchResource => return admin_pages::no_resource(viewer, name),
             AdminResourceRead::Unknown(resource) => {
@@ -355,7 +353,11 @@ impl Ingress {
         name: &str,
         body: PageForm,
     ) -> Answer {
-        let Some(resource) = (match self.resources.find(name).await {
+        // The path's name as it was sent, made a `ResourceName` once, here.
+        let Ok(typed) = ResourceName::new(name) else {
+            return admin_pages::no_resource(viewer, name);
+        };
+        let Some(resource) = (match self.resources.find(&typed).await {
             Ok(found) => found,
             Err(error) => return self.unavailable(viewer, &error),
         }) else {
@@ -374,7 +376,7 @@ impl Ingress {
         };
         let level = access.as_deref().and_then(authz::AccessLevel::of);
         let group_error = match &group {
-            Some(group) if crate::resources::Group::new(group).is_ok() => None,
+            Some(group) if crate::resources::Group::check(group).is_ok() => None,
             Some(_) => Some(
                 "A Group is 1 to 256 bytes of UTF-8 without a control character: write it exactly as the company's directory names it."
                     .to_owned(),
@@ -423,7 +425,10 @@ impl Ingress {
             );
         }
         // Both were found good above; a level is never made up here.
-        let (Some(group), Some(level)) = (group, level) else {
+        let (Some(group), Some(level)) = (
+            group.and_then(|g| crate::resources::Group::from_owned(g).ok()),
+            level,
+        ) else {
             return admin_pages::resource_not_taken(
                 viewer,
                 name,
@@ -448,7 +453,7 @@ impl Ingress {
                 pages::see_other(&format!(
                     "/admin/resources/{name}?changed={}&group={}",
                     changed.word(),
-                    crate::percent::encode_segment(&group)
+                    crate::percent::encode_segment(group.as_str())
                 ))
             }
             Ok(GrantWritten::TooMany) => admin_pages::resource_not_taken(
@@ -479,7 +484,11 @@ impl Ingress {
         if let Err(error) = self.registry.probe().await {
             return self.unavailable(viewer, &error);
         }
-        let read = match self.api.read_admin_resource(name).await {
+        // The path's name as it was sent, made a `ResourceName` once, here.
+        let Ok(typed) = ResourceName::new(name) else {
+            return admin_pages::no_resource(viewer, name);
+        };
+        let read = match self.api.read_admin_resource(&typed).await {
             AdminResourceRead::Found(read) => read,
             AdminResourceRead::NoSuchResource => return admin_pages::no_resource(viewer, name),
             AdminResourceRead::Unknown(resource) => {
@@ -491,7 +500,8 @@ impl Ingress {
             Ok(found) => found.group,
             Err(_) => return admin_pages::revoke_malformed(viewer, name),
         };
-        let Some(group) = group.filter(|group| crate::resources::Group::new(group).is_ok()) else {
+        let Some(group) = group.and_then(|group| crate::resources::Group::from_owned(group).ok())
+        else {
             return admin_pages::revoke_malformed(viewer, name);
         };
         let held = read.grants.iter().find(|grant| grant.group == group);
@@ -501,7 +511,11 @@ impl Ingress {
     /// `POST /admin/resources/<name>/revoke`: the change `DELETE
     /// /v1/resources/<name>/grants/<group>` makes, through the same write.
     pub(super) async fn revoke(&self, viewer: &Viewer<'_>, name: &str, body: PageForm) -> Answer {
-        let Some(resource) = (match self.resources.find(name).await {
+        // The path's name as it was sent, made a `ResourceName` once, here.
+        let Ok(typed) = ResourceName::new(name) else {
+            return admin_pages::no_resource(viewer, name);
+        };
+        let Some(resource) = (match self.resources.find(&typed).await {
             Ok(found) => found,
             Err(error) => return self.unavailable(viewer, &error),
         }) else {
@@ -514,9 +528,11 @@ impl Ingress {
             Err(Unread::Fields(_)) => return admin_pages::revoke_malformed(viewer, name),
             Err(refused) => return form_not_taken(viewer, name, &refused),
         };
-        let group = match form.group {
-            Some(group) if crate::resources::Group::new(&group).is_ok() => group,
-            _ => return admin_pages::revoke_malformed(viewer, name),
+        let Some(group) = form
+            .group
+            .and_then(|group| crate::resources::Group::from_owned(group).ok())
+        else {
+            return admin_pages::revoke_malformed(viewer, name);
         };
         match self
             .resources
@@ -531,7 +547,7 @@ impl Ingress {
                     GrantNotice::Nothing
                 }
                 .word(),
-                crate::percent::encode_segment(&group)
+                crate::percent::encode_segment(group.as_str())
             )),
             Ok(GrantWritten::NoSuchResource) => admin_pages::no_resource(viewer, name),
             Ok(GrantWritten::Unknown) => admin_pages::resource_finding_out(viewer, name),
@@ -646,28 +662,8 @@ fn typed(params: &LogParams) -> Typed {
 /// dropped) is a filter not given (but `before`, which no field sends); a
 /// time as a `datetime-local` field sends it is read in UTC.
 fn asked(params: LogParams) -> Result<LogQuery, LogProblem> {
-    let LogParams {
-        user,
-        application,
-        resource,
-        host,
-        outcome,
-        since,
-        until,
-        before,
-    } = params;
-    let given = [
-        (LogFilter::User, user),
-        (LogFilter::Application, application),
-        (LogFilter::Resource, resource),
-        (LogFilter::Host, host),
-        (LogFilter::Outcome, outcome),
-        (LogFilter::Since, since),
-        (LogFilter::Until, until),
-        (LogFilter::Before, before),
-    ];
     let mut kept = std::collections::BTreeMap::new();
-    for (name, value) in given {
+    for (name, value) in params.given() {
         let Some(value) = value else { continue };
         let value = value.trim();
         if value.is_empty() && name != LogFilter::Before {
@@ -713,7 +709,7 @@ fn datetime_local(time: Timestamp) -> String {
 
 /// The field a refused filter is beside, and words saying what was wrong
 /// and what is taken.
-fn field_error(problem: &LogProblem, typed: &Typed) -> (&'static str, String) {
+fn field_error(problem: &LogProblem, typed: &Typed) -> (LogFilter, String) {
     let quoted = |text: &str| {
         if text.is_empty() {
             String::new()
@@ -723,50 +719,52 @@ fn field_error(problem: &LogProblem, typed: &Typed) -> (&'static str, String) {
     };
     match problem {
         LogProblem::Repeated(name) => (
-            *name,
+            // A repeated name that is no filter (nothing the page's query names
+            // is not one) is shown beside no field, as before.
+            LogFilter::of(name).unwrap_or(LogFilter::Limit),
             "This filter is given twice in the address: give it once.".to_owned(),
         ),
         LogProblem::Order => (
-            LogFilter::Until.word(),
+            LogFilter::Until,
             "\u{201c}Before\u{201d} must be later than \u{201c}From\u{201d}.".to_owned(),
         ),
         LogProblem::Value(LogFilter::User) => (
-            LogFilter::User.word(),
+            LogFilter::User,
             "A user id is 1 to 256 bytes, without control characters.".to_owned(),
         ),
         LogProblem::Value(LogFilter::Application) => (
-            LogFilter::Application.word(),
+            LogFilter::Application,
             "An Application's name is 1 to 63 lower-case letters, digits and hyphens.".to_owned(),
         ),
         LogProblem::Value(LogFilter::Resource) => (
-            LogFilter::Resource.word(),
+            LogFilter::Resource,
             "A Resource's name is lower-case letters, digits and underscores.".to_owned(),
         ),
         LogProblem::Value(LogFilter::Outcome) => (
-            LogFilter::Outcome.word(),
+            LogFilter::Outcome,
             "Choose an outcome: allowed, refused, failed or unfinished.".to_owned(),
         ),
         LogProblem::Value(LogFilter::Host) => (
-            LogFilter::Host.word(),
+            LogFilter::Host,
             "A host is a name or an address, with its port when it is not 443, as the list writes one (api.example.com, api.example.com:8443, [2001:db8::7])."
                 .to_owned(),
         ),
         LogProblem::Value(LogFilter::Since) => (
-            LogFilter::Since.word(),
+            LogFilter::Since,
             format!(
                 "The time{} cannot be read: give a day and a time in UTC, such as 2026-11-21T09:30.",
                 quoted(&typed.since_typed)
             ),
         ),
         LogProblem::Value(LogFilter::Until) => (
-            LogFilter::Until.word(),
+            LogFilter::Until,
             format!(
                 "The time{} cannot be read: give a day and a time in UTC, such as 2026-11-21T09:30.",
                 quoted(&typed.until_typed)
             ),
         ),
         LogProblem::Value(LogFilter::Before | LogFilter::Limit) => (
-            LogFilter::Before.word(),
+            LogFilter::Before,
             "This address does not name a place in the Operation log.".to_owned(),
         ),
     }
@@ -808,10 +806,8 @@ fn form_not_taken(viewer: &Viewer<'_>, name: &str, problem: &Unread) -> Answer {
 fn resource_notice(query: Option<ResourceParams>) -> Option<(GrantNotice, String)> {
     let found = query?;
     let changed = GrantNotice::of(found.changed.as_deref()?)?;
-    let group = found.group?;
-    crate::resources::Group::new(&group)
-        .is_ok()
-        .then_some((changed, group))
+    let group = crate::resources::Group::from_owned(found.group?).ok()?;
+    Some((changed, group.into_string()))
 }
 
 #[cfg(test)]

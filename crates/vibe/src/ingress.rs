@@ -77,8 +77,7 @@ use crate::resources::{Resources, read_back_deadline};
 use crate::runner::{AnswerBody, InFlight, Outcome, RequestRunner};
 use crate::sent::{Sent, SentControl, SentStream};
 use crate::sign_in::{
-    RESERVED_HEADER_PREFIX, SignIn, SignedIn, malformed_refusal, not_signed_in_refusal,
-    remove_reserved_headers,
+    RESERVED_HEADER_PREFIX, SignIn, SignedIn, not_signed_in_refusal, remove_reserved_headers,
 };
 use crate::task::OwnedTask;
 use crate::theme::own;
@@ -173,7 +172,7 @@ impl Ingress {
     /// stand-in keeps no record of people and has no sign-out.
     async fn not_shared_page(
         &self,
-        application: &str,
+        application: &ApplicationName,
         id: &str,
         port: Option<u16>,
     ) -> Response<Full<Bytes>> {
@@ -235,7 +234,7 @@ impl Ingress {
     async fn disabled_answer(
         &self,
         parts: &hyper::http::request::Parts,
-        application: &str,
+        application: &ApplicationName,
         id: &str,
         port: Option<u16>,
     ) -> Response<Full<Bytes>> {
@@ -272,8 +271,8 @@ impl Ingress {
     ) -> Result<User, Box<Response<Full<Bytes>>>> {
         match self.oidc.as_ref().filter(|o| o.connected().is_some()) {
             Some(oidc) => {
-                let current = match name.filter(|n| signs_in_to(n)) {
-                    Some(name) => oidc.user_of(parts, name).await,
+                let current = match name.and_then(signs_in_to) {
+                    Some(name) => oidc.user_of(parts, &name).await,
                     None => Current::None,
                 };
                 match current {
@@ -286,12 +285,9 @@ impl Ingress {
                 }
             }
             // On an Application's address a tool credential is no sign-in.
-            None => match stated {
-                SignedIn::User(user) => Ok(user),
-                SignedIn::NotSignedIn | SignedIn::Malformed(_) => {
-                    Err(Box::new(not_signed_in_refusal()))
-                }
-            },
+            None => stated
+                .into_user()
+                .ok_or_else(|| Box::new(not_signed_in_refusal())),
         }
     }
 
@@ -341,10 +337,10 @@ impl Ingress {
                 own(StatusCode::BAD_REQUEST, "Bad request: no Host header.\n"),
             );
         };
-        let stated = self.sign_in.user_of(&parts);
-        if let SignedIn::Malformed(_) = stated {
-            return finish(&known, malformed_refusal());
-        }
+        let stated = match crate::sign_in::stated(&*self.sign_in, &parts) {
+            Ok(stated) => stated,
+            Err(refusal) => return finish(&known, *refusal),
+        };
         let name = name_under(&host, &self.domain);
         let user = match self.signed_in(&parts, stated, name, port).await {
             Ok(user) => user,
@@ -373,14 +369,14 @@ impl Ingress {
         // platform database): who can open it and which Version serves.
         // Memory that does not know it now (a write whose answer was lost)
         // reads it back, and nothing is served on a guess meanwhile.
-        let application = name.filter(|n| ApplicationName::new(n).is_ok());
+        let application = name.and_then(|n| ApplicationName::new(n).ok());
         // All the readings of this request share one limit, from the first.
         let mut deadline: Option<tokio::time::Instant> = None;
-        let (mut found, mut stop) = match application {
+        let (mut found, mut stop) = match &application {
             Some(name) => self.registry.find_for_request(name),
             None => (Found::NoSuchApplication, None),
         };
-        if let (Found::NotKnown, Some(name)) = (&found, application) {
+        if let (Found::NotKnown, Some(name)) = (&found, &application) {
             let until = *deadline.get_or_insert_with(read_back_deadline);
             found = match self.registry.read_back(name, until).await {
                 // Still not held (a forgetting while it was read): not
@@ -407,7 +403,7 @@ impl Ingress {
             Found::NotKnown => {
                 let known = Known {
                     user: Some(user.id.as_str()),
-                    application,
+                    application: application.as_ref().map(ApplicationName::as_str),
                     ..known
                 };
                 return finish(&known, application_unknown());
@@ -423,12 +419,12 @@ impl Ingress {
         // One not shared with the User is the `403`, before the Application
         // is handed anything, and before its serving Version is looked for.
         if self.decides_opening
-            && let Some(name) = application
+            && let Some(name) = &application
             && !kept.opens(&user)
         {
             let known = Known {
                 user: Some(user.id.as_str()),
-                application: Some(name),
+                application: Some(name.as_str()),
                 ..known
             };
             let answer = if asks_for_a_page(&parts) {
@@ -441,12 +437,12 @@ impl Ingress {
         // Disabled by a Platform administrator: told so, after the `403`
         // (only someone who can open it learns it) and before whether a
         // Version serves. Nothing of its code runs.
-        if let Some(name) = application
+        if let Some(name) = &application
             && kept.disabled()
         {
             let known = Known {
                 user: Some(user.id.as_str()),
-                application: Some(name),
+                application: Some(name.as_str()),
                 ..known
             };
             let answer = self
@@ -608,15 +604,14 @@ impl Ingress {
         // handed"): a request to an Application disabled meanwhile is
         // answered as disabled, also when its body had failed.
         let mut response = match (outcome, platform_answer) {
-            (Outcome::Stopped { .. }, _) => self
-                .disabled_answer(
-                    &parts,
-                    &in_flight.application,
-                    in_flight.user.id.as_str(),
-                    port,
-                )
-                .await
-                .map(Sent::from),
+            (Outcome::Stopped { .. }, _) => match crate::gateway::application_name(&in_flight) {
+                Some(name) => self
+                    .disabled_answer(&parts, &name, in_flight.user.id.as_str(), port)
+                    .await
+                    .map(Sent::from),
+                // Not reached: a request only runs under a name the registry made.
+                None => no_application().map(Sent::from),
+            },
             (_, Some((status, text))) => own(status, text).map(Sent::from),
             (Outcome::Answered(answer), None) => {
                 // An answer with no body on the wire has none, whatever the
@@ -793,7 +788,7 @@ fn application_unknown() -> Response<Full<Bytes>> {
 /// that is not a page: one sentence naming the Application (a DNS label of
 /// at most 63 characters, so the body is at most 160 bytes), nothing of
 /// the User's.
-fn not_shared(application: &str) -> Response<Full<Bytes>> {
+fn not_shared(application: &ApplicationName) -> Response<Full<Bytes>> {
     let mut response = own(StatusCode::FORBIDDEN, "");
     *response.body_mut() = Full::new(Bytes::from(format!(
         "The Application {application} is not shared with you: ask one of its Contributors to share it.\n"
@@ -804,7 +799,7 @@ fn not_shared(application: &str) -> Response<Full<Bytes>> {
 /// A disabled Application's answer to a request that is not a page: one
 /// sentence naming it (a DNS label of at most 63 characters, so the body
 /// is at most 133 bytes), and no `retry-after`.
-fn disabled(application: &str) -> Response<Full<Bytes>> {
+fn disabled(application: &ApplicationName) -> Response<Full<Bytes>> {
     let mut response = own(StatusCode::SERVICE_UNAVAILABLE, "");
     *response.body_mut() = Full::new(Bytes::from(format!(
         "The Application {application} has been disabled by a Platform administrator.\n"

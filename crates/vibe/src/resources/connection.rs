@@ -208,7 +208,11 @@ impl Connection {
 
     /// The pools of `resource`: the read login's, and the write login's and
     /// the structure login's if there are, each with `limits`.
-    pub(super) fn into_pools(self, resource: &str, limits: &executor::Limits) -> Pools {
+    pub(super) fn into_pools(
+        self,
+        resource: &crate::resource_name::ResourceName,
+        limits: &executor::Limits,
+    ) -> Pools {
         let target = |login: Login, host: DatabaseHost, database: String| {
             Target::new(
                 host.into_string(),
@@ -222,7 +226,7 @@ impl Connection {
             // Copied: each pool owns its target, and this is done once, as
             // the Resource is registered or loaded.
             let target = target(login, self.host.clone(), self.database.clone());
-            let source = Source::Resource(resource.to_owned());
+            let source = Source::Resource(resource.as_str().to_owned());
             Arc::new(executor::Pool::new(
                 source,
                 Levels::Only(Level::Write),
@@ -233,7 +237,7 @@ impl Connection {
         let structure = self.structure.map(|login| {
             // Copied, as the write login's target is.
             let target = target(login, self.host.clone(), self.database.clone());
-            let source = Source::Resource(resource.to_owned());
+            let source = Source::Resource(resource.as_str().to_owned());
             Arc::new(executor::Pool::new(
                 source,
                 Levels::Only(Level::Read),
@@ -244,7 +248,7 @@ impl Connection {
         let read = target(self.read, self.host, self.database);
         Pools {
             read: Arc::new(executor::Pool::new(
-                Source::Resource(resource.to_owned()),
+                Source::Resource(resource.as_str().to_owned()),
                 Levels::Only(Level::Read),
                 read,
                 limits.clone(),
@@ -296,10 +300,10 @@ pub(super) mod sealed {
         connection: &Connection,
         vault: &Vault,
         id: i64,
-        name: &str,
+        name: &crate::resource_name::ResourceName,
     ) -> Option<Vec<u8>> {
         let plain = serde_json::to_vec(connection).ok()?;
-        let bound = resource_connection_bound(id, name);
+        let bound = resource_connection_bound(id, name.as_str());
         vault.resource_sealer().seal_bytes(plain, &bound)
     }
 
@@ -310,9 +314,9 @@ pub(super) mod sealed {
         stored: &[u8],
         vault: &Vault,
         id: i64,
-        name: &str,
+        name: &crate::resource_name::ResourceName,
     ) -> Option<Connection> {
-        let bound = resource_connection_bound(id, name);
+        let bound = resource_connection_bound(id, name.as_str());
         let opened = vault.resource_sealer().open_bytes(stored, &bound)?;
         serde_json::from_slice(&opened).ok()
     }

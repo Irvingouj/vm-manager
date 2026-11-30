@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use tokio_postgres::Row;
 
+use crate::application_name::ApplicationName;
 use crate::credentials::NotServed;
 use crate::executor::IdentityKey;
 use crate::hidden::HiddenText;
@@ -155,12 +156,12 @@ impl Unusable {
     /// Writes the `own-database-unusable` record now, unless one was
     /// written less than a minute ago; [`log::Mention::Always`] writes it
     /// whatever was written before (the start's record, for each).
-    pub(super) fn mention(&self, application: &str, how: log::Mention) {
+    pub(super) fn mention(&self, application: &ApplicationName, how: log::Mention) {
         if !how.claim(&self.said) {
             return;
         }
         log::report(&OwnDatabaseUnusable {
-            application,
+            application: application.as_str(),
             problem: self.problem.word(),
         });
     }

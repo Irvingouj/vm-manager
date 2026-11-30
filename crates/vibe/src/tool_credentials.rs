@@ -170,11 +170,11 @@ impl FromRow for Found {
 
     fn from_row(row: &tokio_postgres::Row) -> Result<Self, DbError> {
         Ok(Self {
-            user: User {
-                id: UserId::from_owned(column(row, "user_id")?)
+            user: User::new(
+                UserId::from_owned(column(row, "user_id")?)
                     .map_err(|_| DbError::unexpected("a stored user id"))?,
-                groups: column(row, "groups")?,
-            },
+                column(row, "groups")?,
+            ),
             due: column(row, "due")?,
         })
     }

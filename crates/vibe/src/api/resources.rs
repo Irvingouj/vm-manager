@@ -34,6 +34,7 @@ use crate::answer::Answer;
 use crate::log;
 use crate::oplog::{Ending, Outcome, Pull};
 use crate::platform_db::DbError;
+use crate::resource_name::ResourceName;
 use crate::resources::{
     self, GrantWritten, NewReach, NewResource, Registered, ResourceKind, WRITE_ROW_WAIT,
 };
@@ -75,7 +76,7 @@ pub(super) async fn show<H: ApiHost>(
     signed: Signed,
     Named(ResourcePath(name)): Named<ResourcePath>,
 ) -> Result<Answer, ApiError> {
-    host.api().resource(&signed.user, name.as_str()).await
+    host.api().resource(&signed.user, &name).await
 }
 
 /// A method a path of a Resource does not take, where `404` for a Resource
@@ -85,7 +86,7 @@ pub(super) async fn found_then_405<H: ApiHost>(
     Named(ResourcePath(name)): Named<ResourcePath>,
     wrong: WrongMethod,
 ) -> ApiError {
-    match host.api().found(name.as_str()).await {
+    match host.api().found(&name).await {
         Ok(_) => wrong.error(),
         Err(error) => error,
     }
@@ -99,7 +100,7 @@ pub(super) async fn patch<H: ApiHost>(
     body: ApiJson<PatchIn>,
 ) -> Result<Answer, ApiError> {
     let api = host.api();
-    let resource = api.found(name.as_str()).await?;
+    let resource = api.found(&name).await?;
     api.patch_resource(&administrator.user, &resource, body)
         .await
 }
@@ -111,7 +112,7 @@ pub(super) async fn remove<H: ApiHost>(
     Named(ResourcePath(name)): Named<ResourcePath>,
 ) -> Result<Answer, ApiError> {
     let api = host.api();
-    let resource = api.found(name.as_str()).await?;
+    let resource = api.found(&name).await?;
     api.remove_resource(&administrator.user, &resource).await
 }
 
@@ -123,7 +124,7 @@ pub(super) async fn connection<H: ApiHost>(
     body: ApiJson<LoginsIn>,
 ) -> Result<Answer, ApiError> {
     host.api()
-        .connection(&administrator.user, name.as_str(), body)
+        .connection(&administrator.user, &name, body)
         .await
 }
 
@@ -134,9 +135,7 @@ pub(super) async fn location<H: ApiHost>(
     Named(ResourcePath(name)): Named<ResourcePath>,
     body: ApiJson<LocationIn>,
 ) -> Result<Answer, ApiError> {
-    host.api()
-        .location(&administrator.user, name.as_str(), body)
-        .await
+    host.api().location(&administrator.user, &name, body).await
 }
 
 /// `GET /v1/resources/<name>/grants`, by a Platform administrator.
@@ -145,7 +144,7 @@ pub(super) async fn grants_list<H: ApiHost>(
     State(host): State<Arc<H>>,
     Named(ResourcePath(name)): Named<ResourcePath>,
 ) -> Result<Answer, ApiError> {
-    host.api().grants_listed(name.as_str()).await
+    host.api().grants_listed(&name).await
 }
 
 /// `POST /v1/resources/<name>/grants`, by a Platform administrator.
@@ -156,7 +155,7 @@ pub(super) async fn grants_give<H: ApiHost>(
     body: ApiJson<GrantIn>,
 ) -> Result<Answer, ApiError> {
     host.api()
-        .grant_given(&administrator.user, name.as_str(), body)
+        .grant_given(&administrator.user, &name, body)
         .await
 }
 
@@ -168,7 +167,7 @@ pub(super) async fn grants_then_405<H: ApiHost>(
     Named(ResourcePath(name)): Named<ResourcePath>,
     wrong: WrongMethod,
 ) -> ApiError {
-    match host.api().found(name.as_str()).await {
+    match host.api().found(&name).await {
         Ok(_) => wrong.error(),
         Err(error) => error,
     }
@@ -184,11 +183,7 @@ pub(super) async fn grant_revoke<H: ApiHost>(
     group: Result<RawSegment<GroupPath>, ApiError>,
 ) -> Result<Answer, ApiError> {
     host.api()
-        .revoke_grant(
-            &administrator.user,
-            name.as_str(),
-            group.map(|group| group.0),
-        )
+        .revoke_grant(&administrator.user, &name, group.map(|group| group.0))
         .await
 }
 
@@ -199,9 +194,7 @@ pub(super) async fn structure<H: ApiHost>(
     Named(ResourcePath(name)): Named<ResourcePath>,
     request: RequestId,
 ) -> Result<Answer, ApiError> {
-    host.api()
-        .structure(&signed.user, &request.0, name.as_str())
-        .await
+    host.api().structure(&signed.user, &request.0, &name).await
 }
 
 impl<'a> ResourceView<'a> {
@@ -233,12 +226,12 @@ impl<'a> ResourceRead<'a> {
 /// The Grants of a Resource cannot be told now; the Resource's name.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]
-pub(crate) struct GrantsUnknown(pub(crate) String);
+pub(crate) struct GrantsUnknown(pub(crate) ResourceName);
 
 log::record_type! {
     /// A login of a Resource did not pass its check, so nothing was written.
     ResourceLoginFailed<'a> = "resource-login-failed", Warn {
-        resource: &'a str,
+        resource: &'a ResourceName,
         login: AccessLevel,
         why: ProbeWhy,
     }
@@ -247,7 +240,7 @@ log::record_type! {
 log::record_type! {
     /// A login of a Resource passed its check with a warning.
     ResourceLoginWarning<'a> = "resource-login-warning", Warn {
-        resource: &'a str,
+        resource: &'a ResourceName,
         login: AccessLevel,
         reason: resources::WarningReason,
     }
@@ -256,7 +249,7 @@ log::record_type! {
 log::record_type! {
     /// A Resource was registered.
     ResourceRegistered<'a> = "resource-registered", Info {
-        resource: &'a str,
+        resource: &'a ResourceName,
         kind: &'static str,
         by: &'a str,
     }
@@ -265,7 +258,7 @@ log::record_type! {
 log::record_type! {
     /// A Resource's description, owner or contact was changed.
     ResourceChanged<'a> = "resource-changed", Info {
-        resource: &'a str,
+        resource: &'a ResourceName,
         fields: Vec<&'static str>,
         by: &'a str,
     }
@@ -274,7 +267,7 @@ log::record_type! {
 log::record_type! {
     /// A Resource's connection was replaced; which members were given.
     ResourceLoginsReplaced<'a> = "resource-logins-replaced", Info {
-        resource: &'a str,
+        resource: &'a ResourceName,
         members: &'a [&'static str],
         by: &'a str,
     }
@@ -283,7 +276,7 @@ log::record_type! {
 log::record_type! {
     /// The Operation log's entry of a structure pull could not be completed.
     OperationLogUnwritten<'a> = "operation-log-unwritten", Error {
-        resource: &'a str,
+        resource: &'a ResourceName,
         error: String,
     }
 }
@@ -316,15 +309,20 @@ impl Api {
             problem,
             form: RESOURCE_FORM,
         })?;
-        let name = match &new {
-            ToRegister::Database(new) => &new.name,
-            ToRegister::Storage { name, .. } => name,
-        };
-        if crate::resources::ResourceName::new(name).is_err() {
+        // The name as the body sent it, made a `ResourceName` once, here:
+        // after the body's own checks, so `invalid-name` comes in its place.
+        let (ToRegister::Database { name, .. } | ToRegister::Storage { name, .. }) = &new;
+        let Ok(name) = ResourceName::new(name) else {
             return Err(ApiError::InvalidResourceName);
-        }
+        };
         let new = match new {
-            ToRegister::Database(new) => {
+            ToRegister::Database {
+                description,
+                owner,
+                contact,
+                connection,
+                ..
+            } => {
                 // A database Resource's logins are sealed under the
                 // installation's key, which this program was started
                 // without: nothing is registered (blackbox/CONTRACT.md,
@@ -335,20 +333,26 @@ impl Api {
                 // Name taken and too many, from memory, before any check
                 // (CONTRACT.md, "Registering a database, checked: Order of
                 // refusals").
-                if self.resources.get(&new.name).is_some() {
+                if self.resources.get(name.as_str()).is_some() {
                     return Err(ApiError::NameTaken(Taken::Resource));
                 }
                 if self.resources.list().len() >= resources::MAX_RESOURCES {
                     return Err(ApiError::TooMany(Full::Resources));
                 }
-                new
+                NewResource {
+                    name,
+                    description,
+                    owner,
+                    contact,
+                    reach: NewReach::Database(connection),
+                }
             }
             ToRegister::Storage {
-                name,
                 description,
                 owner,
                 contact,
                 directory,
+                ..
             } => {
                 return self
                     .register_storage(user, name, description, owner, contact, &directory)
@@ -427,7 +431,7 @@ impl Api {
     async fn register_storage(
         &self,
         user: &User,
-        name: String,
+        name: ResourceName,
         description: String,
         owner: String,
         contact: String,
@@ -523,12 +527,15 @@ impl Api {
     }
 
     /// The Resource `name`, or the refusal: `404` when it is not there.
-    pub(super) async fn found(&self, name: &str) -> Result<Arc<resources::Resource>, ApiError> {
+    pub(super) async fn found(
+        &self,
+        name: &ResourceName,
+    ) -> Result<Arc<resources::Resource>, ApiError> {
         self.resources.find(name).await?.ok_or(ApiError::NoResource)
     }
 
     /// `GET /v1/resources/<name>`.
-    async fn resource(&self, user: &User, name: &str) -> Result<Answer, ApiError> {
+    async fn resource(&self, user: &User, name: &ResourceName) -> Result<Answer, ApiError> {
         let resource = self.found(name).await?;
         match self
             .resources
@@ -559,15 +566,20 @@ impl Api {
         let mut declared: Vec<RemovedDeclaredBy> = Vec::new();
         let mut declaring: u64 = 0;
         for name in self.registry.serving_names() {
-            if let crate::registry::Found::Known(kept) = self.registry.find(&name)
+            // Text from `serving_names` (which `main.rs` also reads): made
+            // the type here, and one that fails the rule is not served.
+            let Ok(typed) = crate::registry::ApplicationName::shaped(&name) else {
+                continue;
+            };
+            if let crate::registry::Found::Known(kept) = self.registry.find(&typed)
                 && let Some(serving) = kept.serving()
-                && let Some(declaration) = serving.declared.get(&resource.name)
+                && let Some(declaration) = serving.declared.get(resource.name.as_str())
             {
                 declaring = declaring.saturating_add(1);
                 // Only the first 100 are copied; the rest are counted.
                 if declared.len() < 100 {
                     declared.push(RemovedDeclaredBy {
-                        application: name.to_string(),
+                        application: typed.clone(),
                         version: serving.version,
                         access: declaration.level,
                     });
@@ -992,7 +1004,7 @@ impl Api {
     async fn connection(
         &self,
         user: &User,
-        name: &str,
+        name: &ResourceName,
         body: ApiJson<LoginsIn>,
     ) -> Result<Answer, ApiError> {
         let resource = self.found(name).await?;
@@ -1012,7 +1024,7 @@ impl Api {
     async fn location(
         &self,
         user: &User,
-        name: &str,
+        name: &ResourceName,
         body: ApiJson<LocationIn>,
     ) -> Result<Answer, ApiError> {
         let resource = self.found(name).await?;
@@ -1236,7 +1248,7 @@ impl Api {
     }
 
     /// `GET /v1/resources/<name>/grants`.
-    async fn grants_listed(&self, name: &str) -> Result<Answer, ApiError> {
+    async fn grants_listed(&self, name: &ResourceName) -> Result<Answer, ApiError> {
         let resource = self.found(name).await?;
         match self
             .resources
@@ -1270,7 +1282,7 @@ impl Api {
     async fn grant_given(
         &self,
         user: &User,
-        name: &str,
+        name: &ResourceName,
         body: ApiJson<GrantIn>,
     ) -> Result<Answer, ApiError> {
         let resource = self.found(name).await?;
@@ -1321,21 +1333,21 @@ impl Api {
     async fn revoke_grant(
         &self,
         user: &User,
-        name: &str,
+        name: &ResourceName,
         group: Result<GroupPath, ApiError>,
     ) -> Result<Answer, ApiError> {
         let resource = self.found(name).await?;
         let GroupPath(group) = group?;
         let revoked = self
             .resources
-            .write_grant(&resource, group.as_str(), None, user.id.as_str())
+            .write_grant(&resource, &group, None, user.id.as_str())
             .await?;
         match revoked {
             GrantWritten::Written(change) => Ok(Answer::json(
                 StatusCode::OK,
                 &GrantRevoked {
                     resource: Cow::Borrowed(&resource.name),
-                    group: Cow::Borrowed(group.as_str()),
+                    group: Cow::Borrowed(&group),
                     changed: change.changed,
                     was: change.was,
                 },
@@ -1356,7 +1368,12 @@ impl Api {
     /// database, and completed after; the pull (crate::structure) within its
     /// time and bytes. A Storage Resource answers what a pull needs of it:
     /// its name, kind, the User's Grant and whom to ask, and no structure.
-    async fn structure(&self, user: &User, request: &str, name: &str) -> Result<Answer, ApiError> {
+    async fn structure(
+        &self,
+        user: &User,
+        request: &str,
+        name: &ResourceName,
+    ) -> Result<Answer, ApiError> {
         let resource = self.found(name).await?;
         let pull = Pull {
             request,
@@ -1396,7 +1413,7 @@ impl Api {
                 return Err(error.into());
             }
             return Err(ApiError::NoGrant {
-                resource: name.to_owned(),
+                resource: name.clone(),
                 contact: resource.contact().as_ref().to_owned(),
             });
         }
@@ -1458,7 +1475,7 @@ impl Api {
                     error: error.to_string(),
                 });
             }
-            return Err(ApiError::PullFailed(PullFailed::Busy(name.to_owned())));
+            return Err(ApiError::PullFailed(PullFailed::Busy(name.clone())));
         };
         let started = tokio::time::Instant::now();
         let pulled = match resource.structure_and_roles() {
@@ -1514,7 +1531,7 @@ impl Api {
             });
         }
         answer.map_err(|failed| {
-            let name = name.to_owned();
+            let name = name.clone();
             ApiError::PullFailed(match failed {
                 structure::Failed::TooLarge => PullFailed::TooLarge(name),
                 structure::Failed::Time => PullFailed::Time(name),
@@ -1554,7 +1571,7 @@ mod record_tests {
     fn the_records_are_written_as_the_by_name_code_wrote_them() {
         pin(
             &ResourceLoginFailed {
-                resource: "db",
+                resource: &"db".into(),
                 login: AccessLevel::Read,
                 why: ProbeWhy::TimedOut,
             },
@@ -1563,7 +1580,7 @@ mod record_tests {
         );
         pin(
             &ResourceLoginWarning {
-                resource: "db",
+                resource: &"db".into(),
                 login: AccessLevel::Structure,
                 reason: WarningReason::StructureLoginCanRead,
             },
@@ -1572,7 +1589,7 @@ mod record_tests {
         );
         pin(
             &ResourceRegistered {
-                resource: "db",
+                resource: &"db".into(),
                 kind: "postgres",
                 by: "u1",
             },
@@ -1581,7 +1598,7 @@ mod record_tests {
         );
         pin(
             &ResourceChanged {
-                resource: "db",
+                resource: &"db".into(),
                 fields: vec!["description", "owner"],
                 by: "u1",
             },
@@ -1590,7 +1607,7 @@ mod record_tests {
         );
         pin(
             &ResourceLoginsReplaced {
-                resource: "db",
+                resource: &"db".into(),
                 members: &["host", "read"],
                 by: "u1",
             },
@@ -1599,7 +1616,7 @@ mod record_tests {
         );
         pin(
             &OperationLogUnwritten {
-                resource: "db",
+                resource: &"db".into(),
                 error: "e".into(),
             },
             Severity::Error,
@@ -1607,7 +1624,7 @@ mod record_tests {
         );
         pin(
             &ResourceRemoved {
-                resource: "db",
+                resource: &"db".into(),
                 by: "u1",
             },
             Severity::Info,
@@ -1615,7 +1632,7 @@ mod record_tests {
         );
         pin(
             &ResourceLocationChanged {
-                resource: "files",
+                resource: &"files".into(),
                 by: "u1",
             },
             Severity::Info,

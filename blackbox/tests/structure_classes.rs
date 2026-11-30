@@ -760,15 +760,11 @@ fn the_scanner_reads_records_exposures_aliases_and_cfgs() {
 /// enum variant's field or a tuple: the type of a secret is `Hidden`. A field
 /// that holds sealed bytes, a hash, a name or a map key is not a secret, and
 /// is listed so that the next one is looked at.
-const BARE_SECRET_FIELDS: [(&str, usize); 16] = [
+const BARE_SECRET_FIELDS: [(&str, usize); 14] = [
     // `MadeView.credential`: the credential answered once, in `api/**` (not edited here).
     ("crates/vibe/src/api/credentials.rs", 1),
-    // `GrantsUnknown(String)`: a Resource's name; "Grants" are access, not a secret.
-    ("crates/vibe/src/api/error.rs", 1),
     // `LoginIn.password` in `api/**` (not edited here); `EntryBounds.key`: a registry entry's key, a name.
     ("crates/vibe/src/api/forms.rs", 2),
-    // `GrantsUnknown`: a Resource's name, as above.
-    ("crates/vibe/src/api/resources.rs", 1),
     // `LoginBody.password`, with its hand `Debug`, in `api/**` (not edited here).
     ("crates/vibe/src/api/wire.rs", 1),
     // A Storage object's key in a call of Application code: a name, not a secret.

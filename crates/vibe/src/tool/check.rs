@@ -220,7 +220,7 @@ impl Registry {
         self.resources
             .resources
             .iter()
-            .find(|r| r.face.name == name)
+            .find(|r| r.face.name.as_str() == name)
             .map(|r| r.your_access.map(AccessLevel::word))
     }
 
@@ -230,7 +230,7 @@ impl Registry {
         self.resources
             .resources
             .iter()
-            .find(|r| r.face.name == name)
+            .find(|r| r.face.name.as_str() == name)
             .map(|r| r.face.kind)
     }
 }
@@ -686,17 +686,6 @@ fn first_line(path: &Path, line: &str) -> FirstLine {
     }
 }
 
-/// An Access level's place among the others: none below `structure`, below
-/// `read`, below `write`.
-fn rank(level: Option<&str>) -> u8 {
-    match level {
-        Some("structure") => 1,
-        Some("read") => 2,
-        Some("write") => 3,
-        _ => 0,
-    }
-}
-
 /// The `resources` check, its warnings, and its notes.
 pub(super) fn resources(
     project: &Path,
@@ -709,7 +698,7 @@ pub(super) fn resources(
         .resources
         .resources
         .iter()
-        .map(|r| (&*r.face.name, r))
+        .map(|r| (r.face.name.as_str(), r))
         .collect();
     for (name, access) in declared {
         let kind = kinds.get(name).map_or("postgres", String::as_str);
@@ -747,13 +736,16 @@ pub(super) fn resources(
             );
             continue;
         }
-        if ResourceName::new(name).is_ok() {
+        if ResourceName::check(name).is_ok() {
             pulled(project, name, resource.face.kind, found);
         }
-        let held = resource.your_access.map(AccessLevel::word);
-        if rank(held) < rank(Some(access.as_str())) {
+        // `None` is below every level, and a level is ordered by
+        // `AccessLevel`'s `Ord` (structure, read, write); a declared word that
+        // is no level is never above what is held.
+        let held = resource.your_access;
+        if held < AccessLevel::of(access.as_str()) {
             let holding = match held {
-                Some(level) => format!("you hold {name} at {level} only"),
+                Some(level) => format!("you hold {name} at {} only", level.word()),
                 None => format!("you hold no Grant on {name}"),
             };
             found.warnings.push(

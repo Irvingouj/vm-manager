@@ -54,8 +54,9 @@ const NOT_READ: [&str; 5] = [
 /// error of `from_sql`, and what the box holds is a `DbError` (or nothing, for
 /// a total reader). Since ADR 0036 every such enum is made by `words!` and
 /// `sql_words!`, and the two impls that read and write a column of words are
-/// written once, in `words.rs`: `Stored`'s (2) and the macro's own copy that
-/// delegates to it (2), 4. They stay while the trait is that.
+/// written once, in `words.rs`: `Stored`'s (2), the macro's own copy that
+/// delegates to it (2), and `sql_name!`'s (1: a name read through its
+/// constructor, whose error is boxed), 5. They stay while the trait is that.
 ///
 /// The same for the impls of `calendar.rs` that read and write a column of
 /// time: `Timestamp`'s `from_sql` and `to_sql` (a `timestamptz`), `Interval`'s
@@ -66,7 +67,7 @@ const RESULTS_ALLOWED: [(&str, usize); 4] = [
     ("crates/vibe/src/calendar.rs", 5),
     ("crates/vibe/src/ingress.rs", 2),
     ("crates/vibe/src/sent.rs", 2),
-    ("crates/vibe/src/words.rs", 4),
+    ("crates/vibe/src/words.rs", 5),
 ];
 
 /// The files with an `impl serde::de::Error for` (one each): the page

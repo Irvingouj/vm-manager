@@ -971,7 +971,7 @@ fn signed_in() -> Result<Kept, Ending> {
 /// A command-line argument that names a Resource, or the words that refuse
 /// it.
 fn a_resource_name(text: &str) -> Result<String, Rejected> {
-    if crate::resources::ResourceName::new(text).is_ok() {
+    if crate::resources::ResourceName::check(text).is_ok() {
         Ok(text.to_owned())
     } else {
         Err(Rejected::Fixed(
@@ -1408,7 +1408,7 @@ async fn resources() -> Result<Done, Ending> {
             .resources
             .iter()
             .map(|read| ListedResourceOutput {
-                name: &read.face.name,
+                name: read.face.name.as_str(),
                 kind: read.face.kind,
                 description: &read.face.description,
                 owner: &read.face.owner,

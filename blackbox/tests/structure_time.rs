@@ -697,11 +697,6 @@ const NAMED: &[(&str, usize, &str)] = &[
     ("crates/vibe/src/app_logs.rs", 3, COUNT),
     ("crates/vibe/src/boundary.rs", 4, AFTER_100),
     (
-        "crates/vibe/src/dashboard/admin.rs",
-        2,
-        "`LogParams.since` and `until`: the Operation log page's form as the browser sends it (text, a `datetime-local` field's or RFC 3339); `asked` turns each into the API's text and `LogQuery` into a `Timestamp`",
-    ),
-    (
         "crates/vibe/src/dashboard/admin_pages.rs",
         3,
         "`Typed.since` and `until`: the text of the form's two time fields as the person typed it, written back into the form (a time that cannot be read is not a `Timestamp`); `log_address(before)`: an entry number, not a time",

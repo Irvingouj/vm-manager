@@ -57,8 +57,9 @@ use crate::origin::AUTH_NAME;
 use crate::page_input::{FormError, FormProblem as Unread, PageForm};
 use crate::registry::ApplicationName;
 use crate::registry::{Asked, Change, Changed, List, Listing, Named};
+use crate::resource_name::Group;
 use crate::resources::{Resource, read_back_deadline};
-use crate::user::User;
+use crate::user::{User, UserId};
 use pages::{Notice, Refusal, Viewer};
 use routes::Standing;
 
@@ -206,10 +207,10 @@ impl Ingress {
         port: Option<u16>,
     ) -> Answer {
         let user = viewer.user;
-        if ApplicationName::new(name).is_err() {
+        let Ok(typed) = ApplicationName::new(name) else {
             return pages::no_application(viewer, name);
-        }
-        let record = match self.registry.application(name).await {
+        };
+        let record = match self.registry.application(&typed).await {
             Ok(Some(record)) => record,
             Ok(None) => return pages::no_application(viewer, name),
             Err(error) => return self.unavailable(viewer, &error),
@@ -343,7 +344,12 @@ impl Ingress {
                 remove,
             }
         });
-        let made = match self.api.change_sharing(viewer.user, name, change).await {
+        // A name no Application can have is the `404` the API's list-changing
+        // code answered for it.
+        let Ok(typed) = ApplicationName::new(name) else {
+            return pages::refused(viewer, name, &Refusal::NotFound);
+        };
+        let made = match self.api.change_sharing(viewer.user, &typed, change).await {
             Ok(made) => made,
             Err(error) => {
                 crate::log::report(&crate::platform_db::PlatformDatabaseFailed {
@@ -585,12 +591,17 @@ fn share_form(fields: ShareFields) -> Result<ShareForm, FormProblem> {
     if !crate::resources::fits_text(value, MAX_ENTRY_BYTES) {
         return Err(FormProblem::ValueBounds { what });
     }
-    // Owned: the change is handed to the registry; once a change.
-    let value = value.to_owned();
+    // Owned: the change is handed to the registry; once a change. The text
+    // passed `fits_text`, the rule of a User id and of a Group alike, so the
+    // refusal below is the one that check makes.
     let asked = match kind {
-        Some(ShareKind::Email) => Asked::Email(value),
-        Some(ShareKind::User) => Asked::Entry(Named::User(value)),
-        _ => Asked::Entry(Named::Group(value)),
+        Some(ShareKind::Email) => Asked::Email(value.to_owned()),
+        Some(ShareKind::User) => Asked::Entry(Named::User(
+            UserId::new(value).map_err(|_| FormProblem::ValueBounds { what })?,
+        )),
+        _ => Asked::Entry(Named::Group(
+            Group::new(value).map_err(|_| FormProblem::ValueBounds { what })?,
+        )),
     };
     Ok(ShareForm { share, asked })
 }

@@ -252,8 +252,12 @@ pub fn path_only(next: Option<&str>) -> String {
 /// Whether a session can be had at the address of `name`: an Application's
 /// name (one could have), or the Dashboard's (crate::dashboard), which is
 /// signed in to exactly as an Application is.
-pub fn signs_in_to(name: &str) -> bool {
-    name == DASHBOARD_NAME || ApplicationName::new(name).is_ok()
+pub fn signs_in_to(name: &str) -> Option<ApplicationName> {
+    if name == DASHBOARD_NAME {
+        ApplicationName::shaped(name).ok()
+    } else {
+        ApplicationName::new(name).ok()
+    }
 }
 
 /// Whether a request asks for a page: a `GET` or `HEAD` whose `Accept` has
@@ -313,7 +317,7 @@ impl Oidc {
             .origin(&format!("{AUTH_NAME}.{}", self.domain), port)
     }
 
-    fn app_origin(&self, application: &str, port: Option<u16>) -> String {
+    fn app_origin(&self, application: &ApplicationName, port: Option<u16>) -> String {
         self.public
             .origin(&format!("{application}.{}", self.domain), port)
     }
@@ -380,7 +384,7 @@ impl Oidc {
     }
 
     /// The User of a request with this Application's cookie.
-    pub async fn user_of(&self, parts: &Parts, application: &str) -> Current {
+    pub async fn user_of(&self, parts: &Parts, application: &ApplicationName) -> Current {
         let Some(value) = cookies::find(&parts.headers, cookies::session_name(self.scheme()))
         else {
             return Current::None;
@@ -398,7 +402,7 @@ impl Oidc {
         application: Option<&str>,
         port: Option<u16>,
     ) -> Option<Answer> {
-        let application = application.filter(|a| signs_in_to(a))?;
+        let application = signs_in_to(application?)?;
         if !asks_for_a_page(parts) {
             return None;
         }
@@ -418,7 +422,7 @@ impl Oidc {
         };
         let next = parts.uri.path_and_query().map_or("/", |p| p.as_str());
         let query = form_urlencoded::Serializer::new(String::new())
-            .append_pair("application", application)
+            .append_pair("application", application.as_str())
             .append_pair("next", next)
             .append_pair("state", &state)
             .finish();
@@ -446,7 +450,7 @@ impl Oidc {
         query: SignInParams,
     ) -> Answer {
         let application = match given(&query.application) {
-            Given::Short(application) if signs_in_to(application) => application,
+            Given::Short(application) if let Some(target) = signs_in_to(application) => target,
             Given::Short(_) | Given::Absent | Given::TooLong => {
                 return pages::failed(
                     &self.domain,
@@ -457,7 +461,7 @@ impl Oidc {
             }
         };
         let next = next_of(&query.next);
-        let again = format!("{}{next}", self.app_origin(application, port));
+        let again = format!("{}{next}", self.app_origin(&application, port));
         let again = Some(again.as_str());
         let state = match given(&query.state) {
             Given::Short(s)
@@ -479,7 +483,7 @@ impl Oidc {
         match self.platform_session(parts).await {
             Current::User { session, .. } => {
                 return self
-                    .to_application(session, application, &next, state, port, Vec::new())
+                    .to_application(session, &application, &next, state, port, Vec::new())
                     .await;
             }
             Current::Unavailable => return pages::unavailable(&self.domain, again),
@@ -511,7 +515,7 @@ impl Oidc {
         };
         let Some(begun) = self
             .states
-            .begin(&digest(&browser), state, application, &next)
+            .begin(&digest(&browser), state, &application, &next)
         else {
             return pages::unavailable(&self.domain, again);
         };
@@ -525,7 +529,7 @@ impl Oidc {
     async fn to_application(
         &self,
         session: i64,
-        application: &str,
+        application: &ApplicationName,
         next: &str,
         state: &str,
         port: Option<u16>,
@@ -533,8 +537,8 @@ impl Oidc {
     ) -> Answer {
         let again = format!("{}{next}", self.app_origin(application, port));
         let again = Some(again.as_str());
-        if application != DASHBOARD_NAME && !self.registry.may_serve(application) {
-            let mut answer = pages::no_application(&self.domain, application);
+        if application.as_str() != DASHBOARD_NAME && !self.registry.may_serve(application) {
+            let mut answer = pages::no_application(&self.domain, application.as_str());
             for cookie in cookies {
                 answer
                     .headers_mut()
@@ -751,7 +755,7 @@ impl Oidc {
     pub(crate) async fn session_step(
         &self,
         parts: &Parts,
-        application: &str,
+        application: &ApplicationName,
         port: Option<u16>,
         query: SessionParams,
     ) -> Answer {
@@ -784,7 +788,7 @@ impl Oidc {
             }
             _ => false,
         };
-        if taken.application != application || !taken.fresh || !bound {
+        if taken.application != *application || !taken.fresh || !bound {
             return refused(
                 "The sign-in code is not for this browser, this Application or this moment.",
             );

@@ -10,13 +10,14 @@
 //! decoded by [`crate::percent`], strictly and once, so that `%2541` is `%41`
 //! and never `A`.
 
-use axum::extract::{FromRequestParts, MatchedPath};
+use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
 use serde::de::DeserializeOwned;
-use serde::de::value::MapDeserializer;
 
 use super::error::ApiError;
-use super::extract::Emptied;
+use crate::page_input::FormError;
+use crate::query::Unread;
+use crate::route_table::segment;
 use crate::version_number::VersionNumber;
 
 /// The query, read as `T`: split on `&` and `=`, each key and each value
@@ -32,70 +33,37 @@ use crate::version_number::VersionNumber;
 /// [`Limit`], or a type of its own with a `Deserialize` that reads text.
 pub(crate) struct ApiQuery<T>(pub(crate) T);
 
-fn pairs_of(query: &str) -> Option<Vec<(String, String)>> {
-    query
-        .split('&')
-        .map(|pair| {
-            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-            Some((
-                crate::percent::decode_with(key, crate::percent::Plus::Space)?,
-                crate::percent::decode_with(value, crate::percent::Plus::Space)?,
-            ))
-        })
-        .collect()
-}
-
 impl<S: Send + Sync, T: DeserializeOwned> FromRequestParts<S> for ApiQuery<T> {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, ApiError> {
-        let query = parts.uri.query().unwrap_or("");
-        let pairs = pairs_of(query).ok_or_else(|| {
-            ApiError::BadQuery("a key or a value of the query has a broken escape".to_owned())
-        })?;
-        let reader = MapDeserializer::<_, serde::de::value::Error>::new(
-            pairs.into_iter().map(|(key, value)| (key, Text(value))),
-        );
-        T::deserialize(reader).map(Self).map_err(|_| {
-            ApiError::BadQuery(
-                "a parameter of the query is given twice, is missing or is not written as the path takes it".to_owned(),
-            )
-        })
+        // What serde says of a field may hold the value, so its text is not
+        // kept: the message names the parameter (its NAME, never a value).
+        crate::query::read::<T, FormError>(parts.uri.query().unwrap_or(""))
+            .map(Self)
+            .map_err(|problem| ApiError::BadQuery(query_words(&problem)))
     }
 }
 
-/// A value of the query: text, which is also what an optional member holds
-/// when the parameter is there (serde's own string reader refuses `Option`).
-struct Text(String);
-
-impl<'de, E: serde::de::Error> serde::de::IntoDeserializer<'de, E> for Text {
-    type Deserializer = TextReader<E>;
-
-    fn into_deserializer(self) -> TextReader<E> {
-        TextReader(self.0, std::marker::PhantomData)
-    }
-}
-
-/// What a visitor makes (serde's own type, nothing of JSON).
-type Read<'de, V> = <V as serde::de::Visitor<'de>>::Value;
-
-struct TextReader<E>(String, std::marker::PhantomData<E>);
-
-impl<'de, E: serde::de::Error> serde::Deserializer<'de> for TextReader<E> {
-    type Error = E;
-
-    fn deserialize_any<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<Read<'de, V>, E> {
-        visitor.visit_string(self.0)
-    }
-
-    fn deserialize_option<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<Read<'de, V>, E> {
-        visitor.visit_some(self)
-    }
-
-    serde::forward_to_deserialize_any! {
-        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
-        bytes byte_buf unit unit_struct newtype_struct seq tuple tuple_struct
-        map struct enum identifier ignored_any
+/// What the API says of a query that is not read as the path's type.
+fn query_words(problem: &Unread<FormError>) -> String {
+    match problem {
+        Unread::BrokenEscape(_) => "a key or a value of the query has a broken escape".to_owned(),
+        Unread::Fields {
+            error: FormError::Twice(name),
+            ..
+        } => format!("?{name} is given twice"),
+        Unread::Fields {
+            error: FormError::Missing(name),
+            ..
+        } => format!("?{name} is missing"),
+        Unread::Fields {
+            parameter: Some(name),
+            ..
+        } => format!("?{name} is not written as the path takes it"),
+        Unread::Fields { .. } => {
+            "a parameter of the query is given twice, is missing or is not written as the path takes it".to_owned()
+        }
     }
 }
 
@@ -121,32 +89,6 @@ impl<'de, const MAX: i64> serde::Deserialize<'de> for Limit<MAX> {
             .map(Self)
             .ok_or_else(|| serde::de::Error::custom("not a plain number in its bounds"))
     }
-}
-
-/// A segment of the path as it was sent: the part of the path where the
-/// route's pattern has `{capture}`, nothing decoded.
-///
-/// On a route that stands for the path with a segment empty ([`Emptied`]),
-/// that segment is the empty one, and the positions are those of the pattern
-/// it stands for.
-fn segment<'p>(parts: &'p Parts, capture: &str) -> Option<&'p str> {
-    let twin = parts.extensions.get::<Emptied>();
-    if let Some(twin) = twin
-        && twin.captures.iter().any(|empty| empty == capture)
-    {
-        return Some("");
-    }
-    let pattern = match twin {
-        Some(twin) => twin.pattern.as_ref(),
-        None => parts.extensions.get::<MatchedPath>()?.as_str(),
-    };
-    let at = pattern.split('/').position(|written| {
-        written
-            .strip_prefix('{')
-            .and_then(|rest| rest.strip_suffix('}'))
-            == Some(capture)
-    })?;
-    parts.uri.path().split('/').nth(at)
 }
 
 /// A name in the path: read as sent (`%61` is not `a`), and only a name can
@@ -270,12 +212,12 @@ pub(crate) struct GroupPath(pub(crate) crate::resources::Group);
 
 impl Escaped for GroupPath {
     const CAPTURE: &'static str = "group";
-    const BROKEN: &'static str = "the GroupPath in the path is not percent-encoded UTF-8: send it percent-encoded as one path segment";
+    const BROKEN: &'static str = "the Group in the path is not percent-encoded UTF-8: send it percent-encoded as one path segment";
 
     fn read(decoded: String) -> Result<Self, WhatIsWrong> {
         match crate::resources::Group::from_owned(decoded) {
             Ok(group) => Ok(Self(group)),
-            Err(_) => Err(WhatIsWrong("the GroupPath in the path is not 1 to 256 bytes of UTF-8 without a control character: send the GroupPath percent-encoded as one path segment".to_owned()))
+            Err(_) => Err(WhatIsWrong("the Group in the path is not 1 to 256 bytes of UTF-8 without a control character: send the Group percent-encoded as one path segment".to_owned()))
         }
     }
 }
@@ -296,6 +238,7 @@ impl Escaped for Host {
 
 #[cfg(test)]
 mod tests {
+    use super::{Escaped, GroupPath};
     use axum::Router;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
@@ -409,9 +352,10 @@ mod tests {
             limit: Limit<1000>,
         }
         let read = |text: &str| {
-            let pairs = vec![("limit".to_owned(), Text(text.to_owned()))];
-            let reader = MapDeserializer::<_, serde::de::value::Error>::new(pairs.into_iter());
-            Asked::deserialize(reader).map(|l| l.limit.0).ok()
+            let pairs = vec![("limit".to_owned(), text.to_owned())];
+            crate::query::deserialize::<Asked, serde::de::value::Error>(pairs)
+                .map(|l| l.limit.0)
+                .ok()
         };
         assert_eq!(read("5"), Some(5));
         for refused in [
@@ -471,5 +415,19 @@ mod tests {
             assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
             assert!(body.contains(r#""reason":"malformed""#), "{uri}: {body}");
         }
+    }
+
+    /// The words a client reads name the Group, not the type that holds it.
+    #[test]
+    fn a_refusal_of_a_group_in_the_path_says_the_group() {
+        assert!(GroupPath::BROKEN.starts_with("the Group in the path is not percent-encoded"));
+        let refused = GroupPath::read(String::new()).err().map(|wrong| wrong.0);
+        let said = refused.expect("an empty group is refused");
+        assert!(
+            said.starts_with("the Group in the path is not 1 to 256 bytes"),
+            "{said}"
+        );
+        assert!(said.contains("send the Group percent-encoded"), "{said}");
+        assert!(!said.contains("GroupPath"), "{said}");
     }
 }

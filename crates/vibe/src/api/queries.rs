@@ -78,7 +78,7 @@ struct ResourceAfter(String);
 impl<'de> Deserialize<'de> for ResourceAfter {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let text = String::deserialize(deserializer)?;
-        if ResourceName::new(&text).is_ok() {
+        if ResourceName::check(&text).is_ok() {
             Ok(Self(text))
         } else {
             Err(serde::de::Error::custom("not a name a Resource could have"))
@@ -111,7 +111,7 @@ struct ApplicationAfter(String);
 impl<'de> Deserialize<'de> for ApplicationAfter {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let text = String::deserialize(deserializer)?;
-        if ApplicationName::shaped(&text).is_err() {
+        if ApplicationName::check_shaped(&text).is_err() {
             Err(serde::de::Error::custom(
                 "not a name an Application could have",
             ))
@@ -141,16 +141,14 @@ impl ApplicationsPageQuery {
 
 /// A Group, as `?group` takes it: 1 to 256 bytes without a control
 /// character.
-struct GroupParam(String);
+struct GroupParam(Group);
 
 impl<'de> Deserialize<'de> for GroupParam {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let text = String::deserialize(deserializer)?;
-        if Group::new(&text).is_ok() {
-            Ok(Self(text))
-        } else {
-            Err(serde::de::Error::custom("not a Group"))
-        }
+        Group::from_owned(text)
+            .map(Self)
+            .map_err(|_| serde::de::Error::custom("not a Group"))
     }
 }
 
@@ -161,31 +159,33 @@ pub(super) struct GroupQuery {
 }
 
 impl GroupQuery {
-    pub(super) fn group(self) -> String {
+    pub(super) fn group(self) -> Group {
         self.group.0
     }
 }
 
-/// `GET /v1/operation-log`: the filters of [`LogFilter`] (all but `limit`) and `?limit` (1 to
-/// 1000, 100 without it).
-#[derive(Deserialize)]
-pub(super) struct OperationLogQuery {
-    user: Option<String>,
-    application: Option<String>,
-    resource: Option<String>,
-    host: Option<String>,
-    outcome: Option<String>,
-    since: Option<String>,
-    until: Option<String>,
-    before: Option<String>,
-    limit: Option<Limit<1000>>,
+/// The filters of the Operation log's reading, each as the query or the form
+/// holds it: [`LogFilter`] by name, all but `limit`. **The one struct of
+/// them**: the API's `GET /v1/operation-log` reads its query as this, and the
+/// Dashboard's page of the log reads its query and its form as this (the page
+/// takes no `limit`, which this does not name, so a `limit` there is
+/// ignored).
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct LogParams {
+    pub(crate) user: Option<String>,
+    pub(crate) application: Option<String>,
+    pub(crate) resource: Option<String>,
+    pub(crate) host: Option<String>,
+    pub(crate) outcome: Option<String>,
+    pub(crate) since: Option<String>,
+    pub(crate) until: Option<String>,
+    pub(crate) before: Option<String>,
 }
 
-impl OperationLogQuery {
-    /// The filters, each checked as the contract's table says.
-    pub(super) fn into_asked(self) -> Result<LogQuery, LogProblem> {
-        let mut found = BTreeMap::new();
-        for (name, value) in [
+impl LogParams {
+    /// Each filter with the value it was given, in [`LogFilter`]'s order.
+    pub(crate) fn given(self) -> [(LogFilter, Option<String>); 8] {
+        [
             (LogFilter::User, self.user),
             (LogFilter::Application, self.application),
             (LogFilter::Resource, self.resource),
@@ -194,17 +194,32 @@ impl OperationLogQuery {
             (LogFilter::Since, self.since),
             (LogFilter::Until, self.until),
             (LogFilter::Before, self.before),
-        ] {
+        ]
+    }
+
+    /// The filters, each checked as the contract's table says, with `limit`
+    /// (1 to 1000, 100 without it).
+    pub(super) fn into_asked(self, limit: &OperationLogLimit) -> Result<LogQuery, LogProblem> {
+        let mut found = BTreeMap::new();
+        for (name, value) in self.given() {
             if let Some(value) = value {
                 found.insert(name, value);
             }
         }
         let mut asked = LogQuery::of_filters(found)?;
-        if let Some(limit) = self.limit {
+        if let Some(limit) = &limit.limit {
             asked.limit = limit.0;
         }
         Ok(asked)
     }
+}
+
+/// `?limit` of `GET /v1/operation-log` (1 to 1000, 100 without it): read
+/// beside [`LogParams`], which the Dashboard's page reads too and which has
+/// no `limit`.
+#[derive(Deserialize)]
+pub(super) struct OperationLogLimit {
+    limit: Option<Limit<1000>>,
 }
 
 /// The filters of `GET /v1/operation-log`, read and checked.
@@ -300,13 +315,13 @@ impl LogQuery {
             asked.user = Some(user);
         }
         if let Some(application) = found.remove(&LogFilter::Application) {
-            if ApplicationName::shaped(&application).is_err() {
+            if ApplicationName::check_shaped(&application).is_err() {
                 return Err(LogProblem::Value(LogFilter::Application));
             }
             asked.application = Some(application);
         }
         if let Some(resource) = found.remove(&LogFilter::Resource) {
-            if ResourceName::new(&resource).is_err() {
+            if ResourceName::check(&resource).is_err() {
                 return Err(LogProblem::Value(LogFilter::Resource));
             }
             asked.resource = Some(resource);

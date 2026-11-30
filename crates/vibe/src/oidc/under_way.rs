@@ -46,6 +46,7 @@ use crate::credentials::seal::{Sealer, Use};
 use crate::credentials::secret::Secret;
 use crate::hidden::{Hidden, HiddenKey};
 use crate::random;
+use crate::registry::ApplicationName;
 
 /// The longest `state` of step 1 taken, in bytes.
 pub const MAX_STEP_ONE_STATE: usize = 128;
@@ -102,7 +103,7 @@ pub struct UnderWay {
     seed: HiddenKey<SEED_BYTES>,
     /// The `state` of step 1.
     pub state: String,
-    pub application: String,
+    pub application: ApplicationName,
     pub next: String,
 }
 
@@ -242,7 +243,7 @@ impl States {
         &self,
         browser: &[u8; 32],
         state: &str,
-        application: &str,
+        application: &ApplicationName,
         next: &str,
     ) -> Option<Begun> {
         self.begin_at(now(), browser, state, application, next)
@@ -255,7 +256,7 @@ impl States {
         now: Option<Timestamp>,
         browser: &[u8; 32],
         state: &str,
-        application: &str,
+        application: &ApplicationName,
         next: &str,
     ) -> Option<Begun> {
         if state.len() > MAX_STEP_ONE_STATE || next.len() > MAX_NEXT {
@@ -267,7 +268,7 @@ impl States {
             began: now?,
             seed,
             state,
-            application,
+            application: application.as_str(),
             next,
         }
         .write()?;
@@ -312,7 +313,9 @@ impl States {
             (layout.began, Opened::Tool(layout.into_under_way()))
         } else {
             let layout = ApplicationLayout::read(&plain).ok_or(NotTaken::Unreadable)?;
-            (layout.began, Opened::Application(layout.into_under_way()))
+            let began = layout.began;
+            let under_way = layout.into_under_way().ok_or(NotTaken::Unreadable)?;
+            (began, Opened::Application(under_way))
         };
         // Whole seconds, as the age always was judged: a state of 600 s and
         // 999 ms is not yet too old.
@@ -381,13 +384,15 @@ impl ApplicationLayout<String> {
         })
     }
 
-    fn into_under_way(self) -> UnderWay {
-        UnderWay {
+    /// The sealed text's name is made the type here, once: a name that
+    /// fails the rule is a state that does not read.
+    fn into_under_way(self) -> Option<UnderWay> {
+        Some(UnderWay {
             seed: self.seed,
             state: self.state,
-            application: self.application,
+            application: ApplicationName::shaped(&self.application).ok()?,
             next: self.next,
-        }
+        })
     }
 }
 
@@ -460,9 +465,13 @@ mod tests {
         States::new(&key).expect("a key makes the sealers")
     }
 
+    fn shop() -> crate::registry::ApplicationName {
+        crate::registry::ApplicationName::new("shop").expect("a name")
+    }
+
     fn begun(states: &States, now: u64) -> String {
         let begun = states
-            .begin_at(Some(at(now)), &BROWSER, "s", "shop", "/")
+            .begin_at(Some(at(now)), &BROWSER, "s", &shop(), "/")
             .expect("a sign-in begins");
         begun.state.expose().to_owned()
     }
@@ -494,7 +503,7 @@ mod tests {
     #[test]
     fn no_clock_begins_nothing() {
         let states = states();
-        assert!(states.begin_at(None, &BROWSER, "s", "shop", "/").is_none());
+        assert!(states.begin_at(None, &BROWSER, "s", &shop(), "/").is_none());
         assert!(
             states
                 .begin_tool_at(None, &BROWSER, &[1; 32], None, "machine")
@@ -584,7 +593,7 @@ mod tests {
         match states.open_at(Some(at(NOW + 1)), &text, Some(&BROWSER)) {
             Ok(Opened::Application(under_way)) => {
                 assert_eq!(under_way.state, "step-one");
-                assert_eq!(under_way.application, "shop");
+                assert_eq!(under_way.application, shop());
                 assert_eq!(under_way.next, "/orders?x=1");
                 assert_eq!(under_way.nonce().expose(), super::nonce_of(&SEED).expose());
                 assert_eq!(
@@ -637,7 +646,7 @@ mod tests {
     fn a_begun_state_is_laid_out_as_documented() {
         let states = states();
         let begun = states
-            .begin_at(Some(at(NOW)), &BROWSER, "step-one", "shop", "/orders")
+            .begin_at(Some(at(NOW)), &BROWSER, "step-one", &shop(), "/orders")
             .unwrap();
         let sealed = URL_SAFE_NO_PAD.decode(begun.state.expose()).unwrap();
         let plain = states.sealer.open_bytes(&sealed, &BROWSER).unwrap();

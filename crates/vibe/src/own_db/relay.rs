@@ -78,6 +78,7 @@ use parking_lot::{Mutex, MutexGuard};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, watch};
 use tokio_postgres::{Client, Config, NoTls};
 
+use crate::application_name::ApplicationName;
 use crate::log;
 use crate::platform_db::{DbError, FromRow, PlatformDatabase, column};
 
@@ -262,7 +263,7 @@ pub struct Courier {
 /// A connection in the cache, and the Application whose own database it is
 /// to.
 struct Kept {
-    application: Arc<str>,
+    application: Arc<ApplicationName>,
     line: Line,
 }
 
@@ -286,14 +287,14 @@ impl Courier {
 
     /// The connection to `application`'s own database put back in the
     /// cache, if it is still there.
-    fn take(&self, application: &str) -> Option<Line> {
+    fn take(&self, application: &ApplicationName) -> Option<Line> {
         let mut cache = self.cache();
         let at = cache.iter().position(|k| &*k.application == application)?;
         cache.remove(at).map(|k| k.line)
     }
 
     /// Puts a connection back, as the one used last.
-    fn put_back(&self, application: &Arc<str>, line: Line) {
+    fn put_back(&self, application: &Arc<ApplicationName>, line: Line) {
         self.cache().push_back(Kept {
             application: Arc::clone(application),
             line,
@@ -305,7 +306,7 @@ impl Courier {
 /// and platform role, and what the program knows of it (that role's
 /// password, its [`Shipping`], whether it is in form).
 pub struct Route {
-    pub application: Arc<str>,
+    pub application: Arc<ApplicationName>,
     pub database: String,
     pub role: String,
     pub known: Arc<super::Known>,
@@ -372,7 +373,7 @@ pub async fn run(courier: Arc<Courier>, route: Route) {
                 marks.seen_reads = marks.seen_reads.max(reads_before);
                 marks.seen_asked = marks.seen_asked.max(asked_before);
                 log::report(&HistoryNotShipped {
-                    application: &route.application,
+                    application: route.application.as_str(),
                     problem: step.as_str(),
                 });
                 let failed = marks.seen_reads;
@@ -594,7 +595,7 @@ impl Courier {
 
     /// One batch in one transaction of the platform database, with no
     /// savepoint: its rows share one `xmin`.
-    async fn write_batch(&self, application: &str, rows: &str) -> Result<(), DbError> {
+    async fn write_batch(&self, application: &ApplicationName, rows: &str) -> Result<(), DbError> {
         let settings = crate::platform_db::statement_timeout(STEP_TIMEOUT);
         self.platform
             .pool()
@@ -602,7 +603,7 @@ impl Courier {
                 let transaction = client.transaction().await?;
                 transaction.batch_execute(settings.sql()).await?;
                 transaction
-                    .execute(WRITE_BATCH, &[&application, &rows])
+                    .execute(WRITE_BATCH, &[&application.as_str(), &rows])
                     .await?;
                 transaction.commit().await.map_err(DbError::from)
             })

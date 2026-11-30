@@ -31,8 +31,11 @@ use crate::answer::{ErrorBody, NoExtras, RefusalReason};
 use crate::calendar::Timestamp;
 use crate::open::Open;
 pub(crate) use crate::own_db::Recorded;
+use crate::registry::ApplicationName;
 use crate::registry::{DeclaredAccess, Entry, Named, VersionRecord};
+use crate::resource_name::{Group, ResourceName};
 use crate::resources::{Logins, ResourceKind, Warning};
+use crate::user::UserId;
 use authz::AccessLevel;
 
 /// The members a refusal has beside `reason` and `message`, by what it is
@@ -180,9 +183,9 @@ pub(crate) struct Listed<'a> {
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct NamedView<'a> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub user: Option<Cow<'a, str>>,
+    pub user: Option<Cow<'a, UserId>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub group: Option<Cow<'a, str>>,
+    pub group: Option<Cow<'a, Group>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub everyone: Option<bool>,
 }
@@ -190,8 +193,8 @@ pub(crate) struct NamedView<'a> {
 impl<'a> NamedView<'a> {
     pub(super) fn of(named: &'a Named) -> Self {
         let (user, group, everyone) = match named {
-            Named::User(id) => (Some(Cow::Borrowed(id.as_str())), None, None),
-            Named::Group(group) => (None, Some(Cow::Borrowed(group.as_str())), None),
+            Named::User(id) => (Some(Cow::Borrowed(id)), None, None),
+            Named::Group(group) => (None, Some(Cow::Borrowed(group)), None),
             Named::Everyone => (None, None, Some(true)),
         };
         Self {
@@ -332,7 +335,7 @@ pub(crate) struct SwitchedView<'a> {
 /// (jsonb), passed through; a reader names the shape it needs of them.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct VersionView<'a> {
-    pub application: Cow<'a, str>,
+    pub application: Cow<'a, ApplicationName>,
     pub number: u64,
     pub declared_access: Open,
     pub git_commit: Cow<'a, str>,
@@ -388,7 +391,7 @@ pub(crate) struct ListedApplicationsView<'a> {
 /// What `POST /v1/applications/<name>/go-back` answers.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct GoneBackView<'a> {
-    pub application: Cow<'a, str>,
+    pub application: Cow<'a, ApplicationName>,
     pub serving_version: u64,
     pub was: u64,
     pub migrations_not_undone: Vec<Cow<'a, str>>,
@@ -472,7 +475,7 @@ pub(crate) struct OutboundRemovedView<'a> {
 /// A Resource as every signed-in User sees it.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct ResourceView<'a> {
-    pub name: Cow<'a, str>,
+    pub name: Cow<'a, ResourceName>,
     pub kind: ResourceKind,
     pub description: Cow<'a, str>,
     pub owner: Cow<'a, str>,
@@ -523,7 +526,7 @@ pub(crate) struct AdminLocation {
 /// One Grant as a Platform administrator's answer lists it.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct AdminGrant {
-    pub group: String,
+    pub group: Group,
     pub access: AccessLevel,
     pub granted_by: Option<String>,
     pub granted_at: Option<Timestamp>,
@@ -534,7 +537,7 @@ pub(crate) struct AdminGrant {
 /// of what a replacement answers.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct AdminResourceView {
-    pub name: String,
+    pub name: ResourceName,
     pub kind: ResourceKind,
     pub description: String,
     pub owner: String,
@@ -557,7 +560,7 @@ pub(crate) struct AdminResourceView {
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct AdminResourcesView {
     pub resources: Vec<AdminResourceView>,
-    pub next: Option<String>,
+    pub next: Option<ResourceName>,
 }
 
 /// The answer of a replacement of logins: the administrators' view and the
@@ -572,7 +575,7 @@ pub(crate) struct AdminChangedView {
 /// An Application that declares a Resource that was removed.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct RemovedDeclaredBy {
-    pub application: String,
+    pub application: ApplicationName,
     pub version: u64,
     pub access: AccessLevel,
 }
@@ -580,7 +583,7 @@ pub(crate) struct RemovedDeclaredBy {
 /// The answer of removing a Resource.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct RemoveView<'a> {
-    pub name: Cow<'a, str>,
+    pub name: Cow<'a, ResourceName>,
     pub kind: ResourceKind,
     pub grants_removed: u64,
     pub declared_by: Vec<RemovedDeclaredBy>,
@@ -593,7 +596,7 @@ pub(crate) struct RemoveView<'a> {
 /// The answer of a change of a Storage Resource's location.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct LocationChangedView<'a> {
-    pub resource: Cow<'a, str>,
+    pub resource: Cow<'a, ResourceName>,
     pub location: AdminLocation,
     pub changed: bool,
     pub files_moved: bool,
@@ -603,7 +606,7 @@ pub(crate) struct LocationChangedView<'a> {
 /// One Grant in `GET /v1/resources/<name>/grants`.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct GrantView<'a> {
-    pub group: Cow<'a, str>,
+    pub group: Cow<'a, Group>,
     pub access: AccessLevel,
     pub granted_by: Option<Cow<'a, str>>,
     pub granted_at: Option<Timestamp>,
@@ -619,8 +622,8 @@ pub(crate) struct GrantsView<'a> {
 /// The answer of giving a Group a Grant.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct GrantSet<'a> {
-    pub resource: Cow<'a, str>,
-    pub group: Cow<'a, str>,
+    pub resource: Cow<'a, ResourceName>,
+    pub group: Cow<'a, Group>,
     pub access: AccessLevel,
     pub changed: bool,
     /// What the Group held before; null for nothing.
@@ -630,8 +633,8 @@ pub(crate) struct GrantSet<'a> {
 /// The answer of revoking a Group's Grant.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct GrantRevoked<'a> {
-    pub resource: Cow<'a, str>,
-    pub group: Cow<'a, str>,
+    pub resource: Cow<'a, ResourceName>,
+    pub group: Cow<'a, Group>,
     pub changed: bool,
     pub was: Option<AccessLevel>,
 }
@@ -639,7 +642,7 @@ pub(crate) struct GrantRevoked<'a> {
 /// One Grant in `GET /v1/admin/grants`.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct GroupGrantView {
-    pub resource: String,
+    pub resource: ResourceName,
     pub kind: ResourceKind,
     pub access: AccessLevel,
     pub granted_by: Option<String>,
@@ -649,7 +652,7 @@ pub(crate) struct GroupGrantView {
 /// `GET /v1/admin/grants?group=<group>`.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct GroupGrantsView<'a> {
-    pub group: Cow<'a, str>,
+    pub group: Cow<'a, Group>,
     pub grants: Vec<GroupGrantView>,
 }
 
@@ -659,7 +662,7 @@ pub(crate) use crate::structure::Unsupported;
 /// `GET /v1/resources/<name>/structure` of a database Resource.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct StructureView<'a> {
-    pub resource: Cow<'a, str>,
+    pub resource: Cow<'a, ResourceName>,
     pub kind: ResourceKind,
     pub fingerprint: Cow<'a, str>,
     pub your_access: Option<AccessLevel>,
@@ -674,7 +677,7 @@ pub(crate) struct StructureView<'a> {
 /// structure, so the answer is the Resource and the User's Grant.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct StorageStructureView<'a> {
-    pub resource: Cow<'a, str>,
+    pub resource: Cow<'a, ResourceName>,
     pub kind: ResourceKind,
     pub your_access: Option<AccessLevel>,
     pub contact: Cow<'a, str>,
@@ -1121,7 +1124,7 @@ mod entry_tests {
     ) -> EntryView<'static> {
         EntryView {
             named: NamedView {
-                user: Some(Cow::Borrowed("u1")),
+                user: Some(Cow::Owned("u1".into())),
                 group: None,
                 everyone: None,
             },
@@ -1227,7 +1230,7 @@ mod view_tests {
     fn entry() -> EntryView<'static> {
         EntryView {
             named: NamedView {
-                user: Some(Cow::Borrowed("u1")),
+                user: Some(Cow::Owned("u1".into())),
                 group: None,
                 everyone: None,
             },
@@ -1363,7 +1366,7 @@ mod view_tests {
     #[test]
     fn a_version_names_its_members_and_holds_the_stored_ones_open() {
         let version = VersionView {
-            application: Cow::Borrowed("shop"),
+            application: Cow::Owned("shop".into()),
             number: 4,
             declared_access: Open::from(json!({"resources": {}})),
             git_commit: Cow::Borrowed("0123456789abcdef0123456789abcdef01234567"),
@@ -1414,7 +1417,7 @@ mod view_tests {
         );
         round_trip(
             &GoneBackView {
-                application: Cow::Borrowed("shop"),
+                application: Cow::Owned("shop".into()),
                 serving_version: 1,
                 was: 2,
                 migrations_not_undone: vec![Cow::Borrowed("0002_b")],
@@ -1703,18 +1706,21 @@ mod view_tests {
                 "database": "orders", "read": {"role": "reader", "password": "pw-reader"},
                 "write": {"role": "writer", "password": "pw-writer"}}})
         );
-        let Ok(ToRegister::Database(read)) = read_resource(&text_of(&database)) else {
+        let Ok(ToRegister::Database {
+            name,
+            description,
+            owner,
+            contact,
+            ..
+        }) = read_resource(&text_of(&database))
+        else {
             panic!("a database is taken");
         };
         assert_eq!(
-            (
-                read.name.as_str(),
-                read.description.as_str(),
-                read.owner.as_str()
-            ),
+            (name.as_str(), description.as_str(), owner.as_str()),
             ("orders", "d", "o")
         );
-        assert_eq!(read.contact, "c");
+        assert_eq!(contact, "c");
         let storage = RegisterBody {
             name: "files".into(),
             kind: ResourceKind::Storage,
@@ -1838,14 +1844,14 @@ mod view_tests {
                 .expect("taken")
                 .into_grant()
                 .expect("taken");
-            assert_eq!(group, "devs");
+            assert_eq!(group.as_str(), "devs");
             assert_eq!(level, access);
         }
     }
 
     fn resource_view() -> ResourceView<'static> {
         ResourceView {
-            name: Cow::Borrowed("orders"),
+            name: Cow::Owned("orders".into()),
             kind: ResourceKind::Postgres,
             description: Cow::Borrowed("d"),
             owner: Cow::Borrowed("o"),
@@ -2013,7 +2019,7 @@ mod view_tests {
         round_trip(
             &GrantsView {
                 grants: vec![GrantView {
-                    group: Cow::Borrowed("devs"),
+                    group: Cow::Owned("devs".into()),
                     access: AccessLevel::Read,
                     granted_by: Some(Cow::Borrowed("u0")),
                     granted_at: None,
@@ -2025,8 +2031,8 @@ mod view_tests {
         );
         round_trip(
             &GrantSet {
-                resource: Cow::Borrowed("orders"),
-                group: Cow::Borrowed("devs"),
+                resource: Cow::Owned("orders".into()),
+                group: Cow::Owned("devs".into()),
                 access: AccessLevel::Write,
                 changed: true,
                 was: None,
@@ -2036,8 +2042,8 @@ mod view_tests {
         );
         round_trip(
             &GrantRevoked {
-                resource: Cow::Borrowed("orders"),
-                group: Cow::Borrowed("devs"),
+                resource: Cow::Owned("orders".into()),
+                group: Cow::Owned("devs".into()),
                 changed: true,
                 was: Some(AccessLevel::Structure),
             },
@@ -2046,7 +2052,7 @@ mod view_tests {
         );
         round_trip(
             &GroupGrantsView {
-                group: Cow::Borrowed("devs"),
+                group: Cow::Owned("devs".into()),
                 grants: vec![GroupGrantView {
                     resource: "orders".into(),
                     kind: ResourceKind::Storage,
@@ -2060,7 +2066,7 @@ mod view_tests {
         );
         round_trip(
             &RemoveView {
-                name: Cow::Borrowed("files"),
+                name: Cow::Owned("files".into()),
                 kind: ResourceKind::Storage,
                 grants_removed: 2,
                 declared_by: vec![RemovedDeclaredBy {
@@ -2077,7 +2083,7 @@ mod view_tests {
         );
         round_trip(
             &LocationChangedView {
-                resource: Cow::Borrowed("files"),
+                resource: Cow::Owned("files".into()),
                 location: AdminLocation {
                     backend: Backend::Directory,
                     directory: "/srv".into(),
@@ -2091,7 +2097,7 @@ mod view_tests {
                 "message": "m"}),
         );
         let database = StructureView {
-            resource: Cow::Borrowed("orders"),
+            resource: Cow::Owned("orders".into()),
             kind: ResourceKind::Postgres,
             fingerprint: Cow::Borrowed("ff"),
             your_access: Some(AccessLevel::Read),

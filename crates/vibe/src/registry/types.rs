@@ -6,103 +6,13 @@ use crate::open::Open;
 use authz::AccessLevel;
 use serde::{Deserialize, Serialize};
 
-use crate::origin::RESERVED_NAMES;
 use crate::own_db::Migration;
+use crate::platform_db::DbError;
+use crate::resource_name::Group;
 use crate::resources::ResourceKind;
-use crate::user::User;
+use crate::user::{User, UserId};
 
-/// Why a name cannot be an Application's.
-#[derive(Debug, PartialEq, Eq, thiserror::Error)]
-pub enum NameProblem {
-    /// Not a lower-case DNS label of 1 to 63 characters, or `xn--...`.
-    #[error("not a lower-case DNS label of 1 to 63 characters, and not xn--")]
-    Invalid,
-    /// One of [`RESERVED_NAMES`].
-    #[error("one of the platform's own names")]
-    Reserved,
-}
-
-/// Whether `label` is a lower-case DNS label: 1 to 63 lower-case letters,
-/// digits and hyphens, not starting or ending with a hyphen.
-pub fn is_dns_label(label: &str) -> bool {
-    !label.is_empty()
-        && label.len() <= 63
-        && !label.starts_with('-')
-        && !label.ends_with('-')
-        && label
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-}
-
-/// An Application's name: its subdomain (ADR 0011), a lower-case DNS label,
-/// not punycode (`xn--`, which could decode to a look-alike). The field is
-/// private: a value of this type is a name that passed [`ApplicationName::shaped`]
-/// (a name of something that is there, which may be one of the platform's own)
-/// or [`ApplicationName::new`] (a name an Application may be given: not one
-/// of the platform's own either). The rule is written once, here.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
-#[serde(transparent)]
-pub struct ApplicationName(String);
-
-impl ApplicationName {
-    /// A name an Application may be created with: shaped, and not one of
-    /// the platform's own ([`RESERVED_NAMES`]).
-    pub fn new(text: &str) -> Result<Self, NameProblem> {
-        let name = Self::shaped(text)?;
-        if name.is_reserved() {
-            Err(NameProblem::Reserved)
-        } else {
-            Ok(name)
-        }
-    }
-
-    /// A name with the shape of an Application's, which may be one of the
-    /// platform's own: what a lookup or a filter names.
-    pub fn shaped(text: &str) -> Result<Self, NameProblem> {
-        if is_dns_label(text) && !text.starts_with("xn--") {
-            Ok(Self(text.to_owned()))
-        } else {
-            Err(NameProblem::Invalid)
-        }
-    }
-
-    /// Whether it is one of the platform's own names.
-    #[must_use]
-    pub fn is_reserved(&self) -> bool {
-        RESERVED_NAMES.contains(&self.0.as_str())
-    }
-
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    #[must_use]
-    pub fn into_string(self) -> String {
-        self.0
-    }
-}
-
-impl AsRef<str> for ApplicationName {
-    fn as_ref(&self) -> &str {
-        &self.0
-    }
-}
-
-impl TryFrom<String> for ApplicationName {
-    type Error = NameProblem;
-
-    fn try_from(text: String) -> Result<Self, NameProblem> {
-        Self::new(&text)
-    }
-}
-
-impl<'de> Deserialize<'de> for ApplicationName {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let text = String::deserialize(d)?;
-        Self::new(&text).map_err(serde::de::Error::custom)
-    }
-}
+pub use crate::application_name::{ApplicationName, NameProblem, is_dns_label};
 
 /// The Resources a Version declares, with the kind and the Access level of
 /// each: what the Authorization decision reads.
@@ -119,6 +29,7 @@ pub struct Declaration {
 /// Shared, never copied, between the registry and the requests running it.
 #[derive(Debug)]
 pub struct Serving {
+    /// Text: the runner reads it as such (until it is retyped, after #100).
     pub application: Arc<str>,
     pub version: u64,
     /// One classic script that registers
@@ -144,8 +55,8 @@ pub const MAX_SHARED_WITH: i64 = 1000;
 pub struct Lists {
     /// The Application's `lists_generation` this was read at.
     pub(super) generation: i64,
-    pub(super) users: HashSet<String>,
-    pub(super) groups: HashSet<String>,
+    pub(super) users: HashSet<UserId>,
+    pub(super) groups: HashSet<Group>,
     pub(super) everyone: bool,
 }
 
@@ -180,8 +91,8 @@ impl Lists {
     /// everyone.
     fn open_to(&self, user: &User) -> bool {
         self.everyone
-            || self.users.iter().any(|id| id == user.id.as_str())
-            || user.groups.iter().any(|g| self.groups.contains(g))
+            || self.users.contains(user.id.as_str())
+            || user.groups.iter().any(|g| self.groups.contains(g.as_str()))
     }
 }
 
@@ -347,9 +258,9 @@ sql_words!(EntryKind, "an entry of a list of an unknown kind");
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Named {
     /// A person, by their user id.
-    User(String),
+    User(UserId),
     /// A Group.
-    Group(String),
+    Group(Group),
     /// Every User who can sign in (shared with only).
     Everyone,
 }
@@ -358,25 +269,33 @@ impl Named {
     /// The kind and the name as stored.
     pub(super) fn stored(&self) -> (EntryKind, &str) {
         match self {
-            Self::User(id) => (EntryKind::User, id),
-            Self::Group(group) => (EntryKind::Group, group),
+            Self::User(id) => (EntryKind::User, id.as_str()),
+            Self::Group(group) => (EntryKind::Group, group.as_str()),
             Self::Everyone => (EntryKind::Everyone, ""),
         }
     }
 
-    pub(super) fn of_stored(kind: EntryKind, name: String) -> Self {
+    /// The entry a row stores. A stored name that fails its type's rule
+    /// (no write of the program stores one: every entry is made from a
+    /// `UserId` or a `Group`) fails the read of its row as an unexpected
+    /// answer, as a stored word outside a set does.
+    pub(super) fn of_stored(kind: EntryKind, name: String) -> Result<Self, DbError> {
         match kind {
-            EntryKind::User => Self::User(name),
-            EntryKind::Group => Self::Group(name),
-            EntryKind::Everyone => Self::Everyone,
+            EntryKind::User => UserId::from_owned(name)
+                .map(Self::User)
+                .map_err(|_| DbError::unexpected("an entry of a list that names no User id")),
+            EntryKind::Group => Group::from_owned(name)
+                .map(Self::Group)
+                .map_err(|_| DbError::unexpected("an entry of a list that names no Group")),
+            EntryKind::Everyone => Ok(Self::Everyone),
         }
     }
 
     /// Whether it names `user` (them, one of their Groups, or everyone).
     pub fn names(&self, user: &User) -> bool {
         match self {
-            Self::User(id) => id == user.id.as_str(),
-            Self::Group(group) => user.is_in(group),
+            Self::User(id) => id.as_str() == user.id.as_str(),
+            Self::Group(group) => user.is_in(group.as_str()),
             Self::Everyone => true,
         }
     }
@@ -570,7 +489,7 @@ pub enum Changed {
 /// A Version as the registry reports it; the bundle itself is not in it.
 #[derive(Debug)]
 pub struct VersionRecord {
-    pub application: String,
+    pub application: ApplicationName,
     pub number: u64,
     pub declared_access: Open,
     pub git_commit: String,
@@ -899,5 +818,35 @@ mod stored_declared_tests {
             assert!(declared_of(&stored).is_empty(), "{stored}");
             assert!(DeclaredAccess::stored(&stored).resources.is_empty());
         }
+    }
+}
+
+#[cfg(test)]
+mod lists_tests {
+    use super::*;
+    use crate::user::UserId;
+
+    fn user(id: &str, groups: &[&str]) -> User {
+        User::new(
+            UserId::new(id).expect("a user id"),
+            groups.iter().map(|g| (*g).to_owned()).collect(),
+        )
+    }
+
+    /// `open_to` is a lookup in the hash sets whatever their size: the
+    /// answer is the same as a scan's, with 1,100 names in the lists.
+    #[test]
+    fn a_list_names_a_user_by_id_by_group_or_everyone() {
+        let mut lists = Lists::default();
+        for n in 0..1000 {
+            lists.add(&Named::User(format!("user-{n}").as_str().into()));
+        }
+        lists.add(&Named::Group("builders".into()));
+        assert!(lists.open_to(&user("user-999", &[])));
+        assert!(!lists.open_to(&user("user-1000", &[])));
+        assert!(lists.open_to(&user("someone", &["x", "builders"])));
+        assert!(!lists.open_to(&user("someone", &["x"])));
+        lists.add(&Named::Everyone);
+        assert!(lists.open_to(&user("anyone", &[])));
     }
 }

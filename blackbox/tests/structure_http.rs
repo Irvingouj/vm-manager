@@ -30,9 +30,16 @@
 //!   `.method ==`) anywhere but the places the tables below count: the
 //!   extractors read, and a route's methods are its constructor's.
 //!
+//! - over the whole program, a second mechanism where the two surfaces share
+//!   one: a method router made or a method named by its filter outside
+//!   `route_table.rs`, a query read outside `query.rs`, a body limited or
+//!   collected outside `body.rs`, the `request` record or its span made
+//!   outside `hosts::record` (and the old path's `ingress.rs`).
+//!
 //! The counts are exact: one that falls makes this test fail until the number
 //! is lowered, so the table only shrinks. Files only: nothing is built. Test
-//! modules are not read.
+//! modules are not read: the ones inside a file, and a file its parent
+//! declares `#[cfg(test)]` (never one skipped by its name).
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -51,8 +58,39 @@ use support::{code_of, root, rust_files};
 #[path = "support/manifest.rs"]
 mod manifest;
 
+/// Whether `shown` (a path from the repository's root) is a file of tests
+/// (`<name>_tests.rs`) that its parent declares with `#[cfg(test)]` on the line
+/// before `mod <name>_tests;`. A file with that name that is not so declared is
+/// read like any other: a file is skipped by what declares it, never by its name.
+fn is_test_module(shown: &str) -> bool {
+    let Some(stem) = shown
+        .rsplit('/')
+        .next()
+        .and_then(|file| file.strip_suffix(".rs"))
+    else {
+        return false;
+    };
+    let Some((folder, _)) = shown.rsplit_once('/') else {
+        return false;
+    };
+    // The parent is the `mod.rs` of the folder, or the file the folder is
+    // named for (`a/b.rs` for `a/b/c.rs`).
+    let parents = [format!("{folder}/mod.rs"), format!("{folder}.rs")];
+    let declared = format!("mod {stem};");
+    parents.iter().any(|parent| {
+        let Ok(text) = fs::read_to_string(root().join(parent)) else {
+            return false;
+        };
+        let lines: Vec<&str> = text.lines().collect();
+        lines.iter().enumerate().any(|(at, line)| {
+            line.trim_end().ends_with(&declared) && at > 0 && lines[at - 1].trim() == "#[cfg(test)]"
+        })
+    })
+}
+
 /// The program's source: its path from the repository's root and its text
-/// without comments and without its test modules.
+/// without comments and without its test modules (the ones inside a file, and
+/// the files `#[cfg(test)] mod x;` declares: [`is_test_module`]).
 fn sources() -> Vec<(String, String)> {
     let mut files = Vec::new();
     rust_files(&root().join("crates/vibe/src"), &mut files);
@@ -65,6 +103,9 @@ fn sources() -> Vec<(String, String)> {
             .to_str()
             .unwrap()
             .replace('\\', "/");
+        if is_test_module(&shown) {
+            continue;
+        }
         let code = code_of(&fs::read_to_string(&file).unwrap());
         read.push((shown, code));
     }
@@ -73,40 +114,60 @@ fn sources() -> Vec<(String, String)> {
 }
 
 /// What builds a router, by file and form. A new place is a review finding:
-/// a route is registered in `api::routes`, through `ApiRoute`.
-const BUILT: [(&str, &str, usize); 8] = [
-    ("crates/vibe/src/api/extract.rs", ".fallback(", 2),
-    ("crates/vibe/src/api/extract.rs", "MethodRouter", 5),
+/// a route is registered in `api::routes`, through `ApiRoute`. The one place
+/// a method router is made and its methods and the refusal of the others are
+/// set is `route_table.rs` (`Taking`); `ApiRoute` and `PageRoute` each start
+/// one (`Taking::new(`) and name the methods by their filter, and the
+/// registration of a path, with the forms of it that have an empty segment,
+/// is `route_table::register`.
+const BUILT: [(&str, &str, usize); 14] = [
+    ("crates/vibe/src/api/extract.rs", "MethodFilter", 7),
+    ("crates/vibe/src/api/extract.rs", "MethodRouter", 3),
+    ("crates/vibe/src/api/extract.rs", "Taking::new(", 1),
     ("crates/vibe/src/api/extract.rs", "axum::routing", 1),
-    ("crates/vibe/src/api/mod.rs", ".route(", 2),
     ("crates/vibe/src/api/mod.rs", "table.register(", 30),
     ("crates/vibe/src/api/mod.rs", "Router::new(", 1),
     ("crates/vibe/src/api/mod.rs", ".fallback_service(", 1),
     ("crates/vibe/src/hosts.rs", "Router::new(", 1),
+    ("crates/vibe/src/route_table.rs", ".fallback(", 1),
+    ("crates/vibe/src/route_table.rs", ".route(", 2),
+    ("crates/vibe/src/route_table.rs", "MethodFilter", 3),
+    ("crates/vibe/src/route_table.rs", "MethodRouter", 7),
+    ("crates/vibe/src/route_table.rs", "MethodRouter::new(", 1),
+    ("crates/vibe/src/route_table.rs", "axum::routing", 1),
 ];
 
 /// The same for the pages: what builds a router, by file and form. A new
 /// place is a review finding: a route of the Dashboard or of the sign-in
 /// address is registered in that surface's `routes()`, through its
-/// `PageRoute` (crate::page_routes).
-const PAGES_BUILT: [(&str, &str, usize); 11] = [
+/// `PageRoute` (crate::page_routes), which is built of the same `Taking` as
+/// the API's `ApiRoute`.
+const PAGES_BUILT: [(&str, &str, usize); 12] = [
     ("crates/vibe/src/dashboard/routes.rs", ".fallback(", 1),
-    ("crates/vibe/src/dashboard/routes.rs", ".route(", 14),
+    ("crates/vibe/src/dashboard/routes.rs", ".routed(", 14),
     ("crates/vibe/src/dashboard/routes.rs", "Router::new(", 1),
     ("crates/vibe/src/oidc/routes.rs", ".fallback(", 1),
-    ("crates/vibe/src/oidc/routes.rs", ".route(", 6),
+    ("crates/vibe/src/oidc/routes.rs", ".routed(", 6),
     ("crates/vibe/src/oidc/routes.rs", "Router::new(", 2),
-    ("crates/vibe/src/page_routes.rs", ".fallback(", 2),
     ("crates/vibe/src/page_routes.rs", ".fallback_service(", 2),
-    ("crates/vibe/src/page_routes.rs", "MethodRouter", 5),
+    ("crates/vibe/src/page_routes.rs", "MethodFilter", 4),
+    ("crates/vibe/src/page_routes.rs", "MethodRouter", 3),
     ("crates/vibe/src/page_routes.rs", "Router::new(", 2),
+    ("crates/vibe/src/page_routes.rs", "Taking::new(", 1),
     ("crates/vibe/src/page_routes.rs", "axum::routing", 1),
 ];
 
 /// The forms that build or wrap a router, which `BUILT` is counted over.
-const FORMS: [&str; 10] = [
+const FORMS: [&str; 14] = [
     ".route(",
+    ".routed(",
     "table.register(",
+    // The one route constructor (`route_table::Taking`, which `ApiRoute` and
+    // `PageRoute` are built of): a method router made, a method named by
+    // its filter, or a `Taking` started anywhere else is a second one.
+    "MethodRouter::new(",
+    "MethodFilter",
+    "Taking::new(",
     "Router::new(",
     ".route_layer(",
     ".fallback_service(",
@@ -467,9 +528,6 @@ fn routers_are_built_where_the_table_says_and_only_there() {
 fn read_everywhere() -> BTreeMap<String, Vec<(String, String)>> {
     let mut all: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
     for (file, code) in sources() {
-        if file.ends_with("_tests.rs") {
-            continue;
-        }
         for (name, declaration) in read_structs(&code) {
             all.entry(name)
                 .or_default()
@@ -538,10 +596,7 @@ fn what_a_body_type_gets_wrong(
 #[test]
 fn a_type_apijson_reads_refuses_unknown_members_is_closed_and_bounded_in_every_file() {
     let mut sent = Vec::new();
-    for (file, code) in sources() {
-        if file.ends_with("_tests.rs") {
-            continue;
-        }
+    for (_, code) in sources() {
         sent.extend(sent_types(&code));
     }
     assert!(
@@ -636,10 +691,9 @@ fn a_reason_has_one_writer_among_the_files_of_the_api() {
 fn api_sources() -> Vec<(String, String)> {
     sources()
         .into_iter()
-        .filter(|(file, _)| {
-            // `routes_tests.rs` is a test module of its own file.
-            file.starts_with("crates/vibe/src/api/") && !file.ends_with("_tests.rs")
-        })
+        // `routes_tests.rs` is a test module declared `#[cfg(test)]`, which
+        // `sources()` leaves out.
+        .filter(|(file, _)| file.starts_with("crates/vibe/src/api/"))
         .collect()
 }
 
@@ -867,8 +921,7 @@ fn the_pages_read_their_input_through_their_extractors_and_test_no_method() {
     for (file, code) in sources() {
         let of_the_pages = file.starts_with("crates/vibe/src/dashboard/")
             || file.starts_with("crates/vibe/src/oidc/");
-        // The tests of a surface's routes are a file of their own.
-        if !of_the_pages || file.ends_with("_tests.rs") {
+        if !of_the_pages {
             continue;
         }
         for (form, n) in hand_readers(&code) {
@@ -905,7 +958,7 @@ fn the_hand_readers_are_found_where_they_are_written() {
 /// bare `get(..)` or `post(..)` would skip the refusal of every other method
 /// and the `Allow`). Gives what is registered some other way.
 fn routes_not_built_by_a_page_route(code: &str) -> Vec<String> {
-    let mut chunks = code.split(".route(");
+    let mut chunks = code.split(".routed(");
     chunks.next();
     chunks
         .filter(|chunk| {
@@ -932,7 +985,7 @@ fn every_route_of_the_pages_is_built_by_a_page_route() {
              of pages takes its methods from `PageRoute` (crates/vibe/src/page_routes.rs), which \
              refuses every other method."
         );
-        seen += code.matches(".route(").count();
+        seen += code.matches(".routed(").count();
     }
     assert_eq!(
         seen, 20,
@@ -944,9 +997,9 @@ fn every_route_of_the_pages_is_built_by_a_page_route() {
 fn a_route_built_by_hand_is_found() {
     let code = r#"
         Router::new()
-            .route("/a", PageRoute::new().reading(a::<H>).finish())
-            .route("/b", get(b::<H>))
-            .route(
+            .routed("/a", PageRoute::new().reading(a::<H>).finish())
+            .routed("/b", get(b::<H>))
+            .routed(
                 "/c",
                 post(c),
             )
@@ -1001,13 +1054,14 @@ fn a_bare_extractor_is_found() {
 }
 
 /// Where the API's input is read by hand, by file and form, counted: the
-/// extractors of `inputs.rs` (a query's pairs; the `+` and the escapes are
-/// `percent`'s) read a query; nothing else of `api/` takes a request's query,
-/// its `Uri`, or splits a query on `&`. The count only shrinks.
-const API_HAND_READ: [(&str, &str, usize); 3] = [
+/// extractor of `inputs.rs` hands a query's text to `query::read` (the one
+/// reader of a query, which splits and decodes it) and decodes the segment of
+/// a path that may hold an escape (a Group, an outbound entry); nothing else
+/// of `api/` takes a request's query, its `Uri`, or splits a query on `&`. The
+/// count only shrinks.
+const API_HAND_READ: [(&str, &str, usize); 2] = [
     ("crates/vibe/src/api/inputs.rs", ".query()", 1),
-    ("crates/vibe/src/api/inputs.rs", ".split('&')", 1),
-    ("crates/vibe/src/api/inputs.rs", "percent::decode", 3),
+    ("crates/vibe/src/api/inputs.rs", "percent::decode", 1),
 ];
 
 /// The forms a query or a body of the API is not read by outside its
@@ -1234,4 +1288,302 @@ fn every_spelling_of_an_axum_reader_is_found() {
     );
     assert!(routing_taken("use axum::routing::{get, MethodRouter};").contains(&"get".to_owned()));
     assert_eq!(routing_taken("x(axum::routing::post(h))"), ["post"]);
+}
+
+/// `code` with its white space squeezed: a run of it is one space, and none
+/// at all beside a punctuation mark (`.`, `(`, `)`, `:`, `,`, `;`, `{`, `}`),
+/// so that a line break inside a form (`.collect()` and `.await` on two
+/// lines, `percent::\ndecode`) does not hide it from a substring.
+fn squeezed(code: &str) -> String {
+    const PUNCT: &str = ".():,;{}<>&!";
+    let mut out = String::with_capacity(code.len());
+    let mut pending = false;
+    for c in code.chars() {
+        if c.is_whitespace() {
+            pending = true;
+            continue;
+        }
+        if pending
+            && !PUNCT.contains(c)
+            && !out.chars().next_back().is_some_and(|p| PUNCT.contains(p))
+        {
+            out.push(' ');
+        }
+        pending = false;
+        out.push(c);
+    }
+    out
+}
+
+/// What `code` writes of each of `forms`, counted (a form is a substring of
+/// the code with its white space [squeezed](squeezed)).
+fn written<'f>(code: &str, forms: &[&'f str]) -> BTreeMap<&'f str, usize> {
+    let code = &squeezed(code);
+    let mut found = BTreeMap::new();
+    for form in forms {
+        let starts_a_word = form.starts_with(|c: char| c.is_alphabetic());
+        let n = code
+            .match_indices(form)
+            .filter(|(at, _)| {
+                // `x.to_bytes()` takes no body to read: a form that ends at a
+                // `(` is one with an argument.
+                let takes_an_argument =
+                    !form.ends_with('(') || !code[*at + form.len()..].starts_with(')');
+                // `into_bytes(` is not `to_bytes(`.
+                let starts_here = !starts_a_word
+                    || !code[..*at]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|before| before.is_alphanumeric() || before == '_');
+                takes_an_argument && starts_here
+            })
+            .count();
+        if n > 0 {
+            found.insert(*form, n);
+        }
+    }
+    found
+}
+
+/// Every place but `home` that writes one of `forms`, by file and form,
+/// counted over the whole program.
+fn written_outside<'f>(forms: &[&'f str], home: &str) -> BTreeMap<(String, &'f str), usize> {
+    let mut found = BTreeMap::new();
+    for (file, code) in sources() {
+        if file == home {
+            continue;
+        }
+        for (form, n) in written(&code, forms) {
+            found.insert((file.clone(), form), n);
+        }
+    }
+    found
+}
+
+fn table_of<'f>(rows: &[(&str, &'f str, usize)]) -> BTreeMap<(String, &'f str), usize> {
+    rows.iter()
+        .map(|(file, form, n)| (((*file).to_owned(), *form), *n))
+        .collect()
+}
+
+/// The ways a query's, or a form's, text is split and read as a serde type:
+/// `query.rs` is the one reader (the API's `ApiQuery`, the pages' `PageQuery`
+/// and `PageForm` all call it, each with its own error).
+const QUERY_READERS: [&str; 10] = [
+    "MapDeserializer",
+    "serde_urlencoded",
+    "serde_qs",
+    // The reader of `form_urlencoded`, by any import (`use .. ::parse`,
+    // `::{parse as p}`, the crate under another name); its `Serializer` and
+    // `byte_serialize` write, and are not this.
+    "form_urlencoded::parse",
+    "form_urlencoded::{parse",
+    "form_urlencoded as",
+    ".split('&')",
+    ".split(\"&\")",
+    "decode_with",
+    "decode_checked",
+];
+
+/// Where a query is read by hand outside `query.rs`, counted. The API's
+/// `inputs.rs` decodes a path's segment (a Group, an outbound entry), not a
+/// query; `platform_db/address.rs` decodes a database address's escapes; the
+/// tool's own pages (`tool/**`) read the local run's and the tool's own port's
+/// requests, which the tool's batch moves to `query.rs`. The count only
+/// shrinks.
+const QUERY_READ_ELSEWHERE: [(&str, &str, usize); 8] = [
+    ("crates/vibe/src/api/inputs.rs", "decode_with", 1),
+    ("crates/vibe/src/percent.rs", "decode_checked", 2),
+    ("crates/vibe/src/percent.rs", "decode_with", 1),
+    (
+        "crates/vibe/src/platform_db/address.rs",
+        "decode_checked",
+        1,
+    ),
+    (
+        "crates/vibe/src/tool/browser.rs",
+        "form_urlencoded::parse",
+        1,
+    ),
+    ("crates/vibe/src/tool/local/dev.rs", "decode_with", 1),
+    ("crates/vibe/src/tool/local/page.rs", ".split('&')", 1),
+    ("crates/vibe/src/tool/local/page.rs", "decode_with", 2),
+];
+
+#[test]
+fn a_query_and_a_form_are_read_by_one_reader() {
+    assert_eq!(
+        written_outside(&QUERY_READERS, "crates/vibe/src/query.rs"),
+        table_of(&QUERY_READ_ELSEWHERE),
+        "a query or a form is split and read outside `crates/vibe/src/query.rs` (or the count \
+         fell: lower it): the API reads it with `ApiQuery`, a page with `PageQuery` and \
+         `PageForm`, which call `query::read`"
+    );
+}
+
+/// The ways a request's body is read to a bound: `body::read` is the one
+/// (the API's gate and `PageForm` call it with their own bound and time, and
+/// map its `ReadFailure` to their own refusal).
+const BODY_READERS: [&str; 5] = [
+    "Limited::new(",
+    ".collect().await",
+    "to_bytes(",
+    "into_data_stream",
+    "BodyExt",
+];
+
+/// Where a body is collected or limited outside `body.rs`, counted: what is
+/// not a request's body of the API or the pages (an answer read from a
+/// client, the Application's own request body of the old path, a stored
+/// file, the tool's). `BodyExt` is the import that makes `.collect()` and
+/// `.frame()` callable on a body: a row for each file that holds it. The
+/// count only shrinks.
+const BODY_READ_ELSEWHERE: [(&str, &str, usize); 10] = [
+    ("crates/vibe/src/client.rs", ".collect().await", 1),
+    ("crates/vibe/src/client.rs", "BodyExt", 1),
+    ("crates/vibe/src/client.rs", "Limited::new(", 1),
+    ("crates/vibe/src/gateway/fetch.rs", "BodyExt", 1),
+    ("crates/vibe/src/ingress.rs", "BodyExt", 1),
+    ("crates/vibe/src/ingress.rs", "Limited::new(", 1),
+    ("crates/vibe/src/tool/local/dev.rs", "BodyExt", 1),
+    ("crates/vibe/src/tool/local/dev.rs", "Limited::new(", 1),
+    ("crates/vibe/src/tool/local/download.rs", "BodyExt", 1),
+    ("crates/vibe/src/tool/local/run.rs", "BodyExt", 1),
+];
+
+#[test]
+fn a_request_body_is_read_to_its_bound_by_one_function() {
+    assert_eq!(
+        written_outside(&BODY_READERS, "crates/vibe/src/body.rs"),
+        table_of(&BODY_READ_ELSEWHERE),
+        "a body is limited or collected outside `crates/vibe/src/body.rs` (or the count fell: \
+         lower it): the API's gate and `PageForm` read a request's body with `body::read`"
+    );
+}
+
+/// What writes the `request` record or opens the request's span: the record
+/// is `RequestServed`, written by `ingress::finish_as_it_is`, and the span is
+/// `log::request_span`; `hosts::record` is the one layer that does both for
+/// the surfaces axum routes (the old path does both for an Application's
+/// request, in `ingress.rs`).
+const REQUEST_WRITERS: [&str; 7] = [
+    "RequestServed",
+    "request_span(",
+    "finish_as_it_is(",
+    // An aliased import of a writer, which a call by its own name would not show.
+    "RequestServed as ",
+    "request_span as ",
+    "finish_as_it_is as ",
+    "record as ",
+];
+
+/// Where they are written outside `log.rs` (which defines the span), counted.
+const REQUEST_WRITTEN_BY: [(&str, &str, usize); 5] = [
+    ("crates/vibe/src/hosts.rs", "finish_as_it_is(", 1),
+    ("crates/vibe/src/hosts.rs", "request_span(", 1),
+    ("crates/vibe/src/ingress.rs", "RequestServed", 2),
+    ("crates/vibe/src/ingress.rs", "finish_as_it_is(", 1),
+    ("crates/vibe/src/ingress.rs", "request_span(", 1),
+];
+
+#[test]
+fn the_request_record_is_written_by_one_layer_and_the_old_path() {
+    assert_eq!(
+        written_outside(&REQUEST_WRITERS, "crates/vibe/src/log.rs"),
+        table_of(&REQUEST_WRITTEN_BY),
+        "the `request` record or its span is made somewhere new (or the count fell: lower it): \
+         the surfaces axum routes have `hosts::record`, an Application's request `Ingress`"
+    );
+}
+
+#[test]
+fn a_second_reader_of_a_query_a_body_or_a_request_record_is_found() {
+    let found = written(
+        "x.split('&'); MapDeserializer::new(p); serde_urlencoded::from_str(q); \
+         form_urlencoded::parse(b); percent::decode_with(k, p)",
+        &QUERY_READERS,
+    );
+    assert_eq!(found.len(), 5, "{found:?}");
+    let found = written(
+        "Limited::new(b, 5).collect().await; axum::body::to_bytes(b, 5)",
+        &BODY_READERS,
+    );
+    assert_eq!(found.len(), 3, "{found:?}");
+    let found = written(
+        "let _ = request_span(&id); finish_as_it_is(&k, r); log::report(&RequestServed {})",
+        &REQUEST_WRITERS,
+    );
+    assert_eq!(found.len(), 3, "{found:?}");
+}
+
+#[test]
+fn a_reader_is_found_whatever_its_line_breaks_its_import_or_its_alias() {
+    // A line break, or a run of white space, inside a form.
+    let found = written(
+        "b.collect()\n    .await; a\n  .split('&')",
+        &[".collect().await", ".split('&')"],
+    );
+    assert_eq!(found.len(), 2, "{found:?}");
+    let found = written("percent::\n  decode_with(k, p)", &["decode_with"]);
+    assert_eq!(found.len(), 1, "{found:?}");
+    // The other ways a query is split or read, and a body read.
+    for (code, forms) in [
+        ("x.split(\"&\")", &QUERY_READERS[..]),
+        ("use serde_qs as q;", &QUERY_READERS[..]),
+        ("use form_urlencoded::parse; parse(b)", &QUERY_READERS[..]),
+        (
+            "use url::form_urlencoded::{parse as p};",
+            &QUERY_READERS[..],
+        ),
+        (
+            "use url::form_urlencoded as f; f::parse(b)",
+            &QUERY_READERS[..],
+        ),
+        (
+            "use crate::percent::decode_checked; decode_checked(a, p)",
+            &QUERY_READERS[..],
+        ),
+        ("b.into_data_stream()", &BODY_READERS[..]),
+        ("use http_body_util::BodyExt;", &BODY_READERS[..]),
+        (
+            "use axum::body::to_bytes; to_bytes(b, 5)",
+            &BODY_READERS[..],
+        ),
+        ("use crate::hosts::record as r;", &REQUEST_WRITERS[..]),
+        (
+            "use crate::ingress::finish_as_it_is as done;",
+            &REQUEST_WRITERS[..],
+        ),
+        ("use crate::log::RequestServed as R;", &REQUEST_WRITERS[..]),
+    ] {
+        assert!(!written(code, forms).is_empty(), "{code}");
+    }
+    // What is not one: a call with no argument, a longer name, a writer.
+    for (code, forms) in [
+        ("e.file_name().to_bytes()", &BODY_READERS[..]),
+        ("out.into_bytes()", &BODY_READERS[..]),
+        ("form_urlencoded::Serializer::new(s)", &QUERY_READERS[..]),
+    ] {
+        assert!(written(code, forms).is_empty(), "{code}");
+    }
+}
+
+#[test]
+fn a_file_is_skipped_by_what_declares_it_and_never_by_its_name() {
+    // The three test files of the routes are declared `#[cfg(test)]` by their parents.
+    for shown in [
+        "crates/vibe/src/api/routes_tests.rs",
+        "crates/vibe/src/dashboard/routes_tests.rs",
+        "crates/vibe/src/oidc/routes_tests.rs",
+    ] {
+        assert!(is_test_module(shown), "{shown}");
+    }
+    // A file of the program is not one, whatever it is called.
+    for shown in [
+        "crates/vibe/src/api/mod.rs",
+        "crates/vibe/src/hosts.rs",
+        "crates/vibe/src/api/not_declared_tests.rs",
+    ] {
+        assert!(!is_test_module(shown), "{shown}");
+    }
 }

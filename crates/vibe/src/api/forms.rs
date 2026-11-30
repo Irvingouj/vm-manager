@@ -25,10 +25,10 @@ use crate::platform_db::IDENTIFIER_BYTES;
 use crate::registry::{
     ApplicationName, Asked, Change, DeclaredAccess, List, NameProblem, Named, NewVersion, Resource,
 };
-use crate::resources::{
-    self, Connection, DatabaseHost, Login, NewReach, NewResource, ResourceKind,
-};
+use crate::resource_name::Group;
+use crate::resources::{self, Connection, DatabaseHost, Login, ResourceKind};
 use crate::structure;
+use crate::user::UserId;
 use crate::version_number::{GoBack, VersionNumber};
 use authz::AccessLevel;
 
@@ -385,8 +385,18 @@ pub(crate) fn read_version(body: &[u8]) -> Result<NewVersion, ApiError> {
 pub(super) const RESOURCE_FORM: &str = r#"{ "name": "<name>", "kind": "postgres" | "storage", "description": "<text>", "owner": "<text>", "contact": "<whom to ask for access>", "connection": { "host": "<host>", "port": <1 to 65535>, "database": "<database>", "read": { "role": "<role>", "password": "<password>" }, "write": { "role": "<role>", "password": "<password>" } (optional), "structure": { "role": "<role>", "password": "<password>" } (optional) } (for kind "postgres"; a Storage Resource has "location": { "backend": "directory", "directory": "<an absolute path beneath the storage root>" } instead of "connection") }"#;
 
 /// A Resource to register, as the body asks.
+///
+/// The name is the text the body sent: it is checked after the body's other
+/// fields (`invalid-name` comes after a body's own refusals), so it becomes a
+/// `ResourceName` in `Api::register_resource`, once.
 pub(super) enum ToRegister {
-    Database(NewResource),
+    Database {
+        name: String,
+        description: String,
+        owner: String,
+        contact: String,
+        connection: Connection,
+    },
     /// A Storage Resource on `directory`, not yet checked.
     Storage {
         name: String,
@@ -583,20 +593,20 @@ impl RegisterIn {
             ));
         }
         let login = |ObjectOnly(login): ObjectOnly<LoginIn>| Login::new(login.role, login.password);
-        Ok(ToRegister::Database(NewResource {
+        Ok(ToRegister::Database {
             name: self.name,
             description: self.description,
             owner: self.owner,
             contact: self.contact,
-            reach: NewReach::Database(Connection::new(
+            connection: Connection::new(
                 host,
                 connection.port,
                 connection.database,
                 login(connection.read),
                 connection.write.map(login),
                 connection.structure.map(login),
-            )),
-        }))
+            ),
+        })
     }
 }
 
@@ -617,16 +627,18 @@ impl Sends for GrantIn {
 
 impl GrantIn {
     /// The Group, and the level the Grant gives.
-    pub(super) fn into_grant(self) -> Result<(String, authz::AccessLevel), FormProblem> {
-        if crate::resources::Group::new(&self.group).is_err() {
+    pub(super) fn into_grant(
+        self,
+    ) -> Result<(crate::resources::Group, authz::AccessLevel), FormProblem> {
+        let Ok(group) = crate::resources::Group::from_owned(self.group) else {
             return Err(FormProblem::Fixed(
                 "group is not 1 to 256 bytes without control characters",
             ));
-        }
+        };
         let level = AccessLevel::of(&self.access).ok_or(FormProblem::Fixed(
             "access is not one of structure, read, write",
         ))?;
-        Ok((self.group, level))
+        Ok((group, level))
     }
 }
 
@@ -753,8 +765,14 @@ impl EntryIn {
             ));
         }
         match (user, group, email, everyone) {
-            (Some(id), None, None, false) => Ok(Asked::Entry(Named::User(id))),
-            (None, Some(group), None, false) => Ok(Asked::Entry(Named::Group(group))),
+            // Both texts passed `fits_text` above, which is the rule of both
+            // types: the refusal is the one that check makes.
+            (Some(id), None, None, false) => UserId::from_owned(id)
+                .map(|id| Asked::Entry(Named::User(id)))
+                .map_err(|_| FormProblem::EntryBounds { key: "user" }),
+            (None, Some(group), None, false) => Group::from_owned(group)
+                .map(|group| Asked::Entry(Named::Group(group)))
+                .map_err(|_| FormProblem::EntryBounds { key: "group" }),
             (None, None, Some(email), false) => Ok(Asked::Email(email)),
             (None, None, None, true) => Ok(Asked::Entry(Named::Everyone)),
             (None, None, None, false) => Err(FormProblem::Fixed(
@@ -951,11 +969,15 @@ impl LoginsIn {
         }
         if let Some(read) = self.read {
             change.read = Some(login(read)?);
-            change.members.push("read");
+            change.members.push(AccessLevel::Read.word());
         }
         for (member, given, slot) in [
-            ("write", self.write, &mut change.write),
-            ("structure", self.structure, &mut change.structure),
+            (AccessLevel::Write.word(), self.write, &mut change.write),
+            (
+                AccessLevel::Structure.word(),
+                self.structure,
+                &mut change.structure,
+            ),
         ] {
             let Some(given) = given else {
                 continue;
