@@ -7,13 +7,6 @@
 //! Known answers of PBKDF2-HMAC-SHA256 with password `password` and salt
 //! `salt` were computed once with Node's `crypto.pbkdf2Sync` (a route other
 //! than the program's own).
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};

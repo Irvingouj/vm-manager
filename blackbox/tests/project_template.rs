@@ -7,13 +7,6 @@
 //! `tsc`, `drizzle-kit`, `git` and `tar` on it, sends it as a Version, and
 //! checks it with `vibe check`, once with its packages resolved from the
 //! repository's root and once installed by `npm install` outside it.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::fs;
 use std::path::{Path, PathBuf};

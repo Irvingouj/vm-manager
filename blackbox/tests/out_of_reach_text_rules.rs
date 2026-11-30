@@ -22,13 +22,6 @@
 //! rollback, so a first migration's `setval` on the first Version's
 //! sequence `stash` would show if it had been sent. The test of the server
 //! log is in `out_of_reach_never_sent.rs`.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 

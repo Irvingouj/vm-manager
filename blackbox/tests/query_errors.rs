@@ -7,20 +7,13 @@
 //!
 //! The time limit cannot be shown in less than its 10 seconds; that test
 //! runs beside the others.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::time::{Duration, Instant};
 
-use blackbox::User;
 use blackbox::scenario::{
     Expected, READERS, RESOURCE, Scenario, assert_database_error, assert_entry, assert_limit,
 };
+use blackbox::{User, wait};
 use serde_json::{Value, json};
 
 fn rita() -> User {
@@ -177,20 +170,21 @@ fn a_statement_running_longer_than_10_seconds_is_ended() {
         "the entry of a statement ended at the time limit",
     );
     // Ended in the database too, not left running.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
+    wait::within(Duration::from_secs(5), Duration::from_millis(100), || {
         let running: Vec<String> =
             s.db.running()
                 .into_iter()
                 .filter(|q| q.contains("pg_sleep"))
                 .collect();
         if running.is_empty() {
-            break;
+            Ok(())
+        } else {
+            Err(running)
         }
-        assert!(
-            Instant::now() < deadline,
+    })
+    .unwrap_or_else(|running| {
+        panic!(
             "expected the statement to be ended in the shared database, but it still runs: {running:?}"
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    }
+        )
+    });
 }

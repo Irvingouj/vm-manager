@@ -11,13 +11,6 @@
 //!
 //! Not tested: that the credential stops working after 24 hours. Only its
 //! `expires_at` is looked at; waiting a day is not a test.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 

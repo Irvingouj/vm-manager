@@ -21,13 +21,6 @@
 //! file is written (`/*@alt*/` marks a second place the contract's words
 //! also allow, for a spread and a computed key, where "the offending
 //! expression" may be read as the element or as what it holds).
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::User;
 use blackbox::api::SOME_GIT_COMMIT;

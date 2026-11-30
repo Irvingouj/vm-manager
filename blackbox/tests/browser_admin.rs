@@ -23,13 +23,6 @@
 //!   held across the renewal is refused;
 //! - from another origin: a page of an Application posting a form to the
 //!   disable, to the setting of a Grant and to a revoke is refused `403`.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::thread;
 use std::time::{Duration, Instant};

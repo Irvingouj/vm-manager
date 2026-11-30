@@ -1,13 +1,6 @@
 //! The harness's own identity provider and browser (CONTRACT.md, "Sign-in
 //! and sessions: The harness"), tried without the program: they do what the
 //! tests of sign-in rely on them to do. These pass today.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::time::Duration;
 
@@ -560,20 +553,18 @@ fn parked_connections_are_held_unanswered_and_closed_when_the_outage_ends() {
     let held: Vec<std::net::TcpStream> = (0..200)
         .map(|_| std::net::TcpStream::connect(provider.address()).unwrap())
         .collect();
-    let began = std::time::Instant::now();
-    while provider.parked() < 200 && began.elapsed() < Duration::from_secs(5) {
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    blackbox::wait::eventually_every(Duration::from_secs(5), Duration::from_millis(10), || {
+        provider.parked() >= 200
+    });
     assert_eq!(provider.parked(), 200);
     let unanswered = Request::new(provider.address(), "/jwks", "127.0.0.1")
         .timeout(Duration::from_millis(500))
         .try_send();
     assert!(unanswered.is_err());
     provider.set_outage(Outage::None);
-    let began = std::time::Instant::now();
-    while provider.parked() > 0 && began.elapsed() < Duration::from_secs(5) {
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    blackbox::wait::eventually_every(Duration::from_secs(5), Duration::from_millis(10), || {
+        provider.parked() == 0
+    });
     assert_eq!(provider.parked(), 0);
     let mut closed = held.into_iter().next().unwrap();
     closed

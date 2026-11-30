@@ -13,13 +13,6 @@
 //! written under the repository's `target/` so that its packages resolve
 //! from the root's `node_modules`, changed in the one way the test is
 //! about.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::path::Path;
 

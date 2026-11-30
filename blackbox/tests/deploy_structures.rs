@@ -11,13 +11,6 @@
 //! registered as `devops`; the project's code reads `incidents.title`
 //! through the pulled definition, so that it type-checks only while that
 //! column is there.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::fs;
 use std::path::Path;

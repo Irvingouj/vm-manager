@@ -4,13 +4,6 @@
 //! start of the program; its `state` is good only in the browser that
 //! began it; the bounds of `next` and `state`; two pages of one Application
 //! signing in at once; where a failure page's link goes.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::thread;
 

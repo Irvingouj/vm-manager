@@ -6,13 +6,6 @@
 //! start processes do; a tree snapshot sees every kind of change; whether a
 //! process runs is told right, zombies included; a tarball is listed and
 //! read; a stand-in `node` says it is Node 20.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::fs;
 use std::process::Command;

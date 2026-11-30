@@ -25,13 +25,6 @@
 //! `history` changes nothing of that. Changes made afterwards
 //! have greater ids, `history` answers the old changes and the new, and a
 //! second start adds nothing.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::collections::BTreeSet;
 
@@ -46,8 +39,8 @@ use blackbox::history_earlier::{
 use blackbox::history_op::{changes_of, history_call};
 use blackbox::out_of_reach::{WRITER, base_and, install_seeded, platform_role, start};
 use blackbox::own_database::{Migration, Own, OwnDatabase, own_execute};
-use blackbox::storage::poll_until;
 use blackbox::vm::{INSTALLER, VmOptions};
+use blackbox::wait::poll_until;
 
 /// The Version 2 migration the earlier program runs: it changes rows.
 fn earlier_migration() -> Migration {

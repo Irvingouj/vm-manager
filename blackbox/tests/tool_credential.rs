@@ -5,13 +5,6 @@
 //! command line or the environment, it is not in the program's log or in
 //! the platform database in a usable form, and a credential file that
 //! cannot be read or written is `credential-file`, naming the path.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::fs;
 
@@ -20,7 +13,7 @@ use blackbox::tool::{
     ConfigHome, Machine, Run, bearer, mode_of, platform_tables_holding, set_mode, sign_in_args,
     windows_in,
 };
-use blackbox::{User, Vm, VmOptions};
+use blackbox::{User, Vm, VmOptions, wait};
 
 const SIGNED_IN_COMMANDS: [&str; 3] = ["whoami", "resources", "applications"];
 
@@ -381,32 +374,37 @@ fn a_sign_in_whose_credential_cannot_be_kept_leaves_no_credential_alive() {
     // ended at the installation (each `POST /v1/tool-credentials` answered
     // `201` is followed by a `DELETE /v1/tool-credentials/current` of hers
     // answered `204`).
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        let records = vm.records();
-        let of_alice = |method: &str, path: &str, status: u64| {
-            records
-                .iter()
-                .filter(|r| {
-                    blackbox::records::event(r) == "request"
-                        && r["user"] == "alice"
-                        && r["method"] == method
-                        && r["path"] == path
-                        && r["status"].as_u64() == Some(status)
-                })
-                .count()
-        };
-        let made = of_alice("POST", "/v1/tool-credentials", 201);
-        let ended = of_alice("DELETE", "/v1/tool-credentials/current", 204);
-        if made == ended {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
+    wait::within(
+        std::time::Duration::from_secs(5),
+        std::time::Duration::from_millis(50),
+        || {
+            let records = vm.records();
+            let of_alice = |method: &str, path: &str, status: u64| {
+                records
+                    .iter()
+                    .filter(|r| {
+                        blackbox::records::event(r) == "request"
+                            && r["user"] == "alice"
+                            && r["method"] == method
+                            && r["path"] == path
+                            && r["status"].as_u64() == Some(status)
+                    })
+                    .count()
+            };
+            let made = of_alice("POST", "/v1/tool-credentials", 201);
+            let ended = of_alice("DELETE", "/v1/tool-credentials/current", 204);
+            if made == ended {
+                Ok(())
+            } else {
+                Err((made, ended))
+            }
+        },
+    )
+    .unwrap_or_else(|(made, ended)| {
+        panic!(
             "expected every credential made for alice ended at the installation: {made} made, {ended} ended"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
+        )
+    });
     // And the machine can sign in once the folder can be written.
     machine.sign_in(&vm, &alice());
 }

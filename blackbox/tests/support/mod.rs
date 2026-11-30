@@ -1,7 +1,7 @@
 //! What the structure tests (`structure_*.rs`) share: where the repository
 //! is and how its files are read. A folder under `tests/` is not a test
 //! target, so this is compiled into each file that says `mod support;`.
-#![allow(
+#![expect(
     dead_code,
     reason = "each structure test uses some of these, none all of them"
 )]

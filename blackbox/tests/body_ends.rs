@@ -10,13 +10,6 @@
 //!
 //! Not here: "a request waiting to be given to the code has not had its body
 //! asked for". See the note at the end of this file.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
@@ -28,6 +21,7 @@ use blackbox::User;
 use blackbox::admin::{self, IN_FLIGHT_ALLOWED, administrator};
 use blackbox::body::{BodyEnd, Framing, MIB, Raw, assert_framed_truly, memory_of, pattern_block};
 use blackbox::logs::wait_for_entry;
+use blackbox::wait;
 use blackbox::{INSTALLER, Vm, fixture_bundle};
 
 /// The fixture of the request-body routes.
@@ -162,12 +156,11 @@ fn four_mib_requests(vm: &Vm, path: &str, count: usize, threads: usize) -> Vec<S
                         let head = raw.try_read_head(Duration::from_secs(20));
                         // A program that takes the rest of the body lets the
                         // writer finish; one that does not has it let go.
-                        let waited = Instant::now();
-                        while !done.load(Ordering::Relaxed)
-                            && waited.elapsed() < Duration::from_secs(1)
-                        {
-                            thread::sleep(Duration::from_millis(10));
-                        }
+                        wait::eventually_every(
+                            Duration::from_secs(1),
+                            Duration::from_millis(10),
+                            || done.load(Ordering::Relaxed),
+                        );
                         raw.go_away();
                         head
                     });

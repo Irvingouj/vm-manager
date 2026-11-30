@@ -22,13 +22,6 @@
 //!
 //! Against the image `VIBE_INSTALL_IMAGE` names; run by
 //! `scripts/install-gate.sh`.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::DOMAIN;
 use blackbox::browser::{Browser, describe_steps};
@@ -38,9 +31,10 @@ use blackbox::project::new_project_in_repository;
 use blackbox::sessions::{ADA, ada};
 use blackbox::tls::{Authority, tls_get};
 use blackbox::tool::{Machine, windows_in};
+use blackbox::wait::{self, Probe};
 use serde_json::{Value, json};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// The template's Application, as the person names it.
 const APPLICATION: &str = "greeter";
@@ -507,20 +501,23 @@ fn installed_as_downloaded_a_person_signs_in_deploys_and_is_let_in_again_after_r
     thread::sleep(Duration::from_secs(3));
     let made = at.reach.open_application(&mut browser, APPLICATION);
     let request = made.last().unwrap().response.request_id();
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
+    let printed = wait::probe(Duration::from_secs(20), Duration::from_millis(100), || {
         let out = following.stdout_so_far();
         if out.lines().any(|l| l.contains(&request)) {
-            break;
+            Probe::Done(())
+        } else if following.has_ended() {
+            Probe::GiveUp(out)
+        } else {
+            Probe::Again(out)
         }
-        if following.has_ended() || Instant::now() >= deadline {
-            let stderr = following.stderr_so_far();
-            at.install.fail(&format!(
-                "expected `vibe logs {APPLICATION} --follow` through the proxy to print the entry of the request {request} made after it started; it printed\n{out}\nstandard error:\n{}",
-                blackbox::connection::masked(&stderr, &[])
-            ));
-        }
-        thread::sleep(Duration::from_millis(100));
+    });
+    if let Err(missed) = printed {
+        let out = missed.seen();
+        let stderr = following.stderr_so_far();
+        at.install.fail(&format!(
+            "expected `vibe logs {APPLICATION} --follow` through the proxy to print the entry of the request {request} made after it started; it printed\n{out}\nstandard error:\n{}",
+            blackbox::connection::masked(&stderr, &[])
+        ));
     }
     following.signal("INT");
     following.wait(Duration::from_secs(10)).expect_code(0);

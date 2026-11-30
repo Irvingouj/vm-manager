@@ -14,13 +14,6 @@
 //! Time: `sixteen_bodies...` about 15 seconds (its 17th body waits 5), the
 //! program-wide 512 (four Applications at their 128 and a fifth) about 15, the others a few seconds each. The 5 GiB
 //! files are sparse (`place_sparse`).
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::time::{Duration, Instant};
 
@@ -30,9 +23,10 @@ use blackbox::http::Response;
 use blackbox::sdk::{SDK_REQUEST_TIMEOUT, built, install};
 use blackbox::storage::{
     FILE_BOUND, FILE_READERS, FILE_WRITERS, MARKETING, REQUEST_BODY_BOUND, STREAM_HOSTILE,
-    STREAM_PUT, STREAM_READ, Storage, assert_invalid_key, assert_ok_metadata, eventually, fnv1a,
-    place, place_sparse, sampled, staging_sizes, tree, wanda,
+    STREAM_PUT, STREAM_READ, Storage, assert_invalid_key, assert_ok_metadata, fnv1a, place,
+    place_sparse, sampled, staging_sizes, tree, wanda,
 };
+use blackbox::wait::eventually;
 use serde_json::{Value, json};
 
 fn assert_limit_bytes(answer: &Value, context: &str) {

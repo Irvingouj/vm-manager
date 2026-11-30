@@ -5,13 +5,6 @@
 //! into `vibe` for that target, with its version and its licence, but the
 //! workspace's own; then the part for the code built in that is no crate's
 //! own. Run in the repository as it is, with no build.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::collections::BTreeSet;
 

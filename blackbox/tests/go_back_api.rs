@@ -3,13 +3,6 @@
 //! them, go back to the previous one, read logs": going back switches
 //! serving to the previous Version at once, and says that migrations are
 //! not undone).
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::sync::Barrier;
 use std::thread;

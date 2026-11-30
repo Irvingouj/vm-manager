@@ -19,13 +19,6 @@
 //!
 //! Every worker has a program of its own, so that a death is the death of
 //! the one request that was running.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::collections::VecDeque;
 use std::sync::Mutex;
@@ -34,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::storage::poll_until;
+use crate::wait::{self, poll_until};
 use crate::{User, Vm};
 
 /// The hostile Application that walks.
@@ -104,19 +97,18 @@ pub fn panic_lines(vm: &Vm) -> Vec<String> {
 
 /// The log has settled: waits until no line has arrived for `quiet`.
 fn settle_log(vm: &Vm, quiet: Duration, at_most: Duration) {
-    let until = Instant::now() + at_most;
     let mut last = vm.lines().len();
     let mut since = Instant::now();
-    while Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(50));
+    wait::eventually_every(at_most, Duration::from_millis(50), || {
         let now = vm.lines().len();
         if now != last {
             last = now;
             since = Instant::now();
-        } else if since.elapsed() >= quiet {
-            return;
+            false
+        } else {
+            since.elapsed() >= quiet
         }
-    }
+    });
 }
 
 /// What the program answers to the two requests that prove it serves: a

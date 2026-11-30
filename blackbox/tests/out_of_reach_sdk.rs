@@ -12,13 +12,6 @@
 //! `PlatformError` of code `database` and sqlstate `VM004`, keep nothing, and
 //! log the `commit` or the `execute` as `failed` with `VM004`. An honest
 //! write afterwards is recorded.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::history::{history_after, last_history_id};
 use blackbox::left_behind::capture_catalog;

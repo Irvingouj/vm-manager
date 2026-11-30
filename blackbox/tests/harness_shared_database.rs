@@ -13,13 +13,6 @@
 //! ALL` clears; the owner's trigger reads the identity label. So a boundary
 //! test that passes, passes because the program holds the boundary, not
 //! because the attack never worked.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::postgres;
 use blackbox::shared_database::{

@@ -2,13 +2,6 @@
 //! no message and no stack, the `uncaught` record holds both, and the
 //! program goes on serving (CONTRACT.md, "Responses the program itself
 //! gives", "What the log records per request").
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::records::{application_of, user_of};
 use blackbox::{Response, User, Vm};

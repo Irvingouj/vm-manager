@@ -9,13 +9,6 @@
 //! served by the previous Version, whose tables are as they were. Once the
 //! `201` is received, every new request sees the new Version and the new
 //! structure.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::thread;
 use std::time::{Duration, Instant};
@@ -23,6 +16,7 @@ use std::time::{Duration, Instant};
 use blackbox::User;
 use blackbox::own_database::{Migration, Own, own_query, standard};
 use blackbox::scenario::op;
+use blackbox::wait::{self, Probe};
 use serde_json::{Value, json};
 
 /// How long the slow migration sleeps.
@@ -65,28 +59,27 @@ fn while_a_slow_migration_runs_the_previous_version_serves_and_after_the_201_the
             (sent, began.elapsed())
         });
         // Wait for the migration to be seen sleeping in the own database.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let running = loop {
+        let running = wait::probe(Duration::from_secs(10), Duration::from_millis(20), || {
             let found = db.column(&format!(
                 "SELECT count(*) FROM pg_stat_activity
                   WHERE datname = current_database() AND state = 'active'
                     AND query LIKE '%{SLOW_MARKER}%' AND pid <> pg_backend_pid()"
             ));
             if found == vec!["1"] {
-                break true;
+                Probe::Done(())
+            } else if sending.is_finished() {
+                Probe::GiveUp(())
+            } else {
+                Probe::Again(())
             }
-            if Instant::now() >= deadline || sending.is_finished() {
-                break false;
-            }
-            thread::sleep(Duration::from_millis(20));
-        };
+        });
         assert!(
-            running,
+            running.is_ok(),
             "expected the slow migration to be running in the own database {} after the Version was sent (its statement carries {SLOW_MARKER:?})",
             db.name
         );
         // Meanwhile: Version 1 serves, and the new table is not there for it.
-        for round in 0..3 {
+        wait::rounds(3, Duration::from_millis(200), |round| {
             let (_, answers) = own.run(&ann(), "board", &probe());
             assert_eq!(
                 answers[0]["ok"]["version"],
@@ -110,8 +103,7 @@ fn while_a_slow_migration_runs_the_previous_version_serves_and_after_the_201_the
                 !sending.is_finished(),
                 "the migration ended too soon to check this; round {round}"
             );
-            thread::sleep(Duration::from_millis(200));
-        }
+        });
         let (sent, took) = sending.join().unwrap();
         assert_eq!(
             sent.status,

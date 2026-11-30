@@ -26,13 +26,6 @@
 //!   migration calls in `vm`.
 //! - A statement may run more than once: what stays is one run's;
 //!   `rewrite-unsteady`.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::history::{Change, assert_change, last_history_id};
 use blackbox::history_op::changes_of;

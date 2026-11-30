@@ -12,13 +12,6 @@
 //! second schema. The statements the API answers are run, each on its own,
 //! in an empty database of the harness's own, and what they made is
 //! compared with the shared database through the catalogs.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::collections::BTreeSet;
 use std::fs;

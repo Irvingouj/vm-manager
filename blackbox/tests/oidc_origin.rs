@@ -6,13 +6,6 @@
 //!
 //! Acceptance criterion: "A state-changing request from another origin is
 //! refused".
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::oidc::{Person, Provider};
 use blackbox::scenario::{ADMINISTRATORS, Scenario, WRITERS, execute_sql};

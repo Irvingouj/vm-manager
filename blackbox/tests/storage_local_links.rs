@@ -14,13 +14,6 @@
 //! the lock file need a run before: the private Postgres has run once, so
 //! that the real entry is there to be put aside and a link put in its
 //! place (the data folder is what `vibe local reset` would empty).
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation here is a failing test"
-)]
 
 use std::fs;
 use std::os::unix::fs::symlink;

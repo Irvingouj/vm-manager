@@ -20,13 +20,6 @@
 //!   shows the host sent for transactions on the own database attaches
 //!   nothing: `vm.identity()` raises `VM001`, and a write to a captured
 //!   table fails with `VM001`.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::collections::HashMap;
 

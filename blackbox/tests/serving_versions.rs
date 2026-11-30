@@ -5,13 +5,6 @@
 //! it started on; earlier Versions are unchanged and still listed; a bundle
 //! that fails when it runs is still a Version, and its requests get the
 //! fixed `500`.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;

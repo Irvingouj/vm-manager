@@ -6,13 +6,6 @@
 //! credential of a real Resource reaches the Builder's machine; a request
 //! as the test User with no access gets the same refusal a deployed
 //! Application would give).
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::fs;
 

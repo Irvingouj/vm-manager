@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::OnceLock;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -164,18 +164,14 @@ pub fn run_to_exit(mut command: Command, timeout: Duration) -> Result<Finished, 
 
 /// Waits for `child` to exit, at most `timeout`; kills it after that.
 fn wait_with_timeout(child: &mut Child, timeout: Duration) -> Option<ExitStatus> {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if let Ok(Some(status)) = child.try_wait() {
-            return Some(status);
-        }
-        if Instant::now() >= deadline {
-            drop(child.kill());
-            drop(child.wait());
-            return None;
-        }
-        thread::sleep(Duration::from_millis(10));
+    let ended = crate::wait::within(timeout, Duration::from_millis(10), || {
+        child.try_wait().ok().flatten().ok_or(())
+    });
+    if ended.is_err() {
+        drop(child.kill());
+        drop(child.wait());
     }
+    ended.ok()
 }
 
 /// Reads a stream to its end on a thread, keeping at most

@@ -6,13 +6,6 @@
 //!
 //! Without a terminal `drizzle-kit` writes nothing for it and still ends
 //! with `0` (the harness's own test of that is in `harness_generate.rs`).
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::fs;
 use std::time::Duration;

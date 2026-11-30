@@ -6,13 +6,6 @@
 //! the message names whom to ask and says not to build against the
 //! Resource, nothing is written, and the exit code is the refused one; a
 //! column type the puller cannot express is reported).
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::fs;
 use std::path::{Path, PathBuf};

@@ -31,8 +31,8 @@ use crate::history::{history_standard, platform_sql};
 use crate::http::{Response, User};
 use crate::own_database::{Own, OwnDatabase, literal, version_body_with_migrations};
 use crate::sql::Sql;
-use crate::storage::poll_until;
 use crate::vm::{Vm, fixture_bundle};
+use crate::wait::poll_until;
 
 /// The most changes one batch may hold (CONTRACT.md, "Bounded").
 pub const BATCH_ROWS: i64 = 1_000;

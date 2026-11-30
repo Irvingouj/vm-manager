@@ -6,13 +6,6 @@
 //! Each project has an own table `notes` made by its first migration and
 //! two rows put in by a second, hand-written one, as in the tests of
 //! migrations at deploy.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::fs;
 

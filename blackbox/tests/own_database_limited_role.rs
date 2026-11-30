@@ -8,13 +8,6 @@
 //! roles, the runtime role's rights), operations as both actors, a second
 //! Version with one more migration, a failing one, and a second
 //! Application whose roles cannot reach the first one's database.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::own_database::{
     ACTORS, Migration, Own, first_tables, literal, more_tables, own_execute, own_query, standard,

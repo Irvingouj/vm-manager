@@ -22,7 +22,7 @@ use crate::scenario::{CONTACT, Scenario};
 use crate::server_log::{self, Sent};
 use crate::shared_database::{Login, SharedDatabase, token};
 use crate::sql::Sql;
-use crate::storage::poll_until;
+use crate::wait::poll_until;
 
 /// The description the bodies here carry.
 pub const DESCRIPTION: &str = "Incidents of the DevOps team";
@@ -234,14 +234,12 @@ pub fn sessions_of(db: &SharedDatabase, login: &Login) -> i64 {
 /// Waits up to `within` for `login` to have no session; returns how many it
 /// had at the end.
 pub fn wait_for_no_sessions(db: &SharedDatabase, login: &Login, within: Duration) -> i64 {
-    let deadline = Instant::now() + within;
-    loop {
-        let n = sessions_of(db, login);
-        if n == 0 || Instant::now() >= deadline {
-            return n;
-        }
-        std::thread::sleep(Duration::from_millis(250));
-    }
+    poll_until(
+        within,
+        Duration::from_millis(250),
+        || sessions_of(db, login),
+        |n| *n == 0,
+    )
 }
 
 /// The statements `login` sent to `db`, in order, from the server's log

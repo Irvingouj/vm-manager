@@ -29,13 +29,6 @@
 //!   when it was opened;
 //! - a put still running when its Application is disabled, or when its
 //!   request ends (about 35 seconds: the request's own 30), given up.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::io::Read;
 use std::path::Path;
@@ -48,8 +41,9 @@ use blackbox::http::Response;
 use blackbox::sdk::{SDK_REQUEST_TIMEOUT, built, install};
 use blackbox::storage::{
     FILE_READERS, FILE_WRITERS, MARKETING, STREAM_PUT, Storage, assert_host_calls, binary_with,
-    entries_by_request, eventually, fnv1a, sampled, staging_sizes, tree, wanda,
+    entries_by_request, fnv1a, sampled, staging_sizes, tree, wanda,
 };
+use blackbox::wait::eventually;
 use serde_json::{Value, json};
 
 /// The fixture project `fixtures/sdk/files`, installed on a program with

@@ -7,13 +7,6 @@
 //! also be put and deleted; no access, whom to ask, as for any), `--json`
 //! is unchanged (`kind` is `storage`); `vibe admin applications` says each
 //! declared Resource's kind with its level.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation here is a failing test"
-)]
 
 use blackbox::User;
 use blackbox::storage::{FILE_READERS, FILE_WRITERS, FILES_CONTACT, MARKETING, Storage};

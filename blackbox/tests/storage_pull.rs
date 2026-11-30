@@ -12,13 +12,6 @@
 //! unchanged when nothing changed), copies the Builder's own Grant into
 //! `vibe.dev.json`, and prints what a database pull prints with
 //! `fingerprint` null and `unsupported` empty.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation here is a failing test"
-)]
 
 use std::fs;
 use std::path::{Path, PathBuf};

@@ -10,13 +10,6 @@
 //! in the fingerprint; the fingerprint is the same whichever login pulled;
 //! a structure login's own privileges play no part; a role dropped at the
 //! shared database holds nothing and the pull does not fail.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::resources::{
     body, connection, drop_role, login_holding_nothing, login_with_privileges, new_login,

@@ -16,13 +16,6 @@
 //! - The statement check still applies inside a transaction.
 //! - The Operation log: `begin`, each statement, `commit` / `rollback`,
 //!   all carrying the transaction's id; statements outside carry null.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::User;
 use blackbox::scenario::{

@@ -16,13 +16,6 @@
 //!   it is shared with them;
 //! - being able to open gives nothing on a Resource: a User with no Grant
 //!   is refused by it as before, with its Operation log entry.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::time::{Duration, Instant};
 

@@ -7,13 +7,6 @@
 //! same record, `303` to `?changed=revoked` or `nothing`; the Grant is gone
 //! at the API; a User of that Group is refused `no-grant` through an
 //! Application at once, with no renewal of their session.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::time::{Duration, Instant};
 

@@ -23,13 +23,6 @@
 //! `NATIVES_WALK_EXPLORE=1` goes on after a pair that ended the program, on a
 //! fresh program, and lists every one found; without it a slice stops at the
 //! first and the test names it.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::time::Instant;
 

@@ -1,12 +1,9 @@
 //! `Cargo.toml`, `Cargo.lock` and `rust-toolchain.toml` read as TOML into
 //! types, by the `toml` crate: no line of them is read as text. Included
 //! with `#[path]` by the structure tests that need a manifest.
-#![allow(
+#![expect(
     dead_code,
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    reason = "test code: a failed expectation is a failing test"
+    reason = "each test that includes this module uses some of it, none all"
 )]
 
 use std::collections::BTreeMap;

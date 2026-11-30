@@ -159,16 +159,12 @@
 //!   and statements as the server saw them, and a Resource that was
 //!   registered with logins that connected and then lost what it connects to.
 //!
+//! - [`wait`] is the rig's one way to wait for something outside the test:
+//!   look, pause, look again, within a time, with what the last look saw.
+//!
 //! Every wait has a timeout, so a failing test fails within seconds and
 //! never hangs. Each test starts its own program on its own port, so tests
 //! run in parallel.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation here is a failing test, not a crash on the serving path"
-)]
 
 pub mod admin;
 pub mod admin_pages;
@@ -234,6 +230,7 @@ pub mod tool;
 pub mod tool_sign_ins;
 pub mod transactions;
 pub mod vm;
+pub mod wait;
 pub mod walks;
 
 pub use api::{Api, assert_api_error};

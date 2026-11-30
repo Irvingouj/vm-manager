@@ -31,6 +31,7 @@ use blackbox::transactions::{
     self, APP, TX_REQUEST_TIMEOUT, Target, begin, commit, execute_in, insert_marker, outside,
     sleep, wanda,
 };
+use blackbox::wait;
 use blackbox::{INSTALLER, Response, User, Vm, VmOptions, assert_api_error, fixture_bundle};
 use serde_json::{Value, json};
 
@@ -102,12 +103,11 @@ fn lost(vm: &Vm, action: &str) {
 /// For a few seconds: every request is the `503` with `retry-after`, at
 /// once, and none of the Application's code runs.
 fn meanwhile(vm: &Vm, context: &str) {
-    for round in 0..5 {
+    wait::rounds(5, Duration::from_millis(300), |round| {
         let response = open_quickly(vm, &format!("{context}, round {round}"));
         assert_503_retry(&response, &format!("{context}, round {round}"));
         vm.records_of(&response).assert_no_application_code_ran();
-        thread::sleep(Duration::from_millis(300));
-    }
+    });
 }
 
 #[test]
@@ -122,8 +122,7 @@ fn a_disable_whose_answer_is_lost_serves_nobody_on_a_guess_and_settles_disabled(
     );
     meanwhile(&vm, "while the disable's commit waits");
     postgres.let_through();
-    let deadline = Instant::now() + SETTLE;
-    loop {
+    let settled = wait::within(SETTLE, Duration::from_millis(200), || {
         let response = open_quickly(&vm, "once commits go through");
         assert!(
             response.status == 503,
@@ -131,16 +130,18 @@ fn a_disable_whose_answer_is_lost_serves_nobody_on_a_guess_and_settles_disabled(
             response.describe()
         );
         if response.header("retry-after").is_none() {
-            assert_disabled_plain(&response, "board", "settled");
-            break;
+            Ok(response)
+        } else {
+            Err(response)
         }
-        assert!(
-            Instant::now() < deadline,
+    })
+    .unwrap_or_else(|response| {
+        panic!(
             "expected the disable settled within {SETTLE:?}\n{}",
             response.describe()
-        );
-        thread::sleep(Duration::from_millis(200));
-    }
+        )
+    });
+    assert_disabled_plain(&settled, "board", "settled");
     let read = vm.api_as(&administrator()).application("board");
     assert_eq!(read["disabled"]["by"], administrator().id, "{read}");
 }
@@ -153,25 +154,25 @@ fn an_enable_whose_answer_is_lost_is_not_refused_for_ever_and_settles_served() {
     lost(&vm, "enable");
     meanwhile(&vm, "while the enable's commit waits");
     postgres.let_through();
-    let deadline = Instant::now() + SETTLE;
-    loop {
+    let served = wait::within(SETTLE, Duration::from_millis(200), || {
         let response = open_quickly(&vm, "once commits go through");
         if response.status == 200 {
-            assert!(
-                response.text().contains("Hello, bob!"),
-                "{}",
-                response.describe()
-            );
-            break;
+            return Ok(response);
         }
         assert_503_retry(&response, "until the enable is settled");
-        assert!(
-            Instant::now() < deadline,
+        Err(response)
+    })
+    .unwrap_or_else(|response| {
+        panic!(
             "expected the enable settled within {SETTLE:?}\n{}",
             response.describe()
-        );
-        thread::sleep(Duration::from_millis(200));
-    }
+        )
+    });
+    assert!(
+        served.text().contains("Hello, bob!"),
+        "{}",
+        served.describe()
+    );
     assert!(vm.api_as(&administrator()).application("board")["disabled"].is_null());
 }
 
@@ -189,19 +190,12 @@ const REQUEST_TIME: Duration = Duration::from_secs(30);
 
 /// Waits until the Operation log satisfies `done`.
 fn wait_for_log(s: &Scenario, within: Duration, done: impl Fn(&[Value]) -> bool, context: &str) {
-    let deadline = Instant::now() + within;
-    loop {
-        let entries = s.log();
-        if done(&entries) {
-            return;
-        }
-        if Instant::now() >= deadline {
-            s.vm.fail(&format!(
-                "the harness's own wait, {context}: the Operation log did not come to it within {within:?}:\n{}",
-                lines(&entries)
-            ));
-        }
-        thread::sleep(Duration::from_millis(50));
+    let entries = wait::poll_until(within, Duration::from_millis(50), || s.log(), |e| done(e));
+    if !done(&entries) {
+        s.vm.fail(&format!(
+            "the harness's own wait, {context}: the Operation log did not come to it within {within:?}:\n{}",
+            lines(&entries)
+        ));
     }
 }
 
@@ -300,14 +294,12 @@ fn a_disable_while_the_program_finds_out_lost_lists_still_stops_the_request_in_f
     assert_disabled_plain(&answer, APP, "the request in flight");
     // Its transaction is rolled back by the host, `error`
     // `application-disabled`; its row is not kept.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let entries = loop {
-        let entries = s.entries_of(&answer);
-        if entries.iter().any(|e| e["operation"] == "rollback") || Instant::now() >= deadline {
-            break entries;
-        }
-        thread::sleep(Duration::from_millis(100));
-    };
+    let entries = wait::poll_until(
+        Duration::from_secs(5),
+        Duration::from_millis(100),
+        || s.entries_of(&answer),
+        |entries| entries.iter().any(|e| e["operation"] == "rollback"),
+    );
     let began = entries
         .iter()
         .find(|e| e["operation"] == "begin")

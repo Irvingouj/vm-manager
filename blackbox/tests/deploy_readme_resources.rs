@@ -6,13 +6,6 @@
 //! lists the tables the read or write login holds a privilege on, and (from
 //! the stage before) that `VIBE_SECRET_KEY` seals Resources' logins and that
 //! losing it means supplying every Resource's logins again.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::release::read_repository_file;
 

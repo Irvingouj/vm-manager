@@ -22,13 +22,6 @@
 //! `$$` is a dollar and begins no substitution, `$NAME` and `${NAME}` are
 //! plain, `${NAME<op><text>}` has a text that may hold substitutions of its
 //! own.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::release::read_repository_file;
 use yaml_rust2::{Yaml, YamlLoader};

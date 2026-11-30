@@ -15,13 +15,6 @@
 //! The ECDSA and Ed25519 keys are made per test by ring; the RSA keys are
 //! the harness's fixtures (`fixtures/tls/rsa-*.pem`, test keys only: ring
 //! makes no RSA key, and making one at test time is slow).
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::VmOptions;
 use blackbox::own_tls::{

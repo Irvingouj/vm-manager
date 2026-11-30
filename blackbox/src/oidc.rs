@@ -885,13 +885,9 @@ fn serve_connection(mut stream: TcpStream, shared: &Shared) {
                 let recorded = record_of(&incoming);
                 keep_recorded(shared, recorded);
             }
-            let began = Instant::now();
-            while !shared.stop.load(Ordering::SeqCst)
-                && shared.lock().outage == Outage::Hang
-                && began.elapsed() < HANG_AT_MOST
-            {
-                thread::sleep(POLL);
-            }
+            crate::wait::eventually_every(HANG_AT_MOST, POLL, || {
+                shared.stop.load(Ordering::SeqCst) || shared.lock().outage != Outage::Hang
+            });
             drop(stream.shutdown(Shutdown::Both));
             return;
         }

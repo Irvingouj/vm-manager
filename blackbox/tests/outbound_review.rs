@@ -11,13 +11,6 @@
 //! `content-length` set by hand). The contract does not name the binding the
 //! platform's `fetch` is built on and no fixture reaches it, so nothing in
 //! the contract or the harness says how to call it.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::thread;
 use std::time::{Duration, Instant};
@@ -34,6 +27,7 @@ use blackbox::postgres::{Platform, PrivatePostgres};
 use blackbox::storage::sampled;
 use blackbox::tls::{Authority, Files, text_of};
 use blackbox::vm::DOMAIN;
+use blackbox::wait;
 use serde_json::{Value, json};
 
 fn url(target: &str) -> Value {
@@ -503,10 +497,9 @@ fn a_removal_whose_request_is_given_up_leaves_the_entry_answered_again_once_the_
         given_up.is_err(),
         "the harness's own check: expected the DELETE to get no answer in a second"
     );
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while proxy.held() == 0 && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(20));
-    }
+    wait::eventually_every(Duration::from_secs(5), Duration::from_millis(20), || {
+        proxy.held() != 0
+    });
     assert_eq!(
         proxy.held(),
         1,
@@ -515,12 +508,12 @@ fn a_removal_whose_request_is_given_up_leaves_the_entry_answered_again_once_the_
     // The connection fails without the removal being delivered.
     proxy.fail();
     let failed_at = Instant::now();
-    let deadline = failed_at + Duration::from_secs(15);
-    let mut listed = hosts(&vm);
-    while !listed.iter().any(|h| h == LATE) && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(100));
-        listed = hosts(&vm);
-    }
+    let listed = wait::poll_until(
+        Duration::from_secs(15),
+        Duration::from_millis(100),
+        || hosts(&vm),
+        |listed| listed.iter().any(|h| h == LATE),
+    );
     let table: Vec<String> = blackbox::sql::Sql::connect(&postgres.url(name))
         .expect("the harness's own connection")
         .batch("SELECT host FROM outbound_hosts ORDER BY host")

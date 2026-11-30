@@ -7,13 +7,6 @@
 //!
 //! Each check hands the harness, as its first choice, a port the check
 //! itself holds with a listener: the race, made certain.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::cell::Cell;
 use std::fs;

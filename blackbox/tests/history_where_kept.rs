@@ -25,13 +25,6 @@
 //! - No API for Platform administrators reads the history: the Operation
 //!   log shows that a history was read and of which table, never a value
 //!   of a row, and no route under `/v1` answers changes.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::history::{APP, history_standard, own_call, platform_sql, wait_shipped};
 use blackbox::history_kept::{

@@ -23,13 +23,6 @@
 //! 1 GiB before the engine ends it, as today.
 //!
 //! Each test makes a project and a private Postgres: about half a minute.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -38,6 +31,7 @@ use blackbox::dev::Dev;
 use blackbox::engine_process::{Engines, alive, engines_of, note_engines};
 use blackbox::local::{Local, OUTSIDER, local_project};
 use blackbox::sdk::TempProject;
+use blackbox::wait;
 
 const NAME: &str = "engine-local";
 
@@ -73,18 +67,19 @@ fn project(local: &Local) -> TempProject {
 
 /// The engine processes of `program` once there is one, at most 5 seconds.
 fn engines_found(program: u32, what: &str) -> Engines {
-    let until = Instant::now() + Duration::from_secs(5);
-    loop {
+    wait::within(Duration::from_secs(5), Duration::from_millis(50), || {
         let found = note_engines(program);
-        if !found.pids().is_empty() {
-            return found;
+        if found.pids().is_empty() {
+            Err(())
+        } else {
+            Ok(found)
         }
-        assert!(
-            Instant::now() < until,
+    })
+    .unwrap_or_else(|()| {
+        panic!(
             "expected {what} to have an engine process (a descendant of process {program} running the same executable); it has none"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+        )
+    })
 }
 
 /// Ends the engine processes it holds when dropped.

@@ -10,13 +10,6 @@
 //! have every column that may be NULL set to NULL
 //! (`blackbox::resources::forget_who_and_when`) and the program is started
 //! again to hold them.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::sync::Barrier;
 use std::thread;

@@ -34,8 +34,8 @@ use serde_json::Value;
 
 use crate::program::run_to_exit;
 use crate::sdk::{TSCONFIG, TempProject, Tooled, repository_root};
-use crate::storage::poll_until;
 use crate::tool::{Machine, Run};
+use crate::wait::poll_until;
 
 /// How long a `vibe check` may take before the harness gives up: below the
 /// check's own 300 s, above what `tsc` and `drizzle-kit` take on a small

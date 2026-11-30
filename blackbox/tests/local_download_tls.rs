@@ -10,13 +10,6 @@
 //! `https://localhost:<the front's port>/maven2`, which the tool resolves
 //! by the system. A `Redirector` is a plain `http` mirror that sends the
 //! archive's address on to the `https` one.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::path::PathBuf;
 

@@ -14,8 +14,8 @@ use crate::out_of_reach::{ON_UPDATE, capture_triggers};
 use crate::own_database::{Own, OwnDatabase, ident, literal};
 use crate::postgres::{Platform, shared};
 use crate::sql::Sql;
-use crate::storage::poll_until;
 use crate::vm::{Vm, VmOptions};
+use crate::wait::poll_until;
 
 /// The `capture-check` entries of the Operation log for `application`.
 pub fn capture_checks(own: &Own, application: &str) -> Vec<Value> {

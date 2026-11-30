@@ -7,13 +7,6 @@
 //! a string of decimal digits (`undefined` is the default for both options).
 //! Nothing is sent to the host: no host call, no Operation
 //! log entry.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::sdk::{Sdk, ann};
 use blackbox::sdk_history::{

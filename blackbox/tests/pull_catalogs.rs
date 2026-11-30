@@ -15,13 +15,6 @@
 //! transaction. With a structure login registered, the pull connects as
 //! it (the log's `user=`), and never as the read or the write login;
 //! without one, as the read login, never as the write login.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::User;
 use blackbox::postgres::for_shared_databases;

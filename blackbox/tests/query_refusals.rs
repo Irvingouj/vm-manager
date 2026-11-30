@@ -8,13 +8,6 @@
 //! Each refusal is checked with every field of its row, in the table's
 //! order where two rows apply at once, with its Operation log entry, and
 //! with the shared database's own server log showing nothing was sent.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::time::Duration;
 

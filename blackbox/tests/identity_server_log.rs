@@ -24,13 +24,6 @@
 //!   extended protocol's parameters are sent as literals; transaction
 //!   control is left out so that the new transaction is read-write and the
 //!   write is tried for real.)
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::User;
 use blackbox::history::{

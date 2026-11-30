@@ -12,13 +12,6 @@
 //!   any other error is still the fixed `500`;
 //! - a handle kept and used after its request is over is refused by the
 //!   host with `no-request`, or its code simply never runs.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::time::Duration;
 

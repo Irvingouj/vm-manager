@@ -2,13 +2,6 @@
 //! stopping"), the shape of its log, and the start-ups that cannot work
 //! (no `VIBE_DATABASE_URL`, one that cannot be parsed, a Postgres that cannot
 //! be reached or that refuses the role).
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::net::TcpStream;
 use std::time::{Duration, Instant};

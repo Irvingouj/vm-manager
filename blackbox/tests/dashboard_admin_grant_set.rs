@@ -9,13 +9,6 @@
 //! white space around a Group is kept; a body over 4 KiB is `400`
 //! `malformed`; a body not whole within 10 seconds is `408`; a 1,001st Grant
 //! is `409` `too-many`; no such Resource is `404`.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::thread;
 use std::time::{Duration, Instant};

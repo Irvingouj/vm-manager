@@ -5,13 +5,6 @@
 //! requests one after another on one connection, a connection with no
 //! server name, a certificate replaced and waited for, and a connection
 //! left without a handshake timed by how it ended.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::time::{Duration, Instant};
 
@@ -145,16 +138,11 @@ fn the_client_tells_whether_a_server_asked_for_a_client_certificate() {
     listener.set_nonblocking(true).unwrap();
     let address = listener.local_addr().unwrap();
     let server = std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let socket = loop {
-            match listener.accept() {
-                Ok((socket, _)) => break socket,
-                Err(_) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                Err(e) => panic!("no client came: {e}"),
-            }
-        };
+        let socket =
+            blackbox::wait::within(Duration::from_secs(10), Duration::from_millis(20), || {
+                listener.accept().map(|(socket, _)| socket)
+            })
+            .unwrap_or_else(|e| panic!("no client came: {e}"));
         socket.set_nonblocking(false).unwrap();
         socket
             .set_read_timeout(Some(Duration::from_secs(10)))

@@ -8,13 +8,6 @@
 //! contents, content type or size, nor a cursor; the `host-call` record;
 //! the entries found by `?resource=` and by `vibe admin operation-log
 //! --resource`.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::os::unix::fs::symlink;
 

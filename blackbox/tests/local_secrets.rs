@@ -9,13 +9,6 @@
 //! data, the user's data folder, `TMPDIR`, the home) and everything the
 //! commands printed is searched, byte for byte, for the shared database's
 //! logins, its name, and values of its rows.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::local::{BUILDER, Board, DEVOPS, OUTSIDER, files_holding};
 use blackbox::scenario::assert_none_holds;

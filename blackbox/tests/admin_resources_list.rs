@@ -10,13 +10,6 @@
 //! database before the program starts (registering 1,000 one by one through
 //! the API takes minutes); the program seals them at its start as it does
 //! any clear row.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::time::{Duration, Instant};
 
@@ -29,7 +22,8 @@ use blackbox::resources::{
 use blackbox::scenario::{READERS, Scenario, WRITERS, administrator};
 use blackbox::sealed::{DEVOPS, Sealed, Stored};
 use blackbox::shared_database::{SharedDatabase, find_port, token};
-use blackbox::storage::{FILES, MARKETING, Storage, get, poll_until, wanda};
+use blackbox::storage::{FILES, MARKETING, Storage, get, wanda};
+use blackbox::wait::poll_until;
 use blackbox::{Response, User, VmOptions};
 use serde_json::{Value, json};
 

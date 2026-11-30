@@ -46,6 +46,7 @@ use crate::scenario::{
 use crate::shared_database::SharedDatabase;
 use crate::shared_database::token;
 use crate::vm::{INSTALLER, Vm, VmOptions, fixture_bundle};
+use crate::wait::poll_until;
 
 /// The Storage Resource most tests register.
 pub const MARKETING: &str = "marketing";
@@ -1126,34 +1127,6 @@ pub fn assert_nowhere(vm: &Vm, texts: &[String], needle: &str, what: &str, conte
             line.raw
         );
     }
-}
-
-/// The rig's one polling loop: calls `probe` until `done` holds for what it
-/// gave, or until `within` has passed since the first call, sleeping `every`
-/// between tries. Returns what the last probe gave, done or not: the caller
-/// says what to do (and what to say) when it is not. `probe` is called at
-/// least once, so a `within` of zero is one look.
-pub fn poll_until<T>(
-    within: Duration,
-    every: Duration,
-    mut probe: impl FnMut() -> T,
-    done: impl Fn(&T) -> bool,
-) -> T {
-    let deadline = Instant::now() + within;
-    loop {
-        let seen = probe();
-        if done(&seen) || Instant::now() >= deadline {
-            return seen;
-        }
-        std::thread::sleep(every);
-    }
-}
-
-/// Waits up to `within` for `condition`, checking every 100 ms.
-pub fn eventually(within: Duration, mut condition: impl FnMut() -> bool) -> bool {
-    poll_until(within, Duration::from_millis(100), &mut condition, |held| {
-        *held
-    })
 }
 
 /// Makes a sparse file of `size` bytes at `path`: zeros, but every

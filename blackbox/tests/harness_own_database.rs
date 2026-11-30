@@ -7,13 +7,6 @@
 //!
 //! These pass before the program has own databases: they test the harness,
 //! not the program.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::Platform;
 use blackbox::own_database::{

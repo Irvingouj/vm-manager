@@ -18,13 +18,6 @@
 //!   runtime role through its role settings (`ALTER ROLE ... SET`, made by
 //!   the harness's superuser, the program then started again so that its
 //!   connections are new).
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::User;
 use blackbox::history::{APP, history_after, history_standard, last_history_id};

@@ -10,7 +10,7 @@ use std::time::Duration;
 use crate::own_database::literal;
 use crate::postgres::PrivatePostgres;
 use crate::sql::Sql;
-use crate::storage::poll_until;
+use crate::wait::poll_until;
 
 /// One entry of the server log: one prefixed line and the lines that
 /// continue it.

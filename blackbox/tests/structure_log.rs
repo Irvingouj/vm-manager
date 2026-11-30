@@ -21,14 +21,6 @@
 //!   is not what the source makes (every event with its level).
 //!
 //! Files only: nothing is built or started.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    clippy::string_slice,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;

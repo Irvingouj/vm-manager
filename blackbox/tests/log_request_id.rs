@@ -5,13 +5,6 @@
 //! `request` equal to the `x-vm-request-id` of the answer that caused
 //! them; two requests give two ids, each on its own record; a record made
 //! outside any request (`listening`) has no `request` member.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::resources::{records_waited, revoke};
 use blackbox::scenario::{RESOURCE, Scenario, resource_body};

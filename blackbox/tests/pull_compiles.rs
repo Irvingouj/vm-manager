@@ -15,13 +15,6 @@
 //! typed `unknown`). Each test copies it into a temporary project under the
 //! repository's `target/`, removes the hand-written `resources/stock/`,
 //! pulls with `vibe pull` into the copy, and runs `tsc` over the copy.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::fs;
 

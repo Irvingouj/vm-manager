@@ -3,13 +3,6 @@
 //! name `vibe`, never `vm`; a new project names `vibe` and `.vibe/` only; a
 //! project's `.vm/` and `vm.dev.json` from before are neither read, moved
 //! nor removed; a `VM_...` variable is not read.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::collections::BTreeMap;
 use std::fs;

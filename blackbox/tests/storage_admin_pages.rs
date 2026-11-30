@@ -5,13 +5,6 @@
 //! has `data-vm-kind="postgres" | "storage"` for what it is registered as,
 //! and a Storage Resource is never said or marked to be a database: the
 //! text of its element does not have the word `database`.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation here is a failing test"
-)]
 
 use blackbox::User;
 use blackbox::admin_pages::{APPLICATIONS, OPERATION_LOG, RESOURCES};

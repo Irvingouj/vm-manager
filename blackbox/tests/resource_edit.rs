@@ -5,13 +5,6 @@
 //! registration, `404`; a `no-grant` refusal names the new contact at once;
 //! it works on a Resource that is not served and on a Storage Resource; the
 //! log record `resource-changed`.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::api::assert_api_error;
 use blackbox::resources::{admin_resource, call, not_served, patch_resource};

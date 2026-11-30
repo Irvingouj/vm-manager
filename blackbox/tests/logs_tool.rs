@@ -3,16 +3,9 @@
 //! logs show, per request, the User, the Version, what was printed and any
 //! uncaught error with its stack; they can be followed live and filtered by
 //! request; each command has a JSON form).
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use blackbox::api::parse_rfc3339;
 use blackbox::http::keys_of;
@@ -22,6 +15,7 @@ use blackbox::logs::{
 };
 use blackbox::own_database::Own;
 use blackbox::tool::{Broken, Machine, Running};
+use blackbox::wait;
 use blackbox::{INSTALLER, Response, User, Vm, VmOptions};
 use serde_json::{Value, json};
 
@@ -352,22 +346,22 @@ fn vm_logs_in_words_lets_no_control_character_reach_the_terminal_and_indents_a_m
 /// Waits until what `running` printed satisfies `done`, at most
 /// [`FOLLOW_WAIT`]; fails saying what it waited for.
 fn wait_for_output(running: &mut Running, what: &str, done: impl Fn(&str) -> bool) -> String {
-    let deadline = Instant::now() + FOLLOW_WAIT;
-    loop {
+    wait::within(FOLLOW_WAIT, Duration::from_millis(100), || {
         let out = running.stdout_so_far();
         if done(&out) {
-            return out;
+            return Ok(out);
         }
         assert!(
             !running.has_ended(),
             "expected `vibe logs --follow` to go on running while waiting for {what}; it ended, having printed\n{out}"
         );
-        assert!(
-            Instant::now() < deadline,
+        Err(out)
+    })
+    .unwrap_or_else(|out| {
+        panic!(
             "expected `vibe logs --follow` to print {what} within {FOLLOW_WAIT:?}, it printed\n{out}"
-        );
-        thread::sleep(Duration::from_millis(100));
-    }
+        )
+    })
 }
 
 fn complete_lines(out: &str) -> Vec<&str> {
@@ -596,9 +590,14 @@ fn a_reader_that_goes_away_while_it_runs_ends_vm_logs_follow_with_1_at_the_next_
         // it goes on until the next entry. (In words the rest of the first
         // entry may already find no reader.)
         if args.contains(&"--json") {
-            thread::sleep(Duration::from_millis(1500));
+            // It must not end within 1.5 s.
+            let ended = wait::eventually_every(
+                Duration::from_millis(1500),
+                Duration::from_millis(50),
+                || running.has_ended(),
+            );
             assert!(
-                !running.has_ended(),
+                !ended,
                 "expected `vibe {}` to go on running until it prints again",
                 args.join(" ")
             );

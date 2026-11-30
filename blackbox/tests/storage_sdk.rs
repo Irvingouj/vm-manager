@@ -13,13 +13,6 @@
 //! is refused, and the readers each once, are in
 //! `blackbox/tests/storage_stream_*.rs`. The compile errors are the type
 //! tests of `blackbox/sdk-types/projects/storage/`.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::User;
 use blackbox::http::Response;

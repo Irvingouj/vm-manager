@@ -8,13 +8,6 @@
 //! Each test starts from a project whose first migration `drizzle-kit`
 //! made by hand, changes `src/db/schema.ts` in the one way it is about, and
 //! runs `vibe generate` on a machine that is not signed in.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::time::Duration;
 

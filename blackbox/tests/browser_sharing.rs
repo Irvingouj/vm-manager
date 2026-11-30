@@ -6,13 +6,6 @@
 //! Acceptance criteria: "In a real browser, as tests of the gate: ...
 //! sharing and unsharing by the Dashboard's forms; a refusal shown in
 //! words".
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::firefox::{self, Firefox};
 use blackbox::sessions::{ADA, GRACE, ada, grace};

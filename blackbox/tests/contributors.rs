@@ -7,13 +7,6 @@
 //!
 //! Acceptance criterion: "A Contributor adds and removes Contributors,
 //! people or Groups; the last Contributor cannot be removed."
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::api::{marked_bundle, version_body};
 use blackbox::logs::{from_to, go_back, page};

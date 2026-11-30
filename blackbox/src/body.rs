@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 
 use crate::http::{User, first_header};
-use crate::storage::poll_until;
+use crate::wait::poll_until;
 
 /// The most a request's body may state, under `vibe serve` and in the local
 /// run alike (CONTRACT.md, "What an Application is handed"): 5 GiB and
@@ -790,14 +790,17 @@ pub fn peak_rss_during<T>(pid: u32, work: impl FnOnce() -> T) -> (T, u64) {
     let peak = AtomicU64::new(try_memory_of(pid, "VmRSS").unwrap_or(0));
     std::thread::scope(|scope| {
         let sampling = scope.spawn(|| {
-            while !done.load(Ordering::Relaxed) {
+            crate::wait::forever(Duration::from_millis(20), || {
+                if done.load(Ordering::Relaxed) {
+                    return Some(());
+                }
                 // The process may be gone (ended by the rig's cap): stop quietly.
                 let Some(now) = try_memory_of(pid, "VmRSS") else {
-                    break;
+                    return Some(());
                 };
                 peak.fetch_max(now, Ordering::Relaxed);
-                std::thread::sleep(Duration::from_millis(20));
-            }
+                None
+            });
         });
         let outcome = work();
         done.store(true, Ordering::Relaxed);

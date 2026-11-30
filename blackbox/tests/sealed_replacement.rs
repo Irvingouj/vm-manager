@@ -9,22 +9,15 @@
 //!
 //! This binary turns logging on for the instance the platform databases live
 //! on, as `sealed_statements` does, and is a test binary of its own.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::time::{Duration, Instant};
 
-use blackbox::VmOptions;
 use blackbox::connection::SecretKey;
 use blackbox::postgres::shared;
 use blackbox::scenario::assert_error_kind;
 use blackbox::sealed::{SHOP, Sealed, Stored};
 use blackbox::server_log::{entries, log_everything, sent_by};
+use blackbox::{VmOptions, wait};
 use serde_json::{Value, json};
 
 /// How many statements the program sent to the platform database that write
@@ -63,10 +56,14 @@ fn a_replacement_that_fails_is_tried_at_most_once_in_ten_seconds_and_each_use_is
     let skip = entries(shared()).len();
     let began = Instant::now();
     let mut answers: Vec<Value> = Vec::new();
-    while began.elapsed() < Duration::from_secs(8) {
+    // A use every 900 ms for 8 s.
+    wait::forever(Duration::from_millis(900), || {
+        if began.elapsed() >= Duration::from_secs(8) {
+            return Some(());
+        }
         answers.push(s.read_shop().1);
-        std::thread::sleep(Duration::from_millis(900));
-    }
+        None
+    });
     for (at, answer) in answers.iter().enumerate() {
         assert_error_kind(
             answer,

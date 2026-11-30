@@ -7,13 +7,6 @@
 //! refused; a statement under way is not cut; a transaction already open
 //! has its next statement refused and is not rolled back by the revoke
 //! itself.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::thread;
 use std::time::{Duration, Instant};
@@ -28,6 +21,7 @@ use blackbox::shared_database::token;
 use blackbox::transactions::{
     APP, Target, Txs, begin, query_in, rollback, sleep, slow_select, wanda,
 };
+use blackbox::wait;
 use blackbox::{User, VmOptions};
 use serde_json::{Value, json};
 
@@ -200,21 +194,17 @@ fn a_transaction_already_open_has_its_next_statement_refused_and_is_not_rolled_b
     let (answers, still_open) = thread::scope(|scope| {
         let sending = scope.spawn(|| t.run(&trent, APP, &steps).1);
         // The begin and the first statement are decided.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while t
-            .vm()
-            .records()
-            .iter()
-            .filter(|r| event(r) == "host-call" && user_of(r) == Some("trent"))
-            .count()
-            < 2
-        {
-            assert!(
-                Instant::now() < deadline,
-                "the harness's own check: the first statement of the transaction was decided"
-            );
-            thread::sleep(Duration::from_millis(20));
-        }
+        assert!(
+            wait::eventually_every(Duration::from_secs(10), Duration::from_millis(20), || {
+                t.vm()
+                    .records()
+                    .iter()
+                    .filter(|r| event(r) == "host-call" && user_of(r) == Some("trent"))
+                    .count()
+                    >= 2
+            }),
+            "the harness's own check: the first statement of the transaction was decided"
+        );
         revoke(&t.scenario.admin(), RESOURCE, "writers").expect_status(200);
         // The revoke itself rolls nothing back: the transaction is still
         // open at the shared database while the request sleeps.

@@ -3,13 +3,6 @@
 //! logged": only a Platform administrator can register a Resource or write
 //! a Grant). Whether the API ever returns a Resource's credentials is in
 //! `credentials.rs`.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::api::{assert_json_content_type, assert_recent_rfc3339};
 use blackbox::http::keys_of;

@@ -13,13 +13,6 @@
 //! of all. The files are parsed as YAML (a comment is not read); Compose's
 //! own merge (`!reset`, lists appended) is read as Compose 2.24 and later
 //! do it.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::release::read_repository_file;
 use yaml_rust2::{Yaml, YamlLoader};

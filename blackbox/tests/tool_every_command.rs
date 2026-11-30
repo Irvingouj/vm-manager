@@ -2,13 +2,6 @@
 //! command"; ticket "The tool signs in, and lists Resources and
 //! Applications": every command has a JSON form, exit codes separate
 //! failure from refused-or-waiting, and the help says which is which).
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::postgres::{Platform, PrivatePostgres};
 use blackbox::scenario::Scenario;

@@ -6,13 +6,6 @@
 //! when the transaction ends, so the next operation on the same connection
 //! sees its own; and an Application that overwrites them in its statement
 //! changes nothing for anyone else and nothing in the Operation log.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::collections::{BTreeMap, BTreeSet};
 

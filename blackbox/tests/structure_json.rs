@@ -28,13 +28,9 @@
 //!
 //! Not read: vendored code, comments and test modules. Files only: nothing
 //! is built.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
+#![expect(
     clippy::string_slice,
-    reason = "test code: a failed expectation is a failing test"
+    reason = "source text is sliced at positions found in that same text"
 )]
 
 use std::collections::BTreeMap;

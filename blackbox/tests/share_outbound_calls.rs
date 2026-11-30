@@ -7,19 +7,13 @@
 //! the program's log has one `share-full` record, `outbound-calls`.
 //!
 //! Time: about 20 seconds.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::thread;
 use std::time::{Duration, Instant};
 
 use blackbox::outbound::{APP, OPEN_LOOPBACK, Origin, Outbound, Reply, bob};
 use blackbox::records::event;
+use blackbox::wait;
 use serde_json::Value;
 
 /// A: [`APP`], which fills its share. B: the same fixture beside it.
@@ -75,10 +69,9 @@ fn an_application_with_64_calls_under_way_waits_5_seconds_for_the_65th_while_ano
             .collect();
 
         // All 64 are under way at the origin.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while origin.max_in_flight() < 64 && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(50));
-        }
+        wait::eventually_every(Duration::from_secs(10), Duration::from_millis(50), || {
+            origin.max_in_flight() >= 64
+        });
         assert_eq!(
             origin.max_in_flight(),
             64,

@@ -31,13 +31,6 @@
 //!   `change_history`), `bytes`, `unavailable` (the own database out of
 //!   reach; the platform database's is `log-unavailable`, in section 2).
 //! - One Operation log entry per read, written before anything is read.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::thread;
 use std::time::{Duration, Instant};
@@ -57,6 +50,7 @@ use blackbox::own_database::{
 use blackbox::postgres::PrivatePostgres;
 use blackbox::scenario::{assert_database_error, assert_limit, assert_malformed, lines};
 use blackbox::transactions::{Target, begin, commit, execute_in, rollback, step, tx};
+use blackbox::wait;
 use blackbox::{INSTALLER, Platform, User, VmOptions, fixture_bundle};
 use serde_json::{Value, json};
 
@@ -1856,16 +1850,18 @@ fn a_read_held_up_past_ten_seconds_is_ended_at_the_time_limit_with_its_entry_wri
             let got = run_for(&own, &alice(), APP, std::slice::from_ref(&call), 40);
             (got, started.elapsed())
         });
-        let deadline = Instant::now() + Duration::from_secs(8);
-        let mut unfinished = None;
-        while Instant::now() < deadline && unfinished.is_none() {
-            unfinished = own.log().into_iter().find(|e| {
-                e["operation"] == "history"
-                    && e["outcome"] == "unfinished"
-                    && e["statement"] == statement.as_str()
-            });
-            thread::sleep(Duration::from_millis(200));
-        }
+        let unfinished = wait::poll_until(
+            Duration::from_secs(8),
+            Duration::from_millis(200),
+            || {
+                own.log().into_iter().find(|e| {
+                    e["operation"] == "history"
+                        && e["outcome"] == "unfinished"
+                        && e["statement"] == statement.as_str()
+                })
+            },
+            Option::is_some,
+        );
         let (got, elapsed) = reading.join().unwrap();
         (got, elapsed, unfinished)
     });
@@ -1991,20 +1987,20 @@ fn a_read_when_the_own_database_cannot_be_reached_is_unavailable() {
         "ALTER DATABASE {} WITH ALLOW_CONNECTIONS false",
         ident(&db.name)
     ));
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let left: i64 = instance
-            .value(&format!(
-                "SELECT count(pg_terminate_backend(pid))::text FROM pg_stat_activity WHERE datname = {} AND pid <> pg_backend_pid()",
-                literal(&db.name)
-            ))
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
-        if left == 0 || Instant::now() >= deadline {
-            break;
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
+    wait::poll_until(
+        Duration::from_secs(10),
+        Duration::from_millis(100),
+        || -> i64 {
+            instance
+                .value(&format!(
+                    "SELECT count(pg_terminate_backend(pid))::text FROM pg_stat_activity WHERE datname = {} AND pid <> pg_backend_pid()",
+                    literal(&db.name)
+                ))
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0)
+        },
+        |left| *left == 0,
+    );
     let (response, answers) = run_for(&own, &alice(), APP, std::slice::from_ref(&call), 40);
     instance.batch(&format!(
         "ALTER DATABASE {} WITH ALLOW_CONNECTIONS true",
@@ -2024,18 +2020,19 @@ fn a_read_when_the_own_database_cannot_be_reached_is_unavailable() {
         "the entry of the read that could not reach the own database",
     );
     // Reachable again: a later read is answered.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
+    wait::within(Duration::from_secs(10), Duration::from_millis(250), || {
         let (_, answer) = read(&own, APP, &alice(), &call);
         if answer["ok"]["changes"].as_array().map(Vec::len) == Some(1) {
-            break;
+            Ok(())
+        } else {
+            Err(answer)
         }
-        assert!(
-            Instant::now() < deadline,
+    })
+    .unwrap_or_else(|answer| {
+        panic!(
             "expected a read answered within 10 s of the own database being reachable again, last got {answer}"
-        );
-        thread::sleep(Duration::from_millis(250));
-    }
+        )
+    });
 }
 
 /// CONTRACT.md, "Limits": "When ... the shipment before the read fails

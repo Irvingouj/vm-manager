@@ -90,11 +90,16 @@ fn watch(pid: u32, started: Option<u64>, cap: u64, stop: &AtomicBool) {
     if started.is_none() {
         return;
     }
-    while !stop.load(Ordering::Relaxed) {
-        let Some(own) = held_by(pid) else { return };
+    crate::wait::forever(EVERY, || {
+        if stop.load(Ordering::Relaxed) {
+            return Some(());
+        }
+        let Some(own) = held_by(pid) else {
+            return Some(());
+        };
         // Another process has the id now: the one watched is gone.
         if started_at(pid) != started {
-            return;
+            return Some(());
         }
         let engines = engines_of(pid);
         let held = engines
@@ -116,10 +121,10 @@ fn watch(pid: u32, started: Option<u64>, cap: u64, stop: &AtomicBool) {
                     end(engine);
                 }
             }
-            return;
+            return Some(());
         }
-        thread::sleep(EVERY);
-    }
+        None
+    });
 }
 
 pub fn end(pid: u32) {
@@ -232,7 +237,6 @@ mod tests {
     #[test]
     fn a_process_past_the_cap_is_ended_and_one_within_it_is_not() {
         use std::os::unix::process::ExitStatusExt;
-        use std::time::Instant;
 
         if !std::path::Path::new("/proc/self/status").exists() {
             return;
@@ -247,16 +251,12 @@ mod tests {
 
         let mut past = stand_in();
         let watch = Watch::with_cap(past.id(), 32 * 1024 * 1024);
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let ended = loop {
-            if let Some(status) = past.try_wait().expect("the stand-in can be asked") {
-                break Some(status);
-            }
-            if Instant::now() >= deadline {
-                break None;
-            }
-            thread::sleep(Duration::from_millis(20));
-        };
+        let ended = crate::wait::within(Duration::from_secs(10), Duration::from_millis(20), || {
+            past.try_wait()
+                .expect("the stand-in can be asked")
+                .ok_or(())
+        })
+        .ok();
         drop(watch);
         drop(past.kill());
         drop(past.wait());
@@ -288,7 +288,6 @@ mod tests {
     #[test]
     fn a_child_of_the_same_executable_counts_and_is_ended_with_its_parent() {
         use std::os::unix::process::ExitStatusExt;
-        use std::time::Instant;
 
         if !std::path::Path::new("/proc/self/task").exists()
             || !std::path::Path::new("/bin/bash").exists()
@@ -304,36 +303,30 @@ mod tests {
             .spawn()
             .expect("bash starts");
         // The child is there once the parent has started it.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let child = loop {
-            if let Some((child, _)) = engines_of(parent.id()).first() {
-                break Some(*child);
-            }
-            if Instant::now() >= deadline {
-                break None;
-            }
-            thread::sleep(Duration::from_millis(20));
-        };
+        let every = Duration::from_millis(20);
+        let child = crate::wait::within(Duration::from_secs(10), every, || {
+            engines_of(parent.id())
+                .first()
+                .map(|(child, _)| *child)
+                .ok_or(())
+        })
+        .ok();
         let watch = Watch::with_cap(parent.id(), 48 * 1024 * 1024);
-        let deadline = Instant::now() + Duration::from_secs(15);
-        let ended = loop {
-            if let Some(status) = parent.try_wait().expect("the stand-in can be asked") {
-                break Some(status);
-            }
-            if Instant::now() >= deadline {
-                break None;
-            }
-            thread::sleep(Duration::from_millis(20));
-        };
+        let ended = crate::wait::within(Duration::from_secs(15), every, || {
+            parent
+                .try_wait()
+                .expect("the stand-in can be asked")
+                .ok_or(())
+        })
+        .ok();
         drop(watch);
         drop(parent.kill());
         drop(parent.wait());
         let child = child.expect("the shell's child of the same executable is found");
         // Ended by the rig too: gone, or no longer the process it was.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while held_by(child).is_some_and(|held| held > 0) && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(20));
-        }
+        crate::wait::eventually_every(Duration::from_secs(5), every, || {
+            !held_by(child).is_some_and(|held| held > 0)
+        });
         let child_left = held_by(child).unwrap_or(0);
         end(child);
         assert_eq!(

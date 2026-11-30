@@ -7,13 +7,6 @@
 //! (ignored files do not count), else `uncommitted-changes` with the files
 //! relative to the project, at most 50 and `more`, and nothing sent. The
 //! Version's commit is `HEAD`.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::fs;
 use std::path::Path;

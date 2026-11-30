@@ -13,13 +13,6 @@
 //! `PATH` (and no `CARGO` set) that record every call and answer as each
 //! case says, never a real gate. Cargo's lines are its own wording, taken
 //! from a real failing run of cargo 1.99 on a scratch workspace.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::time::Duration;
 

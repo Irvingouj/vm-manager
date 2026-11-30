@@ -30,14 +30,10 @@
 //!   is not one this reader knows fails a test (`unread_macros`).
 //! - Not read: `include!`d files (every `include!` is counted), and the code
 //!   a macro defined in another crate generates.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
+#![expect(
     clippy::collapsible_if,
     clippy::if_same_then_else,
-    reason = "test code: a failed expectation is a failing test"
+    reason = "nested `if`s that read as the rule they check; branches kept apart by the case they name"
 )]
 
 use std::collections::{BTreeMap, HashSet};

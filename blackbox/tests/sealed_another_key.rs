@@ -5,13 +5,6 @@
 //! `own-database-passwords-replaced`, and nothing of its data or Change
 //! history is touched. A key that is not 32 bytes in base64 is still a
 //! start-up failure.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::time::Duration;
 
@@ -22,7 +15,7 @@ use blackbox::connection::SecretKey;
 use blackbox::own_database::{OwnDatabase, first_tables, own_execute, own_query};
 use blackbox::scenario::{Expected, assert_entry, assert_error_kind};
 use blackbox::sealed::{BOARD, DEVOPS, SHOP, Sealed, Stored, rita};
-use blackbox::{Vm, VmOptions};
+use blackbox::{Vm, VmOptions, wait};
 use serde_json::{Value, json};
 
 /// A platform database made with the harness's key: DEVOPS, BOARD and SHOP
@@ -121,10 +114,10 @@ fn with_another_key_an_own_database_is_not_served_until_used_and_then_gets_new_p
             .value("SELECT count(*) FROM change_history")
             .unwrap()
     };
-    let began = std::time::Instant::now();
-    while history_now() == "0" && began.elapsed() < Duration::from_secs(10) {
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    // Asserted below, with the history read again.
+    wait::eventually_every(Duration::from_secs(10), Duration::from_millis(100), || {
+        history_now() != "0"
+    });
     let history = history_now();
     assert_ne!(
         history, "0",

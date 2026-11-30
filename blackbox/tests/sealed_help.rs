@@ -3,13 +3,6 @@
 //! earlier sections"): `vibe serve --help`, and `deploy/README.md`, which
 //! also says that losing the key means supplying every Resource's logins
 //! again.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::time::Duration;
 

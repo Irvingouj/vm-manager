@@ -6,13 +6,6 @@
 //! /v1/tool-credentials/current` ends it, `GET /v1/me` says who is signed
 //! in, and an ended credential is refused the same whatever ended it. The
 //! platform keeps no usable form of it and never logs it.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::collections::BTreeSet;
 use std::thread;

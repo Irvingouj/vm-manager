@@ -10,13 +10,6 @@
 //! one fault is the certificate's name or time. `PUT /v1/oidc` is `422`
 //! `identity-provider-unusable`, the message says which it was, and nothing
 //! is connected. (The authority not known: `ca_file.rs`.)
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::assert_api_error;
 use blackbox::connection::Connection;

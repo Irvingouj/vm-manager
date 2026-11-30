@@ -30,8 +30,7 @@ use std::io::Write;
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
@@ -39,8 +38,8 @@ use crate::http::Acceptor;
 use crate::project::{kill_all, manifest_ts, new_project_in_repository};
 use crate::sdk::TempProject;
 use crate::shared_database::token;
-use crate::storage::poll_until;
 use crate::tool::{Machine, Run, Running};
+use crate::wait::{self, Probe, poll_until};
 
 /// How long one local command may take before the harness gives up: below
 /// the command's own 300 s, above a first run's `initdb`, build and
@@ -775,18 +774,19 @@ pub fn wait_for_postmaster(
     running: &mut crate::tool::Running,
     limit: Duration,
 ) -> Option<Postmaster> {
-    let deadline = Instant::now() + limit;
-    loop {
+    wait::probe(limit, Duration::from_millis(50), || {
         if let Some(found) = postmaster_of(dir).filter(|p| crate::project::is_running(p.pid)) {
-            return Some(found);
+            return Probe::Done(found);
         }
         // A run that has ended will start no Postgres: waiting longer
         // would only make a failing test slow.
-        if Instant::now() >= deadline || running.has_ended() {
-            return None;
+        if running.has_ended() {
+            Probe::GiveUp(())
+        } else {
+            Probe::Again(())
         }
-        thread::sleep(Duration::from_millis(50));
-    }
+    })
+    .ok()
 }
 
 /// Whether something accepts a connection on 127.0.0.1 at `port`.

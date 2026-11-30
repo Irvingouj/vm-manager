@@ -17,13 +17,6 @@
 //! Acceptance criterion (ticket "The Dashboard for Platform
 //! administrators"): "A Platform administrator sees every Application with
 //! its usage, its Contributors and its Declared access in the browser."
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::admin::{disable_ok, list_page, place_usage};
 use blackbox::admin_pages::APPLICATIONS;

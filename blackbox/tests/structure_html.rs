@@ -45,13 +45,9 @@
 //! The engine, the runner, `main.rs`, `boundary.rs` and
 //! `tool/project_tools.rs` build no HTML (`main.rs` holds two `<domain>`
 //! placeholders in words, a row below).
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
+#![expect(
     clippy::string_slice,
-    reason = "test code: a failed expectation is a failing test"
+    reason = "source text is sliced at positions found in that same text"
 )]
 
 use std::collections::{BTreeMap, BTreeSet};

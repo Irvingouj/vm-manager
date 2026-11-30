@@ -14,13 +14,6 @@
 //!
 //! The own database's pool holds a few connections and a call waits for one
 //! at most 5 seconds, so what waits is held for 5 seconds or the sleep.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::User;
 use blackbox::body::memory_of;

@@ -23,13 +23,6 @@
 //! A `query` calling the same code fails with `25006` and changes nothing.
 //! What reading and writing rows brings with it is not refused and is
 //! recorded. A Version sent while writes are being made fails none of them.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};

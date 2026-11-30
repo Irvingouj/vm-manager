@@ -8,13 +8,6 @@
 //! digits>`, two spaces, the name, in the names' order, so that
 //! `sha256sum --check SHA256SUMS` passes there, `--ignore-missing` checks
 //! the files that are there, and a file changed afterwards fails it.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::fs;
 use std::path::Path;

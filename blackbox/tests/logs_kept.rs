@@ -3,13 +3,6 @@
 //! platform's API", "Bounds"). Apart from the other tests of logs because
 //! it makes more than 5,100 requests, one after another, and waits only for
 //! the last one's entry.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::time::Instant;
 

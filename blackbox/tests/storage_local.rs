@@ -13,18 +13,11 @@
 //! empties every local Storage folder but keeps it; `vibe dev`'s page
 //! `/_vm/test-user` shows the access each test User's Groups give on
 //! Storage Resources too.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation here is a failing test"
-)]
 
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use blackbox::dev::Dev;
 use blackbox::local::{BUILDER, OUTSIDER, dev_json, write_dev_json};
@@ -34,6 +27,7 @@ use blackbox::storage::{
     FILES_CONTACT, MARKETING, my_uid, place, statement_of, storage_expected, tree,
 };
 use blackbox::storage_tool::{Files, assert_storages, stale_storage_json};
+use blackbox::wait;
 use serde_json::{Value, json};
 
 /// The Application's answer inside what `vibe request --json` printed.
@@ -894,23 +888,22 @@ fn the_rebuilt_line_in_words_has_one_line_for_each_storage() {
     fs::write(&index, format!("{code}\n// a change to rebuild by\n")).unwrap();
     let got = browser.get("/");
     assert_eq!(got.status, 200, "{}", got.describe());
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
+    wait::within(Duration::from_secs(60), Duration::from_millis(50), || {
         let words = dev.stdout();
-        let after = words.get(seen..).unwrap_or_default();
+        let after = words.get(seen..).unwrap_or_default().to_owned();
         if after.lines().any(|l| {
             l.contains(MARKETING)
                 && l.contains(".vibe/local/storage/marketing")
                 && !l.contains("GET")
         }) {
-            break;
+            Ok(())
+        } else {
+            Err(after)
         }
-        assert!(
-            Instant::now() < deadline,
-            "expected a line for the Storage Resource in the words of the rebuild, got\n{after}"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    })
+    .unwrap_or_else(|after| {
+        panic!("expected a line for the Storage Resource in the words of the rebuild, got\n{after}")
+    });
     dev.stop("INT").expect_code(0);
 }
 

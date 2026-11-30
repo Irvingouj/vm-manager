@@ -5,21 +5,14 @@
 //! is not a Platform administrator (exit code 3, reason
 //! `not-an-administrator`); what the tool refuses before it asks (exit
 //! code 2, nothing asked); `vibe --help` and `vibe admin --help`.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
-use std::thread;
 use std::time::Duration;
 
 use blackbox::admin::administrator;
 use blackbox::outbound_surface::{add, alice, asked, entries, hosts, signed_in, start};
 use blackbox::project::{help_commands, squashed};
 use blackbox::tool::{Machine, Run};
+use blackbox::wait;
 use serde_json::json;
 
 fn json_run(machine: &Machine, args: &[&str]) -> Run {
@@ -318,9 +311,14 @@ fn what_the_tool_checks_before_it_asks_is_exit_code_2_and_asks_nothing() {
     ] {
         let before = asked(&vm);
         json_run(&machine, &args).expect_code(0);
-        thread::sleep(Duration::from_millis(200));
+        let after = wait::poll_until(
+            Duration::from_millis(200),
+            Duration::from_millis(10),
+            || asked(&vm),
+            |n| *n > before,
+        );
         assert!(
-            asked(&vm) > before,
+            after > before,
             "the harness's own check: a well-formed `vibe {}` asks the installation",
             args.join(" ")
         );
@@ -386,9 +384,15 @@ fn what_the_tool_checks_before_it_asks_is_exit_code_2_and_asks_nothing() {
             "expected the usage text on standard error\n{}",
             run.describe()
         );
-        thread::sleep(Duration::from_millis(100));
+        // None may come within 100 ms.
+        let after = wait::poll_until(
+            Duration::from_millis(100),
+            Duration::from_millis(10),
+            || asked(&vm),
+            |n| *n != before,
+        );
         assert_eq!(
-            asked(&vm),
+            after,
             before,
             "expected nothing asked of the installation for `vibe {}`",
             args.join(" ")
@@ -425,8 +429,14 @@ fn a_name_whose_last_label_is_a_number_is_refused_by_the_tool_before_it_asks() {
                 "expected exit code 2 for `vibe admin outbound {verb} {entry}`\n{}",
                 run.describe()
             );
-            thread::sleep(Duration::from_millis(100));
-            assert_eq!(asked(&vm), before, "expected nothing asked for {entry}");
+            // None may come within 100 ms.
+            let after = wait::poll_until(
+                Duration::from_millis(100),
+                Duration::from_millis(10),
+                || asked(&vm),
+                |n| *n != before,
+            );
+            assert_eq!(after, before, "expected nothing asked for {entry}");
         }
     }
     assert!(hosts(&vm).is_empty());

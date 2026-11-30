@@ -10,13 +10,6 @@
 //! exactly those people can open it; after unsharing they cannot"; "The
 //! tool's list of Applications for a person is exactly those they
 //! contribute to or that are shared with them".
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::sync::Barrier;
 use std::thread;

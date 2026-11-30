@@ -6,13 +6,6 @@
 //! after Application SQL changes settings; the statement check applies;
 //! database errors are answered and logged as on a shared database; and
 //! nothing one operation leaves in its session reaches a later one.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::time::Duration;
 

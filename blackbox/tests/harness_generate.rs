@@ -3,13 +3,6 @@
 //! shapes the tests change the own schema in make what those tests assume,
 //! the journal is read in its order, and the add, copy, drop path made by
 //! hand is applied by the platform over rows that are there.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::fs;
 

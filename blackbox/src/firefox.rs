@@ -61,14 +61,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
-use std::thread;
 use std::time::{Duration, Instant};
 
 use base64::Engine;
 use serde_json::{Value, json};
 
 use crate::program::run_to_exit;
-use crate::storage::poll_until;
+use crate::wait::{self, Missed, Probe, poll_until};
 
 /// The environment variable that names the browser.
 pub const ENV: &str = "VIBE_TEST_BROWSER";
@@ -943,16 +942,25 @@ impl Firefox {
     /// Connects to Marionette and opens the session, checking that it is
     /// this browser's. `Err` with whether another port may be tried.
     fn connect(&mut self) -> Result<(), (String, bool)> {
-        let deadline = Instant::now() + START_TIMEOUT;
         let address = SocketAddr::from((Ipv4Addr::LOCALHOST, self.port));
-        let stream = loop {
+        let connected = wait::probe(START_TIMEOUT, Duration::from_millis(100), || {
             if let Ok(Some(status)) = self.child.try_wait() {
+                return Probe::GiveUp(Some(status));
+            }
+            match TcpStream::connect_timeout(&address, Duration::from_secs(1)) {
+                Ok(stream) => Probe::Done(stream),
+                Err(_) => Probe::Again(None),
+            }
+        });
+        let stream = match connected {
+            Ok(stream) => stream,
+            Err(Missed::GaveUp(Some(status))) => {
                 return Err((
                     format!("the browser ended ({status}) before Marionette listened"),
                     false,
                 ));
             }
-            if Instant::now() >= deadline {
+            Err(_) => {
                 return Err((
                     format!(
                         "Marionette did not listen on port {} within {START_TIMEOUT:?}",
@@ -961,10 +969,6 @@ impl Firefox {
                     true,
                 ));
             }
-            if let Ok(stream) = TcpStream::connect_timeout(&address, Duration::from_secs(1)) {
-                break stream;
-            }
-            thread::sleep(Duration::from_millis(100));
         };
         let set = stream
             .set_read_timeout(Some(COMMAND_TIMEOUT))

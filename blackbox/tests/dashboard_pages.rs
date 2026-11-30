@@ -4,13 +4,6 @@
 //! no script, whom the person is signed in as, everything shown escaped as
 //! HTML, `404` and `405` with `allow`, `HEAD`, `503` with `retry-after`
 //! while the platform database cannot be reached, the `request` record.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::time::Duration;
 

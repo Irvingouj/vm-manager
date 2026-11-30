@@ -10,13 +10,6 @@
 //! kind of change the contract lists gives another fingerprint, and
 //! undoing it (building the probe schema again, with new object ids) gives
 //! the first one back. What is not in the structure changes neither.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::User;
 use blackbox::scenario::{READERS, Scenario};

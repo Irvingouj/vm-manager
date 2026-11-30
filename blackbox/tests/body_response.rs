@@ -15,13 +15,6 @@
 //!
 //! The sending that goes on after the code has ended, and what ends it
 //! early, are in `body_sent_ends.rs`.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;

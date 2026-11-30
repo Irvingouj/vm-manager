@@ -8,13 +8,6 @@
 //! through an OIDC provider and landing on the Dashboard; opening an
 //! Application from it without signing in again; ... sign-out by its
 //! form".
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::firefox::{self, Firefox};
 use blackbox::sessions::{ADA, ada, grace};

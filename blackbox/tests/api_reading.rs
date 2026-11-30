@@ -6,13 +6,6 @@
 //! broken `%` escape anywhere, one nobody names included, is `400`
 //! `malformed`; a parameter a path names, given twice, is `400`
 //! `malformed`; one it does not name is ignored, given twice too.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::admin::{self, LIST, OPERATION_LOG, administrator};
 use blackbox::api::marked_bundle;

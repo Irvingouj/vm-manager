@@ -12,13 +12,6 @@
 //!
 //! Linux only: the limits are read from `/proc/<pid>/limits`.
 #![cfg(target_os = "linux")]
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::net::TcpStream;
 use std::process::Command;

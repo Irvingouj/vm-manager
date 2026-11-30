@@ -6,13 +6,6 @@
 //! and changes nothing in the old one; `409` `wrong-kind` for a database,
 //! `400` `malformed`, `413` before `403`, `403` `not-an-administrator`,
 //! `404`; no answer or record holds the path.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};

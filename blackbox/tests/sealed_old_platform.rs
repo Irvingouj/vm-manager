@@ -11,13 +11,6 @@
 //! The platform database "from before" is made by running the program,
 //! stopping it, and writing the clear form the program before this ticket
 //! kept back into the rows (`sealed::Before`).
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::VmOptions;
 use blackbox::sealed::{

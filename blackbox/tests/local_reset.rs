@@ -6,13 +6,6 @@
 //!
 //! A project declaring `devops` (pulled), whose own database has `notes`,
 //! with a file of test rows for each.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::path::Path;
 use std::thread;

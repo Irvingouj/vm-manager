@@ -4,13 +4,6 @@
 //! interruption as for `vibe check`; `--timeout`, 300 seconds without it,
 //! `deploy-timed-out`; "A project: Checking a project" for what holds as
 //! for the check; "The tool: Every command").
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;

@@ -11,13 +11,6 @@
 //! with OIDC, a Platform administrator taken out of the Group is refused
 //! from the next renewal on, a confirmation page loaded before and
 //! submitted after included.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::thread;
 use std::time::{Duration, Instant};

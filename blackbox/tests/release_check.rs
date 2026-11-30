@@ -11,13 +11,6 @@
 //! throwaway clone of the repository (the commit checked out, given a
 //! `main` and an `origin/main` there), never in
 //! the repository itself, and nothing is pushed anywhere.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::release::{Clone, IMAGE, Ran, package_version_in, repository_root, run_script};
 

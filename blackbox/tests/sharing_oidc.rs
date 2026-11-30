@@ -6,13 +6,6 @@
 //! stops opening, and stops being a Contributor, at the next renewal), the
 //! `403` page after a sign-in, sign-in first whatever the sharing, and
 //! sharing and unsharing at the next request without signing in again.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::time::{Duration, Instant};
 

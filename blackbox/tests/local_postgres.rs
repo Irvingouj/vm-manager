@@ -10,13 +10,6 @@
 //! the harness's own on 127.0.0.1 (`VIBE_LOCAL_POSTGRES_MIRROR`), holding
 //! zonky's real archive of Postgres 18.6.0, which the harness fetched once
 //! into its cache. The project is a new one, declaring nothing.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::path::Path;
 

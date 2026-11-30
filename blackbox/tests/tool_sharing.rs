@@ -8,16 +8,8 @@
 //! who can now see the Application"; "The tool's list of Applications for
 //! a person is exactly those they contribute to or that are shared with
 //! them".
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use blackbox::deploy::{dana, deploy_in_words, deploy_ok, deploy_project, signed_in};
 use blackbox::project::{help_commands, new_project, paragraphs, squashed, vm_commands_in};
@@ -29,7 +21,7 @@ use blackbox::sharing::{
     user,
 };
 use blackbox::tool::{Machine, Run, bearer};
-use blackbox::{User, Vm, VmOptions, fixture_bundle};
+use blackbox::{User, Vm, VmOptions, fixture_bundle, wait};
 use serde_json::{Value, json};
 
 const APP: &str = "board";
@@ -600,18 +592,21 @@ fn run_as_one_request(vm: &Vm, machine: &Machine, id: &str, args: &[&str], path:
             .count()
     };
     let run = tool_json(machine, args);
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut after = api_requests_of(vm, id);
-    while posts(&after) == posts(&before) {
-        assert!(
-            Instant::now() < deadline,
+    let after = wait::within(Duration::from_secs(10), Duration::from_millis(50), || {
+        let after = api_requests_of(vm, id);
+        if posts(&after) == posts(&before) {
+            Err(())
+        } else {
+            Ok(after)
+        }
+    })
+    .unwrap_or_else(|()| {
+        panic!(
             "expected a `request` record of `POST {path}` for `vibe {}`\n{}",
             args.join(" "),
             run.describe()
-        );
-        thread::sleep(Duration::from_millis(50));
-        after = api_requests_of(vm, id);
-    }
+        )
+    });
     let made = after.get(before.len()..).unwrap_or_default();
     assert_eq!(
         made.len(),

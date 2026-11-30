@@ -10,13 +10,6 @@
 //! `vm.identity()` raises `VM001`, and a change of a captured table fails
 //! with `VM001` for the runtime role, the owner role and the superuser,
 //! leaving neither the change nor a history row.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::User;
 use blackbox::history::{

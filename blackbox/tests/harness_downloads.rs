@@ -11,13 +11,6 @@
 //! case says and counts the requests. The pauses are the caller's: the
 //! cases give short ones; the harness's own callers give
 //! `DOWNLOAD_PAUSES`, checked here to be two, four and eight seconds.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::io::Write;
 use std::net::{Ipv4Addr, TcpListener, TcpStream};

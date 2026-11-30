@@ -25,13 +25,6 @@
 //! write (10 s or more) at least once. Those that also send operations
 //! while a commit is held wait for the program to stop waiting for their
 //! entries, about 20 s more. They run in parallel.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::thread;
 use std::time::{Duration, Instant};
@@ -53,7 +46,7 @@ use blackbox::scenario::{
 use blackbox::server_log::log_everything;
 use blackbox::shared_database::{Login, token};
 use blackbox::sql::Sql;
-use blackbox::{Request, Response, User, Vm, VmOptions, assert_api_error};
+use blackbox::{Request, Response, User, Vm, VmOptions, assert_api_error, wait};
 use serde_json::{Value, json};
 
 const RESOURCE: &str = "devops";
@@ -199,16 +192,15 @@ fn assert_not_shown_meanwhile(vm: &Vm, what: &str) {
 /// what became of the write (which it does once an operation was refused
 /// so).
 fn settled(vm: &Vm, call_of: &Value, what: &str) -> Value {
-    let deadline = Instant::now() + SETTLE;
-    loop {
-        let user = crew(&format!("settled-{}", token()));
-        let answer = call(vm, &user, call_of, what);
-        let unknown = answer["refused"]["refusal"]["reason"] == "grants-unknown";
-        if !unknown || Instant::now() >= deadline {
-            return answer;
-        }
-        thread::sleep(Duration::from_millis(300));
-    }
+    wait::poll_until(
+        SETTLE,
+        Duration::from_millis(300),
+        || {
+            let user = crew(&format!("settled-{}", token()));
+            call(vm, &user, call_of, what)
+        },
+        |answer| answer["refused"]["refusal"]["reason"] != "grants-unknown",
+    )
 }
 
 /// Sends the request `make` builds again and again until it is answered
@@ -216,21 +208,22 @@ fn settled(vm: &Vm, call_of: &Value, what: &str) -> Value {
 /// program is finding the Resource out), within 5 s. A `409` at any point
 /// fails; so does no answer but `503` in 5 s.
 fn asked_again(vm: &Vm, make: &dyn Fn() -> Request, what: &str) -> Response {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let answer = make().send();
-        assert_ne!(
-            answer.status,
-            409,
-            "{what}: expected never `409` because of the program's own earlier write, got\n{}",
-            answer.describe()
-        );
-        if answer.status != 503 || Instant::now() >= deadline {
-            let _ = vm;
-            return answer;
-        }
-        thread::sleep(Duration::from_millis(250));
-    }
+    let _ = vm;
+    wait::poll_until(
+        Duration::from_secs(5),
+        Duration::from_millis(250),
+        || {
+            let answer = make().send();
+            assert_ne!(
+                answer.status,
+                409,
+                "{what}: expected never `409` because of the program's own earlier write, got\n{}",
+                answer.describe()
+            );
+            answer
+        },
+        |answer| answer.status != 503,
+    )
 }
 
 fn contact_of(vm: &Vm) -> String {
@@ -491,9 +484,10 @@ fn a_contact_change_that_lands_after_its_503_is_named_in_the_next_no_grant() {
     );
     postgres.let_through();
     postgres.wait_until_none_waiting("once commits go through");
-    let answer = {
-        let deadline = Instant::now() + SETTLE;
-        loop {
+    let answer = wait::poll_until(
+        SETTLE,
+        Duration::from_millis(300),
+        || {
             let user = User::new(&format!("nora-{}", token())).in_groups(&["elsewhere"]);
             let answer = call(
                 vm,
@@ -501,14 +495,10 @@ fn a_contact_change_that_lands_after_its_503_is_named_in_the_next_no_grant() {
                 &op("query", &sql_on(RESOURCE, "select 1 as one")),
                 "once the change landed",
             );
-            if answer["refused"]["refusal"]["reason"] != "grants-unknown"
-                || Instant::now() >= deadline
-            {
-                break (user, answer);
-            }
-            thread::sleep(Duration::from_millis(300));
-        }
-    };
+            (user, answer)
+        },
+        |(_, answer)| answer["refused"]["refusal"]["reason"] != "grants-unknown",
+    );
     assert_refusal(
         &answer.1,
         "no-grant",
@@ -533,21 +523,21 @@ fn a_contact_change_that_never_lands_leaves_the_old_contact_in_the_next_no_grant
     );
     proxy.fail();
     let user = nora();
-    let deadline = Instant::now() + SETTLE;
-    let answer = loop {
-        let user = User::new(&format!("{}-{}", user.id, token())).in_groups(&["elsewhere"]);
-        let answer = call(
-            vm,
-            &user,
-            &op("query", &sql_on(RESOURCE, "select 1 as one")),
-            "once the change did not land",
-        );
-        if answer["refused"]["refusal"]["reason"] != "grants-unknown" || Instant::now() >= deadline
-        {
-            break (user, answer);
-        }
-        thread::sleep(Duration::from_millis(300));
-    };
+    let answer = wait::poll_until(
+        SETTLE,
+        Duration::from_millis(300),
+        || {
+            let user = User::new(&format!("{}-{}", user.id, token())).in_groups(&["elsewhere"]);
+            let answer = call(
+                vm,
+                &user,
+                &op("query", &sql_on(RESOURCE, "select 1 as one")),
+                "once the change did not land",
+            );
+            (user, answer)
+        },
+        |(_, answer)| answer["refused"]["refusal"]["reason"] != "grants-unknown",
+    );
     assert_refusal(
         &answer.1,
         "no-grant",
@@ -708,14 +698,12 @@ fn a_write_of_the_row_while_another_transaction_holds_it_is_503_after_10_seconds
     drop(holder);
     // Asked again, the lock released: `503` is allowed while the program
     // finds out ("try again shortly"), then `200`.
-    let deadline = Instant::now() + SETTLE;
-    let again = loop {
-        let again = lost_patch(vm, &json!({ "contact": NEW_CONTACT })).send();
-        if again.status != 503 || Instant::now() >= deadline {
-            break again;
-        }
-        thread::sleep(Duration::from_millis(300));
-    };
+    let again = wait::poll_until(
+        SETTLE,
+        Duration::from_millis(300),
+        || lost_patch(vm, &json!({ "contact": NEW_CONTACT })).send(),
+        |again| again.status != 503,
+    );
     assert_eq!(
         again.status,
         200,
@@ -823,32 +811,33 @@ fn a_replacement_given_up_mid_write_that_lands_is_never_served_by_the_old_write_
     postgres.wait_until_none_waiting("once commits go through");
 
     // From the landing on: never a success; settles on `read-only-resource`.
-    let landed = Instant::now();
     let mut seen = Vec::new();
-    let end = loop {
-        let user = crew(&format!("given-up-{}", token()));
-        let m = marker("after-given-up");
-        let answer = call(
-            vm,
-            &user,
-            &op("execute", &insert_note(RESOURCE, &m)),
-            "after the commit landed",
-        );
-        assert!(
-            answer.get("ok").is_none(),
-            "expected no success of an execute after the replacement removing the write login landed, got {answer}"
-        );
-        let reason = answer["refused"]["refusal"]["reason"]
-            .as_str()
-            .or(answer["error"]["kind"].as_str())
-            .unwrap_or("?")
-            .to_owned();
-        seen.push(reason.clone());
-        if reason == "read-only-resource" || landed.elapsed() > Duration::from_secs(8) {
-            break reason;
-        }
-        thread::sleep(Duration::from_millis(300));
-    };
+    let end = wait::poll_until(
+        Duration::from_secs(8),
+        Duration::from_millis(300),
+        || {
+            let user = crew(&format!("given-up-{}", token()));
+            let m = marker("after-given-up");
+            let answer = call(
+                vm,
+                &user,
+                &op("execute", &insert_note(RESOURCE, &m)),
+                "after the commit landed",
+            );
+            assert!(
+                answer.get("ok").is_none(),
+                "expected no success of an execute after the replacement removing the write login landed, got {answer}"
+            );
+            let reason = answer["refused"]["refusal"]["reason"]
+                .as_str()
+                .or(answer["error"]["kind"].as_str())
+                .unwrap_or("?")
+                .to_owned();
+            seen.push(reason.clone());
+            reason
+        },
+        |reason| reason == "read-only-resource",
+    );
     assert_eq!(
         end, "read-only-resource",
         "expected `read-only-resource` within a few seconds with no restart, answers seen: {seen:?}"
@@ -887,21 +876,21 @@ fn a_contact_change_given_up_mid_write_that_lands_is_named_within_a_few_seconds(
     });
     postgres.let_through();
     postgres.wait_until_none_waiting("once commits go through");
-    let landed = Instant::now();
-    let (user, answer) = loop {
-        let user = User::new(&format!("nora-{}", token())).in_groups(&["elsewhere"]);
-        let answer = call(
-            vm,
-            &user,
-            &op("query", &sql_on(RESOURCE, "select 1 as one")),
-            "after the change landed",
-        );
-        let named = answer["refused"]["refusal"]["contact"] == json!(NEW_CONTACT);
-        if named || landed.elapsed() > Duration::from_secs(8) {
-            break (user, answer);
-        }
-        thread::sleep(Duration::from_millis(300));
-    };
+    let (user, answer) = wait::poll_until(
+        Duration::from_secs(8),
+        Duration::from_millis(300),
+        || {
+            let user = User::new(&format!("nora-{}", token())).in_groups(&["elsewhere"]);
+            let answer = call(
+                vm,
+                &user,
+                &op("query", &sql_on(RESOURCE, "select 1 as one")),
+                "after the change landed",
+            );
+            (user, answer)
+        },
+        |(_, answer)| answer["refused"]["refusal"]["contact"] == json!(NEW_CONTACT),
+    );
     assert_refusal(
         &answer,
         "no-grant",
@@ -929,21 +918,21 @@ fn a_replacement_given_up_mid_write_that_never_lands_leaves_the_old_logins_servi
         proxy.held_chunks()
     );
     proxy.fail();
-    let landed = Instant::now();
-    let end = loop {
-        let user = crew(&format!("given-up-{}", token()));
-        let m = marker("never-landed");
-        let answer = call(
-            vm,
-            &user,
-            &op("execute", &insert_note(RESOURCE, &m)),
-            "after the connection was dropped",
-        );
-        if answer.get("ok").is_some() || landed.elapsed() > Duration::from_secs(8) {
-            break answer;
-        }
-        thread::sleep(Duration::from_millis(300));
-    };
+    let end = wait::poll_until(
+        Duration::from_secs(8),
+        Duration::from_millis(300),
+        || {
+            let user = crew(&format!("given-up-{}", token()));
+            let m = marker("never-landed");
+            call(
+                vm,
+                &user,
+                &op("execute", &insert_note(RESOURCE, &m)),
+                "after the connection was dropped",
+            )
+        },
+        |answer| answer.get("ok").is_some(),
+    );
     assert_executed(
         &end,
         &["body"],

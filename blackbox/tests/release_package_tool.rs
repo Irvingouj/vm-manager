@@ -11,13 +11,6 @@
 //!
 //! Against the debug program the gate has, and programs of the test's own
 //! standing in for it (shell scripts that print a first line).
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

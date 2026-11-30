@@ -11,20 +11,13 @@
 //!
 //! Acceptance criterion: "`serve` given a certificate and a key ... serves
 //! HTTPS on its listening address".
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::thread;
 use std::time::{Duration, Instant};
 
 use blackbox::own_tls::{Ended, HANDSHAKE_LIMIT, Hello, Serving, Versions, plain_exchange, shake};
 use blackbox::tls::api_name;
-use blackbox::{DOMAIN, User, Vm, fixture_bundle};
+use blackbox::{DOMAIN, User, Vm, fixture_bundle, wait};
 use rustls::ProtocolVersion;
 use serde_json::json;
 
@@ -206,14 +199,18 @@ fn a_handshake_left_unfinished_is_ended_within_ten_seconds_while_others_are_serv
     // Meanwhile, others are served.
     let began = Instant::now();
     let mut served = 0;
-    while began.elapsed() < Duration::from_secs(8) {
+    // For 8 s, every look asserting.
+    wait::forever(Duration::from_millis(500), || {
+        if began.elapsed() >= Duration::from_secs(8) {
+            return Some(());
+        }
         let mut shaken = shake(address, &serving.hello())
             .unwrap_or_else(|e| panic!("expected other connections served meanwhile: {e}"));
         let (status, _) = shaken.get(&api_name(), "/v1/installation").unwrap();
         assert_eq!(status, 200);
         served += 1;
-        thread::sleep(Duration::from_millis(500));
-    }
+        None
+    });
     for (what, ended) in [
         ("a connection that sent nothing", silent.join().unwrap()),
         (

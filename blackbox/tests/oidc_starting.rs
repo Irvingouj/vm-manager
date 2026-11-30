@@ -9,13 +9,6 @@
 //! listening line's `sign_in`, the bounds of the session settings, no
 //! secret in any output, and a start that asks the identity provider
 //! nothing.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::net::SocketAddr;
 use std::process::Command;

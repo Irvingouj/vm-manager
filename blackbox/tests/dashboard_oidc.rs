@@ -10,13 +10,6 @@
 //! not ask for sign-in again"; "A Contributor shares an Application with a
 //! person, a Group or everyone from the Dashboard, and the change shows for
 //! those people".
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::api::version_body;
 use blackbox::browser::{Browser, Step, describe_steps, query_param};

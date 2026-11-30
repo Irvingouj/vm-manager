@@ -25,13 +25,6 @@
 //!   `vm.identity()` answers the same in every statement; every change is
 //!   in the Change history with the User, the Application, the actor and
 //!   the request.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::thread;
 use std::time::Duration;

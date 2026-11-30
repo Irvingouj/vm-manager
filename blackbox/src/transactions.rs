@@ -27,8 +27,8 @@ use crate::own_database::{Migration, OwnDatabase, literal, version_body_with_mig
 use crate::scenario::{READERS, RESOURCE, Scenario, WRITERS, lines};
 use crate::shared_database::SharedDatabase;
 use crate::sql::Sql;
-use crate::storage::poll_until;
 use crate::vm::{INSTALLER, Vm, fixture_bundle};
+use crate::wait::poll_until;
 
 /// The fixture every raw transaction test runs.
 pub const FIXTURE: &str = "transactions.js";

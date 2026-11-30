@@ -15,13 +15,6 @@
 //! What a run does (that a rehearsal publishes nothing, that the image
 //! pushed is the one built, the order of publishing, the glibc ceiling)
 //! only a run shows: a rehearsal by hand.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::collections::{BTreeMap, BTreeSet};
 

@@ -33,8 +33,8 @@ use crate::postgres::{Platform, PrivatePostgres};
 use crate::records::{event, user_of};
 use crate::scenario::sql_on;
 use crate::sql::Sql;
-use crate::storage::poll_until;
 use crate::vm::Vm;
+use crate::wait::poll_until;
 
 /// How long the program may take to answer while the platform database
 /// holds commits: what it answers then it answers at once.

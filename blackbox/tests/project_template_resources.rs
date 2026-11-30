@@ -10,13 +10,6 @@
 //! served because the installation has no key or the wrong one fails
 //! `unavailable` and nothing in the project is wrong; and it names no `vibe
 //! admin` command.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::project::{new_project, paragraphs, squashed, vm_commands_in};
 use blackbox::tool::Machine;

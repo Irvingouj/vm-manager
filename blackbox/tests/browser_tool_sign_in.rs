@@ -7,16 +7,8 @@
 //!
 //! Acceptance criteria: "In a real browser, as tests of the gate: ... the
 //! confirmation page of the tool's sign-in".
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use blackbox::firefox::{self, Firefox};
 use blackbox::sessions::{ADA, ada, grace};
@@ -24,6 +16,7 @@ use blackbox::tool::{Machine, Running};
 use blackbox::tool_sign_ins::{
     BrowserCommand, OPEN_TIMEOUT, check_code_in, check_code_of, tool_address_in,
 };
+use blackbox::wait;
 use blackbox::walks::{Site, choose_at_provider, click_to_another_page, on_site};
 use url::Url;
 
@@ -54,21 +47,17 @@ fn whoami(site: &Site, machine: &Machine) -> blackbox::tool::Run {
 /// The address and the check code `vibe sign-in --no-browser` wrote on
 /// standard error, waited for.
 fn shown_address_and_code(site: &Site, running: &Running) -> (Url, String) {
-    let deadline = Instant::now() + OPEN_TIMEOUT;
-    loop {
+    wait::within(OPEN_TIMEOUT, Duration::from_millis(50), || {
         let stderr = running.stderr_so_far();
-        if let (Some(address), Some(code)) = (
-            tool_address_in(&stderr, &site.origin("auth")),
-            check_code_in(&stderr),
-        ) {
-            return (address, code);
-        }
-        assert!(
-            Instant::now() < deadline,
+        tool_address_in(&stderr, &site.origin("auth"))
+            .zip(check_code_in(&stderr))
+            .ok_or(())
+    })
+    .unwrap_or_else(|()| {
+        panic!(
             "expected `vibe sign-in --no-browser` to show an address and a check code within {OPEN_TIMEOUT:?}"
-        );
-        thread::sleep(Duration::from_millis(50));
-    }
+        )
+    })
 }
 
 /// Opens the tool's address in the browser and goes through the provider

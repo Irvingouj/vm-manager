@@ -6,13 +6,6 @@
 //! of last change; folders removed when a delete leaves them empty; files
 //! placed by hand; `.vibe-resource` and `.vibe-staging/`; names on the disk
 //! that are not keys.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::os::unix::fs::MetadataExt;
 

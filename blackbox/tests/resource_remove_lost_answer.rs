@@ -22,13 +22,6 @@
 //! and a proxy in front of the platform database that holds the write's
 //! connection and then drops it (the write **never lands**). These tests
 //! are slow by nature (a write's limit is 10 s or more).
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::path::PathBuf;
 use std::thread;
@@ -51,7 +44,7 @@ use blackbox::server_log::log_everything;
 use blackbox::shared_database::{Login, token};
 use blackbox::sql::Sql;
 use blackbox::storage::{FILE_WRITERS, FILES, MARKETING, Place, Storage, put, tree};
-use blackbox::{Request, Response, User, Vm, VmOptions, assert_api_error};
+use blackbox::{Request, Response, User, Vm, VmOptions, assert_api_error, wait};
 use serde_json::{Value, json};
 
 const RESOURCE: &str = "devops";
@@ -119,36 +112,36 @@ fn assert_not_shown_meanwhile(vm: &Vm, resource: &str, group: &str, what: &str) 
 /// The first call as a User of its own that is not refused
 /// `grants-unknown`, waiting up to [`SETTLE`].
 fn settled(vm: &Vm, application: &str, group: &str, call_of: &Value, what: &str) -> Value {
-    let deadline = Instant::now() + SETTLE;
-    loop {
-        let user = User::new(&format!("settled-{}", token())).in_groups(&[group]);
-        let answer = call(vm, application, &user, call_of, what);
-        let unknown = answer["refused"]["refusal"]["reason"] == "grants-unknown";
-        if !unknown || Instant::now() >= deadline {
-            return answer;
-        }
-        thread::sleep(Duration::from_millis(300));
-    }
+    wait::poll_until(
+        SETTLE,
+        Duration::from_millis(300),
+        || {
+            let user = User::new(&format!("settled-{}", token())).in_groups(&[group]);
+            call(vm, application, &user, call_of, what)
+        },
+        |answer| answer["refused"]["refusal"]["reason"] != "grants-unknown",
+    )
 }
 
 /// Sends the request `make` builds until it is answered something but `503`
 /// (allowed for a short while: the program is finding the Resource out),
 /// within 5 s. A `409` at any point fails.
 fn asked_again(make: &dyn Fn() -> Request, what: &str) -> Response {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let answer = make().send();
-        assert_ne!(
-            answer.status,
-            409,
-            "{what}: expected never `409` because of the program's own earlier write, got\n{}",
-            answer.describe()
-        );
-        if answer.status != 503 || Instant::now() >= deadline {
-            return answer;
-        }
-        thread::sleep(Duration::from_millis(250));
-    }
+    wait::poll_until(
+        Duration::from_secs(5),
+        Duration::from_millis(250),
+        || {
+            let answer = make().send();
+            assert_ne!(
+                answer.status,
+                409,
+                "{what}: expected never `409` because of the program's own earlier write, got\n{}",
+                answer.describe()
+            );
+            answer
+        },
+        |answer| answer.status != 503,
+    )
 }
 
 fn lost_delete(vm: &Vm, name: &str) -> Request {
@@ -520,7 +513,7 @@ fn a_location_change_that_never_lands_leaves_the_old_directory_and_nothing_in_th
     );
     assert!(!new.join("after.txt").exists());
     // A change that is given up leaves nothing in the new directory.
-    let clean = blackbox::storage::eventually(SETTLE, || {
+    let clean = blackbox::wait::eventually(SETTLE, || {
         !tree(&new)
             .iter()
             .any(|e| e.starts_with(".vibe-resource") || e.starts_with(".vibe-staging"))
@@ -615,7 +608,7 @@ fn the_programs_names_in(dir: &std::path::Path) -> Vec<String> {
 
 /// Waits up to [`SETTLE`] for `dir` to hold none of the program's names.
 fn wait_cleaned(dir: &std::path::Path, what: &str) {
-    let clean = blackbox::storage::eventually(SETTLE, || the_programs_names_in(dir).is_empty());
+    let clean = blackbox::wait::eventually(SETTLE, || the_programs_names_in(dir).is_empty());
     assert!(
         clean,
         "{what}: expected the directory to hold no `.vibe-resource` and no empty `.vibe-staging/` once the program found out, it holds {:?}",
@@ -878,7 +871,7 @@ fn a_location_change_given_up_while_its_connection_is_held_and_never_landing_lea
     assert!(answer["ok"].is_object(), "{answer}");
     assert!(old.join("after.txt").is_file(), "{:?}", tree(&old));
     assert!(!new.join("after.txt").exists());
-    let clean = blackbox::storage::eventually(SETTLE, || the_programs_names_in(&new).is_empty());
+    let clean = blackbox::wait::eventually(SETTLE, || the_programs_names_in(&new).is_empty());
     assert!(
         clean,
         "expected nothing of the change in the new directory: {:?}",

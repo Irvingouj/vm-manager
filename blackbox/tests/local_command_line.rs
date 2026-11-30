@@ -8,13 +8,6 @@
 //!
 //! Most projects here declare no Resource: a project made by `vibe new` with
 //! the harness's handler (`/echo` answers the request as it came).
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::fs;
 use std::path::Path;

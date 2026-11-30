@@ -8,16 +8,10 @@
 //! is there. Through the raw interface (`env.VM.invoke("storage.put", ..)`);
 //! not through the SDK, whose own tests for a put's string body are
 //! `storage_sdk.rs`.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::host_call::{CALL_BOUND, MIB, assert_limit, assert_measured, padded, short};
 use blackbox::storage::{MARKETING, Storage, wanda};
+use blackbox::wait;
 use serde_json::json;
 
 const APP: &str = "host-calls";
@@ -152,23 +146,26 @@ fn puts_ready() -> Storage {
     );
     // A Resource just registered may answer `unavailable` until its
     // directory has been opened (up to 10 seconds): wait that out.
-    let began = std::time::Instant::now();
-    loop {
-        let (_, body) = s.post(
-            &wanda(),
-            PUTS,
-            "/run",
-            &json!({ "steps": [put_bytes(MARKETING, "warm.bin", 1)] }),
-        );
-        if body["results"][0]["answer"]["ok"].is_object() {
-            break;
-        }
-        assert!(
-            began.elapsed() < std::time::Duration::from_secs(30),
-            "the test's own precondition: {MARKETING} usable within 30 s, got {body}"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(500));
-    }
+    wait::within(
+        std::time::Duration::from_secs(30),
+        std::time::Duration::from_millis(500),
+        || {
+            let (_, body) = s.post(
+                &wanda(),
+                PUTS,
+                "/run",
+                &json!({ "steps": [put_bytes(MARKETING, "warm.bin", 1)] }),
+            );
+            if body["results"][0]["answer"]["ok"].is_object() {
+                Ok(())
+            } else {
+                Err(body)
+            }
+        },
+    )
+    .unwrap_or_else(|body| {
+        panic!("the test's own precondition: {MARKETING} usable within 30 s, got {body}")
+    });
     s
 }
 

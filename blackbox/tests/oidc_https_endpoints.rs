@@ -13,13 +13,6 @@
 //! the `502` page, logged as `lacks-endpoint`. (The plain case, an `http`
 //! loopback issuer with `http` endpoints, is
 //! `oidc_connection::connecting_from_the_tool_with_the_setup_credential_takes_effect_at_once`.)
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::assert_api_error;
 use blackbox::connection::Connection;

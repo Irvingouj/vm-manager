@@ -11,13 +11,6 @@
 //!
 //! What a revoke does at once, in flight, and to a transaction is in
 //! `grant_revoke_at_once`; who may ask is in `grant_revoke_refused`.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::thread;
 use std::time::Duration;

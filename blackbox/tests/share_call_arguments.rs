@@ -9,21 +9,14 @@
 //! record, `call-arguments`.
 //!
 //! Time: about 15 seconds.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use blackbox::User;
 use blackbox::host_call::{
     APP, Calls, MIB, assert_taken, assert_unavailable, short, sized, sleeper, times,
 };
 use blackbox::records::event;
+use blackbox::{User, wait};
 use serde_json::{Value, json};
 
 /// A: [`APP`], which fills its share. B: the same fixture beside it.
@@ -85,8 +78,7 @@ fn a_call_that_would_pass_the_64_mib_of_an_application_is_unavailable_at_once_wh
             })
             .collect();
         // The program has decided all 16 calls of the holders.
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while Instant::now() < deadline {
+        wait::eventually_every(Duration::from_secs(20), Duration::from_millis(20), || {
             let decided = h
                 .own
                 .vm
@@ -95,11 +87,8 @@ fn a_call_that_would_pass_the_64_mib_of_an_application_is_unavailable_at_once_wh
                 .skip(before)
                 .filter(|r| event(r) == "host-call" && r["operation"] == "query")
                 .count();
-            if decided >= 16 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
+            decided >= 16
+        });
 
         let probes_began = Instant::now();
         // 4 MiB is taken: exactly 64 MiB held.

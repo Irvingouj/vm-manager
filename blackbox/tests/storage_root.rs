@@ -11,13 +11,6 @@
 //!   cannot create a file in it, `vibe serve` starts all the same and
 //!   writes before `listening` one record `storage-root-unusable` with the
 //!   problem; registrations are refused with the matching reason.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::time::Instant;
 

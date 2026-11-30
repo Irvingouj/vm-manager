@@ -39,7 +39,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rcgen::{
     BasicConstraints, CertificateParams, CertifiedIssuer, DistinguishedName, DnType,
@@ -502,15 +502,12 @@ impl Front {
     /// Waits (at most [`FRONT_WAIT`]) until no handshake is pending, then
     /// gives every connection seen.
     pub fn settled(&self) -> Vec<Seen> {
-        let deadline = Instant::now() + FRONT_WAIT;
-        loop {
-            let seen = self.connections();
-            if seen.iter().all(|s| s.handshake != Handshake::Pending) || Instant::now() >= deadline
-            {
-                return seen;
-            }
-            thread::sleep(POLL);
-        }
+        crate::wait::poll_until(
+            FRONT_WAIT,
+            POLL,
+            || self.connections(),
+            |seen| seen.iter().all(|s| s.handshake != Handshake::Pending),
+        )
     }
 
     /// How many connections came.

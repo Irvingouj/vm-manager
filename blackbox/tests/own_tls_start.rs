@@ -11,13 +11,6 @@
 //!
 //! Acceptance criterion: "a certificate that does not cover `*.<domain>`,
 //! or a key that does not match, is a start-up failure in words."
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;

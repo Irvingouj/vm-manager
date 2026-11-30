@@ -24,13 +24,6 @@
 //! the table no longer has is given by its database name. A value that no
 //! longer casts makes the whole read fail with `PlatformError` of code
 //! `database`, and changes nothing stored.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::INSTALLER;
 use blackbox::history::history_where;

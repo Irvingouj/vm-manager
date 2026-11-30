@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 
 use crate::postgres::{self, DISTINCT_LOOPBACK, PrivatePostgres};
 use crate::sql::Sql;
-use crate::storage::poll_until;
+use crate::wait::poll_until;
 
 /// A random lower-case hex token, different on every call.
 pub fn token() -> String {

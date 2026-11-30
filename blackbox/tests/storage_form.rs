@@ -2,13 +2,6 @@
 //! "Storage: The tool and the Dashboard", last bullet but one): the
 //! refusal of a registration, and of a Version, names both kinds,
 //! `"postgres" | "storage"`.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation here is a failing test"
-)]
 
 use blackbox::User;
 use blackbox::assert_api_error;

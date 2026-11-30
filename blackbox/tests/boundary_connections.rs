@@ -9,13 +9,6 @@
 //! marker for its Resource and operation. Then each database's own server
 //! log shows that every marked statement came from the login it should
 //! have, and the answers say the same.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::User;
 use blackbox::scenario::{READERS, RESOURCE, Scenario, WRITERS, op, resource_body_with_write};

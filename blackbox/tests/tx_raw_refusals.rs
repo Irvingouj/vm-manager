@@ -13,13 +13,6 @@
 //! - `unavailable` when the pool has no connection to give: a Resource
 //!   whose login Postgres lets have one connection only, so a second
 //!   transaction cannot get one while the first holds it.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::scenario::{
     CONTACT, READERS, RESOURCE, assert_error_kind, assert_malformed, assert_refusal, lines,

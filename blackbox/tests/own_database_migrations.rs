@@ -11,13 +11,6 @@
 //! nothing; a malformed list is `400 malformed` and changes nothing. Tables
 //! made by a later migration are usable at once by both actors. A restart
 //! keeps the own database and which migrations were applied.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::own_database::{
     ACTORS, Migration, Own, first_tables, helpers, more_tables, own_execute, own_query, standard,

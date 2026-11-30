@@ -5,13 +5,6 @@
 //! command line of `vibe` in its code is one the real program has (the
 //! command, and each option shown in that command's `--help`); and it
 //! says how macOS's quarantine mark is removed.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::collections::BTreeMap;
 use std::process::Command;

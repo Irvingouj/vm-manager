@@ -14,13 +14,6 @@
 //! `vibe serve`'s file, and `PUT /v1/oidc` is `422`
 //! `identity-provider-unusable` naming `VIBE_CA_FILE` when it is not. What
 //! the program serves does not change.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::path::{Path, PathBuf};
 

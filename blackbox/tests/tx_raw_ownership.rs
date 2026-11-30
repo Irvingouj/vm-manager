@@ -13,13 +13,6 @@
 //!   transaction, and the first commits what it did, unharmed;
 //! - code left running after its request (a timer holding the id) gets no
 //!   allowed operation, and the transaction it held was rolled back.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;

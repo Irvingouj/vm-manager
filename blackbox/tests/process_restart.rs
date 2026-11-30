@@ -20,13 +20,6 @@
 //! Times when green: the first and second tests about 15 seconds each, the
 //! third 25 seconds, **the last over a minute and a quarter** (it lets a
 //! process live 60 seconds).
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -37,7 +30,7 @@ use blackbox::engine_process::{
 };
 use blackbox::logs::page;
 use blackbox::records::{is_from_application_code, request_of};
-use blackbox::{INSTALLER, User, Vm, VmOptions};
+use blackbox::{INSTALLER, User, Vm, VmOptions, wait};
 
 const APP: &str = "engine";
 const HEALTHY: &str = "payroll";
@@ -95,29 +88,29 @@ fn fall(vm: &Vm) {
 /// Sends `/plain` every 50 ms until it is answered `200` (any `503` meanwhile
 /// is the wait), at most `within`; how many `503`s came first.
 fn probe_until_served(vm: &Vm, within: Duration) -> u32 {
-    let until = Instant::now() + within;
     let mut refused = 0;
-    loop {
+    wait::within(within, Duration::from_millis(50), || {
         let r = vm
             .request(APP, "/plain")
             .as_user(&alice())
             .timeout(Duration::from_secs(30))
             .try_send();
         match r {
-            Ok(r) if r.status == 200 => return refused,
-            Ok(r) if r.status == 503 => refused += 1,
+            Ok(r) if r.status == 200 => Ok(refused),
+            Ok(r) if r.status == 503 => {
+                refused += 1;
+                Err(())
+            }
             Ok(r) => panic!(
                 "expected `200` or `503` while waiting, got\n{}",
                 r.describe()
             ),
             Err(e) => panic!("expected an answer while waiting, got none: {e}"),
         }
-        assert!(
-            Instant::now() < until,
-            "expected {APP:?} to be served again within {within:?}; it was still answered `503`"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    })
+    .unwrap_or_else(|()| {
+        panic!("expected {APP:?} to be served again within {within:?}; it was still answered `503`")
+    })
 }
 
 /// How long after each `application-process-ended` the next
@@ -276,7 +269,11 @@ fn an_application_whose_every_request_ends_its_process_starts_at_most_8_in_20_se
         let healthy = scope.spawn(|| {
             let mut answers: Vec<(u16, Duration)> = Vec::new();
             let mut failed: Vec<String> = Vec::new();
-            while !done.load(Ordering::SeqCst) {
+            // A sampler, every 100 ms until the storm is done.
+            wait::forever(Duration::from_millis(100), || {
+                if done.load(Ordering::SeqCst) {
+                    return Some(());
+                }
                 let began = Instant::now();
                 let r = vm
                     .request(HEALTHY, "/hello")
@@ -287,8 +284,8 @@ fn an_application_whose_every_request_ends_its_process_starts_at_most_8_in_20_se
                     Ok(r) => answers.push((r.status, began.elapsed())),
                     Err(e) => failed.push(e),
                 }
-                std::thread::sleep(Duration::from_millis(100));
-            }
+                None
+            });
             (answers, failed)
         });
         (
@@ -346,9 +343,7 @@ fn a_process_that_lived_60_seconds_is_started_again_with_no_wait() {
 
     // It lives 60 seconds (and a margin), asked now and then so that it does
     // not stop as idle. (Idle is 2 minutes.)
-    while lived_from.elapsed() < Duration::from_secs(62) {
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    std::thread::sleep(wait::left(lived_from + Duration::from_secs(62)));
     let ((), stamps) = with_stamps(&vm, APP, || {
         fall(&vm);
         // At once: no `503`, a new process.

@@ -7,13 +7,6 @@
 //! A deploy to a name whose Application the User is not a Contributor of
 //! names its Contributors only when the User can open it (CONTRACT.md,
 //! "Contributors and sharing: The tool").
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::fs;
 

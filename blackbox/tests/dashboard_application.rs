@@ -10,13 +10,6 @@
 //! Application with a person, a Group or everyone from the Dashboard";
 //! "A signed-in person sees the Applications they contribute to and those
 //! shared with them, and no others".
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::dashboard::{Dashboard, Page, administrator, create, deploy, start};
 use blackbox::sharing::{

@@ -10,13 +10,6 @@
 //! The directory is reached from the storage root the program was started
 //! with, following no link (`outside-storage-root`, `link`); one no
 //! longer at its place while the program runs is let go and opened again.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::os::unix::fs::symlink;
 use std::path::Path;
@@ -27,9 +20,9 @@ use blackbox::records::event;
 use blackbox::scenario::Expected;
 use blackbox::storage::{
     FILE_READERS, FILE_WRITERS, FILES, MARKETING, Storage, assert_ok_metadata, assert_read,
-    assert_storage_entry, delete, eventually, get, head, list, put, storage_expected, terminate,
-    tree, wanda,
+    assert_storage_entry, delete, get, head, list, put, storage_expected, terminate, tree, wanda,
 };
+use blackbox::wait::eventually;
 use serde_json::{Value, json};
 
 /// The `storage-unavailable` records of the program's log for `resource`.

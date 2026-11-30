@@ -11,13 +11,6 @@
 //! the right actor, and the statement Drizzle built (which the fixture
 //! reports from `toSQL()`) without values. The Change history of the own
 //! database names the right actor and User.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::history::history;
 use blackbox::scenario::RESOURCE;

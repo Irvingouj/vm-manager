@@ -17,13 +17,6 @@
 //!   `chown`), register it as `/var/lib/vibe/storage/<folder>`, and back
 //!   the folder up with the host's own tools;
 //! - `deploy/.env.example` lists `VIBE_STORAGE_DIR`.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::release::read_repository_file;
 use yaml_rust2::{Yaml, YamlLoader};

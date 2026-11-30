@@ -10,13 +10,6 @@
 //! U+202E is in the definition.
 //! (A Resource name that would write outside `resources/` is in
 //! `pull_tool.rs`.)
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::User;
 use blackbox::program::manifest_dir;

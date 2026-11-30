@@ -19,13 +19,6 @@
 //!
 //! Each test takes about half a minute (the program's 20 s limit, then a
 //! few seconds for the change to be settled).
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::thread;
 use std::time::{Duration, Instant};
@@ -34,7 +27,7 @@ use blackbox::lost_answer::{HeldPostgres, QUICK, SETTLE};
 use blackbox::sharing::{
     TRACED, add, assert_cannot_open, assert_opens, create_unshared, keys, remove, share_ok, user,
 };
-use blackbox::{Response, User, Vm, VmOptions, assert_api_error};
+use blackbox::{Response, User, Vm, VmOptions, assert_api_error, wait};
 use serde_json::{Value, json};
 
 const APP: &str = "board";
@@ -128,13 +121,12 @@ fn change_lost(vm: &Vm, body: &Value) {
 /// Asks, for a few seconds, as each of `users`: each answer is the `503`,
 /// given at once.
 fn assert_503_for_a_while(vm: &Vm, users: &[User], context: &str) {
-    for round in 0..5 {
+    wait::rounds(5, Duration::from_millis(300), |round| {
         for user in users {
             let response = open_quickly(vm, user, &format!("{context}, round {round}"));
             assert_503(&response, user, &format!("{context}, round {round}"));
         }
-        thread::sleep(Duration::from_millis(300));
-    }
+    });
 }
 
 /// After commits go through: asks as `refused` and `opener` until
@@ -142,8 +134,7 @@ fn assert_503_for_a_while(vm: &Vm, users: &[User], context: &str) {
 /// meanwhile `refused` is never answered by the Application and each
 /// answer is the `503` or the settled one.
 fn settle(vm: &Vm, refused: &User, opener: &User, context: &str) {
-    let deadline = Instant::now() + SETTLE;
-    loop {
+    wait::within(SETTLE, Duration::from_millis(200), || {
         let r = open_quickly(vm, refused, context);
         assert!(
             !answered_by_the_application(&r, refused),
@@ -165,18 +156,21 @@ fn settle(vm: &Vm, refused: &User, opener: &User, context: &str) {
             o.describe()
         );
         if r.status == 403 && o.status == 200 {
-            return;
+            Ok(())
+        } else {
+            Err(Box::new((r, o)))
         }
-        assert!(
-            Instant::now() < deadline,
+    })
+    .unwrap_or_else(|last| {
+        let (r, o) = *last;
+        panic!(
             "{context}: expected the change settled within {SETTLE:?} once commits went through: {:?} `403`, {:?} opening it; last answers\n{}\n{}",
             refused.id,
             opener.id,
             r.describe(),
             o.describe()
-        );
-        thread::sleep(Duration::from_millis(200));
-    }
+        )
+    });
 }
 
 #[test]
@@ -224,24 +218,24 @@ fn a_share_whose_answer_is_lost_is_not_refused_for_ever() {
     assert_503_for_a_while(&vm, &[carol(), alice()], "while the commit waits");
 
     postgres.let_through();
-    let deadline = Instant::now() + SETTLE;
-    loop {
+    wait::within(SETTLE, Duration::from_millis(200), || {
         let response = open_quickly(&vm, &carol(), "once commits go through");
         if answered_by_the_application(&response, &carol()) {
-            break;
+            return Ok(());
         }
         assert!(
             response.status == 503,
             "expected `503` until the change is settled, then carol in, got\n{}",
             response.describe()
         );
-        assert!(
-            Instant::now() < deadline,
+        Err(response)
+    })
+    .unwrap_or_else(|response| {
+        panic!(
             "expected carol to open it within {SETTLE:?} once commits went through, got\n{}",
             response.describe()
-        );
-        thread::sleep(Duration::from_millis(200));
-    }
+        )
+    });
     assert_eq!(keys(&lists(&vm)["shared_with"]), vec!["user:carol"]);
     assert_opens(&vm, &alice(), APP, "alice, settled");
 }
@@ -273,7 +267,7 @@ fn a_program_started_while_an_unshare_is_on_its_way_never_lets_the_person_in() {
     // Application.
     match Vm::try_start(&options, Duration::from_secs(20)) {
         Ok(vm) => {
-            for round in 0..10 {
+            wait::rounds(10, Duration::from_millis(300), |round| {
                 if let Some(response) = try_open(&vm, &bob()) {
                     assert!(
                         !answered_by_the_application(&response, &bob()),
@@ -281,8 +275,7 @@ fn a_program_started_while_an_unshare_is_on_its_way_never_lets_the_person_in() {
                         response.describe()
                     );
                 }
-                thread::sleep(Duration::from_millis(300));
-            }
+            });
             assert!(
                 postgres.waiting() > 0,
                 "expected the unshare's commit still waiting"

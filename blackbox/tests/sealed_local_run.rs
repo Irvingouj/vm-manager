@@ -5,13 +5,6 @@
 //! file in place; a link in its place is `local-state`, as for any other name
 //! in `.vibe/local/`. (`vibe serve --help` says what the key seals: at the
 //! end.)
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};

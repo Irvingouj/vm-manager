@@ -8,13 +8,6 @@
 //! `a[data-vm-operation-log]`, and the notices `disabled`, `enabled` and
 //! `nothing`; a Contributor sees none of these, and everything the page
 //! shows anyone is shown as before.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::admin::{disable_ok, place_usage, usage_of};
 use blackbox::admin_pages::{

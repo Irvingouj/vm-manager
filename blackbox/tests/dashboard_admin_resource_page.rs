@@ -19,15 +19,8 @@
 //! than 1,000 Grants before stage three) cannot be made from outside
 //! without rows by hand, and is not tested here; on the list it is, in
 //! `dashboard_admin_resources.rs`.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use blackbox::VmOptions;
 use blackbox::admin_pages::{
@@ -44,6 +37,7 @@ use blackbox::sealed::DEVOPS;
 use blackbox::shared_database::token;
 use blackbox::sharing::assert_own_page_headers;
 use blackbox::storage::{FILE_WRITERS, FILES, MARKETING, Place, Storage, get, wanda};
+use blackbox::wait;
 use serde_json::{Value, json};
 
 const NAME: &str = "devops";
@@ -599,19 +593,21 @@ fn a_resource_that_is_not_usable_says_in_words_what_is_wrong_and_what_puts_it_ri
         let s = not_served(problem);
         let dashboard = Dashboard::new(&s.vm, &administrator());
         let target = resource_target(DEVOPS);
-        let began = Instant::now();
-        let page = loop {
+        let answer = wait::within(Duration::from_secs(20), Duration::from_millis(500), || {
             let answer = dashboard.get(&target);
             if answer.status == 200 {
-                break Page::read(answer, dashboard.url(&target), problem);
+                Ok(answer)
+            } else {
+                Err(answer)
             }
-            assert!(
-                began.elapsed() < Duration::from_secs(20),
+        })
+        .unwrap_or_else(|answer| {
+            panic!(
                 "{problem}: expected the page once the Grants are known, got\n{}",
                 answer.describe()
-            );
-            std::thread::sleep(Duration::from_millis(500));
-        };
+            )
+        });
+        let page = Page::read(answer, dashboard.url(&target), problem);
         let marks = page.root().with_attr("data-vm-unusable");
         assert_eq!(marks.len(), 1, "{problem}: one mark\n{}", page.describe());
         assert_eq!(marks[0].attr("data-vm-unusable"), Some(problem));

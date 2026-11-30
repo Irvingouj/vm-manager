@@ -7,13 +7,6 @@
 //!
 //! Tests that wait for a limit of 30 seconds, or of 10, say so in their
 //! names; they are few.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::time::{Duration, Instant};
 

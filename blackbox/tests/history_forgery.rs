@@ -41,13 +41,6 @@
 //! under the User, actor and request that wrote it; the migration's update
 //! and the `structure` entry of its drop, with that migration's name. The
 //! whole set is compared, not a count.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use serde_json::{Value, json};
 

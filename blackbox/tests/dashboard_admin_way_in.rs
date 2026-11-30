@@ -13,13 +13,6 @@
 //! Acceptance criterion (ticket "The Dashboard for Platform
 //! administrators"): "A Platform administrator finds the administrator's
 //! pages from the Dashboard's header; nobody else sees the way in."
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::thread;
 use std::time::{Duration, Instant};

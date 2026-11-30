@@ -3,13 +3,6 @@
 //! the Application's object names its highest-numbered Version, which a
 //! go-back leaves above the serving one; the list of Versions is bounded
 //! and takes `?limit=<n>`.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::api::marked_bundle;
 use blackbox::logs::{from_to, go_back};

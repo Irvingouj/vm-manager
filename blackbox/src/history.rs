@@ -30,7 +30,7 @@ use crate::own_database::{Migration, Own, OwnDatabase, helpers, ident, literal};
 use crate::postgres::shared;
 use crate::scenario::op;
 use crate::sql::{DbError, Sql};
-use crate::storage::poll_until;
+use crate::wait::poll_until;
 
 /// Sends a later Version of [`APP`]: every migration in `sent`, then
 /// `more`. When it is accepted (`201`), `more` is added to `sent`.

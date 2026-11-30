@@ -7,13 +7,6 @@
 //! Every `vibe generate` here runs on a machine that is not signed in: the
 //! command needs no sign-in. A second machine, signed in, runs `vibe check`
 //! where a test says the check finds `migrations/` in step.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::time::Duration;
 

@@ -44,7 +44,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::body::sha256_hex;
 use crate::program::run_to_exit;
-use crate::storage::poll_until;
+use crate::wait::{self, Missed, Probe, poll_until};
 
 /// The Postgres major version the harness runs: the one the platform
 /// supports.
@@ -961,23 +961,20 @@ impl PrivatePostgres {
 
     /// Waits until `postmaster.pid` says the server is ready.
     fn wait_until_ready(&mut self) -> Result<(), String> {
-        let deadline = Instant::now() + READY_TIMEOUT;
         let pid_file = self.data.join("postmaster.pid");
-        loop {
+        wait::probe(READY_TIMEOUT, Duration::from_millis(5), || {
             let status = fs::read_to_string(&pid_file).unwrap_or_default();
             if status.lines().nth(7).is_some_and(|l| l.trim() == "ready") {
-                return Ok(());
+                return Probe::Done(());
             }
             if let Some(server) = self.server.as_mut()
                 && let Ok(Some(exit)) = server.try_wait()
             {
-                return Err(format!("postgres exited ({exit}) before it was ready"));
+                return Probe::GiveUp(format!("postgres exited ({exit}) before it was ready"));
             }
-            if Instant::now() >= deadline {
-                return Err(format!("postgres was not ready within {READY_TIMEOUT:?}"));
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
+            Probe::Again(format!("postgres was not ready within {READY_TIMEOUT:?}"))
+        })
+        .map_err(Missed::seen)
     }
 
     /// Stops the server now, as abruptly as a crash (`pg_ctl stop -m

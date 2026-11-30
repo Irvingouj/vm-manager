@@ -10,13 +10,6 @@
 //! of an unknown operation within the bound, a put's string body): the
 //! tests `exactly_8_mib...` first halves, `a_put_of_a_string_...` first
 //! half. The rest is red until the bounds are there.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::host_call::{
     CALL_BOUND, Calls, assert_limit, assert_measured, assert_taken, call, padded, plain, quick,

@@ -7,13 +7,6 @@
 //! plain `401`; the path takes `DELETE` only (`405` for an administrator
 //! otherwise); past 64 KiB a body is `413` for everyone, and no body is
 //! looked at under it.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::api::send;
 use blackbox::resources::{admin_resource, records_waited};

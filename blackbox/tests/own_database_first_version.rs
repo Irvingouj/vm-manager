@@ -11,13 +11,6 @@
 //! `resource` null and the User in flight either way; the identity label
 //! carries `vm.actor`. A User who holds no Grant on anything can use it.
 //! The Version's record lists its migrations.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::User;
 use blackbox::body::sha256_hex;

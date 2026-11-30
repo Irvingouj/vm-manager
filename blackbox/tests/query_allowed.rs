@@ -2,13 +2,6 @@
 //! and logged": a User in a granted Group gets rows; one Grant holds in two
 //! different Applications with nothing set up per Application). CONTRACT.md,
 //! "Operations on a shared database" and "Who is allowed".
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::User;
 use blackbox::records::event;

@@ -4,13 +4,6 @@
 //! path has, and `HEAD` and `OPTIONS` are such methods on every path (the
 //! API never answers `HEAD` as `GET`); no other answer of the API has an
 //! `allow` header.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::collections::BTreeSet;
 

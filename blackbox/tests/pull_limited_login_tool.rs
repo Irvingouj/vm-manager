@@ -7,13 +7,6 @@
 //! (`structure-updated`), the check ends a deploy whose code uses a relation
 //! no login reaches any more (`check-failed`), a Version that serves keeps
 //! its recorded structures.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::fs;
 use std::path::Path;

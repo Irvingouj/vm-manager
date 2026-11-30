@@ -11,17 +11,10 @@
 //! the run gave `initdb` (a stand-in `initdb` of `VIBE_LOCAL_POSTGRES_BIN`
 //! keeps a copy of the password file, then runs the real one; `postgres`
 //! and `pg_ctl` are the real ones).
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use blackbox::dev::Dev;
 use blackbox::generate::{Generated, generate};
@@ -32,7 +25,7 @@ use blackbox::local::{
 use blackbox::project::{NOTES_SCHEMA_TS, is_running, stand_ins};
 use blackbox::sdk::TempProject;
 use blackbox::sql::Sql;
-use blackbox::storage::poll_until;
+use blackbox::wait::{self, Probe, poll_until};
 
 /// How long a test waits for a run's Postgres to listen: a first run makes
 /// its data folder first.
@@ -99,19 +92,20 @@ impl Machine {
         // A Postgres that listens may still be starting up (57P03): asked
         // again, for at most 30 s. The error shown is its SQLSTATE and the
         // server's words, never the connection's settings.
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let sql = loop {
+        let sql = wait::probe(Duration::from_secs(30), Duration::from_millis(100), || {
             match Sql::connect_coded(&config) {
-                Ok(sql) => break sql,
-                Err(e) if e.code == "57P03" && Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-                Err(e) => panic!(
-                    "the harness's own check: cannot connect to the private Postgres on port {} as {SUPERUSER}: {} ({})",
-                    postmaster.port, e.message, e.code
-                ),
+                Ok(sql) => Probe::Done(sql),
+                Err(e) if e.code == "57P03" => Probe::Again(e),
+                Err(e) => Probe::GiveUp(e),
             }
-        };
+        })
+        .unwrap_or_else(|missed| {
+            let e = missed.seen();
+            panic!(
+                "the harness's own check: cannot connect to the private Postgres on port {} as {SUPERUSER}: {} ({})",
+                postmaster.port, e.message, e.code
+            )
+        });
         let fsync = sql.value("SHOW fsync").unwrap_or_default();
         let full_page_writes = sql.value("SHOW full_page_writes").unwrap_or_default();
         (fsync, full_page_writes)

@@ -7,13 +7,6 @@
 //! an answer's body put into Storage goes as it comes. Nothing of a body is in
 //! the Application's memory: the program's resident memory, sampled while
 //! 64 MiB passes, rises by far less.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::time::Duration;
 

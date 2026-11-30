@@ -10,13 +10,6 @@
 //! shape, the types and their modes, and the unsupported columns present
 //! as custom types. That it type-checks and that typed queries type-check
 //! against it is `pull_compiles.rs`.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::User;
 use blackbox::scenario::READERS;

@@ -15,19 +15,12 @@
 //!
 //! Against the image `VIBE_INSTALL_IMAGE` names; run by
 //! `scripts/install-gate.sh`.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use blackbox::install::{COMPOSE, DOCKER_WAIT, FrontDoor, Installed, UP_WAIT};
 use blackbox::sessions::ada;
+use blackbox::wait;
 
 /// The last line `initdb` prints: the database folder is made, the first
 /// start's set-up has not run yet.
@@ -40,8 +33,7 @@ const HEALTH_WAIT: Duration = Duration::from_secs(45);
 /// `psql` as the superuser inside the `postgres` container, waited for
 /// (at most a minute) until it answers; its output.
 fn psql_when_up(at: &Installed, sql: &str) -> Result<String, String> {
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
+    wait::within(Duration::from_secs(60), Duration::from_millis(500), || {
         let ran = at.install.exec(
             "postgres",
             &[
@@ -49,13 +41,11 @@ fn psql_when_up(at: &Installed, sql: &str) -> Result<String, String> {
             ],
         );
         if ran.ok() {
-            return Ok(ran.stdout.trim().to_owned());
+            Ok(ran.stdout.trim().to_owned())
+        } else {
+            Err(ran.describe(&at.install.secrets()))
         }
-        if Instant::now() >= deadline {
-            return Err(ran.describe(&at.install.secrets()));
-        }
-        thread::sleep(Duration::from_millis(500));
-    }
+    })
 }
 
 #[test]
@@ -98,15 +88,13 @@ fn a_bundled_postgres_whose_first_start_was_interrupted_stays_unhealthy_and_vibe
 
     // The service does not become healthy.
     let id = at.install.container("postgres");
-    let deadline = Instant::now() + HEALTH_WAIT;
-    while Instant::now() < deadline {
-        let health = at.install.health(&id);
-        if health == "healthy" {
-            at.install.fail(
-                "expected a bundled Postgres whose first start was interrupted never to be healthy, it became healthy",
-            );
-        }
-        thread::sleep(Duration::from_secs(1));
+    let became_healthy = wait::eventually_every(HEALTH_WAIT, Duration::from_secs(1), || {
+        at.install.health(&id) == "healthy"
+    });
+    if became_healthy {
+        at.install.fail(
+            "expected a bundled Postgres whose first start was interrupted never to be healthy, it became healthy",
+        );
     }
     // `up -d` does not bring vibe to running (it may end with an error,
     // or be ended at its time limit).

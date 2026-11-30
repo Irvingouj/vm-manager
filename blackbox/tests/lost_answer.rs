@@ -31,13 +31,6 @@
 //! for the program to stop waiting for the entries of the operations made
 //! meanwhile (they are sent together too). Each takes about half a minute;
 //! they run in parallel.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::thread;
 use std::time::Duration;
@@ -53,7 +46,7 @@ use blackbox::scenario::{
     resource_body, sql_on,
 };
 use blackbox::shared_database::{SharedDatabase, token};
-use blackbox::{INSTALLER, Request, Response, User, Vm, VmOptions, assert_api_error};
+use blackbox::{INSTALLER, Request, Response, User, Vm, VmOptions, assert_api_error, wait};
 use serde_json::{Value, json};
 
 /// The Group every User of these tests is in.
@@ -727,7 +720,7 @@ fn a_go_back_or_a_version_whose_answer_is_lost_never_leaves_another_version_serv
 
     // Meanwhile: neither Application is served on a guess; the other is
     // served as ever. All at once.
-    for round in 0..5 {
+    wait::rounds(5, Duration::from_millis(300), |round| {
         for application in ["board", "ledger"] {
             let context =
                 format!("{application:?} while its serving Version cannot be told, round {round}");
@@ -737,8 +730,7 @@ fn a_go_back_or_a_version_whose_answer_is_lost_never_leaves_another_version_serv
         let context = format!("the other Application meanwhile, round {round}");
         let response = quickly(&vm, &visit(&vm, "other"), &context);
         assert_served(&response, "other", 1, &context);
-        thread::sleep(Duration::from_millis(300));
-    }
+    });
 
     postgres.let_through();
     postgres.wait_until_none_waiting("once commits go through");
@@ -963,7 +955,7 @@ fn a_program_started_while_writes_are_on_their_way_never_decides_by_what_it_read
         Ok(vm) => {
             // Started while both writes are on their way: neither the
             // serving Version nor the Grants it read then decide.
-            for round in 0..5 {
+            wait::rounds(5, Duration::from_millis(300), |round| {
                 let context =
                     format!("`site`, started while the go-back is on its way, round {round}");
                 let response = quickly(&vm, &visit(&vm, "site"), &context);
@@ -973,8 +965,7 @@ fn a_program_started_while_writes_are_on_their_way_never_decides_by_what_it_read
                     "{context}: served by Version 2, read while the go-back from it was on its way"
                 );
                 assert_503_retry(&response, &context);
-                thread::sleep(Duration::from_millis(300));
-            }
+            });
             let meanwhile = marker("lowered-at-start");
             let (decided, answer) = thread::scope(|scope| {
                 let request = call_request(

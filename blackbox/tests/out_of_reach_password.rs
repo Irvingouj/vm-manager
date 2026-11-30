@@ -24,13 +24,6 @@
 //!   database and one set of roles, are each answered `201` or with a
 //!   refusal, never `500`, are numbered 1 and 2 when both are accepted, and
 //!   leave the role unable to log in.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::sync::Barrier;
 use std::sync::mpsc;
@@ -47,6 +40,7 @@ use blackbox::own_database::{
 use blackbox::shared_database::token;
 use blackbox::sql::Sql;
 use blackbox::vm::{Vm, fixture_bundle};
+use blackbox::wait;
 
 /// The request that sends a Version of `application` with these
 /// migrations, waiting up to `timeout` for the answer.
@@ -105,21 +99,18 @@ impl Column for Sql {
 /// Waits up to `timeout` until the owner role runs `pg_sleep` (its
 /// migration is being applied).
 fn wait_for_the_slow_migration(db: &OwnDatabase, timeout: Duration) {
-    let deadline = Instant::now() + timeout;
-    loop {
-        let running = db.instance().column_of(&format!(
-            "SELECT pid::text FROM pg_stat_activity WHERE usename = {} AND query LIKE '%pg_sleep%'",
-            literal(&db.owner)
-        ));
-        if !running.is_empty() {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the harness's own check: expected the owner role's session to run the slow migration within {timeout:?}"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    let runs = wait::eventually_every(timeout, Duration::from_millis(50), || {
+        !db.instance()
+            .column_of(&format!(
+                "SELECT pid::text FROM pg_stat_activity WHERE usename = {} AND query LIKE '%pg_sleep%'",
+                literal(&db.owner)
+            ))
+            .is_empty()
+    });
+    assert!(
+        runs,
+        "the harness's own check: expected the owner role's session to run the slow migration within {timeout:?}"
+    );
 }
 
 /// Fails if a login as the owner role with `password` succeeds, to the own
@@ -357,20 +348,16 @@ fn a_client_that_goes_away_leaves_the_role_closed_within_15_seconds() {
         "the harness's own check: expected the client to give up before the answer, got {:?}",
         gone.map(|r| r.describe())
     );
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        let closed = !can_log_in(&db, &db.owner) && sessions_of(&db, &db.owner).is_empty();
-        if closed {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "expected within 15 s of the client going away the owner role unable to log in and without a session; it can log in: {}, its sessions: {:?}",
-            can_log_in(&db, &db.owner),
-            sessions_of(&db, &db.owner)
-        );
-        std::thread::sleep(Duration::from_millis(200));
-    }
+    let closed =
+        wait::eventually_every(Duration::from_secs(15), Duration::from_millis(200), || {
+            !can_log_in(&db, &db.owner) && sessions_of(&db, &db.owner).is_empty()
+        });
+    assert!(
+        closed,
+        "expected within 15 s of the client going away the owner role unable to log in and without a session; it can log in: {}, its sessions: {:?}",
+        can_log_in(&db, &db.owner),
+        sessions_of(&db, &db.owner)
+    );
     assert_no_login(&db, &password, "after the client went away");
     let versions = own.version_numbers(APP);
     let made =

@@ -28,13 +28,6 @@
 //! with indexes on their functions and operators (their functions are not
 //! the migration role's). Each must apply (`201`) and leave the tables it
 //! makes captured: a row written through the Application is in the history.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 

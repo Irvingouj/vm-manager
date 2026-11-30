@@ -3,13 +3,6 @@
 //! creates one and is its first Contributor; its name is a lower-case DNS
 //! label, not one of the platform's own, and unique in the installation; a
 //! caller who is not signed in is refused before anything else.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::sync::Barrier;
 use std::thread;

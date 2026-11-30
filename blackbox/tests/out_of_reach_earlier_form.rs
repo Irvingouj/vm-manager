@@ -13,13 +13,6 @@
 //! Before it serves, the three roles stand as CONTRACT.md says, and the
 //! keys, the history, the record of migrations and every table's rows are
 //! as they were; Version 1 still serves and a change is still recorded.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::User;
 use blackbox::history::{APP, history_after, last_history_id};

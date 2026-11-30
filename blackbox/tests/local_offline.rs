@@ -10,13 +10,6 @@
 //! runs in a network namespace of its own that has the loopback interface
 //! and nothing else (`unshare`, as the user, no administrator rights), so
 //! that a connection anywhere but the machine itself cannot be made at all.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::fs;
 use std::os::unix::fs::MetadataExt;

@@ -15,13 +15,6 @@
 //! last test only. Worst case while red: it runs in the program itself, which
 //! then holds up to the 768 MiB cap before the rig ends it (as in
 //! `natives_uncatchable.rs`).
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -43,8 +36,9 @@ use blackbox::records::event;
 use blackbox::scenario::{RESOURCE, WRITERS, query_sql, resource_body_with_write};
 use blackbox::shared_database::SharedDatabase;
 use blackbox::sharing::create_unshared;
-use blackbox::storage::{FILE_WRITERS, MARKETING, Place, Storage, eventually, head, put};
+use blackbox::storage::{FILE_WRITERS, MARKETING, Place, Storage, head, put};
 use blackbox::vm::SECRET_KEY_NAME;
+use blackbox::wait::eventually;
 use blackbox::{INSTALLER, User, Vm, VmOptions, fixture_bundle};
 use serde_json::json;
 

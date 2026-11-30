@@ -16,13 +16,6 @@
 //! install when no browser is found; it never skips the browser tests
 //! silently"; "Each browser the tests start is ended by them, also when a
 //! test fails; nothing is left running after the gate".
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -36,6 +29,7 @@ use blackbox::firefox::{
 };
 use blackbox::program::{run_to_exit, write_program};
 use blackbox::release::Folder;
+use blackbox::wait::{self, Probe};
 
 /// Where a helper test writes what it holds: the profile's folder on the
 /// first line, then each process of the browser as `<pid> <start>`.
@@ -117,27 +111,27 @@ fn read_record(path: &Path) -> Option<(PathBuf, Vec<Process>)> {
 /// Fails unless, within [`GONE_WITHIN`], none of these processes runs, no
 /// process names the profile, and the profile's folder is gone.
 fn assert_gone(profile: &Path, processes: &[Process], context: &str) {
-    let deadline = Instant::now() + GONE_WITHIN;
-    loop {
-        let running: Vec<u32> = processes
-            .iter()
-            .filter(|p| p.runs())
-            .map(|p| p.pid)
-            .collect();
-        let naming: Vec<u32> = processes_naming(profile).iter().map(|p| p.pid).collect();
-        let left = profile.exists();
-        if running.is_empty() && naming.is_empty() && !left {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "{context}: expected the browser ended within {GONE_WITHIN:?}, every process it started and its profile; still running of its {}: {running:?}; naming its profile: {naming:?}; its profile {} {}",
-            processes.len(),
-            profile.display(),
-            if left { "is still there" } else { "is gone" }
-        );
-        thread::sleep(Duration::from_millis(100));
-    }
+    let (running, naming, left) = wait::poll_until(
+        GONE_WITHIN,
+        Duration::from_millis(100),
+        || {
+            let running: Vec<u32> = processes
+                .iter()
+                .filter(|p| p.runs())
+                .map(|p| p.pid)
+                .collect();
+            let naming: Vec<u32> = processes_naming(profile).iter().map(|p| p.pid).collect();
+            (running, naming, profile.exists())
+        },
+        |(running, naming, left)| running.is_empty() && naming.is_empty() && !left,
+    );
+    assert!(
+        running.is_empty() && naming.is_empty() && !left,
+        "{context}: expected the browser ended within {GONE_WITHIN:?}, every process it started and its profile; still running of its {}: {running:?}; naming its profile: {naming:?}; its profile {} {}",
+        processes.len(),
+        profile.display(),
+        if left { "is still there" } else { "is gone" }
+    );
 }
 
 #[test]
@@ -247,18 +241,20 @@ fn a_browser_is_ended_with_every_process_and_its_profile_when_the_test_process_i
     .stderr(Stdio::null())
     .spawn()
     .unwrap();
-    let deadline = Instant::now() + CHILD_TIMEOUT;
-    let held = loop {
+    let held = wait::probe(CHILD_TIMEOUT, Duration::from_millis(50), || {
         if let Some(held) = read_record(&record) {
-            break held;
+            Probe::Done(held)
+        } else if matches!(child.try_wait(), Ok(Some(_))) {
+            Probe::GiveUp(())
+        } else {
+            Probe::Again(())
         }
-        if Instant::now() >= deadline || matches!(child.try_wait(), Ok(Some(_))) {
-            drop(child.kill());
-            drop(child.wait());
-            panic!("expected the helper to hold a browser and write its record");
-        }
-        thread::sleep(Duration::from_millis(50));
-    };
+    })
+    .unwrap_or_else(|_| {
+        drop(child.kill());
+        drop(child.wait());
+        panic!("expected the helper to hold a browser and write its record");
+    });
     let (profile, processes) = held;
     assert!(
         processes.iter().all(Process::runs),

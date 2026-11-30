@@ -17,14 +17,9 @@
 //!   `log` crate's macros;
 //! - what is inside the arguments of a macro: parsed as expressions when
 //!   they are, otherwise scanned as tokens.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    clippy::string_slice,
+#![expect(
     dead_code,
-    reason = "test code: a failed expectation is a failing test"
+    reason = "each test that includes this module uses some of it, none all"
 )]
 
 use std::collections::{BTreeMap, HashMap};

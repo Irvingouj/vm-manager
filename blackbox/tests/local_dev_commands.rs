@@ -8,13 +8,6 @@
 //! among `vibe dev`'s `request` lines. Each command is given `--timeout 60`,
 //! so that one that waited for `vibe dev` to end instead would end
 //! `request-timed-out`.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::fs;
 use std::net::{Ipv4Addr, TcpListener};
@@ -28,6 +21,7 @@ use blackbox::local::{
 };
 use blackbox::project::{NOTES_SCHEMA_TS, is_running};
 use blackbox::tool::mode_of;
+use blackbox::wait::{self, Probe};
 use serde_json::json;
 
 const WAIT: [&str; 2] = ["--timeout", "60"];
@@ -370,18 +364,24 @@ fn a_vm_request_started_while_vm_dev_is_starting_is_answered_as_soon_as_it_liste
         let name = format!("starting-board-{round}");
         let project = local_project(&local.machine, &name, &[]);
         let mut dev = Dev::spawn_on_a_free_port(&local, &project.dir, &name, true);
-        let deadline = Instant::now() + blackbox::local::LOCAL_TIMEOUT;
-        while postmaster_of(&project.dir).is_none_or(|p| !is_running(p.pid)) {
-            if dev.respawn_if_port_refused() {
-                continue;
-            }
-            assert!(
-                !dev.has_ended() && Instant::now() < deadline,
-                "round {round}: expected the private Postgres of `vibe dev` to listen while it starts\n{}",
-                dev.stdout()
-            );
-            thread::sleep(Duration::from_millis(10));
-        }
+        let listens = wait::probe(
+            blackbox::local::LOCAL_TIMEOUT,
+            Duration::from_millis(10),
+            || {
+                if postmaster_of(&project.dir).is_some_and(|p| is_running(p.pid)) {
+                    Probe::Done(())
+                } else if !dev.respawn_if_port_refused() && dev.has_ended() {
+                    Probe::GiveUp(())
+                } else {
+                    Probe::Again(())
+                }
+            },
+        );
+        assert!(
+            listens.is_ok(),
+            "round {round}: expected the private Postgres of `vibe dev` to listen while it starts\n{}",
+            dev.stdout()
+        );
         let listened_before = !dev.events("listening").is_empty();
         let began = Instant::now();
         let running = local.spawn_request(&project.dir, "/", OUTSIDER, &WAIT);
@@ -432,35 +432,44 @@ fn a_second_vm_dev_started_while_the_first_is_starting_ends_already_running_with
     let project = local_project(&local.machine, "twice-board", &[]);
     let mut first = Dev::spawn_on_a_free_port(&local, &project.dir, "twice-board", true);
     let mut second = Dev::spawn_on_a_free_port(&local, &project.dir, "twice-board", true);
-    let deadline = Instant::now() + blackbox::local::LOCAL_TIMEOUT;
     // Until one ends, or one says it listens; then the other has 15 seconds.
     let mut listened: Option<Instant> = None;
-    let (ended, mut running) = loop {
-        if first.respawn_if_port_refused() || second.respawn_if_port_refused() {
-            continue;
-        }
-        if second.has_ended() {
-            break (second, first);
-        }
-        if first.has_ended() {
-            break (first, second);
-        }
-        if listened.is_none()
-            && (!first.events("listening").is_empty() || !second.events("listening").is_empty())
-        {
-            listened = Some(Instant::now());
-        }
-        if let Some(at) = listened {
-            assert!(
-                at.elapsed() < Duration::from_secs(15),
-                "expected the other `vibe dev` to end already-running as soon as the first listens, not to wait for it to end"
-            );
-        }
-        assert!(
-            Instant::now() < deadline,
-            "expected one of the two `vibe dev` to listen and the other to end already-running"
-        );
-        thread::sleep(Duration::from_millis(50));
+    // Which one ended: the second is looked at first.
+    let second_ended = wait::within(
+        blackbox::local::LOCAL_TIMEOUT,
+        Duration::from_millis(50),
+        || {
+            if first.respawn_if_port_refused() || second.respawn_if_port_refused() {
+                return Err(());
+            }
+            if second.has_ended() {
+                return Ok(true);
+            }
+            if first.has_ended() {
+                return Ok(false);
+            }
+            if listened.is_none()
+                && (!first.events("listening").is_empty()
+                    || !second.events("listening").is_empty())
+            {
+                listened = Some(Instant::now());
+            }
+            if let Some(at) = listened {
+                assert!(
+                    at.elapsed() < Duration::from_secs(15),
+                    "expected the other `vibe dev` to end already-running as soon as the first listens, not to wait for it to end"
+                );
+            }
+            Err(())
+        },
+    )
+    .unwrap_or_else(|()| {
+        panic!("expected one of the two `vibe dev` to listen and the other to end already-running")
+    });
+    let (ended, mut running) = if second_ended {
+        (second, first)
+    } else {
+        (first, second)
     };
     let run = ended.wait_end(Duration::from_secs(5));
     run.json_error(1, "already-running");

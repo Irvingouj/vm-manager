@@ -16,9 +16,9 @@ use crate::admin::{self, administrator, logged};
 use crate::api::{assert_json_content_type, assert_recent_rfc3339};
 use crate::http::{Request, Response, User};
 use crate::logs::encode;
-use crate::storage::poll_until;
 use crate::tool::Machine;
 use crate::vm::Vm;
+use crate::wait::poll_until;
 
 /// The list.
 pub const HOSTS: &str = "/v1/outbound-hosts";

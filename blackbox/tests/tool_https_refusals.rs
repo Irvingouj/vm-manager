@@ -9,13 +9,6 @@
 //! code `2`; plain `--connect` is as before; an installation that cannot be
 //! reached over HTTPS ends as one that cannot be reached with `--connect`;
 //! and the tool never falls back to plain HTTP.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::time::Duration;
 

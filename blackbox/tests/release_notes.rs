@@ -6,13 +6,6 @@
 //! party's build pinned by its checksum; which systems the tool is built
 //! for; and that the image is for `linux/amd64` only. Held to the words the
 //! contract makes bold and to the facts, not to a whole wording.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::release::{TARGETS, VERSION, read_repository_file};
 

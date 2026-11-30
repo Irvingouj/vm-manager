@@ -5,13 +5,6 @@
 //! `check-failed`, the same report, and nothing sent. A project that does
 //! not bundle is `build-failed` with the tooling's `errors`; a Version over
 //! 16 MiB is `too-large`.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::fs;
 

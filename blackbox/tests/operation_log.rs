@@ -5,13 +5,6 @@
 //! duration, outcome and, when refused, the condition; no value from a
 //! statement appears in the log; when the entry cannot be written the
 //! operation is refused; a Platform administrator can read it).
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::thread;
 use std::time::{Duration, Instant};
@@ -22,6 +15,7 @@ use blackbox::scenario::{
     assert_rows, lines,
 };
 use blackbox::shared_database::{find_standalone, token};
+use blackbox::wait;
 use blackbox::{Platform, User, Vm, VmOptions, assert_api_error};
 use serde_json::{Value, json};
 
@@ -199,19 +193,15 @@ fn an_entry_is_unfinished_while_its_statement_runs_and_completed_when_it_ends() 
 }
 
 fn wait_for_entry(s: &Scenario, matches: impl Fn(&Value) -> bool, within: Duration) -> Value {
-    let deadline = Instant::now() + within;
-    loop {
-        if let Some(entry) = s.log().into_iter().find(|e| matches(e)) {
-            return entry;
-        }
-        if Instant::now() >= deadline {
-            s.vm.fail(&format!(
-                "expected an Operation log entry within {within:?}; the log:\n{}",
-                lines(&s.log())
-            ));
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
+    wait::within(within, Duration::from_millis(50), || {
+        s.log().into_iter().find(|e| matches(e)).ok_or(())
+    })
+    .unwrap_or_else(|()| {
+        s.vm.fail(&format!(
+            "expected an Operation log entry within {within:?}; the log:\n{}",
+            lines(&s.log())
+        ))
+    })
 }
 
 #[test]

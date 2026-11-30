@@ -6,13 +6,6 @@
 //! missing, twice or none is `400`; anyone but a Platform administrator is
 //! `403` before everything else, whatever the method; `GET` only (`405`);
 //! a removed Resource's Grants are gone from it.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::api::assert_recent_rfc3339;
 use blackbox::api::send;

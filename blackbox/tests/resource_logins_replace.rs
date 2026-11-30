@@ -17,13 +17,6 @@
 //! - `404`, `409` `wrong-kind`, two replacements at once (`409`
 //!   `changed-meanwhile`), Grants, Declared access and the Operation log
 //!   untouched, and the log record `resource-logins-replaced`.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::thread;
 use std::time::{Duration, Instant};
@@ -45,6 +38,7 @@ use blackbox::transactions::{
     APP, Target, Txs, VIEWER, assert_began, assert_ended, begin, commit, execute_in, outside, rita,
     sleep, wanda,
 };
+use blackbox::wait;
 use serde_json::{Value, json};
 
 const RESOURCE: &str = "devops";
@@ -740,10 +734,15 @@ fn a_resource_that_does_not_open_or_is_not_sealed_needs_a_whole_connection_and_i
             "{written}"
         );
         let after = unusable_records(&s);
-        thread::sleep(Duration::from_millis(1500));
+        // None may come within 1.5 s.
+        let later = wait::poll_until(
+            Duration::from_millis(1500),
+            Duration::from_millis(100),
+            || unusable_records(&s),
+            |n| *n != after,
+        );
         assert_eq!(
-            unusable_records(&s),
-            after,
+            later, after,
             "{problem}: the `resource-unusable` records stop"
         );
         let sealed = stored.connection(DEVOPS).unwrap();
@@ -811,15 +810,17 @@ fn two_replacements_at_once_make_one_changed_meanwhile() {
     let new_write = writer_direct(db);
     thread::scope(|scope| {
         let held = scope.spawn(|| put_connection(&admin, RESOURCE, &first));
-        let began = Instant::now();
         // Until the first is held, or answered (a refusal says why at once).
-        while proxy.held() == 0 && !held.is_finished() {
-            assert!(
-                began.elapsed() < Duration::from_secs(8),
-                "the harness's own check: the first check was never held at its probe"
-            );
-            thread::sleep(Duration::from_millis(50));
-        }
+        wait::within(Duration::from_secs(8), Duration::from_millis(50), || {
+            if proxy.held() == 0 && !held.is_finished() {
+                Err(())
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_or_else(|()| {
+            panic!("the harness's own check: the first check was never held at its probe")
+        });
         if held.is_finished() {
             let answer = held.join().unwrap();
             panic!(

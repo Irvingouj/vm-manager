@@ -7,13 +7,6 @@
 //! Both ways are made in throwaway clones of the repository, one given a
 //! `LICENSE` of the test's own and one without, whatever the repository
 //! itself holds; nothing is committed in the repository.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::release::{Clone, EntryKind, package_version_in, read_archive, stand_in_program};
 

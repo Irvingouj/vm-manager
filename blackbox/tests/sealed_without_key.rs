@@ -11,13 +11,6 @@
 //!
 //! The platform database is made by a program with the key, which is then
 //! started again without it.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::time::Duration;
 

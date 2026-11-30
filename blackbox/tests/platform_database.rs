@@ -8,13 +8,6 @@
 //! shown from outside with one build of the program; what can be shown is
 //! that starting again on a database the program itself wrote, which runs
 //! the same start-up path, changes nothing.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::api::{assert_served_by, marked_bundle};
 use blackbox::{Platform, User, Vm, VmOptions, assert_api_error};

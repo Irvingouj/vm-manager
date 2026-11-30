@@ -10,13 +10,6 @@
 //! `/proc` (`blackbox/src/local.rs`, `Local::processes`). The project is a
 //! new one declaring nothing, whose `/slow?ms=<n>` answers after `n`
 //! milliseconds.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::fs;
 use std::path::Path;
@@ -29,6 +22,7 @@ use blackbox::local::{
 };
 use blackbox::project::{NOTES_SCHEMA_TS, Tree, is_running};
 use blackbox::tool::{Run, mode_of};
+use blackbox::wait;
 
 /// How long a test waits for a run's Postgres to listen: a first run makes
 /// its data folder first.
@@ -225,16 +219,19 @@ fn a_second_local_command_in_the_same_project_waits_for_the_first_and_both_succe
     wait_for_postmaster(&project.dir, &mut first, POSTMASTER_WAIT)
         .unwrap_or_else(|| panic!("expected the first run's Postgres to listen"));
     let mut second = local.spawn_request(&project.dir, "/", OUTSIDER, &[]);
-    let deadline = Instant::now() + hold + Duration::from_secs(120);
-    let mut first_ended_first = None;
-    while Instant::now() < deadline {
-        let first_done = first.has_ended();
-        if second.has_ended() {
-            first_ended_first = Some(first_done);
-            break;
-        }
-        thread::sleep(Duration::from_millis(20));
-    }
+    let first_ended_first = wait::within(
+        hold + Duration::from_secs(120),
+        Duration::from_millis(20),
+        || {
+            let first_done = first.has_ended();
+            if second.has_ended() {
+                Ok(first_done)
+            } else {
+                Err(())
+            }
+        },
+    )
+    .ok();
     assert_eq!(
         first_ended_first,
         Some(true),

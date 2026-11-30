@@ -14,13 +14,6 @@
 //! where a Group's access is given and how a Resource is registered; words
 //! when none is registered; `your_access` not shown; the `503` while the
 //! Grants on a Resource cannot be told.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
@@ -35,6 +28,7 @@ use blackbox::page::Element;
 use blackbox::resources::{fill_grants, not_served};
 use blackbox::scenario::Scenario;
 use blackbox::storage::{FILE_WRITERS, FILES, MARKETING, Place, Storage, get, storage_body, wanda};
+use blackbox::wait;
 use blackbox::{VmOptions, assert_api_error};
 use serde_json::{Value, json};
 
@@ -609,19 +603,21 @@ fn a_database_resource_that_is_not_served_is_marked_not_usable_for_each_problem(
     for problem in ["no-secret-key", "does-not-open", "not-sealed"] {
         let s = not_served(problem);
         let dashboard = Dashboard::new(&s.vm, &administrator());
-        let began = Instant::now();
-        let page = loop {
+        let answer = wait::within(Duration::from_secs(20), Duration::from_millis(500), || {
             let answer = dashboard.get(RESOURCES);
             if answer.status == 200 {
-                break Page::read(answer, dashboard.url(RESOURCES), problem);
+                Ok(answer)
+            } else {
+                Err(answer)
             }
-            assert!(
-                began.elapsed() < Duration::from_secs(20),
+        })
+        .unwrap_or_else(|answer| {
+            panic!(
                 "{problem}: expected the list once the Grants are known, got\n{}",
                 answer.describe()
-            );
-            thread::sleep(Duration::from_millis(500));
-        };
+            )
+        });
+        let page = Page::read(answer, dashboard.url(RESOURCES), problem);
         let one = element(&page, "devops");
         assert_eq!(one.attr("data-vm-unusable"), Some(problem), "{problem}");
         assert!(

@@ -3,13 +3,6 @@
 //! paths and Versions that do not exist are `404 not-found`; API requests
 //! have `request` records with `application` and `version` null, and a
 //! request id.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::collections::HashSet;
 use std::time::Duration;

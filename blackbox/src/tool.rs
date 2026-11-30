@@ -396,17 +396,16 @@ impl Machine {
         let deadline = began + TOOL_TIMEOUT;
         // The rig's memory cap, for as long as the tool runs.
         let _watch = crate::memory_cap::Watch::start(child.id());
-        let status = loop {
-            if let Ok(Some(status)) = child.try_wait() {
-                break Some(status);
-            }
-            if Instant::now() >= deadline {
-                drop(child.kill());
-                drop(child.wait());
-                break None;
-            }
-            thread::sleep(Duration::from_millis(10));
-        };
+        let status = crate::wait::within(
+            crate::wait::left(deadline),
+            Duration::from_millis(10),
+            || child.try_wait().ok().flatten().ok_or(()),
+        )
+        .inspect_err(|()| {
+            drop(child.kill());
+            drop(child.wait());
+        })
+        .ok();
         let signal = status.and_then(|s| s.signal());
         let mut stderr = stderr
             .map(|t| t.join().unwrap_or_default())
@@ -679,17 +678,11 @@ impl Running {
     /// Waits for `vibe` to end, at most `timeout` (then kills it), and
     /// returns what it printed and how it ended.
     pub fn wait(mut self, timeout: Duration) -> Run {
-        let deadline = Instant::now() + timeout;
-        let status = loop {
-            if let Ok(Some(status)) = self.child.try_wait() {
-                break Some(status);
-            }
-            if Instant::now() >= deadline {
-                crate::engine_process::kill_with_engines(&mut self.child);
-                break None;
-            }
-            thread::sleep(Duration::from_millis(10));
-        };
+        let status = crate::wait::within(timeout, Duration::from_millis(10), || {
+            self.child.try_wait().ok().flatten().ok_or(())
+        })
+        .inspect_err(|()| crate::engine_process::kill_with_engines(&mut self.child))
+        .ok();
         let read = |name: &str| {
             let bytes = fs::read(self.outputs.join(name)).unwrap_or_default();
             String::from_utf8_lossy(&bytes).into_owned()

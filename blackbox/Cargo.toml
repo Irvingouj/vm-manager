@@ -64,5 +64,46 @@ toml = { version = "0.9", default-features = false, features = ["parse", "serde"
 # `syn` already holds).
 proc-macro2 = "1"
 
-[lints]
-workspace = true
+# The workspace's lints with the rig's four allowed. Cargo does not let a
+# member add to `[workspace.lints]`, so this is a copy of it, and
+# tests/structure_rig.rs fails when it differs from the root Cargo.toml's in
+# anything but those four.
+[lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+# No panic on the serving path; in the rig, test code throughout, the first
+# four are allowed: a failed expectation is a failing test (AGENTS.md, rule 10:
+# said once here, not in a header of every file).
+unwrap_used = "allow"
+expect_used = "allow"
+panic = "allow"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+indexing_slicing = "allow"
+string_slice = "deny"
+mem_forget = "deny"
+exit = "deny"
+# No lock held across an await.
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+let_underscore_future = "deny"
+let_underscore_must_use = "deny"
+# Minimize clone; a cheap Arc clone reads as Arc::clone(&x).
+clone_on_ref_ptr = "deny"
+redundant_clone = "deny"
+implicit_clone = "deny"
+unnecessary_to_owned = "deny"
+needless_pass_by_value = "deny"
+# No `as` cast that can truncate or change sign.
+cast_possible_truncation = "deny"
+cast_possible_wrap = "deny"
+cast_sign_loss = "deny"
+# The lists in clippy.toml: no unbounded channel.
+disallowed_methods = "deny"
+disallowed_types = "deny"
+# An exception says why.
+allow_attributes_without_reason = "deny"

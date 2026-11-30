@@ -4,13 +4,6 @@
 //! runs) and "No link is followed in the local state" (more than 1,000
 //! entries; a refused reset leaves `vibe dev` as it was; `postmaster.pid`
 //! read only when it is a regular file, at most its first 4 KiB)).
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation here is a failing test"
-)]
 
 use std::fs;
 use std::os::unix::fs::{FileTypeExt, symlink};

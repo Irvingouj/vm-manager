@@ -11,13 +11,6 @@
 //! Pins that hold before the ticket too: `a_request_may_make_...` (twenty
 //! calls of 8 MiB one after another), `calls_the_host_answers_at_once_...`.
 //! The rest is red until the bounds are there.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -27,6 +20,7 @@ use blackbox::host_call::{
 };
 use blackbox::records::{event, request_of};
 use blackbox::scenario::lines;
+use blackbox::wait;
 use serde_json::{Value, json};
 
 /// How long the calls that wait sleep in the database: long enough for a
@@ -337,8 +331,7 @@ fn program_scenario(h: &Calls) {
             .collect();
         // Wait until the program has decided all 64 calls of the holders
         // (each has its `host-call` record), then make the probes.
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        while std::time::Instant::now() < deadline {
+        wait::eventually_every(Duration::from_secs(20), Duration::from_millis(20), || {
             let decided = h
                 .own
                 .vm
@@ -347,11 +340,8 @@ fn program_scenario(h: &Calls) {
                 .skip(before)
                 .filter(|r| event(r) == "host-call" && r["operation"] == "query")
                 .count();
-            if decided >= 64 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
+            decided >= 64
+        });
         let (response, results) = h.seq_on(
             PROBING,
             &[
@@ -458,9 +448,8 @@ fn wait_until_the_sleepers_are_gone(h: &Calls) {
 fn wait_until_the_sleepers_of_are_gone(h: &Calls, application: &str) {
     let own_database = h.own.own_database(application);
     let sql = own_database.superuser();
-    let deadline = std::time::Instant::now() + Duration::from_secs(60);
     let mut quiet = 0;
-    while std::time::Instant::now() < deadline && quiet < 3 {
+    let gone = wait::eventually_every(Duration::from_secs(60), Duration::from_millis(300), || {
         let running = sql
             .value(&format!(
                 "select count(*) from pg_stat_activity where datname = '{}' and query like '%pg_sleep({SLEEP_LEFT})%' and pid <> pg_backend_pid()",
@@ -469,10 +458,10 @@ fn wait_until_the_sleepers_of_are_gone(h: &Calls, application: &str) {
             .and_then(|n| n.parse::<usize>().ok())
             .unwrap_or(1);
         quiet = if running == 0 { quiet + 1 } else { 0 };
-        std::thread::sleep(Duration::from_millis(300));
-    }
+        quiet >= 3
+    });
     assert!(
-        quiet >= 3,
+        gone,
         "the test's own precondition: the sleeping statements the requests left behind were to end within 60 seconds"
     );
 }

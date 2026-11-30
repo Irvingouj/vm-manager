@@ -12,13 +12,6 @@
 //! (`/throw`). Both Applications print a line or are asked for one request,
 //! so that `printed` has something to be absent for (`cookies` prints one
 //! line per request).
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::thread;
 use std::time::Duration;

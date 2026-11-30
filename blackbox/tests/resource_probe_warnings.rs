@@ -9,13 +9,6 @@
 //! `probe-incomplete` is made by a lock the test holds on `pg_namespace` of
 //! the shared database: the probe reads it, the connection does not need it
 //! (the test checks that before it relies on it).
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::time::{Duration, Instant};
 

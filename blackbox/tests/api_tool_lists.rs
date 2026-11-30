@@ -4,13 +4,6 @@
 //! `your_access`, the highest Access level the User holds through their
 //! Groups; `GET /v1/applications` lists the Applications the User is a
 //! Contributor of, by name.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::api::assert_json_content_type;
 use blackbox::http::keys_of;

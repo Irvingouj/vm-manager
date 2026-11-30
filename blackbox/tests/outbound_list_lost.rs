@@ -5,13 +5,6 @@
 //! `503` `unavailable` within its 10 seconds (and a margin); once the
 //! commit goes through, sent again it answers `changed` false, the write
 //! having landed. The reads are answered while commits are held.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::time::{Duration, Instant};
 
@@ -21,6 +14,7 @@ use blackbox::lost_answer::{HeldPostgres, QUICK};
 use blackbox::outbound_surface::{
     HOSTS, assert_deleted, assert_put_answer, hosts, path_of, request,
 };
+use blackbox::wait;
 use blackbox::{Vm, VmOptions};
 use std::thread;
 
@@ -151,19 +145,17 @@ fn rows_in_table(vm: &Vm) -> usize {
 /// [`SETTLE_ALLOWED`]; `every` is checked of every reading on the way.
 fn wait_until(vm: &Vm, what: &str, every: impl Fn(&[String]), settled: impl Fn(&[String]) -> bool) {
     let began = Instant::now();
-    loop {
+    wait::within(SETTLE_ALLOWED, Duration::from_millis(100), || {
         let now = hosts(vm);
         every(&now);
-        if settled(&now) {
-            eprintln!("{what}: settled after {:?}", began.elapsed());
-            return;
-        }
-        assert!(
-            began.elapsed() < SETTLE_ALLOWED,
+        if settled(&now) { Ok(()) } else { Err(now) }
+    })
+    .unwrap_or_else(|now| {
+        panic!(
             "{what}: expected the list to hold what the table holds within {SETTLE_ALLOWED:?} of the database answering, with nothing sent again; it answers {now:?}"
-        );
-        thread::sleep(Duration::from_millis(100));
-    }
+        )
+    });
+    eprintln!("{what}: settled after {:?}", began.elapsed());
 }
 
 #[test]
@@ -327,14 +319,12 @@ fn a_row_that_is_not_an_entry_is_not_answered_not_allowed_and_logged_without_its
         ["kept.example.com"],
         "expected the program to start all the same, to answer the valid entry beside the rows and not the rows"
     );
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let records = loop {
-        let found = admin::logged(&vm, "outbound-host-unreadable");
-        if !found.is_empty() || Instant::now() > deadline {
-            break found;
-        }
-        thread::sleep(Duration::from_millis(50));
-    };
+    let records = wait::poll_until(
+        Duration::from_secs(10),
+        Duration::from_millis(50),
+        || admin::logged(&vm, "outbound-host-unreadable"),
+        |found| !found.is_empty(),
+    );
     assert!(
         !records.is_empty(),
         "expected at least one `outbound-host-unreadable` record in the program's log"

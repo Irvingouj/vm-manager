@@ -12,13 +12,6 @@
 //! - eight slow Versions whose senders gave up after 1 s, still being
 //!   applied, and a ninth sent then: `503` `unavailable` within 2 s; once
 //!   they end, the ninth applies when sent again (as above).
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::sync::Barrier;
 use std::time::{Duration, Instant};
@@ -31,6 +24,7 @@ use blackbox::own_database::{
 use blackbox::postgres::shared;
 use blackbox::sql::Sql;
 use blackbox::vm::fixture_bundle;
+use blackbox::wait;
 
 /// "At once": well before the slow migrations end.
 const AT_ONCE: Duration = Duration::from_secs(2);
@@ -104,23 +98,23 @@ const AGAIN_WITHIN: Duration = Duration::from_secs(20);
 /// the same refusal as [`assert_unavailable`] checks (`503`
 /// `unavailable`, at once, nothing kept). Returns how many were refused.
 fn send_again_until_applied(own: &Own, application: &str, list: &[Migration]) -> usize {
-    let deadline = Instant::now() + AGAIN_WITHIN;
     let mut refused = 0;
-    loop {
+    wait::within(AGAIN_WITHIN, Duration::from_millis(200), || {
         let sent_at = Instant::now();
         let sent = version_request(own, application, list, Duration::from_secs(60)).send();
         let took = sent_at.elapsed();
         if sent.status == 201 {
-            return refused;
+            return Ok(refused);
         }
         assert_unavailable(own, application, &sent, took);
         refused += 1;
-        assert!(
-            Instant::now() < deadline,
+        Err(refused)
+    })
+    .unwrap_or_else(|refused| {
+        panic!(
             "expected the Version applied when sent again within {AGAIN_WITHIN:?} of the others' ending; {refused} sendings were answered `503 unavailable`"
-        );
-        std::thread::sleep(Duration::from_millis(200));
-    }
+        )
+    })
 }
 
 /// How many of these own databases run a `pg_sleep`.
@@ -235,14 +229,13 @@ fn versions_whose_senders_went_away_count_toward_the_eight() {
     );
     assert_unavailable(&own, ninth, &sent, took);
     // Once they end, the ninth applies.
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while sleeping(&databases) > 0 {
-        assert!(
-            Instant::now() < deadline,
-            "the harness's own check: expected the eight slow Versions ended within 20 s"
-        );
-        std::thread::sleep(Duration::from_millis(200));
-    }
+    let ended = wait::eventually_every(Duration::from_secs(20), Duration::from_millis(200), || {
+        sleeping(&databases) == 0
+    });
+    assert!(
+        ended,
+        "the harness's own check: expected the eight slow Versions ended within 20 s"
+    );
     // No session sleeping is not every Version ended: what follows the
     // last statement still holds a place. Sent again until applied.
     let again = send_again_until_applied(&own, ninth, &list);

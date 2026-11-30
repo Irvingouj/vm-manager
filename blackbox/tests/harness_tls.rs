@@ -4,13 +4,6 @@
 //! trusts another, or the certificate is for another name or expired; the
 //! front records what it saw; the identity provider behind its front
 //! answers its configuration over `https://localhost:<port>`.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::DOMAIN;
 use blackbox::browser::{Browser, url};

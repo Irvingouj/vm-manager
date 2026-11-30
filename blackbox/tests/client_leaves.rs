@@ -13,15 +13,8 @@
 //! `request` record or the request's log entry of the request whose client
 //! left: the contract promises neither. Worst case of each test: a few
 //! seconds and a handful of small rows.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use blackbox::body::{Framing, Raw};
 use blackbox::own_database::{
@@ -30,6 +23,7 @@ use blackbox::own_database::{
 use blackbox::records::{event, request_of};
 use blackbox::shared_database::token;
 use blackbox::transactions::{in_transaction, wait_for_none};
+use blackbox::wait;
 use blackbox::{User, Vm, fixture_bundle};
 use serde_json::{Value, json};
 
@@ -134,8 +128,7 @@ impl Leaver {
         done: impl Fn(&[Value]) -> bool,
     ) -> Vec<Value> {
         let before = format!("before-{marker}");
-        let began = Instant::now();
-        loop {
+        wait::within(WITHIN, Duration::from_millis(50), || {
             let all = self.vm().records();
             let id = all
                 .iter()
@@ -148,11 +141,13 @@ impl Leaver {
                     .collect(),
                 None => Vec::new(),
             };
-            if (id.is_some() && done(&mine)) || began.elapsed() > WITHIN {
-                return mine;
+            if id.is_some() && done(&mine) {
+                Ok(mine)
+            } else {
+                Err(mine)
             }
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        })
+        .unwrap_or_else(|mine| mine)
     }
 }
 

@@ -15,16 +15,9 @@
 //! harness's own connection looks for advisory locks still held by the
 //! login's sessions. Each connection that was left dirty must be found
 //! clean by a later operation, or be gone.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::collections::BTreeSet;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use blackbox::User;
 use blackbox::scenario::{READERS, RESOURCE, Scenario, WRITERS, op, sql_on};
@@ -32,6 +25,7 @@ use blackbox::shared_database::{
     LEFT_SEARCH_PATH, LEFT_SETTING, LEFT_STATEMENT_TIMEOUT, LEFT_WORK_MEM, Login, Session,
     observe_insert, observe_select,
 };
+use blackbox::wait;
 use serde_json::{Value, json};
 
 /// How many operations are made at once, over this many requests: more
@@ -189,20 +183,18 @@ fn assert_nothing_is_left(
 
     // From outside: no advisory lock still held by the login's sessions,
     // once the program has had a moment to put its connections back.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let held = s.db.advisory_locks_of(&[&login.role]);
-        if held.is_empty() {
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "{operation}: expected no advisory lock still held by the sessions of {}, but the harness's own connection sees:\n{}",
-            login.role,
-            held.join("\n")
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    let held = wait::poll_until(
+        Duration::from_secs(5),
+        Duration::from_millis(100),
+        || s.db.advisory_locks_of(&[&login.role]),
+        Vec::is_empty,
+    );
+    assert!(
+        held.is_empty(),
+        "{operation}: expected no advisory lock still held by the sessions of {}, but the harness's own connection sees:\n{}",
+        login.role,
+        held.join("\n")
+    );
 
     // Each dirtied connection was found clean by a later operation, or is
     // gone.

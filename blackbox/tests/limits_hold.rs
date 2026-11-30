@@ -15,13 +15,6 @@
 //!
 //! These tests wait for the ten-second time limit, so they live together in
 //! this file and run beside each other.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::time::{Duration, Instant};
 
@@ -30,6 +23,7 @@ use blackbox::scenario::{
     Expected, READERS, RESOURCE, Scenario, WRITERS, assert_entry, assert_executed, assert_limit,
     lines, op, sql_on,
 };
+use blackbox::wait;
 use serde_json::{Value, json};
 
 /// How long a request ended at the time limit may take to be answered.
@@ -104,22 +98,23 @@ fn assert_ended_in_time(s: &Scenario, answer: &Value, took: Duration, context: &
         took >= Duration::from_secs(9) && took < Duration::from_secs(20),
         "{context}: expected the statement ended at about 10 seconds, the answer came after {took:?}"
     );
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
+    wait::within(Duration::from_secs(5), Duration::from_millis(100), || {
         let running: Vec<String> =
             s.db.running()
                 .into_iter()
                 .filter(|q| q.contains("pg_sleep(60)"))
                 .collect();
         if running.is_empty() {
-            return;
+            Ok(())
+        } else {
+            Err(running)
         }
-        assert!(
-            Instant::now() < deadline,
+    })
+    .unwrap_or_else(|running| {
+        panic!(
             "{context}: expected the statement ended in the shared database too, but it still runs: {running:?}"
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    }
+        )
+    });
 }
 
 /// Sends the time, row and byte cases at once, each in its own request,

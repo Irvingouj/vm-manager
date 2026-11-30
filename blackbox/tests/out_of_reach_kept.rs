@@ -36,13 +36,6 @@
 //! `operation_log` with a column `operation`, and a table
 //! `own_database_states`, one row per own database, with a column `pending`
 //! that holds what a Version will make until it is settled.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -63,6 +56,7 @@ use blackbox::postgres::shared;
 use blackbox::scenario::lines;
 use blackbox::sql::Sql;
 use blackbox::vm::fixture_bundle;
+use blackbox::wait;
 use serde_json::{Value, json};
 
 /// A write through the Application; its answer.
@@ -161,14 +155,13 @@ const ALLOW_THE_ENTRY: &str = "DROP TRIGGER harness_refuse_entry ON public.opera
 /// Waits up to 10 s for the platform to have tried to write a refused
 /// `capture-check` entry.
 fn assert_entry_refused(platform: &Sql, context: &str) {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while fired(platform, "harness_entry_refused") == 0 {
-        assert!(
-            Instant::now() < deadline,
-            "{context}: expected the platform to find the change and try to write its capture-check entry (the harness's trigger on `operation_log` saw none within 10 s)"
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    let tried = wait::eventually_every(Duration::from_secs(10), Duration::from_millis(100), || {
+        fired(platform, "harness_entry_refused") != 0
+    });
+    assert!(
+        tried,
+        "{context}: expected the platform to find the change and try to write its capture-check entry (the harness's trigger on `operation_log` saw none within 10 s)"
+    );
 }
 
 /// The entry cannot be written when the change is found at the first use
@@ -524,14 +517,14 @@ fn a_program_stopped_after_a_version_s_commit_before_keeping_finds_nothing_chang
     )]);
     let request = version_request(&own, application, &list);
     let sender = std::thread::spawn(move || request.try_send());
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !has_table(&db, "made_after") {
-        assert!(
-            Instant::now() < deadline,
-            "the harness's own check: expected the Version's migrations committed within 20 s"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    let committed =
+        wait::eventually_every(Duration::from_secs(20), Duration::from_millis(50), || {
+            has_table(&db, "made_after")
+        });
+    assert!(
+        committed,
+        "the harness's own check: expected the Version's migrations committed within 20 s"
+    );
     let platform_name = own.vm.platform().name().to_owned();
     let settling = wait_for_session(
         &platform_name,

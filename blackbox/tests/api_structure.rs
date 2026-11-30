@@ -10,13 +10,6 @@
 //! The answer's fields, who may pull, the refusals and failures with what
 //! each says, the Operation log entry of every pull, the structure login
 //! kept out of every answer and log record, and the limits.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::time::{Duration, Instant};
 
@@ -28,6 +21,7 @@ use blackbox::structure::{
     FIRST_LINE, STOCK, Stock, UNSUPPORTED, assert_fingerprint, assert_no_grant_error,
     body_with_structure, pull, second_line, structure_login,
 };
+use blackbox::wait;
 use blackbox::{Response, User, VmOptions, assert_api_error};
 use serde_json::{Value, json};
 
@@ -711,15 +705,15 @@ fn at_most_two_pulls_of_one_resource_run_at_once_and_its_applications_are_served
         let first = scope.spawn(|| pull(&api, STOCK));
         let second = scope.spawn(|| pull(&api, STOCK));
         // Both waiting on the lock, well within their 10 seconds.
-        let deadline = Instant::now() + Duration::from_secs(6);
-        while sessions(&observer, db.name(), &reader).1 < 2 {
-            assert!(
-                Instant::now() < deadline,
-                "the harness's own check: expected two pulls waiting on the lock, got (sessions, waiting) {:?}",
-                sessions(&observer, db.name(), &reader)
-            );
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        wait::within(Duration::from_secs(6), Duration::from_millis(50), || {
+            let seen = sessions(&observer, db.name(), &reader);
+            if seen.1 < 2 { Err(seen) } else { Ok(()) }
+        })
+        .unwrap_or_else(|seen| {
+            panic!(
+                "the harness's own check: expected two pulls waiting on the lock, got (sessions, waiting) {seen:?}"
+            )
+        });
         let (sessions_before, _) = sessions(&observer, db.name(), &reader);
 
         // A third: answered at once, busy, and nothing sent.

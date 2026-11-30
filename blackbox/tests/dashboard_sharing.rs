@@ -9,13 +9,6 @@
 //! Acceptance criterion: "A Contributor shares an Application with a
 //! person, a Group or everyone from the Dashboard, and the change shows for
 //! those people".
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::dashboard::{
     Dashboard, MAX_FORM_BODY, assert_changed, assert_refusal_words, assert_refused, create, deploy,

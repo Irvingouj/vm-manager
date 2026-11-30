@@ -7,13 +7,6 @@
 //! soft and hard, and no other Compose file of `deploy/` takes it away or
 //! lowers it; `deploy/README.md` says so where it says how `vibe` is
 //! hardened.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::install::VIBE_OPEN_FILES;
 use blackbox::release::read_repository_file;

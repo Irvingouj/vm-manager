@@ -2,13 +2,6 @@
 //! platform's API: Versions"): only a Contributor may; Versions are numbered
 //! 1, 2, 3 in the order they were sent; the Version's record; a body that is
 //! malformed or too large; an Application that does not exist.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::collections::BTreeSet;
 use std::sync::Barrier;

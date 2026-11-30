@@ -11,13 +11,6 @@
 //! answer it got, and every line the program wrote, for the connection's
 //! values: unmistakable markers (the shared database lives on a host and
 //! port of its own; see `shared_database`).
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::scenario::{READERS, Scenario, resource_body};
 use blackbox::{Response, User};

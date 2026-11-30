@@ -13,13 +13,6 @@
 //! asking hold `write`, through an Application that declares `write`, so
 //! that only the level of the operation, not the User's, stands between the
 //! statement and a write.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::User;
 use blackbox::scenario::{READERS, RESOURCE, Scenario, WRITERS, op, resource_body_with_write};

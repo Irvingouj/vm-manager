@@ -3,13 +3,6 @@
 //! or of another shape, no Groups; entries trimmed, empty ones dropped,
 //! repeats kept once, the order kept; more than 1,000 Groups, or one longer
 //! than 256 bytes, and the sign-in fails.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::oidc::{Person, Provider};
 use blackbox::sessions::{Installation, Link, SESSION_COOKIE, assert_failure_page, oidc_options};

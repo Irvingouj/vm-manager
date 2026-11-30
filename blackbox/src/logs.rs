@@ -14,7 +14,6 @@
 //! - Versions with a commit of the test's choosing ([`commit_of`],
 //!   [`version_body_with_commit`]).
 
-use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -22,6 +21,7 @@ use serde_json::{Value, json};
 use crate::api::Api;
 use crate::http::{Response, User};
 use crate::vm::{Vm, fixture_bundle};
+use crate::wait;
 
 /// How long a test polls for a log entry before it fails. The contract
 /// promises 2 seconds; the test waits longer so that a late entry is told
@@ -328,23 +328,25 @@ pub fn assert_entry_shape(entry: &Value) {
 /// first read. Fails, saying what it waited for, when it never comes.
 pub fn wait_for_entry(api: &Api<'_>, application: &str, request: &str) -> (Value, Duration) {
     let began = Instant::now();
-    loop {
+    let entry = wait::within(ENTRY_WAIT, POLL, || {
         let found = page(api, application, &format!("?request={}", encode(request)));
-        if let Some(entry) = found.entries.first() {
-            assert_eq!(
-                found.entries.len(),
-                1,
-                "expected only the entry of request {request:?} with ?request=, got {:?}",
-                found.entries
-            );
-            return (entry.clone(), began.elapsed());
-        }
-        assert!(
-            began.elapsed() < ENTRY_WAIT,
-            "expected the log entry of request {request:?} of {application:?} to be readable (the contract promises within {ENTRY_PROMISED:?} of its response); waited {ENTRY_WAIT:?} and it never came"
+        let Some(entry) = found.entries.first() else {
+            return Err(());
+        };
+        assert_eq!(
+            found.entries.len(),
+            1,
+            "expected only the entry of request {request:?} with ?request=, got {:?}",
+            found.entries
         );
-        thread::sleep(POLL);
-    }
+        Ok(entry.clone())
+    })
+    .unwrap_or_else(|()| {
+        panic!(
+            "expected the log entry of request {request:?} of {application:?} to be readable (the contract promises within {ENTRY_PROMISED:?} of its response); waited {ENTRY_WAIT:?} and it never came"
+        )
+    });
+    (entry, began.elapsed())
 }
 
 /// Waits for the entry of each of these requests, in turn.

@@ -27,13 +27,6 @@
 //!   30 s old, within the next two writes;
 //! - ordinary maintenance by a superuser, then a restart or a Version: no
 //!   entry, and writes go on.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::cell::Cell;
 use std::time::{Duration, Instant};

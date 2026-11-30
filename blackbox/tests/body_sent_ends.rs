@@ -20,13 +20,6 @@
 //! The limit on one connection's life has no number in the contract, so no
 //! test pins it by itself: the 30-second test below is the only one that
 //! can say a body is not cut by it, and only for limits under that.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -38,7 +31,7 @@ use blackbox::body::{
     BodyEnd, CHUNK, Checksum, Framing, MIB, Peeked, Raw, pattern_block, sockets_open_on,
 };
 use blackbox::logs::wait_for_entry;
-use blackbox::storage::poll_until;
+use blackbox::wait::poll_until;
 use blackbox::{INSTALLER, Vm, fixture_bundle};
 
 /// The fixture Application of this file.

@@ -6,13 +6,6 @@
 //!
 //! A `vibe dev --json` runs while the test changes the project; what it
 //! rebuilt is read from its `rebuilt` and `rebuild-failed` lines.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::fs;
 use std::time::Duration;

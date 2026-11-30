@@ -19,14 +19,14 @@ use std::fs;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use serde_json::Value;
 
 use crate::http::{Request, Response};
 use crate::local::{LOCAL_TIMEOUT, Local, Postmaster, postmaster_of};
-use crate::storage::poll_until;
 use crate::tool::{Run, Running};
+use crate::wait::{self, Missed, Probe, poll_until};
 
 /// How long the harness gives one request to `vibe dev`: a request that finds
 /// the project changed waits for a build.
@@ -461,17 +461,23 @@ impl<'a> Dev<'a> {
     /// Fails the test if it does neither within what a first local run may
     /// take: a timeout is never tried again.
     fn listening_or_ended(&mut self) -> Result<(), Run> {
-        let deadline = Instant::now() + LOCAL_TIMEOUT;
-        loop {
+        let looked = wait::probe(LOCAL_TIMEOUT, Duration::from_millis(50), || {
             let said = if self.json {
                 !self.events("listening").is_empty()
             } else {
                 self.stdout().contains(&self.url())
             };
             if said {
-                return Ok(());
+                Probe::Done(())
+            } else if self.has_ended() {
+                Probe::GiveUp(())
+            } else {
+                Probe::Again(())
             }
-            if self.has_ended() {
+        });
+        match looked {
+            Ok(()) => Ok(()),
+            Err(Missed::GaveUp(())) => {
                 let run = self
                     .running
                     .take()
@@ -479,9 +485,9 @@ impl<'a> Dev<'a> {
                     .unwrap_or_else(|| {
                         panic!("the harness's own check: `vibe dev` was already stopped")
                     });
-                return Err(run);
+                Err(run)
             }
-            if Instant::now() >= deadline {
+            Err(Missed::TimedOut(())) => {
                 let run = self.running.take().map(|r| r.wait(Duration::from_secs(5)));
                 panic!(
                     "expected `vibe dev` to say that it listens at {} within {LOCAL_TIMEOUT:?}\n{}",
@@ -489,7 +495,6 @@ impl<'a> Dev<'a> {
                     run.map_or_else(String::new, |r| r.describe())
                 );
             }
-            thread::sleep(Duration::from_millis(50));
         }
     }
 

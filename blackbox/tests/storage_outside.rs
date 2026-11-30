@@ -8,13 +8,6 @@
 //! and sends each through the five operations as a User holding `write`;
 //! the test plants links, a FIFO and a folder in the directory itself; and
 //! two Resources on sibling directories are written through each other.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::os::unix::fs::symlink;
 use std::time::{Duration, Instant};

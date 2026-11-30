@@ -5,13 +5,6 @@
 //! failure rejects with a `PlatformError` that is not (`code`, `detail`), and escaping
 //! the handler it is the platform's fixed `500`. The fixture project is
 //! `fixtures/sdk/outbound`, built with the SDK's tooling.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::http::Response;
 use blackbox::outbound::{OPEN_LOOPBACK, Origin, Outbound, Reply, Setup, bob};

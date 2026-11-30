@@ -6,13 +6,6 @@
 //!
 //! Acceptance criterion: "Signing out ends the session for every
 //! Application".
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::time::{Duration, Instant};
 

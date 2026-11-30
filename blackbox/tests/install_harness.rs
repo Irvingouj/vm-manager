@@ -15,13 +15,6 @@
 //! does not have it),
 //! not the image under test; they are run by `scripts/install-gate.sh`
 //! with the install tests.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::install::{
     DOCKER_WAIT, IDP_HOST, Install, OutsideProvider, POSTGRES_18_IMAGE, harness_file,
@@ -295,28 +288,27 @@ fn the_walks_harness_signs_in_deploys_and_signs_out_through_a_tls_front_before_t
 #[ignore = "needs Docker: scripts/install-gate.sh"]
 fn the_postgres_helpers_reach_a_postgres_service_inside_its_container_and_over_its_network() {
     let install = something_of_everything();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while !install
-        .exec(
-            "postgres",
-            &[
-                "psql",
-                "-U",
-                "postgres",
-                "-h",
-                "127.0.0.1",
-                "-c",
-                "select 1",
-            ],
-        )
-        .ok()
-    {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the harness's Postgres did not start"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(500));
-    }
+    let started = blackbox::wait::eventually_every(
+        std::time::Duration::from_secs(60),
+        std::time::Duration::from_millis(500),
+        || {
+            install
+                .exec(
+                    "postgres",
+                    &[
+                        "psql",
+                        "-U",
+                        "postgres",
+                        "-h",
+                        "127.0.0.1",
+                        "-c",
+                        "select 1",
+                    ],
+                )
+                .ok()
+        },
+    );
+    assert!(started, "the harness's Postgres did not start");
     assert_eq!(install.psql("postgres", "select current_user"), "postgres");
     let password = install.value("POSTGRES_PASSWORD").unwrap().to_owned();
     let over = install.psql_over_network("postgres", &password, "postgres");

@@ -11,13 +11,6 @@
 //! a revoke, the notice of `?changed=` and the field error of a form not
 //! taken, each with a Group and a description made of markup, and a Group
 //! kept in its field.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::User;
 use blackbox::admin_pages::{

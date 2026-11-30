@@ -11,13 +11,6 @@
 //! not, the outcomes below are what the program built before the Storage
 //! ticket did (`VIBE_BIN=<that program's debug/vibe> cargo test ...`
 //! gave the same results for this file), kept as they were.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation here is a failing test"
-)]
 
 use std::fs;
 

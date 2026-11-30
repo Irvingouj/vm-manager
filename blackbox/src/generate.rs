@@ -33,8 +33,8 @@ use crate::project::{
     CHECK_TIMEOUT, Tree, checked_project, generate_migrations, pids_in, sql_files,
 };
 use crate::sdk::{TOOLING_TIMEOUT, TempProject, Tooled, repository_root};
-use crate::storage::poll_until;
 use crate::tool::{Machine, Run};
+use crate::wait::poll_until;
 
 /// How long a `vibe generate` may take before the harness gives up: as for
 /// `vibe check`, below the command's own 300 s.

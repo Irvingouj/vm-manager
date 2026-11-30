@@ -20,13 +20,6 @@
 //! without bound (the header value that is an array of length `2**32 - 1`,
 //! a million entries) either answers right or the program is ended by the
 //! rig; the test says which. None of this has been run by its author.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};

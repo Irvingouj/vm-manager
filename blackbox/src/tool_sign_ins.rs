@@ -26,8 +26,8 @@ use sha2::{Digest, Sha256};
 use url::Url;
 
 use crate::oidc::s256;
-use crate::storage::poll_until;
 use crate::tool::Machine;
+use crate::wait::poll_until;
 
 /// How long a test waits for the tool to open the browser.
 pub const OPEN_TIMEOUT: Duration = Duration::from_secs(20);

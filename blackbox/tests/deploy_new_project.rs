@@ -9,13 +9,6 @@
 //! packages resolve from the root's `node_modules`, as if installed), in a
 //! repository of its own, committed, deployed by a machine signed in as
 //! dana.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::fs;
 

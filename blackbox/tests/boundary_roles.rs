@@ -13,13 +13,6 @@
 //! take every pooled connection, report who they run as; and the shared
 //! database's own server log shows which login each statement came from.
 //! The assertions are on what Postgres says, not on the statement check.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::collections::BTreeSet;
 

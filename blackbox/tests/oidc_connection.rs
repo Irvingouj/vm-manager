@@ -9,13 +9,6 @@
 //! Acceptance criterion: "With the setup credential, a Platform
 //! administrator connects OIDC and names the administrators' Group from the
 //! tool; afterwards the setup credential no longer works."
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};

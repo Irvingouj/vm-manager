@@ -1,13 +1,6 @@
 //! The stand-in sign-in (CONTRACT.md, "Stand-in sign-in"): off unless
 //! switched on, what it accepts, what is malformed, and that `x-vm-*`
 //! headers never reach Application code.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::expect::assert_user;
 use blackbox::records::is_from_application_code;

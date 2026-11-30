@@ -10,7 +10,7 @@
 //! `admin_bounds.rs` holds the API's).
 
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use url::Url;
 
@@ -18,8 +18,8 @@ use crate::dashboard::{Dashboard, Page, host};
 use crate::http::Response;
 use crate::page::Element;
 use crate::sql::Sql;
-use crate::storage::poll_until;
 use crate::vm::Vm;
+use crate::wait::{self, poll_until};
 use crate::walks::Site;
 
 /// The prefix of every administrator's page.
@@ -1061,8 +1061,7 @@ pub fn start_aged(people: &[crate::oidc::Person], admin: &str) -> (Site, Aged) {
         &json!({ "group": NEW_GROUP, "access": "write" }),
     )
     .expect_status(200);
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
+    wait::within(Duration::from_secs(20), Duration::from_millis(200), || {
         let one = bearer(
             &site.at.vm,
             &format!("/v1/admin/resources/{LOST_RESOURCE}"),
@@ -1070,14 +1069,16 @@ pub fn start_aged(people: &[crate::oidc::Person], admin: &str) -> (Site, Aged) {
         )
         .send();
         if one.status == 200 && one.json()["usable"] == serde_json::json!(false) {
-            break;
+            Ok(())
+        } else {
+            Err(one)
         }
-        assert!(
-            Instant::now() < deadline,
+    })
+    .unwrap_or_else(|one| {
+        panic!(
             "the harness's own check: expected {LOST_RESOURCE} not usable within 20 s of the start, got\n{}",
             one.describe()
-        );
-        thread::sleep(Duration::from_millis(200));
-    }
+        )
+    });
     (site, Aged { db, place })
 }

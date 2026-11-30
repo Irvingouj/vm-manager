@@ -10,13 +10,6 @@
 //! its first migration and two rows put in by a second, hand-written one
 //! (`vibe generate --empty`): so that once the first Version serves, the rows
 //! are there.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::fs;
 

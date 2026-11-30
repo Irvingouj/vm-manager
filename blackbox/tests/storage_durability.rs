@@ -6,13 +6,6 @@
 //! its time of last change, and the Resource answers as before: its
 //! Grants, its location and the Applications' Declared access are in the
 //! platform database.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::Vm;
 use blackbox::scenario::assert_refusal;

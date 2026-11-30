@@ -4,13 +4,6 @@
 //! the local run downloads, the one the harness downloads, the statement
 //! parser's). Nothing else says they agree until something is built with
 //! the wrong one.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 mod support;
 use support::read;

@@ -6,13 +6,6 @@
 //!
 //! These need Docker with Compose and the files of `deploy/`, not the
 //! image; they are run by `scripts/install-gate.sh` with the others.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::DOMAIN;
 use blackbox::connection::SecretKey;
@@ -283,8 +276,9 @@ fn postgres_password_taken_out_of_a_made_postgres_leaves_it_never_healthy_and_it
     // never healthy meanwhile, nor over 10 s more.
     let named_by = Instant::now() + Duration::from_secs(30);
     let mut named_at: Option<Instant> = None;
-    let mut last: Value;
-    loop {
+    // Two times, one after the other (30 s to be named, then 10 s more), so
+    // the look says when it is over.
+    let last = blackbox::wait::forever(Duration::from_millis(500), || {
         let (id, state) = postgres_state(&install);
         let status = state["Health"]["Status"]
             .as_str()
@@ -309,15 +303,14 @@ fn postgres_password_taken_out_of_a_made_postgres_leaves_it_never_healthy_and_it
         if named && named_at.is_none() {
             named_at = Some(now);
         }
-        last = state;
         match named_at {
             None if now >= named_by => install.fail(&format!(
-                "expected the health check's output (docker inspect: State.Health.Log[].Output) of the Postgres started again without POSTGRES_PASSWORD to name it within 30 s; its state: {last}"
+                "expected the health check's output (docker inspect: State.Health.Log[].Output) of the Postgres started again without POSTGRES_PASSWORD to name it within 30 s; its state: {state}"
             )),
-            Some(at) if now.duration_since(at) >= Duration::from_secs(10) => break,
-            _ => std::thread::sleep(Duration::from_millis(500)),
+            Some(at) if now.duration_since(at) >= Duration::from_secs(10) => Some(state),
+            _ => None,
         }
-    }
+    });
     assert_ne!(
         last["Health"]["Status"], "healthy",
         "expected the Postgres never healthy: {last}"

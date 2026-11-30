@@ -34,8 +34,8 @@ use serde_json::Value;
 use crate::http::{Response, User};
 use crate::memory_cap;
 use crate::records::{application_of, event};
-use crate::storage::poll_until;
 use crate::vm::Vm;
+use crate::wait::{self, poll_until};
 
 /// The program's record of an engine process that started.
 pub const STARTED: &str = "application-process-started";
@@ -122,21 +122,14 @@ impl Engines {
     /// Waits up to `within` until none of them is there; returns whether
     /// they are all gone.
     pub fn gone_within(&self, within: Duration) -> bool {
-        let until = Instant::now() + within;
-        loop {
+        wait::eventually_every(within, POLL, || {
             let left = self
                 .0
                 .iter()
                 .filter(|(pid, started)| memory_cap::started_at(*pid) == *started && alive(*pid))
                 .count();
-            if left == 0 {
-                return true;
-            }
-            if Instant::now() >= until {
-                return false;
-            }
-            thread::sleep(POLL);
-        }
+            left == 0
+        })
     }
 }
 
@@ -547,14 +540,6 @@ pub fn search_memory(pid: u32, needles: &[Needle]) -> Result<Vec<String>, String
 
 // ---- A request that waits out a 503 -------------------------------------
 
-/// Waits `wait` in steps of [`POLL`].
-fn wait_politely(wait: Duration) {
-    let until = Instant::now() + wait;
-    while Instant::now() < until {
-        thread::sleep(POLL.min(until.saturating_duration_since(Instant::now())));
-    }
-}
-
 /// A `GET` of `path` on `application` as `user`, sent again, honouring the
 /// `retry-after` of a `503` (the whole seconds left of an Application's wait
 /// before its process is started again, "An Application that falls again and
@@ -594,7 +579,9 @@ pub fn get_honouring_retry_after(
                         until.saturating_duration_since(Instant::now())
                     ));
                 }
-                wait_politely(Duration::from_secs(seconds.max(1)));
+                // The pause is the one the answer names, not a poll's: a
+                // counted row of `structure_rig`.
+                thread::sleep(Duration::from_secs(seconds.max(1)));
             }
             Ok(response) => return Ok((response, refused)),
             Err(e) => {
@@ -669,7 +656,7 @@ pub fn sampled<T>(program: u32, work: impl FnOnce() -> T) -> (T, Held) {
     let held = thread::scope(|scope| {
         let sampler = scope.spawn(|| {
             let mut peak = Held::default();
-            loop {
+            wait::forever(Duration::from_millis(50), || {
                 let own = memory_cap::held_by(program).unwrap_or(0);
                 let in_engines: u64 = engines_of(program)
                     .into_iter()
@@ -678,11 +665,9 @@ pub fn sampled<T>(program: u32, work: impl FnOnce() -> T) -> (T, Held) {
                 peak.program_peak = peak.program_peak.max(own);
                 peak.engines_peak = peak.engines_peak.max(in_engines);
                 peak.total_peak = peak.total_peak.max(own.saturating_add(in_engines));
-                if stop.load(Ordering::Relaxed) {
-                    return peak;
-                }
-                thread::sleep(Duration::from_millis(50));
-            }
+                stop.load(Ordering::Relaxed)
+                    .then(|| std::mem::take(&mut peak))
+            })
         });
         outcome = Some(std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)));
         stop.store(true, Ordering::Relaxed);
@@ -720,7 +705,7 @@ pub fn with_stamps<T>(vm: &Vm, application: &str, work: impl FnOnce() -> T) -> (
             let mut seen_started = 0usize;
             let mut seen_ended = 0usize;
             let mut stamps: Vec<Stamp> = Vec::new();
-            loop {
+            wait::forever(Duration::from_millis(10), || {
                 let stopping = stop.load(Ordering::Relaxed);
                 let at = Instant::now();
                 let started = processes_started(vm, application);
@@ -741,11 +726,8 @@ pub fn with_stamps<T>(vm: &Vm, application: &str, work: impl FnOnce() -> T) -> (
                     });
                 }
                 seen_ended = ended.len();
-                if stopping {
-                    return stamps;
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
+                stopping.then(|| std::mem::take(&mut stamps))
+            })
         });
         outcome = Some(std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)));
         stop.store(true, Ordering::Relaxed);

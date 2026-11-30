@@ -55,13 +55,6 @@
 //! files, which are the image user's with mode `0640`) are made with a
 //! container of the test's own instead, as the README's `sudo` commands
 //! would.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::fs;
 use std::os::unix::fs::MetadataExt;

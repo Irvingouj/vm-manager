@@ -12,13 +12,6 @@
 //! choose. Each refused Version must leave the database exactly as it was
 //! (`out_of_reach::untouched`): the rows the hostile migration changed
 //! while the capture was off are as before.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::User;
 use blackbox::history::{APP, history, history_count};

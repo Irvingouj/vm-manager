@@ -26,13 +26,6 @@
 //! gives it, so that a test knows the private Postgres's password and can
 //! look for it in what the run printed. Each case is run with `--json` and
 //! in words, in the same project.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::fs;
 use std::path::PathBuf;

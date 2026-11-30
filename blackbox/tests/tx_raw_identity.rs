@@ -8,13 +8,6 @@
 //! - every change made in the transaction is in the Change history with
 //!   the User in flight, the Application, the actor and the request;
 //! - a transaction rolled back leaves no history row.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::history::{Change, assert_change, assert_ids_increase, history_where};
 use blackbox::shared_database::token;

@@ -6,13 +6,6 @@
 //! own whose commits the harness can hold (`blackbox::lost_answer`).
 //!
 //! These tests wait once each for the program's limit on a write (20 s).
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::thread;
 

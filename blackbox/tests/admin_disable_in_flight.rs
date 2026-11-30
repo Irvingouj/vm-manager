@@ -28,6 +28,7 @@ use blackbox::scenario::{RESOURCE, lines};
 use blackbox::transactions::{
     APP, Target, Txs, begin, execute_in, insert_marker, outside, slow_select, step, wanda,
 };
+use blackbox::wait;
 use blackbox::{Response, User, Vm, fixture_bundle};
 use serde_json::{Value, json};
 
@@ -186,17 +187,10 @@ fn requests_held_by_their_code_are_answered_disabled_within_a_second_and_their_c
 
 /// Waits until the program's log so far satisfies `done`.
 fn wait_until(vm: &Vm, within: Duration, done: impl Fn(&[Value]) -> bool) {
-    let deadline = Instant::now() + within;
-    loop {
-        if done(&vm.records()) {
-            return;
-        }
-        if Instant::now() >= deadline {
-            vm.fail(&format!(
-                "the harness's own wait: what it waited for in the log did not come within {within:?}"
-            ));
-        }
-        thread::sleep(Duration::from_millis(20));
+    if !wait::eventually_every(within, Duration::from_millis(20), || done(&vm.records())) {
+        vm.fail(&format!(
+            "the harness's own wait: what it waited for in the log did not come within {within:?}"
+        ));
     }
 }
 
@@ -279,20 +273,19 @@ fn an_open_transaction_is_rolled_back_and_a_running_statement_cancelled() {
         "no session left in a transaction"
     );
     // B's statement: cancelled, its entry `failed` `application-disabled`.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let entry = loop {
+    let entry = wait::within(Duration::from_secs(10), Duration::from_millis(100), || {
         let entries = t.entries_of(&b.0);
         let found = entries.iter().find(|e| e["operation"] == "query").cloned();
-        if let Some(entry) = found.filter(|e| e["outcome"] != "unfinished") {
-            break entry;
-        }
-        assert!(
-            Instant::now() < deadline,
+        found
+            .filter(|e| e["outcome"] != "unfinished")
+            .ok_or(entries)
+    })
+    .unwrap_or_else(|entries| {
+        panic!(
             "expected the running statement's entry completed:\n{}",
             lines(&entries)
-        );
-        thread::sleep(Duration::from_millis(100));
-    };
+        )
+    });
     assert_eq!(entry["outcome"], "failed", "{entry}");
     assert_eq!(entry["error"], "application-disabled", "{entry}");
     // After the `200`: no operation of the Application is allowed.
@@ -325,19 +318,12 @@ fn an_open_transaction_is_rolled_back_and_a_running_statement_cancelled() {
 
 /// Waits until the Operation log satisfies `done`.
 fn wait_for_log(t: &Txs, within: Duration, done: impl Fn(&[Value]) -> bool) {
-    let deadline = Instant::now() + within;
-    loop {
-        let entries = t.log();
-        if done(&entries) {
-            return;
-        }
-        if Instant::now() >= deadline {
-            t.vm().fail(&format!(
-                "the harness's own wait: the Operation log did not come to what it waited for within {within:?}:\n{}",
-                lines(&entries)
-            ));
-        }
-        thread::sleep(Duration::from_millis(50));
+    let entries = wait::poll_until(within, Duration::from_millis(50), || t.log(), |e| done(e));
+    if !done(&entries) {
+        t.vm().fail(&format!(
+            "the harness's own wait: the Operation log did not come to what it waited for within {within:?}:\n{}",
+            lines(&entries)
+        ));
     }
 }
 

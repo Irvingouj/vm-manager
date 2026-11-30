@@ -6,13 +6,6 @@
 //! nothing else of the call is recorded anywhere (not the path, the query, a
 //! header, the body, the answer's status or body), neither in the entries nor
 //! in the program's log; `GET /v1/operation-log` takes `host=`.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::thread;
 use std::time::Duration;

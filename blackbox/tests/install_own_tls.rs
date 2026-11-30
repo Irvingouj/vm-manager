@@ -19,16 +19,8 @@
 //!
 //! Against the image `VIBE_INSTALL_IMAGE` names; run by
 //! `scripts/install-gate.sh`.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::os::unix::fs::PermissionsExt;
-use std::thread;
 use std::time::{Duration, Instant};
 
 use blackbox::DOMAIN;
@@ -39,6 +31,7 @@ use blackbox::own_tls::{Hello, TAKEN_WITHIN, fingerprint, served_fingerprint, sh
 use blackbox::project::new_project_in_repository;
 use blackbox::sessions::{ADA, ada};
 use blackbox::tool::Machine;
+use blackbox::wait;
 use serde_json::{Value, json};
 
 /// The template's Application, as the person names it.
@@ -272,16 +265,13 @@ fn with_compose_own_tls_vibe_serves_https_itself_a_person_signs_in_and_a_replace
         std::fs::rename(&partial, at.install.dir().join("certs").join(name)).unwrap();
     }
     let changed = Instant::now();
-    loop {
-        if served_fingerprint(at.reach.address).as_deref() == Ok(want.as_str()) {
-            break;
-        }
-        if changed.elapsed() >= TAKEN_WITHIN {
-            at.install.fail(&format!(
-                "expected the certificate replaced in certs/ served to a new connection within {TAKEN_WITHIN:?}"
-            ));
-        }
-        thread::sleep(Duration::from_millis(200));
+    let served = wait::eventually_every(TAKEN_WITHIN, Duration::from_millis(200), || {
+        served_fingerprint(at.reach.address).as_deref() == Ok(want.as_str())
+    });
+    if !served {
+        at.install.fail(&format!(
+            "expected the certificate replaced in certs/ served to a new connection within {TAKEN_WITHIN:?}"
+        ));
     }
     eprintln!(
         "the certificate replaced in certs/ was served {:?} after",
@@ -315,23 +305,23 @@ fn without_the_key_readable_by_the_images_user_vibe_does_not_start_and_its_log_s
     let up = at
         .install
         .compose(&["up", "-d"], blackbox::install::UP_WAIT);
-    let deadline = Instant::now() + READY_WAIT;
-    let logs = loop {
+    let logs = wait::within(READY_WAIT, Duration::from_secs(1), || {
         let logs = at
             .install
             .compose(&["logs", "--no-color", "vibe"], DOCKER_WAIT);
         let text = format!("{}{}", logs.stdout, logs.stderr);
         if text.contains("VIBE_TLS_KEY_FILE") {
-            break text;
+            Ok(text)
+        } else {
+            Err(())
         }
-        if Instant::now() >= deadline {
-            at.install.fail(&format!(
-                "expected vibe's log to name VIBE_TLS_KEY_FILE within {READY_WAIT:?} (`up -d`: {})",
-                up.describe(&at.install.secrets())
-            ));
-        }
-        thread::sleep(Duration::from_secs(1));
-    };
+    })
+    .unwrap_or_else(|()| {
+        at.install.fail(&format!(
+            "expected vibe's log to name VIBE_TLS_KEY_FILE within {READY_WAIT:?} (`up -d`: {})",
+            up.describe(&at.install.secrets())
+        ))
+    });
     let lower = logs.to_lowercase();
     assert!(
         lower.contains("read") && lower.contains("/etc/vibe/certs/privkey.pem"),

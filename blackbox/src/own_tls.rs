@@ -43,7 +43,6 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
-use std::thread;
 use std::time::{Duration, Instant};
 
 use rcgen::{
@@ -1528,19 +1527,24 @@ pub fn wait_until_served(
     since: Instant,
     within: Duration,
 ) -> Result<Duration, String> {
-    loop {
-        let seen = served_fingerprint(address);
-        if seen.as_deref() == Ok(fingerprint) {
-            return Ok(since.elapsed());
-        }
-        if since.elapsed() >= within {
-            return Err(format!(
-                "after {:?} a new connection was served {seen:?}",
-                since.elapsed()
-            ));
-        }
-        thread::sleep(Duration::from_millis(100));
-    }
+    crate::wait::within(
+        crate::wait::left(since + within),
+        Duration::from_millis(100),
+        || {
+            let seen = served_fingerprint(address);
+            if seen.as_deref() == Ok(fingerprint) {
+                Ok(since.elapsed())
+            } else {
+                Err(seen)
+            }
+        },
+    )
+    .map_err(|seen| {
+        format!(
+            "after {:?} a new connection was served {seen:?}",
+            since.elapsed()
+        )
+    })
 }
 
 /// How a plain connection ended.

@@ -15,13 +15,6 @@
 //! Acceptance criterion (ticket "The Dashboard for Platform
 //! administrators"): "A Platform administrator disables an Application and
 //! enables it again from the browser, with the same effect as the API."
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::thread;
 use std::time::{Duration, Instant};
@@ -41,6 +34,7 @@ use blackbox::dashboard::{
 };
 use blackbox::lost_answer::{HeldPostgres, LOST_WRITE_TIMEOUT, quickly};
 use blackbox::records::event;
+use blackbox::wait;
 use blackbox::{Response, User, Vm, fixture_bundle};
 
 const APP: &str = "board";
@@ -295,27 +289,24 @@ fn a_request_in_flight_is_answered_disabled_within_a_second_of_the_303() {
         .header("accept", "application/json")
         .timeout(Duration::from_secs(40));
     let started = Instant::now();
-    let ((response, answered_at), disabled_at) =
-        thread::scope(|scope| {
-            let running = scope.spawn(|| {
-                let r = held.send();
-                (r, Instant::now())
-            });
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !vm.records().iter().any(|r| {
-                event(r) == "printed" && r["message"].as_str() == Some("waits: began /plain")
-            }) {
-                assert!(
-                    Instant::now() < deadline,
-                    "the harness's own wait: the request is in its code"
-                );
-                thread::sleep(Duration::from_millis(20));
-            }
-            let answer = confirm_disable(&dashboard, APP);
-            let at = Instant::now();
-            assert_changed(&answer, &dashboard.url("/"), APP, "disabled", "the disable");
-            (running.join().unwrap(), at)
+    let ((response, answered_at), disabled_at) = thread::scope(|scope| {
+        let running = scope.spawn(|| {
+            let r = held.send();
+            (r, Instant::now())
         });
+        assert!(
+            wait::eventually_every(Duration::from_secs(5), Duration::from_millis(20), || {
+                vm.records().iter().any(|r| {
+                    event(r) == "printed" && r["message"].as_str() == Some("waits: began /plain")
+                })
+            }),
+            "the harness's own wait: the request is in its code"
+        );
+        let answer = confirm_disable(&dashboard, APP);
+        let at = Instant::now();
+        assert_changed(&answer, &dashboard.url("/"), APP, "disabled", "the disable");
+        (running.join().unwrap(), at)
+    });
     let after = answered_at.saturating_duration_since(disabled_at);
     assert!(
         after <= IN_FLIGHT_ALLOWED && answered_at.duration_since(started) < Duration::from_secs(8),
@@ -530,20 +521,20 @@ fn a_disable_whose_answer_is_lost_is_503_saying_it_cannot_be_told_and_settles_as
     blackbox::lost_answer::assert_503_retry(&meanwhile, "the Application's address meanwhile");
     postgres.let_through();
     postgres.wait_until_none_waiting("once commits go through");
-    let deadline = Instant::now() + blackbox::lost_answer::SETTLE;
-    loop {
-        let response = open(&vm);
-        if response.header("retry-after").is_none() {
-            assert_disabled_plain(&response, APP, "settled as the database says");
-            break;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "expected it settled\n{}",
-            response.describe()
-        );
-        thread::sleep(Duration::from_millis(200));
-    }
+    let settled = wait::within(
+        blackbox::lost_answer::SETTLE,
+        Duration::from_millis(200),
+        || {
+            let response = open(&vm);
+            if response.header("retry-after").is_none() {
+                Ok(response)
+            } else {
+                Err(response)
+            }
+        },
+    )
+    .unwrap_or_else(|response| panic!("expected it settled\n{}", response.describe()));
+    assert_disabled_plain(&settled, APP, "settled as the database says");
 }
 
 #[test]

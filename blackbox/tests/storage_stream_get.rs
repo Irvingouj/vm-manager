@@ -29,13 +29,6 @@
 //! Time: `a_slow_client...` takes about 35 seconds (it must outlast the
 //! request's 30), the others a few seconds each. The big files are sparse,
 //! written by `place_sparse` and checked byte for byte by `SparseCheck`.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::time::{Duration, Instant};
 
@@ -102,7 +95,7 @@ fn serve(s: &Storage, key: &str, more: &Value) -> (Raw, Head) {
 fn get_entry_of(s: &Storage, key: &str, within: Duration) -> Option<Value> {
     let statement = json!(format!("get {}", json!(key)));
     let mut found = None;
-    blackbox::storage::eventually(within, || {
+    blackbox::wait::eventually(within, || {
         found = s
             .log()
             .into_iter()
@@ -177,7 +170,7 @@ fn the_head_is_decided_and_the_get_is_logged_while_the_client_takes_no_byte_of_t
         records.request
     );
     let mut entries = Vec::new();
-    blackbox::storage::eventually(Duration::from_secs(5), || {
+    blackbox::wait::eventually(Duration::from_secs(5), || {
         entries = entries_by_request(&s, &id);
         entries.len() == 1 && entries[0]["outcome"] != "unfinished"
     });
@@ -557,14 +550,14 @@ fn a_disable_while_a_file_is_being_sent_ends_it_within_about_one_second() {
     assert_eq!(head.content_length(), Some(BIG), "{head:?}");
     // The client takes no byte from here on: the program fills the
     // connection and holds the rest of the body.
-    let began = Instant::now();
-    while raw.peek() != blackbox::body::Peeked::Data {
-        assert!(
-            began.elapsed() < Duration::from_secs(5),
-            "expected bytes of the body in the socket within 5 s"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    blackbox::wait::within(Duration::from_secs(5), Duration::from_millis(50), || {
+        if raw.peek() == blackbox::body::Peeked::Data {
+            Ok(())
+        } else {
+            Err(())
+        }
+    })
+    .unwrap_or_else(|()| panic!("expected bytes of the body in the socket within 5 s"));
     disable_ok(&s.vm, STREAM_READ);
     let disabled = Instant::now();
     let closed = raw.wait_closed_without_taking(Duration::from_secs(8));

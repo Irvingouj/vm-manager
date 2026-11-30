@@ -23,13 +23,6 @@
 //! Application is answered once any `503` has been waited out (a run case by
 //! case on one program meets the doubling wait of "An Application that falls
 //! again and again": each case is given up to 40 seconds for it).
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};

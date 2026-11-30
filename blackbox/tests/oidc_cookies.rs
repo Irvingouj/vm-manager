@@ -5,13 +5,6 @@
 //! Acceptance criteria: "The cookie for one Application's subdomain is not
 //! sent to, and is not valid on, another Application's subdomain",
 //! "Application code never sees the session cookie".
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::Request;
 use blackbox::browser::{query_param, set_cookies};

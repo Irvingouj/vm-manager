@@ -10,13 +10,6 @@
 //! it starts, so it raises this process's soft limit of open files first
 //! ([`ensure_open_files`], with `prlimit`; the program inherits it), and
 //! fails in words when the hard limit does not allow it.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::io::{ErrorKind, Read};
 use std::net::TcpStream;

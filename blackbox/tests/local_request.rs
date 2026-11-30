@@ -14,13 +14,6 @@
 //! code reading `incidents` through `ctx.user().db("devops")` and answering
 //! what it got or the refusal it got (`blackbox/src/local.rs`, `handler`),
 //! pulled by dana, whose Group holds a Grant on it.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::User;
 use blackbox::deploy::{commit_all, deploy, init_repository};

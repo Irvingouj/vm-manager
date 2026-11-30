@@ -17,13 +17,6 @@
 //! The words are the harness's own (`firefox::NO_BROWSER`, "looked for",
 //! `firefox::WHAT_TO_DO`), so that the gate's and the browser tests' cannot
 //! drift apart.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

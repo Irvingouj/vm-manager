@@ -6,13 +6,6 @@
 //!
 //! Driven as `release_gate_hosted.rs` drives `gate-hosted.sh`: the real
 //! script with `cargo` and `npm` stand-ins first on the `PATH`.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::time::Duration;
 

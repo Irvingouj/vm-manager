@@ -19,13 +19,6 @@
 //! signed in at the harness's provider. Where the tool's part is played by
 //! hand (a verifier, its challenge, `POST /v1/tool-sign-ins`), it is to see
 //! what the platform answers someone who is not the tool.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
@@ -48,7 +41,7 @@ use blackbox::tool_sign_ins::{
     BrowserCommand, Challenge, Decision, OPEN_TIMEOUT, check_code_in, check_code_of, machine_name,
     strip_tags, tool_address_in,
 };
-use blackbox::{DOMAIN, Response, Vm, VmOptions, assert_api_error};
+use blackbox::{DOMAIN, Response, Vm, VmOptions, assert_api_error, wait};
 use serde_json::{Value, json};
 use url::Url;
 
@@ -79,22 +72,23 @@ fn shown_address_and_code(
     running: &Running,
     timeout: Duration,
 ) -> (Url, String) {
-    let deadline = Instant::now() + timeout;
-    loop {
+    wait::within(timeout, Duration::from_millis(50), || {
         let stderr = running.stderr_so_far();
         let address = tool_address_in(&stderr, &at.auth_origin());
         let code = check_code_in(&stderr);
         if let (Some(address), Some(code)) = (address, code) {
-            return (address, code);
+            Ok((address, code))
+        } else {
+            Err(stderr)
         }
-        assert!(
-            Instant::now() < deadline,
+    })
+    .unwrap_or_else(|stderr| {
+        panic!(
             "expected `vibe sign-in` to write an address of {}/tool and a check code (XXXX-XXXX) on standard error within {timeout:?}; it wrote:\n{}",
             at.auth_origin(),
             masked(&stderr, &[])
-        );
-        thread::sleep(Duration::from_millis(50));
-    }
+        )
+    })
 }
 
 /// The address the tool opened with the harness's `BROWSER`, or fails.
@@ -315,9 +309,9 @@ fn the_tool_asks_at_once_when_the_browser_reaches_its_port() {
     thread::sleep(Duration::from_millis(300));
     browser.follow(&confirmed);
     let reached = Instant::now();
-    while !running.has_ended() && reached.elapsed() < Duration::from_secs(5) {
-        thread::sleep(Duration::from_millis(20));
-    }
+    wait::eventually_every(Duration::from_secs(5), Duration::from_millis(20), || {
+        running.has_ended()
+    });
     let took = reached.elapsed();
     ended(running).ok_json();
     assert!(
@@ -1506,10 +1500,9 @@ fn the_harness_s_lingering_browser_command_runs_until_it_is_dropped() {
         opener.wait_opened(Duration::from_secs(5)).as_deref(),
         Some("http://auth.vm.test:1/tool?challenge=z")
     );
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while opener.running().is_empty() && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(20));
-    }
+    wait::eventually_every(Duration::from_secs(5), Duration::from_millis(20), || {
+        !opener.running().is_empty()
+    });
     assert_eq!(
         opener.running(),
         vec![child.id()],
@@ -1517,12 +1510,12 @@ fn the_harness_s_lingering_browser_command_runs_until_it_is_dropped() {
     );
     assert!(child.try_wait().unwrap().is_none(), "it has not ended");
     drop(opener);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut ended = None;
-    while ended.is_none() && Instant::now() < deadline {
-        ended = child.try_wait().unwrap();
-        thread::sleep(Duration::from_millis(20));
-    }
+    let ended = wait::poll_until(
+        Duration::from_secs(5),
+        Duration::from_millis(20),
+        || child.try_wait().unwrap(),
+        Option::is_some,
+    );
     if ended.is_none() {
         drop(child.kill());
         drop(child.wait());
@@ -1570,9 +1563,11 @@ fn the_tool_does_not_wait_for_the_browser_command_to_end() {
         answered < Duration::from_secs(2),
         "expected the tool's port to answer the browser within 2 s of the confirm while the BROWSER command runs on; it took {answered:?}"
     );
-    while !running.has_ended() && confirmed_at.elapsed() < Duration::from_secs(5) {
-        thread::sleep(Duration::from_millis(20));
-    }
+    wait::eventually_every(
+        wait::left(confirmed_at + Duration::from_secs(5)),
+        Duration::from_millis(20),
+        || running.has_ended(),
+    );
     let took = confirmed_at.elapsed();
     let ended_in_time = running.has_ended();
     let run = ended(running);
@@ -1743,9 +1738,14 @@ fn the_tool_s_port_answers_404_to_anything_but_get_with_a_grant_and_goes_on_wait
     ] {
         let (status, body) = raw_to_tool(port, &head);
         assert_eq!(status, 404, "{case}\n{}", masked(&body, &[&grant]));
-        thread::sleep(Duration::from_millis(300));
+        // It must not end within 300 ms.
+        let ended = wait::eventually_every(
+            Duration::from_millis(300),
+            Duration::from_millis(20),
+            || running.has_ended(),
+        );
         assert!(
-            !running.has_ended(),
+            !ended,
             "{case}: the tool goes on waiting\n{}",
             masked(&running.stderr_so_far(), &[&grant])
         );

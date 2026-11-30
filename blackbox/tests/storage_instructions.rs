@@ -2,12 +2,6 @@
 //! (CONTRACT.md, "Storage: The instruction file"; ADR 0019, "Bodies: a
 //! handle and a stream"). The test makes a project with `vibe new` and
 //! reads its `AGENTS.md`.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::project::{new_project, squashed};
 use blackbox::tool::Machine;

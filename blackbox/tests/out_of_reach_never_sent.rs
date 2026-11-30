@@ -9,13 +9,6 @@
 //! log shows that no statement of the first one reached the own database
 //! from any role but the harness's own superuser. A test binary of its own:
 //! it turns logging on for the whole instance its tests share.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::out_of_reach::{
     Answers, assert_answer, base_and, install_seeded, refused, start, untouched,

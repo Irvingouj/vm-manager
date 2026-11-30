@@ -9,13 +9,6 @@
 //! is not a Platform administrator as every page under `/admin` is; the
 //! Operation log page shows a `fetch` entry's host (`→ <host>`) and takes
 //! `host` among its filters.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::admin::other_administrator;
 use blackbox::admin_pages::{

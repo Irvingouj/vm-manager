@@ -6,13 +6,6 @@
 //! and the project's packages installed; it writes nothing in the project;
 //! it has an end, and stops what it started; the project's text is printed
 //! as the tool prints any text that is not its own.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::fs;
 use std::time::Duration;
@@ -24,7 +17,7 @@ use blackbox::project::{
 };
 use blackbox::scenario::{Scenario, resource_body_with_write};
 use blackbox::tool::{Broken, Machine};
-use blackbox::{User, Vm, VmOptions};
+use blackbox::{User, Vm, VmOptions, wait};
 use serde_json::json;
 
 fn bea() -> User {
@@ -457,14 +450,12 @@ fn listed(dir: &std::path::Path) -> Vec<String> {
 /// Waits until `pids` holds at least `n` process ids, at most `limit`;
 /// returns them.
 fn wait_for_pids(pids: &std::path::Path, n: usize, limit: Duration) -> Vec<u32> {
-    let deadline = std::time::Instant::now() + limit;
-    loop {
-        let found = pids_in(pids);
-        if found.len() >= n || std::time::Instant::now() >= deadline {
-            return found;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    wait::poll_until(
+        limit,
+        Duration::from_millis(50),
+        || pids_in(pids),
+        |found| found.len() >= n,
+    )
 }
 
 #[test]

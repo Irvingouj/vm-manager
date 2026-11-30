@@ -24,13 +24,6 @@
 //! record, which does not come while it is not built; if it came with the
 //! limit missing, `/wasm` would fill the engine process to the rig's cap of
 //! 3,072 MiB and be ended there.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;

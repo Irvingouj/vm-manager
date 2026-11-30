@@ -17,13 +17,6 @@
 //! platform's API, so nothing an outsider sees of a session says whether it
 //! is an administrator's (its Groups, which decide it, are tested in
 //! `oidc_renewal.rs`).
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::time::{Duration, Instant};
 

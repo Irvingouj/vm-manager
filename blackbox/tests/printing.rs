@@ -1,12 +1,5 @@
 //! What an Application prints is captured per request (CONTRACT.md: "What
 //! the Application prints ... appears as `printed` records").
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::records::{application_of, user_of};
 use blackbox::{User, Vm};

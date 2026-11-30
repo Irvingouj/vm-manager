@@ -5,13 +5,6 @@
 //! malformed (no entry, nothing touched), the order of failures, and
 //! `list`: byte order, the delimiter, the limit and the cursor over pages
 //! with files put and deleted between them.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::collections::HashSet;
 

@@ -6,13 +6,6 @@
 //! fingerprint in that form, else `400 malformed`; left out, it is an empty
 //! object; the Version's record holds it, as sent, for ever. The order of
 //! the API's errors ("The platform's API") holds with it.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::api::{marked_bundle, version_body_declaring};
 use blackbox::own_database::{Migration, migrations_json};

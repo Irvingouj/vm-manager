@@ -45,9 +45,9 @@ use sha2::{Digest, Sha256};
 use crate::admin::administrator;
 use crate::body::{CHUNK, hex, pattern_block};
 use crate::http::{Response, User, first_header};
-use crate::storage::poll_until;
 use crate::tls::{Authority, Files, Identity};
 use crate::vm::{START_TIMEOUT, Vm, VmOptions, fixture_bundle};
+use crate::wait::poll_until;
 
 /// The fixture Application of these tests, and its name.
 pub const APP: &str = "outbound";

@@ -34,13 +34,9 @@
 //! exact number: one that goes makes this fail until the number is lowered,
 //! so the lists only shrink. Not read: test code and vendored code. Files
 //! only: nothing is built.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
+#![expect(
     clippy::collapsible_if,
-    reason = "test code: a failed expectation is a failing test"
+    reason = "nested `if`s that read as the rule they check"
 )]
 
 use std::collections::{BTreeMap, HashMap};

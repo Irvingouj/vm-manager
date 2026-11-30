@@ -9,13 +9,6 @@
 //! `limit` `bytes`): no test sends 5 GiB. The 10 seconds to connect are in
 //! `outbound_failures.rs`; the address of 8 KiB and the headers in
 //! `outbound_calls.rs` and `outbound_failures.rs`.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::thread;
 use std::time::{Duration, Instant};
@@ -23,6 +16,7 @@ use std::time::{Duration, Instant};
 use blackbox::body::{BodyEnd, Checksum, Framing, MIB, Raw, memory_of, peak_rss_during};
 use blackbox::outbound::listed;
 use blackbox::outbound::{APP, OPEN_LOOPBACK, Origin, Outbound, Reply, bob, pattern_sha256};
+use blackbox::wait;
 use serde_json::Value;
 
 /// An origin that holds each answer to `/hold` for this long.
@@ -167,10 +161,9 @@ fn the_program_has_256_calls_and_one_that_finds_none_free_waits_5_seconds_then_i
             .map(|application| scope.spawn(move || many_of(application, 8)))
             .collect();
         // The program's 256 are all under way.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while origin.max_in_flight() < 256 && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(50));
-        }
+        wait::eventually_every(Duration::from_secs(10), Duration::from_millis(50), || {
+            origin.max_in_flight() >= 256
+        });
         assert_eq!(
             origin.max_in_flight(),
             256,

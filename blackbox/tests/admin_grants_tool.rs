@@ -5,13 +5,6 @@
 //! the words for each outcome, a Group with a `/` and a space revoked
 //! through the tool, the listing in words, the refusals (exit `3`), a `503`
 //! (exit `1`), the sign-in (`4`), and `vibe admin --help` naming them.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::time::{Duration, Instant};
 
@@ -23,6 +16,7 @@ use blackbox::scenario::{RESOURCE, Scenario, administrator};
 use blackbox::sql::Sql;
 use blackbox::storage::{MARKETING, Storage};
 use blackbox::tool::{Machine, Run};
+use blackbox::wait;
 use blackbox::{User, Vm, VmOptions};
 use serde_json::{Value, json};
 
@@ -269,10 +263,15 @@ fn what_the_tool_checks_before_it_asks_is_exit_code_2_and_asks_nothing() {
                 "{what}: expected the command to exist and refuse its arguments, not to be unknown\n{}",
                 run.describe()
             );
-            std::thread::sleep(Duration::from_millis(50));
+            // None may come within 50 ms.
+            let after = wait::poll_until(
+                Duration::from_millis(50),
+                Duration::from_millis(10),
+                || request_records(&s.vm),
+                |n| *n != before,
+            );
             assert_eq!(
-                request_records(&s.vm),
-                before,
+                after, before,
                 "{what}: expected nothing asked of the installation"
             );
         }

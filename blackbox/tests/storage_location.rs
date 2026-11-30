@@ -9,13 +9,6 @@
 //! whatever is inside it, is not "another Resource's"; the log record
 //! `resource-location-changed` never holds the path, and the path is in no
 //! other answer or record. The refusals are in `storage_location_refused`.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::path::{Path, PathBuf};
 use std::sync::Barrier;

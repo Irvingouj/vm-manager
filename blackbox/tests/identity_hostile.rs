@@ -14,13 +14,6 @@
 //! `ts_stat` path of `docs/research/what-postgres-sees.md`). The outcome
 //! must always be the identity the host attached, or a failure: never
 //! another identity, never a change left unrecorded.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::User;
 use blackbox::history::{

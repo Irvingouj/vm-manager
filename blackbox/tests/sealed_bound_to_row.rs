@@ -5,13 +5,6 @@
 //! row do not open there. Someone with write access to the platform database
 //! cannot make one Resource reach another's database by moving what is
 //! stored.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::time::Duration;
 

@@ -11,13 +11,6 @@
 //! answered as on every page. From another origin the two `POST`s (and a
 //! `GET` that is not a navigation) are `403` `text/plain`, also for a
 //! Platform administrator, and change nothing.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::time::{Duration, Instant};
 

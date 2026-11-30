@@ -36,13 +36,6 @@
 //!   is a change of `kind` `"structure"` with `structure` the object (its
 //!   column names the database's) and `old`, `new`, `changed` null; a row's
 //!   change has `structure` null.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::api::assert_api_error;
 use blackbox::history::{

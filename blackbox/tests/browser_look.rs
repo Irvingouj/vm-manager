@@ -46,13 +46,6 @@
 //! focus matching `:focus-visible`, and that reduced motion reaches the
 //! page are the harness's own tests (`browser_harness.rs`); the walk also
 //! checks on every page that the scheme the page sees is the one set.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::OnceLock;

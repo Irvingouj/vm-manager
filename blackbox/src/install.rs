@@ -59,11 +59,11 @@ use crate::http::{Request, Response};
 use crate::oidc::{Person, Provider};
 use crate::program::run_to_exit;
 use crate::shared_database::token;
-use crate::storage::poll_until;
 use crate::tls::{Authority, Bound, Front, Identity};
 use crate::tool::{Machine, Run};
 use crate::tool_sign_ins::{BrowserCommand, Decision, OPEN_TIMEOUT, forms};
 use crate::vm::DOMAIN;
+use crate::wait::{self, poll_until};
 
 /// What every install test says when it cannot run.
 pub const INSTALL_GATE: &str = "the install tests are run by scripts/install-gate.sh, which builds the image from the working tree and gives its name in VIBE_INSTALL_IMAGE (with Docker and Compose on the machine)";
@@ -957,8 +957,7 @@ impl Install {
         };
         // Over TCP only once the first start's script has run and the
         // server has started for good.
-        let deadline = Instant::now() + POSTGRES_READY;
-        loop {
+        wait::within(POSTGRES_READY, Duration::from_millis(500), || {
             let ran = docker(
                 &[
                     "exec",
@@ -977,16 +976,17 @@ impl Install {
                 DOCKER_WAIT,
             );
             if ran.ok() && ran.stdout.trim() == "1" {
-                break;
+                Ok(())
+            } else {
+                Err(ran)
             }
-            if Instant::now() >= deadline {
-                self.fail(&format!(
-                    "expected the test's own Postgres ({image}) to take connections, with the role vibe, within {POSTGRES_READY:?}\n{}",
-                    ran.describe(&self.secrets())
-                ));
-            }
-            thread::sleep(Duration::from_millis(500));
-        }
+        })
+        .unwrap_or_else(|ran| {
+            self.fail(&format!(
+                "expected the test's own Postgres ({image}) to take connections, with the role vibe, within {POSTGRES_READY:?}\n{}",
+                ran.describe(&self.secrets())
+            ))
+        });
         (
             name,
             format!("postgres://vibe:{password}@{bridge}:{port}/vibe"),
@@ -1069,21 +1069,13 @@ impl Install {
             })
         })
         .collect();
-        let deadline = Instant::now() + timeout;
-        while !killed.load(Ordering::SeqCst) && Instant::now() < deadline {
-            if following.try_wait().ok().flatten().is_some() {
-                break;
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
+        wait::eventually_every(timeout, Duration::from_millis(5), || {
+            killed.load(Ordering::SeqCst) || following.try_wait().ok().flatten().is_some()
+        });
         // Give the reading thread the time of its `docker kill`.
-        let settle = Instant::now() + DOCKER_WAIT;
-        while killed.load(Ordering::SeqCst)
-            && found.lock().map(|f| f.is_none()).unwrap_or(false)
-            && Instant::now() < settle
-        {
-            thread::sleep(Duration::from_millis(5));
-        }
+        wait::eventually_every(DOCKER_WAIT, Duration::from_millis(5), || {
+            !(killed.load(Ordering::SeqCst) && found.lock().map(|f| f.is_none()).unwrap_or(false))
+        });
         drop(following.kill());
         drop(following.wait());
         for reader in readers {

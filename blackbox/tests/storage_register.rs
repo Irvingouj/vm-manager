@@ -10,13 +10,6 @@
 //! passes writes `.vibe-resource` and `.vibe-staging/`; a `.vibe-resource`
 //! naming the same Resource is taken; registrations asked at the same
 //! moment are decided one after the other.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};

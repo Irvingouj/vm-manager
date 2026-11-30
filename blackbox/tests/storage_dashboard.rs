@@ -6,13 +6,6 @@
 //! `data-vm-yours`, `data-vm-standing` and `data-vm-ask` as for a database
 //! (`yours` is never `structure` for Storage), and the list's
 //! `data-vm-attention` counts Storage Resources like any.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation here is a failing test"
-)]
 
 use blackbox::User;
 use blackbox::dashboard::{

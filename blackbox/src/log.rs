@@ -158,10 +158,11 @@ impl Drop for LogCollector {
         // a bounded time for the reader; a reader still blocked after that
         // (a grandchild holding the pipe) is left to end with the pipe.
         if let Some(reader) = self.reader.take() {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while !reader.is_finished() && Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(10));
-            }
+            crate::wait::eventually_every(
+                Duration::from_secs(5),
+                Duration::from_millis(10),
+                || reader.is_finished(),
+            );
             if reader.is_finished() {
                 // The reader does not panic; if it did, the test has
                 // already seen everything it could tell.

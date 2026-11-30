@@ -17,13 +17,9 @@
 //! administrators"): "A Platform administrator reads the Operation log in
 //! the browser, filtered by User, Application, Resource, outcome and time,
 //! and paged."
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
+#![expect(
     clippy::string_slice,
-    reason = "test code: a failed expectation is a failing test"
+    reason = "source text is sliced at positions found in that same text"
 )]
 
 use std::collections::BTreeSet;
@@ -43,6 +39,7 @@ use blackbox::scenario::{RESOURCE, lines};
 use blackbox::transactions::{
     APP, GHOST, RO, Target, Txs, VIEWER, nobody, outside, rita, slow_select, wanda,
 };
+use blackbox::wait;
 use serde_json::Value;
 
 /// The program of the transaction tests, on the Dashboard's options, with
@@ -743,17 +740,12 @@ fn an_unfinished_entry_is_shown_with_its_own_mark() {
                 )],
             )
         });
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            if t.log().iter().any(|e| e["outcome"] == "unfinished") {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "the harness's own wait: an unfinished entry"
-            );
-            thread::sleep(Duration::from_millis(50));
-        }
+        assert!(
+            wait::eventually_every(Duration::from_secs(5), Duration::from_millis(50), || {
+                t.log().iter().any(|e| e["outcome"] == "unfinished")
+            }),
+            "the harness's own wait: an unfinished entry"
+        );
         let page = log_page_at(vm, &format!("{OPERATION_LOG}?outcome=unfinished"));
         let shown = entries(&page);
         assert!(

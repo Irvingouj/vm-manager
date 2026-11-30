@@ -3,13 +3,6 @@
 //! `accepted`, `proposed`, or `superseded by NNNN` naming a record that
 //! exists. Two efforts that each add "the next" record are told apart here
 //! and not by a reader who finds two of them.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::collections::BTreeMap;
 use std::fs;

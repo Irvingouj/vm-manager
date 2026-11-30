@@ -4,13 +4,6 @@
 //! Builder holds no Grant on, with the description, the Builder's Access
 //! level and whom to ask, and no structure; the Applications the Builder
 //! contributes to, with name, description and address).
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::http::keys_of;
 use blackbox::scenario::{Scenario, administrator, assert_none_holds, resource_body};

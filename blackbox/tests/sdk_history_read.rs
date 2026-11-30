@@ -18,13 +18,6 @@
 //! - a composite key, a table in another schema, the history of a whole
 //!   table, the table without a primary key, a key that was updated, and
 //!   paging with `limit` and `before`.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::sdk::{Sdk, ann, d};
 use blackbox::sdk_history::{

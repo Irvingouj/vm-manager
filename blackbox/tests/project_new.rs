@@ -4,13 +4,6 @@
 //! project": one command creates a project from the template). What it
 //! needs (nothing but itself), where it writes, what it refuses, and what
 //! it prints. What the files hold is in `project_template.rs`.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::fs;
 use std::path::Path;

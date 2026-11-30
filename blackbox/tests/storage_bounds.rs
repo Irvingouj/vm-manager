@@ -7,13 +7,6 @@
 //! 5 GiB and 64 KiB, the bodies open at once — are in
 //! `blackbox/tests/storage_stream_bounds.rs`, with the bodies as streams
 //! the host feeds (ADR 0019, "Bodies: a handle and a stream").
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::storage::{MARKETING, Storage, assert_pages_hold_the_limit, listed_names, place};
 use serde_json::json;

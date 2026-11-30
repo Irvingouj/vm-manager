@@ -9,13 +9,6 @@
 //! closed within 15 seconds and the shared database is not touched; a
 //! Storage Resource's files are never touched; the Operation log's entries
 //! stay; the log record `resource-removed`.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::time::{Duration, Instant};
 

@@ -10,13 +10,6 @@
 //! is logged once for that content; the files are found by their path each
 //! time (replaced in place, by renaming, or through a symbolic link pointed
 //! elsewhere).
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::path::Path;
 use std::thread;
@@ -29,7 +22,7 @@ use blackbox::own_tls::{
     write_in_place,
 };
 use blackbox::tls::{Authority, Files, api_name, text_of};
-use blackbox::{Vm, VmOptions};
+use blackbox::{Vm, VmOptions, wait};
 use serde_json::Value;
 
 /// How long a test watches a pair that is not to be taken: more than two
@@ -165,7 +158,11 @@ fn written_in_place_the_certificate_before_its_key_changes_nothing_and_is_refuse
     write_in_place(&serving.place.cert, new.cert_pem().as_bytes());
     let began = Instant::now();
     let mut looked = 0;
-    while began.elapsed() < WATCH {
+    // Watched for WATCH, every look asserting.
+    wait::forever(Duration::from_millis(500), || {
+        if began.elapsed() >= WATCH {
+            return Some(());
+        }
         let seen = served_fingerprint(serving.address());
         assert_eq!(
             seen.as_deref(),
@@ -175,8 +172,8 @@ fn written_in_place_the_certificate_before_its_key_changes_nothing_and_is_refuse
         );
         looked += 1;
         still_served(&mut open, &old, "between the certificate and its key");
-        thread::sleep(Duration::from_millis(500));
-    }
+        None
+    });
     let refused = serving.refused();
     eprintln!(
         "the certificate alone for {WATCH:?}: {looked} new connections all served the old one; {} `tls-certificate-refused` records",
@@ -238,14 +235,18 @@ fn a_replacement_for_another_domain_is_refused_and_the_old_certificate_stays() {
     replace_by_renaming(&serving.place.key, other.key_pem().as_bytes());
     replace_by_renaming(&serving.place.cert, other.cert_pem().as_bytes());
     let began = Instant::now();
-    while began.elapsed() < WATCH {
+    // Watched for WATCH, every look asserting.
+    wait::forever(Duration::from_millis(500), || {
+        if began.elapsed() >= WATCH {
+            return Some(());
+        }
         assert_eq!(
             served_fingerprint(serving.address()).as_deref(),
             Ok(old.as_str()),
             "expected the certificate in use to stay when its replacement is for another domain"
         );
-        thread::sleep(Duration::from_millis(500));
-    }
+        None
+    });
     let refused = serving.refused();
     assert_eq!(refused.len(), 1, "{refused:?}");
     assert_refused_records(&refused);
@@ -277,7 +278,10 @@ fn a_replacement_for_another_domain_is_refused_and_the_old_certificate_stays() {
 /// goes on with it.
 fn old_stays(serving: &Serving, old: &str, open: &mut Shaken, context: &str) {
     let began = Instant::now();
-    while began.elapsed() < WATCH {
+    wait::forever(Duration::from_millis(500), || {
+        if began.elapsed() >= WATCH {
+            return Some(());
+        }
         assert_eq!(
             served_fingerprint(serving.address()).as_deref(),
             Ok(old),
@@ -285,8 +289,8 @@ fn old_stays(serving: &Serving, old: &str, open: &mut Shaken, context: &str) {
             began.elapsed()
         );
         still_served(open, old, context);
-        thread::sleep(Duration::from_millis(500));
-    }
+        None
+    });
 }
 
 #[test]
@@ -452,20 +456,19 @@ fn a_symbolic_link_pointed_at_another_folder_is_followed_within_ten_seconds() {
     linked.point_at("v2", &second);
     let changed = Instant::now();
     let mut last_kept = Instant::now();
-    loop {
+    wait::within(TAKEN_WITHIN, Duration::from_millis(100), || {
         if served_fingerprint(vm.address()).as_deref() == Ok(second.fingerprint().as_str()) {
-            break;
+            return Ok(());
         }
-        assert!(
-            changed.elapsed() < TAKEN_WITHIN,
-            "expected the certificate behind the link pointed elsewhere within {TAKEN_WITHIN:?}"
-        );
         if last_kept.elapsed() >= Duration::from_secs(1) {
             assert_eq!(open.get(&api_name(), "/v1/installation").unwrap().0, 200);
             last_kept = Instant::now();
         }
-        thread::sleep(Duration::from_millis(100));
-    }
+        Err(())
+    })
+    .unwrap_or_else(|()| {
+        panic!("expected the certificate behind the link pointed elsewhere within {TAKEN_WITHIN:?}")
+    });
     let took = changed.elapsed();
     eprintln!("a link pointed elsewhere: a new connection got the new certificate {took:?} after");
     assert_eq!(open.get(&api_name(), "/v1/installation").unwrap().0, 200);

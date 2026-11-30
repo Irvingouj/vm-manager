@@ -17,8 +17,8 @@ use crate::http::{Response, User};
 use crate::logs::encode;
 use crate::records::event;
 use crate::sql::Sql;
-use crate::storage::poll_until;
 use crate::vm::{Vm, VmOptions};
+use crate::wait::poll_until;
 
 /// The list of every Application.
 pub const LIST: &str = "/v1/admin/applications";

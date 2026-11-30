@@ -6,13 +6,6 @@
 //! `303`, and `301` or `302` after a `POST`, go on as `GET` with no body;
 //! `307` and `308` send the method and the body again, which a stream cannot
 //! (`body-not-replayable`); `manual` and `error`.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::time::Duration;
 

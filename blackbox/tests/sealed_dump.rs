@@ -10,13 +10,6 @@
 //! database's password had before this ticket. (`pg_dump` is not on the
 //! machine and not in the harness's Postgres; the same columns are read with
 //! SQL.)
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::VmOptions;
 use blackbox::own_database::first_tables;

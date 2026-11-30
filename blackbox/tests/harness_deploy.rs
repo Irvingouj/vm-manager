@@ -6,13 +6,6 @@
 //! lack them; the project that type-checks and does not bundle does both;
 //! the project's tree leaves `.git` out. These pass before `vibe deploy`
 //! exists.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::fs;
 

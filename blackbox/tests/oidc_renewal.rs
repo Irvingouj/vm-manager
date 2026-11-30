@@ -7,13 +7,6 @@
 //! Acceptance criterion: "A change to a person's Groups at the identity
 //! provider takes effect at the next session renewal, and the renewal
 //! period can be set".
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::sync::Barrier;
 use std::thread;
@@ -22,6 +15,7 @@ use std::time::{Duration, Instant};
 use blackbox::connection::{Connection, SecretKey};
 use blackbox::oidc::{Outage, TokenAnswer, TokenFault, TokenStatus};
 use blackbox::sessions::{ADA, GRACE, Installation, ada, grace, wait_past};
+use blackbox::wait;
 use blackbox::{Request, Response};
 use serde_json::json;
 
@@ -707,9 +701,11 @@ fn at_most_256_sessions_are_renewed_at_once_and_meanwhile_others_are_answered_at
                 })
                 .collect::<Vec<_>>()
         });
-        while at.provider.parked() < RENEWING && fired.elapsed() < Duration::from_secs(4) {
-            thread::sleep(Duration::from_millis(20));
-        }
+        wait::eventually_every(
+            wait::left(fired + Duration::from_secs(4)),
+            Duration::from_millis(20),
+            || at.provider.parked() >= RENEWING,
+        );
         let parked = at.provider.parked();
         let timed = |what: &'static str, request: Request| {
             let began = Instant::now();

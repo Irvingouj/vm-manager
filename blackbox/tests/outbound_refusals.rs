@@ -8,13 +8,6 @@
 //! Where a test needs no call to succeed it starts the program without
 //! `--outbound-private`, so that it fails on the behaviour and not on the
 //! option.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::thread;
 use std::time::Duration;

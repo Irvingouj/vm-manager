@@ -10,13 +10,6 @@
 //! for databases; a deploy pulls each declared Storage Resource again,
 //! writes `storage.json` when it changed, and sends no `structures` entry
 //! for it.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation here is a failing test"
-)]
 
 use std::fs;
 use std::path::Path;

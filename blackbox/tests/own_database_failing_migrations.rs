@@ -14,13 +14,6 @@
 //! The failing migrations touch no sequence that existed before them:
 //! Postgres never rolls back `nextval`, so a sequence advanced by a rolled
 //! back statement would differ, which the platform cannot prevent.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::own_database::{
     ACTORS, Migration, Own, OwnDatabase, more_tables, own_execute, own_query, standard,

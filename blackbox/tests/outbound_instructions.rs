@@ -6,13 +6,6 @@
 //! whose `code` is `host-not-listed`, which the agent reports to the Builder
 //! rather than works around; and how to allow a host for the local run
 //! (`outbound.hosts` in `vibe.dev.json`).
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::project::{new_project, paragraphs, squashed, vm_commands_in};
 use blackbox::tool::Machine;

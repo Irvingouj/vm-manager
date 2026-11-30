@@ -21,13 +21,6 @@
 //!
 //! The client is the harness's raw one (`blackbox/src/body.rs`): it holds
 //! bytes back, sends them late and watches when the answer's head arrives.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
@@ -40,7 +33,7 @@ use blackbox::dev::Dev;
 use blackbox::local::{Local, OUTSIDER, local_project};
 use blackbox::logs::{page, wait_for_entry};
 use blackbox::records::is_from_application_code;
-use blackbox::storage::poll_until;
+use blackbox::wait::poll_until;
 use blackbox::{INSTALLER, Vm, fixture_bundle};
 use serde_json::Value;
 

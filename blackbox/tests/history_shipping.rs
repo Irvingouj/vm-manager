@@ -21,13 +21,6 @@
 //!
 //! `change_history` is read as the harness's superuser in the platform
 //! database, as the contract says the tests read it.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
@@ -47,6 +40,7 @@ use blackbox::history_shipping::{
 use blackbox::own_database::{Migration, Own, OwnDatabase, assert_ok, literal, own_execute};
 use blackbox::transactions::{Target, begin, commit, execute_in, rollback, step};
 use blackbox::vm::INSTALLER;
+use blackbox::wait;
 use serde_json::{Value, json};
 
 fn alice() -> User {
@@ -596,22 +590,20 @@ fn a_shipment_killed_in_its_middle_is_finished_once_at_the_next_start() {
     );
     // Waits for the shipment to have shipped part and to stand still.
     let sql = platform_sql(&db);
-    let deadline = Instant::now() + Duration::from_secs(30);
     let mut last = -1;
     let mut since = Instant::now();
-    let shipped = loop {
+    // Whether it stood still or the time was over, the count last seen.
+    let shipped = wait::within(Duration::from_secs(30), Duration::from_millis(20), || {
         let n = blackbox::history_shipping::count_with(&sql, APP, "true") - before;
         if n != last {
             last = n;
             since = Instant::now();
         } else if n > 0 && since.elapsed() >= Duration::from_millis(1500) {
-            break n;
+            return Ok(n);
         }
-        if Instant::now() >= deadline {
-            break n;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
+        Err(n)
+    })
+    .unwrap_or_else(|n| n);
     let stopped = stop(own);
     blocker.release();
     assert!(
@@ -1526,7 +1518,10 @@ fn more_than_32_own_databases_shipping_at_once_hold_up_no_other_and_use_at_most_
                     .unwrap();
                 let mut most = 0_i64;
                 let mut samples = 0_usize;
-                while sampling.load(std::sync::atomic::Ordering::Relaxed) {
+                wait::forever(Duration::from_millis(20), || {
+                    if !sampling.load(std::sync::atomic::Ordering::Relaxed) {
+                        return Some((most, samples));
+                    }
                     let n: i64 = sql
                         .value(&format!(
                             "SELECT count(*)::text FROM pg_stat_activity WHERE application_name = 'vibe relay' AND datname IN ({in_list})"
@@ -1535,9 +1530,8 @@ fn more_than_32_own_databases_shipping_at_once_hold_up_no_other_and_use_at_most_
                         .unwrap_or(0);
                     most = most.max(n);
                     samples += 1;
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-                (most, samples)
+                    None
+                })
             });
             let own = stopped.start();
             let (shipped_after, (read, read_took)) = std::thread::scope(|inner| {

@@ -8,13 +8,6 @@
 //! most 1,000 entries (`409` `too-many`); no body is looked at; a change
 //! survives a restart; the program's log has a record for a change and none
 //! for what changed nothing.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::time::Duration;
 

@@ -12,13 +12,6 @@
 //! ran is seen from what it writes: its `/notes` (`POST`) inserts a note
 //! into its own database, and a note that is not there afterwards was never
 //! written.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::fs;
 use std::time::Duration;

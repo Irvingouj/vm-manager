@@ -7,13 +7,6 @@
 //!
 //! Each test makes an Application of `fixtures/prints.js`, which prints what
 //! the request asks, and reads its entries as they are made.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::time::{Duration, Instant};
 

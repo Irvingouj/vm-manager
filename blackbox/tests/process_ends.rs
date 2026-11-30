@@ -21,13 +21,6 @@
 //! seconds, **the idle test about 4 minutes** (it waits for 2 minutes of
 //! idleness twice, 60 seconds apart; its own end is 4 minutes and 10
 //! seconds after its start), the 64 test about a minute and a half.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -37,7 +30,7 @@ use blackbox::engine_process::{
     running_engines, signal, started_of, wait_for_ended, wait_for_started,
 };
 use blackbox::natives::gone_within;
-use blackbox::{User, Vm, VmOptions};
+use blackbox::{User, Vm, VmOptions, wait};
 
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
@@ -71,16 +64,7 @@ impl Drop for EndOnDrop {
 
 fn waited(what: &str, within: Duration, mut condition: impl FnMut() -> bool) -> bool {
     let _ = what;
-    let until = Instant::now() + within;
-    loop {
-        if condition() {
-            return true;
-        }
-        if Instant::now() >= until {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    wait::eventually_every(within, Duration::from_millis(50), &mut condition)
 }
 
 // ---- Its only parent: the program stopped ---------------------------------
@@ -185,11 +169,9 @@ fn when_the_program_is_killed_outright_each_engine_process_ends_by_itself_within
                 .timeout(Duration::from_secs(30))
                 .try_send()
         });
-        // The requests are in the engine processes: a moment (in poll steps).
-        let until = Instant::now() + Duration::from_millis(300);
-        while Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        // The requests are in the engine processes: a moment (a pause, not a
+        // wait for anything).
+        std::thread::sleep(Duration::from_millis(300));
         signal(vm.pid(), "KILL");
         assert!(
             gone_within(vm.pid(), Duration::from_secs(5)),
@@ -240,13 +222,17 @@ fn an_engine_process_with_no_request_for_2_minutes_is_ended_as_idle() {
     let process = u64::from(pid);
 
     // 60 seconds on, another request: the count begins again.
-    while began.elapsed() < Duration::from_secs(60) {
+    // Watched until then, every look asserting.
+    wait::forever(Duration::from_millis(500), || {
+        if began.elapsed() >= Duration::from_secs(60) {
+            return Some(());
+        }
         assert!(
             ended_of(&vm, "engine").is_empty(),
             "expected the engine process not to end within the first minute"
         );
-        std::thread::sleep(Duration::from_millis(500));
-    }
+        None
+    });
     get(&vm, "engine", "/plain");
     let second = Instant::now();
     assert_eq!(processes_started(&vm, "engine"), vec![process]);
@@ -254,17 +240,19 @@ fn an_engine_process_with_no_request_for_2_minutes_is_ended_as_idle() {
     // No end before 1 minute 50 after the last request; the end by 2
     // minutes 30; whichever is first.
     let end_of_wait = second + Duration::from_secs(150);
-    let ended_at = loop {
-        if !ended_of(&vm, "engine").is_empty() {
-            break Instant::now();
+    let ended_at = wait::within(wait::left(end_of_wait), Duration::from_millis(100), || {
+        if ended_of(&vm, "engine").is_empty() {
+            Err(())
+        } else {
+            Ok(Instant::now())
         }
-        assert!(
-            Instant::now() < end_of_wait,
+    })
+    .unwrap_or_else(|()| {
+        panic!(
             "expected an engine process with no request in flight for 2 minutes to be ended within 2 minutes 30 of its last request; none was (test ends at {:?} from its start)",
             began.elapsed()
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    };
+        )
+    });
     let idle_for = ended_at.duration_since(second);
     assert!(
         idle_for >= Duration::from_secs(110),

@@ -10,13 +10,6 @@
 //! passwords are read and written, not used, so that none is made). The time
 //! is the program's own: from its first log record to its `credentials-sealed`
 //! record.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::VmOptions;
 use blackbox::sealed::{Dump, Markers, Sealed, Stored, has_hex64_run, old_form_password};
@@ -343,14 +336,13 @@ fn a_row_that_cannot_be_sealed_in_time_leaves_the_others_sealed_and_is_not_serve
     // Released, without a restart, the Resource is still in clear: not served.
     held.batch("ROLLBACK");
     drop(held);
-    let mut answer = Value::Null;
-    for _ in 0..10 {
-        answer = s.read_devops().1;
-        if answer["error"]["kind"] == "unavailable" {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(500));
-    }
+    // Ten looks every 500 ms were the bound: 5 s.
+    let answer = blackbox::wait::poll_until(
+        Duration::from_secs(5),
+        Duration::from_millis(500),
+        || s.read_devops().1,
+        |answer| answer["error"]["kind"] == "unavailable",
+    );
     blackbox::scenario::assert_error_kind(
         &answer,
         "unavailable",

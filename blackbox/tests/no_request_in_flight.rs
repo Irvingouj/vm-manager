@@ -2,13 +2,6 @@
 //! the top level while loading, and from code left running after its
 //! request. Such code never gets an allowed host call and never sees
 //! another request's User (CONTRACT.md, "The raw host interface").
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::thread;
 use std::time::Duration;

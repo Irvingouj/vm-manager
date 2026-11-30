@@ -9,13 +9,6 @@
 //! The three kinds shown: a unique violation in the database, a statement
 //! the statement check refuses (an `update` whose `sql` fragment calls
 //! `set_config`, which Drizzle sends as a non-select), and the row limit.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::scenario::{Expected, assert_entry, lines};
 use blackbox::sdk::{Sdk, ann};

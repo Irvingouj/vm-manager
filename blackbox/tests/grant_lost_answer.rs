@@ -20,13 +20,6 @@
 //! proxy in front of the platform database that holds the write's
 //! connection and drops it (the write never lands). These tests are slow
 //! by nature (a write's limit is 10 s or more).
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::thread;
 use std::time::{Duration, Instant};
@@ -46,6 +39,7 @@ use blackbox::scenario::{
     op, sql_on,
 };
 use blackbox::shared_database::{Login, token};
+use blackbox::wait;
 use blackbox::{Request, Response, User, Vm, VmOptions, assert_api_error};
 use serde_json::{Value, json};
 
@@ -183,36 +177,36 @@ fn assert_not_shown_meanwhile(vm: &Vm, group: &str, what: &str) {
 /// The first call as a User of its own that is not refused
 /// `grants-unknown`, waiting up to [`SETTLE`].
 fn settled(vm: &Vm, group: &str, call_of: &Value, what: &str) -> Value {
-    let deadline = Instant::now() + SETTLE;
-    loop {
-        let user = User::new(&format!("settled-{}", token())).in_groups(&[group]);
-        let answer = call(vm, &user, call_of, what);
-        let unknown = answer["refused"]["refusal"]["reason"] == "grants-unknown";
-        if !unknown || Instant::now() >= deadline {
-            return answer;
-        }
-        thread::sleep(Duration::from_millis(300));
-    }
+    wait::poll_until(
+        SETTLE,
+        Duration::from_millis(300),
+        || {
+            let user = User::new(&format!("settled-{}", token())).in_groups(&[group]);
+            call(vm, &user, call_of, what)
+        },
+        |answer| answer["refused"]["refusal"]["reason"] != "grants-unknown",
+    )
 }
 
 /// Sends the request `make` builds until it is answered something but `503`
 /// (allowed for a short while: the program is finding the Resource out),
 /// within 5 s. A `409` at any point fails.
 fn asked_again(make: &dyn Fn() -> Request, what: &str) -> Response {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        let answer = make().send();
-        assert_ne!(
-            answer.status,
-            409,
-            "{what}: expected never `409` because of the program's own earlier write, got\n{}",
-            answer.describe()
-        );
-        if answer.status != 503 || Instant::now() >= deadline {
-            return answer;
-        }
-        thread::sleep(Duration::from_millis(250));
-    }
+    wait::poll_until(
+        Duration::from_secs(5),
+        Duration::from_millis(250),
+        || {
+            let answer = make().send();
+            assert_ne!(
+                answer.status,
+                409,
+                "{what}: expected never `409` because of the program's own earlier write, got\n{}",
+                answer.describe()
+            );
+            answer
+        },
+        |answer| answer.status != 503,
+    )
 }
 
 /// The groups of the Grants the administrators' listing shows now.

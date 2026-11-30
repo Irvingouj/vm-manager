@@ -7,13 +7,6 @@
 //!
 //! The server is the harness's own (`blackbox::outbound::Origin`), with a
 //! certificate under a test authority that `VIBE_CA_FILE` names.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::time::Duration;
 

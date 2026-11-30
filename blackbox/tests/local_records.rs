@@ -6,13 +6,6 @@
 //!
 //! A project made by `vibe new` declaring `devops` (pulled), whose own
 //! database has `notes`, and whose handler reads `devops` and writes notes.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::api::assert_recent_rfc3339;
 use blackbox::generate::{Generated, generate};

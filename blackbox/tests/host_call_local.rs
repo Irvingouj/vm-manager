@@ -5,13 +5,6 @@
 //! being none the host has), one byte more is `{ error: { kind: "limit",
 //! limit: "arguments" } }`, and so are 262,145 values; the refused calls
 //! leave no operation in the run's output.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::host_call::CALL_BOUND;
 use blackbox::local::{BUILDER, Board};

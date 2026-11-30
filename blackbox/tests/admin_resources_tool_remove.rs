@@ -3,13 +3,6 @@
 //! they check before they ask (exit code `2`, nothing asked), their words
 //! and `--json`, their refusals (exit `3`), a `503` (exit `1`), the sign-in
 //! (`4`), and `vibe admin --help` naming them.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::time::{Duration, Instant};
 
@@ -22,6 +15,7 @@ use blackbox::shared_database::token;
 use blackbox::sql::Sql;
 use blackbox::storage::{MARKETING, Storage, set_mode};
 use blackbox::tool::{Machine, Run};
+use blackbox::wait;
 use blackbox::{User, Vm, VmOptions, assert_api_error};
 use serde_json::{Value, json};
 
@@ -186,10 +180,15 @@ fn what_the_tool_checks_before_it_asks_is_exit_code_2_and_asks_nothing() {
                 "{what}: expected the usage text on standard error and nothing on standard output\n{}",
                 run.describe()
             );
-            std::thread::sleep(Duration::from_millis(50));
+            // None may come within 50 ms.
+            let after = wait::poll_until(
+                Duration::from_millis(50),
+                Duration::from_millis(10),
+                || request_records(&s.vm),
+                |n| *n != before,
+            );
             assert_eq!(
-                request_records(&s.vm),
-                before,
+                after, before,
                 "{what}: expected nothing asked of the installation"
             );
         }

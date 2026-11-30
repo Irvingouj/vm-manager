@@ -5,13 +5,6 @@
 //! test User": a request as the Builder's test User returns the
 //! Application's response; a Builder with structure-only access sees
 //! locally the refusal their Users without a Grant will see).
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::fs;
 use std::path::{Path, PathBuf};

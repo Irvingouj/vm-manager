@@ -16,13 +16,6 @@
 //!
 //! The Postgres 17 is the harness's (`postgres::other_binaries`): each test
 //! starts an instance of its own and stops it on drop, also when it fails.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::path::Path;
 use std::process::Command;

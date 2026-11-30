@@ -12,13 +12,6 @@
 //!   `"warnings": []` always there (a Storage registration too);
 //! - the log records, and at most two checks at once (a third is `503`
 //!   `busy`).
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::thread;
 use std::time::{Duration, Instant};

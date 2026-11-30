@@ -3,13 +3,6 @@
 //! of `migration-failed` and `migration-refused` say that a Version still
 //! serves only when one does; for an Application with no Version serving
 //! they say that nothing was applied and name no Version.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::Response;
 use blackbox::assert_api_error;

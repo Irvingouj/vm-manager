@@ -18,13 +18,6 @@
 //!   split at white space, quotes, brackets and `:`, `@`, `/`, `,`, `;`,
 //!   `?`, `&`, `=`; a password that holds one of those and was printed
 //!   whole would be missed.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::collections::BTreeSet;
 

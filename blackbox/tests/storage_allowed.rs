@@ -8,13 +8,6 @@
 //! and nothing touched on the directory; a kind mismatch both ways; the
 //! order of the refusals; `no-request`, `log-unavailable` and
 //! `application-disabled`.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::time::Duration;
 
@@ -481,7 +474,7 @@ fn after_a_disable_no_storage_operation_of_the_application_is_allowed() {
         .timeout(Duration::from_secs(20));
     let sender = std::thread::spawn(move || request.try_send());
     assert!(
-        blackbox::storage::eventually(Duration::from_secs(5), || s
+        blackbox::wait::eventually(Duration::from_secs(5), || s
             .dir(MARKETING)
             .join("before.txt")
             .exists()),

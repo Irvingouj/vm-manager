@@ -3,13 +3,6 @@
 //! Resources and Applications": after signing in "who am I" shows the User
 //! and their Groups, signing out removes the credential, and an expired or
 //! missing credential says to sign in, with its own exit code).
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::collections::BTreeSet;
 use std::thread;
@@ -20,7 +13,7 @@ use blackbox::http::keys_of;
 use blackbox::records::event;
 use blackbox::scenario::{ADMINISTRATORS, Scenario, administrator};
 use blackbox::tool::{Machine, NotAnInstallation, Pretender, bearer, closed_address, sign_in_args};
-use blackbox::{DOMAIN, User, Vm, VmOptions};
+use blackbox::{DOMAIN, User, Vm, VmOptions, wait};
 use serde_json::Value;
 
 const THIRTY_DAYS: i64 = 30 * 24 * 60 * 60;
@@ -188,10 +181,9 @@ fn whoami_asks_the_installation() {
             .filter(|r| event(r) == "request" && r["user"] == "alice")
             .count()
     };
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while count() <= before && std::time::Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(50));
-    }
+    wait::eventually_every(Duration::from_secs(5), Duration::from_millis(50), || {
+        count() > before
+    });
     assert!(
         count() > before,
         "expected `vibe whoami` to ask the installation: no new `request` record of alice's"

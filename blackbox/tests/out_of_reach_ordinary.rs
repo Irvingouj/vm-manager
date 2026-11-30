@@ -15,13 +15,6 @@
 //! and a trigger of the Application's own, and a trusted extension. Each
 //! Version is `201`, and afterwards a change of every table through the
 //! Application leaves its history row.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::User;
 use blackbox::history::{APP, history_after, last_history_id};

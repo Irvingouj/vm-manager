@@ -16,16 +16,9 @@
 //! first request and of the sign-out, the cookies, the `Origin` a form is
 //! compared with, the address the tool's sign-in opens, and the tool's
 //! `sign-in`, `deploy` and `logs --follow` over HTTPS with `VIBE_CA_FILE`.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use blackbox::browser::{Step, describe_steps, set_cookies, url};
 use blackbox::connection::{Connection, SecretKey, hide};
@@ -38,6 +31,7 @@ use blackbox::tls::{Authority, Files, text_of};
 use blackbox::tool::{Machine, Running};
 use blackbox::tool_sign_ins::{BrowserCommand, Decision, OPEN_TIMEOUT};
 use blackbox::vm::TlsClient;
+use blackbox::wait::{self, Probe};
 use blackbox::walks::Site;
 use blackbox::{DOMAIN, VmOptions};
 use serde_json::{Value, json};
@@ -339,19 +333,23 @@ fn the_tool_signs_in_through_the_browser_over_the_programs_own_tls() {
 
 /// Waits until `running` printed a line holding `needle`, at most 15 s.
 fn wait_for_line(running: &mut Running, needle: &str) -> String {
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
+    wait::probe(Duration::from_secs(15), Duration::from_millis(100), || {
         let out = running.stdout_so_far();
         if out.lines().any(|l| l.contains(needle)) && out.ends_with('\n') {
-            return out;
+            Probe::Done(out)
+        } else if running.has_ended() {
+            Probe::GiveUp(out)
+        } else {
+            Probe::Again(out)
         }
-        assert!(
-            !running.has_ended() && Instant::now() < deadline,
-            "expected `vibe logs --follow` to print {needle:?}; it printed\n{out}\nstandard error:\n{}",
+    })
+    .unwrap_or_else(|missed| {
+        panic!(
+            "expected `vibe logs --follow` to print {needle:?}; it printed\n{}\nstandard error:\n{}",
+            missed.seen(),
             running.stderr_so_far()
-        );
-        thread::sleep(Duration::from_millis(100));
-    }
+        )
+    })
 }
 
 #[test]

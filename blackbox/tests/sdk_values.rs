@@ -10,13 +10,6 @@
 //! `BigInt` beyond 2^53, a `numeric` with many digits, a timestamp with
 //! microseconds, the JSON string `"123"` and JSON `null` are each shown for
 //! what they were, not for what JSON makes of them.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::collections::BTreeMap;
 

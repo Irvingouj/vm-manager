@@ -16,13 +16,6 @@
 //!   code `42501`; the history is unchanged;
 //! - `@vm/sdk` exports no table object, and the handles have no call about
 //!   history but `history`.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::history::{history, history_where};
 use blackbox::sdk::{ann, d};

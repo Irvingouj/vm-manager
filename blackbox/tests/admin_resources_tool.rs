@@ -4,13 +4,6 @@
 //! of a later pass), in words and with `--json`; passwords only from the
 //! three environment variables and never printed or kept; what the tool
 //! checks before it asks; the exit code of each refusal; `vibe admin --help`.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::admin::request_records;
 use blackbox::project::help_commands;
@@ -21,6 +14,7 @@ use blackbox::scenario::{READERS, Scenario, administrator};
 use blackbox::sealed::DEVOPS;
 use blackbox::storage::{MARKETING, Storage};
 use blackbox::tool::{Machine, Run};
+use blackbox::wait::{self, Probe};
 use blackbox::{User, Vm};
 use serde_json::json;
 
@@ -433,10 +427,15 @@ fn what_the_tool_checks_before_it_asks_is_exit_code_2_and_asks_nothing() {
                 "{what}: no password in what the tool printed"
             );
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        // None may come within 50 ms.
+        let after = wait::poll_until(
+            std::time::Duration::from_millis(50),
+            std::time::Duration::from_millis(10),
+            || request_records(&s.vm),
+            |n| *n != before,
+        );
         assert_eq!(
-            request_records(&s.vm),
-            before,
+            after, before,
             "{what}: expected nothing asked of the installation"
         );
     }
@@ -917,21 +916,27 @@ fn a_resource_that_is_not_served_says_what_to_do() {
     ] {
         let s = not_served(problem);
         let machine = signed_in(&s.vm, &administrator());
-        let began = std::time::Instant::now();
-        let words = loop {
-            let run = admin_run(&machine, &["resources", DEVOPS], &[], false);
-            if run.code == Some(0) {
-                break run.stdout;
-            }
-            // While the Resource's Grants are not yet known the answer is
-            // `1` (`unavailable`); it settles within seconds.
-            assert!(
-                run.code == Some(1) && began.elapsed() < std::time::Duration::from_secs(20),
+        let words = wait::probe(
+            std::time::Duration::from_secs(20),
+            std::time::Duration::from_millis(500),
+            || {
+                let run = admin_run(&machine, &["resources", DEVOPS], &[], false);
+                match run.code {
+                    Some(0) => Probe::Done(run.stdout),
+                    // While the Resource's Grants are not yet known the
+                    // answer is `1` (`unavailable`); it settles within
+                    // seconds.
+                    Some(1) => Probe::Again(run),
+                    _ => Probe::GiveUp(run),
+                }
+            },
+        )
+        .unwrap_or_else(|missed| {
+            panic!(
                 "{problem}: expected the Resource to be listed\n{}",
-                run.describe()
-            );
-            std::thread::sleep(std::time::Duration::from_millis(500));
-        };
+                missed.seen().describe()
+            )
+        });
         assert!(
             words.to_lowercase().contains("not usable")
                 || words.to_lowercase().contains("not served"),

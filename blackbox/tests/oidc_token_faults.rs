@@ -3,13 +3,6 @@
 //! sign-in", step 3, and "Starting with OIDC" on the provider's keys and
 //! answers): no session begins, the browser gets a page of the platform's
 //! own with a way to try again, and nothing of a token is shown or logged.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::time::Duration;
 

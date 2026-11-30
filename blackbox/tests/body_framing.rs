@@ -13,13 +13,6 @@
 //! client): each answer is read, and the next request, a different one with
 //! an answer of its own, must come back right. A lying length that was sent,
 //! or a connection closed or poisoned by what the code set, shows there.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Duration;

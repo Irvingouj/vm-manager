@@ -20,6 +20,7 @@ use blackbox::project::{help_commands, new_project, paragraphs, squashed, vm_com
 use blackbox::scenario::{READERS, RESOURCE, Scenario};
 use blackbox::sharing::{TRACED, add, group, share_ok, user};
 use blackbox::tool::{Machine, Run};
+use blackbox::wait;
 use blackbox::{DOMAIN, User, Vm, fixture_bundle};
 use serde_json::json;
 
@@ -142,9 +143,14 @@ fn what_the_tool_checks_before_it_asks_is_exit_code_2_and_asks_nothing() {
         let before = request_records(&vm);
         let run = json_run(&machine, &args);
         run.expect_code(0);
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        let after = wait::poll_until(
+            std::time::Duration::from_millis(200),
+            std::time::Duration::from_millis(10),
+            || request_records(&vm),
+            |n| *n > before,
+        );
         assert!(
-            request_records(&vm) > before,
+            after > before,
             "the harness's own check: a well-formed `vibe admin {}` asks the installation",
             args.join(" ")
         );
@@ -220,10 +226,16 @@ fn what_the_tool_checks_before_it_asks_is_exit_code_2_and_asks_nothing() {
             "expected the usage text on standard error\n{}",
             run.describe()
         );
-        // Give a request that was sent time to be recorded.
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        // Give a request that was sent time to be recorded: none may come
+        // within it.
+        let after = wait::poll_until(
+            std::time::Duration::from_millis(100),
+            std::time::Duration::from_millis(10),
+            || request_records(&vm),
+            |n| *n != before,
+        );
         assert_eq!(
-            request_records(&vm),
+            after,
             before,
             "expected nothing asked of the installation for `vibe admin {}`",
             args.join(" ")

@@ -7,13 +7,6 @@
 //! a package of this repository (one with no `source`: the workspace's own
 //! crates and the vendored runtime). Nothing is built and nothing is
 //! fetched for it.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};

@@ -5,13 +5,6 @@
 //! one: the `Dockerfile`'s default, the image the Compose file takes, the
 //! image `.env.example` and `deploy/README.md` show, the addresses and
 //! archives of `docs/getting-started.md`, and the notes' file.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::process::Command;
 

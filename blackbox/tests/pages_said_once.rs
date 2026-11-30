@@ -21,13 +21,6 @@
 //! Dashboard's list shows what is needed to choose and open an
 //! Application; the rest is on the Application's page or behind a
 //! disclosure".
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::admin_pages::{
     APPLICATIONS, INSTALLATION, OPERATION_LOG, OUTBOUND, RESOURCES, SECTIONS, disable_target,

@@ -7,13 +7,6 @@
 //! folder of its own in `TMPDIR` and nothing in the project unless a
 //! migration is generated; it has an end, stops what it started, and ends
 //! `interrupted` on a signal.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;

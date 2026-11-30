@@ -17,13 +17,6 @@
 //! statement check is hygiene, so the attempts through the program also
 //! take a form it lets pass: a `SELECT` of `run_sql(...)`, a function the
 //! Application's own migration made, which runs any SQL text as its caller.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::collections::BTreeSet;
 

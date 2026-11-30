@@ -13,13 +13,6 @@
 //! schema, comments or whitespace. A refusal sends nothing to the shared
 //! database (its server log) and has an Operation log entry with outcome
 //! `failed`, error `statement`, and no value of the statement in it.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::User;
 use blackbox::postgres::SUPERUSER;

@@ -14,13 +14,6 @@
 //! list and a Resource's page, `POST` for `/grants`, `GET, HEAD, POST` for
 //! `/revoke`), `HEAD`, the headers and policy, and the `503` while the
 //! platform database cannot be reached.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::time::Duration;
 
@@ -34,6 +27,7 @@ use blackbox::dashboard::{
 use blackbox::postgres::{Platform, PrivatePostgres};
 use blackbox::scenario::Scenario;
 use blackbox::sharing::assert_own_page_headers;
+use blackbox::wait;
 use blackbox::{Request, Response, User, Vm};
 
 const APP: &str = "board";
@@ -389,22 +383,23 @@ fn with_the_platform_database_stopped_an_administrators_page_is_503_with_retry_a
         APPLICATIONS,
         OPERATION_LOG,
     ] {
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        loop {
+        wait::within(Duration::from_secs(30), Duration::from_millis(200), || {
             let response = dashboard
                 .navigation("GET", target)
                 .timeout(Duration::from_secs(40))
                 .send();
             if response.status == 200 {
-                break;
+                Ok(())
+            } else {
+                Err(response)
             }
-            assert!(
-                std::time::Instant::now() < deadline,
+        })
+        .unwrap_or_else(|response| {
+            panic!(
                 "{target}: expected `200` again within 30 s of the platform database coming back\n{}",
                 response.describe()
-            );
-            std::thread::sleep(Duration::from_millis(200));
-        }
+            )
+        });
     }
 }
 
@@ -588,20 +583,21 @@ fn with_the_platform_database_stopped_the_resources_paths_are_503_with_retry_aft
     postgres
         .start_again()
         .unwrap_or_else(|e| panic!("the harness could not start its Postgres again: {e}"));
-    let deadline = std::time::Instant::now() + Duration::from_secs(30);
-    loop {
+    wait::within(Duration::from_secs(30), Duration::from_millis(200), || {
         let response = dashboard
             .navigation("GET", &resource_target("devops"))
             .timeout(Duration::from_secs(40))
             .send();
         if response.status == 200 {
-            break;
+            Ok(())
+        } else {
+            Err(response)
         }
-        assert!(
-            std::time::Instant::now() < deadline,
+    })
+    .unwrap_or_else(|response| {
+        panic!(
             "expected `200` again within 30 s of the platform database coming back\n{}",
             response.describe()
-        );
-        std::thread::sleep(Duration::from_millis(200));
-    }
+        )
+    });
 }

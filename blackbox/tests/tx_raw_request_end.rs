@@ -25,13 +25,6 @@
 //!
 //! Not tested: a request that ends because "its time is up". CONTRACT.md
 //! gives no time after which a request is ended.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::time::Duration;
 

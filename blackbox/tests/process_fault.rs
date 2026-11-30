@@ -21,13 +21,6 @@
 //! worst case is the program holding up to the rig's 768 MiB cap for the one
 //! `/oom` request (as in `natives_uncatchable.rs`), then ended by the rig.
 //! One program of this file at a time.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -110,14 +103,12 @@ fn timed(vm: &Vm, application: &str, path: &str, who: &User, patience: Duration)
     (answered, Instant::now())
 }
 
-/// Waits (in poll steps) a moment for the requests just sent to be given to
-/// the code, which is then holding them on timers: the Applications' engine
-/// processes are already running, so it takes milliseconds.
+/// Waits a moment (a pause of a second) for the requests just sent to be
+/// given to the code, which is then holding them on timers: the
+/// Applications' engine processes are already running, so it takes
+/// milliseconds.
 fn let_them_begin() {
-    let until = Instant::now() + Duration::from_millis(1000);
-    while Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    std::thread::sleep(Duration::from_millis(1000));
 }
 
 /// How the engine process falls.

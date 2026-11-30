@@ -2,13 +2,6 @@
 //! (`blackbox/src/tool.rs`): a machine of the test's own whose environment
 //! holds nothing of the test's, a search of the platform database that
 //! finds what is there, and a listener that is not an installation.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::path::PathBuf;
 

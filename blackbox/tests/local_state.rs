@@ -7,13 +7,6 @@
 //! A new project declaring nothing; each test warms it with one run first,
 //! so that the private Postgres's data folder, `.vibe/local/postgres/`, is
 //! there.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::fs;
 use std::io::Write;

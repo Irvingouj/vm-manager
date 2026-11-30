@@ -10,13 +10,6 @@
 //! `d/` pages through to the cursor null, no page fails, each answers
 //! within the operation's time, and the pages together answer exactly
 //! `d/zz.txt`, within 30 seconds.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::path::Path;
 use std::time::{Duration, Instant};

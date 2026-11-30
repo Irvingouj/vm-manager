@@ -10,13 +10,6 @@
 //!
 //! Acceptance criterion (ticket "Outbound calls"): "Only Platform
 //! administrators change the list."
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::admin::{administrator, logged};
 use blackbox::assert_api_error;

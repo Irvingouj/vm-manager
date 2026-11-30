@@ -36,14 +36,10 @@
 //! fail until the number is lowered, so the lists only shrink.
 //!
 //! Files only: nothing is built.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
+#![expect(
     clippy::string_slice,
     clippy::collapsible_if,
-    reason = "test code: a failed expectation is a failing test"
+    reason = "source text is sliced at positions found in that same text; nested `if`s that read as the rule they check"
 )]
 
 use std::collections::{BTreeMap, BTreeSet};

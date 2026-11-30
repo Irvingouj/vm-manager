@@ -17,13 +17,6 @@
 //!
 //! The whole run (a download of Postgres, `npm install` from the registry)
 //! is not in the gate: the release workflow runs it on each system.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::collections::BTreeSet;
 use std::fs;

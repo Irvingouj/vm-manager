@@ -11,13 +11,6 @@
 //! each test fails at the wait for the Application's
 //! `application-process-started` record, which nothing writes yet. Each takes
 //! a few seconds when green.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -81,11 +74,8 @@ fn an_engine_process_that_answered_one_request_and_has_none_in_flight_holds_at_m
         .send()
         .expect_status(200);
     let pid = engine_of(&vm, "cost-a");
-    // A second after the answer, in poll steps.
-    let until = Instant::now() + Duration::from_secs(1);
-    while Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    // A second after the answer: a pause, not a wait for anything.
+    std::thread::sleep(Duration::from_secs(1));
     let held = resident_bytes(pid).expect("the engine process's memory can be read");
     assert!(
         held <= 128 * 1024 * 1024,

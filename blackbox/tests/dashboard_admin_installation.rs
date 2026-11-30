@@ -8,13 +8,6 @@
 //! issuer; and never a byte of a secret in the answer, headers and body:
 //! the client secret, the setup credential, `VIBE_SECRET_KEY`, the
 //! session's cookie, a refresh token, a tool credential.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::admin_pages::INSTALLATION;
 use blackbox::connection::{Connection, SecretKey, connect_with_setup, hide, setup_credential};

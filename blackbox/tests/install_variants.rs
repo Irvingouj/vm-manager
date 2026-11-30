@@ -14,22 +14,15 @@
 //!
 //! Against the image `VIBE_INSTALL_IMAGE` names; run by
 //! `scripts/install-gate.sh`.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
-use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use blackbox::DOMAIN;
 use blackbox::browser::describe_steps;
 use blackbox::install::{COMPOSE, DOCKER_WAIT, FrontDoor, Installed, OWN_POSTGRES, OWN_PROXY};
 use blackbox::sessions::{ADA, ada};
 use blackbox::tool::Machine;
+use blackbox::wait;
 use serde_json::json;
 
 /// OIDC connected (setup in the container, then the tool outside), then a
@@ -107,25 +100,20 @@ fn with_the_administrators_postgres_17_vibe_is_refused_and_its_log_says_so() {
         .administrators_postgres(at.idp.bridge, "postgres:17");
     at.install.set_secret("VIBE_DATABASE_URL", &url);
     at.up();
-    let deadline = Instant::now() + Duration::from_secs(90);
-    loop {
+    let refused = wait::eventually_every(Duration::from_secs(90), Duration::from_secs(1), || {
         let logs = at
             .install
             .compose(&["logs", "--no-color", "vibe"], DOCKER_WAIT);
-        let refused = logs.stdout.lines().chain(logs.stderr.lines()).any(|l| {
+        logs.stdout.lines().chain(logs.stderr.lines()).any(|l| {
             l.contains("\"event\":\"postgres-version-unsupported\"")
                 && l.contains("\"found\":\"17.")
                 && l.contains("\"needed\":\"18\"")
-        });
-        if refused {
-            break;
-        }
-        if Instant::now() >= deadline {
-            at.install.fail(
-                "expected vibe's log to say `postgres-version-unsupported`, found 17.x, needed 18",
-            );
-        }
-        thread::sleep(Duration::from_secs(1));
+        })
+    });
+    if !refused {
+        at.install.fail(
+            "expected vibe's log to say `postgres-version-unsupported`, found 17.x, needed 18",
+        );
     }
     assert!(
         !matches!(at.reach.installation(), Ok(answer) if answer.status == 200),

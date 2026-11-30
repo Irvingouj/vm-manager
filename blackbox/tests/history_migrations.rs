@@ -10,13 +10,6 @@
 //! `migration`, the Contributor who sent the Version, the migration's name
 //! and no request; rows a migration puts into a table it makes itself are
 //! not. A migration that fails leaves no history row.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::User;
 use blackbox::history::{

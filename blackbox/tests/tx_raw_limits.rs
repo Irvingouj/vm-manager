@@ -12,13 +12,6 @@
 //!   included: after the Grant is lowered to read, a data-modifying
 //!   `query` and a plain `select` are both refused `no-grant` needing
 //!   write; while it is write, a `query` there answers rows.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::thread;
 use std::time::Duration;

@@ -3,13 +3,6 @@
 //! the platform database"): started with no Docker and no administrator
 //! rights, on loopback, from binaries kept between runs, and gone when it is
 //! stopped. These tests check the harness, not the program.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::net::TcpStream;
 use std::time::{Duration, Instant};

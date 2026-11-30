@@ -8,13 +8,6 @@
 //! other method; `.../connection` and `.../location` take `PUT` only, and
 //! `/v1/admin/resources[/<name>]` `GET` only (the `405`s, after the check
 //! of administrators).
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::api::send;
 use blackbox::resources::admin_resource;

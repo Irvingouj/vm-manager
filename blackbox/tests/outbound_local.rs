@@ -11,13 +11,6 @@
 //! and `vibe deploy` say nothing of it (they need an installation with a
 //! Resource; the sentence is a negative the implementation keeps by not
 //! doing anything).
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::path::Path;
 

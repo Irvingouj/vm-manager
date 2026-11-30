@@ -11,13 +11,6 @@
 //! This binary turns logging on for the instance the platform databases live
 //! on, as the other tests of the server log do, and so is a test binary of
 //! its own.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::VmOptions;
 use blackbox::own_database::first_tables;

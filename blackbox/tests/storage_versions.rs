@@ -6,13 +6,6 @@
 //! are `400 malformed`; the SDK's tooling prints the Declared access of a
 //! Manifest declaring Storage and answers `manifest-invalid` for any other
 //! kind or level, naming the two kinds.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::VmOptions;
 use blackbox::admin::listed;

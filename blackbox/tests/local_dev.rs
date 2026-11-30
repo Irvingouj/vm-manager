@@ -7,13 +7,6 @@
 //! A project made by `vibe new` declaring nothing, with the harness's handler
 //! (`blackbox/src/local.rs`, `handler`: any path it does not know answers
 //! `{ user }`). Each `vibe dev` listens on a port the system gave as free.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::fs;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -28,6 +21,7 @@ use blackbox::project::{
     code_in, help_commands, new_project, paragraphs, squashed, vm_commands_in,
 };
 use blackbox::sdk::TempProject;
+use blackbox::wait;
 use serde_json::{Value, json};
 
 const NAME: &str = "dev-board";
@@ -147,8 +141,7 @@ fn in_words_it_gives_the_address_and_that_it_runs_until_interrupted_then_a_line_
     browser.choose(OUTSIDER);
     let response = browser.get("/somewhere");
     assert_eq!(response.status, 200, "{}", response.describe());
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
+    wait::within(Duration::from_secs(10), Duration::from_millis(50), || {
         let words = dev.stdout();
         if words.lines().any(|l| {
             l.contains("GET")
@@ -156,14 +149,16 @@ fn in_words_it_gives_the_address_and_that_it_runs_until_interrupted_then_a_line_
                 && l.contains("200")
                 && l.contains(OUTSIDER)
         }) {
-            break;
+            Ok(())
+        } else {
+            Err(words)
         }
-        assert!(
-            Instant::now() < deadline,
+    })
+    .unwrap_or_else(|words| {
+        panic!(
             "expected one line with the method, the path, the status and the test User, got\n{words}"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
+        )
+    });
     dev.stop("INT").expect_code(0);
 }
 

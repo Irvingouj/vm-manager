@@ -11,13 +11,6 @@
 //! queries without awaiting them as different Users at once. Never may a
 //! User get rows without a Grant, nor an entry name someone else, nor the
 //! shared database change.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::collections::HashMap;
 use std::sync::Barrier;

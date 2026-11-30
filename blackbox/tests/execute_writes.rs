@@ -10,13 +10,6 @@
 //! affected. A statement that fails, or that a row or byte limit ends,
 //! rolls back everything it did. (The time limit is in `limits_hold.rs`,
 //! beside the other ten-second tests.)
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::User;
 use blackbox::scenario::{

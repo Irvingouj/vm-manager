@@ -13,20 +13,14 @@
 //! contract says a test beside the code holds it.
 //!
 //! Time: about 25 seconds for the first test, about 20 for the second.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use blackbox::http::Response;
 use blackbox::records::event;
-use blackbox::storage::{MARKETING, STREAM_READ, Storage, eventually, mtime, place, wanda};
+use blackbox::storage::{MARKETING, STREAM_READ, Storage, mtime, place, wanda};
+use blackbox::wait::eventually;
 use serde_json::{Value, json};
 
 /// A: the Application that fills its share. B: the one beside it.

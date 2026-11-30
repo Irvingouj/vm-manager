@@ -11,20 +11,14 @@
 //! - A put holds its place from its decision on, before its first byte.
 //!
 //! Slow ones say how long they take.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::time::{Duration, Instant};
 
 use blackbox::admin::{IN_FLIGHT_ALLOWED, disable_ok};
 use blackbox::body::{MIB, memory_of};
 use blackbox::http::Response;
-use blackbox::storage::{MARKETING, Storage, eventually, place, sampled, staging_sizes, wanda};
+use blackbox::storage::{MARKETING, Storage, place, sampled, staging_sizes, wanda};
+use blackbox::wait::eventually;
 use serde_json::{Value, json};
 
 /// The Application of this file (`fixtures/storage-stream-ends.js`).

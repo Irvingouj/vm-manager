@@ -21,7 +21,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::firefox::{Firefox, TAB};
-use crate::storage::poll_until;
+use crate::wait::poll_until;
 
 /// A colour in sRGB, its channels 0 to 255 and its alpha 0 to 1.
 #[derive(Clone, Copy, Debug, PartialEq)]

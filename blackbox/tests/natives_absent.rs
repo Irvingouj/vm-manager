@@ -3,13 +3,6 @@
 //! runtime lets an Application stop the program": "What Application code
 //! can reach"): absent at load and in a request, nothing brings them back,
 //! and what the platform serves still works.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::{User, Vm};
 use serde_json::Value;

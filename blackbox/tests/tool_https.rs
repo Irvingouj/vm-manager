@@ -12,16 +12,9 @@
 //! shows: it counts each command's connections and records the `Host` each
 //! request named. Here: the ways that work; the refusals are in
 //! `tool_https_refusals.rs`.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use blackbox::connection::{Connection, hide, setup_credential};
 use blackbox::deploy::{Deployed, commit_all, dana, deploy_with_env, init_repository};
@@ -31,7 +24,7 @@ use blackbox::scenario::ADMINISTRATORS;
 use blackbox::sessions::{ADA, Installation, ada, oidc_options};
 use blackbox::tls::{Behind, Handshake, api_name};
 use blackbox::tool::{Machine, Run, Running, bearer, windows_in};
-use blackbox::{DOMAIN, INSTALLER, User, Vm, VmOptions};
+use blackbox::{DOMAIN, INSTALLER, User, Vm, VmOptions, wait};
 use serde_json::{Value, json};
 
 /// How long a test waits for `vibe logs --follow` to print what it expects.
@@ -221,24 +214,24 @@ fn a_deploy_of_the_template_project_goes_over_https_from_the_credential_file_alo
 /// Waits until `running` has printed a complete line holding `needle`, at
 /// most [`FOLLOW_WAIT`].
 fn wait_for_line(running: &mut Running, needle: &str) -> String {
-    let deadline = Instant::now() + FOLLOW_WAIT;
-    loop {
+    wait::within(FOLLOW_WAIT, Duration::from_millis(100), || {
         let out = running.stdout_so_far();
         if out.lines().any(|l| l.contains(needle)) && out.ends_with('\n') {
-            return out;
+            return Ok(out);
         }
         assert!(
             !running.has_ended(),
             "expected `vibe logs --follow` to go on running while waiting for {needle:?}; it ended, having printed\n{out}\nstandard error:\n{}",
             running.stderr_so_far()
         );
-        assert!(
-            Instant::now() < deadline,
+        Err(out)
+    })
+    .unwrap_or_else(|out| {
+        panic!(
             "expected `vibe logs --follow` to print {needle:?} within {FOLLOW_WAIT:?}, it printed\n{out}\nstandard error:\n{}",
             running.stderr_so_far()
-        );
-        thread::sleep(Duration::from_millis(100));
-    }
+        )
+    })
 }
 
 #[test]
@@ -257,10 +250,9 @@ fn logs_follow_over_https_receives_an_entry_made_after_it_started() {
     );
     // Once it has asked through the front (and printed the newest, none),
     // an entry is made.
-    let deadline = Instant::now() + FOLLOW_WAIT;
-    while behind.front.completed() <= completed_before && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(100));
-    }
+    wait::eventually_every(FOLLOW_WAIT, Duration::from_millis(100), || {
+        behind.front.completed() > completed_before
+    });
     thread::sleep(Duration::from_millis(1500));
     let response = vm.get_as(&User::new("bob"), "board", "/after-it-started");
     response.expect_status(200);

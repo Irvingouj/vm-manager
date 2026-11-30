@@ -15,13 +15,6 @@
 //! Dashboard's list shows what is needed to choose and open an
 //! Application; the rest is on the Application's page" (ticket "The pages
 //! follow the product owner's four UI/UX rules").
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::dashboard::{
     Dashboard, Declared, Page, assert_attention, assert_attention_attribute,

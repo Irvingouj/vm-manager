@@ -4,13 +4,6 @@
 //! each with its commit, when it was deployed, by whom, and which is
 //! serving; going back switches serving at once and the output says that
 //! migrations are not undone; each command has a JSON form).
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::fs;
 

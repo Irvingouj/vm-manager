@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use blackbox::admin::{self, LIST, OPERATION_LOG, administrator, platform_sql};
 use blackbox::sharing::TRACED;
 use blackbox::sql::Sql;
+use blackbox::wait;
 use blackbox::{Response, User, Vm, assert_api_error, fixture_bundle};
 
 /// Locks every table of the platform database in a transaction of this
@@ -79,15 +80,15 @@ fn a_third_reading_at_once_is_answered_503_at_once_and_applications_are_served_m
         let first = scope.spawn(|| read(&vm, LIST));
         let second = scope.spawn(|| read(&vm, OPERATION_LOG));
         // Both are waiting in the platform database.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while waiting_on_locks(&vm) < 2 {
-            assert!(
-                Instant::now() < deadline,
-                "the harness's own check: expected two readings waiting on the lock within 5 s, {} are",
-                waiting_on_locks(&vm)
-            );
-            thread::sleep(Duration::from_millis(20));
-        }
+        wait::within(Duration::from_secs(5), Duration::from_millis(20), || {
+            let waiting = waiting_on_locks(&vm);
+            if waiting < 2 { Err(waiting) } else { Ok(()) }
+        })
+        .unwrap_or_else(|waiting| {
+            panic!(
+                "the harness's own check: expected two readings waiting on the lock within 5 s, {waiting} are"
+            )
+        });
         let began = Instant::now();
         let third = read(&vm, &format!("{OPERATION_LOG}?limit=1"));
         let took = began.elapsed();

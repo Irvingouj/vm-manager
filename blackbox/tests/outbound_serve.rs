@@ -5,13 +5,6 @@
 //! given and `[]` without the option; a value that is not a range, or a
 //! 17th, is a start-up failure that says why and names the option; `vibe
 //! serve --help` names it.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::time::Duration;
 

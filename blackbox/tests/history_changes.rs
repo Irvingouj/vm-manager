@@ -15,13 +15,6 @@
 //! Since "The Change history in the platform database" the rows are read
 //! from `change_history` (shipped there from the own database), and the
 //! Application reads them through `history`, no longer through `query`.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::time::{Duration, Instant};
 

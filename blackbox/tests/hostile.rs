@@ -6,13 +6,6 @@
 //!
 //! Each test checks what Application code saw and what the host says: its
 //! `whoami` answers, and its `host-call` and `request` records.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::expect::{assert_user, assert_whoami, assert_whoami_names_no_one_else, is_user};
 use blackbox::{FIXTURE_VERSION, Response, User, Vm};

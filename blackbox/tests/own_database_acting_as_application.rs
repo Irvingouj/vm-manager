@@ -9,13 +9,6 @@
 //! declared or not registered); nothing is sent, and the Operation log
 //! entry says so. `as` defaults to `"user"`. Both `own: true` and
 //! `resource`, neither, and an unknown `as` are malformed.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::User;
 use blackbox::expect::assert_refused;

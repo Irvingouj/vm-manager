@@ -9,13 +9,6 @@
 //! program's log has one `grant-unsettled` record with who asked. A Resource
 //! whose Grants cannot be told because of a write made through the API is
 //! the same `503` on its page.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::thread;
 use std::time::{Duration, Instant};
@@ -27,6 +20,7 @@ use blackbox::dashboard::{Dashboard, Page, administrator, stand_in_options};
 use blackbox::lost_answer::{HeldPostgres, LOST_WRITE_TIMEOUT, SETTLE, quickly};
 use blackbox::resources::records_waited;
 use blackbox::scenario::{Scenario, administrator as admin_user};
+use blackbox::wait;
 use serde_json::{Value, json};
 
 const NAME: &str = "crewdb";
@@ -64,19 +58,21 @@ fn lost(
 /// The Resource's page once it answers `200` again, within [`SETTLE`].
 fn page_settled(dashboard: &Dashboard<'_>) -> Page {
     let target = resource_target(NAME);
-    let deadline = Instant::now() + SETTLE;
-    loop {
+    let answer = wait::within(SETTLE, Duration::from_millis(200), || {
         let answer = dashboard.get(&target);
         if answer.status == 200 {
-            return Page::read(answer, dashboard.url(&target), "settled");
+            Ok(answer)
+        } else {
+            Err(answer)
         }
-        assert!(
-            Instant::now() < deadline,
+    })
+    .unwrap_or_else(|answer| {
+        panic!(
             "expected the Resource's page again within {SETTLE:?} of commits going through\n{}",
             answer.describe()
-        );
-        thread::sleep(Duration::from_millis(200));
-    }
+        )
+    });
+    Page::read(answer, dashboard.url(&target), "settled")
 }
 
 fn shown(page: &Page) -> Vec<(String, String)> {

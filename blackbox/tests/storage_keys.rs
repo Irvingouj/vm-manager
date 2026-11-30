@@ -3,13 +3,6 @@
 //! written; the first rule of the table when several are broken; the
 //! bounds taken exactly; letter case; what else is taken; a file and a
 //! folder of the same name; and what a prefix of `list` is.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::scenario::Expected;
 use blackbox::storage::{

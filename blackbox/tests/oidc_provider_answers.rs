@@ -4,13 +4,6 @@
 //! refusal; a configuration or keys that cannot be used; the log's
 //! `identity-provider-unanswered` and `identity-provider-refused`; an ID
 //! token with times in fractions of a second.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::time::Duration;
 

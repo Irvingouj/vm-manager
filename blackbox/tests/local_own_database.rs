@@ -7,13 +7,6 @@
 //! A project made by `vibe new` declaring no Resource, whose own database has
 //! `notes` (its first migration made by `vibe generate`), and whose handler
 //! writes and reads notes as the User (`/notes`).
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::fs;
 use std::path::Path;

@@ -15,13 +15,6 @@
 //!   migration gave it is of no use;
 //! - `<p>_app_<n>_runtime` logs in as before;
 //! - the platform's role is still only `CREATEDB` and `CREATEROLE`.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::api::assert_api_error;
 use blackbox::history::APP;

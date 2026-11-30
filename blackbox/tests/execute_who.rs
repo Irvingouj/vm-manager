@@ -10,13 +10,6 @@
 //! a write login answers `read-only-resource` and nothing is sent. `query`
 //! is unchanged whatever the levels: the read login, in a read-only
 //! transaction, also for a User with `write`.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::User;
 use blackbox::scenario::{

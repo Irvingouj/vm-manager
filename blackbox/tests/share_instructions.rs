@@ -6,13 +6,6 @@
 //! 5 seconds and fails `unavailable`; the cure is in the code: read a body
 //! to its end or `cancel()` it, and do not keep bodies or answers open
 //! longer than the work needs.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::project::{new_project, paragraphs, squashed};
 use blackbox::tool::Machine;

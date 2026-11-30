@@ -20,13 +20,6 @@
 //! The platform's record of migrations is named `vm.migrations` as in the
 //! contract's earlier section ("Identity and Change history in the own
 //! database: What this does not close").
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::User;
 use blackbox::history::{APP, history_after, last_history_id, vm_functions};

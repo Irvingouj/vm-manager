@@ -9,13 +9,6 @@
 //! Application is sent through the identity provider and lands back on the
 //! Application signed in", "Having signed in once, opening a second
 //! Application needs no further sign-in".
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};

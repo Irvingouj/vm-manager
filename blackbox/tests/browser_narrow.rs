@@ -11,13 +11,6 @@
 //! wider (`document.documentElement.scrollWidth`). That this check fails
 //! for a page that is too wide is the harness's own test
 //! (`browser_harness.rs`).
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation is a failing test"
-)]
 
 use blackbox::admin_pages::{
     APPLICATIONS, INSTALLATION, OLD_GROUP, OLD_RESOURCE, OPERATION_LOG, RESOURCES, SECTIONS,
@@ -28,9 +21,9 @@ use blackbox::dev::Dev;
 use blackbox::firefox::{self, Firefox, Options, no_wider_than};
 use blackbox::local::{Local, local_project};
 use blackbox::sessions::{ADA, GRACE, ada, ada_administrator, grace};
-use blackbox::storage::poll_until;
 use blackbox::tool::Machine;
 use blackbox::tool_sign_ins::{OPEN_TIMEOUT, tool_address_in};
+use blackbox::wait::poll_until;
 use blackbox::walks::{
     Site, choose_at_provider, click_to_another_page, on_site, share_by_form, sign_in_to_dashboard,
     submit_button_of,

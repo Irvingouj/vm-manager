@@ -7,13 +7,6 @@
 //! the pull, the check and the deploy; one just under 64 KiB with a long
 //! contact is, for all of them. (The local run's two cases are in
 //! `storage_local.rs`.)
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing,
-    reason = "test code: a failed expectation here is a failing test"
-)]
 
 use std::fs;
 use std::path::Path;
