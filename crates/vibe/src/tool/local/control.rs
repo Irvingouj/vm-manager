@@ -56,6 +56,7 @@ use super::{Reading, Wanted};
 use crate::hidden::HiddenText;
 use crate::open::Open;
 use crate::registry::ApplicationName;
+use crate::structure::TableName;
 
 /// The file, in `.vibe/local/`.
 const FILE: &str = "dev.json";
@@ -254,6 +255,27 @@ struct ControlFile {
     secret: HiddenText,
 }
 
+/// A header `vibe request` sends: its name and its value in hex. On the wire
+/// it is the list `[name, value]`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "[String; 2]", into = "[String; 2]")]
+pub(super) struct SentHeader {
+    pub name: String,
+    pub value_hex: String,
+}
+
+impl From<[String; 2]> for SentHeader {
+    fn from([name, value_hex]: [String; 2]) -> Self {
+        Self { name, value_hex }
+    }
+}
+
+impl From<SentHeader> for [String; 2] {
+    fn from(header: SentHeader) -> Self {
+        [header.name, header.value_hex]
+    }
+}
+
 /// What `vibe request` sends `vibe dev`: the request, its headers' values
 /// and its body in hex (they are bytes).
 #[derive(Serialize, Deserialize)]
@@ -263,7 +285,7 @@ pub(super) struct RequestBody {
     pub as_user: String,
     pub body: String,
     /// Each header's name and its value in hex.
-    pub headers: Vec<(String, String)>,
+    pub headers: Vec<SentHeader>,
     pub method: String,
     pub path: String,
 }
@@ -277,7 +299,7 @@ pub(super) struct ReadingBody {
     /// The `schema` and `name` of the table whose changes are read; null for
     /// the Operation log and for every table (absent as null).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub table: Option<(String, String)>,
+    pub table: Option<TableName>,
 }
 
 /// What a [`ReadingBody`] reads.
@@ -344,11 +366,9 @@ pub(super) fn request_body(wanted: &Wanted<'_>) -> RequestBody {
         headers: wanted
             .headers
             .iter()
-            .map(|(name, value)| {
-                (
-                    name.as_str().to_owned(),
-                    crate::hex::encode(value.as_bytes()),
-                )
+            .map(|(name, value)| SentHeader {
+                name: name.as_str().to_owned(),
+                value_hex: crate::hex::encode(value.as_bytes()),
             })
             .collect(),
         method: wanted.method.as_str().to_owned(),

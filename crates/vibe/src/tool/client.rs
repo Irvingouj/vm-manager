@@ -332,7 +332,10 @@ async fn exchange<S>(stream: S, request: Request<Full<Bytes>>) -> Result<Reply, 
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (mut sender, connection) = crate::client::handshake(stream, None)
+    let crate::client::Handshaken {
+        mut sender,
+        connection,
+    } = crate::client::handshake(stream, None)
         .await
         .map_err(|e| failure(&e))?;
     let answer = async {

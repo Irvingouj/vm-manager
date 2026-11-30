@@ -25,7 +25,7 @@ use crate::oplog::LoggedEntry;
 use crate::platform_db::DbError;
 use crate::registry::{AdminApplication, DeclaredAccess};
 use crate::resource_name::ResourceName;
-use crate::resources::{self, ResourceKind};
+use crate::resources::{self, GrantsPage, ResourceKind};
 use crate::storage::directory::{Problem, Refused};
 
 /// The most Grants a Resource's administrator view shows.
@@ -136,9 +136,12 @@ pub(crate) struct EntriesView {
 /// left out), cut to its first [`MAX_DECLARED_LISTED`] Resources by name
 /// (byte order, as the map keeps them), and how many more of the readable
 /// ones it declares.
-fn cut_declared(stored: Option<Value>) -> (Option<DeclaredAccess>, usize) {
+fn cut_declared(stored: Option<Value>) -> CutDeclared {
     let Some(stored) = stored else {
-        return (None, 0);
+        return CutDeclared {
+            access: None,
+            more: 0,
+        };
     };
     let mut declared = DeclaredAccess::stored(&stored);
     let more = declared.resources.len().saturating_sub(MAX_DECLARED_LISTED);
@@ -148,7 +151,17 @@ fn cut_declared(stored: Option<Value>) -> (Option<DeclaredAccess>, usize) {
             .take(MAX_DECLARED_LISTED)
             .collect();
     }
-    (Some(declared), more)
+    CutDeclared {
+        access: Some(declared),
+        more,
+    }
+}
+
+/// A Declared access cut, and how many more Resources it declares than are
+/// kept.
+pub(crate) struct CutDeclared {
+    pub access: Option<DeclaredAccess>,
+    pub more: usize,
 }
 
 /// Why a reading for Platform administrators answered nothing.
@@ -239,7 +252,7 @@ pub(crate) enum Which<'a> {
 /// more Applications come after them.
 pub(crate) struct EveryApplication {
     pub rows: Vec<AdminApplication>,
-    pub declared: Vec<(Option<DeclaredAccess>, usize)>,
+    pub declared: Vec<CutDeclared>,
     pub more: bool,
 }
 
@@ -262,8 +275,11 @@ impl Api {
         &self,
         page: Result<ResourcesPageQuery, ApiError>,
     ) -> Result<Answer, ApiError> {
-        let (after, limit) = page?.into_page();
-        match self.read_admin_resources(after.as_deref(), limit).await {
+        let page = page?.into_page();
+        match self
+            .read_admin_resources(page.after.as_deref(), page.limit)
+            .await
+        {
             Ok(read) => Ok(Answer::json(StatusCode::OK, &read)),
             Err(AdminResourceRead::Unknown(name)) => Err(ApiError::grants_unknown(&name)),
             Err(AdminResourceRead::Failed(error)) => Err(error.into()),
@@ -360,7 +376,11 @@ impl Api {
         }
         // One reading of the Grants: the page shows the 1,000, and the
         // API's view it (when the API asks) takes the first 200 of them.
-        let Some((grants, grants_more)) = resource.grants_page(MAX_GRANTS_LISTED) else {
+        let Some(GrantsPage {
+            entries: grants,
+            more: grants_more,
+        }) = resource.grants_page(MAX_GRANTS_LISTED)
+        else {
             return AdminResourceRead::Unknown(resource.name.clone());
         };
         let (usable, problem) = match resource.kind {
@@ -400,7 +420,10 @@ impl Api {
         &self,
         resource: &resources::Resource,
     ) -> Option<AdminResourceView> {
-        let (grants, grants_more) = resource.grants_page(MAX_GRANTS_SHOWN)?;
+        let GrantsPage {
+            entries: grants,
+            more: grants_more,
+        } = resource.grants_page(MAX_GRANTS_SHOWN)?;
         Some(self.admin_resource_view_with(resource, &grants, grants_more))
     }
 
@@ -508,10 +531,7 @@ impl Api {
             .into_asked(&limit?)
             .map_err(|problem| ApiError::BadQuery(problem.message()))?;
         match self.read_operation_log(&asked).await {
-            Ok((entries, earlier)) => Ok(Answer::json(
-                StatusCode::OK,
-                &EntriesView { entries, earlier },
-            )),
+            Ok(view) => Ok(Answer::json(StatusCode::OK, &view)),
             Err(error) => Err(error.into()),
         }
     }
@@ -524,7 +544,7 @@ impl Api {
     pub(crate) async fn read_operation_log(
         &self,
         asked: &LogQuery,
-    ) -> Result<(Vec<LoggedEntry>, Option<i64>), AdminRead> {
+    ) -> Result<EntriesView, AdminRead> {
         let Some(_permit) = self.reading() else {
             return Err(AdminRead::Busy);
         };
@@ -534,13 +554,16 @@ impl Api {
         let envelope = 64;
         let max_bytes = MAX_LOG_ANSWER_BYTES - envelope;
         match self.log.filtered(&filter, max_bytes, ADMIN_READ_TIME).await {
-            Ok((entries, more)) => {
-                let earlier = if more {
-                    entries.first().map(|e| e.id)
+            Ok(read) => {
+                let earlier = if read.more {
+                    read.entries.first().map(|e| e.id)
                 } else {
                     None
                 };
-                Ok((entries, earlier))
+                Ok(EntriesView {
+                    entries: read.entries,
+                    earlier,
+                })
             }
             Err(error) => {
                 log::report(&crate::platform_db::PlatformDatabaseFailed {
@@ -567,9 +590,9 @@ impl Api {
         &self,
         page: Result<ApplicationsPageQuery, ApiError>,
     ) -> Result<Answer, ApiError> {
-        let (after, limit) = page?.into_page();
+        let page = page?.into_page();
         let read = match self
-            .read_every_application(Which::After(after.as_deref()), limit)
+            .read_every_application(Which::After(page.after.as_deref()), page.limit)
             .await
         {
             Ok(read) => read,
@@ -582,8 +605,8 @@ impl Api {
             .rows
             .iter()
             .zip(read.declared.iter())
-            .map(|(application, (declared_access, declared_more))| {
-                self.admin_view(application, declared_access.as_ref(), *declared_more)
+            .map(|(application, declared)| {
+                self.admin_view(application, declared.access.as_ref(), declared.more)
             })
             .collect();
         Ok(Answer::json(
@@ -634,7 +657,7 @@ impl Api {
         let more = rows.len() > limit;
         rows.truncate(limit);
         // Taken out of what was read, not copied.
-        let declared: Vec<(Option<DeclaredAccess>, usize)> = rows
+        let declared: Vec<CutDeclared> = rows
             .iter_mut()
             .map(|application| cut_declared(application.declared_access.take()))
             .collect();
@@ -712,7 +735,7 @@ mod tests {
 mod declared_tests {
     use serde_json::json;
 
-    use super::{MAX_DECLARED_LISTED, cut_declared};
+    use super::{CutDeclared, MAX_DECLARED_LISTED, cut_declared};
     use crate::resources::ResourceKind;
 
     /// An old row with every kind of entry: the administrators' answer
@@ -726,7 +749,10 @@ mod declared_tests {
             "d_unknown_kind": {"kind": "redis", "access": "read"},
             "e_bad_access": {"access": "root"},
             "f_not_an_object": 7}});
-        let (shown, more) = cut_declared(Some(stored));
+        let CutDeclared {
+            access: shown,
+            more,
+        } = cut_declared(Some(stored));
         let shown = shown.expect("a Declaration");
         let kinds: Vec<(&str, ResourceKind)> = shown
             .resources
@@ -746,8 +772,13 @@ mod declared_tests {
 
     #[test]
     fn a_version_without_a_declaration_shows_none_and_a_bare_one_shows_nothing() {
-        assert_eq!(cut_declared(None), (None, 0));
-        let (shown, more) = cut_declared(Some(json!({})));
+        let none = cut_declared(None);
+        assert!(none.access.is_none());
+        assert_eq!(none.more, 0);
+        let CutDeclared {
+            access: shown,
+            more,
+        } = cut_declared(Some(json!({})));
         assert!(shown.expect("a Declaration").resources.is_empty());
         assert_eq!(more, 0);
     }
@@ -763,7 +794,10 @@ mod declared_tests {
         for n in 0..5 {
             resources.insert(format!("bad{n}"), json!(null));
         }
-        let (shown, more) = cut_declared(Some(json!({"resources": resources})));
+        let CutDeclared {
+            access: shown,
+            more,
+        } = cut_declared(Some(json!({"resources": resources})));
         assert_eq!(
             shown.expect("a Declaration").resources.len(),
             MAX_DECLARED_LISTED

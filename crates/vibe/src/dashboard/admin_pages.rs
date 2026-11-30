@@ -21,15 +21,17 @@ use maud::{Markup, html};
 use url::form_urlencoded;
 
 use super::pages::{
-    self, Person, Records, Viewer, disabled_mark, not_deployed, thousands, when, when_second,
+    self, Person, PersonKind, Records, Viewer, disabled_mark, not_deployed, thousands, when,
+    when_second,
 };
+use crate::api::CutDeclared;
 use crate::api::{AdminResourceView, LogFilter, LogQuery};
 use crate::credentials::NotServed;
 use crate::oidc::connection::Stored;
 use crate::oplog::{LoggedEntry, Outcome};
 use crate::registry::{AdminApplication, DeclaredAccess};
 use crate::resource_name::ResourceName;
-use crate::resources::ResourceKind;
+use crate::resources::{Group, ResourceKind};
 use crate::theme::{self, Icon, Layout, Mark, NoticeAttrs, Role};
 use authz::AccessLevel;
 
@@ -75,8 +77,8 @@ impl Section {
         Self::Installation,
     ];
 
-    fn parts(self) -> (&'static str, &'static str, &'static str, Icon) {
-        match self {
+    fn parts(self) -> SectionParts {
+        let (value, path, words, icon) = match self {
             Self::Applications => (
                 "applications",
                 "/admin/applications",
@@ -97,8 +99,22 @@ impl Section {
                 "Installation",
                 Icon::Server,
             ),
+        };
+        SectionParts {
+            value,
+            path,
+            words,
+            icon,
         }
     }
+}
+
+/// How a section is shown in the bar and named in the page's markup.
+struct SectionParts {
+    value: &'static str,
+    path: &'static str,
+    words: &'static str,
+    icon: Icon,
 }
 
 /// The sections, under the header: the one of the page itself current.
@@ -107,11 +123,11 @@ fn sections(current: Section) -> Markup {
         nav.sections data-vm-admin-sections aria-label="Sections" {
             ul {
                 @for section in Section::ALL {
-                    @let (value, path, words, icon) = section.parts();
+                    @let part = section.parts();
                     li {
-                        a data-vm-section=(value) href=(path) aria-current=[(section == current).then_some("page")] {
-                            (icon.svg())
-                            span.word { (words) }
+                        a data-vm-section=(part.value) href=(part.path) aria-current=[(section == current).then_some("page")] {
+                            (part.icon.svg())
+                            span.word { (part.words) }
                         }
                     }
                 }
@@ -301,7 +317,7 @@ pub(crate) fn confirm_disable(viewer: &Viewer<'_>, application: &AdminApplicatio
 pub(crate) fn every_application(
     viewer: &Viewer<'_>,
     rows: &[AdminApplication],
-    declared: &[(Option<DeclaredAccess>, usize)],
+    declared: &[CutDeclared],
     after: Option<&str>,
     next: Option<&str>,
 ) -> Answer {
@@ -315,8 +331,8 @@ pub(crate) fn every_application(
                 span { "in the last 30 days, counted from " (first.usage_from) }
             }
             ul.apps {
-                @for (application, (declared, more)) in rows.iter().zip(declared) {
-                    li { (admin_card(application, declared.as_ref(), *more, records)) }
+                @for (application, declared) in rows.iter().zip(declared) {
+                    li { (admin_card(application, declared.access.as_ref(), declared.more, records)) }
                 }
             }
         } @else if after.is_none() {
@@ -543,7 +559,7 @@ fn admin_card(
                             entry.email.as_deref(),
                             records,
                         );
-                        @let (kind, id) = person.kind();
+                        @let PersonKind { kind, id } = person.kind();
                         li data-vm-contributor=(kind) data-vm-id=(id.unwrap_or_default()) data-vm-unseen[person.is_unseen()] {
                             span.who-is { (person.row()) }
                         }
@@ -1272,15 +1288,15 @@ pub(crate) fn resource_page(
     viewer: &Viewer<'_>,
     read: &crate::api::AdminResourcePage,
     status: StatusCode,
-    notice: Option<(GrantNotice, &str)>,
+    notice: Option<&Noticed>,
     form: &GrantForm,
 ) -> Answer {
     let name = read.name.as_str();
     let kind = read.kind;
     let main = html! {
         (page_title(name))
-        @if let Some((changed, group)) = notice {
-            (notice_html(changed, group))
+        @if let Some(noticed) = notice {
+            (notice_html(noticed.changed, noticed.group.as_str()))
         }
         article.card.res-card data-vm-resource=(name) data-vm-kind=(kind.word()) {
             p.over { (kind_words(Some(kind))) }
@@ -1504,6 +1520,13 @@ words! {
     }
 }
 
+/// What a Resource's page says about the change it was redirected from:
+/// the kind of change and the Group it was made to.
+pub(crate) struct Noticed {
+    pub changed: GrantNotice,
+    pub group: Group,
+}
+
 /// The notice of `?changed=` on a Resource's page.
 fn notice_html(changed: GrantNotice, group: &str) -> Markup {
     let words = match changed {
@@ -1573,20 +1596,27 @@ pub(crate) fn confirm_revoke(
     pages::page(StatusCode::OK, viewer, &title, Layout::Card, &main)
 }
 
+/// The title of a state card: its mark, its icon and its words.
+#[derive(Clone, Copy)]
+struct StateTitle<'a> {
+    mark: Mark,
+    icon: Icon,
+    text: &'a str,
+}
+
 /// The card of a setting or a revoke that did not go through: a state
 /// title (also the page's title), `paragraph` (with the error's `reason`)
 /// and the way back to the Resource's page.
 fn write_card(
     viewer: &Viewer<'_>,
     status: StatusCode,
-    state: (Mark, Icon, &str),
+    state: StateTitle<'_>,
     reason: &str,
     paragraph: &Markup,
     name: &str,
 ) -> Answer {
-    let (mark, icon, title) = state;
     let main = html! {
-        (theme::state_title(mark, icon, title))
+        (theme::state_title(state.mark, state.icon, state.text))
         p data-vm-error=(reason) role="alert" { (paragraph) }
         div.actions {
             a.btn.primary data-vm-back href={(RESOURCES_PATH) "/" (theme::path_segment(name))} {
@@ -1596,7 +1626,7 @@ fn write_card(
             }
         }
     };
-    pages::page(status, viewer, title, Layout::Card, &main)
+    pages::page(status, viewer, state.text, Layout::Card, &main)
 }
 
 /// A setting or a revoke the form did not take: the status, an error in
@@ -1611,7 +1641,11 @@ pub(crate) fn resource_not_taken(
     write_card(
         viewer,
         status,
-        (Mark::Error, Icon::Cross, "Not changed"),
+        StateTitle {
+            mark: Mark::Error,
+            icon: Icon::Cross,
+            text: "Not changed",
+        },
         reason,
         &html! { (words) },
         name,
@@ -1624,7 +1658,11 @@ pub(crate) fn resource_busy(viewer: &Viewer<'_>, name: &str) -> Answer {
     write_card(
         viewer,
         StatusCode::SERVICE_UNAVAILABLE,
-        (Mark::Warn, Icon::Later, "Try again shortly"),
+        StateTitle {
+            mark: Mark::Warn,
+            icon: Icon::Later,
+            text: "Try again shortly",
+        },
         "unavailable",
         &html! { "Another change of this Resource is running now: nothing was changed. Try again shortly." },
         name,
@@ -1637,7 +1675,11 @@ pub(crate) fn resource_finding_out(viewer: &Viewer<'_>, name: &str) -> Answer {
     write_card(
         viewer,
         StatusCode::SERVICE_UNAVAILABLE,
-        (Mark::Warn, Icon::Later, "Try again shortly"),
+        StateTitle {
+            mark: Mark::Warn,
+            icon: Icon::Later,
+            text: "Try again shortly",
+        },
         "unavailable",
         &html! {
             "The platform is finding out the Grants on the Resource " code { (name) }
@@ -1653,7 +1695,11 @@ pub(crate) fn write_unavailable(viewer: &Viewer<'_>, name: &str) -> Answer {
     write_card(
         viewer,
         StatusCode::SERVICE_UNAVAILABLE,
-        (Mark::Error, Icon::Later, "Try again shortly"),
+        StateTitle {
+            mark: Mark::Error,
+            icon: Icon::Later,
+            text: "Try again shortly",
+        },
         "unavailable",
         &html! { "The platform cannot tell yet whether this change was made. Look at the Resource's page again shortly: it says what holds once the program has found out." },
         name,
@@ -1666,7 +1712,11 @@ pub(crate) fn revoke_malformed(viewer: &Viewer<'_>, name: &str) -> Answer {
     write_card(
         viewer,
         StatusCode::BAD_REQUEST,
-        (Mark::Error, Icon::Cross, "Not changed"),
+        StateTitle {
+            mark: Mark::Error,
+            icon: Icon::Cross,
+            text: "Not changed",
+        },
         "malformed",
         &html! { "This address does not name the Group whose Grant is revoked: give one Group, 1 to 256 bytes of UTF-8 without a control character." },
         name,

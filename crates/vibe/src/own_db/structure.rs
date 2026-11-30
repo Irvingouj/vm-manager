@@ -357,12 +357,12 @@ fn differing(expected: &Structure, found: &Structure) -> Vec<String> {
 
 /// The digest of a record of migrations: of each one's name and sha256,
 /// in order.
-pub(super) fn record_digest<'a>(record: impl Iterator<Item = (&'a str, &'a str)>) -> String {
+pub(super) fn record_digest<'a>(record: impl Iterator<Item = &'a Recorded>) -> String {
     let mut digest = Sha256::new();
-    for (name, sha256) in record {
-        digest.update(name.as_bytes());
+    for migration in record {
+        digest.update(migration.name.as_bytes());
         digest.update(b"\t");
-        digest.update(sha256.as_bytes());
+        digest.update(migration.sha256.as_bytes());
         digest.update(b"\n");
     }
     crate::hex::encode(&digest.finalize())
@@ -389,14 +389,7 @@ async fn read_structure(client: &mut Client) -> Result<(String, Structure), Prob
     let migrations = all::<Recorded>(&record).map_err(fail)?;
     let structure = structure_rows(&transaction).await.map_err(fail)?;
     transaction.commit().await.map_err(fail)?;
-    Ok((
-        record_digest(
-            migrations
-                .iter()
-                .map(|m| (m.name.as_str(), m.sha256.as_str())),
-        ),
-        structure,
-    ))
+    Ok((record_digest(migrations.iter()), structure))
 }
 
 /// A row of `vm.structure_state()`: a table (`table_name`) and its `digest`.

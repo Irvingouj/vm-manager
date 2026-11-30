@@ -267,11 +267,20 @@ pub enum Named {
 
 impl Named {
     /// The kind and the name as stored.
-    pub(super) fn stored(&self) -> (EntryKind, &str) {
+    pub(super) fn stored_kind(&self) -> EntryKind {
         match self {
-            Self::User(id) => (EntryKind::User, id.as_str()),
-            Self::Group(group) => (EntryKind::Group, group.as_str()),
-            Self::Everyone => (EntryKind::Everyone, ""),
+            Self::User(_) => EntryKind::User,
+            Self::Group(_) => EntryKind::Group,
+            Self::Everyone => EntryKind::Everyone,
+        }
+    }
+
+    /// The name as stored: empty for everyone.
+    pub(super) fn stored_name(&self) -> &str {
+        match self {
+            Self::User(id) => id.as_str(),
+            Self::Group(group) => group.as_str(),
+            Self::Everyone => "",
         }
     }
 

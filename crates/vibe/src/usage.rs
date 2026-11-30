@@ -121,10 +121,19 @@ pub struct Writer {
 }
 
 /// Starts the writer on the current runtime.
-pub fn start(database: Arc<PlatformDatabase>) -> (Arc<Usage>, Writer) {
+pub fn start(database: Arc<PlatformDatabase>) -> Started {
     let usage = Arc::new(Usage::default());
     let task = OwnedTask::spawn(write_all(Arc::clone(&usage), database));
-    (usage, Writer { _task: task })
+    Started {
+        usage,
+        writer: Writer { _task: task },
+    }
+}
+
+/// What [`start`] made: the counts, and the writer that writes them.
+pub struct Started {
+    pub usage: Arc<Usage>,
+    pub writer: Writer,
 }
 
 async fn write_all(usage: Arc<Usage>, database: Arc<PlatformDatabase>) {

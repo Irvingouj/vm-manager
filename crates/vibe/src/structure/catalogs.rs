@@ -345,6 +345,14 @@ fn texts(row: &Value, at: usize) -> Result<Vec<String>, Failed> {
     crate::open::read_any_str(text(row, at)?).map_err(|_| unreadable("a list that is none"))
 }
 
+/// A column as read: its number in its relation, the column, and its
+/// enum's OID if it is of an enum.
+struct Numbered {
+    number: i32,
+    column: Column,
+    enum_oid: Option<u32>,
+}
+
 /// The structure as it is put together from the rows.
 struct Built {
     /// Sorted by schema, then name.
@@ -352,8 +360,8 @@ struct Built {
     /// A relation's OID to its index in `relations`.
     by_oid: BTreeMap<u32, usize>,
     /// Each relation's columns as read, by number, before they are put in
-    /// order: (number, column, its enum's OID if it is of an enum).
-    columns: Vec<Vec<(i32, Column, Option<u32>)>>,
+    /// order.
+    columns: Vec<Vec<Numbered>>,
     /// The enums by OID; sorted into [`Structure::enums`] at the end.
     enums: BTreeMap<u32, Enum>,
 }
@@ -447,7 +455,11 @@ impl Built {
                 expression: cell(row, 12)?.map(str::to_owned),
             };
             if let Some(list) = self.columns.get_mut(index) {
-                list.push((number(row, 1)?, column, enum_oid));
+                list.push(Numbered {
+                    number: number(row, 1)?,
+                    column,
+                    enum_oid,
+                });
             }
         }
         enums.sort_unstable();
@@ -521,19 +533,25 @@ impl Built {
             .collect();
         let mut relations = self.relations;
         for (relation, mut columns) in relations.iter_mut().zip(self.columns) {
-            columns.sort_by_key(|(number, ..)| *number);
+            columns.sort_by_key(|c| c.number);
             relation.columns = columns
                 .into_iter()
-                .map(|(_, mut column, enum_oid)| {
-                    if let Some(index) = enum_oid.and_then(|oid| index_of.get(&oid)) {
-                        column.ty.scalar = Scalar::Enum(*index);
-                    } else if enum_oid.is_some() {
-                        // An enum the second statement did not find: dropped
-                        // meanwhile; written as a type it cannot express.
-                        column.ty.scalar = Scalar::Oid(0);
-                    }
-                    column
-                })
+                .map(
+                    |Numbered {
+                         mut column,
+                         enum_oid,
+                         ..
+                     }| {
+                        if let Some(index) = enum_oid.and_then(|oid| index_of.get(&oid)) {
+                            column.ty.scalar = Scalar::Enum(*index);
+                        } else if enum_oid.is_some() {
+                            // An enum the second statement did not find: dropped
+                            // meanwhile; written as a type it cannot express.
+                            column.ty.scalar = Scalar::Oid(0);
+                        }
+                        column
+                    },
+                )
                 .collect();
             relation
                 .uniques

@@ -140,10 +140,16 @@ pub(super) struct Target<'a> {
     pub who: &'a Who,
 }
 
+/// A file of test rows loaded, and how many rows it changed.
+pub(super) struct LoadedFile {
+    pub name: String,
+    pub rows: u64,
+}
+
 /// What a loading did.
 pub(super) struct Loaded {
     /// The files loaded, in name order, with the rows each changed.
-    pub files: Vec<(String, u64)>,
+    pub files: Vec<LoadedFile>,
     /// When the own database was made anew: every migration, applied
     /// again.
     pub remade: Option<Vec<String>>,
@@ -257,7 +263,10 @@ pub(super) async fn load(
                 empty(target.pg, &standin.database, name).await?;
                 let rows = load_standin(target.pg, standin, &file, name).await?;
                 remember(&memory, &key, oid, Some(&file.sha256), name).await?;
-                loaded.files.push((file.name, rows));
+                loaded.files.push(LoadedFile {
+                    name: file.name,
+                    rows,
+                });
             }
             Some(_) => {}
             None => {
@@ -274,7 +283,7 @@ pub(super) async fn load(
         loaded.remade = Some(remade);
     }
     drop(memory);
-    loaded.files.sort_by(|a, b| a.0.cmp(&b.0));
+    loaded.files.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(loaded)
 }
 
@@ -323,7 +332,10 @@ async fn own_rows(
     if let Some(file) = file {
         let rows = load_own(target, &file).await?;
         remember(memory, &key, oid, Some(&file.sha256), name).await?;
-        loaded.files.push((file.name, rows));
+        loaded.files.push(LoadedFile {
+            name: file.name,
+            rows,
+        });
     }
     Ok(remade)
 }
@@ -684,8 +696,8 @@ async fn load_standin(
     let address = DatabaseAddress::new(
         HOST,
         pg.port,
-        &standin.write.0,
-        standin.write.1.copy(),
+        &standin.write.role,
+        standin.write.secret.copy(),
         &standin.database,
     );
     let connection = open(

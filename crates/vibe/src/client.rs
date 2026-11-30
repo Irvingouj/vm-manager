@@ -68,7 +68,7 @@ where
 pub async fn handshake<T, B>(
     io: T,
     limits: Option<Limits>,
-) -> Result<(SendRequest<B>, Connection<TokioIo<T>, B>), hyper::Error>
+) -> Result<Handshaken<T, B>, hyper::Error>
 where
     T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     B: Body + Send + 'static,
@@ -81,7 +81,21 @@ where
             .max_headers(limits.max_headers)
             .max_buf_size(limits.max_buf);
     }
-    builder.handshake(TokioIo::new(io)).await
+    let (sender, connection) = builder.handshake(TokioIo::new(io)).await?;
+    Ok(Handshaken { sender, connection })
+}
+
+/// What a handshake made: the sender of requests and the connection, which
+/// the caller drives.
+pub struct Handshaken<T, B>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    B: Body + Send + 'static,
+    B::Data: Send,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    pub sender: SendRequest<B>,
+    pub connection: Connection<TokioIo<T>, B>,
 }
 
 /// Why a call's answer could not be read whole.
@@ -117,7 +131,10 @@ where
     B::Data: Send,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
-    let (mut sender, connection) = handshake(io, None).await.map_err(|_| Whole::Failed)?;
+    let Handshaken {
+        mut sender,
+        connection,
+    } = handshake(io, None).await.map_err(|_| Whole::Failed)?;
     let answer = async {
         let response = sender
             .send_request(request)
@@ -221,7 +238,10 @@ mod tests {
         )
         .await;
         let stream = TcpStream::connect(address).await.unwrap();
-        let (mut sender, connection) = handshake::<_, Full<Bytes>>(
+        let Handshaken {
+            mut sender,
+            connection,
+        } = handshake::<_, Full<Bytes>>(
             stream,
             Some(Limits {
                 max_headers: 2,

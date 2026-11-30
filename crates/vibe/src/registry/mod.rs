@@ -134,7 +134,8 @@ mod versions;
 use rows::{Loaded, LoadedEntry};
 use types::Lists;
 
-pub use admin::AdminApplication;
+pub use admin::{AdminApplication, Switched};
+pub use memory::ForRequest;
 pub use types::{
     ApplicationName, ApplicationRecord, Asked, Change, Changed, Created, Declaration, Declared,
     DeclaredAccess, Disabled, Entry, Found, Held, Kept, List, ListedApplication, Listing,

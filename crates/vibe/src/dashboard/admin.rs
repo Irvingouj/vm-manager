@@ -70,7 +70,11 @@ struct GrantFields {
 /// What a Grant's form gave: the Group, the access, and the field named
 /// twice if one was. Each field is read on its own from the same bytes, so
 /// one given twice is as if it were not given and the other keeps its value.
-type GrantRead = (Option<String>, Option<String>, Option<&'static str>);
+struct GrantRead {
+    group: Option<String>,
+    access: Option<String>,
+    twice: Option<&'static str>,
+}
 
 fn grant_form(bytes: &[u8]) -> Result<GrantRead, Unread> {
     let (group, twice) = match fields_of::<GroupField>(bytes) {
@@ -83,7 +87,11 @@ fn grant_form(bytes: &[u8]) -> Result<GrantRead, Unread> {
         Err(Unread::Fields(FormError::Twice(_))) => None,
         Err(refused) => return Err(refused),
     };
-    Ok((group, access, twice))
+    Ok(GrantRead {
+        group,
+        access,
+        twice,
+    })
 }
 
 /// The Group of a Grant's form, read alone.
@@ -190,8 +198,8 @@ impl Ingress {
             return admin_pages::no_application(viewer, name);
         };
         match self.api.switch(viewer.user, &typed, switch).await {
-            Ok(Some((_, changed))) => {
-                let notice = match (changed, switch) {
+            Ok(Some(switched)) => {
+                let notice = match (switched.changed, switch) {
                     (false, _) => Notice::Nothing,
                     (true, Switch::Disable) => Notice::Disabled,
                     (true, Switch::Enable) => Notice::Enabled,
@@ -224,7 +232,7 @@ impl Ingress {
         let (typed, asked) = match query {
             Ok(params) => (typed(&params), asked(params)),
             Err(FormError::Twice(name)) => match read_pairs_leaving_repeats::<LogParams>(raw) {
-                Ok((params, _)) => (typed(&params), Err(LogProblem::Repeated(name))),
+                Ok(found) => (typed(&found.read), Err(LogProblem::Repeated(name))),
                 Err(_) => (Typed::default(), Err(LogProblem::Repeated(name))),
             },
             Err(_) => (
@@ -251,13 +259,13 @@ impl Ingress {
             }
         };
         match self.api.read_operation_log(&asked).await {
-            Ok((entries, earlier)) => admin_pages::operation_log(
+            Ok(read) => admin_pages::operation_log(
                 viewer,
                 &typed,
                 &LogShown::Entries {
                     asked: &asked,
-                    entries: &entries,
-                    earlier,
+                    entries: &read.entries,
+                    earlier: read.earlier,
                 },
                 &kinds,
             ),
@@ -336,9 +344,7 @@ impl Ingress {
             viewer,
             &read,
             StatusCode::OK,
-            notice
-                .as_ref()
-                .map(|(changed, group)| (*changed, group.as_str())),
+            notice.as_ref(),
             &admin_pages::GrantForm::default(),
         )
     }
@@ -370,7 +376,11 @@ impl Ingress {
             Ok(bytes) => bytes,
             Err(refused) => return form_not_taken(viewer, name, &refused),
         };
-        let (group, access, twice) = match grant_form(&bytes) {
+        let GrantRead {
+            group,
+            access,
+            twice,
+        } = match grant_form(&bytes) {
             Ok(read) => read,
             Err(refused) => return form_not_taken(viewer, name, &refused),
         };
@@ -588,8 +598,8 @@ impl Ingress {
     /// `GET /admin/installation`: what `GET /v1/installation` answers, and
     /// with OIDC the connection as `GET /v1/oidc` reads it.
     pub(super) async fn installation_page(&self, viewer: &Viewer<'_>) -> Answer {
-        let (domain, sign_in, address) = self.api.installation_facts();
-        let connection = if sign_in == "oidc" {
+        let facts = self.api.installation_facts();
+        let connection = if facts.sign_in == "oidc" {
             match self.api.oidc_connection().await {
                 Ok(connection) => connection,
                 Err(error) => return self.unavailable(viewer, &error),
@@ -602,9 +612,9 @@ impl Ingress {
         };
         admin_pages::installation(
             viewer,
-            domain,
-            sign_in,
-            address.as_deref(),
+            facts.domain,
+            facts.sign_in,
+            facts.sign_in_address.as_deref(),
             connection.as_ref(),
         )
     }
@@ -663,7 +673,11 @@ fn typed(params: &LogParams) -> Typed {
 /// time as a `datetime-local` field sends it is read in UTC.
 fn asked(params: LogParams) -> Result<LogQuery, LogProblem> {
     let mut kept = std::collections::BTreeMap::new();
-    for (name, value) in params.given() {
+    for crate::api::Given {
+        filter: name,
+        value,
+    } in params.given()
+    {
         let Some(value) = value else { continue };
         let value = value.trim();
         if value.is_empty() && name != LogFilter::Before {
@@ -803,11 +817,11 @@ fn form_not_taken(viewer: &Viewer<'_>, name: &str, problem: &Unread) -> Answer {
 /// The notice a change leads to: `?changed=` with `&group=`, both as the
 /// address gives them; any other value, a missing Group or one that is none
 /// has no notice.
-fn resource_notice(query: Option<ResourceParams>) -> Option<(GrantNotice, String)> {
+fn resource_notice(query: Option<ResourceParams>) -> Option<admin_pages::Noticed> {
     let found = query?;
     let changed = GrantNotice::of(found.changed.as_deref()?)?;
     let group = crate::resources::Group::from_owned(found.group?).ok()?;
-    Some((changed, group.into_string()))
+    Some(admin_pages::Noticed { changed, group })
 }
 
 #[cfg(test)]
@@ -862,12 +876,15 @@ mod tests {
 #[cfg(test)]
 mod grant_form_tests {
     use super::*;
-    use crate::page_input::read_pairs_leaving_repeats;
+    use crate::page_input::{ReadLeaving, read_pairs_leaving_repeats};
 
     #[test]
     fn an_access_given_twice_keeps_the_group() {
-        let (group, access, twice) =
-            grant_form(b"group=ok&access=read&access=write").expect("read");
+        let GrantRead {
+            group,
+            access,
+            twice,
+        } = grant_form(b"group=ok&access=read&access=write").expect("read");
         assert_eq!(group.as_deref(), Some("ok"));
         assert_eq!(access, None);
         assert_eq!(twice, None);
@@ -875,7 +892,11 @@ mod grant_form_tests {
 
     #[test]
     fn a_group_given_twice_is_named_and_keeps_the_access() {
-        let (group, access, twice) = grant_form(b"group=a&access=read&group=b").expect("read");
+        let GrantRead {
+            group,
+            access,
+            twice,
+        } = grant_form(b"group=a&access=read&group=b").expect("read");
         assert_eq!(group, None);
         assert_eq!(access.as_deref(), Some("read"));
         assert_eq!(twice, Some("group"));
@@ -884,7 +905,8 @@ mod grant_form_tests {
     #[test]
     fn a_broken_escape_is_refused_and_other_fields_are_ignored() {
         assert!(grant_form(b"group=%zz&access=read").is_err());
-        let (group, access, _) = grant_form(b"group=g&access=read&x=1&x=2").expect("read");
+        let GrantRead { group, access, .. } =
+            grant_form(b"group=g&access=read&x=1&x=2").expect("read");
         assert_eq!(
             (group.as_deref(), access.as_deref()),
             (Some("g"), Some("read"))
@@ -893,7 +915,7 @@ mod grant_form_tests {
 
     #[test]
     fn the_log_filters_not_repeated_keep_their_values() {
-        let (read, left) =
+        let ReadLeaving { read, left } =
             read_pairs_leaving_repeats::<LogParams>("user=u&outcome=a&outcome=b&host=h&user=v")
                 .expect("read");
         assert_eq!(left, ["outcome", "user"]);

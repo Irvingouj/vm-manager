@@ -112,6 +112,18 @@ pub struct Tokens {
     pub refresh_token: Option<Secret>,
 }
 
+/// One field of a call to the token endpoint's form: its name and value.
+struct FormField<'a> {
+    name: &'a str,
+    value: &'a str,
+}
+
+impl<'a> FormField<'a> {
+    fn new(name: &'a str, value: &'a str) -> Self {
+        Self { name, value }
+    }
+}
+
 struct Kept<T> {
     value: Arc<T>,
     at: Instant,
@@ -309,10 +321,10 @@ impl Provider {
     ) -> Result<Tokens, Problem> {
         let configuration = self.configuration(None).await?;
         let form = [
-            ("grant_type", "authorization_code"),
-            ("code", code.expose()),
-            ("redirect_uri", redirect_uri),
-            ("code_verifier", verifier.expose()),
+            FormField::new("grant_type", "authorization_code"),
+            FormField::new("code", code.expose()),
+            FormField::new("redirect_uri", redirect_uri),
+            FormField::new("code_verifier", verifier.expose()),
         ];
         self.token_call(&configuration, &form, Some(nonce), None)
             .await
@@ -328,8 +340,8 @@ impl Provider {
     ) -> Result<Tokens, Problem> {
         let configuration = self.configuration(Some(deadline)).await?;
         let form = [
-            ("grant_type", "refresh_token"),
-            ("refresh_token", refresh_token.expose()),
+            FormField::new("grant_type", "refresh_token"),
+            FormField::new("refresh_token", refresh_token.expose()),
         ];
         self.token_call(&configuration, &form, None, Some(deadline))
             .await
@@ -341,11 +353,11 @@ impl Provider {
     fn token_request(
         &self,
         configuration: &Configuration,
-        fields: &[(&str, &str)],
+        fields: &[FormField<'_>],
     ) -> Result<(String, Option<HeaderValue>), Problem> {
         let settings = &self.settings;
         let mut form = Serializer::new(String::new());
-        form.extend_pairs(fields);
+        form.extend_pairs(fields.iter().map(|field| (field.name, field.value)));
         if configuration.post_secret {
             form.append_pair("client_id", &settings.client_id)
                 .append_pair("client_secret", settings.client_secret.expose());
@@ -365,7 +377,7 @@ impl Provider {
     async fn token_call(
         &self,
         configuration: &Configuration,
-        fields: &[(&str, &str)],
+        fields: &[FormField<'_>],
         nonce: Option<&Secret>,
         deadline: Option<Instant>,
     ) -> Result<Tokens, Problem> {

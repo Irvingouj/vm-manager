@@ -168,13 +168,22 @@ pub fn platform_sets(name: &HeaderName) -> bool {
 /// `303`, and `301` or `302` after a `POST`, go on as `GET` (a `HEAD` stays
 /// one) with no body; every other redirect sends the method and the body
 /// again.
-pub fn after_redirect(status: u16, method: &'static str) -> (&'static str, bool) {
-    match (status, method) {
+pub fn after_redirect(status: u16, method: &'static str) -> Redirected {
+    let (method, drop_body) = match (status, method) {
         (303, "HEAD") => ("HEAD", true),
         (303, _) => ("GET", true),
         (301 | 302, "POST") => ("GET", true),
         (_, method) => (method, false),
-    }
+    };
+    Redirected { method, drop_body }
+}
+
+/// What a redirect goes on with: the method, and whether the body is
+/// dropped.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Redirected {
+    pub method: &'static str,
+    pub drop_body: bool,
 }
 
 /// Whether a redirect to another host or port keeps this header.
@@ -284,7 +293,13 @@ impl<'de> Deserialize<'de> for Piece<'de> {
 /// One entry of `headers`: its name and value when it is a list whose first
 /// two members are strings (more members are not looked at). Reading it never
 /// fails.
-struct HeaderPair<'a>(Option<(Cow<'a, str>, Cow<'a, str>)>);
+struct HeaderPair<'a>(Option<RawHeader<'a>>);
+
+/// A header as the list wrote it, before it is checked.
+struct RawHeader<'a> {
+    name: Cow<'a, str>,
+    value: Cow<'a, str>,
+}
 
 impl<'de> Deserialize<'de> for HeaderPair<'de> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -301,7 +316,9 @@ impl<'de> Deserialize<'de> for HeaderPair<'de> {
                 let value = seq.next_element::<Piece<'de>>()?;
                 while seq.next_element::<IgnoredAny>()?.is_some() {}
                 Ok(HeaderPair(match (name, value) {
-                    (Some(Piece::Text(name)), Some(Piece::Text(value))) => Some((name, value)),
+                    (Some(Piece::Text(name)), Some(Piece::Text(value))) => {
+                        Some(RawHeader { name, value })
+                    }
                     _ => None,
                 }))
             }
@@ -398,7 +415,7 @@ fn headers_of(list: HeaderList<'_>) -> Result<Vec<(HeaderName, HeaderValue)>, Pr
     let mut bytes = 0_usize;
     let mut headers = Vec::with_capacity(list.kept.len());
     for pair in list.kept {
-        let Some((name, value)) = pair.0 else {
+        let Some(RawHeader { name, value }) = pair.0 else {
             return Err(Problem::HeaderShape);
         };
         bytes = bytes.saturating_add(name.len()).saturating_add(value.len());
@@ -1118,15 +1135,69 @@ mod tests {
 
     #[test]
     fn a_redirect_changes_the_method_and_drops_the_body_as_the_contract_says() {
-        assert_eq!(after_redirect(303, "POST"), ("GET", true));
-        assert_eq!(after_redirect(303, "PUT"), ("GET", true));
-        assert_eq!(after_redirect(303, "HEAD"), ("HEAD", true));
-        assert_eq!(after_redirect(301, "POST"), ("GET", true));
-        assert_eq!(after_redirect(302, "POST"), ("GET", true));
-        assert_eq!(after_redirect(301, "GET"), ("GET", false));
-        assert_eq!(after_redirect(302, "PUT"), ("PUT", false));
-        assert_eq!(after_redirect(307, "POST"), ("POST", false));
-        assert_eq!(after_redirect(308, "DELETE"), ("DELETE", false));
+        assert_eq!(
+            after_redirect(303, "POST"),
+            Redirected {
+                method: "GET",
+                drop_body: true
+            }
+        );
+        assert_eq!(
+            after_redirect(303, "PUT"),
+            Redirected {
+                method: "GET",
+                drop_body: true
+            }
+        );
+        assert_eq!(
+            after_redirect(303, "HEAD"),
+            Redirected {
+                method: "HEAD",
+                drop_body: true
+            }
+        );
+        assert_eq!(
+            after_redirect(301, "POST"),
+            Redirected {
+                method: "GET",
+                drop_body: true
+            }
+        );
+        assert_eq!(
+            after_redirect(302, "POST"),
+            Redirected {
+                method: "GET",
+                drop_body: true
+            }
+        );
+        assert_eq!(
+            after_redirect(301, "GET"),
+            Redirected {
+                method: "GET",
+                drop_body: false
+            }
+        );
+        assert_eq!(
+            after_redirect(302, "PUT"),
+            Redirected {
+                method: "PUT",
+                drop_body: false
+            }
+        );
+        assert_eq!(
+            after_redirect(307, "POST"),
+            Redirected {
+                method: "POST",
+                drop_body: false
+            }
+        );
+        assert_eq!(
+            after_redirect(308, "DELETE"),
+            Redirected {
+                method: "DELETE",
+                drop_body: false
+            }
+        );
     }
 
     #[test]

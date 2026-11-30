@@ -634,9 +634,7 @@ fn table_lock(limit: Duration) -> Statement {
     )
 }
 
-async fn read_rows(
-    database: &PlatformDatabase,
-) -> Result<Vec<(String, String, Timestamp)>, DbError> {
+async fn read_rows(database: &PlatformDatabase) -> Result<Vec<StoredHost>, DbError> {
     let limit = i64::try_from(MOST).unwrap_or(i64::MAX);
     database
         .pool()
@@ -654,20 +652,21 @@ async fn read_rows(
                 )
                 .await?;
             transaction.commit().await?;
-            Ok(all::<StoredHost>(&rows)?
-                .into_iter()
-                .map(|h| (h.host, h.added.added_by, h.added.added_at))
-                .collect())
+            all::<StoredHost>(&rows)
         })
         .await
 }
 
 /// The list of these rows (`host`, `added_by`, `added_at`), and how many of
 /// them are not an entry: those are not allowed and not answered.
-fn list_from<I: IntoIterator<Item = (String, String, Timestamp)>>(rows: I) -> (List, usize) {
+fn list_from<I: IntoIterator<Item = StoredHost>>(rows: I) -> (List, usize) {
     let mut list = List::default();
     let mut unreadable = 0;
-    for (host, added_by, added_at) in rows {
+    for StoredHost {
+        host,
+        added: Added { added_by, added_at },
+    } in rows
+    {
         match Entry::parse(&host) {
             Ok(entry) => list.insert(Kept {
                 entry,
@@ -763,28 +762,36 @@ mod tests {
     #[test]
     fn a_row_that_is_not_an_entry_is_not_held_and_the_rest_are() {
         let rows = vec![
-            (
-                "api.example.com".to_owned(),
-                "ada".to_owned(),
-                Timestamp::test("2026-11-23T09:00:00.000000Z"),
-            ),
+            StoredHost {
+                host: "api.example.com".to_owned(),
+                added: Added {
+                    added_by: "ada".to_owned(),
+                    added_at: Timestamp::test("2026-11-23T09:00:00.000000Z"),
+                },
+            },
             // A row another hand, or a program with other rules, wrote.
-            (
-                "a b".to_owned(),
-                "bob".to_owned(),
-                Timestamp::test("2026-01-01T00:00:00Z"),
-            ),
+            StoredHost {
+                host: "a b".to_owned(),
+                added: Added {
+                    added_by: "bob".to_owned(),
+                    added_at: Timestamp::test("2026-01-01T00:00:00Z"),
+                },
+            },
             // A name a resolver may read as an address: no entry now.
-            (
-                "127.1".to_owned(),
-                "cy".to_owned(),
-                Timestamp::test("2026-01-01T00:00:00Z"),
-            ),
-            (
-                "*.example.org".to_owned(),
-                "dee".to_owned(),
-                Timestamp::test("2026-01-01T00:00:00Z"),
-            ),
+            StoredHost {
+                host: "127.1".to_owned(),
+                added: Added {
+                    added_by: "cy".to_owned(),
+                    added_at: Timestamp::test("2026-01-01T00:00:00Z"),
+                },
+            },
+            StoredHost {
+                host: "*.example.org".to_owned(),
+                added: Added {
+                    added_by: "dee".to_owned(),
+                    added_at: Timestamp::test("2026-01-01T00:00:00Z"),
+                },
+            },
         ];
         let (list, unreadable) = list_from(rows);
         assert_eq!(unreadable, 2, "the two rows that are not entries");

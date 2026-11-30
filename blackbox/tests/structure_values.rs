@@ -162,7 +162,6 @@ const HAND_READERS: &[(&str, usize)] = &[
 ///   `database`;
 /// - `oplog.rs` 4: column names of `operation_log`;
 /// - `outbound/request.rs` 1: the `host` header of an Application's request;
-/// - `own_db/history.rs` 1: Postgres's `IntervalStyle` value `postgres`;
 /// - `structure/catalogs.rs` 2: the catalog text `t`;
 /// - `tool/admin.rs` 5: the `error`, `rows` and `limit` members of other list
 ///   endpoints' JSON (a member name), and the test JSON;
@@ -175,7 +174,6 @@ const WORD_LITERALS: &[(&str, usize)] = &[
     ("crates/vibe/src/executor/wire.rs", 2),
     ("crates/vibe/src/oplog.rs", 4),
     ("crates/vibe/src/outbound/request.rs", 1),
-    ("crates/vibe/src/own_db/history.rs", 1),
     ("crates/vibe/src/structure/catalogs.rs", 2),
     ("crates/vibe/src/tool/admin.rs", 5),
     ("crates/vibe/src/tool/browser.rs", 2),
@@ -297,7 +295,7 @@ const NAMED_FIELDS_AS_TEXT: &[(&str, usize)] = &[
     ("crates/vibe/src/api/queries.rs", 6),
     ("crates/vibe/src/api/wire.rs", 2),
     ("crates/vibe/src/app_logs.rs", 5),
-    ("crates/vibe/src/dashboard/admin.rs", 4),
+    ("crates/vibe/src/dashboard/admin.rs", 5),
     ("crates/vibe/src/dashboard/admin_pages.rs", 4),
     ("crates/vibe/src/executor/identity.rs", 2),
     ("crates/vibe/src/executor/mod.rs", 2),

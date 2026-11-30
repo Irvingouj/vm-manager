@@ -352,7 +352,10 @@ mod tests {
             limit: Limit<1000>,
         }
         let read = |text: &str| {
-            let pairs = vec![("limit".to_owned(), text.to_owned())];
+            let pairs = vec![crate::query::Field {
+                name: "limit".to_owned(),
+                value: text.to_owned(),
+            }];
             crate::query::deserialize::<Asked, serde::de::value::Error>(pairs)
                 .map(|l| l.limit.0)
                 .ok()

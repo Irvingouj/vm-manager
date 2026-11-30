@@ -351,7 +351,15 @@ struct Held {
 
 /// What the capture triggers of each table were, by table: its name and
 /// the identity of its triggers' catalog rows (`vm.capture_state()`).
-type CaptureState = Vec<(u32, String, String)>;
+type CaptureState = Vec<CaptureRow>;
+
+/// A row of `vm.capture_state()`: a table's oid and name, and the identity
+/// of its triggers' catalog rows.
+struct CaptureRow {
+    table_oid: u32,
+    table_name: String,
+    triggers: String,
+}
 
 pub struct OwnDatabases {
     platform: Arc<PlatformDatabase>,
@@ -626,6 +634,13 @@ enum Opened {
     DoesNotOpen,
 }
 
+/// An own database that is ready: its Application's name as the map holds it,
+/// and what is known of it.
+struct KnownOwn {
+    name: Arc<ApplicationName>,
+    known: Arc<Known>,
+}
+
 /// An own database held as not served, its record written at start.
 fn unusable_of(name: &ApplicationName, number: i64, problem: NotServed) -> Arc<Unusable> {
     let held = Arc::new(Unusable::new(number, problem));
@@ -663,7 +678,7 @@ impl OwnDatabases {
             let Ok(name) = row.try_get::<_, ApplicationName>("name") else {
                 continue;
             };
-            let Some((_, known)) = self.known(&name) else {
+            let Some(KnownOwn { known, .. }) = self.known(&name) else {
                 continue;
             };
             match Facts::from_row(row) {
@@ -736,9 +751,9 @@ impl OwnDatabases {
         list: &[Migration],
     ) -> Result<(), Problem> {
         let known = match self.known(name) {
-            Some((_, known)) => known,
+            Some(own) => own.known,
             None => match self.replace_at_use(name).await? {
-                Some((_, known)) => known,
+                Some(own) => own.known,
                 None => self.provision(number, name).await?,
             },
         };
@@ -853,9 +868,9 @@ impl OwnDatabases {
         application: &ApplicationName,
         asked: Asked,
     ) -> Option<(Arc<Known>, Option<u64>)> {
-        let (name, known) = self.known(application)?;
-        let (ticket, start) = known.shipping.ask(asked);
-        if !start {
+        let KnownOwn { name, known } = self.known(application)?;
+        let relay::Asking { ticket, task } = known.shipping.ask(asked);
+        if task == relay::TaskState::Running {
             return Some((known, ticket));
         }
         let Ok(names) = self.names(known.number) else {
@@ -911,7 +926,7 @@ impl OwnDatabases {
         application: &ApplicationName,
         level: Level,
     ) -> Result<Option<Arc<executor::Pool>>, Problem> {
-        let (key, known) = match self.known(application) {
+        let KnownOwn { name: key, known } = match self.known(application) {
             Some(found) => found,
             None => match self.replace_at_use(application).await? {
                 Some(found) => found,
@@ -1000,11 +1015,14 @@ impl OwnDatabases {
         Ok(Arc::clone(known.key.get_or_init(|| Arc::new(read))))
     }
 
-    fn known(&self, application: &ApplicationName) -> Option<(Arc<ApplicationName>, Arc<Known>)> {
+    fn known(&self, application: &ApplicationName) -> Option<KnownOwn> {
         self.known
             .read()
             .get_key_value(application)
-            .map(|(name, known)| (Arc::clone(name), Arc::clone(known)))
+            .map(|(name, known)| KnownOwn {
+                name: Arc::clone(name),
+                known: Arc::clone(known),
+            })
     }
 
     fn unusable(
@@ -1168,7 +1186,11 @@ mod tests {
     fn a_capture_trigger_changed_is_found_on_a_table_that_is_still_there() {
         let state = |rows: &[(u32, &str, &str)]| -> CaptureState {
             rows.iter()
-                .map(|(o, t, g)| (*o, (*t).to_owned(), (*g).to_owned()))
+                .map(|(o, t, g)| CaptureRow {
+                    table_oid: *o,
+                    table_name: (*t).to_owned(),
+                    triggers: (*g).to_owned(),
+                })
                 .collect()
         };
         let before = state(&[

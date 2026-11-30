@@ -170,8 +170,11 @@ pub use check::{Checked, Evidence, Failure, Warning, WarningReason};
 pub use connection::{Connection, DatabaseHost, Login, NotADatabaseHost};
 pub use read_back::ReadBack;
 pub(crate) use register::ResourceRemoved;
+pub use register::StoredTexts;
 pub(crate) use resource::ResourceLocationChanged;
-pub use resource::{GrantEntry, Logins, NewReach, NewResource, PULLS_AT_ONCE, Resource, Unsettled};
+pub use resource::{
+    GrantEntry, GrantsPage, Logins, NewReach, NewResource, PULLS_AT_ONCE, Resource, Unsettled,
+};
 
 /// A change of a Storage Resource's location whose answer was lost: who
 /// asked, and the place it was to.

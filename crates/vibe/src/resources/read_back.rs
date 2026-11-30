@@ -14,6 +14,8 @@ use crate::resource_name::{Group, ResourceName};
 use crate::storage::{Directory, Location};
 use crate::throttle::Throttle;
 
+use super::register::StoredTexts;
+
 use super::connection::sealed;
 use super::resource::{Database, Granted, Grants, Resource, Unserved};
 use super::{
@@ -158,11 +160,11 @@ impl Resources {
                 // The row whole, prepared before the one lock that decides
                 // whether the reading is taken: its texts, and for a
                 // database its stored connection opened or not.
-                let texts = (
-                    row.description.clone(),
-                    row.owner.clone(),
-                    row.contact.clone(),
-                );
+                let texts = StoredTexts {
+                    description: row.description.clone(),
+                    owner: row.owner.clone(),
+                    contact: row.contact.clone(),
+                };
                 let storage_before = resource.storage();
                 let pending = resource.pending_location();
                 let row_location: Option<std::path::PathBuf> = if row.kind == ResourceKind::Storage

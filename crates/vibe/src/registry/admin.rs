@@ -13,6 +13,13 @@ use super::types::{
     Switch,
 };
 
+/// An Application as a disable or an enable left it, and whether it
+/// changed it.
+pub struct Switched {
+    pub application: ApplicationRecord,
+    pub changed: bool,
+}
+
 impl Registry {
     /// Disables `name` (`disable`) as the Platform administrator `by`, or
     /// enables it, within `limit` (blackbox/CONTRACT.md, "What Platform
@@ -33,7 +40,7 @@ impl Registry {
         switch: Switch,
         by: &str,
         limit: std::time::Duration,
-    ) -> Result<Option<(ApplicationRecord, bool)>, DbError> {
+    ) -> Result<Option<Switched>, DbError> {
         let write = self.database.pool().run(async |client: &mut Client| {
             let transaction = client.transaction().await?;
             let row = if switch == Switch::Disable {
@@ -102,7 +109,10 @@ impl Registry {
                 });
             }
         }
-        Ok(Some((record, changed)))
+        Ok(Some(Switched {
+            application: record,
+            changed,
+        }))
     }
 
     /// One page of every Application of the installation, for Platform

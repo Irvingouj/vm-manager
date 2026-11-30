@@ -374,7 +374,7 @@ impl<H: Handler> Connection<H> {
         // The handler hears about the connection through this pair: a body
         // it sends as a stream marks itself here, and asks for the
         // connection to end (`cut`) when it must be ended early.
-        let (control, watch) = sent::pair();
+        let sent::SentPair { control, watch } = sent::pair();
         let service = service_fn(move |mut request: Request<Incoming>| {
             request.extensions_mut().insert(control.clone());
             let handler = Arc::clone(&handler);

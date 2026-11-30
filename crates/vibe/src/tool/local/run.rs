@@ -49,7 +49,8 @@ use super::Start;
 use super::postgres::{
     self, CONNECT_WAIT, HOST as LOOPBACK, Local, PLATFORM_DATABASE, PLATFORM_ROLE, Programs, Server,
 };
-use super::standins::{self, Standin};
+use super::rows::LoadedFile;
+use super::standins::{self, Origin, Placed, Standin};
 use super::{
     DOMAIN, DRAIN_WAIT, KEPT_VERSIONS, NO_COMMIT, PLATFORM_WAIT, PgFailed, Progress, Stage,
     control, database_failed, local_state_failed, open_failed, rows,
@@ -605,18 +606,18 @@ pub(super) struct Brought {
     /// Those this bring-up applied.
     pub migrations_applied: Vec<String>,
     /// Every pulled Resource, and whether this bring-up made its stand-in.
-    pub standins: Vec<(ResourceName, bool)>,
+    pub standins: Vec<Placed>,
     /// Every pulled Storage Resource, and whether this run made its folder
     /// because it was not there (a reset that empties one that was there
     /// says false).
-    pub storages: Vec<(ResourceName, bool)>,
+    pub storages: Vec<Placed>,
     /// The kind the Manifest declared for each Resource: the page
     /// `/_vm/test-user` shows a Structure Grant as holding nothing on a
     /// Storage Resource.
     pub kinds: BTreeMap<String, String>,
     /// The files of test rows this bring-up loaded, in name order, and the
     /// rows each changed.
-    pub test_rows: Vec<(String, u64)>,
+    pub test_rows: Vec<LoadedFile>,
     pub said: Said,
 }
 
@@ -624,9 +625,9 @@ impl Brought {
     pub(super) fn standins_json(&self) -> Vec<StandinMade<'_>> {
         self.standins
             .iter()
-            .map(|(resource, made)| StandinMade {
-                made: *made,
-                resource,
+            .map(|placed| StandinMade {
+                made: placed.origin == Origin::Made,
+                resource: &placed.resource,
             })
             .collect()
     }
@@ -634,10 +635,10 @@ impl Brought {
     pub(super) fn storages_json(&self) -> Vec<StorageMade<'_>> {
         self.storages
             .iter()
-            .map(|(resource, made)| StorageMade {
-                directory: format!(".vibe/local/storage/{resource}"),
-                made: *made,
-                resource,
+            .map(|placed| StorageMade {
+                directory: format!(".vibe/local/storage/{}", placed.resource),
+                made: placed.origin == Origin::Made,
+                resource: &placed.resource,
             })
             .collect()
     }
@@ -645,7 +646,10 @@ impl Brought {
     pub(super) fn test_rows_json(&self) -> Vec<RowsLoaded<'_>> {
         self.test_rows
             .iter()
-            .map(|(file, rows)| RowsLoaded { file, rows: *rows })
+            .map(|loaded| RowsLoaded {
+                file: &loaded.name,
+                rows: loaded.rows,
+            })
             .collect()
     }
 
@@ -670,12 +674,18 @@ impl Brought {
             standins: self
                 .standins
                 .iter()
-                .map(|(resource, _)| (resource.clone(), false))
+                .map(|placed| Placed {
+                    resource: placed.resource.clone(),
+                    origin: Origin::Found,
+                })
                 .collect(),
             storages: self
                 .storages
                 .iter()
-                .map(|(resource, _)| (resource.clone(), false))
+                .map(|placed| Placed {
+                    resource: placed.resource.clone(),
+                    origin: Origin::Found,
+                })
                 .collect(),
             // Copied: a later request's page reads it; small, once a
             // request that caused no bring-up.
@@ -905,7 +915,10 @@ pub(super) async fn bring_up(
         migrations_applied: applied,
         standins: standins
             .into_iter()
-            .map(|standin| (standin.resource, standin.made))
+            .map(|standin| Placed {
+                resource: standin.resource,
+                origin: standin.origin,
+            })
             .collect(),
         storages,
         // Copied: the page that shows each pulled Resource's access reads
@@ -929,7 +942,7 @@ async fn standins_of(
     kinds: &std::collections::BTreeMap<String, String>,
     start: Start,
     said: &mut Said,
-) -> Result<(Vec<Standin>, Vec<(ResourceName, bool)>), Ending> {
+) -> Result<(Vec<Standin>, Vec<Placed>), Ending> {
     let name = base.who.command;
     let pulled = pulled(base.project, kinds, base.who).await?;
     said.warnings.extend(pulled.warnings);
@@ -994,8 +1007,11 @@ async fn standins_of(
             })?,
             pg.port,
             standin.database.clone(),
-            Login::new(standin.read.0.clone(), standin.read.1.copy()),
-            Some(Login::new(standin.write.0.clone(), standin.write.1.copy())),
+            Login::new(standin.read.role.clone(), standin.read.secret.copy()),
+            Some(Login::new(
+                standin.write.role.clone(),
+                standin.write.secret.copy(),
+            )),
             None,
         );
         resources

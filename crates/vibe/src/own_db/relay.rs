@@ -200,24 +200,44 @@ pub enum Asked {
     Unawaited,
 }
 
+/// What a request for a shipment came to: its read number, and whether the
+/// caller must start the shipment task.
+pub struct Asking {
+    pub ticket: Option<u64>,
+    pub task: TaskState,
+}
+
+/// Whether a shipment task runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskState {
+    /// None runs: the caller starts it.
+    MustStart,
+    /// One runs, and is woken.
+    Running,
+}
+
 impl Shipping {
     /// A request for a shipment: its read number when it is
     /// [`Asked::Waited`] for, and whether the caller must start the shipment
     /// task (none runs).
-    pub fn ask(&self, asked: Asked) -> (Option<u64>, bool) {
+    pub fn ask(&self, asked: Asked) -> Asking {
         // A read's number before the request's: a task that sees the
         // request (`asked`) sees the read.
         let ticket = (asked == Asked::Waited)
             .then(|| self.reads.fetch_add(1, Ordering::SeqCst).saturating_add(1));
         self.asked.fetch_add(1, Ordering::SeqCst);
-        let start = !self.running.swap(true, Ordering::SeqCst);
-        if !start {
+        let task = if self.running.swap(true, Ordering::SeqCst) {
+            TaskState::Running
+        } else {
+            TaskState::MustStart
+        };
+        if task == TaskState::Running {
             // The task may be idle, keeping its connection: wake it. A
             // wake-up it is not waiting for is kept for it, and costs at
             // most one look at an empty outbox.
             self.wake.notify_one();
         }
-        (ticket, start)
+        Asking { ticket, task }
     }
 
     /// Waits until read `ticket` is served: `true` once everything

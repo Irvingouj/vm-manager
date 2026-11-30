@@ -72,7 +72,7 @@ use crate::log;
 use crate::oidc::sessions::Current;
 use crate::oidc::{Oidc, asks_for_a_page, pages, signs_in_to};
 use crate::origin::{AUTH_NAME, Public, from_another_origin};
-use crate::registry::{ApplicationName, Found, Registry};
+use crate::registry::{ApplicationName, ForRequest, Found, Registry};
 use crate::resources::{Resources, read_back_deadline};
 use crate::runner::{AnswerBody, InFlight, Outcome, RequestRunner};
 use crate::sent::{Sent, SentControl, SentStream};
@@ -165,6 +165,13 @@ pub(crate) struct Known<'a> {
     pub(crate) path: &'a str,
 }
 
+/// What is known of the person a page is for: their name and the address
+/// that signs them out.
+struct Person {
+    name: Option<String>,
+    sign_out: Option<String>,
+}
+
 impl Ingress {
     /// The `403` page of an Application not shared with `id`. With OIDC
     /// the person's name is read for it (when that fails, the page shows
@@ -176,13 +183,13 @@ impl Ingress {
         id: &str,
         port: Option<u16>,
     ) -> Response<Full<Bytes>> {
-        let (name, sign_out) = self.who_is_signed_in(id, port, None).await;
+        let person = self.who_is_signed_in(id, port, None).await;
         pages::not_shared(
             &self.domain,
             application,
             id,
-            name.as_deref(),
-            sign_out.as_deref(),
+            person.name.as_deref(),
+            person.sign_out.as_deref(),
         )
     }
 
@@ -197,7 +204,7 @@ impl Ingress {
         id: &str,
         port: Option<u16>,
         limit: Option<Duration>,
-    ) -> (Option<String>, Option<String>) {
+    ) -> Person {
         if self.oidc.as_ref().is_some_and(|o| o.connected().is_some()) {
             // A page of the platform's own, not a request of the
             // Application's: one read, bounded by the pool's own limits and
@@ -216,9 +223,15 @@ impl Ingress {
                 self.public
                     .origin(&format!("{AUTH_NAME}.{}", self.domain), port)
             );
-            (name, Some(sign_out))
+            Person {
+                name,
+                sign_out: Some(sign_out),
+            }
         } else {
-            (None, None)
+            Person {
+                name: None,
+                sign_out: None,
+            }
         }
     }
 
@@ -239,13 +252,13 @@ impl Ingress {
         port: Option<u16>,
     ) -> Response<Full<Bytes>> {
         if asks_for_a_page(parts) {
-            let (name, sign_out) = self.who_is_signed_in(id, port, Some(NAME_READ_WAIT)).await;
+            let person = self.who_is_signed_in(id, port, Some(NAME_READ_WAIT)).await;
             pages::disabled(
                 &self.domain,
                 application,
                 id,
-                name.as_deref(),
-                sign_out.as_deref(),
+                person.name.as_deref(),
+                person.sign_out.as_deref(),
             )
         } else {
             disabled(application)
@@ -331,7 +344,8 @@ impl Ingress {
             path: parts.uri.path(),
         };
 
-        let Some((host, port)) = parts.headers.get(HOST).and_then(host_name) else {
+        let Some(HostName { name: host, port }) = parts.headers.get(HOST).and_then(host_name)
+        else {
             return finish(
                 &known,
                 own(StatusCode::BAD_REQUEST, "Bad request: no Host header.\n"),
@@ -372,9 +386,15 @@ impl Ingress {
         let application = name.and_then(|n| ApplicationName::new(n).ok());
         // All the readings of this request share one limit, from the first.
         let mut deadline: Option<tokio::time::Instant> = None;
-        let (mut found, mut stop) = match &application {
+        let ForRequest {
+            mut found,
+            mut stop,
+        } = match &application {
             Some(name) => self.registry.find_for_request(name),
-            None => (Found::NoSuchApplication, None),
+            None => ForRequest {
+                found: Found::NoSuchApplication,
+                stop: None,
+            },
         };
         if let (Found::NotKnown, Some(name)) = (&found, &application) {
             let until = *deadline.get_or_insert_with(read_back_deadline);
@@ -382,9 +402,9 @@ impl Ingress {
                 // Still not held (a forgetting while it was read): not
                 // known, never a guess.
                 Ok(_) => {
-                    let (now, its_stop) = self.registry.find_for_request(name);
-                    stop = its_stop;
-                    now
+                    let again = self.registry.find_for_request(name);
+                    stop = again.stop;
+                    again.found
                 }
                 Err(error) => {
                     // A write on its way is no failure: it is waited out by
@@ -664,7 +684,12 @@ impl Ingress {
                 // How the answer is framed is the platform's: the code's own
                 // framing headers are never sent (CONTRACT.md, "How a
                 // response is framed").
-                copy_headers(response.headers_mut(), &in_flight, answer.headers);
+                // The runner's answer holds the headers as text pairs (after #100).
+                copy_headers(
+                    response.headers_mut(),
+                    &in_flight,
+                    code_headers(answer.headers),
+                );
                 if bodiless {
                     response.headers_mut().remove(CONTENT_LENGTH);
                     response.headers_mut().remove(TRANSFER_ENCODING);
@@ -738,13 +763,23 @@ pub(crate) fn name_under<'a>(host: &'a str, domain: &str) -> Option<&'a str> {
 /// and `a:b` are names, split gives a port `x` and `b`), and a `]` followed by
 /// anything is still a name. Each of those is a different Application
 /// route, so the change would be a change of what a request reaches.
-pub(crate) fn host_name(value: &HeaderValue) -> Option<(String, Option<u16>)> {
+pub(crate) fn host_name(value: &HeaderValue) -> Option<HostName> {
     let text = value.to_str().ok()?.trim();
     let (name, port) = match text.rsplit_once(':') {
         Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => (name, port.parse().ok()),
         _ => (text, None),
     };
-    (!name.is_empty()).then(|| (name.to_ascii_lowercase(), port))
+    (!name.is_empty()).then(|| HostName {
+        name: name.to_ascii_lowercase(),
+        port,
+    })
+}
+
+/// A `Host` read: the name, lower-cased, and the port written.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct HostName {
+    pub name: String,
+    pub port: Option<u16>,
 }
 
 /// The headers as the runtime takes them: one value per name, repeated
@@ -833,12 +868,23 @@ const FRAMING_HEADERS: [&str; 7] = [
 /// the platform's to set, the framing headers are the platform's alone, and
 /// no code sets the platform's cookies or a cookie the other Applications
 /// would be sent.
-fn copy_headers(headers: &mut HeaderMap, in_flight: &InFlight, code: Vec<(String, String)>) {
+/// The headers the Application's code gave, as text pairs from the runner
+/// (after #100), read as names and values; one that is not a header is gone.
+fn code_headers(code: Vec<(String, String)>) -> impl Iterator<Item = (HeaderName, HeaderValue)> {
+    code.into_iter().filter_map(|(name, value)| {
+        Some((
+            HeaderName::try_from(name).ok()?,
+            HeaderValue::try_from(value).ok()?,
+        ))
+    })
+}
+
+fn copy_headers(
+    headers: &mut HeaderMap,
+    in_flight: &InFlight,
+    code: impl Iterator<Item = (HeaderName, HeaderValue)>,
+) {
     for (name, value) in code {
-        let (Ok(name), Ok(value)) = (HeaderName::try_from(name), HeaderValue::try_from(value))
-        else {
-            continue;
-        };
         if name.as_str().starts_with(RESERVED_HEADER_PREFIX) {
             continue;
         }
@@ -1066,10 +1112,10 @@ fn finish_body(ended: &Mutex<Option<BodyEnd>>, kind: BodyEnd) {
 
 #[cfg(test)]
 mod host_name_tests {
-    use super::host_name;
+    use super::{HostName, host_name};
     use hyper::header::HeaderValue;
 
-    fn of(text: &str) -> Option<(String, Option<u16>)> {
+    fn of(text: &str) -> Option<HostName> {
         host_name(&HeaderValue::from_str(text).unwrap())
     }
 
@@ -1077,7 +1123,12 @@ mod host_name_tests {
     /// route depends on, port, case, trailing dot, brackets, empty.
     #[test]
     fn host_name_is_what_it_was() {
-        let name = |n: &str, p: Option<u16>| Some((n.to_owned(), p));
+        let name = |n: &str, p: Option<u16>| {
+            Some(HostName {
+                name: n.to_owned(),
+                port: p,
+            })
+        };
         assert_eq!(of("board.example.com"), name("board.example.com", None));
         assert_eq!(
             of("Board.Example.COM:8080"),

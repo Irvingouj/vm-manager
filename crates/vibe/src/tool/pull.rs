@@ -127,6 +127,13 @@ pub(super) enum Kind {
 }
 
 /// What a pull did.
+/// One file a pull looked at: its path relative to the project, and
+/// whether it was written.
+pub(super) struct FileDone {
+    pub shown: String,
+    pub changed: bool,
+}
+
 pub(super) struct Pulled {
     /// `Some` for a database, with its fingerprint; `None` for a Storage
     /// Resource, which has no structure.
@@ -141,7 +148,7 @@ pub(super) struct Pulled {
     unsupported: Vec<Unsupported>,
     /// Each file, by its path relative to the project, and whether it was
     /// written.
-    pub files: Vec<(String, bool)>,
+    pub files: Vec<FileDone>,
     /// `vibe pull`'s: what was done with the test Users file.
     test_users: Option<TestUsersDone>,
 }
@@ -357,7 +364,10 @@ impl<'a> Pull<'a> {
                     file_problem(&file.shown, "cannot be written", &error, command)
                 })?;
             }
-            written.push((file.shown.clone(), changed));
+            written.push(FileDone {
+                shown: file.shown.clone(),
+                changed,
+            });
         }
         let test_users = wrote_test_users(project, name, your_access, test_users, made, command)?;
         Ok(Pulled {
@@ -439,7 +449,10 @@ impl<'a> Pull<'a> {
             contact: Theirs::from(contact.as_str()),
             your_access,
             unsupported: Vec::new(),
-            files: vec![(file.shown, changed)],
+            files: vec![FileDone {
+                shown: file.shown,
+                changed,
+            }],
             test_users,
         })
     }
@@ -512,8 +525,8 @@ pub(super) async fn pull(args: &PullArgs) -> Result<Done, Ending> {
             pulled.your_access.word(),
         )
     };
-    for (shown, flag) in &pulled.files {
-        let what = if *flag { "written" } else { "unchanged" };
+    for FileDone { shown, changed } in &pulled.files {
+        let what = if *changed { "written" } else { "unchanged" };
         text.push_str(&format!("  {shown}: {what}\n"));
     }
     if let Some(hidden) = pulled.hidden
@@ -544,9 +557,9 @@ pub(super) async fn pull(args: &PullArgs) -> Result<Done, Ending> {
             files: pulled
                 .files
                 .iter()
-                .map(|(shown, flag)| PulledFile {
-                    path: shown,
-                    changed: *flag,
+                .map(|file| PulledFile {
+                    path: &file.shown,
+                    changed: file.changed,
                 })
                 .collect(),
             unsupported: &pulled.unsupported,

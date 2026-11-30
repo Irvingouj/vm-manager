@@ -20,8 +20,8 @@ use super::error::{
 };
 use super::extract::{Administrator, ApiJson, RequestId, Signed, WrongMethod};
 use super::forms::{
-    FormProblem, GRANT_FORM, GrantIn, LOGINS_FORM, LocationIn, LoginsIn, PATCH_FORM, PatchIn,
-    RESOURCE_FORM, RegisterIn, ToRegister,
+    FormProblem, GRANT_FORM, GrantAsked, GrantIn, LOGINS_FORM, LocationIn, LoginsIn, PATCH_FORM,
+    PatchIn, RESOURCE_FORM, RegisterIn, ToRegister,
 };
 use super::inputs::{GroupPath, Named, RawSegment, ResourcePath};
 use super::wire::{
@@ -36,7 +36,7 @@ use crate::oplog::{Ending, Outcome, Pull};
 use crate::platform_db::DbError;
 use crate::resource_name::ResourceName;
 use crate::resources::{
-    self, GrantWritten, NewReach, NewResource, Registered, ResourceKind, WRITE_ROW_WAIT,
+    self, GrantWritten, GrantsPage, NewReach, NewResource, Registered, ResourceKind, WRITE_ROW_WAIT,
 };
 use crate::storage::{self};
 use crate::structure;
@@ -730,7 +730,7 @@ impl Api {
                 WRITE_ROW_WAIT,
             )),
         };
-        let (description, owner, contact) = match written {
+        let texts = match written {
             Ok(Some(texts)) => texts,
             Ok(None) => {
                 // Certain: no row. Memory lets it go; the guard is disarmed.
@@ -742,11 +742,7 @@ impl Api {
             // after this answer.
             Err(error) => return Err(error.into()),
         };
-        resource.set_texts(
-            std::sync::Arc::from(description),
-            std::sync::Arc::from(owner),
-            std::sync::Arc::from(contact),
-        );
+        resource.set_texts(texts);
         unsettled.settled();
         let fields: Vec<&str> = change.fields();
         log::report(&ResourceChanged {
@@ -1259,7 +1255,11 @@ impl Api {
             resources::ReadBack::Removed => return Err(ApiError::NoResource),
             resources::ReadBack::Unknown => return Err(ApiError::grants_unknown(name)),
         }
-        let Some((grants, grants_more)) = resource.grants_page(MAX_GRANTS_LISTED) else {
+        let Some(GrantsPage {
+            entries: grants,
+            more: grants_more,
+        }) = resource.grants_page(MAX_GRANTS_LISTED)
+        else {
             return Err(ApiError::grants_unknown(name));
         };
         let view = GrantsView {
@@ -1286,13 +1286,13 @@ impl Api {
         body: ApiJson<GrantIn>,
     ) -> Result<Answer, ApiError> {
         let resource = self.found(name).await?;
-        let (group, level) = body
-            .read()?
-            .into_grant()
-            .map_err(|problem| ApiError::Invalid {
-                problem,
-                form: GRANT_FORM,
-            })?;
+        let GrantAsked { group, level } =
+            body.read()?
+                .into_grant()
+                .map_err(|problem| ApiError::Invalid {
+                    problem,
+                    form: GRANT_FORM,
+                })?;
         if !resources::level_allowed(resource.kind, level) {
             return Err(ApiError::Invalid {
                 problem: FormProblem::Fixed(
@@ -1479,8 +1479,14 @@ impl Api {
         };
         let started = tokio::time::Instant::now();
         let pulled = match resource.structure_and_roles() {
-            Some((pool, read_role, write_role)) => {
-                structure::pull(&pool, name, &read_role, write_role.as_deref()).await
+            Some(target) => {
+                structure::pull(
+                    &target.pool,
+                    name,
+                    &target.read_role,
+                    target.write_role.as_deref(),
+                )
+                .await
             }
             // Not reached: every served database has both, and a Storage
             // Resource was answered above.

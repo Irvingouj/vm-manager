@@ -84,6 +84,7 @@ use crate::oplog::{LoggedEntry, OperationLog};
 use crate::platform_db::{Cause, DbError, OpenError, PlatformDatabase, seconds_text};
 use crate::runner;
 use crate::sign_in::RESERVED_HEADER_PREFIX;
+use crate::structure::TableName;
 use postgres::Local;
 use run::{Base, Brought, Held, Live, Served, Size};
 
@@ -234,7 +235,7 @@ pub struct ChangeHistoryArgs {
     /// Only the changes of this table: [schema.]table (public without a
     /// schema).
     #[arg(long, value_parser = table)]
-    pub table: Option<(String, String)>,
+    pub table: Option<TableName>,
     /// How many changes, the newest (1 to 1000; 100 without it).
     #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u16).range(1..=1000))]
     pub limit: u16,
@@ -317,7 +318,7 @@ fn data_file(text: &str) -> Result<PathBuf, Rejected> {
     Ok(path)
 }
 
-fn table(text: &str) -> Result<(String, String), Rejected> {
+fn table(text: &str) -> Result<TableName, Rejected> {
     let (schema, name) = match text.split_once('.') {
         Some((schema, name)) => (schema, name),
         None => ("public", text),
@@ -325,7 +326,10 @@ fn table(text: &str) -> Result<(String, String), Rejected> {
     if schema.is_empty() || name.is_empty() || name.contains('.') {
         return Err(Rejected::Fixed("a table is <table> or <schema>.<table>"));
     }
-    Ok((schema.to_owned(), name.to_owned()))
+    Ok(TableName {
+        schema: schema.to_owned(),
+        name: name.to_owned(),
+    })
 }
 
 /// Where a command was, for the message of one that ran out of time or was
@@ -1066,8 +1070,16 @@ async fn handed_or_alone(
 /// that holds the project.
 enum Opened {
     /// Boxed: the other variant is small.
-    Own(Box<(Packages, run::Pg, Live)>),
+    Own(Box<OwnRun>),
     Dev(control::Found),
+}
+
+/// What a command that runs alone holds: the project's packages, its own
+/// private Postgres and its Live.
+struct OwnRun {
+    packages: Packages,
+    pg: run::Pg,
+    live: Live,
 }
 
 /// Whether the local state is started over: a reset's.
@@ -1098,7 +1110,7 @@ async fn open_alone(
     }
     let pg = run::start_server(base, &programs, progress, held, start).await?;
     let live = Live::open(&pg, base.project, one_request(), base.who).await?;
-    Ok(Opened::Own(Box::new((packages, pg, live))))
+    Ok(Opened::Own(Box::new(OwnRun { packages, pg, live })))
 }
 
 /// `vibe request` alone: the private Postgres, the project brought up, the
@@ -1111,10 +1123,11 @@ async fn request_alone(
     held: &Held,
     tried: Option<&control::Found>,
 ) -> Result<Alone, Ending> {
-    let (packages, pg, live) = match open_alone(base, progress, held, tried, Start::Resume).await? {
-        Opened::Own(opened) => *opened,
-        Opened::Dev(dev) => return Ok(Alone::Dev(dev)),
-    };
+    let OwnRun { packages, pg, live } =
+        match open_alone(base, progress, held, tried, Start::Resume).await? {
+            Opened::Own(opened) => *opened,
+            Opened::Dev(dev) => return Ok(Alone::Dev(dev)),
+        };
     let done = async {
         let brought =
             run::bring_up(base, &pg, &live, file, &packages, progress, Start::Resume).await?;
@@ -1266,7 +1279,7 @@ pub(super) enum Reading {
     },
     ChangeHistory {
         limit: u16,
-        table: Option<(String, String)>,
+        table: Option<TableName>,
     },
 }
 
@@ -1402,8 +1415,7 @@ async fn read_records(
             Ok(Done::of(&EntriesOutput { entries: &entries }, text)?)
         }
         Reading::ChangeHistory { limit, table } => {
-            let table = table.as_ref().map(|(s, t)| (s.as_str(), t.as_str()));
-            let changes = crate::own_db::recorded_changes(database, table, *limit)
+            let changes = crate::own_db::recorded_changes(database, table.as_ref(), *limit)
                 .await
                 .map_err(failed)?;
             let mut text = String::new();
@@ -1476,10 +1488,11 @@ async fn reset_alone(
     held: &Held,
     tried: Option<&control::Found>,
 ) -> Result<Alone, Ending> {
-    let (packages, pg, live) = match open_alone(base, progress, held, tried, Start::Fresh).await? {
-        Opened::Own(opened) => *opened,
-        Opened::Dev(dev) => return Ok(Alone::Dev(dev)),
-    };
+    let OwnRun { packages, pg, live } =
+        match open_alone(base, progress, held, tried, Start::Fresh).await? {
+            Opened::Own(opened) => *opened,
+            Opened::Dev(dev) => return Ok(Alone::Dev(dev)),
+        };
     let brought = run::bring_up(base, &pg, &live, file, &packages, progress, Start::Fresh).await;
     live.close().await;
     Ok(Alone::Did(reset_output(&brought?)?))

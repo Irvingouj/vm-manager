@@ -180,6 +180,13 @@ pub(super) struct Run {
     pub(super) stuck: Option<i32>,
 }
 
+/// How a transaction ended, and what is left of its connection ([`Left::Closed`]
+/// or [`Left::Reusable`]).
+pub(super) struct TransactionEnded {
+    pub result: Result<(), Failure>,
+    pub left: Left,
+}
+
 /// What is left of a connection after an operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Left {
@@ -530,18 +537,14 @@ impl Connection {
         } else {
             Checking::Unchecked
         };
-        let (ending, clean) = self.end_transaction(finish, checking, limits.grace).await;
-        let result = match (result, ending) {
+        let ended = self.end_transaction(finish, checking, limits.grace).await;
+        let result = match (result, ended.result) {
             (Ok(_), Err(failure)) => Err(failure),
             (result, _) => result,
         };
         Run {
             ended: statement_ended,
-            ..self.ended(
-                result,
-                Some(sent),
-                if clean { Left::Reusable } else { Left::Closed },
-            )
+            ..self.ended(result, Some(sent), ended.left)
         }
     }
 
@@ -857,7 +860,7 @@ impl Connection {
         finish: Finish,
         checking: Checking,
         limit: Duration,
-    ) -> (Result<(), Failure>, bool) {
+    ) -> TransactionEnded {
         let checked = checking.is_checked();
         let mut out = BytesMut::new();
         let queries: &[&str] = match (finish, checking) {
@@ -867,7 +870,10 @@ impl Connection {
         };
         for query in queries {
             if frontend::query(query, &mut out).is_err() {
-                return (Err(Failure::Unavailable), false);
+                return TransactionEnded {
+                    result: Err(Failure::Unavailable),
+                    left: Left::Closed,
+                };
             }
         }
         let mut ending: Result<(), Failure> = Err(Failure::Unavailable);
@@ -905,7 +911,14 @@ impl Connection {
             Ok::<(), WireError>(())
         };
         let answered = matches!(timeout(limit, exchange).await, Ok(Ok(())));
-        (ending, answered && clean)
+        TransactionEnded {
+            result: ending,
+            left: if answered && clean {
+                Left::Reusable
+            } else {
+                Left::Closed
+            },
+        }
     }
 
     /// Past a limit: cancels the statement and waits up to `grace` for the

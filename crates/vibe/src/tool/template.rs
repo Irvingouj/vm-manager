@@ -25,31 +25,59 @@ const SDK_TARBALL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vm-sdk.tgz"
 
 /// The template's text files: the path in a new project, and the text,
 /// with `{{...}}` to fill in.
-const TEXT_FILES: [(&str, &str); 11] = [
-    (".gitignore", include_str!("../../template/gitignore")),
-    ("AGENTS.md", include_str!("../../template/AGENTS.md")),
-    ("CLAUDE.md", include_str!("../../template/CLAUDE.md")),
-    ("manifest.ts", include_str!("../../template/manifest.ts")),
-    (
-        "migrations/.gitkeep",
-        include_str!("../../template/migrations/.gitkeep"),
-    ),
-    ("package.json", include_str!("../../template/package.json")),
-    (
-        "src/db/schema.ts",
-        include_str!("../../template/src/db/schema.ts"),
-    ),
-    ("src/index.ts", include_str!("../../template/src/index.ts")),
-    (
-        "test-rows/README.md",
-        include_str!("../../template/test-rows/README.md"),
-    ),
-    (
-        "tsconfig.json",
-        include_str!("../../template/tsconfig.json"),
-    ),
-    ("vibe.dev.json", NEW_TEST_USERS),
+const TEXT_FILES: [TextFile; 11] = [
+    TextFile {
+        path: ".gitignore",
+        text: include_str!("../../template/gitignore"),
+    },
+    TextFile {
+        path: "AGENTS.md",
+        text: include_str!("../../template/AGENTS.md"),
+    },
+    TextFile {
+        path: "CLAUDE.md",
+        text: include_str!("../../template/CLAUDE.md"),
+    },
+    TextFile {
+        path: "manifest.ts",
+        text: include_str!("../../template/manifest.ts"),
+    },
+    TextFile {
+        path: "migrations/.gitkeep",
+        text: include_str!("../../template/migrations/.gitkeep"),
+    },
+    TextFile {
+        path: "package.json",
+        text: include_str!("../../template/package.json"),
+    },
+    TextFile {
+        path: "src/db/schema.ts",
+        text: include_str!("../../template/src/db/schema.ts"),
+    },
+    TextFile {
+        path: "src/index.ts",
+        text: include_str!("../../template/src/index.ts"),
+    },
+    TextFile {
+        path: "test-rows/README.md",
+        text: include_str!("../../template/test-rows/README.md"),
+    },
+    TextFile {
+        path: "tsconfig.json",
+        text: include_str!("../../template/tsconfig.json"),
+    },
+    TextFile {
+        path: "vibe.dev.json",
+        text: NEW_TEST_USERS,
+    },
 ];
+
+/// One of the template's text files: its path in a new project, and its
+/// text.
+struct TextFile {
+    path: &'static str,
+    text: &'static str,
+}
 
 /// The test Users file of a new project.
 pub const NEW_TEST_USERS: &str = include_str!("../../template/vibe.dev.json");
@@ -72,12 +100,12 @@ pub struct File {
 pub fn files(name: &str) -> Vec<File> {
     let mut files: Vec<File> = TEXT_FILES
         .iter()
-        .map(|(path, text)| File {
-            path: (*path).to_owned(),
-            bytes: if text.contains("{{") {
-                Cow::Owned(filled(text, name).into_bytes())
+        .map(|file| File {
+            path: file.path.to_owned(),
+            bytes: if file.text.contains("{{") {
+                Cow::Owned(filled(file.text, name).into_bytes())
             } else {
-                Cow::Borrowed(text.as_bytes())
+                Cow::Borrowed(file.text.as_bytes())
             },
         })
         .collect();
@@ -107,7 +135,7 @@ fn filled(text: &str, name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::TEXT_FILES;
+    use super::{TEXT_FILES, TextFile};
     use std::collections::BTreeSet;
     use std::path::Path;
 
@@ -147,7 +175,7 @@ mod tests {
         let mut on_disk = BTreeSet::new();
         walk(Path::new(TEMPLATE), Path::new(TEMPLATE), &mut on_disk);
         let on_disk: BTreeSet<String> = on_disk.iter().map(|p| in_project(p)).collect();
-        let listed: BTreeSet<String> = TEXT_FILES.iter().map(|(p, _)| (*p).to_owned()).collect();
+        let listed: BTreeSet<String> = TEXT_FILES.iter().map(|f| f.path.to_owned()).collect();
         assert_eq!(
             on_disk, listed,
             "crates/vibe/template/ and TEXT_FILES in crates/vibe/src/tool/template.rs name \
@@ -159,7 +187,7 @@ mod tests {
 
     #[test]
     fn every_listed_file_holds_the_text_of_the_file_it_is_named_for() {
-        for (path, text) in TEXT_FILES {
+        for TextFile { path, text } in TEXT_FILES {
             let stored = if path == ".gitignore" {
                 "gitignore"
             } else {

@@ -40,7 +40,34 @@ use super::wire::Destroys;
 use crate::migration_text::Parsed;
 
 /// A column, by schema, table and name.
-pub(super) type ColumnKey = (String, String, String);
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct ColumnKey {
+    pub schema: String,
+    pub table: String,
+    pub column: String,
+}
+
+/// A column by the names a statement gives, borrowed.
+#[derive(Clone, Copy)]
+pub(super) struct ColumnRef<'a> {
+    pub schema: &'a str,
+    pub table: &'a str,
+    pub column: &'a str,
+}
+
+/// A table, by schema and name, borrowed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct TableRef<'a> {
+    schema: &'a str,
+    table: &'a str,
+}
+
+/// The precision and scale of a `numeric(p, s)`.
+#[derive(Clone, Copy)]
+pub(super) struct Shape {
+    precision: i64,
+    scale: i64,
+}
 
 /// A type as far as the rules of "wider" go. Every other type is not
 /// recognised: no change from or to it is wider.
@@ -58,7 +85,7 @@ pub(super) enum Ty {
     Text,
     /// `numeric(p, s)` (`numeric(p)` is `numeric(p, 0)`), or `numeric`
     /// without precision.
-    Numeric(Option<(i64, i64)>),
+    Numeric(Option<Shape>),
 }
 
 /// Whether a column of type `from` changed to `to` keeps every value it
@@ -76,8 +103,10 @@ pub(super) fn is_wider(from: Ty, to: Ty) -> bool {
         | (Ty::Char, Ty::Text)
         | (Ty::Numeric(Some(_)), Ty::Numeric(None)) => true,
         (Ty::Varchar(Some(n)), Ty::Varchar(Some(m))) => m >= n,
-        (Ty::Numeric(Some((p, s))), Ty::Numeric(Some((p2, s2)))) => {
-            s2 >= s && p2.saturating_sub(s2) >= p.saturating_sub(s)
+        (Ty::Numeric(Some(from)), Ty::Numeric(Some(to))) => {
+            to.scale >= from.scale
+                && to.precision.saturating_sub(to.scale)
+                    >= from.precision.saturating_sub(from.scale)
         }
         _ => false,
     }
@@ -126,8 +155,14 @@ pub(super) fn ty(name: &TypeName) -> Option<Ty> {
         ("bpchar", [_]) => Ty::Char,
         ("text", []) => Ty::Text,
         ("numeric", []) => Ty::Numeric(None),
-        ("numeric", [p]) => Ty::Numeric(Some((*p, 0))),
-        ("numeric", [p, s]) => Ty::Numeric(Some((*p, *s))),
+        ("numeric", [p]) => Ty::Numeric(Some(Shape {
+            precision: *p,
+            scale: 0,
+        })),
+        ("numeric", [p, s]) => Ty::Numeric(Some(Shape {
+            precision: *p,
+            scale: *s,
+        })),
         _ => return None,
     })
 }
@@ -176,6 +211,12 @@ pub(super) fn ty_of_text(text: &str) -> Option<Ty> {
     ty(def.type_name.as_ref()?)
 }
 
+/// What a statement destroys, with the index of the statement.
+pub(super) struct FoundAt {
+    pub statement: usize,
+    pub found: Found,
+}
+
 /// What a statement destroys, before the types are compared.
 pub(super) enum Found {
     /// A table dropped: `<schema>.<table>`.
@@ -203,7 +244,7 @@ pub(super) enum Found {
 
 /// What the statements of a migration may destroy, each with the index of
 /// its statement, in the order of the statements.
-pub(super) fn found(sql: &str, statements: &[Parsed]) -> Vec<(usize, Found)> {
+pub(super) fn found(sql: &str, statements: &[Parsed]) -> Vec<FoundAt> {
     let mut found = Vec::new();
     for (index, statement) in statements.iter().enumerate() {
         match &statement.node {
@@ -212,13 +253,19 @@ pub(super) fn found(sql: &str, statements: &[Parsed]) -> Vec<(usize, Found)> {
                 for object in &drop.objects {
                     let names = name_parts(object);
                     if kind == ObjectType::ObjectTable
-                        && let Some((schema, table)) = qualified(&names)
+                        && let Some(TableRef { schema, table }) = qualified(&names)
                     {
-                        found.push((index, Found::Table(format!("{schema}.{table}"))));
+                        found.push(FoundAt {
+                            statement: index,
+                            found: Found::Table(format!("{schema}.{table}")),
+                        });
                     } else if kind == ObjectType::ObjectSchema
                         && let [schema] = names.as_slice()
                     {
-                        found.push((index, Found::Schema((*schema).to_owned())));
+                        found.push(FoundAt {
+                            statement: index,
+                            found: Found::Schema((*schema).to_owned()),
+                        });
                     }
                 }
             }
@@ -232,22 +279,22 @@ pub(super) fn found(sql: &str, statements: &[Parsed]) -> Vec<(usize, Found)> {
                         continue;
                     };
                     match cmd.subtype() {
-                        AlterTableType::AtDropColumn => found.push((
-                            index,
-                            Found::Column {
+                        AlterTableType::AtDropColumn => found.push(FoundAt {
+                            statement: index,
+                            found: Found::Column {
                                 schema: schema.to_owned(),
                                 table: relation.relname.clone(),
                                 column: cmd.name.clone(),
                             },
-                        )),
+                        }),
                         AlterTableType::AtAlterColumnType => {
                             let type_name = match cmd.def.as_ref().and_then(|d| d.node.as_ref()) {
                                 Some(N::ColumnDef(def)) => def.type_name.as_ref(),
                                 _ => None,
                             };
-                            found.push((
-                                index,
-                                Found::Type {
+                            found.push(FoundAt {
+                                statement: index,
+                                found: Found::Type {
                                     schema: schema.to_owned(),
                                     table: relation.relname.clone(),
                                     column: cmd.name.clone(),
@@ -256,7 +303,7 @@ pub(super) fn found(sql: &str, statements: &[Parsed]) -> Vec<(usize, Found)> {
                                         .unwrap_or_else(|| statement_text(sql, statement)),
                                     to_ty: type_name.and_then(ty),
                                 },
-                            ));
+                            });
                         }
                         _ => {}
                     }
@@ -273,7 +320,7 @@ pub(super) fn found(sql: &str, statements: &[Parsed]) -> Vec<(usize, Found)> {
 /// in the order of its text: a `TRUNCATE` at the top of a statement, and a
 /// `DELETE` at its top or in its `WITH` (nested `WITH`s too), found on the
 /// parsed nodes.
-fn rows_found(statements: &[Parsed]) -> Vec<(usize, Found)> {
+fn rows_found(statements: &[Parsed]) -> Vec<FoundAt> {
     let mut found = Vec::new();
     let table = |relation: &pg_query::protobuf::RangeVar| {
         (
@@ -320,7 +367,10 @@ fn rows_found(statements: &[Parsed]) -> Vec<(usize, Found)> {
             }
         }
         here.sort_by_key(|(at, _)| *at);
-        found.extend(here.into_iter().map(|(_, rows)| (index, rows)));
+        found.extend(here.into_iter().map(|(_, rows)| FoundAt {
+            statement: index,
+            found: rows,
+        }));
     }
     found
 }
@@ -329,8 +379,9 @@ fn rows_found(statements: &[Parsed]) -> Vec<(usize, Found)> {
 pub(super) struct Decision {
     /// Its statements, as the migration has them.
     pub statements: Vec<String>,
-    /// What each statement destroys, by the statement's index, in order.
-    pub destroyed: Vec<(usize, Destroyed)>,
+    /// What each statement destroys, each with the statement's index, in
+    /// order.
+    pub destroyed: Vec<Destroyed>,
 }
 
 /// Whether the statements that destroy rows (a DELETE, a TRUNCATE) are
@@ -358,17 +409,21 @@ pub(super) fn decide(
     if rows == Rows::Counted {
         all.extend(rows_found(statements));
         // Stable: the order of the statements, and within one its own.
-        all.sort_by_key(|(index, _)| *index);
+        all.sort_by_key(|f| f.statement);
     }
-    let wanted: Vec<(&str, &str, &str)> = all
+    let wanted: Vec<ColumnRef<'_>> = all
         .iter()
-        .filter_map(|(_, f)| match f {
+        .filter_map(|f| match &f.found {
             Found::Type {
                 schema,
                 table,
                 column,
                 ..
-            } => Some((schema.as_str(), table.as_str(), column.as_str())),
+            } => Some(ColumnRef {
+                schema: schema.as_str(),
+                table: table.as_str(),
+                column: column.as_str(),
+            }),
             _ => None,
         })
         .collect();
@@ -407,11 +462,8 @@ pub(super) fn ask_the_builder(lost: &str, command: &str) -> String {
 }
 
 /// The destroying statements among `statements`, each once, in order.
-pub(super) fn destroying<'a>(
-    destroyed: &[(usize, Destroyed)],
-    statements: &'a [String],
-) -> Vec<&'a str> {
-    let mut indexes: Vec<usize> = destroyed.iter().map(|(i, _)| *i).collect();
+pub(super) fn destroying<'a>(destroyed: &[Destroyed], statements: &'a [String]) -> Vec<&'a str> {
+    let mut indexes: Vec<usize> = destroyed.iter().map(|d| d.statement).collect();
     indexes.dedup();
     indexes
         .iter()
@@ -453,10 +505,13 @@ fn name_parts(object: &Node) -> Vec<&str> {
 
 /// A table's schema and name from its names: `table`, `schema.table` or
 /// `catalog.schema.table`.
-fn qualified<'a>(names: &[&'a str]) -> Option<(&'a str, &'a str)> {
+fn qualified<'a>(names: &[&'a str]) -> Option<TableRef<'a>> {
     match names {
-        [table] => Some(("public", table)),
-        [schema, table] | [_, schema, table] => Some((schema, table)),
+        [table] => Some(TableRef {
+            schema: "public",
+            table,
+        }),
+        [schema, table] | [_, schema, table] => Some(TableRef { schema, table }),
         _ => None,
     }
 }
@@ -528,11 +583,19 @@ struct SnapshotTable {
 /// given as no type.
 pub(super) fn snapshot_types<'w>(
     bytes: &[u8],
-    wanted: impl IntoIterator<Item = (&'w str, &'w str, &'w str)>,
+    wanted: impl IntoIterator<Item = ColumnRef<'w>>,
 ) -> BTreeMap<ColumnKey, String> {
     let mut by_table: Wanted<'_> = BTreeMap::new();
-    for (schema, table, column) in wanted {
-        by_table.entry((schema, table)).or_default().insert(column);
+    for ColumnRef {
+        schema,
+        table,
+        column,
+    } in wanted
+    {
+        by_table
+            .entry(TableRef { schema, table })
+            .or_default()
+            .insert(column);
     }
     let mut types = BTreeMap::new();
     let mut reader = serde_json::Deserializer::from_slice(bytes);
@@ -548,7 +611,7 @@ pub(super) fn snapshot_types<'w>(
 }
 
 /// The columns wanted, by schema and table.
-type Wanted<'a> = BTreeMap<(&'a str, &'a str), BTreeSet<&'a str>>;
+type Wanted<'a> = BTreeMap<TableRef<'a>, BTreeSet<&'a str>>;
 
 /// The snapshot's top object: only `tables` is read.
 struct Snapshot<'a> {
@@ -613,13 +676,20 @@ impl<'de> Visitor<'de> for Tables<'_> {
         while map.next_key::<IgnoredAny>()?.is_some() {
             let table: SnapshotTable = map.next_value()?;
             let schema = schema_or_public(&table.schema);
-            let Some(columns) = wanted.get(&(schema, table.name.as_str())) else {
+            let Some(columns) = wanted.get(&TableRef {
+                schema,
+                table: table.name.as_str(),
+            }) else {
                 continue;
             };
             for column in table.columns.into_values() {
                 if columns.contains(column.name.as_str()) && column.type_schema.is_none() {
                     // Owned for the key: only the few columns wanted.
-                    let key = (schema.to_owned(), table.name.clone(), column.name);
+                    let key = ColumnKey {
+                        schema: schema.to_owned(),
+                        table: table.name.clone(),
+                        column: column.name,
+                    };
                     types.insert(key, column.ty);
                 }
             }
@@ -630,6 +700,8 @@ impl<'de> Visitor<'de> for Tables<'_> {
 
 /// One thing a migration destroys: as `destroys` lists it, and in words.
 pub(super) struct Destroyed {
+    /// The index of the statement that destroys it.
+    pub statement: usize,
     pub destroys: Destroys,
     pub words: String,
 }
@@ -637,14 +709,16 @@ pub(super) struct Destroyed {
 /// What `found` destroys, with the types the last snapshot has (`from`),
 /// each with the index of its statement: every drop, and every change of
 /// type that is not wider.
-pub(super) fn destroyed(
-    found: Vec<(usize, Found)>,
-    from: &BTreeMap<ColumnKey, String>,
-) -> Vec<(usize, Destroyed)> {
+pub(super) fn destroyed(found: Vec<FoundAt>, from: &BTreeMap<ColumnKey, String>) -> Vec<Destroyed> {
     let mut destroyed = Vec::new();
-    for (index, found) in found {
+    for FoundAt {
+        statement: index,
+        found,
+    } in found
+    {
         let one = match found {
             Found::Table(table) => Destroyed {
+                statement: index,
                 words: format!("the table {table} and every row in it"),
                 destroys: Destroys::Table { table },
             },
@@ -655,6 +729,7 @@ pub(super) fn destroyed(
             } => {
                 let table = format!("{schema}.{table}");
                 Destroyed {
+                    statement: index,
                     words: format!(
                         "the column {column} of the table {table} and every value in it"
                     ),
@@ -668,7 +743,11 @@ pub(super) fn destroyed(
                 to,
                 to_ty,
             } => {
-                let key = (schema, table, column);
+                let key = ColumnKey {
+                    schema,
+                    table,
+                    column,
+                };
                 let old = from.get(&key);
                 let wider = match (old.and_then(|t| ty_of_text(t)), to_ty) {
                     (Some(old), Some(new)) => is_wider(old, new),
@@ -677,13 +756,18 @@ pub(super) fn destroyed(
                 if wider {
                     continue;
                 }
-                let (schema, table, column) = key;
+                let ColumnKey {
+                    schema,
+                    table,
+                    column,
+                } = key;
                 let table = format!("{schema}.{table}");
                 let was = old.map_or_else(
                     || "its type now is not in the last snapshot".to_owned(),
                     |old| format!("it is {old} now"),
                 );
                 Destroyed {
+                    statement: index,
                     words: format!(
                         "the values of the column {column} of the table {table} that do not fit its new type {to} ({was}, and {to} is not wider: such values are cut, or the migration fails)"
                     ),
@@ -696,15 +780,17 @@ pub(super) fn destroyed(
                 }
             }
             Found::Schema(schema) => Destroyed {
+                statement: index,
                 words: format!("the schema {schema} and everything in it"),
                 destroys: Destroys::Schema { schema },
             },
             Found::Rows(table) => Destroyed {
+                statement: index,
                 words: format!("rows of the table {table} (it deletes or truncates them)"),
                 destroys: Destroys::Rows { table },
             },
         };
-        destroyed.push((index, one));
+        destroyed.push(one);
     }
     destroyed
 }

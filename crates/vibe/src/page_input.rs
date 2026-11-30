@@ -102,6 +102,13 @@ pub fn read_pairs<T: DeserializeOwned>(text: &str) -> Result<T, FormError> {
     })
 }
 
+/// What [`read_pairs_leaving_repeats`] gives: what was read, and the fields
+/// left out.
+pub struct ReadLeaving<T> {
+    pub read: T,
+    pub left: Vec<&'static str>,
+}
+
 /// `text` read as `T` when it is refused for a field given twice: the page
 /// that shows what was typed beside the refusal reads it again with every
 /// field given twice left out, so the other fields keep their values. Gives
@@ -109,16 +116,16 @@ pub fn read_pairs<T: DeserializeOwned>(text: &str) -> Result<T, FormError> {
 /// query refused for another reason (a broken escape) is the same refusal.
 pub fn read_pairs_leaving_repeats<T: DeserializeOwned>(
     text: &str,
-) -> Result<(T, Vec<&'static str>), FormError> {
+) -> Result<ReadLeaving<T>, FormError> {
     let mut left = Vec::new();
     let mut pairs = crate::query::pairs_of(text)?;
     loop {
         // Copied once more only for a query that was refused.
         match crate::query::deserialize(pairs.iter().cloned()) {
-            Ok(read) => return Ok((read, left)),
+            Ok(read) => return Ok(ReadLeaving { read, left }),
             Err(FormError::Twice(name)) if !left.contains(&name) => {
                 left.push(name);
-                pairs.retain(|(key, _)| key != name);
+                pairs.retain(|field| field.name != name);
             }
             Err(other) => return Err(other),
         }

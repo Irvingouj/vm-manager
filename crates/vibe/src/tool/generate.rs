@@ -428,7 +428,7 @@ fn read_generated(cx: &Cx<'_>, file: &str, loss: Loss) -> Result<Migration, Endi
         snapshot,
         journal,
         statements: texts,
-        destroyed: destroyed.into_iter().map(|(_, d)| d).collect(),
+        destroyed,
     })
 }
 
@@ -444,9 +444,9 @@ fn unparseable(what: &str) -> Ending {
 
 /// The stop for data that would be lost: `destroys` (every one, in the
 /// order of the statements) and the destroying statements.
-fn data_loss_ending(destroyed: &[(usize, Destroyed)], texts: &[String]) -> Ending {
+fn data_loss_ending(destroyed: &[Destroyed], texts: &[String]) -> Ending {
     let statements = data_loss::destroying(destroyed, texts);
-    let all: Vec<&Destroyed> = destroyed.iter().map(|(_, d)| d).collect();
+    let all: Vec<&Destroyed> = destroyed.iter().collect();
     let message = format!(
         "The migration that src/db/schema.ts now needs destroys data, so nothing was written. {}",
         data_loss::ask_the_builder(&lost(&all), "vibe generate")

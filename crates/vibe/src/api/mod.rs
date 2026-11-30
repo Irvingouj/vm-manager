@@ -65,14 +65,15 @@ mod resources;
 mod routes_tests;
 pub(crate) mod wire;
 pub(crate) use admin::{
-    AdminRead, AdminResourcePage, AdminResourceRead, EntriesView, MAX_ADMIN_PAGE, Which,
+    AdminRead, AdminResourcePage, AdminResourceRead, CutDeclared, EntriesView, MAX_ADMIN_PAGE,
+    Which,
 };
 pub(crate) use applications::ListChanged;
 pub(crate) use error::Unidentified;
 use extract::{Administrators, Anyone, ApiRoute, Finished, SetupOrAdministrators, Then, Users};
 pub(crate) use extract::{Caller, Callers, RequestId};
 pub(crate) use forms::{FormProblem, MAX_ENTRY_BYTES, read_version};
-pub(crate) use queries::{LogFilter, LogParams, LogProblem, LogQuery};
+pub(crate) use queries::{Given, LogFilter, LogParams, LogProblem, LogQuery};
 pub(crate) use wire::{AdminResourceView, AdminResourcesView};
 
 /// How the installation signs people in, as the API needs it.

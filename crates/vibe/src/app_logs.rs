@@ -326,7 +326,7 @@ impl Writer {
 }
 
 /// Starts the writer on the current runtime.
-pub fn start(database: Arc<PlatformDatabase>) -> (Logs, Writer) {
+pub fn start(database: Arc<PlatformDatabase>) -> Started {
     // Bound: QUEUE entries waiting. When full, `keep` drops the entry and
     // counts it.
     let (sender, receiver) = mpsc::channel(QUEUE);
@@ -338,15 +338,22 @@ pub fn start(database: Arc<PlatformDatabase>) -> (Logs, Writer) {
         Arc::clone(&dropped),
         Arc::clone(&progress),
     ));
-    (
-        Logs {
+    Started {
+        logs: Logs {
             sender,
             dropped,
             database,
             progress,
         },
-        Writer { task },
-    )
+        writer: Writer { task },
+    }
+}
+
+/// What [`start`] made: the handle that keeps entries, and the writer that
+/// writes them.
+pub struct Started {
+    pub logs: Logs,
+    pub writer: Writer,
 }
 
 impl Logs {
@@ -439,7 +446,7 @@ pub async fn read(
         .pool()
         .run(async |client: &mut Client| {
             let rows = match &query.after {
-                Some((after, _)) => {
+                Some(After { id: after, .. }) => {
                     client
                         .query(
                             "SELECT e.id, e.made_at, e.request, e.version, e.user_id, e.method, e.path,
@@ -488,7 +495,7 @@ pub async fn read(
     let next = match (entries.last(), &query.after, last) {
         (Some(entry), _, _) => entry.id.to_string(),
         // Copied: the answer is written from it; a cursor is a few digits.
-        (None, Some((_, given)), _) => given.clone(),
+        (None, Some(After { given, .. }), _) => given.clone(),
         (None, None, Some(last)) => last.to_string(),
         (None, None, None) => "0".to_owned(),
     };
@@ -502,13 +509,20 @@ fn number<T: TryInto<u64>>(stored: T) -> Result<u64, DbError> {
         .map_err(|_| DbError::unexpected("a negative number in a log entry"))
 }
 
+/// A cursor given: the `id` it names, and its text as given.
+#[derive(Debug)]
+pub struct After {
+    pub id: i64,
+    pub given: String,
+}
+
 /// What a read of the logs asks for.
 #[derive(Debug)]
 pub struct Query {
     /// 1 to [`MAX_READ`].
     pub limit: u16,
     /// The entries after this cursor, and the cursor as given.
-    pub after: Option<(i64, String)>,
+    pub after: Option<After>,
     /// Only the entry of this request.
     pub request: Option<String>,
 }

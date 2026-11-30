@@ -14,7 +14,7 @@ use crate::platform_db::{Connection, DbError, FromRow, Ident, Literal, SearchPat
 use super::known::{FACTS, Facts, Known, Names, REPLACEMENT_EVERY, Secret, verifiers};
 use super::problem::{Problem, steps};
 use super::{
-    CLOSE_TIMEOUT, CONNECT_TIMEOUT, FORM, LOGIN_VALID, MAX_IDENTIFIER, MIGRATION_TIMEOUT,
+    CLOSE_TIMEOUT, CONNECT_TIMEOUT, FORM, KnownOwn, LOGIN_VALID, MAX_IDENTIFIER, MIGRATION_TIMEOUT,
     MIGRATIONS_LOCK, OwnDatabases, PLATFORM_SCHEMA, SETUP_TIMEOUT, TAKE_OVER_VM, TERMINATE_WAIT,
     vm_grants,
 };
@@ -55,7 +55,7 @@ impl OwnDatabases {
     pub(super) async fn replace_at_use(
         &self,
         application: &ApplicationName,
-    ) -> Result<Option<(Arc<ApplicationName>, Arc<Known>)>, Problem> {
+    ) -> Result<Option<KnownOwn>, Problem> {
         let Some((name, held)) = self.unusable(application) else {
             return Ok(self.known(application));
         };
@@ -136,7 +136,10 @@ impl OwnDatabases {
         }
         self.unusable.write().remove(application);
         let known = Arc::clone(all.entry(name).or_insert(known));
-        Ok(Some((Arc::new(application.clone()), known)))
+        Ok(Some(KnownOwn {
+            name: Arc::new(application.clone()),
+            known,
+        }))
     }
 
     /// Sets the two logging-in role passwords on the roles, as the

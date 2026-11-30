@@ -33,6 +33,7 @@ mod catalogs;
 mod definition;
 mod naming;
 mod standin;
+mod table_name;
 mod ts_text;
 
 use std::time::Duration;
@@ -46,6 +47,7 @@ use crate::resource_name::ResourceName;
 
 pub use definition::FIRST_LINE;
 pub use standin::{ident as quoted_ident, literal as quoted_literal};
+pub use table_name::TableName;
 
 /// A structure's fingerprint as a pull gives it: `sha256:` and 64
 /// lower-case hex digits. Made only by [`Fingerprint::new`] (the one rule),
@@ -220,7 +222,10 @@ fn build(
     deadline: Instant,
 ) -> Result<Pulled, Failed> {
     let fingerprint = structure.fingerprint();
-    let (schema_ts, unsupported) = definition::write(
+    let definition::Definition {
+        text: schema_ts,
+        unsupported,
+    } = definition::write(
         structure,
         resource,
         fingerprint.as_str(),

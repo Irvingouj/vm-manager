@@ -22,6 +22,7 @@ use hyper::{Response, StatusCode};
 
 use super::super::test_users::{TestUser, TestUsersFile};
 use super::super::wire::Rest;
+use super::standins::PulledName;
 use crate::answer::ErrorWords;
 use crate::registry::ApplicationName;
 use crate::resource_name::ResourceName;
@@ -30,6 +31,8 @@ use crate::theme::{self, Icon, Layout, Mark, NoticeAttrs, Place, Role};
 use authz::AccessLevel;
 use maud::{Markup, html};
 
+use crate::query::Field;
+
 /// The cookie that holds the chosen test User.
 pub(super) const COOKIE: &str = "vm_test_user";
 
@@ -37,15 +40,15 @@ pub(super) const COOKIE: &str = "vm_test_user";
 pub(super) const CHOOSER: &str = "/_vm/test-user";
 
 /// The fields of a form (`application/x-www-form-urlencoded`) or a query.
-pub(super) fn form_fields(text: &str) -> Vec<(String, String)> {
+pub(super) fn form_fields(text: &str) -> Vec<Field> {
     text.split('&')
         .filter(|pair| !pair.is_empty())
         .filter_map(|pair| {
             let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
-            Some((
-                crate::percent::decode_with(name, crate::percent::Plus::Space)?,
-                crate::percent::decode_with(value, crate::percent::Plus::Space)?,
-            ))
+            Some(Field {
+                name: crate::percent::decode_with(name, crate::percent::Plus::Space)?,
+                value: crate::percent::decode_with(value, crate::percent::Plus::Space)?,
+            })
         })
         .collect()
 }
@@ -283,7 +286,7 @@ pub(super) fn chooser(
     status: StatusCode,
     application: &ApplicationName,
     file: &TestUsersFile,
-    pulled: &[(ResourceName, ResourceKind)],
+    pulled: &[PulledName],
     chosen: Option<&str>,
     next: &str,
     said: &Said<'_>,
@@ -338,8 +341,8 @@ pub(super) fn chooser(
                                         (user.groups.iter().map(Group::as_str).collect::<Vec<_>>().join(", "))
                                     }
                                 }
-                                @for (resource, kind) in pulled {
-                                    li { code { (resource) } " " (access(file, user, resource, *kind)) }
+                                @for each in pulled {
+                                    li { code { (each.resource) } " " (access(file, user, &each.resource, each.kind)) }
                                 }
                             }
                         }

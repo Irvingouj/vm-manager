@@ -85,6 +85,12 @@ pub(crate) enum Next {
     End,
 }
 
+/// What a person is: `user`, `group` or `everyone`, and the id or the Group.
+pub(crate) struct PersonKind<'a> {
+    pub kind: &'static str,
+    pub id: Option<&'a str>,
+}
+
 /// A person, a Group or everyone, as a page shows them.
 pub(crate) struct Person<'a> {
     named: &'a Named,
@@ -122,11 +128,20 @@ impl<'a> Person<'a> {
     }
 
     /// `user`, `group` or `everyone`, and the id or the Group.
-    pub(super) fn kind(&self) -> (&'static str, Option<&'a str>) {
+    pub(super) fn kind(&self) -> PersonKind<'a> {
         match self.named {
-            Named::User(id) => ("user", Some(id.as_str())),
-            Named::Group(group) => ("group", Some(group.as_str())),
-            Named::Everyone => ("everyone", None),
+            Named::User(id) => PersonKind {
+                kind: "user",
+                id: Some(id.as_str()),
+            },
+            Named::Group(group) => PersonKind {
+                kind: "group",
+                id: Some(group.as_str()),
+            },
+            Named::Everyone => PersonKind {
+                kind: "everyone",
+                id: None,
+            },
         }
     }
 
@@ -824,7 +839,7 @@ pub(crate) fn application(
             }
             ul.rows {
                 @for person in &block.contributors {
-                    @let (kind, id) = person.kind();
+                    @let PersonKind { kind, id } = person.kind();
                     li data-vm-contributor=(kind) data-vm-id=(id.unwrap_or_default()) data-vm-unseen[person.is_unseen()] {
                         span.who-is { (person.row()) }
                     }
@@ -844,7 +859,7 @@ pub(crate) fn application(
                     div.sub { h3.over { "Shared with" } }
                     ul.rows {
                         @for person in entries {
-                            @let (kind, id) = person.kind();
+                            @let PersonKind { kind, id } = person.kind();
                             li data-vm-shared=(kind) data-vm-id=[id] data-vm-unseen[person.is_unseen()] {
                                 span.who-is { (person.row()) }
                                 @if contributor {
