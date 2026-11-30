@@ -146,6 +146,47 @@ A fresh read-only audit of what the rounds had not looked at one by one: configu
 | S9 | The structure tests each find the repository's root and walk its files by themselves (seven files) [A] | open, after S1 to S7 |
 | S10 | Test-file helpers that are the same lines (`ada_administrator` six times, `lost` four, `reset`, `whole`, and smaller) [A] | open, with S8 where a home exists; `locked` (eight times) belongs beside `memory_cap` and waits for #100 |
 
+## Done by hand where a formal mechanism exists (three audits, 2026-11-29)
+
+The product owner's goal of 2026-11-29: every recurring concern is handled by one formal mechanism (a type, a derive, a known library, a framework) and a machine check stops it being done by hand again. Three read-only audits (values and types; the boundaries: SQL, HTTP, HTML, the command line, files, configuration, time, the network, crypto glue; the SDK) looked for classes, not single places. The counts are the auditing agents' ([A]) unless marked [C], which the driving session read in the code. Security first, then by what a mistake would cost.
+
+| # | Class | Count | The mechanism | State |
+|---|---|---|---|---|
+| H1 | `quote_literal` is right only with `standard_conforming_strings` on, and the platform's own connections do not set it (the Application's sessions do) [C] | 16 callers, 1 connection setting | set it in the connection's options | open, first |
+| H2 | A value written into a page without `escape`: `data-vm-kind` from a stored Declaration's JSON (safe today only because deploy refuses other words) [C]; an Application's name in a path escaped for HTML and not for a URL, where a Resource's is | 1 and 4 | the typed `Declaration`; one helper for a path in a link | open, first |
+| H3 | The clock read five ways, two of them answering 0 when it fails, so an expired ID token would pass on a machine whose clock is before 1970 [C] | 5 | one `clock` reader that is an error when the clock is; `now` a parameter of the check | open, first |
+| H4 | JSON written with `json!` and read by walking a `Value` | 463 and about 448; 145 shapes | serde derives, one type a shape (ADR 0029, rule 15) | begun |
+| H5 | Requests routed, and queries, forms, bodies and headers read, by hand on hyper | about 32 routes | `axum`, `tower`, `tower-http` (decided by the product owner 2026-11-29; its own decision record) | decided: ADR 0030; nine batches, after the first JSON batches |
+| H6 | A row read by the position of its column | 216 to 259 | a reader a row type, by column name, beside its statement | open |
+| H7 | A closed set of words carried as a string (access level in three types and about 14 string sites, outcome about 35, actor, a refusal's reason, a Resource's kind, the sign-in mode, the sharing kind) | 51 word functions, about 20 hand `of(&str)` | one enum a set, with serde, clap `ValueEnum` and a reader from a column | open, with H4 and H6 |
+| H8 | A name with rules carried as `&str` and checked where it is used (Application, Resource, Group, User id, host, Version number) | `check_name` about 25 sites, `is_resource_name` 12, `is_group` 10 | newtypes that can only hold a valid name, read by serde and clap | open |
+| H9 | A secret type written again in each module, each with its own hidden `Debug`; one cleared by a `fill(0)` the compiler may drop | 6 or 7 types, 10 `Debug` | one `Hidden` type with `zeroize` (in the build) | open |
+| H10 | State as `bool` parameters and flags (`active: bool` through 14 functions of the gateway beside `refusal: Option`) | 102 parameters in 95 functions | an enum a state | open |
+| H11 | A poisoned lock recovered by hand | 149 | one helper, or `parking_lot` (in the build) | open |
+| H12 | "At most once in this time" written again | 6 or more | one throttle type | open |
+| H13 | Conversions by hand beside a crate the program has: base64 written out (`tool/local/mod.rs`), hex read, Crockford base32, `host:port` split five ways (one wrong for `[::1]`), a Postgres URL | 1, 1, 1, 5, 1 | `base64`, `data-encoding`, `http::uri::Authority`, `url` | open |
+| H14 | A raw HTTP/1 server in `tool/browser.rs` with its own security headers | 1 | `hyper`'s server as `tool/local` uses, `theme::own_headers` | open |
+| H15 | "Connect, TLS, handshake, drive" by hand | 5 | one client (`hyper-util`'s `client-legacy` is a feature of a crate in the build) | open |
+| H16 | The TLS trust read from the environment by each caller, four ways to fail | 4 | made once at start and passed in | open; `main.rs` after #100 |
+| H17 | Randomness from three sources with three `NoRandomness` errors | 3 | one `random` home | open |
+| H18 | The API's paths written as `format!` strings in the tool beside the server's `Route` | 22 or more | one path function a route, used by both | open, with H5 |
+| H19 | The pages are `format!` strings with `escape(` at each value | about 170 `escape(` | a template that escapes by construction (`maud`), or the evidence that by hand is right | open; H2 first |
+| H20 | Tables that must agree and are kept so by eye (`level_of` against the events made; filter names in three structs; hand `ALL` arrays) | about 51 names against 71 events | a type a log record (ADR 0029); derived lists | with H4 |
+| H21 | Tuples as records | 60 functions | a struct | open |
+| H22 | Time as `to_char` text carried as a `String` | 33 | a `Timestamp` type read from the column | open |
+| H23 | No statement is prepared: each `query(&str)` is two round trips | 256 | a statement cache a connection, in `platform_db::Pool`; measured first | open (a cost, not by hand) |
+| H24 | File modes as octal literals; atomic writes four ways | 18; 4 | named modes; `tempfile` where it keeps each one's promise (not checked) | open |
+| H25 | The addresses the gateway never fetches from, as 16 octets taken apart and about 15 range tests | 1 table | a table of prefixes compared with IANA's, `Ipv6Addr::to_ipv4_mapped` | open |
+| H26 | The MAC of an Application's session is `sha256(k2 ‖ sha256(k1 ‖ ..))` written twice in Rust and once in SQL | 3 | one function in Rust now; HMAC needs `pgcrypto` and a new format: a decision record | open |
+| H27 | The sealed sign-in state is laid out byte by byte, twice | 2 layouts | one type with its writer and reader together | open |
+| H28 | The SDK is JavaScript that no type checker reads beside a hand-written `index.d.ts` | 1,680 lines against 505 | TypeScript with `strict`, one source | open |
+| H29 | The SDK's errors share no base (`Refused`, `OperationFailed`, 6 `Error`, 22 `TypeError`); four fetch reasons are missing from `Refusal`, so the template's advice needs a cast | 2 classes, 28 throws, 4 words | one exported error class with a typed `code`, checked against the host's reasons | open |
+| H30 | Vocabularies in Rust, the `.d.ts`, the contract and the fixtures with nothing holding them equal (14 reasons, 16 kinds, 8 limits) | 3 or 4 copies | generated from the Rust enums, or held equal by `structure_facts` | open |
+| H31 | The SDK decides query or execute with a 185-line SQL lexer beside the host's `pg_query`; the Manifest checked in JS and in Rust by different rules; type numbers twice | 1, 2, 2 | the host decides; one rule; one table | open |
+| H32 | The fixtures repeat helpers (`json()` 24 times, `message()` 29, `sleep` 15, `describeError` 6) | about 77 | one fixture helper package | open |
+
+Looked at by the audits and found to be one mechanism already: status codes and header names (constants), the answer's builder, the decision about another origin, transactions (`client.transaction()`), the migrations' steps, the splitting of SQL (`pg_query`), the Postgres wire's messages (`postgres_protocol`), comparing in constant time (`subtle`), starting and ending a project tool's process, the TLS configurations, DNS off the async threads, clap for every argument outside `main.rs`, no `as` casts.
+
 ## Waiting for a decision (not begun)
 
 - The names `vm` / `vibe` (`@vm/sdk`, `x-vm-` headers, the schema `vm`, the repository `vm-manager`): which are settled and which are drift. A rename is a breaking migration. Filed for the product owner as issue #102.
@@ -155,8 +196,6 @@ A fresh read-only audit of what the rounds had not looked at one by one: configu
 - `blackbox/CONTRACT.md` is ordered by ticket, not by topic.
 - Environment variables are read by seven hand-written "set, not empty, UTF-8" idioms with three behaviours on an empty value (`VIBE_SECRET_KEY`: an error; others: unset). One reader is possible only if each keeps its rule; `main.rs` is #100's.
 - `own_db/relay.rs` connects by hand instead of `Connection::open`: going through it adds a log record and a timeout mapping (a small change of behaviour).
-- The pages are `format!` strings with an `escape(` call at each value (about 4,000 lines): a template engine (`maud`, `askama`) escapes by construction, and cannot be shown to write the same bytes without rewriting every page.
-- The routing is matched by hand on hyper: `axum` and `tower` would change the shape of the whole serving path.
 - Three HTTP clients (the tool's, the download's, the OIDC connection's): one shared client changes timeouts and wording.
 - Storage's directory walks paths with its own checks: `cap-std` is the known answer and changes which system calls are made.
 - The SDK reads a Postgres array by hand beside npm's `postgres-array`: a new dependency of every Application.

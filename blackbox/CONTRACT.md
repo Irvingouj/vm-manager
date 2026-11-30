@@ -4,6 +4,12 @@ What the black-box tests assume about the program. Tests are written from this f
 
 Each section says which ticket introduced it. Words in capitals are from `CONTEXT.md`.
 
+## JSON, wherever the program writes or reads it (the product owner's decision of 2026-11-29, ADR 0029)
+
+- **The order of an object's members is not part of this contract**, anywhere: an answer's body, a log record, an Operation log entry, what the tool prints with `--json`, a file the tool keeps. A test reads JSON as JSON and never compares its bytes or the order of its members. (The order of an array's elements is, where a section says so.) Where an older section shows an object, it shows its members and their values, not their order.
+- **What does not change with that**: a member's name, whether it is `null` or absent, the words of a closed set (a `reason`, an `outcome`, an access level, a kind), a status, an exit code.
+- **Reading is strict.** Where the program reads JSON it did not write (a request's body, what Application code passes the platform, a Manifest, a file a person edits), a member it does not know and a member given twice are refused, with the status and the `reason` that section gives for a malformed body or argument; the sentence beside the `reason` is for a person and no test compares it. What somebody else writes is never read so (a provider's token, a discovery document: members the program does not know are ignored). A query's parameters stay as their sections say (an unknown one is ignored). Where an older section says a body's or an argument's unknown members are ignored, that sentence is changed, with a test first, when its reader is moved to this rule (issue #103 asks the product owner whether it stays so; the default is this); until then the older leniency may still be met.
+
 ## How the tests get the program
 
 The harness runs `cargo build -p vibe --bin vibe` once and starts `target/debug/vibe`, unless the environment variable `VIBE_BIN` names a binary to use instead. `blackbox` depends on no product crate.
