@@ -51,7 +51,7 @@ use tokio::time::Instant;
 
 use crate::log;
 use crate::platform_db::{Cause, sql};
-pub use identity::{IdentityKey, RewriteToken, identity};
+pub use identity::{IdentityKey, LabelActor, RewriteToken, identity};
 use wire::{Connection, Exchange, WireError};
 
 pub use crate::platform_db::Password;
@@ -153,7 +153,7 @@ pub struct Label<'a> {
     pub application: &'a crate::application_name::ApplicationName,
     pub request: &'a str,
     /// `user` or `application`, on an own database; `None` on a shared one.
-    pub actor: Option<&'a str>,
+    pub actor: Option<LabelActor>,
 }
 
 words! {
@@ -255,7 +255,7 @@ impl Rows {
     /// `{ columns, rows, row_count }`, `rows_affected` when `affected` is
     /// [`Affected::Included`], and `types` when the values are
     /// [`Values::Text`], as Application code receives it.
-    pub fn into_wire(self, affected: Affected, values: Values) -> Value {
+    pub fn into_wire(self, affected: Affected, values: Values) -> crate::open::Open {
         let mut wire = Map::with_capacity(5);
         wire.insert("row_count".into(), self.rows.len().into());
         if affected == Affected::Included {
@@ -269,7 +269,7 @@ impl Rows {
             wire.insert("types".into(), self.types.into());
         }
         wire.insert("rows".into(), Value::Array(self.rows));
-        Value::Object(wire)
+        crate::open::Open::from(Value::Object(wire))
     }
 }
 

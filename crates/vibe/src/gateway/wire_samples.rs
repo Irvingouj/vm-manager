@@ -322,7 +322,7 @@ mod tests {
     }
 
     fn wire_of(said: Said) -> Value {
-        said.into_boundary()
+        said.into_boundary().into_value()
     }
 
     /// The text of `sdk/wire-samples.json`.

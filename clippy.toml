@@ -7,20 +7,21 @@ allow-expect-in-tests = true
 allow-panic-in-tests = true
 allow-indexing-slicing-in-tests = true
 
-# Not here, though rules 19 and 22 say it, because a file this workspace may
-# not edit (or the harness crate) trips each of them in a real clippy run
-# (2026-11-30). blackbox/tests/structure_classes.rs holds each with a counted
-# table that only shrinks. The entries, to add when the file named is fixed:
-#   getrandom::fill               random.rs (the one home), tool/local/{control (2), download, postgres}.rs
+# Not here, though rules 19 and 22 say it: this file holds for every crate of
+# the workspace, and the test rig (blackbox/src, which is not the program and
+# makes its own keys, files and modes for the fixtures it starts) calls each
+# of them, besides their one home in the program (random.rs, disk.rs).
+# blackbox/tests/structure_classes.rs holds the program's side with counted
+# tables (RANDOMNESS_OUTSIDE, ATOMIC_WRITES_ALLOWED, MODE_CALLS_ALLOWED, all
+# empty on 2026-11-30: tool/local/ no longer calls any of them). The rig's
+# callers, read by grep on 2026-11-30:
 #   ring::rand::SystemRandom::new  blackbox/src/{connection, firefox, oidc, ports, tool_sign_ins}.rs
-#   std::fs::rename               disk.rs (the one home), blackbox/src/{own_tls, postgres (2), program}.rs, tool/local/{control, download, postgres}.rs
-#   std::fs::set_permissions      disk.rs, blackbox/src/{generate (2), install, program, storage (2), tool (3)}.rs
-#   std::os::unix::fs::PermissionsExt::from_mode   disk.rs (2), the same blackbox/src files
-#   std::os::unix::fs::OpenOptionsExt::mode        disk.rs, blackbox/src/postgres.rs, tool/local/{control, postgres (5), run}.rs
-#   std::os::unix::fs::DirBuilderExt::mode         disk.rs, blackbox/src/postgres.rs, tool/local/{download (2), postgres}.rs
-#   std::fs::File::set_permissions                 disk.rs
-# (`#[expect]` in disk.rs and random.rs would take care of the homes; the
-# other files are not ours to edit.)
+#   std::fs::rename               blackbox/src/{own_tls, postgres, program}.rs
+#   std::fs::set_permissions, PermissionsExt::from_mode, OpenOptionsExt::mode,
+#   DirBuilderExt::mode           blackbox/src/{generate, install, postgres, program, release, storage, tool}.rs
+# (`getrandom::fill`, called in random.rs only, is banned below since
+# 2026-11-30, its home saying so with #[expect].) (Banning them here would need an `#[expect]` at each of the rig's calls,
+# or a clippy.toml of the rig's own.)
 
 # Never an unbounded channel (AGENTS.md, Rust rules): every queue has a stated
 # bound and a stated behaviour when full. `allow-invalid` keeps the entries for
@@ -44,6 +45,7 @@ disallowed-methods = [
   { path = "std::env::remove_var", reason = "the process's environment is not changed by the program (AGENTS.md, rule 27)" },
   { path = "std::env::temp_dir", reason = "the temporary folder is crate::config's Settings::temp_dir (AGENTS.md, rule 27)" },
   { path = "getrandom::getrandom", reason = "the one source of randomness is crate::random (AGENTS.md, rule 19)", allow-invalid = true },
+  { path = "getrandom::fill", reason = "the one source of randomness is crate::random (AGENTS.md, rule 19); random.rs, its home, says so with #[expect]", allow-invalid = true },
   { path = "uuid::Uuid::new_v4", reason = "the one source of randomness is crate::random (AGENTS.md, rule 19): crate::random::uuid()", allow-invalid = true },
   { path = "uuid::Uuid::new_v7", reason = "a clock and a random source of its own: use crate::random (AGENTS.md, rule 19)", allow-invalid = true },
   { path = "rand::rng", reason = "the one source of randomness is crate::random (AGENTS.md, rule 19)", allow-invalid = true },

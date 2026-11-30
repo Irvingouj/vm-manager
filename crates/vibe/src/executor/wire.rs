@@ -29,8 +29,8 @@ use tokio::time::{Instant, timeout, timeout_at};
 
 use super::oid;
 use super::{
-    Failure, Finish, IdentityKey, Isolation, Label, Level, Limit, Limits, Param, Rows, Target,
-    Values, identity,
+    Failure, Finish, IdentityKey, Isolation, Label, LabelActor, Level, Limit, Limits, Param, Rows,
+    Target, Values, identity,
 };
 
 /// The largest message other than a row that is read. A larger one is a
@@ -1017,7 +1017,12 @@ fn encode_labelled_begin(
     let (first, values): (&str, &[&str]) = match label.actor {
         None => (HOST_FIRST_STATEMENT, &shared),
         Some(actor) => {
-            own = [label.user.as_str(), label.application, label.request, actor];
+            own = [
+                label.user.as_str(),
+                label.application,
+                label.request,
+                actor.word(),
+            ];
             (HOST_FIRST_STATEMENT_OWN, &own)
         }
     };
@@ -1033,7 +1038,7 @@ fn encode_keyed_begin(
     label: Label<'_>,
     out: &mut BytesMut,
 ) -> Result<(), WireError> {
-    let actor = label.actor.unwrap_or_default();
+    let actor = label.actor.map_or("", LabelActor::word);
     let values = [label.user.as_str(), label.application, label.request, actor];
     encode_host(begin_of(level, isolation), &[], out)?;
     encode_host(HOST_FIRST_STATEMENT_KEYED, &values, out)

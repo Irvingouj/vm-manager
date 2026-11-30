@@ -147,17 +147,16 @@ impl RequestProgram {
                 }
                 Activity::Ended => (Vec::new(), Vec::new()),
             };
-            // The gateway's reader of a fetch takes the arguments as the
-            // value they are (`outbound::request::read`).
-            let args = call.args.into_value();
+            // The gateway's reader of a fetch reads the arguments as its
+            // types (`outbound::request::read`).
             let FetchDecision {
                 decision: Decision { refused, answer },
                 host,
-            } = self.gateway.fetch(&self.in_flight, activity, &args);
+            } = self.gateway.fetch(&self.in_flight, activity, &call.args);
             self.finish_call_bodies(pending);
             self.host_call_to(activity, FetchCall::Fetch.word(), refused, host.as_deref());
             drop(body_locks);
-            return Open::from(answer.await);
+            return answer.await;
         }
 
         if call.binding != boundary::APPLICATION_BINDING {
@@ -166,7 +165,7 @@ impl RequestProgram {
                 Activity::Ended => Refusal::no_request(),
             };
             self.host_call(activity, &call.operation, Some(refusal.reason));
-            return Open::from(refusal.to_wire());
+            return refusal.to_wire();
         }
 
         let Some(size) = size else {
@@ -186,19 +185,15 @@ impl RequestProgram {
         // There is no synchronous budget question across this boundary;
         // until a size-first protocol, each engine thread can copy at most
         // one call whose program-side share is already full.
-        // The gateway's readers take the arguments as the value they are
-        // (`gateway::Args`).
-        let Decision { refused, answer } = self.gateway.operate(
-            &self.in_flight,
-            activity,
-            &call.operation,
-            call.args.into_value(),
-            size,
-        );
+        // The gateway's readers read the arguments as their types
+        // (`gateway::Args`), a put's body moved, not copied.
+        let Decision { refused, answer } =
+            self.gateway
+                .operate(&self.in_flight, activity, &call.operation, call.args, size);
         self.finish_call_bodies(pending);
         self.host_call(activity, &call.operation, refused);
         drop(body_locks);
-        Open::from(answer.await)
+        answer.await
     }
 
     async fn lock_call_bodies(&self, bodies: &[CallBody]) -> Vec<tokio::sync::OwnedMutexGuard<()>> {
@@ -394,11 +389,11 @@ impl RequestProgram {
 
     fn platform_call(&self, name: &str, activity: Activity) -> Open {
         if activity.has_ended() {
-            return Open::from(Refusal::no_request().to_wire());
+            return Refusal::no_request().to_wire();
         }
         let refusal = Refusal::unknown_operation(name);
         self.host_call(activity, name, Some(refusal.reason));
-        Open::from(refusal.to_wire())
+        refusal.to_wire()
     }
 
     fn set_request_ends(&self, remaining: Duration) {
@@ -689,7 +684,7 @@ fn replace_marker(args: &mut Open, marker: BodyMarkerKind, stream: u64) {
 
 /// `{ error: { kind: "limit", limit } }`: a bound refused the call.
 fn limit(word: LimitWord) -> Open {
-    Open::from(Said::failure(&Failed::limit(word)).into_boundary())
+    Said::failure(&Failed::limit(word)).into_boundary()
 }
 
 #[cfg(test)]

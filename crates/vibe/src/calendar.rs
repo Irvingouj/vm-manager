@@ -230,9 +230,9 @@ impl ToSql for Interval {
     to_sql_checked!();
 }
 
-/// For a person: the same text as [`Timestamp::text`] (`main.rs` prints a
-/// credential's end with `{}`, after #100). A word an outsider reads is
-/// `text`, a method.
+/// For a person: the same text as [`Timestamp::text`] (`main.rs` prints the
+/// setup credential's end with `{}` in a sentence for a person). A word an
+/// outsider reads is `text`, a method.
 impl std::fmt::Display for Timestamp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.text())

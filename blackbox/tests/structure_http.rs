@@ -1437,21 +1437,37 @@ const BODY_READERS: [&str; 5] = [
     "BodyExt",
 ];
 
-/// Where a body is collected or limited outside `body.rs`, counted: what is
-/// not a request's body of the API or the pages (an answer read from a
-/// client, the Application's own request body of the old path, a stored
-/// file, the tool's). `BodyExt` is the import that makes `.collect()` and
-/// `.frame()` callable on a body: a row for each file that holds it. The
-/// count only shrinks.
-const BODY_READ_ELSEWHERE: [(&str, &str, usize); 10] = [
+/// Where a body is collected or limited outside `body.rs`, counted: none is
+/// a request's body read whole. `BodyExt` is the import that makes
+/// `.collect()` and `.frame()` callable on a body: a row for each file that
+/// holds it. The count only shrinks. By row:
+///
+/// - `client.rs` 3: `client::read_bounded`, the one reader of an answer a
+///   client call got, whole to a bound (rule 25; the caller puts its own time
+///   around the whole call, connection included);
+/// - `gateway/fetch.rs` 1: an outbound answer's body streamed to Application
+///   code frame by frame, each frame raced against the connection's end and
+///   the request's own end (a body is never held whole);
+/// - `ingress.rs` 2: the Application's request body pumped to the code frame
+///   by frame as it reads it (`read_body`): `Limited` holds the body's bound
+///   over the stream and every frame has its own no-byte wait
+///   (`BODY_STALLED_AFTER`), where `body::read` collects a whole body under
+///   one time; a body up to the Application's bound is never held whole;
+/// - `tool/local/download.rs` 1: a download written to a file frame by
+///   frame, each frame within `READ_TIMEOUT`;
+/// - `tool/local/run.rs` 1: `vibe request`'s answer read whole in process,
+///   keeping what came before a failure (the tool prints it with a warning),
+///   which `body::read` would drop.
+///
+/// (`tool/local/dev.rs` 2 went at the last pass, 2026-11-30: its
+/// `read_body` was `body::read` written again, and calls it now.)
+const BODY_READ_ELSEWHERE: [(&str, &str, usize); 8] = [
     ("crates/vibe/src/client.rs", ".collect().await", 1),
     ("crates/vibe/src/client.rs", "BodyExt", 1),
     ("crates/vibe/src/client.rs", "Limited::new(", 1),
     ("crates/vibe/src/gateway/fetch.rs", "BodyExt", 1),
     ("crates/vibe/src/ingress.rs", "BodyExt", 1),
     ("crates/vibe/src/ingress.rs", "Limited::new(", 1),
-    ("crates/vibe/src/tool/local/dev.rs", "BodyExt", 1),
-    ("crates/vibe/src/tool/local/dev.rs", "Limited::new(", 1),
     ("crates/vibe/src/tool/local/download.rs", "BodyExt", 1),
     ("crates/vibe/src/tool/local/run.rs", "BodyExt", 1),
 ];

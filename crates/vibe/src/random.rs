@@ -37,6 +37,10 @@ crate::log::record_type! {
 }
 
 /// `buffer` filled with random bytes.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the one home of the source of randomness (AGENTS.md, rule 19)"
+)]
 pub fn fill(buffer: &mut [u8]) -> Result<(), NoRandomness> {
     getrandom::fill(buffer).map_err(|_| NoRandomness)
 }

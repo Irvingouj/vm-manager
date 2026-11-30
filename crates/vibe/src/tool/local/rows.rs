@@ -59,7 +59,7 @@ use super::run::{
 };
 use super::standins::{self, Standin};
 use super::{PgFailed, database_failed};
-use crate::executor::{Failure, Finish, Label, Level, Values};
+use crate::executor::{Failure, Finish, Label, LabelActor, Level, Values};
 use crate::own_db::{Migration, Problem};
 use crate::platform_db::{
     Cause, Connection, DatabaseAddress, DbError, FromRow, Ident, Verbatim, sql,
@@ -846,7 +846,7 @@ async fn load_own(target: &Target<'_>, file: &RowsFile) -> Result<u64, Ending> {
         user: &loader,
         application: target.application,
         request: &request,
-        actor: Some("application"),
+        actor: Some(LabelActor::Application),
     };
     let deadline = Instant::now() + LOAD_WAIT;
     let mut held = pool

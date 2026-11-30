@@ -24,27 +24,26 @@
 //! `own_db::HistoryRead` holds.
 
 use serde::Deserialize;
-use serde::de::{Deserializer, IgnoredAny};
-use serde_json::{Number, Value};
+use serde::de::{Deserializer, IgnoredAny, IntoDeserializer};
+use serde_json::Number;
 
 use crate::executor::{Isolation, Param, Values};
-use crate::open::ObjectOnly;
+use crate::open::{ObjectOnly, Open};
 use crate::own_db::{HistoryKey, HistoryRead};
 use crate::platform_db::IDENTIFIER_BYTES;
 use crate::storage::cursor::Sealer;
 use crate::storage::{DEFAULT_PAGE, Delimiter, PAGE, Position, is_content_type};
 
 /// What Application code passed an operation, as the engine's boundary hands
-/// it over (`crate::boundary` keeps a `serde_json::Value`): the one type the
-/// readers below take, so that no other part of the gateway holds a `Value`
-/// of arguments.
-pub struct Args(Value);
+/// it over (an [`Open`]): the one type the readers below take, each reading
+/// it as its type through `into_deserializer`.
+pub struct Args(Open);
 
 impl Args {
     /// The arguments as the boundary gave them.
     #[must_use]
-    pub fn of(value: Value) -> Self {
-        Self(value)
+    pub fn of(args: impl Into<Open>) -> Self {
+        Self(args.into())
     }
 }
 
@@ -205,12 +204,14 @@ fn got<T>(given: Given<T>) -> Result<Option<T>, Malformed> {
 
 /// `T` from `args`, which must be an object (a sequence is refused, as a
 /// derived reader would take its members in order); anything else wrong as a
-/// whole is `shape`.
-fn read<'de, T, D>(args: D, shape: Problem) -> Result<T, Malformed>
+/// whole is `shape`. `args` is the [`Open`] itself (a string moved out, never copied) or a
+/// reference to it (a string lent).
+fn read<'de, T, I>(args: I, shape: Problem) -> Result<T, Malformed>
 where
     T: Deserialize<'de>,
-    D: Deserializer<'de>,
+    I: IntoDeserializer<'de, serde_json::Error>,
 {
+    let args = args.into_deserializer();
     ObjectOnly::<T>::deserialize(args)
         .map(|only| only.0)
         .map_err(|_| Malformed(shape))
@@ -939,7 +940,7 @@ pub fn read_storage(shape: Shape, args: Args, cursors: &Sealer) -> Result<Storag
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use super::*;
 

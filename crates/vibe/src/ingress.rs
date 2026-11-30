@@ -61,12 +61,12 @@ use hyper::header::{CONTENT_LENGTH, HOST, HeaderName, HeaderValue, SET_COOKIE, T
 use hyper::http::request::Parts;
 use hyper::{HeaderMap, Method, Request, Response, StatusCode};
 use openworkers_core::{HttpMethod, HttpRequest, RequestBody};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::mpsc;
 use tokio_postgres::error::SqlState;
 
 use crate::api::Api;
 use crate::app_logs::{Collected, Logs};
-use crate::boundary::VendorChunk;
+use crate::boundary::{Asked, AskedChannel, BodyAsked, VendorChunk};
 use crate::cookies;
 use crate::gateway::Transactions;
 use crate::log;
@@ -559,7 +559,10 @@ impl Ingress {
         // read, and no clock runs, until the body is asked for (the code's
         // first read, or the response taking it to send): the runtime says
         // when that is, on `asked`.
-        let (asked_tx, asked_rx) = watch::channel(false);
+        let AskedChannel {
+            signal: asked_tx,
+            asked: asked_rx,
+        } = BodyAsked::channel();
         let (body, mut pump) = if body.is_end_stream() {
             (RequestBody::None, None)
         } else {
@@ -935,12 +938,7 @@ struct Pump {
 impl Pump {
     /// Starts reading `body` into `chunks`, at most `max` bytes, once
     /// `asked` says the body is wanted.
-    fn start<B>(
-        body: B,
-        chunks: mpsc::Sender<VendorChunk>,
-        max: usize,
-        asked: watch::Receiver<bool>,
-    ) -> Self
+    fn start<B>(body: B, chunks: mpsc::Sender<VendorChunk>, max: usize, asked: BodyAsked) -> Self
     where
         B: Body<Data = Bytes> + Send + Unpin + 'static,
         B::Error: Into<Box<dyn Error + Send + Sync>>,
@@ -978,7 +976,7 @@ async fn read_body<B>(
     chunks: mpsc::Sender<VendorChunk>,
     max: usize,
     ended: Arc<Mutex<Option<BodyEnd>>>,
-    mut asked: watch::Receiver<bool>,
+    mut asked: BodyAsked,
 ) where
     B: Body<Data = Bytes> + Send + Unpin + 'static,
     B::Error: Into<Box<dyn Error + Send + Sync>>,
@@ -990,7 +988,7 @@ async fn read_body<B>(
     // Application is disabled while the request waits), and the pump task
     // itself is aborted when the request's handling ends (`Pump` is dropped,
     // or the `SentStream` that took it).
-    if asked.wait_for(|asked| *asked).await.is_err() {
+    if asked.wait().await == Asked::Never {
         finish_body(&ended, BodyEnd::GivenUp);
         return;
     }

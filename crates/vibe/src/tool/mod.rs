@@ -288,20 +288,6 @@ impl Exit {
     }
 }
 
-/// TRANSITIONAL: `project_tools.rs` (not ours to edit in this round) still
-/// gives `Ending::new` a bare `1`. Delete this impl when its five sites say
-/// `Exit::Failed`, and `Ending::new` can take `Exit` alone again.
-impl From<u8> for Exit {
-    fn from(code: u8) -> Self {
-        match code {
-            2 => Self::Usage,
-            3 => Self::Refused,
-            4 => Self::NotSignedIn,
-            _ => Self::Failed,
-        }
-    }
-}
-
 /// How a command that did not end with `0` ended.
 struct Ending {
     code: u8,
@@ -320,9 +306,9 @@ impl Ending {
         crate::answer::RefusalReason::of(&self.reason) == Some(reason)
     }
 
-    fn new(code: impl Into<Exit>, reason: &str, message: String) -> Self {
+    fn new(code: Exit, reason: &str, message: String) -> Self {
         Self {
-            code: code.into().number(),
+            code: code.number(),
             reason: reason.to_owned(),
             message: Said::Ours(message),
             detail: None,

@@ -58,7 +58,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::Full;
 use hyper::body::Incoming;
 use hyper::header::{ACCEPT, COOKIE, HOST, HeaderName, HeaderValue, ORIGIN};
 use hyper::{Method, Request, Response, StatusCode};
@@ -1603,13 +1603,10 @@ fn without_test_user_cookie(headers: &mut hyper::HeaderMap) {
     }
 }
 
-/// A body of at most `limit` bytes, within [`BODY_WAIT`].
+/// A body of at most `limit` bytes, within [`BODY_WAIT`] (`crate::body`,
+/// the one reader of a bounded body); what went wrong is not told apart.
 async fn read_body(body: Incoming, limit: usize) -> Option<Bytes> {
-    let read = Limited::new(body, limit).collect();
-    match tokio::time::timeout(BODY_WAIT, read).await {
-        Ok(Ok(collected)) => Some(collected.to_bytes()),
-        _ => None,
-    }
+    crate::body::read(body, limit, BODY_WAIT).await.ok()
 }
 
 /// The request a `vibe request` sent.

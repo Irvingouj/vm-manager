@@ -16,10 +16,10 @@ use std::borrow::Cow;
 
 use hyper::header::{HeaderName, HeaderValue};
 use serde::Deserialize;
-use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::{self, Deserializer, IgnoredAny, IntoDeserializer, MapAccess, SeqAccess, Visitor};
 
 use super::target::ADDRESS_BYTES;
-use crate::open::ObjectOnly;
+use crate::open::{ObjectOnly, Open};
 
 /// The most headers a call may set, and the most bytes of them together
 /// (the names and the values).
@@ -573,8 +573,10 @@ struct Wire<'a> {
 }
 
 /// The arguments of a call, or the sentence saying why they are none. `args`
-/// is what the engine's boundary hands over: the one `Value` of this module.
-pub fn read(args: &serde_json::Value) -> Result<Args, Problem> {
+/// is what the engine's boundary hands over, read as [`Wire`] with its
+/// strings lent.
+pub fn read(args: &Open) -> Result<Args, Problem> {
+    let args = args.into_deserializer();
     let wire = ObjectOnly::<Wire<'_>>::deserialize(args)
         .map(|only| only.0)
         .map_err(|_| Problem::Shape)?;
@@ -600,6 +602,11 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+
+    /// [`super::read`] of a value the test writes.
+    fn read(args: &Value) -> Result<Args, Problem> {
+        super::read(&Open::from(args.clone()))
+    }
 
     // The sentences are the literals of the code before `RequestProblem`
     // existed.

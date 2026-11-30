@@ -9,7 +9,7 @@ use tokio::time::Instant;
 use tokio_postgres::{CancelToken, NoTls, Row};
 
 use crate::application_name::ApplicationName;
-use crate::executor::{self, IdentityKey};
+use crate::executor::{self, IdentityKey, LabelActor};
 use crate::log;
 use crate::migration_text::{self, MigrationRule};
 use crate::platform_db::{FromRow, SearchPath, Verbatim, all};
@@ -313,7 +313,7 @@ impl OwnDatabases {
             let who = executor::identity(
                 work.sender,
                 work.application,
-                "migration",
+                LabelActor::Migration,
                 None,
                 Some(&migration.name),
             )
@@ -560,7 +560,7 @@ impl OwnDatabases {
             let recording = executor::identity(
                 work.sender,
                 work.application,
-                "platform",
+                LabelActor::Platform,
                 None,
                 Some(&migration.name),
             )
@@ -605,8 +605,14 @@ impl OwnDatabases {
         }
         // The record, under the platform's own identity, which no migration
         // can attach; then read back.
-        let platform = executor::identity(work.sender, work.application, "platform", None, None)
-            .map_err(|_| unwritten())?;
+        let platform = executor::identity(
+            work.sender,
+            work.application,
+            LabelActor::Platform,
+            None,
+            None,
+        )
+        .map_err(|_| unwritten())?;
         let ctx = work.key.attach(&transaction_key, &platform);
         within(
             deadline,

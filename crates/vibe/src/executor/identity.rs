@@ -24,6 +24,29 @@ use crate::user::UserId;
 /// The length of each of the two keys, in bytes.
 const KEY_LENGTH: usize = 32;
 
+words! {
+    /// Who acts, as the identity names it (`vm.ctx`'s `actor`) and, for the
+    /// first two, as the label does (`vm.actor`): the User of the request,
+    /// the Application itself, a migration of a Version, or the platform
+    /// recording a migration (blackbox/CONTRACT.md, "Identity and Change
+    /// history in the own database").
+    LabelActor {
+        User => "user",
+        Application => "application",
+        Migration => "migration",
+        Platform => "platform",
+    }
+}
+
+impl From<authz::Actor> for LabelActor {
+    fn from(actor: authz::Actor) -> Self {
+        match actor {
+            authz::Actor::User => Self::User,
+            authz::Actor::Application => Self::Application,
+        }
+    }
+}
+
 /// An own database's two keys. No `Display`; its `Debug` shows nothing of
 /// them ([`HiddenKey`]).
 #[derive(Debug)]
@@ -109,7 +132,7 @@ impl RewriteToken {
 pub fn identity(
     user_id: &UserId,
     application: &ApplicationName,
-    actor: &str,
+    actor: LabelActor,
     request: Option<&str>,
     migration: Option<&str>,
 ) -> Result<String, IdentityUnwritten> {
@@ -155,7 +178,7 @@ fn ascii_only(json: &str) -> String {
 /// The JSON of [`identity`], its members in byte order.
 #[derive(serde::Serialize)]
 struct Who<'a> {
-    actor: &'a str,
+    actor: LabelActor,
     application: &'a ApplicationName,
     migration: Option<&'a str>,
     request: Option<&'a str>,
@@ -176,8 +199,14 @@ mod tests {
     #[test]
     fn the_tag_is_bound_to_the_transaction_and_the_identity() {
         let key = IdentityKey::from_parts(&[1; 32], &[2; 32]).unwrap();
-        let who =
-            identity(&"alice".into(), &"board".into(), "user", Some("r1"), None).expect("written");
+        let who = identity(
+            &"alice".into(),
+            &"board".into(),
+            LabelActor::User,
+            Some("r1"),
+            None,
+        )
+        .expect("written");
         let ctx = key.attach("10/1/5", &who);
         assert_eq!(ctx.len(), 64 + who.len());
         assert!(ctx.ends_with(&who));
@@ -192,7 +221,7 @@ mod tests {
         let who = identity(
             &"alice".into(),
             &"board".into(),
-            "migration",
+            LabelActor::Migration,
             None,
             Some("0001_x"),
         )
@@ -243,11 +272,18 @@ mod tests {
         let (k1, k2) = ([1_u8; 32], [2_u8; 32]);
         let key = IdentityKey::from_parts(&k1, &k2).unwrap();
         for who in [
-            identity(&"alice".into(), &"board".into(), "user", Some("r1"), None).unwrap(),
+            identity(
+                &"alice".into(),
+                &"board".into(),
+                LabelActor::User,
+                Some("r1"),
+                None,
+            )
+            .unwrap(),
             identity(
                 &"zoë 😀".into(),
                 &"board".into(),
-                "migration",
+                LabelActor::Migration,
                 None,
                 Some("0001_x"),
             )
@@ -285,12 +321,35 @@ mod tests {
         let who = identity(
             &"zoë 😀".into(),
             &"board".into(),
-            "migration",
+            LabelActor::Migration,
             None,
             Some("0001_x"),
         )
         .expect("written");
         assert!(who.is_ascii(), "{who}");
+        // The actor is written as its word, the bytes it was as text.
+        assert!(
+            who.starts_with(r#"{"actor":"migration","application":"board""#),
+            "{who}"
+        );
+        for (actor, word) in [
+            (LabelActor::User, "user"),
+            (LabelActor::Application, "application"),
+            (LabelActor::Migration, "migration"),
+            (LabelActor::Platform, "platform"),
+        ] {
+            assert_eq!(actor.word(), word);
+            let written = identity(&"a".into(), &"b".into(), actor, None, None).expect("written");
+            assert!(
+                written.starts_with(&format!(r#"{{"actor":"{word}","#)),
+                "{written}"
+            );
+        }
+        assert_eq!(LabelActor::from(authz::Actor::User), LabelActor::User);
+        assert_eq!(
+            LabelActor::from(authz::Actor::Application),
+            LabelActor::Application
+        );
         let back: serde_json::Value = serde_json::from_str(&who).unwrap();
         assert_eq!(back["user_id"], "zoë 😀");
         assert_eq!(back["request"], serde_json::Value::Null);

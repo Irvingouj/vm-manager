@@ -56,10 +56,20 @@ impl Open {
             .map_err(OpenError::from)
     }
 
-    /// The value it holds, for what hands it on as a value still (the
-    /// gateway's answers to Application code, until the boundary is typed).
+    /// The value it holds, for the one place it leaves the program as the
+    /// vendored runtime's `serde_json::Value` (`engine/host.rs`
+    /// `to_runtime`).
     pub fn into_value(self) -> Value {
         self.0
+    }
+
+    /// `{ name: inner }`, `inner` moved in, not written again: an answer
+    /// that wraps a value another module made (the gateway's `{ ok: rows }`).
+    #[must_use]
+    pub fn one_member(name: &str, inner: Open) -> Self {
+        let mut object = serde_json::Map::with_capacity(1);
+        object.insert(name.to_owned(), inner.0);
+        Self(Value::Object(object))
     }
 
     /// Whether it is JSON `null`.
@@ -201,6 +211,29 @@ impl From<Value> for Open {
 impl From<&str> for Open {
     fn from(text: &str) -> Self {
         Self(Value::from(text))
+    }
+}
+
+/// An `Open` read as a type, the value moved: a string is handed over owned,
+/// never copied (the gateway's reader of a Storage put's body). A reader
+/// says `T::deserialize(open.into_deserializer())` and never names the value
+/// inside.
+impl<'de> serde::de::IntoDeserializer<'de, serde_json::Error> for Open {
+    type Deserializer = Value;
+
+    fn into_deserializer(self) -> Value {
+        self.0
+    }
+}
+
+/// An `Open` read as a type, borrowed: a string is lent to a `&'de str`
+/// member (the gateway's and `fetch`'s readers of Application code's
+/// arguments).
+impl<'de> serde::de::IntoDeserializer<'de, serde_json::Error> for &'de Open {
+    type Deserializer = &'de Value;
+
+    fn into_deserializer(self) -> &'de Value {
+        &self.0
     }
 }
 

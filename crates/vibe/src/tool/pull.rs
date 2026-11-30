@@ -491,7 +491,17 @@ fn wrote_test_users(
         Some(file) => file,
         None => return Ok(None),
     };
-    let changed = test_users.copy_grant(name, access) || made == DevFile::New;
+    // Only a pull has a test Users file, and its name was checked before
+    // anything was asked (`PullArgs.resource` is a `ResourceName`), so this
+    // refusal is never met.
+    let resource = ResourceName::new(name).map_err(|_| {
+        Ending::new(
+            Exit::Failed,
+            "tool-failed",
+            format!("{name} is not a Resource's name"),
+        )
+    })?;
+    let changed = test_users.copy_grant(&resource, access) || made == DevFile::New;
     if changed {
         let text = test_users.text().map_err(|_| {
             Ending::new(

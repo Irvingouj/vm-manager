@@ -26,7 +26,6 @@ use hyper::header::{
 };
 use hyper::{Method, Request};
 use openworkers_runtime_v8::runtime::stream_manager::{StreamChunk, StreamId, StreamManager};
-use serde_json::Value;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::time::Instant;
 
@@ -38,6 +37,7 @@ use super::{
     PlatformGateway, Refusal, Said,
 };
 use crate::log;
+use crate::open::Open;
 use crate::oplog::{Actor, Ending, Entry, Operation, OperationLog, Outcome};
 use crate::outbound::request::{self, Args, BodyArg, Redirect};
 use crate::outbound::target::{self, Target};
@@ -243,7 +243,7 @@ impl PlatformGateway {
         &self,
         in_flight: &Arc<InFlight>,
         activity: Activity,
-        args: &Value,
+        args: &Open,
     ) -> FetchDecision {
         // Before anything is read, allocated or spawned: a call that finds
         // no place is answered at once, with no entry and no task.

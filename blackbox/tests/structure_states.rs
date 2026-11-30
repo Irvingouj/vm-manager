@@ -505,15 +505,16 @@ fn pick<F: Fn(&Hits) -> &Vec<String>>(pick: F) -> BTreeMap<String, Vec<String>> 
 /// (the number lowered) with the thing it waits for.
 /// The vendored runtime's signal that a body was asked for: its
 /// `StreamManager::watch_asked` takes a `watch::Sender<bool>` and
-/// `watch_host_fed_read` answers a `watch::Receiver<bool>` (vendor/ is not
-/// ours to edit).
-const ASKED: &str = "a `watch` channel of `bool`, the vendored runtime's signal that a body was asked for (`StreamManager::watch_asked`, `watch_host_fed_read`): the type is the vendor's";
+/// `watch_host_fed_read` answers a `watch::Receiver<bool>` (the vendored
+/// code under `vendor/` is left as written, AGENTS.md). Since the last pass (2026-11-30) the program holds it as
+/// `boundary::BodyAsked` and `AskedSignal` and waits on `BodyAsked::wait`
+/// (an `Asked` enum); the `bool` is named only where the vendor's channel is
+/// taken in (`BodyAsked::of_runtime`, this row) and given out
+/// (`AskedSignal::into_runtime`, a return type, not a parameter). Ingress
+/// 2, the runner 1 and the engine's host 1 are gone.
+const ASKED: &str = "`BodyAsked::of_runtime(watch::Receiver<bool>)`: the one function that takes the vendored runtime's channel of `bool` (`StreamManager::watch_host_fed_read`) into the program's `BodyAsked`; the type is the vendor's";
 
-const PARAMS: &[(&str, usize, &str)] = &[
-    ("crates/vibe/src/engine/host.rs", 1, ASKED),
-    ("crates/vibe/src/ingress.rs", 2, ASKED),
-    ("crates/vibe/src/runner/mod.rs", 1, ASKED),
-];
+const PARAMS: &[(&str, usize, &str)] = &[("crates/vibe/src/boundary.rs", 1, ASKED)];
 
 const OPTIONS: &[(&str, usize, &str)] = &[];
 

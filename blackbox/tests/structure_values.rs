@@ -186,8 +186,8 @@ const WORD_LITERALS: &[(&str, usize)] = &[
 const NAME_PARAMETERS: &[(&str, usize)] = &[];
 
 /// Functions with ONE text parameter named `application`, `resource`,
-/// `group`, `access`, `kind` or `level`, in non-test code, that remain (11
-/// files, 20). Every parameter that names the Application of a request in
+/// `group`, `access`, `kind` or `level`, in non-test code, that remain (10
+/// files, 19). Every parameter that names the Application of a request in
 /// flight is an `ApplicationName` since the closing pass of 2026-11-30
 /// (`InFlight.application` and `Serving.application` are one, shared by an
 /// `Arc`): the shares, the outbound limits, Storage's directory, bodies and
@@ -220,9 +220,10 @@ const NAME_PARAMETERS: &[(&str, usize)] = &[];
 ///   checks the text once;
 /// - `storage/cursor.rs` 3: the cursor's MAC is over the bytes of the
 ///   resource name as written into the cursor (hash input: the bytes are the
-///   contract);
-/// - `tool/test_users.rs` 1: `copy_grant(resource)` is the resource as the
-///   project's own JSON file spells it.
+///   contract).
+///
+/// (`tool/test_users.rs`'s `copy_grant` takes a `ResourceName` since the last
+/// pass, 2026-11-30: 11 files and 20 before.)
 ///
 /// None can be transposed with a second name (that is `NAME_PARAMETERS`).
 const NAMED_TEXT_PARAMETERS: &[(&str, usize)] = &[
@@ -236,7 +237,6 @@ const NAMED_TEXT_PARAMETERS: &[(&str, usize)] = &[
     ("crates/vibe/src/oidc/mod.rs", 1),
     ("crates/vibe/src/registry/mod.rs", 1),
     ("crates/vibe/src/storage/cursor.rs", 3),
-    ("crates/vibe/src/tool/test_users.rs", 1),
 ];
 
 /// Fields of text type named like an Application, a Resource, a Group or a
@@ -254,7 +254,11 @@ const NAMED_TEXT_PARAMETERS: &[(&str, usize)] = &[
 ///   `UserId`). They are text so that the tool reads an
 ///   answer exactly as before, whatever name it holds (a typed view would make
 ///   the tool fail to parse an answer it printed: an exit code is contract).
-///   The server fills them from the types with `as_str()`;
+///   The server fills them from the types with `as_str()`. Each is one
+///   struct for both sides (ADR 0029: the writer and the reader share the
+///   type), so the server cannot hold the newtype without the tool reading
+///   it as one; splitting each into a server view and a tool view would be
+///   two types a shape, which rule 15 refuses;
 ///   `NoGrant.resource` and `GrantBody.group` are written by one side only;
 /// - request bodies the route refuses with its own reason after the body's
 ///   other refusals (`api/forms.rs` 3: `GrantIn.group`, `EntryIn.user`,
@@ -281,7 +285,11 @@ const NAMED_TEXT_PARAMETERS: &[(&str, usize)] = &[
 /// - (the identity label's user, `Label.user` and `Who.user_id`, is a
 ///   `UserId` from the request, the migrator's sender and the local run's
 ///   loader alike);
-/// - `ingress.rs` 2: #100's file, its own rows;
+/// - `ingress.rs` 2: `Known.user` and `Answered.user`, the `user` of the
+///   `request` record, one shape for every surface: `hosts::record` fills it
+///   from `log::RequestFacts`, which holds the id as text because `log` is
+///   below `user` in the module order (`module-map.md`) and cannot name a
+///   `UserId`; Ingress fills it from `in_flight.user.id`;
 /// - the tool's arguments and outputs with no local parser (`tool/versions.rs`,
 ///   `tool/logs.rs`, `tool/sharing.rs`, `tool/local/*`, `tool/deploy.rs`,
 ///   `tool/wire.rs`): an invalid name is sent to the server, which refuses it

@@ -26,9 +26,9 @@ use std::time::Duration;
 
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
-use super::Ending;
 use super::child::{self, Kept, Sink};
 use super::theirs::Theirs;
+use super::{Ending, Exit};
 
 /// A command's time without `--timeout`.
 pub(super) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
@@ -110,7 +110,7 @@ impl Signals {
 fn listen(kind: SignalKind, who: &Who) -> Result<Signal, Ending> {
     signal(kind).map_err(|error| {
         Ending::new(
-            1,
+            Exit::Failed,
             "failed",
             format!(
                 "{} cannot take its signals ({error}): run it again",
@@ -123,7 +123,7 @@ fn listen(kind: SignalKind, who: &Who) -> Result<Signal, Ending> {
 pub(super) fn own_folder_failed(error: &io::Error, who: &Who) -> Ending {
     let command = who.command;
     Ending::new(
-        1,
+        Exit::Failed,
         "failed",
         format!(
             "{command} cannot make or use its own folder in the system's temporary folder ({error}): make room there, or set TMPDIR to a folder you can write, then run {command} again"
@@ -298,7 +298,7 @@ pub(super) fn from_to(from: &Path, to: &Path) -> PathBuf {
 
 pub(super) fn tool_failed(tool: &str, what: &str, who: &Who) -> Ending {
     Ending::new(
-        1,
+        Exit::Failed,
         "tool-failed",
         format!(
             "{tool} {what}: check that the project's packages are installed whole (run npm install), then run {} again",
@@ -320,7 +320,7 @@ pub(super) async fn node_is_there(cx: &Cx<'_>, who: &Who) -> Result<(), Ending> 
     let command = who.command;
     let missing = |found: &str| {
         Ending::new(
-            1,
+            Exit::Failed,
             "node-missing",
             format!(
                 "{command} runs the project's tools with Node {NODE_MAJOR} or later, and {found}: install Node {NODE_MAJOR} or later and put its node on the PATH, then run {command} again"
@@ -404,7 +404,7 @@ enum Bin {
 
 fn not_installed(what: &str, who: &Who) -> Ending {
     Ending::new(
-        1,
+        Exit::Failed,
         "not-installed",
         format!(
             "the project's packages are not installed ({what} does not resolve from the project as Node resolves it): run npm install in the project, then run {} again",

@@ -895,10 +895,13 @@ async fn fill_request_body(
             return;
         }
     };
-    let Some(mut first_read) = streams.watch_host_fed_read(local_stream) else {
+    let Some(mut first_read) = streams
+        .watch_host_fed_read(local_stream)
+        .map(boundary::BodyAsked::of_runtime)
+    else {
         return;
     };
-    if !*first_read.borrow() && first_read.wait_for(|read| *read).await.is_err() {
+    if first_read.wait().await == boundary::Asked::Never {
         return;
     }
     let mut source = program

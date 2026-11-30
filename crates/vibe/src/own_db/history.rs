@@ -29,7 +29,6 @@
 
 use crate::platform_db::Client;
 use serde::Serialize;
-use serde_json::Value;
 use tokio::time::Instant;
 use tokio_postgres::Row;
 use tokio_postgres::types::Json;
@@ -101,7 +100,7 @@ pub type HistoryKey = std::collections::BTreeMap<String, KeyValue>;
 /// changes.
 #[derive(Debug)]
 pub struct HistoryAnswer {
-    pub answer: Value,
+    pub answer: Open,
     pub changes: u64,
 }
 
@@ -676,7 +675,7 @@ fn answer(
     kept: Vec<Kept>,
     shaped: Rows,
     values: Values,
-) -> Option<Value> {
+) -> Option<Open> {
     let mut rows = shaped.rows.into_iter();
     let count = kept.len();
     let parse = |text: Option<String>| {
@@ -717,7 +716,7 @@ fn answer(
         columns: shaped.columns,
         types: (values == Values::Text).then_some(shaped.types),
     };
-    Open::from_typed(&view).ok().map(Open::into_value)
+    Open::from_typed(&view).ok()
 }
 
 /// What a `history` call answers: `{ changes, columns, types? }`.
@@ -750,7 +749,7 @@ struct ChangeView<'a> {
 }
 
 impl HistoryAnswer {
-    fn of(answer: Value, changes: usize) -> Self {
+    fn of(answer: Open, changes: usize) -> Self {
         Self {
             answer,
             changes: u64::try_from(changes).unwrap_or(u64::MAX),
@@ -813,8 +812,9 @@ log::record_type! {
 #[cfg(test)]
 pub(crate) mod testing {
     use super::*;
+    use serde_json::Value;
 
-    pub(crate) fn samples() -> Vec<Value> {
+    pub(crate) fn samples() -> Vec<Open> {
         let kept = |id: &str, kind: ChangeKind, actor: &str| Kept {
             id: id.to_owned(),
             at: Timestamp::test("2026-11-29T10:00:00.000000Z"),

@@ -19,7 +19,7 @@ use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot};
 
 use super::RequestCallBounds;
 use crate::boundary::{
@@ -193,7 +193,10 @@ impl EngineHostOps {
             return unavailable_stream_answer();
         };
         streams.mark_host_fed(local_stream);
-        let Some(first_read) = streams.watch_host_fed_read(local_stream) else {
+        let Some(first_read) = streams
+            .watch_host_fed_read(local_stream)
+            .map(boundary::BodyAsked::of_runtime)
+        else {
             streams.close_stream(local_stream);
             self.program.cancel_body(program_stream);
             return unavailable_stream_answer();
@@ -621,10 +624,12 @@ async fn fill_host_fed_stream(
     local_stream: StreamId,
     program_stream: StreamId,
     program: Arc<dyn boundary::Program>,
-    mut first_read: watch::Receiver<bool>,
+    mut first_read: boundary::BodyAsked,
     ends: tokio::time::Instant,
 ) {
-    if !*first_read.borrow() && first_read.changed().await.is_err() {
+    // The runtime only ever says `true`, so waiting for it is waiting for
+    // the first change, as this was written before.
+    if first_read.wait().await == boundary::Asked::Never {
         streams.close_stream(local_stream);
         return;
     }

@@ -1,24 +1,24 @@
 //! What the gateway answers Application code with (blackbox/CONTRACT.md,
 //! "The raw host interface", "Refusal reasons", "Storage", "Outbound
 //! calls"; docs/adr/0029, 0031): each shape is a type that derives
-//! `Serialize`, made by one constructor, and turned into the value the
-//! engine's boundary wants (`crate::boundary` keeps `serde_json::Value`) in
-//! one place, [`Said::into_boundary`]. The SDK's `wire.ts` reads these shapes,
-//! and `wire_samples.rs` writes them to `sdk/wire-samples.json` from these
-//! types.
+//! `Serialize`, made by one constructor, and written once into the
+//! [`Open`] the engine's boundary takes, [`Said::into_boundary`] (the engine
+//! hands it to the vendored runtime as its `serde_json::Value` in one
+//! function, `engine/host.rs` `to_runtime`). The SDK's `wire.ts` reads these
+//! shapes, and `wire_samples.rs` writes them to `sdk/wire-samples.json` from
+//! these types.
 //!
 //! The words are the vocabulary's ([`super::vocabulary`]): a refusal's
 //! reason is a [`Reason`], a failure's kind a [`FailureKind`], a limit's name
 //! a [`LimitWord`], a statement's reason the statement check's own
 //! [`check::Reason`]. No writer of the gateway spells one.
 //!
-//! Exceptions of rule 15, counted in `blackbox/tests/structure_json.rs`:
-//! this file holds `serde_json::Value` where the boundary wants one
-//! ([`Said`]), and takes a `Value` built elsewhere for a result's rows
-//! (`executor::wire`) and a history (`own_db`), which are those modules'.
+//! A result's rows (`executor`) and a history (`own_db`) arrive as the
+//! [`Open`] those modules made, moved into `{ ok: .. }`, not written again.
 
 use serde::Serialize;
-use serde_json::{Map, Value};
+
+use crate::open::Open;
 
 use authz::AccessLevel;
 
@@ -37,18 +37,19 @@ log::record_type! {
 
 /// An answer made for Application code, kept as what the boundary wants.
 #[derive(Debug)]
-pub struct Said(Value);
+pub struct Said(Open);
 
 impl Said {
     /// What a shape writes. A shape of this file always writes (nothing in
     /// them can fail to); one that did not would be a defect, and the code
-    /// then gets no answer it can read, which the SDK names `unreadable`.
+    /// then gets no answer it can read (`null`), which the SDK names
+    /// `unreadable`.
     fn of<T: Serialize>(shape: &T) -> Self {
-        match serde_json::to_value(shape) {
+        match Open::from_typed(shape) {
             Ok(value) => Self(value),
             Err(_) => {
                 log::report(&AnswerNotWritten {});
-                Self(Value::Null)
+                Self(Open::default())
             }
         }
     }
@@ -62,23 +63,21 @@ impl Said {
     }
 
     /// `{ ok: body }` for a result's rows, which `executor::wire` writes (a
-    /// cell is a value of the column's type, so the body is a `Value`).
+    /// cell is a value of the column's type, so the body is an `Open`).
     #[must_use]
-    pub fn rows(body: Value) -> Self {
+    pub fn rows(body: Open) -> Self {
         Self::built(body)
     }
 
     /// `{ ok: body }` for a history, which `own_db` writes whole.
     #[must_use]
-    pub fn changes(body: Value) -> Self {
+    pub fn changes(body: Open) -> Self {
         Self::built(body)
     }
 
-    fn built(body: Value) -> Self {
+    fn built(body: Open) -> Self {
         // Moved in, not serialised again.
-        let mut wire = Map::with_capacity(1);
-        wire.insert("ok".into(), body);
-        Self(Value::Object(wire))
+        Self(Open::one_member("ok", body))
     }
 
     /// `{ ok: {} }`.
@@ -118,7 +117,7 @@ impl Said {
 
     /// The value the engine's boundary takes: the one place.
     #[must_use]
-    pub fn into_boundary(self) -> Value {
+    pub fn into_boundary(self) -> Open {
         self.0
     }
 }
@@ -855,7 +854,7 @@ impl Refusal {
     /// `{ refused: { refusal: { reason, ... }, fix } }`, as Application code
     /// receives it.
     #[must_use]
-    pub fn to_wire(&self) -> Value {
+    pub fn to_wire(&self) -> Open {
         Said::refusal(self).into_boundary()
     }
 }

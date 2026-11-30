@@ -77,7 +77,6 @@ use std::time::Duration;
 use parking_lot::Mutex;
 
 use authz::{AccessLevel, Question};
-use serde_json::Value;
 use tokio::runtime::Handle;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::JoinSet;
@@ -104,9 +103,10 @@ use vocabulary::{FailureKind, HostCall, Reason};
 
 use crate::check;
 use crate::executor::{
-    Affected, Failure, Finish, Held, Label, Level, Outcome, Param, Pool, Values,
+    Affected, Failure, Finish, Held, Label, LabelActor, Level, Outcome, Param, Pool, Values,
 };
 use crate::log;
+use crate::open::Open;
 use crate::oplog::{self, Ending, Entry, Operation, OperationLog};
 use crate::own_db::{HistoryRead, OwnDatabases};
 use crate::platform_db::Verbatim;
@@ -395,7 +395,7 @@ fn hand_over(
 
 /// What Application code will receive: the value the engine's boundary takes
 /// (this is the gateway's one exit for an answer, with [`Said::into_boundary`]).
-pub type Answer = Pin<Box<dyn Future<Output = Value> + Send>>;
+pub type Answer = Pin<Box<dyn Future<Output = Open> + Send>>;
 
 /// What the gateway decided about one call.
 pub struct Decision {
@@ -453,7 +453,7 @@ pub trait Gateway: Send + Sync {
         in_flight: &Arc<InFlight>,
         activity: Activity,
         operation: &str,
-        args: Value,
+        args: Open,
         size: u64,
     ) -> Decision;
 
@@ -469,12 +469,7 @@ pub trait Gateway: Send + Sync {
     /// A `fetch` of Application code (blackbox/CONTRACT.md, "Outbound
     /// calls"), decided now and run in a task. A gateway with no outbound
     /// calls refuses it as an operation it does not know.
-    fn fetch(
-        &self,
-        _in_flight: &Arc<InFlight>,
-        activity: Activity,
-        _args: &Value,
-    ) -> FetchDecision {
+    fn fetch(&self, _in_flight: &Arc<InFlight>, activity: Activity, _args: &Open) -> FetchDecision {
         let refusal = match activity {
             Activity::InFlight => {
                 Refusal::unknown_operation(crate::boundary::FetchCall::Fetch.word())
@@ -1134,7 +1129,7 @@ impl Gateway for PlatformGateway {
         in_flight: &Arc<InFlight>,
         activity: Activity,
         operation: &str,
-        args: Value,
+        args: Open,
         size: u64,
     ) -> Decision {
         // The engine has already decided this request's limits before it
@@ -1213,7 +1208,7 @@ impl Gateway for PlatformGateway {
         Some(Arc::clone(&self.held))
     }
 
-    fn fetch(&self, in_flight: &Arc<InFlight>, activity: Activity, args: &Value) -> FetchDecision {
+    fn fetch(&self, in_flight: &Arc<InFlight>, activity: Activity, args: &Open) -> FetchDecision {
         self.fetch_call(in_flight, activity, args)
     }
 }
@@ -1297,9 +1292,9 @@ impl On {
     }
 
     /// The actor a statement's label names: only on the own database.
-    fn label_actor(&self, actor: authz::Actor) -> Option<&'static str> {
+    fn label_actor(&self, actor: authz::Actor) -> Option<LabelActor> {
         match self {
-            On::Own => Some(actor.word()),
+            On::Own => Some(actor.into()),
             On::Resource { .. } => None,
         }
     }
@@ -1499,7 +1494,7 @@ impl Work {
             user: &self.in_flight.user.id,
             application: &self.in_flight.application,
             request: &self.in_flight.request,
-            actor: Some(self.actor.word()),
+            actor: Some(self.actor.into()),
         };
         let started = tokio::time::Instant::now();
         let deadline = started + HISTORY_TIME;

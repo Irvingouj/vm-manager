@@ -41,6 +41,69 @@ pub const WORD_UNAVAILABLE: &str = "unavailable";
 /// The engine's bounded message queue to the program side.
 pub const EVENT_CHANNEL_CAPACITY: usize = 256;
 
+/// The signal that a body was first asked for, on the side that waits for
+/// it. The vendored runtime says it on a `watch` channel of `bool`
+/// (`StreamManager::watch_asked` takes the sender, `watch_host_fed_read`
+/// answers a receiver) and only ever sends `true`; the `bool` is read here
+/// and nowhere else, and the program waits on [`BodyAsked::wait`].
+pub struct BodyAsked(tokio::sync::watch::Receiver<bool>);
+
+/// The sending side of [`BodyAsked`], until it is handed to the runtime
+/// ([`AskedSignal::into_runtime`]).
+pub struct AskedSignal(tokio::sync::watch::Sender<bool>);
+
+/// What a wait for the body to be asked for came to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Asked {
+    /// It was asked for.
+    Asked,
+    /// The sender was dropped first: it never will be.
+    Never,
+}
+
+/// A signal not yet given ([`BodyAsked::channel`]): the side that gives it
+/// and the side that waits.
+pub struct AskedChannel {
+    pub signal: AskedSignal,
+    pub asked: BodyAsked,
+}
+
+impl BodyAsked {
+    /// A signal not yet given, and the side that gives it.
+    #[must_use]
+    pub fn channel() -> AskedChannel {
+        let (signal, asked) = tokio::sync::watch::channel(false);
+        AskedChannel {
+            signal: AskedSignal(signal),
+            asked: Self(asked),
+        }
+    }
+
+    /// The runtime's receiver of a host-fed stream's first read
+    /// (`StreamManager::watch_host_fed_read`), as the program waits on it.
+    #[must_use]
+    pub fn of_runtime(asked: tokio::sync::watch::Receiver<bool>) -> Self {
+        Self(asked)
+    }
+
+    /// Waits until the body is asked for, or the signal is dropped. No
+    /// timeout of its own: its owner ends the wait (rule 7: a joined task).
+    pub async fn wait(&mut self) -> Asked {
+        match self.0.wait_for(|asked| *asked).await {
+            Ok(_) => Asked::Asked,
+            Err(_) => Asked::Never,
+        }
+    }
+}
+
+impl AskedSignal {
+    /// The sender, for the runtime's `StreamManager::watch_asked`.
+    #[must_use]
+    pub fn into_runtime(self) -> tokio::sync::watch::Sender<bool> {
+        self.0
+    }
+}
+
 words! {
     /// The operations Application code names in a host call (`env.VM.<name>`),
     /// as the runner hands them to the gateway. Here, and not in the gateway,

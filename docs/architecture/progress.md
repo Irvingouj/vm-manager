@@ -213,3 +213,39 @@ Written by a delegated model from a brief (part of it with a script); every conv
 - The site's `BASE_PATH` is read by `site/base.mjs` alone (`structure_facts.rs` holds it with `site/README.md`); C6 was found done (no `array_agg` of several columns is left).
 - Tables lowered: `structure_values.rs` NAMED_FIELDS_AS_TEXT 88 → 86 (26 → 24 files); `structure_json.rs` VALUE_AND_MAP 75 → 63 (`gateway/args.rs` 10 → 3, `own_db/history.rs` 9 → 4), BARE_READERS 5 → 3, GATEWAY_AS_STR 19 → 16; `structure_states.rs` STRUCTS 10 → 9 (`outbound/mod.rs`); `structure_shapes.rs` ROLES 2 → 1 (`storage/bodies.rs`).
 - Run: `cargo fmt --all --check`; `cargo clippy --workspace --all-targets -- -D warnings`; `cargo test -p vibe --lib` (710 passed, 2 ignored); `cargo test -p authz` (33 passed); `npm test` (51 passed); the 18 `structure_*.rs` files through `scripts/test-capped.sh` (all `ok`); 10 black-box files near the change through it (`identity_label` 4, `identity` 4, `history_operation` 24, `history_migrations` 1, `deploy_migrations` 18, `local_test_rows` 15, `outbound_refusals` 12, `outbound_local` 5, `storage_stream_get` 12, `history_changes` 7). No full gate.
+
+## Round 28 (2026-11-30): where the effort ends
+
+- **`tool/test_users.rs` reads the file a person edits through typed shapes.** These are `FileShape`, `UserShape`, `GrantShape` and `OutboundShape`, built over `open::Member` and `ObjectOnly`. The ordered `Json` tree is only written now, through `member_mut`. `copy_grant` takes a `ResourceName` and keeps the typed lists in step. The refusals name the same member, with the same exit code and reason word.
+- **The identity label's `actor` is `executor::LabelActor`, a `words!` set.** It is written as the same word, and a unit test checks the bytes `{"actor":"<word>",` for each of the four words.
+- **The gateway takes and answers `Open`.** This covers `Args`, `Said`, the `Gateway` trait, `fetch`, `outbound::request::read` and `HistoryAnswer`. `Open` implements `IntoDeserializer`, owned and borrowed. The one place a value crosses to the vendored runtime is `engine/host.rs`: `Open::from` in, `to_runtime` out.
+- **The vendored runtime's `watch<bool>` is wrapped at the border.** It becomes `boundary::BodyAsked` and `AskedSignal`, and `BodyAsked::wait` answers an `Asked` enum.
+- **The local run's proxy reads a body through `body::read`.**
+- **The tool's exit code.** `tool/project_tools.rs` says `Exit::Failed`, so `impl From<u8> for Exit` is gone and `Ending::new` takes an `Exit`. Every `1` there was `Failed`, so no exit code changed.
+- **`Registry::serving_names` answers `ApplicationName`s**, the key's shared text, with no copy.
+- **`getrandom::fill` is banned in `clippy.toml`.** `random.rs` says so with `#[expect]`.
+- **Stale reasons mentioning #100 were rewritten.** This covers `calendar.rs`, `registry/mod.rs`, `clippy.toml`, `structure_json.rs` and `structure_states.rs`. A `grep` for `#100` in `crates/vibe/src` finds none.
+- **Tables lowered, read from the files at HEAD and now** (each with rows/hits):
+
+  | Table | Before | After | What went |
+  |---|---|---|---|
+  | `structure_json.rs` `VALUE_AND_MAP` | 12/66 | 6/38 | the gateway, outbound and history rows; executor/mod 7 → 6 |
+  | `structure_json.rs` `GET_BY_NAME` | 2/22 | 1/9 | the `tool/test_users.rs` row |
+  | `structure_json.rs` `TO_AND_FROM_VALUE` | 2/2 | 1/1 | |
+  | `structure_json.rs` `INTO_VALUE` | 3/4 | 1/1 | |
+  | `structure_states.rs` `PARAMS` | 3/4 | 1/1 | engine/host, ingress 2 and the runner; only `boundary.rs` is left |
+  | `structure_values.rs` `NAMED_TEXT_PARAMETERS` | 11/20 | 10/19 | |
+  | `structure_http.rs` `BODY_READ_ELSEWHERE` | 10/10 | 8/8 | the two `tool/local/dev.rs` rows |
+
+  No count went up. The reasons of `HAND_SERDE` (24) were rewritten row by row.
+- **`docs/architecture/task-pool.md`'s closing notes are one section, "Where the effort ends (2026-11-30)".** It covers what each structure test holds, with every table's rows and hits; what is by hand and why; and what is not done.
+- **Run on this tree:**
+  - `cargo fmt --all --check`
+  - `cargo clippy --workspace --all-targets -- -D warnings`
+  - `cargo test -p vibe --lib`: 711 passed, 2 ignored
+  - `cargo test -p authz`: 33 passed
+  - `npm test`: 51 passed
+  - the 18 `structure_*.rs` files through `scripts/test-capped.sh`: 188 tests, all `ok`
+  - 10 black-box files through it: `pull_test_users` 11, `identity_label` 4, `identity` 4, `history_operation` 24, `outbound_refusals` 12, `storage_stream_put` 18, `local_request` 14, `host_call_held` 9, `resource_remove` 26, `generate_needs` 21, all passed
+
+  No full gate.

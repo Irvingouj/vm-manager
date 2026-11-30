@@ -71,50 +71,38 @@ const JSON_MACRO: [(&str, usize); 0] = [];
 /// fails when a version of the crate visits them; a check that must fail
 /// closed walks the tree whole, as JSON),
 /// `structure/catalogs.rs` and
-/// `executor/{mod,wire}.rs` (a query's rows, whose cells have the column's
-/// type, and which reach the gateway and the engine's boundary as values,
-/// moved in: a typed shape around them would be serialised again into the
-/// `Value` the boundary takes, a copy of every cell on the request's path),
-/// `own_db/history.rs` (the answer the gateway passes on, moved in the same
-/// way; the key is `HistoryKey`, a typed map),
-/// and the gateway's
-/// `args.rs` (the arguments the engine's boundary hands over, `Args`),
-/// `wire.rs` (the answer the boundary takes, `Said`),
-/// `mod.rs` and `fetch.rs` (the `Gateway` trait's own signatures), and
-/// `outbound/request.rs` (the one `serde_json::Value` of a `fetch`'s
-/// arguments, which the engine's boundary hands over: `read`'s parameter,
-/// read as the types of that file).
+/// `executor/{mod,wire}.rs` (a query's rows, whose cells are built from the
+/// column's type as they are decoded, and which reach the gateway as one
+/// `Open` (`Rows::into_wire`), moved in: a typed shape around them would be
+/// serialised again, a copy of every cell on the request's path), and
 /// `engine/host.rs` (the vendored runtime's `OperationsHandler`, whose
 /// `handle_binding_invoke` takes the arguments as a `serde_json::Value` and
-/// answers `InvokeResult::Value`: the one place the engine's `Open` meets
-/// the vendored signature; vendor/ is not ours to edit).
+/// answers `InvokeResult::Value`: the one place a value crosses between the
+/// program's `Open` and the vendored signature, `Open::from` in and
+/// `to_runtime` out; the signature is the vendored runtime's, under
+/// `vendor/`, which AGENTS.md leaves as it was written).
+/// Since the last pass (2026-11-30) the gateway takes and answers `Open`
+/// (`gateway::Args`, `Said`, the `Gateway` trait, `outbound::request::read`,
+/// `HistoryAnswer.answer`): `gateway/{args,fetch,mod,wire}.rs`,
+/// `outbound/request.rs` and `own_db/history.rs` (27 together) are off the
+/// table.
 /// (`tool/data_loss.rs` and `tool/test_users.rs` do not appear: the first's
 /// visitor trait names only serde's own `Value`, which the count leaves out;
 /// the second holds its tree as its own `Json` type.)
-const VALUE_AND_MAP: [(&str, usize); 12] = [
+const VALUE_AND_MAP: [(&str, usize); 6] = [
     ("crates/vibe/src/api/error.rs", 1),
     ("crates/vibe/src/check.rs", 11),
     ("crates/vibe/src/engine/host.rs", 3),
-    ("crates/vibe/src/executor/mod.rs", 7),
+    ("crates/vibe/src/executor/mod.rs", 6),
     ("crates/vibe/src/executor/wire.rs", 10),
-    // 3 (10 before the second closing pass): the history key's map is gone.
-    ("crates/vibe/src/gateway/args.rs", 3),
-    ("crates/vibe/src/gateway/fetch.rs", 2),
-    ("crates/vibe/src/gateway/mod.rs", 6),
-    ("crates/vibe/src/gateway/wire.rs", 11),
-    ("crates/vibe/src/outbound/request.rs", 1),
-    ("crates/vibe/src/own_db/history.rs", 4),
     ("crates/vibe/src/structure/catalogs.rs", 7),
 ];
 
 /// `.get("` by file, in files that mention `serde_json`: `check.rs` (the
-/// parser's tree, above) and `tool/test_users.rs` (the file a person edits,
-/// held as an ordered tree so that unknown members and their order are
-/// written back).
-const GET_BY_NAME: [(&str, usize); 2] = [
-    ("crates/vibe/src/check.rs", 9),
-    ("crates/vibe/src/tool/test_users.rs", 13),
-];
+/// parser's tree, above). (`tool/test_users.rs` reads the file a person
+/// edits as types, each member an `open::Member`, since the last pass; it
+/// enters its ordered tree by a name only to write.)
+const GET_BY_NAME: [(&str, usize); 1] = [("crates/vibe/src/check.rs", 9)];
 
 /// `.pointer(` by file, in files that mention `serde_json` or `Value`.
 const POINTER: [(&str, usize); 0] = [];
@@ -130,20 +118,17 @@ const AS_OBJECT_OR_ARRAY: [(&str, usize); 2] = [
 /// mention `serde_json` or `Value`.
 const INDEX_BY_NAME: [(&str, usize); 1] = [("crates/vibe/src/tool/data_loss.rs", 1)];
 
-/// `to_value(` and `from_value(` by file.
-const TO_AND_FROM_VALUE: [(&str, usize); 2] = [
-    ("crates/vibe/src/check.rs", 1),
-    // The one place a gateway shape becomes the `Value` the engine's boundary
-    // takes (`Said::of`).
-    ("crates/vibe/src/gateway/wire.rs", 1),
-];
+/// `to_value(` and `from_value(` by file: `check.rs` (the parser's tree,
+/// above). A gateway shape is written into its `Open` by `Open::from_typed`
+/// (`Said::of`), in `open.rs`.
+const TO_AND_FROM_VALUE: [(&str, usize); 1] = [("crates/vibe/src/check.rs", 1)];
 
-/// A `serde_json` reader called by name, by file. The API's extractors and
-/// forms read the request's body by their own rules (a streaming reader that
-/// bounds depth and size); the gateway, OIDC and the credentials' files wait
-/// for their effort. `tool/data_loss.rs` and `tool/drizzle.rs` read a big
-/// file as a stream with a visitor, never holding it. (`tool/test_users.rs`
-/// reads its ordered tree through `open::read_any`.)
+/// A `serde_json` reader called by name, by file. The API's extractor
+/// (`api/extract.rs`) reads the request's body by its own rules (a streaming
+/// reader that bounds depth and size, with `serde_path_to_error` naming the
+/// member). `tool/data_loss.rs` and `tool/drizzle.rs` read a big file as a
+/// stream with a visitor, never holding it. (`tool/test_users.rs` reads its
+/// ordered tree through `open::read_any`.)
 const BARE_READERS: [(&str, usize); 3] = [
     ("crates/vibe/src/api/extract.rs", 1),
     ("crates/vibe/src/tool/data_loss.rs", 1),
@@ -156,25 +141,42 @@ const BARE_READERS: [(&str, usize); 3] = [
 /// `into`) and a one-member lenient reader says `#[serde(from = "Member<..>")]`;
 /// what is left is where a derive cannot say it, each with its reason:
 ///
-/// - `api/forms.rs`: the bounded containers (`UniqueMap`, `AtMost`, their
-///   `Visitor`s): a derive reads the whole before the bound, and these stop at
+/// - `api/forms.rs` 3: the bounded containers (`UniqueMap`, `AtMost`, their
+///   `Visitor`): a derive reads the whole before the bound, and these stop at
 ///   it (a body of millions of elements never becomes a `Vec`).
-/// - `gateway/*`, `outbound/request.rs`: what Application code hands the
-///   engine's boundary, read to a bound with the member's name in the refusal
-///   (the engine's boundary hands over a `Value`; ADR 0024's rewrite owns
-///   them; `FetchedHeader` is a header pair written as an array without a
-///   `Clone`).
+/// - `gateway/args.rs` 2: `OneParam`, which turns the derived `ParamWire`'s
+///   failure into the parameter's problem without failing the list (a derived
+///   untagged catch-all around it would buffer every parameter again and
+///   write a large string into an error per variant: `ParamWire`'s comment),
+///   and the put's `BodyReader`, which takes a string by ownership (no copy
+///   of a body of up to 8 MiB) and a marker from a map only.
+/// - `gateway/wire.rs` 1: `FetchedHeader`, a named pair written as the array
+///   `[name, value]` the glue reads, borrowed (`#[serde(into = "[..; 2]")]`
+///   needs a `Clone`, a copy of every header of every answer).
+/// - `outbound/request.rs` 9: `Piece` and `Slot` (a member of any kind read
+///   without failing, never buffered and never written into an error: a
+///   derived untagged reader does both, for a value Application code chose),
+///   `HeaderPair` (the first two members of a list of any length; a derived
+///   pair refuses a third), `HeaderList` (keeps the first 100 and counts the
+///   rest, so nothing held grows with the list), `BodyReader` (a string
+///   refused past 64 KiB before it is copied, a marker from a map only), each
+///   reader with its `Visitor`.
 /// - `hidden.rs`: `Stored`, the one place a secret is written (`Hidden` has no
 ///   `Serialize` by design); `Hidden`'s reader is `#[serde(from = "T")]`.
-/// - `log.rs`: the log's line, written member by member in a fixed order with
-///   the `request` it was made in.
+/// - `log.rs`: the log's line, `event` and `time_ms` merged among the
+///   record's fields in byte order in one pass (`#[serde(flatten)]` would
+///   write them first, and the line's bytes are the contract).
 /// - `open.rs` is not read: it is the one home, and holds `ObjectOnly`, the
 ///   reader that refuses a sequence where a derived struct reader would take
 ///   one.
-/// - `tool/data_loss.rs`: a big file read as a stream with a visitor, never
-///   held.
-/// - `tool/test_users.rs`: the file a person edits, held as an ordered tree
-///   so that unknown members and their order are written back.
+/// - `tool/data_loss.rs` 4: a big file read as a stream with a visitor
+///   (`DeserializeSeed` and `Visitor` twice), never held.
+/// - `tool/test_users.rs` 3: the ordered tree of the file a person edits,
+///   written back with only the Builder's User and Grant changed, every
+///   member in the order the person wrote it (`serde_json::Value` sorts the
+///   members; the program does not turn on `preserve_order`, which would
+///   reorder every `Value` it writes). What the tool reads of the file is
+///   read as types (`FileShape`).
 ///
 /// The number must be exact and only goes down.
 const HAND_SERDE: [(&str, usize); 8] = [
@@ -188,21 +190,11 @@ const HAND_SERDE: [(&str, usize); 8] = [
     ("crates/vibe/src/tool/test_users.rs", 3),
 ];
 
-/// `into_value(` by file:
-///
-/// - `own_db/history.rs`: the gateway's `HistoryAnswer` still holds a
-///   `Value` (it goes when the gateway holds `Open`);
-/// - `engine/host.rs` 1: the engine's answer handed to the vendored runtime,
-///   whose `InvokeResult::Value` holds a `serde_json::Value`;
-/// - `runner/host.rs` 2: the call's arguments handed to the gateway, whose
-///   `operate` and `fetch` take them as the `Value` they read with their own
-///   bounded readers (`gateway::Args`, `outbound::request::read`); they go
-///   when the gateway takes an `Open`.
-const INTO_VALUE: [(&str, usize); 3] = [
-    ("crates/vibe/src/engine/host.rs", 1),
-    ("crates/vibe/src/own_db/history.rs", 1),
-    ("crates/vibe/src/runner/host.rs", 2),
-];
+/// `into_value(` by file: `engine/host.rs` 1, `to_runtime`, the one place an
+/// answer leaves the program as the vendored runtime's `InvokeResult::Value`.
+/// (The gateway takes its arguments and gives its answers as `Open` since the
+/// last pass: `runner/host.rs` 2 and `own_db/history.rs` 1 are gone.)
+const INTO_VALUE: [(&str, usize); 1] = [("crates/vibe/src/engine/host.rs", 1)];
 
 /// The program's source that is read: its path from the repository's root
 /// and its text without comments and without its test module.
@@ -943,7 +935,7 @@ const VALUE_METHODS: [&str; 8] = [
 /// `UserId`'s (`user::UserId::as_str`, the User the Application runs for);
 /// `outbound/request.rs`'s are `HeaderName`'s (the headers the platform
 /// sets, the credentials a redirect drops). `args.rs` and `wire.rs`, which
-/// hold the `Value`s, have none.
+/// hold the arguments and the answers (an `Open` each), have none.
 const GATEWAY_AS_STR: [(&str, usize); 4] = [
     ("crates/vibe/src/gateway/fetch.rs", 9),
     // 3 (5 before): the identity label holds the `UserId` itself.

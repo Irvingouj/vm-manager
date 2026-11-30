@@ -14,13 +14,13 @@ use hyper::header::{HeaderName, HeaderValue};
 use openworkers_core::{HttpRequest, RequestBody};
 use openworkers_runtime_v8::runtime::stream_manager::StreamManager;
 use parking_lot::Mutex;
-use tokio::sync::{Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{Semaphore, mpsc, oneshot};
 
 use crate::app_logs::{Collected, Phase};
 use crate::boundary::{
-    self, ConsoleLevel, EngineAnswerBody, EngineEnd, EngineLimits, EngineMessage, EngineRequest,
-    HeaderText, PrintPhase, RequestBody as BoundaryBody, RequestHead, SubmitError, VersionCode,
-    VersionKey,
+    self, AskedSignal, ConsoleLevel, EngineAnswerBody, EngineEnd, EngineLimits, EngineMessage,
+    EngineRequest, HeaderText, PrintPhase, RequestBody as BoundaryBody, RequestHead, SubmitError,
+    VersionCode, VersionKey,
 };
 use crate::engine::{EngineFailed, LocalEngine, PoolLimits};
 use crate::gateway::{Gateway, Transactions};
@@ -210,14 +210,14 @@ impl RequestRunner {
     }
 
     /// Runs one request to its end. `asked` says when its body is first
-    /// asked for: the runtime's own signal (`StreamManager::watch_asked`),
-    /// whose value is a `bool`.
+    /// asked for: handed to the runtime, which gives the signal
+    /// (`StreamManager::watch_asked`).
     pub async fn run(
         &self,
         in_flight: Arc<InFlight>,
         serving: Arc<Serving>,
         request: HttpRequest,
-        asked: watch::Sender<bool>,
+        asked: AskedSignal,
     ) -> Outcome {
         if in_flight.stop.is_stopped() {
             end_request(&in_flight);
@@ -237,7 +237,7 @@ impl RequestRunner {
         };
 
         let streams = Arc::new(StreamManager::new());
-        streams.watch_asked(asked);
+        streams.watch_asked(asked.into_runtime());
         let Some((request, request_body)) = split_request(request, &streams) else {
             end_request(&in_flight);
             return Outcome::Failed;

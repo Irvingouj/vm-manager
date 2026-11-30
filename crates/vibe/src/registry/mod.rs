@@ -301,14 +301,15 @@ impl Registry {
 
     /// The names of the Applications memory knows to have a serving
     /// Version, sorted.
-    pub fn serving_names(&self) -> Vec<Arc<str>> {
-        // Text for `main.rs` (after #100), which is not retyped here.
-        let mut names: Vec<Arc<str>> = self
+    pub fn serving_names(&self) -> Vec<ApplicationName> {
+        // Each name is the key's own shared text (an `Arc`'s count raised,
+        // no copy).
+        let mut names: Vec<ApplicationName> = self
             .held
             .read()
             .iter()
             .filter(|(_, held)| matches!(held, Held::Known(kept) if kept.serving.is_some()))
-            .map(|(name, _)| Arc::from(name.as_str()))
+            .map(|(name, _)| ApplicationName::clone(name))
             .collect();
         names.sort_unstable();
         names

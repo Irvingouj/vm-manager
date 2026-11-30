@@ -565,12 +565,12 @@ impl Api {
     ) -> Result<Answer, ApiError> {
         let mut declared: Vec<RemovedDeclaredBy> = Vec::new();
         let mut declaring: u64 = 0;
-        for name in self.registry.serving_names() {
-            // Text from `serving_names` (which `main.rs` also reads): made
-            // the type here, and one that fails the rule is not served.
-            let Ok(typed) = crate::registry::ApplicationName::shaped(&name) else {
+        for typed in self.registry.serving_names() {
+            // A name that fails the shape is not served (as before the
+            // names were typed: a kept row is read back unchecked).
+            if crate::registry::ApplicationName::check_shaped(&typed).is_err() {
                 continue;
-            };
+            }
             if let crate::registry::Found::Known(kept) = self.registry.find(&typed)
                 && let Some(serving) = kept.serving()
                 && let Some(declaration) = serving.declared.get(resource.name.as_str())
