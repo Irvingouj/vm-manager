@@ -13,12 +13,13 @@ use std::fmt::Write as _;
 
 use bytes::Bytes;
 use hyper::{Method, StatusCode};
-use serde::Deserialize;
-use serde_json::{Value, json};
 
 use super::credential_file::{Kept, Place};
 use super::theirs::Theirs;
+use super::wire::{GoBackOutput, VersionOutput, VersionsOutput};
 use super::{Done, Ending, Exit, Output, call, get_signed_in, not_success, read_kept, shaped};
+use crate::api::wire::{ApplicationView, GoBackBody, GoneBackView, VersionsView};
+use crate::open::Open;
 use crate::registry::check_name;
 
 /// `vibe versions`.
@@ -46,39 +47,6 @@ pub struct GoBackArgs {
     pub output: Output,
 }
 
-/// The Application as `GET /v1/applications/<name>` answers it.
-#[derive(Deserialize)]
-struct Application {
-    address: Theirs,
-    serving_version: Option<u64>,
-    latest_version: Option<u64>,
-    /// Since when and by whom it is disabled; null when it is not.
-    #[serde(default)]
-    disabled: Value,
-}
-
-/// A Version as `GET /v1/applications/<name>/versions` lists it.
-#[derive(Deserialize)]
-struct Version {
-    number: u64,
-    git_commit: Theirs,
-    created_at: Theirs,
-    created_by: Theirs,
-}
-
-#[derive(Deserialize)]
-struct VersionList {
-    versions: Vec<Version>,
-}
-
-/// What `POST .../go-back` answers.
-#[derive(Deserialize)]
-struct GoneBack {
-    serving_version: u64,
-    was: u64,
-    migrations_not_undone: Vec<Theirs>,
-}
-
 /// The kept sign-in and the Application's name, checked: a name no
 /// Application can have is one the installation does not have.
 pub(super) fn signed_in_for(name: &str) -> Result<Kept, Ending> {
@@ -97,7 +65,7 @@ pub(super) fn signed_in_for(name: &str) -> Result<Kept, Ending> {
     Ok(kept)
 }
 
-async fn application(kept: &Kept, name: &str) -> Result<Application, Ending> {
+async fn application(kept: &Kept, name: &str) -> Result<ApplicationView<'static>, Ending> {
     shaped(
         kept.at(),
         get_signed_in(kept, &format!("/v1/applications/{name}")).await?,
@@ -108,7 +76,7 @@ pub(super) async fn versions(args: &VersionsArgs) -> Result<Done, Ending> {
     let name = args.application.as_str();
     let kept = signed_in_for(name)?;
     let application = application(&kept, name).await?;
-    let list: VersionList = shaped(
+    let list: VersionsView<'static> = shaped(
         kept.at(),
         get_signed_in(
             &kept,
@@ -128,14 +96,14 @@ pub(super) async fn versions(args: &VersionsArgs) -> Result<Done, Ending> {
         writeln!(
             text,
             "{name} ({}) has no Version yet: vibe deploy sends the first.",
-            application.address
+            Theirs::from(&*application.address)
         )
         .ok();
     } else {
         writeln!(
             text,
             "The Versions of {name} ({}), oldest first:",
-            application.address
+            Theirs::from(&*application.address)
         )
         .ok();
     }
@@ -148,7 +116,10 @@ pub(super) async fn versions(args: &VersionsArgs) -> Result<Done, Ending> {
         writeln!(
             text,
             "  Version {}  commit {}  deployed {} by {}{mark}",
-            version.number, version.git_commit, version.created_at, version.created_by
+            version.number,
+            Theirs::from(&*version.git_commit),
+            Theirs::from(&*version.created_at),
+            Theirs::from(&*version.created_by)
         )
         .ok();
     }
@@ -167,29 +138,26 @@ pub(super) async fn versions(args: &VersionsArgs) -> Result<Done, Ending> {
             writeln!(text, "Version {number}, one of those, serves.").ok();
         }
     }
-    let versions: Vec<_> = list
-        .versions
-        .iter()
-        .map(|v| {
-            json!({
-                "number": v.number,
-                "git_commit": v.git_commit,
-                "deployed_at": v.created_at,
-                "deployed_by": v.created_by,
-                "serving": Some(v.number) == serving,
-            })
-        })
-        .collect();
-    Ok(Done::passing(
-        json!({
-            "application": name,
-            "address": application.address,
-            "serving_version": serving,
-            "latest_version": application.latest_version,
-            "versions": versions,
-        }),
+    Ok(Done::of(
+        &VersionsOutput {
+            application: name,
+            address: &application.address,
+            serving_version: serving,
+            latest_version: application.latest_version,
+            versions: list
+                .versions
+                .iter()
+                .map(|v| VersionOutput {
+                    number: v.number,
+                    git_commit: &v.git_commit,
+                    deployed_at: &v.created_at,
+                    deployed_by: &v.created_by,
+                    serving: Some(v.number) == serving,
+                })
+                .collect(),
+        },
         text,
-    ))
+    )?)
 }
 
 pub(super) async fn go_back(args: &GoBackArgs) -> Result<Done, Ending> {
@@ -227,7 +195,7 @@ pub(super) async fn go_back(args: &GoBackArgs) -> Result<Done, Ending> {
             ),
         ));
     }
-    let body = Bytes::from(json!({ "from": from, "to": to }).to_string());
+    let body = Bytes::from(Open::from_typed(&GoBackBody { from, to })?.compact());
     let gone = call(
         &kept,
         Method::POST,
@@ -237,15 +205,22 @@ pub(super) async fn go_back(args: &GoBackArgs) -> Result<Done, Ending> {
     )
     .await?
     .map_err(|reply| not_success(kept.at(), &reply))?;
-    let gone: GoneBack = shaped(kept.at(), gone)?;
+    let gone: GoneBackView<'static> = shaped(kept.at(), gone)?;
+    let undone: Vec<Theirs> = gone
+        .migrations_not_undone
+        .iter()
+        .map(|migration| Theirs::from(&**migration))
+        .collect();
     let mut text = String::new();
     writeln!(
         text,
         "Version {} of {name} now serves at {}, in place of Version {}.",
-        gone.serving_version, application.address, gone.was
+        gone.serving_version,
+        Theirs::from(&*application.address),
+        gone.was
     )
     .ok();
-    if gone.migrations_not_undone.is_empty() {
+    if undone.is_empty() {
         writeln!(
             text,
             "Migrations are not undone by going back; Version {} has every migration Version {} had, so its own database is as its code expects.",
@@ -256,27 +231,121 @@ pub(super) async fn go_back(args: &GoBackArgs) -> Result<Done, Ending> {
         writeln!(
             text,
             "Migrations are not undone by going back: the own database keeps what {} made, and Version {}'s code now runs against it. The next deploy must still carry them in migrations/ (a deployed migration is never removed).",
-            super::listed(&gone.migrations_not_undone, ", "),
+            super::listed(&undone, ", "),
             gone.serving_version
         ).ok();
     }
-    let mut json = json!({
-        "application": name,
-        "address": application.address,
-        "serving_version": gone.serving_version,
-        "was": gone.was,
-        "migrations_not_undone": gone.migrations_not_undone,
-        "disabled": application.disabled,
-    });
     // Disabled: made all the same, and said.
-    if application.disabled.is_object() {
-        let warning = super::disabled_warning(name);
-        if let Some(message) = warning.get("message").and_then(Value::as_str) {
-            writeln!(text, "Warning (application-disabled): {message}").ok();
-        }
-        if let Some(object) = json.as_object_mut() {
-            object.insert("warnings".into(), json!([warning]));
+    let warnings = application.disabled.as_ref().map(|_| {
+        writeln!(
+            text,
+            "Warning (application-disabled): {}",
+            super::disabled_message(name)
+        )
+        .ok();
+        [Open::from(super::disabled_warning(name))]
+    });
+    Ok(Done::of(
+        &GoBackOutput {
+            application: name,
+            address: &application.address,
+            serving_version: gone.serving_version,
+            was: gone.was,
+            migrations_not_undone: &gone.migrations_not_undone,
+            disabled: application.disabled.as_ref(),
+            warnings,
+        },
+        text,
+    )?)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+
+    use serde_json::json;
+
+    use super::super::client::{Installation, Route};
+    use super::shaped;
+    use crate::api::wire::{ApplicationView, GoneBackView, VersionsView};
+
+    fn at() -> Installation<'static> {
+        Installation {
+            domain: "example.test",
+            route: Route::Plain(SocketAddr::from(([127, 0, 0, 1], 1))),
         }
     }
-    Ok(Done::passing(json, text))
+
+    fn version() -> serde_json::Value {
+        json!({"application": "shop", "number": 2,
+            "declared_access": {"resources": {}}, "git_commit": "abc",
+            "bundle_sha256": "ff", "migrations": [], "structures": {},
+            "created_by": "u0", "created_at": "t"})
+    }
+
+    /// The API's Versions are read as the API's type, its stored members
+    /// open, and the members the tool prints are the ones it names.
+    #[test]
+    fn the_list_of_versions_is_read_as_the_apis_type() {
+        let list: VersionsView<'static> =
+            shaped(at(), json!({"versions": [version()]})).unwrap_or_else(|_| unreachable!());
+        let [first] = list.versions.as_slice() else {
+            unreachable!()
+        };
+        assert_eq!(
+            (
+                first.number,
+                &*first.git_commit,
+                &*first.created_at,
+                &*first.created_by
+            ),
+            (2, "abc", "t", "u0")
+        );
+    }
+
+    /// What is not that shape is an unexpected answer, exit code 1, as it
+    /// was when the tool read its own copy.
+    #[test]
+    fn answers_of_another_shape_are_unexpected() {
+        for wire in [
+            json!({"versions": [{"number": 2}]}),
+            json!({"versions": "x"}),
+            json!([]),
+            json!(null),
+        ] {
+            let ending = shaped::<VersionsView<'static>>(at(), wire)
+                .err()
+                .unwrap_or_else(|| unreachable!());
+            assert_eq!(
+                (ending.reason.as_str(), ending.code),
+                ("unexpected-answer", 1)
+            );
+        }
+        for wire in [json!({"serving_version": 1}), json!({"was": 2}), json!(3)] {
+            assert!(shaped::<GoneBackView<'static>>(at(), wire).is_err());
+            assert!(shaped::<ApplicationView<'static>>(at(), json!({"address": "a"})).is_err());
+        }
+        let gone: GoneBackView<'static> = shaped(
+            at(),
+            json!({"application": "shop", "serving_version": 1, "was": 2,
+                "migrations_not_undone": ["0002_b"]}),
+        )
+        .unwrap_or_else(|_| unreachable!());
+        assert_eq!((gone.serving_version, gone.was), (1, 2));
+        assert_eq!(gone.migrations_not_undone.len(), 1);
+    }
+
+    /// An Application that is disabled, and one that has no Version
+    /// serving, as the API's own type writes them, are read back as they
+    /// were written.
+    #[test]
+    fn a_disabled_application_and_one_serving_no_version_are_read_as_written() {
+        for (serving, disabled) in [(None, true), (Some(2), false), (None, false)] {
+            let written = ApplicationView::sample(serving, disabled);
+            let wire = serde_json::to_value(&written).unwrap_or_default();
+            let read: ApplicationView<'static> =
+                shaped(at(), wire).unwrap_or_else(|_| unreachable!());
+            assert_eq!(read, written);
+        }
+    }
 }

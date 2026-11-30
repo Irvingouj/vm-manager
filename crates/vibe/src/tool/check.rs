@@ -84,6 +84,8 @@ use super::{
     resources_folder, shaped,
 };
 use crate::answer::{ErrorWords, NoExtras};
+use crate::api::wire::{ResourceRead, ResourcesView};
+use crate::registry::Access;
 use crate::resources::is_resource_name;
 use crate::structure::FIRST_LINE as SCHEMA_FIRST_LINE;
 
@@ -201,44 +203,34 @@ fn interrupted(signal: &str, stage: Stage) -> Ending {
     )
 }
 
-/// A Resource as the check reads it from `GET /v1/resources`. Its texts are
-/// only ever put in a message or in JSON (see the module's comment).
+/// The registered Resources as the check reads them from `GET /v1/resources`:
+/// the API's own type. Their texts are only ever put in a message or in
+/// JSON (see the module's comment).
 #[derive(Deserialize)]
-pub(super) struct Registered {
-    name: String,
-    /// `postgres` or `storage`.
-    #[serde(default = "postgres_kind")]
-    kind: String,
-    contact: String,
-    your_access: Option<String>,
-}
-
-fn postgres_kind() -> String {
-    "postgres".to_owned()
-}
-
-#[derive(Deserialize)]
+#[serde(transparent)]
 pub(super) struct Registry {
-    resources: Vec<Registered>,
+    resources: ResourcesView<'static>,
 }
 
 impl Registry {
     /// The Builder's Access level on the registered Resource `name`: `None`
     /// for one not registered, `Some(None)` for no Grant.
-    pub(super) fn access_of(&self, name: &str) -> Option<Option<&str>> {
+    pub(super) fn access_of(&self, name: &str) -> Option<Option<&'static str>> {
         self.resources
+            .resources
             .iter()
-            .find(|r| r.name == name)
-            .map(|r| r.your_access.as_deref())
+            .find(|r| r.face.name == name)
+            .map(|r| r.your_access.map(Access::word))
     }
 
     /// The kind the Resource `name` is registered with: `None` for one not
     /// registered.
-    pub(super) fn kind_of(&self, name: &str) -> Option<&str> {
+    pub(super) fn kind_of(&self, name: &str) -> Option<&'static str> {
         self.resources
+            .resources
             .iter()
-            .find(|r| r.name == name)
-            .map(|r| r.kind.as_str())
+            .find(|r| r.face.name == name)
+            .map(|r| r.face.kind.name())
     }
 }
 
@@ -634,10 +626,11 @@ pub(super) fn resources(
     registry: &Registry,
     found: &mut Found,
 ) {
-    let registered: BTreeMap<&str, &Registered> = registry
+    let registered: BTreeMap<&str, &ResourceRead<'static>> = registry
+        .resources
         .resources
         .iter()
-        .map(|r| (r.name.as_str(), r))
+        .map(|r| (&*r.face.name, r))
         .collect();
     for (name, access) in declared {
         let kind = kinds.get(name).map_or("postgres", String::as_str);
@@ -660,21 +653,21 @@ pub(super) fn resources(
         // registered (blackbox/CONTRACT.md, "Pulling a Storage Resource,
         // checking and deploying"): one problem is enough, as for a
         // Resource nothing of is registered.
-        if resource.kind != kind {
+        if resource.face.kind.name() != kind {
             found.problems.push(json!({
                 "check": "resources",
                 "reason": "resource-kind-mismatch",
                 "resource": name,
                 "declared_kind": kind,
-                "registered_kind": resource.kind,
-                "message": format!("manifest.ts declares {name} with kind `{kind}`, and the Resource {name} registered on the installation is of kind `{}`: correct `kind` in manifest.ts, or choose another Resource, then run vibe check again", resource.kind),
+                "registered_kind": resource.face.kind.name(),
+                "message": format!("manifest.ts declares {name} with kind `{kind}`, and the Resource {name} registered on the installation is of kind `{}`: correct `kind` in manifest.ts, or choose another Resource, then run vibe check again", resource.face.kind.name()),
             }));
             continue;
         }
         if is_resource_name(name) {
             pulled(project, name, kind, found);
         }
-        let held = resource.your_access.as_deref();
+        let held = resource.your_access.map(Access::word);
         if rank(held) < rank(Some(access.as_str())) {
             let holding = match held {
                 Some(level) => format!("you hold {name} at {level} only"),
@@ -685,8 +678,8 @@ pub(super) fn resources(
                 "resource": name,
                 "declared": access,
                 "held": held,
-                "contact": resource.contact,
-                "message": format!("manifest.ts declares {name} at {access}, and {holding}: the Application will refuse its operations on {name} at {access} to you, and to every User whose Groups hold no Grant at {access} or above. To use it yourself, ask {} for a Grant at {access}; tell the Builder who will be refused", resource.contact),
+                "contact": resource.face.contact,
+                "message": format!("manifest.ts declares {name} at {access}, and {holding}: the Application will refuse its operations on {name} at {access} to you, and to every User whose Groups hold no Grant at {access} or above. To use it yourself, ask {} for a Grant at {access}; tell the Builder who will be refused", resource.face.contact),
             }));
         }
     }
@@ -1049,5 +1042,62 @@ mod report_tests {
             wire["error"]["message"],
             json!("the check found 1 problem; the first: bad")
         );
+    }
+}
+
+#[cfg(test)]
+mod registry_tests {
+    use std::net::SocketAddr;
+
+    use serde_json::json;
+
+    use super::super::client::{Installation, Route};
+    use super::super::shaped;
+    use super::Registry;
+
+    fn at() -> Installation<'static> {
+        Installation {
+            domain: "example.test",
+            route: Route::Plain(SocketAddr::from(([127, 0, 0, 1], 1))),
+        }
+    }
+
+    #[test]
+    fn the_registry_tells_a_resources_kind_and_the_builders_access() {
+        let registry: Registry = shaped(
+            at(),
+            json!({"resources": [
+                {"name": "orders", "kind": "postgres", "description": "", "owner": "o",
+                    "contact": "c", "created_by": "u0", "created_at": "t",
+                    "your_access": "write"},
+                {"name": "files", "kind": "storage", "description": "", "owner": "o",
+                    "contact": "c", "created_by": "u0", "created_at": "t",
+                    "your_access": null}]}),
+        )
+        .unwrap_or_else(|_| unreachable!());
+        assert_eq!(registry.kind_of("orders"), Some("postgres"));
+        assert_eq!(registry.kind_of("files"), Some("storage"));
+        assert_eq!(registry.kind_of("none"), None);
+        assert_eq!(registry.access_of("orders"), Some(Some("write")));
+        assert_eq!(registry.access_of("files"), Some(None));
+        assert_eq!(registry.access_of("none"), None);
+    }
+
+    #[test]
+    fn what_is_not_a_registry_is_unexpected() {
+        for wire in [
+            json!({}),
+            json!([]),
+            json!(null),
+            json!({"resources": [{}]}),
+        ] {
+            let ending = shaped::<Registry>(at(), wire)
+                .err()
+                .unwrap_or_else(|| unreachable!());
+            assert_eq!(
+                (ending.reason.as_str(), ending.code),
+                ("unexpected-answer", 1)
+            );
+        }
     }
 }

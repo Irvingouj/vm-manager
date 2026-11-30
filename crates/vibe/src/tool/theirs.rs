@@ -25,11 +25,6 @@ impl Theirs {
     pub(super) fn for_json(&self) -> &str {
         &self.0
     }
-
-    /// Whether the text is exactly `other`; for deciding, not for printing.
-    pub fn is(&self, other: &str) -> bool {
-        self.0 == other
-    }
 }
 
 impl From<&str> for Theirs {

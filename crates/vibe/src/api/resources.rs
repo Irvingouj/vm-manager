@@ -1,20 +1,25 @@
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use hyper::{Method, StatusCode};
-use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::json;
 
-use super::admin::{AdminLocation, AdminResourceView};
 use super::forms::{
     GRANT_FORM, LOCATION_FORM, LOGINS_FORM, PATCH_FORM, RESOURCE_FORM, ToRegister, read_grant,
     read_location, read_logins_change, read_resource, read_text_change,
 };
-use super::wire::{Extras, LoginFailed, LoginFailure, NoGrant};
+use super::wire::{
+    AdminChangedView, AdminLocation, Backend, Extras, GrantRevoked, GrantSet, GrantView,
+    GrantsView, LocationChangedView, LoginFailed, LoginFailure, NoGrant, RegisteredView,
+    RemoveView, RemovedDeclaredBy, ResourceRead, ResourceView, ResourcesView, StorageStructureView,
+    StructureView,
+};
 use super::{Api, MAX_GRANTS_LISTED, no_resource};
 use crate::answer::Answer;
 use crate::log;
 use crate::oplog::Ending;
 use crate::platform_db::DbError;
+use crate::registry::Access;
 use crate::resources::{
     self, GrantWritten, NewReach, NewResource, Registered, ResourceKind, WRITE_ROW_WAIT,
     is_resource_name,
@@ -72,15 +77,6 @@ fn login_failed(failures: &[resources::Failure]) -> Answer {
     )
 }
 
-/// The answer of a registration: the Resource, and the warnings of its
-/// check (always there).
-#[derive(Serialize)]
-struct RegisteredView<'a> {
-    #[serde(flatten)]
-    resource: ResourceView<'a>,
-    warnings: &'a [Value],
-}
-
 /// `503 unavailable`: another change of the Resource holds its turn; nothing
 /// was sent.
 fn busy_resource() -> Answer {
@@ -100,76 +96,18 @@ fn too_many_grants() -> Answer {
     )
 }
 
-#[derive(Serialize)]
-struct RemovedDeclaredBy {
-    application: String,
-    version: u64,
-    access: &'static str,
-}
-
-#[derive(Serialize)]
-struct LocationChangedView<'a> {
-    resource: &'a str,
-    location: AdminLocation,
-    changed: bool,
-    files_moved: bool,
-    message: &'a str,
-}
-
-#[derive(Serialize)]
-struct RemoveView<'a> {
-    name: &'a str,
-    kind: &'static str,
-    grants_removed: u64,
-    declared_by: Vec<RemovedDeclaredBy>,
-    declared_by_more: u64,
-    directory_cleaned: Option<bool>,
-}
-
-/// The answer of a replacement: the administrators' view and the warnings
-/// of the check.
-#[derive(Serialize)]
-struct AdminChangedView {
-    #[serde(flatten)]
-    resource: AdminResourceView,
-    warnings: Vec<Value>,
-}
-
-/// A Resource as every signed-in User sees it.
-#[derive(Serialize)]
-struct ResourceView<'a> {
-    name: &'a str,
-    kind: &'static str,
-    // Copied once per answer a request makes: a few bytes on the API's
-    // path, which reads no database for it.
-    description: String,
-    owner: String,
-    contact: String,
-    created_by: &'a str,
-    created_at: &'a str,
-}
-
 impl<'a> ResourceView<'a> {
     fn of(resource: &'a resources::Resource) -> Self {
         Self {
-            name: &resource.name,
-            kind: resource.kind.name(),
-            description: resource.description().to_string(),
-            owner: resource.owner().to_string(),
-            contact: resource.contact().to_string(),
-            created_by: &resource.created_by,
-            created_at: &resource.created_at,
+            name: Cow::Borrowed(&resource.name),
+            kind: resource.kind,
+            description: Cow::Owned(resource.description().to_string()),
+            owner: Cow::Owned(resource.owner().to_string()),
+            contact: Cow::Owned(resource.contact().to_string()),
+            created_by: Cow::Borrowed(&resource.created_by),
+            created_at: Cow::Borrowed(&resource.created_at),
         }
     }
-}
-
-/// A Resource as a signed-in User reads it: its public face and the
-/// highest Access level they hold on it through their Groups.
-#[derive(Serialize)]
-struct ResourceRead<'a> {
-    #[serde(flatten)]
-    face: ResourceView<'a>,
-    your_access: Option<&'static str>,
 }
 
 impl<'a> ResourceRead<'a> {
@@ -179,7 +117,7 @@ impl<'a> ResourceRead<'a> {
         let held = resource.with_grants(|grants| authz::held(groups, grants))?;
         Some(Self {
             face: ResourceView::of(resource),
-            your_access: held.map(resources::level_name),
+            your_access: held.map(Access::from),
         })
     }
 }
@@ -219,56 +157,6 @@ pub(super) fn grants_unknown(name: &str) -> Answer {
             "the platform is finding out the Grants on the Resource {name} after a change of them whose answer was lost: try again shortly"
         ),
     )
-}
-
-#[derive(Serialize)]
-struct ResourcesView<'a> {
-    resources: Vec<ResourceRead<'a>>,
-}
-
-#[derive(Serialize)]
-struct GrantView<'a> {
-    group: &'a str,
-    access: &'static str,
-    granted_by: Option<&'a str>,
-    granted_at: Option<&'a str>,
-}
-
-#[derive(Serialize)]
-struct GrantsView<'a> {
-    grants: Vec<GrantView<'a>>,
-    grants_more: usize,
-}
-
-#[derive(Serialize)]
-struct GrantSet<'a> {
-    resource: &'a str,
-    group: &'a str,
-    access: &'static str,
-    changed: bool,
-    was: Option<&'static str>,
-}
-
-#[derive(Serialize)]
-struct GrantRevoked<'a> {
-    resource: &'a str,
-    group: &'a str,
-    changed: bool,
-    was: Option<&'static str>,
-}
-
-/// `GET /v1/resources/<name>/structure`.
-#[derive(Serialize)]
-struct StructureView<'a> {
-    resource: &'a str,
-    kind: &'static str,
-    fingerprint: &'a str,
-    your_access: Option<&'static str>,
-    schema_ts: &'a str,
-    unsupported: &'a [structure::Unsupported],
-    standin_sql: &'a [String],
-    contact: &'a str,
-    hidden: u64,
 }
 
 impl Api {
@@ -391,11 +279,6 @@ impl Api {
             }
             return Ok(login_failed(&checked.failures));
         }
-        let warnings: Vec<Value> = checked
-            .warnings
-            .iter()
-            .map(resources::Warning::json)
-            .collect();
         Ok(match self.resources.register(new, &user.id).await? {
             Registered::Registered(resource) => {
                 log::record(
@@ -412,7 +295,7 @@ impl Api {
                         json!({
                             "resource": &resource.name,
                             "login": warning.login.word(),
-                            "reason": warning.reason,
+                            "reason": warning.reason.word(),
                         }),
                     );
                 }
@@ -420,7 +303,7 @@ impl Api {
                     StatusCode::CREATED,
                     &RegisteredView {
                         resource: ResourceView::of(&resource),
-                        warnings: &warnings,
+                        warnings: Cow::Borrowed(&checked.warnings),
                     },
                 )
             }
@@ -496,7 +379,7 @@ impl Api {
                     StatusCode::CREATED,
                     &RegisteredView {
                         resource: ResourceView::of(&resource),
-                        warnings: &[],
+                        warnings: Cow::Borrowed(&[]),
                     },
                 ))
             }
@@ -588,7 +471,7 @@ impl Api {
                     declared.push(RemovedDeclaredBy {
                         application: name.to_string(),
                         version: serving.version,
-                        access: resources::level_name(declaration.level),
+                        access: Access::from(declaration.level),
                     });
                 }
             }
@@ -671,8 +554,8 @@ impl Api {
         Ok(Answer::json(
             StatusCode::OK,
             &RemoveView {
-                name: &resource.name,
-                kind: resource.kind.name(),
+                name: Cow::Borrowed(&resource.name),
+                kind: resource.kind,
                 grants_removed,
                 declared_by: declared,
                 declared_by_more,
@@ -1021,15 +904,10 @@ impl Api {
                 json!({
                     "resource": &resource.name,
                     "login": warning.login.word(),
-                    "reason": warning.reason,
+                    "reason": warning.reason.word(),
                 }),
             );
         }
-        let warnings: Vec<Value> = checked
-            .warnings
-            .iter()
-            .map(resources::Warning::json)
-            .collect();
         match self
             .resources
             .read_back_locked(
@@ -1047,7 +925,7 @@ impl Api {
                 StatusCode::OK,
                 &AdminChangedView {
                     resource: view,
-                    warnings,
+                    warnings: checked.warnings,
                 },
             ),
             None => grants_unknown(&resource.name),
@@ -1140,7 +1018,7 @@ impl Api {
             return Ok(no_resource());
         };
         let location_now = AdminLocation {
-            backend: "directory",
+            backend: Backend::Directory,
             directory: current.path().to_string_lossy().into_owned(),
         };
         // The same directory again, as a registration takes it (one `/` at
@@ -1159,11 +1037,13 @@ impl Api {
             return Ok(Answer::json(
                 StatusCode::OK,
                 &LocationChangedView {
-                    resource: name,
+                    resource: Cow::Borrowed(name),
                     location: location_now,
                     changed: false,
                     files_moved: false,
-                    message: "the Resource is already on this directory: nothing was written; its files stay where they are",
+                    message: Cow::Borrowed(
+                        "the Resource is already on this directory: nothing was written; its files stay where they are",
+                    ),
                 },
             ));
         }
@@ -1240,14 +1120,16 @@ impl Api {
                 Ok(Answer::json(
                     StatusCode::OK,
                     &LocationChangedView {
-                        resource: name,
+                        resource: Cow::Borrowed(name),
                         location: AdminLocation {
-                            backend: "directory",
+                            backend: Backend::Directory,
                             directory: new_path.to_string_lossy().into_owned(),
                         },
                         changed: true,
                         files_moved: false,
-                        message: "the files of the old directory stay where they are, and the new directory must hold the files the Resource is to have; nothing was moved",
+                        message: Cow::Borrowed(
+                            "the files of the old directory stay where they are, and the new directory must hold the files the Resource is to have; nothing was moved",
+                        ),
                     },
                 ))
             }
@@ -1274,14 +1156,16 @@ impl Api {
                 Ok(Answer::json(
                     StatusCode::OK,
                     &LocationChangedView {
-                        resource: name,
+                        resource: Cow::Borrowed(name),
                         location: AdminLocation {
-                            backend: "directory",
+                            backend: Backend::Directory,
                             directory: new_path.to_string_lossy().into_owned(),
                         },
                         changed: false,
                         files_moved: false,
-                        message: "the Resource is already on this directory: nothing was changed; its files stay where they are",
+                        message: Cow::Borrowed(
+                            "the Resource is already on this directory: nothing was changed; its files stay where they are",
+                        ),
                     },
                 ))
             }
@@ -1361,10 +1245,10 @@ impl Api {
                 grants: grants
                     .iter()
                     .map(|entry| GrantView {
-                        group: &entry.group,
-                        access: resources::level_name(entry.level),
-                        granted_by: entry.granted_by.as_deref(),
-                        granted_at: entry.granted_at.as_deref(),
+                        group: Cow::Borrowed(&entry.group),
+                        access: Access::from(entry.level),
+                        granted_by: entry.granted_by.as_deref().map(Cow::Borrowed),
+                        granted_at: entry.granted_at.as_deref().map(Cow::Borrowed),
                     })
                     .collect(),
                 grants_more,
@@ -1392,11 +1276,11 @@ impl Api {
             GrantWritten::Written(change) => Answer::json(
                 StatusCode::OK,
                 &GrantSet {
-                    resource: &resource.name,
-                    group: &group,
-                    access: resources::level_name(level),
+                    resource: Cow::Borrowed(&resource.name),
+                    group: Cow::Borrowed(&group),
+                    access: Access::from(level),
                     changed: change.changed,
-                    was: change.was.map(resources::level_name),
+                    was: change.was.map(Access::from),
                 },
             ),
             GrantWritten::TooMany => too_many_grants(),
@@ -1457,10 +1341,10 @@ impl Api {
             GrantWritten::Written(change) => Answer::json(
                 StatusCode::OK,
                 &GrantRevoked {
-                    resource: &resource.name,
-                    group: &group,
+                    resource: Cow::Borrowed(&resource.name),
+                    group: Cow::Borrowed(&group),
                     changed: change.changed,
-                    was: change.was.map(resources::level_name),
+                    was: change.was.map(Access::from),
                 },
             ),
             GrantWritten::TooMany => too_many_grants(),
@@ -1558,12 +1442,12 @@ impl Api {
             let started = tokio::time::Instant::now();
             let answer = Answer::json(
                 StatusCode::OK,
-                &json!({
-                    "resource": name,
-                    "kind": "storage",
-                    "your_access": held.map(resources::level_name),
-                    "contact": resource.contact().as_ref(),
-                }),
+                &StorageStructureView {
+                    resource: Cow::Borrowed(name),
+                    kind: ResourceKind::Storage,
+                    your_access: held.map(Access::from),
+                    contact: Cow::Owned(resource.contact().to_string()),
+                },
             );
             let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             let ending = Ending {
@@ -1625,14 +1509,14 @@ impl Api {
             let answer = Answer::json(
                 StatusCode::OK,
                 &StructureView {
-                    resource: name,
-                    kind: "postgres",
-                    fingerprint: &pulled.fingerprint,
-                    your_access: held.map(resources::level_name),
-                    schema_ts: &pulled.schema_ts,
-                    unsupported: &pulled.unsupported,
-                    standin_sql: &pulled.standin_sql,
-                    contact: &resource.contact(),
+                    resource: Cow::Borrowed(name),
+                    kind: ResourceKind::Postgres,
+                    fingerprint: Cow::Borrowed(&pulled.fingerprint),
+                    your_access: held.map(Access::from),
+                    schema_ts: Cow::Borrowed(&pulled.schema_ts),
+                    unsupported: Cow::Borrowed(&pulled.unsupported),
+                    standin_sql: Cow::Borrowed(&pulled.standin_sql),
+                    contact: Cow::Owned(resource.contact().to_string()),
                     hidden: pulled.hidden,
                 },
             );

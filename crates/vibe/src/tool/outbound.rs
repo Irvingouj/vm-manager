@@ -11,13 +11,12 @@
 //! failure, as every admin command's.
 
 use hyper::{Method, StatusCode};
-use serde_json::Value;
 
 use super::argument::Rejected;
 use super::theirs::Theirs;
-use super::{
-    Done, Ending, Output, call, day_of, get_signed_in, not_success, signed_in, unexpected,
-};
+use super::{Done, Ending, Output, call, day_of, get_signed_in, not_success, shaped, signed_in};
+use crate::api::wire::{OutboundAddedView, OutboundHostsView, OutboundRemovedView};
+use crate::open::Open;
 use crate::outbound::{Entry, MAX_FILTER_BYTES};
 
 /// The list.
@@ -71,28 +70,21 @@ fn entry(text: &str) -> Result<String, Rejected> {
 /// `vibe outbound`: `GET /v1/outbound-hosts`, by anyone signed in.
 pub async fn list(_args: &OutboundArgs) -> Result<Done, Ending> {
     let kept = signed_in()?;
-    let page = get_signed_in(&kept, LIST).await?;
-    let Some(hosts) = page.get("hosts").and_then(Value::as_array) else {
-        return Err(unexpected(kept.at(), "its answer has no list of hosts"));
-    };
+    let page: OutboundHostsView<'static> = shaped(kept.at(), get_signed_in(&kept, LIST).await?)?;
     let mut words = String::new();
-    if hosts.is_empty() {
+    if page.hosts.is_empty() {
         say!(
             words,
             "No host may be called: nothing leaves an Application until a Platform administrator allows a host, with `vibe admin outbound add <host>`. `vibe outbound` shows what is allowed now."
         );
     }
-    for entry in hosts {
-        let member =
-            |name: &str| Theirs::from(entry.get(name).and_then(Value::as_str).unwrap_or(""));
-        let host = member("host");
-        let by = member("added_by");
-        let day = Theirs::from(day_of(
-            entry.get("added_at").and_then(Value::as_str).unwrap_or(""),
-        ));
+    for entry in &page.hosts {
+        let host = Theirs::from(&*entry.host);
+        let by = Theirs::from(&*entry.added_by);
+        let day = Theirs::from(day_of(&entry.added_at));
         say!(words, "{host}   added by {by} on {day}");
     }
-    Ok(Done::passing(page, words))
+    Ok(Done::of(&page, words)?)
 }
 
 /// Which way a change goes.
@@ -118,12 +110,27 @@ pub async fn change(kind: Change, args: &OutboundChangeArgs) -> Result<Done, End
     let answer = call(&kept, kind.method(), &path, None, &[StatusCode::OK])
         .await?
         .map_err(|reply| not_success(kept.at(), &reply))?;
-    let changed = answer
-        .get("changed")
-        .and_then(Value::as_bool)
-        .ok_or_else(|| unexpected(kept.at(), "its answer does not say whether it changed"))?;
-    let written = answer.get("host").and_then(Value::as_str).unwrap_or("");
-    let host = Theirs::from(written);
+    // An add answers more than a remove does; both say the host as kept and
+    // whether the list changed.
+    let (written, changed, done) = match kind {
+        Change::Add => {
+            let view: OutboundAddedView<'static> = shaped(kept.at(), answer)?;
+            (
+                view.host.to_string(),
+                view.changed,
+                Open::from_typed(&view)?,
+            )
+        }
+        Change::Remove => {
+            let view: OutboundRemovedView<'static> = shaped(kept.at(), answer)?;
+            (
+                view.host.to_string(),
+                view.changed,
+                Open::from_typed(&view)?,
+            )
+        }
+    };
+    let host = Theirs::from(written.as_str());
     let mut words = String::new();
     match (kind, changed) {
         (Change::Add, true) => {
@@ -157,7 +164,10 @@ pub async fn change(kind: Change, args: &OutboundChangeArgs) -> Result<Done, End
             );
         }
     }
-    Ok(Done::passing(answer, words))
+    Ok(Done {
+        json: done,
+        text: words,
+    })
 }
 
 /// A host asked for in the Operation log's filter: as the list writes an
@@ -190,5 +200,59 @@ mod tests {
         let long = format!("{}.example.com", "a".repeat(super::MAX_FILTER_BYTES));
         let refused = host_filter(&long).map_err(|e| e.to_string());
         assert!(refused.is_err());
+    }
+}
+
+#[cfg(test)]
+mod view_tests {
+    use std::net::SocketAddr;
+
+    use serde_json::json;
+
+    use super::super::client::{Installation, Route};
+    use super::shaped;
+    use crate::api::wire::{OutboundAddedView, OutboundHostsView, OutboundRemovedView};
+
+    fn at() -> Installation<'static> {
+        Installation {
+            domain: "example.test",
+            route: Route::Plain(SocketAddr::from(([127, 0, 0, 1], 1))),
+        }
+    }
+
+    #[test]
+    fn the_outbound_answers_are_read_as_the_apis_types() {
+        let list: OutboundHostsView<'static> = shaped(
+            at(),
+            json!({"hosts": [{"host": "a.example.com", "added_by": "u0", "added_at": "t"}]}),
+        )
+        .unwrap_or_else(|_| unreachable!());
+        assert_eq!(list.hosts.len(), 1);
+        let added: OutboundAddedView<'static> = shaped(
+            at(),
+            json!({"host": "a", "added_by": "u0", "added_at": "t", "changed": true}),
+        )
+        .unwrap_or_else(|_| unreachable!());
+        assert!(added.changed);
+        let removed: OutboundRemovedView<'static> =
+            shaped(at(), json!({"host": "a", "changed": false})).unwrap_or_else(|_| unreachable!());
+        assert!(!removed.changed);
+    }
+
+    #[test]
+    fn answers_of_another_shape_are_unexpected() {
+        for wire in [json!({}), json!([]), json!(null), json!({"hosts": 1})] {
+            for ending in [
+                shaped::<OutboundHostsView<'static>>(at(), wire.clone()).err(),
+                shaped::<OutboundAddedView<'static>>(at(), wire.clone()).err(),
+                shaped::<OutboundRemovedView<'static>>(at(), wire).err(),
+            ] {
+                let ending = ending.unwrap_or_else(|| unreachable!());
+                assert_eq!(
+                    (ending.reason.as_str(), ending.code),
+                    ("unexpected-answer", 1)
+                );
+            }
+        }
     }
 }

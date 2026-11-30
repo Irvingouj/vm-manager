@@ -33,17 +33,20 @@ use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::credential_file::{Kept, Place};
 use super::test_users::{self, TestUsersFile};
 use super::theirs::Theirs;
+use super::wire::{PullOutput, PulledFile, TestUsersDone, TestUsersGrant};
 use super::{
     Done, Ending, Exit, Output, a_resource_name, file_problem as project_file, get_signed_in,
     project_of, read_kept, resource_folder, shaped, unexpected, write_whole,
 };
+use crate::api::wire::{StorageStructureView, StructureAnswer, StructureView};
+use crate::registry::Access;
 use crate::resources::ResourceKind;
+use crate::structure::Unsupported;
 use crate::structure::{FIRST_LINE as SCHEMA_FIRST_LINE, is_fingerprint};
 
 /// `vibe pull`.
@@ -77,41 +80,6 @@ const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 /// (blackbox/CONTRACT.md, "Pulling a Storage Resource, checking and
 /// deploying").
 pub(super) const STORAGE_FILE_BYTES: u64 = 64 * 1024;
-
-/// What `GET /v1/resources/<name>/structure` answers: a database's
-/// structure, or a Storage Resource's name and kind alone.
-#[derive(Deserialize)]
-struct Answered {
-    resource: String,
-    kind: String,
-    your_access: Theirs,
-    /// Written on one line into the stand-in's file; never printed.
-    contact: String,
-    /// A database's; absent on a Storage Resource.
-    #[serde(default)]
-    fingerprint: Option<String>,
-    /// A database's; never printed. Absent on a Storage Resource.
-    #[serde(default)]
-    schema_ts: Option<String>,
-    #[serde(default)]
-    unsupported: Vec<UnsupportedColumn>,
-    /// A database's; never printed. Absent on a Storage Resource.
-    #[serde(default)]
-    standin_sql: Vec<String>,
-    /// A database's: the relations not shown because no login of the
-    /// Resource reaches them. Absent on a Storage Resource.
-    #[serde(default)]
-    hidden: Option<u64>,
-}
-
-#[derive(Deserialize, Serialize)]
-struct UnsupportedColumn {
-    schema: Theirs,
-    table: Theirs,
-    column: Theirs,
-    #[serde(rename = "type")]
-    printed: Theirs,
-}
 
 /// How a generated file shows that the tool wrote it.
 enum Marker {
@@ -169,13 +137,13 @@ pub(super) struct Pulled {
     hidden: Option<u64>,
     /// Whom to ask, as the Resource's answer names them.
     contact: Theirs,
-    your_access: Theirs,
-    unsupported: Vec<UnsupportedColumn>,
+    your_access: Access,
+    unsupported: Vec<Unsupported>,
     /// Each file, by its path relative to the project, and whether it was
     /// written.
     pub files: Vec<(String, bool)>,
     /// `vibe pull`'s: what was done with the test Users file.
-    test_users: Option<Value>,
+    test_users: Option<TestUsersDone>,
 }
 
 impl<'a> Pull<'a> {
@@ -248,28 +216,42 @@ impl<'a> Pull<'a> {
     /// content changed. Nothing is written when the pull is refused or
     /// fails: the API's refusal is the ending, with its reason.
     pub(super) async fn fetch(self, kept: &Kept) -> Result<Pulled, Ending> {
-        let answered: Answered = shaped(
+        let answered: StructureAnswer<'static> = shaped(
             kept.at(),
             get_signed_in(kept, &format!("/v1/resources/{}/structure", self.name)).await?,
         )?;
-        if answered.resource != self.name {
+        let (resource, kind) = match &answered {
+            StructureAnswer::Database(view) => (&view.resource, view.kind),
+            StructureAnswer::Storage(view) => (&view.resource, view.kind),
+        };
+        if **resource != *self.name {
             return Err(unexpected(
                 kept.at(),
                 "its answer is not the structure of the Resource asked for",
             ));
         }
-        match ResourceKind::of(&answered.kind) {
-            Some(ResourceKind::Postgres) => self.fetch_database(answered, kept).await,
-            Some(ResourceKind::Storage) => self.fetch_storage(answered, kept).await,
-            None => Err(unexpected(
+        match (answered, kind) {
+            (StructureAnswer::Database(view), ResourceKind::Postgres) => {
+                self.fetch_database(view, kept).await
+            }
+            (StructureAnswer::Storage(view), ResourceKind::Storage) => {
+                self.fetch_storage(view, kept).await
+            }
+            // A database's members with a Storage kind, or the other way
+            // round: not the structure of the Resource asked for.
+            _ => Err(unexpected(
                 kept.at(),
-                "its answer's kind is not one of postgres and storage",
+                "its answer's kind is not the kind of what it holds",
             )),
         }
     }
 
     /// A database's pull: the definition, the link and the stand-in.
-    async fn fetch_database(self, answered: Answered, kept: &Kept) -> Result<Pulled, Ending> {
+    async fn fetch_database(
+        self,
+        answered: StructureView<'static>,
+        kept: &Kept,
+    ) -> Result<Pulled, Ending> {
         let Self {
             project,
             name,
@@ -279,7 +261,7 @@ impl<'a> Pull<'a> {
             kind,
             ..
         } = self;
-        let Answered {
+        let StructureView {
             your_access,
             contact,
             fingerprint,
@@ -289,12 +271,9 @@ impl<'a> Pull<'a> {
             hidden,
             ..
         } = answered;
-        let (Some(fingerprint), Some(schema_ts)) = (fingerprint, schema_ts) else {
-            return Err(unexpected(
-                kept.at(),
-                "its answer is not the structure of the Resource asked for",
-            ));
-        };
+        let (fingerprint, schema_ts) = (fingerprint.into_owned(), schema_ts.into_owned());
+        let (contact, standin_sql) = (contact.into_owned(), standin_sql.into_owned());
+        let unsupported = unsupported.into_owned();
         let definition_shape = schema_ts
             .strip_prefix(SCHEMA_FIRST_LINE)
             .is_some_and(|rest| rest.starts_with('\n'));
@@ -305,10 +284,7 @@ impl<'a> Pull<'a> {
             ));
         }
 
-        let Some(access) = ["structure", "read", "write"]
-            .into_iter()
-            .find(|level| your_access.is(level))
-        else {
+        let Some(your_access) = your_access else {
             return Err(unexpected(
                 kept.at(),
                 "its answer's access is not one of structure, read and write",
@@ -368,11 +344,11 @@ impl<'a> Pull<'a> {
             }
             written.push((file.shown.clone(), changed));
         }
-        let test_users = wrote_test_users(project, name, access, test_users, made, command)?;
+        let test_users = wrote_test_users(project, name, your_access, test_users, made, command)?;
         Ok(Pulled {
             fingerprint: Some(fingerprint),
             storage: false,
-            hidden: Some(hidden.unwrap_or(0)),
+            hidden: Some(hidden),
             contact: Theirs::from(contact.as_str()),
             your_access,
             unsupported,
@@ -382,7 +358,11 @@ impl<'a> Pull<'a> {
     }
 
     /// A Storage Resource's pull: the one file `storage.json`.
-    async fn fetch_storage(self, answered: Answered, kept: &Kept) -> Result<Pulled, Ending> {
+    async fn fetch_storage(
+        self,
+        answered: StorageStructureView<'static>,
+        kept: &Kept,
+    ) -> Result<Pulled, Ending> {
         let Self {
             project,
             name,
@@ -392,30 +372,13 @@ impl<'a> Pull<'a> {
             kind,
             ..
         } = self;
-        let Answered {
+        let StorageStructureView {
             your_access,
             contact,
-            fingerprint,
-            schema_ts,
-            unsupported,
-            standin_sql,
             ..
         } = answered;
-        // Its answer holds nothing of a database's.
-        if fingerprint.is_some()
-            || schema_ts.is_some()
-            || !standin_sql.is_empty()
-            || !unsupported.is_empty()
-        {
-            return Err(unexpected(
-                kept.at(),
-                "its answer is not the structure of the Resource asked for",
-            ));
-        }
-        let Some(access) = ["read", "write"]
-            .into_iter()
-            .find(|level| your_access.is(level))
-        else {
+        let contact = contact.into_owned();
+        let Some(your_access @ (Access::Read | Access::Write)) = your_access else {
             return Err(unexpected(
                 kept.at(),
                 "its answer's access is not one of read and write",
@@ -453,7 +416,7 @@ impl<'a> Pull<'a> {
             write_whole(&file.path, content.as_bytes(), "vibe-pull")
                 .map_err(|error| file_problem(&file.shown, "cannot be written", &error, command))?;
         }
-        let test_users = wrote_test_users(project, name, access, test_users, made, command)?;
+        let test_users = wrote_test_users(project, name, your_access, test_users, made, command)?;
         Ok(Pulled {
             fingerprint: None,
             storage: true,
@@ -473,16 +436,16 @@ impl<'a> Pull<'a> {
 fn wrote_test_users(
     project: &Path,
     name: &str,
-    access: &'static str,
+    access: Access,
     test_users: Option<TestUsersFile>,
     made: bool,
     command: &str,
-) -> Result<Option<Value>, Ending> {
+) -> Result<Option<TestUsersDone>, Ending> {
     let mut test_users = match test_users {
         Some(file) => file,
         None => return Ok(None),
     };
-    let changed = test_users.copy_grant(name, access) || made;
+    let changed = test_users.copy_grant(name, access.word()) || made;
     if changed {
         let text = test_users.text().map_err(|_| {
             Ending::new(
@@ -495,11 +458,15 @@ fn wrote_test_users(
             file_problem(test_users::FILE, "cannot be written", &error, command)
         })?;
     }
-    Ok(Some(json!({
-        "file": test_users::FILE,
-        "changed": changed,
-        "grant": { "group": test_users::BUILDER, "resource": name, "access": access },
-    })))
+    Ok(Some(TestUsersDone {
+        file: test_users::FILE,
+        changed,
+        grant: TestUsersGrant {
+            group: test_users::BUILDER,
+            resource: name.to_owned(),
+            access,
+        },
+    }))
 }
 
 pub(super) async fn pull(args: &PullArgs) -> Result<Done, Ending> {
@@ -517,13 +484,13 @@ pub(super) async fn pull(args: &PullArgs) -> Result<Done, Ending> {
     let mut text = if pulled.storage {
         format!(
             "Pulled {name} (storage; your access: {}).\n",
-            pulled.your_access
+            pulled.your_access.word()
         )
     } else {
         let fingerprint = pulled.fingerprint.as_deref().unwrap_or("null");
         format!(
             "Pulled the structure of {name} (your access: {}; fingerprint {fingerprint}).\n",
-            pulled.your_access,
+            pulled.your_access.word(),
         )
     };
     for (shown, flag) in &pulled.files {
@@ -544,28 +511,31 @@ pub(super) async fn pull(args: &PullArgs) -> Result<Done, Ending> {
     for u in &pulled.unsupported {
         text.push_str(&format!(
             "  {}.{}, column {}: {} is typed unknown\n",
-            u.schema, u.table, u.column, u.printed
+            Theirs::from(u.schema.as_str()),
+            Theirs::from(u.table.as_str()),
+            Theirs::from(u.column.as_str()),
+            Theirs::from(u.printed.as_str())
         ));
     }
-    let listed: Vec<_> = pulled
-        .files
-        .iter()
-        .map(|(shown, flag)| json!({ "path": shown, "changed": flag }))
-        .collect();
-    let mut json = json!({
-        "resource": name,
-        "fingerprint": pulled.fingerprint,
-        "your_access": pulled.your_access,
-        "files": listed,
-        "unsupported": pulled.unsupported,
-        "test_users": pulled.test_users,
-    });
-    if let Some(hidden) = pulled.hidden
-        && let Some(object) = json.as_object_mut()
-    {
-        object.insert("hidden".into(), json!(hidden));
-    }
-    Ok(Done::passing(json, text))
+    Ok(Done::of(
+        &PullOutput {
+            resource: name,
+            fingerprint: pulled.fingerprint.as_deref(),
+            your_access: pulled.your_access,
+            files: pulled
+                .files
+                .iter()
+                .map(|(shown, flag)| PulledFile {
+                    path: shown,
+                    changed: *flag,
+                })
+                .collect(),
+            unsupported: &pulled.unsupported,
+            test_users: pulled.test_users.as_ref(),
+            hidden: pulled.hidden,
+        },
+        text,
+    )?)
 }
 
 /// The generated link of `name` (blackbox/CONTRACT.md, "A project"), with
@@ -748,4 +718,70 @@ fn standin_file(name: &str, fingerprint: &str, contact: &str, statements: &[Stri
 
 fn file_problem(what: &str, how: &str, error: &io::Error, command: &str) -> Ending {
     project_file(what, how, error, command)
+}
+
+#[cfg(test)]
+mod view_tests {
+    use std::net::SocketAddr;
+
+    use serde_json::json;
+
+    use super::super::client::{Installation, Route};
+    use super::super::shaped;
+    use crate::api::wire::StructureAnswer;
+
+    fn at() -> Installation<'static> {
+        Installation {
+            domain: "example.test",
+            route: Route::Plain(SocketAddr::from(([127, 0, 0, 1], 1))),
+        }
+    }
+
+    /// An answer is read by its `kind`: a database's is a structure with a
+    /// fingerprint, a Storage Resource's has none; anything else is an
+    /// unexpected answer.
+    #[test]
+    fn a_structure_is_a_databases_or_a_storage_resources_and_nothing_else() {
+        let database: StructureAnswer<'static> = shaped(
+            at(),
+            json!({"resource": "orders", "kind": "postgres", "fingerprint": "ff",
+                "your_access": "read", "schema_ts": "", "unsupported": [],
+                "standin_sql": [], "contact": "c", "hidden": 0}),
+        )
+        .unwrap_or_else(|_| unreachable!());
+        assert!(matches!(database, StructureAnswer::Database(_)));
+        let storage: StructureAnswer<'static> = shaped(
+            at(),
+            json!({"resource": "files", "kind": "storage", "your_access": null,
+                "contact": "c"}),
+        )
+        .unwrap_or_else(|_| unreachable!());
+        assert!(matches!(storage, StructureAnswer::Storage(_)));
+        for wire in [json!({}), json!([]), json!(null)] {
+            let ending = shaped::<StructureAnswer<'static>>(at(), wire)
+                .err()
+                .unwrap_or_else(|| unreachable!());
+            assert_eq!(
+                (ending.reason.as_str(), ending.code),
+                ("unexpected-answer", 1)
+            );
+        }
+    }
+
+    /// A database's answer without its fingerprint is not a structure: it
+    /// ends as an unexpected answer where it is read.
+    #[test]
+    fn a_database_answer_without_its_fingerprint_is_unexpected() {
+        let ending = shaped::<StructureAnswer<'static>>(
+            at(),
+            json!({"resource": "orders", "kind": "postgres", "your_access": "read",
+                "contact": "c"}),
+        )
+        .err()
+        .unwrap_or_else(|| unreachable!());
+        assert_eq!(
+            (ending.reason.as_str(), ending.code),
+            ("unexpected-answer", 1)
+        );
+    }
 }

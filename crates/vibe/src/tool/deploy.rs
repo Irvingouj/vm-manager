@@ -65,7 +65,10 @@ use hyper::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::api::wire::{Extras, MigrationFailed, MigrationRefused, Refusal};
+use crate::api::wire::{
+    ApplicationView, CreateApplicationBody, Extras, MigrationBody, MigrationFailed,
+    MigrationRefused, Recorded, Refusal, VersionBody, VersionView,
+};
 use crate::open::Open;
 
 use super::check::{self, Found, Manifest, Registry};
@@ -264,40 +267,9 @@ fn maybe_live(reason: &str, why: &str) -> Ending {
     )
 }
 
-/// The Application as the API answers it.
-#[derive(Deserialize)]
-struct Application {
-    address: String,
-    /// Its Contributors, entries as the API answers them.
-    contributors: Vec<Value>,
-    /// Whom it is shared with: null to someone who is not a Contributor.
-    shared_with: Option<Vec<Value>>,
-    /// Whether the User is one of its Contributors.
-    contributor: bool,
-    serving_version: Option<u64>,
-    /// The highest-numbered Version, `None` when there is none.
-    latest_version: Option<u64>,
-    /// Since when and by whom a Platform administrator disabled it; null
-    /// when it is not disabled.
-    #[serde(default)]
-    disabled: Value,
-}
-
-/// A Version's migrations as its record has them.
-#[derive(Deserialize)]
-struct VersionMigrations {
-    migrations: Vec<Recorded>,
-}
-
-#[derive(Deserialize)]
-struct Recorded {
-    name: String,
-    sha256: String,
-}
-
 /// The Application of the Manifest's name, when the installation has one.
 struct Existing {
-    application: Application,
+    application: ApplicationView<'static>,
     /// The latest Version's migrations, when the Application has a
     /// Version: the ones applied to its own database.
     latest: Option<Vec<Recorded>>,
@@ -689,7 +661,7 @@ async fn application(kept: &Kept, manifest: &Manifest) -> Result<Option<Existing
             &WHO,
         ));
     }
-    let application: Application = match call(
+    let application: ApplicationView<'static> = match call(
         kept,
         Method::GET,
         &format!("/v1/applications/{name}"),
@@ -732,11 +704,14 @@ async fn application(kept: &Kept, manifest: &Manifest) -> Result<Option<Existing
     // That one Version, read by itself: never the list of them.
     let latest = match application.latest_version {
         Some(number) => {
-            let version: VersionMigrations = shaped(
+            let version: VersionView<'static> = shaped(
                 kept.at(),
                 get_signed_in(kept, &format!("/v1/applications/{name}/versions/{number}")).await?,
             )?;
-            Some(version.migrations)
+            let migrations: Vec<Recorded> = version.migrations.to().map_err(|_| {
+                super::unexpected(kept.at(), "its answer does not have the fields asked for")
+            })?;
+            Some(migrations)
         }
         None => None,
     };
@@ -1193,29 +1168,16 @@ pub(super) fn body(
     structures: &BTreeMap<String, String>,
     who: &Who,
 ) -> Result<Bytes, Ending> {
-    /// The body of `POST .../versions`, borrowing what it holds.
-    #[derive(Serialize)]
-    struct Version<'a> {
-        bundle: &'a str,
-        declared_access: &'a Value,
-        git_commit: &'a str,
-        migrations: Vec<Migration<'a>>,
-        structures: &'a BTreeMap<String, String>,
-    }
-    #[derive(Serialize)]
-    struct Migration<'a> {
-        name: &'a str,
-        sql: &'a str,
-    }
     // The one copy of what is sent: the bundle and the migrations, written
-    // once, as the request's body.
-    let body = serde_json::to_vec(&Version {
+    // once, as the request's body. The Declared access is copied from the
+    // Manifest, as the tooling made it, once per deploy.
+    let body = serde_json::to_vec(&VersionBody {
         bundle,
-        declared_access: &manifest.declared_access,
+        declared_access: Open::from(manifest.declared_access.clone()),
         git_commit,
         migrations: migrations
             .iter()
-            .map(|m| Migration {
+            .map(|m| MigrationBody {
                 name: &m.name,
                 sql: &m.sql,
             })
@@ -1230,10 +1192,13 @@ pub(super) fn body(
 }
 
 /// The Application created: `POST /v1/applications`.
-async fn create(ready: &Ready) -> Result<Application, Ending> {
+async fn create(ready: &Ready) -> Result<ApplicationView<'static>, Ending> {
     let kept = &ready.kept;
-    let body = serde_json::to_vec(&json!({ "name": ready.name, "description": ready.description }))
-        .map_err(|_| tool_failed("vibe deploy", "cannot write the Application as JSON", &WHO))?;
+    let body = serde_json::to_vec(&CreateApplicationBody {
+        name: &ready.name,
+        description: ready.description.as_deref(),
+    })
+    .map_err(|_| tool_failed("vibe deploy", "cannot write the Application as JSON", &WHO))?;
     let made = call(
         kept,
         Method::POST,
@@ -1399,11 +1364,11 @@ pub(super) fn detailed_refusal(reason: &str, message: &str, extras: impl Seriali
 }
 
 /// What a deploy that went live prints.
-fn deployed(ready: &Ready, application: &Application, created: bool, number: u64) -> Done {
+fn deployed(ready: &Ready, application: &ApplicationView<'_>, created: bool, number: u64) -> Done {
     // A deploy is by a Contributor, to whom it is always answered.
     let shared_with = application.shared_with.as_deref().unwrap_or(&[]);
     let words = |text: &str| Theirs::from(text).to_string();
-    let disabled = application.disabled.is_object();
+    let disabled = application.disabled.is_some();
     let mut text = if disabled {
         // Never that it is served: it is not, until it is enabled.
         format!(
@@ -1436,7 +1401,7 @@ fn deployed(ready: &Ready, application: &Application, created: bool, number: u64
     text.push_str(&visible_to_words(
         &ready.kept,
         &ready.name,
-        &Theirs::from(application.address.as_str()),
+        &Theirs::from(&*application.address),
         &application.contributors,
         Some(shared_with),
     ));
@@ -1472,6 +1437,107 @@ fn deployed(ready: &Ready, application: &Application, created: bool, number: u64
         }),
         text,
     )
+}
+
+#[cfg(test)]
+mod view_tests {
+    use std::net::SocketAddr;
+
+    use serde_json::json;
+
+    use super::super::client::{Installation, Route};
+    use super::super::shaped;
+    use crate::api::wire::{ApplicationView, CreateApplicationBody, Recorded, VersionView};
+
+    fn at() -> Installation<'static> {
+        Installation {
+            domain: "example.test",
+            route: Route::Plain(SocketAddr::from(([127, 0, 0, 1], 1))),
+        }
+    }
+
+    /// The Application a deploy asks for, as the API answers it, and the
+    /// migrations of its latest Version, read from the stored member.
+    #[test]
+    fn the_application_and_its_latest_versions_migrations_are_read_as_the_apis_types() {
+        let application: ApplicationView<'static> = shaped(
+            at(),
+            json!({"name": "shop", "description": null, "address": "shop.example.test",
+                "contributors": [], "shared_with": [], "contributor": true,
+                "serving_version": 2, "latest_version": 3, "created_by": "u0",
+                "created_at": "t", "disabled": null}),
+        )
+        .unwrap_or_else(|_| unreachable!());
+        assert_eq!(
+            (
+                application.contributor,
+                application.latest_version,
+                application.disabled
+            ),
+            (true, Some(3), None)
+        );
+        let version: VersionView<'static> = shaped(
+            at(),
+            json!({"application": "shop", "number": 3, "declared_access": {"resources": {}},
+                "git_commit": "abc", "bundle_sha256": "ff",
+                "migrations": [{"name": "0001_a", "sha256": "cd"}], "structures": {},
+                "created_by": "u0", "created_at": "t"}),
+        )
+        .unwrap_or_else(|_| unreachable!());
+        let migrations: Vec<Recorded> = version.migrations.to().unwrap_or_default();
+        assert_eq!(migrations.len(), 1);
+        assert_eq!(migrations[0].name, "0001_a");
+        // Migrations that are not a list of `{ name, sha256 }` are not
+        // read; the Version itself still is.
+        let odd: VersionView<'static> = shaped(
+            at(),
+            json!({"application": "shop", "number": 3, "declared_access": {},
+                "git_commit": "abc", "bundle_sha256": "ff", "migrations": [1],
+                "structures": {}, "created_by": "u0", "created_at": "t"}),
+        )
+        .unwrap_or_else(|_| unreachable!());
+        assert!(odd.migrations.to::<Vec<Recorded>>().is_err());
+    }
+
+    #[test]
+    fn what_is_not_an_application_is_unexpected() {
+        for wire in [json!({"address": "a"}), json!([]), json!(null), json!("x")] {
+            let ending = shaped::<ApplicationView<'static>>(at(), wire)
+                .err()
+                .unwrap_or_else(|| unreachable!());
+            assert_eq!(
+                (ending.reason.as_str(), ending.code),
+                ("unexpected-answer", 1)
+            );
+        }
+    }
+
+    #[test]
+    fn the_application_is_created_with_a_name_and_a_description_or_null() {
+        let body = |description| {
+            serde_json::to_string(&CreateApplicationBody {
+                name: "shop",
+                description,
+            })
+            .unwrap_or_default()
+        };
+        assert_eq!(body(Some("d")), r#"{"name":"shop","description":"d"}"#);
+        assert_eq!(body(None), r#"{"name":"shop","description":null}"#);
+    }
+
+    /// An Application that is disabled, and one that has no Version
+    /// serving, as the API's own type writes them, are read back as they
+    /// were written.
+    #[test]
+    fn a_disabled_application_and_one_serving_no_version_are_read_as_written() {
+        for (serving, disabled) in [(None, true), (Some(2), false), (None, false)] {
+            let written = ApplicationView::sample(serving, disabled);
+            let wire = serde_json::to_value(&written).unwrap_or_default();
+            let read: ApplicationView<'static> =
+                shaped(at(), wire).unwrap_or_else(|_| unreachable!());
+            assert_eq!(read, written);
+        }
+    }
 }
 
 #[cfg(test)]

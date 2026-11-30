@@ -154,7 +154,7 @@ mod grants;
 mod read_back;
 mod register;
 mod resource;
-pub use check::{Checked, Failure, Warning, Which};
+pub use check::{Checked, Evidence, Failure, Warning, WarningReason, Which};
 pub use connection::{Connection, Login};
 pub use read_back::ReadBack;
 pub use resource::{GrantEntry, Logins, NewReach, NewResource, PULLS_AT_ONCE, Resource, Unsettled};

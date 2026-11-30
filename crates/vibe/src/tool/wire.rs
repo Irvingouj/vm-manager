@@ -14,7 +14,11 @@ use serde::{Deserialize, Serialize};
 
 use super::Done;
 use crate::answer::{ErrorBody, ErrorWords};
+use crate::api::wire::{DisabledView, EntryView};
 use crate::open::{Open, OpenError};
+use crate::registry::Access;
+use crate::resources::ResourceKind;
+use crate::structure::Unsupported;
 
 /// The members of a report that a reader of it does not name: the command's
 /// own, passed through as they are.
@@ -137,15 +141,146 @@ pub(super) struct MigrationLoss<'a> {
     pub statements: Vec<Cow<'a, str>>,
 }
 
+/// What `vibe versions --json` prints.
+#[derive(Debug, PartialEq, Serialize)]
+pub(super) struct VersionsOutput<'a> {
+    pub application: &'a str,
+    pub address: &'a str,
+    pub serving_version: Option<u64>,
+    pub latest_version: Option<u64>,
+    pub versions: Vec<VersionOutput<'a>>,
+}
+
+/// One Version of [`VersionsOutput`].
+#[derive(Debug, PartialEq, Serialize)]
+pub(super) struct VersionOutput<'a> {
+    pub number: u64,
+    pub git_commit: &'a str,
+    pub deployed_at: &'a str,
+    pub deployed_by: &'a str,
+    pub serving: bool,
+}
+
+/// What `vibe go-back --json` prints: the go-back the API answered, the
+/// Application's address, and, when a Platform administrator has disabled
+/// the Application, that and its warning.
+#[derive(Debug, PartialEq, Serialize)]
+pub(super) struct GoBackOutput<'a> {
+    pub application: &'a str,
+    pub address: &'a str,
+    pub serving_version: u64,
+    pub was: u64,
+    pub migrations_not_undone: &'a [Cow<'a, str>],
+    pub disabled: Option<&'a DisabledView<'a>>,
+    /// The `application-disabled` warning, only when it is disabled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warnings: Option<[Open; 1]>,
+}
+
+/// What `vibe share`, `vibe unshare` and `vibe contributors add|remove` print
+/// with `--json`: the entries this request added and removed, and who can
+/// see the Application now.
+#[derive(Debug, PartialEq, Serialize)]
+pub(super) struct ChangedOutput<'a> {
+    pub application: &'a str,
+    pub address: &'a str,
+    pub added: &'a [EntryView<'a>],
+    pub removed: &'a [EntryView<'a>],
+    pub visible_to: VisibleTo<'a>,
+}
+
+/// Who can see an Application: its Contributors, and whom it is shared
+/// with, which is null to someone who is not a Contributor.
+#[derive(Debug, PartialEq, Serialize)]
+pub(super) struct VisibleTo<'a> {
+    pub contributors: &'a [EntryView<'a>],
+    pub shared_with: Option<&'a [EntryView<'a>]>,
+}
+
+/// What `vibe admin disable` and `vibe admin enable` print with `--json`: a
+/// projection of the API's answer.
+#[derive(Debug, PartialEq, Serialize)]
+pub(super) struct SwitchOutput<'a> {
+    pub application: &'a str,
+    pub address: &'a str,
+    pub disabled: Option<&'a DisabledView<'a>>,
+    pub changed: bool,
+    /// Only for an enable: the Version that serves again, null for none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub serving_version: Option<Option<u64>>,
+}
+
+/// What `vibe resources --json` prints: each Resource's public face and the
+/// Builder's Access level, nothing of who registered it and when.
+#[derive(Debug, PartialEq, Serialize)]
+pub(super) struct ResourcesOutput<'a> {
+    pub resources: Vec<ListedResourceOutput<'a>>,
+}
+
+/// One Resource of [`ResourcesOutput`].
+#[derive(Debug, PartialEq, Serialize)]
+pub(super) struct ListedResourceOutput<'a> {
+    pub name: &'a str,
+    pub kind: ResourceKind,
+    pub description: &'a str,
+    pub owner: &'a str,
+    pub contact: &'a str,
+    pub your_access: Option<Access>,
+}
+
+/// What `vibe pull --json` prints.
+#[derive(Debug, PartialEq, Serialize)]
+pub(super) struct PullOutput<'a> {
+    pub resource: &'a str,
+    /// A database's; null for a Storage Resource.
+    pub fingerprint: Option<&'a str>,
+    pub your_access: Access,
+    pub files: Vec<PulledFile<'a>>,
+    pub unsupported: &'a [Unsupported],
+    /// What was done with the test Users file; null for a deploy's pull.
+    pub test_users: Option<&'a TestUsersDone>,
+    /// A database's: relations no login reaches. Absent for Storage.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hidden: Option<u64>,
+}
+
+/// One file of a pull and whether it was written.
+#[derive(Debug, PartialEq, Serialize)]
+pub(super) struct PulledFile<'a> {
+    pub path: &'a str,
+    pub changed: bool,
+}
+
+/// What a pull did with the test Users file.
+#[derive(Debug, PartialEq, Serialize)]
+pub(super) struct TestUsersDone {
+    pub file: &'static str,
+    pub changed: bool,
+    pub grant: TestUsersGrant,
+}
+
+/// The Builder's own Grant, as copied into the test Users file.
+#[derive(Debug, PartialEq, Serialize)]
+pub(super) struct TestUsersGrant {
+    pub group: &'static str,
+    pub resource: String,
+    pub access: Access,
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
+    use super::Done;
     use super::{
         BuildFailed, DataLoss, DataLossMigrations, Destroys, MigrationLoss, Report, Rest,
         UncommittedChanges, error_done,
     };
+    use super::{
+        ChangedOutput, GoBackOutput, SwitchOutput, VersionOutput, VersionsOutput, VisibleTo,
+    };
     use crate::answer::ErrorWords;
+    use crate::api::wire::{DisabledView, EntryView};
     use crate::open::Open;
 
     fn wire_of(done: &super::Done) -> serde_json::Value {
@@ -342,6 +477,192 @@ mod tests {
         assert_eq!(
             serde_json::from_value::<DataLossMigrations>(wire).expect("read"),
             migrations
+        );
+    }
+
+    /// What `output` prints with `--json`, as the text on standard output.
+    fn printed(output: &impl serde::Serialize) -> String {
+        Done::of(output, String::new())
+            .expect("written")
+            .json
+            .compact()
+    }
+
+    fn entry_view() -> EntryView<'static> {
+        serde_json::from_value(json!({"user": "u1", "name": null,
+            "added_by": "u0", "added_at": "t"}))
+        .expect("read")
+    }
+
+    #[test]
+    fn vibe_versions_prints_these_members() {
+        let output = VersionsOutput {
+            application: "shop",
+            address: "shop.example.test",
+            serving_version: Some(2),
+            latest_version: None,
+            versions: vec![VersionOutput {
+                number: 2,
+                git_commit: "abc",
+                deployed_at: "t",
+                deployed_by: "u0",
+                serving: true,
+            }],
+        };
+        assert_eq!(
+            printed(&output),
+            r#"{"address":"shop.example.test","application":"shop","latest_version":null,"serving_version":2,"versions":[{"deployed_at":"t","deployed_by":"u0","git_commit":"abc","number":2,"serving":true}]}"#
+        );
+    }
+
+    #[test]
+    fn vibe_go_back_prints_the_warning_only_when_the_application_is_disabled() {
+        let undone = [std::borrow::Cow::Borrowed("0002_b")];
+        let plain = GoBackOutput {
+            application: "shop",
+            address: "shop.example.test",
+            serving_version: 1,
+            was: 2,
+            migrations_not_undone: &undone,
+            disabled: None,
+            warnings: None,
+        };
+        assert_eq!(
+            printed(&plain),
+            r#"{"address":"shop.example.test","application":"shop","disabled":null,"migrations_not_undone":["0002_b"],"serving_version":1,"was":2}"#
+        );
+        let disabled = DisabledView {
+            since: "t0".into(),
+            by: "admin".into(),
+        };
+        let with = GoBackOutput {
+            disabled: Some(&disabled),
+            warnings: Some([Open::from(
+                json!({"reason": "application-disabled", "message": "m"}),
+            )]),
+            ..plain
+        };
+        assert_eq!(
+            printed(&with),
+            r#"{"address":"shop.example.test","application":"shop","disabled":{"by":"admin","since":"t0"},"migrations_not_undone":["0002_b"],"serving_version":1,"warnings":[{"message":"m","reason":"application-disabled"}],"was":2}"#
+        );
+    }
+
+    #[test]
+    fn a_change_prints_the_entries_and_who_can_see_the_application() {
+        let entries = [entry_view()];
+        let output = ChangedOutput {
+            application: "shop",
+            address: "shop.example.test",
+            added: &entries,
+            removed: &[],
+            visible_to: VisibleTo {
+                contributors: &entries,
+                shared_with: None,
+            },
+        };
+        assert_eq!(
+            printed(&output),
+            r#"{"added":[{"added_at":"t","added_by":"u0","name":null,"user":"u1"}],"address":"shop.example.test","application":"shop","removed":[],"visible_to":{"contributors":[{"added_at":"t","added_by":"u0","name":null,"user":"u1"}],"shared_with":null}}"#
+        );
+    }
+
+    #[test]
+    fn disable_prints_no_serving_version_and_enable_prints_it_null_or_a_number() {
+        let output = |serving_version| SwitchOutput {
+            application: "shop",
+            address: "shop.example.test",
+            disabled: None,
+            changed: true,
+            serving_version,
+        };
+        assert_eq!(
+            printed(&output(None)),
+            r#"{"address":"shop.example.test","application":"shop","changed":true,"disabled":null}"#
+        );
+        assert_eq!(
+            printed(&output(Some(None))),
+            r#"{"address":"shop.example.test","application":"shop","changed":true,"disabled":null,"serving_version":null}"#
+        );
+        assert_eq!(
+            printed(&output(Some(Some(3)))),
+            r#"{"address":"shop.example.test","application":"shop","changed":true,"disabled":null,"serving_version":3}"#
+        );
+    }
+
+    #[test]
+    fn the_resources_output_has_six_members_each_sorted() {
+        use super::{ListedResourceOutput, ResourcesOutput};
+        use crate::resources::ResourceKind;
+        let done = Done::of(
+            &ResourcesOutput {
+                resources: vec![ListedResourceOutput {
+                    name: "orders",
+                    kind: ResourceKind::Postgres,
+                    description: "d",
+                    owner: "o",
+                    contact: "c",
+                    your_access: None,
+                }],
+            },
+            String::new(),
+        )
+        .expect("written");
+        assert_eq!(
+            done.json.compact(),
+            r#"{"resources":[{"contact":"c","description":"d","kind":"postgres","name":"orders","owner":"o","your_access":null}]}"#
+        );
+    }
+
+    #[test]
+    fn the_pull_output_has_its_members_and_hidden_only_for_a_database() {
+        use super::{PullOutput, PulledFile, TestUsersDone, TestUsersGrant};
+        use crate::registry::Access;
+        let users = TestUsersDone {
+            file: "test-users.json",
+            changed: true,
+            grant: TestUsersGrant {
+                group: "builders",
+                resource: "orders".to_owned(),
+                access: Access::Read,
+            },
+        };
+        let database = Done::of(
+            &PullOutput {
+                resource: "orders",
+                fingerprint: Some("ff"),
+                your_access: Access::Read,
+                files: vec![PulledFile {
+                    path: "a.ts",
+                    changed: false,
+                }],
+                unsupported: &[],
+                test_users: Some(&users),
+                hidden: Some(2),
+            },
+            String::new(),
+        )
+        .expect("written");
+        assert_eq!(
+            database.json.compact(),
+            r#"{"files":[{"changed":false,"path":"a.ts"}],"fingerprint":"ff","hidden":2,"resource":"orders","test_users":{"changed":true,"file":"test-users.json","grant":{"access":"read","group":"builders","resource":"orders"}},"unsupported":[],"your_access":"read"}"#
+        );
+        let storage = Done::of(
+            &PullOutput {
+                resource: "files",
+                fingerprint: None,
+                your_access: Access::Write,
+                files: Vec::new(),
+                unsupported: &[],
+                test_users: None,
+                hidden: None,
+            },
+            String::new(),
+        )
+        .expect("written");
+        assert_eq!(
+            storage.json.compact(),
+            r#"{"files":[],"fingerprint":null,"resource":"files","test_users":null,"unsupported":[],"your_access":"write"}"#
         );
     }
 }
