@@ -7,7 +7,6 @@ use std::sync::Arc;
 
 use axum::extract::State;
 use hyper::StatusCode;
-use serde_json::json;
 
 use super::error::{ApiError, Full};
 use super::extract::{Administrator, Signed};
@@ -46,6 +45,16 @@ pub(super) async fn remove<H: ApiHost>(
         .await
 }
 
+log::record_type! {
+    /// A host was added to the outbound list.
+    OutboundHostAdded<'a> = "outbound-host-added", Info { host: &'a str, by: &'a str }
+}
+
+log::record_type! {
+    /// A host was removed from the outbound list.
+    OutboundHostRemoved<'a> = "outbound-host-removed", Info { host: &'a str, by: &'a str }
+}
+
 impl Api {
     /// The list, in the byte order of `host`, from memory.
     pub(super) fn outbound_hosts(&self) -> Answer {
@@ -71,10 +80,10 @@ impl Api {
         match crate::outbound::Outbound::add(&self.outbound, entry, &user.id).await {
             Ok(put) => {
                 if put.changed {
-                    log::record(
-                        "outbound-host-added",
-                        json!({ "host": put.kept.host(), "by": &user.id }),
-                    );
+                    log::report(&OutboundHostAdded {
+                        host: put.kept.host(),
+                        by: &user.id,
+                    });
                 }
                 Ok(Answer::json(
                     StatusCode::OK,
@@ -99,10 +108,10 @@ impl Api {
     ) -> Result<Answer, ApiError> {
         let removed = crate::outbound::Outbound::remove(&self.outbound, entry).await?;
         if removed.changed {
-            log::record(
-                "outbound-host-removed",
-                json!({ "host": &removed.host, "by": &user.id }),
-            );
+            log::report(&OutboundHostRemoved {
+                host: &removed.host,
+                by: &user.id,
+            });
         }
         Ok(Answer::json(
             StatusCode::OK,
@@ -111,5 +120,31 @@ impl Api {
                 changed: removed.changed,
             },
         ))
+    }
+}
+
+#[cfg(test)]
+mod record_tests {
+    use super::*;
+    use crate::log::{Severity, pin};
+
+    #[test]
+    fn the_records_are_written_as_the_by_name_code_wrote_them() {
+        pin(
+            &OutboundHostAdded {
+                host: "h.test",
+                by: "u1",
+            },
+            Severity::Info,
+            r#"{"by":"u1","event":"outbound-host-added","host":"h.test","time_ms":0}"#,
+        );
+        pin(
+            &OutboundHostRemoved {
+                host: "h.test",
+                by: "u1",
+            },
+            Severity::Info,
+            r#"{"by":"u1","event":"outbound-host-removed","host":"h.test","time_ms":0}"#,
+        );
     }
 }

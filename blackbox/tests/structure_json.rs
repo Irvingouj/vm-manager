@@ -58,21 +58,10 @@ const NOT_READ: [&str; 5] = [
 const OPEN: &str = "crates/vibe/src/open.rs";
 
 /// `json!(` by file.
-const JSON_MACRO: [(&str, usize); 15] = [
-    ("crates/vibe/src/api/admin.rs", 2),
-    ("crates/vibe/src/api/applications.rs", 3),
-    ("crates/vibe/src/api/credentials.rs", 1),
-    ("crates/vibe/src/api/outbound.rs", 2),
-    ("crates/vibe/src/api/resources.rs", 14),
-    ("crates/vibe/src/credentials.rs", 3),
-    ("crates/vibe/src/dashboard/admin.rs", 2),
-    ("crates/vibe/src/dashboard/mod.rs", 2),
-    ("crates/vibe/src/ingress.rs", 3),
-    ("crates/vibe/src/oidc/connection.rs", 4),
-    ("crates/vibe/src/oidc/provider.rs", 2),
-    ("crates/vibe/src/oidc/sessions.rs", 4),
-    ("crates/vibe/src/oidc/tool.rs", 3),
-    ("crates/vibe/src/own_tls.rs", 2),
+const JSON_MACRO: [(&str, usize); 4] = [
+    ("crates/vibe/src/oidc/connection.rs", 1),
+    ("crates/vibe/src/oidc/sessions.rs", 1),
+    ("crates/vibe/src/oidc/tool.rs", 1),
     ("crates/vibe/src/tool/browser.rs", 2),
 ];
 
@@ -93,7 +82,7 @@ const JSON_MACRO: [(&str, usize); 15] = [
 /// `args.rs` (the arguments the engine's boundary hands over, `Args`, and the
 /// history key's map), `wire.rs` (the answer the boundary takes, `Said`),
 /// `mod.rs` and `fetch.rs` (the `Gateway` trait's own signatures).
-const VALUE_AND_MAP: [(&str, usize); 23] = [
+const VALUE_AND_MAP: [(&str, usize); 22] = [
     ("crates/vibe/src/api/admin.rs", 2),
     ("crates/vibe/src/api/error.rs", 1),
     ("crates/vibe/src/api/queries.rs", 8),
@@ -111,7 +100,6 @@ const VALUE_AND_MAP: [(&str, usize); 23] = [
     ("crates/vibe/src/oidc/token.rs", 33),
     ("crates/vibe/src/outbound/request.rs", 20),
     ("crates/vibe/src/own_db/history.rs", 9),
-    ("crates/vibe/src/own_tls.rs", 2),
     ("crates/vibe/src/registry/admin.rs", 2),
     ("crates/vibe/src/structure/catalogs.rs", 7),
     ("crates/vibe/src/tool/browser.rs", 3),

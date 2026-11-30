@@ -183,11 +183,26 @@ pub fn report<T: Record>(made: &T) {
 /// `fields` is serialized: an object's members are the record's fields,
 /// anything else is written under `value`.
 ///
-/// For the code that still names its events (the API, the Dashboard, OIDC,
-/// the gateway, Ingress, credentials, TLS, the runner and the engine); a
-/// record of a type is [`report`]ed.
+/// To be removed after #100. Only the code the work on a process per
+/// Application owns still names its events (`main.rs`, `runner/`,
+/// `engine/`: `structure_log.rs` counts those callers by file and fails on
+/// any other); a record of a type is [`report`]ed.
 pub fn record(event: &str, fields: impl Serialize) {
     record_with(event, level_of(event), fields_of(&fields), now_ms());
+}
+
+/// For the tests of a record's type: the line `made` is written as, with
+/// `time_ms` 0, and the level it is written at, pinned against the text the
+/// by-name code wrote before the type was made (keys in byte order).
+#[cfg(test)]
+pub(crate) fn pin<T: Record>(made: &T, level: Severity, line: &str) {
+    assert_eq!(T::LEVEL, level, "the level of {}", T::EVENT);
+    assert_eq!(
+        assemble(T::EVENT, 0, &fields_of(made)).as_deref(),
+        Some(line),
+        "the line of {}",
+        T::EVENT
+    );
 }
 
 /// A record with its level and the moment given.
@@ -303,59 +318,23 @@ pub fn request_span(id: &str) -> tracing::Span {
     tracing::info_span!(target: TARGET, "request", request = id)
 }
 
-/// The level of a record made by name (`record`), from its event name: the
-/// table of the events the API, the Dashboard, OIDC, the gateway, Ingress,
-/// credentials, TLS, the runner and the engine still make by name. A name
-/// not in it is INFO (`structure_log.rs` fails on a name made by name that
-/// has no row, so none is forgotten silently). A record
-/// of a type has its level in the type ([`Record::LEVEL`]); this table goes
-/// when the last of those is a type.
+/// The level of a record made by name ([`record`]), from its event name:
+/// the table of the events the callers of [`record`] write, and no others.
+/// Those callers are `main.rs`, `runner/`, and `engine/`, which the work on
+/// a process per Application (#100) is changing; `structure_log.rs` counts
+/// them by file and fails on any other. A name not in the table is INFO. A
+/// record of a type has its level in the type ([`Record::LEVEL`]). This table
+/// goes with [`record`], after #100.
 fn level_of(event: &str) -> Level {
     match event {
-        "engine-failed"
-        | "platform-database-failed"
-        | "operation-log-failed"
-        | "operation-log-unwritten"
-        | "own-database-failed"
-        | "randomness-failed"
-        | "uncaught"
-        | "sessions-unavailable"
-        | "credentials-sealing-incomplete" => Level::ERROR,
-        "operations-busy"
-        | "set-cookie-dropped"
-        | "resource-login-failed"
-        | "resource-login-warning"
-        | "identity-provider-refused"
-        | "identity-provider-unanswered"
-        | "session-ended"
-        | "tls-certificate-refused"
-        | "postgres-version-unsupported"
-        | "storage-root-unusable"
-        | "oidc-connection-unusable"
-        | "oidc-connect-failed" => Level::WARN,
-        // Every name still made by name has its row, the INFO ones too:
-        // `structure_log.rs` fails on a name that has none, so a forgotten
-        // row is a failing test and not a record at the wrong level.
-        "credentials-sealed"
-        | "credentials-sealed-old-copies"
-        | "host-call"
-        | "listening"
-        | "oidc-connected"
-        | "outbound-host-added"
-        | "outbound-host-removed"
-        | "printed"
-        | "request"
-        | "resource-changed"
-        | "resource-location-changed"
-        | "resource-logins-replaced"
-        | "resource-registered"
-        | "resource-removed"
-        | "tls-certificate-loaded"
-        | "tool-credential-ended"
-        | "tool-sign-in-ended"
-        | "went-back"
-        | "contributors-changed"
-        | "sharing-changed" => Level::INFO,
+        // `runner/mod.rs`, `engine/mod.rs`.
+        "engine-failed" | "uncaught" => Level::ERROR,
+        // `main.rs`.
+        "storage-root-unusable" | "postgres-version-unsupported" | "oidc-connection-unusable" => {
+            Level::WARN
+        }
+        // `main.rs`, `runner/host.rs`, `runner/mod.rs`.
+        "listening" | "host-call" | "printed" => Level::INFO,
         // A name that is in none of the rows (a new type is a type).
         _ => Level::INFO,
     }
@@ -811,7 +790,7 @@ mod tests {
             for n in 0..200 {
                 let level_event = [
                     "uncaught",
-                    "operations-busy",
+                    "storage-root-unusable",
                     "request",
                     "project-looked-at",
                 ][n % 4];
@@ -828,7 +807,7 @@ mod tests {
     #[test]
     fn each_event_has_its_table_level() {
         assert_eq!(level_of("uncaught"), Level::ERROR);
-        assert_eq!(level_of("operations-busy"), Level::WARN);
+        assert_eq!(level_of("storage-root-unusable"), Level::WARN);
         assert_eq!(level_of("listening"), Level::INFO);
         assert_eq!(level_of("a-name-nobody-listed"), Level::INFO);
     }
@@ -994,7 +973,7 @@ mod tests {
     fn the_level_filter_at_each_of_the_four_levels() {
         let events = [
             "uncaught",
-            "operations-busy",
+            "storage-root-unusable",
             "request",
             "project-looked-at",
             "listening",
@@ -1017,11 +996,11 @@ mod tests {
         assert_eq!(written(Level::ERROR), vec!["uncaught", "listening"]);
         assert_eq!(
             written(Level::WARN),
-            vec!["uncaught", "operations-busy", "listening"]
+            vec!["uncaught", "storage-root-unusable", "listening"]
         );
         assert_eq!(
             written(Level::INFO),
-            vec!["uncaught", "operations-busy", "request", "listening"]
+            vec!["uncaught", "storage-root-unusable", "request", "listening"]
         );
         assert_eq!(written(Level::DEBUG), events.to_vec());
     }

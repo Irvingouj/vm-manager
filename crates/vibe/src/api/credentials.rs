@@ -4,7 +4,6 @@ use axum::extract::State;
 use bytes::Bytes;
 use hyper::StatusCode;
 use serde::Serialize;
-use serde_json::json;
 
 use super::error::{ApiError, Sealing};
 use super::extract::{
@@ -111,7 +110,9 @@ pub(super) async fn make_credential<H: ApiHost>(
         Ok(made) => made,
         Err(MakeError::Database(error)) => return Err(ApiError::Database(error)),
         Err(MakeError::Randomness) => {
-            log::record("randomness-failed", json!({ "for": "a tool credential" }));
+            log::report(&crate::random::RandomnessFailed {
+                wanted: crate::random::Wanted::ToolCredential,
+            });
             return Err(ApiError::NoRandomness);
         }
     };

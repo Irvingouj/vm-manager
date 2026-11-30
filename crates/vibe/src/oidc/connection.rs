@@ -304,6 +304,21 @@ fn invalid_issuer(why: impl std::fmt::Display) -> Answer {
 #[error("the setup credential is not the live one")]
 pub struct SetupUsedUp;
 
+log::record_type! {
+    /// The platform could not prepare its calls to the identity provider.
+    OidcConnectFailed = "oidc-connect-failed", Warn { error: String }
+}
+
+log::record_type! {
+    /// An OIDC connection was stored and put in use (nothing of the secret).
+    OidcConnected<'a> = "oidc-connected", Info {
+        issuer: &'a str,
+        client_id: &'a str,
+        administrators_group: &'a str,
+        by: &'a str,
+    }
+}
+
 impl Oidc {
     /// Takes the connection the platform database holds into use, at
     /// start; `false` when its client secret does not open with this
@@ -341,10 +356,9 @@ impl Oidc {
         let connected = match Connected::new(asked.settings, &asked.administrators_group) {
             Ok(connected) => connected,
             Err(message) => {
-                log::record(
-                    "oidc-connect-failed",
-                    json!({ "error": message.to_string() }),
-                );
+                log::report(&OidcConnectFailed {
+                    error: message.to_string(),
+                });
                 return Ok(Answer::error(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "unavailable",
@@ -374,7 +388,9 @@ impl Oidc {
                 .to_vec(),
             &binding(),
         ) else {
-            log::record("randomness-failed", json!({ "for": "the OIDC connection" }));
+            log::report(&crate::random::RandomnessFailed {
+                wanted: crate::random::Wanted::OidcConnection,
+            });
             return Ok(Answer::error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "unavailable",
@@ -386,15 +402,12 @@ impl Oidc {
             Ok(None) => return Err(SetupUsedUp),
             Err(error) => return Ok(Answer::unavailable(&error)),
         };
-        log::record(
-            "oidc-connected",
-            json!({
-                "issuer": stored.issuer,
-                "client_id": stored.client_id,
-                "administrators_group": stored.administrators_group,
-                "by": stored.connected_by,
-            }),
-        );
+        log::report(&OidcConnected {
+            issuer: &stored.issuer,
+            client_id: &stored.client_id,
+            administrators_group: &stored.administrators_group,
+            by: &stored.connected_by,
+        });
         let view = stored.view();
         self.live.set(stored.generation, Arc::new(connected));
         Ok(Answer::json(StatusCode::OK, &view))
@@ -481,4 +494,29 @@ async fn store(
             Stored::from_row(&row).map(Some)
         })
         .await
+}
+
+#[cfg(test)]
+mod record_tests {
+    use super::*;
+    use crate::log::{Severity, pin};
+
+    #[test]
+    fn the_records_are_written_as_the_by_name_code_wrote_them() {
+        pin(
+            &OidcConnectFailed { error: "e".into() },
+            Severity::Warn,
+            r#"{"error":"e","event":"oidc-connect-failed","time_ms":0}"#,
+        );
+        pin(
+            &OidcConnected {
+                issuer: "https://i",
+                client_id: "c",
+                administrators_group: "g",
+                by: "u",
+            },
+            Severity::Info,
+            r#"{"administrators_group":"g","by":"u","client_id":"c","event":"oidc-connected","issuer":"https://i","time_ms":0}"#,
+        );
+    }
 }

@@ -20,7 +20,7 @@ The package `vibe` (`crates/vibe`) is one crate: the platform program (`vibe ser
 - `log`: the program's log, one JSON record per line.
 - `hex`: bytes as lower-case hex, the one encoder.
 - `hidden`: a value never shown: the one secret type, overwritten when dropped, and the one comparison of secrets.
-- `random`: randomness from the operating system, the one source, and the one error when there is none.
+- `random`: randomness from the operating system, the one source, and the one error when there is none, and the record of it (`RandomnessFailed`, with what the randomness was for).
 - `disk`: the modes of the program's files and folders by name, and the one write that lands whole or not at all.
 - `http_drive`: driving a hyper client connection beside the answer read from it.
 - `client`: the parts of an HTTP/1.1 client call: TLS with the trust passed in, hyper's handshake, one request and its answer read whole to a bound.

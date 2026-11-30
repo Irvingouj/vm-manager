@@ -207,10 +207,9 @@ impl Ingress {
             }
             Ok(None) => admin_pages::no_application(viewer, name),
             Err(error) => {
-                crate::log::record(
-                    "platform-database-failed",
-                    serde_json::json!({ "error": error.to_string() }),
-                );
+                crate::log::report(&crate::platform_db::PlatformDatabaseFailed {
+                    error: error.to_string(),
+                });
                 pages::refused(viewer, name, &Refusal::Unavailable)
             }
         }
@@ -548,10 +547,9 @@ impl Ingress {
     /// One record of a platform database that did not answer, as the API's
     /// own `503` writes.
     fn database_failed(&self, error: &crate::platform_db::DbError) {
-        crate::log::record(
-            "platform-database-failed",
-            serde_json::json!({ "error": error.to_string() }),
-        );
+        crate::log::report(&crate::platform_db::PlatformDatabaseFailed {
+            error: error.to_string(),
+        });
     }
 
     /// `GET /admin/outbound`: the list from memory, as `GET

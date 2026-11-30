@@ -293,6 +293,11 @@ fn read_form(form: ToolForm) -> Option<Posted> {
 
 type Page = Response<Full<Bytes>>;
 
+log::record_type! {
+    /// A tool sign-in was ended by the platform.
+    ToolSignInEnded = "tool-sign-in-ended", Info { reason: &'static str }
+}
+
 impl Oidc {
     /// Step 1: `GET /tool`.
     pub(super) async fn tool_begin(
@@ -609,10 +614,9 @@ impl Oidc {
             return Ok(pages::tool_over(&self.domain));
         };
         if wrong >= MAX_WRONG_CODES {
-            log::record(
-                "tool-sign-in-ended",
-                json!({ "reason": "wrong-check-codes" }),
-            );
+            log::report(&ToolSignInEnded {
+                reason: "wrong-check-codes",
+            });
             return Ok(pages::tool_over(&self.domain));
         }
         Ok(pages::tool_ask(
@@ -707,7 +711,9 @@ impl Oidc {
             Ok(None) => return not_confirmed(),
             Err(MakeError::Database(error)) => return Answer::unavailable(&error),
             Err(MakeError::Randomness) => {
-                log::record("randomness-failed", json!({ "for": "a tool credential" }));
+                log::report(&crate::random::RandomnessFailed {
+                    wanted: crate::random::Wanted::ToolCredential,
+                });
                 return Answer::error(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "unavailable",
@@ -775,6 +781,17 @@ pub struct TakeBody {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_record_is_written_as_the_by_name_code_wrote_it() {
+        crate::log::pin(
+            &super::ToolSignInEnded {
+                reason: "wrong-check-codes",
+            },
+            crate::log::Severity::Info,
+            r#"{"event":"tool-sign-in-ended","reason":"wrong-check-codes","time_ms":0}"#,
+        );
+    }
+
     use super::{check_code, crockford, shown_code};
 
     #[test]

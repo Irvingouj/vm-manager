@@ -12,7 +12,6 @@ use std::sync::Arc;
 
 use axum::extract::State;
 use hyper::StatusCode;
-use serde_json::json;
 
 use super::error::{
     ApiError, Full, Meanwhile, PullFailed, Sealing, Stopped, Taken, Unavailable, WrongKind,
@@ -228,6 +227,59 @@ impl<'a> ResourceRead<'a> {
 #[error("{0}")]
 pub(crate) struct GrantsUnknown(pub(crate) String);
 
+log::record_type! {
+    /// A login of a Resource did not pass its check, so nothing was written.
+    ResourceLoginFailed<'a> = "resource-login-failed", Warn {
+        resource: &'a str,
+        login: resources::Which,
+        why: &'static str,
+    }
+}
+
+log::record_type! {
+    /// A login of a Resource passed its check with a warning.
+    ResourceLoginWarning<'a> = "resource-login-warning", Warn {
+        resource: &'a str,
+        login: resources::Which,
+        reason: resources::WarningReason,
+    }
+}
+
+log::record_type! {
+    /// A Resource was registered.
+    ResourceRegistered<'a> = "resource-registered", Info {
+        resource: &'a str,
+        kind: &'static str,
+        by: &'a str,
+    }
+}
+
+log::record_type! {
+    /// A Resource's description, owner or contact was changed.
+    ResourceChanged<'a> = "resource-changed", Info {
+        resource: &'a str,
+        fields: Vec<&'static str>,
+        by: &'a str,
+    }
+}
+
+log::record_type! {
+    /// A Resource's connection was replaced; which members were given.
+    ResourceLoginsReplaced<'a> = "resource-logins-replaced", Info {
+        resource: &'a str,
+        members: &'a [&'static str],
+        by: &'a str,
+    }
+}
+
+log::record_type! {
+    /// The Operation log's entry of a structure pull could not be completed.
+    OperationLogUnwritten<'a> = "operation-log-unwritten", Error {
+        resource: &'a str,
+        error: String,
+    }
+}
+
 impl Api {
     /// The Resources, as the User may read them.
     async fn resources_list(&self, user: &User) -> Result<Answer, ApiError> {
@@ -322,36 +374,27 @@ impl Api {
         };
         if !checked.failures.is_empty() {
             for failure in &checked.failures {
-                log::record(
-                    "resource-login-failed",
-                    json!({
-                        "resource": &new.name,
-                        "login": failure.login.word(),
-                        "why": failure.why,
-                    }),
-                );
+                log::report(&ResourceLoginFailed {
+                    resource: &new.name,
+                    login: failure.login,
+                    why: failure.why,
+                });
             }
             return Err(ApiError::LoginFailed(checked.failures));
         }
         Ok(match self.resources.register(new, &user.id).await? {
             Registered::Registered(resource) => {
-                log::record(
-                    "resource-registered",
-                    json!({
-                        "resource": &resource.name,
-                        "kind": resource.kind.name(),
-                        "by": &user.id,
-                    }),
-                );
+                log::report(&ResourceRegistered {
+                    resource: &resource.name,
+                    kind: resource.kind.name(),
+                    by: &user.id,
+                });
                 for warning in &checked.warnings {
-                    log::record(
-                        "resource-login-warning",
-                        json!({
-                            "resource": &resource.name,
-                            "login": warning.login.word(),
-                            "reason": warning.reason.word(),
-                        }),
-                    );
+                    log::report(&ResourceLoginWarning {
+                        resource: &resource.name,
+                        login: warning.login,
+                        reason: warning.reason,
+                    });
                 }
                 Answer::json(
                     StatusCode::CREATED,
@@ -583,10 +626,10 @@ impl Api {
         unsettled.settled();
         // The record is written once the removal is in force, before the
         // cleaning: a request given up meanwhile still has it.
-        log::record(
-            "resource-removed",
-            json!({ "resource": &resource.name, "by": &user.id }),
-        );
+        log::report(&resources::ResourceRemoved {
+            resource: &resource.name,
+            by: &user.id,
+        });
         let directory_cleaned = match resource.kind {
             // Cleaned only while the directory is held (`forget_removed`):
             // without the hold it is left, and the answer says so.
@@ -694,10 +737,11 @@ impl Api {
         );
         unsettled.settled();
         let fields: Vec<&str> = change.fields();
-        log::record(
-            "resource-changed",
-            json!({ "resource": &resource.name, "fields": fields, "by": &user.id }),
-        );
+        log::report(&ResourceChanged {
+            resource: &resource.name,
+            fields,
+            by: &user.id,
+        });
         // The answer is the view, as it is now; the Grants, if memory did
         // not know them, are read back within the request's bound, under
         // the turn this write still holds.
@@ -849,14 +893,11 @@ impl Api {
         };
         if !checked.failures.is_empty() {
             for failure in &checked.failures {
-                log::record(
-                    "resource-login-failed",
-                    json!({
-                        "resource": &resource.name,
-                        "login": failure.login.word(),
-                        "why": failure.why,
-                    }),
-                );
+                log::report(&ResourceLoginFailed {
+                    resource: &resource.name,
+                    login: failure.login,
+                    why: failure.why,
+                });
             }
             return Err(ApiError::LoginFailed(checked.failures));
         }
@@ -921,23 +962,17 @@ impl Api {
         }
         self.resources.install_connection(resource, new);
         unsettled.settled();
-        log::record(
-            "resource-logins-replaced",
-            json!({
-                "resource": &resource.name,
-                "members": change.members,
-                "by": &user.id,
-            }),
-        );
+        log::report(&ResourceLoginsReplaced {
+            resource: &resource.name,
+            members: &change.members,
+            by: &user.id,
+        });
         for warning in &checked.warnings {
-            log::record(
-                "resource-login-warning",
-                json!({
-                    "resource": &resource.name,
-                    "login": warning.login.word(),
-                    "reason": warning.reason.word(),
-                }),
-            );
+            log::report(&ResourceLoginWarning {
+                resource: &resource.name,
+                login: warning.login,
+                reason: warning.reason,
+            });
         }
         match self
             .resources
@@ -1037,10 +1072,10 @@ impl Api {
         });
         if same {
             if let Some(pending) = resource.take_location_change() {
-                log::record(
-                    "resource-location-changed",
-                    json!({ "resource": name, "by": pending.by }),
-                );
+                log::report(&resources::ResourceLocationChanged {
+                    resource: name,
+                    by: &pending.by,
+                });
             }
             return Ok(Answer::json(
                 StatusCode::OK,
@@ -1120,10 +1155,10 @@ impl Api {
                 resource.install_location(backend);
                 // The record is written before the cleaning: a request given
                 // up meanwhile still has the record of the change in force.
-                log::record(
-                    "resource-location-changed",
-                    json!({ "resource": name, "by": &user.id }),
-                );
+                log::report(&resources::ResourceLocationChanged {
+                    resource: name,
+                    by: &user.id,
+                });
                 current.clean(std::time::Duration::from_secs(5)).await;
                 Ok(Answer::json(
                     StatusCode::OK,
@@ -1155,10 +1190,10 @@ impl Api {
                 // request's own is cleared without one, as it wrote nothing.
                 let pending = resource.take_location_change();
                 if !ours && let Some(pending) = pending {
-                    log::record(
-                        "resource-location-changed",
-                        json!({ "resource": name, "by": pending.by }),
-                    );
+                    log::report(&resources::ResourceLocationChanged {
+                        resource: name,
+                        by: &pending.by,
+                    });
                 }
                 current.clean(std::time::Duration::from_secs(5)).await;
                 Ok(Answer::json(
@@ -1415,10 +1450,10 @@ impl Api {
                 began_nothing: false,
             };
             if let Err(error) = self.log.finish(id, &ending).await {
-                log::record(
-                    "operation-log-unwritten",
-                    json!({ "resource": name, "error": error.to_string() }),
-                );
+                log::report(&OperationLogUnwritten {
+                    resource: name,
+                    error: error.to_string(),
+                });
             }
             return Ok(answer);
         }
@@ -1438,10 +1473,10 @@ impl Api {
                 began_nothing: false,
             };
             if let Err(error) = self.log.finish(id, &ending).await {
-                log::record(
-                    "operation-log-unwritten",
-                    json!({ "resource": name, "error": error.to_string() }),
-                );
+                log::report(&OperationLogUnwritten {
+                    resource: name,
+                    error: error.to_string(),
+                });
             }
             return Err(ApiError::PullFailed(PullFailed::Busy(name.to_owned())));
         };
@@ -1493,10 +1528,10 @@ impl Api {
             },
         };
         if let Err(error) = self.log.finish(id, &ending).await {
-            log::record(
-                "operation-log-unwritten",
-                json!({ "resource": name, "error": error.to_string() }),
-            );
+            log::report(&OperationLogUnwritten {
+                resource: name,
+                error: error.to_string(),
+            });
         }
         answer.map_err(|failed| {
             let name = name.to_owned();
@@ -1526,5 +1561,85 @@ impl Api {
             }
         }
         Ok(known)
+    }
+}
+
+#[cfg(test)]
+mod record_tests {
+    use super::*;
+    use crate::log::{Severity, pin};
+    use crate::resources::{ResourceLocationChanged, ResourceRemoved, WarningReason, Which};
+
+    #[test]
+    fn the_records_are_written_as_the_by_name_code_wrote_them() {
+        pin(
+            &ResourceLoginFailed {
+                resource: "db",
+                login: Which::Read,
+                why: "timed-out",
+            },
+            Severity::Warn,
+            r#"{"event":"resource-login-failed","login":"read","resource":"db","time_ms":0,"why":"timed-out"}"#,
+        );
+        pin(
+            &ResourceLoginWarning {
+                resource: "db",
+                login: Which::Structure,
+                reason: WarningReason::StructureLoginCanRead,
+            },
+            Severity::Warn,
+            r#"{"event":"resource-login-warning","login":"structure","reason":"structure-login-can-read","resource":"db","time_ms":0}"#,
+        );
+        pin(
+            &ResourceRegistered {
+                resource: "db",
+                kind: "postgres",
+                by: "u1",
+            },
+            Severity::Info,
+            r#"{"by":"u1","event":"resource-registered","kind":"postgres","resource":"db","time_ms":0}"#,
+        );
+        pin(
+            &ResourceChanged {
+                resource: "db",
+                fields: vec!["description", "owner"],
+                by: "u1",
+            },
+            Severity::Info,
+            r#"{"by":"u1","event":"resource-changed","fields":["description","owner"],"resource":"db","time_ms":0}"#,
+        );
+        pin(
+            &ResourceLoginsReplaced {
+                resource: "db",
+                members: &["host", "read"],
+                by: "u1",
+            },
+            Severity::Info,
+            r#"{"by":"u1","event":"resource-logins-replaced","members":["host","read"],"resource":"db","time_ms":0}"#,
+        );
+        pin(
+            &OperationLogUnwritten {
+                resource: "db",
+                error: "e".into(),
+            },
+            Severity::Error,
+            r#"{"error":"e","event":"operation-log-unwritten","resource":"db","time_ms":0}"#,
+        );
+        pin(
+            &ResourceRemoved {
+                resource: "db",
+                by: "u1",
+            },
+            Severity::Info,
+            r#"{"by":"u1","event":"resource-removed","resource":"db","time_ms":0}"#,
+        );
+        pin(
+            &ResourceLocationChanged {
+                resource: "files",
+                by: "u1",
+            },
+            Severity::Info,
+            r#"{"by":"u1","event":"resource-location-changed","resource":"files","time_ms":0}"#,
+        );
     }
 }

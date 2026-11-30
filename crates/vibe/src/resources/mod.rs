@@ -244,6 +244,8 @@ mod resource;
 pub use check::{Checked, Evidence, Failure, Warning, WarningReason, Which};
 pub use connection::{Connection, Login};
 pub use read_back::ReadBack;
+pub(crate) use register::ResourceRemoved;
+pub(crate) use resource::ResourceLocationChanged;
 pub use resource::{GrantEntry, Logins, NewReach, NewResource, PULLS_AT_ONCE, Resource, Unsettled};
 
 /// A change of a Storage Resource's location whose answer was lost: who

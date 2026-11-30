@@ -61,7 +61,6 @@ use hyper::header::{CONTENT_LENGTH, HOST, HeaderName, HeaderValue, SET_COOKIE, T
 use hyper::http::request::Parts;
 use hyper::{HeaderMap, Method, Request, Response, StatusCode};
 use openworkers_core::{HttpMethod, HttpRequest, RequestBody};
-use serde_json::json;
 use tokio::sync::{mpsc, watch};
 use tokio_postgres::error::SqlState;
 
@@ -396,10 +395,9 @@ impl Ingress {
                     // A write on its way is no failure: it is waited out by
                     // asking again at a later request.
                     if error.code() != Some(&SqlState::LOCK_NOT_AVAILABLE) {
-                        log::record(
-                            "platform-database-failed",
-                            json!({ "error": error.to_string() }),
-                        );
+                        log::report(&crate::platform_db::PlatformDatabaseFailed {
+                            error: error.to_string(),
+                        });
                     }
                     Found::NotKnown
                 }
@@ -850,16 +848,31 @@ fn copy_headers(headers: &mut HeaderMap, in_flight: &InFlight, code: Vec<(String
         if name == SET_COOKIE
             && let Some(dropped) = cookies::judge_set_cookie(value.as_bytes())
         {
-            log::record(
-                "set-cookie-dropped",
-                json!({
-                    "application": &*in_flight.application,
-                    "reason": dropped.reason(),
-                }),
-            );
+            log::report(&SetCookieDropped {
+                application: &in_flight.application,
+                reason: dropped.reason(),
+            });
             continue;
         }
         headers.append(name, value);
+    }
+}
+
+log::record_type! {
+    /// A `Set-Cookie` of an Application was dropped.
+    SetCookieDropped<'a> = "set-cookie-dropped", Warn { application: &'a str, reason: &'a str }
+}
+
+log::record_type! {
+    /// A request was answered: the one record of it, written last.
+    RequestServed<'a> = "request", Info {
+        request: &'a str,
+        application: Option<&'a str>,
+        version: Option<u64>,
+        user: Option<&'a str>,
+        method: &'a str,
+        path: &'a str,
+        status: u16,
     }
 }
 
@@ -871,18 +884,15 @@ fn finish<B: Into<Sent>>(known: &Known<'_>, response: Response<B>) -> Response<S
 /// [`finish`] for an answer whose body is already what it is sent as
 /// (crate::hosts's, for the routes axum answers).
 pub(crate) fn finish_as_it_is<B>(known: &Known<'_>, response: Response<B>) -> Response<B> {
-    log::record(
-        "request",
-        json!({
-            "request": known.request,
-            "application": known.application,
-            "version": known.version,
-            "user": known.user,
-            "method": known.method,
-            "path": known.path,
-            "status": response.status().as_u16(),
-        }),
-    );
+    log::report(&RequestServed {
+        request: known.request,
+        application: known.application,
+        version: known.version,
+        user: known.user,
+        method: known.method,
+        path: known.path,
+        status: response.status().as_u16(),
+    });
     let mut response = response;
     if let Ok(id) = HeaderValue::from_str(known.request) {
         response
@@ -1092,5 +1102,49 @@ mod host_name_tests {
         assert_eq!(of(""), None);
         assert_eq!(of("   "), None);
         assert_eq!(of(":"), None);
+    }
+}
+
+#[cfg(test)]
+mod record_tests {
+    use super::*;
+    use crate::log::{Severity, pin};
+
+    #[test]
+    fn the_records_are_written_as_the_by_name_code_wrote_them() {
+        pin(
+            &SetCookieDropped {
+                application: "notes",
+                reason: "domain",
+            },
+            Severity::Warn,
+            r#"{"application":"notes","event":"set-cookie-dropped","reason":"domain","time_ms":0}"#,
+        );
+        pin(
+            &RequestServed {
+                request: "r1",
+                application: Some("notes"),
+                version: Some(3),
+                user: None,
+                method: "GET",
+                path: "/x",
+                status: 200,
+            },
+            Severity::Info,
+            r#"{"application":"notes","event":"request","method":"GET","path":"/x","request":"r1","status":200,"time_ms":0,"user":null,"version":3}"#,
+        );
+        pin(
+            &RequestServed {
+                request: "r2",
+                application: None,
+                version: None,
+                user: Some("u"),
+                method: "POST",
+                path: "/",
+                status: 404,
+            },
+            Severity::Info,
+            r#"{"application":null,"event":"request","method":"POST","path":"/","request":"r2","status":404,"time_ms":0,"user":"u","version":null}"#,
+        );
     }
 }

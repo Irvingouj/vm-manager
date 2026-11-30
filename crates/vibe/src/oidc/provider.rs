@@ -369,10 +369,10 @@ impl Provider {
             let error = serde_json::from_slice::<Value>(&answer.body)
                 .ok()
                 .and_then(|v| v.get("error").and_then(Value::as_str).map(error_code));
-            log::record(
-                "identity-provider-refused",
-                serde_json::json!({ "status": answer.status, "error": error }),
-            );
+            log::report(&IdentityProviderRefused {
+                status: answer.status,
+                error,
+            });
             return Err(Problem::Refused);
         }
         if answer.status != 200 {
@@ -477,14 +477,72 @@ fn untrusted(refusal: Refusal) -> &'static str {
 /// A record of what went wrong with a call: which, and what kind; nothing
 /// that was sent or received.
 fn log_problem(call: &str, problem: &str, status: Option<u16>) {
-    log::record(
-        "identity-provider-unanswered",
-        serde_json::json!({ "call": call, "problem": problem, "status": status }),
-    );
+    log::report(&IdentityProviderUnanswered {
+        call,
+        problem,
+        status,
+    });
+}
+
+log::record_type! {
+    /// The identity provider refused with a 4xx: its `error` code only.
+    IdentityProviderRefused = "identity-provider-refused", Warn {
+        status: u16,
+        error: Option<String>,
+    }
+}
+
+log::record_type! {
+    /// What went wrong with a call to the identity provider: which, and what
+    /// kind; nothing that was sent or received.
+    IdentityProviderUnanswered<'a> = "identity-provider-unanswered", Warn {
+        call: &'a str,
+        problem: &'a str,
+        status: Option<u16>,
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_records_are_written_as_the_by_name_code_wrote_them() {
+        use crate::log::{Severity, pin};
+        pin(
+            &super::IdentityProviderRefused {
+                status: 400,
+                error: Some("invalid_grant".into()),
+            },
+            Severity::Warn,
+            r#"{"error":"invalid_grant","event":"identity-provider-refused","status":400,"time_ms":0}"#,
+        );
+        pin(
+            &super::IdentityProviderRefused {
+                status: 401,
+                error: None,
+            },
+            Severity::Warn,
+            r#"{"error":null,"event":"identity-provider-refused","status":401,"time_ms":0}"#,
+        );
+        pin(
+            &super::IdentityProviderUnanswered {
+                call: "token",
+                problem: "status",
+                status: Some(503),
+            },
+            Severity::Warn,
+            r#"{"call":"token","event":"identity-provider-unanswered","problem":"status","status":503,"time_ms":0}"#,
+        );
+        pin(
+            &super::IdentityProviderUnanswered {
+                call: "token",
+                problem: "not-json",
+                status: None,
+            },
+            Severity::Warn,
+            r#"{"call":"token","event":"identity-provider-unanswered","problem":"not-json","status":null,"time_ms":0}"#,
+        );
+    }
+
     use super::{ClockError, Expected, Keys, Refused, Secret, judged};
     use serde_json::json;
 

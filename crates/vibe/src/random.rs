@@ -14,6 +14,25 @@
 #[error("the operating system gave no randomness")]
 pub struct NoRandomness;
 
+/// What a refused randomness was for, as the record says it.
+#[derive(Clone, Copy, serde::Serialize)]
+pub enum Wanted {
+    /// A credential for the tool.
+    #[serde(rename = "a tool credential")]
+    ToolCredential,
+    /// The seal of the OIDC connection's client secret.
+    #[serde(rename = "the OIDC connection")]
+    OidcConnection,
+}
+
+crate::log::record_type! {
+    /// The operating system gave no randomness for something that needed it.
+    RandomnessFailed = "randomness-failed", Error {
+        #[serde(rename = "for")]
+        wanted: Wanted
+    }
+}
+
 /// `buffer` filled with random bytes.
 pub fn fill(buffer: &mut [u8]) -> Result<(), NoRandomness> {
     getrandom::fill(buffer).map_err(|_| NoRandomness)
@@ -39,6 +58,25 @@ pub fn uuid() -> Result<uuid::Uuid, NoRandomness> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_record_is_written_as_the_by_name_code_wrote_it() {
+        use crate::log::{Severity, pin};
+        pin(
+            &RandomnessFailed {
+                wanted: Wanted::ToolCredential,
+            },
+            Severity::Error,
+            r#"{"event":"randomness-failed","for":"a tool credential","time_ms":0}"#,
+        );
+        pin(
+            &RandomnessFailed {
+                wanted: Wanted::OidcConnection,
+            },
+            Severity::Error,
+            r#"{"event":"randomness-failed","for":"the OIDC connection","time_ms":0}"#,
+        );
+    }
 
     #[test]
     fn random_bytes_differ_and_have_their_length() {

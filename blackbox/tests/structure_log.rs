@@ -236,43 +236,55 @@ fn level_rows(log_code: &str) -> Vec<String> {
         .collect()
 }
 
-/// The callers by name in the folders the record types have not reached,
-/// of a name that is also a type: file, name and how many. Exact, and it
-/// only shrinks: a caller converted is a row less.
-const BY_NAME_OF_A_TYPE: [(&str, &str, usize); 6] = [
-    (
-        "crates/vibe/src/api/admin.rs",
-        "platform-database-failed",
-        2,
-    ),
-    (
-        "crates/vibe/src/api/resources.rs",
-        "resource-location-changed",
-        3,
-    ),
-    ("crates/vibe/src/api/resources.rs", "resource-removed", 1),
-    (
-        "crates/vibe/src/dashboard/admin.rs",
-        "platform-database-failed",
-        2,
-    ),
-    (
-        "crates/vibe/src/dashboard/mod.rs",
-        "platform-database-failed",
-        2,
-    ),
-    ("crates/vibe/src/ingress.rs", "platform-database-failed", 1),
+/// The callers of `log::record` (the by-name function; removed after #100):
+/// the files another effort owns (a process per Application) and how many
+/// calls each makes. Exact, and it only shrinks: a caller converted to a
+/// record type is a row less. Any other file calling it, in any form of
+/// import, fails.
+const BY_NAME: [(&str, usize); 4] = [
+    ("crates/vibe/src/engine/mod.rs", 1),
+    ("crates/vibe/src/main.rs", 4),
+    ("crates/vibe/src/runner/host.rs", 1),
+    ("crates/vibe/src/runner/mod.rs", 3),
 ];
 
-/// Callers whose name is not a literal (`log::record(event, ..)`): file and
-/// how many. Their names are rows of `level_of` all the same.
-const BY_A_VARIABLE: [(&str, usize); 1] = [("crates/vibe/src/api/applications.rs", 1)];
+/// The events those callers write, which are all the rows `level_of` has.
+const BY_NAME_EVENTS: [&str; 8] = [
+    "engine-failed",
+    "host-call",
+    "listening",
+    "oidc-connection-unusable",
+    "postgres-version-unsupported",
+    "printed",
+    "storage-root-unusable",
+    "uncaught",
+];
+
+/// Whether `code` reaches the by-name function in any way but a call spelled
+/// `log::record(`: an import (`use crate::log::record`, `log::record as r`,
+/// `log::{.., record}`), a glob (`log::*`), a re-export, or the module
+/// renamed (`log as l`).
+fn reaches_by_name_otherwise(code: &str) -> bool {
+    let named = code.match_indices("log::record").any(|(at, mark)| {
+        let rest = &code[at + mark.len()..];
+        !rest.starts_with('(') && !rest.starts_with("_type") && !rest.starts_with("ed")
+    });
+    let grouped = code.match_indices("log::{").any(|(at, mark)| {
+        let group = code[at + mark.len()..].split('}').next().unwrap_or("");
+        group.contains("self as")
+            || group
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .any(|word| word == "record")
+    });
+    named || grouped || code.contains("log::*") || code.contains("log as ")
+}
 
 #[test]
 fn an_event_has_one_type_one_level_and_no_second_way_in() {
     let mut types: Vec<(String, String, String)> = Vec::new();
     let mut named: Vec<(String, Option<String>)> = Vec::new();
     let mut rows: Vec<String> = Vec::new();
+    let mut problems = Vec::new();
     for file in all_code() {
         let (path, code) = file;
         let made = made_in(&code);
@@ -284,11 +296,15 @@ fn an_event_has_one_type_one_level_and_no_second_way_in() {
         }
         if path == LOG {
             rows = level_rows(&code);
+        } else if reaches_by_name_otherwise(&code) {
+            problems.push(format!(
+                "{path} reaches `log::record` otherwise than by calling it (an import, a glob, \
+                 a re-export, the module renamed): a record is a type (`log::report`)"
+            ));
         }
     }
     assert!(types.len() > 30, "the record types were not found");
     assert!(!rows.is_empty(), "{LOG}: the table of levels was not found");
-    let mut problems = Vec::new();
     for (name, level, path) in &types {
         for (other, other_level, other_path) in &types {
             if name == other && path != other_path {
@@ -307,44 +323,47 @@ fn an_event_has_one_type_one_level_and_no_second_way_in() {
             problems.push(format!("{name} is two types in {path}"));
         }
     }
-    let mut of_a_type: std::collections::BTreeMap<(String, String), usize> = Default::default();
-    let mut by_a_variable: std::collections::BTreeMap<String, usize> = Default::default();
+    let mut by_file: std::collections::BTreeMap<String, usize> = Default::default();
+    let mut events: std::collections::BTreeSet<String> = Default::default();
     for (path, name) in &named {
+        *by_file.entry(path.clone()).or_default() += 1;
         match name {
-            None => *by_a_variable.entry(path.clone()).or_default() += 1,
+            None => problems.push(format!(
+                "{path} calls `log::record` with a name that is no literal: the event names \
+                 of the by-name callers are listed here"
+            )),
             Some(name) => {
-                if !rows.contains(name) {
-                    problems.push(format!(
-                        "{path} makes `{name}` by name and `level_of` has no row for it: add \
-                         the row (a name with none would be written at INFO without a word)"
-                    ));
-                }
+                events.insert(name.clone());
                 if types.iter().any(|t| t.0 == *name) {
-                    *of_a_type.entry((path.clone(), name.clone())).or_default() += 1;
+                    problems.push(format!(
+                        "{path} makes `{name}` by name and it is also a type: use the type"
+                    ));
                 }
             }
         }
     }
-    let known: Vec<((String, String), usize)> = BY_NAME_OF_A_TYPE
-        .iter()
-        .map(|(f, n, c)| (((*f).to_owned(), (*n).to_owned()), *c))
-        .collect();
-    let now: Vec<((String, String), usize)> = of_a_type.into_iter().collect();
+    let known: Vec<(String, usize)> = BY_NAME.iter().map(|(f, c)| ((*f).to_owned(), *c)).collect();
+    let now: Vec<(String, usize)> = by_file.into_iter().collect();
     if known != now {
         problems.push(format!(
-            "the callers by name of an event that is also a type are not those of \
-             BY_NAME_OF_A_TYPE (only shrinking: convert the caller, or lower the row). Now: {now:?}"
+            "the callers of `log::record` are not those of BY_NAME (only shrinking: convert \
+             the caller to a record type, or lower the row). Now: {now:?}"
         ));
     }
-    let variable: Vec<(String, usize)> = by_a_variable.into_iter().collect();
-    let expected: Vec<(String, usize)> = BY_A_VARIABLE
-        .iter()
-        .map(|(f, c)| ((*f).to_owned(), *c))
-        .collect();
-    if variable != expected {
+    let expected: Vec<String> = BY_NAME_EVENTS.iter().map(|e| (*e).to_owned()).collect();
+    let made: Vec<String> = events.into_iter().collect();
+    if made != expected {
         problems.push(format!(
-            "the callers of `log::record` with a name that is no literal are not those of \
-             BY_A_VARIABLE. Now: {variable:?}"
+            "the events made by name are not BY_NAME_EVENTS: {made:?}"
+        ));
+    }
+    let mut table = rows;
+    table.sort();
+    table.dedup();
+    if table != expected {
+        problems.push(format!(
+            "`level_of` has rows for {table:?}: it holds the events of the by-name callers, \
+             and no others"
         ));
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
@@ -384,6 +403,27 @@ fn x() {
     log::record(event, 2);
 }
 "#;
+    let imports = [
+        "use crate::log::record;",
+        "use crate::log::record as r;",
+        "use crate::log::{self, record};",
+        "use crate::log::{self as x};",
+        "pub use crate::log::{Severity, record};",
+        "use crate::log::*;",
+        "use crate::log as l;",
+    ];
+    for import in imports {
+        assert!(reaches_by_name_otherwise(import), "{import}");
+    }
+    for fine in [
+        "log::record(\"a\", 1);",
+        "log::record_type! { }",
+        "crate::log::report(&a); use crate::log::{Record, report};",
+        "use crate::log;",
+        "use crate::log::{self, Record};",
+    ] {
+        assert!(!reaches_by_name_otherwise(fine), "{fine}");
+    }
     let made = made_in(sample);
     assert_eq!(
         made.types,
