@@ -80,103 +80,22 @@ words! {
 }
 
 words! {
-    /// Who an operation is made as.
-    OperationActor {
-        User => "user",
-        Application => "application",
-    }
-}
-
-words! {
-    /// A level of Access, as a refusal says it (`authz::AccessLevel`).
-    AccessWord {
-        Structure => "structure",
-        Read => "read",
-        Write => "write",
-    }
-}
-
-impl From<authz::AccessLevel> for AccessWord {
-    /// Exhaustive: a level added there does not compile until it has a word.
-    fn from(level: authz::AccessLevel) -> Self {
-        match level {
-            authz::AccessLevel::Structure => Self::Structure,
-            authz::AccessLevel::Read => Self::Read,
-            authz::AccessLevel::Write => Self::Write,
-        }
-    }
-}
-
-words! {
-    /// A kind of Resource, as a refusal says it (`resources::ResourceKind`).
-    KindWord {
-        Postgres => "postgres",
-        Storage => "storage",
-    }
-}
-
-impl From<crate::resources::ResourceKind> for KindWord {
-    /// Exhaustive: a kind added there does not compile until it has a word.
-    fn from(kind: crate::resources::ResourceKind) -> Self {
-        match kind {
-            crate::resources::ResourceKind::Postgres => Self::Postgres,
-            crate::resources::ResourceKind::Storage => Self::Storage,
-        }
-    }
-}
-
-words! {
-    /// The rule of "Keys" an `invalid-key` failure names (`storage::key::Rule`).
-    KeyRule {
-        Empty => "empty",
-        TooLong => "too-long",
-        TooDeep => "too-deep",
-        EmptySegment => "empty-segment",
-        SegmentTooLong => "segment-too-long",
-        DotSegment => "dot-segment",
-        Character => "character",
-        NotNfc => "not-nfc",
-        Reserved => "reserved",
-    }
-}
-
-impl From<crate::storage::key::Rule> for KeyRule {
-    /// Exhaustive: a rule added there does not compile until it has a word.
-    fn from(rule: crate::storage::key::Rule) -> Self {
-        use crate::storage::key::Rule;
-        match rule {
-            Rule::Empty => Self::Empty,
-            Rule::TooLong => Self::TooLong,
-            Rule::TooDeep => Self::TooDeep,
-            Rule::EmptySegment => Self::EmptySegment,
-            Rule::SegmentTooLong => Self::SegmentTooLong,
-            Rule::DotSegment => Self::DotSegment,
-            Rule::Character => Self::Character,
-            Rule::NotNfc => Self::NotNfc,
-            Rule::Reserved => Self::Reserved,
-        }
-    }
-}
-
-words! {
-    /// Why something on the way to a Storage key cannot be reached
-    /// (`storage::Unreachable`).
-    UnreachableWord {
-        Link => "link",
-        NotAFile => "not-a-file",
-        OtherFilesystem => "other-filesystem",
-    }
-}
-
-impl From<crate::storage::Unreachable> for UnreachableWord {
-    /// Exhaustive: a reason added there does not compile until it has a word.
-    fn from(why: crate::storage::Unreachable) -> Self {
-        use crate::storage::Unreachable;
-        match why {
-            Unreachable::Link => Self::Link,
-            Unreachable::NotAFile => Self::NotAFile,
-            Unreachable::OtherFilesystem => Self::OtherFilesystem,
-        }
+    /// The operations Application code names in a host call (`env.VM.<name>`),
+    /// as the runner hands them to the gateway.
+    HostCall {
+        Query => "query",
+        Execute => "execute",
+        Sql => "sql",
+        History => "history",
+        TxBegin => "tx.begin",
+        TxCommit => "tx.commit",
+        TxRollback => "tx.rollback",
+        Whoami => "whoami",
+        StorageHead => "storage.head",
+        StorageGet => "storage.get",
+        StoragePut => "storage.put",
+        StorageDelete => "storage.delete",
+        StorageList => "storage.list",
     }
 }
 
@@ -196,12 +115,13 @@ words! {
 mod render {
     use tokio_postgres::types::Type;
 
-    use super::{
-        AccessWord, FailureKind, KeyRule, KindWord, LimitWord, OperationActor, Reason,
-        UnreachableWord,
-    };
+    use super::{FailureKind, LimitWord, Reason};
     use crate::check::Reason as StatementReason;
     use crate::own_db::ChangeKind;
+    use crate::resources::ResourceKind;
+    use crate::storage::Unreachable;
+    use crate::storage::key::Rule as KeyRule;
+    use authz::{AccessLevel, Actor};
 
     // Written by the Change history's own database (`own_db`), not by the
     // gateway: only the SDK's lists are rendered from them.
@@ -226,35 +146,6 @@ mod render {
             PartitionAttached => "partition-attached",
             PartitionDetached => "partition-detached",
         }
-    }
-
-    /// The Resource kinds, by the host's own enum (`resources::ResourceKind`).
-    #[must_use]
-    pub fn resource_kinds() -> Vec<&'static str> {
-        use crate::resources::ResourceKind;
-        // Exhaustive: a kind added there does not compile until it is listed.
-        let all = |kind: ResourceKind| match kind {
-            ResourceKind::Postgres | ResourceKind::Storage => {
-                [ResourceKind::Postgres, ResourceKind::Storage]
-            }
-        };
-        all(ResourceKind::Postgres)
-            .into_iter()
-            .map(ResourceKind::name)
-            .collect()
-    }
-
-    /// The levels of Access a Manifest declares and a Grant gives, by the
-    /// host's own enum (`registry::Access`).
-    #[must_use]
-    pub fn access_levels() -> Vec<&'static str> {
-        use crate::registry::Access;
-        let all = |access: Access| match access {
-            Access::Structure | Access::Read | Access::Write => {
-                [Access::Structure, Access::Read, Access::Write]
-            }
-        };
-        all(Access::Read).into_iter().map(Access::word).collect()
     }
 
     /// The types the SDK reads as more than text, by name and number (the
@@ -449,7 +340,7 @@ mod render {
             "OPERATION_ACTORS",
             "operationActorOf",
             "Who an operation is made as.",
-            &words_of(OperationActor::ALL, OperationActor::word),
+            &words_of(Actor::ALL, Actor::word),
         );
         list(
             &mut out,
@@ -465,7 +356,7 @@ mod render {
             "RESOURCE_KINDS",
             "resourceKindOf",
             "The kinds of Resource there are.",
-            &words_of(KindWord::ALL, KindWord::word),
+            &words_of(ResourceKind::ALL, ResourceKind::word),
         );
         list(
             &mut out,
@@ -473,7 +364,7 @@ mod render {
             "ACCESS_LEVELS",
             "accessLevelOf",
             "The levels of Access a Grant gives and a Manifest declares.",
-            &words_of(AccessWord::ALL, AccessWord::word),
+            &words_of(AccessLevel::ALL, AccessLevel::word),
         );
         list(
             &mut out,
@@ -547,32 +438,38 @@ mod render {
             }
         }
 
+        /// The words of the sets the host's modules own, as they were written
+        /// before each set was one enum: contract (the SDK's vocabulary reads
+        /// them), so each is pinned against the list of today.
         #[test]
         fn the_hosts_own_enums_say_the_words_of_the_lists() {
-            assert_eq!(resource_kinds(), words_of(KindWord::ALL, KindWord::word));
-            assert_eq!(access_levels(), words_of(AccessWord::ALL, AccessWord::word));
-            use crate::storage::key::Rule;
-            for rule in [
-                Rule::Empty,
-                Rule::TooLong,
-                Rule::TooDeep,
-                Rule::EmptySegment,
-                Rule::SegmentTooLong,
-                Rule::DotSegment,
-                Rule::Character,
-                Rule::NotNfc,
-                Rule::Reserved,
-            ] {
-                assert_eq!(KeyRule::from(rule).word(), rule.name());
-            }
-            for why in [
-                crate::storage::Unreachable::Link,
-                crate::storage::Unreachable::NotAFile,
-                crate::storage::Unreachable::OtherFilesystem,
-            ] {
-                assert_eq!(UnreachableWord::from(why).word(), why.name());
-            }
-            assert_eq!(UnreachableWord::ALL.len(), 3);
+            assert_eq!(
+                words_of(KeyRule::ALL, KeyRule::word),
+                [
+                    "empty",
+                    "too-long",
+                    "too-deep",
+                    "empty-segment",
+                    "segment-too-long",
+                    "dot-segment",
+                    "character",
+                    "not-nfc",
+                    "reserved",
+                ]
+            );
+            assert_eq!(
+                words_of(Unreachable::ALL, Unreachable::word),
+                ["link", "not-a-file", "other-filesystem"]
+            );
+            assert_eq!(
+                words_of(ResourceKind::ALL, ResourceKind::word),
+                ["postgres", "storage"]
+            );
+            assert_eq!(
+                words_of(AccessLevel::ALL, AccessLevel::word),
+                ["structure", "read", "write"]
+            );
+            assert_eq!(words_of(Actor::ALL, Actor::word), ["user", "application"]);
         }
 
         /// The words of files this work does not own (the boundary's, which the
@@ -581,7 +478,7 @@ mod render {
         /// are read by `blackbox/tests/structure_facts.rs`.
         #[test]
         fn words_held_elsewhere_are_the_enums_words() {
-            use super::super::{FailureKind, LimitWord, OperationActor, Reason};
+            use super::super::{FailureKind, LimitWord, Reason};
             assert_eq!(crate::boundary::NO_REQUEST_REASON, Reason::NoRequest.word());
             assert_eq!(crate::boundary::WORD_CALLS, LimitWord::Calls.word());
             assert_eq!(crate::boundary::WORD_BYTES, LimitWord::Arguments.word());
@@ -590,14 +487,13 @@ mod render {
                 crate::gateway::WORD_PROGRAM,
                 FailureKind::Unavailable.word()
             );
-            assert_eq!(OperationActor::User.word(), "user");
         }
 
         /// An enum's serde word and its `word()` are one: the answer says the
         /// first, the log and the record the second.
         #[test]
         fn the_serde_word_of_every_variant_is_its_word() {
-            use super::super::{FailureKind, LimitWord, OperationActor, Reason};
+            use super::super::{FailureKind, LimitWord, Reason};
             fn same<T: serde::Serialize + Copy>(all: &[T], word: impl Fn(T) -> &'static str) {
                 for item in all {
                     assert_eq!(
@@ -609,7 +505,9 @@ mod render {
             same(Reason::ALL, Reason::word);
             same(FailureKind::ALL, FailureKind::word);
             same(LimitWord::ALL, LimitWord::word);
-            same(OperationActor::ALL, OperationActor::word);
+            same(Actor::ALL, Actor::word);
+            same(AccessLevel::ALL, AccessLevel::word);
+            same(ResourceKind::ALL, ResourceKind::word);
             same(crate::check::Reason::ALL, crate::check::Reason::word);
         }
 

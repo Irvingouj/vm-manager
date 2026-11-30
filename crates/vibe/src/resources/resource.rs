@@ -234,7 +234,7 @@ impl Resource {
     pub fn unserved(&self) -> Option<&'static str> {
         match &self.reach {
             Reach::Database(state) => match &*state.read() {
-                Database::Unserved(unserved) => Some(unserved.problem.as_str()),
+                Database::Unserved(unserved) => Some(unserved.problem.word()),
                 Database::Served { .. } => None,
             },
             Reach::Storage(_) => None,
@@ -259,7 +259,7 @@ impl Resource {
         drop(state);
         log::report(&ResourceUnusable {
             resource: &self.name,
-            problem: problem.as_str(),
+            problem: problem.word(),
         });
     }
 

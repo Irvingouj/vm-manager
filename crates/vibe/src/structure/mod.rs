@@ -107,34 +107,25 @@ pub struct Unsupported {
     pub printed: String,
 }
 
-/// Why a pull answered no structure.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("{}", self.error())]
-pub enum Failed {
-    /// The shared database could not be reached, refused the login, or
-    /// failed otherwise.
-    Unavailable,
-    /// The pull took longer than [`PULL_TIME`].
-    Time,
-    /// The structure is larger than [`MAX_BYTES`].
-    TooLarge,
+words! {
+    /// Why a pull answered no structure.
+    #[derive(thiserror::Error)]
+    #[error("{}", self.word())]
+    Failed {
+        /// The shared database could not be reached, refused the login, or
+        /// failed otherwise.
+        Unavailable => "unavailable",
+        /// The pull took longer than [`PULL_TIME`].
+        Time => "time",
+        /// The structure is larger than [`MAX_BYTES`].
+        TooLarge => "bytes",
+    }
 }
 
 /// The Operation log entry's `error` of a pull that was not made because the
 /// pulls that may run at once ([`crate::resources::PULLS_AT_ONCE`]) were
 /// running.
 pub const BUSY: &str = "busy";
-
-impl Failed {
-    /// The Operation log entry's `error`.
-    pub fn error(self) -> &'static str {
-        match self {
-            Self::Unavailable => "unavailable",
-            Self::Time => "time",
-            Self::TooLarge => "bytes",
-        }
-    }
-}
 
 /// Pulls the structure of `resource` through `pool`, within [`PULL_TIME`].
 pub async fn pull(
@@ -214,21 +205,12 @@ struct Relation {
     foreign_keys: Vec<ForeignKey>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Kind {
-    /// Ordinary or partitioned: the definition does not tell them apart.
-    Table,
-    View,
-    MaterializedView,
-}
-
-impl Kind {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Table => "table",
-            Self::View => "view",
-            Self::MaterializedView => "materialized view",
-        }
+words! {
+    Kind {
+        /// Ordinary or partitioned: the definition does not tell them apart.
+        Table => "table",
+        View => "view",
+        MaterializedView => "materialized view",
     }
 }
 
@@ -268,38 +250,20 @@ enum Scalar {
     Enum(usize),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Identity {
-    None,
-    Always,
-    ByDefault,
-}
-
-impl Identity {
-    fn name(self) -> &'static str {
-        match self {
-            Self::None => "",
-            Self::Always => "always",
-            Self::ByDefault => "by default",
-        }
+words! {
+    Identity {
+        None => "",
+        Always => "always",
+        ByDefault => "by default",
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Generated {
-    None,
-    Stored,
-    /// Postgres 18's virtual generated columns.
-    Virtual,
-}
-
-impl Generated {
-    fn name(self) -> &'static str {
-        match self {
-            Self::None => "",
-            Self::Stored => "stored",
-            Self::Virtual => "virtual",
-        }
+words! {
+    Generated {
+        None => "",
+        Stored => "stored",
+        /// Postgres 18's virtual generated columns.
+        Virtual => "virtual",
     }
 }
 
@@ -323,25 +287,13 @@ struct ForeignKey {
     on_delete: Action,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Action {
-    Nothing,
-    Restrict,
-    Cascade,
-    SetNull,
-    SetDefault,
-}
-
-impl Action {
-    /// As Drizzle writes it.
-    fn name(self) -> &'static str {
-        match self {
-            Self::Nothing => "no action",
-            Self::Restrict => "restrict",
-            Self::Cascade => "cascade",
-            Self::SetNull => "set null",
-            Self::SetDefault => "set default",
-        }
+words! {
+    Action {
+        Nothing => "no action",
+        Restrict => "restrict",
+        Cascade => "cascade",
+        SetNull => "set null",
+        SetDefault => "set default",
     }
 }
 
@@ -380,8 +332,8 @@ impl Structure {
                             c.name.as_str(),
                             c.printed.as_str(),
                             c.not_null,
-                            c.identity.name(),
-                            c.generated.name(),
+                            c.identity.word(),
+                            c.generated.word(),
                             c.expression.as_deref(),
                         )
                     })
@@ -397,13 +349,13 @@ impl Structure {
                             f.schema.as_str(),
                             f.table.as_str(),
                             f.referred.as_slice(),
-                            f.on_update.name(),
-                            f.on_delete.name(),
+                            f.on_update.word(),
+                            f.on_delete.word(),
                         )
                     })
                     .collect();
                 (
-                    r.kind.name(),
+                    r.kind.word(),
                     r.schema.as_str(),
                     r.name.as_str(),
                     columns,

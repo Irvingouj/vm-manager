@@ -123,7 +123,7 @@ impl OwnDatabases {
             .map_err(|e| Problem::unavailable(steps::PASSWORDS_REPLACED, &e))?;
         log::report(&OwnDatabasePasswordsReplaced {
             application,
-            reason: held.problem.as_str(),
+            reason: held.problem.word(),
         });
         let known = Arc::new(Known::new(held.number, platform_password, runtime_password));
         // Under the known map's lock, as `forget` takes it: an own database

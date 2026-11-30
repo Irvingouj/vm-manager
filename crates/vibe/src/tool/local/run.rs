@@ -1013,7 +1013,7 @@ async fn standins_of(
     )
     .await?;
     for grant in &file.grants {
-        let level = resources::level_of(&grant.access);
+        let level = Some(grant.access);
         let Some(resource) = resources.get(&grant.resource) else {
             said.notes.push(
                 Notice::new(
@@ -1057,7 +1057,7 @@ async fn standins_of(
                 )
                 .with("resource", &grant.resource)
                 .with("group", &grant.group)
-                .with("access", &grant.access),
+                .with("access", &grant.access.word()),
             );
             continue;
         }

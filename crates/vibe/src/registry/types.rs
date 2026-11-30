@@ -7,7 +7,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::origin::RESERVED_NAMES;
 use crate::own_db::Migration;
-use crate::platform_db::DbError;
 use crate::resources::ResourceKind;
 use crate::user::User;
 
@@ -34,16 +33,73 @@ pub fn is_dns_label(label: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-/// An Application's name is its subdomain (ADR 0011): a lower-case DNS
-/// label, not punycode (`xn--`, which could decode to a look-alike), and
-/// not one of the platform's own.
-pub fn check_name(name: &str) -> Result<(), NameProblem> {
-    if !is_dns_label(name) || name.starts_with("xn--") {
-        Err(NameProblem::Invalid)
-    } else if RESERVED_NAMES.contains(&name) {
-        Err(NameProblem::Reserved)
-    } else {
-        Ok(())
+/// An Application's name: its subdomain (ADR 0011), a lower-case DNS label,
+/// not punycode (`xn--`, which could decode to a look-alike). The field is
+/// private: a value of this type is a name that passed [`ApplicationName::shaped`]
+/// (a name of something that is there, which may be one of the platform's own)
+/// or [`ApplicationName::new`] (a name an Application may be given: not one
+/// of the platform's own either). The rule is written once, here.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[serde(transparent)]
+pub struct ApplicationName(String);
+
+impl ApplicationName {
+    /// A name an Application may be created with: shaped, and not one of
+    /// the platform's own ([`RESERVED_NAMES`]).
+    pub fn new(text: &str) -> Result<Self, NameProblem> {
+        let name = Self::shaped(text)?;
+        if name.is_reserved() {
+            Err(NameProblem::Reserved)
+        } else {
+            Ok(name)
+        }
+    }
+
+    /// A name with the shape of an Application's, which may be one of the
+    /// platform's own: what a lookup or a filter names.
+    pub fn shaped(text: &str) -> Result<Self, NameProblem> {
+        if is_dns_label(text) && !text.starts_with("xn--") {
+            Ok(Self(text.to_owned()))
+        } else {
+            Err(NameProblem::Invalid)
+        }
+    }
+
+    /// Whether it is one of the platform's own names.
+    #[must_use]
+    pub fn is_reserved(&self) -> bool {
+        RESERVED_NAMES.contains(&self.0.as_str())
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+impl AsRef<str> for ApplicationName {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for ApplicationName {
+    type Error = NameProblem;
+
+    fn try_from(text: String) -> Result<Self, NameProblem> {
+        Self::new(&text)
+    }
+}
+
+impl<'de> Deserialize<'de> for ApplicationName {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(d)?;
+        Self::new(&text).map_err(serde::de::Error::custom)
     }
 }
 
@@ -251,33 +307,20 @@ pub(super) enum Began {
     Unknown(u64),
 }
 
-/// Which of an Application's two lists.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum List {
-    /// Who may change and deploy it.
-    Contributors,
-    /// Who may open it.
-    SharedWith,
+words! {
+    /// Which of an Application's two lists, as `application_entries.list`
+    /// stores it.
+    List {
+        /// Who may change and deploy it.
+        Contributors => "contributors",
+        /// Who may open it.
+        SharedWith => "shared_with",
+    }
 }
 
+sql_words!(List, "an entry of an unknown list");
+
 impl List {
-    /// The list's name in the platform database.
-    pub(super) fn stored(self) -> &'static str {
-        match self {
-            Self::Contributors => "contributors",
-            Self::SharedWith => "shared_with",
-        }
-    }
-
-    /// The list a stored word names, exactly as [`List::stored`] writes it.
-    fn of_stored(word: &str) -> Result<Self, DbError> {
-        match word {
-            "contributors" => Ok(Self::Contributors),
-            "shared_with" => Ok(Self::SharedWith),
-            _ => Err(DbError::unexpected("an entry of an unknown list")),
-        }
-    }
-
     /// The most entries it holds.
     pub(super) fn bound(self) -> i64 {
         match self {
@@ -287,56 +330,17 @@ impl List {
     }
 }
 
-impl<'a> tokio_postgres::types::FromSql<'a> for List {
-    /// A column of text (`application_entries.list`), read through
-    /// [`List::of_stored`]: the one place its words are read.
-    fn from_sql(
-        ty: &tokio_postgres::types::Type,
-        raw: &'a [u8],
-    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
-        let word = <&str as tokio_postgres::types::FromSql>::from_sql(ty, raw)?;
-        Ok(Self::of_stored(word)?)
-    }
-
-    fn accepts(ty: &tokio_postgres::types::Type) -> bool {
-        <&str as tokio_postgres::types::FromSql>::accepts(ty)
+words! {
+    /// What kind of name an entry holds, as `application_entries.kind`
+    /// stores it.
+    EntryKind {
+        User => "user",
+        Group => "group",
+        Everyone => "everyone",
     }
 }
 
-/// What kind of name an entry holds, as `application_entries.kind` stores it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum EntryKind {
-    User,
-    Group,
-    Everyone,
-}
-
-impl EntryKind {
-    fn of_stored(word: &str) -> Result<Self, DbError> {
-        match word {
-            "user" => Ok(Self::User),
-            "group" => Ok(Self::Group),
-            "everyone" => Ok(Self::Everyone),
-            _ => Err(DbError::unexpected("an entry of a list of an unknown kind")),
-        }
-    }
-}
-
-impl<'a> tokio_postgres::types::FromSql<'a> for EntryKind {
-    /// A column of text, read through [`EntryKind::of_stored`]: the one place
-    /// its words are read.
-    fn from_sql(
-        ty: &tokio_postgres::types::Type,
-        raw: &'a [u8],
-    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
-        let word = <&str as tokio_postgres::types::FromSql>::from_sql(ty, raw)?;
-        Ok(Self::of_stored(word)?)
-    }
-
-    fn accepts(ty: &tokio_postgres::types::Type) -> bool {
-        <&str as tokio_postgres::types::FromSql>::accepts(ty)
-    }
-}
+sql_words!(EntryKind, "an entry of a list of an unknown kind");
 
 /// What an entry of a list names.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -351,11 +355,11 @@ pub enum Named {
 
 impl Named {
     /// The kind and the name as stored.
-    pub(super) fn stored(&self) -> (&'static str, &str) {
+    pub(super) fn stored(&self) -> (EntryKind, &str) {
         match self {
-            Self::User(id) => ("user", id),
-            Self::Group(group) => ("group", group),
-            Self::Everyone => ("everyone", ""),
+            Self::User(id) => (EntryKind::User, id),
+            Self::Group(group) => (EntryKind::Group, group),
+            Self::Everyone => (EntryKind::Everyone, ""),
         }
     }
 
@@ -567,7 +571,7 @@ pub struct Resource {
     /// null): it is a database's.
     #[serde(default = "database", deserialize_with = "kind_or_database")]
     pub kind: ResourceKind,
-    pub access: Access,
+    pub access: AccessLevel,
 }
 
 /// The kind a stored Declaration without one has.
@@ -654,46 +658,6 @@ impl StoredDeclaration {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Access {
-    Structure,
-    Read,
-    Write,
-}
-
-impl Access {
-    /// The word on the wire: what serde writes.
-    #[must_use]
-    pub fn word(self) -> &'static str {
-        match self {
-            Self::Structure => "structure",
-            Self::Read => "read",
-            Self::Write => "write",
-        }
-    }
-}
-
-impl From<AccessLevel> for Access {
-    fn from(level: AccessLevel) -> Self {
-        match level {
-            AccessLevel::Structure => Self::Structure,
-            AccessLevel::Read => Self::Read,
-            AccessLevel::Write => Self::Write,
-        }
-    }
-}
-
-impl From<Access> for AccessLevel {
-    fn from(access: Access) -> Self {
-        match access {
-            Access::Structure => Self::Structure,
-            Access::Read => Self::Read,
-            Access::Write => Self::Write,
-        }
-    }
-}
-
 impl DeclaredAccess {
     /// Each declared Resource's Access level.
     pub(super) fn levels(&self) -> Declared {
@@ -704,7 +668,7 @@ impl DeclaredAccess {
                     name.clone(),
                     Declaration {
                         kind: resource.kind,
-                        level: resource.access.into(),
+                        level: resource.access,
                     },
                 )
             })
@@ -788,31 +752,26 @@ pub enum Sent {
 mod access_tests {
     use authz::AccessLevel;
 
-    use super::Access;
-
-    /// Each Access level has one word, written by serde and by `word`, and
-    /// the Authorization decision's level converts both ways.
+    /// The words of an Access level are contract (Manifest, API, log, Grants'
+    /// column): written by `word` and by serde, read by `of`, as they were.
     #[test]
-    fn an_access_is_the_decisions_level_and_one_word() {
-        for (access, level, word) in [
-            (Access::Structure, AccessLevel::Structure, "structure"),
-            (Access::Read, AccessLevel::Read, "read"),
-            (Access::Write, AccessLevel::Write, "write"),
-        ] {
-            assert_eq!(AccessLevel::from(access), level);
-            assert_eq!(Access::from(level), access);
-            assert_eq!(access.word(), word);
+    fn an_access_level_is_one_word_in_every_place() {
+        let words = ["structure", "read", "write"];
+        assert_eq!(AccessLevel::ALL.len(), words.len());
+        for (level, word) in AccessLevel::ALL.iter().copied().zip(words) {
+            assert_eq!(level.word(), word);
+            assert_eq!(AccessLevel::of(word), Some(level));
             assert_eq!(
-                serde_json::to_value(access).expect("written"),
+                serde_json::to_value(level).expect("written"),
                 serde_json::json!(word)
             );
-            assert_eq!(crate::resources::level_name(level), word);
-            assert_eq!(crate::resources::level_of(word), Some(level));
             assert_eq!(
-                crate::resources::level_of(word).map(Access::from),
-                Some(access)
+                serde_json::from_value::<AccessLevel>(serde_json::json!(word)).ok(),
+                Some(level)
             );
         }
+        assert_eq!(AccessLevel::of("Read"), None);
+        assert_eq!(AccessLevel::of(""), None);
     }
 }
 

@@ -262,9 +262,12 @@ struct Posted {
     code: Option<String>,
 }
 
-enum Answered {
-    Confirm,
-    Decline,
+words! {
+    /// What the person answered on the tool's sign-in page.
+    Answered {
+        Confirm => "confirm",
+        Decline => "decline",
+    }
 }
 
 /// The form of `POST /tool`, as the body holds it.
@@ -279,11 +282,7 @@ pub(super) struct ToolForm {
 /// and `code`, each at most once (the reader refuses one given twice);
 /// `None` when it is not such a form.
 fn read_form(form: ToolForm) -> Option<Posted> {
-    let answer = match form.answer?.as_str() {
-        "confirm" => Answered::Confirm,
-        "decline" => Answered::Decline,
-        _ => return None,
-    };
+    let answer = Answered::of(&form.answer?)?;
     Some(Posted {
         sign_in: form.sign_in.filter(|s| !s.is_empty())?,
         answer,

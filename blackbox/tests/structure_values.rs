@@ -1,0 +1,940 @@
+//! A closed set of words is one enum, and a name with rules is one newtype
+//! (AGENTS.md, Rust rule 28; docs/adr/0036). This reads the program's source
+//! with `syn` (a tree, not text: `#[cfg(test)]` and `#[test]` items are
+//! skipped by their attribute) and counts, per file, what is done by hand
+//! where a type does it:
+//!
+//! - **a word function**: a function that returns `&'static str` (or an
+//!   `Option` of it) and whose body is one `match` or `if` that gives a
+//!   string literal for each case: an enum or a bool turned into a word by
+//!   hand. A set of words is made by `words!` (`crates/vibe/src/words.rs`),
+//!   which writes `word`, `of`, `ALL` and the serde rename from one literal;
+//! - **a hand reader**: a `match` on a text whose arms are string literals
+//!   (two or more), the way `of(&str)` was written for each set;
+//! - **a word read by hand**: a text compared (`==`, `!=`) with a literal that
+//!   is a word of a set (a `words!` enum, or `authz`'s `AccessLevel` and
+//!   `Actor`), or a `match` arm that is one, outside the macro that defines
+//!   the set. The words are read from the source, so a word added to a set
+//!   is held at once. (A word written as a value, for a column name or a
+//!   JSON key that happens to be spelt like one, is not counted: only the
+//!   reading of a set by its words is.);
+//! - **a name as a text**: a function with two or more parameters of a text
+//!   type whose names are kinds of name (`application`, `resource`, `group`,
+//!   `user`, `host`), where a transposed call compiles;
+//! - **a validator called by hand**: `check_name`, `is_resource_name` or
+//!   `is_group`, which are gone: the rule of a name is its type's one
+//!   constructor (`ApplicationName`, `ResourceName`, `Group`), whose field is
+//!   private.
+//!
+//! Each count has a table of the files that still have some, with a number,
+//! and the number must be exact: more fails, a file not in the table that
+//! has any fails, and fewer fails too until the number is lowered, so the
+//! tables only shrink. Not read: the engine, the runner, `main.rs`,
+//! `boundary.rs` and `tool/project_tools.rs` (ADR 0024 is rewriting them),
+//! vendored code, test code. Files only: nothing is built.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::string_slice,
+    clippy::collapsible_if,
+    reason = "test code: a failed expectation is a failing test"
+)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+
+use syn::visit::{self, Visit};
+use syn::{
+    Attribute, Expr, ExprIf, ExprLit, ExprMatch, ImplItemFn, Item, ItemFn, ItemStruct, Lit, Pat,
+    ReturnType, Stmt, Type,
+};
+
+mod support;
+use support::{root, rust_files};
+
+/// Not read until ADR 0024's rewrite is done.
+const NOT_READ: [&str; 5] = [
+    "crates/vibe/src/engine/",
+    "crates/vibe/src/runner/",
+    "crates/vibe/src/main.rs",
+    "crates/vibe/src/boundary.rs",
+    "crates/vibe/src/tool/project_tools.rs",
+];
+
+/// The files holding the definition of a set by hand, and why: `authz` cannot
+/// use the macro of `vibe`.
+const HAND_SETS: [(&str, &str); 1] = [(
+    "crates/authz/src/lib.rs",
+    "authz has no access to vibe's words! macro: AccessLevel and Actor give word, of, ALL and the serde rename by hand, pinned by unit tests",
+)];
+
+/// The kinds of name whose parameters are not to be two texts in a row.
+const NAME_KINDS: [&str; 5] = ["application", "resource", "group", "user", "host"];
+
+/// The validators that were the rule of a name before its type had it.
+const OLD_VALIDATORS: [&str; 3] = ["check_name", "is_resource_name", "is_group"];
+
+// ---------------------------------------------------------------------------
+// The counts that remain, by file. Each has a reason; they only shrink.
+// ---------------------------------------------------------------------------
+
+/// Word functions that remain: an enum or a bool turned into a word by hand.
+///
+/// - `authz` 2: `AccessLevel::word` and `Actor::word`, held by `HAND_SETS`;
+/// - `structure/standin.rs` 1: `action_words`, the Drizzle name of an
+///   `Action` (`words!`' word is Postgres's; this one is TypeScript's, a
+///   second word of the same variant);
+/// - `tool/sharing.rs` 1: `Change::path`, the route's last segment of four
+///   changes (two variants share each word, so it is not a set of words).
+const WORD_FUNCTIONS: &[(&str, usize)] = &[
+    ("crates/authz/src/lib.rs", 2),
+    ("crates/vibe/src/structure/standin.rs", 1),
+    ("crates/vibe/src/tool/sharing.rs", 1),
+];
+
+/// Hand readers that remain: a `match` on a text with literal arms. Each is
+/// a table of a protocol or a format that is not a set of ours, or a set
+/// whose words an outsider writes and whose reader has not been made yet:
+///
+/// - `api/forms.rs` 2: a form field's name to its sentence;
+/// - `api/wire.rs` 1: a refusal's `reason` read by the tool (the API's
+///   reasons are not yet one enum: `ApiError::reason` writes them);
+/// - `calendar.rs` 2: month and day names of RFC 3339 and HTTP dates;
+/// - `dashboard/admin.rs` 1, `dashboard/admin_pages.rs` 1, `dashboard/mod.rs`
+///   1: the Operation log filters' names, the OIDC/stand-in mark and the
+///   `?changed=` notice (a guard in an arm, so not a plain set);
+/// - `executor/wire.rs` 1: Postgres's `t` and `f`;
+/// - `log.rs` 1: an event's name to its level (the table of events);
+/// - `oidc/token.rs` 1: a JWK's `kty`;
+/// - `outbound/request.rs` 1: an outbound request's method and redirect
+///   words (another agent is editing the file: typed settings);
+/// - `own_db/migrate.rs` 1: SQLSTATEs of the migrator's own exceptions;
+/// - `storage/mod.rs` 1: a file extension to its content type;
+/// - `structure/catalogs.rs` 5: Postgres's one-letter catalog codes;
+/// - `tool/local/dev.rs` 1: the local server's request words.
+const HAND_READERS: &[(&str, usize)] = &[
+    ("crates/vibe/src/api/forms.rs", 2),
+    ("crates/vibe/src/api/wire.rs", 1),
+    ("crates/vibe/src/calendar.rs", 2),
+    ("crates/vibe/src/dashboard/admin.rs", 1),
+    ("crates/vibe/src/dashboard/admin_pages.rs", 1),
+    ("crates/vibe/src/dashboard/mod.rs", 1),
+    ("crates/vibe/src/executor/wire.rs", 1),
+    ("crates/vibe/src/log.rs", 1),
+    ("crates/vibe/src/oidc/token.rs", 1),
+    ("crates/vibe/src/outbound/request.rs", 1),
+    ("crates/vibe/src/own_db/migrate.rs", 1),
+    ("crates/vibe/src/storage/mod.rs", 1),
+    ("crates/vibe/src/structure/catalogs.rs", 5),
+    ("crates/vibe/src/tool/local/dev.rs", 1),
+];
+
+/// Words of a set compared by hand that remain:
+///
+/// - `api/forms.rs` 2: `owner`, a form field's name that is also a
+///   `Password` word (the same text, not the same thing);
+/// - `api/wire.rs` 1, `tool/deploy.rs` 4: `no-grant`, `unreachable`,
+///   `storage` read from the API's answers by the tool, whose reasons are
+///   not one enum yet (above), and a kind read from a manifest's text;
+/// - `dashboard/admin.rs` 3, `dashboard/admin_pages.rs` 1: the Operation
+///   log filters' names as the dashboard's form keys, and a kind;
+/// - `dashboard/mod.rs` 1: `?changed=shared` and its notice words;
+/// - `outbound/request.rs` 1: `error`, in the file another agent holds;
+/// - `tool/check.rs` 1, `tool/local/mod.rs` 1, `tool/local/dev.rs` 1: a kind,
+///   a host and a request word of the tool's own text readers.
+const WORD_LITERALS: &[(&str, usize)] = &[
+    ("crates/vibe/src/api/forms.rs", 2),
+    ("crates/vibe/src/api/wire.rs", 1),
+    ("crates/vibe/src/dashboard/admin.rs", 3),
+    ("crates/vibe/src/dashboard/admin_pages.rs", 1),
+    ("crates/vibe/src/dashboard/mod.rs", 1),
+    ("crates/vibe/src/outbound/request.rs", 1),
+    ("crates/vibe/src/tool/check.rs", 1),
+    ("crates/vibe/src/tool/deploy.rs", 4),
+    ("crates/vibe/src/tool/local/dev.rs", 1),
+    ("crates/vibe/src/tool/local/mod.rs", 1),
+];
+
+/// Functions with two or more name parameters of a text type that remain:
+///
+/// - `resources/grants.rs` 1: `Resources::grant(resource, group, level)`,
+///   called with a test file's two texts (`tool/test_users.rs` holds its
+///   Users' ids and Groups as texts, with a local `is_name` of the same rule
+///   as `Group`);
+/// - `tool/local/dev.rs` 1: `which(host, application)`, a request's `Host`
+///   and the Application the local server serves.
+const NAME_PARAMETERS: &[(&str, usize)] = &[
+    ("crates/vibe/src/resources/grants.rs", 1),
+    ("crates/vibe/src/tool/local/dev.rs", 1),
+];
+
+// ---------------------------------------------------------------------------
+
+fn is_test_attr(attr: &Attribute) -> bool {
+    let path = attr.path();
+    if path.is_ident("test") {
+        return true;
+    }
+    if path.is_ident("cfg") {
+        let text = quote_tokens(attr);
+        return text.contains("test")
+            && !text.contains("not (test)")
+            && !text.contains("not(test)");
+    }
+    false
+}
+
+fn quote_tokens(attr: &Attribute) -> String {
+    match &attr.meta {
+        syn::Meta::List(list) => list.tokens.to_string(),
+        _ => String::new(),
+    }
+}
+
+fn skipped(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(is_test_attr)
+}
+
+/// What a file holds.
+#[derive(Default, Debug)]
+struct Found {
+    word_functions: usize,
+    hand_readers: usize,
+    word_literals: usize,
+    /// The words found as literals, with their count (for the message).
+    word_hits: BTreeMap<String, usize>,
+    name_parameters: usize,
+    /// The functions counted by `name_parameters`, for the message.
+    name_functions: Vec<String>,
+    old_validators: usize,
+    /// `words!` sets: `(set, words)`.
+    sets: Vec<(String, Vec<String>)>,
+    /// Structs named like a name type that have a `pub` field.
+    open_names: Vec<String>,
+}
+
+struct Reader<'w> {
+    found: Found,
+    words: &'w BTreeSet<String>,
+}
+
+fn string_of(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Lit(ExprLit {
+            lit: Lit::Str(text),
+            ..
+        }) => Some(text.value()),
+        Expr::Paren(paren) => string_of(&paren.expr),
+        Expr::Group(group) => string_of(&group.expr),
+        Expr::Reference(reference) => string_of(&reference.expr),
+        _ => None,
+    }
+}
+
+/// Whether a literal is a word and not a sentence: at most 32 bytes, at most
+/// two spaces, none of the marks a sentence has. A function that gives a
+/// sentence for each case is the text of an error or a stage, for a person
+/// (`Display`'s job, rule 12), not a set of words.
+fn is_word(text: &str) -> bool {
+    text.len() <= 32
+        && text.matches(' ').count() <= 2
+        && !text.contains([',', ':', '(', '`', '"', ';'])
+}
+
+/// Whether `expr` gives a word: a string literal that is one, `Some("..")`,
+/// or `None`.
+fn gives_word(expr: &Expr) -> bool {
+    if let Some(text) = string_of(expr) {
+        return is_word(&text);
+    }
+    match expr {
+        Expr::Call(call) => {
+            let some = matches!(&*call.func, Expr::Path(p) if p.path.is_ident("Some"));
+            some && call.args.len() == 1 && call.args.first().is_some_and(gives_word)
+        }
+        Expr::Path(path) => path.path.is_ident("None"),
+        Expr::Block(block) => block_gives_word(&block.block),
+        _ => false,
+    }
+}
+
+fn block_gives_word(block: &syn::Block) -> bool {
+    match block.stmts.as_slice() {
+        [Stmt::Expr(expr, None)] => gives_word(expr),
+        _ => false,
+    }
+}
+
+fn returns_static_str(ret: &ReturnType) -> bool {
+    let ReturnType::Type(_, ty) = ret else {
+        return false;
+    };
+    fn is_static_str(ty: &Type) -> bool {
+        match ty {
+            Type::Reference(reference) => {
+                reference
+                    .lifetime
+                    .as_ref()
+                    .is_some_and(|l| l.ident == "static")
+                    && matches!(&*reference.elem, Type::Path(p) if p.path.is_ident("str"))
+            }
+            Type::Path(path) => path.path.segments.last().is_some_and(|last| {
+                last.ident == "Option"
+                    && matches!(
+                        &last.arguments,
+                        syn::PathArguments::AngleBracketed(args)
+                            if args.args.iter().any(|a| matches!(a, syn::GenericArgument::Type(t) if is_static_str(t)))
+                    )
+            }),
+            _ => false,
+        }
+    }
+    is_static_str(ty)
+}
+
+/// A function body that is one `match` or `if` giving a word for each case.
+fn body_is_word_table(block: &syn::Block) -> bool {
+    let [Stmt::Expr(expr, None)] = block.stmts.as_slice() else {
+        return false;
+    };
+    expr_is_word_table(expr)
+}
+
+fn expr_is_word_table(expr: &Expr) -> bool {
+    match expr {
+        Expr::Match(m) => {
+            !m.arms.is_empty()
+                && m.arms.iter().all(|arm| pattern_is_plain(&arm.pat))
+                && m.arms
+                    .iter()
+                    .all(|arm| gives_word(&arm.body) || expr_is_word_table(&arm.body))
+        }
+        Expr::If(i) => if_is_word_table(i),
+        Expr::Block(b) => body_is_word_table(&b.block),
+        _ => false,
+    }
+}
+
+fn if_is_word_table(i: &ExprIf) -> bool {
+    block_gives_word(&i.then_branch)
+        && match &i.else_branch {
+            Some((_, other)) => match &**other {
+                Expr::If(next) => if_is_word_table(next),
+                Expr::Block(b) => block_gives_word(&b.block),
+                _ => false,
+            },
+            None => false,
+        }
+}
+
+/// A pattern with no payload: a path (a unit variant, a constant), a
+/// literal, `_`, or an or of them. A variant that carries something (a
+/// `Refusal { .. }`, a `Failed(_)`) is a type with a method that says its
+/// word, which AGENTS.md rule 12 asks for, not a set of words.
+fn pattern_is_plain(pat: &Pat) -> bool {
+    match pat {
+        Pat::Path(_) | Pat::Lit(_) | Pat::Wild(_) | Pat::Range(_) => true,
+        Pat::Ident(ident) => ident.subpat.is_none(),
+        Pat::Or(or) => or.cases.iter().all(pattern_is_plain),
+        Pat::Reference(r) => pattern_is_plain(&r.pat),
+        _ => false,
+    }
+}
+
+fn pattern_literals(pat: &Pat) -> usize {
+    match pat {
+        Pat::Lit(lit) => usize::from(matches!(lit.lit, Lit::Str(_))),
+        Pat::Or(or) => or.cases.iter().map(pattern_literals).sum(),
+        Pat::Reference(r) => pattern_literals(&r.pat),
+        _ => 0,
+    }
+}
+
+fn pattern_strings(pat: &Pat) -> Vec<String> {
+    match pat {
+        Pat::Lit(lit) => match &lit.lit {
+            Lit::Str(text) => vec![text.value()],
+            _ => Vec::new(),
+        },
+        Pat::Or(or) => or.cases.iter().flat_map(pattern_strings).collect(),
+        Pat::Reference(r) => pattern_strings(&r.pat),
+        _ => Vec::new(),
+    }
+}
+
+fn is_text_type(ty: &Type) -> bool {
+    match ty {
+        Type::Reference(reference) => is_text_type(&reference.elem),
+        Type::Path(path) => path
+            .path
+            .segments
+            .last()
+            .is_some_and(|last| last.ident == "String" || last.ident == "str"),
+        _ => false,
+    }
+}
+
+impl Reader<'_> {
+    fn function(&mut self, attrs: &[Attribute], sig: &syn::Signature, block: &syn::Block) -> bool {
+        if skipped(attrs) {
+            return false;
+        }
+        if returns_static_str(&sig.output) && body_is_word_table(block) {
+            self.found.word_functions += 1;
+        }
+        let names = sig
+            .inputs
+            .iter()
+            .filter_map(|input| match input {
+                syn::FnArg::Typed(typed) => match &*typed.pat {
+                    Pat::Ident(ident) if is_text_type(&typed.ty) => {
+                        let name = ident.ident.to_string();
+                        NAME_KINDS.contains(&name.as_str()).then_some(name)
+                    }
+                    _ => None,
+                },
+                syn::FnArg::Receiver(_) => None,
+            })
+            .count();
+        if names >= 2 {
+            self.found.name_parameters += 1;
+            self.found.name_functions.push(sig.ident.to_string());
+        }
+        true
+    }
+}
+
+impl<'ast> Visit<'ast> for Reader<'_> {
+    fn visit_item(&mut self, item: &'ast Item) {
+        let attrs: &[Attribute] = match item {
+            Item::Mod(m) => &m.attrs,
+            Item::Fn(f) => &f.attrs,
+            Item::Impl(i) => &i.attrs,
+            Item::Struct(s) => &s.attrs,
+            Item::Enum(e) => &e.attrs,
+            Item::Const(c) => &c.attrs,
+            Item::Static(s) => &s.attrs,
+            Item::Trait(t) => &t.attrs,
+            Item::Use(u) => &u.attrs,
+            Item::Macro(m) => &m.attrs,
+            _ => &[],
+        };
+        if skipped(attrs) {
+            return;
+        }
+        if let Item::Macro(mac) = item {
+            self.macro_item(&mac.mac);
+            return;
+        }
+        if let Item::Struct(s) = item {
+            self.structure(s);
+        }
+        visit::visit_item(self, item);
+    }
+
+    fn visit_item_fn(&mut self, f: &'ast ItemFn) {
+        if self.function(&f.attrs, &f.sig, &f.block) {
+            visit::visit_item_fn(self, f);
+        }
+    }
+
+    fn visit_impl_item_fn(&mut self, f: &'ast ImplItemFn) {
+        if self.function(&f.attrs, &f.sig, &f.block) {
+            visit::visit_impl_item_fn(self, f);
+        }
+    }
+
+    fn visit_expr_match(&mut self, m: &'ast ExprMatch) {
+        let literal_arms: usize = m.arms.iter().map(|arm| pattern_literals(&arm.pat)).sum();
+        if literal_arms >= 2 {
+            self.found.hand_readers += 1;
+        }
+        for arm in &m.arms {
+            for value in pattern_strings(&arm.pat) {
+                self.word(&value);
+            }
+        }
+        visit::visit_expr_match(self, m);
+    }
+
+    fn visit_expr_binary(&mut self, binary: &'ast syn::ExprBinary) {
+        if matches!(binary.op, syn::BinOp::Eq(_) | syn::BinOp::Ne(_)) {
+            for side in [&*binary.left, &*binary.right] {
+                if let Some(value) = string_of(side) {
+                    self.word(&value);
+                }
+            }
+        }
+        visit::visit_expr_binary(self, binary);
+    }
+
+    fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+        if let Expr::Path(path) = &*call.func {
+            if let Some(last) = path.path.segments.last() {
+                if OLD_VALIDATORS.contains(&last.ident.to_string().as_str()) {
+                    self.found.old_validators += 1;
+                }
+            }
+        }
+        visit::visit_expr_call(self, call);
+    }
+}
+
+impl Reader<'_> {
+    /// A text compared with `value`: counted when it is a word of a set.
+    fn word(&mut self, value: &str) {
+        if !value.is_empty() && self.words.contains(value) {
+            self.found.word_literals += 1;
+            *self.found.word_hits.entry(value.to_owned()).or_default() += 1;
+        }
+    }
+
+    fn macro_item(&mut self, mac: &syn::Macro) {
+        if !mac.path.is_ident("words") {
+            return;
+        }
+        if let Ok(set) = mac.parse_body::<WordsSet>() {
+            self.found.sets.push((set.name, set.words));
+        }
+    }
+
+    fn structure(&mut self, s: &ItemStruct) {
+        let name = s.ident.to_string();
+        if matches!(name.as_str(), "ApplicationName" | "ResourceName" | "Group") {
+            let open = match &s.fields {
+                syn::Fields::Unnamed(fields) => fields
+                    .unnamed
+                    .iter()
+                    .any(|f| !matches!(f.vis, syn::Visibility::Inherited)),
+                syn::Fields::Named(fields) => fields
+                    .named
+                    .iter()
+                    .any(|f| !matches!(f.vis, syn::Visibility::Inherited)),
+                syn::Fields::Unit => false,
+            };
+            if open {
+                self.found.open_names.push(name);
+            }
+        }
+    }
+}
+
+/// The body of one `words!` invocation: `Name { Variant => "word", .. }`.
+struct WordsSet {
+    name: String,
+    words: Vec<String>,
+}
+
+impl syn::parse::Parse for WordsSet {
+    fn parse(input: syn::parse::ParseStream<'_>) -> syn::Result<Self> {
+        input.call(Attribute::parse_outer)?;
+        let name: syn::Ident = input.parse()?;
+        let body;
+        syn::braced!(body in input);
+        let mut words = Vec::new();
+        while !body.is_empty() {
+            body.call(Attribute::parse_outer)?;
+            let _variant: syn::Ident = body.parse()?;
+            body.parse::<syn::Token![=>]>()?;
+            let word: syn::LitStr = body.parse()?;
+            words.push(word.value());
+            if body.peek(syn::Token![,]) {
+                body.parse::<syn::Token![,]>()?;
+            }
+        }
+        Ok(Self {
+            name: name.to_string(),
+            words,
+        })
+    }
+}
+
+/// The words of the sets `authz` writes by hand: the `serde(rename = "..")`
+/// of `AccessLevel` and `Actor`.
+fn hand_set_words(file: &syn::File) -> Vec<(String, Vec<String>)> {
+    let mut sets = Vec::new();
+    for item in &file.items {
+        if let Item::Enum(e) = item {
+            let mut words = Vec::new();
+            for variant in &e.variants {
+                for attr in &variant.attrs {
+                    if attr.path().is_ident("serde") {
+                        let text = quote_tokens(attr);
+                        if let Some(start) = text.find('"') {
+                            if let Some(end) = text[start + 1..].find('"') {
+                                words.push(text[start + 1..start + 1 + end].to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+            if !words.is_empty() {
+                sets.push((e.ident.to_string(), words));
+            }
+        }
+    }
+    sets
+}
+
+fn read_sources() -> Vec<(String, syn::File)> {
+    let mut files = Vec::new();
+    for folder in ["crates/vibe/src", "crates/authz/src"] {
+        rust_files(&root().join(folder), &mut files);
+    }
+    files.sort();
+    let mut parsed = Vec::new();
+    for file in files {
+        let shown = file
+            .strip_prefix(root())
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .replace('\\', "/");
+        if NOT_READ.iter().any(|skip| shown.starts_with(skip)) {
+            continue;
+        }
+        // A file declared under `#[cfg(test)]` (`api/routes_tests.rs`).
+        if shown.ends_with("tests.rs") {
+            continue;
+        }
+        let text = fs::read_to_string(&file).unwrap();
+        let tree = syn::parse_file(&text).unwrap_or_else(|e| panic!("{shown}: {e}"));
+        parsed.push((shown, tree));
+    }
+    assert!(
+        parsed.len() > 80,
+        "the source was not found: {}",
+        parsed.len()
+    );
+    parsed
+}
+
+fn read(file: &syn::File, words: &BTreeSet<String>) -> Found {
+    let mut reader = Reader {
+        found: Found::default(),
+        words,
+    };
+    reader.visit_file(file);
+    reader.found
+}
+
+/// Every set of words, by name, with its words and the file that defines it.
+fn all_sets(parsed: &[(String, syn::File)]) -> Vec<(String, String, Vec<String>)> {
+    let empty = BTreeSet::new();
+    let mut sets = Vec::new();
+    for (file, tree) in parsed {
+        for (name, words) in read(tree, &empty).sets {
+            sets.push((file.clone(), name, words));
+        }
+        if HAND_SETS.iter().any(|(home, _)| home == file) {
+            for (name, words) in hand_set_words(tree) {
+                sets.push((file.clone(), name, words));
+            }
+        }
+    }
+    sets
+}
+
+/// Checks `found` (a count a file) against `allowed`, both ways.
+fn hold(what: &str, advice: &str, found: &BTreeMap<String, usize>, allowed: &[(&str, usize)]) {
+    let allowed: BTreeMap<&str, usize> = allowed.iter().copied().collect();
+    let mut wrong = Vec::new();
+    for (file, has) in found {
+        let may = allowed.get(file.as_str()).copied().unwrap_or(0);
+        if *has > may {
+            wrong.push(format!(
+                "{file} has {has} of {what}; {may} allowed. {advice}"
+            ));
+        }
+    }
+    for (file, may) in allowed {
+        let has = found.get(file).copied().unwrap_or(0);
+        if has < may {
+            wrong.push(format!(
+                "{file} now has {has} of {what}, and this test allows {may}: lower the number \
+                 (the list only shrinks)."
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The words of every set, to be matched against literals.
+fn words_of(sets: &[(String, String, Vec<String>)]) -> BTreeSet<String> {
+    sets.iter()
+        .flat_map(|(_, _, words)| words.iter().cloned())
+        .collect()
+}
+
+/// A count per file of what `count` takes from each file's `Found`.
+fn counts(
+    parsed: &[(String, syn::File)],
+    words: &BTreeSet<String>,
+    count: impl Fn(&Found) -> usize,
+) -> BTreeMap<String, usize> {
+    let mut by_file = BTreeMap::new();
+    for (file, tree) in parsed {
+        let found = read(tree, words);
+        let n = count(&found);
+        if n > 0 {
+            by_file.insert(file.clone(), n);
+        }
+    }
+    by_file
+}
+
+/// The literals of the sets' own definitions are not counted: a `words!`
+/// invocation is a macro, which `syn` leaves as tokens, and `authz`'s
+/// hand sets are held apart.
+fn literal_counts(
+    parsed: &[(String, syn::File)],
+    words: &BTreeSet<String>,
+) -> BTreeMap<String, usize> {
+    let mut by_file = counts(parsed, words, |f| f.word_literals);
+    if std::env::var_os("VIBE_VALUES_LIST").is_some() {
+        for (file, tree) in parsed {
+            let hits = read(tree, words).word_hits;
+            if !hits.is_empty() {
+                eprintln!("LITERALS {file}: {hits:?}");
+            }
+        }
+    }
+    for (home, _) in HAND_SETS {
+        by_file.remove(home);
+    }
+    by_file
+}
+
+#[test]
+fn every_set_of_words_is_one_enum_written_once() {
+    let parsed = read_sources();
+    let sets = all_sets(&parsed);
+    assert!(sets.len() >= 10, "the sets were not found: {}", sets.len());
+    // A set's name is its own: two enums of one name in two modules would be
+    // the same set written twice, unless the words differ.
+    let mut by_name: BTreeMap<&str, Vec<(&str, &Vec<String>)>> = BTreeMap::new();
+    for (file, name, words) in &sets {
+        by_name.entry(name).or_default().push((file, words));
+    }
+    for (name, homes) in by_name {
+        if let [first, rest @ ..] = homes.as_slice() {
+            for other in rest {
+                assert!(
+                    first.1 != other.1,
+                    "the set {name} is written twice, with the same words: {} and {}. Define it once, in the lowest module that needs it.",
+                    first.0,
+                    other.0
+                );
+            }
+        }
+    }
+    // The same words, as a set, under two names: the access level three times
+    // was the case that began this.
+    let mut by_words: BTreeMap<Vec<String>, Vec<String>> = BTreeMap::new();
+    for (file, name, words) in &sets {
+        let mut sorted = words.clone();
+        sorted.sort();
+        by_words
+            .entry(sorted)
+            .or_default()
+            .push(format!("{name} ({file})"));
+    }
+    for (words, homes) in by_words {
+        assert!(
+            homes.len() == 1,
+            "the words {words:?} are one set written {} times: {}",
+            homes.len(),
+            homes.join(", ")
+        );
+    }
+}
+
+#[test]
+fn no_word_function_is_written_by_hand() {
+    let parsed = read_sources();
+    let words = BTreeSet::new();
+    hold(
+        "functions that turn an enum or a bool into a word",
+        "Make the set with `words!` (crates/vibe/src/words.rs): the word, its reader and the serde rename come from one literal.",
+        &counts(&parsed, &words, |f| f.word_functions),
+        WORD_FUNCTIONS,
+    );
+}
+
+#[test]
+fn no_set_of_words_is_read_by_a_match_on_text() {
+    let parsed = read_sources();
+    let words = BTreeSet::new();
+    hold(
+        "matches on a text with literal arms",
+        "A set of words is read by its `of` (made by `words!`), a command-line value by clap's value parser over the same list.",
+        &counts(&parsed, &words, |f| f.hand_readers),
+        HAND_READERS,
+    );
+}
+
+#[test]
+fn no_word_of_a_set_is_written_as_a_literal_in_code() {
+    let parsed = read_sources();
+    let sets = all_sets(&parsed);
+    let words = words_of(&sets);
+    hold(
+        "string literals that are a word of a set",
+        "Hold the enum and say `.word()` at the edge; a literal beside the set is a copy that nothing ties to it.",
+        &literal_counts(&parsed, &words),
+        WORD_LITERALS,
+    );
+}
+
+#[test]
+fn no_function_takes_two_names_as_texts() {
+    let parsed = read_sources();
+    let words = BTreeSet::new();
+    if std::env::var_os("VIBE_VALUES_LIST").is_some() {
+        for (file, tree) in &parsed {
+            let found = read(tree, &words);
+            if !found.name_functions.is_empty() {
+                eprintln!("NAMES {file}: {:?}", found.name_functions);
+            }
+        }
+    }
+    hold(
+        "functions with two or more name parameters of a text type",
+        "Take `ApplicationName`, `ResourceName` or `Group`, or a struct: a transposed call must not compile.",
+        &counts(&parsed, &words, |f| f.name_parameters),
+        NAME_PARAMETERS,
+    );
+}
+
+#[test]
+fn the_rule_of_a_name_is_its_types_constructor() {
+    let parsed = read_sources();
+    let words = BTreeSet::new();
+    let called = counts(&parsed, &words, |f| f.old_validators);
+    assert!(
+        called.is_empty(),
+        "check_name, is_resource_name and is_group are gone: a name is made by ApplicationName::new / ::shaped, ResourceName::new, Group::new. Called in {called:?}"
+    );
+    for (file, tree) in &parsed {
+        let found = read(tree, &words);
+        assert!(
+            found.open_names.is_empty(),
+            "{file}: the field of {:?} is not private: a value of the type must be a name that passed its constructor",
+            found.open_names
+        );
+    }
+    // The three types exist, each once.
+    for (name, home) in [
+        ("ApplicationName", "crates/vibe/src/registry/types.rs"),
+        ("ResourceName", "crates/vibe/src/resources/mod.rs"),
+        ("Group", "crates/vibe/src/resources/mod.rs"),
+    ] {
+        let homes: Vec<&String> = parsed
+            .iter()
+            .filter(|(_, tree)| {
+                tree.items
+                    .iter()
+                    .any(|item| matches!(item, Item::Struct(s) if s.ident == name))
+            })
+            .map(|(file, _)| file)
+            .collect();
+        assert!(
+            homes.iter().any(|file| file.as_str() == home),
+            "{name} is not defined in {home}: {homes:?}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The detectors, each held by a sample.
+// ---------------------------------------------------------------------------
+
+fn found_in(code: &str, words: &[&str]) -> Found {
+    let tree = syn::parse_file(code).unwrap();
+    let words: BTreeSet<String> = words.iter().map(|w| (*w).to_owned()).collect();
+    read(&tree, &words)
+}
+
+#[test]
+fn a_word_function_is_found() {
+    let by_match = "enum E { A, B } impl E { fn word(self) -> &'static str { match self { E::A => \"a\", E::B => \"b\" } } }";
+    assert_eq!(found_in(by_match, &[]).word_functions, 1);
+    let by_if = "fn word(on: bool) -> &'static str { if on { \"on\" } else { \"off\" } }";
+    assert_eq!(found_in(by_if, &[]).word_functions, 1);
+    let optional =
+        "fn word(x: u8) -> Option<&'static str> { match x { 0 => Some(\"zero\"), _ => None } }";
+    assert_eq!(found_in(optional, &[]).word_functions, 1);
+    let nested = "fn word(x: u8) -> &'static str { match x { 0 => { \"zero\" } 1 => match 2 { _ => \"one\" }, _ => \"many\" } }";
+    assert_eq!(found_in(nested, &[]).word_functions, 1);
+    // Not a word table: a computed text, or one case alone.
+    let sentences = "fn word(x: u8) -> &'static str { match x { 0 => \"the shared database did not answer in time, so it was ended\", _ => \"no\" } }";
+    assert_eq!(found_in(sentences, &[]).word_functions, 0);
+    let computed = "fn word(x: u8) -> &'static str { match x { 0 => \"zero\", _ => other() } }";
+    assert_eq!(found_in(computed, &[]).word_functions, 0);
+    let plain = "fn word() -> &'static str { \"one\" }";
+    assert_eq!(found_in(plain, &[]).word_functions, 0);
+    let owned = "fn word(x: u8) -> String { match x { 0 => \"a\".into(), _ => \"b\".into() } }";
+    assert_eq!(found_in(owned, &[]).word_functions, 0);
+    let in_test = "#[cfg(test)] mod t { fn word(x: u8) -> &'static str { match x { 0 => \"a\", _ => \"b\" } } }";
+    assert_eq!(found_in(in_test, &[]).word_functions, 0);
+}
+
+#[test]
+fn a_hand_reader_is_found() {
+    let reader = "fn of(s: &str) -> Option<u8> { match s { \"a\" => Some(1), \"b\" => Some(2), _ => None } }";
+    assert_eq!(found_in(reader, &[]).hand_readers, 1);
+    let or = "fn of(s: &str) -> bool { match s { \"a\" | \"b\" => true, _ => false } }";
+    assert_eq!(found_in(or, &[]).hand_readers, 1);
+    let one = "fn of(s: &str) -> bool { match s { \"a\" => true, _ => false } }";
+    assert_eq!(found_in(one, &[]).hand_readers, 0);
+    let numbers = "fn of(s: u8) -> bool { match s { 1 => true, 2 => true, _ => false } }";
+    assert_eq!(found_in(numbers, &[]).hand_readers, 0);
+}
+
+#[test]
+fn a_word_literal_is_found() {
+    let code = "fn f(x: &str) -> bool { let y = \"read\"; x == \"write\" || \"other\" != x }";
+    assert_eq!(found_in(code, &["read", "write", "other"]).word_literals, 2);
+    let arm = "fn f(x: &str) -> u8 { match x { \"read\" | \"nope\" => 1, _ => 0 } }";
+    assert_eq!(found_in(arm, &["read"]).word_literals, 1);
+    let empty = "fn f(x: &str) -> bool { x == \"\" }";
+    assert_eq!(found_in(empty, &[""]).word_literals, 0);
+    let in_test = "#[test] fn f() { assert_eq!(\"read\", \"read\"); }";
+    assert_eq!(found_in(in_test, &["read"]).word_literals, 0);
+}
+
+#[test]
+fn two_names_as_texts_are_found() {
+    let two = "fn f(application: &str, resource: &str) {}";
+    assert_eq!(found_in(two, &[]).name_parameters, 1);
+    let owned = "fn f(user: String, group: &String) {}";
+    assert_eq!(found_in(owned, &[]).name_parameters, 1);
+    let one = "fn f(application: &str, number: u64) {}";
+    assert_eq!(found_in(one, &[]).name_parameters, 0);
+    let typed = "fn f(application: &ApplicationName, resource: &ResourceName) {}";
+    assert_eq!(found_in(typed, &[]).name_parameters, 0);
+    let method = "impl S { fn f(&self, host: &str, group: &str) {} }";
+    assert_eq!(found_in(method, &[]).name_parameters, 1);
+}
+
+#[test]
+fn an_old_validator_and_an_open_name_are_found() {
+    let call = "fn f(n: &str) -> bool { check_name(n).is_ok() && crate::resources::is_group(n) }";
+    assert_eq!(found_in(call, &[]).old_validators, 2);
+    let open = "pub struct ApplicationName(pub String);";
+    assert_eq!(found_in(open, &[]).open_names, ["ApplicationName"]);
+    let closed = "pub struct Group(String);";
+    assert!(found_in(closed, &[]).open_names.is_empty());
+}
+
+#[test]
+fn a_words_set_is_read_from_the_macro() {
+    let code = "words! { /// doc\n Reason { /// a\n A => \"a-b\", B => \"c\", } }";
+    let found = found_in(code, &[]);
+    assert_eq!(
+        found.sets,
+        [("Reason".to_owned(), vec!["a-b".to_owned(), "c".to_owned()])]
+    );
+}

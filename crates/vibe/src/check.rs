@@ -59,43 +59,16 @@ pub const RELATIONS: [&str; 3] = ["pg_authid", "pg_shadow", "pg_stat_activity"];
 /// The statement kinds allowed, as the parser names its nodes.
 const KINDS: [&str; 4] = ["SelectStmt", "InsertStmt", "UpdateStmt", "DeleteStmt"];
 
-/// Why the check refused a statement: the one enum of these words, which
-/// the host writes into the answer (`{ error: { kind: "statement", reason } }`)
-/// and renders into the SDK's vocabulary.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub enum Reason {
-    #[serde(rename = "several-statements")]
-    SeveralStatements,
-    #[serde(rename = "unparsed")]
-    Unparsed,
-    #[serde(rename = "kind-not-allowed")]
-    KindNotAllowed,
-    #[serde(rename = "function-not-allowed")]
-    FunctionNotAllowed,
-    #[serde(rename = "relation-not-allowed")]
-    RelationNotAllowed,
-}
-
-impl Reason {
-    /// Every reason, in the order the SDK lists them.
-    pub const ALL: &'static [Self] = &[
-        Self::SeveralStatements,
-        Self::Unparsed,
-        Self::KindNotAllowed,
-        Self::FunctionNotAllowed,
-        Self::RelationNotAllowed,
-    ];
-
-    /// As Application code receives it.
-    #[must_use]
-    pub const fn word(self) -> &'static str {
-        match self {
-            Self::SeveralStatements => "several-statements",
-            Self::Unparsed => "unparsed",
-            Self::KindNotAllowed => "kind-not-allowed",
-            Self::FunctionNotAllowed => "function-not-allowed",
-            Self::RelationNotAllowed => "relation-not-allowed",
-        }
+words! {
+    /// Why the check refused a statement: the one enum of these words, which
+    /// the host writes into the answer (`{ error: { kind: "statement", reason } }`)
+    /// and renders into the SDK's vocabulary.
+    Reason {
+        SeveralStatements => "several-statements",
+        Unparsed => "unparsed",
+        KindNotAllowed => "kind-not-allowed",
+        FunctionNotAllowed => "function-not-allowed",
+        RelationNotAllowed => "relation-not-allowed",
     }
 }
 

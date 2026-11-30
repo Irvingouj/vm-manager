@@ -92,8 +92,8 @@ use super::{
     resource_folder, shaped, sign_in_expired,
 };
 use crate::migration_text;
-use crate::registry::check_name;
-use crate::resources::is_resource_name;
+use crate::registry::ApplicationName;
+use crate::resources::ResourceName;
 use crate::structure::fingerprint_in;
 
 /// `vibe deploy`.
@@ -619,7 +619,7 @@ async fn pull_again(
         return Ok(Again::Left);
     };
     let storage = kind == "storage";
-    if !is_resource_name(name)
+    if ResourceName::new(name).is_err()
         || registry.access_of(name).is_none()
         || if storage {
             !check::is_storage_pulled(project, name)
@@ -671,7 +671,7 @@ fn definition_fingerprint(project: &Path, name: &str) -> Option<String> {
 /// another Version serves).
 async fn application(kept: &Kept, manifest: &Manifest) -> Result<Option<Existing>, Ending> {
     let name = &manifest.name;
-    if check_name(name).is_err() {
+    if ApplicationName::new(name).is_err() {
         return Err(tool_failed(
             "the SDK's tooling (manifest)",
             "gave a name the platform does not take",

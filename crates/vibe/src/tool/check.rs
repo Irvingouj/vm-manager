@@ -86,9 +86,9 @@ use super::{
 use crate::answer::{ErrorWords, NoExtras};
 use crate::api::wire::{ResourceRead, ResourcesView};
 use crate::open::{ObjectOnly, Open, lenient};
-use crate::registry::Access;
-use crate::resources::is_resource_name;
+use crate::resources::ResourceName;
 use crate::structure::FIRST_LINE as SCHEMA_FIRST_LINE;
+use authz::AccessLevel;
 
 /// `vibe check`.
 #[derive(clap::Args)]
@@ -221,7 +221,7 @@ impl Registry {
             .resources
             .iter()
             .find(|r| r.face.name == name)
-            .map(|r| r.your_access.map(Access::word))
+            .map(|r| r.your_access.map(AccessLevel::word))
     }
 
     /// The kind the Resource `name` is registered with: `None` for one not
@@ -231,7 +231,7 @@ impl Registry {
             .resources
             .iter()
             .find(|r| r.face.name == name)
-            .map(|r| r.face.kind.name())
+            .map(|r| r.face.kind.word())
     }
 }
 
@@ -734,23 +734,23 @@ pub(super) fn resources(
         // registered (blackbox/CONTRACT.md, "Pulling a Storage Resource,
         // checking and deploying"): one problem is enough, as for a
         // Resource nothing of is registered.
-        if resource.face.kind.name() != kind {
+        if resource.face.kind.word() != kind {
             found.problems.push(
                 Notice::new(
                     "resource-kind-mismatch",
-                    format!("manifest.ts declares {name} with kind `{kind}`, and the Resource {name} registered on the installation is of kind `{}`: correct `kind` in manifest.ts, or choose another Resource, then run vibe check again", resource.face.kind.name()),
+                    format!("manifest.ts declares {name} with kind `{kind}`, and the Resource {name} registered on the installation is of kind `{}`: correct `kind` in manifest.ts, or choose another Resource, then run vibe check again", resource.face.kind.word()),
                 )
                 .found_by("resources")
                 .with("resource", name)
                 .with("declared_kind", &kind)
-                .with("registered_kind", &resource.face.kind.name()),
+                .with("registered_kind", &resource.face.kind.word()),
             );
             continue;
         }
-        if is_resource_name(name) {
+        if ResourceName::new(name).is_ok() {
             pulled(project, name, kind, found);
         }
-        let held = resource.your_access.map(Access::word);
+        let held = resource.your_access.map(AccessLevel::word);
         if rank(held) < rank(Some(access.as_str())) {
             let holding = match held {
                 Some(level) => format!("you hold {name} at {level} only"),

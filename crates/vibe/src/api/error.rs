@@ -622,7 +622,7 @@ impl ApiError {
             Self::NoPreviousVersion { .. } => "no-previous-version",
             Self::ChecksBusy => "busy",
             Self::LoginFailed(_) => "login-failed",
-            Self::StorageRefused(refused) => refused.reason(),
+            Self::StorageRefused(refused) => refused.word(),
             Self::ConnectionIncomplete(_) => "connection-incomplete",
             Self::ChangedMeanwhile(_) => "changed-meanwhile",
             Self::WrongKind(_) => "wrong-kind",
@@ -837,7 +837,7 @@ impl ApiError {
                     .iter()
                     .map(|failure| LoginFailure {
                         login: failure.login.word().to_owned(),
-                        why: failure.why.to_owned(),
+                        why: failure.why.word().to_owned(),
                     })
                     .collect(),
             }),

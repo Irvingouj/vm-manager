@@ -44,10 +44,10 @@ use tokio::time::Instant;
 
 use super::vocabulary::{FailureKind, LimitWord, Reason};
 use super::wire::Begun;
-use super::{Failed, On, OperationLogFailed, Refusal, Said, Work, actor_name};
+use super::{Failed, On, OperationLogFailed, Refusal, Said, Work};
 use crate::executor::{Held, Isolation, Label, Level, Pool};
 use crate::log;
-use crate::oplog::{Ending, Entry, OperationLog};
+use crate::oplog::{Ending, Entry, Operation, OperationLog, Outcome};
 use crate::own_db::OwnDatabases;
 use crate::runner::InFlight;
 
@@ -362,16 +362,16 @@ pub(super) async fn run(
 impl Opened {
     /// The entry of `begin`, `commit` or `rollback`, of this transaction
     /// (`transaction` its id) or of none.
-    fn entry<'a>(&'a self, operation: &'a str, transaction: Option<&'a str>) -> Entry<'a> {
+    fn entry<'a>(&'a self, operation: Operation, transaction: Option<&'a str>) -> Entry<'a> {
         Entry {
             request: Some(&self.in_flight.request),
             user: Some(&self.in_flight.user.id),
             application: &self.in_flight.application,
             version: self.in_flight.version,
             resource: self.target.name(),
-            actor: actor_name(self.actor),
+            actor: self.actor.into(),
             operation,
-            statement: Some(operation),
+            statement: Some(operation.word()),
             transaction,
             host: None,
         }
@@ -383,7 +383,7 @@ impl Opened {
     async fn failed(&self, failure: Failed) -> Said {
         match self
             .log
-            .failed(&self.entry("begin", None), failure.entry_word())
+            .failed(&self.entry(Operation::Begin, None), failure.entry_word())
             .await
         {
             Ok(()) => Said::failure(&failure),
@@ -400,7 +400,11 @@ impl Opened {
         let Ok(mut held) = pool.checkout(self.level).await else {
             return Err(self.failed(Failed::unavailable()).await);
         };
-        let entry = match self.log.begin(&self.entry("begin", Some(&self.id))).await {
+        let entry = match self
+            .log
+            .begin(&self.entry(Operation::Begin, Some(&self.id)))
+            .await
+        {
             Ok(entry) => entry,
             Err(failure) => {
                 self.unlogged(&failure);
@@ -417,9 +421,9 @@ impl Opened {
         let began_in = held.begin(self.isolation, label).await;
         let ending = Ending {
             outcome: if began_in.is_ok() {
-                "allowed"
+                Outcome::Allowed
             } else {
-                "failed"
+                Outcome::Failed
             },
             error: began_in
                 .as_ref()
@@ -443,7 +447,11 @@ impl Opened {
     /// transaction Postgres has aborted rolls it back and answers
     /// `transaction-aborted`.
     async fn end(&self, held: Held<'_>, commit: bool) -> Said {
-        let operation = if commit { "commit" } else { "rollback" };
+        let operation = if commit {
+            Operation::Commit
+        } else {
+            Operation::Rollback
+        };
         let entry = match self.log.begin(&self.entry(operation, Some(&self.id))).await {
             Ok(entry) => entry,
             Err(failure) => {
@@ -464,9 +472,9 @@ impl Opened {
             self.own.ship(&self.in_flight.application);
         }
         let (outcome, failure) = match &ended {
-            Ok(()) if aborted => ("failed", Some(Failed::transaction_aborted())),
-            Ok(()) => ("allowed", None),
-            Err(failure) => ("failed", Some(Failed::of_executor(failure))),
+            Ok(()) if aborted => (Outcome::Failed, Some(Failed::transaction_aborted())),
+            Ok(()) => (Outcome::Allowed, None),
+            Err(failure) => (Outcome::Failed, Some(Failed::of_executor(failure))),
         };
         let error = failure.as_ref().map(Failed::entry_word);
         let ending = Ending {
@@ -488,8 +496,8 @@ impl Opened {
     /// The entry of a rollback the host makes on its own: `allowed`, its
     /// `error` saying why.
     async fn rolled_back_by_host(&self, why: &str) {
-        let entry = self.entry("rollback", Some(&self.id));
-        if let Err(failure) = self.log.whole(&entry, "allowed", Some(why)).await {
+        let entry = self.entry(Operation::Rollback, Some(&self.id));
+        if let Err(failure) = self.log.whole(&entry, Outcome::Allowed, Some(why)).await {
             self.unlogged(&failure);
         }
     }

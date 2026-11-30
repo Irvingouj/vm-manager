@@ -17,7 +17,7 @@ use super::argument::{NOT_AN_APPLICATION_NAME, Rejected};
 use super::template;
 use super::theirs::Theirs;
 use super::{Done, Ending, Exit, Output, file_problem, file_problem_said};
-use crate::registry::{NameProblem, check_name};
+use crate::registry::{ApplicationName, NameProblem};
 
 /// `vibe new`.
 #[derive(clap::Args)]
@@ -47,8 +47,8 @@ struct NewOutput<'a> {
 }
 
 fn application_name(text: &str) -> Result<String, Rejected> {
-    match check_name(text) {
-        Ok(()) => Ok(text.to_owned()),
+    match ApplicationName::new(text) {
+        Ok(name) => Ok(name.into_string()),
         Err(NameProblem::Invalid) => Err(Rejected::Fixed(NOT_AN_APPLICATION_NAME)),
         Err(NameProblem::Reserved) => Err(Rejected::ReservedApplicationName),
     }

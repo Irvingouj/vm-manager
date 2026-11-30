@@ -74,7 +74,7 @@ impl Resources {
             NewReach::Database(_) => ResourceKind::Postgres,
             NewReach::Storage { .. } => ResourceKind::Storage,
         };
-        let kind_name = kind.name();
+        let kind_name = kind.word();
         let inserted = self
             .database
             .pool()

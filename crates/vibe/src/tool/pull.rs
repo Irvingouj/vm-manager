@@ -44,10 +44,10 @@ use super::{
     project_of, read_kept, resource_folder, shaped, unexpected, write_whole,
 };
 use crate::api::wire::{StorageStructureView, StructureAnswer, StructureView};
-use crate::registry::Access;
 use crate::resources::ResourceKind;
 use crate::structure::Unsupported;
 use crate::structure::{FIRST_LINE as SCHEMA_FIRST_LINE, is_fingerprint};
+use authz::AccessLevel;
 
 /// `vibe pull`.
 #[derive(clap::Args)]
@@ -137,7 +137,7 @@ pub(super) struct Pulled {
     hidden: Option<u64>,
     /// Whom to ask, as the Resource's answer names them.
     contact: Theirs,
-    your_access: Access,
+    your_access: AccessLevel,
     unsupported: Vec<Unsupported>,
     /// Each file, by its path relative to the project, and whether it was
     /// written.
@@ -378,7 +378,7 @@ impl<'a> Pull<'a> {
             ..
         } = answered;
         let contact = contact.into_owned();
-        let Some(your_access @ (Access::Read | Access::Write)) = your_access else {
+        let Some(your_access @ (AccessLevel::Read | AccessLevel::Write)) = your_access else {
             return Err(unexpected(
                 kept.at(),
                 "its answer's access is not one of read and write",
@@ -436,7 +436,7 @@ impl<'a> Pull<'a> {
 fn wrote_test_users(
     project: &Path,
     name: &str,
-    access: Access,
+    access: AccessLevel,
     test_users: Option<TestUsersFile>,
     made: bool,
     command: &str,

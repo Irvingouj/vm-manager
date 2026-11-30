@@ -43,10 +43,11 @@ use super::{
 };
 use crate::api::{EntriesView, MAX_ENTRY_BYTES};
 use crate::calendar::rfc3339_micros;
+use crate::credentials::NotServed;
 use crate::credentials::secret::ClientSecret;
 use crate::oplog::LoggedEntry;
-use crate::registry::{Access, NameProblem, check_name};
-use crate::resources::{ResourceKind, Warning, WarningReason, is_group, level_name};
+use crate::registry::ApplicationName;
+use crate::resources::{Group, ResourceKind, Warning, WarningReason};
 
 /// The variable that holds the client secret.
 const CLIENT_SECRET_VARIABLE: &str = "VIBE_OIDC_CLIENT_SECRET";
@@ -379,14 +380,13 @@ pub struct OperationLogArgs {
 /// A name an Application could have (a reserved one included: it names no
 /// Application, which the installation says).
 fn any_application_name(text: &str) -> Result<String, Rejected> {
-    match check_name(text) {
-        Err(NameProblem::Invalid) => Err(Rejected::Fixed(NOT_AN_APPLICATION_NAME)),
-        Ok(()) | Err(NameProblem::Reserved) => Ok(text.to_owned()),
-    }
+    ApplicationName::shaped(text)
+        .map(ApplicationName::into_string)
+        .map_err(|_| Rejected::Fixed(NOT_AN_APPLICATION_NAME))
 }
 
 fn group_name(text: &str) -> Result<String, Rejected> {
-    if is_group(text) {
+    if Group::new(text).is_ok() {
         Ok(text.to_owned())
     } else {
         Err(Rejected::Fixed(
@@ -610,8 +610,8 @@ fn application_block(words: &mut String, application: &AdminApplicationView<'_>)
                     text,
                     "{} ({}) {}",
                     Theirs::from(name.as_str()),
-                    resource.kind.name(),
-                    level_name(AccessLevel::from(resource.access))
+                    resource.kind.word(),
+                    resource.access.word()
                 );
             }
             if application.declared_more > 0 {
@@ -1034,7 +1034,7 @@ fn kind(text: &str) -> Result<ResourceKind, Rejected> {
 
 /// `--access`: one of the three Access levels, as written.
 fn access_level(text: &str) -> Result<AccessLevel, Rejected> {
-    crate::resources::level_of(text).ok_or(Rejected::Fixed(
+    AccessLevel::of(text).ok_or(Rejected::Fixed(
         "access is not one of structure, read and write: give one of those",
     ))
 }
@@ -1195,7 +1195,7 @@ fn resource_block(words: &mut String, resource: &AdminResourceView) {
         words,
         "{} ({})",
         Theirs::from(resource.name.as_str()),
-        resource.kind.name()
+        resource.kind.word()
     );
     if !resource.description.is_empty() {
         say!(words, "  {}", Theirs::from(resource.description.as_str()));
@@ -1229,14 +1229,14 @@ fn resource_block(words: &mut String, resource: &AdminResourceView) {
     if !resource.usable {
         let problem = resource.problem.as_deref().unwrap_or("unknown");
         say!(words, "  not usable: {problem}");
-        let remedy = match problem {
-            "no-secret-key" => {
+        let remedy = match NotServed::of(problem) {
+            Some(NotServed::NoSecretKey) => {
                 "start the program with VIBE_SECRET_KEY, then it is served".to_owned()
             }
-            "does-not-open" | "not-sealed" => {
+            Some(NotServed::DoesNotOpen | NotServed::NotSealed) => {
                 "supply its logins again with vibe admin resource logins".to_owned()
             }
-            _ => "look at its directory: the problem is the directory's, and a Platform administrator fixes it there".to_owned(),
+            None => "look at its directory: the problem is the directory's, and a Platform administrator fixes it there".to_owned(),
         };
         say!(words, "  what to do: {remedy}");
     }
@@ -1581,7 +1581,7 @@ async fn grant(args: &GrantArgs) -> Result<Done, Ending> {
         &format!("/v1/resources/{}/grants", args.resource),
         &GrantBody {
             group: &args.group,
-            access: Access::from(args.access),
+            access: args.access,
         },
     )
     .await?;
@@ -1628,7 +1628,7 @@ async fn revoke(args: &RevokeArgs) -> Result<Done, Ending> {
         (true, was) => say!(
             words,
             "The Group {group} no longer holds a Grant on {resource}: it held {}. This holds from now on in every Application; vibe admin grant gives it again.",
-            was.map_or("", Access::word)
+            was.map_or("", AccessLevel::word)
         ),
         (false, _) => say!(
             words,
@@ -1724,7 +1724,7 @@ async fn grants(args: &GrantsArgs) -> Result<Done, Ending> {
                     let what = format!(
                         "{} ({})",
                         Theirs::from(grant.resource.as_str()),
-                        grant.kind.name()
+                        grant.kind.word()
                     );
                     grant_line(
                         &mut words,
@@ -2071,7 +2071,8 @@ mod resource_view_tests {
         AdminChangedView, AdminResourceView, AdminResourcesView, GrantRevoked, GrantSet,
         GrantsView, GroupGrantsView, LocationChangedView, RegisteredView, RemoveView,
     };
-    use crate::resources::{Evidence, Warning, WarningReason, Which};
+    use crate::resources::{Evidence, Warning, WarningReason};
+    use authz::AccessLevel;
 
     fn at() -> Installation<'static> {
         Installation {
@@ -2204,7 +2205,7 @@ mod resource_view_tests {
         .into_iter()
         .map(|reason| Warning {
             reason,
-            login: Which::Write,
+            login: AccessLevel::Write,
             evidence: Some(vec![Evidence::Table, Evidence::Schema]),
             message: "the message".into(),
         })

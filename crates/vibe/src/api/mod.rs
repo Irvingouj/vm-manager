@@ -163,7 +163,7 @@ impl Api {
         self.resources
             .list()
             .into_iter()
-            .map(|resource| (resource.name.clone(), resource.kind.name()))
+            .map(|resource| (resource.name.clone(), resource.kind.word()))
             .collect()
     }
 

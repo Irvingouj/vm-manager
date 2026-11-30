@@ -22,9 +22,7 @@ use serde_json::{Map, Value};
 
 use authz::AccessLevel;
 
-use super::vocabulary::{
-    AccessWord, FailureKind, KeyRule, KindWord, LimitWord, ReachWord, Reason, UnreachableWord,
-};
+use super::vocabulary::{FailureKind, LimitWord, ReachWord, Reason};
 use crate::check;
 use crate::log;
 use crate::resources::ResourceKind;
@@ -411,11 +409,11 @@ enum Detail {
         message: String,
     },
     InvalidKey {
-        rule: KeyRule,
+        rule: crate::storage::key::Rule,
         message: &'static str,
     },
     NotReachable {
-        reason: UnreachableWord,
+        reason: crate::storage::Unreachable,
     },
     Unreachable {
         why: ReachWord,
@@ -506,7 +504,7 @@ impl Failed {
         Self {
             kind: FailureKind::InvalidKey,
             detail: Detail::InvalidKey {
-                rule: rule.into(),
+                rule,
                 message: rule.message(),
             },
         }
@@ -535,7 +533,7 @@ impl Failed {
     pub fn not_reachable(why: crate::storage::Unreachable) -> Self {
         Self {
             kind: FailureKind::NotReachable,
-            detail: Detail::NotReachable { reason: why.into() },
+            detail: Detail::NotReachable { reason: why },
         }
     }
 
@@ -634,26 +632,26 @@ enum Extras {
     },
     DeclaredElsewhere {
         resource: String,
-        kind: KindWord,
+        kind: ResourceKind,
         #[serde(skip_serializing_if = "Option::is_none")]
-        declared_kind: Option<KindWord>,
+        declared_kind: Option<ResourceKind>,
     },
     RegisteredElsewhere {
         resource: String,
-        kind: KindWord,
+        kind: ResourceKind,
         #[serde(skip_serializing_if = "Option::is_none")]
-        registered_kind: Option<KindWord>,
+        registered_kind: Option<ResourceKind>,
     },
     DeclaredLower {
         resource: String,
-        declared: AccessWord,
-        needed: AccessWord,
+        declared: AccessLevel,
+        needed: AccessLevel,
     },
     NoGrant {
         resource: String,
         user: String,
-        needed: AccessWord,
-        held: Option<AccessWord>,
+        needed: AccessLevel,
+        held: Option<AccessLevel>,
         contact: String,
     },
 }
@@ -678,6 +676,14 @@ pub struct Refusal {
     outbound: Option<Outbound>,
     /// One sentence saying how to fix it.
     pub fix: String,
+}
+
+/// Whom a `no-grant` refusal is about: the Resource, the User, and whom to
+/// ask. A struct, so that two names are never in the wrong order.
+pub(super) struct Asked<'a> {
+    pub(super) resource: &'a str,
+    pub(super) user: &'a str,
+    pub(super) contact: &'a str,
 }
 
 impl Refusal {
@@ -730,8 +736,8 @@ impl Refusal {
             Reason::NotDeclared,
             Extras::DeclaredElsewhere {
                 resource: resource.to_owned(),
-                kind: asked.into(),
-                declared_kind: other.map(KindWord::from),
+                kind: asked,
+                declared_kind: other,
             },
             fix,
         )
@@ -748,8 +754,8 @@ impl Refusal {
             Reason::NotRegistered,
             Extras::RegisteredElsewhere {
                 resource: resource.to_owned(),
-                kind: asked.into(),
-                registered_kind: other.map(KindWord::from),
+                kind: asked,
+                registered_kind: other,
             },
             fix,
         )
@@ -766,8 +772,8 @@ impl Refusal {
             Reason::DeclaredLower,
             Extras::DeclaredLower {
                 resource: resource.to_owned(),
-                declared: declared.into(),
-                needed: needed.into(),
+                declared,
+                needed,
             },
             fix,
         )
@@ -775,21 +781,19 @@ impl Refusal {
 
     /// `no-grant`.
     pub(super) fn no_grant(
-        resource: &str,
-        user: &str,
+        asked: &Asked<'_>,
         needed: AccessLevel,
         held: Option<AccessLevel>,
-        contact: &str,
         fix: String,
     ) -> Self {
         Self::new(
             Reason::NoGrant,
             Extras::NoGrant {
-                resource: resource.to_owned(),
-                user: user.to_owned(),
-                needed: needed.into(),
-                held: held.map(AccessWord::from),
-                contact: contact.to_owned(),
+                resource: asked.resource.to_owned(),
+                user: asked.user.to_owned(),
+                needed,
+                held,
+                contact: asked.contact.to_owned(),
             },
             fix,
         )

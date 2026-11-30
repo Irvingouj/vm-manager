@@ -796,7 +796,7 @@ async fn load_own(target: &Target<'_>, file: &RowsFile) -> Result<u64, Ending> {
             Err(failure) => {
                 let error = match failure {
                     Failure::Database { message, .. } => message,
-                    Failure::Limit(limit) => format!("it passed the limit of {}", limit.name()),
+                    Failure::Limit(limit) => format!("it passed the limit of {}", limit.word()),
                     Failure::Unavailable => "the own database could not be reached".to_owned(),
                 };
                 if held.is_open() {

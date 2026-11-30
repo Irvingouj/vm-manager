@@ -80,7 +80,7 @@ use std::time::Duration;
 
 use authz::AccessLevel;
 use parking_lot::{Mutex, RwLock};
-use serde::{Deserialize, Serialize};
+
 use tokio::sync::Semaphore;
 use tokio_postgres::{Client, Row};
 
@@ -94,62 +94,22 @@ use self::connection::sealed;
 use self::read_back::GrantOfResource;
 use self::resource::{Database, Granted, Grants, Reach, Texts, unserved};
 
-/// The kinds of Resource there are.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ResourceKind {
-    Postgres,
-    Storage,
-}
-
-impl ResourceKind {
-    /// The kind named `name`, exactly as [`ResourceKind::name`] writes it.
-    pub fn of(name: &str) -> Option<Self> {
-        match name {
-            "postgres" => Some(Self::Postgres),
-            "storage" => Some(Self::Storage),
-            _ => None,
-        }
-    }
-
-    /// Its name, as the manifest, the API and refusals write it.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Postgres => "postgres",
-            Self::Storage => "storage",
-        }
+words! {
+    /// The kinds of Resource there are, as the manifest, the API, the
+    /// refusals and the `kind` column write them.
+    ResourceKind {
+        Postgres => "postgres",
+        Storage => "storage",
     }
 }
 
-impl<'a> tokio_postgres::types::FromSql<'a> for ResourceKind {
-    /// A column of text (`resources.kind`), read through
-    /// [`ResourceKind::of`]: the one place its words are read. A word it
-    /// does not know fails the read; it is not taken for a database. No
-    /// CHECK holds the column, but only [`ResourceKind::name`]'s two words
-    /// are ever written (`register.rs`).
-    fn from_sql(
-        ty: &tokio_postgres::types::Type,
-        raw: &'a [u8],
-    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
-        let word = <&str as tokio_postgres::types::FromSql>::from_sql(ty, raw)?;
-        Self::of(word).ok_or_else(|| {
-            DbError::unexpected("a Resource of a kind the program does not know").into()
-        })
-    }
-
-    fn accepts(ty: &tokio_postgres::types::Type) -> bool {
-        <&str as tokio_postgres::types::FromSql>::accepts(ty)
-    }
-}
-
-/// The name of an Access level, as the API and the Operation log write it.
-pub fn level_name(level: AccessLevel) -> &'static str {
-    match level {
-        AccessLevel::Structure => "structure",
-        AccessLevel::Read => "read",
-        AccessLevel::Write => "write",
-    }
-}
+// No CHECK holds the column (`resources.kind`), but only these two words are
+// ever written (`register.rs`); one outside them fails the read, it is not
+// taken for a database.
+sql_words!(
+    ResourceKind,
+    "a Resource of a kind the program does not know"
+);
 
 /// A Resource as [`RESOURCE_COLUMNS`] read it, before the vault opens its
 /// connection ([`Resources::resource_of`]).
@@ -194,45 +154,59 @@ impl FromRow for StoredLevel {
     }
 }
 
-/// An Access level as a column stores it (`grants.access`): a word read by
-/// [`level_of`], the one place its words are read; a word it does not know
-/// fails the read.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct StoredLevel(pub AccessLevel);
+/// An Access level as a column stores it (`grants.access`): read through
+/// `AccessLevel::of`, the one place its words are read; a word it does not
+/// know fails the read.
+pub(crate) type StoredLevel = crate::words::Stored<AccessLevel>;
 
-impl<'a> tokio_postgres::types::FromSql<'a> for StoredLevel {
-    fn from_sql(
-        ty: &tokio_postgres::types::Type,
-        raw: &'a [u8],
-    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
-        let word = <&str as tokio_postgres::types::FromSql>::from_sql(ty, raw)?;
-        level_of(word)
-            .map(Self)
-            .ok_or_else(|| DbError::unexpected("a Grant of an unknown Access level").into())
+/// A text that is no Resource's name.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error("not 1 to 63 lower-case letters, digits and underscores, starting with a letter")]
+pub struct NotAResourceName;
+
+/// A Resource's name: 1 to 63 lower-case letters, digits and underscores,
+/// starting with a letter. The field is private, so a value of this type is
+/// a name that passed [`ResourceName::new`], the one place the rule is
+/// written.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize)]
+#[serde(transparent)]
+pub struct ResourceName(String);
+
+impl ResourceName {
+    pub fn new(text: &str) -> Result<Self, NotAResourceName> {
+        let mut bytes = text.bytes();
+        let fits = bytes.next().is_some_and(|b| b.is_ascii_lowercase())
+            && text.len() <= crate::platform_db::IDENTIFIER_BYTES
+            && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+        if fits {
+            Ok(Self(text.to_owned()))
+        } else {
+            Err(NotAResourceName)
+        }
     }
 
-    fn accepts(ty: &tokio_postgres::types::Type) -> bool {
-        <&str as tokio_postgres::types::FromSql>::accepts(ty)
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn into_string(self) -> String {
+        self.0
     }
 }
 
-/// The Access level of a name, exactly as written.
-pub fn level_of(name: &str) -> Option<AccessLevel> {
-    match name {
-        "structure" => Some(AccessLevel::Structure),
-        "read" => Some(AccessLevel::Read),
-        "write" => Some(AccessLevel::Write),
-        _ => None,
+impl AsRef<str> for ResourceName {
+    fn as_ref(&self) -> &str {
+        &self.0
     }
 }
 
-/// Whether `name` can be a Resource's: 1 to 63 lower-case letters, digits
-/// and underscores, starting with a letter.
-pub fn is_resource_name(name: &str) -> bool {
-    let mut bytes = name.bytes();
-    bytes.next().is_some_and(|b| b.is_ascii_lowercase())
-        && name.len() <= crate::platform_db::IDENTIFIER_BYTES
-        && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+impl<'de> serde::Deserialize<'de> for ResourceName {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(d)?;
+        Self::new(&text).map_err(serde::de::Error::custom)
+    }
 }
 
 mod check;
@@ -241,7 +215,7 @@ mod grants;
 mod read_back;
 mod register;
 mod resource;
-pub use check::{Checked, Evidence, Failure, Warning, WarningReason, Which};
+pub use check::{Checked, Evidence, Failure, Warning, WarningReason};
 pub use connection::{Connection, Login};
 pub use read_back::ReadBack;
 pub(crate) use register::ResourceRemoved;
@@ -366,10 +340,58 @@ enum WrittenGrant {
     NoSuchResource,
 }
 
-/// Whether `text` can be a Grant's Group: 1 to 256 bytes, no control
-/// character.
-pub fn is_group(text: &str) -> bool {
-    fits_text(text, 256)
+/// A text that is no Group's name.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error("not 1 to 256 bytes of UTF-8 without a control character")]
+pub struct NotAGroup;
+
+/// A Group's name, as a Grant holds it: 1 to 256 bytes, no control character.
+/// The field is private; [`Group::new`] is the one place the rule is
+/// written.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize)]
+#[serde(transparent)]
+pub struct Group(String);
+
+impl Group {
+    pub fn new(text: &str) -> Result<Self, NotAGroup> {
+        if fits_text(text, 256) {
+            Ok(Self(text.to_owned()))
+        } else {
+            Err(NotAGroup)
+        }
+    }
+
+    /// The Group of a text already owned (what a path's decoding made).
+    pub fn from_owned(text: String) -> Result<Self, NotAGroup> {
+        if fits_text(&text, 256) {
+            Ok(Self(text))
+        } else {
+            Err(NotAGroup)
+        }
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+impl AsRef<str> for Group {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Group {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(d)?;
+        Self::from_owned(text).map_err(serde::de::Error::custom)
+    }
 }
 
 /// Whether `text` is 1 to `max` bytes with no control character.
@@ -774,7 +796,7 @@ mod tests {
     #[test]
     fn a_kind_is_read_from_the_name_it_writes_and_from_no_other() {
         for kind in [ResourceKind::Postgres, ResourceKind::Storage] {
-            assert_eq!(ResourceKind::of(kind.name()), Some(kind));
+            assert_eq!(ResourceKind::of(kind.word()), Some(kind));
         }
         for other in ["", "Postgres", "STORAGE", "postgres ", "directory"] {
             assert_eq!(ResourceKind::of(other), None, "{other:?}");
@@ -785,7 +807,11 @@ mod tests {
     fn resource_names_are_lower_case_letters_digits_and_underscores_from_a_letter() {
         let longest = format!("a{}", "b".repeat(62));
         for name in ["a", "devops", "x9_", "a_1_b", longest.as_str()] {
-            assert!(is_resource_name(name), "{name}");
+            assert_eq!(
+                ResourceName::new(name).map(ResourceName::into_string),
+                Ok(name.to_owned()),
+                "{name}"
+            );
         }
         let too_long = format!("a{}", "b".repeat(63));
         for name in [
@@ -798,7 +824,30 @@ mod tests {
             "dévops",
             too_long.as_str(),
         ] {
-            assert!(!is_resource_name(name), "{name}");
+            assert_eq!(ResourceName::new(name), Err(NotAResourceName), "{name}");
+        }
+    }
+
+    /// The rule of a Group, as `is_group` had it before the Group became a
+    /// type.
+    #[test]
+    fn a_group_is_one_to_256_bytes_without_a_control_character() {
+        let longest = "g".repeat(256);
+        for name in ["a", "devs", "ops team", "dévs", "a-b/c", longest.as_str()] {
+            assert_eq!(
+                Group::new(name).map(Group::into_string),
+                Ok(name.to_owned()),
+                "{name}"
+            );
+        }
+        let too_long = "g".repeat(257);
+        for name in ["", "a\nb", "a\u{7}", "\t", too_long.as_str()] {
+            assert_eq!(Group::new(name), Err(NotAGroup), "{name:?}");
+            assert_eq!(
+                Group::from_owned(name.to_owned()),
+                Err(NotAGroup),
+                "{name:?}"
+            );
         }
     }
 

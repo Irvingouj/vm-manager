@@ -20,7 +20,6 @@
 use std::time::Duration;
 
 use crate::platform_db::{DbError, FromRow, PlatformDatabase, all, column, rfc3339};
-use serde::de::IntoDeserializer;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio_postgres::Client;
@@ -55,9 +54,8 @@ pub struct Entry<'a> {
     pub version: u64,
     /// The Resource; `None` on the Application's own database.
     pub resource: Option<&'a str>,
-    /// `user` or `application`.
-    pub actor: &'a str,
-    pub operation: &'a str,
+    pub actor: Actor,
+    pub operation: Operation,
     /// Without its values. For `begin`, `commit` and `rollback`, that word;
     /// null for a `fetch` (nothing of its address is kept).
     pub statement: Option<&'a str>,
@@ -69,11 +67,21 @@ pub struct Entry<'a> {
     pub host: Option<&'a str>,
 }
 
+/// A pull of a Resource's structure, by name: who asked, in which request,
+/// of which Resource. A struct, so that three texts are never in the wrong
+/// order.
+#[derive(Clone, Copy, Debug)]
+pub struct Pull<'a> {
+    pub request: &'a str,
+    pub user: &'a str,
+    pub resource: &'a str,
+}
+
 /// How an allowed operation ended.
 #[derive(Debug)]
 pub struct Ending<'a> {
     /// `allowed` (it ran to its end) or `failed`.
-    pub outcome: &'a str,
+    pub outcome: Outcome,
     /// The SQLSTATE, the limit's name or `unavailable`, when failed.
     pub error: Option<&'a str>,
     /// Rows, when it ran to its end.
@@ -91,7 +99,7 @@ pub struct OperationLog {
 /// Whether an entry is of the Application's own database: it has no
 /// Resource and is not a `fetch`, which has none either.
 fn own_database(entry: &Entry<'_>) -> bool {
-    entry.resource.is_none() && entry.operation != "fetch"
+    entry.resource.is_none() && entry.operation != Operation::Fetch
 }
 
 impl OperationLog {
@@ -134,7 +142,7 @@ impl OperationLog {
     /// its statement was sent (the statement check refused it, the Resource
     /// has no login for it): `failed`, with `error` saying why.
     pub async fn failed(&self, entry: &Entry<'_>, error: &str) -> Result<(), DbError> {
-        self.whole(entry, "failed", Some(error)).await
+        self.whole(entry, Outcome::Failed, Some(error)).await
     }
 
     /// Writes the whole entry of an operation with this `outcome` and
@@ -143,7 +151,7 @@ impl OperationLog {
     pub async fn whole(
         &self,
         entry: &Entry<'_>,
-        outcome: &str,
+        outcome: Outcome,
         error: Option<&str>,
     ) -> Result<(), DbError> {
         let version = version_of(entry.version)?;
@@ -273,12 +281,12 @@ impl OperationLog {
     /// `user` in `request`, `unfinished`, before anything is sent to the
     /// shared database, and answers its id. [`OperationLog::finish`]
     /// completes it.
-    pub async fn begin_structure(
-        &self,
-        request: &str,
-        user: &str,
-        resource: &str,
-    ) -> Result<i64, DbError> {
+    pub async fn begin_structure(&self, pull: &Pull<'_>) -> Result<i64, DbError> {
+        let Pull {
+            request,
+            user,
+            resource,
+        } = *pull;
         self.write(async |client: &mut Client| {
             let row = client
                 .query_one(
@@ -296,12 +304,12 @@ impl OperationLog {
     }
 
     /// Writes the whole entry of a refused pull of `resource`'s structure.
-    pub async fn refused_structure(
-        &self,
-        request: &str,
-        user: &str,
-        resource: &str,
-    ) -> Result<(), DbError> {
+    pub async fn refused_structure(&self, pull: &Pull<'_>) -> Result<(), DbError> {
+        let Pull {
+            request,
+            user,
+            resource,
+        } = *pull;
         // The one refusal of a pull, which the asker has no Grant for.
         self.write(async |client: &mut Client| {
             client
@@ -541,99 +549,71 @@ impl FromRow for LoggedEntry {
     }
 }
 
-/// Who an entry's operation acted as, as the Operation log writes it
-/// (`actor`, in the platform database's CHECK). `authz::Actor` has the first
-/// two; `platform` is the platform's own entries (`capture-check`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Actor {
-    User,
-    Application,
-    Platform,
+words! {
+    /// What an entry's operation was, as the Operation log writes it
+    /// (`operation`): the names of the host's own operations (a
+    /// transaction's are `begin`, `commit` and `rollback`, the Application
+    /// calls them `tx.begin`, ...). A stored entry's `operation` stays a text
+    /// ([`LoggedEntry`]), because what a newer program wrote may be another.
+    Operation {
+        Query => "query",
+        Execute => "execute",
+        Begin => "begin",
+        Commit => "commit",
+        Rollback => "rollback",
+        History => "history",
+        Fetch => "fetch",
+        StorageHead => "storage.head",
+        StorageGet => "storage.get",
+        StoragePut => "storage.put",
+        StorageDelete => "storage.delete",
+        StorageList => "storage.list",
+        /// A pull of a Resource's structure, written by SQL below.
+        Structure => "structure",
+        /// The platform's own entry of a capture check (`own_db`).
+        CaptureCheck => "capture-check",
+    }
 }
 
-impl Actor {
-    /// The word on the wire and in the database: what serde writes.
-    #[must_use]
-    pub fn word(self) -> &'static str {
-        match self {
-            Self::User => "user",
-            Self::Application => "application",
-            Self::Platform => "platform",
+sql_words!(Operation, "an operation the Operation log does not know");
+
+words! {
+    /// Who an entry's operation acted as, as the Operation log writes it
+    /// (`actor`, in the platform database's CHECK). `authz::Actor` has the
+    /// first two; `platform` is the platform's own entries
+    /// (`capture-check`).
+    Actor {
+        User => "user",
+        Application => "application",
+        Platform => "platform",
+    }
+}
+
+sql_words!(Actor, "an actor the Operation log does not know");
+
+impl From<authz::Actor> for Actor {
+    /// Exhaustive: an actor added there does not compile until it is placed.
+    fn from(actor: authz::Actor) -> Self {
+        match actor {
+            authz::Actor::User => Self::User,
+            authz::Actor::Application => Self::Application,
         }
     }
+}
 
-    /// The actor a word names, read by serde from the word the variant is
-    /// renamed to, so that the words are written once.
-    fn of(word: &str) -> Result<Self, DbError> {
-        Self::deserialize(IntoDeserializer::<serde::de::value::Error>::into_deserializer(word))
-            .map_err(|_| DbError::unexpected("an actor the Operation log does not know"))
+words! {
+    /// How an entry's operation ended, as the Operation log writes it
+    /// (`outcome`, in the platform database's CHECK).
+    Outcome {
+        Allowed => "allowed",
+        Refused => "refused",
+        Failed => "failed",
+        /// Written before the statement was sent and not yet completed.
+        Unfinished => "unfinished",
     }
 }
 
-impl<'a> tokio_postgres::types::FromSql<'a> for Actor {
-    /// A column of text, read through [`Actor::of`]: the one place its words
-    /// are read.
-    fn from_sql(
-        ty: &tokio_postgres::types::Type,
-        raw: &'a [u8],
-    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
-        let word = <&str as tokio_postgres::types::FromSql>::from_sql(ty, raw)?;
-        Ok(Self::of(word)?)
-    }
-
-    fn accepts(ty: &tokio_postgres::types::Type) -> bool {
-        <&str as tokio_postgres::types::FromSql>::accepts(ty)
-    }
-}
-
-/// How an entry's operation ended, as the Operation log writes it
-/// (`outcome`, in the platform database's CHECK).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Outcome {
-    Allowed,
-    Refused,
-    Failed,
-    /// Written before the statement was sent and not yet completed.
-    Unfinished,
-}
-
-impl Outcome {
-    /// The word on the wire and in the database: what serde writes.
-    #[must_use]
-    pub fn word(self) -> &'static str {
-        match self {
-            Self::Allowed => "allowed",
-            Self::Refused => "refused",
-            Self::Failed => "failed",
-            Self::Unfinished => "unfinished",
-        }
-    }
-
-    /// The outcome a word names, read by serde from the word the variant is
-    /// renamed to, so that the words are written once.
-    fn of(word: &str) -> Result<Self, DbError> {
-        Self::deserialize(IntoDeserializer::<serde::de::value::Error>::into_deserializer(word))
-            .map_err(|_| DbError::unexpected("an outcome the Operation log does not know"))
-    }
-}
-
-impl<'a> tokio_postgres::types::FromSql<'a> for Outcome {
-    /// A column of text, read through [`Outcome::of`]: the one place its words
-    /// are read.
-    fn from_sql(
-        ty: &tokio_postgres::types::Type,
-        raw: &'a [u8],
-    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
-        let word = <&str as tokio_postgres::types::FromSql>::from_sql(ty, raw)?;
-        Ok(Self::of(word)?)
-    }
-
-    fn accepts(ty: &tokio_postgres::types::Type) -> bool {
-        <&str as tokio_postgres::types::FromSql>::accepts(ty)
-    }
-}
+sql_words!(Outcome, "an outcome the Operation log does not know");
 
 /// One entry of the Operation log as it is read: what the API answers
 /// (`GET /v1/operation-log`, `GET /v1/applications/<name>/..`), what the
@@ -894,7 +874,7 @@ mod tests {
                 serde_json::to_string(&actor).ok(),
                 Some(format!("\"{word}\""))
             );
-            assert_eq!(Actor::of(word).ok(), Some(actor));
+            assert_eq!(Actor::of(word), Some(actor));
         }
         for (outcome, word) in [
             (Outcome::Allowed, "allowed"),
@@ -907,9 +887,9 @@ mod tests {
                 serde_json::to_string(&outcome).ok(),
                 Some(format!("\"{word}\""))
             );
-            assert_eq!(Outcome::of(word).ok(), Some(outcome));
+            assert_eq!(Outcome::of(word), Some(outcome));
         }
-        assert!(Actor::of("robot").is_err());
-        assert!(Outcome::of("done").is_err());
+        assert_eq!(Actor::of("robot"), None);
+        assert_eq!(Outcome::of("done"), None);
     }
 }

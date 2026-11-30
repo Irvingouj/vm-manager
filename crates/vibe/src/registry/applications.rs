@@ -98,7 +98,7 @@ impl FromRow for Locked {
 impl Registry {
     /// Creates the Application `name`, with `creator` as its first
     /// Contributor (added by them, when it was created), shared with
-    /// nobody. The name must have passed [`check_name`].
+    /// nobody. The name must have passed [`ApplicationName::new`].
     pub async fn create_application(
         &self,
         name: &str,
@@ -311,7 +311,7 @@ impl Registry {
     /// resolved first; then what is removed, then what is added; then the
     /// list is counted. Any refusal rolls everything back.
     pub async fn change(&self, name: &str, by: &User, change: Change) -> Result<Changed, DbError> {
-        let list = change.list.stored();
+        let list = change.list;
         let bound = change.list.bound();
         let contributors = change.list == List::Contributors;
         let changed = self

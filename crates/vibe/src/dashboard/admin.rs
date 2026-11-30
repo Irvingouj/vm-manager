@@ -25,7 +25,7 @@ use crate::calendar::{self, rfc3339_micros};
 use crate::page_input::{
     FormError, FormProblem as Unread, PageForm, fields_of, read_pairs_leaving_repeats,
 };
-use crate::registry::{NameProblem, check_name};
+use crate::registry::ApplicationName;
 use crate::resources::GrantWritten;
 
 type Answer = Response<Full<Bytes>>;
@@ -122,7 +122,7 @@ impl Ingress {
             Err(_) => return admin_pages::not_a_place(viewer),
         };
         if let Some(after) = &after
-            && matches!(check_name(after), Err(NameProblem::Invalid))
+            && ApplicationName::shaped(after).is_err()
         {
             return admin_pages::not_a_place(viewer);
         }
@@ -151,7 +151,7 @@ impl Ingress {
     /// `GET /admin/applications/<name>/disable`: the page that confirms
     /// it, with its usage from a reading of every Application.
     pub(super) async fn confirm_disable(&self, viewer: &Viewer<'_>, name: &str) -> Answer {
-        if check_name(name).is_err() {
+        if ApplicationName::new(name).is_err() {
             return admin_pages::no_application(viewer, name);
         }
         match self.api.read_every_application(Which::Named(name), 1).await {
@@ -290,7 +290,7 @@ impl Ingress {
             Err(_) => return admin_pages::resources_not_a_place(viewer),
         };
         if let Some(after) = &after
-            && !crate::resources::is_resource_name(after)
+            && crate::resources::ResourceName::new(after).is_err()
         {
             return admin_pages::resources_not_a_place(viewer);
         }
@@ -372,9 +372,9 @@ impl Ingress {
             Ok(read) => read,
             Err(refused) => return form_not_taken(viewer, name, &refused),
         };
-        let level = access.as_deref().and_then(crate::resources::level_of);
+        let level = access.as_deref().and_then(authz::AccessLevel::of);
         let group_error = match &group {
-            Some(group) if crate::resources::is_group(group) => None,
+            Some(group) if crate::resources::Group::new(group).is_ok() => None,
             Some(_) => Some(
                 "A Group is 1 to 256 bytes of UTF-8 without a control character: write it exactly as the company's directory names it."
                     .to_owned(),
@@ -490,7 +490,7 @@ impl Ingress {
             Ok(found) => found.group,
             Err(_) => return admin_pages::revoke_malformed(viewer, name),
         };
-        let Some(group) = group.filter(|group| crate::resources::is_group(group)) else {
+        let Some(group) = group.filter(|group| crate::resources::Group::new(group).is_ok()) else {
             return admin_pages::revoke_malformed(viewer, name);
         };
         let held = read.grants.iter().find(|grant| grant.group == group);
@@ -514,7 +514,7 @@ impl Ingress {
             Err(refused) => return form_not_taken(viewer, name, &refused),
         };
         let group = match form.group {
-            Some(group) if crate::resources::is_group(&group) => group,
+            Some(group) if crate::resources::Group::new(&group).is_ok() => group,
             _ => return admin_pages::revoke_malformed(viewer, name),
         };
         match self
@@ -808,7 +808,9 @@ fn resource_notice(query: Option<ResourceParams>) -> Option<(&'static str, Strin
         _ => return None,
     };
     let group = found.group?;
-    crate::resources::is_group(&group).then_some((changed, group))
+    crate::resources::Group::new(&group)
+        .is_ok()
+        .then_some((changed, group))
 }
 
 #[cfg(test)]

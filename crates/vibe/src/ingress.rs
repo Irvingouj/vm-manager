@@ -72,7 +72,7 @@ use crate::log;
 use crate::oidc::sessions::Current;
 use crate::oidc::{Oidc, asks_for_a_page, pages, signs_in_to};
 use crate::origin::{AUTH_NAME, Public, from_another_origin};
-use crate::registry::{Found, Registry, check_name};
+use crate::registry::{ApplicationName, Found, Registry};
 use crate::resources::{READ_BACK_WAIT, Resources};
 use crate::runner::{AnswerBody, InFlight, Outcome, RequestRunner};
 use crate::sent::{Sent, SentControl, SentStream};
@@ -373,7 +373,7 @@ impl Ingress {
         // platform database): who can open it and which Version serves.
         // Memory that does not know it now (a write whose answer was lost)
         // reads it back, and nothing is served on a guess meanwhile.
-        let application = name.filter(|n| check_name(n).is_ok());
+        let application = name.filter(|n| ApplicationName::new(n).is_ok());
         // All the readings of this request share one limit, from the first.
         let mut deadline: Option<tokio::time::Instant> = None;
         let (mut found, mut stop) = match application {
@@ -850,7 +850,7 @@ fn copy_headers(headers: &mut HeaderMap, in_flight: &InFlight, code: Vec<(String
         {
             log::report(&SetCookieDropped {
                 application: &in_flight.application,
-                reason: dropped.reason(),
+                reason: dropped.word(),
             });
             continue;
         }

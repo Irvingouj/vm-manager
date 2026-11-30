@@ -23,9 +23,10 @@ use crate::open::ObjectOnly;
 use crate::outbound::target::MOST_HOST_BYTES;
 use crate::own_db::Migration;
 use crate::platform_db::IDENTIFIER_BYTES;
-use crate::registry::{Access, Asked, Change, DeclaredAccess, List, Named, NewVersion, Resource};
-use crate::resources::{self, Connection, Login, NewReach, NewResource, ResourceKind, level_of};
+use crate::registry::{Asked, Change, DeclaredAccess, List, Named, NewVersion, Resource};
+use crate::resources::{self, Connection, Login, NewReach, NewResource, ResourceKind};
 use crate::structure;
+use authz::AccessLevel;
 
 /// Why a body that is the JSON asked for holds what the path cannot take:
 /// the sentence the API answers `malformed` with. Never a value of the body.
@@ -247,7 +248,7 @@ struct DeclaredIn {
 #[serde(deny_unknown_fields)]
 struct DeclaredResourceIn {
     kind: ResourceKind,
-    access: Access,
+    access: AccessLevel,
 }
 
 /// A migration of a Version's body.
@@ -275,7 +276,7 @@ impl VersionIn {
                 access: declared.access,
             };
             if resource.kind == ResourceKind::Storage
-                && matches!(resource.access, Access::Structure)
+                && matches!(resource.access, AccessLevel::Structure)
             {
                 return Err(FormProblem::StorageStructure { name });
             }
@@ -570,12 +571,12 @@ impl Sends for GrantIn {
 impl GrantIn {
     /// The Group, and the level the Grant gives.
     pub(super) fn into_grant(self) -> Result<(String, authz::AccessLevel), FormProblem> {
-        if !resources::is_group(&self.group) {
+        if crate::resources::Group::new(&self.group).is_err() {
             return Err(FormProblem::Fixed(
                 "group is not 1 to 256 bytes without control characters",
             ));
         }
-        let level = level_of(&self.access).ok_or(FormProblem::Fixed(
+        let level = AccessLevel::of(&self.access).ok_or(FormProblem::Fixed(
             "access is not one of structure, read, write",
         ))?;
         Ok((self.group, level))

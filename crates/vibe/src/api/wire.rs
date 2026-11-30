@@ -30,8 +30,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::answer::{ErrorBody, NoExtras};
 use crate::open::Open;
 pub(crate) use crate::own_db::Recorded;
-use crate::registry::{Access, DeclaredAccess, Entry, Named, VersionRecord};
+use crate::registry::{DeclaredAccess, Entry, Named, VersionRecord};
 use crate::resources::{Logins, ResourceKind, Warning};
+use authz::AccessLevel;
 
 /// The members a refusal has beside `reason` and `message`, by what it is
 /// about. The enum is untagged: on the wire it is only the members of the
@@ -472,7 +473,7 @@ pub(crate) struct ResourceView<'a> {
 pub(crate) struct ResourceRead<'a> {
     #[serde(flatten)]
     pub face: ResourceView<'a>,
-    pub your_access: Option<Access>,
+    pub your_access: Option<AccessLevel>,
 }
 
 /// `GET /v1/resources`.
@@ -508,7 +509,7 @@ pub(crate) struct AdminLocation {
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct AdminGrant {
     pub group: String,
-    pub access: Access,
+    pub access: AccessLevel,
     pub granted_by: Option<String>,
     pub granted_at: Option<String>,
 }
@@ -558,7 +559,7 @@ pub(crate) struct AdminChangedView {
 pub(crate) struct RemovedDeclaredBy {
     pub application: String,
     pub version: u64,
-    pub access: Access,
+    pub access: AccessLevel,
 }
 
 /// The answer of removing a Resource.
@@ -588,7 +589,7 @@ pub(crate) struct LocationChangedView<'a> {
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct GrantView<'a> {
     pub group: Cow<'a, str>,
-    pub access: Access,
+    pub access: AccessLevel,
     pub granted_by: Option<Cow<'a, str>>,
     pub granted_at: Option<Cow<'a, str>>,
 }
@@ -605,10 +606,10 @@ pub(crate) struct GrantsView<'a> {
 pub(crate) struct GrantSet<'a> {
     pub resource: Cow<'a, str>,
     pub group: Cow<'a, str>,
-    pub access: Access,
+    pub access: AccessLevel,
     pub changed: bool,
     /// What the Group held before; null for nothing.
-    pub was: Option<Access>,
+    pub was: Option<AccessLevel>,
 }
 
 /// The answer of revoking a Group's Grant.
@@ -617,7 +618,7 @@ pub(crate) struct GrantRevoked<'a> {
     pub resource: Cow<'a, str>,
     pub group: Cow<'a, str>,
     pub changed: bool,
-    pub was: Option<Access>,
+    pub was: Option<AccessLevel>,
 }
 
 /// One Grant in `GET /v1/admin/grants`.
@@ -625,7 +626,7 @@ pub(crate) struct GrantRevoked<'a> {
 pub(crate) struct GroupGrantView {
     pub resource: String,
     pub kind: ResourceKind,
-    pub access: Access,
+    pub access: AccessLevel,
     pub granted_by: Option<String>,
     pub granted_at: Option<String>,
 }
@@ -646,7 +647,7 @@ pub(crate) struct StructureView<'a> {
     pub resource: Cow<'a, str>,
     pub kind: ResourceKind,
     pub fingerprint: Cow<'a, str>,
-    pub your_access: Option<Access>,
+    pub your_access: Option<AccessLevel>,
     pub schema_ts: Cow<'a, str>,
     pub unsupported: Cow<'a, [Unsupported]>,
     pub standin_sql: Cow<'a, [String]>,
@@ -660,7 +661,7 @@ pub(crate) struct StructureView<'a> {
 pub(crate) struct StorageStructureView<'a> {
     pub resource: Cow<'a, str>,
     pub kind: ResourceKind,
-    pub your_access: Option<Access>,
+    pub your_access: Option<AccessLevel>,
     pub contact: Cow<'a, str>,
 }
 
@@ -776,7 +777,7 @@ pub(crate) struct LoginsBody {
 #[derive(Debug, PartialEq, Serialize)]
 pub(crate) struct GrantBody<'a> {
     pub group: &'a str,
-    pub access: Access,
+    pub access: AccessLevel,
 }
 
 /// The body of `POST /v1/applications`.
@@ -1782,7 +1783,11 @@ mod view_tests {
                 .directory(),
             "/srv/other"
         );
-        for access in [Access::Structure, Access::Read, Access::Write] {
+        for access in [
+            AccessLevel::Structure,
+            AccessLevel::Read,
+            AccessLevel::Write,
+        ] {
             let body = GrantBody {
                 group: "devs",
                 access,
@@ -1796,7 +1801,7 @@ mod view_tests {
                 .into_grant()
                 .expect("taken");
             assert_eq!(group, "devs");
-            assert_eq!(Access::from(level), access);
+            assert_eq!(level, access);
         }
     }
 
@@ -1825,7 +1830,7 @@ mod view_tests {
         round_trip(
             &ResourceRead {
                 face: resource_view(),
-                your_access: Some(Access::Read),
+                your_access: Some(AccessLevel::Read),
             },
             read,
         );
@@ -1854,19 +1859,19 @@ mod view_tests {
 
     #[test]
     fn a_registration_always_has_its_warnings_and_a_warning_omits_absent_evidence() {
-        use crate::resources::{Evidence, WarningReason, Which};
+        use crate::resources::{Evidence, WarningReason};
         let view = RegisteredView {
             resource: resource_view(),
             warnings: Cow::Owned(vec![
                 Warning {
                     reason: WarningReason::ReadLoginCanWrite,
-                    login: Which::Read,
+                    login: AccessLevel::Read,
                     evidence: Some(vec![Evidence::Table]),
                     message: Cow::Borrowed("m"),
                 },
                 Warning {
                     reason: WarningReason::LoginSeesNoTable,
-                    login: Which::Write,
+                    login: AccessLevel::Write,
                     evidence: None,
                     message: Cow::Borrowed("n"),
                 },
@@ -1905,7 +1910,7 @@ mod view_tests {
             }),
             grants: vec![AdminGrant {
                 group: "devs".into(),
-                access: Access::Write,
+                access: AccessLevel::Write,
                 granted_by: None,
                 granted_at: None,
             }],
@@ -1971,7 +1976,7 @@ mod view_tests {
             &GrantsView {
                 grants: vec![GrantView {
                     group: Cow::Borrowed("devs"),
-                    access: Access::Read,
+                    access: AccessLevel::Read,
                     granted_by: Some(Cow::Borrowed("u0")),
                     granted_at: None,
                 }],
@@ -1984,7 +1989,7 @@ mod view_tests {
             &GrantSet {
                 resource: Cow::Borrowed("orders"),
                 group: Cow::Borrowed("devs"),
-                access: Access::Write,
+                access: AccessLevel::Write,
                 changed: true,
                 was: None,
             },
@@ -1996,7 +2001,7 @@ mod view_tests {
                 resource: Cow::Borrowed("orders"),
                 group: Cow::Borrowed("devs"),
                 changed: true,
-                was: Some(Access::Structure),
+                was: Some(AccessLevel::Structure),
             },
             json!({"resource": "orders", "group": "devs", "changed": true,
                 "was": "structure"}),
@@ -2007,7 +2012,7 @@ mod view_tests {
                 grants: vec![GroupGrantView {
                     resource: "orders".into(),
                     kind: ResourceKind::Storage,
-                    access: Access::Read,
+                    access: AccessLevel::Read,
                     granted_by: None,
                     granted_at: None,
                 }],
@@ -2023,7 +2028,7 @@ mod view_tests {
                 declared_by: vec![RemovedDeclaredBy {
                     application: "shop".into(),
                     version: 4,
-                    access: Access::Write,
+                    access: AccessLevel::Write,
                 }],
                 declared_by_more: 1,
                 directory_cleaned: Some(true),
@@ -2051,7 +2056,7 @@ mod view_tests {
             resource: Cow::Borrowed("orders"),
             kind: ResourceKind::Postgres,
             fingerprint: Cow::Borrowed("ff"),
-            your_access: Some(Access::Read),
+            your_access: Some(AccessLevel::Read),
             schema_ts: Cow::Borrowed("export {}"),
             unsupported: Cow::Owned(vec![Unsupported {
                 schema: "public".into(),

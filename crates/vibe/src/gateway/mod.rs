@@ -97,15 +97,15 @@ pub use transaction::{CAP, PER_REQUEST, Transactions};
 pub use wire::{Failed, Refusal, Said};
 
 use args::{Args, Begin, Call, Target, read_end, read_history};
-use vocabulary::{FailureKind, LimitWord, Reason};
+use vocabulary::{FailureKind, HostCall, LimitWord, Reason};
 
 use crate::check;
 use crate::executor::{Failure, Held, Label, Level, Outcome, Param, Pool, Values};
 use crate::log;
-use crate::oplog::{Ending, Entry, OperationLog};
+use crate::oplog::{self, Ending, Entry, Operation, OperationLog};
 use crate::own_db::{HistoryRead, OwnDatabases};
 use crate::resources::ResourceKind;
-use crate::resources::{READ_BACK_WAIT, Resource, Resources, level_name};
+use crate::resources::{READ_BACK_WAIT, Resource, Resources};
 use crate::runner::InFlight;
 use crate::statement;
 
@@ -225,11 +225,11 @@ impl Refusal {
                 let fix = match (kinds.asked, kinds.declared) {
                     (ResourceKind::Storage, Some(_)) => format!(
                         "the serving Version declares {name:?} with kind \"postgres\", a database, and this is an operation on Storage: declare it with kind \"storage\" (access {:?} or higher), or use it as a database with db(...)",
-                        level_name(needed)
+                        needed.word()
                     ),
                     (ResourceKind::Storage, None) => format!(
                         "the serving Version does not declare the Storage Resource {name:?}: add it to declared_access.resources with kind \"storage\" (access {:?} or higher) and send a new Version",
-                        level_name(needed)
+                        needed.word()
                     ),
                     (ResourceKind::Postgres, _) => format!(
                         "the serving Version declares {name:?} with kind \"storage\", a place of files, and this is an operation on a database: use its files with storage(...), or declare a database with kind \"postgres\""
@@ -264,7 +264,7 @@ impl Refusal {
                 name,
                 format!(
                     "the serving Version does not declare the Resource {name:?}: add it to declared_access.resources (kind \"postgres\", access {:?} or higher) and send a new Version",
-                    level_name(needed)
+                    needed.word()
                 ),
             ),
             authz::Reason::NotRegistered => Self::of_resource(
@@ -280,9 +280,9 @@ impl Refusal {
                 needed,
                 format!(
                     "the serving Version declares {name:?} at {:?} and this operation needs {:?}: declare it at {:?} and send a new Version",
-                    level_name(declared),
-                    level_name(needed),
-                    level_name(needed)
+                    declared.word(),
+                    needed.word(),
+                    needed.word()
                 ),
             ),
             authz::Reason::NoGrant { held, needed } => {
@@ -290,17 +290,19 @@ impl Refusal {
                 let contact = contact.as_deref().unwrap_or("");
                 let holds = held.map_or_else(
                     || "no Grant".to_owned(),
-                    |level| format!("only {:?}", level_name(level)),
+                    |level| format!("only {:?}", level.word()),
                 );
                 Self::no_grant(
-                    name,
-                    user,
+                    &wire::Asked {
+                        resource: name,
+                        user,
+                        contact,
+                    },
                     needed,
                     held,
-                    contact,
                     format!(
                         "the User {user:?} holds {holds} on {name:?} through their Groups and this operation needs {:?}: ask {contact} for access",
-                        level_name(needed)
+                        needed.word()
                     ),
                 )
             }
@@ -1132,26 +1134,31 @@ impl Gateway for PlatformGateway {
             // refused.
             Took::Share | Took::Program => return call_unavailable(),
         };
-        if let Some(op) = storage::Op::of(operation) {
+        let call = HostCall::of(operation);
+        if let Some(op) = call.and_then(storage::Op::of_call) {
             // Owned: a put's body is moved on, never copied.
             return self.storage(op, in_flight, active, Args::of(args), held);
         }
         let args = &Args::of(args);
-        match operation {
-            "query" => self.on_database(Some(Kind::Query), in_flight, active, args, held),
-            "execute" => self.on_database(Some(Kind::Execute), in_flight, active, args, held),
+        match call {
+            Some(HostCall::Query) => {
+                self.on_database(Some(Kind::Query), in_flight, active, args, held)
+            }
+            Some(HostCall::Execute) => {
+                self.on_database(Some(Kind::Execute), in_flight, active, args, held)
+            }
             // The host says whether the statement reads or writes (the SDK
             // reads no SQL): a `query` for a SELECT, an `execute` otherwise.
-            "sql" => self.on_database(None, in_flight, active, args, held),
-            "history" => self.history(in_flight, active, args, held),
-            "tx.begin" => self.begin(in_flight, active, args, held),
-            "tx.commit" => self.end(in_flight, active, args, held, true),
-            "tx.rollback" => self.end(in_flight, active, args, held, false),
+            Some(HostCall::Sql) => self.on_database(None, in_flight, active, args, held),
+            Some(HostCall::History) => self.history(in_flight, active, args, held),
+            Some(HostCall::TxBegin) => self.begin(in_flight, active, args, held),
+            Some(HostCall::TxCommit) => self.end(in_flight, active, args, held, true),
+            Some(HostCall::TxRollback) => self.end(in_flight, active, args, held, false),
             _ if !active => Decision::refused(&Refusal::no_request()),
             _ if in_flight.stop.is_stopped() => Decision::refused(&Refusal::application_disabled()),
             // Nothing the Application passes is read: who is asking is the
             // request in flight.
-            "whoami" => Decision::allowed(Said::ok(&wire::Whoami {
+            Some(HostCall::Whoami) => Decision::allowed(Said::ok(&wire::Whoami {
                 user: wire::Who {
                     id: &in_flight.user.id,
                     groups: &in_flight.user.groups,
@@ -1160,7 +1167,8 @@ impl Gateway for PlatformGateway {
                 version: in_flight.version,
                 request: &in_flight.request,
             })),
-            other => Decision::refused(&Refusal::unknown_operation(other)),
+            // The storage calls were taken above.
+            Some(_) | None => Decision::refused(&Refusal::unknown_operation(operation)),
         }
     }
 
@@ -1195,12 +1203,12 @@ enum Kind {
 }
 
 impl Kind {
-    fn name(self) -> &'static str {
+    fn operation(self) -> Operation {
         match self {
-            Self::Query => "query",
-            Self::Execute => "execute",
-            Self::Begin(_) => "begin",
-            Self::History => "history",
+            Self::Query => Operation::Query,
+            Self::Execute => Operation::Execute,
+            Self::Begin(_) => Operation::Begin,
+            Self::History => Operation::History,
         }
     }
 
@@ -1258,16 +1266,9 @@ impl On {
     /// The actor a statement's label names: only on the own database.
     fn label_actor(&self, actor: authz::Actor) -> Option<&'static str> {
         match self {
-            On::Own => Some(actor_name(actor)),
+            On::Own => Some(actor.word()),
             On::Resource { .. } => None,
         }
-    }
-}
-
-fn actor_name(actor: authz::Actor) -> &'static str {
-    match actor {
-        authz::Actor::User => vocabulary::OperationActor::User.word(),
-        authz::Actor::Application => vocabulary::OperationActor::Application.word(),
     }
 }
 
@@ -1308,8 +1309,8 @@ impl Work {
             application: &self.in_flight.application,
             version: self.in_flight.version,
             resource: self.target.name(),
-            actor: actor_name(self.actor),
-            operation: self.kind.name(),
+            actor: self.actor.into(),
+            operation: self.kind.operation(),
             statement: Some(&self.statement),
             transaction: self.transaction.as_deref(),
             host: None,
@@ -1415,7 +1416,7 @@ impl Work {
             .await;
         let Some(outcome) = ran else {
             let ending = Ending {
-                outcome: "failed",
+                outcome: oplog::Outcome::Failed,
                 error: Some(APPLICATION_DISABLED),
                 rows: None,
                 duration_ms: None,
@@ -1455,7 +1456,7 @@ impl Work {
             user: &self.in_flight.user.id,
             application: &self.in_flight.application,
             request: &self.in_flight.request,
-            actor: Some(actor_name(self.actor)),
+            actor: Some(self.actor.word()),
         };
         let started = tokio::time::Instant::now();
         let deadline = started + HISTORY_TIME;
@@ -1479,7 +1480,11 @@ impl Work {
             }
         };
         let ending = Ending {
-            outcome: if error.is_none() { "allowed" } else { "failed" },
+            outcome: if error.is_none() {
+                oplog::Outcome::Allowed
+            } else {
+                oplog::Outcome::Failed
+            },
             error: error.as_deref(),
             rows: changes,
             duration_ms,
@@ -1515,7 +1520,7 @@ impl Work {
             }
         };
         let request_ended = Ending {
-            outcome: "failed",
+            outcome: oplog::Outcome::Failed,
             error: Some(transaction::ended_why(&self.in_flight)),
             rows: None,
             duration_ms: None,
@@ -1568,7 +1573,7 @@ impl Work {
             .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
         match &outcome.result {
             Ok(rows) => Ending {
-                outcome: "allowed",
+                outcome: oplog::Outcome::Allowed,
                 error: None,
                 rows: match self.kind {
                     // The rows affected, as Postgres counted them.
@@ -1583,7 +1588,7 @@ impl Work {
                 began_nothing: false,
             },
             Err(failure) => Ending {
-                outcome: "failed",
+                outcome: oplog::Outcome::Failed,
                 error: Some(match failure {
                     Failure::Database { code, .. } => code.as_str(),
                     Failure::Limit(limit) => wire::limit_word(*limit).word(),

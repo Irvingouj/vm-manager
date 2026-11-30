@@ -20,7 +20,7 @@ use super::wire::{GoBackOutput, VersionOutput, VersionsOutput};
 use super::{Done, Ending, Exit, Output, call, get_signed_in, not_success, read_kept, shaped};
 use crate::api::wire::{ApplicationView, GoBackBody, GoneBackView, VersionsView};
 use crate::open::Open;
-use crate::registry::check_name;
+use crate::registry::ApplicationName;
 
 /// `vibe versions`.
 #[derive(clap::Args)]
@@ -52,7 +52,7 @@ pub struct GoBackArgs {
 pub(super) fn signed_in_for(name: &str) -> Result<Kept, Ending> {
     let place = Place::from_environment().map_err(|problem| Ending::credential_file(&problem))?;
     let kept = read_kept(&place)?;
-    if check_name(name).is_err() {
+    if ApplicationName::new(name).is_err() {
         return Err(Ending::new(
             Exit::Refused,
             "not-found",

@@ -10,6 +10,8 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
+use crate::executor::ProbeWhy;
+use authz::AccessLevel;
 use axum::extract::State;
 use hyper::StatusCode;
 
@@ -21,7 +23,7 @@ use super::forms::{
     FormProblem, GRANT_FORM, GrantIn, LOGINS_FORM, LocationIn, LoginsIn, PATCH_FORM, PatchIn,
     RESOURCE_FORM, RegisterIn, ToRegister,
 };
-use super::inputs::{Group, Named, RawSegment, ResourceName};
+use super::inputs::{GroupPath, Named, RawSegment, ResourcePath};
 use super::wire::{
     AdminChangedView, AdminLocation, Backend, GrantRevoked, GrantSet, GrantView, GrantsView,
     LocationChangedView, RegisteredView, RemoveView, RemovedDeclaredBy, ResourceRead, ResourceView,
@@ -30,12 +32,10 @@ use super::wire::{
 use super::{Api, ApiHost, MAX_GRANTS_LISTED};
 use crate::answer::Answer;
 use crate::log;
-use crate::oplog::Ending;
+use crate::oplog::{Ending, Outcome, Pull};
 use crate::platform_db::DbError;
-use crate::registry::Access;
 use crate::resources::{
     self, GrantWritten, NewReach, NewResource, Registered, ResourceKind, WRITE_ROW_WAIT,
-    is_resource_name,
 };
 use crate::storage::{self};
 use crate::structure;
@@ -73,19 +73,19 @@ pub(super) async fn register<H: ApiHost>(
 pub(super) async fn show<H: ApiHost>(
     State(host): State<Arc<H>>,
     signed: Signed,
-    Named(ResourceName(name)): Named<ResourceName>,
+    Named(ResourcePath(name)): Named<ResourcePath>,
 ) -> Result<Answer, ApiError> {
-    host.api().resource(&signed.user, &name).await
+    host.api().resource(&signed.user, name.as_str()).await
 }
 
 /// A method a path of a Resource does not take, where `404` for a Resource
 /// that is not there comes first.
 pub(super) async fn found_then_405<H: ApiHost>(
     State(host): State<Arc<H>>,
-    Named(ResourceName(name)): Named<ResourceName>,
+    Named(ResourcePath(name)): Named<ResourcePath>,
     wrong: WrongMethod,
 ) -> ApiError {
-    match host.api().found(&name).await {
+    match host.api().found(name.as_str()).await {
         Ok(_) => wrong.error(),
         Err(error) => error,
     }
@@ -95,11 +95,11 @@ pub(super) async fn found_then_405<H: ApiHost>(
 pub(super) async fn patch<H: ApiHost>(
     administrator: Administrator,
     State(host): State<Arc<H>>,
-    Named(ResourceName(name)): Named<ResourceName>,
+    Named(ResourcePath(name)): Named<ResourcePath>,
     body: ApiJson<PatchIn>,
 ) -> Result<Answer, ApiError> {
     let api = host.api();
-    let resource = api.found(&name).await?;
+    let resource = api.found(name.as_str()).await?;
     api.patch_resource(&administrator.user, &resource, body)
         .await
 }
@@ -108,10 +108,10 @@ pub(super) async fn patch<H: ApiHost>(
 pub(super) async fn remove<H: ApiHost>(
     administrator: Administrator,
     State(host): State<Arc<H>>,
-    Named(ResourceName(name)): Named<ResourceName>,
+    Named(ResourcePath(name)): Named<ResourcePath>,
 ) -> Result<Answer, ApiError> {
     let api = host.api();
-    let resource = api.found(&name).await?;
+    let resource = api.found(name.as_str()).await?;
     api.remove_resource(&administrator.user, &resource).await
 }
 
@@ -119,11 +119,11 @@ pub(super) async fn remove<H: ApiHost>(
 pub(super) async fn connection<H: ApiHost>(
     administrator: Administrator,
     State(host): State<Arc<H>>,
-    Named(ResourceName(name)): Named<ResourceName>,
+    Named(ResourcePath(name)): Named<ResourcePath>,
     body: ApiJson<LoginsIn>,
 ) -> Result<Answer, ApiError> {
     host.api()
-        .connection(&administrator.user, &name, body)
+        .connection(&administrator.user, name.as_str(), body)
         .await
 }
 
@@ -131,30 +131,32 @@ pub(super) async fn connection<H: ApiHost>(
 pub(super) async fn location<H: ApiHost>(
     administrator: Administrator,
     State(host): State<Arc<H>>,
-    Named(ResourceName(name)): Named<ResourceName>,
+    Named(ResourcePath(name)): Named<ResourcePath>,
     body: ApiJson<LocationIn>,
 ) -> Result<Answer, ApiError> {
-    host.api().location(&administrator.user, &name, body).await
+    host.api()
+        .location(&administrator.user, name.as_str(), body)
+        .await
 }
 
 /// `GET /v1/resources/<name>/grants`, by a Platform administrator.
 pub(super) async fn grants_list<H: ApiHost>(
     _administrator: Administrator,
     State(host): State<Arc<H>>,
-    Named(ResourceName(name)): Named<ResourceName>,
+    Named(ResourcePath(name)): Named<ResourcePath>,
 ) -> Result<Answer, ApiError> {
-    host.api().grants_listed(&name).await
+    host.api().grants_listed(name.as_str()).await
 }
 
 /// `POST /v1/resources/<name>/grants`, by a Platform administrator.
 pub(super) async fn grants_give<H: ApiHost>(
     administrator: Administrator,
     State(host): State<Arc<H>>,
-    Named(ResourceName(name)): Named<ResourceName>,
+    Named(ResourcePath(name)): Named<ResourcePath>,
     body: ApiJson<GrantIn>,
 ) -> Result<Answer, ApiError> {
     host.api()
-        .grant_given(&administrator.user, &name, body)
+        .grant_given(&administrator.user, name.as_str(), body)
         .await
 }
 
@@ -163,10 +165,10 @@ pub(super) async fn grants_give<H: ApiHost>(
 pub(super) async fn grants_then_405<H: ApiHost>(
     _administrator: Administrator,
     State(host): State<Arc<H>>,
-    Named(ResourceName(name)): Named<ResourceName>,
+    Named(ResourcePath(name)): Named<ResourcePath>,
     wrong: WrongMethod,
 ) -> ApiError {
-    match host.api().found(&name).await {
+    match host.api().found(name.as_str()).await {
         Ok(_) => wrong.error(),
         Err(error) => error,
     }
@@ -178,11 +180,15 @@ pub(super) async fn grants_then_405<H: ApiHost>(
 pub(super) async fn grant_revoke<H: ApiHost>(
     administrator: Administrator,
     State(host): State<Arc<H>>,
-    Named(ResourceName(name)): Named<ResourceName>,
-    group: Result<RawSegment<Group>, ApiError>,
+    Named(ResourcePath(name)): Named<ResourcePath>,
+    group: Result<RawSegment<GroupPath>, ApiError>,
 ) -> Result<Answer, ApiError> {
     host.api()
-        .revoke_grant(&administrator.user, &name, group.map(|group| group.0))
+        .revoke_grant(
+            &administrator.user,
+            name.as_str(),
+            group.map(|group| group.0),
+        )
         .await
 }
 
@@ -190,10 +196,12 @@ pub(super) async fn grant_revoke<H: ApiHost>(
 pub(super) async fn structure<H: ApiHost>(
     State(host): State<Arc<H>>,
     signed: Signed,
-    Named(ResourceName(name)): Named<ResourceName>,
+    Named(ResourcePath(name)): Named<ResourcePath>,
     request: RequestId,
 ) -> Result<Answer, ApiError> {
-    host.api().structure(&signed.user, &request.0, &name).await
+    host.api()
+        .structure(&signed.user, &request.0, name.as_str())
+        .await
 }
 
 impl<'a> ResourceView<'a> {
@@ -217,7 +225,7 @@ impl<'a> ResourceRead<'a> {
         let held = resource.with_grants(|grants| authz::held(groups, grants))?;
         Some(Self {
             face: ResourceView::of(resource),
-            your_access: held.map(Access::from),
+            your_access: held,
         })
     }
 }
@@ -231,8 +239,8 @@ log::record_type! {
     /// A login of a Resource did not pass its check, so nothing was written.
     ResourceLoginFailed<'a> = "resource-login-failed", Warn {
         resource: &'a str,
-        login: resources::Which,
-        why: &'static str,
+        login: AccessLevel,
+        why: ProbeWhy,
     }
 }
 
@@ -240,7 +248,7 @@ log::record_type! {
     /// A login of a Resource passed its check with a warning.
     ResourceLoginWarning<'a> = "resource-login-warning", Warn {
         resource: &'a str,
-        login: resources::Which,
+        login: AccessLevel,
         reason: resources::WarningReason,
     }
 }
@@ -312,7 +320,7 @@ impl Api {
             ToRegister::Database(new) => &new.name,
             ToRegister::Storage { name, .. } => name,
         };
-        if !is_resource_name(name) {
+        if crate::resources::ResourceName::new(name).is_err() {
             return Err(ApiError::InvalidResourceName);
         }
         let new = match new {
@@ -386,7 +394,7 @@ impl Api {
             Registered::Registered(resource) => {
                 log::report(&ResourceRegistered {
                     resource: &resource.name,
-                    kind: resource.kind.name(),
+                    kind: resource.kind.word(),
                     by: &user.id,
                 });
                 for warning in &checked.warnings {
@@ -562,7 +570,7 @@ impl Api {
                     declared.push(RemovedDeclaredBy {
                         application: name.to_string(),
                         version: serving.version,
-                        access: Access::from(declaration.level),
+                        access: declaration.level,
                     });
                 }
             }
@@ -863,18 +871,18 @@ impl Api {
         // address changes (or when a whole connection is given).
         let address_changed =
             change.host.is_some() || change.port.is_some() || change.database.is_some();
-        let only: Vec<resources::Which> = if current.is_none() || address_changed {
+        let only: Vec<AccessLevel> = if current.is_none() || address_changed {
             new.logins()
         } else {
             let mut only = Vec::new();
             if change.read.is_some() {
-                only.push(resources::Which::Read);
+                only.push(AccessLevel::Read);
             }
             if change.write.is_some() && new.write_login().is_some() {
-                only.push(resources::Which::Write);
+                only.push(AccessLevel::Write);
             }
             if change.structure.is_some() && new.structure_login().is_some() {
-                only.push(resources::Which::Structure);
+                only.push(AccessLevel::Structure);
             }
             only
         };
@@ -1277,7 +1285,7 @@ impl Api {
                 .iter()
                 .map(|entry| GrantView {
                     group: Cow::Borrowed(&entry.group),
-                    access: Access::from(entry.level),
+                    access: entry.level,
                     granted_by: entry.granted_by.as_deref().map(Cow::Borrowed),
                     granted_at: entry.granted_at.as_deref().map(Cow::Borrowed),
                 })
@@ -1321,9 +1329,9 @@ impl Api {
                 &GrantSet {
                     resource: Cow::Borrowed(&resource.name),
                     group: Cow::Borrowed(&group),
-                    access: Access::from(level),
+                    access: level,
                     changed: change.changed,
-                    was: change.was.map(Access::from),
+                    was: change.was,
                 },
             )),
             GrantWritten::TooMany => Err(ApiError::TooMany(Full::Grants)),
@@ -1344,22 +1352,22 @@ impl Api {
         &self,
         user: &User,
         name: &str,
-        group: Result<Group, ApiError>,
+        group: Result<GroupPath, ApiError>,
     ) -> Result<Answer, ApiError> {
         let resource = self.found(name).await?;
-        let Group(group) = group?;
+        let GroupPath(group) = group?;
         let revoked = self
             .resources
-            .write_grant(&resource, &group, None, &user.id)
+            .write_grant(&resource, group.as_str(), None, &user.id)
             .await?;
         match revoked {
             GrantWritten::Written(change) => Ok(Answer::json(
                 StatusCode::OK,
                 &GrantRevoked {
                     resource: Cow::Borrowed(&resource.name),
-                    group: Cow::Borrowed(&group),
+                    group: Cow::Borrowed(group.as_str()),
                     changed: change.changed,
-                    was: change.was.map(Access::from),
+                    was: change.was,
                 },
             )),
             GrantWritten::TooMany => Err(ApiError::TooMany(Full::Grants)),
@@ -1380,6 +1388,11 @@ impl Api {
     /// its name, kind, the User's Grant and whom to ask, and no structure.
     async fn structure(&self, user: &User, request: &str, name: &str) -> Result<Answer, ApiError> {
         let resource = self.found(name).await?;
+        let pull = Pull {
+            request,
+            user: &user.id,
+            resource: name,
+        };
         match self
             .resources
             .read_back(
@@ -1412,7 +1425,7 @@ impl Api {
             return Err(ApiError::grants_unknown(name));
         };
         if let authz::Decision::Refuse(_) = decision {
-            if let Err(error) = self.log.refused_structure(request, &user.id, name).await {
+            if let Err(error) = self.log.refused_structure(&pull).await {
                 return Err(error.into());
             }
             return Err(ApiError::NoGrant {
@@ -1425,7 +1438,7 @@ impl Api {
         // (blackbox/CONTRACT.md, "Pulling a Storage Resource, checking and
         // deploying"). Its entry is the pull's.
         if resource.kind == ResourceKind::Storage {
-            let id = match self.log.begin_structure(request, &user.id, name).await {
+            let id = match self.log.begin_structure(&pull).await {
                 Ok(id) => id,
                 Err(error) => return Err(error.into()),
             };
@@ -1437,13 +1450,13 @@ impl Api {
                 &StorageStructureView {
                     resource: Cow::Borrowed(name),
                     kind: ResourceKind::Storage,
-                    your_access: held.map(Access::from),
+                    your_access: held,
                     contact: Cow::Owned(resource.contact().to_string()),
                 },
             );
             let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             let ending = Ending {
-                outcome: "allowed",
+                outcome: Outcome::Allowed,
                 error: None,
                 rows: None,
                 duration_ms: Some(duration_ms),
@@ -1460,13 +1473,13 @@ impl Api {
         // Taken before the entry is written and anything is sent; held to the
         // end of this function, or given back as its future is dropped.
         let pulling = resource.pulling();
-        let id = match self.log.begin_structure(request, &user.id, name).await {
+        let id = match self.log.begin_structure(&pull).await {
             Ok(id) => id,
             Err(error) => return Err(error.into()),
         };
         let Some(_pulling) = pulling else {
             let ending = Ending {
-                outcome: "failed",
+                outcome: Outcome::Failed,
                 error: Some(structure::BUSY),
                 rows: None,
                 duration_ms: None,
@@ -1497,7 +1510,7 @@ impl Api {
                     resource: Cow::Borrowed(name),
                     kind: ResourceKind::Postgres,
                     fingerprint: Cow::Borrowed(&pulled.fingerprint),
-                    your_access: held.map(Access::from),
+                    your_access: held,
                     schema_ts: Cow::Borrowed(&pulled.schema_ts),
                     unsupported: Cow::Borrowed(&pulled.unsupported),
                     standin_sql: Cow::Borrowed(&pulled.standin_sql),
@@ -1513,15 +1526,15 @@ impl Api {
         });
         let ending = match &answer {
             Ok(_) => Ending {
-                outcome: "allowed",
+                outcome: Outcome::Allowed,
                 error: None,
                 rows: None,
                 duration_ms: Some(duration_ms),
                 began_nothing: false,
             },
             Err(failed) => Ending {
-                outcome: "failed",
-                error: Some(failed.error()),
+                outcome: Outcome::Failed,
+                error: Some(failed.word()),
                 rows: None,
                 duration_ms: (*failed != structure::Failed::Unavailable).then_some(duration_ms),
                 began_nothing: false,
@@ -1568,15 +1581,15 @@ impl Api {
 mod record_tests {
     use super::*;
     use crate::log::{Severity, pin};
-    use crate::resources::{ResourceLocationChanged, ResourceRemoved, WarningReason, Which};
+    use crate::resources::{ResourceLocationChanged, ResourceRemoved, WarningReason};
 
     #[test]
     fn the_records_are_written_as_the_by_name_code_wrote_them() {
         pin(
             &ResourceLoginFailed {
                 resource: "db",
-                login: Which::Read,
-                why: "timed-out",
+                login: AccessLevel::Read,
+                why: ProbeWhy::TimedOut,
             },
             Severity::Warn,
             r#"{"event":"resource-login-failed","login":"read","resource":"db","time_ms":0,"why":"timed-out"}"#,
@@ -1584,7 +1597,7 @@ mod record_tests {
         pin(
             &ResourceLoginWarning {
                 resource: "db",
-                login: Which::Structure,
+                login: AccessLevel::Structure,
                 reason: WarningReason::StructureLoginCanRead,
             },
             Severity::Warn,

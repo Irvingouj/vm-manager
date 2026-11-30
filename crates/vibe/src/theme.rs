@@ -412,31 +412,22 @@ pub fn chevron() -> Markup {
     }
 }
 
-/// The mark a notice carries beside its words, so that its kind is never
-/// said by colour alone.
-#[derive(Clone, Copy)]
-pub enum Mark {
-    /// Something was done.
-    Ok,
-    /// Something was refused or went wrong.
-    Error,
-    /// Something to be careful about.
-    Warn,
-    /// Something to know.
-    Info,
+words! {
+    /// The mark a notice carries beside its words, so that its kind is never
+    /// said by colour alone.
+    Mark {
+        /// Something was done.
+        Ok => "ok",
+        /// Something was refused or went wrong.
+        Error => "error",
+        /// Something to be careful about.
+        Warn => "warn",
+        /// Something to know.
+        Info => "plain",
+    }
 }
 
 impl Mark {
-    /// The notice's class.
-    pub fn class(self) -> &'static str {
-        match self {
-            Self::Ok => "ok",
-            Self::Error => "error",
-            Self::Warn => "warn",
-            Self::Info => "plain",
-        }
-    }
-
     /// The notice's inline `<svg>`.
     pub fn svg(self) -> Markup {
         match self {
@@ -678,7 +669,7 @@ pub fn named(icon: Icon, name: &str, class: &str) -> Markup {
 /// colour and drawing), so that the state is seen before it is read:
 /// `words` are the title.
 pub fn state_title(mark: Mark, icon: Icon, words: impl Render) -> Markup {
-    let class = mark.class();
+    let class = mark.word();
     html! {
         h1 class={"state " (if class == "error" { "err" } else { class })} {
             (icon.svg())
@@ -774,21 +765,13 @@ fn brand_text(place: Option<Markup>) -> Markup {
     }
 }
 
-/// The `role` of a notice.
-#[derive(Clone, Copy)]
-pub enum Role {
-    /// `status`: said politely.
-    Status,
-    /// `alert`: said at once.
-    Alert,
-}
-
-impl Role {
-    fn word(self) -> &'static str {
-        match self {
-            Self::Status => "status",
-            Self::Alert => "alert",
-        }
+words! {
+    /// The `role` of a notice.
+    Role {
+        /// `status`: said politely.
+        Status => "status",
+        /// `alert`: said at once.
+        Alert => "alert",
     }
 }
 
@@ -811,7 +794,7 @@ pub struct NoticeAttrs<'a> {
 /// A notice: its mark and `words`, in a `<p>` with `attrs`.
 pub fn notice(mark: Mark, attrs: NoticeAttrs<'_>, words: impl Render) -> Markup {
     html! {
-        p class={"notice " (mark.class())}
+        p class={"notice " (mark.word())}
             id=[attrs.id]
             role=[attrs.role.map(Role::word)]
             data-vm-notice=[attrs.notice]

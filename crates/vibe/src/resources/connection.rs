@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use authz::AccessLevel;
 use serde::{Deserialize, Serialize};
 
 use crate::executor::{self, Level, Levels, Password, Source, Target};
@@ -96,7 +97,7 @@ impl Connection {
     }
 
     /// Checks the logins this connection gives, or only `only` of them.
-    pub async fn check_logins(&self, only: &[check::Which]) -> Checked {
+    pub async fn check_logins(&self, only: &[AccessLevel]) -> Checked {
         check::check(self, only).await
     }
 
@@ -125,13 +126,13 @@ impl Connection {
     }
 
     /// Which logins it gives, in the order read, write, structure.
-    pub fn logins(&self) -> Vec<check::Which> {
-        let mut logins = vec![check::Which::Read];
+    pub fn logins(&self) -> Vec<AccessLevel> {
+        let mut logins = vec![AccessLevel::Read];
         if self.write.is_some() {
-            logins.push(check::Which::Write);
+            logins.push(AccessLevel::Write);
         }
         if self.structure.is_some() {
-            logins.push(check::Which::Structure);
+            logins.push(AccessLevel::Structure);
         }
         logins
     }

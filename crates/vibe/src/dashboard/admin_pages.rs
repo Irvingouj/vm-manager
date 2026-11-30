@@ -22,10 +22,11 @@ use url::form_urlencoded;
 
 use super::pages::{self, Person, Viewer, disabled_mark, not_deployed, thousands, when};
 use crate::api::{AdminResourceView, LogQuery};
+use crate::credentials::NotServed;
 use crate::oidc::connection::Stored;
 use crate::oplog::{LoggedEntry, Outcome};
 use crate::registry::{AdminApplication, DeclaredAccess};
-use crate::resources::{ResourceKind, level_name};
+use crate::resources::ResourceKind;
 use crate::theme::{self, Icon, Layout, Mark, NoticeAttrs, Role};
 
 type Answer = hyper::Response<http_body_util::Full<bytes::Bytes>>;
@@ -510,10 +511,10 @@ fn admin_card(
                             @for (resource, said) in resources {
                                 // A Declaration stored before Storage existed has no
                                 // kind: it is a database's (DeclaredAccess::stored).
-                                @let kind = said.kind.name();
+                                @let kind = said.kind.word();
                                 @let access = said.access.word();
                                 li data-vm-declared-resource=(resource)
-                                    data-vm-kind=(ResourceKind::of(kind).map_or(kind, |k| k.name()))
+                                    data-vm-kind=(ResourceKind::of(kind).map_or(kind, |k| k.word()))
                                     data-vm-declared=(access)
                                 {
                                     (kind_icon(Some(kind)).svg())
@@ -1175,7 +1176,7 @@ pub(crate) fn no_resource(viewer: &Viewer<'_>, name: &str) -> Answer {
 /// description, whether it is usable and its first 200 Grants.
 fn resource_card(view: &AdminResourceView) -> Markup {
     let name = view.name.as_str();
-    let kind = view.kind.name();
+    let kind = view.kind.word();
     html! {
         li {
             article.card.res-card data-vm-resource=(name) data-vm-kind=(kind) data-vm-unusable=[view.problem.as_deref()] {
@@ -1255,7 +1256,7 @@ pub(crate) fn resource_page(
     form: &GrantForm,
 ) -> Answer {
     let name = read.name.as_str();
-    let kind = read.kind.name();
+    let kind = read.kind.word();
     let main = html! {
         (page_title(name))
         @if let Some((changed, group)) = notice {
@@ -1316,7 +1317,7 @@ pub(crate) fn resource_page(
 /// One Grant of a Resource's page: the Group, its level, who set it and
 /// when (or "not recorded"), and the link that confirms its revoke.
 fn grant_row(resource_name: &str, grant: &crate::resources::GrantEntry) -> Markup {
-    let access = level_name(grant.level);
+    let access = grant.level.word();
     let recorded = match (grant.granted_by.as_deref(), grant.granted_at.as_deref()) {
         (Some(by), Some(at)) => Some((by, at)),
         _ => None,
@@ -1413,15 +1414,15 @@ fn field_error(field: &str, words: &str) -> Markup {
 /// What is wrong with a Resource that is not usable, in words for a person,
 /// and what puts it right.
 fn unusable_words(problem: &str, name: &str) -> Markup {
-    match problem {
-        "no-secret-key" => {
+    match NotServed::of(problem) {
+        Some(NotServed::NoSecretKey) => {
             html! { "Not usable: the program was started without its key. Start it with VIBE_SECRET_KEY and the Resource is served." }
         }
-        "does-not-open" | "not-sealed" => html! {
+        Some(NotServed::DoesNotOpen | NotServed::NotSealed) => html! {
             "Not usable: its logins cannot be read. Supply them again with " code { "vibe admin resource logins " (name) } "."
         },
-        other => html! {
-            "Not usable: the directory cannot be used (" (other) "). Fix the directory beneath the storage root."
+        None => html! {
+            "Not usable: the directory cannot be used (" (problem) "). Fix the directory beneath the storage root."
         },
     }
 }
@@ -1518,7 +1519,7 @@ pub(crate) fn confirm_revoke(
     let title = format!("Revoke {group} on {name}");
     let main = match held {
         Some(grant) => {
-            let level = level_name(grant.level);
+            let level = grant.level.word();
             html! {
                 div.confirm data-vm-confirm=(name) data-vm-group=(group) {
                     (theme::state_title(Mark::Warn, Icon::Stop, format!("Revoke {group} on {name}?")))

@@ -6,6 +6,7 @@ use std::net::IpAddr;
 use url::{Host, Url};
 
 use crate::credentials::secret::ClientSecret;
+use crate::origin::Scheme;
 
 /// The scopes asked for when the connection names none.
 pub const DEFAULT_SCOPES: &str = "openid profile email offline_access";
@@ -39,7 +40,7 @@ impl Settings {
     /// Whether the issuer is a loopback `http` one, whose endpoints may be
     /// `http` too.
     pub fn plain_http_allowed(&self) -> bool {
-        Url::parse(&self.issuer).is_ok_and(|u| u.scheme() == "http")
+        Url::parse(&self.issuer).is_ok_and(|u| u.scheme() == Scheme::Http.word())
     }
 }
 
@@ -90,9 +91,9 @@ pub fn check_issuer(issuer: &str) -> Result<(), IssuerProblem> {
     if matches!(&host, Host::Domain(d) if d.is_empty()) {
         return Err(IssuerProblem::NoHost);
     }
-    match url.scheme() {
-        "https" => Ok(()),
-        "http" => {
+    match Scheme::of(url.scheme()) {
+        Some(Scheme::Https) => Ok(()),
+        Some(Scheme::Http) => {
             let loopback = match host {
                 Host::Domain(name) => name.eq_ignore_ascii_case("localhost"),
                 Host::Ipv4(ip) => ip == std::net::Ipv4Addr::LOCALHOST,
@@ -104,7 +105,7 @@ pub fn check_issuer(issuer: &str) -> Result<(), IssuerProblem> {
                 Err(IssuerProblem::HttpNotLoopback)
             }
         }
-        _ => Err(IssuerProblem::OtherScheme),
+        None => Err(IssuerProblem::OtherScheme),
     }
 }
 

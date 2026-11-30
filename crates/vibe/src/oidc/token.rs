@@ -134,21 +134,15 @@ pub enum Refused {
     Invalid(&'static str),
 }
 
-/// The algorithms taken.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Alg {
-    Rs256,
-    Es256,
+words! {
+    /// The algorithms taken, by their JWS names.
+    Alg {
+        Rs256 => "RS256",
+        Es256 => "ES256",
+    }
 }
 
 impl Alg {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Rs256 => "RS256",
-            Self::Es256 => "ES256",
-        }
-    }
-
     fn fits(self, material: &Material) -> bool {
         matches!(
             (self, material),
@@ -222,7 +216,7 @@ pub fn verify(
     let mut candidates = keys
         .0
         .iter()
-        .filter(|k| alg.fits(&k.material) && k.alg.as_deref().is_none_or(|a| a == alg.name()));
+        .filter(|k| alg.fits(&k.material) && k.alg.as_deref().is_none_or(|a| a == alg.word()));
     let key = match kid {
         Some(Some(kid)) => candidates
             .find(|k| k.kid.as_deref() == Some(kid))

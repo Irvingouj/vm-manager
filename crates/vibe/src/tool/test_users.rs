@@ -16,7 +16,8 @@ use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 
 use super::{Ending, Exit};
-use crate::resources::{fits_text, is_resource_name};
+use crate::resources::{ResourceName, fits_text};
+use authz::AccessLevel;
 
 /// The file's name in the project.
 pub const FILE: &str = "vibe.dev.json";
@@ -169,8 +170,7 @@ pub struct TestUser {
 pub struct TestGrant {
     pub group: String,
     pub resource: String,
-    /// `structure`, `read` or `write`.
-    pub access: String,
+    pub access: AccessLevel,
 }
 
 /// The file, as read and checked.
@@ -410,15 +410,18 @@ fn checked(whole: Json) -> Result<TestUsersFile, FileProblem> {
         };
         let resource = match grant.get("resource") {
             None => return Err(FileProblem::GrantWithoutResource { index }),
-            Some(Json::String(resource)) if is_resource_name(resource) => resource,
+            Some(Json::String(resource)) if ResourceName::new(resource).is_ok() => resource,
             Some(_) => return Err(FileProblem::GrantResourceNotAName { index }),
         };
         let access = match grant.get("access").and_then(Json::as_str) {
-            Some(access @ ("structure" | "read" | "write")) => access,
+            Some(word) => match AccessLevel::of(word) {
+                Some(access) => access,
+                None => return Err(FileProblem::GrantAccessNotKnown { index }),
+            },
             None if grant.get("access").is_none() => {
                 return Err(FileProblem::GrantWithoutAccess { index });
             }
-            _ => return Err(FileProblem::GrantAccessNotKnown { index }),
+            None => return Err(FileProblem::GrantAccessNotKnown { index }),
         };
         if !pairs.insert((group.as_str(), resource.as_str())) {
             return Err(FileProblem::TwoGrants {
@@ -429,7 +432,7 @@ fn checked(whole: Json) -> Result<TestUsersFile, FileProblem> {
         read_grants.push(TestGrant {
             group: group.clone(),
             resource: resource.clone(),
-            access: access.to_owned(),
+            access,
         });
     }
     let (outbound_hosts, outbound_private) = outbound_of(whole.get("outbound"))?;

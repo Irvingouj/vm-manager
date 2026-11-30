@@ -10,7 +10,7 @@ use super::read_back::ReadBack;
 use super::resource::{GrantUnsettled, Granted, Resource};
 use super::{
     GrantChange, GrantWritten, MAX_GRANTS, READ_BACK_WAIT, Resources, StoredLevel, WRITE_ROW_WAIT,
-    WRITE_TURN_WAIT, WrittenGrant, level_name,
+    WRITE_TURN_WAIT, WrittenGrant,
 };
 
 /// A row of one column `revision` (the next of `grant_revisions`).
@@ -81,7 +81,7 @@ impl Resources {
         level: AccessLevel,
         by: Option<&str>,
     ) -> Result<GrantWritten, DbError> {
-        let access = level_name(level);
+        let access = level.word();
         // Armed before the statement is sent: a future given up, or an
         // answer lost, forgets what memory knows of the Resource and writes
         // the record of who asked.
@@ -193,7 +193,7 @@ impl Resources {
                     resource: &resource.name,
                     group,
                     access,
-                    was: was.map(level_name),
+                    was: was.map(AccessLevel::word),
                     by,
                 });
                 Ok(GrantWritten::Written(GrantChange { changed: true, was }))
@@ -300,7 +300,7 @@ impl Resources {
                         log::report(&GrantRevoked {
                             resource: &resource.name,
                             group,
-                            was: level_name(was),
+                            was: was.word(),
                             by,
                         });
                         Ok(GrantWritten::Written(GrantChange {

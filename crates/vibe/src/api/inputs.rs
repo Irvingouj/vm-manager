@@ -176,15 +176,13 @@ impl<S: Send + Sync, N: PathName> FromRequestParts<S> for Named<N> {
 }
 
 /// An Application's name, `{name}`.
-pub(crate) struct AppName(pub(crate) String);
+pub(crate) struct AppName(pub(crate) crate::registry::ApplicationName);
 
 impl PathName for AppName {
     const CAPTURE: &'static str = "name";
 
     fn read(text: &str) -> Option<Self> {
-        crate::registry::check_name(text)
-            .is_ok()
-            .then(|| Self(text.to_owned()))
+        crate::registry::ApplicationName::new(text).ok().map(Self)
     }
 
     fn missing() -> ApiError {
@@ -193,13 +191,13 @@ impl PathName for AppName {
 }
 
 /// A Resource's name, `{name}`.
-pub(crate) struct ResourceName(pub(crate) String);
+pub(crate) struct ResourcePath(pub(crate) crate::resources::ResourceName);
 
-impl PathName for ResourceName {
+impl PathName for ResourcePath {
     const CAPTURE: &'static str = "name";
 
     fn read(text: &str) -> Option<Self> {
-        crate::resources::is_resource_name(text).then(|| Self(text.to_owned()))
+        crate::resources::ResourceName::new(text).ok().map(Self)
     }
 
     fn missing() -> ApiError {
@@ -262,17 +260,16 @@ impl<S: Send + Sync, E: Escaped> FromRequestParts<S> for RawSegment<E> {
 }
 
 /// A Group's name, `{group}`.
-pub(crate) struct Group(pub(crate) String);
+pub(crate) struct GroupPath(pub(crate) crate::resources::Group);
 
-impl Escaped for Group {
+impl Escaped for GroupPath {
     const CAPTURE: &'static str = "group";
-    const BROKEN: &'static str = "the Group in the path is not percent-encoded UTF-8: send it percent-encoded as one path segment";
+    const BROKEN: &'static str = "the GroupPath in the path is not percent-encoded UTF-8: send it percent-encoded as one path segment";
 
     fn read(decoded: String) -> Result<Self, WhatIsWrong> {
-        if crate::resources::is_group(&decoded) {
-            Ok(Self(decoded))
-        } else {
-            Err(WhatIsWrong("the Group in the path is not 1 to 256 bytes of UTF-8 without a control character: send the Group percent-encoded as one path segment".to_owned()))
+        match crate::resources::Group::from_owned(decoded) {
+            Ok(group) => Ok(Self(group)),
+            Err(_) => Err(WhatIsWrong("the GroupPath in the path is not 1 to 256 bytes of UTF-8 without a control character: send the GroupPath percent-encoded as one path segment".to_owned()))
         }
     }
 }
@@ -314,15 +311,15 @@ mod tests {
     }
 
     async fn application(Named(name): Named<AppName>) -> String {
-        name.0
+        name.0.into_string()
     }
 
-    async fn resource(Named(name): Named<ResourceName>) -> String {
-        name.0
+    async fn resource(Named(name): Named<ResourcePath>) -> String {
+        name.0.into_string()
     }
 
-    async fn group(RawSegment(group): RawSegment<Group>) -> String {
-        group.0
+    async fn group(RawSegment(group): RawSegment<GroupPath>) -> String {
+        group.0.into_string()
     }
 
     async fn ask(uri: &str) -> (StatusCode, String) {

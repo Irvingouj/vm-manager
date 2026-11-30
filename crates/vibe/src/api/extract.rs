@@ -1260,7 +1260,7 @@ mod tests {
         // Application up first answers `404` before `405`, as the contract
         // orders (the Applications family, a later batch, does this).
         async fn lookup_then_refuse(Named(name): Named<AppName>, method: Method) -> ApiError {
-            if name.0 == "known" {
+            if name.0.as_str() == "known" {
                 ApiError::MethodNotAllowed {
                     method,
                     allow: Arc::from([Method::GET]),

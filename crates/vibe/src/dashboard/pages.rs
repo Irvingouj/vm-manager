@@ -38,7 +38,6 @@ use maud::{Markup, html};
 
 use super::Seen;
 use crate::registry::{Declaration, Declared, MAX_SHARED_WITH, Named};
-use crate::resources::level_name;
 use crate::theme::{self, Icon, Layout, Mark, NoticeAttrs, Place, Role, own_headers, retry_after};
 use crate::user::User;
 
@@ -167,9 +166,7 @@ impl<'a> Person<'a> {
 pub(crate) struct Block<'a> {
     pub name: &'a str,
     pub description: Option<&'a str>,
-    /// `contributor`, `shared`, or `none` for a Platform administrator it
-    /// is not shared with.
-    pub relation: &'static str,
+    pub relation: Relation,
     pub serving: Option<u64>,
     /// Its address with `/`, when a Version serves.
     pub open: Option<String>,
@@ -293,8 +290,9 @@ pub(crate) fn list(
     page_number: i64,
     more: bool,
 ) -> Answer {
-    let (mine, shared): (Vec<&Block<'_>>, Vec<&Block<'_>>) =
-        blocks.iter().partition(|b| b.relation == "contributor");
+    let (mine, shared): (Vec<&Block<'_>>, Vec<&Block<'_>>) = blocks
+        .iter()
+        .partition(|b| b.relation == Relation::Contributor);
     let main = html! {
         h1.page-title { "Your Applications" }
         @for (heading, group) in [("You contribute to", mine), ("Shared with you", shared)] {
@@ -362,7 +360,7 @@ fn application_element(block: &Block<'_>, whole: bool, content: &Markup) -> Mark
     html! {
         article class={"app " (if whole { "whole" } else { "card" })}
             data-vm-application=(block.name)
-            data-vm-relation=(block.relation)
+            data-vm-relation=(block.relation.word())
             data-vm-serving=(serving)
             data-vm-attention=(attention(block).word())
             data-vm-disabled=[since]
@@ -445,28 +443,20 @@ fn card(block: &Block<'_>) -> Markup {
     application_element(block, false, &content)
 }
 
-/// The worst standing among the Resources the serving Version declares:
-/// one computation for both `data-vm-attention` and the list's mark, so
-/// the two cannot disagree.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Attention {
-    None,
-    Unknown,
-    NotRegistered,
-    MissingAccess,
+words! {
+    /// The worst standing among the Resources the serving Version declares:
+    /// one computation for both `data-vm-attention` and the list's mark, so
+    /// the two cannot disagree; its word is what `data-vm-attention` says.
+    #[derive(PartialOrd, Ord)]
+    Attention {
+        None => "none",
+        Unknown => "unknown",
+        NotRegistered => "not-registered",
+        MissingAccess => "missing-access",
+    }
 }
 
 impl Attention {
-    /// As `data-vm-attention` says it.
-    fn word(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::Unknown => "unknown",
-            Self::NotRegistered => "not-registered",
-            Self::MissingAccess => "missing-access",
-        }
-    }
-
     /// The mark a card of the list carries when a part of the Application
     /// will not work for the person (whom to ask, and which part, are on
     /// its own page); none for [`Attention::None`].
@@ -486,6 +476,35 @@ impl Attention {
     }
 }
 
+words! {
+    /// How a person stands to an Application (`data-vm-relation`).
+    Relation {
+        /// A Contributor.
+        Contributor => "contributor",
+        /// It is shared with them.
+        Shared => "shared",
+        /// A Platform administrator it is not shared with.
+        None => "none",
+    }
+}
+
+words! {
+    /// How what a person holds of a Resource stands against what the
+    /// Application declares of it (`data-vm-standing`).
+    Holding {
+        /// They hold what is declared, or more.
+        Enough => "enough",
+        /// They hold less than is declared.
+        Lower => "lower",
+        /// They hold nothing.
+        None => "none",
+        /// No Resource of that name is registered.
+        NotRegistered => "not-registered",
+        /// It cannot be told now.
+        Unknown => "unknown",
+    }
+}
+
 /// The worst standing of the Application's declared Resources for the
 /// person; [`Attention::None`] with no Resource declared or no Version
 /// serving.
@@ -497,10 +516,10 @@ fn attention(block: &Block<'_>) -> Attention {
     for (resource, level) in declared {
         if let Some(seen) = block.seen.get(resource.as_str()) {
             let this = match standing(level.level, seen).1 {
-                "lower" | "none" => Attention::MissingAccess,
-                "not-registered" => Attention::NotRegistered,
-                "unknown" => Attention::Unknown,
-                _ => Attention::None,
+                Holding::Lower | Holding::None => Attention::MissingAccess,
+                Holding::NotRegistered => Attention::NotRegistered,
+                Holding::Unknown => Attention::Unknown,
+                Holding::Enough => Attention::None,
             };
             worst = worst.max(this);
         }
@@ -510,13 +529,13 @@ fn attention(block: &Block<'_>) -> Attention {
 
 /// What the User holds of a Resource declared at `declared`, as
 /// `data-vm-yours` says it, and their standing (`data-vm-standing`).
-fn standing(declared: AccessLevel, seen: &Seen) -> (&'static str, &'static str) {
+fn standing(declared: AccessLevel, seen: &Seen) -> (&'static str, Holding) {
     match (&seen.resource, seen.held) {
-        (None, _) => ("none", "not-registered"),
-        (Some(_), None) => ("unknown", "unknown"),
-        (Some(_), Some(None)) => ("none", "none"),
-        (Some(_), Some(Some(held))) if held >= declared => (level_name(held), "enough"),
-        (Some(_), Some(Some(held))) => (level_name(held), "lower"),
+        (None, _) => ("none", Holding::NotRegistered),
+        (Some(_), None) => ("unknown", Holding::Unknown),
+        (Some(_), Some(None)) => ("none", Holding::None),
+        (Some(_), Some(Some(held))) if held >= declared => (held.word(), Holding::Enough),
+        (Some(_), Some(Some(held))) => (held.word(), Holding::Lower),
     }
 }
 
@@ -592,7 +611,7 @@ fn whole(block: &Block<'_>, people: &Markup, notice: Option<Notice>) -> Markup {
             @if let (Some(open), Some(_), None) = (&block.open, block.serving, block.disabled) {
                 (open_link(open, block.name, "btn"))
             }
-            @if block.relation == "none" {
+            @if block.relation == Relation::None {
                 p.lockline {
                     (Icon::Lock.svg())
                     span { "Not shared with you, so you cannot open it: you read this page as a Platform administrator." }
@@ -680,34 +699,34 @@ fn admin_strip(block: &Block<'_>, admin: &AdminSees<'_>) -> Markup {
 /// hold too little.
 fn resource_row(name: &str, declaration: &Declaration, seen: &Seen) -> Markup {
     let declared = declaration.level;
-    let declared_name = level_name(declared);
+    let declared_name = declared.word();
     let (yours, standing) = standing(declared, seen);
     let ask = match (&seen.resource, standing) {
-        (Some(resource), "lower" | "none") => Some(resource.contact().to_string()),
+        (Some(resource), Holding::Lower | Holding::None) => Some(resource.contact().to_string()),
         _ => None,
     };
     let (icon, said, held) = match standing {
-        "enough" => (Icon::Check, "Enough:", yours),
-        "lower" => (
+        Holding::Enough => (Icon::Check, "Enough:", yours),
+        Holding::Lower => (
             Icon::Warn,
             "Too low, so what needs more is refused for you:",
             yours,
         ),
-        "none" => (
+        Holding::None => (
             Icon::Cross,
             "No access, so this part is refused for you:",
             "nothing",
         ),
-        "not-registered" => (Icon::Unknown, "Works for nobody yet:", "not registered"),
-        _ => (Icon::Pending, "Cannot tell:", "cannot tell now"),
+        Holding::NotRegistered => (Icon::Unknown, "Works for nobody yet:", "not registered"),
+        Holding::Unknown => (Icon::Pending, "Cannot tell:", "cannot tell now"),
     };
     html! {
-        tr class=(standing)
+        tr class=(standing.word())
             data-vm-resource=(name)
-            data-vm-kind=(declaration.kind.name())
+            data-vm-kind=(declaration.kind.word())
             data-vm-declared=(declared_name)
             data-vm-yours=(yours)
-            data-vm-standing=(standing)
+            data-vm-standing=(standing.word())
             data-vm-ask=[ask.as_deref()]
         {
             td {
@@ -1111,7 +1130,7 @@ mod tests {
         Block {
             name: ODD,
             description: None,
-            relation: "contributor",
+            relation: Relation::Contributor,
             serving: None,
             open: None,
             address: None,
