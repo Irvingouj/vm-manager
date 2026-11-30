@@ -61,6 +61,8 @@
 //! - [`body`]: reading a bounded request body within a time bound.
 //! - [`percent`]: percent-encoding and strict percent-decoding of UTF-8 text.
 //! - [`log`]: the program's log, one JSON record per line.
+//! - [`hosts`]: the request service `vibe serve` drives: which surface a
+//!   request's host names, and that surface's axum router.
 //! - [`server`]: the listening socket and the connections.
 //! - [`sent`]: the body a response sends: whole, or a body the host feeds
 //!   streamed to the client and ended early when it must be.
@@ -87,6 +89,7 @@ pub mod engine;
 pub mod executor;
 pub mod gateway;
 pub mod hex;
+pub mod hosts;
 pub mod http_drive;
 pub mod ingress;
 pub mod log;

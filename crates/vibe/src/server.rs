@@ -31,6 +31,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -42,6 +43,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 
+use crate::hosts::Hosts;
 use crate::ingress::Ingress;
 use crate::log;
 use crate::sent::{self, Sent};
@@ -98,19 +100,44 @@ pub struct Tls {
 /// body the program has in hand, streamed for a body the host itself feeds
 /// (blackbox/CONTRACT.md, "What an Application is handed").
 pub trait Handler: Send + Sync + 'static {
-    fn handle(&self, request: Request<Incoming>) -> impl Future<Output = Response<Sent>> + Send;
+    /// The body of its answers: [`Sent`] for the handlers that hold one, the
+    /// boxed body of axum's for [`Hosts`].
+    type Body: hyper::body::Body<Data = Bytes, Error: Into<Box<dyn std::error::Error + Send + Sync>>>
+        + Send
+        + 'static;
+
+    fn handle(
+        &self,
+        request: Request<Incoming>,
+    ) -> impl Future<Output = Response<Self::Body>> + Send;
 }
 
 impl Handler for Ingress {
+    type Body = Sent;
+
     fn handle(&self, request: Request<Incoming>) -> impl Future<Output = Response<Sent>> + Send {
         Ingress::handle(self, request)
+    }
+}
+
+impl Handler for Hosts {
+    type Body = axum::body::Body;
+
+    fn handle(
+        &self,
+        request: Request<Incoming>,
+    ) -> impl Future<Output = Response<axum::body::Body>> + Send {
+        self.answer(request)
     }
 }
 
 /// Serves until the process ends: HTTPS when `tls` is given, plain HTTP
 /// otherwise.
 pub async fn serve(listener: TcpListener, ingress: Arc<Ingress>, limits: Limits, tls: Option<Tls>) {
-    serve_until(vec![listener], ingress, limits, tls, std::future::pending()).await;
+    // The platform's own surfaces are routed in `hosts` (ADR 0030), built
+    // here from the ingress so that `main` hands over the same thing.
+    let hosts = Arc::new(Hosts::new(ingress));
+    serve_until(vec![listener], hosts, limits, tls, std::future::pending()).await;
 }
 
 /// Serves on every listener until `stop` ends, then stops (see the
