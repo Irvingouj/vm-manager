@@ -282,7 +282,6 @@ In total the script found 77 `const` tables of tuples. Four of them are not exce
 | Test files that open with `#![allow(` / `fn alice()` | 381 of 392 / 67 files | B1 and B3 were decided to be left as they are. |
 | `tokio::spawn` not banned by clippy | 0 calls in the program outside `task.rs` (grep; the others are in `#[cfg(test)]` modules) | The ban would need an `#[expect]` in `task.rs` and in every test that spawns (P13, P19). |
 | A URL written by `format!` | 8 sites (grep `format!("…://`): `origin.rs` 3, `tool/local/download.rs` 1, `tool/local/control.rs` 1, `oidc/tool.rs` 1, 2 in tests | C4. The parts are validated first, but there is no one writer. |
-| AGENTS.md rules 19, 23 and 27 say what `clippy.toml` cannot yet ban | `std` locks, `std::env` and (since round 28) `getrandom::fill` are banned now | The rules' wording is the product owner's file and is left for the driving session. |
 | `vendor/openworkers-runtime-v8/build.rs` `rerun-if-changed=src/runtime/bindings.rs` | 1 line | This is vendored code. It costs about 17 s on the first build of each test file (measured 2026-11-29). |
 | The module cycle `app_logs`/`gateway`/`runner` | 1 | `module-map.md`: it waits for the split into one process per Application (ADR 0024). |
 | ADRs 0020 to 0023 still `proposed`, and the names `vm`/`vibe` | 4, 1 | These wait for `product-decision` issues #92, #93, #95 and #102. Their state was not looked up. |
