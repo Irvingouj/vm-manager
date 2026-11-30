@@ -55,10 +55,11 @@ use crate::task::OwnedTask;
 use hyper::{Method, StatusCode};
 use parking_lot::{Mutex, MutexGuard};
 use serde::Serialize;
-use serde_json::Value;
 use tokio::sync::mpsc::{self, error::TrySendError};
 use tokio_postgres::Client;
 use tokio_postgres::types::Json;
+
+use crate::open::Open;
 
 use crate::log;
 use crate::platform_db::{DbError, FromRow, PlatformDatabase, all, column, rfc3339};
@@ -504,8 +505,8 @@ pub struct EntryView {
     method: String,
     path: String,
     status: u64,
-    printed: Value,
-    uncaught: Value,
+    printed: Open,
+    uncaught: Open,
     truncated: bool,
     dropped_before: u64,
 }
@@ -523,8 +524,8 @@ impl FromRow for EntryView {
             method: column(row, "method")?,
             path: column(row, "path")?,
             status: number(column::<i32>(row, "status")?)?,
-            printed: column(row, "printed")?,
-            uncaught: column(row, "uncaught")?,
+            printed: column::<Json<Open>>(row, "printed")?.0,
+            uncaught: column::<Json<Open>>(row, "uncaught")?.0,
             truncated: column(row, "truncated")?,
             dropped_before: number(column::<i64>(row, "dropped_before")?)?,
         })
@@ -656,10 +657,10 @@ async fn write_all(
                 for entry in &batch {
                     dropped.add(&entry.application, entry.dropped_before.saturating_add(1));
                 }
-                log::record(
-                    "log-entries-unwritten",
-                    serde_json::json!({ "entries": batch.len(), "error": error }),
-                );
+                log::report(&LogEntriesUnwritten {
+                    entries: batch.len(),
+                    error: &error,
+                });
             }
         }
         progress.done.fetch_add(
@@ -720,4 +721,9 @@ async fn write(database: &PlatformDatabase, batch: &[Entry], due: &[&str]) -> Re
             Ok(())
         })
         .await
+}
+
+log::record_type! {
+    /// A batch of Logs entries could not be written.
+    LogEntriesUnwritten<'a> = "log-entries-unwritten", Error { entries: usize, error: &'a str }
 }

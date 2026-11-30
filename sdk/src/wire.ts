@@ -3,54 +3,65 @@
 // shape has one parse here, and every other module of the SDK works with
 // the typed result. An answer that is not the shape the contract promises
 // is the platform's fault, not the Application's: the parse throws
-// `unreadable()` (a plain `Error`, never a `Refused` or an `OperationFailed`,
-// which are the host's own words) and nothing goes on with a guess. The
+// `unreadable()` (a `PlatformError` of the code `unreadable`: the SDK's own,
+// not a refusal or a failure the host reported) and nothing goes on with a guess. The
 // words of a closed set (a change's `kind`, its `actor`, a structure's
-// `change`) are read by a switch, so that a word the SDK does not know ends
-// here too.
+// `change`) are read against the host's words (vocabulary.ts, generated from
+// the host's enums), so that a word the SDK does not know ends here too. A
+// refusal's reason or a failure's kind it does not know (a platform newer than
+// the SDK) is not a fault of the answer: it is the error code `unknown`, with
+// the word and the host's whole object in its `detail`, and the operation is
+// still refused or failed as the host said.
 
-import type { StructureChange } from "./types.js";
+import { MINT, PlatformError } from "./errors.js";
+import type { FailureDetail, RefusalDetail, StructureChange } from "./types.js";
 import { hasOwn, isList, memberOf } from "./values.js";
+import {
+  accessLevelOf,
+  type AccessLevel,
+  changeActorOf,
+  ChangeKindWords,
+  type ChangeActor,
+  failureKindOf,
+  limitWordOf,
+  refusalReasonOf,
+  resourceKindOf,
+  type ResourceKind,
+  statementReasonOf,
+  structureWordOf,
+} from "./vocabulary.js";
 
-/** The errors `unreadable()` made, so that they can be known again. */
-const made = new WeakSet<Error>();
+const UNREADABLE = "the platform answered the operation with something the SDK cannot read";
 
 /**
  * What the SDK throws when the platform's answer is not what the contract
- * says: a plain `Error`, neither a `Refused` nor an `OperationFailed`,
- * which are what the host itself answers.
+ * says: a `PlatformError` of the code `unreadable` (the SDK's own; not a
+ * refusal and not a failure the host reported).
  */
-export function unreadable(): Error {
-  const error = new Error("the platform answered the operation with something the SDK cannot read");
-  made.add(error);
-  return error;
-}
-
-/** Whether `error` is one `unreadable()` made. */
-export function isUnreadable(error: unknown): boolean {
-  return error instanceof Error && made.has(error);
+export function unreadable(what: string): PlatformError<"unreadable"> {
+  return PlatformError.make(MINT, "unreadable", { what }, { message: `${UNREADABLE}: ${what}`, refused: false });
 }
 
 /** A string, or `unreadable()`. */
-function text(value: unknown): string {
-  if (typeof value !== "string") throw unreadable();
+function text(value: unknown, member: string): string {
+  if (typeof value !== "string") throw unreadable(`${member} is not a text`);
   return value;
 }
 
 /** A string or null, or `unreadable()`. */
-function textOrNull(value: unknown): string | null {
-  return value === null ? null : text(value);
+function textOrNull(value: unknown, member: string): string | null {
+  return value === null ? null : text(value, member);
 }
 
 /** A list of strings, or `unreadable()`. */
-function texts(value: unknown): string[] {
-  if (!isList(value)) throw unreadable();
-  return value.map(text);
+function texts(value: unknown, member: string): string[] {
+  if (!isList(value)) throw unreadable(`${member} is not a list`);
+  return value.map((item) => text(item, `an item of ${member}`));
 }
 
 /** A number, or `unreadable()`. */
-function num(value: unknown): number {
-  if (typeof value !== "number") throw unreadable();
+function num(value: unknown, member: string): number {
+  if (typeof value !== "number") throw unreadable(`${member} is not a number`);
   return value;
 }
 
@@ -68,9 +79,9 @@ export interface Table {
 }
 
 /** A row of `width` cells, or `unreadable()`. */
-function cells(value: unknown, width: number): Cells {
-  if (!isList(value) || value.length !== width) throw unreadable();
-  return value.map((cell): Cell => (cell === null ? null : text(cell)));
+function cells(value: unknown, width: number, member: string): Cells {
+  if (!isList(value) || value.length !== width) throw unreadable(`${member} is not a row of ${width} cells`);
+  return value.map((cell): Cell => (cell === null ? null : text(cell, `a cell of ${member}`)));
 }
 
 /**
@@ -78,32 +89,25 @@ function cells(value: unknown, width: number): Cells {
  * `columns` strings, `types` one number for each.
  */
 function head(answer: unknown): { columns: string[]; types: number[] } {
-  const columns = texts(memberOf(answer, "columns"));
+  const columns = texts(memberOf(answer, "columns"), "columns");
   const given = memberOf(answer, "types");
-  if (!isList(given) || given.length !== columns.length) throw unreadable();
-  return { columns, types: given.map(num) };
+  if (!isList(given) || given.length !== columns.length) throw unreadable("the types are not one number for each column");
+  return { columns, types: given.map((type) => num(type, "a type of types")) };
 }
 
 /** The `ok` of `query` and `execute` asked with `values: "text"`. */
 export function tableOf(answer: unknown): Table {
   const { columns, types } = head(answer);
   const given = memberOf(answer, "rows");
-  if (!isList(given)) throw unreadable();
-  return { columns, types, rows: given.map((row) => cells(row, columns.length)) };
+  if (!isList(given)) throw unreadable("the rows are not a list");
+  return { columns, types, rows: given.map((row) => cells(row, columns.length, "a row of rows")) };
 }
 
-/** The user or the application, or the migration, that made a change. */
-export type Author = "user" | "application" | "migration";
-
-function authorOf(value: unknown): Author {
-  switch (value) {
-    case "user":
-    case "application":
-    case "migration":
-      return value;
-    default:
-      throw unreadable();
-  }
+/** The actor of a change, one of the host's words. */
+function actorOf(value: unknown): ChangeActor {
+  const actor = changeActorOf(value);
+  if (actor === undefined) throw unreadable("a change has an actor that is not one of the host's words");
+  return actor;
 }
 
 /** What every change has. */
@@ -112,7 +116,7 @@ export interface WireCommon {
   readonly at: string;
   readonly userId: string;
   readonly application: string;
-  readonly actor: Author;
+  readonly actor: ChangeActor;
   readonly request: string | null;
   readonly migration: string | null;
 }
@@ -128,9 +132,8 @@ export type WireChange = WireCommon &
 
 /** The `structure` of a change of structure, one member for each `change` word. */
 function structureOf(value: unknown): StructureChange {
-  const field = (name: string): string => text(memberOf(value, name));
-  if (!hasOwn(value, "change")) throw unreadable();
-  switch (value.change) {
+  const field = (name: string): string => text(memberOf(value, name), `the structure member ${name}`);
+  switch (structureWordOf(memberOf(value, "change"))) {
     case "column-type":
       return { change: "column-type", column: field("column"), from: field("from"), to: field("to") };
     case "column-dropped":
@@ -147,14 +150,14 @@ function structureOf(value: unknown): StructureChange {
         type: field("type"),
         from: field("from"),
         to: field("to"),
-        columns: texts(memberOf(value, "columns")),
+        columns: texts(memberOf(value, "columns"), "the structure member columns"),
       };
     case "partition-attached":
       return { change: "partition-attached", partition: field("partition") };
     case "partition-detached":
       return { change: "partition-detached", partition: field("partition") };
     default:
-      throw unreadable();
+      throw unreadable("a change of structure has a change word that is not one of the host's words");
   }
 }
 
@@ -162,41 +165,41 @@ function structureOf(value: unknown): StructureChange {
 function changeOf(value: unknown, width: number): WireChange {
   const field = (name: string): unknown => memberOf(value, name);
   const common: WireCommon = {
-    id: text(field("id")),
-    at: text(field("at")),
-    userId: text(field("user_id")),
-    application: text(field("application")),
-    actor: authorOf(field("actor")),
-    request: textOrNull(field("request")),
-    migration: textOrNull(field("migration")),
+    id: text(field("id"), "the change member id"),
+    at: text(field("at"), "the change member at"),
+    userId: text(field("user_id"), "the change member user_id"),
+    application: text(field("application"), "the change member application"),
+    actor: actorOf(field("actor")),
+    request: textOrNull(field("request"), "the change member request"),
+    migration: textOrNull(field("migration"), "the change member migration"),
   };
   const none = (name: string): void => {
-    if (field(name) !== null) throw unreadable();
+    if (field(name) !== null) throw unreadable(`a change has a member ${name} that must be null`);
   };
   switch (field("kind")) {
-    case "insert":
+    case ChangeKindWords.insert:
       none("old");
       none("changed");
-      return { ...common, kind: "insert", new: cells(field("new"), width) };
-    case "update":
+      return { ...common, kind: ChangeKindWords.insert, new: cells(field("new"), width, "the change member new") };
+    case ChangeKindWords.update:
       return {
         ...common,
-        kind: "update",
-        old: cells(field("old"), width),
-        new: cells(field("new"), width),
-        changed: texts(field("changed")),
+        kind: ChangeKindWords.update,
+        old: cells(field("old"), width, "the change member old"),
+        new: cells(field("new"), width, "the change member new"),
+        changed: texts(field("changed"), "the change member changed"),
       };
-    case "delete":
+    case ChangeKindWords.delete:
       none("new");
       none("changed");
-      return { ...common, kind: "delete", old: cells(field("old"), width) };
-    case "structure":
+      return { ...common, kind: ChangeKindWords.delete, old: cells(field("old"), width, "the change member old") };
+    case ChangeKindWords.structure:
       none("old");
       none("new");
       none("changed");
-      return { ...common, kind: "structure", structure: structureOf(field("structure")) };
+      return { ...common, kind: ChangeKindWords.structure, structure: structureOf(field("structure")) };
     default:
-      throw unreadable();
+      throw unreadable("a change has a kind that is not one of the host's words");
   }
 }
 
@@ -211,7 +214,7 @@ export interface WireHistory {
 export function historyOf(answer: unknown): WireHistory {
   const { columns, types } = head(answer);
   const given = memberOf(answer, "changes");
-  if (!isList(given)) throw unreadable();
+  if (!isList(given)) throw unreadable("the changes are not a list");
   return { columns, types, changes: given.map((change) => changeOf(change, columns.length)) };
 }
 
@@ -226,10 +229,10 @@ export interface WireInfo {
 /** The metadata `storage.head`, `.put` and each file of `.list` answer. */
 export function infoOf(value: unknown): WireInfo {
   return {
-    key: text(memberOf(value, "key")),
-    size: num(memberOf(value, "size")),
-    contentType: text(memberOf(value, "content_type")),
-    lastModified: text(memberOf(value, "last_modified")),
+    key: text(memberOf(value, "key"), "the file member key"),
+    size: num(memberOf(value, "size"), "the file member size"),
+    contentType: text(memberOf(value, "content_type"), "the file member content_type"),
+    lastModified: text(memberOf(value, "last_modified"), "the file member last_modified"),
   };
 }
 
@@ -250,7 +253,7 @@ function isStream(value: unknown): value is ReadableStream<Uint8Array> {
 /** The file `storage.get` answers. */
 export function fileOf(value: unknown): WireFile {
   const body = memberOf(value, "body");
-  if (!isStream(body)) throw unreadable();
+  if (!isStream(body)) throw unreadable("a file's body is not a stream");
   return { ...infoOf(value), body };
 }
 
@@ -264,11 +267,203 @@ export interface WireList {
 /** The `ok` of `storage.list`. */
 export function listOf(value: unknown): WireList {
   const files = memberOf(value, "files");
-  if (!isList(files)) throw unreadable();
+  if (!isList(files)) throw unreadable("the files of a list are not a list");
   const cursor = memberOf(value, "cursor");
   return {
     files: files.map(infoOf),
-    folders: texts(memberOf(value, "folders")),
-    cursor: textOrNull(cursor),
+    folders: texts(memberOf(value, "folders"), "the list member folders"),
+    cursor: textOrNull(cursor, "the list member cursor"),
   };
+}
+
+// ------------------------------------------------------------ refusals and failures
+
+/** The host's object as a plain record of its own members (a copy), or `unreadable()`. */
+function recordOf(value: unknown): Record<string, unknown> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) throw unreadable("a refusal or a failure is not an object");
+  return { ...value };
+}
+
+/** A string member, or undefined when it is not there; anything else is `unreadable()`. */
+function optionalText(record: Readonly<Record<string, unknown>>, name: string): string | undefined {
+  const value = record[name];
+  return value === undefined ? undefined : text(value, `the refusal member ${name}`);
+}
+
+/** An Access level member. */
+function level(record: Readonly<Record<string, unknown>>, name: string): AccessLevel {
+  const found = accessLevelOf(record[name]);
+  if (found === undefined) throw unreadable(`a member ${name} is not an Access level`);
+  return found;
+}
+
+/** A Resource kind member that may be missing. */
+function optionalKind(record: Readonly<Record<string, unknown>>, name: string): ResourceKind | undefined {
+  const value = record[name];
+  if (value === undefined) return undefined;
+  const found = resourceKindOf(value);
+  if (found === undefined) throw unreadable(`a member ${name} is not a Resource kind`);
+  return found;
+}
+
+/** What an outbound refusal says of the call: `host` (a string or null), and `redirected_from` when there is one. */
+function outbound(record: Readonly<Record<string, unknown>>): { host: string | null; redirected_from?: string } {
+  const host = record.host;
+  if (host !== null && typeof host !== "string") throw unreadable("an outbound refusal has a host that is neither a text nor null");
+  const from = optionalText(record, "redirected_from");
+  return from === undefined ? { host } : { host, redirected_from: from };
+}
+
+/** The same, where the host may leave `host` out. */
+function maybeOutbound(record: Readonly<Record<string, unknown>>): { host?: string | null; redirected_from?: string } {
+  return record.host === undefined && record.redirected_from === undefined ? {} : outbound(record);
+}
+
+/** What the host said of a refusal, typed for its reason; the host's other members are kept. */
+function refusalDetailOf(reason: ReturnType<typeof refusalReasonOf>, refusal: Record<string, unknown>): RefusalDetail {
+  const resource = (): string => text(refusal.resource, "the refusal member resource");
+  switch (reason) {
+    case "no-request":
+      return { ...refusal, reason, ...maybeOutbound(refusal) };
+    case "unknown-operation":
+      return { ...refusal, reason };
+    case "not-own-database":
+    case "grants-unknown":
+      return { ...refusal, reason, resource: resource() };
+    case "not-declared": {
+      const kind = optionalKind(refusal, "kind");
+      const other = optionalKind(refusal, "declared_kind");
+      return {
+        ...refusal,
+        reason,
+        resource: resource(),
+        ...(kind === undefined ? {} : { kind }),
+        ...(other === undefined ? {} : { declared_kind: other }),
+      };
+    }
+    case "not-registered": {
+      const kind = optionalKind(refusal, "kind");
+      const other = optionalKind(refusal, "registered_kind");
+      return {
+        ...refusal,
+        reason,
+        resource: resource(),
+        ...(kind === undefined ? {} : { kind }),
+        ...(other === undefined ? {} : { registered_kind: other }),
+      };
+    }
+    case "declared-lower":
+      return { ...refusal, reason, resource: resource(), declared: level(refusal, "declared"), needed: level(refusal, "needed") };
+    case "no-grant":
+      return {
+        ...refusal,
+        reason,
+        resource: resource(),
+        user: text(refusal.user, "the refusal member user"),
+        needed: level(refusal, "needed"),
+        held: refusal.held === null ? null : level(refusal, "held"),
+        contact: text(refusal.contact, "the refusal member contact"),
+      };
+    case "log-unavailable": {
+      const named = optionalText(refusal, "resource");
+      return { ...refusal, reason, ...(named === undefined ? {} : { resource: named }), ...maybeOutbound(refusal) };
+    }
+    case "application-disabled":
+      return { ...refusal, reason, ...maybeOutbound(refusal) };
+    case "not-https":
+    case "platform-itself":
+    case "host-not-listed":
+    case "address-not-allowed":
+      return { ...refusal, reason, ...outbound(refusal) };
+    case undefined:
+      throw unreadable("a refusal has no reason the SDK can read");
+  }
+}
+
+/**
+ * An error the SDK cannot type: a word it does not know (a newer platform
+ * than this SDK), or a word it knows with members that are not the shape the
+ * contract gives (`why` says what was wrong). It stays a refusal or a failure
+ * as the host said (`refused`): a refusal still ends a `fetch` as the 403.
+ */
+function unknownWord(word: unknown, raw: Record<string, unknown>, refused: boolean, fix: string | undefined, why?: string) {
+  const said = typeof word === "string" ? word : null;
+  const what = refused ? "refusal" : "failure";
+  const message =
+    why === undefined
+      ? `unknown ${what} ${said ?? "(no word)"}: this SDK is older than the platform`
+      : `${what} ${said ?? "(no word)"} is not the shape the platform promises: ${why}`;
+  return PlatformError.make(
+    MINT,
+    "unknown",
+    { word: said, raw: Object.freeze(raw) },
+    { message, refused, ...(fix === undefined ? {} : { fix }) },
+  );
+}
+
+/** What was wrong, when `error` is the SDK's own `unreadable`; else it is thrown again. */
+function whyUnreadable(error: unknown): string {
+  if (PlatformError.is(error, "unreadable")) return error.detail.what;
+  throw error;
+}
+
+/** The `PlatformError` of the host's `{ refused: { refusal, fix } }`. */
+export function refusedOf(answer: unknown): PlatformError {
+  const refusal = recordOf(memberOf(answer, "refusal"));
+  const given = memberOf(answer, "fix");
+  const fix = typeof given === "string" ? given : "";
+  const reason = refusalReasonOf(refusal.reason);
+  if (reason === undefined) return unknownWord(refusal.reason, refusal, true, fix);
+  let detail: RefusalDetail;
+  try {
+    detail = refusalDetailOf(reason, refusal);
+  } catch (error) {
+    return unknownWord(reason, refusal, true, fix, whyUnreadable(error));
+  }
+  return PlatformError.make(MINT, reason, detail, { message: `${reason}: ${fix}`, refused: true, fix });
+}
+
+/** What the host said of a failure, typed for its kind; the host's other members are kept. */
+function failureDetailOf(kind: NonNullable<ReturnType<typeof failureKindOf>>, error: Record<string, unknown>): FailureDetail | undefined {
+  const message = optionalText(error, "message");
+  const common = { ...error, ...(message === undefined ? {} : { message }) };
+  switch (kind) {
+    case "database":
+      return { ...common, kind, code: text(error.code, "the failure member code") };
+    case "limit": {
+      const limit = limitWordOf(error.limit);
+      return limit === undefined ? undefined : { ...common, kind, limit };
+    }
+    case "statement": {
+      const reason = statementReasonOf(error.reason);
+      if (reason === undefined) throw unreadable("a statement failure has a reason that is not one of the host's words");
+      return { ...common, kind, reason };
+    }
+    case "invalid-key":
+      return { ...common, kind, rule: text(error.rule, "the failure member rule") };
+    default:
+      return { ...common, kind };
+  }
+}
+
+/** The `PlatformError` of the host's `{ error: { kind, ... } }`. */
+export function failedOf(answer: unknown): PlatformError {
+  const error = recordOf(answer);
+  const kind = failureKindOf(error.kind);
+  if (kind === undefined) return unknownWord(error.kind, error, false, undefined);
+  let detail: FailureDetail | undefined;
+  try {
+    detail = failureDetailOf(kind, error);
+  } catch (thrown) {
+    return unknownWord(kind, error, false, undefined, whyUnreadable(thrown));
+  }
+  // A `limit` of a name this SDK does not know is the platform's newer word.
+  if (detail === undefined) return unknownWord(error.limit, error, false, undefined);
+  const sqlstate = detail.kind === "database" ? detail.code : undefined;
+  const message = typeof detail.message === "string" ? `: ${detail.message}` : detail.kind === "limit" ? `: ${detail.limit}` : "";
+  return PlatformError.make(MINT, kind, detail, {
+    message: `${kind}${sqlstate === undefined ? "" : ` ${sqlstate}`}${message}`,
+    refused: false,
+    ...(sqlstate === undefined ? {} : { sqlstate }),
+  });
 }

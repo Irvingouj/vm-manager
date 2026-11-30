@@ -45,8 +45,7 @@
 //                                    calls, forced: { answers }
 import {
   defineApp,
-  OperationFailed,
-  Refused,
+  PlatformError,
   type FileInfo,
   type FileList,
   type FileBody,
@@ -110,22 +109,24 @@ function describeList(list: FileList): unknown {
 }
 
 function describeError(e: unknown): unknown {
-  if (e instanceof Refused) {
+  if (e instanceof PlatformError && e.refused) {
     return {
       name: e.name,
       isRefused: true,
       isError: e instanceof Error,
       message: e.message,
-      refusal: e.refusal,
+      errorCode: e.code,
+      refusal: e.detail,
       fix: e.fix,
     };
   }
-  if (e instanceof OperationFailed) {
+  if (e instanceof PlatformError) {
     return {
       name: e.name,
       isOperationFailed: true,
       isError: e instanceof Error,
-      kind: e.kind,
+      errorCode: e.code,
+      kind: e.code,
       detail: e.detail,
     };
   }
@@ -192,6 +193,15 @@ const HOSTILE: Record<string, string> = {
   "marker": ".vibe-resource",
   "not-nfc": "cafe\u0301",
 };
+
+/**
+ * The one place this fixture forces a value past the types on purpose (a
+ * call the compiler refuses): the black-box tests assert what the platform
+ * and the SDK answer to it.
+ */
+function forced<T>(value: unknown): T {
+  return value as T;
+}
 
 export default defineApp(manifest, {
   async fetch(request, ctx) {
@@ -314,17 +324,17 @@ export default defineApp(manifest, {
           : new Response("none", { status: 404 });
       }
       case "/caught": {
-        const forced = ctx.user() as unknown as {
+        const loud = forced<{
           storage(name: string): Storage;
           db(name: string): { select(): { from(t: typeof anyTable): Promise<unknown> } };
-        };
-        const app = ctx.app() as unknown as { storage(name: string): Storage };
+        }>(ctx.user());
+        const app = forced<{ storage(name: string): Storage }>(ctx.app());
         const cases: Record<string, () => Promise<unknown>> = {
-          "put-through-read": () => (archive as unknown as Storage).put("x.txt", "never"),
-          "delete-through-read": () => (archive as unknown as Storage).delete("x.txt"),
-          "undeclared": () => forced.storage("payroll").head("x.txt"),
-          "declared-postgres": () => forced.storage("devops").head("x.txt"),
-          "db-on-storage": () => forced.db("marketing").select().from(anyTable),
+          "put-through-read": () => forced<Storage>(archive).put("x.txt", "never"),
+          "delete-through-read": () => forced<Storage>(archive).delete("x.txt"),
+          "undeclared": () => loud.storage("payroll").head("x.txt"),
+          "declared-postgres": () => loud.storage("devops").head("x.txt"),
+          "db-on-storage": () => loud.db("marketing").select().from(anyTable),
           "app-storage": () => app.storage("marketing").head("x.txt"),
           "invalid-key": () => files.get("../x"),
           "get": () => files.get(key),
@@ -335,18 +345,18 @@ export default defineApp(manifest, {
         return Response.json(await caught(run));
       }
       case "/escape": {
-        if (q("case") === "refused") await (archive as unknown as Storage).put("x.txt", "never");
+        if (q("case") === "refused") await forced<Storage>(archive).put("x.txt", "never");
         else await files.get("../x");
         return Response.json({ escaped: false });
       }
       case "/type-error": {
-        const loose = files as unknown as {
+        const loose = forced<{
           put(key: unknown, body: unknown, options?: unknown): Promise<unknown>;
           get(key: unknown): Promise<unknown>;
           head(key: unknown): Promise<unknown>;
           delete(key: unknown): Promise<unknown>;
           list(options?: unknown): Promise<unknown>;
-        };
+        }>(files);
         const locked = (): ReadableStream<Uint8Array> => {
           const stream = madeStream(1, 16, -1);
           stream.getReader();
@@ -394,15 +404,15 @@ export default defineApp(manifest, {
         return Response.json({ put: describeInfo(put), got: got === null ? null : describeInfo(got), same });
       }
       case "/hostile": {
-        const forced = files as unknown as Storage;
+        const hostileFiles = forced<Storage>(files);
         const answers: Record<string, unknown> = {};
         for (const [label, hostile] of Object.entries(HOSTILE)) {
           answers[label] = {
-            head: await caught(() => forced.head(hostile)),
-            get: await caught(() => forced.get(hostile)),
-            put: await caught(() => forced.put(hostile, "planted")),
-            delete: await caught(() => forced.delete(hostile)),
-            list: await caught(() => forced.list({ prefix: hostile })),
+            head: await caught(() => hostileFiles.head(hostile)),
+            get: await caught(() => hostileFiles.get(hostile)),
+            put: await caught(() => hostileFiles.put(hostile, "planted")),
+            delete: await caught(() => hostileFiles.delete(hostile)),
+            list: await caught(() => hostileFiles.list({ prefix: hostile })),
           };
         }
         return Response.json({ answers });

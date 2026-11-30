@@ -74,10 +74,9 @@ impl Connection {
             })?;
         let task = OwnedTask::spawn(async move {
             if let Err(error) = connection.await {
-                log::record(
-                    "platform-database-connection-ended",
-                    serde_json::json!({ "error": DbError::from(error).to_string() }),
-                );
+                log::report(&PlatformDatabaseConnectionEnded {
+                    error: DbError::from(error).to_string(),
+                });
             }
         });
         Ok(Self {
@@ -162,4 +161,9 @@ impl Pool {
     fn give_back(&self, connection: Connection) {
         self.idle.lock().push(connection);
     }
+}
+
+log::record_type! {
+    /// A connection of the platform database's pool ended.
+    PlatformDatabaseConnectionEnded = "platform-database-connection-ended", Warn { error: String }
 }

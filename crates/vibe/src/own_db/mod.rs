@@ -107,7 +107,11 @@ mod provision;
 mod relay;
 mod structure;
 
-pub use history::{HistoryAnswer, HistoryRead, recorded as recorded_changes};
+#[cfg(test)]
+pub(crate) use history::testing::samples as history_samples;
+pub use history::{
+    ChangeKind, HistoryAnswer, HistoryRead, RecordedChange, recorded as recorded_changes,
+};
 pub use problem::{Migration, Problem, Recorded, Step, continues, steps};
 
 /// The form of the platform's part of an own database this program brings
@@ -638,10 +642,9 @@ impl OwnDatabases {
         let rows = match rows {
             Ok(rows) => rows,
             Err(error) => {
-                log::record(
-                    "own-databases-not-checked",
-                    serde_json::json!({ "error": error.to_string() }),
-                );
+                log::report(&OwnDatabasesNotChecked {
+                    error: error.to_string(),
+                });
                 return;
             }
         };
@@ -658,10 +661,10 @@ impl OwnDatabases {
                 }
                 _ => {
                     if let Err(problem) = self.ensure_form(name, &known).await {
-                        log::record(
-                            "own-database-not-in-form",
-                            serde_json::json!({ "application": name, "problem": problem.step() }),
-                        );
+                        log::report(&OwnDatabaseNotInForm {
+                            application: name,
+                            problem: problem.step(),
+                        });
                     }
                 }
             }
@@ -875,10 +878,10 @@ impl OwnDatabases {
         match self.pool_or_problem(application, write).await {
             Ok(pool) => pool,
             Err(problem) => {
-                log::record(
-                    "own-database-unavailable",
-                    serde_json::json!({ "application": application, "problem": problem.step() }),
-                );
+                log::report(&crate::executor::OwnDatabaseUnavailable {
+                    application,
+                    problem: problem.step(),
+                });
                 None
             }
         }
@@ -1011,6 +1014,19 @@ pub enum NotToTheEnd {
     /// Begun, but no answer came: a fixed description.
     #[error("{0}")]
     Failed(&'static str),
+}
+
+log::record_type! {
+    /// The own databases could not be listed to be checked.
+    OwnDatabasesNotChecked = "own-databases-not-checked", Warn { error: String }
+}
+
+log::record_type! {
+    /// An own database could not be brought to form.
+    OwnDatabaseNotInForm<'a> = "own-database-not-in-form", Warn {
+        application: &'a str,
+        problem: &'a str,
+    }
 }
 
 #[cfg(test)]

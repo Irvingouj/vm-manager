@@ -37,7 +37,7 @@
 //                              current_setting('transaction_isolation') and
 //                              ('transaction_read_only') and current_user from
 //                              inside a transaction begun with these options
-import { defineApp, OperationFailed, Refused } from "@vm/sdk";
+import { defineApp, PlatformError } from "@vm/sdk";
 import { TransactionRollbackError, asc, eq, like, sql } from "drizzle-orm";
 import manifest from "../manifest.ts";
 import { incidents } from "../resources/devops/schema.ts";
@@ -62,8 +62,9 @@ class Recorder {
 /** What a caught error was. */
 function describeError(error: unknown): Record<string, unknown> {
   const out: Record<string, unknown> = {
-    isRefused: error instanceof Refused,
-    isOperationFailed: error instanceof OperationFailed,
+    isPlatformError: error instanceof PlatformError,
+    isRefused: error instanceof PlatformError && error.refused,
+    isOperationFailed: error instanceof PlatformError && !error.refused,
     isRollbackError: error instanceof TransactionRollbackError,
     isError: error instanceof Error,
   };
@@ -73,14 +74,16 @@ function describeError(error: unknown): Record<string, unknown> {
   } else {
     out.thrown = String(error);
   }
-  if (error instanceof Refused) {
-    out.refusal = error.refusal;
-    out.fix = error.fix;
-  }
-  if (error instanceof OperationFailed) {
-    out.kind = error.kind;
-    out.code = error.code ?? null;
-    out.detail = error.detail;
+  if (error instanceof PlatformError) {
+    out.errorCode = error.code;
+    if (error.refused) {
+      out.refusal = error.detail;
+      out.fix = error.fix;
+    } else {
+      out.kind = error.code;
+      out.code = error.sqlstate ?? null;
+      out.detail = error.detail;
+    }
   }
   return out;
 }
@@ -91,6 +94,16 @@ const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
 
 type Isolation = "read committed" | "repeatable read" | "serializable";
 type AccessMode = "read only" | "read write";
+
+/**
+ * The one place this fixture forces a value past the types on purpose (a
+ * call the compiler refuses, an array column holding nulls that Drizzle types
+ * as not null): the black-box tests assert what the platform and the SDK
+ * answer to it.
+ */
+function forced<T>(value: unknown): T {
+  return value as T;
+}
 
 export default defineApp(manifest, {
   async fetch(request, ctx) {
@@ -184,11 +197,11 @@ export default defineApp(manifest, {
           let nested: unknown;
           try {
             // Forced past the types: `tx` has no `transaction`.
-            const forced = tx as unknown as {
-              transaction(callback: (inner: unknown) => Promise<unknown>): Promise<unknown>;
-            };
-            await forced.transaction(async (inner) => {
-              await (inner as typeof tx).insert(notes).values({ body: `${marker}-inner`, author: actor });
+            const nesting = forced<{
+              transaction(callback: (inner: typeof tx) => Promise<unknown>): Promise<unknown>;
+            }>(tx);
+            await nesting.transaction(async (inner) => {
+              await inner.insert(notes).values({ body: `${marker}-inner`, author: actor });
               return "inner";
             });
             nested = { resolved: true };
@@ -254,10 +267,10 @@ export default defineApp(manifest, {
           await ctx.user().db("devops").transaction(async (tx) => {
             await rec.run(tx.select({ id: incidents.id }).from(incidents).limit(1));
             // Forced past the types: `devops` is declared at read.
-            const forced = tx as unknown as {
+            const writing = forced<{
               insert(table: typeof sharedNotes): { values(row: { body: string }): Built<unknown> };
-            };
-            await rec.run(forced.insert(sharedNotes).values({ body: `${marker}-forced` }));
+            }>(tx);
+            await rec.run(writing.insert(sharedNotes).values({ body: `${marker}-forced` }));
           });
           return json({ resolved: true, statements: rec.statements });
         } catch (error) {

@@ -1,9 +1,9 @@
 // A correct Application compiles with no diagnostics (CONTRACT.md, "What
 // Application code is given"): typed selects on a shared database declared
 // at read (a join, a relational query, a `with`), writes on one declared at
-// write, the own database as the User and as the Application, and Refused
-// and OperationFailed in a catch. The rows have the types Drizzle declares.
-import { defineApp, OperationFailed, Refused } from "@vm/sdk";
+// write, the own database as the User and as the Application, and PlatformError
+// in a catch. The rows have the types Drizzle declares.
+import { defineApp, PlatformError } from "@vm/sdk";
 import { and, asc, desc, eq, sql } from "drizzle-orm";
 import manifest from "../manifest.ts";
 import { incidents, services, teams } from "../resources/devops/schema.ts";
@@ -64,15 +64,15 @@ export default defineApp(manifest, {
     try {
       await devops.select().from(incidents);
     } catch (error) {
-      if (error instanceof Refused) {
-        const reason: string = error.refusal.reason;
-        const fix: string = error.fix;
+      if (error instanceof PlatformError && error.refused) {
+        const reason: string = error.code;
+        const fix: string | undefined = error.fix;
         const name: string = error.name;
         return Response.json({ reason, fix, name, message: error.message }, { status: 403 });
       }
-      if (error instanceof OperationFailed) {
-        const kind: string = error.kind;
-        const code: string | undefined = error.code ?? undefined;
+      if (error instanceof PlatformError) {
+        const kind: string = error.code;
+        const code: string | undefined = error.sqlstate;
         const detail: unknown = error.detail;
         return Response.json({ kind, code, detail }, { status: 502 });
       }

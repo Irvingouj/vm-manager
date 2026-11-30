@@ -14,12 +14,13 @@ import type { RelationalSchemaConfig, TablesRelationalConfig } from "drizzle-orm
 import { PgDialect } from "drizzle-orm/pg-core";
 import type { PgTransactionConfig, PreparedQueryConfig } from "drizzle-orm/pg-core";
 import { PgProxyTransaction, PgRemoteDatabase, PgRemoteSession, type PreparedQuery } from "drizzle-orm/pg-proxy";
-import { failedOf, OperationFailed, Refused, refusedOf } from "./errors.js";
+import { PlatformError } from "./errors.js";
 import { NOT_SHARED, type OwnTarget, readHistory } from "./history.js";
 import { type Run, storageHandle } from "./storage.js";
-import type { DeclaredAccess, Storage } from "./types.js";
-import { decodeRows, encodeParam, hasOwn, memberOf, operationOf, rowsAsObjects } from "./values.js";
-import { isUnreadable, tableOf, unreadable } from "./wire.js";
+import type { DeclaredAccess, Storage, UserIdentity } from "./types.js";
+import { decodeRows, encodeParam, hasOwn, memberOf, rowsAsObjects } from "./values.js";
+import { AccessLevelWords, type OperationActor, OperationActorWords } from "./vocabulary.js";
+import { failedOf, refusedOf, tableOf, unreadable } from "./wire.js";
 
 const freeze = Object.freeze;
 
@@ -27,7 +28,7 @@ const freeze = Object.freeze;
 type Schema = Record<string, unknown>;
 
 /** Who an operation is made as. */
-type Actor = "user" | "application";
+type Actor = OperationActor;
 
 /** What a handle names: a Resource or the own database, and the actor. */
 type Target = { readonly resource: string; readonly as: Actor } | OwnTarget;
@@ -37,7 +38,7 @@ type Target = { readonly resource: string; readonly as: Actor } | OwnTarget;
  * "What an Application is handed"): the User of the request in flight.
  */
 export interface RawContext {
-  user(): { readonly id: string; readonly groups: readonly string[] };
+  user(): UserIdentity;
 }
 
 /** What the bundle's entry passes `serve`: the own structure and each shared one's, by Resource name. */
@@ -61,7 +62,7 @@ function settle(answer: unknown): unknown {
   if (hasOwn(answer, "ok")) return answer.ok;
   if (hasOwn(answer, "refused")) throw refusedOf(answer.refused);
   if (hasOwn(answer, "error")) throw failedOf(answer.error);
-  throw unreadable();
+  throw unreadable("the answer is none of ok, refused and error");
 }
 
 /** One host operation: its answer's `ok`, or the rejection. */
@@ -69,12 +70,13 @@ const run: Run = async (operation, args) => settle(await invoke(operation, args)
 
 /**
  * Drizzle's proxy callback for one target: each statement is one host
- * operation, `query` for a select and `execute` otherwise, its values asked
- * for as text and read as Drizzle's columns expect them.
+ * operation, `sql`, which the host classifies (a `query` for a select, an
+ * `execute` otherwise: the SDK reads no SQL), its values asked for as text
+ * and read as Drizzle's columns expect them.
  */
 function callback(target: Readonly<Record<string, unknown>>) {
   return async (sql: string, params: unknown[], method: "all" | "execute"): Promise<{ rows: unknown[] }> => {
-    const answer = await invoke(operationOf(sql), {
+    const answer = await invoke("sql", {
       ...target,
       sql,
       params: params.map(encodeParam),
@@ -94,7 +96,7 @@ function callback(target: Readonly<Record<string, unknown>>) {
 function ownError(error: unknown): unknown {
   let e = error;
   for (let depth = 0; e !== null && typeof e === "object" && depth < 8; depth += 1) {
-    if (e instanceof Refused || e instanceof OperationFailed || isUnreadable(e)) return e;
+    if (e instanceof PlatformError) return e;
     e = memberOf(e, "cause");
   }
   return error;
@@ -193,11 +195,11 @@ class HostSession extends PgRemoteSession<Full, Relations> {
     config?: PgTransactionConfig,
   ): Promise<T> {
     if (this.hostTx !== undefined) throw new Error(NESTED);
-    const readOnly = this.hostDeclared === "read" || config?.accessMode === "read only";
-    const args: Record<string, unknown> = { ...this.hostTarget, access: readOnly ? "read" : "write" };
+    const readOnly = this.hostDeclared === AccessLevelWords.read || config?.accessMode === "read only";
+    const args: Record<string, unknown> = { ...this.hostTarget, access: readOnly ? AccessLevelWords.read : AccessLevelWords.write };
     if (config?.isolationLevel !== undefined) args.isolation = config.isolationLevel;
     const id = memberOf(settle(await invoke("tx.begin", args)), "tx");
-    if (typeof id !== "string") throw unreadable();
+    if (typeof id !== "string") throw unreadable("the answer of tx.begin has no tx that is a text");
     const session = new HostSession(this.hostTarget, this.hostDeclared, id, this.hostDialect, this.hostRelational);
     const tx = new HostTransaction(this.hostDialect, session, this.hostRelational);
     withoutRawSql(tx);
@@ -319,7 +321,9 @@ function context(raw: RawContext, structures: Declared): Built {
     hasOwn(structures.shared, name) ? structures.shared[name] : undefined;
   // A Resource not declared is `write` here: the host refuses it anyway.
   const accessOf = (name: string): DeclaredAccess =>
-    hasOwn(structures.access, name) && memberOf(structures.access[name], "access") === "read" ? "read" : "write";
+    hasOwn(structures.access, name) && memberOf(structures.access[name], "access") === AccessLevelWords.read
+      ? AccessLevelWords.read
+      : AccessLevelWords.write;
   return freeze({
     user() {
       const who = raw.user();
@@ -327,33 +331,35 @@ function context(raw: RawContext, structures: Declared): Built {
         id: who.id,
         groups: who.groups,
         db: (name: string) =>
-          handle(`user resource ${name}`, { resource: name, as: "user" }, structureOf(name), accessOf(name)),
-        ownDb: () => handle("user own", { own: true, as: "user" }, structures.own, "write"),
-        storage: (name: string) => files(name, "user"),
+          handle(`user resource ${name}`, { resource: name, as: OperationActorWords.user }, structureOf(name), accessOf(name)),
+        ownDb: () => handle("user own", { own: true, as: OperationActorWords.user }, structures.own, AccessLevelWords.write),
+        storage: (name: string) => files(name, OperationActorWords.user),
       });
     },
     app() {
       return freeze({
-        ownDb: () => handle("application own", { own: true, as: "application" }, structures.own, "write"),
+        ownDb: () => handle("application own", { own: true, as: OperationActorWords.application }, structures.own, AccessLevelWords.write),
         // Not in the types: code forced past them gets the host's
         // `not-own-database`, not a TypeError.
         db: (name: string) =>
           handle(
             `application resource ${name}`,
-            { resource: name, as: "application" },
+            { resource: name, as: OperationActorWords.application },
             structureOf(name),
             accessOf(name),
           ),
         // Not in the types either: the host's `not-own-database`.
-        storage: (name: string) => files(name, "application"),
+        storage: (name: string) => files(name, OperationActorWords.application),
       });
     },
   });
 }
 
-/** The response of a Refused that escaped `fetch`. */
-function refusedResponse(error: Refused): Response {
-  return new Response(JSON.stringify({ refusal: error.refusal, fix: error.fix }), {
+/** The response of a refusal that escaped `fetch`. */
+function refusedResponse(error: PlatformError): Response {
+  // What the host gave as the refusal: `detail` is it, but for a reason this SDK does not know.
+  const refusal = PlatformError.is(error, "unknown") ? error.detail.raw : error.detail;
+  return new Response(JSON.stringify({ refusal, fix: error.fix }), {
     status: 403,
     headers: { "content-type": "application/json" },
   });
@@ -365,8 +371,8 @@ const FETCH_WRAPPED = Symbol.for("vm.sdk.fetch");
 
 /**
  * `fetch` of the platform, its rejections made the SDK's: a refusal
- * (`error.refused`, as the platform's glue leaves it) is a `Refused`, a
- * failure (`error.failure`) an `OperationFailed`. Every other rejection, and
+ * (`error.refused`, as the platform's glue leaves it) is a `PlatformError` that
+ * is `refused`, a failure (`error.failure`) one that is not. Every other rejection, and
  * the `Response` of an allowed call, is left as it is.
  */
 function wrapFetch(): void {
@@ -418,7 +424,7 @@ export function serve(app: unknown, structures?: Structures) {
       try {
         return await Reflect.apply(handler, app, [request, context(raw, declared)]);
       } catch (error) {
-        if (error instanceof Refused) return refusedResponse(error);
+        if (error instanceof PlatformError && error.refused) return refusedResponse(error);
         throw error;
       }
     },

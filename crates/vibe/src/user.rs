@@ -1,6 +1,6 @@
 //! The User a request belongs to.
 
-use serde_json::{Value, json};
+use serde::Serialize;
 
 /// An employee signed in to an Application, with the Groups the identity
 /// provider (for now: the stand-in sign-in) reports for them, in the order
@@ -24,9 +24,19 @@ impl User {
     }
 
     /// `{ id, groups }`, as Application code receives it.
-    pub fn to_json(&self) -> Value {
-        json!({ "id": self.id, "groups": self.groups })
+    pub fn to_json(&self) -> UserView<'_> {
+        UserView {
+            groups: &self.groups,
+            id: &self.id,
+        }
     }
+}
+
+/// A [`User`] as the gateway shows it to Application code.
+#[derive(Serialize)]
+pub struct UserView<'a> {
+    groups: &'a [String],
+    id: &'a str,
 }
 
 #[cfg(test)]

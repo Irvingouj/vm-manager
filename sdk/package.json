@@ -30,6 +30,8 @@
     "types.d.ts",
     "values.js",
     "values.d.ts",
+    "vocabulary.js",
+    "vocabulary.d.ts",
     "wire.js",
     "wire.d.ts",
     "tooling/bundle.js",

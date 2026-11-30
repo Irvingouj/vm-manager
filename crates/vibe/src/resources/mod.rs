@@ -533,10 +533,7 @@ impl Resources {
             all.insert(resource.name.clone(), Arc::new(resource));
         }
         if !unknown.is_empty() {
-            log::record(
-                "grants-unknown",
-                serde_json::json!({ "resources": unknown }),
-            );
+            log::report(&GrantsUnknown::of_many(unknown));
         }
         // The directories, opened together, waited for START_WAIT in all.
         let deadline = tokio::time::Instant::now() + crate::storage::directory::START_WAIT;
@@ -661,6 +658,49 @@ impl Resources {
     /// database Resource cannot be registered without it.
     pub fn has_vault(&self) -> bool {
         self.vault.is_some()
+    }
+}
+
+log::record_type! {
+    /// Grants are not known until they are read back: of several Resources
+    /// (`resources`), of one (`resource`), or of one whose read back failed
+    /// (`resource` with `error`, the database's own words).
+    GrantsUnknown<'a> = "grants-unknown", Warn {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        resources: Option<Vec<String>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        resource: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    }
+}
+
+impl<'a> GrantsUnknown<'a> {
+    /// Several Resources.
+    pub(crate) fn of_many(resources: Vec<String>) -> Self {
+        Self {
+            resources: Some(resources),
+            resource: None,
+            error: None,
+        }
+    }
+
+    /// One Resource.
+    pub(crate) fn of_one(resource: &'a str) -> Self {
+        Self {
+            resources: None,
+            resource: Some(resource),
+            error: None,
+        }
+    }
+
+    /// One Resource whose read back failed with `error`.
+    pub(crate) fn failed(resource: &'a str, error: String) -> Self {
+        Self {
+            resources: None,
+            resource: Some(resource),
+            error: Some(error),
+        }
     }
 }
 

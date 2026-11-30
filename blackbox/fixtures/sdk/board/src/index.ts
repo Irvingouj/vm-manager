@@ -29,7 +29,7 @@
 //   /fail/limit?as=         a select of more rows than the limit
 //   /fail/escape?tag=       the unique violation, not caught
 //   /throw                  an ordinary Error, not caught
-import { defineApp, Refused } from "@vm/sdk";
+import { defineApp, PlatformError } from "@vm/sdk";
 import { asc, eq, inArray, sql } from "drizzle-orm";
 import manifest from "../manifest.ts";
 import { incidents, services, teams, vals as sharedVals } from "../resources/devops/schema.ts";
@@ -55,7 +55,16 @@ class Recorder {
 
 // Drizzle types an array column's elements as not null (`string[]`); the
 // contract keeps a null element intact, so the arrays below hold nulls and
-// are cast to the element type Drizzle declares.
+// are forced to the element type Drizzle declares.
+
+/**
+ * The one place this fixture forces a value past the types on purpose (a
+ * call the compiler refuses, an array column holding nulls that Drizzle types
+ * as not null): the black-box tests assert what the platform does then.
+ */
+function forced<T>(value: unknown): T {
+  return value as T;
+}
 
 /** The values the Application writes, one of each type. */
 const WRITTEN = {
@@ -79,8 +88,8 @@ const WRITTEN = {
   d: "2026-01-02",
   j: { a: [1, "x", null], b: "123" },
   jb: "123",
-  texts: ["a,b", 'q"uote', "back\\slash", "{brace}", "", null, "NULL", " spaced "] as string[],
-  ints: [1, null, -3] as number[],
+  texts: forced<string[]>(["a,b", 'q"uote', "back\\slash", "{brace}", "", null, "NULL", " spaced "]),
+  ints: forced<number[]>([1, null, -3]),
 };
 
 /** What the update sets on the written row. */
@@ -90,7 +99,7 @@ const UPDATED = {
   num: "-0.000000000000000000001000",
   tstz: new Date("2030-06-07T08:09:10.123Z"),
   jb: ["x", "123", null, { k: null }],
-  texts: [",", '"', "\\", "{}", "", null] as string[],
+  texts: forced<string[]>([",", '"', "\\", "{}", "", null]),
 };
 
 const json = (value: unknown, status = 200) => Response.json(value, { status });
@@ -299,8 +308,8 @@ export default defineApp(manifest, {
       case "/refuse/not-declared": {
         try {
           // Forced past the types: `payroll` is not in manifest.ts.
-          const forced = ctx.user() as unknown as { db(name: string): OwnHandle };
-          const payroll = forced.db("payroll");
+          const loud = forced<{ db(name: string): OwnHandle }>(ctx.user());
+          const payroll = loud.db("payroll");
           await rec.run(payroll.select().from(incidents));
           return json({ ran: true, statements: rec.statements });
         } catch (error) {
@@ -311,8 +320,8 @@ export default defineApp(manifest, {
       case "/refuse/declared-lower": {
         try {
           // Forced past the types: `devops` is declared at read.
-          const forced = ctx.user().db("devops") as unknown as OwnHandle;
-          await rec.run(forced.insert(sharedNotes).values({ body: "forced through a read declaration" }));
+          const loud = forced<OwnHandle>(ctx.user().db("devops"));
+          await rec.run(loud.insert(sharedNotes).values({ body: "forced through a read declaration" }));
           return json({ ran: true, statements: rec.statements });
         } catch (error) {
           return json({ caught: describeError(error), statements: rec.statements });
@@ -322,8 +331,8 @@ export default defineApp(manifest, {
       case "/refuse/not-own-database": {
         try {
           // Forced past the types: the Application acts as itself only on its own database.
-          const forced = ctx.app() as unknown as { db(name: string): OwnHandle };
-          await rec.run(forced.db("devops").select().from(incidents));
+          const loud = forced<{ db(name: string): OwnHandle }>(ctx.app());
+          await rec.run(loud.db("devops").select().from(incidents));
           return json({ ran: true, statements: rec.statements });
         } catch (error) {
           return json({ caught: describeError(error), statements: rec.statements });
@@ -337,8 +346,8 @@ export default defineApp(manifest, {
 
       case "/refuse/construct": {
         try {
-          const Forced = Refused as unknown as new (refusal: unknown, fix: string) => Refused;
-          const made = new Forced({ reason: "no-grant", resource: "devops" }, "Made up by Application code.");
+          const Forced = forced<new (key: symbol, code: string, detail: Record<string, unknown>, said: Record<string, unknown>) => PlatformError>(PlatformError);
+          const made = new Forced(Symbol("made up"), "no-grant", { reason: "no-grant", resource: "devops" }, { message: "made up", refused: true });
           return json({ constructed: true, made: describeError(made) });
         } catch (error) {
           return json({ constructed: false, caught: describeError(error) });

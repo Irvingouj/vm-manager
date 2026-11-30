@@ -128,14 +128,25 @@ fn disable_and_enable_answer_the_application_and_whether_they_changed_it() {
 }
 
 #[test]
-fn the_body_is_empty_or_any_json_object() {
+fn the_body_is_empty_or_an_object_with_no_member() {
     let vm = with_board();
     let api = vm.api_as(&administrator());
     let target = format!("/v1/applications/{APP}/disable");
     let empty = api.request(&target).method("POST").send();
     empty.expect_status(200);
-    for body in [r#"{}"#, r#"{"reason":"ignored","x":[1,2]}"#] {
-        api.post_raw(&target, body).expect_status(200);
+    api.post_raw(&target, "{}").expect_status(200);
+    // An object with a member is refused, as any other body that is not
+    // `{}`; the Application is as it was.
+    for body in [r#"{"reason":"ignored","x":[1,2]}"#, r#"{"reason":"why"}"#] {
+        let disabled = read(&vm, &administrator())["disabled"].clone();
+        assert_api_error(&api.post_raw(&target, body), 400, "malformed");
+        assert_eq!(read(&vm, &administrator())["disabled"], disabled);
+        assert_api_error(
+            &api.post_raw(&format!("/v1/applications/{APP}/enable"), body),
+            400,
+            "malformed",
+        );
+        assert_eq!(read(&vm, &administrator())["disabled"], disabled);
     }
     for body in ["[]", "\"x\"", "1", "null", "not json", "{"] {
         assert_api_error(&api.post_raw(&target, body), 400, "malformed");

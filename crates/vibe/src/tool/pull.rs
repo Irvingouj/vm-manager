@@ -33,7 +33,7 @@ use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
 
 use super::credential_file::{Kept, Place};
 use super::test_users::{self, TestUsersFile};
@@ -391,7 +391,7 @@ impl<'a> Pull<'a> {
         };
         let made = test_users.is_some() && !project.join(test_users::FILE).exists();
         let file = storage;
-        let content = storage_file(name, &contact);
+        let content = storage_file(name, &contact)?;
         // Checked just before writing: a file made meanwhile by someone
         // else is not overwritten either, nor a link made meanwhile written
         // through.
@@ -559,29 +559,55 @@ fn link(name: &str, relations: bool) -> String {
 /// The text of `storage.json` (blackbox/CONTRACT.md, "Pulling a Storage
 /// Resource, checking and deploying"): the four fields, two spaces a level,
 /// and a line end.
-fn storage_file(name: &str, contact: &str) -> String {
-    let body = json!({
-        "generated": STORAGE_GENERATED,
-        "resource": name,
-        "kind": "storage",
-        "contact": contact,
-    });
-    let mut text = serde_json::to_string_pretty(&body).unwrap_or_default();
+fn storage_file(name: &str, contact: &str) -> Result<String, Ending> {
+    let body = StorageFileOnDisk {
+        contact: contact.to_owned(),
+        generated: STORAGE_GENERATED.to_owned(),
+        kind: "storage".to_owned(),
+        resource: name.to_owned(),
+    };
+    let mut text = serde_json::to_string_pretty(&body)
+        .map_err(|error| Ending::from(crate::open::OpenError::from(error)))?;
     text.push('\n');
-    text
+    Ok(text)
 }
 
 /// Whether `bytes` are a JSON object whose `generated` is the one the tool
 /// writes: how a `storage.json` shows that the tool wrote it.
 pub(super) fn storage_generated(bytes: &[u8]) -> bool {
-    serde_json::from_slice::<Value>(bytes)
-        .ok()
-        .and_then(|body| {
-            body.get("generated")
-                .and_then(Value::as_str)
-                .map(|generated| generated == STORAGE_GENERATED)
-        })
-        .unwrap_or(false)
+    read_storage_file(bytes)
+        .is_some_and(|file| file.generated.as_deref() == Some(STORAGE_GENERATED))
+}
+
+/// The one reader of a `storage.json`, for `vibe pull`, `vibe check`,
+/// `vibe deploy` and the local run alike: a JSON object, from which a member
+/// that is not text reads as not there and any other member is ignored.
+/// blackbox/CONTRACT.md makes the file unusable only when it cannot be read,
+/// is not the tool's or is a link, so it keeps the leniency the reader of the
+/// first release had (v0.1.4 read three members by name and nothing else).
+pub(super) fn read_storage_file(bytes: &[u8]) -> Option<StorageFileRead> {
+    crate::open::read(bytes).ok()
+}
+
+/// What is read of a `storage.json` (see [`read_storage_file`]).
+#[derive(Deserialize)]
+pub(super) struct StorageFileRead {
+    #[serde(default, deserialize_with = "crate::open::lenient")]
+    pub generated: Option<String>,
+    #[serde(default, deserialize_with = "crate::open::lenient")]
+    pub resource: Option<String>,
+    #[serde(default, deserialize_with = "crate::open::lenient")]
+    pub contact: Option<String>,
+}
+
+/// `resources/<name>/storage.json`, as `vibe pull` writes it. It is read
+/// by [`read_storage_file`], which takes more than this writes.
+#[derive(Serialize)]
+pub(super) struct StorageFileOnDisk {
+    pub contact: String,
+    pub generated: String,
+    pub kind: String,
+    pub resource: String,
 }
 
 /// That none of the files this pull writes, nor `resources`, nor
@@ -783,5 +809,39 @@ mod view_tests {
             (ending.reason.as_str(), ending.code),
             ("unexpected-answer", 1)
         );
+    }
+}
+
+#[cfg(test)]
+mod storage_file_tests {
+    use super::{STORAGE_GENERATED, read_storage_file, storage_generated};
+
+    /// What the tool's own writer made, an extra member, a `kind` that is not
+    /// text and a `contact` that is not text all read as before: only
+    /// `generated`, `resource` and `contact` are looked at.
+    #[test]
+    fn a_storage_json_is_read_as_the_first_release_read_it() {
+        let plain = format!(
+            r#"{{"contact":"ask a","generated":"{STORAGE_GENERATED}","kind":"storage","resource":"files"}}"#
+        );
+        let extra = format!(
+            r#"{{"generated":"{STORAGE_GENERATED}","resource":"files","contact":"c","note":[1,2]}}"#
+        );
+        let kind_not_text = format!(
+            r#"{{"generated":"{STORAGE_GENERATED}","resource":"files","contact":"c","kind":5}}"#
+        );
+        for text in [&plain, &extra, &kind_not_text] {
+            assert!(storage_generated(text.as_bytes()), "{text}");
+            let read = read_storage_file(text.as_bytes()).expect("read");
+            assert_eq!(read.resource.as_deref(), Some("files"));
+            assert!(read.contact.is_some(), "{text}");
+        }
+        let contact_not_text =
+            format!(r#"{{"generated":"{STORAGE_GENERATED}","resource":"files","contact":7}}"#);
+        let read = read_storage_file(contact_not_text.as_bytes()).expect("read");
+        assert_eq!(read.contact, None);
+        assert!(!storage_generated(br#"{"generated":"by hand"}"#));
+        assert!(!storage_generated(br#"["x"]"#));
+        assert!(!storage_generated(b"not json"));
     }
 }

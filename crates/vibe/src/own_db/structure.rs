@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use sha2::{Digest, Sha256};
+use tokio_postgres::types::Json;
 use tokio_postgres::{Client, GenericClient};
 
 use crate::log;
@@ -58,10 +59,10 @@ impl OwnDatabases {
             Err(Problem::timed_out(steps::COMPARE, SETUP_TIMEOUT))
         });
         if let Err(problem) = compared {
-            log::record(
-                "own-database-not-compared",
-                serde_json::json!({ "application": application, "problem": problem.step() }),
-            );
+            log::report(&OwnDatabaseNotCompared {
+                application,
+                problem: problem.step(),
+            });
         }
     }
 
@@ -123,14 +124,11 @@ impl OwnDatabases {
         // already put back has new triggers, so the same tables still
         // differ) and says it then, once.
         self.keep_said(known.number, application, &now).await?;
-        log::record(
-            "capture-changed-outside",
-            serde_json::json!({
-                "application": application,
-                "tables": tables,
-                "uncaptured": uncaptured,
-            }),
-        );
+        log::report(&CaptureChangedOutside {
+            application,
+            tables,
+            uncaptured,
+        });
         Ok(())
     }
 
@@ -144,7 +142,7 @@ impl OwnDatabases {
         application: &str,
         structure: &Structure,
     ) -> Result<(), Problem> {
-        let tables = serde_json::json!(structure);
+        let tables = Json(structure);
         let kept = Problem::within(
             steps::CAPTURE_CHECK,
             WRITE_TIMEOUT,
@@ -214,7 +212,7 @@ impl OwnDatabases {
     /// Keeps `structure` as what `number`'s own database is; nothing
     /// pending.
     async fn keep(&self, number: i64, structure: &Structure) -> Result<(), Problem> {
-        let tables = serde_json::json!(structure);
+        let tables = Json(structure);
         self.platform
             .pool()
             .run(async |client: &mut Client| {
@@ -242,7 +240,7 @@ impl OwnDatabases {
         structure: &Structure,
         record: &str,
     ) -> Result<(), Problem> {
-        let pending = serde_json::json!(structure);
+        let pending = Json(structure);
         self.platform
             .pool()
             .run(async |client: &mut Client| {
@@ -317,16 +315,25 @@ struct Kept {
     pending: Option<(Structure, String)>,
 }
 
-fn structure_of(value: &serde_json::Value) -> Structure {
-    value
-        .as_object()
-        .map(|tables| {
-            tables
-                .iter()
-                .filter_map(|(table, digest)| Some((table.clone(), digest.as_str()?.to_owned())))
-                .collect()
-        })
-        .unwrap_or_default()
+/// A structure as the platform database keeps it (a `jsonb` column): what
+/// is not an object is none, an entry whose digest is not text is left out.
+struct StoredStructure(Structure);
+
+impl<'de> serde::Deserialize<'de> for StoredStructure {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // Held open once, so that an entry that is no text does not fail the
+        // others: bounded by the one stored structure, read when a row loads.
+        let open = crate::open::Open::deserialize(deserializer)?;
+        let entries = open
+            .to::<BTreeMap<String, crate::open::Open>>()
+            .unwrap_or_default();
+        Ok(Self(
+            entries
+                .into_iter()
+                .filter_map(|(table, digest)| Some((table, digest.to::<String>().ok()?)))
+                .collect(),
+        ))
+    }
 }
 
 /// The tables whose digest is not the one expected, or that are on one
@@ -414,10 +421,10 @@ impl FromRow for Kept {
     type Error = tokio_postgres::Error;
 
     fn from_row(row: &tokio_postgres::Row) -> Result<Self, tokio_postgres::Error> {
-        let tables = structure_of(&row.try_get::<_, serde_json::Value>("tables")?);
+        let Json(StoredStructure(tables)) = row.try_get("tables")?;
         let pending = row
-            .try_get::<_, Option<serde_json::Value>>("pending")?
-            .map(|p| structure_of(&p));
+            .try_get::<_, Option<Json<StoredStructure>>>("pending")?
+            .map(|Json(StoredStructure(p))| p);
         let pending_record: Option<String> = row.try_get("pending_record")?;
         Ok(Self {
             tables,
@@ -438,4 +445,21 @@ pub(super) async fn structure_rows(
         structure.insert(table, digest);
     }
     Ok(structure)
+}
+
+log::record_type! {
+    /// An own database's structure could not be compared with what is kept.
+    OwnDatabaseNotCompared<'a> = "own-database-not-compared", Warn {
+        application: &'a str,
+        problem: &'a str,
+    }
+}
+
+log::record_type! {
+    /// Something other than the program changed an own database's tables.
+    CaptureChangedOutside<'a> = "capture-changed-outside", Error {
+        application: &'a str,
+        tables: Vec<String>,
+        uncaptured: Vec<String>,
+    }
 }

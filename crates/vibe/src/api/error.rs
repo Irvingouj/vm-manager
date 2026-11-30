@@ -22,10 +22,18 @@ use axum::http::header::{ALLOW, CONTENT_TYPE};
 use axum::http::{HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
-use http_body_util::Full;
+use http_body_util::Full as Whole;
 
-use crate::answer::Answer;
+use super::forms::{FormProblem, list_form};
+use super::wire::{
+    EmailEntry, EmailOnly, EntryView, Extras, Listed, LoginFailed, LoginFailure, MigrationFailed,
+    MigrationRefused, NoGrant,
+};
+use crate::answer::{Answer, NoExtras};
 use crate::platform_db::DbError;
+use crate::registry::{Changed, Entry, List, MAX_CONTRIBUTORS, MAX_SHARED_WITH, Named, Sent};
+use crate::resources::Failure;
+use crate::storage::directory::Refused;
 
 /// How large a body may be on the path it came to: what the answer says of
 /// the bound it passed.
@@ -51,6 +59,8 @@ pub(crate) enum BodyProblem {
     Missing(String),
     /// A member the body must not have.
     Unknown(String),
+    /// A list holds more than it may: where, and the most it takes.
+    TooMany { path: String, most: usize },
     /// A member given twice.
     Twice(String),
     /// A member is not of the type asked for: where it is (the names of the
@@ -74,16 +84,48 @@ impl BodyProblem {
             return Self::NotJson;
         }
         let said = error.to_string();
-        let named = |prefix: &str| {
+        // A member of an object inside the body is named by where it is
+        // (`read.x`), so that the answer says which object. A member the
+        // body has that it must not (or has twice) is already at the end of
+        // the path serde_path_to_error holds; one it lacks is in the object
+        // the path ends at.
+        let inside = words_of(path);
+        let named = |prefix: &str, in_path: bool| {
             said.strip_prefix(prefix)
                 .and_then(|rest| rest.split('`').next())
-                .map(|name| name.chars().take(MOST_NAME_CHARS).collect::<String>())
+                .map(|name| {
+                    let name: String = name.chars().take(MOST_NAME_CHARS).collect();
+                    if inside.is_empty() {
+                        name
+                    } else if in_path {
+                        inside.clone()
+                    } else {
+                        format!("{inside}.{name}")
+                    }
+                })
         };
-        if let Some(name) = named("missing field `") {
+        if let Some(most) = said
+            .strip_prefix(super::forms::TOO_MANY)
+            .map(|rest| {
+                rest.chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect::<String>()
+            })
+            .and_then(|digits| digits.parse::<usize>().ok())
+        {
+            // The path ends in the element that was one too many.
+            let list = inside
+                .rsplit_once('[')
+                .map_or(inside.as_str(), |(list, _)| list);
+            Self::TooMany {
+                path: list.to_owned(),
+                most,
+            }
+        } else if let Some(name) = named("missing field `", false) {
             Self::Missing(name)
-        } else if let Some(name) = named("unknown field `") {
+        } else if let Some(name) = named("unknown field `", true) {
             Self::Unknown(name)
-        } else if let Some(name) = named("duplicate field `") {
+        } else if let Some(name) = named("duplicate field `", true) {
             Self::Twice(name)
         } else if said.starts_with("invalid type:") && is_about_an_object(&said) {
             Self::NotAnObject
@@ -103,6 +145,9 @@ impl BodyProblem {
             Self::NotAnObject => "it is not a JSON object".to_owned(),
             Self::Missing(name) => format!("{name} is missing"),
             Self::Unknown(name) => format!("{name} is not a member this takes"),
+            Self::TooMany { path, most } => {
+                format!("{path} holds more than the {most} entries a request takes")
+            }
             Self::Twice(name) => format!("{name} is given twice"),
             Self::WrongType { path, line, column } if path.is_empty() => {
                 format!("the body is not of the type asked for, at line {line}, column {column}")
@@ -148,6 +193,107 @@ fn is_about_an_object(said: &str) -> bool {
     without_place.ends_with(", expected an object")
 }
 
+/// What a Version, a list or a log is refused to someone who is not a
+/// Contributor for: which words the `403` has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Contributing {
+    /// Changing the Contributors or whom it is shared with.
+    Lists,
+    /// Reading the Versions.
+    ReadVersions,
+    /// Sending a Version.
+    SendVersion,
+    /// Changing which Version serves.
+    GoBack,
+    /// Reading the logs.
+    ReadLogs,
+}
+
+/// Which name is taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Taken {
+    Application,
+    Resource,
+}
+
+/// What the installation's key would have sealed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Sealing {
+    /// The OIDC client secret.
+    Oidc,
+    /// The Application's own database's passwords.
+    OwnDatabase,
+    /// A database Resource's logins, at a registration.
+    Registration,
+    /// A database Resource's logins, at their replacement.
+    Replacement,
+}
+
+/// What is full: which list holds the most it may.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Full {
+    Resources,
+    Grants,
+    Hosts,
+}
+
+/// What another change of a Resource stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stopped {
+    Changing,
+    Removing,
+}
+
+/// Why something is answered `503` `unavailable`, in words.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Unavailable {
+    /// The readings for Platform administrators that may run at once run.
+    ReadingsBusy,
+    /// A reading passed its time in the platform database.
+    ReadingTookTooLong,
+    /// Too many Versions are being applied at once.
+    VersionsBusy,
+    /// The Application's own database could not be prepared.
+    OwnDatabase,
+    /// The Application's own database is not served.
+    OwnDatabaseNotServed,
+    /// Another change of the Resource holds its turn.
+    ResourceBusy(Stopped),
+    /// The Grants on the Resource (its name) are not known now.
+    GrantsUnknown(String),
+    /// The Resource's logins changed while they were being checked.
+    LoginsMovedWhileChecked,
+}
+
+/// What is wrong with the Resource's kind for the path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WrongKind {
+    /// A Storage Resource, on the path of the logins.
+    IsStorage,
+    /// A database Resource, on the path of the location.
+    IsDatabase,
+}
+
+/// Which write found the row changed meanwhile.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Meanwhile {
+    Logins,
+    Location,
+}
+
+/// A pull of a structure that failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PullFailed {
+    /// The pulls that may run at once run.
+    Busy(String),
+    /// The structure is larger than a pull answers.
+    TooLarge(String),
+    /// The pull took longer than it has.
+    Time(String),
+    /// The shared database cannot be reached or does not take the login.
+    Unreachable(String),
+}
+
 /// Why the API refuses a request.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ApiError {
@@ -163,18 +309,39 @@ pub(crate) enum ApiError {
     /// `403`: a tool credential cannot make another.
     #[error("a tool credential cannot make another")]
     NotWithAToolCredential,
+    /// `403`: the Application is not shared with the asker.
+    #[error("not shared")]
+    NotShared,
+    /// `403`: not a Contributor (of what: the words differ).
+    #[error("not a Contributor")]
+    NotAContributor(Contributing),
+    /// `403`: the asker holds no Grant on the Resource.
+    #[error("no Grant")]
+    NoGrant { resource: String, contact: String },
     /// `404`: the request was not signed in with a tool credential.
     #[error("no tool credential to end")]
     NoToolCredential,
     /// `404`: OIDC is not connected.
     #[error("OIDC is not connected")]
     OidcNotConnected,
+    /// `404`: the API has no such path.
+    #[error("no such path")]
+    NoPath,
+    /// `404`: no Application of this name.
+    #[error("no such Application")]
+    NoApplication,
+    /// `404`: no Resource of this name.
+    #[error("no such Resource")]
+    NoResource,
+    /// `404`: no such Version.
+    #[error("no such Version")]
+    NoVersion,
     /// `409`: the stand-in sign-in is on, which cannot be with OIDC.
     #[error("the stand-in sign-in is on")]
     StandInSignIn,
     /// `409`: the program has no installation's key.
     #[error("no installation's key")]
-    NoSecretKey,
+    NoSecretKey(Sealing),
     /// `409`: the installation does not sign in through the browser.
     #[error("no sign-in of the tool can be confirmed")]
     SignInNotConfirmed,
@@ -185,37 +352,100 @@ pub(crate) enum ApiError {
         allow: Arc<[Method]>,
     },
     /// `400`: the body is not the JSON asked for.
-    #[error("the body is not the JSON asked for")]
+    #[error("the body is not the JSON asked for ({})", problem.words())]
     Malformed {
         problem: BodyProblem,
         form: &'static str,
     },
+    /// `400`: the body is JSON of the shape asked for and a value of it is
+    /// not what the path takes.
+    #[error("the body is not the JSON asked for ({problem})")]
+    Invalid {
+        problem: FormProblem,
+        form: &'static str,
+    },
     /// `400`: the query is not what the path takes.
     #[error("the query is not what the path takes")]
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "taken by the routes of the next batches (api/inputs.rs)"
-        )
-    )]
-    BadQuery(&'static str),
+    BadQuery(String),
     /// `400`: a segment of the path is not written as it must be.
     #[error("a segment of the path is not written as it must be")]
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "taken by the routes of the next batches (api/inputs.rs)"
-        )
-    )]
-    BadSegment(&'static str),
-    /// `404`: no Application of this name.
-    #[error("no such Application")]
-    NoApplication,
-    /// `404`: no Resource of this name.
-    #[error("no such Resource")]
-    NoResource,
+    BadSegment(String),
+    /// `400`: an Application's name that none can have.
+    #[error("not a name an Application can have")]
+    InvalidName,
+    /// `400`: a Resource's name that none can have.
+    #[error("not a name a Resource can have")]
+    InvalidResourceName,
+    /// `400`: a name of the platform's own.
+    #[error("a name of the platform's own")]
+    ReservedName,
+    /// `409`: the name is taken.
+    #[error("the name is taken")]
+    NameTaken(Taken),
+    /// `409`: the Version's migrations do not continue the previous one's.
+    #[error("the migrations diverge")]
+    Diverged,
+    /// `422`: a migration failed in the database.
+    #[error("a migration failed")]
+    MigrationFailed {
+        migration: String,
+        code: String,
+        message: String,
+        serving: Option<u64>,
+    },
+    /// `422`: a migration breaks a rule of the platform's.
+    #[error("a migration is refused")]
+    MigrationRefused {
+        migration: String,
+        rule: &'static str,
+        message: String,
+        serving: Option<u64>,
+    },
+    /// `422`: nobody who signed in here has the email.
+    #[error("unknown email")]
+    UnknownEmail(String),
+    /// `409`: more than one person has the email.
+    #[error("ambiguous email")]
+    AmbiguousEmail(String),
+    /// `409`: the change would leave no Contributor.
+    #[error("the last Contributor")]
+    LastContributor(Vec<Entry>),
+    /// `409`: the list would pass its bound.
+    #[error("too many entries")]
+    TooManyEntries { list: List, added: Vec<Entry> },
+    /// `409`: the serving Version is not the one the request saw.
+    #[error("the serving Version changed")]
+    ServingChanged { from: u64, serving: Option<u64> },
+    /// `409`: there is no Version before the serving one.
+    #[error("no previous Version")]
+    NoPreviousVersion { from: u64 },
+    /// `409`: a list holds the most it may.
+    #[error("too many")]
+    TooMany(Full),
+    /// `503`: two checks of logins run already.
+    #[error("two checks are running")]
+    ChecksBusy,
+    /// `422`: logins that could not be used.
+    #[error("a login failed")]
+    LoginFailed(Vec<Failure>),
+    /// A Storage directory the checks refused.
+    #[error("the directory is refused")]
+    StorageRefused(Refused),
+    /// `409`: a Resource that is not served needs a whole connection.
+    #[error("the connection is incomplete")]
+    ConnectionIncomplete(Vec<&'static str>),
+    /// `409`: the row changed between the check and the write.
+    #[error("changed meanwhile")]
+    ChangedMeanwhile(Meanwhile),
+    /// `409`: the Resource is of the other kind.
+    #[error("the Resource is of the other kind")]
+    WrongKind(WrongKind),
+    /// A pull of a structure failed.
+    #[error("the pull failed")]
+    PullFailed(PullFailed),
+    /// `503`: not now.
+    #[error("not available now")]
+    Unavailable(Unavailable),
     /// `413`: the body is larger than the bound.
     #[error("the body is larger than {0:?}")]
     TooLarge(Bound),
@@ -238,27 +468,119 @@ pub(crate) enum ApiError {
 }
 
 impl ApiError {
+    /// The refusal of a change of a list the registry did not make.
+    pub(crate) fn of_change(refused: Changed, list: List) -> Self {
+        match refused {
+            Changed::Changed { .. } => Self::Internal,
+            Changed::NoSuchApplication => Self::NoApplication,
+            Changed::NotAContributor => Self::NotAContributor(Contributing::Lists),
+            Changed::UnknownEmail(email) => Self::UnknownEmail(email),
+            Changed::AmbiguousEmail(email) => Self::AmbiguousEmail(email),
+            Changed::SameInBoth(person) => Self::Invalid {
+                problem: FormProblem::SameInBoth { person },
+                form: list_form(list),
+            },
+            Changed::LastContributor(removed) => Self::LastContributor(removed),
+            Changed::TooMany(added) => Self::TooManyEntries { list, added },
+        }
+    }
+
+    /// The refusal of a Version the registry did not take.
+    pub(crate) fn of_unsent(refused: Sent) -> Self {
+        match refused {
+            Sent::Sent(_) => Self::Internal,
+            Sent::NoSuchApplication => Self::NoApplication,
+            Sent::NotAContributor => Self::NotAContributor(Contributing::SendVersion),
+            Sent::Diverged => Self::Diverged,
+            Sent::MigrationFailed {
+                migration,
+                code,
+                message,
+                serving,
+            } => Self::MigrationFailed {
+                migration,
+                code,
+                message,
+                serving,
+            },
+            Sent::MigrationRefused {
+                migration,
+                rule,
+                message,
+                serving,
+            } => Self::MigrationRefused {
+                migration,
+                rule,
+                message,
+                serving,
+            },
+            Sent::Busy => Self::Unavailable(Unavailable::VersionsBusy),
+            Sent::OwnDatabaseUnavailable { .. } => Self::Unavailable(Unavailable::OwnDatabase),
+            Sent::OwnDatabaseNotServed => Self::Unavailable(Unavailable::OwnDatabaseNotServed),
+            Sent::NoSecretKey => Self::NoSecretKey(Sealing::OwnDatabase),
+        }
+    }
+
+    /// The Grants of the Resource `name` are not known now.
+    pub(crate) fn grants_unknown(name: &str) -> Self {
+        Self::Unavailable(Unavailable::GrantsUnknown(name.to_owned()))
+    }
+
     /// The status the answer has.
     pub(crate) fn status(&self) -> StatusCode {
         match self {
             Self::NotSignedIn | Self::SetupRefused => StatusCode::UNAUTHORIZED,
-            Self::NotAnAdministrator | Self::NotWithAToolCredential => StatusCode::FORBIDDEN,
+            Self::NotAnAdministrator
+            | Self::NotWithAToolCredential
+            | Self::NotShared
+            | Self::NotAContributor(_)
+            | Self::NoGrant { .. } => StatusCode::FORBIDDEN,
             Self::NoToolCredential
             | Self::OidcNotConnected
+            | Self::NoPath
             | Self::NoApplication
-            | Self::NoResource => StatusCode::NOT_FOUND,
-            Self::StandInSignIn | Self::NoSecretKey | Self::SignInNotConfirmed => {
-                StatusCode::CONFLICT
-            }
+            | Self::NoResource
+            | Self::NoVersion => StatusCode::NOT_FOUND,
+            Self::StandInSignIn
+            | Self::NoSecretKey(_)
+            | Self::SignInNotConfirmed
+            | Self::NameTaken(_)
+            | Self::Diverged
+            | Self::AmbiguousEmail(_)
+            | Self::LastContributor(_)
+            | Self::TooManyEntries { .. }
+            | Self::ServingChanged { .. }
+            | Self::NoPreviousVersion { .. }
+            | Self::TooMany(_)
+            | Self::ConnectionIncomplete(_)
+            | Self::ChangedMeanwhile(_)
+            | Self::WrongKind(_) => StatusCode::CONFLICT,
             Self::MethodNotAllowed { .. } => StatusCode::METHOD_NOT_ALLOWED,
-            Self::Malformed { .. } | Self::BadQuery(_) | Self::BadSegment(_) => {
-                StatusCode::BAD_REQUEST
-            }
+            Self::Malformed { .. }
+            | Self::Invalid { .. }
+            | Self::BadQuery(_)
+            | Self::BadSegment(_)
+            | Self::InvalidName
+            | Self::InvalidResourceName
+            | Self::ReservedName => StatusCode::BAD_REQUEST,
+            Self::MigrationFailed { .. }
+            | Self::MigrationRefused { .. }
+            | Self::UnknownEmail(_)
+            | Self::LoginFailed(_)
+            | Self::PullFailed(PullFailed::TooLarge(_)) => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::StorageRefused(refused) => match refused {
+                Refused::InUse => StatusCode::CONFLICT,
+                Refused::Busy => StatusCode::SERVICE_UNAVAILABLE,
+                _ => StatusCode::UNPROCESSABLE_ENTITY,
+            },
             Self::TooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             Self::TimedOut => StatusCode::REQUEST_TIMEOUT,
-            Self::Database(_) | Self::SignInUnreachable | Self::NoRandomness => {
-                StatusCode::SERVICE_UNAVAILABLE
-            }
+            Self::ChecksBusy
+            | Self::PullFailed(_)
+            | Self::Unavailable(_)
+            | Self::Database(_)
+            | Self::SignInUnreachable
+            | Self::NoRandomness => StatusCode::SERVICE_UNAVAILABLE,
             Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -269,18 +591,49 @@ impl ApiError {
             Self::NotSignedIn | Self::SetupRefused => "not-signed-in",
             Self::NotAnAdministrator => "not-an-administrator",
             Self::NotWithAToolCredential => "not-with-a-tool-credential",
+            Self::NotShared => "not-shared",
+            Self::NotAContributor(_) => "not-a-contributor",
+            Self::NoGrant { .. } => "no-grant",
             Self::NoToolCredential
             | Self::OidcNotConnected
+            | Self::NoPath
             | Self::NoApplication
-            | Self::NoResource => "not-found",
+            | Self::NoResource
+            | Self::NoVersion => "not-found",
             Self::StandInSignIn => "stand-in-sign-in",
-            Self::NoSecretKey => "no-secret-key",
+            Self::NoSecretKey(_) => "no-secret-key",
             Self::SignInNotConfirmed => "sign-in-not-confirmed",
             Self::MethodNotAllowed { .. } => "method-not-allowed",
-            Self::Malformed { .. } | Self::BadQuery(_) | Self::BadSegment(_) => "malformed",
+            Self::Malformed { .. }
+            | Self::Invalid { .. }
+            | Self::BadQuery(_)
+            | Self::BadSegment(_) => "malformed",
+            Self::InvalidName | Self::InvalidResourceName => "invalid-name",
+            Self::ReservedName => "reserved-name",
+            Self::NameTaken(_) => "name-taken",
+            Self::Diverged => "migrations-diverged",
+            Self::MigrationFailed { .. } => "migration-failed",
+            Self::MigrationRefused { .. } => "migration-refused",
+            Self::UnknownEmail(_) => "unknown-email",
+            Self::AmbiguousEmail(_) => "ambiguous-email",
+            Self::LastContributor(_) => "last-contributor",
+            Self::TooManyEntries { .. } | Self::TooMany(_) => "too-many",
+            Self::ServingChanged { .. } => "serving-changed",
+            Self::NoPreviousVersion { .. } => "no-previous-version",
+            Self::ChecksBusy => "busy",
+            Self::LoginFailed(_) => "login-failed",
+            Self::StorageRefused(refused) => refused.reason(),
+            Self::ConnectionIncomplete(_) => "connection-incomplete",
+            Self::ChangedMeanwhile(_) => "changed-meanwhile",
+            Self::WrongKind(_) => "wrong-kind",
+            Self::PullFailed(PullFailed::TooLarge(_)) => "structure-too-large",
+            Self::PullFailed(_) => "structure-unavailable",
             Self::TooLarge(_) => "too-large",
             Self::TimedOut => "timed-out",
-            Self::Database(_) | Self::SignInUnreachable | Self::NoRandomness => "unavailable",
+            Self::Unavailable(_)
+            | Self::Database(_)
+            | Self::SignInUnreachable
+            | Self::NoRandomness => "unavailable",
             Self::Internal => "internal",
         }
     }
@@ -302,10 +655,20 @@ impl ApiError {
                 "a tool credential cannot make another: sign in again with `vibe sign-in`"
                     .to_owned()
             }
+            Self::NotShared => "this Application is not shared with you: ask one of its Contributors to share it with you".to_owned(),
+            Self::NotAContributor(what) => what.words().to_owned(),
+            Self::NoGrant { resource, contact } => format!(
+                "you hold no Grant on the Resource {resource}: ask {contact} for one, and do not build against {resource} until you have it"
+            ),
             Self::NoToolCredential => "this request was not signed in with a tool credential, so there is none to end: send it with the credential in `Authorization: Bearer`".to_owned(),
             Self::OidcNotConnected => "OIDC is not connected: a Platform administrator connects it with `vibe admin connect-oidc`".to_owned(),
+            Self::NoPath => "the API has no such path: its paths are /v1/me, /v1/installation, /v1/tool-credentials, /v1/tool-credentials/current, /v1/tool-sign-ins, /v1/oidc, /v1/applications, /v1/applications/<name>, /v1/applications/<name>/versions, /v1/applications/<name>/versions/<number>, /v1/applications/<name>/go-back, /v1/applications/<name>/logs, /v1/applications/<name>/contributors, /v1/applications/<name>/sharing, /v1/applications/<name>/disable, /v1/applications/<name>/enable, /v1/admin/applications, /v1/admin/resources, /v1/admin/resources/<name>, /v1/resources, /v1/resources/<name>, /v1/resources/<name>/grants, /v1/resources/<name>/grants/<group>, /v1/admin/grants, /v1/resources/<name>/structure, /v1/resources/<name>/connection, /v1/outbound-hosts, /v1/outbound-hosts/<entry> and /v1/operation-log".to_owned(),
+            Self::NoVersion => "no such Version: list the Application's Versions at /v1/applications/<name>/versions".to_owned(),
             Self::StandInSignIn => "this installation was started with --stand-in-sign-in, which cannot be on together with OIDC: start it without the stand-in to connect OIDC".to_owned(),
-            Self::NoSecretKey => "this installation was started without an installation's key (VIBE_SECRET_KEY), so it can keep no client secret: start it with one, then connect OIDC".to_owned(),
+            Self::NoSecretKey(Sealing::Oidc) => "this installation was started without an installation's key (VIBE_SECRET_KEY), so it can keep no client secret: start it with one, then connect OIDC".to_owned(),
+            Self::NoSecretKey(Sealing::OwnDatabase) => "a first Version makes the Application's own database, whose role passwords are sealed under the installation's key, and this program was started without it: start the program with VIBE_SECRET_KEY (32 random bytes in base64, as `openssl rand -base64 32` makes them), then send the Version again".to_owned(),
+            Self::NoSecretKey(Sealing::Registration) => "a database Resource's logins are sealed under the installation's key, and this program was started without it: start the program with VIBE_SECRET_KEY (32 random bytes in base64, as `openssl rand -base64 32` makes them), then register the Resource again".to_owned(),
+            Self::NoSecretKey(Sealing::Replacement) => "a database Resource's logins are sealed under the installation's key, and this program was started without it: start the program with VIBE_SECRET_KEY, then replace its logins".to_owned(),
             Self::SignInNotConfirmed => "no sign-in of the tool has been confirmed: this installation does not sign in through the browser".to_owned(),
             Self::MethodNotAllowed { method, allow } => {
                 let methods: Vec<&str> = allow.iter().map(Method::as_str).collect();
@@ -318,11 +681,106 @@ impl ApiError {
                 "the body is not the JSON asked for ({}): send {form}",
                 problem.words()
             ),
-            Self::BadQuery(words) | Self::BadSegment(words) => (*words).to_owned(),
-            Self::NoApplication => {
-                "no such Application: create it with POST /v1/applications".to_owned()
+            Self::Invalid { problem, form } => {
+                format!("the body is not the JSON asked for ({problem}): send {form}")
             }
-            Self::NoResource => "no such Resource: list them at /v1/resources".to_owned(),
+            Self::BadQuery(words) | Self::BadSegment(words) => words.clone(),
+            Self::InvalidName => "an Application's name is its subdomain: use 1 to 63 lower-case letters, digits and hyphens, not starting or ending with a hyphen, and not starting with xn--".to_owned(),
+            Self::InvalidResourceName => "a Resource's name is 1 to 63 lower-case letters, digits and underscores, starting with a letter".to_owned(),
+            Self::ReservedName => format!(
+                "this name is one of the platform's own ({}): choose another",
+                crate::origin::reserved_names_text()
+            ),
+            Self::NameTaken(Taken::Application) => {
+                "an Application with this name exists: choose another name".to_owned()
+            }
+            Self::NameTaken(Taken::Resource) => {
+                "a Resource with this name is registered: choose another name".to_owned()
+            }
+            Self::Diverged => "the Version's migrations do not begin with exactly the previous Version's (the same names and texts, in the same order): send the Application's whole history of migrations, with new ones only at the end".to_owned(),
+            Self::MigrationFailed { migration, code, serving, .. } => format!(
+                "the migration {migration:?} failed in the database ({code}): nothing was applied{}; correct it and send the Version again",
+                still_serves(*serving)
+            ),
+            Self::MigrationRefused { migration, rule, message, serving } => format!(
+                "the migration {migration:?} breaks the platform's rule {rule}: {message}. Nothing was applied{}",
+                still_serves(*serving)
+            ),
+            Self::UnknownEmail(email) => format!(
+                "nobody who signed in here has the email {email:?}: name the person by their user id instead (`vibe whoami` shows it to them), or ask them to sign in once; nothing was changed"
+            ),
+            Self::AmbiguousEmail(email) => format!(
+                "more than one person who signed in here has the email {email:?}: name the one you mean by their user id (`vibe whoami` shows it to them); nothing was changed"
+            ),
+            Self::LastContributor(removed) => format!(
+                "removing {} would leave the Application with no Contributor: add another Contributor first (or in the same request); nothing was changed",
+                described(removed)
+            ),
+            Self::TooManyEntries { list, added } => {
+                let (most, what) = match list {
+                    List::Contributors => (MAX_CONTRIBUTORS, "Contributors"),
+                    List::SharedWith => (MAX_SHARED_WITH, "entries of whom it is shared with"),
+                };
+                format!(
+                    "adding {} would give the Application more than {most} {what}: remove some in the same request, or share with a Group in place of many people; nothing was changed",
+                    described(added)
+                )
+            }
+            Self::ServingChanged { from, serving: Some(serving) } => format!(
+                "Version {from} is not the serving Version: Version {serving} serves now (someone deployed or went back meanwhile). Look at the Application's Versions, then go back from Version {serving} if that is still what you want; nothing was changed"
+            ),
+            Self::ServingChanged { serving: None, .. } => "the Application has no Version, so none serves and there is nothing to go back from; nothing was changed".to_owned(),
+            Self::NoPreviousVersion { from } => format!(
+                "Version {from} serves and it is the Application's first: there is no Version before it, so nothing to go back to; nothing was changed"
+            ),
+            Self::TooMany(Full::Resources) => "the installation holds the 1,000 Resources it may hold: remove one before registering another".to_owned(),
+            Self::TooMany(Full::Grants) => "the Resource holds the 1,000 Grants it may hold: revoke one that is no longer needed before giving another".to_owned(),
+            Self::TooMany(Full::Hosts) => format!(
+                "the list holds {} hosts already, the most it takes: remove one with `vibe admin outbound remove <host>`, then add this one",
+                crate::outbound::MOST
+            ),
+            Self::ChecksBusy => "two checks of a Resource's logins are running now: nothing was connected or stored; try again shortly".to_owned(),
+            Self::LoginFailed(failures) => {
+                let named: Vec<&str> = failures.iter().map(|f| f.login.word()).collect();
+                format!(
+                    "the {} login of the Resource cannot be used: nothing was stored. Look at the role and its password at the shared database, and at the host and port; then register the Resource again",
+                    named.join(", ")
+                )
+            }
+            Self::StorageRefused(refused) => refused.message().to_owned(),
+            Self::ConnectionIncomplete(missing) => format!(
+                "the Resource is not served, so a whole connection is needed: {} {} missing. Give the host, the port, the database and the read login, and the write and structure logins it should have",
+                missing.join(", "),
+                if missing.len() == 1 { "is" } else { "are" },
+            ),
+            Self::ChangedMeanwhile(Meanwhile::Logins) => "the Resource's logins changed between this replacement's check and its write: nothing was changed; ask again".to_owned(),
+            Self::ChangedMeanwhile(Meanwhile::Location) => "the Resource's location changed between this change's finding and its write: nothing was changed; ask again".to_owned(),
+            Self::WrongKind(WrongKind::IsStorage) => "this is a Storage Resource: its place is changed with `vibe admin resource location`".to_owned(),
+            Self::WrongKind(WrongKind::IsDatabase) => "this is a database Resource, which has no location: its logins are replaced with PUT /v1/resources/<name>/connection".to_owned(),
+            Self::PullFailed(PullFailed::Busy(name)) => format!(
+                "{} pulls of the structure of {name} are running now: try again shortly",
+                crate::resources::PULLS_AT_ONCE
+            ),
+            Self::PullFailed(PullFailed::TooLarge(name)) => format!(
+                "the structure of {name} is larger than the 4 MiB a pull answers: ask its owner whether part of it can be kept in another database, or another Resource registered for the part you build against"
+            ),
+            Self::PullFailed(PullFailed::Time(name)) => format!(
+                "reading the structure of {name} took longer than the 10 seconds a pull has: try again shortly; if it goes on, tell its owner"
+            ),
+            Self::PullFailed(PullFailed::Unreachable(name)) => format!(
+                "the shared database of {name} cannot be reached or does not take the platform's login now: try again shortly; if it goes on, tell its owner"
+            ),
+            Self::Unavailable(Unavailable::ReadingsBusy) => "readings for Platform administrators are running: try again shortly".to_owned(),
+            Self::Unavailable(Unavailable::ReadingTookTooLong) => "the reading took too long (more than 10 seconds in the platform database) and was ended: narrow it, with since and until or another filter, and read again".to_owned(),
+            Self::Unavailable(Unavailable::VersionsBusy) => "too many Versions are being applied at once on the platform: nothing of this one was applied; send it again shortly".to_owned(),
+            Self::Unavailable(Unavailable::OwnDatabase) => "the platform could not prepare the Application's own database: nothing was applied; try again shortly".to_owned(),
+            Self::Unavailable(Unavailable::OwnDatabaseNotServed) => "the Application's own database is not served now, so nothing of this Version was applied or recorded: the program was started without the installation's key, or the own database's passwords cannot be read. A Platform administrator starts the program with VIBE_SECRET_KEY (32 random bytes in base64); with another key, the own database gets new passwords at its next use, and the Version can be sent again".to_owned(),
+            Self::Unavailable(Unavailable::ResourceBusy(Stopped::Changing)) => "another change of this Resource is running now: nothing was changed; try again shortly".to_owned(),
+            Self::Unavailable(Unavailable::ResourceBusy(Stopped::Removing)) => "another change of this Resource is running now: nothing was removed; try again shortly".to_owned(),
+            Self::Unavailable(Unavailable::GrantsUnknown(name)) => format!(
+                "the platform is finding out the Grants on the Resource {name} after a change of them whose answer was lost: try again shortly"
+            ),
+            Self::Unavailable(Unavailable::LoginsMovedWhileChecked) => "the Resource's logins changed while they were being checked: nothing was changed; ask again".to_owned(),
             Self::TooLarge(Bound::Small) => {
                 "the body is larger than 64 KiB: send what this path takes".to_owned()
             }
@@ -330,6 +788,10 @@ impl ApiError {
                 "the body is larger than 16 MiB: send a smaller bundle".to_owned()
             }
             Self::TimedOut => "the body did not arrive in time: send it again".to_owned(),
+            Self::NoApplication => {
+                "no such Application: create it with POST /v1/applications".to_owned()
+            }
+            Self::NoResource => "no such Resource: list them at /v1/resources".to_owned(),
             Self::Database(_) => {
                 "the platform could not reach its database: try again shortly".to_owned()
             }
@@ -341,14 +803,112 @@ impl ApiError {
         }
     }
 
+    /// What the answer carries beside its `reason` and its `message`.
+    fn extras(&self) -> Extras<'_> {
+        match self {
+            Self::MigrationFailed {
+                migration,
+                code,
+                message,
+                ..
+            } => Extras::MigrationFailed(MigrationFailed {
+                migration: migration.clone(),
+                code: code.clone(),
+                database_message: message.clone(),
+            }),
+            Self::MigrationRefused {
+                migration, rule, ..
+            } => Extras::MigrationRefused(MigrationRefused {
+                migration: migration.clone(),
+                rule: (*rule).to_owned(),
+            }),
+            Self::UnknownEmail(email) | Self::AmbiguousEmail(email) => Extras::Email(EmailEntry {
+                entry: EmailOnly {
+                    email: email.clone(),
+                },
+            }),
+            Self::LastContributor(entries) | Self::TooManyEntries { added: entries, .. } => {
+                Extras::Entries(Listed {
+                    entries: entries.iter().map(EntryView::of).collect(),
+                })
+            }
+            Self::LoginFailed(failures) => Extras::LoginFailed(LoginFailed {
+                failed: failures
+                    .iter()
+                    .map(|failure| LoginFailure {
+                        login: failure.login.word().to_owned(),
+                        why: failure.why.to_owned(),
+                    })
+                    .collect(),
+            }),
+            Self::NoGrant { resource, contact } => Extras::NoGrant(NoGrant {
+                resource: resource.clone(),
+                contact: contact.clone(),
+            }),
+            _ => Extras::Nothing(NoExtras {}),
+        }
+    }
+
     /// The answer, as [`Answer`] holds one.
     pub(crate) fn answer(&self) -> Answer {
         match self {
             // Also logs, once, as every other `503` of the database does.
             Self::Database(error) => Answer::unavailable(error),
-            other => Answer::error(other.status(), other.reason(), &other.message()),
+            other => Answer::refusal(
+                other.status(),
+                other.reason(),
+                &other.message(),
+                other.extras(),
+            ),
         }
     }
+}
+
+impl Contributing {
+    fn words(self) -> &'static str {
+        match self {
+            Self::Lists => {
+                "you are not a Contributor of this Application, and only its Contributors may change its Contributors and whom it is shared with: ask one of them"
+            }
+            Self::ReadVersions => {
+                "you are not a Contributor of this Application, and only its Contributors (and Platform administrators) read its Versions: ask one of them"
+            }
+            Self::SendVersion => {
+                "you are not a Contributor of this Application: ask one of its Contributors to send the Version, or to add you"
+            }
+            Self::GoBack => {
+                "you are not a Contributor of this Application, and only its Contributors may change which Version serves: ask one of them"
+            }
+            Self::ReadLogs => {
+                "you are not a Contributor of this Application, and only its Contributors and Platform administrators may read its logs: ask one of its Contributors"
+            }
+        }
+    }
+}
+
+/// What a refused Version's message says of the one serving: that it
+/// still serves when one does, nothing when none does.
+fn still_serves(serving: Option<u64>) -> String {
+    serving
+        .map(|n| format!(" and Version {n} still serves"))
+        .unwrap_or_default()
+}
+
+/// Entries in a message: `the person <id>`, `the Group <Group>`,
+/// `everyone`, each quoted as JSON quotes it, joined by commas.
+fn described(entries: &[Entry]) -> String {
+    let mut text = String::new();
+    for (n, entry) in entries.iter().enumerate() {
+        if n > 0 {
+            text.push_str(", ");
+        }
+        match &entry.named {
+            Named::User(id) => text.push_str(&format!("the person {id:?}")),
+            Named::Group(group) => text.push_str(&format!("the Group {group:?}")),
+            Named::Everyone => text.push_str("everyone"),
+        }
+    }
+    text
 }
 
 impl IntoResponse for ApiError {
@@ -366,8 +926,8 @@ impl IntoResponse for ApiError {
 
 /// An [`Answer`] as an HTTP response: JSON (not for `204`, which has no
 /// body), and `retry-after` on a `503`.
-pub(crate) fn answered(answer: Answer) -> hyper::Response<Full<Bytes>> {
-    let mut response = hyper::Response::new(Full::new(answer.body));
+pub(crate) fn answered(answer: Answer) -> hyper::Response<Whole<Bytes>> {
+    let mut response = hyper::Response::new(Whole::new(answer.body));
     *response.status_mut() = answer.status;
     if answer.status != StatusCode::NO_CONTENT {
         response

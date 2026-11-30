@@ -1,84 +1,50 @@
-// The two errors an operation rejects with (blackbox/CONTRACT.md, "The SDK:
-// Refusals and failures"). Only the SDK makes them: each constructor wants a
-// key that never leaves this module, so `new Refused(...)` in Application
-// code throws a TypeError. This module is not in the package's exports;
-// Application code gets the classes from "@vm/sdk" and the runtime gets the
-// makers below.
-import { memberOf } from "./values.js";
-const MINT = Symbol("made by @vm/sdk");
-const freezeCopy = (value) => value !== null && typeof value === "object" ? Object.freeze({ ...value }) : {};
+// The one error an operation rejects with (blackbox/CONTRACT.md, "The SDK:
+// Refusals and failures"): `PlatformError`, whose `code` is the host's
+// refusal reason or failure kind, or one of the SDK's own, and whose
+// `detail` is what the host said of that code, typed for it. Only the SDK
+// makes one: the constructor wants a key that never leaves this module's
+// reach, so `new PlatformError(...)` in Application code does not compile
+// and throws a TypeError. This module is not in the package's exports;
+// Application code gets the class from "@vm/sdk" and the runtime gets the
+// key and the makers (wire.ts) from here.
+/** The key a `PlatformError` is made with. Not reachable from Application code. */
+export const MINT = Symbol("made by @vm/sdk");
 /**
- * An operation the platform refused. Escaping `fetch`, it becomes the
- * response 403 with `{ refusal, fix }`. Only the platform makes one.
+ * What an operation rejects with: the host refused it, or it failed, or the
+ * SDK could not read the host's answer. Escaping `fetch`, a refusal becomes
+ * the response 403 with `{ refusal, fix }`; any other is an uncaught error
+ * (the platform's fixed 500). Only the platform makes one.
  */
-export class Refused extends Error {
+export class PlatformError extends Error {
     /**
-     * What the makers below call: the constructor is private, and this is
-     * the one way in, kept out of the declarations (`stripInternal`) and
-     * given the module's key, which no one else holds. It makes the instance with `new this`, not by the class's name: a class
-     * that names itself inside its body is renamed (`_Refused`) by esbuild in a
-     * bundle, and then `Refused.name` is not `Refused`.
+     * The only way the SDK makes one: the constructor is private. It uses
+     * `new this`, not the class's name: a class that names itself inside its
+     * body is renamed (`_PlatformError`) by esbuild in a bundle, and then
+     * `PlatformError.name` is not `PlatformError`.
      * @internal
      */
-    static make(key, refused) {
-        return new this(key, memberOf(refused, "refusal"), memberOf(refused, "fix"));
+    static make(key, code, detail, said) {
+        return new this(key, code, detail, said);
     }
-    constructor(key, refusal, fix) {
+    /** Whether `error` is a `PlatformError` of one of the codes: narrows its `code` and its `detail`. */
+    static is(error, ...codes) {
+        if (!(error instanceof this))
+            return false;
+        const found = Reflect.get(error, "code");
+        return codes.some((code) => code === found);
+    }
+    constructor(key, code, detail, said) {
         if (key !== MINT) {
-            throw new TypeError("Refused is made by the platform only: Application code cannot construct one. Catch it with `error instanceof Refused`.");
+            throw new TypeError("PlatformError is made by the platform only: Application code cannot construct one. Catch it with `error instanceof PlatformError`.");
         }
-        const reason = memberOf(refusal, "reason");
-        const sentence = typeof fix === "string" ? fix : "";
-        super(`${refusal !== null && typeof refusal === "object" ? String(reason) : "unknown"}: ${sentence}`);
+        super(said.message);
         Object.defineProperties(this, {
-            // BOUNDARY (counted in sdk/boundaries.json): the host hands
-            // the SDK an untyped object whose shape blackbox/CONTRACT.md fixes, and
-            // `structure_facts.rs` holds `Refusal`'s words to the host's.
-            refusal: { value: freezeCopy(refusal), enumerable: true },
-            fix: { value: sentence, enumerable: true },
-        });
-    }
-}
-Object.defineProperty(Refused.prototype, "name", { value: "Refused", writable: true, configurable: true });
-/**
- * An operation that failed without being refused: Postgres refused or
- * failed the statement, the statement check refused it, a limit ended it,
- * or the database could not be reached. Escaping `fetch`, it is the
- * platform's fixed 500. Only the platform makes one.
- */
-export class OperationFailed extends Error {
-    /** As `Refused.make`. @internal */
-    static make(key, error) {
-        return new this(key, error);
-    }
-    constructor(key, error) {
-        if (key !== MINT) {
-            throw new TypeError("OperationFailed is made by the platform only: Application code cannot construct one. Catch it with `error instanceof OperationFailed`.");
-        }
-        const detail = freezeCopy(error);
-        const kind = typeof detail.kind === "string" ? detail.kind : "unknown";
-        const code = kind === "database" && typeof detail.code === "string" ? detail.code : undefined;
-        const said = typeof detail.message === "string" ? `: ${detail.message}` : detail.limit ? `: ${detail.limit}` : "";
-        super(`${kind}${code ? ` ${code}` : ""}${said}`);
-        Object.defineProperties(this, {
-            // BOUNDARY (counted in sdk/boundaries.json): the host's
-            // words, as above.
-            kind: { value: kind, enumerable: true },
             code: { value: code, enumerable: true },
-            detail: { value: detail, enumerable: true },
+            detail: { value: Object.freeze(detail), enumerable: true },
+            refused: { value: said.refused, enumerable: true },
+            fix: { value: said.fix, enumerable: true },
+            sqlstate: { value: said.sqlstate, enumerable: true },
         });
     }
 }
-Object.defineProperty(OperationFailed.prototype, "name", {
-    value: "OperationFailed",
-    writable: true,
-    configurable: true,
-});
-/** The `Refused` of the host's `{ refused: { refusal, fix } }`. */
-export function refusedOf(refused) {
-    return Refused.make(MINT, refused);
-}
-/** The `OperationFailed` of the host's `{ error: { kind, ... } }`. */
-export function failedOf(error) {
-    return OperationFailed.make(MINT, error);
-}
+Object.defineProperty(PlatformError.prototype, "name", { value: "PlatformError", writable: true, configurable: true });

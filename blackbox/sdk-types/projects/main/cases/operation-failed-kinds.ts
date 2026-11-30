@@ -1,22 +1,40 @@
-// What an OperationFailed is, told apart by the host's words (CONTRACT.md:
-// `kind` and, for a `limit`, `limit`): both are unions of the words the host
-// says, so a misspelt word does not compile.
-import { type LimitWord, type OperationErrorKind, OperationFailed } from "@vm/sdk";
+// What a failure is, told apart by the host's words (CONTRACT.md: `kind`
+// and, for a `limit`, `limit`): the code is a union of the words the host
+// says, and the detail is typed for it, so a misspelt word does not compile.
+import { type ErrorCode, type LimitWord, PlatformError } from "@vm/sdk";
 
-export function describeFailure(error: OperationFailed): string {
-  const kind: OperationErrorKind | "unknown" = error.kind;
-  if (error.detail.kind === "limit") {
-    const limit: LimitWord | undefined = error.detail.limit;
-    return `${kind}: ${limit ?? "?"}`;
+export function describeFailure(error: PlatformError): string {
+  const code: ErrorCode = error.code;
+  if (PlatformError.is(error, "limit")) {
+    const limit: LimitWord = error.detail.limit;
+    return `${code}: ${limit}`;
   }
-  if (error.kind === "database") {
-    const sqlstate: string | undefined = error.code;
-    return sqlstate ?? "database";
+  if (PlatformError.is(error, "database")) {
+    const sqlstate: string = error.detail.code;
+    return sqlstate;
   }
-  return kind;
+  return code;
 }
 
-export function misspelt(error: OperationFailed): boolean {
+export function sqlstateIsOptional(error: PlatformError): string | undefined {
+  return error.sqlstate;
+}
+
+export function misspelt(error: PlatformError): boolean {
   // @expect TS2367 This comparison appears to be unintentional
-  return error.kind === "unavailble";
+  return error.code === "unavailble";
+}
+
+export function limitNameMisspelt(error: PlatformError): boolean {
+  if (PlatformError.is(error, "limit")) {
+    // @expect TS2367 This comparison appears to be unintentional
+    return error.detail.limit === "rowz";
+  }
+  return false;
+}
+
+export function aCodeOfTheSdksOwn(error: PlatformError): string | undefined {
+  if (PlatformError.is(error, "unreadable")) return error.detail.what;
+  if (PlatformError.is(error, "unknown")) return error.detail.word ?? undefined;
+  return undefined;
 }

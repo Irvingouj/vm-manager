@@ -26,7 +26,6 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use parking_lot::Mutex;
-use serde_json::json;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant as Deadline;
 
@@ -103,10 +102,10 @@ impl Mentions {
     /// Resource or host.
     pub fn record(&self, application: &Arc<str>, kind: Kind) {
         if self.refused(application, kind) {
-            log::record(
-                "share-full",
-                json!({ "application": application.as_ref(), "what": kind.name() }),
-            );
+            log::report(&ShareFull {
+                application: application.as_ref(),
+                what: kind.name(),
+            });
         }
     }
 
@@ -423,6 +422,11 @@ impl Bytes {
     pub(crate) fn entries(&self) -> usize {
         self.held.len()
     }
+}
+
+log::record_type! {
+    /// An Application's share of a bound is full.
+    ShareFull<'a> = "share-full", Warn { application: &'a str, what: &'a str }
 }
 
 #[cfg(test)]

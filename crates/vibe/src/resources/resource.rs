@@ -257,10 +257,10 @@ impl Resource {
             return;
         }
         drop(state);
-        log::record(
-            "resource-unusable",
-            serde_json::json!({ "resource": &self.name, "problem": problem.as_str() }),
-        );
+        log::report(&ResourceUnusable {
+            resource: &self.name,
+            problem: problem.as_str(),
+        });
     }
 
     /// The pool of the read login; `None` for a Resource that is not
@@ -657,10 +657,10 @@ impl Resource {
             _ => {}
         }
         if storage_changed && let Some(pending) = self.take_location_change() {
-            log::record(
-                "resource-location-changed",
-                serde_json::json!({ "resource": &self.name, "by": pending.by }),
-            );
+            log::report(&ResourceLocationChanged {
+                resource: &self.name,
+                by: &pending.by,
+            });
         }
         true
     }
@@ -768,16 +768,34 @@ impl Drop for GrantUnsettled<'_> {
     fn drop(&mut self) {
         if self.armed {
             self.resources.write_failed(self.resource);
-            log::record(
-                "grant-unsettled",
-                serde_json::json!({
-                    "resource": &self.resource.name,
-                    "group": self.group,
-                    "asked": self.asked,
-                    "access": self.access,
-                    "by": self.by,
-                }),
-            );
+            log::report(&GrantUnsettledRecord {
+                resource: &self.resource.name,
+                group: self.group,
+                asked: self.asked,
+                access: self.access,
+                by: self.by,
+            });
         }
+    }
+}
+
+log::record_type! {
+    /// A Resource cannot be used.
+    ResourceUnusable<'a> = "resource-unusable", Warn { resource: &'a str, problem: &'a str }
+}
+
+log::record_type! {
+    /// A Resource's location change is in force.
+    ResourceLocationChanged<'a> = "resource-location-changed", Info { resource: &'a str, by: &'a str }
+}
+
+log::record_type! {
+    /// A Grant's write ended without an answer: what it came to is not known.
+    GrantUnsettledRecord<'a> = "grant-unsettled", Warn {
+        resource: &'a str,
+        group: &'a str,
+        asked: &'static str,
+        access: Option<&'static str>,
+        by: Option<&'a str>,
     }
 }

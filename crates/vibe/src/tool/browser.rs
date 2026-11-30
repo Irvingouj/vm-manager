@@ -41,7 +41,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
 use http_body_util::Full;
 use hyper::body::Incoming;
-use hyper::header::{CONTENT_TYPE, HeaderValue};
+use hyper::header::{CONTENT_TYPE, HeaderValue, REFERRER_POLICY};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
@@ -406,6 +406,13 @@ fn answer_of(status: StatusCode, said: Said) -> Response<Full<Bytes>> {
         HeaderValue::from_static("text/html; charset=utf-8"),
     );
     theme::own_headers(response.headers_mut());
+    // The tool's own value, not the platform's `same-origin`: the address of
+    // this page carries the grant, and nothing of it may be sent on to
+    // another site as a referrer. It was `no-referrer` before the page was
+    // served by hyper, and a refactor does not change a security property.
+    response
+        .headers_mut()
+        .insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
     response
 }
 
@@ -632,7 +639,9 @@ mod port_tests {
         );
         assert!(lower.contains("cache-control: no-store"), "{text}");
         assert!(lower.contains("x-content-type-options: nosniff"), "{text}");
-        assert!(lower.contains("referrer-policy:"), "{text}");
+        assert!(lower.contains("referrer-policy: no-referrer\r\n"), "{text}");
+        assert!(lower.contains("connection: close"), "{text}");
+        assert!(lower.contains("content-length:"), "{text}");
         assert!(
             lower
                 .contains("content-security-policy: default-src 'none'; style-src 'unsafe-inline'"),

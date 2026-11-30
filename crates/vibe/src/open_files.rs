@@ -12,7 +12,6 @@
 //! the same.
 
 use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
-use serde_json::json;
 
 use crate::log;
 
@@ -61,31 +60,46 @@ pub fn raise_and_log() {
         }
     }
     let now = getrlimit(Resource::Nofile);
-    let mut fields = json!({
-        "soft": now.current,
-        "hard": now.maximum,
-        "raised_from": raised_from,
+    log::report(&OpenFilesLimit {
+        soft: now.current,
+        hard: now.maximum,
+        raised_from,
+        raise_failed: failed.as_deref(),
     });
-    if let (Some(error), Some(object)) = (&failed, fields.as_object_mut()) {
-        object.insert("raise_failed".into(), error.as_str().into());
-    }
-    log::record("open-files-limit", fields);
     let enough = |limit: Option<u64>| limit.is_none_or(|l| l >= NEEDED);
     if !enough(now.current) {
         let shown = |limit: Option<u64>| limit.map_or("unlimited".to_owned(), |l| l.to_string());
-        log::record(
-            "open-files-limit-low",
-            json!({
-                "soft": now.current,
-                "hard": now.maximum,
-                "needed": NEEDED,
-                "message": format!(
-                    "the program may open {} files (hard limit {}), fewer than the {NEEDED} its bounds need (1,024 connections at once, the database's connections, its files): it serves all the same, but may fail to accept connections before its bound; raise the limit of open files of the program's process to {NEEDED} or more (with Docker Compose: `ulimits: nofile` on the service, as deploy/compose.yaml does; with systemd: LimitNOFILE=; in a shell: ulimit -n, after raising the hard limit as root)",
-                    shown(now.current),
-                    shown(now.maximum),
-                ),
-            }),
-        );
+        log::report(&OpenFilesLimitLow {
+            soft: now.current,
+            hard: now.maximum,
+            needed: NEEDED,
+            message: format!(
+                "the program may open {} files (hard limit {}), fewer than the {NEEDED} its bounds need (1,024 connections at once, the database's connections, its files): it serves all the same, but may fail to accept connections before its bound; raise the limit of open files of the program's process to {NEEDED} or more (with Docker Compose: `ulimits: nofile` on the service, as deploy/compose.yaml does; with systemd: LimitNOFILE=; in a shell: ulimit -n, after raising the hard limit as root)",
+                shown(now.current),
+                shown(now.maximum),
+            ),
+        });
+    }
+}
+
+log::record_type! {
+    /// The limit on open files at start, and what raising it came to.
+    OpenFilesLimit<'a> = "open-files-limit", Info {
+        soft: Option<u64>,
+        hard: Option<u64>,
+        raised_from: Option<u64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        raise_failed: Option<&'a str>,
+    }
+}
+
+log::record_type! {
+    /// The limit on open files is below what the program's bounds need.
+    OpenFilesLimitLow = "open-files-limit-low", Warn {
+        soft: Option<u64>,
+        hard: Option<u64>,
+        needed: u64,
+        message: String,
     }
 }
 

@@ -121,10 +121,10 @@ impl OwnDatabases {
             })
             .await
             .map_err(|e| Problem::unavailable(steps::PASSWORDS_REPLACED, &e))?;
-        log::record(
-            "own-database-passwords-replaced",
-            serde_json::json!({ "application": application, "reason": held.problem.as_str() }),
-        );
+        log::report(&OwnDatabasePasswordsReplaced {
+            application,
+            reason: held.problem.as_str(),
+        });
         let known = Arc::new(Known::new(held.number, platform_password, runtime_password));
         // Under the known map's lock, as `forget` takes it: an own database
         // it let go is not put back.
@@ -215,10 +215,10 @@ impl OwnDatabases {
                 .await
                 .map_err(|e| Problem::unavailable(steps::RECORD_READY, &e))?;
             known.in_form.store(true, Ordering::Release);
-            log::record(
-                "own-database-created",
-                serde_json::json!({ "application": name, "database": names.database }),
-            );
+            log::report(&OwnDatabaseCreated {
+                application: name,
+                database: &names.database,
+            });
         }
         let known = Arc::new(known);
         // Under the known map's lock, as `forget` takes it: what it let go
@@ -634,10 +634,11 @@ impl OwnDatabases {
                 })
                 .await
                 .map_err(|e| Problem::unavailable(steps::FORM_RECORD, &e))?;
-            log::record(
-                "own-database-brought-to-form",
-                serde_json::json!({ "application": application, "database": names.database, "form": FORM }),
-            );
+            log::report(&OwnDatabaseBroughtToForm {
+                application,
+                database: &names.database,
+                form: FORM,
+            });
         }
         if facts.earlier() || facts.open() {
             Problem::within(
@@ -757,5 +758,30 @@ impl OwnDatabases {
             .await
             .map_err(|e| Problem::postgres(steps::MIGRATION_ROLE_SESSIONS, &e))?;
         Ok(())
+    }
+}
+
+log::record_type! {
+    /// An own database's passwords were not readable and were replaced.
+    OwnDatabasePasswordsReplaced<'a> = "own-database-passwords-replaced", Info {
+        application: &'a str,
+        reason: &'a str,
+    }
+}
+
+log::record_type! {
+    /// An Application's own database was created.
+    OwnDatabaseCreated<'a> = "own-database-created", Info {
+        application: &'a str,
+        database: &'a str,
+    }
+}
+
+log::record_type! {
+    /// An own database was brought to the form this program expects.
+    OwnDatabaseBroughtToForm<'a> = "own-database-brought-to-form", Info {
+        application: &'a str,
+        database: &'a str,
+        form: i32,
     }
 }

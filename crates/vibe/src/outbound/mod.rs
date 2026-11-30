@@ -664,8 +664,13 @@ fn list_from<I: IntoIterator<Item = (String, String, String)>>(rows: I) -> (List
 /// stands for all of them.
 fn log_unreadable(unreadable: usize) {
     if unreadable > 0 {
-        crate::log::record("outbound-host-unreadable", serde_json::json!({}));
+        crate::log::report(&OutboundHostUnreadable {});
     }
+}
+
+crate::log::record_type! {
+    /// A host of the list could not be read.
+    OutboundHostUnreadable = "outbound-host-unreadable", Warn {}
 }
 
 #[cfg(test)]

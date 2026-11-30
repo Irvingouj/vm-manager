@@ -513,10 +513,16 @@ fn the_reader_of_bare_secret_fields_reads_what_it_should() {
 /// that holds sealed bytes, a hash, a name or a map key is not a secret, and
 /// is listed so that the next one is looked at; one that is a secret is in a
 /// file this effort may not edit.
-const BARE_SECRET_FIELDS: [(&str, usize); 9] = [
+const BARE_SECRET_FIELDS: [(&str, usize); 12] = [
     // The body of `PUT /v1/login` as the tool's server reads it; in `api/**`,
     // which this effort does not edit (its hand `Debug` is counted below).
     ("crates/vibe/src/api/wire.rs", 1),
+    // `LoginIn`, the login of a Resource as the API reads it; in `api/**`.
+    ("crates/vibe/src/api/forms.rs", 1),
+    // The key of a Storage object in a call of Application code: its name.
+    ("crates/vibe/src/gateway/args.rs", 2),
+    // The secret of the local run's control file, in `tool/**`.
+    ("crates/vibe/src/tool/local/control.rs", 1),
     // Sealed bytes of the client secret (ciphertext), as the database holds them.
     ("crates/vibe/src/oidc/connection.rs", 1),
     // Sealed bytes of a refresh token (ciphertext), as the database holds them.

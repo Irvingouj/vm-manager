@@ -123,10 +123,10 @@ impl OwnDatabases {
         if let Err(problem) = closed {
             // Tried again before the own database is next used.
             known.in_form.store(false, Ordering::Release);
-            log::record(
-                "own-database-migration-role-not-closed",
-                serde_json::json!({ "application": application, "problem": problem.step() }),
-            );
+            log::report(&MigrationRoleNotClosed {
+                application,
+                problem: problem.step(),
+            });
         }
         if outcome.is_ok() {
             known.key.get_or_init(|| key);
@@ -205,6 +205,10 @@ impl OwnDatabases {
     async fn run(&self, work: &Work<'_>, learnt: &Learnt, last: bool) -> Result<Ran, Problem> {
         let deadline = work.deadline;
         let timed_out = || Problem::timed_out(steps::MIGRATE, MIGRATION_TIMEOUT);
+        let unwritten = || Problem::Unavailable {
+            step: steps::MIGRATE,
+            cause: crate::platform_db::Cause::Unwritten,
+        };
         let unavailable = |e: &tokio_postgres::Error| Problem::postgres(steps::MIGRATE, e);
         let mut connection = tokio::time::timeout_at(
             deadline,
@@ -292,7 +296,8 @@ impl OwnDatabases {
                 "migration",
                 None,
                 Some(&migration.name),
-            );
+            )
+            .map_err(|_| unwritten())?;
             let ctx = work.key.attach(&transaction_key, &who);
             within(
                 deadline,
@@ -321,7 +326,7 @@ impl OwnDatabases {
                 .map_err(|e| failed(migration, e))?;
             // What the tables are as the migration begins: what its changes
             // of structure are found against at its end.
-            let structure_before: serde_json::Value = within(
+            let structure_before: tokio_postgres::types::Json<crate::open::Open> = within(
                 deadline,
                 &cancel,
                 transaction.query_one("SELECT vm.structure_snapshot() AS structure_snapshot", &[]),
@@ -535,7 +540,8 @@ impl OwnDatabases {
                 "platform",
                 None,
                 Some(&migration.name),
-            );
+            )
+            .map_err(|_| unwritten())?;
             let ctx = work.key.attach(&transaction_key, &recording);
             within(
                 deadline,
@@ -576,7 +582,8 @@ impl OwnDatabases {
         }
         // The record, under the platform's own identity, which no migration
         // can attach; then read back.
-        let platform = executor::identity(work.sender, work.application, "platform", None, None);
+        let platform = executor::identity(work.sender, work.application, "platform", None, None)
+            .map_err(|_| unwritten())?;
         let ctx = work.key.attach(&transaction_key, &platform);
         within(
             deadline,
@@ -691,10 +698,10 @@ impl OwnDatabases {
             .unwrap_or_else(|_| Err(Problem::timed_out(steps::STRUCTURE_KEEP, CLOSE_TIMEOUT)));
             match settled {
                 Ok(()) => work.known.mark_compared(),
-                Err(problem) => log::record(
-                    "own-database-structure-not-kept",
-                    serde_json::json!({ "application": work.application, "problem": problem.step() }),
-                ),
+                Err(problem) => log::report(&StructureNotKept {
+                    application: work.application,
+                    problem: problem.step(),
+                }),
             }
         }
         committed
@@ -1054,5 +1061,21 @@ pub(super) async fn within<T>(
     match tokio::time::timeout(CANCEL_GRACE, work).await {
         Ok(Err(error)) if error.as_db_error().is_some() => Some(Err(error)),
         Ok(_) | Err(_) => None,
+    }
+}
+
+log::record_type! {
+    /// The migration role of an own database was not closed.
+    MigrationRoleNotClosed<'a> = "own-database-migration-role-not-closed", Error {
+        application: &'a str,
+        problem: &'a str,
+    }
+}
+
+log::record_type! {
+    /// The structure of an own database after a Version was not kept.
+    StructureNotKept<'a> = "own-database-structure-not-kept", Error {
+        application: &'a str,
+        problem: &'a str,
     }
 }

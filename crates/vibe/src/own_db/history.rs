@@ -27,13 +27,17 @@
 //! itself past that); the statements in the own database are cut at the
 //! same deadline. Nothing is answered unless all of it is.
 
+use serde::de::IntoDeserializer;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio::time::Instant;
+use tokio_postgres::types::Json;
 use tokio_postgres::{Client, Row};
 
 use super::OwnDatabases;
 use crate::executor::{self, Failure, Held, Label, Level, Limit, Param, Rows, Values};
 use crate::log;
+use crate::open::Open;
 use crate::platform_db::{DbError, FromRow, column, quote_identifier, quote_literal, rfc3339};
 
 /// The most bytes of `old` and `new` (as `jsonb` text) a read takes from
@@ -41,6 +45,60 @@ use crate::platform_db::{DbError, FromRow, column, quote_identifier, quote_liter
 /// limit (blackbox/CONTRACT.md, "Limits": 8 MiB) is refused whole, without
 /// reading the rest.
 const ANSWER_BYTES: i64 = 8 * 1024 * 1024;
+
+/// What a change of the Change history was: the word the platform database
+/// holds in `vm.outbox.kind`, written only by the capture's triggers
+/// (`own_db_schema.sql`). A word outside these fails the read: another one
+/// was written by a newer program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChangeKind {
+    Insert,
+    Update,
+    Delete,
+    Structure,
+}
+
+impl ChangeKind {
+    /// Every kind, for the SDK's vocabulary, which is rendered from them.
+    #[cfg(test)]
+    pub(crate) const ALL: &'static [Self] =
+        &[Self::Insert, Self::Update, Self::Delete, Self::Structure];
+
+    /// The word on the wire and in the database: what serde writes.
+    #[must_use]
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Insert => "insert",
+            Self::Update => "update",
+            Self::Delete => "delete",
+            Self::Structure => "structure",
+        }
+    }
+
+    /// The kind a word names, read by serde from the word the variant is
+    /// renamed to, so that the words are written once.
+    fn of(word: &str) -> Result<Self, DbError> {
+        Self::deserialize(IntoDeserializer::<serde::de::value::Error>::into_deserializer(word))
+            .map_err(|_| DbError::unexpected("a kind of change the Change history does not know"))
+    }
+}
+
+impl<'a> tokio_postgres::types::FromSql<'a> for ChangeKind {
+    /// A column of text, read through [`ChangeKind::of`]: the one place its
+    /// words are read.
+    fn from_sql(
+        ty: &tokio_postgres::types::Type,
+        raw: &'a [u8],
+    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        let word = <&str as tokio_postgres::types::FromSql>::from_sql(ty, raw)?;
+        Ok(Self::of(word)?)
+    }
+
+    fn accepts(ty: &tokio_postgres::types::Type) -> bool {
+        <&str as tokio_postgres::types::FromSql>::accepts(ty)
+    }
+}
 
 /// What a `history` call asks for, its arguments read.
 #[derive(Debug)]
@@ -125,7 +183,7 @@ impl FromRow for Kept {
 struct Kept {
     id: String,
     at: String,
-    kind: String,
+    kind: ChangeKind,
     key: Option<String>,
     changed: Option<String>,
     user_id: String,
@@ -311,13 +369,10 @@ impl OwnDatabases {
         let count = kept.len();
         let answered = answer(application, kept, shaped, read.values).ok_or_else(|| {
             // Never a row's values left out: the read fails whole.
-            log::record(
-                "history-not-read",
-                serde_json::json!({
-                    "application": application,
-                    "problem": "the own database gave back another number of rows than the changes hold",
-                }),
-            );
+            log::report(&HistoryNotRead {
+                application,
+                problem: "the own database gave back another number of rows than the changes hold",
+            });
             Failure::Unavailable
         })?;
         Ok(HistoryAnswer::of(answered, count))
@@ -409,12 +464,7 @@ async fn describe(
         deadline,
     )
     .await?;
-    let text = |row: &Value, i: usize| row.get(i).and_then(Value::as_str).map(str::to_owned);
-    let exists = rows
-        .rows
-        .first()
-        .and_then(|row| text(row, 0))
-        .is_some_and(|e| e == "true");
+    let exists = rows.first_text(0).is_some_and(|e| e == "true");
     if !exists {
         return Err(Failure::Database {
             code: "42P01".to_owned(),
@@ -429,16 +479,16 @@ async fn describe(
         columns: Vec::with_capacity(rows.rows.len()),
         key: Vec::new(),
     };
-    for row in &rows.rows {
-        let Some(name) = text(row, 1) else {
+    for row in 0..rows.rows.len() {
+        let Some(name) = rows.text_at(row, 1) else {
             continue;
         };
-        let json = match text(row, 2).as_deref() {
+        let json = match rows.text_at(row, 2).as_deref() {
             Some("json") => Some(false),
             Some("jsonb") => Some(true),
             _ => None,
         };
-        if text(row, 3).is_some_and(|k| k == "true") {
+        if rows.text_at(row, 3).is_some_and(|k| k == "true") {
             table.key.push(name.clone());
         }
         table.columns.push((name, json));
@@ -474,16 +524,7 @@ async fn as_captured(
         deadline,
     )
     .await?;
-    let saved: Vec<String> = saved
-        .rows
-        .first()
-        .and_then(Value::as_array)
-        .map(|row| {
-            row.iter()
-                .map(|v| v.as_str().unwrap_or_default().to_owned())
-                .collect()
-        })
-        .unwrap_or_default();
+    let saved: Vec<String> = saved.first_texts();
     let set = |values: &mut dyn Iterator<Item = (&str, &str)>| {
         format!(
             "SELECT {}",
@@ -505,7 +546,7 @@ async fn as_captured(
         .map(|c| format!("{}, vm_r.{}", quote_literal(c), quote_identifier(c)))
         .collect::<Vec<_>>()
         .join(", ");
-    let key_text = Value::Object(key.clone()).to_string();
+    let key_text = serde_json::to_string(key).map_err(|_| Failure::Unavailable)?;
     let captured = run(
         held,
         &format!(
@@ -524,40 +565,50 @@ async fn as_captured(
             .map(|((name, _), value)| (*name, value.as_str())));
         run(held, &back, Vec::new(), Values::Text, deadline).await?;
     }
-    captured
-        .rows
-        .first()
-        .and_then(|cells| cells.get(0))
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .ok_or(Failure::Unavailable)
+    captured.first_text(0).ok_or(Failure::Unavailable)
 }
 
 /// A row of [`recorded`]'s statement, as the JSON object the tool shows.
-struct RecordedChange(Value);
+#[derive(Debug, Serialize)]
+pub struct RecordedChange {
+    pub actor: Option<String>,
+    pub at: Option<String>,
+    pub changed: Open,
+    pub id: Option<String>,
+    pub key: Open,
+    pub kind: Option<ChangeKind>,
+    pub migration: Option<String>,
+    pub new: Open,
+    pub old: Open,
+    pub request: Option<String>,
+    pub schema: Option<String>,
+    pub structure: Open,
+    pub table: Option<String>,
+    pub user_id: Option<String>,
+}
 
 impl FromRow for RecordedChange {
     type Error = DbError;
 
     fn from_row(row: &Row) -> Result<Self, DbError> {
-        let text = |value: Option<String>| value.map_or(Value::Null, Value::String);
-        let json = |value: Option<Value>| value.unwrap_or(Value::Null);
-        let mut change = Map::with_capacity(14);
-        change.insert("id".into(), text(column(row, "id")?));
-        change.insert("at".into(), text(column(row, "at")?));
-        change.insert("schema".into(), text(column(row, "schema_name")?));
-        change.insert("table".into(), text(column(row, "table_name")?));
-        change.insert("kind".into(), text(column(row, "kind")?));
-        change.insert("key".into(), json(column(row, "key")?));
-        change.insert("old".into(), json(column(row, "old")?));
-        change.insert("new".into(), json(column(row, "new")?));
-        change.insert("changed".into(), json(column(row, "changed")?));
-        change.insert("user_id".into(), text(column(row, "user_id")?));
-        change.insert("actor".into(), text(column(row, "actor")?));
-        change.insert("request".into(), text(column(row, "request")?));
-        change.insert("migration".into(), text(column(row, "migration")?));
-        change.insert("structure".into(), json(column(row, "structure")?));
-        Ok(Self(Value::Object(change)))
+        // A column that is NULL is JSON `null`, whatever its type.
+        let json = |read: Option<Json<Open>>| read.map(|Json(open)| open).unwrap_or_default();
+        Ok(Self {
+            actor: column(row, "actor")?,
+            at: column(row, "at")?,
+            changed: json(column(row, "changed")?),
+            id: column(row, "id")?,
+            key: json(column(row, "key")?),
+            kind: column(row, "kind")?,
+            migration: column(row, "migration")?,
+            new: json(column(row, "new")?),
+            old: json(column(row, "old")?),
+            request: column(row, "request")?,
+            schema: column(row, "schema_name")?,
+            structure: json(column(row, "structure")?),
+            table: column(row, "table_name")?,
+            user_id: column(row, "user_id")?,
+        })
     }
 }
 
@@ -597,45 +648,73 @@ fn answer(application: &str, kept: Vec<Kept>, shaped: Rows, values: Values) -> O
     let mut rows = shaped.rows.into_iter();
     let count = kept.len();
     let parse = |text: Option<String>| {
-        text.and_then(|t| serde_json::from_str::<Value>(&t).ok())
-            .unwrap_or(Value::Null)
+        text.and_then(|t| crate::open::read_any_str::<Open>(&t).ok())
+            .unwrap_or_default()
     };
     let mut changes = Vec::with_capacity(count);
     for k in kept {
         let old = match k.old {
-            Some(_) => rows.next()?,
-            None => Value::Null,
+            Some(_) => Open::from(rows.next()?),
+            None => Open::default(),
         };
         let new = match k.new {
-            Some(_) => rows.next()?,
-            None => Value::Null,
+            Some(_) => Open::from(rows.next()?),
+            None => Open::default(),
         };
-        let mut change = Map::with_capacity(13);
-        change.insert("id".into(), k.id.into());
-        change.insert("at".into(), k.at.into());
-        change.insert("kind".into(), k.kind.into());
-        change.insert("key".into(), parse(k.key));
-        change.insert("old".into(), old);
-        change.insert("new".into(), new);
-        change.insert("changed".into(), parse(k.changed));
-        change.insert("user_id".into(), k.user_id.into());
-        change.insert("application".into(), application.into());
-        change.insert("actor".into(), k.actor.into());
-        change.insert("request".into(), k.request.into());
-        change.insert("migration".into(), k.migration.into());
-        change.insert("structure".into(), parse(k.structure));
-        changes.push(Value::Object(change));
+        changes.push(ChangeView {
+            actor: k.actor,
+            application,
+            at: k.at,
+            changed: parse(k.changed),
+            id: k.id,
+            key: parse(k.key),
+            kind: k.kind,
+            migration: k.migration,
+            new,
+            old,
+            request: k.request,
+            structure: parse(k.structure),
+            user_id: k.user_id,
+        });
     }
     if rows.next().is_some() {
         return None;
     }
-    let mut wire = Map::with_capacity(3);
-    wire.insert("columns".into(), shaped.columns.into());
-    if values == Values::Text {
-        wire.insert("types".into(), shaped.types.into());
-    }
-    wire.insert("changes".into(), Value::Array(changes));
-    Some(Value::Object(wire))
+    let view = ChangesView {
+        changes,
+        columns: shaped.columns,
+        types: (values == Values::Text).then_some(shaped.types),
+    };
+    Open::from_typed(&view).ok().map(Open::into_value)
+}
+
+/// What a `history` call answers: `{ changes, columns, types? }`.
+#[derive(Serialize)]
+struct ChangesView<'a> {
+    changes: Vec<ChangeView<'a>>,
+    columns: Vec<String>,
+    /// The column types' OIDs, when the values are text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    types: Option<Vec<u32>>,
+}
+
+/// One change of the answer; `old`, `new` and the JSON columns are `null`
+/// when there is none.
+#[derive(Serialize)]
+struct ChangeView<'a> {
+    actor: String,
+    application: &'a str,
+    at: String,
+    changed: Open,
+    id: String,
+    key: Open,
+    kind: ChangeKind,
+    migration: Option<String>,
+    new: Open,
+    old: Open,
+    request: Option<String>,
+    structure: Open,
+    user_id: String,
 }
 
 impl HistoryAnswer {
@@ -656,7 +735,7 @@ pub async fn recorded(
     platform: &crate::platform_db::PlatformDatabase,
     table: Option<(&str, &str)>,
     limit: u16,
-) -> Result<Vec<Value>, DbError> {
+) -> Result<Vec<RecordedChange>, DbError> {
     let limit = i64::from(limit);
     let (schema, name) = table.unzip();
     let rows = platform
@@ -682,7 +761,92 @@ pub async fn recorded(
         .await?;
     let mut changes = Vec::with_capacity(rows.len());
     for row in &rows {
-        changes.push(RecordedChange::from_row(row)?.0);
+        changes.push(RecordedChange::from_row(row)?);
     }
     Ok(changes)
+}
+
+log::record_type! {
+    /// A change history could not be read whole.
+    HistoryNotRead<'a> = "history-not-read", Warn { application: &'a str, problem: &'a str }
+}
+
+/// What `sdk/wire-samples.json` holds of `history` (test only): one answer
+/// asked with `values: "text"`, made by [`answer`] from changes of every
+/// kind and of every change of structure there is, for the SDK's reader of
+/// the history to read.
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+
+    pub(crate) fn samples() -> Vec<Value> {
+        let kept = |id: &str, kind: ChangeKind, actor: &str| Kept {
+            id: id.to_owned(),
+            at: "2026-11-29T10:00:00.000000Z".to_owned(),
+            kind,
+            key: Some(r#"{"id": 1}"#.to_owned()),
+            changed: None,
+            user_id: "u-1".to_owned(),
+            actor: actor.to_owned(),
+            request: Some("req-1".to_owned()),
+            migration: None,
+            structure: None,
+            old: None,
+            new: None,
+        };
+        let row = |cells: [&str; 2]| {
+            Value::Array(
+                cells
+                    .iter()
+                    .map(|c| Value::String((*c).to_owned()))
+                    .collect(),
+            )
+        };
+        let mut changes = Vec::new();
+        let mut shaped = Vec::new();
+        let mut insert = kept("9", ChangeKind::Insert, "user");
+        insert.new = Some("{}".to_owned());
+        shaped.push(row(["1", "a"]));
+        changes.push(insert);
+        let mut update = kept("8", ChangeKind::Update, "application");
+        update.old = Some("{}".to_owned());
+        update.new = Some("{}".to_owned());
+        update.changed = Some(r#"["name"]"#.to_owned());
+        shaped.push(row(["1", "a"]));
+        shaped.push(row(["1", "b"]));
+        changes.push(update);
+        let mut delete = kept("7", ChangeKind::Delete, "user");
+        delete.old = Some("{}".to_owned());
+        shaped.push(row(["1", "b"]));
+        changes.push(delete);
+        for (i, structure) in [
+        r#"{"change":"column-type","column":"name","from":"text","to":"integer"}"#,
+        r#"{"change":"column-dropped","column":"name"}"#,
+        r#"{"change":"table-dropped"}"#,
+        r#"{"change":"table-replaced"}"#,
+        r#"{"change":"table-rewritten"}"#,
+        r#"{"change":"enum-value-renamed","type":"mood","from":"ok","to":"fine","columns":["mood"]}"#,
+        r#"{"change":"partition-attached","partition":"t_2026"}"#,
+        r#"{"change":"partition-detached","partition":"t_2025"}"#,
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut change = kept(&format!("{}", 6 - i.min(5)), ChangeKind::Structure, "migration");
+        change.key = None;
+        change.request = None;
+        change.migration = Some("0001".to_owned());
+        change.structure = Some((*structure).to_owned());
+        changes.push(change);
+    }
+        let shaped = Rows {
+            columns: vec!["id".to_owned(), "name".to_owned()],
+            types: vec![23, 25],
+            rows: shaped,
+            affected: None,
+        };
+        answer("tickets", changes, shaped, Values::Text)
+            .into_iter()
+            .collect()
+    }
 }

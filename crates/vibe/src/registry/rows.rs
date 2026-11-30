@@ -1,14 +1,17 @@
 use std::sync::Arc;
 
-use serde_json::Value;
+use serde::Deserialize;
+use tokio_postgres::types::Json;
 use tokio_postgres::{GenericClient, Row};
+
+use crate::open::{ObjectOnly, Open};
 
 use crate::own_db::Recorded;
 use crate::platform_db::{DbError, FromRow, all, column, rfc3339};
 
 use super::types::{
     ApplicationRecord, Declared, Disabled, Entry, EntryKind, Kept, List, Lists, Named, Serving,
-    VersionRecord, declared_of,
+    StoredDeclaration, VersionRecord,
 };
 
 /// How an Application is looked up.
@@ -256,13 +259,13 @@ impl FromRow for VersionRecord {
         Ok(Self {
             application: column(row, "application")?,
             number: number_of(column(row, "number")?)?,
-            declared_access: column(row, "declared_access")?,
+            declared_access: column::<Json<Open>>(row, "declared_access")?.0,
             git_commit: column(row, "git_commit")?,
             bundle_sha256: column(row, "bundle_sha256")?,
             created_by: column(row, "created_by")?,
             created_at: column(row, "created_at")?,
-            migrations: column(row, "migrations")?,
-            structures: column(row, "structures")?,
+            migrations: column::<Json<Open>>(row, "migrations")?.0,
+            structures: column::<Json<Open>>(row, "structures")?.0,
         })
     }
 }
@@ -271,17 +274,54 @@ impl FromRow for VersionRecord {
 /// none for no Version. An entry that cannot be read reads as an empty name
 /// and digest, which no migration has: every list diverges from it rather
 /// than skip it.
-pub(super) fn recorded_of(stored: Option<&Value>) -> Vec<Recorded> {
-    let Some(entries) = stored.and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    entries
-        .iter()
-        .map(|entry| Recorded {
-            name: text_of(entry, "name"),
-            sha256: text_of(entry, "sha256"),
-        })
-        .collect()
+pub(super) fn recorded_of(stored: Option<Json<StoredMigrations>>) -> Vec<Recorded> {
+    stored.map(|Json(stored)| stored.0).unwrap_or_default()
+}
+
+/// The `migrations` column, read as [`recorded_of`] says: what is not a
+/// list is none, an entry that is not an object or lacks a text reads as
+/// empty.
+#[derive(Debug)]
+pub(super) struct StoredMigrations(Vec<Recorded>);
+
+impl<'de> Deserialize<'de> for StoredMigrations {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // Held open once, so that an entry that cannot be read does not fail
+        // the others: bounded by the one stored list, read when a row loads.
+        let open = Open::deserialize(deserializer)?;
+        let entries = open.to::<Vec<Open>>().unwrap_or_default();
+        Ok(Self(
+            entries
+                .iter()
+                .map(|entry| {
+                    let read = entry
+                        .to::<ObjectOnly<StoredMigration>>()
+                        .map(|only| only.0)
+                        .unwrap_or_default();
+                    Recorded {
+                        name: read.name,
+                        sha256: read.sha256,
+                    }
+                })
+                .collect(),
+        ))
+    }
+}
+
+/// One entry of the `migrations` column: a member that is not text is empty.
+#[derive(Default, Deserialize)]
+struct StoredMigration {
+    #[serde(default, deserialize_with = "text_or_empty")]
+    name: String,
+    #[serde(default, deserialize_with = "text_or_empty")]
+    sha256: String,
+}
+
+/// A member's text; empty when it is anything else.
+fn text_or_empty<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    Ok(Open::deserialize(deserializer)?
+        .to::<String>()
+        .unwrap_or_default())
 }
 
 /// The serving Version of an Application as the columns `serving_number`,
@@ -316,10 +356,11 @@ impl FromRow for Option<StoredServing> {
         Ok(Some(StoredServing {
             version: number_of(number)?,
             bundle: Arc::from(bundle),
-            declared: Arc::new(declared_of(&column::<Value>(
-                row,
-                "serving_declared_access",
-            )?)),
+            declared: Arc::new(
+                column::<Json<StoredDeclaration>>(row, "serving_declared_access")?
+                    .0
+                    .levels(),
+            ),
         }))
     }
 }
@@ -443,10 +484,27 @@ pub(super) fn number_of(stored: i32) -> Result<u64, DbError> {
     u64::try_from(stored).map_err(|_| DbError::unexpected("a Version number below 1"))
 }
 
-fn text_of(entry: &Value, key: &str) -> String {
-    entry
-        .get(key)
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned()
+#[cfg(test)]
+mod tests {
+    use super::{StoredMigrations, recorded_of};
+    use tokio_postgres::types::Json;
+
+    /// A column an older program wrote, with entries of other shapes, reads
+    /// as it did: an entry that cannot be read is empty, and a column that is
+    /// no list is none.
+    #[test]
+    fn the_migrations_column_reads_as_it_did() {
+        let stored: StoredMigrations = serde_json::from_str(
+            r#"[{"name":"0001_a","sha256":"ab"},{"name":7},"x",{"sha256":"cd","extra":1}]"#,
+        )
+        .expect("read");
+        let read = recorded_of(Some(Json(stored)));
+        let words: Vec<(&str, &str)> = read
+            .iter()
+            .map(|r| (r.name.as_str(), r.sha256.as_str()))
+            .collect();
+        assert_eq!(words, [("0001_a", "ab"), ("", ""), ("", ""), ("", "cd")]);
+        let none: StoredMigrations = serde_json::from_str(r#"{"name":"x"}"#).expect("read");
+        assert!(recorded_of(Some(Json(none))).is_empty());
+    }
 }

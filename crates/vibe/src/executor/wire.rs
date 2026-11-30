@@ -416,13 +416,15 @@ impl Connection {
                     }
                 };
                 let label = operation.label;
-                let who = identity(
+                let Ok(who) = identity(
                     label.user,
                     label.application,
                     actor,
                     Some(label.request),
                     None,
-                );
+                ) else {
+                    return self.ended(Err(Failure::Unavailable), None, false);
+                };
                 let ctx = key.attach(&transaction_key, &who);
                 if encode_attached(&ctx, operation, &mut out).is_err() {
                     return self.ended(Err(Failure::Unavailable), None, false);
@@ -564,7 +566,8 @@ impl Connection {
                         actor,
                         Some(label.request),
                         None,
-                    );
+                    )
+                    .map_err(|_| Exchange::Failed)?;
                     let ctx = key.attach(&transaction_key, &who);
                     encode_host(HOST_ATTACH, &[ctx.as_str()], &mut out)
                         .map_err(|_| Exchange::Failed)?;
@@ -1305,7 +1308,7 @@ fn decode(type_oid: u32, text: &[u8]) -> Value {
             .ok()
             .and_then(serde_json::Number::from_f64)
             .map(Value::Number),
-        oid::JSON | oid::JSONB => serde_json::from_str(&text).ok(),
+        oid::JSON | oid::JSONB => crate::open::read_any_str(&text).ok(),
         _ => None,
     };
     typed.unwrap_or_else(|| Value::String(text.into_owned()))

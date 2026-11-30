@@ -59,7 +59,7 @@ tokio-postgres = { version = "0.7", features = ["with-serde_json-1"] }
 # log"): Postgres's own scanner and parser, so that what counts as a constant
 # is what Postgres counts. It builds C with bindgen, which needs libclang
 # (README.md, "Build and test").
-pg_query = "18.1.0"
+pg_query = "=18.1.0"
 # The Database executor's own client for shared databases: message encoding,
 # decoding and SCRAM, from the same crate tokio-postgres is built on.
 postgres-protocol = "0.6"

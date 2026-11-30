@@ -44,7 +44,6 @@ use std::io::{ErrorKind, Read};
 use std::path::Path;
 use std::time::Duration;
 
-use serde_json::json;
 use tokio::time::Instant;
 use tokio_postgres::SimpleQueryMessage;
 
@@ -52,6 +51,7 @@ use super::super::Ending;
 use super::super::deploy;
 use super::super::project_tools::Who;
 use super::super::test_users::BUILDER;
+use super::super::wire::Notice;
 use super::postgres::{CONNECT_WAIT, HOST};
 use super::run::{
     Live, Pg, Said, migration_failed, migration_refused, off_thread, own_database_unavailable,
@@ -185,30 +185,34 @@ pub(super) async fn load(
         pulled
             .warnings
             .iter()
-            .filter_map(|w| w["resource"].as_str().map(str::to_owned)),
+            .filter_map(|w| w.member::<String>("resource")),
     );
     let own_stem = OWN_FILE.trim_end_matches(".sql");
     for stem in &stems {
         if stem == own_stem {
             if !has_own_tables(target) {
-                said.notes.push(json!({
-                    "reason": "test-rows-without-own-database",
-                    "file": format!("{FOLDER}/{OWN_FILE}"),
-                    "message": format!(
-                        "{FOLDER}/{OWN_FILE} holds rows for the own database, and {} has no tables of its own there (the project has no migration): it is not loaded. Describe the tables in src/db/schema.ts and run vibe generate to have them, or remove the file",
-                        target.application
-                    ),
-                }));
+                said.notes.push(
+                    Notice::new(
+                        "test-rows-without-own-database",
+                        format!(
+                            "{FOLDER}/{OWN_FILE} holds rows for the own database, and {} has no tables of its own there (the project has no migration): it is not loaded. Describe the tables in src/db/schema.ts and run vibe generate to have them, or remove the file",
+                            target.application
+                        ),
+                    )
+                    .with("file", &format!("{FOLDER}/{OWN_FILE}")),
+                );
             }
         } else if !known.contains(stem) {
-            said.notes.push(json!({
-                "reason": "test-rows-without-resource",
-                "file": format!("{FOLDER}/{stem}.sql"),
-                "resource": stem,
-                "message": format!(
-                    "{FOLDER}/{stem}.sql is for a Resource named {stem}, which is not pulled: it is not loaded. Run vibe pull {stem} to have its stand-in, or remove the file"
-                ),
-            }));
+            said.notes.push(
+                Notice::new(
+                    "test-rows-without-resource",
+                    format!(
+                        "{FOLDER}/{stem}.sql is for a Resource named {stem}, which is not pulled: it is not loaded. Run vibe pull {stem} to have its stand-in, or remove the file"
+                    ),
+                )
+                .with("file", &format!("{FOLDER}/{stem}.sql"))
+                .with("resource", stem),
+            );
         }
     }
     let memory = open(

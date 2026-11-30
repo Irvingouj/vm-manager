@@ -51,11 +51,13 @@ const NOT_READ: [&str; 5] = [
 /// error of `from_sql`, and what the box holds is a `DbError` (or nothing, for
 /// a total reader). One each: `oplog.rs` 2 (`Actor`, `Outcome`),
 /// `resources/mod.rs` 2 (`StoredLevel`, `ResourceKind`), `registry/types.rs` 2
-/// (`List`, `EntryKind`), `own_db/migrate.rs` 1 (`CaptureRule`). They stay
+/// (`List`, `EntryKind`), `own_db/migrate.rs` 1 (`CaptureRule`), `own_db/history.rs` 1
+/// (`ChangeKind`). They stay
 /// while the trait is that.
-const RESULTS_ALLOWED: [(&str, usize); 6] = [
+const RESULTS_ALLOWED: [(&str, usize); 7] = [
     ("crates/vibe/src/ingress.rs", 2),
     ("crates/vibe/src/oplog.rs", 2),
+    ("crates/vibe/src/own_db/history.rs", 1),
     ("crates/vibe/src/own_db/migrate.rs", 1),
     ("crates/vibe/src/registry/types.rs", 2),
     ("crates/vibe/src/resources/mod.rs", 2),

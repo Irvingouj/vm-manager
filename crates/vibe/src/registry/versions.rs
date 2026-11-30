@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use serde_json::Value;
+use tokio_postgres::types::Json;
 use tokio_postgres::{Client, Row};
 
 use crate::own_db::{NotToTheEnd, Problem, continues};
@@ -9,7 +9,7 @@ use crate::user::User;
 
 use super::Registry;
 use super::rows::{number_of, recorded_of};
-use super::types::{NewVersion, Sent, Serving, VersionRecord, WentBack, declared_of};
+use super::types::{NewVersion, Sent, Serving, StoredDeclaration, VersionRecord, WentBack};
 use crate::own_db::Recorded;
 
 /// What sending a Version first reads of the Application: its `id`,
@@ -30,7 +30,7 @@ impl FromRow for SendFound {
         Ok(Self {
             id: column(row, "id")?,
             contributor: column(row, "is_contributor")?,
-            previous: recorded_of(column::<Option<Value>>(row, "migrations")?.as_ref()),
+            previous: recorded_of(column(row, "migrations")?),
             serving: column::<Option<i32>>(row, "serving_version")?
                 .map(number_of)
                 .transpose()?,
@@ -74,10 +74,14 @@ impl FromRow for Switched {
     fn from_row(row: &Row) -> Result<Self, DbError> {
         Ok(Self {
             generation: column(row, "serving_generation")?,
-            to_list: recorded_of(column::<Option<Value>>(row, "migrations")?.as_ref()),
-            latest: recorded_of(column::<Option<Value>>(row, "latest_migrations")?.as_ref()),
+            to_list: recorded_of(column(row, "migrations")?),
+            latest: recorded_of(column(row, "latest_migrations")?),
             bundle: Arc::from(column::<&str>(row, "bundle")?),
-            declared: Arc::new(declared_of(&column::<Value>(row, "declared_access")?)),
+            declared: Arc::new(
+                column::<Json<StoredDeclaration>>(row, "declared_access")?
+                    .0
+                    .levels(),
+            ),
         })
     }
 }
@@ -208,22 +212,21 @@ impl Registry {
     ) -> Result<Sent, DbError> {
         let digest = crate::hex::sha256(version.bundle.as_bytes());
         let declared = Arc::new(version.declared_access.levels());
-        let declared_access = serde_json::to_value(&version.declared_access)
-            .map_err(|_| DbError::unexpected("the Declared access cannot be written as JSON"))?;
-        let migrations = Value::Array(
-            version
-                .migrations
-                .iter()
-                .map(|m| serde_json::json!({ "name": m.name, "sha256": m.sha256 }))
-                .collect(),
+        let declared_access = Json(&version.declared_access);
+        let list = version.migrations;
+        let migrations = Json(
+            list.iter()
+                .map(|m| RecordedRef {
+                    name: &m.name,
+                    sha256: &m.sha256,
+                })
+                .collect::<Vec<_>>(),
         );
         // The one copy of the bundle: into the shared form every request
         // running this Version will use.
         let bundle: Arc<str> = Arc::from(version.bundle);
         let git_commit = version.git_commit;
-        let structures = serde_json::to_value(&version.structures)
-            .map_err(|_| DbError::unexpected("the structures cannot be written as JSON"))?;
-        let list = version.migrations;
+        let structures = Json(&version.structures);
         let sent = self
             .database
             .pool()
@@ -238,7 +241,7 @@ impl Registry {
                         &[&id],
                     )
                     .await?;
-                let previous = recorded_of(column::<Option<Value>>(&found, "migrations")?.as_ref());
+                let previous = recorded_of(column(&found, "migrations")?);
                 if !continues(&previous, &list) {
                     return Ok(None);
                 }
@@ -496,4 +499,11 @@ impl Registry {
             .await?;
         row.as_ref().map(VersionRecord::from_row).transpose()
     }
+}
+
+/// One migration as a Version's `migrations` column holds it, written.
+#[derive(Debug, serde::Serialize)]
+struct RecordedRef<'a> {
+    name: &'a str,
+    sha256: &'a str,
 }

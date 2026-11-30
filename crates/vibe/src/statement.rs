@@ -35,25 +35,98 @@ pub const MAX_PARSED_BYTES: usize = 1024 * 1024;
 /// where the cut falls.
 pub const MAX_RECORDED_BYTES: usize = 16 * 1024;
 
+/// One parse of a statement's text, made once and shared by what needs it:
+/// whether the statement reads ([`Parsed::reads`]), the text the Operation
+/// log records ([`Parsed::without_values`]) and the statement check
+/// (`check::check_parsed`). A text longer than [`MAX_PARSED_BYTES`] is not
+/// parsed (the bound is applied before the parser sees it), and one the
+/// parser refuses holds no tree: both are "not parsed".
+pub struct Parsed {
+    tree: Option<pg_query::ParseResult>,
+}
+
+impl Parsed {
+    /// The parse of `sql`.
+    pub fn of(sql: &str) -> Self {
+        let tree = if sql.len() > MAX_PARSED_BYTES {
+            None
+        } else {
+            pg_query::parse(sql, 0).ok()
+        };
+        Self { tree }
+    }
+
+    /// No statement: an operation that is not one (`tx.begin`, `history`).
+    pub fn none() -> Self {
+        Self { tree: None }
+    }
+
+    /// The parser's tree, when the text parsed.
+    pub fn tree(&self) -> Option<&pg_query::protobuf::ParseResult> {
+        self.tree.as_ref().map(|parsed| &parsed.protobuf)
+    }
+
+    /// Whether `sql` (the text this was made of) is a read, which is what the
+    /// SDK's `sql` operation asks the host (ADR 0031: the SDK reads no SQL).
+    /// Decided by the FIRST statement only, as the SDK's own reading was:
+    /// when it is a `SELECT` (with or without `WITH`; a `VALUES` or `TABLE`
+    /// list is one to Postgres's parser too) the call is a `query`, whatever
+    /// follows it: the statement check refuses several statements after the
+    /// authorization, on the read path as before. A text that did not parse
+    /// (or is past the bound) is scanned: a `query` when its first token that
+    /// is not a comment is `SELECT`, `WITH` or `(`, so that Postgres says
+    /// what is wrong with it to a reader; anything else, and a text the
+    /// scanner refuses (a NUL, say), is an `execute`.
+    pub fn reads(&self, sql: &str) -> bool {
+        use pg_query::NodeEnum;
+        if let Some(tree) = self.tree() {
+            return matches!(
+                tree.stmts
+                    .first()
+                    .and_then(|first| first.stmt.as_ref())
+                    .and_then(|node| node.node.as_ref()),
+                Some(NodeEnum::SelectStmt(_))
+            );
+        }
+        let Ok(scanned) = pg_query::scan(sql) else {
+            return false;
+        };
+        let first = scanned
+            .tokens
+            .iter()
+            .find(|token| !matches!(token.token(), Token::CComment | Token::SqlComment));
+        // `(` is the token of its own character.
+        first.is_some_and(|token| {
+            matches!(token.token(), Token::Select | Token::With) || token.token == 40
+        })
+    }
+
+    /// `sql` with every constant replaced and its comments removed, or
+    /// [`UNPARSED`].
+    pub fn without_values(&self, sql: &str) -> String {
+        if self.tree.is_none() {
+            return UNPARSED.to_owned();
+        }
+        let Ok(scanned) = pg_query::scan(sql) else {
+            return UNPARSED.to_owned();
+        };
+        let mut tokens = Vec::with_capacity(scanned.tokens.len());
+        for token in &scanned.tokens {
+            let (Ok(start), Ok(end)) = (usize::try_from(token.start), usize::try_from(token.end))
+            else {
+                return UNPARSED.to_owned();
+            };
+            tokens.push((start, end, token.token()));
+        }
+        tokens.sort_by_key(|(start, _, _)| *start);
+        rebuild(sql, &tokens).unwrap_or_else(|| UNPARSED.to_owned())
+    }
+}
+
 /// `sql` with every constant replaced and its comments removed, or
 /// [`UNPARSED`].
 pub fn without_values(sql: &str) -> String {
-    if sql.len() > MAX_PARSED_BYTES || pg_query::parse(sql, 0).is_err() {
-        return UNPARSED.to_owned();
-    }
-    let Ok(scanned) = pg_query::scan(sql) else {
-        return UNPARSED.to_owned();
-    };
-    let mut tokens = Vec::with_capacity(scanned.tokens.len());
-    for token in &scanned.tokens {
-        let (Ok(start), Ok(end)) = (usize::try_from(token.start), usize::try_from(token.end))
-        else {
-            return UNPARSED.to_owned();
-        };
-        tokens.push((start, end, token.token()));
-    }
-    tokens.sort_by_key(|(start, _, _)| *start);
-    rebuild(sql, &tokens).unwrap_or_else(|| UNPARSED.to_owned())
+    Parsed::of(sql).without_values(sql)
 }
 
 /// The text again from its tokens, constants replaced and comments
@@ -131,6 +204,72 @@ fn cut(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn reads(sql: &str) -> bool {
+        Parsed::of(sql).reads(sql)
+    }
+
+    #[test]
+    fn a_select_reads_and_every_other_statement_writes() {
+        for reads_it in [
+            "select 1",
+            "  -- a comment\n SELECT * from t where a = $1",
+            "/* c */ select 1",
+            "(select 1) union (select 2)",
+            "with a as (select 1) select * from a",
+            "with recursive a(n) as (select 1 union all select n + 1 from a where n < 3) select n from a",
+            "select 'insert into x' as s",
+            "values (1), (2)",
+            "table t",
+            // The first statement decides; `check` refuses the second later.
+            "select 1; drop table t",
+            "select 1; select 2",
+            // Text that does not parse: the first token decides.
+            "select from from where",
+            "with garbage ((",
+            "(garbage",
+        ] {
+            assert!(reads(reads_it), "{reads_it}");
+        }
+        for writes_it in [
+            "insert into t values (1)",
+            "update t set a = 1",
+            "delete from t",
+            "with a as (insert into t values (1) returning *) insert into u select * from a",
+            "create table t (a int)",
+            "insert garbage ((",
+            "selec 1",
+            "select\0 1",
+            "",
+        ] {
+            assert!(!reads(writes_it), "{writes_it}");
+        }
+    }
+
+    #[test]
+    fn an_oversize_text_is_classified_by_its_first_token() {
+        let big = |head: &str| format!("{head} '{}'", "a".repeat(MAX_PARSED_BYTES));
+        assert!(reads(&big("select")));
+        assert!(!reads(&big("insert into t values (1) --")));
+    }
+
+    #[test]
+    fn a_hostile_megabyte_statement_parses_in_a_measured_time() {
+        let sql = format!("select {}1", "(".repeat(MAX_PARSED_BYTES - 16));
+        let nested = format!("select {}1", "1 + ".repeat((MAX_PARSED_BYTES - 16) / 4));
+        for text in [sql, nested] {
+            let started = std::time::Instant::now();
+            let parsed = Parsed::of(&text);
+            let kind = parsed.reads(&text);
+            let taken = started.elapsed();
+            // Measured 2026-11-29 (debug build, 12-core Ryzen 9 7900): 460 ms
+            // and 303 ms; the bound leaves room for a slow machine.
+            assert!(
+                taken < std::time::Duration::from_secs(5),
+                "1 MiB parse + classify took {taken:?} (read: {kind})"
+            );
+        }
+    }
 
     #[test]
     fn a_statement_with_only_parameters_is_kept_as_written() {

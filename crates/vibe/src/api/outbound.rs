@@ -1,22 +1,54 @@
-use std::borrow::Cow;
+//! The outbound list's paths of the API (blackbox/CONTRACT.md, "Outbound
+//! calls: The list"): the list, in the byte order of `host`, from memory,
+//! and its changes by a Platform administrator.
 
-use hyper::{Method, StatusCode};
+use std::borrow::Cow;
+use std::sync::Arc;
+
+use axum::extract::State;
+use hyper::StatusCode;
 use serde_json::json;
 
-use super::Api;
+use super::error::{ApiError, Full};
+use super::extract::{Administrator, Signed};
+use super::inputs::{Host, RawSegment};
 use super::wire::{OutboundAddedView, OutboundHostView, OutboundHostsView, OutboundRemovedView};
+use super::{Api, ApiHost};
 use crate::answer::Answer;
 use crate::log;
 use crate::user::User;
 
+/// `GET /v1/outbound-hosts`, by anyone signed in.
+pub(super) async fn list<H: ApiHost>(
+    State(host): State<Arc<H>>,
+    _signed: Signed,
+) -> Result<Answer, ApiError> {
+    Ok(host.api().outbound_hosts())
+}
+
+/// `PUT /v1/outbound-hosts/<entry>`, by a Platform administrator.
+pub(super) async fn add<H: ApiHost>(
+    administrator: Administrator,
+    State(host): State<Arc<H>>,
+    RawSegment(Host(entry)): RawSegment<Host>,
+) -> Result<Answer, ApiError> {
+    host.api().outbound_add(&administrator.user, &entry).await
+}
+
+/// `DELETE /v1/outbound-hosts/<entry>`, by a Platform administrator.
+pub(super) async fn remove<H: ApiHost>(
+    administrator: Administrator,
+    State(host): State<Arc<H>>,
+    RawSegment(Host(entry)): RawSegment<Host>,
+) -> Result<Answer, ApiError> {
+    host.api()
+        .outbound_remove(&administrator.user, &entry)
+        .await
+}
+
 impl Api {
-    /// `GET /v1/outbound-hosts`, by anyone signed in: the list, in the byte
-    /// order of `host`, from memory (blackbox/CONTRACT.md, "Outbound
-    /// calls: The list").
-    pub(super) fn outbound_hosts(&self, method: &Method) -> Answer {
-        if method != Method::GET {
-            return Answer::method_not_allowed(method, "GET");
-        }
+    /// The list, in the byte order of `host`, from memory.
+    pub(super) fn outbound_hosts(&self) -> Answer {
         let entries = self.outbound.entries();
         let hosts: Vec<OutboundHostView<'_>> = entries
             .iter()
@@ -29,90 +61,55 @@ impl Api {
         Answer::json(StatusCode::OK, &OutboundHostsView { hosts })
     }
 
-    /// `PUT` and `DELETE /v1/outbound-hosts/<entry>`, by a Platform
-    /// administrator (the caller checked before the entry is looked at):
-    /// the entry read as the list reads it, then added or removed, in the
-    /// platform database and in memory, within the bound of an
-    /// administrators' request.
-    pub(super) async fn outbound_entry(
+    /// Adds `entry`, in the platform database and in memory, within the
+    /// bound of an administrators' request.
+    async fn outbound_add(
         &self,
         user: &User,
-        method: &Method,
-        written: &str,
-    ) -> Answer {
-        let add = if *method == Method::PUT {
-            true
-        } else if *method == Method::DELETE {
-            false
-        } else {
-            return Answer::method_not_allowed(method, "PUT or DELETE");
-        };
-        let entry = match crate::percent::decode(written, false) {
-            Some(text) => crate::outbound::Entry::parse(&text).map_err(|problem| {
-                Answer::error(
-                    StatusCode::BAD_REQUEST,
-                    "malformed",
-                    &crate::outbound::problem_words(problem),
-                )
-            }),
-            None => Err(Answer::error(
-                StatusCode::BAD_REQUEST,
-                "malformed",
-                "the entry is not percent-encoded as a path segment: encode it, such as api.example.com%3A8443",
-            )),
-        };
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(refused) => return refused,
-        };
-        if add {
-            match crate::outbound::Outbound::add(&self.outbound, &entry, &user.id).await {
-                Ok(put) => {
-                    if put.changed {
-                        log::record(
-                            "outbound-host-added",
-                            json!({ "host": put.kept.host(), "by": &user.id }),
-                        );
-                    }
-                    Answer::json(
-                        StatusCode::OK,
-                        &OutboundAddedView {
-                            host: Cow::Borrowed(put.kept.host()),
-                            added_by: Cow::Borrowed(put.kept.added_by()),
-                            added_at: Cow::Borrowed(put.kept.added_at()),
-                            changed: put.changed,
-                        },
-                    )
+        entry: &crate::outbound::Entry,
+    ) -> Result<Answer, ApiError> {
+        match crate::outbound::Outbound::add(&self.outbound, entry, &user.id).await {
+            Ok(put) => {
+                if put.changed {
+                    log::record(
+                        "outbound-host-added",
+                        json!({ "host": put.kept.host(), "by": &user.id }),
+                    );
                 }
-                Err(crate::outbound::AddProblem::TooMany) => Answer::error(
-                    StatusCode::CONFLICT,
-                    "too-many",
-                    &format!(
-                        "the list holds {} hosts already, the most it takes: remove one with `vibe admin outbound remove <host>`, then add this one",
-                        crate::outbound::MOST
-                    ),
-                ),
-                Err(crate::outbound::AddProblem::Database(error)) => Answer::unavailable(&error),
+                Ok(Answer::json(
+                    StatusCode::OK,
+                    &OutboundAddedView {
+                        host: Cow::Borrowed(put.kept.host()),
+                        added_by: Cow::Borrowed(put.kept.added_by()),
+                        added_at: Cow::Borrowed(put.kept.added_at()),
+                        changed: put.changed,
+                    },
+                ))
             }
-        } else {
-            match crate::outbound::Outbound::remove(&self.outbound, &entry).await {
-                Ok(removed) => {
-                    if removed.changed {
-                        log::record(
-                            "outbound-host-removed",
-                            json!({ "host": &removed.host, "by": &user.id }),
-                        );
-                    }
-                    Answer::json(
-                        StatusCode::OK,
-                        &OutboundRemovedView {
-                            host: Cow::Borrowed(&removed.host),
-                            changed: removed.changed,
-                        },
-                    )
-                }
-                Err(error) => Answer::unavailable(&error),
-            }
+            Err(crate::outbound::AddProblem::TooMany) => Err(ApiError::TooMany(Full::Hosts)),
+            Err(crate::outbound::AddProblem::Database(error)) => Err(error.into()),
         }
+    }
+
+    /// Removes `entry`, in the platform database and in memory.
+    async fn outbound_remove(
+        &self,
+        user: &User,
+        entry: &crate::outbound::Entry,
+    ) -> Result<Answer, ApiError> {
+        let removed = crate::outbound::Outbound::remove(&self.outbound, entry).await?;
+        if removed.changed {
+            log::record(
+                "outbound-host-removed",
+                json!({ "host": &removed.host, "by": &user.id }),
+            );
+        }
+        Ok(Answer::json(
+            StatusCode::OK,
+            &OutboundRemovedView {
+                host: Cow::Borrowed(&removed.host),
+                changed: removed.changed,
+            },
+        ))
     }
 }

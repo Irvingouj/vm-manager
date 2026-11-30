@@ -84,7 +84,7 @@ use std::process::ExitCode;
 use bytes::Bytes;
 use hyper::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use self::wire::{ListedResourceOutput, ResourcesOutput};
 use crate::answer::{ErrorBody, ErrorWords, NoExtras};
@@ -391,7 +391,7 @@ impl Ending {
             None => (self.body()?, join(&self.message.words())),
         };
         let value = Open::from_typed(value)?;
-        let json = match json.to::<Amendable>() {
+        let json = match json.to_object::<Amendable>() {
             Ok(mut report) => {
                 report.error.message = report.error.message.map(|message| join(&message));
                 report.error.extras.insert(field.to_owned(), value);
@@ -695,11 +695,8 @@ fn json_line_ordered(value: &Open, order: &[&str]) -> String {
 /// The warning `application-disabled` of a deploy or a go-back to the
 /// disabled Application `name` (blackbox/CONTRACT.md, "What Platform
 /// administrators see and stop: What every surface shows").
-fn disabled_warning(name: &str) -> Value {
-    json!({
-        "reason": "application-disabled",
-        "message": disabled_message(name),
-    })
+fn disabled_warning(name: &str) -> wire::Notice {
+    wire::Notice::new("application-disabled", disabled_message(name))
 }
 
 /// The words of [`disabled_warning`].
@@ -1047,6 +1044,32 @@ struct Made {
     expires_at: Theirs,
 }
 
+/// What `vibe sign-in --json` prints.
+#[derive(Serialize)]
+struct SignedIn<'a> {
+    domain: &'a str,
+    expires_at: &'a Theirs,
+    groups: &'a [Theirs],
+    platform_administrator: bool,
+    user: &'a Theirs,
+}
+
+/// What `vibe sign-out --json` prints.
+#[derive(Serialize)]
+struct SignedOut {
+    ended_at_installation: bool,
+    signed_out: bool,
+}
+
+/// What `vibe whoami --json` prints.
+#[derive(Serialize)]
+struct WhoAmI<'a> {
+    domain: &'a str,
+    groups: &'a [Theirs],
+    platform_administrator: bool,
+    user: &'a Theirs,
+}
+
 /// What `GET /v1/me` answers.
 #[derive(Deserialize)]
 struct Me {
@@ -1183,16 +1206,16 @@ async fn sign_in(args: &SignInArgs) -> Result<Done, Ending> {
         "The sign-in lasts until {}; then run vibe sign-in again.",
         kept.expires_at
     );
-    Ok(Done::passing(
-        json!({
-            "user": kept.user,
-            "groups": kept.groups,
-            "platform_administrator": made.platform_administrator,
-            "domain": kept.domain,
-            "expires_at": kept.expires_at,
-        }),
+    Ok(Done::of(
+        &SignedIn {
+            domain: &kept.domain,
+            expires_at: &kept.expires_at,
+            groups: &kept.groups,
+            platform_administrator: made.platform_administrator,
+            user: &kept.user,
+        },
         text,
-    ))
+    )?)
 }
 
 /// The stand-in's sign-in: `POST /v1/tool-credentials` as `user`.
@@ -1268,30 +1291,33 @@ async fn sign_out() -> Result<Done, Ending> {
             domain.unwrap_or("the installation")
         ),
     };
-    Ok(Done::passing(
-        json!({ "signed_out": removed, "ended_at_installation": removed && ended }),
+    Ok(Done::of(
+        &SignedOut {
+            ended_at_installation: removed && ended,
+            signed_out: removed,
+        },
         text,
-    ))
+    )?)
 }
 
 async fn whoami() -> Result<Done, Ending> {
     let place = Place::from_environment().map_err(|problem| Ending::credential_file(&problem))?;
     let kept = read_kept(&place)?;
     let me: Me = shaped(kept.at(), get_signed_in(&kept, "/v1/me").await?)?;
-    Ok(Done::passing(
-        json!({
-            "user": me.user,
-            "groups": me.groups,
-            "platform_administrator": me.platform_administrator,
-            "domain": kept.domain,
-        }),
+    Ok(Done::of(
+        &WhoAmI {
+            domain: &kept.domain,
+            groups: &me.groups,
+            platform_administrator: me.platform_administrator,
+            user: &me.user,
+        },
         who_in_words(
             &kept.domain,
             &me.user,
             &me.groups,
             me.platform_administrator,
         ),
-    ))
+    )?)
 }
 
 async fn resources() -> Result<Done, Ending> {
