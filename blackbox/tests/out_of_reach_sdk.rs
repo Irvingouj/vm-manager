@@ -1,15 +1,15 @@
 //! `VM004` through the SDK (CONTRACT.md, "What a migration leaves behind:
 //! Checked before every commit that could carry a change": "the answer is
 //! `{ error: { kind: "database", code: "VM004", message } }`, from `execute`
-//! or from `tx.commit` (through the SDK: `OperationFailed` of kind
-//! `database` with that code)").
+//! or from `tx.commit` (through the SDK: `PlatformError` of code
+//! `database` with that code as sqlstate)").
 //!
 //! `fixtures/sdk/ledger` has a migration (`0001_cascade.sql`) that leaves a
 //! `BEFORE DELETE` trigger on `ca`, the child of `pa` under `ON DELETE
 //! CASCADE`; each `ca` row's action switches the capture of `victim` off,
 //! changes its row and switches it on again. Deleting a `pa` row through
 //! Drizzle, in `db.transaction(...)` and outside one, must reject with
-//! `OperationFailed` of kind `database` and code `VM004`, keep nothing, and
+//! `PlatformError` of code `database` and sqlstate `VM004`, keep nothing, and
 //! log the `commit` or the `execute` as `failed` with `VM004`. An honest
 //! write afterwards is recorded.
 #![allow(
@@ -27,15 +27,16 @@ use blackbox::scenario::lines;
 use blackbox::sdk::{Sdk, ann};
 use serde_json::Value;
 
-/// Fails unless `body` holds `{ caught }` of an `OperationFailed` of kind
-/// `database` and code `VM004`.
+/// Fails unless `body` holds `{ caught }` of a `PlatformError` (not refused) with code
+/// `database` and sqlstate `VM004`.
 fn assert_vm004(body: &Value, context: &str) {
     let caught = &body["caught"];
     assert!(
         caught["isOperationFailed"] == true
+            && caught["errorCode"] == "database"
             && caught["kind"] == "database"
             && caught["code"] == "VM004",
-        "{context}: expected the SDK to reject with OperationFailed of kind `database` and code `VM004`, got {body}"
+        "{context}: expected the SDK to reject with a PlatformError, code `database`, sqlstate `VM004`, got {body}"
     );
 }
 

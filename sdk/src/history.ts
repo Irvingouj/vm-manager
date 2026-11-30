@@ -20,6 +20,7 @@ import { type Column, getTableColumns, is } from "drizzle-orm";
 import { getTableConfig, PgTable } from "drizzle-orm/pg-core";
 import type { Run } from "./storage.js";
 import type { Change } from "./types.js";
+import { ChangeKindWords, type OperationActor } from "./vocabulary.js";
 import { decodeRows, encodeParam, memberOf } from "./values.js";
 import { type Cells, historyOf, type WireChange } from "./wire.js";
 
@@ -34,7 +35,7 @@ interface Described {
 }
 
 /** The own database, as a host operation's target. */
-export type OwnTarget = { readonly own: true; readonly as: "user" | "application" };
+export type OwnTarget = { readonly own: true; readonly as: OperationActor };
 
 /** What `history` forced onto a shared database's handle throws. */
 export const NOT_SHARED =
@@ -167,11 +168,11 @@ function changeOf(
   // The properties are in the order the Change type lists them.
   const when = new Date(change.at);
   switch (change.kind) {
-    case "insert":
+    case ChangeKindWords.insert:
       return {
         id: change.id,
         at: when,
-        kind: "insert",
+        kind: ChangeKindWords.insert,
         old: null,
         new: rowOf(change.new),
         changed: null,
@@ -182,11 +183,11 @@ function changeOf(
         migration: change.migration,
         structure: null,
       };
-    case "update":
+    case ChangeKindWords.update:
       return {
         id: change.id,
         at: when,
-        kind: "update",
+        kind: ChangeKindWords.update,
         old: rowOf(change.old),
         new: rowOf(change.new),
         changed: changedOf(table, properties, change.changed),
@@ -197,11 +198,11 @@ function changeOf(
         migration: change.migration,
         structure: null,
       };
-    case "delete":
+    case ChangeKindWords.delete:
       return {
         id: change.id,
         at: when,
-        kind: "delete",
+        kind: ChangeKindWords.delete,
         old: rowOf(change.old),
         new: null,
         changed: null,
@@ -212,11 +213,11 @@ function changeOf(
         migration: change.migration,
         structure: null,
       };
-    case "structure":
+    case ChangeKindWords.structure:
       return {
         id: change.id,
         at: when,
-        kind: "structure",
+        kind: ChangeKindWords.structure,
         old: null,
         new: null,
         changed: null,

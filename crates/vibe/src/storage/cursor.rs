@@ -26,15 +26,11 @@ const POSITION_BYTES: usize = KEY_BYTES + SEGMENT_BYTES + 1;
 /// flag (1,281 bytes) is 1,708 characters, its seal 43, and the dot.
 pub const CURSOR_BYTES: usize = 2048;
 
-/// Seals and opens cursors. Its `Debug` shows nothing of its key.
+/// Seals and opens cursors. Its `Debug` shows nothing of its key (ring's
+/// `hmac::Key` prints its algorithm only; a test holds it).
+#[derive(Debug)]
 pub struct Sealer {
     key: hmac::Key,
-}
-
-impl std::fmt::Debug for Sealer {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Sealer(<hidden>)")
-    }
 }
 
 impl Sealer {
@@ -131,4 +127,16 @@ fn signed(resource: &str, prefix: &str, delimiter: bool, payload: &[u8]) -> Vec<
     }
     signed.push(u8::from(delimiter));
     signed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Sealer;
+
+    #[test]
+    fn a_sealer_shows_nothing_of_its_key() {
+        let shown = format!("{:?}", Sealer::new(b"a-very-distinctive-key-of-32-bytes"));
+        assert!(!shown.contains("distinctive"), "{shown}");
+        assert!(!shown.contains("97, 45"), "{shown}");
+    }
 }

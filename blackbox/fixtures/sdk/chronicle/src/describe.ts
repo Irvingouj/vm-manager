@@ -2,7 +2,7 @@
 // and a Date do not survive JSON.stringify by themselves, and a number, a
 // string holding digits and a JSON value all look alike once printed. The
 // tests in blackbox/tests/sdk_*.rs assert on these descriptions.
-import { OperationFailed, Refused } from "@vm/sdk";
+import { PlatformError } from "@vm/sdk";
 
 export type Described =
   | { type: "null" }
@@ -43,8 +43,9 @@ export function describeRows(rows: readonly object[]): Described[] {
 /** What a caught error was: which classes it is an instance of, and what it carries. */
 export function describeError(error: unknown): Record<string, unknown> {
   const out: Record<string, unknown> = {
-    isRefused: error instanceof Refused,
-    isOperationFailed: error instanceof OperationFailed,
+    isPlatformError: error instanceof PlatformError,
+    isRefused: error instanceof PlatformError && error.refused,
+    isOperationFailed: error instanceof PlatformError && !error.refused,
     isError: error instanceof Error,
     isTypeError: error instanceof TypeError,
   };
@@ -54,14 +55,16 @@ export function describeError(error: unknown): Record<string, unknown> {
   } else {
     out.thrown = String(error);
   }
-  if (error instanceof Refused) {
-    out.refusal = error.refusal;
-    out.fix = error.fix;
-  }
-  if (error instanceof OperationFailed) {
-    out.kind = error.kind;
-    out.code = error.code ?? null;
-    out.detail = error.detail;
+  if (error instanceof PlatformError) {
+    out.errorCode = error.code;
+    if (error.refused) {
+      out.refusal = error.detail;
+      out.fix = error.fix;
+    } else {
+      out.kind = error.code;
+      out.code = error.sqlstate ?? null;
+      out.detail = error.detail;
+    }
   }
   return out;
 }

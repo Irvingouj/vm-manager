@@ -19,7 +19,7 @@
 //! (`*View`) and the bodies the tool sends it (`*Body`): each written by
 //! the API's handlers and read by the tool as the same type. A view's texts
 //! are `Cow`: borrowed from the record when the API writes, owned when the
-//! tool reads. What the hand reader of a body (`forms.rs`) takes is tested
+//! tool reads. What the strict reader of a body (`forms.rs`) takes is tested
 //! against what the body writes.
 
 use std::borrow::Cow;
@@ -1200,7 +1200,8 @@ mod view_tests {
     use serde_json::json;
 
     use super::*;
-    use crate::api::forms::{CreateApplication, read_change, read_go_back, read_version};
+    use crate::api::extract::ApiJson;
+    use crate::api::forms::{ChangeIn, CreateIn, GoBackIn, read_version};
     use crate::registry::{Asked, List};
 
     fn entry() -> EntryView<'static> {
@@ -1471,7 +1472,7 @@ mod view_tests {
     }
 
     #[test]
-    fn the_create_body_is_taken_by_the_hand_reader_with_the_same_values() {
+    fn the_create_body_is_taken_by_the_strict_reader_with_the_same_values() {
         for description in [Some("a shop"), None] {
             let body = CreateApplicationBody {
                 name: "shop",
@@ -1482,14 +1483,14 @@ mod view_tests {
                 serde_json::from_slice::<serde_json::Value>(&text).expect("read"),
                 json!({"name": "shop", "description": description})
             );
-            let read = CreateApplication::read(&text).expect("taken");
+            let read = ApiJson::<CreateIn>::parse(&text).expect("taken");
             assert_eq!(read.name, "shop");
             assert_eq!(read.description.as_deref(), description);
         }
     }
 
     #[test]
-    fn the_version_body_is_taken_by_the_hand_reader_with_the_same_values() {
+    fn the_version_body_is_taken_by_the_strict_reader_with_the_same_values() {
         let fingerprint = format!("sha256:{}", "a".repeat(64));
         let structures = BTreeMap::from([("orders".to_owned(), fingerprint)]);
         let body = VersionBody {
@@ -1545,11 +1546,10 @@ mod view_tests {
             json!({"add": [{"user": "u1"}, {"email": "a@b.test"}, {"group": "g"},
                 {"everyone": true}]})
         );
-        let change = read_change(
-            &serde_json::to_vec(&add).expect("written"),
-            List::SharedWith,
-        )
-        .expect("taken");
+        let change = ApiJson::<ChangeIn<true>>::parse(&serde_json::to_vec(&add).expect("written"))
+            .expect("taken")
+            .into_change(List::SharedWith)
+            .expect("taken");
         assert!(change.remove.is_empty());
         assert_eq!(change.add.len(), 4);
         assert_eq!(change.add[0], Asked::Entry(Named::User("u1".into())));
@@ -1564,23 +1564,26 @@ mod view_tests {
             serde_json::to_value(&remove).expect("written"),
             json!({"remove": [{"group": "g"}]})
         );
-        let change = read_change(
-            &serde_json::to_vec(&remove).expect("written"),
-            List::Contributors,
-        )
-        .expect("taken");
+        let change =
+            ApiJson::<ChangeIn<false>>::parse(&serde_json::to_vec(&remove).expect("written"))
+                .expect("taken")
+                .into_change(List::Contributors)
+                .expect("taken");
         assert_eq!(change.remove, vec![Asked::Entry(Named::Group("g".into()))]);
         assert!(change.add.is_empty());
     }
 
     #[test]
-    fn the_go_back_body_is_taken_by_the_hand_reader_with_the_same_numbers() {
+    fn the_go_back_body_is_taken_by_the_strict_reader_with_the_same_numbers() {
         let body = GoBackBody { from: 5, to: 2 };
         assert_eq!(
             serde_json::to_value(&body).expect("written"),
             json!({"from": 5, "to": 2})
         );
-        let read = read_go_back(&serde_json::to_vec(&body).expect("written")).expect("taken");
+        let read = ApiJson::<GoBackIn>::parse(&serde_json::to_vec(&body).expect("written"))
+            .expect("taken")
+            .into_versions()
+            .expect("taken");
         assert_eq!(read, (5, 2));
     }
 
@@ -1636,8 +1639,13 @@ mod view_tests {
     }
 
     #[test]
-    fn the_registration_bodies_are_taken_by_the_hand_reader_with_the_same_values() {
-        use crate::api::forms::{ToRegister, read_resource};
+    fn the_registration_bodies_are_taken_by_the_strict_reader_with_the_same_values() {
+        use crate::api::forms::{RegisterIn, ToRegister};
+        let read_resource = |text: &[u8]| {
+            ApiJson::<RegisterIn>::parse(text)
+                .expect("taken")
+                .into_register()
+        };
         let database = RegisterBody {
             name: "orders".into(),
             kind: ResourceKind::Postgres,
@@ -1700,8 +1708,8 @@ mod view_tests {
     }
 
     #[test]
-    fn the_patch_body_writes_only_what_is_set_and_the_hand_reader_agrees() {
-        use crate::api::forms::read_text_change;
+    fn the_patch_body_writes_only_what_is_set_and_the_strict_reader_agrees() {
+        use crate::api::forms::PatchIn;
         let body = PatchBody {
             description: Some("d".into()),
             owner: None,
@@ -1711,7 +1719,10 @@ mod view_tests {
             serde_json::to_value(&body).expect("written"),
             json!({"description": "d", "contact": "c"})
         );
-        let read = read_text_change(&text_of(&body)).expect("taken");
+        let read = ApiJson::<PatchIn>::parse(&text_of(&body))
+            .expect("taken")
+            .into_change()
+            .expect("taken");
         assert_eq!(
             (
                 read.description.as_deref(),
@@ -1723,8 +1734,8 @@ mod view_tests {
     }
 
     #[test]
-    fn the_logins_body_writes_null_for_a_dropped_login_and_the_hand_reader_agrees() {
-        use crate::api::forms::read_logins_change;
+    fn the_logins_body_writes_null_for_a_dropped_login_and_the_strict_reader_agrees() {
+        use crate::api::forms::LoginsIn;
         let body = LoginsBody {
             host: Some("h.example.test".into()),
             port: Some(5433),
@@ -1739,7 +1750,10 @@ mod view_tests {
                 "read": {"role": "reader", "password": "pw-reader"}, "write": null,
                 "structure": {"role": "shaper", "password": "pw-shaper"}})
         );
-        let read = read_logins_change(&text_of(&body)).expect("taken");
+        let read = ApiJson::<LoginsIn>::parse(&text_of(&body))
+            .expect("taken")
+            .into_change()
+            .expect("taken");
         assert_eq!(
             (read.host.as_deref(), read.port, read.database),
             (Some("h.example.test"), Some(5433), None)
@@ -1756,14 +1770,16 @@ mod view_tests {
     }
 
     #[test]
-    fn the_location_and_grant_bodies_are_taken_by_the_hand_readers() {
-        use crate::api::forms::{read_grant, read_location};
+    fn the_location_and_grant_bodies_are_taken_by_the_strict_readers() {
+        use crate::api::forms::{GrantIn, LocationIn};
         let location = LocationBody {
             backend: Backend::Directory,
             directory: "/srv/other".into(),
         };
         assert_eq!(
-            read_location(&text_of(&location)).expect("taken"),
+            ApiJson::<LocationIn>::parse(&text_of(&location))
+                .expect("taken")
+                .directory(),
             "/srv/other"
         );
         for access in [Access::Structure, Access::Read, Access::Write] {
@@ -1775,7 +1791,10 @@ mod view_tests {
                 serde_json::to_value(&body).expect("written"),
                 json!({"group": "devs", "access": access.word()})
             );
-            let (group, level) = read_grant(&text_of(&body)).expect("taken");
+            let (group, level) = ApiJson::<GrantIn>::parse(&text_of(&body))
+                .expect("taken")
+                .into_grant()
+                .expect("taken");
             assert_eq!(group, "devs");
             assert_eq!(Access::from(level), access);
         }

@@ -36,12 +36,12 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use ring::rand::{SecureRandom, SystemRandom};
 use sha2::{Digest, Sha256};
 
 use crate::credentials::key::{InstallationKey, KeyProblem};
 use crate::credentials::seal::{Sealer, Use};
 use crate::credentials::secret::Secret;
+use crate::random;
 
 /// The longest `state` of step 1 taken, in bytes.
 pub const MAX_STEP_ONE_STATE: usize = 128;
@@ -201,14 +201,15 @@ impl States {
         if machine.len() > MAX_MACHINE {
             return None;
         }
-        let mut seed = [0_u8; SEED_BYTES];
-        SystemRandom::new().fill(&mut seed).ok()?;
-        let mut plain = Vec::with_capacity(8 + SEED_BYTES + 32 + 2 + machine.len());
-        plain.extend_from_slice(&now?.to_be_bytes());
-        plain.extend_from_slice(&seed);
-        plain.extend_from_slice(challenge);
-        plain.extend_from_slice(&port.unwrap_or(0).to_be_bytes());
-        plain.extend_from_slice(machine.as_bytes());
+        let seed = random::bytes::<SEED_BYTES>().ok()?;
+        let plain = ToolLayout {
+            began: now?,
+            seed,
+            challenge: *challenge,
+            port: port.unwrap_or(0),
+            machine,
+        }
+        .write();
         let sealed = self.tool.seal_bytes(plain, browser)?;
         Some(Begun {
             state: Secret::from_text(format!("{TOOL_MARK}{}", URL_SAFE_NO_PAD.encode(sealed))),
@@ -244,19 +245,15 @@ impl States {
         if state.len() > MAX_STEP_ONE_STATE || next.len() > MAX_NEXT {
             return None;
         }
-        let state_length = u8::try_from(state.len()).ok()?;
-        let name_length = u8::try_from(application.len()).ok()?;
-        let mut seed = [0_u8; SEED_BYTES];
-        SystemRandom::new().fill(&mut seed).ok()?;
-        let mut plain =
-            Vec::with_capacity(8 + SEED_BYTES + 2 + state.len() + application.len() + next.len());
-        plain.extend_from_slice(&now?.to_be_bytes());
-        plain.extend_from_slice(&seed);
-        plain.push(state_length);
-        plain.extend_from_slice(state.as_bytes());
-        plain.push(name_length);
-        plain.extend_from_slice(application.as_bytes());
-        plain.extend_from_slice(next.as_bytes());
+        let seed = random::bytes::<SEED_BYTES>().ok()?;
+        let plain = ApplicationLayout {
+            began: now?,
+            seed,
+            state,
+            application,
+            next,
+        }
+        .write()?;
         let sealed = self.sealer.seal_bytes(plain, browser)?;
         Some(Begun {
             state: Secret::from_text(URL_SAFE_NO_PAD.encode(sealed)),
@@ -294,11 +291,11 @@ impl States {
             .open_bytes(&sealed, browser)
             .ok_or(NotTaken::Unreadable)?;
         let (began, opened) = if tool {
-            let (began, under_way) = read_tool(&plain).ok_or(NotTaken::Unreadable)?;
-            (began, Opened::Tool(under_way))
+            let layout = ToolLayout::read(&plain).ok_or(NotTaken::Unreadable)?;
+            (layout.began, Opened::Tool(layout.into_under_way()))
         } else {
-            let read = read(&plain).ok_or(NotTaken::Unreadable)?;
-            (read.began, Opened::Application(read.under_way))
+            let layout = ApplicationLayout::read(&plain).ok_or(NotTaken::Unreadable)?;
+            (layout.began, Opened::Application(layout.into_under_way()))
         };
         let now = now.ok_or(NotTaken::NoClock)?;
         let too_old = now.saturating_sub(began) > MAX_AGE_SECONDS
@@ -310,49 +307,119 @@ impl States {
     }
 }
 
-/// The layout of a sign-in of the tool read back.
-fn read_tool(plain: &[u8]) -> Option<(u64, ToolUnderWay)> {
-    let (began, rest) = plain.split_first_chunk::<8>()?;
-    let (seed, rest) = rest.split_first_chunk::<SEED_BYTES>()?;
-    let (challenge, rest) = rest.split_first_chunk::<32>()?;
-    let (port, machine) = rest.split_first_chunk::<2>()?;
-    let port = u16::from_be_bytes(*port);
-    // Owned text out of the opened bytes: once a callback, at most 64.
-    Some((
-        u64::from_be_bytes(*began),
-        ToolUnderWay {
-            seed: *seed,
-            challenge: *challenge,
-            port: (port != 0).then_some(port),
-            machine: String::from_utf8(machine.to_vec()).ok()?,
-        },
-    ))
-}
-
-struct Read {
+/// The layout of a sign-in of an Application, the one place it is written
+/// and read: `began (8, big-endian) || seed (32) || length (1) || state ||
+/// length (1) || name || next`. `T` is the text's type: borrowed where it is
+/// written, owned where it is read back.
+struct ApplicationLayout<T> {
     began: u64,
-    under_way: UnderWay,
+    seed: [u8; SEED_BYTES],
+    state: T,
+    application: T,
+    next: T,
 }
 
-/// The layout read back; `None` when it is not one (which a sealed value
-/// that opened never is, unless the key is shared with another layout).
-fn read(plain: &[u8]) -> Option<Read> {
-    let (began, rest) = plain.split_first_chunk::<8>()?;
-    let (seed, rest) = rest.split_first_chunk::<SEED_BYTES>()?;
-    let (state_length, rest) = rest.split_first()?;
-    let (state, rest) = rest.split_at_checked(usize::from(*state_length))?;
-    let (name_length, rest) = rest.split_first()?;
-    let (application, next) = rest.split_at_checked(usize::from(*name_length))?;
-    // Owned text out of the opened bytes: once a callback, each bounded.
-    Some(Read {
-        began: u64::from_be_bytes(*began),
-        under_way: UnderWay {
+impl<T: AsRef<str>> ApplicationLayout<T> {
+    /// The bytes; `None` when a length does not fit its byte.
+    fn write(&self) -> Option<Vec<u8>> {
+        let (state, application, next) = (
+            self.state.as_ref(),
+            self.application.as_ref(),
+            self.next.as_ref(),
+        );
+        let state_length = u8::try_from(state.len()).ok()?;
+        let name_length = u8::try_from(application.len()).ok()?;
+        let mut plain =
+            Vec::with_capacity(8 + SEED_BYTES + 2 + state.len() + application.len() + next.len());
+        plain.extend_from_slice(&self.began.to_be_bytes());
+        plain.extend_from_slice(&self.seed);
+        plain.push(state_length);
+        plain.extend_from_slice(state.as_bytes());
+        plain.push(name_length);
+        plain.extend_from_slice(application.as_bytes());
+        plain.extend_from_slice(next.as_bytes());
+        Some(plain)
+    }
+}
+
+impl ApplicationLayout<String> {
+    /// The layout read back; `None` when it is not one (which a sealed value
+    /// that opened never is, unless the key is shared with another layout).
+    fn read(plain: &[u8]) -> Option<Self> {
+        let (began, rest) = plain.split_first_chunk::<8>()?;
+        let (seed, rest) = rest.split_first_chunk::<SEED_BYTES>()?;
+        let (state_length, rest) = rest.split_first()?;
+        let (state, rest) = rest.split_at_checked(usize::from(*state_length))?;
+        let (name_length, rest) = rest.split_first()?;
+        let (application, next) = rest.split_at_checked(usize::from(*name_length))?;
+        // Owned text out of the opened bytes: once a callback, each bounded.
+        Some(Self {
+            began: u64::from_be_bytes(*began),
             seed: *seed,
             state: String::from_utf8(state.to_vec()).ok()?,
             application: String::from_utf8(application.to_vec()).ok()?,
             next: String::from_utf8(next.to_vec()).ok()?,
-        },
-    })
+        })
+    }
+
+    fn into_under_way(self) -> UnderWay {
+        UnderWay {
+            seed: self.seed,
+            state: self.state,
+            application: self.application,
+            next: self.next,
+        }
+    }
+}
+
+/// The layout of a sign-in of the tool, the one place it is written and
+/// read: `began (8) || seed (32) || challenge (32) || port (2, big-endian,
+/// 0 for none) || machine`.
+struct ToolLayout<T> {
+    began: u64,
+    seed: [u8; SEED_BYTES],
+    challenge: [u8; 32],
+    port: u16,
+    machine: T,
+}
+
+impl<T: AsRef<str>> ToolLayout<T> {
+    fn write(&self) -> Vec<u8> {
+        let machine = self.machine.as_ref();
+        let mut plain = Vec::with_capacity(8 + SEED_BYTES + 32 + 2 + machine.len());
+        plain.extend_from_slice(&self.began.to_be_bytes());
+        plain.extend_from_slice(&self.seed);
+        plain.extend_from_slice(&self.challenge);
+        plain.extend_from_slice(&self.port.to_be_bytes());
+        plain.extend_from_slice(machine.as_bytes());
+        plain
+    }
+}
+
+impl ToolLayout<String> {
+    fn read(plain: &[u8]) -> Option<Self> {
+        let (began, rest) = plain.split_first_chunk::<8>()?;
+        let (seed, rest) = rest.split_first_chunk::<SEED_BYTES>()?;
+        let (challenge, rest) = rest.split_first_chunk::<32>()?;
+        let (port, machine) = rest.split_first_chunk::<2>()?;
+        // Owned text out of the opened bytes: once a callback, at most 64.
+        Some(Self {
+            began: u64::from_be_bytes(*began),
+            seed: *seed,
+            challenge: *challenge,
+            port: u16::from_be_bytes(*port),
+            machine: String::from_utf8(machine.to_vec()).ok()?,
+        })
+    }
+
+    fn into_under_way(self) -> ToolUnderWay {
+        ToolUnderWay {
+            seed: self.seed,
+            challenge: self.challenge,
+            port: (self.port != 0).then_some(self.port),
+            machine: self.machine,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -417,5 +484,130 @@ mod tests {
             states.open_at(Some(NOW - CLOCK_SKEW_SECONDS - 1), &state, Some(&BROWSER)),
             Err(NotTaken::TooOld)
         ));
+    }
+
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+    const SEED: [u8; 32] = [3; 32];
+
+    /// What the layout of a sign-in of an Application is, written out here
+    /// byte by byte from the module's documentation: `began (8, big-endian)
+    /// || seed (32) || length (1) || state || length (1) || name || next`.
+    fn application_bytes(began: u64, state: &str, name: &str, next: &str) -> Vec<u8> {
+        let mut plain = began.to_be_bytes().to_vec();
+        plain.extend_from_slice(&SEED);
+        plain.push(u8::try_from(state.len()).unwrap());
+        plain.extend_from_slice(state.as_bytes());
+        plain.push(u8::try_from(name.len()).unwrap());
+        plain.extend_from_slice(name.as_bytes());
+        plain.extend_from_slice(next.as_bytes());
+        plain
+    }
+
+    /// `began (8) || seed (32) || challenge (32) || port (2, big-endian, 0
+    /// for none) || machine`.
+    fn tool_bytes(began: u64, challenge: &[u8; 32], port: u16, machine: &str) -> Vec<u8> {
+        let mut plain = began.to_be_bytes().to_vec();
+        plain.extend_from_slice(&SEED);
+        plain.extend_from_slice(challenge);
+        plain.extend_from_slice(&port.to_be_bytes());
+        plain.extend_from_slice(machine.as_bytes());
+        plain
+    }
+
+    /// Bytes laid out by the documented layout (what a program of an earlier
+    /// version sealed into a `state` still in flight) open and read.
+    #[test]
+    fn a_state_sealed_as_the_layout_is_documented_is_read() {
+        let states = states();
+        let plain = application_bytes(NOW, "step-one", "shop", "/orders?x=1");
+        let sealed = states.sealer.seal_bytes(plain, &BROWSER).unwrap();
+        let text = URL_SAFE_NO_PAD.encode(sealed);
+        match states.open_at(Some(NOW + 1), &text, Some(&BROWSER)) {
+            Ok(Opened::Application(under_way)) => {
+                assert_eq!(under_way.state, "step-one");
+                assert_eq!(under_way.application, "shop");
+                assert_eq!(under_way.next, "/orders?x=1");
+                assert_eq!(under_way.nonce().expose(), super::nonce_of(&SEED).expose());
+                assert_eq!(
+                    under_way.verifier().expose(),
+                    super::verifier_of(&SEED).expose()
+                );
+            }
+            _ => panic!("the documented layout does not open"),
+        }
+        // Empty parts are parts too.
+        let plain = application_bytes(NOW, "", "a", "");
+        let sealed = states.sealer.seal_bytes(plain, &BROWSER).unwrap();
+        let text = URL_SAFE_NO_PAD.encode(sealed);
+        assert!(matches!(
+            states.open_at(Some(NOW), &text, Some(&BROWSER)),
+            Ok(Opened::Application(_))
+        ));
+        // A layout that is cut short is not read.
+        let mut plain = application_bytes(NOW, "step-one", "shop", "/");
+        plain.truncate(40);
+        let sealed = states.sealer.seal_bytes(plain, &BROWSER).unwrap();
+        let text = URL_SAFE_NO_PAD.encode(sealed);
+        assert!(matches!(
+            states.open_at(Some(NOW), &text, Some(&BROWSER)),
+            Err(NotTaken::Unreadable)
+        ));
+    }
+
+    #[test]
+    fn a_state_of_the_tool_sealed_as_the_layout_is_documented_is_read() {
+        let states = states();
+        for (port, expected) in [(7777_u16, Some(7777_u16)), (0, None)] {
+            let plain = tool_bytes(NOW, &[9; 32], port, "my laptop");
+            let sealed = states.tool.seal_bytes(plain, &BROWSER).unwrap();
+            let text = format!("t.{}", URL_SAFE_NO_PAD.encode(sealed));
+            match states.open_at(Some(NOW + 1), &text, Some(&BROWSER)) {
+                Ok(Opened::Tool(under_way)) => {
+                    assert_eq!(under_way.challenge, [9; 32]);
+                    assert_eq!(under_way.port, expected);
+                    assert_eq!(under_way.machine, "my laptop");
+                    assert_eq!(under_way.nonce().expose(), super::nonce_of(&SEED).expose());
+                }
+                _ => panic!("the documented layout does not open"),
+            }
+        }
+    }
+
+    /// What is begun is laid out as documented: the bytes inside the seal.
+    #[test]
+    fn a_begun_state_is_laid_out_as_documented() {
+        let states = states();
+        let begun = states
+            .begin_at(Some(NOW), &BROWSER, "step-one", "shop", "/orders")
+            .unwrap();
+        let sealed = URL_SAFE_NO_PAD.decode(begun.state.expose()).unwrap();
+        let plain = states.sealer.open_bytes(&sealed, &BROWSER).unwrap();
+        let mut seed = [0_u8; 32];
+        seed.copy_from_slice(&plain[8..40]);
+        let mut expected = application_bytes(NOW, "step-one", "shop", "/orders");
+        expected[8..40].copy_from_slice(&seed);
+        assert_eq!(plain, expected);
+        assert_eq!(begun.nonce.expose(), super::nonce_of(&seed).expose());
+
+        let begun = states
+            .begin_tool_at(Some(NOW), &BROWSER, &[5; 32], Some(4000), "box")
+            .unwrap();
+        let encoded = begun.state.expose().strip_prefix("t.").unwrap();
+        let sealed = URL_SAFE_NO_PAD.decode(encoded).unwrap();
+        let plain = states.tool.open_bytes(&sealed, &BROWSER).unwrap();
+        seed.copy_from_slice(&plain[8..40]);
+        let mut expected = tool_bytes(NOW, &[5; 32], 4000, "box");
+        expected[8..40].copy_from_slice(&seed);
+        assert_eq!(plain, expected);
+        let begun = states
+            .begin_tool_at(Some(NOW), &BROWSER, &[5; 32], None, "box")
+            .unwrap();
+        let sealed = URL_SAFE_NO_PAD
+            .decode(begun.state.expose().strip_prefix("t.").unwrap())
+            .unwrap();
+        let plain = states.tool.open_bytes(&sealed, &BROWSER).unwrap();
+        assert_eq!(&plain[72..74], &[0, 0]);
     }
 }

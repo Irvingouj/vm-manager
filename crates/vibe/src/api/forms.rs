@@ -1,10 +1,25 @@
+//! The bodies the API reads (ADR 0029, ADR 0030): each a type that derives
+//! `Deserialize`, refuses a member it does not have, and is read by
+//! [`super::extract::ApiJson`]; what a body holds that its type cannot say
+//! (a bound, a name, a choice between two members) is checked by the type's
+//! own method after, with a [`FormProblem`] that names the member and never
+//! holds a value (a Resource's body holds passwords: none of these types
+//! prints, and no problem repeats anything the request wrote but a member's
+//! name).
+//!
+//! A map in a body is a [`UniqueMap`]: a derive keeps the last of two
+//! members of one name, and a Declared access that names a Resource twice
+//! must be refused, not decided by the last.
+
 use std::collections::BTreeMap;
 use std::fmt;
 
-use serde::de::{self, DeserializeOwned, MapAccess, Visitor};
+use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
-use serde_json::value::RawValue;
 
+use super::error::ApiError;
+use super::extract::{ApiJson, Sends};
+use crate::open::ObjectOnly;
 use crate::outbound::target::MOST_HOST_BYTES;
 use crate::own_db::Migration;
 use crate::platform_db::IDENTIFIER_BYTES;
@@ -12,14 +27,10 @@ use crate::registry::{Access, Asked, Change, DeclaredAccess, List, Named, NewVer
 use crate::resources::{self, Connection, Login, NewReach, NewResource, ResourceKind, level_of};
 use crate::structure;
 
-/// Why a body is not the form asked for: the sentence the API answers
-/// `malformed` with. Never a value the body holds, except what the JSON
-/// parser says of its own.
+/// Why a body that is the JSON asked for holds what the path cannot take:
+/// the sentence the API answers `malformed` with. Never a value of the body.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum FormProblem {
-    /// The body (or a value of it) is not JSON of the shape asked for.
-    #[error("{0}")]
-    Json(serde_json::Error),
     /// A fixed sentence.
     #[error("{0}")]
     Fixed(&'static str),
@@ -27,36 +38,10 @@ pub(crate) enum FormProblem {
     /// it hands it to the same list-changing code as the API's.
     #[error("{0}")]
     Page(String),
-    /// A member that is not there.
-    #[error("{key} is missing")]
-    Missing { key: String },
-    /// A member's value is wrong: what is wrong with it.
-    #[error("{key}: {inner}")]
-    Under {
-        key: String,
-        inner: Box<FormProblem>,
-    },
-    /// `structures` is not an object.
-    #[error("structures is not an object: {0}")]
-    StructuresNotObject(Box<FormProblem>),
-    /// An entry of `migrations`: what is wrong with it.
-    #[error("migrations[{index}]: {inner}")]
-    Migration {
-        index: usize,
-        inner: Box<FormProblem>,
-    },
-    #[error("migrations[{index}].name is not 1 to 200 letters, digits, _ and -")]
-    MigrationName { index: usize },
-    #[error("migrations[{index}].sql holds a NUL character")]
-    MigrationNul { index: usize },
-    #[error("migrations[{index}].name is given twice")]
-    MigrationTwice { index: usize },
-    /// A Resource of `declared_access`: what is wrong with it.
-    #[error("the Resource {name:?}: {inner}")]
-    Resource {
-        name: String,
-        inner: Box<FormProblem>,
-    },
+    /// The same person is in `add` and in `remove`.
+    #[error("the person {person:?} is both in add and in remove (once by user id, once by email)")]
+    SameInBoth { person: String },
+    /// A Resource declared storage with the access `structure`.
     #[error(
         "the Resource {name:?} is declared storage, whose access is read or write, not structure"
     )]
@@ -68,47 +53,150 @@ pub(crate) enum FormProblem {
         index: usize,
         inner: Box<FormProblem>,
     },
-    #[error("{key} is not an array of entries")]
-    NotAnArray { key: &'static str },
     #[error("more than {MAX_ENTRIES_A_CHANGE} entries in one request")]
     TooManyEntries,
-    #[error("{key} is not a string")]
-    NotAString { key: String },
     #[error("{key} is not 1 to {MAX_ENTRY_BYTES} bytes without control characters")]
-    EntryBounds { key: String },
+    EntryBounds { key: &'static str },
+    #[error("migrations[{index}].name is not 1 to 200 letters, digits, _ and -")]
+    MigrationName { index: usize },
+    #[error("migrations[{index}].sql holds a NUL character")]
+    MigrationNul { index: usize },
+    #[error("migrations[{index}].name is given twice")]
+    MigrationTwice { index: usize },
 }
 
-impl FormProblem {
-    /// The sentence the answer's `message` carries.
-    pub(crate) fn message(&self) -> String {
-        self.to_string()
+/// What a collection of a body is read as: the one visitor of this file
+/// ([`Reads`]) calls the method of the shape the body has. What a type does
+/// not read is refused as a value of the wrong type.
+trait Collects<'de>: Sized {
+    /// What is said of the shape asked for.
+    const EXPECTING: &'static str;
+
+    fn from_map<A: MapAccess<'de>>(_: A) -> Result<Self, A::Error> {
+        Err(de::Error::invalid_type(
+            de::Unexpected::Other("an object"),
+            &Self::EXPECTING,
+        ))
     }
 
-    /// What the JSON parser said of the value of `key`.
-    fn under(key: &str, said: serde_json::Error) -> Self {
-        Self::Under {
-            key: key.to_owned(),
-            inner: Box::new(Self::Json(said)),
-        }
+    fn from_seq<A: SeqAccess<'de>>(_: A) -> Result<Self, A::Error> {
+        Err(de::Error::invalid_type(
+            de::Unexpected::Other("an array"),
+            &Self::EXPECTING,
+        ))
     }
+}
+
+/// The visitor of every [`Collects`].
+struct Reads<C>(std::marker::PhantomData<C>);
+
+impl<'de, C: Collects<'de>> Visitor<'de> for Reads<C> {
+    type Value = C;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(C::EXPECTING)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<C, A::Error> {
+        C::from_map(map)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<C, A::Error> {
+        C::from_seq(seq)
+    }
+}
+
+/// A JSON object as a map of one kind of value, each key once: a key twice
+/// is refused as a member of a struct given twice is.
+#[derive(Debug)]
+pub(crate) struct UniqueMap<V>(pub(crate) BTreeMap<String, V>);
+
+impl<'de, V: Deserialize<'de>> Collects<'de> for UniqueMap<V> {
+    const EXPECTING: &'static str = "a JSON object";
+
+    fn from_map<A: MapAccess<'de>>(mut map: A) -> Result<Self, A::Error> {
+        let mut entries = BTreeMap::new();
+        while let Some((key, value)) = map.next_entry::<String, V>()? {
+            if entries.contains_key(&key) {
+                return Err(de::Error::custom(format_args!("duplicate field `{key}`")));
+            }
+            entries.insert(key, value);
+        }
+        Ok(Self(entries))
+    }
+}
+
+impl<'de, V: Deserialize<'de>> Deserialize<'de> for UniqueMap<V> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_map(Reads(std::marker::PhantomData))
+    }
+}
+
+/// A JSON array of at most `N` elements, **bounded while it is read**: the
+/// element past `N` is refused as it is met, so a body of millions of
+/// elements never becomes a `Vec` of them. The refusal's words are
+/// [`TOO_MANY`], which [`BodyProblem`] reads back.
+#[derive(Debug)]
+pub(crate) struct AtMost<const N: usize, T>(pub(crate) Vec<T>);
+
+/// What a list past its bound says (`serde` carries it as a custom error).
+pub(crate) const TOO_MANY: &str = "too many elements: at most ";
+
+impl<'de, const N: usize, T: Deserialize<'de>> Collects<'de> for AtMost<N, T> {
+    const EXPECTING: &'static str = "an array";
+
+    fn from_seq<A: SeqAccess<'de>>(mut seq: A) -> Result<Self, A::Error> {
+        // Grown as it is read: nothing is reserved on what the body says it
+        // holds.
+        let mut items = Vec::new();
+        while let Some(item) = seq.next_element::<T>()? {
+            if items.len() == N {
+                return Err(de::Error::custom(format_args!("{TOO_MANY}{N}")));
+            }
+            items.push(item);
+        }
+        Ok(Self(items))
+    }
+}
+
+impl<'de, const N: usize, T: Deserialize<'de>> Deserialize<'de> for AtMost<N, T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_seq(Reads(std::marker::PhantomData))
+    }
+}
+
+/// A member that, when it is there, is a `T`: `null` is not (a member that
+/// may be `null` is an `Option` without this).
+fn given<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
+/// A member that, when it is there, is a `T` or `null`: `null` is
+/// `Some(None)`, a member that is not there is `None`.
+fn nullable<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 /// `POST /v1/applications`
-pub(super) struct CreateApplication {
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct CreateIn {
     pub(super) name: String,
     pub(super) description: Option<String>,
 }
 
 pub(super) const CREATE_FORM: &str = r#"{ "name": "<name>", "description": "<text, optional>" }"#;
 
-impl CreateApplication {
-    pub(super) fn read(body: &[u8]) -> Result<Self, FormProblem> {
-        let object = Object::read(body)?;
-        Ok(Self {
-            name: object.required("name")?,
-            description: object.optional("description")?,
-        })
-    }
+impl Sends for CreateIn {
+    const FORM: &'static str = CREATE_FORM;
 }
 
 /// `POST /v1/applications/<name>/versions`
@@ -117,121 +205,129 @@ pub(super) const VERSION_FORM: &str = r#"{ "bundle": "<the classic script>", "de
 /// The most characters a migration's name has.
 const MAX_MIGRATION_NAME: usize = 200;
 
-/// A Version's `migrations`: absent or `null`, none; otherwise an array of
-/// `{ name, sql }`, each key once, names of 1 to 200 ASCII letters, digits,
-/// `_` and `-`, unique in the list; no text holding NUL, which Postgres
-/// cannot take.
-fn read_migrations(object: &Object<'_>) -> Result<Vec<Migration>, FormProblem> {
-    let Some(value) = object.0.get("migrations") else {
-        return Ok(Vec::new());
-    };
-    if value.get() == "null" {
-        return Ok(Vec::new());
-    }
-    let entries: Vec<&RawValue> = serde_json::from_str(value.get())
-        .map_err(|_| FormProblem::Fixed("migrations is not an array"))?;
-    let mut migrations: Vec<Migration> = Vec::with_capacity(entries.len());
-    for (index, entry) in entries.into_iter().enumerate() {
-        let in_entry = |inner| FormProblem::Migration {
-            index,
-            inner: Box::new(inner),
-        };
-        let entry = Object::read_value(entry).map_err(in_entry)?;
-        let name: String = entry.required("name").map_err(in_entry)?;
-        let sql: String = entry.required("sql").map_err(in_entry)?;
-        let well_named = !name.is_empty()
-            && name.len() <= MAX_MIGRATION_NAME
-            && name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
-        if !well_named {
-            return Err(FormProblem::MigrationName { index });
-        }
-        if sql.contains('\0') {
-            return Err(FormProblem::MigrationNul { index });
-        }
-        if migrations.iter().any(|m| m.name == name) {
-            return Err(FormProblem::MigrationTwice { index });
-        }
-        migrations.push(Migration::new(name, sql));
-    }
-    Ok(migrations)
+/// A Version's body.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct VersionIn {
+    bundle: String,
+    declared_access: ObjectOnly<DeclaredIn>,
+    git_commit: String,
+    migrations: Option<Vec<ObjectOnly<MigrationIn>>>,
+    structures: Option<UniqueMap<String>>,
 }
 
-/// A Version's `structures`: absent or `null`, none; otherwise an object,
-/// each key once, each key a Resource the Version declares and each value a
-/// fingerprint.
-fn read_structures(
-    object: &Object<'_>,
-    declared: &BTreeMap<String, Resource>,
-) -> Result<BTreeMap<String, String>, FormProblem> {
-    let Some(value) = object.0.get("structures") else {
-        return Ok(BTreeMap::new());
-    };
-    if value.get() == "null" {
-        return Ok(BTreeMap::new());
-    }
-    let entries =
-        Object::read_value(value).map_err(|e| FormProblem::StructuresNotObject(Box::new(e)))?;
-    let mut structures = BTreeMap::new();
-    for (name, value) in entries.0 {
-        match declared.get(&name) {
-            None => {
-                return Err(FormProblem::Fixed(
-                    "structures names a Resource the Version does not declare",
-                ));
-            }
-            Some(resource) if resource.kind == ResourceKind::Storage => {
-                return Err(FormProblem::Fixed(
-                    "structures names a Resource declared storage, which has no structure",
-                ));
-            }
-            Some(_) => {}
-        }
-        let fingerprint: String = serde_json::from_str(value.get())
-            .map_err(|_| FormProblem::Fixed("a value of structures is not a string"))?;
-        if !structure::is_fingerprint(&fingerprint) {
-            return Err(FormProblem::Fixed(
-                "a value of structures is not sha256: and 64 lower-case hex digits",
-            ));
-        }
-        structures.insert(name, fingerprint);
-    }
-    Ok(structures)
+impl Sends for VersionIn {
+    const FORM: &'static str = VERSION_FORM;
 }
 
-pub(crate) fn read_version(body: &[u8]) -> Result<NewVersion, FormProblem> {
-    let object = Object::read(body)?;
-    let git_commit: String = object.required("git_commit")?;
-    if git_commit.len() != 40 || !git_commit.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err(FormProblem::Fixed("git_commit is not 40 hex characters"));
-    }
-    let declared = object.object("declared_access")?;
-    let mut resources = BTreeMap::new();
-    for (name, value) in declared.object("resources")?.0 {
-        let in_resource = |inner| FormProblem::Resource {
-            // Copied only when the Resource is refused: the refusal names it.
-            name: name.clone(),
-            inner: Box::new(inner),
-        };
-        let resource = Object::read_value(value).map_err(in_resource)?;
-        let resource = Resource {
-            kind: resource.required("kind")?,
-            access: resource.required("access")?,
-        };
-        if resource.kind == ResourceKind::Storage && matches!(resource.access, Access::Structure) {
-            return Err(FormProblem::StorageStructure { name });
+/// A Version's Declared access: its Resources, by name.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeclaredIn {
+    resources: UniqueMap<ObjectOnly<DeclaredResourceIn>>,
+}
+
+/// One Resource a Version declares.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeclaredResourceIn {
+    kind: ResourceKind,
+    access: Access,
+}
+
+/// A migration of a Version's body.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MigrationIn {
+    name: String,
+    sql: String,
+}
+
+impl VersionIn {
+    /// The Version the body asks for: `git_commit` 40 hex characters, no
+    /// Storage Resource declared with the access `structure`, each of
+    /// `structures` a fingerprint of a database Resource the Version
+    /// declares, `migrations` named by 1 to 200 ASCII letters, digits, `_`
+    /// and `-`, once each, none holding a NUL, which Postgres cannot take.
+    pub(crate) fn into_new(self) -> Result<NewVersion, FormProblem> {
+        if self.git_commit.len() != 40 || !self.git_commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(FormProblem::Fixed("git_commit is not 40 hex characters"));
         }
-        resources.insert(name, resource);
+        let mut resources = BTreeMap::new();
+        for (name, ObjectOnly(declared)) in self.declared_access.0.resources.0 {
+            let resource = Resource {
+                kind: declared.kind,
+                access: declared.access,
+            };
+            if resource.kind == ResourceKind::Storage
+                && matches!(resource.access, Access::Structure)
+            {
+                return Err(FormProblem::StorageStructure { name });
+            }
+            resources.insert(name, resource);
+        }
+        let mut structures = BTreeMap::new();
+        for (name, fingerprint) in self.structures.map(|map| map.0).unwrap_or_default() {
+            match resources.get(&name) {
+                None => {
+                    return Err(FormProblem::Fixed(
+                        "structures names a Resource the Version does not declare",
+                    ));
+                }
+                Some(resource) if resource.kind == ResourceKind::Storage => {
+                    return Err(FormProblem::Fixed(
+                        "structures names a Resource declared storage, which has no structure",
+                    ));
+                }
+                Some(_) => {}
+            }
+            if !structure::is_fingerprint(&fingerprint) {
+                return Err(FormProblem::Fixed(
+                    "a value of structures is not sha256: and 64 lower-case hex digits",
+                ));
+            }
+            structures.insert(name, fingerprint);
+        }
+        let mut migrations: Vec<Migration> = Vec::new();
+        for (index, ObjectOnly(entry)) in
+            self.migrations.unwrap_or_default().into_iter().enumerate()
+        {
+            let well_named = !entry.name.is_empty()
+                && entry.name.len() <= MAX_MIGRATION_NAME
+                && entry
+                    .name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+            if !well_named {
+                return Err(FormProblem::MigrationName { index });
+            }
+            if entry.sql.contains('\0') {
+                return Err(FormProblem::MigrationNul { index });
+            }
+            if migrations.iter().any(|m| m.name == entry.name) {
+                return Err(FormProblem::MigrationTwice { index });
+            }
+            migrations.push(Migration::new(entry.name, entry.sql));
+        }
+        Ok(NewVersion {
+            bundle: self.bundle,
+            declared_access: DeclaredAccess { resources },
+            git_commit: self.git_commit,
+            migrations,
+            structures,
+        })
     }
-    let structures = read_structures(&object, &resources)?;
-    Ok(NewVersion {
-        bundle: object.required("bundle")?,
-        declared_access: DeclaredAccess { resources },
-        git_commit,
-        migrations: read_migrations(&object)?,
-        structures,
-    })
+}
+
+/// A Version as the local run reads the SDK tooling's: the same reading as
+/// `POST /v1/applications/<name>/versions`.
+pub(crate) fn read_version(body: &[u8]) -> Result<NewVersion, ApiError> {
+    ApiJson::<VersionIn>::parse(body)?
+        .into_new()
+        .map_err(|problem| ApiError::Invalid {
+            problem,
+            form: VERSION_FORM,
+        })
 }
 
 /// `POST /v1/resources`
@@ -250,234 +346,267 @@ pub(super) enum ToRegister {
     },
 }
 
+/// A login in a body: its role and its password, which never print (no
+/// `Debug`).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LoginIn {
+    role: String,
+    password: String,
+}
+
+/// A database Resource's connection in the body of a registration.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConnectionIn {
+    host: String,
+    port: u16,
+    database: String,
+    read: ObjectOnly<LoginIn>,
+    write: Option<ObjectOnly<LoginIn>>,
+    structure: Option<ObjectOnly<LoginIn>>,
+}
+
+/// A Storage Resource's place in a body.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct LocationIn {
+    backend: super::wire::Backend,
+    directory: String,
+}
+
 /// `PUT /v1/resources/<name>/location`
 pub(super) const LOCATION_FORM: &str =
     r#"{ "backend": "directory", "directory": "<an absolute path beneath the storage root>" }"#;
 
-/// The directory of a change of location. Its problems are fixed words that
-/// never name what was sent.
-pub(super) fn read_location(body: &[u8]) -> Result<String, FormProblem> {
-    const LOCATION: &str = "the body is not an object { backend: \"directory\", directory: <a string> } with each key once";
-    let object = Object::read(body).map_err(|_| FormProblem::Fixed(LOCATION))?;
-    let backend: String = object.fixed("backend", LOCATION)?;
-    if backend != "directory" {
-        return Err(FormProblem::Fixed(
-            "backend is not \"directory\", the one backend there is",
-        ));
-    }
-    object.fixed("directory", LOCATION)
+impl Sends for LocationIn {
+    const FORM: &'static str = LOCATION_FORM;
 }
 
-/// Reads a Resource to register. Its problems are told in fixed words that
-/// name a field, never anything the body holds.
-pub(super) fn read_resource(body: &[u8]) -> Result<ToRegister, FormProblem> {
-    const PORT: &str = "connection.port is missing or not a number from 1 to 65535";
-    let object = Object::read(body)
-        .map_err(|_| FormProblem::Fixed("the body is not a JSON object with each key once"))?;
-    let kind: String = object.fixed("kind", "kind is missing or not a string")?;
-    let name = object.fixed("name", "name is missing or not a string")?;
-    let description: String =
-        object.fixed("description", "description is missing or not a string")?;
-    let owner: String = object.fixed("owner", "owner is missing or not a string")?;
-    let contact: String = object.fixed("contact", "contact is missing or not a string")?;
-    /// Bounds of a text of a Resource, as "Registering a database,
-    /// checked: What the fields take" gives them.
-    fn text_bounds(
-        value: &str,
-        min: usize,
-        max: usize,
-        line_ends: bool,
-        field: &'static str,
-    ) -> Result<(), FormProblem> {
-        const SIZE: &str = " is not within its bounds";
-        const CONTROL: &str = " has a control character it may not have";
-        if value.len() < min || value.len() > max || value.contains('\0') {
-            return Err(FormProblem::Fixed(match field {
-                "description" => "description is 2,048 bytes at most, with no NUL",
-                "owner" => "owner is 1 to 256 bytes, with no NUL",
-                "contact" => "contact is 1 to 256 bytes, with no NUL",
-                _ => SIZE,
-            }));
-        }
-        if value
-            .chars()
-            .any(|c| c.is_control() && !(line_ends && (c == '\n' || c == '\r')))
-        {
-            return Err(FormProblem::Fixed(match field {
-                "description" => "description has a control character other than a line end",
-                "owner" => "owner has a control character",
-                "contact" => "contact has a control character",
-                _ => CONTROL,
-            }));
-        }
+impl LocationIn {
+    /// The directory of the place.
+    pub(super) fn directory(self) -> String {
+        let super::wire::Backend::Directory = self.backend;
+        self.directory
+    }
+}
+
+/// The body of a registration.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RegisterIn {
+    name: String,
+    kind: ResourceKind,
+    description: String,
+    owner: String,
+    contact: String,
+    // Given, they are objects: `null` is no more refused for being there
+    // than for being the wrong kind's (a postgres Resource with a
+    // `location`, even `null`, was refused).
+    #[serde(default, deserialize_with = "given")]
+    connection: Option<ObjectOnly<ConnectionIn>>,
+    #[serde(default, deserialize_with = "given")]
+    location: Option<ObjectOnly<LocationIn>>,
+}
+
+impl Sends for RegisterIn {
+    const FORM: &'static str = RESOURCE_FORM;
+}
+
+/// Bounds of a text of a Resource, as "Registering a database, checked:
+/// What the fields take" gives them.
+fn text_bounds(
+    value: &str,
+    min: usize,
+    max: usize,
+    line_ends: bool,
+    field: &'static str,
+) -> Result<(), FormProblem> {
+    const SIZE: &str = " is not within its bounds";
+    const CONTROL: &str = " has a control character it may not have";
+    if value.len() < min || value.len() > max || value.contains('\0') {
+        return Err(FormProblem::Fixed(match field {
+            "description" => "description is 2,048 bytes at most, with no NUL",
+            "owner" => "owner is 1 to 256 bytes, with no NUL",
+            "contact" => "contact is 1 to 256 bytes, with no NUL",
+            _ => SIZE,
+        }));
+    }
+    if value
+        .chars()
+        .any(|c| c.is_control() && !(line_ends && (c == '\n' || c == '\r')))
+    {
+        return Err(FormProblem::Fixed(match field {
+            "description" => "description has a control character other than a line end",
+            "owner" => "owner has a control character",
+            "contact" => "contact has a control character",
+            _ => CONTROL,
+        }));
+    }
+    Ok(())
+}
+
+/// A text of 1 to `max` bytes with no NUL.
+fn bounded(value: &str, min: usize, max: usize, message: &'static str) -> Result<(), FormProblem> {
+    if value.len() < min || value.len() > max || value.contains('\0') {
+        Err(FormProblem::Fixed(message))
+    } else {
         Ok(())
     }
-    text_bounds(&description, 0, 2_048, true, "description")?;
-    text_bounds(&owner, 1, 256, false, "owner")?;
-    text_bounds(&contact, 1, 256, false, "contact")?;
-    match ResourceKind::of(&kind) {
-        Some(ResourceKind::Postgres) => {
-            if object.0.contains_key("location") {
-                return Err(FormProblem::Fixed(
-                    "a postgres Resource has connection and no location",
-                ));
+}
+
+const HOST: &str = "connection.host is 1 to 253 bytes, with no NUL";
+const DATABASE: &str = "connection.database is 1 to 63 bytes, with no NUL";
+const ROLE: &str = "a login's role is 1 to 63 bytes, with no NUL";
+const PASSWORD: &str = "a login's password is 1 to 1,024 bytes, with no NUL";
+
+impl RegisterIn {
+    /// The Resource the body asks to register, its fields within their
+    /// bounds and the members of its kind there and none of the other's.
+    pub(super) fn into_register(self) -> Result<ToRegister, FormProblem> {
+        text_bounds(&self.description, 0, 2_048, true, "description")?;
+        text_bounds(&self.owner, 1, 256, false, "owner")?;
+        text_bounds(&self.contact, 1, 256, false, "contact")?;
+        match self.kind {
+            ResourceKind::Postgres => {
+                if self.location.is_some() {
+                    return Err(FormProblem::Fixed(
+                        "a postgres Resource has connection and no location",
+                    ));
+                }
+            }
+            ResourceKind::Storage => {
+                if self.connection.is_some() {
+                    return Err(FormProblem::Fixed(
+                        "a storage Resource has location and no connection",
+                    ));
+                }
+                let ObjectOnly(location) = self.location.ok_or(FormProblem::Fixed(
+                    "location is missing: a storage Resource has location { backend: \"directory\", directory }",
+                ))?;
+                return Ok(ToRegister::Storage {
+                    name: self.name,
+                    description: self.description,
+                    owner: self.owner,
+                    contact: self.contact,
+                    directory: location.directory,
+                });
             }
         }
-        Some(ResourceKind::Storage) => {
-            if object.0.contains_key("connection") {
-                return Err(FormProblem::Fixed(
-                    "a storage Resource has location and no connection",
-                ));
-            }
-            const LOCATION: &str = "location is missing or not an object { backend: \"directory\", directory: <a string> } with each key once";
-            let location = object
-                .object("location")
-                .map_err(|_| FormProblem::Fixed(LOCATION))?;
-            let backend: String = location.fixed("backend", LOCATION)?;
-            if backend != "directory" {
-                return Err(FormProblem::Fixed(
-                    "location.backend is not \"directory\", the one backend there is",
-                ));
-            }
-            let directory = location.fixed("directory", LOCATION)?;
-            return Ok(ToRegister::Storage {
-                name,
-                description,
-                owner,
-                contact,
-                directory,
-            });
+        let ObjectOnly(connection) = self.connection.ok_or(FormProblem::Fixed(
+            "connection is missing: a postgres Resource has a connection",
+        ))?;
+        bounded(&connection.host, 1, MOST_HOST_BYTES, HOST)?;
+        bounded(&connection.database, 1, IDENTIFIER_BYTES, DATABASE)?;
+        bounded(&connection.read.0.role, 1, IDENTIFIER_BYTES, ROLE)?;
+        bounded(&connection.read.0.password, 1, 1_024, PASSWORD)?;
+        for ObjectOnly(login) in [connection.write.as_ref(), connection.structure.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            bounded(&login.role, 1, IDENTIFIER_BYTES, ROLE)?;
+            bounded(&login.password, 1, 1_024, PASSWORD)?;
         }
-        None => {
+        if connection.port == 0 {
             return Err(FormProblem::Fixed(
-                "kind is not \"postgres\" or \"storage\"",
+                "connection.port is not a number from 1 to 65535",
             ));
         }
+        let login = |ObjectOnly(login): ObjectOnly<LoginIn>| Login::new(login.role, login.password);
+        Ok(ToRegister::Database(NewResource {
+            name: self.name,
+            description: self.description,
+            owner: self.owner,
+            contact: self.contact,
+            reach: NewReach::Database(Connection::new(
+                connection.host,
+                connection.port,
+                connection.database,
+                login(connection.read),
+                connection.write.map(login),
+                connection.structure.map(login),
+            )),
+        }))
     }
-    let connection = object.object("connection").map_err(|_| {
-        FormProblem::Fixed("connection is missing or not an object with each key once")
-    })?;
-    let host: String = connection.fixed("host", "connection.host is missing or not a string")?;
-    let port: u16 = connection.fixed("port", PORT)?;
-    let database: String =
-        connection.fixed("database", "connection.database is missing or not a string")?;
-    const HOST: &str = "connection.host is 1 to 253 bytes, with no NUL";
-    const DATABASE: &str = "connection.database is 1 to 63 bytes, with no NUL";
-    const ROLE: &str = "a login's role is 1 to 63 bytes, with no NUL";
-    const PASSWORD: &str = "a login's password is 1 to 1,024 bytes, with no NUL";
-    let bounded = |value: &str, min: usize, max: usize, message: &'static str| {
-        if value.len() < min || value.len() > max || value.contains('\0') {
-            Err(FormProblem::Fixed(message))
-        } else {
-            Ok(())
-        }
-    };
-    let read = connection.object("read").map_err(|_| {
-        FormProblem::Fixed("connection.read is missing or not an object with each key once")
-    })?;
-    let role: String = read.fixed("role", "connection.read.role is missing or not a string")?;
-    let password: String = read.fixed(
-        "password",
-        "connection.read.password is missing or not a string",
-    )?;
-    // Optional; `null` is the same as none.
-    let write = match connection.0.get("write") {
-        None => None,
-        Some(value) if value.get() == "null" => None,
-        Some(value) => {
-            const WRITE: &str = "connection.write is not an object with each key once, holding role and password as strings";
-            let write = Object::read_value(value).map_err(|_| FormProblem::Fixed(WRITE))?;
-            Some(Login::new(
-                write.fixed("role", WRITE)?,
-                write.fixed("password", WRITE)?,
-            ))
-        }
-    };
-    // Optional too; `null` is the same as none.
-    let structure = match connection.0.get("structure") {
-        None => None,
-        Some(value) if value.get() == "null" => None,
-        Some(value) => {
-            const STRUCTURE: &str = "connection.structure is not an object with each key once, holding role and password as strings";
-            let structure = Object::read_value(value).map_err(|_| FormProblem::Fixed(STRUCTURE))?;
-            Some(Login::new(
-                structure.fixed("role", STRUCTURE)?,
-                structure.fixed("password", STRUCTURE)?,
-            ))
-        }
-    };
-    bounded(&host, 1, MOST_HOST_BYTES, HOST)?;
-    bounded(&database, 1, IDENTIFIER_BYTES, DATABASE)?;
-    bounded(&role, 1, IDENTIFIER_BYTES, ROLE)?;
-    bounded(&password, 1, 1_024, PASSWORD)?;
-    for login in [write.as_ref(), structure.as_ref()].into_iter().flatten() {
-        bounded(login.role(), 1, IDENTIFIER_BYTES, ROLE)?;
-        bounded(login.password(), 1, 1_024, PASSWORD)?;
-    }
-    if port == 0 {
-        return Err(FormProblem::Fixed(PORT));
-    }
-    Ok(ToRegister::Database(NewResource {
-        name,
-        description,
-        owner,
-        contact,
-        reach: NewReach::Database(Connection::new(
-            host,
-            port,
-            database,
-            Login::new(role, password),
-            write,
-            structure,
-        )),
-    }))
 }
 
 /// `POST /v1/resources/<name>/grants`
 pub(super) const GRANT_FORM: &str = r#"{ "group": "<Group: 1 to 256 bytes, no control characters>", "access": "structure|read|write" }"#;
 
-pub(super) fn read_grant(body: &[u8]) -> Result<(String, authz::AccessLevel), FormProblem> {
-    let object = Object::read(body)?;
-    let group: String = object.required("group")?;
-    let access: String = object.required("access")?;
-    if !resources::is_group(&group) {
-        return Err(FormProblem::Fixed(
-            "group is not 1 to 256 bytes without control characters",
-        ));
+/// The body of a Grant.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct GrantIn {
+    group: String,
+    access: String,
+}
+
+impl Sends for GrantIn {
+    const FORM: &'static str = GRANT_FORM;
+}
+
+impl GrantIn {
+    /// The Group, and the level the Grant gives.
+    pub(super) fn into_grant(self) -> Result<(String, authz::AccessLevel), FormProblem> {
+        if !resources::is_group(&self.group) {
+            return Err(FormProblem::Fixed(
+                "group is not 1 to 256 bytes without control characters",
+            ));
+        }
+        let level = level_of(&self.access).ok_or(FormProblem::Fixed(
+            "access is not one of structure, read, write",
+        ))?;
+        Ok((self.group, level))
     }
-    let level = level_of(&access).ok_or(FormProblem::Fixed(
-        "access is not one of structure, read, write",
-    ))?;
-    Ok((group, level))
 }
 
 /// `POST /v1/applications/<name>/go-back`
 pub(super) const GO_BACK_FORM: &str =
     r#"{ "from": <the serving Version's number>, "to": <a Version below it, optional> }"#;
 
-/// The body of a go-back: `from`, a positive integer, and `to`, a positive
-/// integer below it or `from - 1` when absent or `null` (0 when `from` is
-/// 1: there is none).
-pub(super) fn read_go_back(body: &[u8]) -> Result<(u64, u64), FormProblem> {
-    let object = Object::read(body)?;
-    let from: u64 = object.required("from")?;
-    if from == 0 {
-        return Err(FormProblem::Fixed("from is not a positive integer"));
-    }
-    match object.optional::<u64>("to")? {
-        None => Ok((from, from - 1)),
-        Some(to) if to == 0 || to >= from => Err(FormProblem::Fixed(
-            "to is not a positive integer below from: only an earlier Version can be gone back to",
-        )),
-        Some(to) => Ok((from, to)),
+/// The body of a go-back.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct GoBackIn {
+    from: u64,
+    to: Option<u64>,
+}
+
+impl Sends for GoBackIn {
+    const FORM: &'static str = GO_BACK_FORM;
+}
+
+impl GoBackIn {
+    /// `from`, a positive integer, and `to`, a positive integer below it or
+    /// `from - 1` when absent or `null` (0 when `from` is 1: there is none).
+    pub(super) fn into_versions(self) -> Result<(u64, u64), FormProblem> {
+        let from = self.from;
+        if from == 0 {
+            return Err(FormProblem::Fixed("from is not a positive integer"));
+        }
+        match self.to {
+            None => Ok((from, from - 1)),
+            Some(to) if to == 0 || to >= from => Err(FormProblem::Fixed(
+                "to is not a positive integer below from: only an earlier Version can be gone back to",
+            )),
+            Some(to) => Ok((from, to)),
+        }
     }
 }
 
 /// `POST /v1/applications/<name>/contributors`
-pub(super) const CONTRIBUTORS_FORM: &str = r#"{ "add": [ { "user": "<user id>" } | { "group": "<Group>" } | { "email": "<address>" }, ... ], "remove": [ ... ] } (each optional, together 1 to 100 entries, no entry in both)"#;
+const CONTRIBUTORS_FORM: &str = r#"{ "add": [ { "user": "<user id>" } | { "group": "<Group>" } | { "email": "<address>" }, ... ], "remove": [ ... ] } (each optional, together 1 to 100 entries, no entry in both)"#;
 
 /// `POST /v1/applications/<name>/sharing`
-pub(super) const SHARING_FORM: &str = r#"{ "add": [ { "user": "<user id>" } | { "group": "<Group>" } | { "everyone": true } | { "email": "<address>" }, ... ], "remove": [ ... ] } (each optional, together 1 to 100 entries, no entry in both)"#;
+const SHARING_FORM: &str = r#"{ "add": [ { "user": "<user id>" } | { "group": "<Group>" } | { "everyone": true } | { "email": "<address>" }, ... ], "remove": [ ... ] } (each optional, together 1 to 100 entries, no entry in both)"#;
+
+/// What a body of a change of `list` says of how it should be written.
+pub(crate) fn list_form(list: List) -> &'static str {
+    match list {
+        List::Contributors => CONTRIBUTORS_FORM,
+        List::SharedWith => SHARING_FORM,
+    }
+}
 
 /// The most entries one change of a list holds, `add` and `remove`
 /// together.
@@ -487,181 +616,141 @@ const MAX_ENTRIES_A_CHANGE: usize = 100;
 pub(crate) const MAX_ENTRY_BYTES: usize = 256;
 
 /// One entry of a change: exactly one of `user`, `group`, `everyone` (for
-/// whom it is shared with only, and only `true`) and `email`; other keys
-/// are ignored.
-fn read_entry(value: &RawValue, list: List) -> Result<Asked, FormProblem> {
-    let entry = Object::read_value(value)?;
-    let text = |key: &str| -> Result<Option<String>, FormProblem> {
-        match entry.0.get(key) {
-            None => Ok(None),
-            Some(value) => {
-                let text: String =
-                    serde_json::from_str(value.get()).map_err(|_| FormProblem::NotAString {
-                        key: key.to_owned(),
-                    })?;
-                if resources::fits_text(&text, MAX_ENTRY_BYTES) {
-                    Ok(Some(text))
-                } else {
-                    Err(FormProblem::EntryBounds {
-                        key: key.to_owned(),
-                    })
-                }
+/// whom it is shared with only, and only `true`) and `email`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EntryIn {
+    #[serde(default, deserialize_with = "given")]
+    user: Option<String>,
+    #[serde(default, deserialize_with = "given")]
+    group: Option<String>,
+    #[serde(default, deserialize_with = "given")]
+    email: Option<String>,
+    #[serde(default, deserialize_with = "given")]
+    everyone: Option<bool>,
+}
+
+/// The body of a change of a list: `SHARING` is whom it is shared with
+/// (`everyone` may be an entry), else its Contributors.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ChangeIn<const SHARING: bool> {
+    #[serde(default, deserialize_with = "given")]
+    add: Option<AtMost<MAX_ENTRIES_A_CHANGE, ObjectOnly<EntryIn>>>,
+    #[serde(default, deserialize_with = "given")]
+    remove: Option<AtMost<MAX_ENTRIES_A_CHANGE, ObjectOnly<EntryIn>>>,
+}
+
+impl Sends for ChangeIn<false> {
+    const FORM: &'static str = CONTRIBUTORS_FORM;
+}
+
+impl Sends for ChangeIn<true> {
+    const FORM: &'static str = SHARING_FORM;
+}
+
+impl EntryIn {
+    fn into_asked(self, list: List) -> Result<Asked, FormProblem> {
+        let text = |key: &'static str, value: Option<String>| match value {
+            Some(text) if !resources::fits_text(&text, MAX_ENTRY_BYTES) => {
+                Err(FormProblem::EntryBounds { key })
             }
+            other => Ok(other),
+        };
+        let user = text("user", self.user)?;
+        let group = text("group", self.group)?;
+        let email = text("email", self.email)?;
+        let everyone = match self.everyone {
+            None => false,
+            Some(true) => true,
+            Some(false) => return Err(FormProblem::Fixed("everyone is not true")),
+        };
+        if everyone && list == List::Contributors {
+            return Err(FormProblem::Fixed(
+                "everyone cannot be a Contributor: name a person or a Group",
+            ));
         }
-    };
-    let user = text("user")?;
-    let group = text("group")?;
-    let email = text("email")?;
-    let everyone = match entry.0.get("everyone") {
-        None => false,
-        Some(value) if value.get() == "true" => true,
-        Some(_) => return Err(FormProblem::Fixed("everyone is not true")),
-    };
-    if everyone && list == List::Contributors {
-        return Err(FormProblem::Fixed(
-            "everyone cannot be a Contributor: name a person or a Group",
-        ));
-    }
-    match (user, group, email, everyone) {
-        (Some(id), None, None, false) => Ok(Asked::Entry(Named::User(id))),
-        (None, Some(group), None, false) => Ok(Asked::Entry(Named::Group(group))),
-        (None, None, Some(email), false) => Ok(Asked::Email(email)),
-        (None, None, None, true) => Ok(Asked::Entry(Named::Everyone)),
-        (None, None, None, false) => Err(FormProblem::Fixed(
-            "an entry names nothing: give user, group, email or everyone",
-        )),
-        _ => Err(FormProblem::Fixed(
-            "an entry names more than one thing: give one of user, group, email, everyone",
-        )),
+        match (user, group, email, everyone) {
+            (Some(id), None, None, false) => Ok(Asked::Entry(Named::User(id))),
+            (None, Some(group), None, false) => Ok(Asked::Entry(Named::Group(group))),
+            (None, None, Some(email), false) => Ok(Asked::Email(email)),
+            (None, None, None, true) => Ok(Asked::Entry(Named::Everyone)),
+            (None, None, None, false) => Err(FormProblem::Fixed(
+                "an entry names nothing: give user, group, email or everyone",
+            )),
+            _ => Err(FormProblem::Fixed(
+                "an entry names more than one thing: give one of user, group, email, everyone",
+            )),
+        }
     }
 }
 
-/// The body of a change of `list`: `add` and `remove`, each an array when
-/// given, at least one given, 1 to [`MAX_ENTRIES_A_CHANGE`] entries in all,
-/// none in both (an email compared letter case ignored).
-pub(super) fn read_change(body: &[u8], list: List) -> Result<Change, FormProblem> {
-    let object = Object::read(body)?;
-    let mut lists: [Vec<Asked>; 2] = [Vec::new(), Vec::new()];
-    let mut given = false;
-    for (key, into) in ["add", "remove"].into_iter().zip(&mut lists) {
-        let Some(value) = object.0.get(key) else {
-            continue;
-        };
-        given = true;
-        let entries: Vec<&RawValue> =
-            serde_json::from_str(value.get()).map_err(|_| FormProblem::NotAnArray { key })?;
-        if entries.len() > MAX_ENTRIES_A_CHANGE {
+impl<const SHARING: bool> ChangeIn<SHARING> {
+    /// The change of `list`: `add` and `remove` at least one given, 1 to
+    /// [`MAX_ENTRIES_A_CHANGE`] entries in all, none in both (an email
+    /// compared letter case ignored).
+    pub(super) fn into_change(self, list: List) -> Result<Change, FormProblem> {
+        let given_any = self.add.is_some() || self.remove.is_some();
+        let mut lists: [Vec<Asked>; 2] = [Vec::new(), Vec::new()];
+        for ((key, entries), into) in [("add", self.add), ("remove", self.remove)]
+            .into_iter()
+            .zip(&mut lists)
+        {
+            let entries = entries.map(|list| list.0).unwrap_or_default();
+            if entries.len() > MAX_ENTRIES_A_CHANGE {
+                return Err(FormProblem::TooManyEntries);
+            }
+            for (index, ObjectOnly(entry)) in entries.into_iter().enumerate() {
+                into.push(entry.into_asked(list).map_err(|inner| FormProblem::Entry {
+                    list: key,
+                    index,
+                    inner: Box::new(inner),
+                })?);
+            }
+        }
+        let [add, remove] = lists;
+        if !given_any {
+            return Err(FormProblem::Fixed("neither add nor remove is given"));
+        }
+        let count = add.len().saturating_add(remove.len());
+        if count == 0 {
+            return Err(FormProblem::Fixed("no entry is given"));
+        }
+        if count > MAX_ENTRIES_A_CHANGE {
             return Err(FormProblem::TooManyEntries);
         }
-        for (index, entry) in entries.into_iter().enumerate() {
-            into.push(read_entry(entry, list).map_err(|inner| FormProblem::Entry {
-                list: key,
-                index,
-                inner: Box::new(inner),
-            })?);
+        let same = |a: &Asked, b: &Asked| match (a, b) {
+            (Asked::Email(a), Asked::Email(b)) => a.to_lowercase() == b.to_lowercase(),
+            _ => a == b,
+        };
+        if add.iter().any(|a| remove.iter().any(|r| same(a, r))) {
+            return Err(FormProblem::Fixed(
+                "the same entry is both in add and in remove",
+            ));
         }
-    }
-    let [add, remove] = lists;
-    if !given {
-        return Err(FormProblem::Fixed("neither add nor remove is given"));
-    }
-    let count = add.len().saturating_add(remove.len());
-    if count == 0 {
-        return Err(FormProblem::Fixed("no entry is given"));
-    }
-    if count > MAX_ENTRIES_A_CHANGE {
-        return Err(FormProblem::TooManyEntries);
-    }
-    let same = |a: &Asked, b: &Asked| match (a, b) {
-        (Asked::Email(a), Asked::Email(b)) => a.to_lowercase() == b.to_lowercase(),
-        _ => a == b,
-    };
-    if add.iter().any(|a| remove.iter().any(|r| same(a, r))) {
-        return Err(FormProblem::Fixed(
-            "the same entry is both in add and in remove",
-        ));
-    }
-    Ok(Change { list, add, remove })
-}
-
-/// A JSON object read strictly: an object (never an array standing in for
-/// one), each key at most once, and its values kept as text until asked
-/// for by type. Keys the request does not have are ignored.
-pub(super) struct Object<'a>(BTreeMap<String, &'a RawValue>);
-
-impl<'de> Deserialize<'de> for Object<'de> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Keys;
-        impl<'de> Visitor<'de> for Keys {
-            type Value = Object<'de>;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a JSON object")
-            }
-            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Object<'de>, M::Error> {
-                let mut entries = BTreeMap::new();
-                while let Some((key, value)) = map.next_entry::<String, &'de RawValue>()? {
-                    if entries.contains_key(&key) {
-                        return Err(de::Error::custom(format_args!(
-                            "the key {key:?} is given twice"
-                        )));
-                    }
-                    entries.insert(key, value);
-                }
-                Ok(Object(entries))
-            }
-        }
-        deserializer.deserialize_map(Keys)
+        Ok(Change { list, add, remove })
     }
 }
 
-impl<'a> Object<'a> {
-    pub(super) fn read(json: &'a [u8]) -> Result<Self, FormProblem> {
-        serde_json::from_slice(json).map_err(FormProblem::Json)
-    }
-
-    fn read_value(value: &'a RawValue) -> Result<Self, FormProblem> {
-        serde_json::from_str(value.get()).map_err(FormProblem::Json)
-    }
-
-    fn required<T: DeserializeOwned>(&self, key: &str) -> Result<T, FormProblem> {
-        let value = self.0.get(key).ok_or_else(|| FormProblem::Missing {
-            key: key.to_owned(),
-        })?;
-        serde_json::from_str(value.get()).map_err(|e| FormProblem::under(key, e))
-    }
-
-    /// Absent and `null` are both `None`.
-    fn optional<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>, FormProblem> {
-        match self.0.get(key) {
-            None => Ok(None),
-            Some(value) => {
-                serde_json::from_str(value.get()).map_err(|e| FormProblem::under(key, e))
-            }
-        }
-    }
-
-    /// Like [`Object::required`], with `problem` as the only message.
-    fn fixed<T: DeserializeOwned>(
-        &self,
-        key: &str,
-        problem: &'static str,
-    ) -> Result<T, FormProblem> {
-        self.required(key).map_err(|_| FormProblem::Fixed(problem))
-    }
-
-    fn object(&self, key: &str) -> Result<Object<'a>, FormProblem> {
-        let value = self.0.get(key).ok_or_else(|| FormProblem::Missing {
-            key: key.to_owned(),
-        })?;
-        Self::read_value(value).map_err(|inner| FormProblem::Under {
-            key: key.to_owned(),
-            inner: Box::new(inner),
-        })
-    }
-}
-
+/// `PATCH /v1/resources/<name>`
 pub(super) const PATCH_FORM: &str =
     r#"{ "description"?: "<text>", "owner"?: "<text>", "contact"?: "<text>" } (at least one)"#;
+
+/// The body of a change of a Resource's texts.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PatchIn {
+    #[serde(default, deserialize_with = "given")]
+    description: Option<String>,
+    #[serde(default, deserialize_with = "given")]
+    owner: Option<String>,
+    #[serde(default, deserialize_with = "given")]
+    contact: Option<String>,
+}
+
+impl Sends for PatchIn {
+    const FORM: &'static str = PATCH_FORM;
+}
 
 /// `PATCH /v1/resources/<name>`: the fields given, each checked as a
 /// registration's.
@@ -687,7 +776,55 @@ impl TextChange {
     }
 }
 
+impl PatchIn {
+    /// At least one of the three, each as a registration takes it.
+    pub(super) fn into_change(self) -> Result<TextChange, FormProblem> {
+        if self.description.is_none() && self.owner.is_none() && self.contact.is_none() {
+            return Err(FormProblem::Fixed(
+                "at least one of description, owner or contact is needed",
+            ));
+        }
+        if let Some(text) = &self.description {
+            text_bounds(text, 0, 2_048, true, "description")?;
+        }
+        if let Some(text) = &self.owner {
+            text_bounds(text, 1, 256, false, "owner")?;
+        }
+        if let Some(text) = &self.contact {
+            text_bounds(text, 1, 256, false, "contact")?;
+        }
+        Ok(TextChange {
+            description: self.description,
+            owner: self.owner,
+            contact: self.contact,
+        })
+    }
+}
+
+/// `PUT /v1/resources/<name>/connection`
 pub(super) const LOGINS_FORM: &str = r#"{ "host"?: "<host>", "port"?: <1 to 65535>, "database"?: "<database>", "read"?: { "role", "password" }, "write"?: { "role", "password" } | null, "structure"?: { "role", "password" } | null } (at least one)"#;
+
+/// The body of a replacement of a Resource's logins.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct LoginsIn {
+    #[serde(default, deserialize_with = "given")]
+    host: Option<String>,
+    #[serde(default, deserialize_with = "given")]
+    port: Option<u16>,
+    #[serde(default, deserialize_with = "given")]
+    database: Option<String>,
+    #[serde(default, deserialize_with = "given")]
+    read: Option<ObjectOnly<LoginIn>>,
+    #[serde(default, deserialize_with = "nullable")]
+    write: Option<Option<ObjectOnly<LoginIn>>>,
+    #[serde(default, deserialize_with = "nullable")]
+    structure: Option<Option<ObjectOnly<LoginIn>>>,
+}
+
+impl Sends for LoginsIn {
+    const FORM: &'static str = LOGINS_FORM;
+}
 
 /// `PUT .../connection`: the members given, each checked as a
 /// registration's.
@@ -702,162 +839,83 @@ pub(super) struct LoginsChange {
     pub(super) members: Vec<&'static str>,
 }
 
-pub(super) fn read_logins_change(body: &[u8]) -> Result<LoginsChange, FormProblem> {
-    const HOST: &str = "host is 1 to 253 bytes, with no NUL";
-    const DATABASE: &str = "database is 1 to 63 bytes, with no NUL";
-    const ROLE: &str = "a login's role is 1 to 63 bytes, with no NUL";
-    const PASSWORD: &str = "a login's password is 1 to 1,024 bytes, with no NUL";
-    let object = Object::read(body)
-        .map_err(|_| FormProblem::Fixed("the body is not a JSON object with each key once"))?;
-    let bounded = |value: &str, min: usize, max: usize, message: &'static str| {
-        if value.len() < min || value.len() > max || value.contains('\0') {
-            Err(FormProblem::Fixed(message))
-        } else {
-            Ok(())
+impl LoginsIn {
+    /// The members given, each within its bounds, at least one.
+    pub(super) fn into_change(self) -> Result<LoginsChange, FormProblem> {
+        const HOST: &str = "host is 1 to 253 bytes, with no NUL";
+        const DATABASE: &str = "database is 1 to 63 bytes, with no NUL";
+        let login = |ObjectOnly(login): ObjectOnly<LoginIn>| -> Result<Login, FormProblem> {
+            bounded(&login.role, 1, IDENTIFIER_BYTES, ROLE)?;
+            bounded(&login.password, 1, 1_024, PASSWORD)?;
+            Ok(Login::new(login.role, login.password))
+        };
+        let mut change = LoginsChange::default();
+        if let Some(host) = self.host {
+            bounded(&host, 1, MOST_HOST_BYTES, HOST)?;
+            change.host = Some(host);
+            change.members.push("host");
         }
-    };
-    let login = |value: &RawValue| -> Result<resources::Login, FormProblem> {
-        let login = Object::read_value(value).map_err(|_| {
-            FormProblem::Fixed("a login is not an object { role, password } with each key once")
-        })?;
-        let role: String = login.fixed("role", "a login's role is missing or not a string")?;
-        let password: String =
-            login.fixed("password", "a login's password is missing or not a string")?;
-        bounded(&role, 1, IDENTIFIER_BYTES, ROLE)?;
-        bounded(&password, 1, 1_024, PASSWORD)?;
-        Ok(resources::Login::new(role, password))
-    };
-    let mut change = LoginsChange::default();
-    if let Some(value) = object.0.get("host") {
-        let host: String = serde_json::from_str(value.get())
-            .map_err(|_| FormProblem::Fixed("host is not a string"))?;
-        bounded(&host, 1, MOST_HOST_BYTES, HOST)?;
-        change.host = Some(host);
-        change.members.push("host");
-    }
-    if let Some(value) = object.0.get("port") {
-        let port: u16 = serde_json::from_str(value.get())
-            .map_err(|_| FormProblem::Fixed("port is not a number from 1 to 65535"))?;
-        if port == 0 {
-            return Err(FormProblem::Fixed("port is not a number from 1 to 65535"));
+        if let Some(port) = self.port {
+            if port == 0 {
+                return Err(FormProblem::Fixed("port is not a number from 1 to 65535"));
+            }
+            change.port = Some(port);
+            change.members.push("port");
         }
-        change.port = Some(port);
-        change.members.push("port");
-    }
-    if let Some(value) = object.0.get("database") {
-        let database: String = serde_json::from_str(value.get())
-            .map_err(|_| FormProblem::Fixed("database is not a string"))?;
-        bounded(&database, 1, IDENTIFIER_BYTES, DATABASE)?;
-        change.database = Some(database);
-        change.members.push("database");
-    }
-    if let Some(value) = object.0.get("read") {
-        if value.get() == "null" {
+        if let Some(database) = self.database {
+            bounded(&database, 1, IDENTIFIER_BYTES, DATABASE)?;
+            change.database = Some(database);
+            change.members.push("database");
+        }
+        if let Some(read) = self.read {
+            change.read = Some(login(read)?);
+            change.members.push("read");
+        }
+        for (member, given, slot) in [
+            ("write", self.write, &mut change.write),
+            ("structure", self.structure, &mut change.structure),
+        ] {
+            let Some(given) = given else {
+                continue;
+            };
+            *slot = Some(given.map(login).transpose()?);
+            change.members.push(member);
+        }
+        if change.members.is_empty() {
             return Err(FormProblem::Fixed(
-                "read cannot be removed: a Resource always has its read login",
+                "at least one member of the connection must be given",
             ));
         }
-        change.read = Some(login(value)?);
-        change.members.push("read");
+        Ok(change)
     }
-    for (member, slot) in [
-        ("write", &mut change.write),
-        ("structure", &mut change.structure),
-    ] {
-        let Some(value) = object.0.get(member) else {
-            continue;
-        };
-        *slot = if value.get() == "null" {
-            Some(None)
-        } else {
-            Some(Some(login(value)?))
-        };
-        change.members.push(member);
-    }
-    if change.members.is_empty() {
-        return Err(FormProblem::Fixed(
-            "at least one member of the connection must be given",
-        ));
-    }
-    Ok(change)
-}
-
-pub(super) fn read_text_change(body: &[u8]) -> Result<TextChange, FormProblem> {
-    let object = Object::read(body)
-        .map_err(|_| FormProblem::Fixed("the body is not a JSON object with each key once"))?;
-    let mut change = TextChange {
-        description: None,
-        owner: None,
-        contact: None,
-    };
-    for (field, slot) in [
-        ("description", &mut change.description),
-        ("owner", &mut change.owner),
-        ("contact", &mut change.contact),
-    ] {
-        let Some(value) = object.0.get(field) else {
-            continue;
-        };
-        let text: String = serde_json::from_str(value.get()).map_err(|_| {
-            FormProblem::Fixed(match field {
-                "description" => "description is not a string",
-                "owner" => "owner is not a string",
-                _ => "contact is not a string",
-            })
-        })?;
-        let (min, max, line_ends) = match field {
-            "description" => (0, 2_048, true),
-            _ => (1, 256, false),
-        };
-        if text.len() < min || text.len() > max || text.contains('\0') {
-            return Err(FormProblem::Fixed(match field {
-                "description" => "description is 2,048 bytes at most, with no NUL",
-                "owner" => "owner is 1 to 256 bytes, with no NUL",
-                _ => "contact is 1 to 256 bytes, with no NUL",
-            }));
-        }
-        if text
-            .chars()
-            .any(|c| c.is_control() && !(line_ends && (c == '\n' || c == '\r')))
-        {
-            return Err(FormProblem::Fixed(match field {
-                "description" => "description has a control character other than a line end",
-                "owner" => "owner has a control character",
-                _ => "contact has a control character",
-            }));
-        }
-        *slot = Some(text);
-    }
-    if change.description.is_none() && change.owner.is_none() && change.contact.is_none() {
-        return Err(FormProblem::Fixed(
-            "at least one of description, owner or contact is needed",
-        ));
-    }
-    Ok(change)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // The expected sentences are the literals and the `format!`s of the code
-    // before `FormProblem` existed; what the JSON parser says is built with
-    // the parser itself, as that code did.
-    fn said<T>(result: Result<T, FormProblem>) -> String {
-        result.err().map(|e| e.to_string()).unwrap_or_default()
-    }
-
-    fn json_error<T: DeserializeOwned>(text: &str) -> String {
-        serde_json::from_str::<T>(text)
-            .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default()
-    }
+    use crate::api::error::{ApiError, BodyProblem};
+    use crate::api::extract::NoMembers;
 
     const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
 
-    fn version(rest: &str) -> String {
-        format!(r#"{{"bundle":"x","git_commit":"{COMMIT}",{rest}}}"#)
+    fn version(rest: &str) -> Result<NewVersion, String> {
+        let body = format!(r#"{{"bundle":"x","git_commit":"{COMMIT}",{rest}}}"#);
+        read_version(body.as_bytes()).map_err(|e| ApiError::answer(&e).status.to_string())
+    }
+
+    fn said<T: serde::de::DeserializeOwned + Sends>(body: &str) -> Option<String> {
+        ApiJson::<T>::parse(body.as_bytes()).err().map(|e| match e {
+            ApiError::Malformed { problem, .. } => format!("{problem:?}"),
+            other => format!("{other}"),
+        })
+    }
+
+    fn invalid(result: Result<NewVersion, ApiError>) -> String {
+        match result {
+            Err(ApiError::Invalid { problem, .. }) => problem.to_string(),
+            Err(other) => format!("{other}"),
+            Ok(_) => "taken".to_owned(),
+        }
     }
 
     fn declared(resources: &str) -> String {
@@ -865,107 +923,66 @@ mod tests {
     }
 
     #[test]
-    fn the_create_form_and_the_object_say_the_old_words() {
-        let read = |body: &str| said(CreateApplication::read(body.as_bytes()));
-        assert_eq!(read("{}"), "name is missing");
-        assert_eq!(
-            read(r#"{"name":5}"#),
-            format!("name: {}", json_error::<String>("5"))
-        );
-        assert_eq!(
-            read(r#"{"name":"a","description":5}"#),
-            format!("description: {}", json_error::<String>("5"))
-        );
-        assert_eq!(
-            read(r#"["a"]"#),
-            serde_json::from_slice::<Object>(br#"["a"]"#)
-                .err()
-                .map(|e| e.to_string())
-                .unwrap_or_default()
-        );
-        let twice = r#"{"name":"a","name":"b"}"#;
-        assert_eq!(
-            read(twice),
-            serde_json::from_slice::<Object>(twice.as_bytes())
-                .err()
-                .map(|e| e.to_string())
-                .unwrap_or_default()
-        );
-        assert!(read(twice).starts_with("the key \"name\" is given twice"));
+    fn a_body_is_an_object_with_each_member_once_and_no_member_it_does_not_have() {
+        assert!(ApiJson::<CreateIn>::parse(br#"{"name":"a"}"#).is_ok());
+        assert!(ApiJson::<CreateIn>::parse(br#"{"name":"a","description":null}"#).is_ok());
+        for body in [
+            &br#"["a"]"#[..],
+            br#"{"name":"a","name":"b"}"#,
+            br#"{"name":5}"#,
+            br#"{}"#,
+            br#"{"name":"a","other":[1]}"#,
+            b"{\"name\":\"\xff\"}",
+        ] {
+            assert!(
+                ApiJson::<CreateIn>::parse(body).is_err(),
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+        }
+        assert!(said::<NoMembers>(r#"{"a":1}"#).is_some());
     }
 
     #[test]
-    fn a_version_says_the_old_words() {
+    fn a_version_is_refused_for_what_it_declares_and_never_decided_by_the_last_of_two() {
         let resources = declared(r#"{"r":{"kind":"postgres","access":"read"}}"#);
-        let read = |rest: &str| said(read_version(version(rest).as_bytes()));
+        assert!(version(&resources).is_ok());
+        for rest in [
+            r#""x":1"#.to_owned(),
+            r#""declared_access":[{"resources":{}}]"#.to_owned(),
+            declared(r#"{"r":["postgres","read"]}"#),
+            declared(
+                r#"{"r":{"kind":"postgres","access":"read"},"r":{"kind":"postgres","access":"write"}}"#,
+            ),
+            format!("{resources},\"extra\":1"),
+        ] {
+            assert!(version(&rest).is_err(), "{rest}");
+        }
+        let bad_commit = format!(r#"{{"bundle":"x","git_commit":"abc",{resources}}}"#);
         assert_eq!(
-            said(read_version(
-                format!(r#"{{"bundle":"x","git_commit":"abc",{resources}}}"#).as_bytes()
-            )),
+            invalid(read_version(bad_commit.as_bytes())),
             "git_commit is not 40 hex characters"
         );
-        assert_eq!(read(r#""x":1"#), "declared_access is missing");
+        let storage = declared(r#"{"r":{"kind":"storage","access":"structure"}}"#);
         assert_eq!(
-            read(r#""declared_access":5"#),
-            format!("declared_access: {}", object_error("5"))
-        );
-        assert_eq!(read(r#""declared_access":{}"#), "resources is missing");
-        assert_eq!(
-            read(&declared("5")),
-            format!("resources: {}", object_error("5"))
-        );
-        assert_eq!(
-            read(&declared(r#"{"r":5}"#)),
-            format!("the Resource \"r\": {}", object_error("5"))
-        );
-        assert_eq!(
-            read(&declared(r#"{"r":{"access":"read"}}"#)),
-            "kind is missing"
-        );
-        assert_eq!(
-            read(&declared(
-                r#"{"r":{"kind":"storage","access":"structure"}}"#
+            invalid(read_version(
+                format!(r#"{{"bundle":"x","git_commit":"{COMMIT}",{storage}}}"#).as_bytes()
             )),
             "the Resource \"r\" is declared storage, whose access is read or write, not structure"
         );
-        let with = |extra: &str| read(&format!("{resources},{extra}"));
-        assert_eq!(
-            with(r#""structures":5"#),
-            format!("structures is not an object: {}", object_error("5"))
-        );
+        let with = |extra: &str| {
+            invalid(read_version(
+                format!(r#"{{"bundle":"x","git_commit":"{COMMIT}",{resources},{extra}}}"#)
+                    .as_bytes(),
+            ))
+        };
         assert_eq!(
             with(r#""structures":{"other":"sha256:x"}"#),
             "structures names a Resource the Version does not declare"
         );
         assert_eq!(
-            with(r#""structures":{"r":5}"#),
-            "a value of structures is not a string"
-        );
-        assert_eq!(
             with(r#""structures":{"r":"x"}"#),
             "a value of structures is not sha256: and 64 lower-case hex digits"
-        );
-        let storage = declared(r#"{"s":{"kind":"storage","access":"read"}}"#);
-        assert_eq!(
-            read(&format!(r#"{storage},"structures":{{"s":"x"}}"#)),
-            "structures names a Resource declared storage, which has no structure"
-        );
-        assert_eq!(with(r#""migrations":5"#), "migrations is not an array");
-        assert_eq!(
-            with(r#""migrations":[5]"#),
-            format!("migrations[0]: {}", object_error("5"))
-        );
-        assert_eq!(
-            with(r#""migrations":[{"sql":"s"}]"#),
-            "migrations[0]: name is missing"
-        );
-        assert_eq!(
-            with(r#""migrations":[{"name":5,"sql":"s"}]"#),
-            format!("migrations[0]: name: {}", json_error::<String>("5"))
-        );
-        assert_eq!(
-            with(r#""migrations":[{"name":"a","sql":5}]"#),
-            format!("migrations[0]: sql: {}", json_error::<String>("5"))
         );
         assert_eq!(
             with(r#""migrations":[{"name":"a","sql":"s"},{"name":"b c","sql":"s"}]"#),
@@ -980,164 +997,227 @@ mod tests {
             "migrations[1].name is given twice"
         );
         assert!(
-            read_version(
-                format!("{{{resources},\"bundle\":\"x\",\"git_commit\":\"{COMMIT}\"}}").as_bytes()
-            )
+            version(&format!(
+                "{resources},\"migrations\":null,\"structures\":null"
+            ))
             .is_ok()
         );
     }
 
-    fn object_error(text: &str) -> String {
-        serde_json::from_str::<Object>(text)
-            .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default()
-    }
-
     #[test]
-    fn a_grant_and_a_go_back_say_the_old_words() {
-        let grant = |body: &str| said(read_grant(body.as_bytes()));
-        assert_eq!(grant("{}"), "group is missing");
-        assert_eq!(grant(r#"{"group":"g"}"#), "access is missing");
+    fn a_grant_and_a_go_back_are_checked_after_they_are_read() {
+        let read = |body: &str| {
+            ApiJson::<GrantIn>::parse(body.as_bytes())
+                .map(|g| g.into_grant().map_err(|p| p.to_string()))
+        };
+        assert!(read("{}").is_err());
         assert_eq!(
-            grant(r#"{"group":"","access":"read"}"#),
-            "group is not 1 to 256 bytes without control characters"
+            read(r#"{"group":"","access":"read"}"#).ok(),
+            Some(Err(
+                "group is not 1 to 256 bytes without control characters".to_owned()
+            ))
         );
         assert_eq!(
-            grant(r#"{"group":"g","access":"x"}"#),
-            "access is not one of structure, read, write"
+            read(r#"{"group":"g","access":"x"}"#).ok(),
+            Some(Err("access is not one of structure, read, write".to_owned()))
         );
-        let back = |body: &str| said(read_go_back(body.as_bytes()));
-        assert_eq!(back(r#"{"from":0}"#), "from is not a positive integer");
+        let back = |body: &str| {
+            ApiJson::<GoBackIn>::parse(body.as_bytes())
+                .map(|b| b.into_versions().map_err(|p| p.to_string()))
+        };
+        assert!(back(r#"{"from":-1}"#).is_err());
+        assert!(back(r#"{"from":3,"to":"x"}"#).is_err());
         assert_eq!(
-            back(r#"{"from":-1}"#),
-            format!("from: {}", json_error::<u64>("-1"))
+            back(r#"{"from":0}"#).ok(),
+            Some(Err("from is not a positive integer".to_owned()))
         );
         let below =
             "to is not a positive integer below from: only an earlier Version can be gone back to";
-        assert_eq!(back(r#"{"from":3,"to":0}"#), below);
-        assert_eq!(back(r#"{"from":3,"to":3}"#), below);
         assert_eq!(
-            back(r#"{"from":3,"to":"x"}"#),
-            format!("to: {}", json_error::<u64>(r#""x""#))
+            back(r#"{"from":3,"to":3}"#).ok(),
+            Some(Err(below.to_owned()))
         );
-        assert_eq!(read_go_back(br#"{"from":3}"#).ok(), Some((3, 2)));
+        assert_eq!(back(r#"{"from":3}"#).ok(), Some(Ok((3, 2))));
     }
 
     #[test]
-    fn a_change_says_the_old_words() {
-        let read = |body: &str, list: List| said(read_change(body.as_bytes(), list));
-        let shared = |body: &str| read(body, List::SharedWith);
-        assert_eq!(shared("{}"), "neither add nor remove is given");
-        assert_eq!(shared(r#"{"add":[]}"#), "no entry is given");
-        assert_eq!(shared(r#"{"add":5}"#), "add is not an array of entries");
-        assert_eq!(
-            shared(r#"{"remove":"x"}"#),
-            "remove is not an array of entries"
-        );
-        let many = format!("[{}]", vec![r#"{"user":"u"}"#; 101].join(","));
-        assert_eq!(
-            shared(&format!(r#"{{"add":{many}}}"#)),
-            "more than 100 entries in one request"
-        );
-        let sixty = |name: &str| {
-            let entries: Vec<String> = (0..60)
-                .map(|i| format!(r#"{{"user":"{name}{i}"}}"#))
-                .collect();
-            format!("[{}]", entries.join(","))
+    fn a_change_is_counted_and_checked_entry_by_entry() {
+        let read = |body: &str, list: List| {
+            ApiJson::<ChangeIn<true>>::parse(body.as_bytes())
+                .map(|c| c.into_change(list).map(|_| ()).map_err(|p| p.to_string()))
         };
+        let shared = |body: &str| read(body, List::SharedWith).ok();
         assert_eq!(
-            shared(&format!(
-                r#"{{"add":{},"remove":{}}}"#,
-                sixty("a"),
-                sixty("b")
-            )),
-            "more than 100 entries in one request"
+            shared("{}"),
+            Some(Err("neither add nor remove is given".to_owned()))
+        );
+        assert_eq!(
+            shared(r#"{"add":[]}"#),
+            Some(Err("no entry is given".to_owned()))
+        );
+        assert!(read(r#"{"add":5}"#, List::SharedWith).is_err());
+        assert!(read(r#"{"add":null}"#, List::SharedWith).is_err());
+        assert!(read(r#"{"add":[{"user":null}]}"#, List::SharedWith).is_err());
+        let many = format!("[{}]", vec![r#"{"user":"u"}"#; 101].join(","));
+        // The element past 100 is refused while the array is read, with the
+        // refusal of the count (`400` `malformed`, as the count's was).
+        assert!(matches!(
+            ApiJson::<ChangeIn<true>>::parse(format!(r#"{{"add":{many}}}"#).as_bytes()),
+            Err(ApiError::Malformed {
+                problem: BodyProblem::TooMany { most: 100, .. },
+                ..
+            })
+        ));
+        // Past 100 in all is the count's, as before.
+        let fifty = format!("[{}]", vec![r#"{"user":"u"}"#; 51].join(","));
+        assert_eq!(
+            shared(&format!(r#"{{"add":{fifty},"remove":{fifty}}}"#)),
+            Some(Err("more than 100 entries in one request".to_owned()))
         );
         assert_eq!(
             shared(r#"{"add":[{"user":"u"}],"remove":[{"user":"u"}]}"#),
-            "the same entry is both in add and in remove"
+            Some(Err("the same entry is both in add and in remove".to_owned()))
         );
         assert_eq!(
             shared(r#"{"add":[{"email":"A@x.example"}],"remove":[{"email":"a@X.example"}]}"#),
-            "the same entry is both in add and in remove"
-        );
-        assert_eq!(
-            shared(r#"{"add":[5]}"#),
-            format!("add[0]: {}", object_error("5"))
-        );
-        assert_eq!(
-            shared(r#"{"add":[{"user":"u"},{"user":5}]}"#),
-            "add[1]: user is not a string"
+            Some(Err("the same entry is both in add and in remove".to_owned()))
         );
         assert_eq!(
             shared(r#"{"remove":[{"group":""}]}"#),
-            "remove[0]: group is not 1 to 256 bytes without control characters"
+            Some(Err(
+                "remove[0]: group is not 1 to 256 bytes without control characters".to_owned()
+            ))
         );
         assert_eq!(
             shared(r#"{"add":[{"everyone":false}]}"#),
-            "add[0]: everyone is not true"
+            Some(Err("add[0]: everyone is not true".to_owned()))
         );
         assert_eq!(
-            read(r#"{"add":[{"everyone":true}]}"#, List::Contributors),
-            "add[0]: everyone cannot be a Contributor: name a person or a Group"
+            read(r#"{"add":[{"everyone":true}]}"#, List::Contributors).ok(),
+            Some(Err(
+                "add[0]: everyone cannot be a Contributor: name a person or a Group".to_owned()
+            ))
         );
         assert_eq!(
             shared(r#"{"add":[{}]}"#),
-            "add[0]: an entry names nothing: give user, group, email or everyone"
+            Some(Err(
+                "add[0]: an entry names nothing: give user, group, email or everyone".to_owned()
+            ))
         );
         assert_eq!(
             shared(r#"{"add":[{"user":"u","group":"g"}]}"#),
-            "add[0]: an entry names more than one thing: give one of user, group, email, everyone"
+            Some(Err(
+                "add[0]: an entry names more than one thing: give one of user, group, email, everyone"
+                    .to_owned()
+            ))
         );
-        assert!(read_change(br#"{"add":[{"everyone":true}]}"#, List::SharedWith).is_ok());
+        assert!(
+            read(r#"{"add":[{"everyone":true}]}"#, List::SharedWith)
+                .is_ok_and(|change| change.is_ok())
+        );
     }
 
     #[test]
-    fn the_dashboards_sentence_and_the_json_error_pass_through_unchanged() {
+    fn the_texts_and_logins_of_a_resource_are_checked_and_never_repeated() {
+        let patch = |body: &str| {
+            ApiJson::<PatchIn>::parse(body.as_bytes()).map(|p| {
+                p.into_change()
+                    .map(|c| c.fields())
+                    .map_err(|p| p.to_string())
+            })
+        };
         assert_eq!(
-            FormProblem::Page("A sentence.".to_owned()).to_string(),
-            "A sentence."
+            patch("{}").ok(),
+            Some(Err(
+                "at least one of description, owner or contact is needed".to_owned()
+            ))
+        );
+        assert!(patch(r#"{"owner":1}"#).is_err());
+        assert!(patch(r#"{"owner":null}"#).is_err());
+        assert_eq!(
+            patch(r#"{"owner":"a\u0001"}"#).ok(),
+            Some(Err("owner has a control character".to_owned()))
+        );
+        assert_eq!(patch(r#"{"owner":"a"}"#).ok(), Some(Ok(vec!["owner"])));
+        let logins = |body: &str| {
+            ApiJson::<LoginsIn>::parse(body.as_bytes()).map(|l| {
+                l.into_change()
+                    .map(|c| c.members)
+                    .map_err(|p| p.to_string())
+            })
+        };
+        assert_eq!(
+            logins("{}").ok(),
+            Some(Err(
+                "at least one member of the connection must be given".to_owned()
+            ))
         );
         assert_eq!(
-            said(Object::read(b"{").map(|_| ())),
-            serde_json::from_slice::<Object>(b"{")
+            logins(r#"{"port":0}"#).ok(),
+            Some(Err("port is not a number from 1 to 65535".to_owned()))
+        );
+        assert!(logins(r#"{"read":null}"#).is_err());
+        assert_eq!(
+            logins(r#"{"write":null,"host":"h"}"#).ok(),
+            Some(Ok(vec!["host", "write"]))
+        );
+        // A password of a wrong type is named by its place and never printed.
+        for body in [
+            r#"{"read":{"role":"r","password":7}}"#,
+            r#"{"read":{"role":"r","password":"secret-password","x":1}}"#,
+            r#"{"read":{"role":"secret-role","password":["secret-password"]}}"#,
+        ] {
+            let said = match ApiJson::<LoginsIn>::parse(body.as_bytes()) {
+                Err(error) => format!("{error:?} {}", ApiError::answer(&error).status),
+                Ok(_) => String::new(),
+            };
+            assert!(!said.contains("secret"), "{said}");
+            let message = ApiJson::<LoginsIn>::parse(body.as_bytes())
                 .err()
-                .map(|e| e.to_string())
-                .unwrap_or_default()
-        );
+                .map(|error| String::from_utf8_lossy(&error.answer().body).into_owned())
+                .unwrap_or_default();
+            assert!(message.contains("read."), "{message}");
+            assert!(!message.contains("secret"), "{message}");
+        }
     }
 
-    /// The fixed words of the seven readers that returned `&'static str`
-    /// (HEAD), one input for each distinct sentence the paths here reach.
     #[test]
-    fn the_fixed_readers_say_what_they_said() {
-        let cases: Vec<(String, String)> = vec![
-            (said(read_location(b"x")), "the body is not an object { backend: \"directory\", directory: <a string> } with each key once".into()),
-            (said(read_location(br#"{"backend":"s3","directory":"/a"}"#)), "backend is not \"directory\", the one backend there is".into()),
-            (said(read_resource(b"x")), "the body is not a JSON object with each key once".into()),
-            (said(read_resource(br#"{}"#)), "kind is missing or not a string".into()),
-            (said(read_logins_change(b"x")), "the body is not a JSON object with each key once".into()),
-            (said(read_logins_change(b"{}")), "at least one member of the connection must be given".into()),
-            (said(read_logins_change(br#"{"host":1}"#)), "host is not a string".into()),
-            (said(read_logins_change(br#"{"port":0}"#)), "port is not a number from 1 to 65535".into()),
-            (said(read_logins_change(br#"{"port":"x"}"#)), "port is not a number from 1 to 65535".into()),
-            (said(read_logins_change(br#"{"database":1}"#)), "database is not a string".into()),
-            (said(read_logins_change(br#"{"host":""}"#)), "host is 1 to 253 bytes, with no NUL".into()),
-            (said(read_logins_change(br#"{"read":null}"#)), "read cannot be removed: a Resource always has its read login".into()),
-            (said(read_logins_change(br#"{"read":1}"#)), "a login is not an object { role, password } with each key once".into()),
-            (said(read_logins_change(br#"{"read":{}}"#)), "a login's role is missing or not a string".into()),
-            (said(read_logins_change(br#"{"read":{"role":"r"}}"#)), "a login's password is missing or not a string".into()),
-            (said(read_logins_change(br#"{"read":{"role":"","password":"p"}}"#)), "a login's role is 1 to 63 bytes, with no NUL".into()),
-            (said(read_text_change(b"x")), "the body is not a JSON object with each key once".into()),
-            (said(read_text_change(b"{}")), "at least one of description, owner or contact is needed".into()),
-            (said(read_text_change(br#"{"owner":1}"#)), "owner is not a string".into()),
-            (said(read_text_change(br#"{"contact":""}"#)), "contact is 1 to 256 bytes, with no NUL".into()),
-            (said(read_text_change(br#"{"owner":"a\u0001"}"#)), "owner has a control character".into()),
-            (said(read_text_change(br#"{"description":"a\u0001"}"#)), "description has a control character other than a line end".into()),
-        ];
-        for (got, expected) in cases {
-            assert_eq!(got, expected);
-        }
+    fn a_registration_is_checked_by_its_kind() {
+        let register = |body: &str| {
+            ApiJson::<RegisterIn>::parse(body.as_bytes())
+                .map(|r| r.into_register().map(|_| ()).map_err(|p| p.to_string()))
+        };
+        let texts = r#""name":"d","description":"d","owner":"o","contact":"c""#;
+        let connection = r#""connection":{"host":"h","port":5432,"database":"d","read":{"role":"r","password":"p"}}"#;
+        assert_eq!(
+            register(&format!(r#"{{{texts},"kind":"postgres",{connection}}}"#)).ok(),
+            Some(Ok(()))
+        );
+        assert_eq!(
+            register(&format!(r#"{{{texts},"kind":"postgres"}}"#)).ok(),
+            Some(Err(
+                "connection is missing: a postgres Resource has a connection".to_owned()
+            ))
+        );
+        assert!(register(&format!(r#"{{{texts},"kind":"redis"}}"#)).is_err());
+        assert_eq!(
+            register(&format!(r#"{{{texts},"kind":"storage",{connection}}}"#)).ok(),
+            Some(Err(
+                "a storage Resource has location and no connection".to_owned()
+            ))
+        );
+        assert_eq!(
+            register(&format!(
+                r#"{{{texts},"kind":"storage","location":{{"backend":"directory","directory":"/a"}}}}"#
+            ))
+            .ok(),
+            Some(Ok(()))
+        );
+        assert!(
+            register(&format!(
+                r#"{{{texts},"kind":"storage","location":{{"backend":"s3","directory":"/a"}}}}"#
+            ))
+            .is_err()
+        );
     }
 }

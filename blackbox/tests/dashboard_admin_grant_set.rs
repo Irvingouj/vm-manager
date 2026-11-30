@@ -399,6 +399,83 @@ fn a_field_missing_or_given_twice_is_400_and_nothing_changes() {
 }
 
 #[test]
+fn a_field_given_twice_loses_only_itself_and_the_other_keeps_what_was_typed() {
+    let s = world();
+    let dashboard = Dashboard::new(&s.vm, &administrator());
+    // A Group given twice: its own error, and the choice stays.
+    let answer = dashboard.post_form(&grants_target(NAME), "group=a&group=b&access=read");
+    let page = assert_status_page(answer, &dashboard, 400, "two groups");
+    let errors = field_errors(&page);
+    assert!(
+        errors.iter().all(|(f, _)| f == "group") && !errors.is_empty(),
+        "expected an error beside the Group only, got {errors:?}\n{}",
+        page.describe()
+    );
+    assert_eq!(
+        access_chosen(&page).as_deref(),
+        Some("read"),
+        "the choice stays\n{}",
+        page.describe()
+    );
+    assert!(
+        group_typed(&page).unwrap_or_default().is_empty(),
+        "a Group given twice is not kept\n{}",
+        page.describe()
+    );
+    // A level given twice: its own error, and the Group stays.
+    let answer = dashboard.post_form(&grants_target(NAME), "group=sre&access=read&access=write");
+    let page = assert_status_page(answer, &dashboard, 400, "two levels");
+    let errors = field_errors(&page);
+    assert!(
+        errors.iter().all(|(f, _)| f == "access") && !errors.is_empty(),
+        "expected an error beside the level only, got {errors:?}\n{}",
+        page.describe()
+    );
+    assert_eq!(
+        group_typed(&page).as_deref(),
+        Some("sre"),
+        "the Group stays\n{}",
+        page.describe()
+    );
+    // A field the form does not have is ignored, given twice too.
+    let answer = set_access_with_extra(&dashboard);
+    assert_changed_resource(
+        &answer,
+        &dashboard.url("/"),
+        NAME,
+        "granted",
+        "sre",
+        "a field the page does not name, given twice",
+    );
+    // A `%` that is not an escape: the body is not read, `400`, nothing
+    // changed.
+    let answer = dashboard.post_form(&grants_target(NAME), "group=%zz&access=read");
+    assert_error_page(
+        answer,
+        &dashboard.url("/"),
+        400,
+        "malformed",
+        &resource_target(NAME),
+        "a broken escape in the body",
+    );
+    let answer = dashboard.post_form(&grants_target(NAME), "group=ops&access=read&x=%zz");
+    assert_error_page(
+        answer,
+        &dashboard.url("/"),
+        400,
+        "malformed",
+        &resource_target(NAME),
+        "a broken escape in a field the page does not name",
+    );
+    let grants = api_grants(&s.vm, NAME);
+    assert_eq!(grants.len(), 1, "only the Grant of sre: {grants:?}");
+}
+
+fn set_access_with_extra(dashboard: &Dashboard<'_>) -> Response {
+    dashboard.post_form(&grants_target(NAME), "group=sre&access=read&note=1&note=2")
+}
+
+#[test]
 fn a_body_over_4_kib_is_400_malformed_with_a_way_back_and_nothing_changes() {
     let s = world();
     let dashboard = Dashboard::new(&s.vm, &administrator());

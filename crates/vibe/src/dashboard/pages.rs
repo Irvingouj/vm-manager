@@ -5,7 +5,7 @@
 //! 'self'`), the one theme of the platform's pages (crate::theme), no
 //! script, no outside resource.
 //! Every page is built by `maud::html!`, which escapes everything that is
-//! interpolated, in text and in attributes alike (ADR 0033, rule 20).
+//! interpolated, in text and in attributes alike (ADR 0034, rule 26).
 //!
 //! The `data-vm-...` attributes are what the contract names for a test (and
 //! a Coding agent) to read; the page says the same for a person, by the

@@ -973,6 +973,54 @@ fn a_malformed_filter_is_400_beside_its_field_with_what_was_typed_kept() {
         Some("refused"),
         "the choice made is kept"
     );
+    // A filter given twice loses only itself: it is named by its own error
+    // and holds nothing, and the others keep what was typed.
+    let target = format!("{OPERATION_LOG}?user=wanda&application=board&user=rita&outcome=refused");
+    let page = dashboard(vm).page(&target, 400, &target);
+    assert!(
+        field_errors(&page)
+            .iter()
+            .any(|(f, w)| f == "user" && !w.is_empty()),
+        "{target}: expected `data-vm-field-error=\"user\"`, got {:?}",
+        field_errors(&page)
+    );
+    assert!(
+        field_value(&page, "user").unwrap_or_default().is_empty(),
+        "{target}: a filter given twice is not kept"
+    );
+    assert_eq!(
+        field_value(&page, "application").as_deref(),
+        Some("board"),
+        "{target}: another filter keeps what was typed"
+    );
+    assert_eq!(
+        field_value(&page, "outcome").as_deref(),
+        Some("refused"),
+        "{target}: the choice made is kept"
+    );
+    // A broken escape anywhere, in a parameter the page does not name too,
+    // is refused beside `before`, and nothing typed is kept.
+    for target in [
+        format!("{OPERATION_LOG}?user=wanda&x=%zz"),
+        format!("{OPERATION_LOG}?user=%zz"),
+    ] {
+        let page = dashboard(vm).page(&target, 400, &target);
+        assert!(
+            entries(&page).is_empty(),
+            "{target}: no entry on a query that is not read"
+        );
+        assert!(
+            field_errors(&page)
+                .iter()
+                .any(|(f, w)| f == "before" && !w.is_empty()),
+            "{target}: expected `data-vm-field-error=\"before\"`, got {:?}",
+            field_errors(&page)
+        );
+        assert!(
+            field_value(&page, "user").unwrap_or_default().is_empty(),
+            "{target}: nothing typed is kept"
+        );
+    }
     // `before` that is no positive whole number: over the entries' place,
     // with `a[data-vm-newest]`.
     for before in ["0", "-1", "x", "01"] {

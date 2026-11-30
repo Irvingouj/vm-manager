@@ -1,11 +1,12 @@
+import type { DeclaredAccess, ResourceKind } from "../types.js";
 /** What `readManifest` answers when the Manifest is taken: what the command prints. */
 export interface TakenManifest {
     readonly name: string;
     readonly description: string;
     readonly declared_access: {
         readonly resources: Readonly<Record<string, {
-            readonly kind: "postgres" | "storage";
-            readonly access: "read" | "write";
+            readonly kind: ResourceKind;
+            readonly access: DeclaredAccess;
         }>>;
     };
 }

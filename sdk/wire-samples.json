@@ -1,0 +1,652 @@
+{
+  "//": "Made by crates/vibe/src/gateway/wire_samples.rs. Do not edit: VIBE_WRITE_VOCABULARY=1 cargo test -p vibe --lib wire_samples",
+  "begins": [
+    {
+      "ok": {
+        "tx": "tx-1"
+      }
+    }
+  ],
+  "deletes": [
+    {
+      "ok": {}
+    }
+  ],
+  "failures": [
+    {
+      "kind": "statement",
+      "message": "the SQL holds several statements: send one statement per operation",
+      "reason": "several-statements"
+    },
+    {
+      "code": "23505",
+      "kind": "database",
+      "message": "duplicate key"
+    },
+    {
+      "kind": "unavailable"
+    },
+    {
+      "kind": "body-failed"
+    },
+    {
+      "kind": "malformed",
+      "message": "`sql` must be one statement, as a string"
+    },
+    {
+      "kind": "no-transaction",
+      "message": "this is not an open transaction of the request in flight: a transaction id works only in the request that began it, until it is committed, rolled back or ended by the platform; begin a new one with tx.begin"
+    },
+    {
+      "kind": "read-only-resource",
+      "message": "use query"
+    },
+    {
+      "kind": "invalid-key",
+      "message": "a key is not empty",
+      "rule": "empty"
+    },
+    {
+      "kind": "key-conflict",
+      "message": "a file and a folder of the same name cannot both exist: a file is a folder of this key, or this key is a folder of other files"
+    },
+    {
+      "kind": "full",
+      "message": "the disk or the quota of the Storage Resource is full: ask the Resource's contact to make room"
+    },
+    {
+      "kind": "not-reachable",
+      "reason": "link"
+    },
+    {
+      "kind": "transaction-aborted",
+      "message": "a statement in the transaction had failed, so it was rolled back instead of committed: nothing it did was kept"
+    },
+    {
+      "kind": "redirect"
+    },
+    {
+      "kind": "body-not-replayable"
+    },
+    {
+      "kind": "limit",
+      "limit": "arguments"
+    },
+    {
+      "kind": "limit",
+      "limit": "bytes"
+    },
+    {
+      "kind": "limit",
+      "limit": "calls"
+    },
+    {
+      "kind": "limit",
+      "limit": "headers"
+    },
+    {
+      "kind": "limit",
+      "limit": "redirects"
+    },
+    {
+      "kind": "limit",
+      "limit": "rows"
+    },
+    {
+      "kind": "limit",
+      "limit": "time"
+    },
+    {
+      "kind": "limit",
+      "limit": "transactions"
+    },
+    {
+      "kind": "unreachable",
+      "why": "dns"
+    },
+    {
+      "kind": "unreachable",
+      "why": "connect"
+    },
+    {
+      "kind": "unreachable",
+      "why": "tls"
+    },
+    {
+      "kind": "unreachable",
+      "why": "protocol"
+    }
+  ],
+  "fetches": [
+    {
+      "ok": {
+        "body": {
+          "$stream": 9
+        },
+        "headers": [
+          [
+            "content-type",
+            "text/plain"
+          ]
+        ],
+        "redirected": false,
+        "status": 200,
+        "statusText": "OK",
+        "url": "https://example.com/"
+      }
+    }
+  ],
+  "files": [
+    {
+      "body": {
+        "$stream": 7
+      },
+      "content_type": "application/pdf",
+      "key": "reports/q3.pdf",
+      "last_modified": "2023-11-14T22:13:20Z",
+      "size": 1234
+    }
+  ],
+  "heads": [
+    {
+      "ok": {
+        "content_type": "application/pdf",
+        "key": "reports/q3.pdf",
+        "last_modified": "2023-11-14T22:13:20Z",
+        "size": 1234
+      }
+    },
+    {
+      "ok": null
+    }
+  ],
+  "histories": [
+    {
+      "ok": {
+        "changes": [
+          {
+            "actor": "user",
+            "application": "tickets",
+            "at": "2026-11-29T10:00:00.000000Z",
+            "changed": null,
+            "id": "9",
+            "key": {
+              "id": 1
+            },
+            "kind": "insert",
+            "migration": null,
+            "new": [
+              "1",
+              "a"
+            ],
+            "old": null,
+            "request": "req-1",
+            "structure": null,
+            "user_id": "u-1"
+          },
+          {
+            "actor": "application",
+            "application": "tickets",
+            "at": "2026-11-29T10:00:00.000000Z",
+            "changed": [
+              "name"
+            ],
+            "id": "8",
+            "key": {
+              "id": 1
+            },
+            "kind": "update",
+            "migration": null,
+            "new": [
+              "1",
+              "b"
+            ],
+            "old": [
+              "1",
+              "a"
+            ],
+            "request": "req-1",
+            "structure": null,
+            "user_id": "u-1"
+          },
+          {
+            "actor": "user",
+            "application": "tickets",
+            "at": "2026-11-29T10:00:00.000000Z",
+            "changed": null,
+            "id": "7",
+            "key": {
+              "id": 1
+            },
+            "kind": "delete",
+            "migration": null,
+            "new": null,
+            "old": [
+              "1",
+              "b"
+            ],
+            "request": "req-1",
+            "structure": null,
+            "user_id": "u-1"
+          },
+          {
+            "actor": "migration",
+            "application": "tickets",
+            "at": "2026-11-29T10:00:00.000000Z",
+            "changed": null,
+            "id": "6",
+            "key": null,
+            "kind": "structure",
+            "migration": "0001",
+            "new": null,
+            "old": null,
+            "request": null,
+            "structure": {
+              "change": "column-type",
+              "column": "name",
+              "from": "text",
+              "to": "integer"
+            },
+            "user_id": "u-1"
+          },
+          {
+            "actor": "migration",
+            "application": "tickets",
+            "at": "2026-11-29T10:00:00.000000Z",
+            "changed": null,
+            "id": "5",
+            "key": null,
+            "kind": "structure",
+            "migration": "0001",
+            "new": null,
+            "old": null,
+            "request": null,
+            "structure": {
+              "change": "column-dropped",
+              "column": "name"
+            },
+            "user_id": "u-1"
+          },
+          {
+            "actor": "migration",
+            "application": "tickets",
+            "at": "2026-11-29T10:00:00.000000Z",
+            "changed": null,
+            "id": "4",
+            "key": null,
+            "kind": "structure",
+            "migration": "0001",
+            "new": null,
+            "old": null,
+            "request": null,
+            "structure": {
+              "change": "table-dropped"
+            },
+            "user_id": "u-1"
+          },
+          {
+            "actor": "migration",
+            "application": "tickets",
+            "at": "2026-11-29T10:00:00.000000Z",
+            "changed": null,
+            "id": "3",
+            "key": null,
+            "kind": "structure",
+            "migration": "0001",
+            "new": null,
+            "old": null,
+            "request": null,
+            "structure": {
+              "change": "table-replaced"
+            },
+            "user_id": "u-1"
+          },
+          {
+            "actor": "migration",
+            "application": "tickets",
+            "at": "2026-11-29T10:00:00.000000Z",
+            "changed": null,
+            "id": "2",
+            "key": null,
+            "kind": "structure",
+            "migration": "0001",
+            "new": null,
+            "old": null,
+            "request": null,
+            "structure": {
+              "change": "table-rewritten"
+            },
+            "user_id": "u-1"
+          },
+          {
+            "actor": "migration",
+            "application": "tickets",
+            "at": "2026-11-29T10:00:00.000000Z",
+            "changed": null,
+            "id": "1",
+            "key": null,
+            "kind": "structure",
+            "migration": "0001",
+            "new": null,
+            "old": null,
+            "request": null,
+            "structure": {
+              "change": "enum-value-renamed",
+              "columns": [
+                "mood"
+              ],
+              "from": "ok",
+              "to": "fine",
+              "type": "mood"
+            },
+            "user_id": "u-1"
+          },
+          {
+            "actor": "migration",
+            "application": "tickets",
+            "at": "2026-11-29T10:00:00.000000Z",
+            "changed": null,
+            "id": "1",
+            "key": null,
+            "kind": "structure",
+            "migration": "0001",
+            "new": null,
+            "old": null,
+            "request": null,
+            "structure": {
+              "change": "partition-attached",
+              "partition": "t_2026"
+            },
+            "user_id": "u-1"
+          },
+          {
+            "actor": "migration",
+            "application": "tickets",
+            "at": "2026-11-29T10:00:00.000000Z",
+            "changed": null,
+            "id": "1",
+            "key": null,
+            "kind": "structure",
+            "migration": "0001",
+            "new": null,
+            "old": null,
+            "request": null,
+            "structure": {
+              "change": "partition-detached",
+              "partition": "t_2025"
+            },
+            "user_id": "u-1"
+          }
+        ],
+        "columns": [
+          "id",
+          "name"
+        ],
+        "types": [
+          23,
+          25
+        ]
+      }
+    }
+  ],
+  "infos": [
+    {
+      "content_type": "application/pdf",
+      "key": "reports/q3.pdf",
+      "last_modified": "2023-11-14T22:13:20Z",
+      "size": 1234
+    }
+  ],
+  "lists": [
+    {
+      "ok": {
+        "cursor": "sealed-cursor",
+        "files": [
+          {
+            "content_type": "application/pdf",
+            "key": "reports/q3.pdf",
+            "last_modified": "2023-11-14T22:13:20Z",
+            "size": 1234
+          }
+        ],
+        "folders": [
+          "reports/old/"
+        ]
+      }
+    },
+    {
+      "ok": {
+        "cursor": null,
+        "files": [],
+        "folders": []
+      }
+    }
+  ],
+  "refusals": [
+    {
+      "fix": "the platform does not call addresses inside the company's network or the machine itself, whatever the list says: only a host whose address is on the public Internet can be called",
+      "refusal": {
+        "host": "internal.example.com",
+        "reason": "address-not-allowed"
+      }
+    },
+    {
+      "fix": "a Platform administrator has disabled this Application, so the platform runs none of its operations: nothing in the code is wrong; tell the Builder, who asks their IT",
+      "refusal": {
+        "reason": "application-disabled"
+      }
+    },
+    {
+      "fix": "a Platform administrator has disabled this Application, so the platform runs none of its operations: nothing in the code is wrong; tell the Builder, who asks their IT",
+      "refusal": {
+        "host": "example.com",
+        "reason": "application-disabled"
+      }
+    },
+    {
+      "fix": "the serving Version declares \"devops\" at \"read\" and this operation needs \"write\": declare it at \"write\" and send a new Version",
+      "refusal": {
+        "declared": "read",
+        "needed": "write",
+        "reason": "declared-lower",
+        "resource": "devops"
+      }
+    },
+    {
+      "fix": "the platform is finding out the Grants on the Resource \"devops\" after a change of them whose answer was lost, so the operation was not run: try again shortly",
+      "refusal": {
+        "reason": "grants-unknown",
+        "resource": "devops"
+      }
+    },
+    {
+      "fix": "only a Platform administrator can allow a host: ask one to run `vibe admin outbound add <host>`; `vibe outbound` shows what may be called now",
+      "refusal": {
+        "host": "example.com",
+        "reason": "host-not-listed"
+      }
+    },
+    {
+      "fix": "only a Platform administrator can allow a host: ask one to run `vibe admin outbound add <host>`; `vibe outbound` shows what may be called now",
+      "refusal": {
+        "host": "b.example.com",
+        "reason": "host-not-listed",
+        "redirected_from": "a.example.com"
+      }
+    },
+    {
+      "fix": "the platform could not write the Operation log entry, so the operation was not run: try again shortly",
+      "refusal": {
+        "reason": "log-unavailable",
+        "resource": "devops"
+      }
+    },
+    {
+      "fix": "the platform could not write the Operation log entry, so the operation was not run: try again shortly",
+      "refusal": {
+        "reason": "log-unavailable"
+      }
+    },
+    {
+      "fix": "the platform could not write the Operation log entry, so the operation was not run: try again shortly",
+      "refusal": {
+        "host": "example.com",
+        "reason": "log-unavailable"
+      }
+    },
+    {
+      "fix": "the User \"u-1\" holds no Grant on \"devops\" through their Groups and this operation needs \"read\": ask  for access",
+      "refusal": {
+        "contact": "",
+        "held": null,
+        "needed": "read",
+        "reason": "no-grant",
+        "resource": "devops",
+        "user": "u-1"
+      }
+    },
+    {
+      "fix": "the User \"u-1\" holds only \"structure\" on \"devops\" through their Groups and this operation needs \"read\": ask  for access",
+      "refusal": {
+        "contact": "",
+        "held": "structure",
+        "needed": "read",
+        "reason": "no-grant",
+        "resource": "devops",
+        "user": "u-1"
+      }
+    },
+    {
+      "fix": "no request in flight: call the platform while handling a request, not at the top level of the script, and not from a timer or a reference kept after the request is over",
+      "refusal": {
+        "reason": "no-request"
+      }
+    },
+    {
+      "fix": "no request in flight: call the platform while handling a request, not at the top level of the script, and not from a timer or a reference kept after the request is over",
+      "refusal": {
+        "host": "example.com",
+        "reason": "no-request"
+      }
+    },
+    {
+      "fix": "the serving Version does not declare the Resource \"devops\": add it to declared_access.resources (kind \"postgres\", access \"write\" or higher) and send a new Version",
+      "refusal": {
+        "reason": "not-declared",
+        "resource": "devops"
+      }
+    },
+    {
+      "fix": "the serving Version declares \"devops\" with kind \"postgres\", a database, and this is an operation on Storage: declare it with kind \"storage\" (access \"write\" or higher), or use it as a database with db(...)",
+      "refusal": {
+        "declared_kind": "postgres",
+        "kind": "storage",
+        "reason": "not-declared",
+        "resource": "devops"
+      }
+    },
+    {
+      "fix": "an Application calls the outside over `https:` only, with no user or password in the address: use `https://<host>/...`",
+      "refusal": {
+        "host": "example.com",
+        "reason": "not-https"
+      }
+    },
+    {
+      "fix": "an Application calls the outside over `https:` only, with no user or password in the address: use `https://<host>/...`",
+      "refusal": {
+        "host": null,
+        "reason": "not-https"
+      }
+    },
+    {
+      "fix": "acting as the Application is only for its own database, not the Resource \"devops\": act as the User",
+      "refusal": {
+        "reason": "not-own-database",
+        "resource": "devops"
+      }
+    },
+    {
+      "fix": "no Resource named \"devops\" is registered: check the name, or ask a Platform administrator to register it",
+      "refusal": {
+        "reason": "not-registered",
+        "resource": "devops"
+      }
+    },
+    {
+      "fix": "the Resource \"devops\" is registered as Storage (a place of files), not as a database: declare it with kind \"storage\" and use its files with storage(...)",
+      "refusal": {
+        "kind": "postgres",
+        "reason": "not-registered",
+        "registered_kind": "storage",
+        "resource": "devops"
+      }
+    },
+    {
+      "fix": "an Application does not call the platform itself (its own domain, another Application, or the API) with `fetch`: use the platform's own operations instead",
+      "refusal": {
+        "host": "api.example.test",
+        "reason": "platform-itself"
+      }
+    },
+    {
+      "fix": "the platform has no operation \"nope\" on env.VM",
+      "refusal": {
+        "reason": "unknown-operation"
+      }
+    }
+  ],
+  "tables": [
+    {
+      "ok": {
+        "columns": [
+          "id",
+          "name",
+          "ok"
+        ],
+        "row_count": 2,
+        "rows": [
+          [
+            "1",
+            "a",
+            "t"
+          ],
+          [
+            "2",
+            null,
+            "f"
+          ]
+        ],
+        "types": [
+          23,
+          25,
+          16
+        ]
+      }
+    },
+    {
+      "ok": {
+        "columns": [],
+        "row_count": 0,
+        "rows": [],
+        "rows_affected": 3,
+        "types": []
+      }
+    }
+  ],
+  "whoami": [
+    {
+      "ok": {
+        "application": "tickets",
+        "request": "req-1",
+        "user": {
+          "groups": [
+            "builders"
+          ],
+          "id": "ada"
+        },
+        "version": 3
+      }
+    }
+  ]
+}

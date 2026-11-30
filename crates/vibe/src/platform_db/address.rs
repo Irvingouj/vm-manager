@@ -1,11 +1,12 @@
 //! `VIBE_DATABASE_URL`: where the platform database is, and as whom to log
 //! in. It holds a password, so it is a type that does not print it: its
-//! `Debug` hides the password, and no error made while reading it repeats
+//! `Debug` hides the password (it is a [`Password`]), and no error made while reading it repeats
 //! what was given.
 
-use std::fmt;
 use std::time::Duration;
 
+use crate::hidden::HiddenText;
+use crate::host_port::{self, HostPort, SplitProblem};
 use crate::percent::Refused;
 
 /// The environment variable that names the platform database.
@@ -43,40 +44,43 @@ pub enum AddressProblem {
     NotUtf8 { part: &'static str },
 }
 
-/// A password. It has no `Display`, and its `Debug` shows nothing of it.
-pub struct Password(String);
+/// A password of a Postgres role: a [`HiddenText`] of its own meaning. It is
+/// read as the text it is, where a Resource's login is stored (sealed whole
+/// in the platform database); it is written by [`Password::sealed_form`] and
+/// compared by [`Password::same`] and in no other way.
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(transparent)]
+pub struct Password(HiddenText);
 
 impl Password {
-    fn expose(&self) -> &str {
-        &self.0
+    pub fn new(password: String) -> Self {
+        Self(HiddenText::new(password))
     }
-}
 
-impl fmt::Debug for Password {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Password(<hidden>)")
+    /// The text, where a connection logs in with it.
+    pub fn expose(&self) -> &str {
+        self.0.as_str()
+    }
+
+    /// The text as it is stored: see [`crate::hidden::Stored`].
+    pub fn sealed_form(&self) -> crate::hidden::Stored<'_, String> {
+        self.0.sealed_form()
+    }
+
+    /// Whether the two are the same password, in constant time.
+    pub fn same(&self, other: &Self) -> bool {
+        self.0.same(&other.0)
     }
 }
 
 /// A Postgres connection address: `postgres://<role>[:<password>]@<host>[:<port>]/<database>`.
+#[derive(Debug)]
 pub struct DatabaseAddress {
     host: String,
     port: u16,
     role: String,
     password: Option<Password>,
     database: String,
-}
-
-impl fmt::Debug for DatabaseAddress {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DatabaseAddress")
-            .field("host", &self.host)
-            .field("port", &self.port)
-            .field("role", &self.role)
-            .field("password", &self.password)
-            .field("database", &self.database)
-            .finish()
-    }
 }
 
 impl DatabaseAddress {
@@ -106,7 +110,7 @@ impl DatabaseAddress {
             return Err(AddressProblem::NoRole);
         }
         let password = password
-            .map(|p| decode(p, "the password").map(Password))
+            .map(|p| decode(p, "the password").map(Password::new))
             .transpose()?;
         let (host, port) = split_host_port(hostport)?;
         Ok(Self {
@@ -125,7 +129,7 @@ impl DatabaseAddress {
             host: host.to_owned(),
             port,
             role: role.to_owned(),
-            password: Some(Password(password)),
+            password: Some(Password::new(password)),
             database: database.to_owned(),
         }
     }
@@ -136,7 +140,7 @@ impl DatabaseAddress {
             host: self.host.clone(),
             port: self.port,
             role: self.role.clone(),
-            password: self.password.as_ref().map(|p| Password(p.0.clone())),
+            password: self.password.clone(),
             database: database.to_owned(),
         }
     }
@@ -187,25 +191,11 @@ impl DatabaseAddress {
 }
 
 fn split_host_port(hostport: &str) -> Result<(String, u16), AddressProblem> {
-    let (host, port) = if let Some(bracketed) = hostport.strip_prefix('[') {
-        let (host, after) = bracketed
-            .split_once(']')
-            .ok_or(AddressProblem::NoClosingBracket)?;
-        let port = match after {
-            "" => None,
-            _ => Some(
-                after
-                    .strip_prefix(':')
-                    .ok_or(AddressProblem::AfterIpv6Host)?,
-            ),
-        };
-        (host, port)
-    } else {
-        match hostport.rsplit_once(':') {
-            Some((host, port)) => (host, Some(port)),
-            None => (hostport, None),
-        }
-    };
+    let HostPort { host, port, .. } =
+        host_port::split(hostport).map_err(|problem| match problem {
+            SplitProblem::NoClosingBracket => AddressProblem::NoClosingBracket,
+            SplitProblem::AfterBracket { .. } => AddressProblem::AfterIpv6Host,
+        })?;
     if host.is_empty() {
         return Err(AddressProblem::NoHost);
     }

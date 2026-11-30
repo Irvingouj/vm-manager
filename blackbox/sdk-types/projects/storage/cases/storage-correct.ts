@@ -2,12 +2,11 @@
 // "Storage: Through the SDK"): the handle of a Resource declared at write
 // is a `Storage<"<name>">`, at read a `ReadOnlyStorage<"<name>">`; every call has the types
 // the contract gives; a file's body is the ReadableStream the host feeds,
-// and the four readers read it to its end, one use each; `Refused` carries
+// and the four readers read it to its end, one use each; `PlatformError` carries
 // the kinds of a mismatch.
 import {
   defineApp,
-  OperationFailed,
-  Refused,
+  PlatformError,
   type FileBody,
   type FileInfo,
   type FileList,
@@ -99,19 +98,16 @@ export default defineApp(manifest, {
     try {
       await files.get("reports/q3.pdf");
     } catch (e) {
-      if (e instanceof Refused) {
-        const refusal = e.refusal;
-        if (refusal.reason === "not-declared") {
-          const kind: string | undefined = refusal.kind;
-          const declaredKind: string | undefined = refusal.declared_kind;
-          return Response.json({ kind, declaredKind });
-        }
-        if (refusal.reason === "not-registered") {
-          const registeredKind: string | undefined = refusal.registered_kind;
-          return Response.json({ registeredKind });
-        }
+      if (PlatformError.is(e, "not-declared")) {
+        const kind: string | undefined = e.detail.kind;
+        const declaredKind: string | undefined = e.detail.declared_kind;
+        return Response.json({ kind, declaredKind });
       }
-      if (e instanceof OperationFailed) return Response.json({ kind: e.kind });
+      if (PlatformError.is(e, "not-registered")) {
+        const registeredKind: string | undefined = e.detail.registered_kind;
+        return Response.json({ registeredKind });
+      }
+      if (e instanceof PlatformError) return Response.json({ kind: e.code });
       throw e;
     }
     return file

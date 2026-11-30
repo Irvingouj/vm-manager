@@ -20,7 +20,9 @@
 //! is stored. Otherwise they stay, and their next renewal is made with the
 //! new settings (the renewal takes the connection in use when it runs).
 
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::Arc;
+
+use parking_lot::RwLock;
 
 use hyper::StatusCode;
 use serde_json::{Value, json};
@@ -191,14 +193,13 @@ impl Live {
     pub fn get(&self) -> Option<Arc<Connected>> {
         self.0
             .read()
-            .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .map(|(_, connected)| Arc::clone(connected))
     }
 
     /// Puts `connected` in use, unless one of a later generation is.
     fn set(&self, generation: i64, connected: Arc<Connected>) {
-        let mut current = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        let mut current = self.0.write();
         if current.as_ref().is_none_or(|(g, _)| generation > *g) {
             *current = Some((generation, connected));
         }
@@ -219,7 +220,7 @@ struct Asked {
 pub struct ConnectionBody {
     issuer: String,
     client_id: String,
-    client_secret: String,
+    client_secret: crate::hidden::HiddenText,
     administrators_group: String,
     groups_claim: Option<String>,
     scopes: Option<String>,

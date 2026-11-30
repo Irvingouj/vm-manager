@@ -48,14 +48,16 @@ use std::time::Instant;
 use authz::AccessLevel;
 use bytes::Bytes;
 use openworkers_runtime_v8::runtime::stream_manager::{StreamChunk, StreamId, StreamManager};
-use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc, oneshot};
 
 use super::Guard as CallGuard;
+use super::args::{Args, Asked, PutBody, Shape, read_storage};
 use super::transaction::ended_why;
+use super::vocabulary::{FailureKind, LimitWord};
+use super::wire::{self, Stream};
 use super::{
-    APPLICATION_DISABLED, Decision, Dispatched, Malformed, On, PlatformGateway, Refusal, Target,
-    actor_name, error_to_wire, malformed, ok_to_wire, read_actor,
+    APPLICATION_DISABLED, Busy, Decision, Dispatched, Failed, On, OperationLogFailed,
+    OperationsBusy, PlatformGateway, Refusal, Said, Target, actor_name, malformed,
 };
 use crate::calendar::rfc3339;
 use crate::log;
@@ -63,11 +65,9 @@ use crate::oplog::{Ending, Entry, OperationLog};
 use crate::resources::ResourceKind;
 use crate::runner::InFlight;
 use crate::storage::bodies::Place;
-use crate::storage::cursor::Sealer;
 use crate::storage::{
-    BODY_FAILED, Backend, DEFAULT_PAGE, FILE_BYTES, Failure, Guard, Key, ListQuery, Metadata,
-    OPERATION_TIME, Opened, PAGE, Page, Position, Read, Source, Storage, Until, is_content_type,
-    key as keys,
+    BODY_FAILED, Backend, FILE_BYTES, Failure, Guard, Key, ListQuery, Metadata, OPERATION_TIME,
+    Opened, Page, Read, Source, Storage, Until, key as keys,
 };
 use crate::task::OwnedTask;
 
@@ -113,6 +113,15 @@ impl Op {
         }
     }
 
+    /// The shape of its arguments.
+    fn shape(self) -> Shape {
+        match self {
+            Self::Head | Self::Get | Self::Delete => Shape::Key,
+            Self::Put => Shape::Put,
+            Self::List => Shape::List,
+        }
+    }
+
     fn needed(self) -> AccessLevel {
         match self {
             Self::Head | Self::Get | Self::List => AccessLevel::Read,
@@ -127,213 +136,18 @@ impl Op {
     }
 }
 
-/// A put's body as the raw interface's arguments carry it: what the
-/// platform's glue (crate::runner's `prelude.js`) made of what the code
-/// passed.
-#[derive(Debug)]
-pub(super) enum PutBody {
-    /// `null`: an empty file.
-    Empty,
-    /// A string, written as UTF-8.
-    Text(String),
-    /// A stream the host itself feeds (the request's own body, another
-    /// file's), named by its native id.
-    Native(u64),
-    /// A stream the glue pumps into (the code's own stream, or the bytes
-    /// of an `ArrayBuffer` or view it held at once), named by the id of
-    /// the stream it made; the body's length when the glue knew it.
-    Pumped { id: u64, length: Option<u64> },
-    /// No stream of the code's own was free to pump into: the put fails
-    /// `unavailable` in its place in the order.
-    Busy,
-}
-
-/// What an operation asks, its arguments read.
-enum Asked {
-    /// head, get, delete.
-    Key(String),
-    Put {
-        key: String,
-        body: PutBody,
-        content_type: Option<String>,
-    },
-    List {
-        prefix: String,
-        delimiter: bool,
-        limit: usize,
-        after: Option<Position>,
-    },
-}
-
-/// The arguments read.
-struct ReadArgs {
-    resource: String,
-    actor: authz::Actor,
-    asked: Asked,
-}
-
-const KEY: &str = "`key` must be the file's key, as a string";
-const LIMIT: &str = "`limit` must be an integer from 1 to 1000 (100 when not given)";
-const BODY_KINDS: &str = "`body` must be a ReadableStream, a string, an ArrayBuffer, an ArrayBufferView, or null (an empty file)";
-
-/// A note the glue leaves in place of a body it could not hand over.
-const LOCKED: &str = "`body` is a ReadableStream that is locked: a put takes the stream itself, not a stream another reader holds";
-const ALREADY_READ: &str = "`body` is a ReadableStream that has already been read: a put takes a stream nobody has read from";
-
-/// A storage operation refused before anything was touched: the word of
-/// its Operation log entry's `error`, and the answer given to Application
-/// code. A normal outcome, not an error: it is matched where `check` is
-/// called, never passed up.
+/// A storage operation refused before anything was touched: the answer
+/// given to Application code, and the Operation log entry's `error` its
+/// `entry_word`. A normal outcome, not an error: it is matched where
+/// `check` is called, never passed up.
 #[derive(Debug)]
 struct NotChecked {
-    error: &'static str,
-    answer: Value,
+    failed: Failed,
 }
 
 impl NotChecked {
-    fn new(error: &'static str, answer: Value) -> Self {
-        Self { error, answer }
-    }
-}
-
-/// Reads the arguments of `op`, strictly; those it does not have are
-/// ignored.
-fn read_args(op: Op, args: Value, cursors: &Sealer) -> Result<ReadArgs, Malformed> {
-    let Value::Object(mut args) = args else {
-        return Err(Malformed(
-            "the arguments must be an object: { resource, as, key, body, content_type } or, for storage.list, { resource, as, prefix, delimiter, limit, cursor }",
-        ));
-    };
-    let resource = match args.remove("resource") {
-        Some(Value::String(resource)) => resource,
-        _ => {
-            return Err(Malformed(
-                "`resource` must be the name of a Storage Resource, as a string",
-            ));
-        }
-    };
-    if args.contains_key("own") {
-        return Err(Malformed(
-            "`own` is not taken here: Storage is a Resource, named by `resource`",
-        ));
-    }
-    let actor = read_actor(&args)?;
-    let asked = match op {
-        Op::Head | Op::Get | Op::Delete => Asked::Key(key_of(&mut args)?),
-        Op::Put => {
-            let key = key_of(&mut args)?;
-            let body = match args.remove("body") {
-                None => {
-                    return Err(Malformed(
-                        "`body` must be given, or `null` for an empty file",
-                    ));
-                }
-                Some(Value::Null) => PutBody::Empty,
-                Some(Value::String(text)) => PutBody::Text(text),
-                Some(Value::Object(mut marker)) => {
-                    // What the glue hands over in place of what JSON cannot
-                    // carry: a stream by its id, or a note it knows how to
-                    // make. Application arguments cannot create a private
-                    // marker for an unmapped engine stream.
-                    match (marker.remove("$native"), marker.remove("$pumped")) {
-                        (Some(Value::Number(id)), None) => match id.as_u64() {
-                            Some(id) => PutBody::Native(id),
-                            None => return Err(Malformed(BODY_KINDS)),
-                        },
-                        (None, Some(Value::Number(id))) => match id.as_u64() {
-                            Some(id) => PutBody::Pumped {
-                                id,
-                                length: marker.remove("$length").and_then(|n| n.as_u64()),
-                            },
-                            None => return Err(Malformed(BODY_KINDS)),
-                        },
-                        _ => {
-                            if marker.remove("$locked") == Some(Value::Bool(true))
-                                && marker.is_empty()
-                            {
-                                return Err(Malformed(LOCKED));
-                            }
-                            if marker.remove("$closed") == Some(Value::Bool(true))
-                                && marker.is_empty()
-                            {
-                                return Err(Malformed(ALREADY_READ));
-                            }
-                            if marker.remove("$busy") == Some(Value::Bool(true))
-                                && marker.is_empty()
-                            {
-                                PutBody::Busy
-                            } else {
-                                return Err(Malformed(BODY_KINDS));
-                            }
-                        }
-                    }
-                }
-                Some(_) => return Err(Malformed(BODY_KINDS)),
-            };
-            let content_type = match args.remove("content_type") {
-                None => None,
-                Some(Value::String(given)) if is_content_type(&given) => Some(given),
-                Some(_) => {
-                    return Err(Malformed(
-                        "`content_type` must be 1 to 255 bytes of printable ASCII holding a /, or not given",
-                    ));
-                }
-            };
-            Asked::Put {
-                key,
-                body,
-                content_type,
-            }
-        }
-        Op::List => {
-            let prefix = match args.remove("prefix") {
-                None => String::new(),
-                Some(Value::String(prefix)) => prefix,
-                Some(_) => return Err(Malformed("`prefix` must be a string, or not given")),
-            };
-            let delimiter = match args.get("delimiter") {
-                None => false,
-                Some(Value::String(d)) if d == "/" => true,
-                Some(_) => return Err(Malformed("`delimiter` must be \"/\", or not given")),
-            };
-            let limit = match args.get("limit") {
-                None => DEFAULT_PAGE,
-                Some(Value::Number(n)) => match n.as_u64().and_then(|n| usize::try_from(n).ok()) {
-                    Some(limit) if (1..=PAGE).contains(&limit) => limit,
-                    _ => return Err(Malformed(LIMIT)),
-                },
-                Some(_) => return Err(Malformed(LIMIT)),
-            };
-            let after = match args.get("cursor") {
-                None => None,
-                Some(Value::String(cursor)) => Some(
-                    cursors
-                        .open(&resource, &prefix, delimiter, cursor)
-                        .ok_or(Malformed(
-                            "`cursor` must be a cursor a list of this Resource with this prefix and delimiter answered",
-                        ))?,
-                ),
-                Some(_) => return Err(Malformed("`cursor` must be a cursor a list answered, as a string")),
-            };
-            Asked::List {
-                prefix,
-                delimiter,
-                limit,
-                after,
-            }
-        }
-    };
-    Ok(ReadArgs {
-        resource,
-        actor,
-        asked,
-    })
-}
-
-fn key_of(args: &mut Map<String, Value>) -> Result<String, Malformed> {
-    match args.remove("key") {
-        Some(Value::String(key)) => Ok(key),
-        _ => Err(Malformed(KEY)),
+    fn new(failed: Failed) -> Self {
+        Self { failed }
     }
 }
 
@@ -365,10 +179,10 @@ impl PlatformGateway {
         op: Op,
         in_flight: &Arc<InFlight>,
         active: bool,
-        args: Value,
+        args: Args,
         held: Option<CallGuard>,
     ) -> Decision {
-        let read = match read_args(op, args, &self.storage.cursors) {
+        let read = match read_storage(op.shape(), args, &self.storage.cursors) {
             Ok(read) => read,
             // With no request in flight nothing is answered but that.
             Err(_) if !active => return Decision::refused(&Refusal::no_request()),
@@ -389,7 +203,7 @@ impl PlatformGateway {
                 PutBody::Empty | PutBody::Text(_) | PutBody::Busy => true,
             };
             if !known {
-                return malformed(BODY_KINDS);
+                return malformed(super::args::Problem::BodyKinds.words());
             }
         }
         let decided = Instant::now();
@@ -473,7 +287,7 @@ impl PlatformGateway {
 }
 
 /// A Storage operation, decided, to be logged and run.
-struct StorageWork {
+pub(super) struct StorageWork {
     op: Op,
     in_flight: Arc<InFlight>,
     active: bool,
@@ -507,25 +321,24 @@ impl Dispatched for StorageWork {
         &self.target
     }
 
-    fn busy(&self) -> Value {
-        log::record(
-            "operations-busy",
-            json!({
-                "application": &*self.in_flight.application,
-                "resource": self.target.name(),
-                "own_database": false,
-            }),
-        );
+    fn busy(&self) -> Said {
+        log::report(&OperationsBusy {
+            what: Busy::Operation {
+                application: &self.in_flight.application,
+                resource: self.target.name(),
+                own_database: false,
+            },
+        });
         match &self.refusal {
-            Some(refusal) => refusal.to_wire(),
-            None => unavailable(),
+            Some(refusal) => Said::refusal(refusal),
+            None => Failed::unavailable().into(),
         }
     }
 }
 
 /// What a backend's operation answered, by operation (a put is answered
 /// in its own right, in [`StorageWork::run_put`]).
-enum Done {
+pub(super) enum Done {
     Head(Option<Metadata>),
     Get(Option<Opened>),
     Delete,
@@ -549,26 +362,14 @@ enum Checked {
     List(ListQuery),
 }
 
-fn unavailable() -> Value {
-    error_to_wire(json!({ "kind": "unavailable" }))
-}
-
-fn limit(which: &str) -> Value {
-    error_to_wire(json!({ "kind": "limit", "limit": which }))
-}
-
-fn body_failed() -> Value {
-    error_to_wire(json!({ "kind": "body-failed" }))
-}
-
 /// A file's metadata as every answer gives it.
-fn metadata_json(metadata: &Metadata) -> Map<String, Value> {
-    let mut object = Map::with_capacity(5);
-    object.insert("key".into(), metadata.key.as_str().into());
-    object.insert("size".into(), metadata.size.into());
-    object.insert("content_type".into(), metadata.content_type.as_str().into());
-    object.insert("last_modified".into(), rfc3339(metadata.modified).into());
-    object
+pub(super) fn info_of(metadata: &Metadata) -> wire::Info<'_> {
+    wire::Info {
+        key: metadata.key.as_str(),
+        size: metadata.size,
+        content_type: &metadata.content_type,
+        last_modified: rfc3339(metadata.modified),
+    }
 }
 
 impl StorageWork {
@@ -589,26 +390,23 @@ impl StorageWork {
 
     /// An allowed operation that ends before the directory is touched: its
     /// whole entry, `failed` with `error`, and `answer`.
-    async fn failed_unsent(&self, error: &str, answer: Value) -> Value {
-        match self.log.failed(&self.entry(), error).await {
-            Ok(()) => answer,
-            Err(failure) => {
-                self.unlogged(&failure);
-                Refusal::log_unavailable(self.target.name()).to_wire()
+    async fn failed_unsent(&self, failure: Failed) -> Said {
+        match self.log.failed(&self.entry(), failure.entry_word()).await {
+            Ok(()) => Said::failure(&failure),
+            Err(error) => {
+                self.unlogged(&error);
+                Said::refusal(&Refusal::log_unavailable(self.target.name()))
             }
         }
     }
 
     fn unlogged(&self, error: &crate::platform_db::DbError) {
-        log::record(
-            "operation-log-failed",
-            json!({
-                "application": &*self.in_flight.application,
-                "resource": self.target.name(),
-                "own_database": false,
-                "error": error.to_string(),
-            }),
-        );
+        log::report(&OperationLogFailed {
+            application: &self.in_flight.application,
+            resource: self.target.name(),
+            own_database: false,
+            error: error.to_string(),
+        });
     }
 
     async fn finish(&self, id: i64, ending: &Ending<'_>) {
@@ -617,12 +415,12 @@ impl StorageWork {
         }
     }
 
-    async fn run(mut self) -> Value {
+    async fn run(mut self) -> Said {
         if let Some(refusal) = &self.refusal {
             if let Err(error) = self.log.refused(&self.entry(), refusal.reason).await {
                 self.unlogged(&error);
             }
-            return refusal.to_wire();
+            return Said::refusal(refusal);
         }
         let resource = match &self.target {
             On::Resource {
@@ -631,23 +429,23 @@ impl StorageWork {
             } => Arc::clone(resource),
             // Allowed means registered as Storage: not reached.
             On::Resource { resource: None, .. } | On::Own => {
-                return self.failed_unsent("unavailable", unavailable()).await;
+                return self.failed_unsent(Failed::unavailable()).await;
             }
         };
         let Some(asked) = self.asked.take() else {
-            return self.failed_unsent("unavailable", unavailable()).await;
+            return self.failed_unsent(Failed::unavailable()).await;
         };
         // The key's rules, then a put's bound and its stream: before the
         // entry is begun, with nothing touched.
         let checked = match self.check(asked) {
             Ok(checked) => checked,
-            Err(NotChecked { error, answer }) => return self.failed_unsent(error, answer).await,
+            Err(NotChecked { failed }) => return self.failed_unsent(failed).await,
         };
         let id = match self.log.begin(&self.entry()).await {
             Ok(id) => id,
             Err(error) => {
                 self.unlogged(&error);
-                return Refusal::log_unavailable(self.target.name()).to_wire();
+                return Said::refusal(&Refusal::log_unavailable(self.target.name()));
             }
         };
         // Handed to the directory: `duration_ms` runs from here, the
@@ -674,15 +472,18 @@ impl StorageWork {
                         let error = ended_why(&self.in_flight);
                         self.finish(id, &failed_ending(error, elapsed())).await;
                         return if self.in_flight.stop.is_stopped() {
-                            Refusal::application_disabled().to_wire()
+                            Said::refusal(&Refusal::application_disabled())
                         } else {
-                            unavailable()
+                            Failed::unavailable().into()
                         };
                     }
                     Place::Waited => {
-                        self.finish(id, &failed_ending("unavailable", elapsed()))
-                            .await;
-                        return unavailable();
+                        self.finish(
+                            id,
+                            &failed_ending(FailureKind::Unavailable.word(), elapsed()),
+                        )
+                        .await;
+                        return Failed::unavailable().into();
                     }
                 },
             },
@@ -691,9 +492,12 @@ impl StorageWork {
             Checked::Put(put) => self.run_put(resource, put, id, elapsed, guard).await,
             checked => {
                 let Some(backend) = resource.storage() else {
-                    self.finish(id, &failed_ending("unavailable", elapsed()))
-                        .await;
-                    return unavailable();
+                    self.finish(
+                        id,
+                        &failed_ending(FailureKind::Unavailable.word(), elapsed()),
+                    )
+                    .await;
+                    return Failed::unavailable().into();
                 };
                 self.run_open(&backend, checked, id, elapsed, guard).await
             }
@@ -703,16 +507,8 @@ impl StorageWork {
     /// The key's rules and a put's bound: `Err` is a failure before
     /// anything is touched, with its entry's `error` and its answer.
     fn check(&mut self, asked: Asked) -> Result<Checked, NotChecked> {
-        let invalid = |rule: keys::Rule| {
-            NotChecked::new(
-                "invalid-key",
-                error_to_wire(json!({
-                    "kind": "invalid-key",
-                    "rule": rule.name(),
-                    "message": rule.message(),
-                })),
-            )
-        };
+        let invalid =
+            |rule: keys::Rule| NotChecked::new(Failed::invalid_key(rule.name(), rule.message()));
         match (self.op, asked) {
             (op, Asked::Key(key)) => match Key::new(key) {
                 Ok(key) => Ok(match op {
@@ -736,7 +532,7 @@ impl StorageWork {
                     // could hand over, and one that could not make the
                     // stream it pumps into.
                     let (known, source) = match body {
-                        PutBody::Busy => return Err(NotChecked::new("unavailable", unavailable())),
+                        PutBody::Busy => return Err(NotChecked::new(Failed::unavailable())),
                         PutBody::Empty => (None, Source::Whole(Bytes::new())),
                         PutBody::Text(text) => {
                             let known = u64::try_from(text.len()).unwrap_or(u64::MAX);
@@ -750,7 +546,7 @@ impl StorageWork {
                             // refused to).
                             let known = self.request_body_length(id);
                             let Some(chunks) = self.taken.take() else {
-                                return Err(NotChecked::new("unavailable", unavailable()));
+                                return Err(NotChecked::new(Failed::unavailable()));
                             };
                             (
                                 known,
@@ -762,7 +558,7 @@ impl StorageWork {
                         }
                         PutBody::Pumped { id: _, length } => {
                             let Some(chunks) = self.taken.take() else {
-                                return Err(NotChecked::new("unavailable", unavailable()));
+                                return Err(NotChecked::new(Failed::unavailable()));
                             };
                             (length, Source::Stream { chunks, length })
                         }
@@ -770,7 +566,7 @@ impl StorageWork {
                     // The file bound, before a byte is read, for a body
                     // whose length is known.
                     if known.is_some_and(|known| known > FILE_BYTES) {
-                        return Err(NotChecked::new("bytes", limit("bytes")));
+                        return Err(NotChecked::new(Failed::limit(LimitWord::Bytes)));
                     }
                     Ok(Checked::Put(PutWork {
                         key,
@@ -826,7 +622,7 @@ impl StorageWork {
         id: i64,
         elapsed: impl Fn() -> Option<u64>,
         guard: Option<Arc<Guard>>,
-    ) -> Value {
+    ) -> Said {
         let deadline = tokio::time::Instant::from_std(self.until.deadline());
         let stop = Arc::clone(&self.in_flight.stop);
         let active = self.active;
@@ -850,7 +646,7 @@ impl StorageWork {
             self.until.give_up();
             self.finish(id, &failed_ending(APPLICATION_DISABLED, duration_ms))
                 .await;
-            return Refusal::application_disabled().to_wire();
+            return Said::refusal(&Refusal::application_disabled());
         };
         match done {
             Ok(Done::Get(Some(opened))) => {
@@ -874,13 +670,13 @@ impl StorageWork {
                 // one without is answered `unavailable` rather than with a
                 // body nobody holds.
                 let Some(guard) = guard else {
-                    return unavailable();
+                    return Failed::unavailable().into();
                 };
                 match self.answer_of_open_body(metadata, reader, guard).await {
                     Some(answer) => answer,
                     // No context to feed a stream through, which cannot
                     // happen while a request is in flight.
-                    None => unavailable(),
+                    None => Failed::unavailable().into(),
                 }
             }
             Ok(done) => {
@@ -896,9 +692,10 @@ impl StorageWork {
                 answer
             }
             Err(failure) => {
-                let (error, answer) = failed(failure);
-                self.finish(id, &failed_ending(error, duration_ms)).await;
-                answer
+                let failed = failed(failure);
+                self.finish(id, &failed_ending(failed.entry_word(), duration_ms))
+                    .await;
+                Said::failure(&failed)
             }
         }
     }
@@ -914,7 +711,7 @@ impl StorageWork {
         metadata: Metadata,
         reader: std::sync::Arc<dyn crate::storage::Reader>,
         guard: Arc<Guard>,
-    ) -> Option<Value> {
+    ) -> Option<Said> {
         let streams = self.in_flight.streams.get()?;
         let id = streams.create_stream("storage get".to_owned())?;
         streams.mark_host_fed(id);
@@ -928,10 +725,11 @@ impl StorageWork {
         // The size with the pump: the `content-length` the platform states
         // for a body it sends itself.
         self.in_flight.bodies.hold(id, pump, Some(metadata.size));
-        let mut object = metadata_json(&metadata);
         // The glue turns the marker into the ReadableStream it names.
-        object.insert("body".into(), json!({ "$stream": id }));
-        Some(ok_to_wire(Value::Object(object)))
+        Some(Said::ok(&wire::Opened {
+            info: info_of(&metadata),
+            body: Stream { stream: id },
+        }))
     }
 
     /// A put: part of its request. The backend's put runs in a task of its
@@ -947,7 +745,7 @@ impl StorageWork {
         id: i64,
         elapsed: impl Fn() -> Option<u64>,
         guard: Option<Arc<Guard>>,
-    ) -> Value {
+    ) -> Said {
         let given_up = self.in_flight.bodies.given_up();
         let (answer_tx, answer_rx) = oneshot::channel();
         // The put's place is the task's too: a put given up still holds its
@@ -985,7 +783,7 @@ impl StorageWork {
             let error = ended_why(&self.in_flight);
             self.finish(id, &failed_ending(error, elapsed())).await;
             drop(guard);
-            return unavailable();
+            return Failed::unavailable().into();
         };
         let ended = self.in_flight.bodies.ended();
         let mut answer_rx = answer_rx;
@@ -1017,7 +815,7 @@ impl StorageWork {
             let error = ended_why(&self.in_flight);
             self.finish(id, &failed_ending(error, duration_ms)).await;
             drop(guard);
-            return unavailable();
+            return Failed::unavailable().into();
         };
         // The task ended (its answer is here): the registry lets it go.
         self.in_flight.bodies.release_put(put_id);
@@ -1032,7 +830,7 @@ impl StorageWork {
                     began_nothing: false,
                 };
                 self.finish(id, &ending).await;
-                ok_to_wire(Value::Object(metadata_json(&metadata)))
+                Said::ok(&info_of(&metadata))
             }
             // The backend's `Stopped` is the put given up: its body saw
             // the request's end (or the Application's disable) and ended
@@ -1043,12 +841,13 @@ impl StorageWork {
             Ok(Err(Failure::Stopped)) => {
                 let error = ended_why(&self.in_flight);
                 self.finish(id, &failed_ending(error, duration_ms)).await;
-                unavailable()
+                Failed::unavailable().into()
             }
             Ok(Err(failure)) => {
-                let (error, answer) = failed(failure);
-                self.finish(id, &failed_ending(error, duration_ms)).await;
-                answer
+                let failed = failed(failure);
+                self.finish(id, &failed_ending(failed.entry_word(), duration_ms))
+                    .await;
+                Said::failure(&failed)
             }
             // The put's task ended without its answer: aborted at the
             // request's end before it could send (its owner ends it),
@@ -1058,10 +857,10 @@ impl StorageWork {
                 let error = if self.in_flight.bodies.is_ended() {
                     ended_why(&self.in_flight)
                 } else {
-                    "unavailable"
+                    FailureKind::Unavailable.word()
                 };
                 self.finish(id, &failed_ending(error, duration_ms)).await;
-                unavailable()
+                Failed::unavailable().into()
             }
         }
     }
@@ -1104,32 +903,25 @@ impl StorageWork {
     /// The answer and the entry's `rows`, for an operation that opens no
     /// body (a get that answered a file is answered in
     /// [`StorageWork::run_open`], its body a stream).
-    fn answer(done: Done) -> (Option<u64>, Value) {
+    pub(super) fn answer(done: Done) -> (Option<u64>, Said) {
         match done {
-            Done::Head(None) | Done::Get(None) => (Some(0), ok_to_wire(Value::Null)),
-            Done::Head(Some(metadata)) => {
-                (Some(1), ok_to_wire(Value::Object(metadata_json(&metadata))))
-            }
+            Done::Head(None) | Done::Get(None) => (Some(0), Said::ok_null()),
+            Done::Head(Some(metadata)) => (Some(1), Said::ok(&Some(info_of(&metadata)))),
             Done::Get(Some(_)) => {
                 // Not reached: a get that answered a file is answered in
                 // [`StorageWork::run_open`], with its body as a stream.
-                (Some(1), unavailable())
+                (Some(1), Failed::unavailable().into())
             }
-            Done::Delete => (None, ok_to_wire(json!({}))),
+            Done::Delete => (None, Said::ok_empty()),
             Done::List(page, cursor) => {
                 let count = page.files.len() + page.folders.len();
-                let files: Vec<Value> = page
-                    .files
-                    .iter()
-                    .map(|m| Value::Object(metadata_json(m)))
-                    .collect();
                 (
                     u64::try_from(count).ok(),
-                    ok_to_wire(json!({
-                        "files": files,
-                        "folders": page.folders,
-                        "cursor": cursor,
-                    })),
+                    Said::ok(&wire::Listed {
+                        files: page.files.iter().map(info_of).collect(),
+                        folders: &page.folders,
+                        cursor: cursor.as_deref(),
+                    }),
                 )
             }
         }
@@ -1215,118 +1007,16 @@ fn failed_ending(error: &str, duration_ms: Option<u64>) -> Ending<'_> {
     }
 }
 
-/// A failure's entry `error` and its answer.
-fn failed(failure: Failure) -> (&'static str, Value) {
+/// What Application code is told of a failure of the Storage backend; its
+/// `entry_word` is the Operation log entry's `error`.
+fn failed(failure: Failure) -> Failed {
     match failure {
-        Failure::Bytes => ("bytes", limit("bytes")),
-        Failure::Time => ("time", limit("time")),
-        Failure::BodyFailed => ("body-failed", body_failed()),
-        Failure::KeyConflict => (
-            "key-conflict",
-            error_to_wire(json!({
-                "kind": "key-conflict",
-                "message": "a file and a folder of the same name cannot both exist: a file is a folder of this key, or this key is a folder of other files",
-            })),
-        ),
-        Failure::NotReachable(why) => (
-            "not-reachable",
-            error_to_wire(json!({ "kind": "not-reachable", "reason": why.name() })),
-        ),
-        Failure::Full => (
-            "full",
-            error_to_wire(json!({
-                "kind": "full",
-                "message": "the disk or the quota of the Storage Resource is full: ask the Resource's contact to make room",
-            })),
-        ),
-        Failure::Unavailable | Failure::Stopped => ("unavailable", unavailable()),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use serde_json::{Value, json};
-
-    use super::{Op, Sealer, read_args};
-
-    fn said(op: Op, args: Value) -> String {
-        let sealer = Sealer::new(&[0; 32]);
-        read_args(op, args, &sealer)
-            .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default()
-    }
-
-    /// The sentences are the literals of the HEAD reader
-    /// (they returned a fixed sentence as the error), one input for each.
-    #[test]
-    fn the_reader_of_storage_arguments_says_what_it_said() {
-        let r = json!("r");
-        assert_eq!(
-            said(Op::Get, json!(1)),
-            "the arguments must be an object: { resource, as, key, body, content_type } or, for storage.list, { resource, as, prefix, delimiter, limit, cursor }"
-        );
-        assert_eq!(
-            said(Op::Get, json!({})),
-            "`resource` must be the name of a Storage Resource, as a string"
-        );
-        assert_eq!(
-            said(Op::Get, json!({"resource": r, "own": true})),
-            "`own` is not taken here: Storage is a Resource, named by `resource`"
-        );
-        assert_eq!(
-            said(Op::Get, json!({"resource": r})),
-            "`key` must be the file's key, as a string"
-        );
-        assert_eq!(
-            said(Op::Put, json!({"resource": r, "key": "k"})),
-            "`body` must be given, or `null` for an empty file"
-        );
-        let kinds = "`body` must be a ReadableStream, a string, an ArrayBuffer, an ArrayBufferView, or null (an empty file)";
-        assert_eq!(
-            said(Op::Put, json!({"resource": r, "key": "k", "body": 1})),
-            kinds
-        );
-        assert_eq!(
-            said(
-                Op::Put,
-                json!({"resource": r, "key": "k", "body": {"$locked": true}})
-            ),
-            "`body` is a ReadableStream that is locked: a put takes the stream itself, not a stream another reader holds"
-        );
-        assert_eq!(
-            said(
-                Op::Put,
-                json!({"resource": r, "key": "k", "body": {"$closed": true}})
-            ),
-            "`body` is a ReadableStream that has already been read: a put takes a stream nobody has read from"
-        );
-        assert_eq!(
-            said(
-                Op::Put,
-                json!({"resource": r, "key": "k", "body": null, "content_type": 1})
-            ),
-            "`content_type` must be 1 to 255 bytes of printable ASCII holding a /, or not given"
-        );
-        assert_eq!(
-            said(Op::List, json!({"resource": r, "prefix": 1})),
-            "`prefix` must be a string, or not given"
-        );
-        assert_eq!(
-            said(Op::List, json!({"resource": r, "delimiter": "x"})),
-            "`delimiter` must be \"/\", or not given"
-        );
-        assert_eq!(
-            said(Op::List, json!({"resource": r, "limit": 0})),
-            "`limit` must be an integer from 1 to 1000 (100 when not given)"
-        );
-        assert_eq!(
-            said(Op::List, json!({"resource": r, "cursor": 1})),
-            "`cursor` must be a cursor a list answered, as a string"
-        );
-        assert_eq!(
-            said(Op::List, json!({"resource": r, "cursor": "nope"})),
-            "`cursor` must be a cursor a list of this Resource with this prefix and delimiter answered"
-        );
+        Failure::Bytes => Failed::limit(LimitWord::Bytes),
+        Failure::Time => Failed::limit(LimitWord::Time),
+        Failure::BodyFailed => Failed::body_failed(),
+        Failure::KeyConflict => Failed::key_conflict(),
+        Failure::NotReachable(why) => Failed::not_reachable(why.name()),
+        Failure::Full => Failed::full(),
+        Failure::Unavailable | Failure::Stopped => Failed::unavailable(),
     }
 }

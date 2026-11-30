@@ -29,17 +29,28 @@
 //! - The verifier and the grant are [`Secret`]s, which do not print; each
 //!   body that carries them is bytes sent once.
 
+use std::convert::Infallible;
+use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
-use hyper::{Method, StatusCode};
+use http_body_util::Full;
+use hyper::body::Incoming;
+use hyper::header::{CONTENT_TYPE, HeaderValue, REFERRER_POLICY};
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use parking_lot::Mutex;
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, Command};
+use tokio::sync::oneshot;
 use tokio::time::Instant;
 use url::{Url, form_urlencoded};
 
@@ -160,9 +171,10 @@ pub async fn sign_in(
                     return Err(not_finished(at, &address, timeout));
                 }
             }
-            Reached::Browser(mut stream) => {
-                let Some(given) = read_grant(&mut stream).await else {
-                    answer(&mut stream, "404 Not Found", Said::NotHere).await;
+            Reached::Browser(stream) => {
+                let mut met = Meeting::begin(stream);
+                let Some(given) = met.grant().await else {
+                    met.finish().await;
                     continue;
                 };
                 grant = Some(given);
@@ -171,15 +183,15 @@ pub async fn sign_in(
                 let made = poll(at, &verifier, grant.as_ref(), deadline).await;
                 match made {
                     Ok(Some(made)) => {
-                        answer(&mut stream, "200 OK", Said::SignedIn).await;
+                        met.answer(Said::SignedIn).await;
                         return Ok(made);
                     }
                     Ok(None) => {
-                        answer(&mut stream, "200 OK", Said::NotYet).await;
+                        met.answer(Said::NotYet).await;
                         next_poll = Instant::now() + POLL_EVERY;
                     }
                     Err(ending) => {
-                        answer(&mut stream, "200 OK", Said::Failed).await;
+                        met.answer(Said::Failed).await;
                         return Err(ending);
                     }
                 }
@@ -308,65 +320,6 @@ async fn accept(listener: Option<&TcpListener>) -> TcpStream {
     }
 }
 
-/// The grant of `GET /?grant=<...>`, the head read within
-/// [`REQUEST_WAIT`] and [`MAX_REQUEST_BYTES`]; `None` for anything else.
-/// Only the first line is looked at, but the whole head is read before the
-/// answer, so that nothing the browser sent is left unread when the socket
-/// closes (which would reset the connection under the answer).
-async fn read_grant(stream: &mut TcpStream) -> Option<Secret> {
-    let mut read = Vec::new();
-    let mut chunk = [0_u8; 8 * 1024];
-    let head = tokio::time::timeout(REQUEST_WAIT, async {
-        loop {
-            let n = stream.read(&mut chunk).await.ok()?;
-            if n == 0 {
-                return None;
-            }
-            // Where the end of the head may begin: from three bytes before
-            // what was just read.
-            let from = read.len().saturating_sub(3);
-            read.extend_from_slice(chunk.get(..n)?);
-            if read.len() > MAX_REQUEST_BYTES {
-                return None;
-            }
-            if read.get(from..)?.windows(4).any(|w| w == b"\r\n\r\n") {
-                let end = read.windows(2).position(|w| w == b"\r\n")?;
-                read.truncate(end);
-                return Some(read);
-            }
-        }
-    })
-    .await
-    .ok()??;
-    let line = std::str::from_utf8(&head).ok()?;
-    let mut parts = line.split(' ');
-    let (Some("GET"), Some(target), Some(version), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return None;
-    };
-    if !version.starts_with("HTTP/1.") {
-        return None;
-    }
-    let query = target.strip_prefix("/?")?;
-    let mut grant: Option<Secret> = None;
-    for (name, value) in form_urlencoded::parse(query.as_bytes()) {
-        if name == "grant" {
-            if grant.is_some() {
-                return None;
-            }
-            grant = Some(Secret::from_text(value.into_owned()));
-        }
-    }
-    grant.filter(|g| {
-        let g = g.expose();
-        !g.is_empty()
-            && g.len() <= MAX_PRESENTED
-            && g.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    })
-}
-
 /// What a page the tool serves on the loopback address says.
 #[derive(Clone, Copy)]
 enum Said {
@@ -420,22 +373,125 @@ fn page(said: Said) -> String {
     theme::page(title, Place::Tool, Layout::Card, &main).into_string()
 }
 
-/// Writes one small page and closes, within [`REQUEST_WAIT`]; a browser
-/// that does not take it is not waited for.
-async fn answer(stream: &mut TcpStream, status: &str, said: Said) {
-    let page = page(said);
-    let head = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",
-        page.len()
-    );
-    let written = tokio::time::timeout(REQUEST_WAIT, async {
-        stream.write_all(head.as_bytes()).await?;
-        stream.write_all(page.as_bytes()).await?;
-        stream.flush().await?;
-        stream.shutdown().await
+/// The grant of `GET /?grant=<...>`: only that request, a query of exactly
+/// one `grant` whose value is 1 to [`MAX_PRESENTED`] characters of
+/// `A-Z a-z 0-9 - _`; `None` for anything else.
+fn grant_of(request: &Request<Incoming>) -> Option<Secret> {
+    if request.method() != Method::GET || request.uri().path() != "/" {
+        return None;
+    }
+    let mut grant: Option<Secret> = None;
+    for (name, value) in form_urlencoded::parse(request.uri().query()?.as_bytes()) {
+        if name == "grant" {
+            if grant.is_some() {
+                return None;
+            }
+            grant = Some(Secret::from_text(value.into_owned()));
+        }
+    }
+    grant.filter(|g| {
+        let g = g.expose();
+        !g.is_empty()
+            && g.len() <= MAX_PRESENTED
+            && g.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     })
-    .await;
-    drop(written);
+}
+
+/// The page of `said` as an answer with `status`: the one theme's page and
+/// the platform's own headers (crate::theme::own_headers), nothing loaded.
+fn answer_of(status: StatusCode, said: Said) -> Response<Full<Bytes>> {
+    let mut response = Response::new(Full::new(Bytes::from(page(said))));
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    theme::own_headers(response.headers_mut());
+    // The tool's own value, not the platform's `same-origin`: the address of
+    // this page carries the grant, and nothing of it may be sent on to
+    // another site as a referrer. It was `no-referrer` before the page was
+    // served by hyper, and a refactor does not change a security property.
+    response
+        .headers_mut()
+        .insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    response
+}
+
+/// One connection to the tool's port, served by hyper as the local run's
+/// are: one request (`keep_alive` is off, so the connection closes after
+/// its answer), its head read within [`REQUEST_WAIT`] and
+/// [`MAX_REQUEST_BYTES`]. The service takes the grant out of the request,
+/// hands it to [`Meeting::grant`] and waits for what the tool says of it;
+/// anything else it answers `404` at once. The connection is driven by the
+/// caller (nothing is spawned): a browser that does not take its answer is
+/// not waited for past [`REQUEST_WAIT`].
+struct Meeting {
+    connection: Pin<Box<dyn Future<Output = Result<(), hyper::Error>> + Send>>,
+    given: oneshot::Receiver<Secret>,
+    says: Option<oneshot::Sender<Said>>,
+}
+
+impl Meeting {
+    fn begin(stream: TcpStream) -> Self {
+        let (given_tx, given) = oneshot::channel::<Secret>();
+        let (says, said_rx) = oneshot::channel::<Said>();
+        // One request a connection: the channels are taken by the first.
+        let state = Arc::new(Mutex::new(Some((given_tx, said_rx))));
+        let service = service_fn(move |request: Request<Incoming>| {
+            let state = Arc::clone(&state);
+            async move {
+                let taken = state.lock().take();
+                let answer = match (taken, grant_of(&request)) {
+                    (Some((given_tx, said_rx)), Some(grant)) => {
+                        drop(given_tx.send(grant));
+                        // The tool did not say (it ended): the page of a
+                        // failure.
+                        let said = said_rx.await.unwrap_or(Said::Failed);
+                        answer_of(StatusCode::OK, said)
+                    }
+                    _ => answer_of(StatusCode::NOT_FOUND, Said::NotHere),
+                };
+                Ok::<_, Infallible>(answer)
+            }
+        });
+        let connection = http1::Builder::new()
+            .keep_alive(false)
+            .max_buf_size(MAX_REQUEST_BYTES)
+            .timer(TokioTimer::new())
+            .header_read_timeout(REQUEST_WAIT)
+            .serve_connection(TokioIo::new(stream), service);
+        Self {
+            connection: Box::pin(connection),
+            given,
+            says: Some(says),
+        }
+    }
+
+    /// The grant the browser brought, `None` when it brought none (it was
+    /// answered `404`, or the connection ended or took too long).
+    async fn grant(&mut self) -> Option<Secret> {
+        let given = &mut self.given;
+        tokio::select! {
+            grant = given => grant.ok(),
+            _ = &mut self.connection => None,
+            () = tokio::time::sleep(REQUEST_WAIT) => None,
+        }
+    }
+
+    /// Lets the connection write what it has (the `404`), within
+    /// [`REQUEST_WAIT`].
+    async fn finish(&mut self) {
+        drop(tokio::time::timeout(REQUEST_WAIT, &mut self.connection).await);
+    }
+
+    /// Says `said` of the grant, and lets the answer be written.
+    async fn answer(&mut self, said: Said) {
+        if let Some(says) = self.says.take() {
+            says.send(said).ok();
+        }
+        self.finish().await;
+    }
 }
 
 /// `POST /v1/tool-sign-ins`: the answer on `201`, `None` while it is not
@@ -526,5 +582,111 @@ mod poll_tests {
         assert!(!pending(StatusCode::BAD_REQUEST, Some(wire)));
         assert!(!pending(StatusCode::CONFLICT, Some(json!({"error": "x"}))));
         assert!(!pending(StatusCode::CONFLICT, None));
+    }
+}
+
+#[cfg(test)]
+mod port_tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+
+    /// What a browser gets from the tool's port for `head` and the grant the
+    /// tool took from it: the raw answer text and the grant. `said` is what
+    /// the tool says when a grant was given.
+    async fn meet(head: String, said: Said) -> (String, Option<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let client = tokio::spawn(async move {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            stream.write_all(head.as_bytes()).await.unwrap();
+            let mut text = Vec::new();
+            drop(stream.read_to_end(&mut text).await);
+            String::from_utf8_lossy(&text).into_owned()
+        });
+        let stream = accept(Some(&listener)).await;
+        let mut met = Meeting::begin(stream);
+        let grant = match met.grant().await {
+            Some(grant) => {
+                met.answer(said).await;
+                Some(grant)
+            }
+            None => {
+                met.finish().await;
+                None
+            }
+        };
+        let text = client.await.unwrap();
+        (text, grant.map(|g| g.expose().to_owned()))
+    }
+
+    fn get(target: &str, extra: &str) -> String {
+        format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\n{extra}Connection: close\r\n\r\n")
+    }
+
+    fn status_of(text: &str) -> &str {
+        text.lines().next().unwrap_or("")
+    }
+
+    #[tokio::test]
+    async fn a_grant_is_taken_and_the_page_says_what_came_of_it() {
+        let (text, grant) = meet(get("/?grant=abc-DEF_123", ""), Said::SignedIn).await;
+        assert_eq!(grant.as_deref(), Some("abc-DEF_123"));
+        assert!(status_of(&text).starts_with("HTTP/1.1 200"), "{text}");
+        assert!(text.contains("The tool is signed in"), "{text}");
+        let lower = text.to_ascii_lowercase();
+        assert!(
+            lower.contains("content-type: text/html; charset=utf-8"),
+            "{text}"
+        );
+        assert!(lower.contains("cache-control: no-store"), "{text}");
+        assert!(lower.contains("x-content-type-options: nosniff"), "{text}");
+        assert!(lower.contains("referrer-policy: no-referrer\r\n"), "{text}");
+        assert!(lower.contains("connection: close"), "{text}");
+        assert!(lower.contains("content-length:"), "{text}");
+        assert!(
+            lower
+                .contains("content-security-policy: default-src 'none'; style-src 'unsafe-inline'"),
+            "{text}"
+        );
+        let (text, _) = meet(get("/?grant=abc", ""), Said::NotYet).await;
+        assert!(text.contains("The tool is not signed in"), "{text}");
+        let (text, _) = meet(get("/?grant=abc", ""), Said::Failed).await;
+        assert!(text.contains("could not finish signing in"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn anything_but_get_with_one_good_grant_is_404_and_gives_no_grant() {
+        let cases = [
+            get("/other?grant=abc", ""),
+            "POST /?grant=abc HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
+            get("/", ""),
+            get("/?", ""),
+            get("/?grant=", ""),
+            get("/?grant=a&grant=b", ""),
+            get("/?grant=a%20b", ""),
+            get(&format!("/?grant={}", "a".repeat(10_000)), ""),
+            get("/?other=abc", ""),
+        ];
+        for head in cases {
+            let shown = head.chars().take(60).collect::<String>();
+            let (text, grant) = meet(head, Said::SignedIn).await;
+            assert_eq!(grant, None, "{shown}");
+            assert!(
+                status_of(&text).starts_with("HTTP/1.1 404"),
+                "{shown}: {text}"
+            );
+            assert!(text.contains("Nothing is here"), "{shown}: {text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_head_of_up_to_64_kib_is_read() {
+        for kib in [12_usize, 60] {
+            let cookie = format!("Cookie: c={}\r\n", "x".repeat(kib * 1024));
+            let (text, grant) = meet(get("/?grant=g1", &cookie), Said::SignedIn).await;
+            assert_eq!(grant.as_deref(), Some("g1"), "{kib} KiB");
+            assert!(status_of(&text).starts_with("HTTP/1.1 200"), "{kib} KiB");
+        }
     }
 }

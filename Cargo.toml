@@ -35,7 +35,7 @@ axum = { version = "0.8", default-features = false, features = ["matched-path"] 
 # tests of a router without a socket.
 tower = { version = "0.5", default-features = false, features = ["util"] }
 # Every HTML page is built by `maud::html!`, which escapes what it interpolates
-# (ADR 0033, rule 20). No `axum` feature: a page is turned into a body by each
+# (ADR 0034, rule 26). No `axum` feature: a page is turned into a body by each
 # surface's own response writer.
 maud = { version = "0.27", default-features = false }
 serde = { version = "1", features = ["derive"] }
@@ -110,6 +110,13 @@ subtle = { version = "2", default-features = false }
 # through url and tokio-postgres, data-encoding through x509-parser.
 percent-encoding = "2"
 data-encoding = "2"
+# A secret is overwritten when it is dropped (crates/vibe/src/hidden.rs). Already
+# in the tree through rustls and x509-parser.
+zeroize = "1"
+# The program's one mutex and one read-write lock: they do not poison, which is
+# what every `lock()` of the program decided by hand (crates/vibe/src, rule 23).
+# Already in the tree through tokio.
+parking_lot = "0.12"
 # The program serving TLS itself (crates/vibe/src/own_tls.rs): the
 # certificate's DNS names (subject alternative names) and its validity, read
 # from its DER. rustls and rustls-webpki do not expose them. Already in the

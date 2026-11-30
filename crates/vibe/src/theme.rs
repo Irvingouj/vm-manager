@@ -15,7 +15,7 @@
 //! centred card.
 //!
 //! Every page is built by `maud::html!`, which escapes what it interpolates
-//! (ADR 0033, rule 20): this module is the one home of the markup the pages
+//! (ADR 0034, rule 26): this module is the one home of the markup the pages
 //! share, and [`STYLE`] its one `PreEscaped`. [`own_headers`] gives the
 //! platform's own answers their shared security and caching headers.
 
@@ -725,7 +725,7 @@ pub fn page(title: &str, place: Place<'_>, layout: Layout, main: &Markup) -> Mar
                 meta name="color-scheme" content="light dark";
                 title { (title) }
                 // The one constant text the program owns that is not
-                // markup (rule 20): the stylesheet.
+                // markup (rule 26): the stylesheet.
                 style { (PreEscaped(STYLE)) }
             }
             body {

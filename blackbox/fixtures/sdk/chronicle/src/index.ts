@@ -55,6 +55,19 @@ import { forgedHistory, forgedVmTable } from "./forged.ts";
 
 const json = (value: unknown, status = 200) => Response.json(value, { status });
 
+/**
+ * The one place this fixture forces a value past the types on purpose: a
+ * call the compiler refuses (history on a handle that has none, a key or
+ * options of the wrong shape) and a column's array holding nulls that Drizzle
+ * types as not null. The black-box tests assert what the platform and the SDK
+ * do with them.
+ */
+function forced<T>(value: unknown): T {
+  return value as T;
+}
+
+const noTags: string[] | null = null;
+
 /** The values a row of `tasks` is given, by variant. */
 const variants = {
   a: {
@@ -62,7 +75,7 @@ const variants = {
     dueAt: new Date("2026-01-02T03:04:05.678Z"),
     amount: "12345678901234567890.012345678901234567890",
     meta: { a: [1, "x", null], b: "123" },
-    tags: ["a,b", 'q"uote', "back\\slash", "{brace}", ""] as string[] | null,
+    tags: ["a,b", 'q"uote', "back\\slash", "{brace}", ""],
     big: 9007199254740993n,
   },
   b: {
@@ -70,7 +83,7 @@ const variants = {
     dueAt: new Date("2027-06-30T23:59:59.001Z"),
     amount: "-0.000000000000000000001",
     meta: "123",
-    tags: [] as string[] | null,
+    tags: [],
     big: -9007199254740995n,
   },
   c: {
@@ -78,10 +91,10 @@ const variants = {
     dueAt: new Date("2028-02-29T12:00:00.000Z"),
     amount: "-0.000000000000000000001",
     meta: { k: null },
-    tags: [] as string[] | null,
+    tags: [],
     big: -9007199254740995n,
   },
-  n: { title: "nulls", dueAt: null, amount: null, meta: null, tags: null as string[] | null, big: null },
+  n: { title: "nulls", dueAt: null, amount: null, meta: null, tags: noTags, big: null },
 };
 
 type Variant = keyof typeof variants;
@@ -93,6 +106,11 @@ function variant(name: string | null): (typeof variants)[Variant] {
 
 /** The tables `history` is asked about, by the name a test gives. */
 const tables = { tasks, lines: orderLines, events, archive: archivedNotes, reshaped, recast } as const;
+
+const tablesByName = new Map<string, unknown>(Object.entries(tables));
+
+/** The table a test names, or undefined. */
+const tableNamed = (name: string): unknown => tablesByName.get(name);
 
 /** A change, each property described; `atMs` is `at`'s milliseconds since the epoch. */
 function describeChange(change: Record<string, unknown>): Record<string, unknown> {
@@ -205,21 +223,21 @@ export default defineApp(manifest, {
 
       case "/history": {
         const name = q("table") ?? "tasks";
-        const table = tables[name as keyof typeof tables];
+        const table = tableNamed(name);
         if (table === undefined) return json({ error: `no table ${name}` }, 404);
         const key = q("undefinedKey") === "1" ? undefined : parsed(q("key"));
         // JSON has no `undefined`: a property given as "<undefined>" is
         // passed as present and `undefined`.
         const options = parsed(q("options"));
         if (typeof options === "object" && options !== null) {
-          const record = options as Record<string, unknown>;
+          const record = forced<Record<string, unknown>>(options);
           for (const [name, value] of Object.entries(record)) if (value === "<undefined>") record[name] = undefined;
         }
         // The key and the options come from the test, so they are passed
         // past the types: the run-time checks are what is asserted.
-        const handle = own() as unknown as {
+        const handle = forced<{
           history(table: unknown, key?: unknown, options?: unknown): Promise<Record<string, unknown>[]>;
-        };
+        }>(own());
         try {
           let changes: Record<string, unknown>[];
           if (options !== undefined) changes = await handle.history(table, key, options);
@@ -233,15 +251,15 @@ export default defineApp(manifest, {
 
       case "/history/full": {
         const name = q("table") ?? "tasks";
-        const table = tables[name as keyof typeof tables];
+        const table = tableNamed(name);
         if (table === undefined) return json({ error: `no table ${name}` }, 404);
         const key = parsed(q("key"));
         const options = parsed(q("options"));
         // Passed past the types, as on /history; `structure` is read off
         // the change as a property like any other.
-        const handle = own() as unknown as {
+        const handle = forced<{
           history(table: unknown, key?: unknown, options?: unknown): Promise<Record<string, unknown>[]>;
-        };
+        }>(own());
         try {
           let changes: Record<string, unknown>[];
           if (options !== undefined) changes = await handle.history(table, key, options);
@@ -265,8 +283,8 @@ export default defineApp(manifest, {
         const table = q("resource") === "devops" ? incidents : sharedNotes;
         try {
           // Forced past the types: a shared database's handle has no `history`.
-          const forced = handle as unknown as { history(table: unknown, key?: unknown): Promise<unknown> };
-          const answer = await forced.history(table, { id: 1 });
+          const shared = forced<{ history(table: unknown, key?: unknown): Promise<unknown> }>(handle);
+          const answer = await shared.history(table, { id: 1 });
           return json({ resolved: describe(answer) });
         } catch (error) {
           return json({ caught: describeError(error) });
@@ -315,7 +333,7 @@ export default defineApp(manifest, {
       }
 
       case "/exports": {
-        const entries = Object.entries(vmSdk as Record<string, unknown>);
+        const entries = Object.entries({ ...vmSdk });
         return json({
           names: entries.map(([name]) => name).sort(),
           tables: entries.filter(([, value]) => is(value, Table)).map(([name]) => name),

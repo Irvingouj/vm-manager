@@ -11,7 +11,7 @@
 //! the Dashboard's pages (crate::dashboard) carry too. A page has no
 //! script. Everything on a page that is not the platform's own text (an
 //! Application's name, an address, a code of the provider's) is escaped by
-//! `maud`, which builds every page (ADR 0033, rule 20). Nothing of a token, a code or a secret is ever on a
+//! `maud`, which builds every page (ADR 0034, rule 26). Nothing of a token, a code or a secret is ever on a
 //! page. A page is dressed by the one theme (crate::theme): a card that
 //! says one thing, under a header that links nowhere, so that the links a
 //! page has are exactly those said here.

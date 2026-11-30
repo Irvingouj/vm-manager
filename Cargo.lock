@@ -2794,6 +2794,7 @@ dependencies = [
  "maud",
  "openworkers-core",
  "openworkers-runtime-v8",
+ "parking_lot",
  "percent-encoding",
  "pg_query",
  "postgres-protocol",
@@ -2819,6 +2820,7 @@ dependencies = [
  "uuid",
  "webpki-roots",
  "x509-parser",
+ "zeroize",
  "zip",
 ]
 

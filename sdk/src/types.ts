@@ -17,24 +17,37 @@
 import type { PgTable, PgTransactionConfig } from "drizzle-orm/pg-core";
 import type { PgRemoteDatabase } from "drizzle-orm/pg-proxy";
 import type * as OwnStructureModule from "@vm/own-structure";
+import type {
+  AccessLevel,
+  ChangeActor,
+  FailureKind,
+  LimitWord,
+  RefusalReason,
+  ResourceKind,
+  StatementReason,
+  StructureWord,
+} from "./vocabulary.js";
+
+// The host's words are generated (vocabulary.ts, from the host's own enums).
+export type { AccessLevel, ChangeActor, FailureKind, LimitWord, RefusalReason, ResourceKind, StatementReason, StructureWord };
 
 export declare const contextBrand: unique symbol;
 
 // ---------------------------------------------------------------- manifest
 
 /** An Access level a Manifest declares. (`structure` is for building only.) */
-export type DeclaredAccess = "read" | "write";
+export type DeclaredAccess = Exclude<AccessLevel, "structure">;
 
 /** A shared database the Application uses. */
 export interface DatabaseDeclaration {
-  readonly kind: "postgres";
+  readonly kind: Extract<ResourceKind, "postgres">;
   readonly access: DeclaredAccess;
 }
 
 /** A Storage Resource (a named place of files) the Application uses. */
 export interface StorageDeclaration {
-  readonly kind: "storage";
-  readonly access: "read" | "write";
+  readonly kind: Extract<ResourceKind, "storage">;
+  readonly access: DeclaredAccess;
 }
 
 /** A Resource the Application uses: a shared database or a Storage Resource. */
@@ -51,9 +64,6 @@ export interface Manifest {
 
 // ---------------------------------------------------------------- refusals and failures
 
-/** How much of a Resource a Grant opens; each level includes the one before. */
-export type AccessLevel = "structure" | "read" | "write";
-
 /**
  * What a refused `fetch` says besides its reason (blackbox/CONTRACT.md,
  * "Outbound calls: Who may call what"). Every refusal of a `fetch` has
@@ -69,8 +79,8 @@ export interface OutboundDetail {
   readonly redirected_from?: string;
 }
 
-/** Which condition refused the operation, and what else the host said about it. */
-export type Refusal =
+/** What the host said of a refusal: its `reason`, and what else it says of that reason. */
+export type RefusalDetail =
   | ({ readonly reason: "no-request" } & Partial<OutboundDetail>)
   | { readonly reason: "unknown-operation" }
   | { readonly reason: "not-own-database"; readonly resource: string }
@@ -78,17 +88,17 @@ export type Refusal =
       readonly reason: "not-declared";
       readonly resource: string;
       /** The kind the operation works on, when the kinds matter (always for Storage). */
-      readonly kind?: string;
+      readonly kind?: ResourceKind;
       /** The other kind the name is declared as. */
-      readonly declared_kind?: string;
+      readonly declared_kind?: ResourceKind;
     }
   | {
       readonly reason: "not-registered";
       readonly resource: string;
       /** The kind the operation works on, when the kinds matter (always for Storage). */
-      readonly kind?: string;
+      readonly kind?: ResourceKind;
       /** The other kind a Resource of that name is registered as. */
-      readonly registered_kind?: string;
+      readonly registered_kind?: ResourceKind;
     }
   | {
       readonly reason: "declared-lower";
@@ -117,48 +127,62 @@ export type Refusal =
   /** The host is, or resolves to, an address that is not of the public Internet. */
   | ({ readonly reason: "address-not-allowed" } & OutboundDetail);
 
-/**
- * Which kind of failure the host reported (blackbox/CONTRACT.md: "Operations
- * on a shared database", "Transactions", "Storage" and "Outbound calls").
- * `database` has a SQLSTATE `code`; `limit` names the `limit` that ended it.
- */
-export type OperationErrorKind =
-  | "body-failed"
-  | "body-not-replayable"
-  | "database"
-  | "full"
-  | "invalid-key"
-  | "key-conflict"
-  | "limit"
-  | "malformed"
-  | "no-transaction"
-  | "not-reachable"
-  | "read-only-resource"
-  | "redirect"
-  | "statement"
-  | "transaction-aborted"
-  | "unavailable"
-  | "unreachable";
-
-/** What a `limit` failure's `limit` names: the bound that ended the operation. */
-export type LimitWord =
-  | "arguments"
-  | "bytes"
-  | "calls"
-  | "headers"
-  | "redirects"
-  | "rows"
-  | "time"
-  | "transactions";
-
-/** The host's error for an operation that failed without being refused. */
-export interface OperationError {
-  /** What kind of failure; the other fields depend on it. */
-  readonly kind: OperationErrorKind;
-  /** The bound that ended the operation, when `kind` is `limit`. */
-  readonly limit?: LimitWord;
-  readonly [detail: string]: unknown;
+/** What every failure of an operation has besides its `kind`; the host may say more. */
+export interface FailureCommon {
+  readonly message?: string;
+  readonly [field: string]: unknown;
 }
+
+/**
+ * What the host said of a failure (blackbox/CONTRACT.md: "Operations on a
+ * shared database", "Transactions", "Storage" and "Outbound calls"): its
+ * `kind`, and what else it says of that kind.
+ */
+export type FailureDetail = {
+  readonly [K in FailureKind]: FailureCommon & { readonly kind: K } & FailureExtra<K>;
+}[FailureKind];
+
+/** What a kind of failure says that every failure does not. */
+interface FailureFields {
+  /** Postgres refused or failed the statement: the SQLSTATE. */
+  readonly database: { readonly code: string };
+  /** A bound ended the operation. */
+  readonly limit: { readonly limit: LimitWord };
+  /** The statement check refused the statement. */
+  readonly statement: { readonly reason: StatementReason };
+  /** A Storage key broke a rule. */
+  readonly "invalid-key": { readonly rule: string };
+}
+
+type FailureExtra<K extends FailureKind> = K extends keyof FailureFields ? FailureFields[K] : unknown;
+
+/** What the SDK says when the platform's answer is not what the contract promises. */
+export interface UnreadableDetail {
+  /** Which answer, and what was wrong with it. */
+  readonly what: string;
+}
+
+/**
+ * What the SDK says when the platform used a word it does not know (a
+ * newer platform than this SDK): the word, and the host's whole object.
+ */
+export interface UnknownDetail {
+  readonly word: string | null;
+  readonly raw: { readonly [field: string]: unknown };
+}
+
+/** The `detail` of a `PlatformError`, for each `code`. */
+export type ErrorDetails = {
+  readonly [R in RefusalReason]: Extract<RefusalDetail, { readonly reason: R }>;
+} & {
+  readonly [K in FailureKind]: Extract<FailureDetail, { readonly kind: K }>;
+} & {
+  readonly unreadable: UnreadableDetail;
+  readonly unknown: UnknownDetail;
+};
+
+/** What an operation's error is called: the host's refusal reasons and failure kinds, and the SDK's own. */
+export type ErrorCode = keyof ErrorDetails;
 
 // ---------------------------------------------------------------- databases
 
@@ -277,6 +301,11 @@ export type StructureChange =
   /** A partition (`schema.table`) was detached from the table. */
   | { change: "partition-detached"; partition: string };
 
+// Every word of the host's list has a member, and every member a word.
+type Same<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
+type Assert<T extends true> = T;
+type StructureWordsAreAllMembers = Assert<Same<StructureWord, StructureChange["change"]>>;
+
 /** What every change has, of a row or of the structure. */
 export interface ChangeCommon {
   /**
@@ -289,7 +318,7 @@ export interface ChangeCommon {
   /** The User in flight when the change was made; for a migration, the Contributor who sent the Version. */
   readonly userId: string;
   readonly application: string;
-  readonly actor: "user" | "application" | "migration";
+  readonly actor: ChangeActor;
   /** The request's id, as in the Operation log; null for a migration. */
   readonly request: string | null;
   /** The migration's name, for a migration; null otherwise. */
@@ -486,10 +515,14 @@ export type StorageHandle<R extends Declarations, N extends keyof R & string> = 
 
 // ---------------------------------------------------------------- context
 
-/** Acting as the User of the request: the Resources declared in manifest.ts, and the own database. */
-export interface ActingAsUser<R extends Declarations> {
+/** Who the User of a request is: what the platform hands the SDK, and what the Application reads. */
+export interface UserIdentity {
   readonly id: string;
   readonly groups: readonly string[];
+}
+
+/** Acting as the User of the request: the Resources declared in manifest.ts, and the own database. */
+export interface ActingAsUser<R extends Declarations> extends UserIdentity {
   /** A shared database declared in manifest.ts (kind "postgres"), with this User's Access. */
   // The names are written out here, not through an alias, so that a
   // compile error lists them.

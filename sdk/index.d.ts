@@ -1,6 +1,6 @@
 import type { App, Handlers, Manifest } from "./types.js";
 export type * from "./types.js";
-export { OperationFailed, Refused } from "./errors.js";
+export { PlatformError } from "./errors.js";
 /**
  * The Manifest. Its argument must be a plain literal: the platform reads it
  * from manifest.ts without running any code. At run time it is the value

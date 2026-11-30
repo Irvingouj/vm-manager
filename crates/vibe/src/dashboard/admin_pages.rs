@@ -2,7 +2,7 @@
 //! "The Dashboard for Platform administrators"): HTML of the platform's own
 //! in the one theme, as [`super::pages`] writes the rest of the Dashboard,
 //! built by `maud::html!`, which escapes everything it interpolates (ADR
-//! 0033, rule 20).
+//! 0034, rule 26).
 //!
 //! Each page shows what the API answers from the same reading (crate::api's
 //! `read_every_application`, `read_operation_log`, `known_resources`,

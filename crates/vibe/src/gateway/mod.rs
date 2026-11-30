@@ -75,94 +75,116 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use authz::{AccessLevel, Question};
-use serde_json::{Map, Value, json};
+use serde_json::Value;
 use tokio::runtime::Handle;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::JoinSet;
 
+mod args;
 mod calls;
 mod fetch;
 mod storage;
 mod transaction;
+mod vocabulary;
+mod wire;
+#[cfg(test)]
+mod wire_samples;
 
 pub(crate) use calls::{Guard, Took};
 pub use calls::{ProgramCalls, RequestCalls, WORD_BYTES, WORD_CALLS, WORD_PROGRAM};
 pub use fetch::FetchDecision;
 pub use transaction::{CAP, PER_REQUEST, Transactions};
+pub use wire::{Failed, Refusal, Said};
+
+use args::{Args, Begin, Call, Target, read_end, read_history};
+use vocabulary::{FailureKind, LimitWord, Reason};
 
 use crate::check;
-use crate::executor::{Failure, Held, Isolation, Label, Level, Outcome, Param, Pool, Values};
+use crate::executor::{Failure, Held, Label, Level, Outcome, Param, Pool, Values};
 use crate::log;
 use crate::oplog::{Ending, Entry, OperationLog};
 use crate::own_db::{HistoryRead, OwnDatabases};
 use crate::resources::ResourceKind;
-use crate::resources::{READ_BACK_WAIT, Resource, Resources, level_name, level_of};
+use crate::resources::{READ_BACK_WAIT, Resource, Resources, level_name};
 use crate::runner::InFlight;
 use crate::statement;
 
-/// Why an operation was refused, and how to fix it.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Refusal {
-    /// Which condition failed: a kebab-case word (blackbox/CONTRACT.md,
-    /// "Refusal reasons").
-    pub reason: &'static str,
-    /// What else the refusal says (blackbox/CONTRACT.md, "Who is allowed").
-    pub details: Map<String, Value>,
-    /// One sentence saying how to fix it.
-    pub fix: String,
+/// What an `operations-busy` record says: the one operation that was not run
+/// (its Application and Resource), or the problem in words.
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+pub(crate) enum Busy<'a> {
+    Problem {
+        problem: &'a str,
+    },
+    Operation {
+        application: &'a str,
+        resource: Option<&'a str>,
+        own_database: bool,
+    },
+}
+
+log::record_type! {
+    /// Too many operations were under way, so one was not run.
+    OperationsBusy<'a> = "operations-busy", Warn {
+        #[serde(flatten)]
+        what: Busy<'a>
+    }
+}
+
+log::record_type! {
+    /// An entry of the Operation log could not be written or completed.
+    OperationLogFailed<'a> = "operation-log-failed", Error {
+        application: &'a str,
+        resource: Option<&'a str>,
+        own_database: bool,
+        error: String
+    }
 }
 
 /// A call with no request in flight.
-pub const NO_REQUEST: &str = crate::boundary::NO_REQUEST_REASON;
+pub const NO_REQUEST: &str = Reason::NoRequest.word();
 /// An operation the host does not know.
-pub const UNKNOWN_OPERATION: &str = "unknown-operation";
+pub const UNKNOWN_OPERATION: &str = Reason::UnknownOperation.word();
 /// In place of the check of the Grant: memory does not know the Grants on
 /// the Resource now (crate::resources).
-pub const GRANTS_UNKNOWN: &str = "grants-unknown";
+pub const GRANTS_UNKNOWN: &str = Reason::GrantsUnknown.word();
 /// The Operation log entry could not be written.
-pub const LOG_UNAVAILABLE: &str = "log-unavailable";
+pub const LOG_UNAVAILABLE: &str = Reason::LogUnavailable.word();
 /// A Platform administrator disabled the Application (blackbox/CONTRACT.md,
 /// "What Platform administrators see and stop: Requests in flight"): the
 /// host's, before every other check but `no-request`; not the
 /// Authorization decision's.
-pub const APPLICATION_DISABLED: &str = "application-disabled";
+pub const APPLICATION_DISABLED: &str = Reason::ApplicationDisabled.word();
 /// The `host-call` record's reason for arguments that cannot be read. Not
 /// a refusal Application code receives: it gets `{ error: { kind:
 /// "malformed" } }`.
-pub const MALFORMED: &str = "malformed";
+pub const MALFORMED: &str = FailureKind::Malformed.word();
 /// The `host-call` record's reason for a call past one of the bounds on
 /// a call's arguments (blackbox/CONTRACT.md, "A host call's arguments are
 /// bounded"). Not a refusal Application code receives: it gets `{ error:
 /// { kind: "limit", limit: ... } }`.
-pub const LIMIT: &str = "limit";
+pub const LIMIT: &str = FailureKind::Limit.word();
 /// The record's reason for a call that would pass the program's bound.
 /// Application code receives `{ error: { kind: "unavailable" } }`.
-pub const UNAVAILABLE: &str = "unavailable";
+pub const UNAVAILABLE: &str = FailureKind::Unavailable.word();
 
 impl Refusal {
-    fn new(reason: &'static str, fix: String) -> Self {
-        Self {
-            reason,
-            details: Map::new(),
-            fix,
-        }
-    }
-
     pub fn no_request() -> Self {
-        Self::new(NO_REQUEST, crate::boundary::NO_REQUEST_FIX.into())
+        Self::bare(Reason::NoRequest, crate::boundary::NO_REQUEST_FIX.into())
     }
 
     pub fn unknown_operation(operation: &str) -> Self {
-        Self::new(
-            UNKNOWN_OPERATION,
+        Self::bare(
+            Reason::UnknownOperation,
             format!("the platform has no operation {operation:?} on env.VM"),
         )
     }
 
     /// The Application was disabled by a Platform administrator.
     pub fn application_disabled() -> Self {
-        Self::new(
-            APPLICATION_DISABLED,
+        Self::bare(
+            Reason::ApplicationDisabled,
             "a Platform administrator has disabled this Application, so the platform runs none of its operations: nothing in the code is wrong; tell the Builder, who asks their IT".into(),
         )
     }
@@ -170,26 +192,21 @@ impl Refusal {
     /// The Grants on the Resource `name` are not known now: a write of
     /// them whose answer was lost is being found out.
     fn grants_unknown(name: &str) -> Self {
-        let mut refusal = Self::new(
-            GRANTS_UNKNOWN,
+        Self::of_resource(
+            Reason::GrantsUnknown,
+            name,
             format!(
                 "the platform is finding out the Grants on the Resource {name:?} after a change of them whose answer was lost, so the operation was not run: try again shortly"
             ),
-        );
-        refusal.details.insert("resource".into(), name.into());
-        refusal
+        )
     }
 
     /// `resource` is `None` on the own database.
     fn log_unavailable(resource: Option<&str>) -> Self {
-        let mut refusal = Self::new(
-            LOG_UNAVAILABLE,
+        Self::log_unavailable_of(
+            resource,
             "the platform could not write the Operation log entry, so the operation was not run: try again shortly".into(),
-        );
-        if let Some(resource) = resource {
-            refusal.details.insert("resource".into(), resource.into());
-        }
-        refusal
+        )
     }
 
     /// The refusal of the Authorization decision's `reason`, for an
@@ -203,7 +220,7 @@ impl Refusal {
         resource: Option<&Resource>,
         kinds: Kinds,
     ) -> Self {
-        let mut refusal = match reason {
+        match reason {
             authz::Reason::NotDeclared if kinds.told(kinds.declared) => {
                 let fix = match (kinds.asked, kinds.declared) {
                     (ResourceKind::Storage, Some(_)) => format!(
@@ -218,9 +235,12 @@ impl Refusal {
                         "the serving Version declares {name:?} with kind \"storage\", a place of files, and this is an operation on a database: use its files with storage(...), or declare a database with kind \"postgres\""
                     ),
                 };
-                let mut refusal = Self::new("not-declared", fix);
-                kinds.detail(&mut refusal.details, "declared_kind", kinds.declared);
-                refusal
+                Self::not_declared_kinds(
+                    name,
+                    kinds.asked.name(),
+                    kinds.declared.map(ResourceKind::name),
+                    fix,
+                )
             }
             authz::Reason::NotRegistered if kinds.told(kinds.registered) => {
                 let fix = match (kinds.asked, kinds.registered) {
@@ -234,48 +254,47 @@ impl Refusal {
                         "the Resource {name:?} is registered as Storage (a place of files), not as a database: declare it with kind \"storage\" and use its files with storage(...)"
                     ),
                 };
-                let mut refusal = Self::new("not-registered", fix);
-                kinds.detail(&mut refusal.details, "registered_kind", kinds.registered);
-                refusal
+                Self::not_registered_kinds(
+                    name,
+                    kinds.asked.name(),
+                    kinds.registered.map(ResourceKind::name),
+                    fix,
+                )
             }
-            authz::Reason::NoRequest => return Self::no_request(),
-            authz::Reason::NotOwnDatabase => Self::new(
-                "not-own-database",
+            authz::Reason::NoRequest => Self::no_request(),
+            authz::Reason::NotOwnDatabase => Self::of_resource(
+                Reason::NotOwnDatabase,
+                name,
                 format!(
                     "acting as the Application is only for its own database, not the Resource {name:?}: act as the User"
                 ),
             ),
-            authz::Reason::NotDeclared => Self::new(
-                "not-declared",
+            authz::Reason::NotDeclared => Self::of_resource(
+                Reason::NotDeclared,
+                name,
                 format!(
                     "the serving Version does not declare the Resource {name:?}: add it to declared_access.resources (kind \"postgres\", access {:?} or higher) and send a new Version",
                     level_name(needed)
                 ),
             ),
-            authz::Reason::NotRegistered => Self::new(
-                "not-registered",
+            authz::Reason::NotRegistered => Self::of_resource(
+                Reason::NotRegistered,
+                name,
                 format!(
                     "no Resource named {name:?} is registered: check the name, or ask a Platform administrator to register it"
                 ),
             ),
-            authz::Reason::DeclaredLower { declared, needed } => {
-                let mut refusal = Self::new(
-                    "declared-lower",
-                    format!(
-                        "the serving Version declares {name:?} at {:?} and this operation needs {:?}: declare it at {:?} and send a new Version",
-                        level_name(declared),
-                        level_name(needed),
-                        level_name(needed)
-                    ),
-                );
-                refusal
-                    .details
-                    .insert("declared".into(), level_name(declared).into());
-                refusal
-                    .details
-                    .insert("needed".into(), level_name(needed).into());
-                refusal
-            }
+            authz::Reason::DeclaredLower { declared, needed } => Self::declared_lower(
+                name,
+                level_name(declared),
+                level_name(needed),
+                format!(
+                    "the serving Version declares {name:?} at {:?} and this operation needs {:?}: declare it at {:?} and send a new Version",
+                    level_name(declared),
+                    level_name(needed),
+                    level_name(needed)
+                ),
+            ),
             authz::Reason::NoGrant { held, needed } => {
                 let contact = resource.map(|r| r.contact());
                 let contact = contact.as_deref().unwrap_or("");
@@ -283,34 +302,19 @@ impl Refusal {
                     || "no Grant".to_owned(),
                     |level| format!("only {:?}", level_name(level)),
                 );
-                let mut refusal = Self::new(
-                    "no-grant",
+                Self::no_grant(
+                    name,
+                    user,
+                    level_name(needed),
+                    held.map(level_name),
+                    contact,
                     format!(
                         "the User {user:?} holds {holds} on {name:?} through their Groups and this operation needs {:?}: ask {contact} for access",
                         level_name(needed)
                     ),
-                );
-                refusal.details.insert("user".into(), user.into());
-                refusal
-                    .details
-                    .insert("needed".into(), level_name(needed).into());
-                refusal
-                    .details
-                    .insert("held".into(), held.map(level_name).into());
-                refusal.details.insert("contact".into(), contact.into());
-                refusal
+                )
             }
-        };
-        refusal.details.insert("resource".into(), name.into());
-        refusal
-    }
-
-    /// `{ refused: { refusal: { reason, ... }, fix } }`, as Application
-    /// code receives it.
-    pub fn to_wire(&self) -> Value {
-        let mut refusal = self.details.clone();
-        refusal.insert("reason".into(), self.reason.into());
-        json!({ "refused": { "refusal": refusal, "fix": self.fix } })
+        }
     }
 }
 
@@ -331,86 +335,29 @@ impl Kinds {
     fn told(self, other: Option<ResourceKind>) -> bool {
         self.asked == ResourceKind::Storage || other.is_some()
     }
-
-    /// `kind`, and `field` (`declared_kind` or `registered_kind`) when the
-    /// name is of the `other` kind.
-    fn detail(self, details: &mut Map<String, Value>, field: &str, other: Option<ResourceKind>) {
-        details.insert("kind".into(), self.asked.name().into());
-        if let Some(other) = other {
-            details.insert(field.into(), other.name().into());
-        }
-    }
-}
-
-/// `{ ok: value }`, as Application code receives an allowed answer.
-pub fn ok_to_wire(value: Value) -> Value {
-    // Moved in, not serialised again as `json!` would.
-    let mut wire = Map::with_capacity(1);
-    wire.insert("ok".into(), value);
-    Value::Object(wire)
-}
-
-/// `{ error: { kind, ... } }`.
-fn error_to_wire(error: Value) -> Value {
-    let mut wire = Map::with_capacity(1);
-    wire.insert("error".into(), error);
-    Value::Object(wire)
-}
-
-/// What Application code receives for a statement the check refused:
-/// `{ error: { kind: "statement", reason, message } }`.
-fn refused_to_wire(refused: &check::Refused) -> Value {
-    error_to_wire(json!({
-        "kind": "statement",
-        "reason": refused.reason.name(),
-        "message": refused.message,
-    }))
-}
-
-/// Why the arguments of an operation cannot be read: a fixed sentence that
-/// never names what was sent (the answer's `message`).
-#[derive(Clone, Copy, Debug, thiserror::Error)]
-#[error("{}", self.words())]
-struct Malformed(&'static str);
-
-impl Malformed {
-    /// The sentence the answer's `message` carries.
-    fn words(self) -> &'static str {
-        self.0
-    }
 }
 
 /// Arguments that cannot be read: `{ error: { kind: "malformed", message } }`,
 /// nothing logged or sent; the `host-call` record says `malformed`.
-fn malformed(problem: &str) -> Decision {
-    Decision {
-        refused: Some(MALFORMED),
-        answer: Box::pin(std::future::ready(error_to_wire(
-            json!({ "kind": "malformed", "message": problem }),
-        ))),
-    }
+fn malformed(problem: &'static str) -> Decision {
+    Decision::answered(Some(MALFORMED), Failed::malformed(problem).into())
 }
 
 /// A call that would pass the program's: `{ error: { kind: "unavailable" } }`,
 /// answered at once, with no Operation log entry; the record says
 /// `unavailable`.
 fn call_unavailable() -> Decision {
-    Decision {
-        refused: Some(UNAVAILABLE),
-        answer: Box::pin(std::future::ready(error_to_wire(
-            json!({ "kind": "unavailable" }),
-        ))),
-    }
+    Decision::answered(Some(UNAVAILABLE), Failed::unavailable().into())
 }
 
 /// An id that is not an open transaction of the request in flight: the same
 /// answer whatever the reason, and no Operation log entry. The `host-call`
 /// record says `no-transaction`.
 fn no_transaction() -> Decision {
-    Decision {
-        refused: Some(transaction::NO_TRANSACTION),
-        answer: Box::pin(std::future::ready(transaction::no_transaction_wire())),
-    }
+    Decision::answered(
+        Some(FailureKind::NoTransaction.word()),
+        Failed::no_transaction().into(),
+    )
 }
 
 /// Hands a command to a transaction's task, at once, so that commands run
@@ -420,35 +367,34 @@ fn no_transaction() -> Decision {
 /// answers `unavailable`.
 fn hand_over(
     commands: &mpsc::Sender<transaction::Command>,
-    command: impl FnOnce(oneshot::Sender<Value>) -> transaction::Command,
+    command: impl FnOnce(oneshot::Sender<Said>) -> transaction::Command,
 ) -> Decision {
     let (reply, answer) = oneshot::channel();
     match commands.try_send(command(reply)) {
         Ok(()) => {}
         Err(mpsc::error::TrySendError::Closed(_)) => return no_transaction(),
         Err(mpsc::error::TrySendError::Full(_)) => {
-            log::record(
-                "operations-busy",
-                json!({ "problem": "too many operations waiting in one transaction" }),
-            );
-            return Decision::allowed(error_to_wire(json!({ "kind": "unavailable" })));
+            log::report(&OperationsBusy {
+                what: Busy::Problem {
+                    problem: "too many operations waiting in one transaction",
+                },
+            });
+            return Decision::answered(None, Failed::unavailable().into());
         }
     }
     let answer = async move {
         match tokio::time::timeout(ANSWER_WAIT, answer).await {
             Ok(Ok(answer)) => answer,
             // The task ended without getting to it.
-            Ok(Err(_)) => transaction::no_transaction_wire(),
-            Err(_) => error_to_wire(json!({ "kind": "unavailable" })),
+            Ok(Err(_)) => Failed::no_transaction().into(),
+            Err(_) => Failed::unavailable().into(),
         }
     };
-    Decision {
-        refused: None,
-        answer: Box::pin(answer),
-    }
+    Decision::pending(None, answer)
 }
 
-/// What Application code will receive.
+/// What Application code will receive: the value the engine's boundary takes
+/// (this is the gateway's one exit for an answer, with [`Said::into_boundary`]).
 pub type Answer = Pin<Box<dyn Future<Output = Value> + Send>>;
 
 /// What the gateway decided about one call.
@@ -459,18 +405,31 @@ pub struct Decision {
 }
 
 impl Decision {
-    fn allowed(answer: Value) -> Self {
+    /// Answered now.
+    fn answered(refused: Option<&'static str>, said: Said) -> Self {
         Self {
-            refused: None,
-            answer: Box::pin(std::future::ready(answer)),
+            refused,
+            answer: Box::pin(std::future::ready(said.into_boundary())),
         }
     }
 
-    fn refused(refusal: &Refusal) -> Self {
+    /// Answered when `answer` is.
+    fn pending(
+        refused: Option<&'static str>,
+        answer: impl Future<Output = Said> + Send + 'static,
+    ) -> Self {
         Self {
-            refused: Some(refusal.reason),
-            answer: Box::pin(std::future::ready(refusal.to_wire())),
+            refused,
+            answer: Box::pin(async move { answer.await.into_boundary() }),
         }
+    }
+
+    fn allowed(said: Said) -> Self {
+        Self::answered(None, said)
+    }
+
+    fn refused(refusal: &Refusal) -> Self {
+        Self::answered(Some(refusal.reason), Said::refusal(refusal))
     }
 }
 
@@ -610,10 +569,11 @@ impl PlatformGateway {
 
     fn on_database(
         &self,
-        kind: Kind,
+        // `None` for an `sql` call: the statement says what it is.
+        kind: Option<Kind>,
         in_flight: &Arc<InFlight>,
         active: bool,
-        args: &Value,
+        args: &Args,
         held: Option<Guard>,
     ) -> Decision {
         let call = match Call::read(args) {
@@ -622,13 +582,27 @@ impl PlatformGateway {
             Err(_) if !active => return Decision::refused(&Refusal::no_request()),
             Err(problem) => return malformed(problem.words()),
         };
+        // Parsed once: the kind of an `sql` call, the Operation log's text and
+        // the statement check all read this one parse.
+        let parsed = parse_off_the_worker(call.sql);
+        let kind = kind.unwrap_or_else(|| {
+            if parsed.reads(call.sql) {
+                Kind::Query
+            } else {
+                Kind::Execute
+            }
+        });
         let target = match call.target {
-            Target::Tx(id) => return self.in_transaction(kind, in_flight, active, id, call, held),
+            Target::Tx(_) => {
+                return self.in_transaction(kind, in_flight, active, call, parsed, held);
+            }
             target => target,
         };
         let actor = call.actor;
         let (on, refusal) = self.decide(kind.needed(), actor, target, in_flight, active);
-        let work = self.work(kind, in_flight, active, actor, on, call, refusal, held);
+        let work = self.work(
+            kind, in_flight, active, actor, on, call, parsed, refusal, held,
+        );
         if !active {
             // Refused (`no-request` comes first). Answered at once: the
             // runtime may not settle a call made while no event runs, as
@@ -650,10 +624,14 @@ impl PlatformGateway {
         kind: Kind,
         in_flight: &Arc<InFlight>,
         active: bool,
-        id: &str,
         call: Call<'_>,
+        parsed: statement::Parsed,
         held: Option<Guard>,
     ) -> Decision {
+        // `call` names the transaction (`on_database` sends only such here).
+        let Target::Tx(id) = call.target else {
+            return malformed(args::Problem::Target.words());
+        };
         // A transaction belongs to the request in flight; with none, there
         // is nothing to look it up in.
         if !active {
@@ -683,6 +661,7 @@ impl PlatformGateway {
                 found.actor,
                 on,
                 call,
+                parsed,
                 refusal,
                 held,
             )
@@ -704,7 +683,7 @@ impl PlatformGateway {
         &self,
         in_flight: &Arc<InFlight>,
         active: bool,
-        args: &Value,
+        args: &Args,
         held: Option<Guard>,
     ) -> Decision {
         let begin = match Begin::read(args) {
@@ -723,6 +702,7 @@ impl PlatformGateway {
             params: Vec::new(),
             values: Values::Typed,
             statement: "begin".to_owned(),
+            parsed: statement::Parsed::none(),
             refusal,
             transaction: None,
             history: None,
@@ -747,8 +727,8 @@ impl PlatformGateway {
             transaction::Reserved::Ended => return Decision::refused(&Refusal::no_request()),
             transaction::Reserved::Full => {
                 return self.dispatch(work, None, |work: Work| async move {
-                    let answer = error_to_wire(json!({ "kind": "limit", "limit": "transactions" }));
-                    work.failed_unsent("transactions", answer).await
+                    work.failed_unsent(Failed::limit(LimitWord::Transactions))
+                        .await
                 });
             }
         };
@@ -772,13 +752,10 @@ impl PlatformGateway {
         let answer = async move {
             match tokio::time::timeout(ANSWER_WAIT, answer).await {
                 Ok(Ok(answer)) => answer,
-                Ok(Err(_)) | Err(_) => error_to_wire(json!({ "kind": "unavailable" })),
+                Ok(Err(_)) | Err(_) => Failed::unavailable().into(),
             }
         };
-        Decision {
-            refused: None,
-            answer: Box::pin(answer),
-        }
+        Decision::pending(None, answer)
     }
 
     /// `tx.commit` (`commit`) or `tx.rollback`: handed to the transaction's
@@ -790,15 +767,15 @@ impl PlatformGateway {
         &self,
         in_flight: &Arc<InFlight>,
         active: bool,
-        args: &Value,
+        args: &Args,
         // Dropped when this returns, unread: the call stops counting then.
         _held: Option<Guard>,
         commit: bool,
     ) -> Decision {
-        let id = match args.as_object().and_then(|args| args.get("tx")) {
-            Some(Value::String(id)) => id,
-            _ if !active => return Decision::refused(&Refusal::no_request()),
-            _ => return malformed("`tx` must be the id of a transaction, as a string"),
+        let id = match read_end(args) {
+            Ok(id) => id,
+            Err(_) if !active => return Decision::refused(&Refusal::no_request()),
+            Err(problem) => return malformed(problem.words()),
         };
         if !active {
             return Decision::refused(&Refusal::no_request());
@@ -822,7 +799,7 @@ impl PlatformGateway {
         &self,
         in_flight: &Arc<InFlight>,
         active: bool,
-        args: &Value,
+        args: &Args,
         held: Option<Guard>,
     ) -> Decision {
         let (actor, read) = match read_history(args) {
@@ -842,6 +819,7 @@ impl PlatformGateway {
             params: Vec::new(),
             values: read.values,
             statement,
+            parsed: statement::Parsed::none(),
             refusal,
             transaction: None,
             history: Some(Box::new(read)),
@@ -1002,6 +980,7 @@ impl PlatformGateway {
         actor: authz::Actor,
         target: On,
         call: Call<'_>,
+        parsed: statement::Parsed,
         refusal: Option<Refusal>,
         held: Option<Guard>,
     ) -> Work {
@@ -1019,7 +998,8 @@ impl PlatformGateway {
             sql,
             params,
             values: call.values,
-            statement: statement::without_values(call.sql),
+            statement: parsed.without_values(call.sql),
+            parsed,
             refusal,
             transaction: None,
             history: None,
@@ -1036,7 +1016,7 @@ impl PlatformGateway {
     where
         W: Dispatched,
         F: FnOnce(W) -> Fut + Send + 'static,
-        Fut: Future<Output = Value> + Send + 'static,
+        Fut: Future<Output = Said> + Send + 'static,
     {
         let operations = Arc::clone(&self.operations);
         // A refusal `grants-unknown`: once it is answered, its task reads
@@ -1074,13 +1054,10 @@ impl PlatformGateway {
             });
             match tokio::time::timeout(ANSWER_WAIT, answer).await {
                 Ok(Ok(answer)) => answer,
-                Ok(Err(_)) | Err(_) => error_to_wire(json!({ "kind": "unavailable" })),
+                Ok(Err(_)) | Err(_) => Failed::unavailable().into(),
             }
         };
-        Decision {
-            refused,
-            answer: Box::pin(answer),
-        }
+        Decision::pending(refused, answer)
     }
 }
 
@@ -1116,7 +1093,7 @@ impl PlatformGateway {
     where
         W: Dispatched,
         F: FnOnce(W) -> Fut + Send + 'static,
-        Fut: Future<Output = Value> + Send + 'static,
+        Fut: Future<Output = Said> + Send + 'static,
     {
         let Some(refusal) = work.refusal() else {
             return Decision::refused(&Refusal::no_request());
@@ -1165,12 +1142,15 @@ impl Gateway for PlatformGateway {
         };
         if let Some(op) = storage::Op::of(operation) {
             // Owned: a put's body is moved on, never copied.
-            return self.storage(op, in_flight, active, args, held);
+            return self.storage(op, in_flight, active, Args::of(args), held);
         }
-        let args = &args;
+        let args = &Args::of(args);
         match operation {
-            "query" => self.on_database(Kind::Query, in_flight, active, args, held),
-            "execute" => self.on_database(Kind::Execute, in_flight, active, args, held),
+            "query" => self.on_database(Some(Kind::Query), in_flight, active, args, held),
+            "execute" => self.on_database(Some(Kind::Execute), in_flight, active, args, held),
+            // The host says whether the statement reads or writes (the SDK
+            // reads no SQL): a `query` for a SELECT, an `execute` otherwise.
+            "sql" => self.on_database(None, in_flight, active, args, held),
             "history" => self.history(in_flight, active, args, held),
             "tx.begin" => self.begin(in_flight, active, args, held),
             "tx.commit" => self.end(in_flight, active, args, held, true),
@@ -1179,12 +1159,15 @@ impl Gateway for PlatformGateway {
             _ if in_flight.stop.is_stopped() => Decision::refused(&Refusal::application_disabled()),
             // Nothing the Application passes is read: who is asking is the
             // request in flight.
-            "whoami" => Decision::allowed(ok_to_wire(json!({
-                "user": in_flight.user.to_json(),
-                "application": &*in_flight.application,
-                "version": in_flight.version,
-                "request": &*in_flight.request,
-            }))),
+            "whoami" => Decision::allowed(Said::ok(&wire::Whoami {
+                user: wire::Who {
+                    id: &in_flight.user.id,
+                    groups: &in_flight.user.groups,
+                },
+                application: &in_flight.application,
+                version: in_flight.version,
+                request: &in_flight.request,
+            })),
             other => Decision::refused(&Refusal::unknown_operation(other)),
         }
     }
@@ -1199,6 +1182,24 @@ impl Gateway for PlatformGateway {
 
     fn fetch(&self, in_flight: &Arc<InFlight>, active: bool, args: &Value) -> FetchDecision {
         self.fetch_call(in_flight, active, args)
+    }
+}
+
+/// Text past this many bytes is parsed where a long wait does not hold up
+/// the runtime's other tasks (ADR 0031, "A statement is parsed once": a
+/// 1 MiB hostile statement took 0.3 to 0.5 s to parse in a debug build).
+const LONG_STATEMENT_BYTES: usize = 64 * 1024;
+
+/// The one parse of a statement. A long one runs under `block_in_place`
+/// when the runtime has other workers to hand its tasks to; a short one
+/// (microseconds) is parsed where it is.
+fn parse_off_the_worker(sql: &str) -> statement::Parsed {
+    let multi = tokio::runtime::Handle::try_current()
+        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+    if multi && sql.len() > LONG_STATEMENT_BYTES {
+        tokio::task::block_in_place(|| statement::Parsed::of(sql))
+    } else {
+        statement::Parsed::of(sql)
     }
 }
 
@@ -1238,299 +1239,13 @@ impl Kind {
     }
 }
 
-/// What an operation is on.
-#[derive(Clone, Copy, Debug)]
-enum Target<'a> {
-    /// The Application's own database.
-    Own,
-    /// A Resource, by name.
-    Resource(&'a str),
-    /// A transaction of the request in flight, by its id: its target and
-    /// actor are the transaction's.
-    Tx(&'a str),
-}
-
-/// The `as` argument of a call: who the statement runs as. `"user"` is the
-/// default.
-fn read_actor(args: &Map<String, Value>) -> Result<authz::Actor, Malformed> {
-    match args.get("as") {
-        None => Ok(authz::Actor::User),
-        Some(Value::String(actor)) if actor == "user" => Ok(authz::Actor::User),
-        Some(Value::String(actor)) if actor == "application" => Ok(authz::Actor::Application),
-        Some(_) => Err(Malformed(
-            "`as` must be \"user\" (the default) or \"application\"",
-        )),
-    }
-}
-
-/// What a call's arguments name: `own: true` or `resource`, and `as`.
-fn read_target(args: &Map<String, Value>) -> Result<(Target<'_>, authz::Actor), Malformed> {
-    const TARGET: &str = "name exactly one target: `own: true` for the Application's own database, or `resource` with the name of a Resource";
-    let own = match args.get("own") {
-        None => false,
-        Some(Value::Bool(true)) => true,
-        Some(_) => {
-            return Err(Malformed(
-                "`own` must be exactly true, and then no `resource` is given",
-            ));
-        }
-    };
-    let target = match (own, args.get("resource")) {
-        (true, None) => Target::Own,
-        (false, Some(Value::String(name))) => Target::Resource(name),
-        (false, Some(_)) => {
-            return Err(Malformed(
-                "`resource` must be the name of a Resource, as a string",
-            ));
-        }
-        (true, Some(_)) | (false, None) => return Err(Malformed(TARGET)),
-    };
-    let actor = read_actor(args)?;
-    Ok((target, actor))
-}
-
-/// The arguments of `tx.begin` (blackbox/CONTRACT.md, "Transactions: Through
-/// the raw interface"): a target and actor as for `query`, `access`
-/// (`"read"` or `"write"`) and, optionally, `isolation`.
-struct Begin<'a> {
-    target: Target<'a>,
-    actor: authz::Actor,
-    access: AccessLevel,
-    isolation: Option<Isolation>,
-}
-
-impl<'a> Begin<'a> {
-    fn read(args: &'a Value) -> Result<Self, Malformed> {
-        let Some(args) = args.as_object() else {
-            return Err(Malformed(
-                "the arguments must be an object: { own: true, as, access, isolation } or { resource, as, access, isolation }",
-            ));
-        };
-        let (target, actor) = read_target(args)?;
-        let access = match args
-            .get("access")
-            .and_then(Value::as_str)
-            .and_then(level_of)
-        {
-            Some(level @ (AccessLevel::Read | AccessLevel::Write)) => level,
-            _ => return Err(Malformed("`access` must be \"read\" or \"write\"")),
-        };
-        let isolation = match args.get("isolation") {
-            None => None,
-            Some(Value::String(name)) => Some(Isolation::of(name).ok_or(Malformed(ISOLATION))?),
-            Some(_) => return Err(Malformed(ISOLATION)),
-        };
-        Ok(Self {
-            target,
-            actor,
-            access,
-            isolation,
-        })
-    }
-}
-
-const ISOLATION: &str =
-    "`isolation` must be \"read committed\", \"repeatable read\" or \"serializable\", or not given";
-
-/// The arguments of `query` and `execute`, read strictly (blackbox/CONTRACT.md,
-/// "Operations on a shared database" and "Operations on the own database"):
-/// exactly one of `own: true` and `resource`; `as` absent, `"user"` or
-/// `"application"`; or instead of all three `tx`, a transaction's id
-/// ("Transactions"); `values` absent or `"text"` ("The SDK: Values").
-/// Fields it does not have are ignored.
-struct Call<'a> {
-    target: Target<'a>,
-    actor: authz::Actor,
-    sql: &'a str,
-    params: Vec<Param>,
-    values: Values,
-}
-
-impl<'a> Call<'a> {
-    fn read(args: &'a Value) -> Result<Self, Malformed> {
-        let Some(args) = args.as_object() else {
-            return Err(Malformed(
-                "the arguments must be an object: { own: true, as, sql, params }, { resource, as, sql, params } or { tx, sql, params }",
-            ));
-        };
-        let (target, actor) = match args.get("tx") {
-            Some(Value::String(id)) => {
-                if ["resource", "own", "as"]
-                    .iter()
-                    .any(|key| args.contains_key(*key))
-                {
-                    return Err(Malformed(
-                        "`tx` names the transaction, and with it the target and the actor: give no `resource`, `own` or `as` beside it",
-                    ));
-                }
-                // The transaction's own actor is used, not this.
-                (Target::Tx(id), authz::Actor::User)
-            }
-            Some(_) => {
-                return Err(Malformed(
-                    "`tx` must be the id of a transaction, as a string",
-                ));
-            }
-            None => read_target(args)?,
-        };
-        let values = match args.get("values") {
-            None => Values::Typed,
-            Some(Value::String(values)) if values == "text" => Values::Text,
-            Some(_) => return Err(Malformed("`values` must be \"text\", or not given")),
-        };
-        let Some(sql) = args.get("sql").and_then(Value::as_str) else {
-            return Err(Malformed("`sql` must be one statement, as a string"));
-        };
-        if sql.contains('\0') {
-            return Err(Malformed("`sql` must not hold a NUL character"));
-        }
-        let params = match args.get("params") {
-            None | Some(Value::Null) => Vec::new(),
-            Some(Value::Array(params)) => params
-                .iter()
-                .map(|param| match param {
-                    Value::Null => Ok(Param::Null),
-                    // Copied: sent from another thread, after the call.
-                    Value::String(text) => Ok(Param::Text(text.clone())),
-                    Value::Number(number) => Ok(Param::Text(number.to_string())),
-                    Value::Bool(true) => Ok(Param::Text("true".into())),
-                    Value::Bool(false) => Ok(Param::Text("false".into())),
-                    Value::Array(_) | Value::Object(_) => Err(Malformed(
-                        "each of `params` must be null, a string, a number or a boolean",
-                    )),
-                })
-                .collect::<Result<_, _>>()?,
-            Some(_) => return Err(Malformed("`params` must be an array")),
-        };
-        Ok(Self {
-            target,
-            actor,
-            sql,
-            params,
-            values,
-        })
-    }
-}
-
-/// The most changes one `history` answers; and how many when `limit` is
-/// not given (blackbox/CONTRACT.md, "Reading: the operation `history`").
-const HISTORY_LIMIT: i64 = 1000;
-const HISTORY_DEFAULT_LIMIT: i64 = 100;
-
-/// The longest name of a schema or table `history` takes, in bytes.
-const HISTORY_NAME_BYTES: usize = crate::platform_db::IDENTIFIER_BYTES;
-
-/// The arguments of `history`, read strictly: `own` exactly `true`; `as`
-/// as for `query`; `table` a string; `schema` a string, `public` when not
-/// given, neither longer than [`HISTORY_NAME_BYTES`]; `key` an object whose
-/// values are each null, a string, a number or a boolean; `limit` an
-/// integer from 1 to 1000; `before` a string of decimal digits; `values` as
-/// for `query`. Arguments it does not have are ignored (`resource`, `tx`,
-/// `sql`, ...).
-fn read_history(args: &Value) -> Result<(authz::Actor, HistoryRead), Malformed> {
-    let Some(args) = args.as_object() else {
-        return Err(Malformed(
-            "the arguments must be an object: { own: true, as, schema, table, key, limit, before, values }",
-        ));
-    };
-    if args.get("own") != Some(&Value::Bool(true)) {
-        return Err(Malformed(
-            "`own` must be exactly true: the Change history is kept only for the own database",
-        ));
-    }
-    let actor = read_actor(args)?;
-    let Some(Value::String(table)) = args.get("table") else {
-        return Err(Malformed("`table` must be the table's name, as a string"));
-    };
-    let schema = match args.get("schema") {
-        None => "public",
-        Some(Value::String(schema)) => schema.as_str(),
-        Some(_) => {
-            return Err(Malformed(
-                "`schema` must be the schema's name, as a string (public when not given)",
-            ));
-        }
-    };
-    // No name in Postgres is longer (NAMEDATALEN - 1); this also bounds
-    // what of the caller's goes into the entry's `statement`.
-    if table.len() > HISTORY_NAME_BYTES || schema.len() > HISTORY_NAME_BYTES {
-        return Err(Malformed(
-            "`schema` and `table` are names of at most 63 bytes",
-        ));
-    }
-    let key = match args.get("key") {
-        None => None,
-        Some(Value::Object(key))
-            if key.values().all(|v| {
-                matches!(
-                    v,
-                    Value::Null | Value::String(_) | Value::Number(_) | Value::Bool(_)
-                )
-            }) =>
-        {
-            // Copied: read on another thread, after the call.
-            Some(key.clone())
-        }
-        Some(_) => {
-            return Err(Malformed(
-                "`key` must be an object naming the row by its primary key's columns, each value null, a string, a number or a boolean",
-            ));
-        }
-    };
-    let limit = match args.get("limit") {
-        None => HISTORY_DEFAULT_LIMIT,
-        Some(Value::Number(n)) => match n.as_i64() {
-            Some(limit) if (1..=HISTORY_LIMIT).contains(&limit) => limit,
-            _ => {
-                return Err(Malformed(
-                    "`limit` must be an integer from 1 to 1000 (100 when not given)",
-                ));
-            }
-        },
-        Some(_) => {
-            return Err(Malformed(
-                "`limit` must be an integer from 1 to 1000 (100 when not given)",
-            ));
-        }
-    };
-    let before = match args.get("before") {
-        None => i64::MAX,
-        Some(Value::String(id)) if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) => {
-            // An id past the greatest there can be leaves nothing out.
-            id.parse::<i64>().unwrap_or(i64::MAX)
-        }
-        Some(_) => {
-            return Err(Malformed(
-                "`before` must be a change's id: a string of decimal digits",
-            ));
-        }
-    };
-    let values = match args.get("values") {
-        None => Values::Typed,
-        Some(Value::String(values)) if values == "text" => Values::Text,
-        Some(_) => return Err(Malformed("`values` must be \"text\", or not given")),
-    };
-    Ok((
-        actor,
-        HistoryRead {
-            // Copied: read on another thread, after the call.
-            schema: schema.to_owned(),
-            table: table.clone(),
-            key,
-            limit,
-            before,
-            values,
-        },
-    ))
-}
-
 /// A decided operation, as [`PlatformGateway::dispatch`] runs it.
 trait Dispatched: Send + 'static {
     fn refusal(&self) -> Option<&Refusal>;
     fn on(&self) -> &On;
     /// Too many operations under way: a refused one is still refused, an
     /// allowed one is not run.
-    fn busy(&self) -> Value;
+    fn busy(&self) -> Said;
 }
 
 impl Dispatched for Work {
@@ -1542,7 +1257,7 @@ impl Dispatched for Work {
         &self.target
     }
 
-    fn busy(&self) -> Value {
+    fn busy(&self) -> Said {
         Work::busy(self)
     }
 }
@@ -1577,8 +1292,8 @@ impl On {
 
 fn actor_name(actor: authz::Actor) -> &'static str {
     match actor {
-        authz::Actor::User => "user",
-        authz::Actor::Application => "application",
+        authz::Actor::User => vocabulary::OperationActor::User.word(),
+        authz::Actor::Application => vocabulary::OperationActor::Application.word(),
     }
 }
 
@@ -1593,6 +1308,8 @@ struct Work {
     params: Vec<Param>,
     values: Values,
     statement: String,
+    /// The one parse of `sql` (`Parsed::none()` for a call with no statement).
+    parsed: statement::Parsed,
     refusal: Option<Refusal>,
     /// The transaction it runs in (blackbox/CONTRACT.md, "Transactions"),
     /// by its id; `None` outside one.
@@ -1625,18 +1342,18 @@ impl Work {
         }
     }
 
-    async fn run(self) -> Value {
+    async fn run(self) -> Said {
         if let Some(refusal) = &self.refusal {
             if let Err(error) = self.log.refused(&self.entry(), refusal.reason).await {
                 self.unlogged(&error);
             }
-            return refusal.to_wire();
+            return Said::refusal(refusal);
         }
         let own_pool;
         let pool: Arc<Pool> = match &self.target {
             On::Resource { resource: None, .. } => {
                 // Allowed means registered; this is not reached.
-                return error_to_wire(json!({ "kind": "unavailable" }));
+                return Failed::unavailable().into();
             }
             On::Resource {
                 resource: Some(resource),
@@ -1649,23 +1366,22 @@ impl Work {
                 // full: At start").
                 if resource.unserved().is_some() {
                     resource.mention_unserved(false);
-                    let answer = error_to_wire(json!({ "kind": "unavailable" }));
-                    return self.failed_unsent("unavailable", answer).await;
+                    return self.failed_unsent(Failed::unavailable()).await;
                 }
                 match self.kind {
                     Kind::Query | Kind::Begin(_) | Kind::History => match resource.read_pool() {
                         Some(pool) => pool,
                         // Allowed means registered as a database: not reached.
-                        None => return error_to_wire(json!({ "kind": "unavailable" })),
+                        None => return Failed::unavailable().into(),
                     },
                     Kind::Execute => match resource.write_pool() {
                         Some(pool) => pool,
                         None => {
-                            let answer = error_to_wire(json!({
-                                "kind": "read-only-resource",
-                                "message": "the Resource was registered without a write login, so nothing can be written to it: ask a Platform administrator to register its write login, or use query",
-                            }));
-                            return self.failed_unsent("read-only-resource", answer).await;
+                            return self
+                                .failed_unsent(Failed::read_only_resource(
+                                    "the Resource was registered without a write login, so nothing can be written to it: ask a Platform administrator to register its write login, or use query",
+                                ))
+                                .await;
                         }
                     },
                 }
@@ -1682,25 +1398,21 @@ impl Work {
                     Some(pool) => Arc::clone(pool),
                     // A serving Version means a ready own database: reached
                     // only when its keys could not be read (logged).
-                    None => {
-                        let answer = error_to_wire(json!({ "kind": "unavailable" }));
-                        return self.failed_unsent("unavailable", answer).await;
-                    }
+                    None => return self.failed_unsent(Failed::unavailable()).await,
                 }
             }
         };
         if let Some(read) = &self.history {
             return self.read_history(&pool, read).await;
         }
-        if let Err(refused) = check::check(&self.sql) {
-            let answer = refused_to_wire(&refused);
-            return self.failed_unsent("statement", answer).await;
+        if let Err(refused) = check::check_parsed(&self.parsed) {
+            return self.failed_unsent(Failed::statement(&refused)).await;
         }
         let id = match self.log.begin(&self.entry()).await {
             Ok(id) => id,
             Err(error) => {
                 self.unlogged(&error);
-                return Refusal::log_unavailable(self.target.name()).to_wire();
+                return Said::refusal(&Refusal::log_unavailable(self.target.name()));
             }
         };
         let label = Label {
@@ -1738,7 +1450,7 @@ impl Work {
             if let Err(error) = self.log.finish(id, &ending).await {
                 self.unlogged(&error);
             }
-            return Refusal::application_disabled().to_wire();
+            return Said::refusal(&Refusal::application_disabled());
         };
         // What a write committed on the own database is shipped to the
         // Change history once it is answered: asked for now, not waited for
@@ -1757,12 +1469,12 @@ impl Work {
     /// read ([`OwnDatabases::read_history`]) within [`HISTORY_TIME`],
     /// shipment included, and the entry completed with the number of
     /// changes answered.
-    async fn read_history(&self, pool: &Pool, read: &HistoryRead) -> Value {
+    async fn read_history(&self, pool: &Pool, read: &HistoryRead) -> Said {
         let id = match self.log.begin(&self.entry()).await {
             Ok(id) => id,
             Err(error) => {
                 self.unlogged(&error);
-                return Refusal::log_unavailable(None).to_wire();
+                return Said::refusal(&Refusal::log_unavailable(None));
             }
         };
         let label = Label {
@@ -1782,13 +1494,9 @@ impl Work {
         .unwrap_or(Err(Failure::Limit(crate::executor::Limit::Time)));
         let duration_ms = Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
         let (changes, answer, error) = match read {
-            Ok(read) => (Some(read.changes), ok_to_wire(read.answer), None),
+            Ok(read) => (Some(read.changes), Said::ok_built(read.answer), None),
             Err(failure) => {
-                let error = match &failure {
-                    Failure::Database { code, .. } => code.clone(),
-                    Failure::Limit(limit) => limit.name().to_owned(),
-                    Failure::Unavailable => "unavailable".to_owned(),
-                };
+                let error = Failed::of_executor(&failure).entry_word().to_owned();
                 let answer = self.answer_of(crate::executor::Outcome {
                     result: Err(failure),
                     duration: None,
@@ -1819,17 +1527,16 @@ impl Work {
         held: &mut Held<'_>,
         cap: tokio::time::Instant,
         alive: &mut oneshot::Receiver<()>,
-    ) -> (Value, transaction::After) {
-        if let Err(refused) = check::check(&self.sql) {
-            let answer = refused_to_wire(&refused);
-            let answer = self.failed_unsent("statement", answer).await;
+    ) -> (Said, transaction::After) {
+        if let Err(refused) = check::check_parsed(&self.parsed) {
+            let answer = self.failed_unsent(Failed::statement(&refused)).await;
             return (answer, transaction::After::Open);
         }
         let id = match self.log.begin(&self.entry()).await {
             Ok(id) => id,
             Err(error) => {
                 self.unlogged(&error);
-                let answer = Refusal::log_unavailable(self.target.name()).to_wire();
+                let answer = Said::refusal(&Refusal::log_unavailable(self.target.name()));
                 return (answer, transaction::After::Open);
             }
         };
@@ -1847,7 +1554,7 @@ impl Work {
                 self.unlogged(&error);
             }
             let after = transaction::After::Ended(transaction::ended_why(&self.in_flight));
-            return (transaction::no_transaction_wire(), after);
+            return (Failed::no_transaction().into(), after);
         }
         let ran = tokio::select! {
             biased;
@@ -1861,7 +1568,7 @@ impl Work {
                 self.unlogged(&error);
             }
             return (
-                transaction::no_transaction_wire(),
+                Failed::no_transaction().into(),
                 transaction::After::Abandoned,
             );
         };
@@ -1873,8 +1580,8 @@ impl Work {
             transaction::After::Open
         } else {
             transaction::After::Ended(match &outcome.result {
-                Err(Failure::Limit(limit)) => limit.name(),
-                _ => "unavailable",
+                Err(Failure::Limit(limit)) => wire::limit_word(*limit).word(),
+                _ => FailureKind::Unavailable.word(),
             })
         };
         (self.answer_of(outcome), after)
@@ -1905,8 +1612,8 @@ impl Work {
                 outcome: "failed",
                 error: Some(match failure {
                     Failure::Database { code, .. } => code.as_str(),
-                    Failure::Limit(limit) => limit.name(),
-                    Failure::Unavailable => "unavailable",
+                    Failure::Limit(limit) => wire::limit_word(*limit).word(),
+                    Failure::Unavailable => FailureKind::Unavailable.word(),
                 }),
                 rows: None,
                 duration_ms,
@@ -1916,16 +1623,10 @@ impl Work {
     }
 
     /// What Application code receives, from the operation's outcome.
-    fn answer_of(&self, outcome: Outcome) -> Value {
+    fn answer_of(&self, outcome: Outcome) -> Said {
         match outcome.result {
-            Ok(rows) => ok_to_wire(rows.into_wire(self.kind == Kind::Execute, self.values)),
-            Err(Failure::Database { code, message }) => {
-                error_to_wire(json!({ "kind": "database", "code": code, "message": message }))
-            }
-            Err(Failure::Limit(limit)) => {
-                error_to_wire(json!({ "kind": "limit", "limit": limit.name() }))
-            }
-            Err(Failure::Unavailable) => error_to_wire(json!({ "kind": "unavailable" })),
+            Ok(rows) => Said::ok_built(rows.into_wire(self.kind == Kind::Execute, self.values)),
+            Err(failure) => Said::failure(&Failed::of_executor(&failure)),
         }
     }
 
@@ -1933,184 +1634,40 @@ impl Work {
     /// entry is written, `failed` with `error`, and `answer` given. If the
     /// entry cannot be written, refused `log-unavailable` instead, as every
     /// operation that cannot be logged is.
-    async fn failed_unsent(&self, error: &str, answer: Value) -> Value {
-        match self.log.failed(&self.entry(), error).await {
-            Ok(()) => answer,
-            Err(failure) => {
-                self.unlogged(&failure);
-                Refusal::log_unavailable(self.target.name()).to_wire()
+    async fn failed_unsent(&self, failure: Failed) -> Said {
+        match self.log.failed(&self.entry(), failure.entry_word()).await {
+            Ok(()) => Said::failure(&failure),
+            Err(error) => {
+                self.unlogged(&error);
+                Said::refusal(&Refusal::log_unavailable(self.target.name()))
             }
         }
     }
 
     /// Too many operations under way: a refused one is still refused, an
     /// allowed one is not run.
-    fn busy(&self) -> Value {
-        log::record(
-            "operations-busy",
-            json!({
-                "application": &*self.in_flight.application,
-                "resource": self.target.name(),
-                "own_database": self.target.name().is_none(),
-            }),
-        );
+    fn busy(&self) -> Said {
+        log::report(&OperationsBusy {
+            what: Busy::Operation {
+                application: &self.in_flight.application,
+                resource: self.target.name(),
+                own_database: self.target.name().is_none(),
+            },
+        });
         match &self.refusal {
-            Some(refusal) => refusal.to_wire(),
-            None => error_to_wire(json!({ "kind": "unavailable" })),
+            Some(refusal) => Said::refusal(refusal),
+            None => Failed::unavailable().into(),
         }
     }
 
     /// A record of an entry that could not be written or completed. It
     /// carries no request id: it may come after its request ended.
     fn unlogged(&self, error: &crate::platform_db::DbError) {
-        log::record(
-            "operation-log-failed",
-            json!({
-                "application": &*self.in_flight.application,
-                "resource": self.target.name(),
-                "own_database": self.target.name().is_none(),
-                "error": error.to_string(),
-            }),
-        );
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use serde_json::{Value, json};
-
-    use super::{Begin, Call, read_actor, read_history, read_target};
-
-    fn said<T>(result: Result<T, super::Malformed>) -> String {
-        result.err().map(|e| e.to_string()).unwrap_or_default()
-    }
-
-    fn object(value: &Value) -> serde_json::Map<String, Value> {
-        value.as_object().cloned().unwrap_or_default()
-    }
-
-    /// The sentences are the literals of the HEAD readers
-    /// (they returned a fixed sentence as the error), one input for each.
-    #[test]
-    fn the_readers_of_arguments_say_what_they_said() {
-        let actor = "`as` must be \"user\" (the default) or \"application\"";
-        let target = "name exactly one target: `own: true` for the Application's own database, or `resource` with the name of a Resource";
-        let isolation = "`isolation` must be \"read committed\", \"repeatable read\" or \"serializable\", or not given";
-        assert_eq!(said(read_actor(&object(&json!({"as": 1})))), actor);
-        assert_eq!(
-            said(read_target(&object(&json!({"own": 1})))),
-            "`own` must be exactly true, and then no `resource` is given"
-        );
-        assert_eq!(
-            said(read_target(&object(&json!({"resource": 1})))),
-            "`resource` must be the name of a Resource, as a string"
-        );
-        assert_eq!(said(read_target(&object(&json!({})))), target);
-        assert_eq!(
-            said(Begin::read(&json!(1))),
-            "the arguments must be an object: { own: true, as, access, isolation } or { resource, as, access, isolation }"
-        );
-        assert_eq!(
-            said(Begin::read(&json!({"own": true, "access": "x"}))),
-            "`access` must be \"read\" or \"write\""
-        );
-        assert_eq!(
-            said(Begin::read(
-                &json!({"own": true, "access": "read", "isolation": "x"})
-            )),
-            isolation
-        );
-        assert_eq!(
-            said(Begin::read(
-                &json!({"own": true, "access": "read", "isolation": 1})
-            )),
-            isolation
-        );
-        assert_eq!(
-            said(Call::read(&json!(1))),
-            "the arguments must be an object: { own: true, as, sql, params }, { resource, as, sql, params } or { tx, sql, params }"
-        );
-        assert_eq!(
-            said(Call::read(&json!({"tx": "t", "own": true}))),
-            "`tx` names the transaction, and with it the target and the actor: give no `resource`, `own` or `as` beside it"
-        );
-        assert_eq!(
-            said(Call::read(&json!({"tx": 1}))),
-            "`tx` must be the id of a transaction, as a string"
-        );
-        assert_eq!(
-            said(Call::read(&json!({"own": true, "values": 1}))),
-            "`values` must be \"text\", or not given"
-        );
-        assert_eq!(
-            said(Call::read(&json!({"own": true}))),
-            "`sql` must be one statement, as a string"
-        );
-        assert_eq!(
-            said(Call::read(&json!({"own": true, "sql": "a\u{0}"}))),
-            "`sql` must not hold a NUL character"
-        );
-        assert_eq!(
-            said(Call::read(
-                &json!({"own": true, "sql": "a", "params": [[]]})
-            )),
-            "each of `params` must be null, a string, a number or a boolean"
-        );
-        assert_eq!(
-            said(Call::read(&json!({"own": true, "sql": "a", "params": 1}))),
-            "`params` must be an array"
-        );
-        assert_eq!(
-            said(read_history(&json!(1))),
-            "the arguments must be an object: { own: true, as, schema, table, key, limit, before, values }"
-        );
-        assert_eq!(
-            said(read_history(&json!({}))),
-            "`own` must be exactly true: the Change history is kept only for the own database"
-        );
-        assert_eq!(
-            said(read_history(&json!({"own": true}))),
-            "`table` must be the table's name, as a string"
-        );
-        assert_eq!(
-            said(read_history(
-                &json!({"own": true, "table": "t", "schema": 1})
-            )),
-            "`schema` must be the schema's name, as a string (public when not given)"
-        );
-        let long = "a".repeat(64);
-        assert_eq!(
-            said(read_history(&json!({"own": true, "table": long}))),
-            "`schema` and `table` are names of at most 63 bytes"
-        );
-        assert_eq!(
-            said(read_history(&json!({"own": true, "table": "t", "key": 1}))),
-            "`key` must be an object naming the row by its primary key's columns, each value null, a string, a number or a boolean"
-        );
-        let limit = "`limit` must be an integer from 1 to 1000 (100 when not given)";
-        assert_eq!(
-            said(read_history(
-                &json!({"own": true, "table": "t", "limit": 0})
-            )),
-            limit
-        );
-        assert_eq!(
-            said(read_history(
-                &json!({"own": true, "table": "t", "limit": "1"})
-            )),
-            limit
-        );
-        assert_eq!(
-            said(read_history(
-                &json!({"own": true, "table": "t", "before": "x"})
-            )),
-            "`before` must be a change's id: a string of decimal digits"
-        );
-        assert_eq!(
-            said(read_history(
-                &json!({"own": true, "table": "t", "values": 1})
-            )),
-            "`values` must be \"text\", or not given"
-        );
+        log::report(&OperationLogFailed {
+            application: &self.in_flight.application,
+            resource: self.target.name(),
+            own_database: self.target.name().is_none(),
+            error: error.to_string(),
+        });
     }
 }

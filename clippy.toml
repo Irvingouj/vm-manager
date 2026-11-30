@@ -10,6 +10,22 @@ allow-indexing-slicing-in-tests = true
 # Never an unbounded channel (AGENTS.md, Rust rules): every queue has a stated
 # bound and a stated behaviour when full. `allow-invalid` keeps the entries for
 # crates we do not depend on (yet) from being reported as unresolved paths.
+# Not here, though rules 19 and 22 say it, because a file this workspace may not
+# edit trips each of them (the black-box harness for the mode, rename and
+# SystemRandom entries; gateway/transaction.rs for Uuid::new_v4; tool/local/
+# control.rs for getrandom::fill). blackbox/tests/structure_classes.rs holds them
+# with counted tables that only shrink. The entries, to add when the table is
+# empty:
+# { path = "uuid::Uuid::new_v4", reason = "panics when the random source fails (rule 4): use crate::random::uuid (AGENTS.md, rule 19)" },
+# { path = "getrandom::fill", reason = "the one source of randomness is crate::random (AGENTS.md, rule 19)" },
+# { path = "getrandom::getrandom", reason = "the one source of randomness is crate::random (AGENTS.md, rule 19)", allow-invalid = true },
+# { path = "ring::rand::SystemRandom::new", reason = "the one source of randomness is crate::random (AGENTS.md, rule 19)", allow-invalid = true },
+# { path = "std::fs::rename", reason = "a file lands through crate::disk::write_atomic (AGENTS.md, rule 22)" },
+# { path = "std::fs::set_permissions", reason = "a mode is a named one of crate::disk (AGENTS.md, rule 22)" },
+# { path = "tokio::fs::rename", reason = "a file lands through crate::disk::write_atomic (AGENTS.md, rule 22)", allow-invalid = true },
+# { path = "std::os::unix::fs::OpenOptionsExt::mode", reason = "a mode is a named one of crate::disk (AGENTS.md, rule 22)" },
+# { path = "std::os::unix::fs::PermissionsExt::from_mode", reason = "a mode is a named one of crate::disk (AGENTS.md, rule 22)" },
+
 disallowed-methods = [
   { path = "tokio::sync::mpsc::unbounded_channel", reason = "unbounded: use tokio::sync::mpsc::channel with a stated bound" },
   { path = "std::sync::mpsc::channel", reason = "unbounded: use std::sync::mpsc::sync_channel with a stated bound" },
@@ -18,9 +34,18 @@ disallowed-methods = [
   { path = "crossbeam_channel::unbounded", reason = "unbounded: use crossbeam_channel::bounded", allow-invalid = true },
   { path = "flume::unbounded", reason = "unbounded: use flume::bounded", allow-invalid = true },
   { path = "async_channel::unbounded", reason = "unbounded: use async_channel::bounded", allow-invalid = true },
+  { path = "uuid::Uuid::now_v7", reason = "a clock and a random source of its own: use crate::random (AGENTS.md, rule 19)", allow-invalid = true },
+  { path = "rand::random", reason = "the one source of randomness is crate::random (AGENTS.md, rule 19)", allow-invalid = true },
+  { path = "rand::thread_rng", reason = "the one source of randomness is crate::random (AGENTS.md, rule 19)", allow-invalid = true },
   { path = "tokio_postgres::Row::get", reason = "panics on a missing column or a wrong type (rule 4), and takes a position as readily as a name: read a row with platform_db::column(row, \"name\") or Row::try_get(\"name\") (AGENTS.md, rule 16)" },
 ]
 
+# Not here, though rule 23 says it: std::sync::Mutex, RwLock and Condvar in
+# disallowed-types. The files of the engine, the runner, the gateway, the log
+# layer and the tool's local run still hold std locks and are not touched by
+# the change that made the rule, so the entries would fail every build;
+# blackbox/tests/structure_classes.rs holds the rule with a counted table that
+# only shrinks. Add the three entries when the table is empty.
 disallowed-types = [
   { path = "tokio::sync::mpsc::UnboundedSender", reason = "unbounded: use tokio::sync::mpsc::Sender with a stated bound" },
   { path = "tokio::sync::mpsc::UnboundedReceiver", reason = "unbounded: use tokio::sync::mpsc::Receiver with a stated bound" },

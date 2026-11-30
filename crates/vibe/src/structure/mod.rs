@@ -120,6 +120,11 @@ pub enum Failed {
     TooLarge,
 }
 
+/// The Operation log entry's `error` of a pull that was not made because the
+/// pulls that may run at once ([`crate::resources::PULLS_AT_ONCE`]) were
+/// running.
+pub const BUSY: &str = "busy";
+
 impl Failed {
     /// The Operation log entry's `error`.
     pub fn error(self) -> &'static str {

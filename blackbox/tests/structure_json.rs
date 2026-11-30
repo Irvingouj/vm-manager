@@ -58,7 +58,7 @@ const NOT_READ: [&str; 5] = [
 const OPEN: &str = "crates/vibe/src/open.rs";
 
 /// `json!(` by file.
-const JSON_MACRO: [(&str, usize); 19] = [
+const JSON_MACRO: [(&str, usize); 15] = [
     ("crates/vibe/src/api/admin.rs", 2),
     ("crates/vibe/src/api/applications.rs", 3),
     ("crates/vibe/src/api/credentials.rs", 1),
@@ -67,10 +67,6 @@ const JSON_MACRO: [(&str, usize); 19] = [
     ("crates/vibe/src/credentials.rs", 3),
     ("crates/vibe/src/dashboard/admin.rs", 2),
     ("crates/vibe/src/dashboard/mod.rs", 2),
-    ("crates/vibe/src/gateway/fetch.rs", 14),
-    ("crates/vibe/src/gateway/mod.rs", 22),
-    ("crates/vibe/src/gateway/storage.rs", 12),
-    ("crates/vibe/src/gateway/transaction.rs", 10),
     ("crates/vibe/src/ingress.rs", 3),
     ("crates/vibe/src/oidc/connection.rs", 4),
     ("crates/vibe/src/oidc/provider.rs", 2),
@@ -93,19 +89,22 @@ const JSON_MACRO: [(&str, usize); 19] = [
 /// `tool/mod.rs` (the reply the browser tool still reads as a value),
 /// `tool/data_loss.rs` (the parser's visitor trait names `Value`),
 /// `tool/test_users.rs` (the file a person edits, held as an ordered tree so
-/// unknown members and their order are written back).
+/// unknown members and their order are written back), and the gateway's
+/// `args.rs` (the arguments the engine's boundary hands over, `Args`, and the
+/// history key's map), `wire.rs` (the answer the boundary takes, `Said`),
+/// `mod.rs` and `fetch.rs` (the `Gateway` trait's own signatures).
 const VALUE_AND_MAP: [(&str, usize); 23] = [
     ("crates/vibe/src/api/admin.rs", 2),
     ("crates/vibe/src/api/error.rs", 1),
-    ("crates/vibe/src/api/query.rs", 9),
+    ("crates/vibe/src/api/queries.rs", 8),
     ("crates/vibe/src/check.rs", 11),
     ("crates/vibe/src/dashboard/admin.rs", 8),
     ("crates/vibe/src/executor/mod.rs", 7),
     ("crates/vibe/src/executor/wire.rs", 11),
-    ("crates/vibe/src/gateway/fetch.rs", 23),
-    ("crates/vibe/src/gateway/mod.rs", 76),
-    ("crates/vibe/src/gateway/storage.rs", 45),
-    ("crates/vibe/src/gateway/transaction.rs", 10),
+    ("crates/vibe/src/gateway/args.rs", 8),
+    ("crates/vibe/src/gateway/fetch.rs", 2),
+    ("crates/vibe/src/gateway/mod.rs", 6),
+    ("crates/vibe/src/gateway/wire.rs", 9),
     ("crates/vibe/src/oidc/connection.rs", 2),
     ("crates/vibe/src/oidc/provider.rs", 11),
     ("crates/vibe/src/oidc/sessions.rs", 2),
@@ -121,12 +120,8 @@ const VALUE_AND_MAP: [(&str, usize); 23] = [
 ];
 
 /// `.get("` by file, in files that mention `serde_json`.
-const GET_BY_NAME: [(&str, usize); 9] = [
-    ("crates/vibe/src/api/admin.rs", 1),
-    ("crates/vibe/src/api/forms.rs", 9),
+const GET_BY_NAME: [(&str, usize); 5] = [
     ("crates/vibe/src/check.rs", 9),
-    ("crates/vibe/src/gateway/mod.rs", 17),
-    ("crates/vibe/src/gateway/storage.rs", 3),
     ("crates/vibe/src/oidc/provider.rs", 5),
     ("crates/vibe/src/oidc/token.rs", 16),
     ("crates/vibe/src/outbound/request.rs", 9),
@@ -138,9 +133,8 @@ const POINTER: [(&str, usize); 0] = [];
 
 /// `.as_object(` and `.as_array(` by file, in files that mention
 /// `serde_json` or `Value`.
-const AS_OBJECT_OR_ARRAY: [(&str, usize); 5] = [
+const AS_OBJECT_OR_ARRAY: [(&str, usize); 4] = [
     ("crates/vibe/src/check.rs", 1),
-    ("crates/vibe/src/gateway/mod.rs", 4),
     ("crates/vibe/src/oidc/token.rs", 2),
     ("crates/vibe/src/outbound/request.rs", 1),
     ("crates/vibe/src/structure/catalogs.rs", 2),
@@ -148,13 +142,15 @@ const AS_OBJECT_OR_ARRAY: [(&str, usize); 5] = [
 
 /// Indexing by a string literal (`x["key"]`) by file, in files that
 /// mention `serde_json` or `Value`.
-const INDEX_BY_NAME: [(&str, usize); 2] = [
-    ("crates/vibe/src/api/admin.rs", 1),
-    ("crates/vibe/src/tool/data_loss.rs", 1),
-];
+const INDEX_BY_NAME: [(&str, usize); 1] = [("crates/vibe/src/tool/data_loss.rs", 1)];
 
 /// `to_value(` and `from_value(` by file.
-const TO_AND_FROM_VALUE: [(&str, usize); 1] = [("crates/vibe/src/check.rs", 1)];
+const TO_AND_FROM_VALUE: [(&str, usize); 2] = [
+    ("crates/vibe/src/check.rs", 1),
+    // The one place a gateway shape becomes the `Value` the engine's boundary
+    // takes (`Said::of`).
+    ("crates/vibe/src/gateway/wire.rs", 1),
+];
 
 /// A `serde_json` reader called by name, by file. The API's extractors and
 /// forms read the request's body by their own rules (a streaming reader that
@@ -162,9 +158,8 @@ const TO_AND_FROM_VALUE: [(&str, usize); 1] = [("crates/vibe/src/check.rs", 1)];
 /// for their effort. `tool/data_loss.rs` and `tool/drizzle.rs` read a big
 /// file as a stream with a visitor, never holding it; `tool/test_users.rs`
 /// reads the file a person edits into its ordered tree.
-const BARE_READERS: [(&str, usize); 9] = [
+const BARE_READERS: [(&str, usize); 8] = [
     ("crates/vibe/src/api/extract.rs", 1),
-    ("crates/vibe/src/api/forms.rs", 12),
     ("crates/vibe/src/oidc/provider.rs", 3),
     ("crates/vibe/src/oidc/token.rs", 1),
     ("crates/vibe/src/resources/connection.rs", 2),

@@ -1,3 +1,4 @@
+import type { UserIdentity } from "./types.js";
 /** The Drizzle schema of a database: its tables and, for a shared one, its relations. */
 type Schema = Record<string, unknown>;
 /**
@@ -5,10 +6,7 @@ type Schema = Record<string, unknown>;
  * "What an Application is handed"): the User of the request in flight.
  */
 export interface RawContext {
-    user(): {
-        readonly id: string;
-        readonly groups: readonly string[];
-    };
+    user(): UserIdentity;
 }
 /** What the bundle's entry passes `serve`: the own structure and each shared one's, by Resource name. */
 export interface Structures {

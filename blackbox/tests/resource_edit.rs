@@ -1,7 +1,7 @@
 //! Changing a Resource's description, owner and contact (CONTRACT.md,
 //! "Resources and Grants in full: Changing a Resource's description, owner
 //! and contact"): `PATCH /v1/resources/<name>` with each field and several,
-//! at least one required, other members ignored, the bounds of
+//! at least one required, no other member taken, the bounds of
 //! registration, `404`; a `no-grant` refusal names the new contact at once;
 //! it works on a Resource that is not served and on a Storage Resource; the
 //! log record `resource-changed`.
@@ -140,7 +140,7 @@ fn each_field_and_several_can_be_changed_and_the_answer_is_the_administrators_vi
 }
 
 #[test]
-fn at_least_one_of_the_three_is_needed_and_the_other_members_are_ignored() {
+fn at_least_one_of_the_three_is_needed_and_no_other_member_is_taken() {
     let s = Scenario::ready();
     let api = s.admin();
     let before = admin_view(&s, RESOURCE);
@@ -159,6 +159,8 @@ fn at_least_one_of_the_three_is_needed_and_the_other_members_are_ignored() {
         assert_api_error(&answer, 400, "malformed");
         let _ = what;
     }
+    // A member it does not have is refused, also beside one it has, and
+    // nothing is changed.
     let answer = patch_resource(
         &api,
         RESOURCE,
@@ -167,6 +169,10 @@ fn at_least_one_of_the_three_is_needed_and_the_other_members_are_ignored() {
             "usable": false, "logins": { "read": false }, "created_by": "someone",
         }),
     );
+    assert_api_error(&answer, 400, "malformed");
+    assert_eq!(admin_view(&s, RESOURCE), before);
+    s.admin().get_resource("renamed").expect_status(404);
+    let answer = patch_resource(&api, RESOURCE, &json!({ "contact": "Only this" }));
     answer.expect_status(200);
     let view = admin_view(&s, RESOURCE);
     assert_eq!(view["contact"], "Only this");

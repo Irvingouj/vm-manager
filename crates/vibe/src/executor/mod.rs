@@ -41,9 +41,10 @@ pub(crate) mod oid;
 mod wire;
 
 use std::fmt;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 
+use parking_lot::Mutex;
 use serde_json::{Map, Value};
 use tokio::sync::{Semaphore, SemaphorePermit};
 use tokio::time::Instant;
@@ -53,29 +54,11 @@ use crate::platform_db::Cause;
 pub use identity::{IdentityKey, RewriteToken, identity};
 use wire::{Connection, Exchange, WireError};
 
-/// A password for a shared database. No `Display`; its `Debug` shows
-/// nothing of it.
-pub struct Password(String);
+pub use crate::platform_db::Password;
 
-impl Password {
-    pub fn new(password: String) -> Self {
-        Self(password)
-    }
-
-    fn expose(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Debug for Password {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Password(<hidden>)")
-    }
-}
-
-/// Where a shared database is and the login to use. None of it is ever
-/// printed: its `Debug` shows nothing, and no error made from it repeats
-/// any of it.
+/// Where a shared database is and the login to use. Never printed: its
+/// `Debug` shows nothing (where it is and as which role are not shown either,
+/// least exposure), and no error made from it repeats any of it.
 pub struct Target {
     host: String,
     port: u16,
@@ -615,17 +598,11 @@ impl Pool {
     }
 
     fn take_idle(&self) -> Option<Connection> {
-        self.idle
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .pop()
+        self.idle.lock().pop()
     }
 
     fn give_back(&self, connection: Connection) {
-        self.idle
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(connection);
+        self.idle.lock().push(connection);
     }
 }
 

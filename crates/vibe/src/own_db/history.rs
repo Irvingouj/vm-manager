@@ -27,7 +27,8 @@
 //! itself past that); the statements in the own database are cut at the
 //! same deadline. Nothing is answered unless all of it is.
 
-use serde::Serialize;
+use serde::de::IntoDeserializer;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use tokio::time::Instant;
 use tokio_postgres::types::Json;
@@ -44,6 +45,60 @@ use crate::platform_db::{DbError, FromRow, column, quote_identifier, quote_liter
 /// limit (blackbox/CONTRACT.md, "Limits": 8 MiB) is refused whole, without
 /// reading the rest.
 const ANSWER_BYTES: i64 = 8 * 1024 * 1024;
+
+/// What a change of the Change history was: the word the platform database
+/// holds in `vm.outbox.kind`, written only by the capture's triggers
+/// (`own_db_schema.sql`). A word outside these fails the read: another one
+/// was written by a newer program.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChangeKind {
+    Insert,
+    Update,
+    Delete,
+    Structure,
+}
+
+impl ChangeKind {
+    /// Every kind, for the SDK's vocabulary, which is rendered from them.
+    #[cfg(test)]
+    pub(crate) const ALL: &'static [Self] =
+        &[Self::Insert, Self::Update, Self::Delete, Self::Structure];
+
+    /// The word on the wire and in the database: what serde writes.
+    #[must_use]
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Insert => "insert",
+            Self::Update => "update",
+            Self::Delete => "delete",
+            Self::Structure => "structure",
+        }
+    }
+
+    /// The kind a word names, read by serde from the word the variant is
+    /// renamed to, so that the words are written once.
+    fn of(word: &str) -> Result<Self, DbError> {
+        Self::deserialize(IntoDeserializer::<serde::de::value::Error>::into_deserializer(word))
+            .map_err(|_| DbError::unexpected("a kind of change the Change history does not know"))
+    }
+}
+
+impl<'a> tokio_postgres::types::FromSql<'a> for ChangeKind {
+    /// A column of text, read through [`ChangeKind::of`]: the one place its
+    /// words are read.
+    fn from_sql(
+        ty: &tokio_postgres::types::Type,
+        raw: &'a [u8],
+    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        let word = <&str as tokio_postgres::types::FromSql>::from_sql(ty, raw)?;
+        Ok(Self::of(word)?)
+    }
+
+    fn accepts(ty: &tokio_postgres::types::Type) -> bool {
+        <&str as tokio_postgres::types::FromSql>::accepts(ty)
+    }
+}
 
 /// What a `history` call asks for, its arguments read.
 #[derive(Debug)]
@@ -128,7 +183,7 @@ impl FromRow for Kept {
 struct Kept {
     id: String,
     at: String,
-    kind: String,
+    kind: ChangeKind,
     key: Option<String>,
     changed: Option<String>,
     user_id: String,
@@ -521,7 +576,7 @@ pub struct RecordedChange {
     pub changed: Open,
     pub id: Option<String>,
     pub key: Open,
-    pub kind: Option<String>,
+    pub kind: Option<ChangeKind>,
     pub migration: Option<String>,
     pub new: Open,
     pub old: Open,
@@ -653,7 +708,7 @@ struct ChangeView<'a> {
     changed: Open,
     id: String,
     key: Open,
-    kind: String,
+    kind: ChangeKind,
     migration: Option<String>,
     new: Open,
     old: Open,
@@ -714,4 +769,84 @@ pub async fn recorded(
 log::record_type! {
     /// A change history could not be read whole.
     HistoryNotRead<'a> = "history-not-read", Warn { application: &'a str, problem: &'a str }
+}
+
+/// What `sdk/wire-samples.json` holds of `history` (test only): one answer
+/// asked with `values: "text"`, made by [`answer`] from changes of every
+/// kind and of every change of structure there is, for the SDK's reader of
+/// the history to read.
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+
+    pub(crate) fn samples() -> Vec<Value> {
+        let kept = |id: &str, kind: ChangeKind, actor: &str| Kept {
+            id: id.to_owned(),
+            at: "2026-11-29T10:00:00.000000Z".to_owned(),
+            kind,
+            key: Some(r#"{"id": 1}"#.to_owned()),
+            changed: None,
+            user_id: "u-1".to_owned(),
+            actor: actor.to_owned(),
+            request: Some("req-1".to_owned()),
+            migration: None,
+            structure: None,
+            old: None,
+            new: None,
+        };
+        let row = |cells: [&str; 2]| {
+            Value::Array(
+                cells
+                    .iter()
+                    .map(|c| Value::String((*c).to_owned()))
+                    .collect(),
+            )
+        };
+        let mut changes = Vec::new();
+        let mut shaped = Vec::new();
+        let mut insert = kept("9", ChangeKind::Insert, "user");
+        insert.new = Some("{}".to_owned());
+        shaped.push(row(["1", "a"]));
+        changes.push(insert);
+        let mut update = kept("8", ChangeKind::Update, "application");
+        update.old = Some("{}".to_owned());
+        update.new = Some("{}".to_owned());
+        update.changed = Some(r#"["name"]"#.to_owned());
+        shaped.push(row(["1", "a"]));
+        shaped.push(row(["1", "b"]));
+        changes.push(update);
+        let mut delete = kept("7", ChangeKind::Delete, "user");
+        delete.old = Some("{}".to_owned());
+        shaped.push(row(["1", "b"]));
+        changes.push(delete);
+        for (i, structure) in [
+        r#"{"change":"column-type","column":"name","from":"text","to":"integer"}"#,
+        r#"{"change":"column-dropped","column":"name"}"#,
+        r#"{"change":"table-dropped"}"#,
+        r#"{"change":"table-replaced"}"#,
+        r#"{"change":"table-rewritten"}"#,
+        r#"{"change":"enum-value-renamed","type":"mood","from":"ok","to":"fine","columns":["mood"]}"#,
+        r#"{"change":"partition-attached","partition":"t_2026"}"#,
+        r#"{"change":"partition-detached","partition":"t_2025"}"#,
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut change = kept(&format!("{}", 6 - i.min(5)), ChangeKind::Structure, "migration");
+        change.key = None;
+        change.request = None;
+        change.migration = Some("0001".to_owned());
+        change.structure = Some((*structure).to_owned());
+        changes.push(change);
+    }
+        let shaped = Rows {
+            columns: vec!["id".to_owned(), "name".to_owned()],
+            types: vec![23, 25],
+            rows: shaped,
+            affected: None,
+        };
+        answer("tickets", changes, shaped, Values::Text)
+            .into_iter()
+            .collect()
+    }
 }

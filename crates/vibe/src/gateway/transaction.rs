@@ -39,12 +39,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use authz::AccessLevel;
-use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
-use super::{On, Refusal, Work, actor_name, error_to_wire, ok_to_wire};
-use crate::executor::{Failure, Held, Isolation, Label, Level, Pool};
+use super::vocabulary::{FailureKind, LimitWord, Reason};
+use super::wire::Begun;
+use super::{Failed, On, OperationLogFailed, Refusal, Said, Work, actor_name};
+use crate::executor::{Held, Isolation, Label, Level, Pool};
 use crate::log;
 use crate::oplog::{Ending, Entry, OperationLog};
 use crate::own_db::OwnDatabases;
@@ -59,10 +60,6 @@ pub const CAP: Duration = Duration::from_secs(10);
 /// Commands waiting for one transaction's task, at most.
 pub(super) const QUEUE: usize = 64;
 
-/// The answer's `kind` for an id that is not an open transaction of the
-/// request in flight, and the `host-call` record's reason.
-pub(super) const NO_TRANSACTION: &str = "no-transaction";
-
 /// The `error` of the host's `rollback` when the request ended.
 pub(super) const REQUEST_ENDED: &str = "request-ended";
 
@@ -71,19 +68,10 @@ pub(super) const REQUEST_ENDED: &str = "request-ended";
 /// over (`request-ended`).
 pub(super) fn ended_why(in_flight: &InFlight) -> &'static str {
     if in_flight.stop.is_stopped() {
-        super::APPLICATION_DISABLED
+        Reason::ApplicationDisabled.word()
     } else {
         REQUEST_ENDED
     }
-}
-
-/// `{ error: { kind: "no-transaction", message } }`: the same whatever the
-/// reason, and never the id.
-pub(super) fn no_transaction_wire() -> Value {
-    error_to_wire(json!({
-        "kind": NO_TRANSACTION,
-        "message": "this is not an open transaction of the request in flight: a transaction id works only in the request that began it, until it is committed, rolled back or ended by the platform; begin a new one with tx.begin",
-    }))
 }
 
 /// The open transactions of one request. Held only to look up, add or take
@@ -225,12 +213,12 @@ pub(super) enum Command {
     /// A statement, decided and allowed, to check, log and run.
     Statement {
         work: Box<Work>,
-        reply: oneshot::Sender<Value>,
+        reply: oneshot::Sender<Said>,
     },
     /// `tx.commit` (`commit`) or `tx.rollback`.
     End {
         commit: bool,
-        reply: oneshot::Sender<Value>,
+        reply: oneshot::Sender<Said>,
     },
 }
 
@@ -268,7 +256,7 @@ pub(super) async fn run(
     opened: Opened,
     mut commands: mpsc::Receiver<Command>,
     mut alive: oneshot::Receiver<()>,
-    began: oneshot::Sender<Value>,
+    began: oneshot::Sender<Said>,
 ) {
     let own_pool;
     let pool: Arc<Pool> = match &opened.target {
@@ -280,8 +268,7 @@ pub(super) async fn run(
                 Some(pool) => pool,
                 // Allowed means registered as a database; not reached.
                 None => {
-                    let answer = error_to_wire(json!({ "kind": "unavailable" }));
-                    began.send(opened.failed("unavailable", answer).await).ok();
+                    began.send(opened.failed(Failed::unavailable()).await).ok();
                     return;
                 }
             },
@@ -289,20 +276,17 @@ pub(super) async fn run(
                 if let Some(pool) = resource.write_pool() {
                     pool
                 } else {
-                    let answer = error_to_wire(json!({
-                        "kind": "read-only-resource",
-                        "message": "the Resource was registered without a write login, so nothing can be written to it: ask a Platform administrator to register its write login, or begin with access \"read\"",
-                    }));
-                    began
-                        .send(opened.failed("read-only-resource", answer).await)
-                        .ok();
+                    let answer = Failed::read_only_resource(
+                        "the Resource was registered without a write login, so nothing can be written to it: ask a Platform administrator to register its write login, or begin with access \"read\"",
+                    );
+                    began.send(opened.failed(answer).await).ok();
                     return;
                 }
             }
         },
         // Allowed means registered; this is not reached.
         On::Resource { resource: None, .. } => {
-            began.send(unavailable()).ok();
+            began.send(Failed::unavailable().into()).ok();
             return;
         }
         On::Own => {
@@ -313,9 +297,7 @@ pub(super) async fn run(
             if let Some(pool) = &own_pool {
                 Arc::clone(pool)
             } else {
-                began
-                    .send(opened.failed("unavailable", unavailable()).await)
-                    .ok();
+                began.send(opened.failed(Failed::unavailable()).await).ok();
                 return;
             }
         }
@@ -327,13 +309,13 @@ pub(super) async fn run(
             return;
         }
     };
-    began.send(ok_to_wire(json!({ "tx": &*opened.id }))).ok();
+    began.send(Said::ok(&Begun { tx: &opened.id })).ok();
     let cap = Instant::now() + CAP;
     let why = loop {
         let command = tokio::select! {
             biased;
             _ = &mut alive => break ended_why(&opened.in_flight),
-            () = tokio::time::sleep_until(cap) => break "time",
+            () = tokio::time::sleep_until(cap) => break LimitWord::Time.word(),
             command = commands.recv() => match command {
                 Some(command) => command,
                 None => break ended_why(&opened.in_flight),
@@ -398,28 +380,32 @@ impl Opened {
     /// A `begin` that failed before anything was sent: its whole entry,
     /// `failed` with `error` and no transaction, and `answer` (or
     /// `log-unavailable` if the entry cannot be written).
-    async fn failed(&self, error: &str, answer: Value) -> Value {
-        match self.log.failed(&self.entry("begin", None), error).await {
-            Ok(()) => answer,
-            Err(failure) => {
-                self.unlogged(&failure);
-                Refusal::log_unavailable(self.target.name()).to_wire()
+    async fn failed(&self, failure: Failed) -> Said {
+        match self
+            .log
+            .failed(&self.entry("begin", None), failure.entry_word())
+            .await
+        {
+            Ok(()) => Said::failure(&failure),
+            Err(error) => {
+                self.unlogged(&error);
+                Said::refusal(&Refusal::log_unavailable(self.target.name()))
             }
         }
     }
 
     /// Takes a connection from `pool`, writes the `begin` entry, and begins
     /// the transaction on it. If any of it fails, the answer to `tx.begin`.
-    async fn begin<'p>(&self, pool: &'p Pool) -> Result<Held<'p>, Value> {
+    async fn begin<'p>(&self, pool: &'p Pool) -> Result<Held<'p>, Said> {
         let Ok(mut held) = pool.checkout(self.level).await else {
-            return Err(self.failed("unavailable", unavailable()).await);
+            return Err(self.failed(Failed::unavailable()).await);
         };
         let entry = match self.log.begin(&self.entry("begin", Some(&self.id))).await {
             Ok(entry) => entry,
             Err(failure) => {
                 self.unlogged(&failure);
                 held.release();
-                return Err(Refusal::log_unavailable(self.target.name()).to_wire());
+                return Err(Said::refusal(&Refusal::log_unavailable(self.target.name())));
             }
         };
         let label = Label {
@@ -435,7 +421,10 @@ impl Opened {
             } else {
                 "failed"
             },
-            error: began_in.as_ref().err().map(|_| "unavailable"),
+            error: began_in
+                .as_ref()
+                .err()
+                .map(|_| FailureKind::Unavailable.word()),
             rows: None,
             duration_ms: began_in.as_ref().ok().map(|d| millis(*d)),
             began_nothing: began_in.is_err(),
@@ -445,7 +434,7 @@ impl Opened {
         }
         match began_in {
             Ok(_) => Ok(held),
-            Err(_) => Err(unavailable()),
+            Err(_) => Err(Failed::unavailable().into()),
         }
     }
 
@@ -453,7 +442,7 @@ impl Opened {
     /// `ROLLBACK`, logged as `commit` or `rollback`. Committing a
     /// transaction Postgres has aborted rolls it back and answers
     /// `transaction-aborted`.
-    async fn end(&self, held: Held<'_>, commit: bool) -> Value {
+    async fn end(&self, held: Held<'_>, commit: bool) -> Said {
         let operation = if commit { "commit" } else { "rollback" };
         let entry = match self.log.begin(&self.entry(operation, Some(&self.id))).await {
             Ok(entry) => entry,
@@ -461,7 +450,7 @@ impl Opened {
                 self.unlogged(&failure);
                 // Not committed: nothing is done that cannot be logged.
                 held.end(false).await.ok();
-                return Refusal::log_unavailable(self.target.name()).to_wire();
+                return Said::refusal(&Refusal::log_unavailable(self.target.name()));
             }
         };
         let aborted = commit && held.aborted();
@@ -474,28 +463,12 @@ impl Opened {
         if commit && !aborted && ended.is_ok() && self.target.name().is_none() {
             self.own.ship(&self.in_flight.application);
         }
-        let (outcome, error, answer) = match &ended {
-            Ok(()) if aborted => (
-                "failed",
-                Some("transaction-aborted"),
-                error_to_wire(json!({
-                    "kind": "transaction-aborted",
-                    "message": "a statement in the transaction had failed, so it was rolled back instead of committed: nothing it did was kept",
-                })),
-            ),
-            Ok(()) => ("allowed", None, ok_to_wire(json!({}))),
-            Err(Failure::Database { code, message }) => (
-                "failed",
-                Some(code.as_str()),
-                error_to_wire(json!({ "kind": "database", "code": code, "message": message })),
-            ),
-            Err(Failure::Limit(limit)) => (
-                "failed",
-                Some(limit.name()),
-                error_to_wire(json!({ "kind": "limit", "limit": limit.name() })),
-            ),
-            Err(Failure::Unavailable) => ("failed", Some("unavailable"), unavailable()),
+        let (outcome, failure) = match &ended {
+            Ok(()) if aborted => ("failed", Some(Failed::transaction_aborted())),
+            Ok(()) => ("allowed", None),
+            Err(failure) => ("failed", Some(Failed::of_executor(failure))),
         };
+        let error = failure.as_ref().map(Failed::entry_word);
         let ending = Ending {
             outcome,
             error,
@@ -506,7 +479,10 @@ impl Opened {
         if let Err(failure) = self.log.finish(entry, &ending).await {
             self.unlogged(&failure);
         }
-        answer
+        match &failure {
+            Some(failure) => Said::failure(failure),
+            None => Said::ok_empty(),
+        }
     }
 
     /// The entry of a rollback the host makes on its own: `allowed`, its
@@ -521,20 +497,13 @@ impl Opened {
     /// A record of an entry that could not be written or completed. It
     /// carries no request id: it may come after its request ended.
     fn unlogged(&self, error: &crate::platform_db::DbError) {
-        log::record(
-            "operation-log-failed",
-            json!({
-                "application": &*self.in_flight.application,
-                "resource": self.target.name(),
-                "own_database": self.target.name().is_none(),
-                "error": error.to_string(),
-            }),
-        );
+        log::report(&OperationLogFailed {
+            application: &self.in_flight.application,
+            resource: self.target.name(),
+            own_database: self.target.name().is_none(),
+            error: error.to_string(),
+        });
     }
-}
-
-fn unavailable() -> Value {
-    error_to_wire(json!({ "kind": "unavailable" }))
 }
 
 fn millis(duration: Duration) -> u64 {

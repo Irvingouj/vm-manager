@@ -12,11 +12,12 @@
 
 import type { FileBody, FileInfo, FileList, ListOptions, PutOptions, StoredFile, Storage } from "./types.js";
 import { hasOwn } from "./values.js";
+import type { OperationActor } from "./vocabulary.js";
 import { fileOf as fileAnswer, infoOf as infoAnswer, listOf, type WireFile, type WireInfo } from "./wire.js";
 
 const freeze = Object.freeze;
 
-/** One host operation: its answer's `ok`, or the rejection `Refused` or `OperationFailed`. */
+/** One host operation: its answer's `ok`, or the rejection, a `PlatformError`. */
 export type Run = (operation: string, args: Record<string, unknown>) => Promise<unknown>;
 
 /** The state of a stream the code may still read. */
@@ -135,9 +136,9 @@ const isPlainObject = (value: unknown): boolean => value !== null && typeof valu
 /**
  * The handle of the Storage Resource `name`, as `as`. `run(operation,
  * args)` makes one host operation and answers its `ok`, or rejects with
- * `Refused` or `OperationFailed`.
+ * a `PlatformError`.
  */
-export function storageHandle(name: string, as: "user" | "application", run: Run): Storage {
+export function storageHandle(name: string, as: OperationActor, run: Run): Storage {
   const target = (more: Record<string, unknown>): Record<string, unknown> => ({ resource: name, as, ...more });
   return freeze({
     async head(key: string) {

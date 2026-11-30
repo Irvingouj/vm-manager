@@ -80,10 +80,11 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
+use parking_lot::{Mutex, RwLock};
 use tokio::task::JoinSet;
 use tokio_postgres::{Client, GenericClient, Row};
 
@@ -106,7 +107,11 @@ mod provision;
 mod relay;
 mod structure;
 
-pub use history::{HistoryAnswer, HistoryRead, RecordedChange, recorded as recorded_changes};
+#[cfg(test)]
+pub(crate) use history::testing::samples as history_samples;
+pub use history::{
+    ChangeKind, HistoryAnswer, HistoryRead, RecordedChange, recorded as recorded_changes,
+};
 pub use problem::{Migration, Problem, Recorded, Step, continues, steps};
 
 /// The form of the platform's part of an own database this program brings
@@ -514,14 +519,18 @@ impl OwnDatabases {
                     return Ok(Opened::Clear);
                 }
                 match open_own_password(vault, number, WhichPassword::Platform, stored) {
-                    Some(password) => Secret(password),
+                    Some(password) => Secret::new(password),
                     None => return Ok(Opened::DoesNotOpen),
                 }
             }
             None => {
-                let fresh = Secret::generate();
+                let fresh = Secret::generate().map_err(|_| {
+                    DbError::unexpected(
+                        "sealing an own database's password: the operating system gave no randomness",
+                    )
+                })?;
                 let sealed =
-                    seal_own_password(vault, number, WhichPassword::Platform, &fresh.0)
+                    seal_own_password(vault, number, WhichPassword::Platform, fresh.expose())
                         .ok_or_else(|| {
                             DbError::unexpected(
                                 "sealing an own database's password: the operating system gave no randomness",
@@ -578,14 +587,14 @@ impl OwnDatabases {
                     return Ok(Opened::Clear);
                 }
                 match open_own_password(vault, number, WhichPassword::Platform, &stored) {
-                    Some(password) => Secret(password),
+                    Some(password) => Secret::new(password),
                     None => return Ok(Opened::DoesNotOpen),
                 }
             }
         };
         let runtime = match open_own_password(vault, number, WhichPassword::Runtime, stored_runtime)
         {
-            Some(password) => Secret(password),
+            Some(password) => Secret::new(password),
             None => return Ok(Opened::DoesNotOpen),
         };
         Ok(Opened::Values(platform_password, runtime))
@@ -676,10 +685,7 @@ impl OwnDatabases {
     ) -> Result<T, NotToTheEnd> {
         let (done, answer) = tokio::sync::oneshot::channel();
         {
-            let mut preparing = self
-                .preparing
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut preparing = self.preparing.lock();
             while preparing.try_join_next().is_some() {}
             if preparing.len() >= PREPARING {
                 return Err(NotToTheEnd::Busy);
@@ -774,27 +780,16 @@ impl OwnDatabases {
     /// number and does not.
     fn let_go(&self, application: &str) -> Option<i64> {
         let number = {
-            let mut all = self.known.write().unwrap_or_else(PoisonError::into_inner);
-            let held = self
-                .unusable
-                .write()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(application);
-            let mut forgotten = self
-                .forgotten
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut all = self.known.write();
+            let held = self.unusable.write().remove(application);
+            let mut forgotten = self.forgotten.lock();
             let generation = forgotten.entry(Arc::from(application)).or_insert(0);
             *generation = generation.saturating_add(1);
             all.remove(application)
                 .map(|known| known.number)
                 .or_else(|| held.map(|held| held.number))
         };
-        self.pools
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .held
-            .remove(application);
+        self.pools.lock().held.remove(application);
         number
     }
 
@@ -835,13 +830,7 @@ impl OwnDatabases {
     /// is not delayed. Each own database has at most one task; they take
     /// turns of one batch ([`relay::AT_ONCE`] at once).
     pub fn ship_all(&self) {
-        let names: Vec<Arc<str>> = self
-            .known
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .keys()
-            .map(Arc::clone)
-            .collect();
+        let names: Vec<Arc<str>> = self.known.read().keys().map(Arc::clone).collect();
         for name in &names {
             self.ask_shipment(name, false);
         }
@@ -870,10 +859,7 @@ impl OwnDatabases {
             role: names.platform,
             known: Arc::clone(&known),
         };
-        let mut shipments = self
-            .shipments
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut shipments = self.shipments.lock();
         while shipments.try_join_next().is_some() {}
         shipments.spawn_on(relay::run(Arc::clone(&self.courier), route), &runtime);
         Some((known, ticket))
@@ -928,7 +914,7 @@ impl OwnDatabases {
             return Ok(Some(pool));
         }
         let names = self.names(known.number)?;
-        let mut pools = self.pools.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut pools = self.pools.lock();
         pools.clock = pools.clock.saturating_add(1);
         let now = pools.clock;
         if let Some(held) = pools.held.get_mut(application) {
@@ -942,7 +928,7 @@ impl OwnDatabases {
             self.port,
             names.database,
             names.runtime,
-            Password::new(known.runtime_password.0.clone()),
+            Password::new(known.runtime_password.expose().to_owned()),
         );
         let pool = Arc::new(
             executor::Pool::new(
@@ -975,7 +961,7 @@ impl OwnDatabases {
 
     /// The pool held for `application`, marked as just used.
     fn held(&self, application: &str) -> Option<Arc<executor::Pool>> {
-        let mut pools = self.pools.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut pools = self.pools.lock();
         pools.clock = pools.clock.saturating_add(1);
         let now = pools.clock;
         let held = pools.held.get_mut(application)?;
@@ -1000,7 +986,6 @@ impl OwnDatabases {
     fn known(&self, application: &str) -> Option<(Arc<str>, Arc<Known>)> {
         self.known
             .read()
-            .unwrap_or_else(PoisonError::into_inner)
             .get_key_value(application)
             .map(|(name, known)| (Arc::clone(name), Arc::clone(known)))
     }
@@ -1008,7 +993,6 @@ impl OwnDatabases {
     fn unusable(&self, application: &str) -> Option<(Arc<str>, Arc<Unusable>)> {
         self.unusable
             .read()
-            .unwrap_or_else(PoisonError::into_inner)
             .get_key_value(application)
             .map(|(name, held)| (Arc::clone(name), Arc::clone(held)))
     }
@@ -1017,12 +1001,7 @@ impl OwnDatabases {
     /// replacement under way compares it before putting the own database
     /// back into memory.
     fn generation(&self, application: &str) -> u64 {
-        self.forgotten
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(application)
-            .copied()
-            .unwrap_or(0)
+        self.forgotten.lock().get(application).copied().unwrap_or(0)
     }
 }
 
@@ -1117,13 +1096,13 @@ mod tests {
 
     #[test]
     fn a_secret_never_prints_and_is_sent_as_a_verifier() {
-        let secret = Secret::generate();
-        assert_eq!(secret.0.len(), 64);
+        let secret = Secret::generate().unwrap();
+        assert_eq!(secret.expose().len(), 64);
         assert_eq!(format!("{secret:?}"), "Secret(<hidden>)");
         let verifier = secret.verifier();
         assert!(verifier.starts_with("SCRAM-SHA-256$"), "{verifier}");
-        assert!(!verifier.contains(&secret.0));
-        assert_ne!(Secret::generate().0, secret.0);
+        assert!(!verifier.contains(secret.expose()));
+        assert_ne!(Secret::generate().unwrap().expose(), secret.expose());
     }
 
     #[test]

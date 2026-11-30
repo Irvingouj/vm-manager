@@ -23,7 +23,8 @@ fn version_after(path: &str, before: &str) -> String {
         .lines()
         .find(|line| line.contains(before))
         .unwrap_or_else(|| panic!("{path}: no line with {before:?}"));
-    let rest = line.split_once(before).unwrap().1;
+    // A pin (`"=18.1.0"`) has the version after its `=`.
+    let rest = line.split_once(before).unwrap().1.trim_start_matches('=');
     let version: String = rest
         .chars()
         .take_while(|c| c.is_ascii_digit() || *c == '.')

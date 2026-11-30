@@ -7,7 +7,7 @@
 //! lets a page run no script, load nothing and be shown inside no other
 //! page (`theme::OWN_POLICY`). A page has no script.
 //! Everything of the project's or the Builder's on a page (an id, a name,
-//! a message) is escaped by `maud`, which builds every page (ADR 0033, rule 20),
+//! a message) is escaped by `maud`, which builds every page (ADR 0034, rule 26),
 //! in text and in attributes alike; a `Location` holds only bytes from `!` to `~`; what is
 //! percent-encoded keeps only letters, digits, `-`, `.`, `_` and `~` (and
 //! `/` in a path). A page is dressed by the one theme (crate::theme).

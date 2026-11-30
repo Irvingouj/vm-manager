@@ -1,6 +1,26 @@
 {
-  "//": "The casts of sdk/src, counted (docs/adr/0031). A cast is allowed only where the host hands the SDK an untyped value whose shape blackbox/CONTRACT.md fixes and no parse can check it, each with a comment beginning BOUNDARY. What the host answers is read by wire.ts, which checks every shape and casts nothing; the three that remain are in errors.ts, where the words of a refusal and of a failure are the host's own vocabulary, and they stay until the batch that generates that vocabulary from the Rust enums (docs/adr/0031, 'The order'). check.js counts, besides `as`: a `!`, an `any`, an expression the compiler types as `any` (unless it goes straight to a place typed `unknown`), a `Function`, `object` or `{}` type, a compiler directive. All of those are 0 and are not listed. `as unknown as` counts two.",
-  "boundaries": {
-    "src/errors.ts": { "as": 3 }
+  "//": "The casts of sdk/src, counted (docs/adr/0031): none. What the host answers is read by wire.ts against the host's words (vocabulary.ts, generated from the host's enums), and checks every shape; a word it does not know is the error code `unknown`, never a cast. check.js counts: `as` (but `as const`), a `!`, an `any`, an expression the compiler types as `any` (unless it goes straight to a place typed `unknown`), a `Function`, `object` or `{}` type, a compiler directive; of sdk/src, of the template (crates/vibe/template) and of the fixture projects (blackbox/fixtures/sdk), whose counted casts are the ones that force a call past the types on purpose, each with its reason in `projects`. `as unknown as` counts two.",
+  "boundaries": {},
+  "projects": {
+    "blackbox/fixtures/sdk/board/src/index.ts": {
+      "as": 1,
+      "why": "The one `forced(...)` helper: it forces a hostile call past the types on purpose (an undeclared Resource, a write through a read declaration, a db on the Application's handle, a PlatformError constructed by Application code) and an array column holding nulls that Drizzle types as not null; the black-box tests assert what the platform does then."
+    },
+    "blackbox/fixtures/sdk/chronicle/src/index.ts": {
+      "as": 1,
+      "why": "The one `forced(...)` helper: history() forced past the types (a key or options of the wrong shape, a shared handle, a transaction's tx) and a Drizzle array column holding nulls: the black-box tests assert what the SDK and the host answer."
+    },
+    "blackbox/fixtures/sdk/files/src/index.ts": {
+      "as": 1,
+      "why": "The one `forced(...)` helper: Storage calls forced past the types (put and delete through a read declaration, the Application's own storage, a loose handle, a body of a wrong kind): the black-box tests assert the platform's refusals and the SDK's TypeErrors."
+    },
+    "blackbox/fixtures/sdk/ledger/src/index.ts": {
+      "as": 1,
+      "why": "The one `forced(...)` helper: a transaction's tx forced to have a method it does not have in its types (nesting, an insert on a read declaration): the black-box tests assert the SDK's error."
+    },
+    "blackbox/fixtures/sdk/stockroom/src/typed.ts": {
+      "directive": 4,
+      "why": "Each @ts-expect-error is a statement the compiler must refuse (a NOT NULL column left out, a label that is not one); blackbox/tests/pull_compiles.rs removes each and checks that tsc then fails. One more is the comment that names the directive."
+    }
   }
 }

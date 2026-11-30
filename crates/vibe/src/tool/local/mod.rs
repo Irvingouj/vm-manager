@@ -1403,7 +1403,7 @@ async fn read_records(
                     text,
                     "{} {} of {}.{} by {} ({}), request {}",
                     or_null(change.at.as_deref()),
-                    or_null(change.kind.as_deref()),
+                    or_null(change.kind.map(crate::own_db::ChangeKind::word)),
                     or_null(change.schema.as_deref()),
                     or_null(change.table.as_deref()),
                     or_null(change.user_id.as_deref()),
@@ -1613,24 +1613,10 @@ impl Shown {
     }
 }
 
-/// Standard base64, with padding.
+/// Standard base64, with padding: the `base64` crate's.
 fn base64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let symbol = |index: u32| {
-        ALPHABET
-            .get(usize::try_from(index & 63).unwrap_or(0))
-            .map_or('=', |b| char::from(*b))
-    };
-    let mut out = String::with_capacity(bytes.len().div_ceil(3).saturating_mul(4));
-    for chunk in bytes.chunks(3) {
-        let b = |i: usize| u32::from(chunk.get(i).copied().unwrap_or(0));
-        let n = (b(0) << 16) | (b(1) << 8) | b(2);
-        out.push(symbol(n >> 18));
-        out.push(symbol(n >> 12));
-        out.push(if chunk.len() > 1 { symbol(n >> 6) } else { '=' });
-        out.push(if chunk.len() > 2 { symbol(n) } else { '=' });
-    }
-    out
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
 /// Text of the project's or the Application's, escaped, its line ends
@@ -1865,6 +1851,28 @@ mod tests {
 
     fn words<T>(result: Result<T, super::Rejected>) -> Option<String> {
         result.err().map(|e| e.to_string())
+    }
+
+    /// Standard base64 with padding, on the vectors of RFC 4648 section 10
+    /// and on every length and byte value.
+    #[test]
+    fn base64_is_the_standard_one() {
+        for (plain, encoded) in [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg=="),
+            ("fooba", "Zm9vYmE="),
+            ("foobar", "Zm9vYmFy"),
+        ] {
+            assert_eq!(super::base64(plain.as_bytes()), encoded);
+        }
+        let every: Vec<u8> = (0..=u8::MAX).collect();
+        assert_eq!(
+            super::base64(&every),
+            "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+P0BBQkNERUZHSElKS0xNTk9QUVJTVFVWV1hZWltcXV5fYGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e3x9fn+AgYKDhIWGh4iJiouMjY6PkJGSk5SVlpeYmZqbnJ2en6ChoqOkpaanqKmqq6ytrq+wsbKztLW2t7i5uru8vb6/wMHCw8TFxsfIycrLzM3Oz9DR0tPU1dbX2Nna29zd3t/g4eLj5OXm5+jp6uvs7e7v8PHy8/T19vf4+fr7/P3+/w=="
+        );
     }
 
     /// The sentences are those of the HEAD parsers (they returned a `String` as the error).

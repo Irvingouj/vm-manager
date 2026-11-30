@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, PoisonError, RwLock};
 
+use parking_lot::{Mutex, RwLock};
 use tokio::sync::Semaphore;
 use tokio_postgres::{Client, Row};
 
@@ -213,12 +214,11 @@ impl Resources {
             }),
             writes: tokio::sync::Mutex::new(()),
             pulls: Semaphore::new(PULLS_AT_ONCE),
-            removal: std::sync::Mutex::new(None),
-            location_change: std::sync::Mutex::new(None),
+            removal: Mutex::new(None),
+            location_change: Mutex::new(None),
         });
         self.all
             .write()
-            .unwrap_or_else(PoisonError::into_inner)
             .entry(resource.name.clone())
             .or_insert_with(|| Arc::clone(&resource));
         Ok(Registered::Registered(resource))
@@ -313,7 +313,10 @@ impl Resources {
                     // is the very Resource held, by its id, so the seal is
                     // bound to that id and name.
                     let current = sealed::open(&stored, vault, id, resource_name);
-                    if current.as_ref() != Some(expected) {
+                    if !current
+                        .as_ref()
+                        .is_some_and(|current| current.same(expected))
+                    {
                         transaction.commit().await?;
                         return Ok(Replaced::ChangedMeanwhile);
                     }
@@ -469,11 +472,7 @@ impl Resources {
                 Ok(removed > 0)
             })
             .await?;
-        let gone = self
-            .all
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(name);
+        let gone = self.all.write().remove(name);
         if let Some(gone) = gone {
             gone.let_go(&self.unknown);
         }
@@ -495,7 +494,7 @@ impl Resources {
             .storage()
             .and_then(|directory| self.root.as_ref()?.hold(directory.path()));
         let removed = {
-            let mut all = self.all.write().unwrap_or_else(PoisonError::into_inner);
+            let mut all = self.all.write();
             match all.get(&resource.name) {
                 Some(held) if held.id == resource.id => {
                     all.remove(&resource.name);

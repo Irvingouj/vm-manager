@@ -15,8 +15,8 @@
 //! - [`watch`] looks at the two files every [`LOOK_EVERY`] and puts a
 //!   changed pair that passes in use; one that does not is logged once.
 //!
-//! **The key.** It is read into a [`KeyBytes`] (no `Debug`, no `Display`,
-//! overwritten when dropped), decoded by rustls's PEM reader and handed to
+//! **The key.** It is read into a [`KeyBytes`] (a [`Hidden`]: no `Display`, a
+//! `Debug` that shows nothing, overwritten when dropped), decoded by rustls's PEM reader and handed to
 //! rustls's ring provider, which keeps it as a signing key inside a
 //! `CertifiedKey`; no type of this module that holds it prints. No message
 //! made here holds a byte of the key's file: a PEM error of that file is
@@ -32,9 +32,10 @@ use std::fmt;
 use std::fs::File;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::Arc;
 use std::time::Duration;
 
+use parking_lot::RwLock;
 use rustls::ServerConfig;
 use rustls::crypto::CryptoProvider;
 use rustls::pki_types::pem::{PemObject, SectionKind};
@@ -47,7 +48,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::task::JoinHandle;
 use x509_parser::prelude::{FromDer, GeneralName, X509Certificate, X509Error};
+use zeroize::Zeroizing;
 
+use crate::hidden::Hidden;
 use crate::log;
 
 /// The variable that names the certificate file.
@@ -179,14 +182,9 @@ fn one_without_the_other(set: &'static str, missing: &'static str) -> Problem {
     Problem::OneWithoutTheOther { set, missing }
 }
 
-/// The bytes of the key's file. Never printed; overwritten when dropped.
-struct KeyBytes(Vec<u8>);
-
-impl Drop for KeyBytes {
-    fn drop(&mut self) {
-        self.0.fill(0);
-    }
-}
+/// The bytes of the key's file. Never printed; overwritten when dropped
+/// ([`Hidden`]).
+type KeyBytes = Hidden<Vec<u8>>;
 
 /// What the two files held at one look.
 struct Contents {
@@ -199,7 +197,7 @@ impl Contents {
     fn digest(&self) -> [u8; 32] {
         let mut hasher = Sha256::new();
         hasher.update(Sha256::digest(&self.cert));
-        hasher.update(Sha256::digest(&self.key.0));
+        hasher.update(Sha256::digest(self.key.expose()));
         hasher.finalize().into()
     }
 }
@@ -234,9 +232,10 @@ pub fn load(files: &Files, domain: &str) -> Result<Loaded, Problem> {
 
 fn read_both(files: &Files) -> Result<Contents, Problem> {
     let cert = read_file(&files.cert)
+        .map(|mut bytes| std::mem::take(&mut *bytes))
         .map_err(|what| about(CERT_VARIABLE, &files.cert, &what.to_string(), CERT_FIX))?;
     let key = read_file(&files.key)
-        .map(KeyBytes)
+        .map(KeyBytes::from)
         .map_err(|what| about(KEY_VARIABLE, &files.key, &what.to_string(), KEY_FIX))?;
     Ok(Contents { cert, key })
 }
@@ -256,7 +255,7 @@ fn about(variable: &'static str, path: &Path, what: &str, fix: &'static str) -> 
 
 /// The bytes of the file at `path`, at most [`MAX_FILE_BYTES`]; what is
 /// wrong otherwise. The words never hold a byte of the file.
-fn read_file(path: &Path) -> Result<Vec<u8>, FileProblem> {
+fn read_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, FileProblem> {
     let file = File::open(path).map_err(|e| match e.kind() {
         ErrorKind::NotFound => FileProblem::NotThere,
         _ => FileProblem::Unreadable(e),
@@ -270,14 +269,13 @@ fn read_file(path: &Path) -> Result<Vec<u8>, FileProblem> {
     }
     // Room for the whole file and the one byte that tells it grew.
     let room = usize::try_from(meta.len().saturating_add(1)).unwrap_or(0);
-    let mut bytes = Vec::with_capacity(room);
+    // Overwritten when dropped, on every way out: the file may be a key.
+    let mut bytes = Zeroizing::new(Vec::with_capacity(room));
     let mut file = file.take(MAX_FILE_BYTES + 1);
     if let Err(e) = file.read_to_end(&mut bytes) {
-        bytes.fill(0);
         return Err(FileProblem::Unreadable(e));
     }
     if u64::try_from(bytes.len()).map_or(true, |n| n > MAX_FILE_BYTES) {
-        bytes.fill(0);
         return Err(FileProblem::TooLarge);
     }
     if bytes.iter().all(u8::is_ascii_whitespace) {
@@ -336,7 +334,7 @@ fn check(files: &Files, domain: &str, read: &Contents) -> Result<Loaded, Problem
     drop(parsed);
 
     // The key.
-    let key = private_key(&read.key.0).map_err(|what| key_problem(&what.to_string()))?;
+    let key = private_key(read.key.expose()).map_err(|what| key_problem(&what.to_string()))?;
     let provider = provider();
     // What the key's DER says it is, read before ring takes the key: ring's
     // refusal does not say whether the kind is not taken or the key is
@@ -713,12 +711,11 @@ impl InUse {
     }
 
     fn get(&self) -> Arc<CertifiedKey> {
-        Arc::clone(&self.current.read().unwrap_or_else(PoisonError::into_inner))
+        Arc::clone(&self.current.read())
     }
 
     fn put(&self, loaded: &Loaded) {
-        *self.current.write().unwrap_or_else(PoisonError::into_inner) =
-            Arc::clone(&loaded.certified);
+        *self.current.write() = Arc::clone(&loaded.certified);
     }
 }
 
@@ -836,7 +833,7 @@ mod tests {
     fn contents(cert: &str, key: &str) -> Contents {
         Contents {
             cert: cert.as_bytes().to_vec(),
-            key: KeyBytes(key.as_bytes().to_vec()),
+            key: KeyBytes::new(key.as_bytes().to_vec()),
         }
     }
 

@@ -1,13 +1,13 @@
 // Calls the outside with `fetch` through the SDK (blackbox/tests/outbound_sdk.rs;
 // CONTRACT.md "Outbound calls: What Application code does"). With the SDK a
-// refusal rejects with `Refused` and a failure with `OperationFailed`; one that
+// refusal or failure rejects with a `PlatformError` (`refused` tells which); one that
 // escapes the handler is the `403` with `{ refusal, fix }` or the platform's
 // fixed `500`.
 //
 //   GET /caught?url=    the call's rejection described: { isRefused, isFailed,
 //                       name, refusal, fix, kind, detail } (or { status })
 //   GET /escape?url=    the call not caught
-import { defineApp, OperationFailed, Refused } from "@vm/sdk";
+import { defineApp, PlatformError } from "@vm/sdk";
 import manifest from "../manifest.ts";
 
 export default defineApp(manifest, {
@@ -20,18 +20,22 @@ export default defineApp(manifest, {
           const answer = await fetch(target);
           return Response.json({ status: answer.status, text: await answer.text() });
         } catch (e) {
-          const err = e as Record<string, unknown>;
+          // What a rejection of any other kind carries is read as it is: the
+          // platform's marks (`refused`, `failure`) are not on a PlatformError.
+          const loose: Record<string, unknown> = e instanceof Error ? Object.fromEntries(Object.entries(e)) : {};
+          const sdk = e instanceof PlatformError ? e : null;
           return Response.json({
-            isRefused: e instanceof Refused,
-            isFailed: e instanceof OperationFailed,
+            isRefused: sdk !== null && sdk.refused,
+            isFailed: sdk !== null && !sdk.refused,
             isError: e instanceof Error,
-            name: err.name,
-            refusal: err.refusal ?? null,
-            fix: err.fix ?? null,
-            kind: err.kind ?? null,
-            detail: err.detail ?? null,
-            refused: err.refused ?? null,
-            failure: err.failure ?? null,
+            name: e instanceof Error ? e.name : null,
+            errorCode: sdk?.code ?? null,
+            refusal: sdk?.refused ? sdk.detail : (loose.refusal ?? null),
+            fix: sdk?.fix ?? loose.fix ?? null,
+            kind: sdk !== null && !sdk.refused ? sdk.code : (loose.kind ?? null),
+            detail: sdk !== null && !sdk.refused ? sdk.detail : (loose.detail ?? null),
+            refused: sdk === null ? (loose.refused ?? null) : null,
+            failure: sdk === null ? (loose.failure ?? null) : null,
           });
         }
       }
