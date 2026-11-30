@@ -57,6 +57,11 @@ impl Password {
         Self(HiddenText::new(password))
     }
 
+    /// A password already held as a secret (read from a body).
+    pub fn from_hidden(password: HiddenText) -> Self {
+        Self(password)
+    }
+
     /// The text, where a connection logs in with it.
     pub fn expose(&self) -> &str {
         self.0.as_str()
@@ -438,5 +443,49 @@ mod tests {
         for (text, sentence) in cases {
             assert_eq!(says(text).as_deref(), Some(sentence), "{text}");
         }
+    }
+
+    /// The evidence for keeping the parser by hand (rule 13; ADR 0033):
+    /// `url::Url` reads these inputs otherwise than the operator wrote them.
+    /// It silently drops a tab or a line feed anywhere in the text (so a
+    /// password is changed without a word), accepts port 0, and reads a
+    /// second slash as a path of its own. This parser keeps every byte it is
+    /// given or refuses it.
+    #[test]
+    fn url_url_reads_these_addresses_otherwise_than_the_parser_that_is_kept() {
+        let password_of = |text: &str| {
+            url::Url::parse(text)
+                .ok()
+                .and_then(|u| u.password().map(str::to_owned))
+        };
+        // A tab inside the password: `Url` drops it, the parser keeps it.
+        let tabbed = "postgres://r:pa\tss@h/d";
+        assert_eq!(password_of(tabbed).as_deref(), Some("pass"));
+        let ours = DatabaseAddress::parse(tabbed).unwrap();
+        assert_eq!(ours.password.as_ref().unwrap().expose(), "pa\tss");
+        // A line feed at the end of the database name.
+        let ended = "postgres://r:p@h/d\n";
+        assert_eq!(url::Url::parse(ended).unwrap().path(), "/d");
+        assert_eq!(DatabaseAddress::parse(ended).unwrap().database(), "d\n");
+        // Port 0 is a valid port of a URL and is refused here.
+        assert_eq!(
+            url::Url::parse("postgres://r:p@h:0/d").unwrap().port(),
+            Some(0)
+        );
+        assert_eq!(
+            DatabaseAddress::parse("postgres://r:p@h:0/d").err(),
+            Some(AddressProblem::BadPort)
+        );
+        // A second slash: the database is "/d" here, the path "//d" there.
+        assert_eq!(
+            url::Url::parse("postgres://r:p@h//d").unwrap().path(),
+            "//d"
+        );
+        assert_eq!(
+            DatabaseAddress::parse("postgres://r:p@h//d")
+                .unwrap()
+                .database(),
+            "/d"
+        );
     }
 }

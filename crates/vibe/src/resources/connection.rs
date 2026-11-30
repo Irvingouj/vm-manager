@@ -104,6 +104,14 @@ impl Login {
         }
     }
 
+    /// A login whose password is already held as a secret (read from a body).
+    pub fn of(role: String, password: crate::hidden::HiddenText) -> Self {
+        Self {
+            role,
+            password: Password::from_hidden(password),
+        }
+    }
+
     /// Whether the two are the same login: the password in constant time.
     pub fn same(&self, other: &Self) -> bool {
         self.role == other.role && self.password.same(&other.password)

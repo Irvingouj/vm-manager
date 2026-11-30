@@ -26,7 +26,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use parking_lot::Mutex;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
 
 use crate::log;
 use crate::shares::{Kind, Mentions, Place as Shared, Places};
@@ -58,8 +58,20 @@ struct Handed {
     place: OwnedSemaphorePermit,
 }
 
+/// Counts a file thread as ended when it is dropped: at the end of its
+/// closure, or while it unwinds.
+struct Ended(Arc<watch::Sender<usize>>);
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        self.0.send_modify(|ended| *ended += 1);
+    }
+}
+
 /// The file threads.
 pub struct Files {
+    /// How many threads have ended: [`Files::stop`] waits for it.
+    ended: Arc<watch::Sender<usize>>,
     /// `None` once stopped.
     sender: Mutex<Option<SyncSender<Handed>>>,
     /// The places among the waiting jobs: one is held from the moment a
@@ -87,11 +99,16 @@ impl Files {
         let (sender, receiver) = sync_channel::<Handed>(WAITING);
         let receiver = Arc::new(Mutex::new(receiver));
         let mut threads = Vec::with_capacity(THREADS);
+        let ended = Arc::new(watch::channel(0_usize).0);
         for n in 0..THREADS {
             let receiver = Arc::clone(&receiver);
+            let counted = Ended(Arc::clone(&ended));
             let thread = std::thread::Builder::new()
                 .name(format!("vibe-files-{n}"))
-                .spawn(move || work(&receiver));
+                .spawn(move || {
+                    let _counted = counted;
+                    work(&receiver);
+                });
             match thread {
                 Ok(thread) => threads.push(thread),
                 Err(error) => {
@@ -105,6 +122,7 @@ impl Files {
             }
         }
         Ok(Arc::new(Self {
+            ended,
             sender: Mutex::new(Some(sender)),
             places: Arc::new(Semaphore::new(WAITING)),
             share: Places::shared(PER_APPLICATION, mentions, Kind::FileJobs),
@@ -210,14 +228,19 @@ impl Files {
         drop(self.sender.lock().take());
         self.places.close();
         let threads = std::mem::take(&mut *self.threads.lock());
-        let deadline = tokio::time::Instant::now() + wait;
+        // Each thread counts itself when it ends (see `Ended`): the wait is
+        // for the count, not a look at every thread now and then.
+        let wanted = threads.len();
+        let mut ended = self.ended.subscribe();
+        let all = matches!(
+            tokio::time::timeout(wait, ended.wait_for(|ended| *ended >= wanted)).await,
+            Ok(Ok(_))
+        );
         let mut left = 0_usize;
         for thread in threads {
-            while !thread.is_finished() && tokio::time::Instant::now() < deadline {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-            if thread.is_finished() {
-                // Finished: joining does not wait.
+            if all || thread.is_finished() {
+                // Finished (or on its way out, having counted itself):
+                // joining does not wait.
                 thread.join().ok();
             } else {
                 left += 1;

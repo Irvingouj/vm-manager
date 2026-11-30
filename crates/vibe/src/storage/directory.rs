@@ -88,6 +88,7 @@ use crate::resource_name::ResourceName;
 use bytes::{Bytes, BytesMut};
 use openworkers_runtime_v8::runtime::stream_manager::StreamChunk;
 use rustix::io::{pread, pwrite};
+use tokio::sync::Notify;
 use tokio::sync::mpsc::error::TryRecvError;
 
 /// The marker a Resource's directory holds, naming the Resource.
@@ -185,6 +186,9 @@ struct Inner {
     state: Mutex<State>,
     /// An opening is under way: never more than one at once.
     opening: AtomicBool,
+    /// Woken, for every one waiting, when an opening has ended: whoever
+    /// waits for another's opening looks again then.
+    settled: Notify,
 }
 
 /// A Storage Resource on a directory.
@@ -230,6 +234,7 @@ impl Opening {
 impl Drop for Opening {
     fn drop(&mut self) {
         self.0.opening.store(false, Ordering::Release);
+        self.0.settled.notify_waiters();
     }
 }
 
@@ -259,6 +264,7 @@ impl Directory {
                     said: None,
                 }),
                 opening: AtomicBool::new(false),
+                settled: Notify::new(),
             }),
             files: Arc::clone(files),
         }
@@ -328,6 +334,7 @@ impl Directory {
                         .unwrap_or_else(Instant::now),
                 }),
                 opening: AtomicBool::new(false),
+                settled: Notify::new(),
             }),
             files: Arc::clone(files),
         }
@@ -347,6 +354,9 @@ impl Directory {
         }
         self.opening(deadline).await;
         loop {
+            // Made before the looks below, so that an opening that ends
+            // between them and the wait is not missed.
+            let ended = self.inner.settled.notified();
             if let Some(opened) = self.identity() {
                 return Some(opened);
             }
@@ -355,11 +365,11 @@ impl Directory {
             if !self.inner.opening.load(Ordering::Acquire) {
                 return None;
             }
-            if tokio::time::Instant::now() >= deadline {
-                return None;
+            // Another opening is under way: it settles the state itself,
+            // and says so when it ends.
+            if tokio::time::timeout_at(deadline, ended).await.is_err() {
+                return self.identity();
             }
-            // Another opening is under way: it settles the state itself.
-            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
 

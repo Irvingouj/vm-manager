@@ -32,9 +32,21 @@ impl Settings {
     }
 
     /// The address of the provider's configuration.
+    ///
+    /// The issuer's path with its trailing slashes taken off, then the two
+    /// segments of the well-known path added to it, so that nothing in the
+    /// issuer can become a path or a query of its own.
     pub fn configuration_address(&self) -> Option<Url> {
-        let base = self.issuer.trim_end_matches('/');
-        Url::parse(&format!("{base}/.well-known/openid-configuration")).ok()
+        let mut url = Url::parse(&self.issuer).ok()?;
+        url.set_query(None);
+        url.set_fragment(None);
+        let trimmed = url.path().trim_end_matches('/').to_owned();
+        url.set_path(&trimmed);
+        url.path_segments_mut()
+            .ok()?
+            .pop_if_empty()
+            .extend([".well-known", "openid-configuration"]);
+        Some(url)
     }
 
     /// Whether the issuer is a loopback `http` one, whose endpoints may be
@@ -112,6 +124,63 @@ pub fn check_issuer(issuer: &str) -> Result<(), IssuerProblem> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What `configuration_address` was before it used `Url`'s segments.
+    fn old_address(issuer: &str) -> Option<Url> {
+        let base = issuer.trim_end_matches('/');
+        Url::parse(&format!("{base}/.well-known/openid-configuration")).ok()
+    }
+
+    fn settings(issuer: &str) -> Settings {
+        Settings {
+            issuer: issuer.to_owned(),
+            client_id: String::new(),
+            client_secret: ClientSecret::new(String::new()),
+            groups_claim: String::new(),
+            scopes: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_configuration_address_is_what_it_was_for_every_issuer_the_program_takes() {
+        for issuer in [
+            "https://idp.example",
+            "https://idp.example/",
+            "https://idp.example//",
+            "https://idp.example/realms/main",
+            "https://idp.example/realms/main/",
+            "https://idp.example/realms/main///",
+            "https://idp.example:8443/a/b",
+            "https://IDP.Example:443/a",
+            "http://127.0.0.1:9000",
+            "http://localhost/auth",
+            "http://[::1]:8080/x/",
+            "https://idp.example/a%20b/",
+            "https://idp.example/a b/",
+            "https://xn--bcher-kva.example/tenant",
+            "https://idp.example/a/./b",
+            "https://idp.example/a/../b",
+        ] {
+            assert!(check_issuer(issuer).is_ok(), "{issuer}");
+            assert_eq!(
+                settings(issuer).configuration_address(),
+                old_address(issuer),
+                "{issuer}"
+            );
+        }
+    }
+
+    #[test]
+    fn nothing_in_the_issuer_becomes_a_query_of_the_address() {
+        // Refused at connection time; were one stored, the old text put the
+        // query before the well-known path.
+        let address = settings("https://idp.example/x?a=1#f")
+            .configuration_address()
+            .unwrap();
+        assert_eq!(address.query(), None);
+        assert_eq!(address.fragment(), None);
+        assert_eq!(address.path(), "/x/.well-known/openid-configuration");
+    }
 
     // The sentences are the literals of the code before `IssuerProblem`
     // existed.

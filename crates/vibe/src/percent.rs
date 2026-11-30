@@ -70,12 +70,13 @@ pub fn decode_checked(value: &str, plus: Plus) -> Result<String, Refused> {
     while let Some(&byte) = bytes.get(at) {
         match byte {
             b'%' => {
-                let high = bytes.get(at.saturating_add(1)).copied().and_then(digit);
-                let low = bytes.get(at.saturating_add(2)).copied().and_then(digit);
-                let (Some(high), Some(low)) = (high, low) else {
+                let Some(value) = bytes
+                    .get(at.saturating_add(1)..at.saturating_add(3))
+                    .and_then(crate::hex::byte)
+                else {
                     return Err(Refused::BrokenEscape);
                 };
-                decoded.push((high << 4) | low);
+                decoded.push(value);
                 at = at.saturating_add(3);
             }
             b'+' if plus == Plus::Space => {
@@ -89,13 +90,6 @@ pub fn decode_checked(value: &str, plus: Plus) -> Result<String, Refused> {
         }
     }
     String::from_utf8(decoded).map_err(|_| Refused::NotUtf8)
-}
-
-/// The value of one hex digit; nothing else counts (a sign does not).
-fn digit(byte: u8) -> Option<u8> {
-    char::from(byte)
-        .to_digit(16)
-        .and_then(|digit| u8::try_from(digit).ok())
 }
 
 #[cfg(test)]

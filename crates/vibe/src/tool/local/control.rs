@@ -114,10 +114,18 @@ pub(super) struct Found {
     secret: ControlSecret,
 }
 
+/// `http://<application>.localhost:<port>`: the origin of the local run's own
+/// address, the one place it is written. The program made both parts (a
+/// validated name and a port it listens on); no operator text is in it, so it
+/// is written by hand and not through `url::Url`.
+pub(super) fn local_origin(application: &impl std::fmt::Display, port: u16) -> String {
+    format!("http://{application}.localhost:{port}")
+}
+
 impl Found {
     /// Its address: `http://<application>.localhost:<port>/`.
     pub(super) fn address(&self) -> String {
-        format!("http://{}.localhost:{}/", self.application, self.port)
+        format!("{}/", local_origin(&self.application, self.port))
     }
 
     /// Whether `other` is the same file of the same `vibe dev`: a rename

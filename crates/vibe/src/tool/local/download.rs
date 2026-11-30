@@ -49,6 +49,7 @@ use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
+use url::Url;
 
 /// The version downloaded.
 pub(super) const VERSION: &str = "18.6.0";
@@ -359,6 +360,24 @@ pub(super) enum Refused {
     NotFileFolderLink { path: PathBuf },
 }
 
+/// The address of `path` below `base` (the operator's mirror, as text): the
+/// base's path without its trailing slashes, then the path's segments, added
+/// as segments so that nothing in the base can become part of the path. A
+/// base that is no address is refused as `NotAnAddress`.
+fn jar_address(base: &str, path: &str) -> Result<String, Failed> {
+    let not_an_address = || Failed::NotAnAddress {
+        url: base.to_owned(),
+    };
+    let mut url = Url::parse(base).map_err(|_| not_an_address())?;
+    let trimmed = url.path().trim_end_matches('/').to_owned();
+    url.set_path(&trimmed);
+    url.path_segments_mut()
+        .map_err(|()| not_an_address())?
+        .pop_if_empty()
+        .extend(path.split('/'));
+    Ok(url.into())
+}
+
 /// Downloads `archive` from `base` (a repository's base address) into
 /// `folder` (made with mode `0700` if it is not there), and answers the
 /// folder its programs are in. The error says what failed.
@@ -389,7 +408,7 @@ pub(super) async fn download(
         jar: jar.clone(),
         unpacking: Arc::clone(&shared),
     };
-    let url = format!("{}/{}", base.trim_end_matches('/'), archive.maven_path());
+    let url = jar_address(base, &archive.maven_path())?;
     let fetched = tokio::time::timeout(DOWNLOAD_TIMEOUT, fetch(&url, &jar))
         .await
         .map_err(|_| Failed::DownloadTimeout {
@@ -801,6 +820,56 @@ mod tests {
 
     fn io() -> std::io::Error {
         std::io::Error::other("why")
+    }
+
+    /// The jar's address as it was written by `format!`.
+    fn old_address(base: &str, path: &str) -> String {
+        format!("{}/{}", base.trim_end_matches('/'), path)
+    }
+
+    #[test]
+    fn the_jar_address_is_what_it_was_for_a_mirror_without_a_query() {
+        let path = "io/zonky/test/postgres/embedded-postgres-binaries-linux-amd64/16.1.0/a.jar";
+        for base in [
+            "https://repo1.maven.org/maven2",
+            "https://repo1.maven.org/maven2/",
+            "https://repo1.maven.org/maven2//",
+            "https://repo1.maven.org",
+            "https://repo1.maven.org/",
+            "http://127.0.0.1:8080",
+            "http://127.0.0.1:8080/m/",
+            "https://m.example:8443/a/b",
+            "http://[::1]:9000/mirror",
+            "https://m.example/a%20b",
+        ] {
+            assert_eq!(
+                jar_address(base, path).unwrap(),
+                old_address(base, path),
+                "{base}"
+            );
+        }
+        // Where the bytes differ the new ones are the same address, written
+        // in `Url`'s form (host in lower case, a default port left out).
+        assert_eq!(
+            jar_address("https://M.Example:443/x", "a/b").unwrap(),
+            "https://m.example/x/a/b"
+        );
+    }
+
+    #[test]
+    fn a_query_of_the_mirror_stays_a_query_and_a_text_that_is_no_address_is_refused() {
+        assert_eq!(
+            jar_address("https://m.example/x?token=1", "a/b").unwrap(),
+            "https://m.example/x/a/b?token=1"
+        );
+        assert!(matches!(
+            jar_address("not a url", "a/b"),
+            Err(Failed::NotAnAddress { url }) if url == "not a url"
+        ));
+        assert!(matches!(
+            jar_address("mailto:x@y", "a/b"),
+            Err(Failed::NotAnAddress { .. })
+        ));
     }
 
     /// The sentences are those of the HEAD `format!`s, with the same parts

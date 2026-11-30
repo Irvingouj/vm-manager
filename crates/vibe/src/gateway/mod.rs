@@ -71,8 +71,10 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
+
+use parking_lot::Mutex;
 
 use authz::{AccessLevel, Question};
 use serde_json::Value;
@@ -543,7 +545,7 @@ struct Operations {
 
 impl Operations {
     fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
-        let mut tasks = self.tasks.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut tasks = self.tasks.lock();
         while tasks.try_join_next().is_some() {}
         tasks.spawn_on(task, &self.runtime);
     }
@@ -1116,11 +1118,7 @@ impl PlatformGateway {
     /// them.
     pub async fn drain(&self, limit: Duration) -> bool {
         let mut taken = {
-            let mut tasks = self
-                .operations
-                .tasks
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut tasks = self.operations.tasks.lock();
             std::mem::take(&mut *tasks)
         };
         tokio::time::timeout(limit, async { while taken.join_next().await.is_some() {} })

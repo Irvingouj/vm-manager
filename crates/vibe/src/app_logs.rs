@@ -57,6 +57,7 @@ use hyper::{Method, StatusCode};
 use parking_lot::{Mutex, MutexGuard};
 use serde::Serialize;
 use tokio::sync::mpsc::{self, error::TrySendError};
+use tokio::sync::watch;
 use tokio_postgres::types::Json;
 
 use crate::open::Open;
@@ -302,11 +303,29 @@ pub struct Logs {
     progress: Arc<Progress>,
 }
 
-/// How far the writer is.
-#[derive(Default)]
+/// How far the writer is. `done` is a `watch`, so that [`Logs::settled`]
+/// waits for the count to reach its target and is woken by the writer, not
+/// by a poll.
 struct Progress {
     queued: AtomicU64,
-    done: AtomicU64,
+    done: watch::Sender<u64>,
+}
+
+impl Default for Progress {
+    fn default() -> Self {
+        Self {
+            queued: AtomicU64::new(0),
+            done: watch::channel(0).0,
+        }
+    }
+}
+
+impl Progress {
+    /// `entries` more are done with.
+    fn finish(&self, entries: u64) {
+        self.done
+            .send_modify(|done| *done = done.saturating_add(entries));
+    }
 }
 
 /// Owns the writing task: it is aborted when this is dropped.
@@ -397,7 +416,7 @@ impl Logs {
         match self.sender.try_send(entry) {
             Ok(()) => {}
             Err(TrySendError::Full(entry) | TrySendError::Closed(entry)) => {
-                self.progress.done.fetch_add(1, Ordering::SeqCst);
+                self.progress.finish(1);
                 self.dropped
                     .add(&entry.application, entry.dropped_before.saturating_add(1));
             }
@@ -407,19 +426,15 @@ impl Logs {
     /// Waits, up to `limit`, until the writer has done with every entry
     /// handed to it before this call (written it, or counted it dropped):
     /// for a caller that reads a request's entry right after it (the local
-    /// run). Answers whether it had in time. Polls every few milliseconds.
+    /// run). Answers whether it had in time. The writer wakes it when its
+    /// count moves.
     pub async fn settled(&self, limit: Duration) -> bool {
         let target = self.progress.queued.load(Ordering::SeqCst);
-        let deadline = tokio::time::Instant::now() + limit;
-        loop {
-            if self.progress.done.load(Ordering::SeqCst) >= target {
-                return true;
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return false;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        let mut done = self.progress.done.subscribe();
+        matches!(
+            tokio::time::timeout(limit, done.wait_for(|done| *done >= target)).await,
+            Ok(Ok(_))
+        )
     }
 
     /// The entries of `application` that `query` asks for, oldest first,
@@ -713,10 +728,7 @@ async fn write_all(
                 });
             }
         }
-        progress.done.fetch_add(
-            u64::try_from(batch.len()).unwrap_or(u64::MAX),
-            Ordering::SeqCst,
-        );
+        progress.finish(u64::try_from(batch.len()).unwrap_or(u64::MAX));
         batch.clear();
     }
 }

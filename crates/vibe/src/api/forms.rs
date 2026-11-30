@@ -416,13 +416,13 @@ pub(super) enum ToRegister {
     },
 }
 
-/// A login in a body: its role and its password, which never print (no
-/// `Debug`).
+/// A login in a body: its role and its password, which never prints (a
+/// `Hidden` shows `<hidden>`).
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LoginIn {
     role: String,
-    password: String,
+    password: crate::hidden::HiddenText,
 }
 
 /// A database Resource's connection in the body of a registration.
@@ -588,20 +588,20 @@ impl RegisterIn {
             DatabaseHost::from_owned(connection.host).map_err(|_| FormProblem::Fixed(HOST))?;
         bounded(&connection.database, 1, IDENTIFIER_BYTES, DATABASE)?;
         bounded(&connection.read.0.role, 1, IDENTIFIER_BYTES, ROLE)?;
-        bounded(&connection.read.0.password, 1, 1_024, PASSWORD)?;
+        bounded(connection.read.0.password.as_str(), 1, 1_024, PASSWORD)?;
         for ObjectOnly(login) in [connection.write.as_ref(), connection.structure.as_ref()]
             .into_iter()
             .flatten()
         {
             bounded(&login.role, 1, IDENTIFIER_BYTES, ROLE)?;
-            bounded(&login.password, 1, 1_024, PASSWORD)?;
+            bounded(login.password.as_str(), 1, 1_024, PASSWORD)?;
         }
         if connection.port == 0 {
             return Err(FormProblem::Fixed(
                 "connection.port is not a number from 1 to 65535",
             ));
         }
-        let login = |ObjectOnly(login): ObjectOnly<LoginIn>| Login::new(login.role, login.password);
+        let login = |ObjectOnly(login): ObjectOnly<LoginIn>| Login::of(login.role, login.password);
         Ok(ToRegister::Database {
             name: self.name,
             description: self.description,
@@ -960,8 +960,8 @@ impl LoginsIn {
         const DATABASE: &str = "database is 1 to 63 bytes, with no NUL";
         let login = |ObjectOnly(login): ObjectOnly<LoginIn>| -> Result<Login, FormProblem> {
             bounded(&login.role, 1, IDENTIFIER_BYTES, ROLE)?;
-            bounded(&login.password, 1, 1_024, PASSWORD)?;
-            Ok(Login::new(login.role, login.password))
+            bounded(login.password.as_str(), 1, 1_024, PASSWORD)?;
+            Ok(Login::of(login.role, login.password))
         };
         let mut change = LoginsChange::default();
         if let Some(host) = self.host {

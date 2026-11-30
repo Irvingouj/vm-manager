@@ -27,7 +27,9 @@
 //! The program's counters are protected by one small mutex, taken
 //! synchronously to reserve or release bytes, never across an await.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
+
+use parking_lot::Mutex;
 
 use crate::shares::{Bytes, Kind, Mentions};
 
@@ -80,7 +82,7 @@ impl ProgramCalls {
     /// one lock, so nothing is taken and given back.
     fn take(&self, application: &Arc<str>, size: u64) -> Result<(), Refused> {
         let refusal = {
-            let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut held = self.held.lock();
             if !held.applications.would_take(application, size) {
                 Some(Refused::Share)
             } else if held.program.saturating_add(size) > PROGRAM_BYTES {
@@ -106,7 +108,7 @@ impl ProgramCalls {
     /// Gives `size` bytes of `application` back: the program's and its
     /// share's, at the moment the call's guard drops.
     fn release(&self, application: &Arc<str>, size: u64) {
-        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut held = self.held.lock();
         held.program = held.program.saturating_sub(size);
         held.applications.give_back(application, size);
     }

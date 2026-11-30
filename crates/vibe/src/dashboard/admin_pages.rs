@@ -69,60 +69,49 @@ fn kind_words(kind: Option<ResourceKind>) -> &'static str {
     }
 }
 
-/// The five sections of the pages of Platform administrators.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Section {
-    Applications,
-    OperationLog,
-    Resources,
-    Outbound,
-    Installation,
+words! {
+    /// The five sections of the pages of Platform administrators, each with
+    /// the word the markup names it by.
+    Section {
+        Applications => "applications",
+        OperationLog => "operation-log",
+        Resources => "resources",
+        Outbound => "outbound",
+        Installation => "installation",
+    }
 }
 
 impl Section {
-    const ALL: [Self; 5] = [
-        Self::Applications,
-        Self::OperationLog,
-        Self::Resources,
-        Self::Outbound,
-        Self::Installation,
-    ];
-
     fn parts(self) -> SectionParts {
-        let (value, path, words, icon) = match self {
+        let (path, words, icon) = match self {
             Self::Applications => (
-                "applications",
                 DashboardPattern::AdminApplications.word(),
                 "Applications",
                 Icon::Window,
             ),
             Self::OperationLog => (
-                "operation-log",
                 DashboardPattern::OperationLog.word(),
                 "Operation log",
                 Icon::Log,
             ),
             Self::Resources => (
-                "resources",
                 DashboardPattern::AdminResources.word(),
                 "Resources",
                 Icon::Database,
             ),
             Self::Outbound => (
-                "outbound",
                 DashboardPattern::Outbound.word(),
                 "Outbound",
                 Icon::Outbound,
             ),
             Self::Installation => (
-                "installation",
                 DashboardPattern::Installation.word(),
                 "Installation",
                 Icon::Server,
             ),
         };
         SectionParts {
-            value,
+            value: self.word(),
             path,
             words,
             icon,
@@ -143,7 +132,7 @@ fn sections(current: Section) -> Markup {
     html! {
         nav.sections data-vm-admin-sections aria-label="Sections" {
             ul {
-                @for section in Section::ALL {
+                @for section in Section::ALL.iter().copied() {
                     @let part = section.parts();
                     li {
                         a data-vm-section=(part.value) href=(part.path) aria-current=[(section == current).then_some("page")] {

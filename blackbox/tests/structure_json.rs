@@ -92,7 +92,11 @@ const VALUE_AND_MAP: [(&str, usize); 22] = [
     ("crates/vibe/src/dashboard/admin.rs", 8),
     ("crates/vibe/src/executor/mod.rs", 7),
     ("crates/vibe/src/executor/wire.rs", 10),
-    ("crates/vibe/src/gateway/args.rs", 8),
+    // 10, not 8: the rule for serde's `Self::Value` took the two `Self::Values`
+    // of `Problem` (its `words()` and its hand `ALL`) for it and took two off.
+    // It ends at the word now, so the count is the true one: no `Value` was
+    // added (the same file at the commit before counts 10 the same way).
+    ("crates/vibe/src/gateway/args.rs", 10),
     ("crates/vibe/src/gateway/fetch.rs", 2),
     ("crates/vibe/src/gateway/mod.rs", 6),
     ("crates/vibe/src/gateway/wire.rs", 11),
@@ -223,9 +227,20 @@ fn json_macros(code: &str) -> usize {
 fn values_and_maps(code: &str) -> usize {
     // serde's own associated type (`type Value = ..;`, `Self::Value`,
     // `<V as Visitor>::Value`) is not a `serde_json::Value`.
-    let serdes = occurrences(code, "type Value =")
-        + occurrences(code, "Self::Value")
-        + occurrences(code, ">::Value");
+    // `Self::Values` (a variant of ours) is not `Self::Value`: the needle
+    // must end there.
+    let ends_there = |needle: &str| {
+        code.match_indices(needle)
+            .filter(|(at, _)| {
+                !code[at + needle.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(is_word)
+            })
+            .count()
+    };
+    let serdes =
+        occurrences(code, "type Value =") + ends_there("Self::Value") + ends_there(">::Value");
     (words(code, "Value") + words(code, "Map")).saturating_sub(serdes)
 }
 
