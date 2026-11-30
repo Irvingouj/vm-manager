@@ -16,7 +16,7 @@ import { NOT_SHARED, readHistory } from "./history.js";
 import { storageHandle } from "./storage.js";
 import { decodeRows, encodeParam, hasOwn, memberOf, rowsAsObjects } from "./values.js";
 import { AccessLevelWords, OperationActorWords } from "./vocabulary.js";
-import { failedOf, refusedOf, tableOf, unreadable } from "./wire.js";
+import { beginOf, rejectionOf, settle, tableOf } from "./wire.js";
 const freeze = Object.freeze;
 /** `env.VM.invoke`, read when an operation is made. */
 function invoke(operation, args) {
@@ -26,16 +26,6 @@ function invoke(operation, args) {
         throw new Error("the platform's host interface (env.VM) is not here: an Application runs on the platform");
     }
     return Reflect.apply(call, vm, [operation, args]);
-}
-/** What an operation's answer gives, or the error it rejects with. */
-function settle(answer) {
-    if (hasOwn(answer, "ok"))
-        return answer.ok;
-    if (hasOwn(answer, "refused"))
-        throw refusedOf(answer.refused);
-    if (hasOwn(answer, "error"))
-        throw failedOf(answer.error);
-    throw unreadable("the answer is none of ok, refused and error");
 }
 /** One host operation: its answer's `ok`, or the rejection. */
 const run = async (operation, args) => settle(await invoke(operation, args));
@@ -137,10 +127,8 @@ class HostSession extends PgRemoteSession {
         const readOnly = this.hostDeclared === AccessLevelWords.read || config?.accessMode === "read only";
         const args = { ...this.hostTarget, access: readOnly ? AccessLevelWords.read : AccessLevelWords.write };
         if (config?.isolationLevel !== undefined)
-            args.isolation = config.isolationLevel;
-        const id = memberOf(settle(await invoke("tx.begin", args)), "tx");
-        if (typeof id !== "string")
-            throw unreadable("the answer of tx.begin has no tx that is a text");
+            args["isolation"] = config.isolationLevel;
+        const id = beginOf(settle(await invoke("tx.begin", args)));
         const session = new HostSession(this.hostTarget, this.hostDeclared, id, this.hostDialect, this.hostRelational);
         const tx = new HostTransaction(this.hostDialect, session, this.hostRelational);
         withoutRawSql(tx);
@@ -276,15 +264,7 @@ function wrapFetch() {
         return;
     const wrapped = function fetch(input, init) {
         return original.call(globalThis, input, init).then(undefined, (error) => {
-            if (error !== null && typeof error === "object") {
-                const refused = memberOf(error, "refused");
-                const failure = memberOf(error, "failure");
-                if (refused !== undefined && refused !== null)
-                    throw refusedOf(refused);
-                if (failure !== undefined && failure !== null)
-                    throw failedOf(failure);
-            }
-            throw error;
+            throw rejectionOf(error) ?? error;
         });
     };
     Object.defineProperty(wrapped, FETCH_WRAPPED, { value: true });

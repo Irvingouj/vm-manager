@@ -309,7 +309,7 @@ function optionalKind(record: Readonly<Record<string, unknown>>, name: string): 
 
 /** What an outbound refusal says of the call: `host` (a string or null), and `redirected_from` when there is one. */
 function outbound(record: Readonly<Record<string, unknown>>): { host: string | null; redirected_from?: string } {
-  const host = record.host;
+  const host = record["host"];
   if (host !== null && typeof host !== "string") throw unreadable("an outbound refusal has a host that is neither a text nor null");
   const from = optionalText(record, "redirected_from");
   return from === undefined ? { host } : { host, redirected_from: from };
@@ -317,12 +317,12 @@ function outbound(record: Readonly<Record<string, unknown>>): { host: string | n
 
 /** The same, where the host may leave `host` out. */
 function maybeOutbound(record: Readonly<Record<string, unknown>>): { host?: string | null; redirected_from?: string } {
-  return record.host === undefined && record.redirected_from === undefined ? {} : outbound(record);
+  return record["host"] === undefined && record["redirected_from"] === undefined ? {} : outbound(record);
 }
 
 /** What the host said of a refusal, typed for its reason; the host's other members are kept. */
 function refusalDetailOf(reason: ReturnType<typeof refusalReasonOf>, refusal: Record<string, unknown>): RefusalDetail {
-  const resource = (): string => text(refusal.resource, "the refusal member resource");
+  const resource = (): string => text(refusal["resource"], "the refusal member resource");
   switch (reason) {
     case "no-request":
       return { ...refusal, reason, ...maybeOutbound(refusal) };
@@ -360,10 +360,10 @@ function refusalDetailOf(reason: ReturnType<typeof refusalReasonOf>, refusal: Re
         ...refusal,
         reason,
         resource: resource(),
-        user: text(refusal.user, "the refusal member user"),
+        user: text(refusal["user"], "the refusal member user"),
         needed: level(refusal, "needed"),
-        held: refusal.held === null ? null : level(refusal, "held"),
-        contact: text(refusal.contact, "the refusal member contact"),
+        held: refusal["held"] === null ? null : level(refusal, "held"),
+        contact: text(refusal["contact"], "the refusal member contact"),
       };
     case "log-unavailable": {
       const named = optionalText(refusal, "resource");
@@ -413,8 +413,8 @@ export function refusedOf(answer: unknown): PlatformError {
   const refusal = recordOf(memberOf(answer, "refusal"));
   const given = memberOf(answer, "fix");
   const fix = typeof given === "string" ? given : "";
-  const reason = refusalReasonOf(refusal.reason);
-  if (reason === undefined) return unknownWord(refusal.reason, refusal, true, fix);
+  const reason = refusalReasonOf(refusal["reason"]);
+  if (reason === undefined) return unknownWord(refusal["reason"], refusal, true, fix);
   let detail: RefusalDetail;
   try {
     detail = refusalDetailOf(reason, refusal);
@@ -430,18 +430,18 @@ function failureDetailOf(kind: NonNullable<ReturnType<typeof failureKindOf>>, er
   const common = { ...error, ...(message === undefined ? {} : { message }) };
   switch (kind) {
     case "database":
-      return { ...common, kind, code: text(error.code, "the failure member code") };
+      return { ...common, kind, code: text(error["code"], "the failure member code") };
     case "limit": {
-      const limit = limitWordOf(error.limit);
+      const limit = limitWordOf(error["limit"]);
       return limit === undefined ? undefined : { ...common, kind, limit };
     }
     case "statement": {
-      const reason = statementReasonOf(error.reason);
+      const reason = statementReasonOf(error["reason"]);
       if (reason === undefined) throw unreadable("a statement failure has a reason that is not one of the host's words");
       return { ...common, kind, reason };
     }
     case "invalid-key":
-      const rule = keyRuleOf(error.rule);
+      const rule = keyRuleOf(error["rule"]);
       if (rule === undefined) throw unreadable("an invalid-key failure has a rule that is not one of the host's words");
       return { ...common, kind, rule };
     default:
@@ -452,8 +452,8 @@ function failureDetailOf(kind: NonNullable<ReturnType<typeof failureKindOf>>, er
 /** The `PlatformError` of the host's `{ error: { kind, ... } }`. */
 export function failedOf(answer: unknown): PlatformError {
   const error = recordOf(answer);
-  const kind = failureKindOf(error.kind);
-  if (kind === undefined) return unknownWord(error.kind, error, false, undefined);
+  const kind = failureKindOf(error["kind"]);
+  if (kind === undefined) return unknownWord(error["kind"], error, false, undefined);
   let detail: FailureDetail | undefined;
   try {
     detail = failureDetailOf(kind, error);
@@ -461,7 +461,7 @@ export function failedOf(answer: unknown): PlatformError {
     return unknownWord(kind, error, false, undefined, whyUnreadable(thrown));
   }
   // A `limit` of a name this SDK does not know is the platform's newer word.
-  if (detail === undefined) return unknownWord(error.limit, error, false, undefined);
+  if (detail === undefined) return unknownWord(error["limit"], error, false, undefined);
   const sqlstate = detail.kind === "database" ? detail.code : undefined;
   const message = typeof detail.message === "string" ? `: ${detail.message}` : detail.kind === "limit" ? `: ${detail.limit}` : "";
   return PlatformError.make(MINT, kind, detail, {
@@ -469,4 +469,37 @@ export function failedOf(answer: unknown): PlatformError {
     refused: false,
     ...(sqlstate === undefined ? {} : { sqlstate }),
   });
+}
+
+/**
+ * What an operation's answer gives: its `ok`, or the error it rejects with
+ * (a refusal, a failure, or `unreadable` when the answer is none of the
+ * three). The one reader of the answer's envelope.
+ */
+export function settle(answer: unknown): unknown {
+  if (hasOwn(answer, "ok")) return answer["ok"];
+  if (hasOwn(answer, "refused")) throw refusedOf(answer["refused"]);
+  if (hasOwn(answer, "error")) throw failedOf(answer["error"]);
+  throw unreadable("the answer is none of ok, refused and error");
+}
+
+/** The id of the transaction `tx.begin` answered (its `ok`), or `unreadable()`. */
+export function beginOf(answer: unknown): string {
+  const id = memberOf(answer, "tx");
+  if (typeof id !== "string") throw unreadable("the answer of tx.begin has no tx that is a text");
+  return id;
+}
+
+/**
+ * The error of a rejected `fetch` of the platform, which marks a refusal
+ * (`refused`) or a failure (`failure`) on what it throws (the engine's
+ * prelude, ADR 0024): the `PlatformError` it is, or undefined for any other
+ * rejection.
+ */
+export function rejectionOf(error: unknown): PlatformError | undefined {
+  const refused = memberOf(error, "refused");
+  const failure = memberOf(error, "failure");
+  if (refused !== undefined && refused !== null) return refusedOf(refused);
+  if (failure !== undefined && failure !== null) return failedOf(failure);
+  return undefined;
 }

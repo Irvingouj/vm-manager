@@ -624,6 +624,20 @@ mod render {
             }
         }
 
+        /// The actors of a Change are the actors an operation is made as, and
+        /// `migration`, which the own database's trigger function writes itself.
+        #[test]
+        fn the_actors_of_a_change_are_the_operation_actors_and_the_migration() {
+            let mut want = words_of(OperationActor::ALL, OperationActor::word);
+            want.push("migration");
+            assert_eq!(words_of(ChangeActor::ALL, ChangeActor::word), want);
+            let sql = include_str!("../own_db_schema.sql");
+            assert!(
+                sql.contains("'migration'"),
+                "own_db_schema.sql never writes the actor 'migration'"
+            );
+        }
+
         #[test]
         fn the_scalar_types_are_the_ones_the_sdk_reads() {
             let numbers: Vec<u32> = scalar_types().into_iter().map(|(_, oid)| oid).collect();

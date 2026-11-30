@@ -1,7 +1,7 @@
 // The SDK fixture of reading the Change history (CONTRACT.md, "Reading the
 // Change history"). Every route answers JSON that
 // blackbox/tests/sdk_history_*.rs asserts on. Values are described as they
-// were inside the Application (./describe.ts), so a BigInt, a Date and a
+// were inside the Application (../../_helpers/index.ts), so a BigInt, a Date and a
 // JSON string survive the trip.
 //
 // `?as=user|application` picks the handle of the own database (`user` by
@@ -50,21 +50,8 @@ import manifest from "../manifest.ts";
 import { incidents } from "../resources/devops/schema.ts";
 import { notes as sharedNotes } from "../resources/ops/schema.ts";
 import { archivedNotes, events, orderLines, recast, reshaped, tasks } from "./db/schema.ts";
-import { describe, describeError } from "./describe.ts";
+import { describe, describeError, forced, json } from "../../_helpers/index.ts";
 import { forgedHistory, forgedVmTable } from "./forged.ts";
-
-const json = (value: unknown, status = 200) => Response.json(value, { status });
-
-/**
- * The one place this fixture forces a value past the types on purpose: a
- * call the compiler refuses (history on a handle that has none, a key or
- * options of the wrong shape) and a column's array holding nulls that Drizzle
- * types as not null. The black-box tests assert what the platform and the SDK
- * do with them.
- */
-function forced<T>(value: unknown): T {
-  return value as T;
-}
 
 const noTags: string[] | null = null;
 
@@ -114,20 +101,20 @@ const tableNamed = (name: string): unknown => tablesByName.get(name);
 
 /** A change, each property described; `atMs` is `at`'s milliseconds since the epoch. */
 function describeChange(change: Record<string, unknown>): Record<string, unknown> {
-  const at = change.at;
+  const at = change["at"];
   return {
-    id: describe(change.id),
+    id: describe(change["id"]),
     at: describe(at),
     atMs: at instanceof Date ? at.getTime() : null,
-    kind: describe(change.kind),
-    old: describe(change.old),
-    new: describe(change.new),
-    changed: describe(change.changed),
-    userId: describe(change.userId),
-    application: describe(change.application),
-    actor: describe(change.actor),
-    request: describe(change.request),
-    migration: describe(change.migration),
+    kind: describe(change["kind"]),
+    old: describe(change["old"]),
+    new: describe(change["new"]),
+    changed: describe(change["changed"]),
+    userId: describe(change["userId"]),
+    application: describe(change["application"]),
+    actor: describe(change["actor"]),
+    request: describe(change["request"]),
+    migration: describe(change["migration"]),
   };
 }
 
@@ -268,7 +255,7 @@ export default defineApp(manifest, {
           return json({
             changes: changes.map((change) => ({
               ...describeChange(change),
-              structure: describe(change.structure),
+              structure: describe(change["structure"]),
               properties: Object.keys(change).sort(),
             })),
             isArray: Array.isArray(changes),

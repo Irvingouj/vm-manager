@@ -35,7 +35,7 @@ import manifest from "../manifest.ts";
 import { incidents, services, teams, vals as sharedVals } from "../resources/devops/schema.ts";
 import { notes as sharedNotes } from "../resources/ops/schema.ts";
 import { counters, notes, tags, vals } from "./db/schema.ts";
-import { type Described, describe, describeError, describeRows } from "./describe.ts";
+import { type Described, describe, describeError, describeRows, forced, json } from "../../_helpers/index.ts";
 
 /** A query Drizzle built, not yet sent. */
 interface Built<T> extends PromiseLike<T> {
@@ -56,15 +56,6 @@ class Recorder {
 // Drizzle types an array column's elements as not null (`string[]`); the
 // contract keeps a null element intact, so the arrays below hold nulls and
 // are forced to the element type Drizzle declares.
-
-/**
- * The one place this fixture forces a value past the types on purpose (a
- * call the compiler refuses, an array column holding nulls that Drizzle types
- * as not null): the black-box tests assert what the platform does then.
- */
-function forced<T>(value: unknown): T {
-  return value as T;
-}
 
 /** The values the Application writes, one of each type. */
 const WRITTEN = {
@@ -102,7 +93,6 @@ const UPDATED = {
   texts: forced<string[]>([",", '"', "\\", "{}", "", null]),
 };
 
-const json = (value: unknown, status = 200) => Response.json(value, { status });
 
 export default defineApp(manifest, {
   async fetch(request, ctx) {

@@ -91,3 +91,7 @@ Versions already deployed carry the old SDK in their bundle and go on sending `q
 ## Package
 
 `vocabulary.js` and `wire.js` are new files of the package; `types.js` (an empty module nobody imported) is no longer shipped. `@vm/sdk`'s exports are unchanged: `.` and `./runtime`.
+
+## Stricter project settings
+
+The `tsconfig.json` `vibe new` writes (and the SDK's own, and every fixture's) now has, besides `strict`: `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`, `noImplicitOverride`, `noFallthroughCasesInSwitch`, `noPropertyAccessFromIndexSignature` and `useUnknownInCatchVariables` (the last is part of `strict`, written out). An existing project is not changed; to take them copy the `compilerOptions` of a new project's file. What they ask of the code: an index into an array or a record is `T | undefined` (`rows[0]?.id`), an optional member is not given `undefined` on purpose, a member of a type with an index signature is read as `row["name"]`. The SDK's own types and exports are unchanged by this.

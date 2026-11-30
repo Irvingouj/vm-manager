@@ -9,9 +9,10 @@
 // same handles while the request is in flight.
 import { defineApp, PlatformError } from "@vm/sdk";
 import manifest from "../manifest.ts";
+import { describeError, type ErrorDescription } from "../../_helpers/index.ts";
 import { notes } from "./db/schema.ts";
 
-type Outcome = { ran: true; rows: number } | { caught: Record<string, unknown> };
+type Outcome = { ran: true; rows: number } | { caught: ErrorDescription };
 
 async function attempt(use: () => PromiseLike<unknown[]>): Promise<Outcome> {
   try {
@@ -20,26 +21,6 @@ async function attempt(use: () => PromiseLike<unknown[]>): Promise<Outcome> {
   } catch (error) {
     return { caught: describeError(error) };
   }
-}
-
-function describeError(error: unknown): Record<string, unknown> {
-  const out: Record<string, unknown> = {
-    isPlatformError: error instanceof PlatformError,
-    isRefused: error instanceof PlatformError && error.refused,
-    isError: error instanceof Error,
-  };
-  if (error instanceof Error) {
-    out.name = error.name;
-    out.message = error.message;
-  } else {
-    out.thrown = String(error);
-  }
-  if (error instanceof PlatformError && error.refused) {
-    out.errorCode = error.code;
-    out.refusal = error.detail;
-    out.fix = error.fix;
-  }
-  return out;
 }
 
 const app = defineApp(manifest, {

@@ -157,6 +157,169 @@ mod tests {
         all
     }
 
+    /// What the host's own check says of each name of a corpus: the length
+    /// bounds, the characters, the hyphens, `xn--`, and each reserved name.
+    /// `sdk/check.js` holds the SDK's `checkName` to every verdict, so that the
+    /// two checks (`registry::check_name`, `tooling/manifest.ts`) cannot drift.
+    fn names() -> Vec<Value> {
+        use crate::registry::{NameProblem, check_name};
+        let long = |n: usize| "a".repeat(n);
+        let mut corpus: Vec<String> = [
+            "incident-board",
+            "a",
+            "a1",
+            "0a",
+            "9",
+            "a-b",
+            "a--b",
+            "",
+            "-",
+            "-a",
+            "a-",
+            "A",
+            "Ab",
+            "a_b",
+            "a b",
+            "a.b",
+            "a/b",
+            "a\n",
+            "\na",
+            "xn--abc",
+            "xn--",
+            "xn-a",
+            "xn-",
+            "axn--",
+            "ä",
+            "名",
+            "a\u{0}b",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        corpus.extend([long(62), long(63), long(64), long(100)]);
+        corpus.extend(
+            crate::origin::RESERVED_NAMES
+                .iter()
+                .map(|name| (*name).to_owned()),
+        );
+        corpus.extend(
+            crate::origin::RESERVED_NAMES
+                .iter()
+                .flat_map(|name| [format!("{name}s"), format!("-{name}"), name.to_uppercase()]),
+        );
+        corpus
+            .into_iter()
+            .map(|name| {
+                let verdict = match check_name(&name) {
+                    Ok(()) => "valid",
+                    Err(NameProblem::Invalid) => "invalid",
+                    Err(NameProblem::Reserved) => "reserved",
+                };
+                json!({ "name": name, "verdict": verdict })
+            })
+            .collect()
+    }
+
+    /// Every call the SDK makes, as the host's own readers take it: each is
+    /// read by the reader of its operation (`args.rs`, which refuses a member
+    /// it does not know), and `sdk/check.js` holds what the SDK sends to the
+    /// same member names, operation by operation.
+    fn requests() -> Vec<Value> {
+        use super::super::args::{Args, Begin, Call, Shape, read_end, read_history, read_storage};
+        use crate::storage::Position;
+        use crate::storage::cursor::Sealer;
+        let sealer = Sealer::new(&[0; 32]);
+        let cursor = sealer.seal(
+            "marketing",
+            "reports/",
+            true,
+            &Position {
+                last: "reports/q3.pdf".into(),
+                folder: false,
+            },
+        );
+        let sql = |target: Value| {
+            let mut args = target;
+            args["sql"] = json!("select $1");
+            args["params"] = json!(["1"]);
+            args["values"] = json!("text");
+            ("sql", args)
+        };
+        let history = |more: Value| {
+            let mut args = json!({
+                "own": true, "as": "user", "schema": "public", "table": "tasks", "limit": 100, "values": "text",
+            });
+            for (name, value) in more.as_object().into_iter().flatten() {
+                args[name] = value.clone();
+            }
+            ("history", args)
+        };
+        let begin = |more: Value| {
+            let mut args = json!({ "resource": "devops", "as": "user", "access": "write" });
+            for (name, value) in more.as_object().into_iter().flatten() {
+                args[name] = value.clone();
+            }
+            ("tx.begin", args)
+        };
+        let file = |operation: &'static str, more: Value| {
+            let mut args = json!({ "resource": "marketing", "as": "user" });
+            for (name, value) in more.as_object().into_iter().flatten() {
+                args[name] = value.clone();
+            }
+            (operation, args)
+        };
+        let calls: Vec<(&'static str, Value)> = vec![
+            sql(json!({ "resource": "devops", "as": "user" })),
+            sql(json!({ "own": true, "as": "application" })),
+            sql(json!({ "tx": "tx-1" })),
+            begin(json!({})),
+            begin(json!({ "isolation": "serializable" })),
+            (
+                "tx.begin",
+                json!({ "own": true, "as": "application", "access": "read" }),
+            ),
+            ("tx.commit", json!({ "tx": "tx-1" })),
+            ("tx.rollback", json!({ "tx": "tx-1" })),
+            history(json!({})),
+            history(json!({ "key": { "id": "1" } })),
+            history(json!({ "before": "5" })),
+            history(json!({ "key": { "id": "1" }, "before": "5" })),
+            file("storage.head", json!({ "key": "reports/q3.pdf" })),
+            file("storage.get", json!({ "key": "reports/q3.pdf" })),
+            file("storage.delete", json!({ "key": "reports/q3.pdf" })),
+            file(
+                "storage.put",
+                json!({ "key": "reports/q3.pdf", "body": "text" }),
+            ),
+            file(
+                "storage.put",
+                json!({ "key": "reports/q3.pdf", "body": "text", "content_type": "text/plain" }),
+            ),
+            file("storage.list", json!({})),
+            file(
+                "storage.list",
+                json!({ "prefix": "reports/", "delimiter": "/", "limit": 10, "cursor": cursor }),
+            ),
+        ];
+        calls
+            .into_iter()
+            .map(|(operation, args)| {
+                let read = Args::of(args.clone());
+                let taken = match operation {
+                    "sql" => Call::read(&read).is_ok(),
+                    "tx.begin" => Begin::read(&read).is_ok(),
+                    "tx.commit" | "tx.rollback" => read_end(&read).is_ok(),
+                    "history" => read_history(&read).is_ok(),
+                    "storage.put" => read_storage(Shape::Put, read, &sealer).is_ok(),
+                    "storage.list" => read_storage(Shape::List, read, &sealer).is_ok(),
+                    _ => read_storage(Shape::Key, read, &sealer).is_ok(),
+                };
+                assert!(taken, "the host does not take {operation} {args}");
+                json!({ "operation": operation, "args": args })
+            })
+            .collect()
+    }
+
     fn wire_of(said: Said) -> Value {
         said.into_boundary()
     }
@@ -233,6 +396,8 @@ mod tests {
             "histories": crate::own_db::history_samples().into_iter().map(|answer| wire_of(Said::changes(answer))).collect::<Vec<_>>(),
             "whoami": of("whoami"),
             "fetches": of("fetches"),
+            "names": names(),
+            "requests": requests(),
         });
         let mut text = serde_json::to_string_pretty(&sample).unwrap_or_default();
         text.push('\n');

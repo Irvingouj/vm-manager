@@ -306,6 +306,9 @@ export type StructureChange =
 type Same<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
 type Assert<T extends true> = T;
 type StructureWordsAreAllMembers = Assert<Same<StructureWord, StructureChange["change"]>>;
+// The same for the refusals: a reason of the host has a `RefusalDetail`, and each detail's reason is the host's.
+type RefusalReasonsAreAllDetails = Assert<Same<RefusalReason, RefusalDetail["reason"]>>;
+type FailureKindsAreAllDetails = Assert<Same<FailureKind, FailureDetail["kind"]>>;
 
 /** What every change has, of a row or of the structure. */
 export interface ChangeCommon {

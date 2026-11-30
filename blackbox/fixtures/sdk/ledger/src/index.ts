@@ -42,6 +42,7 @@ import { TransactionRollbackError, asc, eq, like, sql } from "drizzle-orm";
 import manifest from "../manifest.ts";
 import { incidents } from "../resources/devops/schema.ts";
 import { notes as sharedNotes } from "../resources/ops/schema.ts";
+import { describeError, forced, json, sleep } from "../../_helpers/index.ts";
 import { ca, counters, notes, pa } from "./db/schema.ts";
 
 /** A query Drizzle built, not yet sent. */
@@ -59,51 +60,8 @@ class Recorder {
   }
 }
 
-/** What a caught error was. */
-function describeError(error: unknown): Record<string, unknown> {
-  const out: Record<string, unknown> = {
-    isPlatformError: error instanceof PlatformError,
-    isRefused: error instanceof PlatformError && error.refused,
-    isOperationFailed: error instanceof PlatformError && !error.refused,
-    isRollbackError: error instanceof TransactionRollbackError,
-    isError: error instanceof Error,
-  };
-  if (error instanceof Error) {
-    out.name = error.name;
-    out.message = error.message;
-  } else {
-    out.thrown = String(error);
-  }
-  if (error instanceof PlatformError) {
-    out.errorCode = error.code;
-    if (error.refused) {
-      out.refusal = error.detail;
-      out.fix = error.fix;
-    } else {
-      out.kind = error.code;
-      out.code = error.sqlstate ?? null;
-      out.detail = error.detail;
-    }
-  }
-  return out;
-}
-
-const json = (value: unknown, status = 200) => Response.json(value, { status });
-
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
-
 type Isolation = "read committed" | "repeatable read" | "serializable";
 type AccessMode = "read only" | "read write";
-
-/**
- * The one place this fixture forces a value past the types on purpose (a
- * call the compiler refuses, an array column holding nulls that Drizzle types
- * as not null): the black-box tests assert what the platform and the SDK
- * answer to it.
- */
-function forced<T>(value: unknown): T {
-  return value as T;
-}
 
 export default defineApp(manifest, {
   async fetch(request, ctx) {
