@@ -301,10 +301,7 @@ impl Ingress {
                 ),
             );
         }
-        let name = host
-            .strip_suffix(&*self.domain)
-            .and_then(|rest| rest.strip_suffix('.'))
-            .filter(|name| !name.contains('.'));
+        let name = name_under(&host, &self.domain);
         if name == Some(API_NAME) {
             let anyone = matches!(parts.uri.path(), "/v1/installation" | "/v1/tool-sign-ins");
             // On the API an `Authorization` header decides alone; the
@@ -801,9 +798,18 @@ impl Ingress {
     }
 }
 
+/// The one label a lower-case `host` has under `domain` (`api` for
+/// `api.<domain>`); `None` for the domain itself, for a deeper name and for
+/// another domain.
+pub(crate) fn name_under<'a>(host: &'a str, domain: &str) -> Option<&'a str> {
+    host.strip_suffix(domain)
+        .and_then(|rest| rest.strip_suffix('.'))
+        .filter(|name| !name.contains('.'))
+}
+
 /// The `Host` without its port, in lower case, and its port; `None` when
 /// there is none.
-fn host_name(value: &HeaderValue) -> Option<(String, Option<u16>)> {
+pub(crate) fn host_name(value: &HeaderValue) -> Option<(String, Option<u16>)> {
     let text = value.to_str().ok()?.trim();
     let (name, port) = match text.rsplit_once(':') {
         Some((name, port)) if port.bytes().all(|b| b.is_ascii_digit()) => (name, port.parse().ok()),

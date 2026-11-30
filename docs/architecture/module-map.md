@@ -58,6 +58,7 @@ The package `vibe` (`crates/vibe`) is one crate: the platform program (`vibe ser
 - `platform`: the parts put together, for `vibe serve` and the local run alike.
 - `ingress`: from an HTTP request to an Application and a User, and back.
 - `dashboard`: the Dashboard at `dashboard.<domain>`.
+- `hosts`: the request service the server drives: a request's host names a surface, and that surface's axum router answers it (for now every route falls to `ingress`).
 - `server`: the listening socket and the connections.
 - `tool`: the same program run as the Builder's command-line tool.
 <!-- module-order:end -->

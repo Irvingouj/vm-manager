@@ -25,6 +25,15 @@ http-body-util = "0.1"
 # installation, driven on the tool's own single thread.
 hyper = { version = "1", features = ["server", "client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+# The platform's own surfaces are routed by axum, used as a `tower::Service`
+# and never through `axum::serve` (ADR 0030, crates/vibe/src/hosts.rs): the
+# connection, its bounds and its tasks stay in crates/vibe/src/server.rs. None
+# of axum's defaults: no server (`tokio`, `http1`), no `json` and no `form`
+# (our extractors read a body themselves), no `query` yet, no `tracing`.
+axum = { version = "0.8", default-features = false, features = ["matched-path"] }
+# `ServiceExt::oneshot`, with which the hosts drive a router, and the unit
+# tests of a router without a socket.
+tower = { version = "0.5", default-features = false, features = ["util"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # The one logging facade: the program's log is tracing events written by one

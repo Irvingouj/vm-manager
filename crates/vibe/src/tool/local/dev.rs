@@ -1436,6 +1436,8 @@ impl Front {
 }
 
 impl Handler for Front {
+    type Body = Sent;
+
     fn handle(&self, request: Request<Incoming>) -> impl Future<Output = Response<Sent>> + Send {
         self.answer(request)
     }
