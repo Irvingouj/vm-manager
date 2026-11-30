@@ -33,7 +33,7 @@ use std::fs::File;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, PoisonError, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use rustls::ServerConfig;
 use rustls::crypto::CryptoProvider;
@@ -385,11 +385,9 @@ fn check(files: &Files, domain: &str, read: &Contents) -> Result<Loaded, Problem
         )));
     }
 
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|d| i64::try_from(d.as_secs()).ok())
-        .unwrap_or(0);
+    // Only a report (`valid_now`): a clock that cannot be read reads 0, and
+    // no certificate is then valid now.
+    let now = crate::clock::unix_seconds().unwrap_or(0);
     let record = json!({
         "names": names,
         "not_before": crate::calendar::rfc3339(not_before),

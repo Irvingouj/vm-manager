@@ -38,6 +38,7 @@ use url::form_urlencoded::{Serializer, byte_serialize};
 use super::http::{Client, Failure};
 use super::settings::Settings;
 use super::token::{self, Claims, Expected, Keys, Refused};
+use crate::clock::ClockError;
 use crate::credentials::secret::Secret;
 use crate::log;
 use crate::trust::{ConfigError, Refusal};
@@ -287,10 +288,11 @@ impl Provider {
             nonce,
         };
         let keys = self.keys(configuration, false, deadline).await?;
-        match token::verify(id_token.expose(), &keys, &expected) {
+        match judged(id_token, &keys, &expected, crate::clock::unix_seconds()) {
             Err(Refused::UnknownKey) if self.may_ask_again() => {
                 let keys = self.keys(configuration, true, deadline).await?;
-                token::verify(id_token.expose(), &keys, &expected).map_err(refused)
+                // The clock is read again, after the wait for the keys.
+                judged(id_token, &keys, &expected, crate::clock::unix_seconds()).map_err(refused)
             }
             other => other.map_err(refused),
         }
@@ -431,6 +433,18 @@ fn error_code(text: &str) -> String {
     }
 }
 
+/// `token` checked at the time `clock` read. An expiry cannot be judged
+/// without the time: a clock that could not be read refuses the token.
+fn judged(
+    token: &Secret,
+    keys: &Keys,
+    expected: &Expected<'_>,
+    clock: Result<i64, ClockError>,
+) -> Result<Claims, Refused> {
+    let now = clock.map_err(|_| Refused::Invalid("the system clock cannot be read"))?;
+    token::verify(token.expose(), keys, expected, now)
+}
+
 fn refused(refused: Refused) -> Problem {
     match refused {
         Refused::UnknownKey => {
@@ -479,4 +493,33 @@ fn log_problem(call: &str, problem: &str, status: Option<u16>) {
         "identity-provider-unanswered",
         serde_json::json!({ "call": call, "problem": problem, "status": status }),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ClockError, Expected, Keys, Refused, Secret, judged};
+    use serde_json::json;
+
+    fn expected() -> Expected<'static> {
+        Expected {
+            issuer: "https://issuer",
+            client_id: "client",
+            groups_claim: "groups",
+            nonce: None,
+        }
+    }
+
+    #[test]
+    fn an_unreadable_clock_refuses_the_token_and_a_read_one_goes_on_to_the_token() {
+        let keys = Keys::from_jwks(&json!({ "keys": [] })).expect("a JWKS");
+        let token = Secret::from_text("not.a.token".to_owned());
+        assert_eq!(
+            judged(&token, &keys, &expected(), Err(ClockError)).err(),
+            Some(Refused::Invalid("the system clock cannot be read"))
+        );
+        assert_ne!(
+            judged(&token, &keys, &expected(), Ok(1_800_000_000)).err(),
+            Some(Refused::Invalid("the system clock cannot be read"))
+        );
+    }
 }

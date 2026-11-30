@@ -671,9 +671,7 @@ impl OwnDatabases {
             .dbname(&names.database)
             .application_name("vibe")
             .connect_timeout(CONNECT_TIMEOUT);
-        if pinned {
-            config.options("-c search_path=pg_catalog,pg_temp");
-        }
+        config.options(crate::platform_db::startup_options(pinned, None));
         Connection::open(&config, CONNECT_TIMEOUT).await
     }
 

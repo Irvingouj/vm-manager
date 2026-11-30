@@ -227,11 +227,12 @@ fn usage_line(requests: i64, users: i64) -> String {
 /// Application and asks; of one disabled already, since when and by whom.
 pub(crate) fn confirm_disable(viewer: &Viewer<'_>, application: &AdminApplication) -> Answer {
     let name = escape(&application.name);
+    let segment = theme::path_segment(&application.name);
     let main = match &application.disabled {
         Some(disabled) => format!(
             "<div class=\"confirm\" data-vm-confirm=\"{name}\">{}\
              <p data-vm-disabled=\"{}\" data-vm-disabled-by=\"{}\">Disabled on <time datetime=\"{}\">{}</time> by <code class=\"id\">{}</code>. It is enabled again on its page.</p>\
-             <div class=\"actions\"><a class=\"btn primary\" data-vm-back href=\"/applications/{name}\">{}Its page</a></div></div>",
+             <div class=\"actions\"><a class=\"btn primary\" data-vm-back href=\"/applications/{segment}\">{}Its page</a></div></div>",
             theme::state_title(
                 Mark::Info,
                 Icon::Lock,
@@ -248,8 +249,8 @@ pub(crate) fn confirm_disable(viewer: &Viewer<'_>, application: &AdminApplicatio
             "<div class=\"confirm\" data-vm-confirm=\"{name}\">{}\
              <p class=\"lead\">From the moment you confirm, its address answers every request that it is disabled, those in flight included. Nothing of it is deleted, and its Contributors can still deploy. \u{201c}Enable {name}\u{201d} on its page serves it again.</p>\
              {}\
-             <div class=\"actions\"><form data-vm-form=\"disable\" method=\"post\" action=\"/admin/applications/{name}/disable\"><button type=\"submit\" class=\"danger-fill\">{}Disable {name}</button></form>\
-             <a class=\"btn quiet\" data-vm-back href=\"/applications/{name}\">Keep it serving</a></div></div>",
+             <div class=\"actions\"><form data-vm-form=\"disable\" method=\"post\" action=\"/admin/applications/{segment}/disable\"><button type=\"submit\" class=\"danger-fill\">{}Disable {name}</button></form>\
+             <a class=\"btn quiet\" data-vm-back href=\"/applications/{segment}\">Keep it serving</a></div></div>",
             theme::state_title(Mark::Warn, Icon::Stop, &format!("Disable {name}?")),
             usage_line(application.requests, application.users),
             Icon::Stop.svg()
@@ -330,7 +331,7 @@ fn pager(out: &mut String, path: &str, after: bool, next: Option<&str>) {
         write!(
             out,
             "<a class=\"btn next\" data-vm-next href=\"{path}?after={}\">Next page{}</a>",
-            escape(&form_urlencoded::byte_serialize(next.as_bytes()).collect::<String>()),
+            theme::query_value(next),
             Icon::Forward.svg()
         )
         .ok();
@@ -400,7 +401,8 @@ fn admin_card(
     }
     write!(
         out,
-        "><div class=\"text\"><div class=\"app-head\"><h2><a class=\"name\" data-vm-details href=\"/applications/{name}\">{name}</a></h2>"
+        "><div class=\"text\"><div class=\"app-head\"><h2><a class=\"name\" data-vm-details href=\"/applications/{}\">{name}</a></h2>",
+        theme::path_segment(&application.name)
     ).ok();
     if application.disabled.is_some() {
         out.push_str(&disabled_mark());
@@ -510,6 +512,10 @@ fn admin_card(
                     .and_then(Value::as_str)
                     .unwrap_or("postgres");
                 let icon = kind_icon(Some(kind));
+                // The kind's word as the program writes it; a word that is
+                // no kind is shown escaped, as the stored text.
+                let kind =
+                    ResourceKind::of(kind).map_or_else(|| escape(kind), |k| k.name().to_owned());
                 let resource = escape(resource);
                 let access = escape(access);
                 write!(
@@ -1300,7 +1306,7 @@ fn resource_card(out: &mut String, view: &AdminResourceView) {
         escape(&view.created_by),
         escape(&view.created_at),
         escape(&when(&view.created_at)),
-        escape(&form_urlencoded::byte_serialize(view.name.as_bytes()).collect::<String>()),
+        theme::query_value(&view.name),
         Icon::Log.svg()
     ).ok();
 }
@@ -1419,7 +1425,7 @@ fn grant_row(resource_name: &str, grant: &crate::resources::GrantEntry) -> Strin
 
 /// The form that sets a Grant on a Resource.
 fn grant_form(resource_name: &str, kind: &str, form: &GrantForm) -> String {
-    let name = escape(resource_name);
+    let segment = theme::path_segment(resource_name);
     let levels: &[(&str, &str)] = if kind == "storage" {
         &[("read", "Read"), ("write", "Write")]
     } else {
@@ -1451,7 +1457,7 @@ fn grant_form(resource_name: &str, kind: &str, form: &GrantForm) -> String {
         .as_ref()
         .map_or_else(String::new, |words| field_error("access", words));
     format!(
-        "<form class=\"card\" data-vm-form=\"grant\" aria-label=\"Access for a Group\" method=\"post\" action=\"{RESOURCES_PATH}/{name}/grants\">\
+        "<form class=\"card\" data-vm-form=\"grant\" aria-label=\"Access for a Group\" method=\"post\" action=\"{RESOURCES_PATH}/{segment}/grants\">\
          <div class=\"field\"><label for=\"group\">Group</label>\
          <p class=\"help\" id=\"group-help\">Written exactly as the company's directory names it.</p>\
          <div class=\"control\"><input id=\"group\" type=\"text\" name=\"group\" value=\"{}\" autocomplete=\"off\" spellcheck=\"false\" aria-describedby=\"group-help{}\"{}></div>{group_error}</div>\
@@ -1548,7 +1554,7 @@ fn resource_details(read: &crate::api::AdminResourcePage) -> String {
     format!(
         "<details class=\"more page-details\"><summary>Details</summary><dl class=\"facts big\">{facts}</dl>\
          <a data-vm-operation-log href=\"/admin/operation-log?resource={}\">{}Its Operation log</a></details>",
-        escape(&form_urlencoded::byte_serialize(read.name.as_bytes()).collect::<String>()),
+        theme::query_value(&read.name),
         Icon::Log.svg()
     )
 }
@@ -1586,6 +1592,7 @@ pub(crate) fn confirm_revoke(
     held: Option<&crate::resources::GrantEntry>,
 ) -> Answer {
     let name = escape(&read.name);
+    let segment = theme::path_segment(&read.name);
     let group = escape(group);
     let title = format!("Revoke {group} on {name}");
     let main = match held {
@@ -1595,8 +1602,8 @@ pub(crate) fn confirm_revoke(
                 "<div class=\"confirm\" data-vm-confirm=\"{name}\" data-vm-group=\"{group}\">\
                  {}\
                  <p class=\"lead\">The Group <code>{group}</code> holds <b>{level}</b> on <code>{name}</code>. From the moment you confirm, every Application stops reaching the Resource for the Group's members, unless another of their Groups holds a Grant. A statement or a file being sent then finishes. Nothing of the Resource is deleted; giving the Grant again restores it.</p>\
-                 <div class=\"actions\"><form data-vm-form=\"revoke\" method=\"post\" action=\"{RESOURCES_PATH}/{name}/revoke\"><input type=\"hidden\" name=\"group\" value=\"{group}\"><button type=\"submit\" class=\"danger-fill\">{}Revoke {group}</button></form>\
-                 <a class=\"btn quiet\" data-vm-back href=\"{RESOURCES_PATH}/{name}\">Keep the Grant</a></div></div>",
+                 <div class=\"actions\"><form data-vm-form=\"revoke\" method=\"post\" action=\"{RESOURCES_PATH}/{segment}/revoke\"><input type=\"hidden\" name=\"group\" value=\"{group}\"><button type=\"submit\" class=\"danger-fill\">{}Revoke {group}</button></form>\
+                 <a class=\"btn quiet\" data-vm-back href=\"{RESOURCES_PATH}/{segment}\">Keep the Grant</a></div></div>",
                 theme::state_title(
                     Mark::Warn,
                     Icon::Stop,
@@ -1609,7 +1616,7 @@ pub(crate) fn confirm_revoke(
             "<div class=\"confirm\" data-vm-confirm=\"{name}\" data-vm-group=\"{group}\">\
              {}\
              <p class=\"lead\">The Group <code>{group}</code> holds no Grant on <code>{name}</code>, so there is nothing to revoke.</p>\
-             <div class=\"actions\"><a class=\"btn quiet\" data-vm-back href=\"{RESOURCES_PATH}/{name}\">Back to {name}</a></div></div>",
+             <div class=\"actions\"><a class=\"btn quiet\" data-vm-back href=\"{RESOURCES_PATH}/{segment}\">Back to {name}</a></div></div>",
             theme::state_title(
                 Mark::Info,
                 Icon::Unknown,
@@ -1622,7 +1629,7 @@ pub(crate) fn confirm_revoke(
 
 /// The card of a setting or a revoke that did not go through: a state
 /// title (also the page's title), `paragraph` (HTML, with the error's
-/// `reason`) and the way back to the Resource's page. `name` is escaped.
+/// `reason`) and the way back to the Resource's page. `name` is raw.
 fn write_card(
     viewer: &Viewer<'_>,
     status: StatusCode,
@@ -1631,10 +1638,12 @@ fn write_card(
     paragraph: &str,
     name: &str,
 ) -> Answer {
+    let segment = theme::path_segment(name);
+    let name = escape(name);
     let (mark, icon, title) = state;
     let main = format!(
         "{}<p data-vm-error=\"{reason}\" role=\"alert\">{paragraph}</p>\
-         <div class=\"actions\"><a class=\"btn primary\" data-vm-back href=\"{RESOURCES_PATH}/{name}\">{}<span class=\"vh\">Back to </span>{name}</a></div>",
+         <div class=\"actions\"><a class=\"btn primary\" data-vm-back href=\"{RESOURCES_PATH}/{segment}\">{}<span class=\"vh\">Back to </span>{name}</a></div>",
         theme::state_title(mark, icon, title),
         Icon::Back.svg()
     );
@@ -1656,7 +1665,7 @@ pub(crate) fn resource_not_taken(
         (Mark::Error, Icon::Cross, "Not changed"),
         reason,
         &escape(words),
-        &escape(name),
+        name,
     )
 }
 
@@ -1669,23 +1678,23 @@ pub(crate) fn resource_busy(viewer: &Viewer<'_>, name: &str) -> Answer {
         (Mark::Warn, Icon::Later, "Try again shortly"),
         "unavailable",
         "Another change of this Resource is running now: nothing was changed. Try again shortly.",
-        &escape(name),
+        name,
     )
 }
 
 /// A setting or a revoke on a Resource whose Grants the program is still
 /// finding out: nothing was sent, so nothing can have changed.
 pub(crate) fn resource_finding_out(viewer: &Viewer<'_>, name: &str) -> Answer {
-    let name = escape(name);
+    let escaped = escape(name);
     write_card(
         viewer,
         StatusCode::SERVICE_UNAVAILABLE,
         (Mark::Warn, Icon::Later, "Try again shortly"),
         "unavailable",
         &format!(
-            "The platform is finding out the Grants on the Resource <code>{name}</code> after a change whose answer was lost: nothing was changed. Try again shortly."
+            "The platform is finding out the Grants on the Resource <code>{escaped}</code> after a change whose answer was lost: nothing was changed. Try again shortly."
         ),
-        &name,
+        name,
     )
 }
 
@@ -1698,7 +1707,7 @@ pub(crate) fn write_unavailable(viewer: &Viewer<'_>, name: &str) -> Answer {
         (Mark::Error, Icon::Later, "Try again shortly"),
         "unavailable",
         "The platform cannot tell yet whether this change was made. Look at the Resource's page again shortly: it says what holds once the program has found out.",
-        &escape(name),
+        name,
     )
 }
 
@@ -1711,7 +1720,7 @@ pub(crate) fn revoke_malformed(viewer: &Viewer<'_>, name: &str) -> Answer {
         (Mark::Error, Icon::Cross, "Not changed"),
         "malformed",
         "This address does not name the Group whose Grant is revoked: give one Group, 1 to 256 bytes of UTF-8 without a control character.",
-        &escape(name),
+        name,
     )
 }
 
@@ -1744,6 +1753,169 @@ mod tests {
     use super::*;
     use crate::api::AdminResourcesView;
     use crate::user::User;
+    use serde_json::json;
+
+    fn application_declaring(declared: Value) -> AdminApplication {
+        AdminApplication {
+            name: "shop".to_owned(),
+            description: None,
+            created_by: "u".to_owned(),
+            created_at: "2026-01-01T00:00:00Z".to_owned(),
+            serving_version: Some(1),
+            latest_version: Some(1),
+            declared_access: Some(declared),
+            contributors: Vec::new(),
+            everyone: false,
+            groups: 0,
+            people: 0,
+            disabled: None,
+            usage_from: "2026-01-01".to_owned(),
+            requests: 0,
+            users: 0,
+        }
+    }
+
+    fn card_html(application: &AdminApplication) -> String {
+        let mut out = String::new();
+        admin_card(
+            &mut out,
+            application,
+            application.declared_access.as_ref(),
+            0,
+            false,
+        );
+        out
+    }
+
+    #[test]
+    fn a_declared_kind_is_the_kinds_word_or_escaped_text() {
+        let hostile = application_declaring(
+            json!({ "resources": { "db": { "kind": "\"><script>", "access": "read" } } }),
+        );
+        let html = card_html(&hostile);
+        assert!(!html.contains("<script"), "{html}");
+        assert!(
+            html.contains("data-vm-kind=\"&quot;&gt;&lt;script&gt;\""),
+            "{html}"
+        );
+        let storage = application_declaring(
+            json!({ "resources": { "files": { "kind": "storage", "access": "read" } } }),
+        );
+        assert!(card_html(&storage).contains("data-vm-kind=\"storage\""));
+        let old = application_declaring(json!({ "resources": { "db": { "access": "read" } } }));
+        assert!(card_html(&old).contains("data-vm-kind=\"postgres\""));
+    }
+
+    const ODD: &str = "a b/\"<c";
+
+    /// The link holds the segment encoded then escaped, the text the escaped
+    /// name, and the raw name is nowhere.
+    fn assert_odd_name_safe(html: &str) {
+        assert!(html.contains("a%20b%2F%22%3Cc"), "{html}");
+        assert!(html.contains("a b/&quot;&lt;c"), "{html}");
+        assert!(!html.contains(ODD), "{html}");
+        assert!(!html.contains("\"<c"), "{html}");
+    }
+
+    fn odd_viewer(user: &User) -> Viewer<'_> {
+        Viewer {
+            user,
+            name: None,
+            sign_out: None,
+            admin: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn confirm_disable_encodes_the_name_in_its_links() {
+        let user = administrator();
+        let mut odd = application_declaring(json!({}));
+        odd.name = ODD.to_owned();
+        let (_, html) = html_of(confirm_disable(&odd_viewer(&user), &odd)).await;
+        assert!(
+            html.contains("/admin/applications/a%20b%2F%22%3Cc/disable"),
+            "{html}"
+        );
+        assert!(
+            html.contains("href=\"/applications/a%20b%2F%22%3Cc\""),
+            "{html}"
+        );
+        assert_odd_name_safe(&html);
+    }
+
+    #[test]
+    fn grant_form_encodes_the_name_in_its_action() {
+        let form = GrantForm {
+            group: String::new(),
+            access: None,
+            group_error: None,
+            access_error: None,
+        };
+        let html = grant_form(ODD, "postgres", &form);
+        assert!(
+            html.contains("/admin/resources/a%20b%2F%22%3Cc/grants"),
+            "{html}"
+        );
+        assert!(!html.contains(ODD), "{html}");
+        assert!(!html.contains("\"<c"), "{html}");
+    }
+
+    #[tokio::test]
+    async fn confirm_revoke_encodes_the_name_in_its_links() {
+        let user = administrator();
+        let page = crate::api::AdminResourcePage {
+            name: ODD.to_owned(),
+            kind: "postgres",
+            description: String::new(),
+            owner: String::new(),
+            contact: String::new(),
+            created_by: String::new(),
+            created_at: String::new(),
+            usable: true,
+            problem: None,
+            logins: None,
+            location: None,
+            grants: Vec::new(),
+            grants_more: 0,
+        };
+        let held = crate::resources::GrantEntry {
+            group: "staff".to_owned(),
+            level: authz::AccessLevel::Read,
+            granted_by: None,
+            granted_at: None,
+        };
+        for held in [Some(&held), None] {
+            let (_, html) = html_of(confirm_revoke(&odd_viewer(&user), &page, "staff", held)).await;
+            assert!(html.contains("a%20b%2F%22%3Cc"), "{html}");
+            assert!(html.contains("a b/&quot;&lt;c"), "{html}");
+            assert!(!html.contains(ODD), "{html}");
+            assert!(!html.contains("\"<c"), "{html}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_card_of_a_setting_that_did_not_go_through_encodes_the_name() {
+        let user = administrator();
+        let (_, html) = html_of(resource_busy(&odd_viewer(&user), ODD)).await;
+        assert!(
+            html.contains("href=\"/admin/resources/a%20b%2F%22%3Cc\""),
+            "{html}"
+        );
+        assert_odd_name_safe(&html);
+    }
+
+    #[test]
+    fn a_name_in_a_link_is_encoded_in_the_path() {
+        let odd = application_declaring(json!({}));
+        let mut odd = odd;
+        odd.name = "a b/\"<c".to_owned();
+        let html = card_html(&odd);
+        assert!(
+            html.contains("href=\"/applications/a%20b%2F%22%3Cc\""),
+            "{html}"
+        );
+        assert!(!html.contains("href=\"/applications/a b"), "{html}");
+    }
 
     async fn html_of(answer: Answer) -> (StatusCode, String) {
         let status = answer.status();

@@ -373,11 +373,29 @@ async fn public_may_connect(client: &Client) -> Result<bool, DbError> {
         .map_err(DbError::from)
 }
 
+/// The startup option every connection of the program's own carries, so that
+/// [`quote_literal`] is right: with `standard_conforming_strings` on, a
+/// backslash in a literal is an ordinary character.
+pub(crate) const CONFORMING_STRINGS: &str = "-c standard_conforming_strings=on";
+
+/// The startup options of a connection of the program's own: always the
+/// conforming strings; the search path pinned to the catalog when `pinned`;
+/// the server ending a statement or a lock wait at `limit` when there is one.
+pub(crate) fn startup_options(pinned: bool, limit: Option<Duration>) -> String {
+    let mut options = CONFORMING_STRINGS.to_owned();
+    if pinned {
+        options.push_str(" -c search_path=pg_catalog,pg_temp");
+    }
+    if let Some(limit) = limit {
+        let ms = limit.as_millis();
+        options.push_str(&format!(" -c statement_timeout={ms} -c lock_timeout={ms}"));
+    }
+    options
+}
+
 fn config(address: &DatabaseAddress, limits: &PoolLimits) -> tokio_postgres::Config {
     let mut config = address.config(limits.connect);
-    // The server ends a statement the program has stopped waiting for.
-    let ms = limits.operation.as_millis();
-    config.options(format!("-c statement_timeout={ms} -c lock_timeout={ms}"));
+    config.options(startup_options(false, Some(limits.operation)));
     config
 }
 
@@ -536,6 +554,11 @@ pub(crate) fn quote_identifier(name: &str) -> String {
 }
 
 /// `text` as a Postgres string literal, with each single quote doubled.
+/// Right only on a connection whose `standard_conforming_strings` is on
+/// (a backslash is then an ordinary character): every connection of the
+/// program's own sets it as a startup option ([`CONFORMING_STRINGS`], in
+/// `DatabaseAddress::config`, the platform pool's options, the own-database
+/// provisioning and relay connections).
 /// Ours, and not the crate's `escape_literal`, which for a text holding a
 /// backslash writes ` E'..'` (a leading space, `E`, and each backslash
 /// doubled) where this writes `'..'` (read from postgres-protocol 0.6.12,
@@ -666,5 +689,35 @@ mod tests {
     #[test]
     fn literals_double_their_quotes() {
         assert_eq!(quote_literal("it's"), "'it''s'");
+        assert_eq!(quote_literal(r"a\'b"), r"'a\''b'");
+    }
+
+    #[test]
+    fn startup_options_always_set_conforming_strings() {
+        let two = Duration::from_secs(2);
+        assert_eq!(
+            startup_options(false, Some(two)),
+            "-c standard_conforming_strings=on -c statement_timeout=2000 -c lock_timeout=2000"
+        );
+        assert_eq!(
+            startup_options(true, None),
+            "-c standard_conforming_strings=on -c search_path=pg_catalog,pg_temp"
+        );
+        assert_eq!(
+            startup_options(true, Some(two)),
+            "-c standard_conforming_strings=on -c search_path=pg_catalog,pg_temp -c statement_timeout=2000 -c lock_timeout=2000"
+        );
+        assert_eq!(
+            startup_options(false, None),
+            "-c standard_conforming_strings=on"
+        );
+    }
+
+    #[test]
+    fn address_config_sets_conforming_strings() {
+        let address = DatabaseAddress::parse("postgres://u:p@localhost:5432/d")
+            .unwrap_or_else(|e| panic!("{e}"));
+        let config = address.config(Duration::from_secs(1));
+        assert_eq!(config.get_options(), Some(CONFORMING_STRINGS));
     }
 }

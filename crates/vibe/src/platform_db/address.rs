@@ -177,6 +177,7 @@ impl DatabaseAddress {
             .user(&self.role)
             .dbname(&self.database)
             .application_name("vibe")
+            .options(super::CONFORMING_STRINGS)
             .connect_timeout(connect_timeout);
         if let Some(password) = &self.password {
             config.password(password.expose());

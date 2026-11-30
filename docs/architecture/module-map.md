@@ -14,6 +14,7 @@ The package `vibe` (`crates/vibe`) is one crate: the platform program (`vibe ser
 ## The order
 
 <!-- module-order:begin -->
+- `clock`: the one reader of the system clock, seconds and milliseconds since 1970, an error when it cannot be read.
 - `log`: the program's log, one JSON record per line.
 - `hex`: bytes as lower-case hex, the one encoder.
 - `open`: the one type for a JSON value of no fixed shape, always a member of a typed shape (ADR 0029).

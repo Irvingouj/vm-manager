@@ -528,6 +528,10 @@ impl Oidc {
                     None,
                 );
             }
+            Err(NotTaken::NoClock) => {
+                // The platform's own failing, as `begin` answers it.
+                return pages::unavailable(&self.domain, None);
+            }
             Err(NotTaken::TooOld) => {
                 return pages::failed(
                     &self.domain,

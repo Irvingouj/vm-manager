@@ -423,9 +423,10 @@ fn open_link(open: &str, name: &str, class: &str) -> String {
 /// its description, and the way to open it.
 fn card(out: &mut String, block: &Block<'_>) {
     let name = escape(block.name);
+    let segment = theme::path_segment(block.name);
     out.push_str(&format!(
         "<article class=\"app card\" {}><div class=\"text\"><div class=\"app-head\">\
-         <h3><a class=\"name\" data-vm-details href=\"/applications/{name}\">{name}</a></h3>",
+         <h3><a class=\"name\" data-vm-details href=\"/applications/{segment}\">{name}</a></h3>",
         application_attributes(block, &name, false)
     ));
     if block.disabled.is_some() {
@@ -623,10 +624,12 @@ fn whole(out: &mut String, block: &Block<'_>, people: &str, notice: Option<Notic
 /// to the page that confirms it) or the button that enables it. `name` is
 /// escaped already.
 fn admin_strip(out: &mut String, block: &Block<'_>, admin: &AdminSees<'_>, name: &str) {
+    let segment = theme::path_segment(block.name);
+    let query = theme::query_value(block.name);
     out.push_str(&format!(
         "<div class=\"admin-strip\"><p class=\"usage-line\" data-vm-usage data-vm-requests=\"{r}\" data-vm-users=\"{u}\">\
          {}<span class=\"num\">{rs}</span> {} by {}<span class=\"num\">{us}</span> {} in the last 30 days</p><div class=\"actions\">\
-         <a class=\"btn quiet compact\" data-vm-operation-log href=\"/admin/operation-log?application={name}\">{}Operation log</a>",
+         <a class=\"btn quiet compact\" data-vm-operation-log href=\"/admin/operation-log?application={query}\">{}Operation log</a>",
         Icon::Activity.svg(),
         if admin.requests == 1 { "request" } else { "requests" },
         Icon::Person.svg(),
@@ -639,12 +642,12 @@ fn admin_strip(out: &mut String, block: &Block<'_>, admin: &AdminSees<'_>, name:
     ));
     if block.disabled.is_some() {
         out.push_str(&format!(
-            "<form data-vm-form=\"enable\" method=\"post\" action=\"/admin/applications/{name}/enable\"><button type=\"submit\" class=\"primary\">{}Enable {name}</button></form>",
+            "<form data-vm-form=\"enable\" method=\"post\" action=\"/admin/applications/{segment}/enable\"><button type=\"submit\" class=\"primary\">{}Enable {name}</button></form>",
             Icon::Play.svg()
         ));
     } else {
         out.push_str(&format!(
-            "<a class=\"btn quiet danger\" data-vm-disable href=\"/admin/applications/{name}/disable\">{}Disable<span class=\"vh\"> {name}</span></a>",
+            "<a class=\"btn quiet danger\" data-vm-disable href=\"/admin/applications/{segment}/disable\">{}Disable<span class=\"vh\"> {name}</span></a>",
             Icon::Stop.svg()
         ));
     }
@@ -713,7 +716,7 @@ pub(crate) fn application(
     notice: Option<Notice>,
 ) -> Answer {
     let name = escape(block.name);
-    let action = format!("/applications/{name}/sharing");
+    let action = format!("/applications/{}/sharing", theme::path_segment(block.name));
     let mut main = format!(
         "<nav class=\"crumbs\" aria-label=\"Back\"><a class=\"btn quiet compact back\" href=\"/\">{}Your Applications</a></nav>",
         Icon::Back.svg()
@@ -916,8 +919,9 @@ pub(crate) fn refused(viewer: &Viewer<'_>, application: &str, refusal: &Refusal)
     };
     let main = format!(
         "{}<p class=\"said\" data-vm-error=\"{reason}\" role=\"alert\">{words}</p>\
-         <div class=\"actions\"><a class=\"btn primary\" data-vm-back href=\"/applications/{name}\">{}<span class=\"vh\">Back to </span>{name}</a></div>",
+         <div class=\"actions\"><a class=\"btn primary\" data-vm-back href=\"/applications/{}\">{}<span class=\"vh\">Back to </span>{name}</a></div>",
         theme::state_title(Mark::Error, Icon::Cross, "Not changed"),
+        theme::path_segment(application),
         Icon::Back.svg()
     );
     page(status, viewer, "Not changed", Layout::Card, &main)
@@ -1042,4 +1046,119 @@ pub(crate) fn unavailable(viewer: &Viewer<'_>) -> Answer {
             theme::state_title(Mark::Warn, Icon::Later, "Try again shortly")
         ),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use http_body_util::BodyExt;
+
+    use super::*;
+
+    const ODD: &str = "a b/\"<c";
+
+    fn block<'a>(seen: &'a BTreeMap<&'a str, Seen>, disabled: bool) -> Block<'a> {
+        Block {
+            name: ODD,
+            description: None,
+            relation: "contributor",
+            serving: None,
+            open: None,
+            address: None,
+            contributors: Vec::new(),
+            declared: None,
+            seen,
+            disabled: disabled.then_some("2026-01-01T00:00:00Z"),
+            admin: Some(AdminSees {
+                requests: 1,
+                users: 1,
+                disabled_by: Some("ada"),
+            }),
+        }
+    }
+
+    fn viewer(user: &User) -> Viewer<'_> {
+        Viewer {
+            user,
+            name: None,
+            sign_out: None,
+            admin: true,
+        }
+    }
+
+    async fn html_of(answer: Answer) -> String {
+        let body = answer.into_body().collect().await.unwrap().to_bytes();
+        String::from_utf8(body.to_vec()).unwrap()
+    }
+
+    fn assert_safe(html: &str) {
+        assert!(html.contains("a b/&quot;&lt;c"), "{html}");
+        assert!(!html.contains(ODD), "{html}");
+        assert!(!html.contains("\"<c"), "{html}");
+    }
+
+    fn user() -> User {
+        User {
+            id: "ada".into(),
+            groups: vec![],
+        }
+    }
+
+    #[test]
+    fn the_card_links_to_the_encoded_name() {
+        let seen = BTreeMap::new();
+        let mut out = String::new();
+        card(&mut out, &block(&seen, false));
+        assert!(
+            out.contains("href=\"/applications/a%20b%2F%22%3Cc\""),
+            "{out}"
+        );
+        assert_safe(&out);
+    }
+
+    #[test]
+    fn the_admin_strip_encodes_the_name_in_path_and_query() {
+        let seen = BTreeMap::new();
+        for disabled in [false, true] {
+            let block = block(&seen, disabled);
+            let Some(admin) = block.admin.as_ref() else {
+                panic!("the block has an admin part");
+            };
+            let mut out = String::new();
+            admin_strip(&mut out, &block, admin, &escape(ODD));
+            assert!(
+                out.contains("operation-log?application=a+b%2F%22%3Cc\""),
+                "{out}"
+            );
+            let path = if disabled { "enable" } else { "disable" };
+            assert!(
+                out.contains(&format!("/admin/applications/a%20b%2F%22%3Cc/{path}")),
+                "{out}"
+            );
+            assert_safe(&out);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_sharing_action_encodes_the_name() {
+        let seen = BTreeMap::new();
+        let user = user();
+        let answer = application(&viewer(&user), &block(&seen, false), Some(&[]), true, None);
+        let html = html_of(answer).await;
+        assert!(
+            html.contains("action=\"/applications/a%20b%2F%22%3Cc/sharing\""),
+            "{html}"
+        );
+        assert_safe(&html);
+    }
+
+    #[tokio::test]
+    async fn a_refused_change_links_back_to_the_encoded_name() {
+        let user = user();
+        let html = html_of(refused(&viewer(&user), ODD, &Refusal::NotFound)).await;
+        assert!(
+            html.contains("href=\"/applications/a%20b%2F%22%3Cc\""),
+            "{html}"
+        );
+        assert_safe(&html);
+    }
 }
