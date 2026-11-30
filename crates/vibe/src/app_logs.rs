@@ -49,7 +49,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use crate::task::OwnedTask;
 use hyper::{Method, StatusCode};
@@ -205,7 +205,8 @@ fn cut(text: &mut String, bytes: usize) -> bool {
 pub struct Entry {
     application: Arc<str>,
     version: u64,
-    time: SystemTime,
+    /// Microseconds since the Unix epoch; 0 when the clock cannot be read.
+    time_us: i64,
     request: Arc<str>,
     user: String,
     method: Method,
@@ -325,7 +326,7 @@ impl Logs {
         self.keep(Entry {
             application: Arc::clone(&in_flight.application),
             version: in_flight.version,
-            time: SystemTime::now(),
+            time_us: crate::clock::unix_micros().unwrap_or(0),
             request: Arc::clone(&in_flight.request),
             // Copied: the entry outlives the request. The User's id is at
             // most 256 bytes; the path is as long as the request's head
@@ -571,12 +572,7 @@ fn storable(text: &str) -> Cow<'_, str> {
 
 impl<'a> Row<'a> {
     fn of(entry: &'a Entry) -> Self {
-        let time_us = entry
-            .time
-            .duration_since(UNIX_EPOCH)
-            .ok()
-            .and_then(|d| i64::try_from(d.as_micros()).ok())
-            .unwrap_or(0);
+        let time_us = entry.time_us;
         Self {
             application: &entry.application,
             version: entry.version,

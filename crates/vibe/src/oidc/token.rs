@@ -9,8 +9,6 @@
 //!
 //! Nothing of the token is in an error: each says only which check failed.
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ring::signature::{self, RsaPublicKeyComponents, UnparsedPublicKey};
@@ -167,14 +165,6 @@ fn object(part: &str) -> Option<Map<String, Value>> {
     }
 }
 
-fn now_seconds() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|d| i64::try_from(d.as_secs()).ok())
-        .unwrap_or(0)
-}
-
 /// A time claim in whole seconds; `None` when absent, `Err` when it is not
 /// a number. A time with a fraction of a second is read as its whole
 /// seconds (RFC 7519, NumericDate); one past `i64` as the farthest one.
@@ -203,8 +193,14 @@ fn seconds(claims: &Map<String, Value>, name: &str) -> Result<Option<i64>, Refus
     ))
 }
 
-/// Checks `token` against `keys` and `expected`.
-pub fn verify(token: &str, keys: &Keys, expected: &Expected<'_>) -> Result<Claims, Refused> {
+/// Checks `token` against `keys` and `expected`, at `now` (seconds since
+/// 1970, read once by the caller from [`crate::clock`]).
+pub fn verify(
+    token: &str,
+    keys: &Keys,
+    expected: &Expected<'_>,
+    now: i64,
+) -> Result<Claims, Refused> {
     let mut parts = token.split('.');
     let (Some(header), Some(payload), Some(signature), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
@@ -264,11 +260,15 @@ pub fn verify(token: &str, keys: &Keys, expected: &Expected<'_>) -> Result<Claim
         return Err(Refused::Invalid("its signature does not verify"));
     }
     let claims = object(payload).ok_or(Refused::Invalid("its claims cannot be read"))?;
-    check_claims(&claims, expected)?;
+    check_claims(&claims, expected, now)?;
     read_claims(&claims, expected.groups_claim)
 }
 
-fn check_claims(claims: &Map<String, Value>, expected: &Expected<'_>) -> Result<(), Refused> {
+fn check_claims(
+    claims: &Map<String, Value>,
+    expected: &Expected<'_>,
+    now: i64,
+) -> Result<(), Refused> {
     if claims.get("iss").and_then(Value::as_str) != Some(expected.issuer) {
         return Err(Refused::Invalid("its iss is not the issuer"));
     }
@@ -290,7 +290,6 @@ fn check_claims(claims: &Map<String, Value>, expected: &Expected<'_>) -> Result<
     {
         return Err(Refused::Invalid("its azp is not the client id"));
     }
-    let now = now_seconds();
     let exp = seconds(claims, "exp")?.ok_or(Refused::Invalid("it has no exp"))?;
     if now > exp.saturating_add(CLOCK_SKEW) {
         return Err(Refused::Invalid("it has expired"));
@@ -370,4 +369,105 @@ pub fn groups(claim: Option<&Value>) -> Result<Vec<String>, Refused> {
         }
     }
     Ok(kept)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CLOCK_SKEW, Expected, Keys, Refused, check_claims, verify};
+    use base64::Engine;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use ring::rand::SystemRandom;
+    use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+    use serde_json::{Map, Value, json};
+
+    const NOW: i64 = 1_800_000_000;
+
+    fn claims(extra: Value) -> Map<String, Value> {
+        let mut map = Map::new();
+        map.insert("iss".into(), json!("https://issuer"));
+        map.insert("aud".into(), json!("client"));
+        map.insert("exp".into(), json!(NOW));
+        if let Value::Object(more) = extra {
+            map.extend(more);
+        }
+        map
+    }
+
+    fn check(claims: &Map<String, Value>, now: i64) -> Result<(), Refused> {
+        let expected = Expected {
+            issuer: "https://issuer",
+            client_id: "client",
+            groups_claim: "groups",
+            nonce: None,
+        };
+        check_claims(claims, &expected, now)
+    }
+
+    #[test]
+    fn a_token_is_expired_after_exp_plus_skew_and_taken_up_to_it() {
+        let held = claims(json!({}));
+        assert_eq!(
+            check(&held, NOW + CLOCK_SKEW + 1),
+            Err(Refused::Invalid("it has expired"))
+        );
+        assert_eq!(check(&held, NOW + CLOCK_SKEW), Ok(()));
+        assert_eq!(check(&held, NOW - 10), Ok(()));
+    }
+
+    #[test]
+    fn nbf_and_iat_in_the_future_beyond_the_skew_are_refused() {
+        let early = claims(json!({ "nbf": NOW + CLOCK_SKEW + 100 }));
+        assert_eq!(
+            check(&early, NOW),
+            Err(Refused::Invalid("it is not valid yet"))
+        );
+        let future = claims(json!({ "iat": NOW + CLOCK_SKEW + 100 }));
+        assert_eq!(
+            check(&future, NOW),
+            Err(Refused::Invalid("it was issued in the future"))
+        );
+        let fine = claims(json!({ "nbf": NOW, "iat": NOW }));
+        assert_eq!(check(&fine, NOW), Ok(()));
+    }
+
+    /// An ES256 key pair, the provider's JWKS for it, and a token over
+    /// `claims` signed with it.
+    fn signed(claims: &Value) -> (Keys, String) {
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
+            .expect("the operating system gives randomness");
+        let pair = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
+            .expect("a generated key reads back");
+        let point = pair.public_key().as_ref();
+        let jwks = json!({ "keys": [{
+            "kty": "EC", "crv": "P-256", "kid": "k1", "use": "sig",
+            "x": URL_SAFE_NO_PAD.encode(&point[1..33]),
+            "y": URL_SAFE_NO_PAD.encode(&point[33..65]),
+        }]});
+        let keys = Keys::from_jwks(&jwks).expect("a JWKS");
+        let header = URL_SAFE_NO_PAD.encode(json!({ "alg": "ES256", "kid": "k1" }).to_string());
+        let payload = URL_SAFE_NO_PAD.encode(claims.to_string());
+        let input = format!("{header}.{payload}");
+        let signature = pair.sign(&rng, input.as_bytes()).expect("a signature");
+        let token = format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature.as_ref()));
+        (keys, token)
+    }
+
+    #[test]
+    fn verify_passes_now_through_to_the_expiry_check() {
+        let (keys, token) = signed(&json!({
+            "iss": "https://issuer", "aud": "client", "exp": NOW, "sub": "u1",
+        }));
+        let expected = Expected {
+            issuer: "https://issuer",
+            client_id: "client",
+            groups_claim: "groups",
+            nonce: None,
+        };
+        assert!(verify(&token, &keys, &expected, NOW).is_ok());
+        assert_eq!(
+            verify(&token, &keys, &expected, NOW + CLOCK_SKEW + 1).err(),
+            Some(Refused::Invalid("it has expired"))
+        );
+    }
 }

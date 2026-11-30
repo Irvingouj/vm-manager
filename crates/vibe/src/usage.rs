@@ -21,7 +21,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use crate::task::OwnedTask;
 use serde_json::json;
@@ -111,7 +111,7 @@ impl Usage {
 
 /// Today, UTC, as days since 1970-01-01; `None` with a clock before 1970.
 fn today() -> Option<i32> {
-    let seconds = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+    let seconds = crate::clock::unix_seconds().ok()?;
     i32::try_from(seconds / 86_400).ok()
 }
 

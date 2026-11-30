@@ -552,7 +552,6 @@ impl Courier {
     /// ending any statement or lock wait at [`STEP_TIMEOUT`].
     async fn connect(&self, route: &Route, permit: OwnedSemaphorePermit) -> Result<Line, DbError> {
         let mut config = Config::new();
-        let ms = STEP_TIMEOUT.as_millis();
         config
             .host(&self.host)
             .port(self.port)
@@ -561,8 +560,9 @@ impl Courier {
             .dbname(&route.database)
             .application_name("vibe relay")
             .connect_timeout(super::CONNECT_TIMEOUT)
-            .options(format!(
-                "-c search_path=pg_catalog,pg_temp -c statement_timeout={ms} -c lock_timeout={ms}"
+            .options(crate::platform_db::startup_options(
+                true,
+                Some(STEP_TIMEOUT),
             ));
         let (client, connection) =
             tokio::time::timeout(super::CONNECT_TIMEOUT, config.connect(NoTls))

@@ -14,6 +14,7 @@ The package `vibe` (`crates/vibe`) is one crate: the platform program (`vibe ser
 ## The order
 
 <!-- module-order:begin -->
+- `clock`: the one reader of the system clock, seconds and milliseconds since 1970, an error when it cannot be read.
 - `log`: the program's log, one JSON record per line.
 - `hex`: bytes as lower-case hex, the one encoder.
 - `http_drive`: driving a hyper client connection beside the answer read from it.

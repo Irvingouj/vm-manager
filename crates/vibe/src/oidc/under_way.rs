@@ -34,8 +34,6 @@
 //! minutes, in its browser only: the provider's code it comes with is good
 //! once.
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ring::rand::{SecureRandom, SystemRandom};
@@ -114,6 +112,10 @@ pub enum NotTaken {
     /// It opened, and was begun more than 10 minutes ago.
     #[error("it was begun more than 10 minutes ago")]
     TooOld,
+    /// The platform's clock cannot be read: the age of the sign-in cannot be
+    /// told, and that is the platform's failing, not the browser's.
+    #[error("the platform's clock cannot be read")]
+    NoClock,
 }
 
 /// What step 2 sends to the provider.
@@ -139,10 +141,12 @@ fn verifier_of(seed: &[u8; SEED_BYTES]) -> Secret {
     derived(b"vm: the PKCE verifier of a sign-in\0", seed)
 }
 
-fn now_seconds() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
+/// Seconds since 1970; `None` when the clock cannot be read, and the caller
+/// then refuses (a sign-in is never begun or judged at the time 0).
+fn now_seconds() -> Option<u64> {
+    crate::clock::unix_seconds()
+        .ok()
+        .and_then(|s| u64::try_from(s).ok())
 }
 
 impl UnderWay {
@@ -181,13 +185,26 @@ impl States {
         port: Option<u16>,
         machine: &str,
     ) -> Option<Begun> {
+        self.begin_tool_at(now_seconds(), browser, challenge, port, machine)
+    }
+
+    /// [`States::begin_tool`] at `now` (`None`: the clock could not be
+    /// read, and nothing is begun).
+    fn begin_tool_at(
+        &self,
+        now: Option<u64>,
+        browser: &[u8; 32],
+        challenge: &[u8; 32],
+        port: Option<u16>,
+        machine: &str,
+    ) -> Option<Begun> {
         if machine.len() > MAX_MACHINE {
             return None;
         }
         let mut seed = [0_u8; SEED_BYTES];
         SystemRandom::new().fill(&mut seed).ok()?;
         let mut plain = Vec::with_capacity(8 + SEED_BYTES + 32 + 2 + machine.len());
-        plain.extend_from_slice(&now_seconds().to_be_bytes());
+        plain.extend_from_slice(&now?.to_be_bytes());
         plain.extend_from_slice(&seed);
         plain.extend_from_slice(challenge);
         plain.extend_from_slice(&port.unwrap_or(0).to_be_bytes());
@@ -211,6 +228,19 @@ impl States {
         application: &str,
         next: &str,
     ) -> Option<Begun> {
+        self.begin_at(now_seconds(), browser, state, application, next)
+    }
+
+    /// [`States::begin`] at `now` (`None`: the clock could not be read, and
+    /// nothing is begun).
+    fn begin_at(
+        &self,
+        now: Option<u64>,
+        browser: &[u8; 32],
+        state: &str,
+        application: &str,
+        next: &str,
+    ) -> Option<Begun> {
         if state.len() > MAX_STEP_ONE_STATE || next.len() > MAX_NEXT {
             return None;
         }
@@ -220,7 +250,7 @@ impl States {
         SystemRandom::new().fill(&mut seed).ok()?;
         let mut plain =
             Vec::with_capacity(8 + SEED_BYTES + 2 + state.len() + application.len() + next.len());
-        plain.extend_from_slice(&now_seconds().to_be_bytes());
+        plain.extend_from_slice(&now?.to_be_bytes());
         plain.extend_from_slice(&seed);
         plain.push(state_length);
         plain.extend_from_slice(state.as_bytes());
@@ -238,6 +268,17 @@ impl States {
     /// The sign-in a `state` holds, in the browser whose sign-in-address
     /// cookie has the SHA-256 `browser` (`None`: it has none).
     pub fn open(&self, text: &str, browser: Option<&[u8; 32]>) -> Result<Opened, NotTaken> {
+        self.open_at(now_seconds(), text, browser)
+    }
+
+    /// [`States::open`] at `now` (`None`: the clock could not be read, which
+    /// is [`NotTaken::NoClock`] once the `state` has opened).
+    fn open_at(
+        &self,
+        now: Option<u64>,
+        text: &str,
+        browser: Option<&[u8; 32]>,
+    ) -> Result<Opened, NotTaken> {
         let browser = browser.ok_or(NotTaken::Unreadable)?;
         if text.len() > MAX_SEALED_TEXT {
             return Err(NotTaken::Unreadable);
@@ -259,7 +300,7 @@ impl States {
             let read = read(&plain).ok_or(NotTaken::Unreadable)?;
             (read.began, Opened::Application(read.under_way))
         };
-        let now = now_seconds();
+        let now = now.ok_or(NotTaken::NoClock)?;
         let too_old = now.saturating_sub(began) > MAX_AGE_SECONDS
             || began > now.saturating_add(CLOCK_SKEW_SECONDS);
         if too_old {
@@ -312,4 +353,69 @@ fn read(plain: &[u8]) -> Option<Read> {
             next: String::from_utf8(next.to_vec()).ok()?,
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CLOCK_SKEW_SECONDS, MAX_AGE_SECONDS, NotTaken, Opened, States};
+    use crate::credentials::key::InstallationKey;
+
+    const BROWSER: [u8; 32] = [7; 32];
+    const NOW: u64 = 1_800_000_000;
+
+    fn states() -> States {
+        let key = InstallationKey::random().expect("the operating system gives randomness");
+        States::new(&key).expect("a key makes the sealers")
+    }
+
+    fn begun(states: &States, at: u64) -> String {
+        let begun = states
+            .begin_at(Some(at), &BROWSER, "s", "shop", "/")
+            .expect("a sign-in begins");
+        begun.state.expose().to_owned()
+    }
+
+    #[test]
+    fn no_clock_begins_nothing() {
+        let states = states();
+        assert!(states.begin_at(None, &BROWSER, "s", "shop", "/").is_none());
+        assert!(
+            states
+                .begin_tool_at(None, &BROWSER, &[1; 32], None, "machine")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn no_clock_does_not_open_a_state_and_says_so() {
+        let states = states();
+        let state = begun(&states, NOW);
+        assert!(matches!(
+            states.open_at(None, &state, Some(&BROWSER)),
+            Err(NotTaken::NoClock)
+        ));
+        // A state that does not open is still that, clock or none.
+        assert!(matches!(
+            states.open_at(None, "garbage", Some(&BROWSER)),
+            Err(NotTaken::Unreadable)
+        ));
+    }
+
+    #[test]
+    fn a_state_opens_within_its_age_and_not_after() {
+        let states = states();
+        let state = begun(&states, NOW);
+        assert!(matches!(
+            states.open_at(Some(NOW + 5), &state, Some(&BROWSER)),
+            Ok(Opened::Application(_))
+        ));
+        assert!(matches!(
+            states.open_at(Some(NOW + MAX_AGE_SECONDS + 1), &state, Some(&BROWSER)),
+            Err(NotTaken::TooOld)
+        ));
+        assert!(matches!(
+            states.open_at(Some(NOW - CLOCK_SKEW_SECONDS - 1), &state, Some(&BROWSER)),
+            Err(NotTaken::TooOld)
+        ));
+    }
 }

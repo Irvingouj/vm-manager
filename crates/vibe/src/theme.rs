@@ -46,6 +46,18 @@ pub fn escape(text: &str) -> String {
     out
 }
 
+/// `segment` as one path segment of a link in an attribute's value in double
+/// quotes: percent-encoded, then escaped. A name of `[a-z0-9-]` is unchanged.
+pub fn path_segment(segment: &str) -> String {
+    escape(&crate::percent::encode_segment(segment))
+}
+
+/// `value` as one query value of a link in an attribute's value in double
+/// quotes: form-urlencoded, then escaped. A name of `[a-z0-9-]` is unchanged.
+pub fn query_value(value: &str) -> String {
+    escape(&url::form_urlencoded::byte_serialize(value.as_bytes()).collect::<String>())
+}
+
 /// The headers every answer of the platform's own carries.
 pub fn own_headers(headers: &mut HeaderMap) {
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -690,6 +702,18 @@ pub fn notice(mark: Mark, attributes: &str, words: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_path_segment_is_encoded_then_escaped() {
+        assert_eq!(path_segment("my-app-2"), "my-app-2");
+        assert_eq!(path_segment("a b/\"<'&"), "a%20b%2F%22%3C%27%26");
+    }
+
+    #[test]
+    fn a_query_value_is_form_encoded_then_escaped() {
+        assert_eq!(query_value("my-app-2"), "my-app-2");
+        assert_eq!(query_value("a b/\"<'&"), "a+b%2F%22%3C%27%26");
+    }
 
     #[test]
     fn the_style_names_no_address() {
