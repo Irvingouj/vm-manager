@@ -106,6 +106,8 @@ mod provision;
 mod relay;
 mod structure;
 
+#[cfg(test)]
+pub(crate) use history::testing::samples as history_samples;
 pub use history::{HistoryAnswer, HistoryRead, recorded as recorded_changes};
 pub use problem::{Migration, Problem, Recorded, Step, continues, steps};
 

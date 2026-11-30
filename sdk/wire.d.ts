@@ -6,9 +6,7 @@ import { type ChangeActor } from "./vocabulary.js";
  * says: a `PlatformError` of the code `unreadable` (the SDK's own; not a
  * refusal and not a failure the host reported).
  */
-export declare function unreadable(what?: string): PlatformError<"unreadable">;
-/** Whether `error` is the one `unreadable()` makes. */
-export declare function isUnreadable(error: unknown): boolean;
+export declare function unreadable(what: string): PlatformError<"unreadable">;
 /** One text value of a row (Postgres's own print of it), or null. */
 export type Cell = string | null;
 /** A row: one cell for each column. */

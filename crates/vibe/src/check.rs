@@ -34,7 +34,7 @@
 
 use serde_json::Value;
 
-use crate::statement::MAX_PARSED_BYTES;
+use crate::statement::Parsed;
 
 /// Functions refused by name.
 pub const FUNCTIONS: [&str; 9] = [
@@ -59,19 +59,36 @@ pub const RELATIONS: [&str; 3] = ["pg_authid", "pg_shadow", "pg_stat_activity"];
 /// The statement kinds allowed, as the parser names its nodes.
 const KINDS: [&str; 4] = ["SelectStmt", "InsertStmt", "UpdateStmt", "DeleteStmt"];
 
-/// Why the check refused a statement.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Why the check refused a statement: the one enum of these words, which
+/// the host writes into the answer (`{ error: { kind: "statement", reason } }`)
+/// and renders into the SDK's vocabulary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Reason {
+    #[serde(rename = "several-statements")]
     SeveralStatements,
+    #[serde(rename = "unparsed")]
     Unparsed,
+    #[serde(rename = "kind-not-allowed")]
     KindNotAllowed,
+    #[serde(rename = "function-not-allowed")]
     FunctionNotAllowed,
+    #[serde(rename = "relation-not-allowed")]
     RelationNotAllowed,
 }
 
 impl Reason {
+    /// Every reason, in the order the SDK lists them.
+    pub const ALL: &'static [Self] = &[
+        Self::SeveralStatements,
+        Self::Unparsed,
+        Self::KindNotAllowed,
+        Self::FunctionNotAllowed,
+        Self::RelationNotAllowed,
+    ];
+
     /// As Application code receives it.
-    pub fn name(self) -> &'static str {
+    #[must_use]
+    pub const fn word(self) -> &'static str {
         match self {
             Self::SeveralStatements => "several-statements",
             Self::Unparsed => "unparsed",
@@ -99,17 +116,20 @@ impl Refused {
 
 /// Whether `sql` may be sent to a shared database.
 pub fn check(sql: &str) -> Result<(), Refused> {
+    check_parsed(&Parsed::of(sql))
+}
+
+/// The same, of a statement already parsed (once, for the Operation log, the
+/// kind of operation and this).
+pub fn check_parsed(parsed: &Parsed) -> Result<(), Refused> {
     let unparsed = || {
         Refused::new(
             Reason::Unparsed,
             "Postgres's parser cannot read the statement: correct its syntax (statements longer than 1 MiB are not read)".into(),
         )
     };
-    if sql.len() > MAX_PARSED_BYTES {
-        return Err(unparsed());
-    }
-    let parsed = pg_query::parse(sql, 0).map_err(|_| unparsed())?;
-    match parsed.protobuf.stmts.len() {
+    let tree = parsed.tree().ok_or_else(unparsed)?;
+    match tree.stmts.len() {
         0 => {
             return Err(Refused::new(
                 Reason::KindNotAllowed,
@@ -125,7 +145,7 @@ pub fn check(sql: &str) -> Result<(), Refused> {
         }
     }
     // The parser's own node types, as JSON, to be walked whole.
-    let tree = serde_json::to_value(&parsed.protobuf).map_err(|_| unparsed())?;
+    let tree = serde_json::to_value(tree).map_err(|_| unparsed())?;
     let top = tree
         .get("stmts")
         .and_then(|s| s.get(0))
@@ -242,6 +262,7 @@ fn kind_not_allowed(kind: &str) -> Refused {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::statement::MAX_PARSED_BYTES;
 
     fn reason(sql: &str) -> Option<Reason> {
         check(sql).err().map(|refused| refused.reason)

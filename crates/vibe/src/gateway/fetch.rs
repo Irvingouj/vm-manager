@@ -31,24 +31,18 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::time::Instant;
 
 use super::transaction::ended_why;
-use super::{
-    Answer, Decision, MALFORMED, Operations, PlatformGateway, Refusal, error_to_wire, ok_to_wire,
-};
+use super::vocabulary::{FailureKind, LimitWord, OperationActor, Reason};
+use super::wire::{Fetched, Stream, Why};
+use super::{Decision, Failed, MALFORMED, Operations, PlatformGateway, Refusal, Said};
 use crate::log;
 use crate::oplog::{Ending, Entry, OperationLog};
 use crate::outbound::request::{self, Args, BodyArg, Redirect};
 use crate::outbound::target::{self, Target};
-use crate::outbound::wire::{self, Failed, NotConnected, Payload};
+use crate::outbound::wire::{self, Failed as Exchanged, NotConnected, Payload};
 use crate::outbound::{Itself, Outbound, PrivateRanges, Program};
 use crate::runner::InFlight;
 use crate::storage::bodies::Bodies;
 use crate::task::OwnedTask;
-
-/// The refusal reasons of a call.
-const NOT_HTTPS: &str = "not-https";
-const PLATFORM_ITSELF: &str = "platform-itself";
-const HOST_NOT_LISTED: &str = "host-not-listed";
-const ADDRESS_NOT_ALLOWED: &str = "address-not-allowed";
 
 /// The longest the headers of an answer may take, from the decision.
 const HEAD_TIME: Duration = Duration::from_secs(30);
@@ -118,37 +112,23 @@ pub struct FetchDecision {
     pub host: Option<String>,
 }
 
-fn refusal(reason: &'static str, host: Option<&str>, fix: String) -> Refusal {
-    let mut refusal = Refusal::new(reason, fix);
-    refusal.details.insert(
-        "host".into(),
-        host.map_or(Value::Null, |host| Value::String(host.to_owned())),
-    );
-    refusal
+fn refusal(reason: Reason, host: Option<&str>, fix: String) -> Refusal {
+    Refusal::bare(reason, fix).with_host(host)
 }
 
 /// A refusal every operation has, with the call's `host` in it.
-pub(super) fn with_host(mut refusal: Refusal, host: Option<&str>) -> Refusal {
-    refusal.details.insert(
-        "host".into(),
-        host.map_or(Value::Null, |host| Value::String(host.to_owned())),
-    );
-    refusal
+pub(super) fn with_host(refusal: Refusal, host: Option<&str>) -> Refusal {
+    refusal.with_host(host)
 }
 
 /// A refusal at a redirect holds the host the redirect came from.
-pub(super) fn redirected(mut refusal: Refusal, from: Option<&str>) -> Refusal {
-    if let Some(from) = from {
-        refusal
-            .details
-            .insert("redirected_from".into(), Value::String(from.to_owned()));
-    }
-    refusal
+pub(super) fn redirected(refusal: Refusal, from: Option<&str>) -> Refusal {
+    refusal.redirected_from(from)
 }
 
 pub(super) fn not_https(host: Option<&str>) -> Refusal {
     refusal(
-        NOT_HTTPS,
+        Reason::NotHttps,
         host,
         "an Application calls the outside over `https:` only, with no user or password in the address: use `https://<host>/...`".into(),
     )
@@ -156,7 +136,7 @@ pub(super) fn not_https(host: Option<&str>) -> Refusal {
 
 pub(super) fn platform_itself(host: &str) -> Refusal {
     refusal(
-        PLATFORM_ITSELF,
+        Reason::PlatformItself,
         Some(host),
         "an Application does not call the platform itself (its own domain, another Application, or the API) with `fetch`: use the platform's own operations instead".into(),
     )
@@ -168,31 +148,23 @@ pub(super) fn not_listed(host: &str, local: bool) -> Refusal {
     } else {
         "only a Platform administrator can allow a host: ask one to run `vibe admin outbound add <host>`; `vibe outbound` shows what may be called now"
     };
-    refusal(HOST_NOT_LISTED, Some(host), fix.into())
+    refusal(Reason::HostNotListed, Some(host), fix.into())
 }
 
 pub(super) fn address_not_allowed(host: &str) -> Refusal {
     refusal(
-        ADDRESS_NOT_ALLOWED,
+        Reason::AddressNotAllowed,
         Some(host),
         "the platform does not call addresses inside the company's network or the machine itself, whatever the list says: only a host whose address is on the public Internet can be called".into(),
     )
 }
 
-fn failure(value: Value) -> Value {
-    error_to_wire(value)
+fn unavailable() -> Said {
+    Failed::unavailable().into()
 }
 
-fn unavailable() -> Value {
-    failure(json!({ "kind": "unavailable" }))
-}
-
-fn unreachable_why(why: &str) -> Value {
-    failure(json!({ "kind": "unreachable", "why": why }))
-}
-
-fn limit(which: &str) -> Value {
-    failure(json!({ "kind": "limit", "limit": which }))
+fn limit(which: LimitWord) -> Failed {
+    Failed::limit(which)
 }
 
 /// What a call does with its body on a later hop.
@@ -256,10 +228,7 @@ impl PlatformGateway {
         // no place is answered at once, with no entry and no task.
         let Some(admitted) = self.admit(in_flight) else {
             return FetchDecision {
-                decision: Decision {
-                    refused: Some(super::LIMIT),
-                    answer: Box::pin(std::future::ready(unavailable())),
-                },
+                decision: Decision::answered(Some(super::LIMIT), unavailable()),
                 host: None,
             };
         };
@@ -275,12 +244,10 @@ impl PlatformGateway {
             Ok(args) => args,
             Err(problem) => {
                 return FetchDecision {
-                    decision: Decision {
-                        refused: Some(MALFORMED),
-                        answer: Box::pin(std::future::ready(error_to_wire(
-                            json!({ "kind": "malformed", "message": problem.to_string() }),
-                        ))),
-                    },
+                    decision: Decision::answered(
+                        Some(MALFORMED),
+                        Failed::malformed(problem.to_string()).into(),
+                    ),
                     host: None,
                 };
             }
@@ -314,13 +281,11 @@ impl PlatformGateway {
         };
         if !known {
             return FetchDecision {
-                decision: Decision {
-                    refused: Some(MALFORMED),
-                    answer: Box::pin(std::future::ready(error_to_wire(json!({
-                        "kind": "malformed",
-                        "message": "`body` names a stream that is not one of this request's",
-                    })))),
-                },
+                decision: Decision::answered(
+                    Some(MALFORMED),
+                    Failed::malformed("`body` names a stream that is not one of this request's")
+                        .into(),
+                ),
                 host: None,
             };
         }
@@ -343,13 +308,13 @@ impl PlatformGateway {
                         },
                         None => {
                             return FetchDecision {
-                                decision: Decision {
-                                    refused: Some(MALFORMED),
-                                    answer: Box::pin(std::future::ready(error_to_wire(json!({
-                                        "kind": "malformed",
-                                        "message": "`body` is a stream that was already given to another call of this request",
-                                    })))),
-                                },
+                                decision: Decision::answered(
+                                    Some(MALFORMED),
+                                    Failed::malformed(
+                                        "`body` is a stream that was already given to another call of this request",
+                                    )
+                                    .into(),
+                                ),
                                 host: None,
                             };
                         }
@@ -372,10 +337,7 @@ impl PlatformGateway {
             admitted: Some(admitted),
         };
         FetchDecision {
-            decision: Decision {
-                refused: None,
-                answer: self.run_work(work),
-            },
+            decision: Decision::pending(None, self.run_work(work)),
             host: Some(text),
         }
     }
@@ -409,17 +371,16 @@ impl PlatformGateway {
         admitted: Arc<Admitted>,
     ) -> FetchDecision {
         let reason = refusal.reason;
-        let wire = refusal.to_wire();
-        let immediate = wire.clone();
+        let said = Said::refusal(refusal);
         // A refusal with no address has no entry of its own, but for the
         // ones that are the call's alone: no request, a disabled
         // Application.
         let entry_host = host.clone();
         let has_entry =
             host.is_some() || matches!(reason, super::NO_REQUEST | super::APPLICATION_DISABLED);
-        let answer: Answer = if !has_entry {
+        let answer: Pending = if !has_entry {
             drop(admitted);
-            Box::pin(std::future::ready(wire))
+            Box::pin(std::future::ready(said))
         } else {
             let log = Arc::clone(&self.log);
             let in_flight = Arc::clone(in_flight);
@@ -429,7 +390,7 @@ impl PlatformGateway {
                 if let Err(error) = log.refused(&entry, reason).await {
                     unlogged(&in_flight, &error);
                 }
-                wire
+                said
             };
             if active {
                 self.spawn_answer(write, admitted)
@@ -449,14 +410,11 @@ impl PlatformGateway {
                         json!({ "problem": "the entry of a refused fetch was not written" }),
                     ),
                 }
-                Box::pin(std::future::ready(immediate))
+                Box::pin(std::future::ready(Said::refusal(refusal)))
             }
         };
         FetchDecision {
-            decision: Decision {
-                refused: Some(reason),
-                answer,
-            },
+            decision: Decision::pending(Some(reason), answer),
             host,
         }
     }
@@ -468,9 +426,9 @@ impl PlatformGateway {
     /// the future the code's answer comes from holds it until it resolves.
     fn spawn_answer(
         &self,
-        future: impl Future<Output = Value> + Send + 'static,
+        future: impl Future<Output = Said> + Send + 'static,
         admitted: Arc<Admitted>,
-    ) -> Answer {
+    ) -> Pending {
         let operations: Arc<Operations> = Arc::clone(&self.operations);
         let (reply, answer) = oneshot::channel();
         operations.spawn(async move {
@@ -488,7 +446,7 @@ impl PlatformGateway {
         })
     }
 
-    fn run_work(&self, work: Work) -> Answer {
+    fn run_work(&self, work: Work) -> Pending {
         let Some(admitted) = work.admitted.as_ref().map(Arc::clone) else {
             return Box::pin(std::future::ready(unavailable()));
         };
@@ -497,6 +455,9 @@ impl PlatformGateway {
 }
 
 use std::future::Future;
+
+/// An answer not yet made.
+type Pending = std::pin::Pin<Box<dyn Future<Output = Said> + Send>>;
 
 /// The decision of memory on a call to `target`.
 fn decide(calls: &Calls, target: &Target, from: Option<&str>) -> Option<Refusal> {
@@ -508,14 +469,7 @@ fn decide(calls: &Calls, target: &Target, from: Option<&str>) -> Option<Refusal>
     } else {
         None
     };
-    found.map(|mut refusal| {
-        if let Some(from) = from {
-            refusal
-                .details
-                .insert("redirected_from".into(), Value::String(from.to_owned()));
-        }
-        refusal
-    })
+    found.map(|refusal| refusal.redirected_from(from))
 }
 
 fn entry_of<'a>(in_flight: &'a InFlight, active: bool, host: Option<&'a str>) -> Entry<'a> {
@@ -525,7 +479,7 @@ fn entry_of<'a>(in_flight: &'a InFlight, active: bool, host: Option<&'a str>) ->
         application: &in_flight.application,
         version: in_flight.version,
         resource: None,
-        actor: "user",
+        actor: OperationActor::User.word(),
         operation: "fetch",
         statement: None,
         transaction: None,
@@ -538,7 +492,7 @@ fn unlogged(in_flight: &InFlight, error: &crate::platform_db::DbError) {
         "operation-log-failed",
         json!({
             "application": &*in_flight.application,
-            "resource": Value::Null,
+            "resource": Option::<&str>::None,
             "own_database": false,
             "error": error.to_string(),
         }),
@@ -580,7 +534,7 @@ impl NotPlaced {
 
     fn as_str(self) -> &'static str {
         match self {
-            Self::Unavailable => "unavailable",
+            Self::Unavailable => FailureKind::Unavailable.word(),
             Self::ApplicationDisabled => super::APPLICATION_DISABLED,
             Self::RequestEnded => super::transaction::REQUEST_ENDED,
         }
@@ -612,7 +566,7 @@ enum Hop {
     /// Refused after the entry was begun: a name that resolved to an
     /// address never called.
     Refused,
-    Failed(&'static str, Value),
+    Failed(Failed),
     Head(Box<wire::Head>),
 }
 
@@ -624,7 +578,7 @@ enum Next {
         method: &'static str,
         drop_body: bool,
     },
-    Fail(&'static str, Value),
+    Fail(Failed),
 }
 
 impl Work {
@@ -632,15 +586,15 @@ impl Work {
         entry_of(&self.in_flight, self.active, host)
     }
 
-    async fn ended_answer(&self) -> Value {
+    async fn ended_answer(&self) -> Said {
         if self.in_flight.stop.is_stopped() {
-            with_host(Refusal::application_disabled(), None).to_wire()
+            Said::refusal(&with_host(Refusal::application_disabled(), None))
         } else {
             unavailable()
         }
     }
 
-    async fn run(mut self) -> Value {
+    async fn run(mut self) -> Said {
         let mut from: Option<String> = None;
         let mut redirects = 0_u32;
         let mut holding: Option<Holding> = None;
@@ -652,15 +606,18 @@ impl Work {
                 // No place for the call: its whole entry, failed, and the
                 // answer at once.
                 let entry = self.entry(Some(&text));
-                return match self.log.failed(&entry, "unavailable").await {
+                return match self
+                    .log
+                    .failed(&entry, FailureKind::Unavailable.word())
+                    .await
+                {
                     Ok(()) => unavailable(),
                     Err(error) => {
                         unlogged(&self.in_flight, &error);
-                        redirected(
+                        Said::refusal(&redirected(
                             with_host(Refusal::log_unavailable(None), Some(&text)),
                             from.as_deref(),
-                        )
-                        .to_wire()
+                        ))
                     }
                 };
             }
@@ -675,18 +632,17 @@ impl Work {
                 if let Err(error) = self.log.refused(&entry, refusal.reason).await {
                     unlogged(&self.in_flight, &error);
                 }
-                return refusal.to_wire();
+                return Said::refusal(&refusal);
             }
             let entry = self.entry(Some(&text));
             let id = match self.log.begin(&entry).await {
                 Ok(id) => id,
                 Err(error) => {
                     unlogged(&self.in_flight, &error);
-                    return redirected(
+                    return Said::refusal(&redirected(
                         with_host(Refusal::log_unavailable(None), Some(&text)),
                         from.as_deref(),
-                    )
-                    .to_wire();
+                    ));
                 }
             };
             let elapsed = || Some(u64::try_from(decided.elapsed().as_millis()).unwrap_or(u64::MAX));
@@ -714,29 +670,26 @@ impl Work {
                 Hop::Refused => {
                     if let Err(error) = self
                         .log
-                        .finish_refused(id, ADDRESS_NOT_ALLOWED, elapsed())
+                        .finish_refused(id, Reason::AddressNotAllowed.word(), elapsed())
                         .await
                     {
                         unlogged(&self.in_flight, &error);
                     }
-                    let mut refusal = address_not_allowed(&text);
-                    if let Some(from) = &from {
-                        refusal
-                            .details
-                            .insert("redirected_from".into(), Value::String(from.clone()));
-                    }
-                    return refusal.to_wire();
+                    let refusal = address_not_allowed(&text).redirected_from(from.as_deref());
+                    return Said::refusal(&refusal);
                 }
-                Hop::Failed(error, answer) => {
-                    self.finish(id, &failed_ending(error, elapsed())).await;
-                    return answer;
+                Hop::Failed(failed) => {
+                    self.finish(id, &failed_ending(failed.entry_word(), elapsed()))
+                        .await;
+                    return Said::failure(&failed);
                 }
                 Hop::Head(head) => head,
             };
             match self.next(&head, redirects) {
-                Next::Fail(error, answer) => {
-                    self.finish(id, &failed_ending(error, elapsed())).await;
-                    return answer;
+                Next::Fail(failed) => {
+                    self.finish(id, &failed_ending(failed.entry_word(), elapsed()))
+                        .await;
+                    return Said::failure(&failed);
                 }
                 Next::Answer => {
                     let ended = Ending {
@@ -792,19 +745,15 @@ impl Work {
                         }
                         Err(host) => {
                             // Not `https:`: a call of its own, refused.
-                            let mut refusal = not_https(host.as_deref());
-                            if let Some(from) = &from {
-                                refusal
-                                    .details
-                                    .insert("redirected_from".into(), Value::String(from.clone()));
-                            }
+                            let refusal =
+                                not_https(host.as_deref()).redirected_from(from.as_deref());
                             if host.is_some() {
                                 let entry = self.entry(host.as_deref());
                                 if let Err(error) = self.log.refused(&entry, refusal.reason).await {
                                     unlogged(&self.in_flight, &error);
                                 }
                             }
-                            return refusal.to_wire();
+                            return Said::refusal(&refusal);
                         }
                     }
                 }
@@ -853,7 +802,7 @@ impl Work {
         let overall = self.cut_short(decided + HEAD_TIME);
         let bodies = Arc::clone(&self.in_flight.bodies);
         let Ok(tls) = crate::trust::client_config() else {
-            return Hop::Failed("unreachable", unreachable_why("tls"));
+            return Hop::Failed(Failed::unreachable(Why::Tls));
         };
         let connected = tokio::select! {
             biased;
@@ -863,12 +812,12 @@ impl Work {
         let stream = match connected {
             Ok(stream) => stream,
             Err(NotConnected::NotAllowed) => return Hop::Refused,
-            Err(NotConnected::Dns) => return Hop::Failed("unreachable", unreachable_why("dns")),
+            Err(NotConnected::Dns) => return Hop::Failed(Failed::unreachable(Why::Dns)),
             Err(NotConnected::Connect) => {
-                return Hop::Failed("unreachable", unreachable_why("connect"));
+                return Hop::Failed(Failed::unreachable(Why::Connect));
             }
-            Err(NotConnected::Tls) => return Hop::Failed("unreachable", unreachable_why("tls")),
-            Err(NotConnected::Time) => return Hop::Failed("time", limit("time")),
+            Err(NotConnected::Tls) => return Hop::Failed(Failed::unreachable(Why::Tls)),
+            Err(NotConnected::Time) => return Hop::Failed(limit(LimitWord::Time)),
         };
         let payload = match &mut self.body {
             Payloads::None => Payload::empty(),
@@ -880,7 +829,7 @@ impl Work {
         };
         let uploaded = payload.failed();
         let Some(request) = self.build(payload) else {
-            return Hop::Failed("unreachable", unreachable_why("protocol"));
+            return Hop::Failed(Failed::unreachable(Why::Protocol));
         };
         let exchange = tokio::time::timeout_at(overall, wire::exchange(stream, request, &uploaded));
         let exchanged = tokio::select! {
@@ -889,13 +838,11 @@ impl Work {
             exchanged = exchange => exchanged,
         };
         match exchanged {
-            Err(_) => Hop::Failed("time", limit("time")),
-            Ok(Err(Failed::Protocol)) => Hop::Failed("unreachable", unreachable_why("protocol")),
-            Ok(Err(Failed::Headers)) => Hop::Failed("headers", limit("headers")),
-            Ok(Err(Failed::BodyTooLarge)) => Hop::Failed("bytes", limit("bytes")),
-            Ok(Err(Failed::BodyFailed)) => {
-                Hop::Failed("body-failed", failure(json!({ "kind": "body-failed" })))
-            }
+            Err(_) => Hop::Failed(limit(LimitWord::Time)),
+            Ok(Err(Exchanged::Protocol)) => Hop::Failed(Failed::unreachable(Why::Protocol)),
+            Ok(Err(Exchanged::Headers)) => Hop::Failed(limit(LimitWord::Headers)),
+            Ok(Err(Exchanged::BodyTooLarge)) => Hop::Failed(limit(LimitWord::Bytes)),
+            Ok(Err(Exchanged::BodyFailed)) => Hop::Failed(Failed::body_failed()),
             Ok(Ok(head)) => Hop::Head(Box::new(head)),
         }
     }
@@ -935,7 +882,7 @@ impl Work {
         let response = &head.response;
         let status = response.status().as_u16();
         if status < 200 {
-            return Next::Fail("unreachable", unreachable_why("protocol"));
+            return Next::Fail(Failed::unreachable(Why::Protocol));
         }
         let headers = response.headers();
         let bytes: usize = headers
@@ -943,24 +890,21 @@ impl Work {
             .map(|(name, value)| name.as_str().len() + value.len())
             .sum();
         if headers.len() > wire::MOST_HEADERS || bytes > wire::MOST_HEADER_BYTES {
-            return Next::Fail("headers", limit("headers"));
+            return Next::Fail(limit(LimitWord::Headers));
         }
         let Some(location) = redirect_location(status, headers) else {
             return Next::Answer;
         };
         match self.redirect {
             Redirect::Manual => Next::Answer,
-            Redirect::Error => Next::Fail("redirect", failure(json!({ "kind": "redirect" }))),
+            Redirect::Error => Next::Fail(Failed::redirect()),
             Redirect::Follow => {
                 if redirects >= MOST_REDIRECTS {
-                    return Next::Fail("redirects", limit("redirects"));
+                    return Next::Fail(limit(LimitWord::Redirects));
                 }
                 let (method, drop_body) = request::after_redirect(status, self.method);
                 if !drop_body && matches!(self.body, Payloads::Stream { .. }) {
-                    return Next::Fail(
-                        "body-not-replayable",
-                        failure(json!({ "kind": "body-not-replayable" })),
-                    );
+                    return Next::Fail(Failed::body_not_replayable());
                 }
                 let to = match self.target.url.join(location) {
                     Ok(next) => target::read(next.as_str()),
@@ -978,7 +922,7 @@ impl Work {
     /// The answer the code gets: the status and headers, and the body as a
     /// stream the host feeds, passed on by a pump that owns the
     /// connection and what the call holds.
-    fn answer(&self, head: wire::Head, holding: Holding, redirected: bool) -> Value {
+    fn answer(&self, head: wire::Head, holding: Holding, redirected: bool) -> Said {
         let wire::Head {
             response,
             connection,
@@ -1016,7 +960,7 @@ impl Work {
             self.in_flight.bodies.hold(id, pump, length);
             Some(id)
         };
-        let headers: Vec<Value> = parts
+        let headers: Vec<(&str, String)> = parts
             .headers
             .iter()
             .filter(|(name, _)| {
@@ -1025,16 +969,16 @@ impl Work {
                     "connection" | "transfer-encoding" | "keep-alive"
                 )
             })
-            .map(|(name, value)| json!([name.as_str(), latin1(value.as_bytes())]))
+            .map(|(name, value)| (name.as_str(), latin1(value.as_bytes())))
             .collect();
-        ok_to_wire(json!({
-            "status": status.as_u16(),
-            "statusText": status.canonical_reason().unwrap_or(""),
-            "headers": headers,
-            "url": self.target.url.as_str(),
-            "redirected": redirected,
-            "body": stream.map(|id| json!({ "$stream": id })),
-        }))
+        Said::ok(&Fetched {
+            status: status.as_u16(),
+            status_text: status.canonical_reason().unwrap_or(""),
+            headers,
+            url: self.target.url.as_str(),
+            redirected,
+            body: stream.map(|stream| Stream { stream }),
+        })
     }
 }
 

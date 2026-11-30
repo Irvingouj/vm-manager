@@ -71,10 +71,10 @@ const JSON_MACRO: [(&str, usize); 65] = [
     ("crates/vibe/src/dashboard/mod.rs", 2),
     ("crates/vibe/src/executor/identity.rs", 1),
     ("crates/vibe/src/executor/mod.rs", 2),
-    ("crates/vibe/src/gateway/fetch.rs", 14),
-    ("crates/vibe/src/gateway/mod.rs", 22),
-    ("crates/vibe/src/gateway/storage.rs", 12),
-    ("crates/vibe/src/gateway/transaction.rs", 10),
+    ("crates/vibe/src/gateway/fetch.rs", 2),
+    ("crates/vibe/src/gateway/mod.rs", 3),
+    ("crates/vibe/src/gateway/storage.rs", 2),
+    ("crates/vibe/src/gateway/transaction.rs", 1),
     ("crates/vibe/src/ingress.rs", 3),
     ("crates/vibe/src/log.rs", 1),
     ("crates/vibe/src/oidc/connection.rs", 4),
@@ -138,10 +138,10 @@ const VALUE_AND_MAP: [(&str, usize); 49] = [
     ("crates/vibe/src/dashboard/admin.rs", 8),
     ("crates/vibe/src/executor/mod.rs", 7),
     ("crates/vibe/src/executor/wire.rs", 11),
-    ("crates/vibe/src/gateway/fetch.rs", 23),
-    ("crates/vibe/src/gateway/mod.rs", 76),
-    ("crates/vibe/src/gateway/storage.rs", 45),
-    ("crates/vibe/src/gateway/transaction.rs", 10),
+    ("crates/vibe/src/gateway/args.rs", 10),
+    ("crates/vibe/src/gateway/fetch.rs", 2),
+    ("crates/vibe/src/gateway/mod.rs", 6),
+    ("crates/vibe/src/gateway/wire.rs", 10),
     ("crates/vibe/src/log.rs", 15),
     ("crates/vibe/src/oidc/connection.rs", 2),
     ("crates/vibe/src/oidc/provider.rs", 11),
@@ -180,13 +180,11 @@ const VALUE_AND_MAP: [(&str, usize); 49] = [
 ];
 
 /// `.get("` by file, in files that mention `serde_json`.
-const GET_BY_NAME: [(&str, usize); 19] = [
+const GET_BY_NAME: [(&str, usize); 17] = [
     ("crates/vibe/src/api/admin.rs", 1),
     ("crates/vibe/src/api/forms.rs", 9),
     ("crates/vibe/src/check.rs", 9),
     ("crates/vibe/src/dashboard/admin.rs", 2),
-    ("crates/vibe/src/gateway/mod.rs", 17),
-    ("crates/vibe/src/gateway/storage.rs", 3),
     ("crates/vibe/src/oidc/provider.rs", 5),
     ("crates/vibe/src/oidc/token.rs", 16),
     ("crates/vibe/src/outbound/request.rs", 9),
@@ -207,9 +205,8 @@ const POINTER: [(&str, usize); 1] = [("crates/vibe/src/tool/check.rs", 1)];
 
 /// `.as_object(` and `.as_array(` by file, in files that mention
 /// `serde_json` or `Value`.
-const AS_OBJECT_OR_ARRAY: [(&str, usize); 9] = [
+const AS_OBJECT_OR_ARRAY: [(&str, usize); 8] = [
     ("crates/vibe/src/check.rs", 1),
-    ("crates/vibe/src/gateway/mod.rs", 4),
     ("crates/vibe/src/oidc/token.rs", 2),
     ("crates/vibe/src/outbound/request.rs", 1),
     ("crates/vibe/src/own_db/structure.rs", 1),
@@ -232,8 +229,10 @@ const INDEX_BY_NAME: [(&str, usize); 7] = [
 ];
 
 /// `to_value(` and `from_value(` by file.
-const TO_AND_FROM_VALUE: [(&str, usize); 3] = [
+const TO_AND_FROM_VALUE: [(&str, usize); 4] = [
     ("crates/vibe/src/check.rs", 1),
+    // The one place a gateway shape becomes the `Value` the boundary takes.
+    ("crates/vibe/src/gateway/wire.rs", 1),
     ("crates/vibe/src/registry/versions.rs", 2),
     ("crates/vibe/src/tool/local/run.rs", 2),
 ];

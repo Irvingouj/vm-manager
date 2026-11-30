@@ -78,7 +78,11 @@ The bundler (`vm-sdk` tooling's `bundle`) with no output throws an `Error`; it w
 The SDK no longer reads SQL to tell a read from a write. It sends the host one operation, `sql`, and the host's parser decides: a `SELECT` (with or without `WITH`, and a `VALUES` list) is a `query`, anything else an `execute`. The Operation log and the Authorization decision see `query` or `execute` as before. Differences an Application can see:
 
 - A `VALUES (...)` or `TABLE` statement run through `sql` is a read (the old lexer sent it as a write).
-- A statement Postgres cannot parse is a write: with only `read` Access it is refused `declared-lower` or `no-grant`, where a malformed `select` used to reach the database and fail there with a syntax error.
+- A statement Postgres cannot parse is classified by its first token: one that starts `select`, `with` or `(` is a read and fails at the database with its syntax error, as before; any other is a write. Only the first statement of a text counts.
+- The `host-call` record of the log (`vibe logs`) names the operation `sql` for a statement; the Operation log still says `query` or `execute`.
+- A host older than the SDK does not know `sql` and refuses it `unknown-operation`: deploy the platform before the Applications that carry this SDK.
+- A refusal or failure whose shape the SDK does not know but whose word it knows rejects with the code `unknown` and keeps `refused` as the host said. `JSON.stringify(error)` of a `PlatformError` differs from the old classes'.
+- The host refuses arguments with an unknown member as `malformed` (it ignored them before); the SDK sends none.
 
 Versions already deployed carry the old SDK in their bundle and go on sending `query` and `execute`, which the platform accepts as before.
 

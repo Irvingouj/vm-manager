@@ -1,5 +1,17 @@
 {
   "//": "Made by crates/vibe/src/gateway/wire_samples.rs. Do not edit: VIBE_WRITE_VOCABULARY=1 cargo test -p vibe --lib wire_samples",
+  "begins": [
+    {
+      "ok": {
+        "tx": "tx-1"
+      }
+    }
+  ],
+  "deletes": [
+    {
+      "ok": {}
+    }
+  ],
   "failures": [
     {
       "kind": "statement",
@@ -12,14 +24,369 @@
       "message": "duplicate key"
     },
     {
-      "kind": "limit",
-      "limit": "rows"
-    },
-    {
       "kind": "unavailable"
     },
     {
       "kind": "body-failed"
+    },
+    {
+      "kind": "malformed",
+      "message": "`sql` must be one statement, as a string"
+    },
+    {
+      "kind": "no-transaction",
+      "message": "this is not an open transaction of the request in flight: a transaction id works only in the request that began it, until it is committed, rolled back or ended by the platform; begin a new one with tx.begin"
+    },
+    {
+      "kind": "read-only-resource",
+      "message": "use query"
+    },
+    {
+      "kind": "invalid-key",
+      "message": "a key is not empty",
+      "rule": "empty"
+    },
+    {
+      "kind": "key-conflict",
+      "message": "a file and a folder of the same name cannot both exist: a file is a folder of this key, or this key is a folder of other files"
+    },
+    {
+      "kind": "full",
+      "message": "the disk or the quota of the Storage Resource is full: ask the Resource's contact to make room"
+    },
+    {
+      "kind": "not-reachable",
+      "reason": "link"
+    },
+    {
+      "kind": "transaction-aborted",
+      "message": "a statement in the transaction had failed, so it was rolled back instead of committed: nothing it did was kept"
+    },
+    {
+      "kind": "redirect"
+    },
+    {
+      "kind": "body-not-replayable"
+    },
+    {
+      "kind": "limit",
+      "limit": "arguments"
+    },
+    {
+      "kind": "limit",
+      "limit": "bytes"
+    },
+    {
+      "kind": "limit",
+      "limit": "calls"
+    },
+    {
+      "kind": "limit",
+      "limit": "headers"
+    },
+    {
+      "kind": "limit",
+      "limit": "redirects"
+    },
+    {
+      "kind": "limit",
+      "limit": "rows"
+    },
+    {
+      "kind": "limit",
+      "limit": "time"
+    },
+    {
+      "kind": "limit",
+      "limit": "transactions"
+    },
+    {
+      "kind": "unreachable",
+      "why": "dns"
+    },
+    {
+      "kind": "unreachable",
+      "why": "connect"
+    },
+    {
+      "kind": "unreachable",
+      "why": "tls"
+    },
+    {
+      "kind": "unreachable",
+      "why": "protocol"
+    }
+  ],
+  "fetches": [
+    {
+      "ok": {
+        "body": {
+          "$stream": 9
+        },
+        "headers": [
+          [
+            "content-type",
+            "text/plain"
+          ]
+        ],
+        "redirected": false,
+        "status": 200,
+        "statusText": "OK",
+        "url": "https://example.com/"
+      }
+    }
+  ],
+  "files": [
+    {
+      "body": {
+        "$stream": 7
+      },
+      "content_type": "application/pdf",
+      "key": "reports/q3.pdf",
+      "last_modified": "2023-11-14T22:13:20Z",
+      "size": 1234
+    }
+  ],
+  "heads": [
+    {
+      "ok": {
+        "content_type": "application/pdf",
+        "key": "reports/q3.pdf",
+        "last_modified": "2023-11-14T22:13:20Z",
+        "size": 1234
+      }
+    },
+    {
+      "ok": null
+    }
+  ],
+  "histories": [
+    {
+      "ok": {
+        "changes": [
+          {
+            "actor": "user",
+            "application": "tickets",
+            "at": "2026-11-29T10:00:00.000000Z",
+            "changed": null,
+            "id": "9",
+            "key": {
+              "id": 1
+            },
+            "kind": "insert",
+            "migration": null,
+            "new": [
+              "1",
+              "a"
+            ],
+            "old": null,
+            "request": "req-1",
+            "structure": null,
+            "user_id": "u-1"
+          },
+          {
+            "actor": "application",
+            "application": "tickets",
+            "at": "2026-11-29T10:00:00.000000Z",
+            "changed": [
+              "name"
+            ],
+            "id": "8",
+            "key": {
+              "id": 1
+            },
+            "kind": "update",
+            "migration": null,
+            "new": [
+              "1",
+              "b"
+            ],
+            "old": [
+              "1",
+              "a"
+            ],
+            "request": "req-1",
+            "structure": null,
+            "user_id": "u-1"
+          },
+          {
+            "actor": "user",
+            "application": "tickets",
+            "at": "2026-11-29T10:00:00.000000Z",
+            "changed": null,
+            "id": "7",
+            "key": {
+              "id": 1
+            },
+            "kind": "delete",
+            "migration": null,
+            "new": null,
+            "old": [
+              "1",
+              "b"
+            ],
+            "request": "req-1",
+            "structure": null,
+            "user_id": "u-1"
+          },
+          {
+            "actor": "migration",
+            "application": "tickets",
+            "at": "2026-11-29T10:00:00.000000Z",
+            "changed": null,
+            "id": "6",
+            "key": null,
+            "kind": "structure",
+            "migration": "0001",
+            "new": null,
+            "old": null,
+            "request": null,
+            "structure": {
+              "change": "column-type",
+              "column": "name",
+              "from": "text",
+              "to": "integer"
+            },
+            "user_id": "u-1"
+          },
+          {
+            "actor": "migration",
+            "application": "tickets",
+            "at": "2026-11-29T10:00:00.000000Z",
+            "changed": null,
+            "id": "5",
+            "key": null,
+            "kind": "structure",
+            "migration": "0001",
+            "new": null,
+            "old": null,
+            "request": null,
+            "structure": {
+              "change": "column-dropped",
+              "column": "name"
+            },
+            "user_id": "u-1"
+          },
+          {
+            "actor": "migration",
+            "application": "tickets",
+            "at": "2026-11-29T10:00:00.000000Z",
+            "changed": null,
+            "id": "4",
+            "key": null,
+            "kind": "structure",
+            "migration": "0001",
+            "new": null,
+            "old": null,
+            "request": null,
+            "structure": {
+              "change": "table-dropped"
+            },
+            "user_id": "u-1"
+          },
+          {
+            "actor": "migration",
+            "application": "tickets",
+            "at": "2026-11-29T10:00:00.000000Z",
+            "changed": null,
+            "id": "3",
+            "key": null,
+            "kind": "structure",
+            "migration": "0001",
+            "new": null,
+            "old": null,
+            "request": null,
+            "structure": {
+              "change": "table-replaced"
+            },
+            "user_id": "u-1"
+          },
+          {
+            "actor": "migration",
+            "application": "tickets",
+            "at": "2026-11-29T10:00:00.000000Z",
+            "changed": null,
+            "id": "2",
+            "key": null,
+            "kind": "structure",
+            "migration": "0001",
+            "new": null,
+            "old": null,
+            "request": null,
+            "structure": {
+              "change": "table-rewritten"
+            },
+            "user_id": "u-1"
+          },
+          {
+            "actor": "migration",
+            "application": "tickets",
+            "at": "2026-11-29T10:00:00.000000Z",
+            "changed": null,
+            "id": "1",
+            "key": null,
+            "kind": "structure",
+            "migration": "0001",
+            "new": null,
+            "old": null,
+            "request": null,
+            "structure": {
+              "change": "enum-value-renamed",
+              "columns": [
+                "mood"
+              ],
+              "from": "ok",
+              "to": "fine",
+              "type": "mood"
+            },
+            "user_id": "u-1"
+          },
+          {
+            "actor": "migration",
+            "application": "tickets",
+            "at": "2026-11-29T10:00:00.000000Z",
+            "changed": null,
+            "id": "1",
+            "key": null,
+            "kind": "structure",
+            "migration": "0001",
+            "new": null,
+            "old": null,
+            "request": null,
+            "structure": {
+              "change": "partition-attached",
+              "partition": "t_2026"
+            },
+            "user_id": "u-1"
+          },
+          {
+            "actor": "migration",
+            "application": "tickets",
+            "at": "2026-11-29T10:00:00.000000Z",
+            "changed": null,
+            "id": "1",
+            "key": null,
+            "kind": "structure",
+            "migration": "0001",
+            "new": null,
+            "old": null,
+            "request": null,
+            "structure": {
+              "change": "partition-detached",
+              "partition": "t_2025"
+            },
+            "user_id": "u-1"
+          }
+        ],
+        "columns": [
+          "id",
+          "name"
+        ],
+        "types": [
+          23,
+          25
+        ]
+      }
     }
   ],
   "infos": [
@@ -28,6 +395,31 @@
       "key": "reports/q3.pdf",
       "last_modified": "2023-11-14T22:13:20Z",
       "size": 1234
+    }
+  ],
+  "lists": [
+    {
+      "ok": {
+        "cursor": "sealed-cursor",
+        "files": [
+          {
+            "content_type": "application/pdf",
+            "key": "reports/q3.pdf",
+            "last_modified": "2023-11-14T22:13:20Z",
+            "size": 1234
+          }
+        ],
+        "folders": [
+          "reports/old/"
+        ]
+      }
+    },
+    {
+      "ok": {
+        "cursor": null,
+        "files": [],
+        "folders": []
+      }
     }
   ],
   "refusals": [
@@ -239,6 +631,21 @@
         "rows": [],
         "rows_affected": 3,
         "types": []
+      }
+    }
+  ],
+  "whoami": [
+    {
+      "ok": {
+        "application": "tickets",
+        "request": "req-1",
+        "user": {
+          "groups": [
+            "builders"
+          ],
+          "id": "ada"
+        },
+        "version": 3
       }
     }
   ]

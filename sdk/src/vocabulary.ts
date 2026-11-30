@@ -21,6 +21,23 @@ export const REFUSAL_REASONS = [
   "address-not-allowed",
 ] as const;
 export type RefusalReason = (typeof REFUSAL_REASONS)[number];
+/** Each member of `REFUSAL_REASONS` by name. */
+export const RefusalReasonWords = {
+  noRequest: "no-request",
+  unknownOperation: "unknown-operation",
+  notOwnDatabase: "not-own-database",
+  notDeclared: "not-declared",
+  notRegistered: "not-registered",
+  declaredLower: "declared-lower",
+  noGrant: "no-grant",
+  grantsUnknown: "grants-unknown",
+  logUnavailable: "log-unavailable",
+  applicationDisabled: "application-disabled",
+  notHttps: "not-https",
+  platformItself: "platform-itself",
+  hostNotListed: "host-not-listed",
+  addressNotAllowed: "address-not-allowed",
+} as const;
 /** The member of `REFUSAL_REASONS` that `word` is, or undefined. */
 export function refusalReasonOf(word: unknown): RefusalReason | undefined {
   for (const member of REFUSAL_REASONS) if (member === word) return member;
@@ -47,6 +64,25 @@ export const FAILURE_KINDS = [
   "unreachable",
 ] as const;
 export type FailureKind = (typeof FAILURE_KINDS)[number];
+/** Each member of `FAILURE_KINDS` by name. */
+export const FailureKindWords = {
+  bodyFailed: "body-failed",
+  bodyNotReplayable: "body-not-replayable",
+  database: "database",
+  full: "full",
+  invalidKey: "invalid-key",
+  keyConflict: "key-conflict",
+  limit: "limit",
+  malformed: "malformed",
+  noTransaction: "no-transaction",
+  notReachable: "not-reachable",
+  readOnlyResource: "read-only-resource",
+  redirect: "redirect",
+  statement: "statement",
+  transactionAborted: "transaction-aborted",
+  unavailable: "unavailable",
+  unreachable: "unreachable",
+} as const;
 /** The member of `FAILURE_KINDS` that `word` is, or undefined. */
 export function failureKindOf(word: unknown): FailureKind | undefined {
   for (const member of FAILURE_KINDS) if (member === word) return member;
@@ -65,6 +101,17 @@ export const LIMIT_WORDS = [
   "transactions",
 ] as const;
 export type LimitWord = (typeof LIMIT_WORDS)[number];
+/** Each member of `LIMIT_WORDS` by name. */
+export const LimitWordWords = {
+  arguments: "arguments",
+  bytes: "bytes",
+  calls: "calls",
+  headers: "headers",
+  redirects: "redirects",
+  rows: "rows",
+  time: "time",
+  transactions: "transactions",
+} as const;
 /** The member of `LIMIT_WORDS` that `word` is, or undefined. */
 export function limitWordOf(word: unknown): LimitWord | undefined {
   for (const member of LIMIT_WORDS) if (member === word) return member;
@@ -78,6 +125,12 @@ export const CHANGE_ACTORS = [
   "migration",
 ] as const;
 export type ChangeActor = (typeof CHANGE_ACTORS)[number];
+/** Each member of `CHANGE_ACTORS` by name. */
+export const ChangeActorWords = {
+  user: "user",
+  application: "application",
+  migration: "migration",
+} as const;
 /** The member of `CHANGE_ACTORS` that `word` is, or undefined. */
 export function changeActorOf(word: unknown): ChangeActor | undefined {
   for (const member of CHANGE_ACTORS) if (member === word) return member;
@@ -96,6 +149,17 @@ export const STRUCTURE_WORDS = [
   "partition-detached",
 ] as const;
 export type StructureWord = (typeof STRUCTURE_WORDS)[number];
+/** Each member of `STRUCTURE_WORDS` by name. */
+export const StructureWordWords = {
+  columnType: "column-type",
+  columnDropped: "column-dropped",
+  tableDropped: "table-dropped",
+  tableReplaced: "table-replaced",
+  tableRewritten: "table-rewritten",
+  enumValueRenamed: "enum-value-renamed",
+  partitionAttached: "partition-attached",
+  partitionDetached: "partition-detached",
+} as const;
 /** The member of `STRUCTURE_WORDS` that `word` is, or undefined. */
 export function structureWordOf(word: unknown): StructureWord | undefined {
   for (const member of STRUCTURE_WORDS) if (member === word) return member;
@@ -108,6 +172,11 @@ export const OPERATION_ACTORS = [
   "application",
 ] as const;
 export type OperationActor = (typeof OPERATION_ACTORS)[number];
+/** Each member of `OPERATION_ACTORS` by name. */
+export const OperationActorWords = {
+  user: "user",
+  application: "application",
+} as const;
 /** The member of `OPERATION_ACTORS` that `word` is, or undefined. */
 export function operationActorOf(word: unknown): OperationActor | undefined {
   for (const member of OPERATION_ACTORS) if (member === word) return member;
@@ -123,6 +192,14 @@ export const STATEMENT_REASONS = [
   "relation-not-allowed",
 ] as const;
 export type StatementReason = (typeof STATEMENT_REASONS)[number];
+/** Each member of `STATEMENT_REASONS` by name. */
+export const StatementReasonWords = {
+  severalStatements: "several-statements",
+  unparsed: "unparsed",
+  kindNotAllowed: "kind-not-allowed",
+  functionNotAllowed: "function-not-allowed",
+  relationNotAllowed: "relation-not-allowed",
+} as const;
 /** The member of `STATEMENT_REASONS` that `word` is, or undefined. */
 export function statementReasonOf(word: unknown): StatementReason | undefined {
   for (const member of STATEMENT_REASONS) if (member === word) return member;
@@ -135,6 +212,11 @@ export const RESOURCE_KINDS = [
   "storage",
 ] as const;
 export type ResourceKind = (typeof RESOURCE_KINDS)[number];
+/** Each member of `RESOURCE_KINDS` by name. */
+export const ResourceKindWords = {
+  postgres: "postgres",
+  storage: "storage",
+} as const;
 /** The member of `RESOURCE_KINDS` that `word` is, or undefined. */
 export function resourceKindOf(word: unknown): ResourceKind | undefined {
   for (const member of RESOURCE_KINDS) if (member === word) return member;
@@ -148,6 +230,12 @@ export const ACCESS_LEVELS = [
   "write",
 ] as const;
 export type AccessLevel = (typeof ACCESS_LEVELS)[number];
+/** Each member of `ACCESS_LEVELS` by name. */
+export const AccessLevelWords = {
+  structure: "structure",
+  read: "read",
+  write: "write",
+} as const;
 /** The member of `ACCESS_LEVELS` that `word` is, or undefined. */
 export function accessLevelOf(word: unknown): AccessLevel | undefined {
   for (const member of ACCESS_LEVELS) if (member === word) return member;

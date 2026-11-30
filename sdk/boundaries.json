@@ -3,20 +3,20 @@
   "boundaries": {},
   "projects": {
     "blackbox/fixtures/sdk/board/src/index.ts": {
-      "as": 11,
-      "why": "Hostile calls forced past the types on purpose (an undeclared Resource, a write through a read declaration, a db on the Application's handle, a PlatformError constructed by Application code), and array columns holding nulls that Drizzle types as not null: the black-box tests assert what the platform does then."
+      "as": 1,
+      "why": "The one `forced(...)` helper: it forces a hostile call past the types on purpose (an undeclared Resource, a write through a read declaration, a db on the Application's handle, a PlatformError constructed by Application code) and an array column holding nulls that Drizzle types as not null; the black-box tests assert what the platform does then."
     },
     "blackbox/fixtures/sdk/chronicle/src/index.ts": {
-      "as": 14,
-      "why": "history() forced past the types (a key or options of the wrong shape, a shared handle, a transaction's tx), Drizzle's array columns holding nulls, and a table looked up by a name the route gives: the black-box tests assert what the SDK and the host answer."
+      "as": 1,
+      "why": "The one `forced(...)` helper: history() forced past the types (a key or options of the wrong shape, a shared handle, a transaction's tx) and a Drizzle array column holding nulls: the black-box tests assert what the SDK and the host answer."
     },
     "blackbox/fixtures/sdk/files/src/index.ts": {
-      "as": 14,
-      "why": "Storage calls forced past the types (put and delete through a read declaration, the Application's own storage, a loose handle, a body of a wrong kind): the black-box tests assert the platform's refusals and the SDK's TypeErrors."
+      "as": 1,
+      "why": "The one `forced(...)` helper: Storage calls forced past the types (put and delete through a read declaration, the Application's own storage, a loose handle, a body of a wrong kind): the black-box tests assert the platform's refusals and the SDK's TypeErrors."
     },
     "blackbox/fixtures/sdk/ledger/src/index.ts": {
-      "as": 5,
-      "why": "A transaction's tx forced to have a transaction method it does not have in its types (nesting), and one used outside its callback: the black-box tests assert the SDK's error."
+      "as": 1,
+      "why": "The one `forced(...)` helper: a transaction's tx forced to have a method it does not have in its types (nesting, an insert on a read declaration): the black-box tests assert the SDK's error."
     },
     "blackbox/fixtures/sdk/stockroom/src/typed.ts": {
       "directive": 4,

@@ -124,7 +124,7 @@ pub enum Took {
 }
 
 /// The precheck's word for the program's.
-pub const WORD_PROGRAM: &str = "unavailable";
+pub const WORD_PROGRAM: &str = super::vocabulary::FailureKind::Unavailable.word();
 
 /// A call's place among what its request, its Application and the program
 /// hold, given back when the host lets go of the call's arguments: the

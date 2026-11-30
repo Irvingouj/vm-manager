@@ -329,6 +329,56 @@ export default defineApp(manifest, {
     if (error !== undefined && (error.code !== sample.kind || error.refused)) problems.push(`failures[${i}]: read as the code ${error.code}, not ${sample.kind}`);
   }
   for (const [i, sample] of samples.infos.entries()) attempt(`infos[${i}]`, () => wire.infoOf(sample));
+  for (const [i, sample] of samples.heads.entries()) {
+    // `storage.head`: a file's metadata, or null.
+    if (sample.ok !== null) attempt(`heads[${i}]`, () => wire.infoOf(sample.ok));
+  }
+  for (const [i, sample] of samples.files.entries()) {
+    // `storage.get`: the glue turns the marker `{ $stream: id }` into the stream it names.
+    attempt(`files[${i}]`, () => wire.fileOf({ ...sample, body: new ReadableStream() }));
+    if (typeof sample.body?.$stream !== "number") problems.push(`files[${i}]: the body is not the marker { $stream: id }`);
+  }
+  for (const [i, sample] of samples.lists.entries()) attempt(`lists[${i}]`, () => wire.listOf(sample.ok));
+  for (const [i, sample] of samples.histories.entries()) {
+    const history = attempt(`histories[${i}]`, () => wire.historyOf(sample.ok));
+    if (history !== undefined) {
+      const kinds = new Set(history.changes.map((change) => change.kind));
+      const words = new Set(history.changes.flatMap((change) => (change.kind === "structure" ? [change.structure.change] : [])));
+      for (const kind of ["insert", "update", "delete", "structure"]) if (!kinds.has(kind)) problems.push(`histories[${i}]: no change of kind ${kind}`);
+      for (const word of vocabulary.STRUCTURE_WORDS) if (!words.has(word)) problems.push(`histories[${i}]: no change of structure ${word}`);
+    }
+  }
+  for (const [i, sample] of samples.begins.entries()) {
+    if (typeof sample.ok?.tx !== "string") problems.push(`begins[${i}]: the answer of tx.begin has no tx that is a text`);
+  }
+  for (const [i, sample] of [...samples.deletes, ...samples.whoami, ...samples.fetches].entries()) {
+    if (sample.ok === null || typeof sample.ok !== "object") problems.push(`other samples[${i}]: not { ok: {...} }`);
+  }
+
+  // Off-shape answers (the SDK's own tests of its reading): a known word
+  // whose members are wrong stays a refusal or a failure as the host said,
+  // with the code `unknown`; only an answer that is none of ok, refused and
+  // error is `unreadable`, and always says which answer and what was wrong.
+  const expect = (what, error, code, refused) => {
+    if (error?.code !== code || error.refused !== refused) problems.push(`off shape, ${what}: read as ${error?.code} (refused ${error?.refused}), not ${code} (refused ${refused})`);
+    return error;
+  };
+  const refusal = (members) => ({ refusal: { reason: "not-https", ...members }, fix: "x" });
+  const offRefusal = expect("a refusal with a known reason and a host that is a number", wire.refusedOf(refusal({ host: 1 })), "unknown", true);
+  if (offRefusal.detail.word !== "not-https" || offRefusal.detail.raw.host !== 1) problems.push("off shape, a refusal: detail.word and detail.raw are not the word and the host's object");
+  expect("a no-grant refusal without its members", wire.refusedOf({ refusal: { reason: "no-grant" }, fix: "x" }), "unknown", true);
+  expect("a refusal of a word the SDK does not know", wire.refusedOf({ refusal: { reason: "from-the-future" }, fix: "x" }), "unknown", true);
+  const offFailure = expect("a database failure without its code", wire.failedOf({ kind: "database" }), "unknown", false);
+  if (offFailure.detail.word !== "database") problems.push("off shape, a failure: detail.word is not the kind");
+  expect("a statement failure with a reason the SDK does not know", wire.failedOf({ kind: "statement", reason: "nope" }), "unknown", false);
+  for (const [what, answer] of [["a refusal that is not an object", wire.refusedOf.bind(null, { refusal: 3 })], ["a failure that is not an object", wire.failedOf.bind(null, 3)]]) {
+    try {
+      answer();
+      problems.push(`off shape, ${what}: nothing was thrown`);
+    } catch (error) {
+      if (error?.code !== "unreadable" || typeof error.detail?.what !== "string" || error.detail.what.length < 10) problems.push(`off shape, ${what}: not an unreadable that says what was wrong`);
+    }
+  }
 }
 
 for (const p of problems) console.log(p);

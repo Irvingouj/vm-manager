@@ -4,13 +4,15 @@
 //! shape the host writes and `wire.ts` does not read, or the other way, fails
 //! a test on one side or the other.
 //!
-//! Made here by the host's code: a result (`Rows::into_wire`), each refusal
-//! (the constructors of [`Refusal`], those of a `fetch`), a statement the
-//! check refused, a file's metadata. Written here as the host's `answer_of`
-//! and `storage.rs` write them, because those are built in place and not by a
-//! function a test can call: the failures `database`, `limit`, `unavailable`
-//! and `body-failed`. Not here: the answers of `history` and `storage.list`
-//! (their writers are private to their modules; see the ADR's list).
+//! Made here by the host's own types ([`super::wire`]) and writers: a
+//! result (`Rows::into_wire`), each refusal (the constructors of [`Refusal`],
+//! those of a `fetch`), each failure (the constructors of [`Failed`], one
+//! for each kind and each limit), a file's metadata, a `storage.get`'s file
+//! and a `storage.list`'s page (`StorageWork::answer`), a `tx.begin`'s
+//! answer, a `fetch`'s and a `whoami`'s, and a history (`own_db`'s writer,
+//! through its test-only `samples`). A shape of the gateway that is not
+//! here is a shape the SDK does not read: `sdk/check.js` reads every sample
+//! with `sdk/src/wire.ts`, and every kind of failure and refusal has one.
 //!
 //! To rewrite the file: `VIBE_WRITE_VOCABULARY=1 cargo test -p vibe --lib wire_samples`.
 
@@ -19,15 +21,16 @@ mod tests {
     use authz::{AccessLevel, Reason as Why};
     use serde_json::{Value, json};
 
-    use super::super::{
-        Kinds, Refusal, error_to_wire, fetch, ok_to_wire, refused_to_wire, storage,
-    };
+    use super::super::storage::{Done, info_of};
+    use super::super::vocabulary::{FailureKind, LimitWord, Reason};
+    use super::super::wire::{Begun, Fetched, Stream, Who, Whoami, Why as Unreached};
+    use super::super::{Failed, Kinds, Refusal, Said, fetch};
     use crate::check;
     use crate::executor::{Rows, Values};
     use crate::resources::ResourceKind;
-    use crate::storage::Metadata;
+    use crate::storage::{Metadata, Page};
 
-    fn refusals() -> Vec<Value> {
+    fn refusals() -> Vec<Refusal> {
         let kinds = |asked, declared, registered| Kinds {
             asked,
             declared,
@@ -89,20 +92,45 @@ mod tests {
             fetch::with_host(Refusal::log_unavailable(None), Some("example.com")),
         ];
         all.sort_by_key(|refusal| refusal.reason);
-        all.iter().map(Refusal::to_wire).collect()
+        all
     }
 
-    fn failures() -> Vec<Value> {
+    /// One failure of every kind, and of every limit and every reason a
+    /// `fetch` could not reach a host.
+    fn failures() -> Vec<Failed> {
         let refused = check::check("select 1; select 2").err();
-        vec![
-            refused.as_ref().map(refused_to_wire).unwrap_or(Value::Null),
-            error_to_wire(
-                json!({ "kind": "database", "code": "23505", "message": "duplicate key" }),
-            ),
-            error_to_wire(json!({ "kind": "limit", "limit": "rows" })),
-            error_to_wire(json!({ "kind": "unavailable" })),
-            error_to_wire(json!({ "kind": "body-failed" })),
-        ]
+        let mut all: Vec<Failed> = refused.iter().map(Failed::statement).collect();
+        all.extend([
+            Failed::database("23505", "duplicate key"),
+            Failed::unavailable(),
+            Failed::body_failed(),
+            Failed::malformed("`sql` must be one statement, as a string"),
+            Failed::no_transaction(),
+            Failed::read_only_resource("use query"),
+            Failed::invalid_key("empty", "a key is not empty"),
+            Failed::key_conflict(),
+            Failed::full(),
+            Failed::not_reachable("link"),
+            Failed::transaction_aborted(),
+            Failed::redirect(),
+            Failed::body_not_replayable(),
+        ]);
+        all.extend(LimitWord::ALL.iter().map(|limit| Failed::limit(*limit)));
+        all.extend(
+            [
+                Unreached::Dns,
+                Unreached::Connect,
+                Unreached::Tls,
+                Unreached::Protocol,
+            ]
+            .into_iter()
+            .map(Failed::unreachable),
+        );
+        all
+    }
+
+    fn wire_of(said: Said) -> Value {
+        said.into_boundary()
     }
 
     /// The text of `sdk/wire-samples.json`.
@@ -110,7 +138,7 @@ mod tests {
     pub fn render() -> String {
         let rows =
             |types: Vec<u32>, columns: Vec<&str>, rows: Vec<Value>, affected: Option<u64>| {
-                ok_to_wire(
+                wire_of(Said::ok_built(
                     Rows {
                         columns: columns.into_iter().map(str::to_owned).collect(),
                         types,
@@ -118,23 +146,51 @@ mod tests {
                         affected,
                     }
                     .into_wire(affected.is_some(), Values::Text),
-                )
+                ))
             };
-        let metadata = Metadata {
+        let metadata = || Metadata {
             key: "reports/q3.pdf".into(),
             size: 1234,
             content_type: "application/pdf".into(),
             modified: 1_700_000_000,
         };
+        let page = |files: Vec<Metadata>, folders: Vec<String>, cursor: Option<&str>| {
+            wire_of(
+                super::super::storage::StorageWork::answer(Done::List(
+                    Page {
+                        files,
+                        folders,
+                        next: None,
+                    },
+                    cursor.map(str::to_owned),
+                ))
+                .1,
+            )
+        };
+        let groups = vec!["builders".to_owned()];
         let sample = json!({
             "//": "Made by crates/vibe/src/gateway/wire_samples.rs. Do not edit: VIBE_WRITE_VOCABULARY=1 cargo test -p vibe --lib wire_samples",
             "tables": [
                 rows(vec![23, 25, 16], vec!["id", "name", "ok"], vec![json!(["1", "a", "t"]), json!(["2", null, "f"])], None),
                 rows(vec![], vec![], vec![], Some(3)),
             ],
-            "refusals": refusals().into_iter().map(|wire| wire["refused"].clone()).collect::<Vec<_>>(),
-            "failures": failures().into_iter().map(|wire| wire["error"].clone()).collect::<Vec<_>>(),
-            "infos": [Value::Object(storage::metadata_json(&metadata))],
+            "refusals": refusals().iter().map(|r| wire_of(Said::refusal(r))["refused"].clone()).collect::<Vec<_>>(),
+            "failures": failures().iter().map(|f| wire_of(Said::failure(f))["error"].clone()).collect::<Vec<_>>(),
+            "infos": [wire_of(Said::ok(&info_of(&metadata())))["ok"].clone()],
+            "heads": [wire_of(Said::ok(&Some(info_of(&metadata())))), wire_of(Said::ok_null())],
+            "files": [wire_of(Said::ok(&super::super::wire::Opened { info: info_of(&metadata()), body: Stream { stream: 7 } }))["ok"].clone()],
+            "lists": [
+                page(vec![metadata()], vec!["reports/old/".into()], Some("sealed-cursor")),
+                page(vec![], vec![], None),
+            ],
+            "deletes": [wire_of(Said::ok_empty())],
+            "begins": [wire_of(Said::ok(&Begun { tx: "tx-1" }))],
+            "histories": crate::own_db::history_samples().into_iter().map(|answer| wire_of(Said::ok_built(answer))).collect::<Vec<_>>(),
+            "whoami": [wire_of(Said::ok(&Whoami { user: Who { id: "ada", groups: &groups }, application: "tickets", version: 3, request: "req-1" }))],
+            "fetches": [wire_of(Said::ok(&Fetched {
+                status: 200, status_text: "OK", headers: vec![("content-type", "text/plain".into())],
+                url: "https://example.com/", redirected: false, body: Some(Stream { stream: 9 }),
+            }))],
         });
         let mut text = serde_json::to_string_pretty(&sample).unwrap_or_default();
         text.push('\n');
@@ -143,6 +199,22 @@ mod tests {
 
     fn path() -> std::path::PathBuf {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sdk/wire-samples.json")
+    }
+
+    #[test]
+    fn every_kind_of_failure_and_every_reason_of_refusal_has_a_sample() {
+        let kinds: Vec<FailureKind> = failures().iter().map(Failed::kind).collect();
+        for kind in FailureKind::ALL {
+            assert!(kinds.contains(kind), "no failure sample of {}", kind.word());
+        }
+        let reasons: Vec<Reason> = refusals().iter().map(Refusal::kind).collect();
+        for reason in Reason::ALL {
+            assert!(
+                reasons.contains(reason),
+                "no refusal sample of {}",
+                reason.word()
+            );
+        }
     }
 
     #[test]

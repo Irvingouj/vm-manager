@@ -686,3 +686,83 @@ pub async fn recorded(
     }
     Ok(changes)
 }
+
+/// What `sdk/wire-samples.json` holds of `history` (test only): one answer
+/// asked with `values: "text"`, made by [`answer`] from changes of every
+/// kind and of every change of structure there is, for the SDK's reader of
+/// the history to read.
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+
+    pub(crate) fn samples() -> Vec<Value> {
+        let kept = |id: &str, kind: &str, actor: &str| Kept {
+            id: id.to_owned(),
+            at: "2026-11-29T10:00:00.000000Z".to_owned(),
+            kind: kind.to_owned(),
+            key: Some(r#"{"id": 1}"#.to_owned()),
+            changed: None,
+            user_id: "u-1".to_owned(),
+            actor: actor.to_owned(),
+            request: Some("req-1".to_owned()),
+            migration: None,
+            structure: None,
+            old: None,
+            new: None,
+        };
+        let row = |cells: [&str; 2]| {
+            Value::Array(
+                cells
+                    .iter()
+                    .map(|c| Value::String((*c).to_owned()))
+                    .collect(),
+            )
+        };
+        let mut changes = Vec::new();
+        let mut shaped = Vec::new();
+        let mut insert = kept("9", "insert", "user");
+        insert.new = Some("{}".to_owned());
+        shaped.push(row(["1", "a"]));
+        changes.push(insert);
+        let mut update = kept("8", "update", "application");
+        update.old = Some("{}".to_owned());
+        update.new = Some("{}".to_owned());
+        update.changed = Some(r#"["name"]"#.to_owned());
+        shaped.push(row(["1", "a"]));
+        shaped.push(row(["1", "b"]));
+        changes.push(update);
+        let mut delete = kept("7", "delete", "user");
+        delete.old = Some("{}".to_owned());
+        shaped.push(row(["1", "b"]));
+        changes.push(delete);
+        for (i, structure) in [
+        r#"{"change":"column-type","column":"name","from":"text","to":"integer"}"#,
+        r#"{"change":"column-dropped","column":"name"}"#,
+        r#"{"change":"table-dropped"}"#,
+        r#"{"change":"table-replaced"}"#,
+        r#"{"change":"table-rewritten"}"#,
+        r#"{"change":"enum-value-renamed","type":"mood","from":"ok","to":"fine","columns":["mood"]}"#,
+        r#"{"change":"partition-attached","partition":"t_2026"}"#,
+        r#"{"change":"partition-detached","partition":"t_2025"}"#,
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut change = kept(&format!("{}", 6 - i.min(5)), "structure", "migration");
+        change.key = None;
+        change.request = None;
+        change.migration = Some("0001".to_owned());
+        change.structure = Some((*structure).to_owned());
+        changes.push(change);
+    }
+        let shaped = Rows {
+            columns: vec!["id".to_owned(), "name".to_owned()],
+            types: vec![23, 25],
+            rows: shaped,
+            affected: None,
+        };
+        answer("tickets", changes, shaped, Values::Text)
+            .into_iter()
+            .collect()
+    }
+}

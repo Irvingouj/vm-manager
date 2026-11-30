@@ -95,6 +95,16 @@ const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
 type Isolation = "read committed" | "repeatable read" | "serializable";
 type AccessMode = "read only" | "read write";
 
+/**
+ * The one place this fixture forces a value past the types on purpose (a
+ * call the compiler refuses, an array column holding nulls that Drizzle types
+ * as not null): the black-box tests assert what the platform and the SDK
+ * answer to it.
+ */
+function forced<T>(value: unknown): T {
+  return value as T;
+}
+
 export default defineApp(manifest, {
   async fetch(request, ctx) {
     const url = new URL(request.url);
@@ -187,11 +197,11 @@ export default defineApp(manifest, {
           let nested: unknown;
           try {
             // Forced past the types: `tx` has no `transaction`.
-            const forced = tx as unknown as {
-              transaction(callback: (inner: unknown) => Promise<unknown>): Promise<unknown>;
-            };
-            await forced.transaction(async (inner) => {
-              await (inner as typeof tx).insert(notes).values({ body: `${marker}-inner`, author: actor });
+            const nesting = forced<{
+              transaction(callback: (inner: typeof tx) => Promise<unknown>): Promise<unknown>;
+            }>(tx);
+            await nesting.transaction(async (inner) => {
+              await inner.insert(notes).values({ body: `${marker}-inner`, author: actor });
               return "inner";
             });
             nested = { resolved: true };
@@ -257,10 +267,10 @@ export default defineApp(manifest, {
           await ctx.user().db("devops").transaction(async (tx) => {
             await rec.run(tx.select({ id: incidents.id }).from(incidents).limit(1));
             // Forced past the types: `devops` is declared at read.
-            const forced = tx as unknown as {
+            const writing = forced<{
               insert(table: typeof sharedNotes): { values(row: { body: string }): Built<unknown> };
-            };
-            await rec.run(forced.insert(sharedNotes).values({ body: `${marker}-forced` }));
+            }>(tx);
+            await rec.run(writing.insert(sharedNotes).values({ body: `${marker}-forced` }));
           });
           return json({ resolved: true, statements: rec.statements });
         } catch (error) {

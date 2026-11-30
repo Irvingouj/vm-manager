@@ -19,7 +19,7 @@ import { NOT_SHARED, type OwnTarget, readHistory } from "./history.js";
 import { type Run, storageHandle } from "./storage.js";
 import type { DeclaredAccess, Storage, UserIdentity } from "./types.js";
 import { decodeRows, encodeParam, hasOwn, memberOf, rowsAsObjects } from "./values.js";
-import type { OperationActor } from "./vocabulary.js";
+import { AccessLevelWords, type OperationActor, OperationActorWords } from "./vocabulary.js";
 import { failedOf, refusedOf, tableOf, unreadable } from "./wire.js";
 
 const freeze = Object.freeze;
@@ -62,7 +62,7 @@ function settle(answer: unknown): unknown {
   if (hasOwn(answer, "ok")) return answer.ok;
   if (hasOwn(answer, "refused")) throw refusedOf(answer.refused);
   if (hasOwn(answer, "error")) throw failedOf(answer.error);
-  throw unreadable();
+  throw unreadable("the answer is none of ok, refused and error");
 }
 
 /** One host operation: its answer's `ok`, or the rejection. */
@@ -195,11 +195,11 @@ class HostSession extends PgRemoteSession<Full, Relations> {
     config?: PgTransactionConfig,
   ): Promise<T> {
     if (this.hostTx !== undefined) throw new Error(NESTED);
-    const readOnly = this.hostDeclared === "read" || config?.accessMode === "read only";
-    const args: Record<string, unknown> = { ...this.hostTarget, access: readOnly ? "read" : "write" };
+    const readOnly = this.hostDeclared === AccessLevelWords.read || config?.accessMode === "read only";
+    const args: Record<string, unknown> = { ...this.hostTarget, access: readOnly ? AccessLevelWords.read : AccessLevelWords.write };
     if (config?.isolationLevel !== undefined) args.isolation = config.isolationLevel;
     const id = memberOf(settle(await invoke("tx.begin", args)), "tx");
-    if (typeof id !== "string") throw unreadable();
+    if (typeof id !== "string") throw unreadable("the answer of tx.begin has no tx that is a text");
     const session = new HostSession(this.hostTarget, this.hostDeclared, id, this.hostDialect, this.hostRelational);
     const tx = new HostTransaction(this.hostDialect, session, this.hostRelational);
     withoutRawSql(tx);
@@ -321,7 +321,9 @@ function context(raw: RawContext, structures: Declared): Built {
     hasOwn(structures.shared, name) ? structures.shared[name] : undefined;
   // A Resource not declared is `write` here: the host refuses it anyway.
   const accessOf = (name: string): DeclaredAccess =>
-    hasOwn(structures.access, name) && memberOf(structures.access[name], "access") === "read" ? "read" : "write";
+    hasOwn(structures.access, name) && memberOf(structures.access[name], "access") === AccessLevelWords.read
+      ? AccessLevelWords.read
+      : AccessLevelWords.write;
   return freeze({
     user() {
       const who = raw.user();
@@ -329,25 +331,25 @@ function context(raw: RawContext, structures: Declared): Built {
         id: who.id,
         groups: who.groups,
         db: (name: string) =>
-          handle(`user resource ${name}`, { resource: name, as: "user" }, structureOf(name), accessOf(name)),
-        ownDb: () => handle("user own", { own: true, as: "user" }, structures.own, "write"),
-        storage: (name: string) => files(name, "user"),
+          handle(`user resource ${name}`, { resource: name, as: OperationActorWords.user }, structureOf(name), accessOf(name)),
+        ownDb: () => handle("user own", { own: true, as: OperationActorWords.user }, structures.own, AccessLevelWords.write),
+        storage: (name: string) => files(name, OperationActorWords.user),
       });
     },
     app() {
       return freeze({
-        ownDb: () => handle("application own", { own: true, as: "application" }, structures.own, "write"),
+        ownDb: () => handle("application own", { own: true, as: OperationActorWords.application }, structures.own, AccessLevelWords.write),
         // Not in the types: code forced past them gets the host's
         // `not-own-database`, not a TypeError.
         db: (name: string) =>
           handle(
             `application resource ${name}`,
-            { resource: name, as: "application" },
+            { resource: name, as: OperationActorWords.application },
             structureOf(name),
             accessOf(name),
           ),
         // Not in the types either: the host's `not-own-database`.
-        storage: (name: string) => files(name, "application"),
+        storage: (name: string) => files(name, OperationActorWords.application),
       });
     },
   });

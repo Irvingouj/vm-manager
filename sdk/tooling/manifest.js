@@ -7,7 +7,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import ts from "typescript";
-import { accessLevelOf, resourceKindOf } from "../vocabulary.js";
+import { AccessLevelWords, accessLevelOf, ResourceKindWords, resourceKindOf } from "../vocabulary.js";
 /** The platform's own names, which no Application may take (the API's `reserved-name`). */
 const RESERVED = new Set(["api", "auth", "dashboard", "git", "admin", "www"]);
 const PLAIN = "The Manifest must be a plain literal (objects with plain or quoted keys, strings, numbers, booleans, null, arrays, as const), because the platform reads manifest.ts without running any code: write the value out in place.";
@@ -257,14 +257,14 @@ function validate(read, argument) {
         if (access === undefined) {
             throw invalid(`${where} has no \`access\`: give access: "read" or access: "write".`, declaration.node);
         }
-        if (access.value === "structure" && resourceKind === "storage") {
+        if (access.value === AccessLevelWords.structure && resourceKind === ResourceKindWords.storage) {
             throw invalid(`${where}.access is "structure": a Storage Resource has two levels, declare "read" or "write".`, access.node);
         }
-        if (access.value === "structure") {
+        if (access.value === AccessLevelWords.structure) {
             throw invalid(`${where}.access is "structure", which is not something an Application declares (it is for building only): declare "read" or "write".`, access.node);
         }
         const level = accessLevelOf(access.value);
-        if (level === undefined || level === "structure") {
+        if (level === undefined || level === AccessLevelWords.structure) {
             throw invalid(`${where}.access is ${JSON.stringify(access.value)}: it must be "read" or "write".`, access.node);
         }
         declared[resource] = { kind: resourceKind, access: level };

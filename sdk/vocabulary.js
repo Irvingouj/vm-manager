@@ -19,6 +19,23 @@ export const REFUSAL_REASONS = [
     "host-not-listed",
     "address-not-allowed",
 ];
+/** Each member of `REFUSAL_REASONS` by name. */
+export const RefusalReasonWords = {
+    noRequest: "no-request",
+    unknownOperation: "unknown-operation",
+    notOwnDatabase: "not-own-database",
+    notDeclared: "not-declared",
+    notRegistered: "not-registered",
+    declaredLower: "declared-lower",
+    noGrant: "no-grant",
+    grantsUnknown: "grants-unknown",
+    logUnavailable: "log-unavailable",
+    applicationDisabled: "application-disabled",
+    notHttps: "not-https",
+    platformItself: "platform-itself",
+    hostNotListed: "host-not-listed",
+    addressNotAllowed: "address-not-allowed",
+};
 /** The member of `REFUSAL_REASONS` that `word` is, or undefined. */
 export function refusalReasonOf(word) {
     for (const member of REFUSAL_REASONS)
@@ -45,6 +62,25 @@ export const FAILURE_KINDS = [
     "unavailable",
     "unreachable",
 ];
+/** Each member of `FAILURE_KINDS` by name. */
+export const FailureKindWords = {
+    bodyFailed: "body-failed",
+    bodyNotReplayable: "body-not-replayable",
+    database: "database",
+    full: "full",
+    invalidKey: "invalid-key",
+    keyConflict: "key-conflict",
+    limit: "limit",
+    malformed: "malformed",
+    noTransaction: "no-transaction",
+    notReachable: "not-reachable",
+    readOnlyResource: "read-only-resource",
+    redirect: "redirect",
+    statement: "statement",
+    transactionAborted: "transaction-aborted",
+    unavailable: "unavailable",
+    unreachable: "unreachable",
+};
 /** The member of `FAILURE_KINDS` that `word` is, or undefined. */
 export function failureKindOf(word) {
     for (const member of FAILURE_KINDS)
@@ -63,6 +99,17 @@ export const LIMIT_WORDS = [
     "time",
     "transactions",
 ];
+/** Each member of `LIMIT_WORDS` by name. */
+export const LimitWordWords = {
+    arguments: "arguments",
+    bytes: "bytes",
+    calls: "calls",
+    headers: "headers",
+    redirects: "redirects",
+    rows: "rows",
+    time: "time",
+    transactions: "transactions",
+};
 /** The member of `LIMIT_WORDS` that `word` is, or undefined. */
 export function limitWordOf(word) {
     for (const member of LIMIT_WORDS)
@@ -76,6 +123,12 @@ export const CHANGE_ACTORS = [
     "application",
     "migration",
 ];
+/** Each member of `CHANGE_ACTORS` by name. */
+export const ChangeActorWords = {
+    user: "user",
+    application: "application",
+    migration: "migration",
+};
 /** The member of `CHANGE_ACTORS` that `word` is, or undefined. */
 export function changeActorOf(word) {
     for (const member of CHANGE_ACTORS)
@@ -94,6 +147,17 @@ export const STRUCTURE_WORDS = [
     "partition-attached",
     "partition-detached",
 ];
+/** Each member of `STRUCTURE_WORDS` by name. */
+export const StructureWordWords = {
+    columnType: "column-type",
+    columnDropped: "column-dropped",
+    tableDropped: "table-dropped",
+    tableReplaced: "table-replaced",
+    tableRewritten: "table-rewritten",
+    enumValueRenamed: "enum-value-renamed",
+    partitionAttached: "partition-attached",
+    partitionDetached: "partition-detached",
+};
 /** The member of `STRUCTURE_WORDS` that `word` is, or undefined. */
 export function structureWordOf(word) {
     for (const member of STRUCTURE_WORDS)
@@ -106,6 +170,11 @@ export const OPERATION_ACTORS = [
     "user",
     "application",
 ];
+/** Each member of `OPERATION_ACTORS` by name. */
+export const OperationActorWords = {
+    user: "user",
+    application: "application",
+};
 /** The member of `OPERATION_ACTORS` that `word` is, or undefined. */
 export function operationActorOf(word) {
     for (const member of OPERATION_ACTORS)
@@ -121,6 +190,14 @@ export const STATEMENT_REASONS = [
     "function-not-allowed",
     "relation-not-allowed",
 ];
+/** Each member of `STATEMENT_REASONS` by name. */
+export const StatementReasonWords = {
+    severalStatements: "several-statements",
+    unparsed: "unparsed",
+    kindNotAllowed: "kind-not-allowed",
+    functionNotAllowed: "function-not-allowed",
+    relationNotAllowed: "relation-not-allowed",
+};
 /** The member of `STATEMENT_REASONS` that `word` is, or undefined. */
 export function statementReasonOf(word) {
     for (const member of STATEMENT_REASONS)
@@ -133,6 +210,11 @@ export const RESOURCE_KINDS = [
     "postgres",
     "storage",
 ];
+/** Each member of `RESOURCE_KINDS` by name. */
+export const ResourceKindWords = {
+    postgres: "postgres",
+    storage: "storage",
+};
 /** The member of `RESOURCE_KINDS` that `word` is, or undefined. */
 export function resourceKindOf(word) {
     for (const member of RESOURCE_KINDS)
@@ -146,6 +228,12 @@ export const ACCESS_LEVELS = [
     "read",
     "write",
 ];
+/** Each member of `ACCESS_LEVELS` by name. */
+export const AccessLevelWords = {
+    structure: "structure",
+    read: "read",
+    write: "write",
+};
 /** The member of `ACCESS_LEVELS` that `word` is, or undefined. */
 export function accessLevelOf(word) {
     for (const member of ACCESS_LEVELS)

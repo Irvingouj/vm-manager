@@ -231,303 +231,18 @@ fn the_released_tool_has_one_list_of_targets() {
 
 // ---------------------------------------------------------------- the host's words in the SDK
 //
-// The words the host says to Application code are written in Rust (the
-// gateway), and again in the SDK's vocabulary (`sdk/src/vocabulary.ts`, rendered from the
-// enums of `crates/vibe/src/gateway/vocabulary.rs`), where Application code is typed against
-// them. The enums are the one source; the gateway's writers still write literals, so these
-// tests hold what the gateway writes to the enums: a word the
-// host can say and the types lack makes a correct program not compile (the
-// template's own advice once needed a cast for `host-not-listed`); a word the
-// types have and the host never says is a branch that never runs.
-//
-// The words are read from the Rust text, so the way they are written matters:
-// each is read where it is made (the first argument of a refusal's
-// constructor, the value after `"kind":` or `"limit":`), and what the test
-// cannot read FAILS, naming the file and the line, so that a word never
-// escapes the check by the way it is spelt.
+// The words the host says to Application code are written once, in the enums
+// of `crates/vibe/src/gateway/vocabulary.rs` (and `check::Reason` for a
+// statement's), and the gateway writes every one of its answers through them;
+// `sdk/src/vocabulary.ts` is rendered from them, and a unit test of the
+// program holds the file to the enums, and each constant of an off-limits
+// file the gateway reads (`boundary::NO_REQUEST_REASON`, `WORD_CALLS`,
+// `WORD_BYTES`) equal to its enum's word. What is left to read here is what
+// no test of the program can reach: the words the runner's own answers write
+// as literals in private functions (`runner/host.rs`, ADR 0024 is rewriting
+// it), held to the vocabulary's lists so that a word it writes and the SDK
+// does not type fails here.
 
-/// What one source text said, and what in it could not be read.
-#[derive(Default)]
-struct Words {
-    found: BTreeSet<String>,
-    /// Each: where, and what was there.
-    unreadable: Vec<String>,
-}
-
-/// The `const NAME: &str = RHS;` lines of `text` (any visibility), by name.
-fn text_constants(text: &str) -> BTreeMap<String, String> {
-    text.lines()
-        .filter_map(|line| {
-            let (head, value) = line.split_once(": &str = ")?;
-            if !head.contains("const ") {
-                return None;
-            }
-            let name = head.split_whitespace().last()?;
-            Some((
-                name.to_owned(),
-                value.trim().trim_end_matches(';').to_owned(),
-            ))
-        })
-        .collect()
-}
-
-/// The constants a word may be named by: those of the file it is in, then
-/// those of the gateway's `mod.rs` (which the other files `use`), then the
-/// boundary's (`crate::boundary::NO_REQUEST_REASON`).
-struct Constants<'a> {
-    own: BTreeMap<String, String>,
-    shared: [&'a BTreeMap<String, String>; 2],
-}
-
-impl Constants<'_> {
-    /// The text a constant is, following `a::b::NAME` and a constant that
-    /// is another's name.
-    fn resolve(&self, name: &str, depth: usize) -> Option<String> {
-        let name = name.rsplit("::").next()?.trim();
-        let rhs = self
-            .own
-            .get(name)
-            .or_else(|| self.shared.iter().find_map(|constants| constants.get(name)))?;
-        match rhs
-            .strip_prefix('"')
-            .and_then(|rest| rest.strip_suffix('"'))
-        {
-            Some(text) if !text.contains('"') => Some(text.to_owned()),
-            _ if depth < 4 => self.resolve(rhs, depth + 1),
-            _ => None,
-        }
-    }
-}
-
-/// The first argument (or the value after a key) at `from` in `code`: up to
-/// the first `,`, `)` or `}` outside brackets and strings, trimmed.
-fn first_argument(code: &str, from: usize) -> String {
-    let mut depth = 0_usize;
-    let mut in_text = false;
-    let mut escaped = false;
-    let mut out = String::new();
-    for c in code[from..].chars() {
-        if in_text {
-            out.push(c);
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == '"' {
-                in_text = false;
-            }
-            continue;
-        }
-        match c {
-            '"' => in_text = true,
-            '(' | '[' | '{' => depth += 1,
-            ')' | ']' | '}' | ',' if depth == 0 => break,
-            ')' | ']' | '}' => depth -= 1,
-            _ => {}
-        }
-        out.push(c);
-    }
-    out.trim().to_owned()
-}
-
-/// The 1-based line of `at` in `code`.
-fn line_of(code: &str, at: usize) -> usize {
-    code[..at].matches('\n').count() + 1
-}
-
-/// Whether the character before `at` could be part of a name.
-fn after_name_char(code: &str, at: usize) -> bool {
-    code[..at]
-        .chars()
-        .next_back()
-        .is_some_and(|c| c.is_alphanumeric() || c == '_')
-}
-
-/// A spelling the test accepts in place of a literal because it reads the
-/// source of the words elsewhere: `argument` is allowed in a file that has
-/// `defined_by` (the helper function the argument is the parameter of), or
-/// in any file when `defined_by` is empty.
-struct Delegate {
-    argument: &'static str,
-    defined_by: &'static str,
-}
-
-/// Reads the word at each place where `marker` precedes it in `code` (the
-/// text of `file`, without comments and tests; `places` limits the search to
-/// those byte ranges). A word that is a string literal, or a constant that
-/// `constants` can resolve, is found; a `delegate` is skipped (its source is
-/// read where it is); anything else is unreadable.
-fn read_words(
-    file: &str,
-    code: &str,
-    marker: &str,
-    places: &[std::ops::Range<usize>],
-    constants: &Constants<'_>,
-    delegates: &[Delegate],
-    words: &mut Words,
-) {
-    for (at, _) in code.match_indices(marker) {
-        if !places.iter().any(|place| place.contains(&at)) {
-            continue;
-        }
-        // A name that ends with the marker is another function's.
-        if marker.starts_with(|c: char| c.is_alphanumeric()) && after_name_char(code, at) {
-            continue;
-        }
-        // The definition of the function itself; a method `x.refusal()`
-        // reads a refusal, it does not make one.
-        if code[..at].ends_with("fn ") || (marker == "refusal(" && code[..at].ends_with('.')) {
-            continue;
-        }
-        let argument = first_argument(code, at + marker.len());
-        let literal = argument
-            .strip_prefix('"')
-            .and_then(|rest| rest.strip_suffix('"'))
-            .filter(|text| !text.contains('"'));
-        if let Some(text) = literal {
-            words.found.insert(text.to_owned());
-        } else if let Some(text) = constants.resolve(&argument, 0).filter(|_| {
-            argument.rsplit("::").next().is_some_and(|name| {
-                !name.is_empty()
-                    && name
-                        .chars()
-                        .all(|c| c.is_ascii_uppercase() || c == '_' || c.is_ascii_digit())
-            })
-        }) {
-            words.found.insert(text);
-        } else if delegates.iter().any(|delegate| {
-            delegate.argument == argument
-                && (delegate.defined_by.is_empty() || code.contains(delegate.defined_by))
-        }) {
-            // Read where the helper is called.
-        } else {
-            words.unreadable.push(format!(
-                "{file}:{}: `{marker}{argument}`",
-                line_of(code, at)
-            ));
-        }
-    }
-}
-
-/// Fails, listing every unreadable place, when there is one.
-fn assert_all_readable(what: &str, words: &Words, how: &str) {
-    assert!(
-        words.unreadable.is_empty(),
-        "a {what} the test cannot read ({how}), at (lines of the file without comments and \
-         test modules):\n  {}",
-        words.unreadable.join("\n  ")
-    );
-}
-
-/// The ranges of the `impl Refusal { .. }` blocks of `code`: where `Self` is
-/// the refusal.
-fn refusal_impls(code: &str) -> Vec<std::ops::Range<usize>> {
-    code.match_indices("impl Refusal {")
-        .map(|(at, _)| at..code[at..].find("\n}\n").map_or(code.len(), |end| at + end))
-        .collect()
-}
-
-/// The refusal reasons made in `code` (the gateway file `file`): the first
-/// argument of every constructor of the refusal type. `Refusal::new` is the
-/// type's only one (its fields are private to the gateway: no `Refusal {`
-/// literal but the one inside it, checked here), and `fn refusal(reason, ..)`
-/// of `fetch.rs` passes its reason on, so its calls are read as well.
-fn reasons_of(file: &str, code: &str, constants: &Constants<'_>, words: &mut Words) {
-    let whole = 0..code.len();
-    let everywhere = std::slice::from_ref(&whole);
-    let delegates = [Delegate {
-        argument: "reason",
-        defined_by: "fn refusal(reason:",
-    }];
-    read_words(
-        file,
-        code,
-        "Refusal::new(",
-        everywhere,
-        constants,
-        &delegates,
-        words,
-    );
-    read_words(
-        file,
-        code,
-        "Self::new(",
-        &refusal_impls(code),
-        constants,
-        &delegates,
-        words,
-    );
-    read_words(file, code, "refusal(", everywhere, constants, &[], words);
-    // The only literal of the type is the one in `new`.
-    let literals = code
-        .match_indices("Refusal {")
-        .filter(|(at, _)| {
-            let before = &code[..*at];
-            !before.ends_with("struct ") && !before.ends_with("impl ") && !before.ends_with("-> ")
-        })
-        .count();
-    if literals > 0 {
-        words.unreadable.push(format!(
-            "{file}: {literals} `Refusal {{ .. }}` literal(s) made outside `Refusal::new`"
-        ));
-    }
-}
-
-/// The kinds of failure made in `code`: the value after each `"kind":`.
-fn kinds_of(file: &str, code: &str, constants: &Constants<'_>, words: &mut Words) {
-    read_words(
-        file,
-        code,
-        "\"kind\":",
-        std::slice::from_ref(&(0..code.len())),
-        constants,
-        &[],
-        words,
-    );
-}
-
-/// The limits named in `code`: the value after each `"limit":`, and the
-/// argument of each call of `limit(` (`fn limit(which)` of `fetch.rs` and
-/// `storage.rs` makes the answer from it). `limit.name()` is the executor's
-/// `Limit::name`, read separately.
-fn limits_of(file: &str, code: &str, constants: &Constants<'_>, words: &mut Words) {
-    let delegates = [
-        Delegate {
-            argument: "which",
-            defined_by: "fn limit(which:",
-        },
-        Delegate {
-            argument: "limit.name()",
-            defined_by: "",
-        },
-    ];
-    let whole = 0..code.len();
-    let everywhere = std::slice::from_ref(&whole);
-    read_words(
-        file,
-        code,
-        "\"limit\":",
-        everywhere,
-        constants,
-        &delegates,
-        words,
-    );
-    read_words(file, code, "limit(", everywhere, constants, &[], words);
-}
-
-/// The words quoted right after each occurrence of `before` in `text` (white
-/// space between them allowed).
-fn quoted_after(text: &str, before: &str) -> BTreeSet<String> {
-    text.split(before)
-        .skip(1)
-        .filter_map(|rest| {
-            let rest = rest.trim_start().strip_prefix('"')?;
-            Some(rest.split('"').next()?.to_owned())
-        })
-        .collect()
-}
-
-/// The words that follow `after` inside the `export type NAME = ...;` of
 /// The words of the list `name` in `sdk/src/vocabulary.ts`: the file the
 /// host's own enums render (`crates/vibe/src/gateway/vocabulary.rs`), so that
 /// the words the gateway's source writes are held to the enums' too.
@@ -543,223 +258,40 @@ fn vocabulary_words(name: &str) -> BTreeSet<String> {
     quoted(&body[..end]).into_iter().collect()
 }
 
-/// The gateway's files (every one: any can make a refusal or an answer) and
-/// the runner's host calls, as `(path, code)` without comments and tests.
-fn answering_sources() -> Vec<(String, String)> {
-    let mut files = Vec::new();
-    support::rust_files(&root().join("crates/vibe/src/gateway"), &mut files);
-    files.push(root().join("crates/vibe/src/runner/host.rs"));
-    files.sort();
-    files
-        .into_iter()
-        .map(|path| {
-            let text = fs::read_to_string(&path).unwrap();
-            (
-                path.strip_prefix(root()).unwrap().display().to_string(),
-                support::code_of(&text),
-            )
+/// The quoted word after each `"{key}": ` of `code`.
+fn words_after_key(code: &str, key: &str) -> BTreeSet<String> {
+    let mark = format!("\"{key}\": \"");
+    code.match_indices(&mark)
+        .filter_map(|(at, _)| {
+            let rest = &code[at + mark.len()..];
+            rest.find('"').map(|end| rest[..end].to_owned())
         })
         .collect()
 }
 
-/// Reads each answering source with `read`, the constants of its own file,
-/// the gateway's `mod.rs` and the boundary at hand.
-fn read_answering_sources(read_one: impl Fn(&str, &str, &Constants<'_>, &mut Words)) -> Words {
-    let module = text_constants(&support::code_of(&read("crates/vibe/src/gateway/mod.rs")));
-    let boundary = text_constants(&support::code_of(&read("crates/vibe/src/boundary.rs")));
-    let mut words = Words::default();
-    for (file, code) in answering_sources() {
-        let constants = Constants {
-            own: text_constants(&code),
-            shared: [&module, &boundary],
-        };
-        read_one(&file, &code, &constants, &mut words);
-    }
-    words
-}
-
-fn assert_same_words(what: &str, host: &BTreeSet<String>, sdk: &BTreeSet<String>, where_: &str) {
-    let missing: Vec<_> = host.difference(sdk).collect();
-    let extra: Vec<_> = sdk.difference(host).collect();
+#[test]
+fn the_runners_own_answers_say_words_the_sdk_types() {
+    let code = support::code_of(&read("crates/vibe/src/runner/host.rs"));
+    let kinds = words_after_key(&code, "kind");
+    let limits = words_after_key(&code, "limit");
     assert!(
-        missing.is_empty() && extra.is_empty(),
-        "the {what} differ between the host ({where_}) and sdk/src/vocabulary.ts (the host's enums, rendered). The host's source says, and \
-         the vocabulary lacks: {missing:?}. The vocabulary has, and the host's source never says: {extra:?}. \
-         Change gateway/vocabulary.rs and the source, regenerate the vocabulary, and blackbox/CONTRACT.md."
+        !kinds.is_empty() && limits.len() >= 2,
+        "the runner's answers were not read: kinds {kinds:?}, limits {limits:?}"
     );
-}
-
-#[test]
-fn the_sdk_types_every_reason_the_host_refuses_with_and_no_other() {
-    let words = read_answering_sources(reasons_of);
-    assert_all_readable(
-        "refusal's reason",
-        &words,
-        "write it as a literal or a constant, so that the vocabulary's `REFUSAL_REASONS` can be held to it; \
-         a constant is a `const NAME: &str = \"word\";` line of the same file or of gateway/mod.rs",
-    );
-    let host = words.found;
-    assert!(
-        host.len() >= 14,
-        "the host's refusal reasons were not read: {host:?}"
-    );
-    let sdk = vocabulary_words("REFUSAL_REASONS");
-    assert_same_words("refusal reasons", &host, &sdk, "crates/vibe/src/gateway/");
-}
-
-#[test]
-fn the_sdk_types_every_kind_of_failure_the_host_answers_with_and_no_other() {
-    let words = read_answering_sources(kinds_of);
-    assert_all_readable(
-        "failure's kind",
-        &words,
-        "write it as a literal or a constant, so that the vocabulary's `FAILURE_KINDS` can be held to it",
-    );
-    let host = words.found;
-    assert!(
-        host.len() >= 16,
-        "the host's kinds of failure were not read: {host:?}"
-    );
-    let sdk = vocabulary_words("FAILURE_KINDS");
-    assert_same_words("kinds of failure", &host, &sdk, "crates/vibe/src/gateway/");
-}
-
-#[test]
-fn the_sdk_types_every_limit_the_host_names_and_no_other() {
-    let mut words = read_answering_sources(limits_of);
-    assert_all_readable(
-        "limit's name",
-        &words,
-        "write it as a literal or a constant, so that the vocabulary's `LIMIT_WORDS` can be held to it",
-    );
-    // `Limit::name` of a statement: `Self::Rows => "rows",`.
-    let executor = support::code_of(&read("crates/vibe/src/executor/mod.rs"));
-    let limit = executor
-        .split("impl Limit {")
-        .nth(1)
-        .and_then(|rest| rest.split("\n}\n").next())
-        .expect("executor/mod.rs: no `impl Limit`");
-    words.found.extend(quoted_after(limit, "=>"));
-    let host = words.found;
-    assert!(host.len() >= 8, "the host's limits were not read: {host:?}");
-    let sdk = vocabulary_words("LIMIT_WORDS");
-    assert_same_words(
-        "limits",
-        &host,
-        &sdk,
-        "crates/vibe/src/gateway/ and executor/mod.rs",
-    );
-}
-
-/// A sample of every spelling the readers must take or refuse.
-#[test]
-fn the_readers_of_the_hosts_words_read_what_they_should_and_fail_on_the_rest() {
-    let module =
-        text_constants("pub const GONE: &str = \"gone\";\npub const ALIAS: &str = other::REAL;");
-    let boundary = text_constants("pub const REAL: &str = \"real\";");
-    let read_with = |own: &str, read_one: fn(&str, &str, &Constants<'_>, &mut Words)| {
-        let constants = Constants {
-            own: text_constants(own),
-            shared: [&module, &boundary],
-        };
-        let mut words = Words::default();
-        read_one("sample.rs", own, &constants, &mut words);
-        words
-    };
-    let good = r#"
-const PRIVATE: &str = "private-one";
-impl Refusal {
-    fn a() -> Self { Self::new("literal-one", x) }
-    fn b() -> Self { Self::new(
-        PRIVATE,
-        y) }
-    fn c() -> Self { Self::new(GONE, z) }
-    fn d() -> Self { Self::new(crate::x::ALIAS, z) }
-}
-fn f() { Refusal::new("literal-two", x); refusal(PRIVATE, None, fix); }
-"#;
-    let words = read_with(good, reasons_of);
-    assert!(words.unreadable.is_empty(), "{:?}", words.unreadable);
-    let found: Vec<_> = words.found.iter().map(String::as_str).collect();
-    assert_eq!(
-        found,
-        ["gone", "literal-one", "literal-two", "private-one", "real"]
-    );
-    // What is no literal and no constant fails, naming the place.
-    for (bad, line) in [
-        (
-            "impl Refusal {\n fn a() { Self::new(&format!(\"x\"), z) }\n}",
-            2,
-        ),
-        ("fn f() { Refusal::new(reason, x) }", 1),
-        ("fn f() { Refusal::new(UNKNOWN_ONE, x) }", 1),
-        ("fn f() {\n let r = refusal(word, None, fix); }", 2),
-        ("fn f() { let r = Refusal { reason: \"x\" }; }", 1),
-    ] {
-        let words = read_with(bad, reasons_of);
-        assert_eq!(words.unreadable.len(), 1, "{bad}: {:?}", words.unreadable);
+    let failure_kinds = vocabulary_words("FAILURE_KINDS");
+    let limit_words = vocabulary_words("LIMIT_WORDS");
+    for kind in &kinds {
         assert!(
-            words.unreadable[0].starts_with(&format!("sample.rs:{line}"))
-                || words.unreadable[0].starts_with("sample.rs: "),
-            "{bad}: {:?}",
-            words.unreadable
+            failure_kinds.contains(kind),
+            "crates/vibe/src/runner/host.rs answers with the kind {kind:?}, which sdk/src/vocabulary.ts (FAILURE_KINDS) does not have"
         );
     }
-    // A method that reads a refusal does not make one.
-    assert!(
-        read_with(
-            "fn f(w: W) { w.refusal(); }\nimpl T { fn refusal(&self) {} }",
-            reasons_of
-        )
-        .unreadable
-        .is_empty()
-    );
-    // Another type's `Self::new` is not a refusal's.
-    assert!(
-        read_with("impl Calls {\n fn n() { Self::new(a, b) }\n}", reasons_of)
-            .unreadable
-            .is_empty()
-    );
-    // Kinds.
-    let words = read_with(
-        "json!({ \"kind\": \"unavailable\" }); json!({ \"kind\": PRIVATE_KIND, \"x\": 1 });\nconst PRIVATE_KIND: &str = \"full\";",
-        kinds_of,
-    );
-    assert!(words.unreadable.is_empty(), "{:?}", words.unreadable);
-    assert_eq!(
-        words.found.iter().map(String::as_str).collect::<Vec<_>>(),
-        ["full", "unavailable"]
-    );
-    let words = read_with("json!({ \"kind\": self.kind() })", kinds_of);
-    assert_eq!(words.unreadable.len(), 1);
-    let words = read_with("json!({ \"kind\": kind })", kinds_of);
-    assert_eq!(words.unreadable.len(), 1);
-    // Limits: after any non-identifier character, and a helper's parameter.
-    let words = read_with(
-        "fn limit(which: &str) -> V { json!({ \"limit\": which }) }\nfn g() { Hop::F(\"t\", limit(\"time\")); x(limit(\"bytes\")); y = limit(\"redirects\"); json!({ \"limit\": \"arguments\" }); json!({ \"limit\": limit.name() }) }",
-        limits_of,
-    );
-    assert!(words.unreadable.is_empty(), "{:?}", words.unreadable);
-    assert_eq!(
-        words.found.iter().map(String::as_str).collect::<Vec<_>>(),
-        ["arguments", "bytes", "redirects", "time"]
-    );
-    let words = read_with(
-        "fn g(w: &str) { x(limit(w)); json!({ \"limit\": w }) }",
-        limits_of,
-    );
-    assert_eq!(words.unreadable.len(), 2, "{:?}", words.unreadable);
-    // `which` is a helper's parameter only where the helper is.
-    let words = read_with(
-        "fn g(which: &str) { json!({ \"limit\": which }) }",
-        limits_of,
-    );
-    assert_eq!(words.unreadable.len(), 1);
-    // A cut of a test module takes the module and what is in it, no more.
-    let cut = support::code_of(
-        "fn a() { Self::new(\"kept\") }\n#[cfg(test)]\nmod tests {\n fn t() { x(\"}\"); { } }\n}\nfn b() { Refusal::new(\"also-kept\", x) }\n",
-    );
-    assert!(cut.contains("kept") && cut.contains("also-kept") && !cut.contains("fn t()"));
+    for limit in &limits {
+        assert!(
+            limit_words.contains(limit),
+            "crates/vibe/src/runner/host.rs answers with the limit {limit:?}, which sdk/src/vocabulary.ts (LIMIT_WORDS) does not have"
+        );
+    }
 }
 
 #[test]
@@ -853,7 +385,7 @@ fn the_sdk_and_the_host_bound_a_history_and_a_page_by_the_same_numbers() {
     // answers, how many when `limit` is not given, and the same for a
     // Storage list's page.
     let history_sdk = "sdk/src/history.ts";
-    let history_host = "crates/vibe/src/gateway/mod.rs";
+    let history_host = "crates/vibe/src/gateway/args.rs";
     let page_host = "crates/vibe/src/storage/mod.rs";
     let types_sdk = "sdk/src/types.ts";
     let sdk = read(history_sdk);
