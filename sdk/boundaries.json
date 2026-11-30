@@ -1,0 +1,9 @@
+{
+  "//": "The casts of sdk/src, counted (docs/adr/0031). A cast is allowed only where the host hands the SDK an untyped value whose shape blackbox/CONTRACT.md fixes, or where the public types are deliberately narrower than the Drizzle classes that implement them; each has a comment saying which, beginning BOUNDARY. `as unknown as` counts two. No `any`, no `!`, no compiler directive.",
+  "boundaries": {
+    "src/errors.ts": { "as": 3 },
+    "src/history.ts": { "as": 2 },
+    "src/runtime.ts": { "as": 2 },
+    "src/storage.ts": { "as": 3 }
+  }
+}

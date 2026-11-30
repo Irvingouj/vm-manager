@@ -4,7 +4,7 @@
 //! the release's image is named in a workflow, a script and the harness.
 //!
 //! - The names no Application may take: `crates/vibe/src/origin.rs` and the
-//!   SDK's check of a Manifest (`sdk/tooling/manifest.js`), which refuses
+//!   SDK's check of a Manifest (`sdk/src/tooling/manifest.ts`), which refuses
 //!   before the API would.
 //! - The `tsconfig.json` a new project is given (`crates/vibe/template/`)
 //!   and the copies the fixture projects carry: the fixtures stand for what
@@ -91,7 +91,7 @@ fn the_sdk_reserves_the_names_the_program_reserves() {
         })
         .collect();
     let sdk: BTreeSet<String> = quoted(&line_with(
-        "sdk/tooling/manifest.js",
+        "sdk/src/tooling/manifest.ts",
         "const RESERVED = new Set(",
     ))
     .into_iter()
@@ -103,7 +103,7 @@ fn the_sdk_reserves_the_names_the_program_reserves() {
     assert_eq!(
         program, sdk,
         "the names no Application may take differ between crates/vibe/src/origin.rs (left) \
-         and sdk/tooling/manifest.js (right): `vibe check` and the API would disagree about \
+         and sdk/src/tooling/manifest.ts (right): `vibe check` and the API would disagree about \
          a name. Change both."
     );
 }
@@ -232,7 +232,7 @@ fn the_released_tool_has_one_list_of_targets() {
 // ---------------------------------------------------------------- the host's words in the SDK
 //
 // The words the host says to Application code are written in Rust (the
-// gateway), and again in the SDK's `index.d.ts`, where Application code is
+// gateway), and again in the SDK's types (`sdk/src/types.ts`), where Application code is
 // typed against them. Nothing ties the two, so these tests do: a word the
 // host can say and the types lack makes a correct program not compile (the
 // template's own advice once needed a cast for `host-not-listed`); a word the
@@ -526,16 +526,16 @@ fn quoted_after(text: &str, before: &str) -> BTreeSet<String> {
 }
 
 /// The words that follow `after` inside the `export type NAME = ...;` of
-/// `index.d.ts`: its text up to the first empty line.
+/// `sdk/src/types.ts`: its text up to the first empty line.
 fn declared_words(name: &str, after: &str) -> BTreeSet<String> {
-    let dts = read("sdk/index.d.ts");
+    let dts = read("sdk/src/types.ts");
     let at = dts
         .find(&format!("export type {name} ="))
-        .unwrap_or_else(|| panic!("sdk/index.d.ts: no `export type {name} =`"));
+        .unwrap_or_else(|| panic!("sdk/src/types.ts: no `export type {name} =`"));
     let body = &dts[at..];
     let end = body
         .find("\n\n")
-        .unwrap_or_else(|| panic!("sdk/index.d.ts: {name} does not end"));
+        .unwrap_or_else(|| panic!("sdk/src/types.ts: {name} does not end"));
     quoted_after(&body[..end], after)
 }
 
@@ -579,7 +579,7 @@ fn assert_same_words(what: &str, host: &BTreeSet<String>, sdk: &BTreeSet<String>
     let extra: Vec<_> = sdk.difference(host).collect();
     assert!(
         missing.is_empty() && extra.is_empty(),
-        "the {what} differ between the host ({where_}) and sdk/index.d.ts. The host says, and \
+        "the {what} differ between the host ({where_}) and sdk/src/types.ts. The host says, and \
          the types lack: {missing:?}. The types have, and the host never says: {extra:?}. \
          Change both, and blackbox/CONTRACT.md."
     );
@@ -762,13 +762,15 @@ fn f() { Refusal::new("literal-two", x); refusal(PRIVATE, None, fix); }
 fn the_sdk_package_ships_its_code_and_not_its_own_checks() {
     // `sdk/package.json`'s `files` names what `npm pack` puts in the package;
     // the SDK's own checks (check.js, the structure it checks against, the
-    // tsconfig of its strict check) stay out. A new file of the SDK that is
-    // not named there would be missing from the package, so each is either
-    // named or one of these.
-    const CHECKS: [&str; 4] = [
+    // table of its casts), its source and its compiler's configuration stay
+    // out. A new file of the SDK that is not named there would be missing
+    // from the package, so each is either named or one of these.
+    const CHECKS: [&str; 6] = [
         "check.js",
         "check-own-structure.d.ts",
-        "tsconfig.check.json",
+        "boundaries.json",
+        "tsconfig.json",
+        "src",
         "package.json",
     ];
     let package: serde_json::Value = serde_json::from_str(&read("sdk/package.json")).unwrap();
