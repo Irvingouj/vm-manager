@@ -1,7 +1,7 @@
 //! SQL text that has a hole in it (AGENTS.md, Rust rule 30; ADR 0038).
 //!
 //! A statement's text is a literal, a `concat!` of literals and the crate's
-//! SQL macros ([`rfc3339!`](super::rfc3339) and the few beside the
+//! SQL macros (the few beside the
 //! statements that use them), a [`Statement`] or a [`Verbatim`]. A value is a
 //! bind parameter (`$1`). What Postgres takes no parameter for (a role, a
 //! database, a schema, a table, a column, a password in `ALTER ROLE`, a number

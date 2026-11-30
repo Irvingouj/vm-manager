@@ -3644,6 +3644,8 @@ Story 17: the Platform administrator narrows what a Resource exposes with ordina
 
 ### Listing, for administrators
 
+**A stored name that breaks today's rule is shown as written and does nothing.** A Resource's name, a Group of a Grant, a user id or a Group of a list entry that breaks the rule of its kind (only possible by editing the platform database by hand: every write of the program checks it) is kept, listed where it is listed, and shown on the Dashboard with a note that it has no effect. No request reaches it (a request that names it is refused as any name that breaks the rule is), it matches no User or provider Group, and no log record is written for it.
+
 `GET /v1/admin/resources`, by a Platform administrator. Answers `200`:
 
 ```json

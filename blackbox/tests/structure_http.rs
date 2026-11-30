@@ -1587,3 +1587,302 @@ fn a_file_is_skipped_by_what_declares_it_and_never_by_its_name() {
         assert!(!is_test_module(shown), "{shown}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// A path is written once (ADR 0030, rule 17): the API's, the Dashboard's, the
+// sign-in address's and the local run's, each in its one home, which the
+// server registers and the tool, a page and a redirect build from.
+// ---------------------------------------------------------------------------
+
+/// What a path of the program begins with: the API's, the Dashboard's, the
+/// sign-in address's and the local run's own.
+const PATH_PREFIXES: [&str; 11] = [
+    "/v1",
+    "/admin",
+    "/applications",
+    "/_vm",
+    "/sign-in",
+    "/sign-out",
+    "/callback",
+    "/tool",
+    "/me",
+    "/resources",
+    "/oidc",
+];
+
+/// The files that are the homes: a path is written there and nowhere else.
+const PATH_HOMES: [&str; 4] = [
+    "crates/vibe/src/api_path.rs",
+    "crates/vibe/src/dashboard/path.rs",
+    "crates/vibe/src/oidc/path.rs",
+    "crates/vibe/src/tool/local/path.rs",
+];
+
+/// The rows that are no path of the program, each with its reason: a text a
+/// person reads, or a path of something else's. A row is a file, a piece of
+/// the literal that holds the path, how many literals have it, and why. The
+/// count only shrinks.
+const PATH_EXCEPTIONS: [(&str, &str, usize, &str); 2] = [
+    (
+        "crates/vibe/src/api/error.rs",
+        "/v1/",
+        5,
+        "the sentences of `404`s that tell a person where to go (`POST /v1/applications`, \
+         `/v1/resources`, the list of every path of `NoPath`); the black-box tests pin their \
+         words, and `routes_tests` holds that `NoPath` names every pattern of `ApiPattern`",
+    ),
+    (
+        "crates/vibe/src/platform_db/steps.rs",
+        "GET /v1/applications",
+        2,
+        "a comment inside the text of a migration step (SQL): applied steps are never edited",
+    ),
+];
+
+/// Whether `text` holds a path of the program: one of the prefixes, ending
+/// there or at `/`, `?`, `#` or `{`, at the start of the literal or after a
+/// quote, `=`, `}`, `(`, a backtick or white space inside it (`"{base}/v1/me"`,
+/// `"href=\"/admin"`).
+///
+/// **Not caught:** a path written without its leading `/` where the `/` is
+/// joined later (`"v1/me"` after `format!("{}/", base)`), a path made of
+/// pieces (`"/v" + "1"`, `concat!`), a path read from a file or built from a
+/// `char` list, and text that holds a prefix after another character
+/// (`"x/v1/me"`, a URL's `https://host/v1/me`: the `/` follows `t`). The
+/// homes are the only place a path is meant to be spelled, so a miss is a
+/// review finding, not a guarantee.
+fn is_a_program_path(text: &str) -> bool {
+    text.match_indices('/').any(|(at, _)| {
+        let before = text.get(..at).and_then(|head| head.chars().next_back());
+        let starts = before.is_none_or(|c| {
+            c == '"'
+                || c == '='
+                || c == '}'
+                || c == '('
+                || c == '`'
+                || c == '\''
+                || c.is_whitespace()
+        });
+        starts
+            && text.get(at..).is_some_and(|tail| {
+                PATH_PREFIXES.iter().any(|prefix| {
+                    tail.strip_prefix(prefix).is_some_and(|rest| {
+                        rest.is_empty()
+                            || rest.starts_with(['/', '?', '#', '{', ',', '.', ';', ')', '"', '\''])
+                            || rest.starts_with(char::is_whitespace)
+                    })
+                })
+            })
+    })
+}
+
+/// Every string literal of `code` (its text as the source wrote it, escapes
+/// decoded), in expressions and in the tokens of a macro's arguments
+/// (`format!`, `html!`, `words!`), outside a test module or function.
+fn string_literals(code: &str) -> Vec<String> {
+    use proc_macro2::TokenTree;
+    use syn::visit::Visit;
+
+    fn is_test(attrs: &[syn::Attribute]) -> bool {
+        attrs.iter().any(|attr| {
+            let path = attr.path();
+            path.is_ident("test")
+                || (path.is_ident("cfg")
+                    && attr.meta.require_list().is_ok_and(|list| {
+                        let tokens = list.tokens.to_string();
+                        // `test`, `all(test, ..)`: not `not(test)`, and not
+                        // a feature whose name has `test` in it.
+                        tokens
+                            .split(|c: char| !c.is_alphanumeric() && c != '_')
+                            .any(|w| w == "test")
+                            && !tokens.contains("not")
+                    }))
+        })
+    }
+
+    fn in_tokens(stream: proc_macro2::TokenStream, into: &mut Vec<String>) {
+        for tree in stream {
+            match tree {
+                TokenTree::Group(group) => in_tokens(group.stream(), into),
+                TokenTree::Literal(literal) => {
+                    match syn::parse_str::<syn::Lit>(&literal.to_string()) {
+                        Ok(syn::Lit::Str(text)) => into.push(text.value()),
+                        Ok(syn::Lit::ByteStr(bytes)) => {
+                            into.push(String::from_utf8_lossy(&bytes.value()).into_owned());
+                        }
+                        _ => {}
+                    }
+                }
+                TokenTree::Ident(_) | TokenTree::Punct(_) => {}
+            }
+        }
+    }
+
+    struct Found(Vec<String>);
+
+    impl<'ast> Visit<'ast> for Found {
+        fn visit_item_mod(&mut self, item: &'ast syn::ItemMod) {
+            if !is_test(&item.attrs) {
+                syn::visit::visit_item_mod(self, item);
+            }
+        }
+        fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
+            if !is_test(&item.attrs) {
+                syn::visit::visit_item_fn(self, item);
+            }
+        }
+        fn visit_impl_item_fn(&mut self, item: &'ast syn::ImplItemFn) {
+            if !is_test(&item.attrs) {
+                syn::visit::visit_impl_item_fn(self, item);
+            }
+        }
+        fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
+            if !is_test(&item.attrs) {
+                syn::visit::visit_item_impl(self, item);
+            }
+        }
+        fn visit_item_const(&mut self, item: &'ast syn::ItemConst) {
+            if !is_test(&item.attrs) {
+                syn::visit::visit_item_const(self, item);
+            }
+        }
+        fn visit_item_static(&mut self, item: &'ast syn::ItemStatic) {
+            if !is_test(&item.attrs) {
+                syn::visit::visit_item_static(self, item);
+            }
+        }
+        fn visit_impl_item_const(&mut self, item: &'ast syn::ImplItemConst) {
+            if !is_test(&item.attrs) {
+                syn::visit::visit_impl_item_const(self, item);
+            }
+        }
+        fn visit_lit_str(&mut self, text: &'ast syn::LitStr) {
+            self.0.push(text.value());
+        }
+        fn visit_lit_byte_str(&mut self, bytes: &'ast syn::LitByteStr) {
+            self.0
+                .push(String::from_utf8_lossy(&bytes.value()).into_owned());
+        }
+        fn visit_macro(&mut self, found: &'ast syn::Macro) {
+            in_tokens(found.tokens.clone(), &mut self.0);
+        }
+    }
+
+    let file = syn::parse_file(code).unwrap_or_else(|e| panic!("not Rust: {e}"));
+    let mut found = Found(Vec::new());
+    found.visit_file(&file);
+    found.0
+}
+
+/// The string literals of the program that are a path, by file, outside the
+/// homes.
+fn paths_written(files: &[(String, String)]) -> BTreeMap<(String, String), usize> {
+    let mut written = BTreeMap::new();
+    for (shown, code) in files {
+        if PATH_HOMES.contains(&shown.as_str()) {
+            continue;
+        }
+        for text in string_literals(code) {
+            if is_a_program_path(&text) {
+                *written.entry((shown.clone(), text)).or_insert(0) += 1;
+            }
+        }
+    }
+    written
+}
+
+#[test]
+fn a_path_of_the_program_is_written_in_its_home_and_nowhere_else() {
+    let written = paths_written(&sources());
+    // Each row takes the literals of its file that have its piece, and must
+    // take exactly its count; what no row takes is a path written outside its
+    // home.
+    let mut left = written;
+    for (file, piece, count, _reason) in PATH_EXCEPTIONS {
+        let taken: Vec<(String, String)> = left
+            .keys()
+            .filter(|(f, text)| f == file && text.contains(piece))
+            .cloned()
+            .collect();
+        let have: usize = taken.iter().map(|key| left[key]).sum();
+        assert_eq!(
+            have, count,
+            "{file}: the exception for {piece:?} counts {count}, and {have} are found (the \
+             count only shrinks)"
+        );
+        for key in taken {
+            left.remove(&key);
+        }
+    }
+    assert!(
+        left.is_empty(),
+        "a path written outside its home (api_path.rs, dashboard/path.rs, oidc/path.rs, \
+         tool/local/path.rs): build it from the table there, so that the server and the \
+         client cannot drift: {:?}",
+        left.keys().collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn the_homes_are_files_of_the_program_and_hold_the_paths() {
+    for home in PATH_HOMES {
+        assert!(root().join(home).is_file(), "{home}");
+        let literals = string_literals(&code_of(&fs::read_to_string(root().join(home)).unwrap()));
+        assert!(
+            literals.iter().any(|text| is_a_program_path(text)),
+            "{home} holds no path"
+        );
+    }
+}
+
+#[test]
+fn a_path_written_by_hand_is_found_in_every_spelling() {
+    let code = r##"
+        fn a() { get("/v1/me"); }
+        fn b(name: &str) { let _ = format!("/v1/applications/{name}/logs"); }
+        fn c() { let _ = html! { a href="/admin/applications" { "x" } }; }
+        fn d() { let _ = "/applications/{name}"; }
+        fn e() { let _ = r#"/_vm/session"#; }
+        fn f() { let _ = "/admin"; let _ = "/sign-out"; let _ = "/tool?x=1"; }
+        fn g() { let _ = "/version"; let _ = "/metrics"; let _ = "/me-too"; let _ = "vibe sign-in"; }
+        #[cfg(test)]
+        mod tests { fn t() { let _ = "/v1/me"; } }
+        #[test]
+        fn h() { let _ = "/v1/me"; }
+        fn i(base: &str) { let _ = format!("{base}/v1/me"); let _ = b"/v1/oidc"; }
+        fn j() { let _ = "a href=\"/admin"; let _ = "see /sign-out now"; let _ = "x=/tool"; }
+        fn k() { let _ = "https://host/v1/me"; let _ = "v1/me"; let _ = "a/admin"; }
+        #[cfg(all(test, unix))]
+        fn l() { let _ = "/v1/me/skipped"; }
+        #[cfg(test)]
+        impl X { fn m() { let _ = "/v1/impl-skipped"; } }
+        #[cfg(test)]
+        const N: &str = "/v1/const-skipped";
+        impl X { #[cfg(test)] const O: &str = "/v1/assoc-skipped"; }
+        #[cfg(not(test))]
+        fn p() { let _ = "/v1/not-test"; }
+    "##;
+    let found: Vec<String> = string_literals(code)
+        .into_iter()
+        .filter(|text| is_a_program_path(text))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            "/v1/me",
+            "/v1/applications/{name}/logs",
+            "/admin/applications",
+            "/applications/{name}",
+            "/_vm/session",
+            "/admin",
+            "/sign-out",
+            "/tool?x=1",
+            "{base}/v1/me",
+            "/v1/oidc",
+            "a href=\"/admin",
+            "see /sign-out now",
+            "x=/tool",
+            "/v1/not-test",
+        ]
+    );
+}

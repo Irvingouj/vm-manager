@@ -351,7 +351,7 @@ mod tests {
             key: "reports/q3.pdf".into(),
             size: 1234,
             content_type: "application/pdf".into(),
-            modified: 1_700_000_000,
+            modified: crate::calendar::Timestamp::from_unix_seconds(1_700_000_000),
         };
         let page = |files: Vec<Metadata>, folders: Vec<String>, cursor: Option<&str>| {
             wire_of(

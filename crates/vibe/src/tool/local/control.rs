@@ -314,7 +314,7 @@ words! {
 }
 
 /// The path a command is sent to, before its [`Command`] word.
-pub(super) const CONTROL_PATH: &str = "/_vm/control/";
+pub(super) const CONTROL_PATH: &str = super::path::LocalPath::Control.word();
 
 impl Sent {
     fn path(&self) -> String {

@@ -6,9 +6,10 @@ use tokio::time::Instant;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::{Client, Row};
 
+use crate::calendar::Finite;
 use crate::credentials::NotServed;
 use crate::log;
-use crate::platform_db::{DbError, FromRow, all, column, rfc3339};
+use crate::platform_db::{DbError, FromRow, all, column};
 use crate::resource_name::{Group, ResourceName};
 use crate::storage::{Directory, Location};
 use crate::throttle::Throttle;
@@ -65,12 +66,8 @@ impl Resources {
                 let id: i64 = column(&found, "id")?;
                 let grants = transaction
                     .query(
-                        concat!(
-                            "SELECT group_name, access, revision, granted_by, ",
-                            rfc3339!("granted_at"),
-                            " AS granted_at
-                               FROM grants WHERE resource_id = $1"
-                        ),
+                        "SELECT group_name, access, revision, granted_by, granted_at
+                               FROM grants WHERE resource_id = $1",
                         &[&id],
                     )
                     .await?;
@@ -92,7 +89,7 @@ impl Resources {
         }
         let revision = resource.known_revision();
         *resource.grants.write() = Grants::Known {
-            grants: grants_of(resource.id, all::<StoredGrant>(&grants)?),
+            grants: grants_of(all::<StoredGrant>(&grants)?),
             revision,
         };
         let resource = Arc::new(resource);
@@ -364,18 +361,14 @@ impl Resources {
                 };
                 let rows = transaction
                     .query(
-                        concat!(
-                            "SELECT group_name, access, revision, granted_by, ",
-                            rfc3339!("granted_at"),
-                            " AS granted_at
-                               FROM grants WHERE resource_id = $1"
-                        ),
+                        "SELECT group_name, access, revision, granted_by, granted_at
+                               FROM grants WHERE resource_id = $1",
                         &[&id],
                     )
                     .await?;
                 transaction.commit().await?;
                 Ok(Some(StoredRow {
-                    grants: grants_of(id, all::<StoredGrant>(&rows)?),
+                    grants: grants_of(all::<StoredGrant>(&rows)?),
                     ..StoredRow::from_row(&found)?
                 }))
             })
@@ -448,66 +441,19 @@ log::record_type! {
 /// The Grants of rows `group_name, access, revision`, by Group.
 ///
 /// A row whose Group fails the rule of a `Group` (no write of the program
-/// stores one; it can only be edited by hand) is left out and reported
-/// (`grant-unreadable`): the Resource's other Grants are served.
-fn grants_of(resource_id: i64, stored: Vec<StoredGrant>) -> BTreeMap<Group, Granted> {
+/// stores one; it can only be edited by hand) is kept as written, as before
+/// the types, and matches no User.
+fn grants_of(stored: Vec<StoredGrant>) -> BTreeMap<Group, Granted> {
     stored
         .into_iter()
-        .filter_map(|StoredGrant { group, granted }| match group {
-            Some(group) => Some((group, granted)),
-            None => {
-                left_out(resource_id, "grant-group-is-no-group");
-                None
-            }
-        })
+        .map(|StoredGrant { group, granted }| (group, granted))
         .collect()
-}
-
-/// Leaves out of a read what no write of the program stored (the row was
-/// edited by hand), with a record of the Resource (`resource-unusable`, by its
-/// row's id, `problem` saying what).
-pub(super) fn left_out(resource_id: i64, problem: &str) {
-    log::report(&super::resource::ResourceUnusable {
-        resource: &format!("id {resource_id}"),
-        problem,
-    });
-}
-
-/// The columns `id` and `name` of a Resource's row, to say whether the name is
-/// one.
-pub(super) struct StoredName {
-    id: i64,
-    name: String,
-}
-
-impl FromRow for StoredName {
-    type Error = DbError;
-
-    fn from_row(row: &Row) -> Result<Self, DbError> {
-        Ok(Self {
-            id: column(row, "id")?,
-            name: column(row, "name")?,
-        })
-    }
-}
-
-impl StoredName {
-    /// Whether the name is a Resource's name; if not, it is reported and the
-    /// row is to be left out (no write of the program stores one).
-    pub(super) fn readable(&self) -> bool {
-        if ResourceName::check(&self.name).is_ok() {
-            return true;
-        }
-        left_out(self.id, "name-is-no-name");
-        false
-    }
 }
 
 /// A Grant as the columns `group_name`, `access`, `revision`, `granted_by`
 /// and `granted_at` hold it, with its Group.
 pub(super) struct StoredGrant {
-    /// `None` when the stored Group fails the rule of a `Group`.
-    pub(super) group: Option<Group>,
+    pub(super) group: Group,
     pub(super) granted: Granted,
 }
 
@@ -516,14 +462,14 @@ impl FromRow for StoredGrant {
 
     fn from_row(row: &Row) -> Result<Self, DbError> {
         let granted_by: Option<String> = column(row, "granted_by")?;
-        let granted_at: Option<String> = column(row, "granted_at")?;
+        let granted_at = column::<Finite>(row, "granted_at")?.0;
         Ok(Self {
-            group: Group::from_owned(column::<String>(row, "group_name")?).ok(),
+            group: Group::from_stored(column::<String>(row, "group_name")?),
             granted: Granted {
                 level: StoredLevel::from_row(row)?.0,
                 revision: column(row, "revision")?,
                 granted_by: granted_by.map(Arc::from),
-                granted_at: granted_at.map(Arc::from),
+                granted_at,
             },
         })
     }
@@ -552,7 +498,7 @@ mod grants_of_tests {
 
     fn stored(group: &str) -> StoredGrant {
         StoredGrant {
-            group: Group::new(group).ok(),
+            group: Group::from_stored(group.to_owned()),
             granted: Granted {
                 level: authz::AccessLevel::Read,
                 revision: 1,
@@ -562,10 +508,40 @@ mod grants_of_tests {
         }
     }
 
+    /// The reload path (`row_of`, `grants_of`) and the start-up load
+    /// (`read.entry(..).insert(grant.group, ..)`) both keep a stored Group
+    /// that breaks the rule as written, and it matches nobody.
     #[test]
-    fn a_grant_of_a_stored_group_that_is_no_group_is_left_out_not_the_read() {
-        let kept = grants_of(1, vec![stored("staff"), stored(""), stored("a\u{7}b")]);
-        assert_eq!(kept.len(), 1);
-        assert!(kept.contains_key("staff"));
+    fn a_stored_grant_whose_group_breaks_the_rule_is_kept_as_written_and_matches_nobody() {
+        let kept = grants_of(vec![stored("staff"), stored(""), stored("a\u{7}b")]);
+        assert_eq!(kept.len(), 3);
+        assert!(kept.contains_key("a\u{7}b") && kept.contains_key(""));
+        let user = crate::user::User::new(
+            crate::user::UserId::new("ada").expect("a user id"),
+            crate::user::ProviderGroup::all(vec!["staff".into(), "a\u{7}b".into(), String::new()]),
+        );
+        let matching: Vec<&str> = kept
+            .keys()
+            .filter(|group| user.is_in_group(group))
+            .map(Group::as_str)
+            .collect();
+        assert_eq!(matching, ["staff"]);
+    }
+
+    /// A Resource's stored name that breaks the rule is carried as written
+    /// (loaded and listed), and equals no valid name.
+    #[test]
+    fn a_stored_resource_name_that_breaks_the_rule_is_kept_as_written() {
+        let odd = ResourceName::from_stored("Not A Name".to_owned());
+        assert_eq!(odd.as_str(), "Not A Name");
+        assert!(
+            ResourceName::new("Not A Name").is_ok_and(|n| n != odd)
+                || ResourceName::new("Not A Name").is_err()
+        );
+        let mut all = BTreeMap::new();
+        all.insert(odd, 1);
+        all.insert(ResourceName::new("orders").expect("a name"), 2);
+        assert_eq!(all.len(), 2);
+        assert!(all.contains_key("Not A Name"));
     }
 }

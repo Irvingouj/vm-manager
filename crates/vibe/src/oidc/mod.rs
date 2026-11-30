@@ -42,6 +42,7 @@
 pub mod connection;
 pub mod http;
 pub mod pages;
+pub mod path;
 pub mod provider;
 pub mod routes;
 #[cfg(test)]
@@ -75,14 +76,11 @@ use provider::{Configuration, Problem, Tokens};
 use sessions::{Current, Outcome, Sessions, log_database};
 use under_way::{Begun, MAX_NEXT, MAX_STEP_ONE_STATE, NotTaken, Opened, States};
 
-/// How long the cookie of a sign-in under way lives, in seconds.
-pub const SIGN_IN_COOKIE_SECONDS: u64 = 600;
+/// How long the cookie of a sign-in under way lives.
+pub const SIGN_IN_COOKIE_LIFETIME: Duration = Duration::from_secs(600);
 
 /// The longest `next`, `state` or `application` taken, in bytes.
 const MAX_PARAMETER_BYTES: usize = 4096;
-
-/// The path of step 4 on every Application's address.
-pub const SESSION_PATH: &str = "/_vm/session";
 
 type Answer = Response<Full<Bytes>>;
 
@@ -323,14 +321,18 @@ impl Oidc {
     }
 
     fn callback(&self, port: Option<u16>) -> String {
-        format!("{}/callback", self.auth_origin(port))
+        format!(
+            "{}{}",
+            self.auth_origin(port),
+            path::OidcPattern::Callback.word()
+        )
     }
 
     fn session_cookie(&self, value: &Secret) -> Option<HeaderValue> {
         cookies::set_cookie(
             cookies::session_name(self.scheme()),
             value.expose(),
-            self.lifetime.as_secs(),
+            self.lifetime,
             self.scheme(),
         )
     }
@@ -374,11 +376,11 @@ impl Oidc {
         authorization
     }
 
-    fn sign_in_cookie(&self, value: &str, seconds: u64) -> Option<HeaderValue> {
+    fn sign_in_cookie(&self, value: &str, max_age: Duration) -> Option<HeaderValue> {
         cookies::set_cookie(
             cookies::sign_in_name(self.scheme()),
             value,
-            seconds,
+            max_age,
             self.scheme(),
         )
     }
@@ -426,8 +428,12 @@ impl Oidc {
             .append_pair("next", next)
             .append_pair("state", &state)
             .finish();
-        let location = format!("{}/sign-in?{query}", self.auth_origin(port));
-        let cookie = self.sign_in_cookie(&state, SIGN_IN_COOKIE_SECONDS);
+        let location = format!(
+            "{}{}?{query}",
+            self.auth_origin(port),
+            path::OidcPattern::SignIn.word()
+        );
+        let cookie = self.sign_in_cookie(&state, SIGN_IN_COOKIE_LIFETIME);
         Some(pages::redirect(&location, cookie.into_iter().collect()))
     }
 
@@ -520,7 +526,7 @@ impl Oidc {
             return pages::unavailable(&self.domain, again);
         };
         let authorization = self.authorization(connected, &configuration, &begun, port);
-        let cookie = self.sign_in_cookie(&browser, SIGN_IN_COOKIE_SECONDS);
+        let cookie = self.sign_in_cookie(&browser, SIGN_IN_COOKIE_LIFETIME);
         pages::redirect(authorization.as_str(), cookie.into_iter().collect())
     }
 
@@ -563,8 +569,9 @@ impl Oidc {
             .append_pair("next", next)
             .finish();
         let location = format!(
-            "{}{SESSION_PATH}?{query}",
-            self.app_origin(application, port)
+            "{}{}?{query}",
+            self.app_origin(application, port),
+            path::OidcPattern::Session.word()
         );
         pages::redirect(&location, cookies)
     }
@@ -740,9 +747,14 @@ impl Oidc {
             && let Err(error) = self.sessions.end_by_cookie(&digest(value)).await
         {
             log_database(&error);
-            return pages::unavailable(&self.domain, Some("/sign-out"));
+            return pages::unavailable(&self.domain, Some(path::OidcPattern::SignOut.word()));
         }
-        let clear = cookies::set_cookie(cookies::session_name(self.scheme()), "", 0, self.scheme());
+        let clear = cookies::set_cookie(
+            cookies::session_name(self.scheme()),
+            "",
+            Duration::ZERO,
+            self.scheme(),
+        );
         pages::signed_out(&self.domain, clear)
     }
 

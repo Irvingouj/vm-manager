@@ -37,6 +37,7 @@ use http_body_util::Full;
 use super::admin::{AfterParams, LogParams, ResourceParams, RevokeParams, is_admin_path};
 use super::admin_pages;
 use super::pages::{self, Viewer};
+use super::path::DashboardPattern;
 use super::{ListParams, NoticeParams};
 use crate::ingress::Ingress;
 use crate::log::RequestFacts;
@@ -475,57 +476,63 @@ async fn no_such_page(stand: Stand) -> PageError {
 /// any other path is the `404` page.
 pub(crate) fn routes<H: PageHost>(host: Arc<H>) -> Router {
     let pages = Router::new()
-        .routed("/", PageRoute::new().reading(list::<H>).finish())
         .routed(
-            "/applications/{name}",
+            DashboardPattern::ROOT,
+            PageRoute::new().reading(list::<H>).finish(),
+        )
+        .routed(
+            DashboardPattern::Application.word(),
             PageRoute::new().reading(application::<H>).finish(),
         )
         .routed(
-            "/applications/{name}/sharing",
+            DashboardPattern::Sharing.word(),
             PageRoute::new().posting(sharing::<H>).finish(),
         )
-        .routed("/admin", PageRoute::new().reading(admin_root::<H>).finish())
         .routed(
-            "/admin/applications",
+            DashboardPattern::Admin.word(),
+            PageRoute::new().reading(admin_root::<H>).finish(),
+        )
+        .routed(
+            DashboardPattern::AdminApplications.word(),
             PageRoute::new().reading(every_application::<H>).finish(),
         )
         .routed(
-            "/admin/operation-log",
+            DashboardPattern::OperationLog.word(),
             PageRoute::new().reading(operation_log::<H>).finish(),
         )
         .routed(
-            "/admin/resources",
+            DashboardPattern::AdminResources.word(),
             PageRoute::new().reading(resources::<H>).finish(),
         )
         .routed(
-            "/admin/resources/{name}",
+            DashboardPattern::AdminResource.word(),
             PageRoute::new().reading(resource::<H>).finish(),
         )
         .routed(
-            "/admin/outbound",
+            DashboardPattern::Outbound.word(),
             PageRoute::new().reading(outbound::<H>).finish(),
         )
         .routed(
-            "/admin/installation",
+            DashboardPattern::Installation.word(),
             PageRoute::new().reading(installation::<H>).finish(),
         )
         .routed(
-            "/admin/applications/{name}/disable",
+            DashboardPattern::Disable.word(),
             PageRoute::new()
                 .reading(confirm_disable::<H>)
                 .posting(disable::<H>)
                 .finish(),
         )
         .routed(
-            "/admin/applications/{name}/enable",
+            DashboardPattern::Enable.word(),
             PageRoute::new().posting(enable::<H>).finish(),
         )
         .routed(
-            "/admin/resources/{name}/grants",
+            DashboardPattern::Grants.word(),
             PageRoute::new().posting(set_grant::<H>).finish(),
         )
         .routed(
-            "/admin/resources/{name}/revoke",
+            DashboardPattern::Revoke.word(),
             PageRoute::new()
                 .reading(confirm_revoke::<H>)
                 .posting(revoke::<H>)
@@ -583,7 +590,7 @@ async fn sharing<H: PageHost>(
 
 /// `GET /admin`: on to the Applications.
 async fn admin_root<H: PageHost>(_: Stand) -> Answer {
-    pages::see_other("/admin/applications")
+    pages::see_other(DashboardPattern::AdminApplications.word())
 }
 
 async fn every_application<H: PageHost>(

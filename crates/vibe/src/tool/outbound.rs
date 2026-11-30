@@ -14,13 +14,11 @@ use hyper::{Method, StatusCode};
 
 use super::argument::Rejected;
 use super::theirs::Theirs;
-use super::{Done, Ending, Output, call, day_of, get_signed_in, not_success, shaped, signed_in};
+use super::{Done, Ending, Output, call, get_signed_in, not_success, shaped, signed_in};
 use crate::api::wire::{OutboundAddedView, OutboundHostsView, OutboundRemovedView};
+use crate::api_path::ApiPath;
 use crate::open::Open;
 use crate::outbound::{Entry, MAX_FILTER_BYTES};
-
-/// The list.
-const LIST: &str = "/v1/outbound-hosts";
 
 /// `vibe outbound`.
 #[derive(clap::Args)]
@@ -70,7 +68,10 @@ fn entry(text: &str) -> Result<String, Rejected> {
 /// `vibe outbound`: `GET /v1/outbound-hosts`, by anyone signed in.
 pub async fn list(_args: &OutboundArgs) -> Result<Done, Ending> {
     let kept = signed_in()?;
-    let page: OutboundHostsView<'static> = shaped(kept.at(), get_signed_in(&kept, LIST).await?)?;
+    let page: OutboundHostsView<'static> = shaped(
+        kept.at(),
+        get_signed_in(&kept, &ApiPath::OutboundHosts.target()).await?,
+    )?;
     let mut words = String::new();
     if page.hosts.is_empty() {
         say!(
@@ -81,7 +82,7 @@ pub async fn list(_args: &OutboundArgs) -> Result<Done, Ending> {
     for entry in &page.hosts {
         let host = Theirs::from(&*entry.host);
         let by = Theirs::from(&*entry.added_by);
-        let day = Theirs::from(day_of(&entry.added_at));
+        let day = entry.added_at.day();
         say!(words, "{host}   added by {by} on {day}");
     }
     Ok(Done::of(&page, words)?)
@@ -106,7 +107,7 @@ impl Change {
 /// `vibe admin outbound add <host>` and `remove <host>`.
 pub async fn change(kind: Change, args: &OutboundChangeArgs) -> Result<Done, Ending> {
     let kept = signed_in()?;
-    let path = format!("{LIST}/{}", crate::percent::encode_segment(&args.host));
+    let path = ApiPath::OutboundHost(&args.host).target();
     let answer = call(&kept, kind.method(), &path, None, &[StatusCode::OK])
         .await?
         .map_err(|reply| not_success(kept.at(), &reply))?;
@@ -224,13 +225,13 @@ mod view_tests {
     fn the_outbound_answers_are_read_as_the_apis_types() {
         let list: OutboundHostsView<'static> = shaped(
             at(),
-            json!({"hosts": [{"host": "a.example.com", "added_by": "u0", "added_at": "t"}]}),
+            json!({"hosts": [{"host": "a.example.com", "added_by": "u0", "added_at": "2026-01-01T00:00:00.000000Z"}]}),
         )
         .unwrap_or_else(|_| unreachable!());
         assert_eq!(list.hosts.len(), 1);
         let added: OutboundAddedView<'static> = shaped(
             at(),
-            json!({"host": "a", "added_by": "u0", "added_at": "t", "changed": true}),
+            json!({"host": "a", "added_by": "u0", "added_at": "2026-01-01T00:00:00.000000Z", "changed": true}),
         )
         .unwrap_or_else(|_| unreachable!());
         assert!(added.changed);

@@ -8,6 +8,7 @@ use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Semaphore, SemaphorePermit};
 
+use crate::calendar::Timestamp;
 use crate::credentials::NotServed;
 use crate::executor;
 use crate::log;
@@ -98,7 +99,7 @@ pub(super) struct Granted {
     /// (blackbox/CONTRACT.md, "Resources and Grants in full: Grants in
     /// full"); `None` for a Grant from before that stage.
     pub(super) granted_by: Option<Arc<str>>,
-    pub(super) granted_at: Option<Arc<str>>,
+    pub(super) granted_at: Option<Timestamp>,
 }
 
 /// One Grant as the API shows it: its Group, level, who set it last and
@@ -108,7 +109,7 @@ pub struct GrantEntry {
     pub group: Group,
     pub level: AccessLevel,
     pub granted_by: Option<Arc<str>>,
-    pub granted_at: Option<Arc<str>>,
+    pub granted_at: Option<Timestamp>,
 }
 
 impl GrantEntry {
@@ -117,7 +118,7 @@ impl GrantEntry {
             group: group.to_owned(),
             level: granted.level,
             granted_by: granted.granted_by.as_ref().map(Arc::clone),
-            granted_at: granted.granted_at.as_ref().map(Arc::clone),
+            granted_at: granted.granted_at,
         }
     }
 }
@@ -154,8 +155,7 @@ pub struct Resource {
     /// very next refusal names the new contact.
     pub(super) texts: RwLock<Texts>,
     pub created_by: String,
-    /// RFC 3339, UTC.
-    pub created_at: String,
+    pub created_at: Timestamp,
     pub kind: ResourceKind,
     /// A database's pools, one per login (a connection of one never serves
     /// the other); or a place of files' backend.

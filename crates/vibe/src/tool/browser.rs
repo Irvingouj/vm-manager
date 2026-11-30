@@ -57,7 +57,9 @@ use url::{Url, form_urlencoded};
 use super::client::{self, Installation, Reply, Sign};
 use super::{Ending, Exit, failed, json_of, not_success, refusal, unexpected};
 use crate::answer::RefusalReason;
+use crate::api_path::ApiPath;
 use crate::credentials::secret::Secret;
+use crate::oidc::path::OidcPattern;
 use crate::oidc::tool::{check_code, shown_code};
 use crate::oidc::under_way::MAX_MACHINE;
 use maud::html;
@@ -302,7 +304,7 @@ fn open(opener: Vec<String>, address: &str) -> Option<Child> {
 /// `<sign-in address>/tool?challenge=&port=&machine=`.
 fn tool_address(base: &Url, challenge: &str, port: Option<u16>, machine: &str) -> Url {
     let mut address = base.clone();
-    address.set_path("/tool");
+    address.set_path(OidcPattern::Tool.word());
     address.set_fragment(None);
     let mut query = form_urlencoded::Serializer::new(String::new());
     query.append_pair("challenge", challenge);
@@ -529,7 +531,7 @@ async fn poll(
     let reply = client::send_waiting(
         at,
         Method::POST,
-        "/v1/tool-sign-ins",
+        &ApiPath::ToolSignIns.target(),
         Sign::Anyone,
         Some(Bytes::from(body.to_string())),
         wait,

@@ -57,7 +57,14 @@ const NOT_READ: [&str; 5] = [
 /// written once, in `words.rs`: `Stored`'s (2), the macro's own copy that
 /// delegates to it (2), and `sql_name!`'s (1: a name read through its
 /// constructor, whose error is boxed), 5. They stay while the trait is that.
-const RESULTS_ALLOWED: [(&str, usize); 3] = [
+///
+/// The same for the impls of `calendar.rs` that read and write a column of
+/// time: `Timestamp`'s `from_sql` and `to_sql` (a `timestamptz`), `Interval`'s
+/// `to_sql` (an `interval`) and `Finite`'s `from_sql` and `from_sql_null` (a
+/// nullable `timestamptz` where an infinite value reads as none), 5; what the
+/// box holds is a `TimestampError` or the protocol's own error.
+const RESULTS_ALLOWED: [(&str, usize); 4] = [
+    ("crates/vibe/src/calendar.rs", 5),
     ("crates/vibe/src/ingress.rs", 2),
     ("crates/vibe/src/sent.rs", 2),
     ("crates/vibe/src/words.rs", 5),

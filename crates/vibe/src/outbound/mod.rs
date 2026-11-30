@@ -72,9 +72,8 @@ use parking_lot::{Mutex, RwLock};
 use tokio::sync::mpsc;
 use tokio_postgres::Client;
 
-use crate::platform_db::{
-    DbError, FromRow, PlatformDatabase, Statement, all, column, rfc3339, sql,
-};
+use crate::calendar::Timestamp;
+use crate::platform_db::{DbError, FromRow, PlatformDatabase, Statement, all, column, sql};
 use crate::task::OwnedTask;
 
 /// The most entries the list holds, enforced where it is written.
@@ -97,7 +96,7 @@ pub const RELOAD_PAUSE: Duration = Duration::from_millis(200);
 pub struct Kept {
     entry: Entry,
     added_by: String,
-    added_at: String,
+    added_at: Timestamp,
 }
 
 impl Kept {
@@ -110,9 +109,8 @@ impl Kept {
         &self.added_by
     }
 
-    /// RFC 3339, as the platform database writes the time.
-    pub fn added_at(&self) -> &str {
-        &self.added_at
+    pub fn added_at(&self) -> Timestamp {
+        self.added_at
     }
 
     /// The parsed entry, for a question of what it allows.
@@ -135,7 +133,7 @@ impl List {
         for entry in entries {
             list.insert(Kept {
                 added_by: String::new(),
-                added_at: String::new(),
+                added_at: Timestamp::from_unix_seconds(0),
                 entry,
             });
         }
@@ -515,11 +513,7 @@ impl Outbound {
                     .await?;
                 let found = transaction
                     .query_opt(
-                        concat!(
-                            "SELECT added_by, ",
-                            rfc3339!("added_at"),
-                            " AS added_at FROM outbound_hosts WHERE host = $1"
-                        ),
+                        "SELECT added_by, added_at FROM outbound_hosts WHERE host = $1",
                         &[&text],
                     )
                     .await?;
@@ -538,12 +532,8 @@ impl Outbound {
                 }
                 let row = transaction
                     .query_one(
-                        concat!(
-                            "INSERT INTO outbound_hosts (host, added_by) VALUES ($1, $2)
-                             RETURNING added_by, ",
-                            rfc3339!("added_at"),
-                            " AS added_at"
-                        ),
+                        "INSERT INTO outbound_hosts (host, added_by) VALUES ($1, $2)
+                             RETURNING added_by, added_at",
                         &[&text, &by],
                     )
                     .await?;
@@ -582,15 +572,21 @@ impl Outbound {
 
 /// What the write of an entry found in the platform database.
 enum Found {
-    There { added_by: String, added_at: String },
-    Inserted { added_by: String, added_at: String },
+    There {
+        added_by: String,
+        added_at: Timestamp,
+    },
+    Inserted {
+        added_by: String,
+        added_at: Timestamp,
+    },
     Full,
 }
 
 /// Who added a host and when: the columns `added_by` and `added_at`.
 struct Added {
     added_by: String,
-    added_at: String,
+    added_at: Timestamp,
 }
 
 impl FromRow for Added {
@@ -638,7 +634,9 @@ fn table_lock(limit: Duration) -> Statement {
     )
 }
 
-async fn read_rows(database: &PlatformDatabase) -> Result<Vec<(String, String, String)>, DbError> {
+async fn read_rows(
+    database: &PlatformDatabase,
+) -> Result<Vec<(String, String, Timestamp)>, DbError> {
     let limit = i64::try_from(MOST).unwrap_or(i64::MAX);
     database
         .pool()
@@ -651,11 +649,7 @@ async fn read_rows(database: &PlatformDatabase) -> Result<Vec<(String, String, S
                 .await?;
             let rows = transaction
                 .query(
-                    concat!(
-                        "SELECT host, added_by, ",
-                        rfc3339!("added_at"),
-                        " AS added_at FROM outbound_hosts ORDER BY host COLLATE \"C\" LIMIT $1"
-                    ),
+                    "SELECT host, added_by, added_at FROM outbound_hosts ORDER BY host COLLATE \"C\" LIMIT $1",
                     &[&limit],
                 )
                 .await?;
@@ -670,7 +664,7 @@ async fn read_rows(database: &PlatformDatabase) -> Result<Vec<(String, String, S
 
 /// The list of these rows (`host`, `added_by`, `added_at`), and how many of
 /// them are not an entry: those are not allowed and not answered.
-fn list_from<I: IntoIterator<Item = (String, String, String)>>(rows: I) -> (List, usize) {
+fn list_from<I: IntoIterator<Item = (String, String, Timestamp)>>(rows: I) -> (List, usize) {
     let mut list = List::default();
     let mut unreadable = 0;
     for (host, added_by, added_at) in rows {
@@ -772,13 +766,25 @@ mod tests {
             (
                 "api.example.com".to_owned(),
                 "ada".to_owned(),
-                "2026-11-23T09:00:00.000000Z".to_owned(),
+                Timestamp::test("2026-11-23T09:00:00.000000Z"),
             ),
             // A row another hand, or a program with other rules, wrote.
-            ("a b".to_owned(), "bob".to_owned(), "t".to_owned()),
+            (
+                "a b".to_owned(),
+                "bob".to_owned(),
+                Timestamp::test("2026-01-01T00:00:00Z"),
+            ),
             // A name a resolver may read as an address: no entry now.
-            ("127.1".to_owned(), "cy".to_owned(), "t".to_owned()),
-            ("*.example.org".to_owned(), "dee".to_owned(), "t".to_owned()),
+            (
+                "127.1".to_owned(),
+                "cy".to_owned(),
+                Timestamp::test("2026-01-01T00:00:00Z"),
+            ),
+            (
+                "*.example.org".to_owned(),
+                "dee".to_owned(),
+                Timestamp::test("2026-01-01T00:00:00Z"),
+            ),
         ];
         let (list, unreadable) = list_from(rows);
         assert_eq!(unreadable, 2, "the two rows that are not entries");

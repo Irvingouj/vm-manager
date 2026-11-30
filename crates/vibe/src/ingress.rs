@@ -73,7 +73,7 @@ use crate::oidc::sessions::Current;
 use crate::oidc::{Oidc, asks_for_a_page, pages, signs_in_to};
 use crate::origin::{AUTH_NAME, Public, from_another_origin};
 use crate::registry::{ApplicationName, Found, Registry};
-use crate::resources::{READ_BACK_WAIT, Resources};
+use crate::resources::{Resources, read_back_deadline};
 use crate::runner::{AnswerBody, InFlight, Outcome, RequestRunner};
 use crate::sent::{Sent, SentControl, SentStream};
 use crate::sign_in::{
@@ -212,9 +212,10 @@ impl Ingress {
             }
             .flatten();
             let sign_out = format!(
-                "{}/sign-out",
+                "{}{}",
                 self.public
-                    .origin(&format!("{AUTH_NAME}.{}", self.domain), port)
+                    .origin(&format!("{AUTH_NAME}.{}", self.domain), port),
+                crate::oidc::path::OidcPattern::SignOut.word()
             );
             (name, Some(sign_out))
         } else {
@@ -377,8 +378,7 @@ impl Ingress {
             None => (Found::NoSuchApplication, None),
         };
         if let (Found::NotKnown, Some(name)) = (&found, &application) {
-            let until =
-                *deadline.get_or_insert_with(|| tokio::time::Instant::now() + READ_BACK_WAIT);
+            let until = *deadline.get_or_insert_with(read_back_deadline);
             found = match self.registry.read_back(name, until).await {
                 // Still not held (a forgetting while it was read): not
                 // known, never a guess.
@@ -469,8 +469,7 @@ impl Ingress {
         // one atomic load. Readings not done in time leave those Grants not
         // known: their operations are refused `grants-unknown`.
         if self.resources.any_grants_unknown() {
-            let until =
-                *deadline.get_or_insert_with(|| tokio::time::Instant::now() + READ_BACK_WAIT);
+            let until = *deadline.get_or_insert_with(read_back_deadline);
             for declared in serving.declared.keys() {
                 if let Some(resource) = self.resources.get(declared)
                     && !resource.grants_known()

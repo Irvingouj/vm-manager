@@ -28,6 +28,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::answer::{ErrorBody, NoExtras, RefusalReason};
+use crate::calendar::Timestamp;
 use crate::open::Open;
 pub(crate) use crate::own_db::Recorded;
 use crate::registry::{DeclaredAccess, Entry, Named, VersionRecord};
@@ -231,7 +232,7 @@ pub(crate) struct EntryView<'a> {
     )]
     pub email: Option<Option<Cow<'a, str>>>,
     pub added_by: Cow<'a, str>,
-    pub added_at: Cow<'a, str>,
+    pub added_at: Timestamp,
 }
 
 impl<'a> EntryView<'a> {
@@ -243,7 +244,7 @@ impl<'a> EntryView<'a> {
             name: person.then(|| text(&entry.name)),
             email: person.then(|| text(&entry.email)),
             added_by: Cow::Borrowed(&entry.added_by),
-            added_at: Cow::Borrowed(&entry.added_at),
+            added_at: entry.added_at,
         }
     }
 }
@@ -251,14 +252,14 @@ impl<'a> EntryView<'a> {
 /// A disable in force, as the API answers it.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct DisabledView<'a> {
-    pub since: Cow<'a, str>,
+    pub since: Timestamp,
     pub by: Cow<'a, str>,
 }
 
 impl<'a> DisabledView<'a> {
     pub(super) fn of(disabled: &'a crate::registry::Disabled) -> Self {
         Self {
-            since: Cow::Borrowed(&disabled.since),
+            since: disabled.since,
             by: Cow::Borrowed(&disabled.by),
         }
     }
@@ -280,7 +281,7 @@ pub(crate) struct ApplicationView<'a> {
     pub serving_version: Option<u64>,
     pub latest_version: Option<u64>,
     pub created_by: Cow<'a, str>,
-    pub created_at: Cow<'a, str>,
+    pub created_at: Timestamp,
     /// Null when it is not disabled.
     pub disabled: Option<DisabledView<'a>>,
 }
@@ -300,9 +301,9 @@ impl ApplicationView<'static> {
             serving_version: serving,
             latest_version: Some(3),
             created_by: Cow::Borrowed("u0"),
-            created_at: Cow::Borrowed("t"),
+            created_at: Timestamp::test("2026-01-01T00:00:00.000000Z"),
             disabled: disabled.then_some(DisabledView {
-                since: Cow::Borrowed("t0"),
+                since: Timestamp::test("2026-01-01T00:00:00.000000Z"),
                 by: Cow::Borrowed("admin"),
             }),
         }
@@ -341,7 +342,7 @@ pub(crate) struct VersionView<'a> {
     pub migrations: Open,
     pub structures: Open,
     pub created_by: Cow<'a, str>,
-    pub created_at: Cow<'a, str>,
+    pub created_at: Timestamp,
 }
 
 impl<'a> VersionView<'a> {
@@ -357,7 +358,7 @@ impl<'a> VersionView<'a> {
             migrations: version.migrations.clone(),
             structures: version.structures.clone(),
             created_by: Cow::Borrowed(&version.created_by),
-            created_at: Cow::Borrowed(&version.created_at),
+            created_at: version.created_at,
         }
     }
 }
@@ -402,7 +403,7 @@ pub(crate) struct AdminApplicationView<'a> {
     pub description: Option<Cow<'a, str>>,
     pub address: Cow<'a, str>,
     pub created_by: Cow<'a, str>,
-    pub created_at: Cow<'a, str>,
+    pub created_at: Timestamp,
     pub serving_version: Option<u64>,
     pub latest_version: Option<u64>,
     /// At most a bounded number of Resources, by name; `declared_more` is
@@ -451,7 +452,7 @@ pub(crate) struct OutboundHostsView<'a> {
 pub(crate) struct OutboundHostView<'a> {
     pub host: Cow<'a, str>,
     pub added_by: Cow<'a, str>,
-    pub added_at: Cow<'a, str>,
+    pub added_at: Timestamp,
 }
 
 /// The answer of a `PUT /v1/outbound-hosts/<entry>`.
@@ -459,7 +460,7 @@ pub(crate) struct OutboundHostView<'a> {
 pub(crate) struct OutboundAddedView<'a> {
     pub host: Cow<'a, str>,
     pub added_by: Cow<'a, str>,
-    pub added_at: Cow<'a, str>,
+    pub added_at: Timestamp,
     pub changed: bool,
 }
 
@@ -479,7 +480,7 @@ pub(crate) struct ResourceView<'a> {
     pub owner: Cow<'a, str>,
     pub contact: Cow<'a, str>,
     pub created_by: Cow<'a, str>,
-    pub created_at: Cow<'a, str>,
+    pub created_at: Timestamp,
 }
 
 /// A Resource as a signed-in User reads it: its public face and the
@@ -527,7 +528,7 @@ pub(crate) struct AdminGrant {
     pub group: String,
     pub access: AccessLevel,
     pub granted_by: Option<String>,
-    pub granted_at: Option<String>,
+    pub granted_at: Option<Timestamp>,
 }
 
 /// A Resource as a Platform administrator sees it: `GET
@@ -541,7 +542,7 @@ pub(crate) struct AdminResourceView {
     pub owner: String,
     pub contact: String,
     pub created_by: String,
-    pub created_at: String,
+    pub created_at: Timestamp,
     pub usable: bool,
     /// Why it is not usable: a word of the platform's, null when it is.
     pub problem: Option<String>,
@@ -607,7 +608,7 @@ pub(crate) struct GrantView<'a> {
     pub group: Cow<'a, str>,
     pub access: AccessLevel,
     pub granted_by: Option<Cow<'a, str>>,
-    pub granted_at: Option<Cow<'a, str>>,
+    pub granted_at: Option<Timestamp>,
 }
 
 /// `GET /v1/resources/<name>/grants`.
@@ -644,7 +645,7 @@ pub(crate) struct GroupGrantView {
     pub kind: ResourceKind,
     pub access: AccessLevel,
     pub granted_by: Option<String>,
-    pub granted_at: Option<String>,
+    pub granted_at: Option<Timestamp>,
 }
 
 /// `GET /v1/admin/grants?group=<group>`.
@@ -1107,6 +1108,7 @@ mod tests {
 
 #[cfg(test)]
 mod entry_tests {
+    use crate::calendar::Timestamp;
     use std::borrow::Cow;
 
     use serde_json::json;
@@ -1128,7 +1130,7 @@ mod entry_tests {
             name: name.map(|n| n.map(Cow::Borrowed)),
             email: email.map(|n| n.map(Cow::Borrowed)),
             added_by: Cow::Borrowed("u0"),
-            added_at: Cow::Borrowed("2026-01-01T00:00:00Z"),
+            added_at: Timestamp::test("2026-01-01T00:00:00.000000Z"),
         }
     }
 
@@ -1140,17 +1142,17 @@ mod entry_tests {
             (
                 entry(Some(None), None),
                 json!({"user": "u1", "name": null,
-                    "added_by": "u0", "added_at": "2026-01-01T00:00:00Z"}),
+                    "added_by": "u0", "added_at": "2026-01-01T00:00:00.000000Z"}),
             ),
             (
                 entry(None, Some(None)),
                 json!({"user": "u1", "email": null,
-                    "added_by": "u0", "added_at": "2026-01-01T00:00:00Z"}),
+                    "added_by": "u0", "added_at": "2026-01-01T00:00:00.000000Z"}),
             ),
             (
                 entry(Some(Some("Ada")), Some(Some("a@b.test"))),
                 json!({"user": "u1", "name": "Ada", "email": "a@b.test",
-                    "added_by": "u0", "added_at": "2026-01-01T00:00:00Z"}),
+                    "added_by": "u0", "added_at": "2026-01-01T00:00:00.000000Z"}),
             ),
         ];
         for (view, wire) in cases {
@@ -1193,7 +1195,7 @@ mod entry_tests {
             assert_eq!(
                 wire["error"]["entries"][0],
                 json!({"user": "u1", "name": null, "email": "a@b.test",
-                    "added_by": "u0", "added_at": "2026-01-01T00:00:00Z"})
+                    "added_by": "u0", "added_at": "2026-01-01T00:00:00.000000Z"})
             );
             let read: Refusal = serde_json::from_value(wire).expect("read");
             assert_eq!(read.reason, reason);
@@ -1209,6 +1211,7 @@ mod entry_tests {
 
 #[cfg(test)]
 mod view_tests {
+    use crate::calendar::Timestamp;
     use std::borrow::Cow;
     use std::collections::BTreeMap;
 
@@ -1233,13 +1236,13 @@ mod view_tests {
             name: Some(Some(Cow::Borrowed("Ada"))),
             email: Some(None),
             added_by: Cow::Borrowed("u0"),
-            added_at: Cow::Borrowed("2026-01-01T00:00:00Z"),
+            added_at: Timestamp::test("2026-01-01T00:00:00.000000Z"),
         }
     }
 
     fn entry_wire() -> serde_json::Value {
         json!({"user": "u1", "name": "Ada", "email": null,
-            "added_by": "u0", "added_at": "2026-01-01T00:00:00Z"})
+            "added_by": "u0", "added_at": "2026-01-01T00:00:00.000000Z"})
     }
 
     fn application() -> ApplicationView<'static> {
@@ -1253,9 +1256,9 @@ mod view_tests {
             serving_version: Some(2),
             latest_version: Some(3),
             created_by: Cow::Borrowed("u0"),
-            created_at: Cow::Borrowed("2026-01-01T00:00:00Z"),
+            created_at: Timestamp::test("2026-01-01T00:00:00.000000Z"),
             disabled: Some(DisabledView {
-                since: Cow::Borrowed("2026-02-01T00:00:00Z"),
+                since: Timestamp::test("2026-02-01T00:00:00.000000Z"),
                 by: Cow::Borrowed("admin"),
             }),
         }
@@ -1265,8 +1268,8 @@ mod view_tests {
         json!({"name": "shop", "description": null, "address": "shop.example.test",
             "contributors": [entry_wire()], "shared_with": null, "contributor": true,
             "serving_version": 2, "latest_version": 3, "created_by": "u0",
-            "created_at": "2026-01-01T00:00:00Z",
-            "disabled": {"since": "2026-02-01T00:00:00Z", "by": "admin"}})
+            "created_at": "2026-01-01T00:00:00.000000Z",
+            "disabled": {"since": "2026-02-01T00:00:00.000000Z", "by": "admin"}})
     }
 
     /// What `view` writes is `wire`, member for member, and reading `wire`
@@ -1370,13 +1373,13 @@ mod view_tests {
             migrations: Open::from(json!([{"name": "0001_a", "sha256": "cd"}])),
             structures: Open::from(json!({})),
             created_by: Cow::Borrowed("u0"),
-            created_at: Cow::Borrowed("2026-01-01T00:00:00Z"),
+            created_at: Timestamp::test("2026-01-01T00:00:00.000000Z"),
         };
         let wire = json!({"application": "shop", "number": 4,
             "declared_access": {"resources": {}},
             "git_commit": "0123456789abcdef0123456789abcdef01234567", "bundle_sha256": "ab",
             "migrations": [{"name": "0001_a", "sha256": "cd"}], "structures": {},
-            "created_by": "u0", "created_at": "2026-01-01T00:00:00Z"});
+            "created_by": "u0", "created_at": "2026-01-01T00:00:00.000000Z"});
         round_trip(&version, wire.clone());
         let recorded: Vec<Recorded> = version.migrations.to().expect("read");
         assert_eq!(
@@ -1435,7 +1438,7 @@ mod view_tests {
                 description: None,
                 address: Cow::Borrowed("shop.example.test"),
                 created_by: Cow::Borrowed("u0"),
-                created_at: Cow::Borrowed("t"),
+                created_at: Timestamp::test("2026-01-01T00:00:00.000000Z"),
                 serving_version: Some(1),
                 latest_version: Some(1),
                 declared_access: Some(declared),
@@ -1459,7 +1462,7 @@ mod view_tests {
         round_trip(
             &page,
             json!({"applications": [{"name": "shop", "description": null,
-                "address": "shop.example.test", "created_by": "u0", "created_at": "t",
+                "address": "shop.example.test", "created_by": "u0", "created_at": "2026-01-01T00:00:00.000000Z",
                 "serving_version": 1, "latest_version": 1,
                 "declared_access": {"resources": {
                     "files": {"kind": "storage", "access": "write"},
@@ -1626,20 +1629,20 @@ mod view_tests {
                 hosts: vec![OutboundHostView {
                     host: Cow::Borrowed("api.example.com:8443"),
                     added_by: Cow::Borrowed("u0"),
-                    added_at: Cow::Borrowed("2026-01-01T00:00:00Z"),
+                    added_at: Timestamp::test("2026-01-01T00:00:00.000000Z"),
                 }],
             },
             json!({"hosts": [{"host": "api.example.com:8443", "added_by": "u0",
-                "added_at": "2026-01-01T00:00:00Z"}]}),
+                "added_at": "2026-01-01T00:00:00.000000Z"}]}),
         );
         round_trip(
             &OutboundAddedView {
                 host: Cow::Borrowed("*.example.com"),
                 added_by: Cow::Borrowed("u0"),
-                added_at: Cow::Borrowed("t"),
+                added_at: Timestamp::test("2026-01-01T00:00:00.000000Z"),
                 changed: true,
             },
-            json!({"host": "*.example.com", "added_by": "u0", "added_at": "t", "changed": true}),
+            json!({"host": "*.example.com", "added_by": "u0", "added_at": "2026-01-01T00:00:00.000000Z", "changed": true}),
         );
         round_trip(
             &OutboundRemovedView {
@@ -1853,13 +1856,13 @@ mod view_tests {
             owner: Cow::Borrowed("o"),
             contact: Cow::Borrowed("c"),
             created_by: Cow::Borrowed("u0"),
-            created_at: Cow::Borrowed("t"),
+            created_at: Timestamp::test("2026-01-01T00:00:00.000000Z"),
         }
     }
 
     fn resource_wire() -> serde_json::Value {
         json!({"name": "orders", "kind": "postgres", "description": "d", "owner": "o",
-            "contact": "c", "created_by": "u0", "created_at": "t"})
+            "contact": "c", "created_by": "u0", "created_at": "2026-01-01T00:00:00.000000Z"})
     }
 
     #[test]
@@ -1940,7 +1943,7 @@ mod view_tests {
             owner: "o".into(),
             contact: "c".into(),
             created_by: "u0".into(),
-            created_at: "t".into(),
+            created_at: Timestamp::test("2026-01-01T00:00:00.000000Z"),
             usable: false,
             problem: Some("no-secret-key".into()),
             logins: None,
@@ -1979,7 +1982,7 @@ mod view_tests {
 
     fn admin_resource_wire() -> serde_json::Value {
         json!({"name": "orders", "kind": "postgres", "description": "d", "owner": "o",
-            "contact": "c", "created_by": "u0", "created_at": "t", "usable": false,
+            "contact": "c", "created_by": "u0", "created_at": "2026-01-01T00:00:00.000000Z", "usable": false,
             "problem": "no-secret-key", "logins": null,
             "location": {"backend": "directory", "directory": "/srv"},
             "grants": [{"group": "devs", "access": "write", "granted_by": null,

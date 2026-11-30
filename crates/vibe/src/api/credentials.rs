@@ -11,6 +11,7 @@ use super::extract::{
 };
 use super::{Api, ApiHost, SignedInWith};
 use crate::answer::Answer;
+use crate::calendar::Timestamp;
 use crate::log;
 use crate::oidc::connection::{
     self as oidc_connection, By, ConnectionBody, FORM as CONNECTION_FORM,
@@ -35,7 +36,7 @@ struct MadeView<'a> {
     user: &'a str,
     groups: &'a [String],
     platform_administrator: bool,
-    expires_at: &'a str,
+    expires_at: Timestamp,
 }
 
 /// The answer of `GET /v1/installation`.
@@ -123,7 +124,7 @@ pub(super) async fn make_credential<H: ApiHost>(
             user: signed.user.id.as_str(),
             groups: &signed.user.groups,
             platform_administrator: host.is_administrator(&signed.user),
-            expires_at: &made.expires_at,
+            expires_at: made.expires_at,
         },
     ))
 }

@@ -18,11 +18,12 @@ use super::Ingress;
 use super::admin_pages::GrantNotice;
 use super::admin_pages::{self, LogShown, Section, Typed};
 use super::pages::{self, Notice, Refusal, Viewer};
+use super::path::{DashboardPath, DashboardPattern};
 pub(crate) use crate::api::LogParams;
 use crate::api::{
     AdminRead, AdminResourceRead, LogFilter, LogProblem, LogQuery, MAX_ADMIN_PAGE, Which,
 };
-use crate::calendar::{self, rfc3339_micros};
+use crate::calendar::Timestamp;
 use crate::page_input::{
     FormError, FormProblem as Unread, PageForm, fields_of, read_pairs_leaving_repeats,
 };
@@ -35,7 +36,11 @@ type Answer = Response<Full<Bytes>>;
 /// Whether `path` is one of the pages of Platform administrators: `/admin`
 /// or under `/admin/`.
 pub(super) fn is_admin_path(path: &str) -> bool {
-    path == "/admin" || path.starts_with("/admin/")
+    let admin = DashboardPattern::Admin.word();
+    path == admin
+        || path
+            .strip_prefix(admin)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// The query of the pages that take an `after`: the name the page of a list
@@ -70,13 +75,22 @@ struct GrantFields {
 /// What a Grant's form gave: the Group, the access, and the field named
 /// twice if one was. Each field is read on its own from the same bytes, so
 /// one given twice is as if it were not given and the other keeps its value.
-type GrantRead = (Option<String>, Option<String>, bool);
+type GrantRead = (Option<String>, Option<String>, GroupGiven);
+
+/// How often a Grant's form gave the Group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GroupGiven {
+    /// Once or not at all.
+    Once,
+    /// Twice or more: as if it were not given, and the form says so.
+    Twice,
+}
 
 fn grant_form(bytes: &[u8]) -> Result<GrantRead, Unread> {
     let (group, twice) = match fields_of::<GroupField>(bytes) {
-        Ok(found) => (found.group, false),
+        Ok(found) => (found.group, GroupGiven::Once),
         // `GroupField` has one field, so a field given twice is the Group.
-        Err(Unread::Fields(FormError::Twice(_))) => (None, true),
+        Err(Unread::Fields(FormError::Twice(_))) => (None, GroupGiven::Twice),
         Err(refused) => return Err(refused),
     };
     let access = match fields_of::<AccessField>(bytes) {
@@ -201,7 +215,11 @@ impl Ingress {
                     (true, Switch::Disable) => Notice::Disabled,
                     (true, Switch::Enable) => Notice::Enabled,
                 };
-                pages::see_other(&format!("/applications/{name}?changed={}", notice.word()))
+                pages::see_other(&format!(
+                    "{}?changed={}",
+                    DashboardPath::Application(name),
+                    notice.word()
+                ))
             }
             Ok(None) => admin_pages::no_application(viewer, name),
             Err(error) => {
@@ -386,7 +404,7 @@ impl Ingress {
                 "A Group is 1 to 256 bytes of UTF-8 without a control character: write it exactly as the company's directory names it."
                     .to_owned(),
             ),
-            None if twice => {
+            None if twice == GroupGiven::Twice => {
                 Some("The form gives the Group twice: give it once.".to_owned())
             }
             None => Some(
@@ -456,7 +474,8 @@ impl Ingress {
                     GrantNotice::Changed
                 };
                 pages::see_other(&format!(
-                    "/admin/resources/{name}?changed={}&group={}",
+                    "{}?changed={}&group={}",
+                    DashboardPath::AdminResource(name),
                     changed.word(),
                     crate::percent::encode_segment(group.as_str())
                 ))
@@ -545,7 +564,8 @@ impl Ingress {
             .await
         {
             Ok(GrantWritten::Written(change)) => pages::see_other(&format!(
-                "/admin/resources/{name}?changed={}&group={}",
+                "{}?changed={}&group={}",
+                DashboardPath::AdminResource(name),
                 if change.changed {
                     GrantNotice::Revoked
                 } else {
@@ -653,7 +673,7 @@ fn typed(params: &LogParams) -> Typed {
     ] {
         let Some(value) = value else { continue };
         let held = as_rfc3339(value)
-            .and_then(|t| rfc3339_micros(&t))
+            .and_then(|t| Timestamp::parse_asked(&t))
             .map(datetime_local);
         match held {
             Some(held) => *slot = held,
@@ -689,26 +709,26 @@ fn asked(params: LogParams) -> Result<LogQuery, LogProblem> {
 /// browser's `datetime-local` field sends it (`YYYY-MM-DDTHH:MM`, with
 /// seconds, with a fraction of up to six digits), read as UTC.
 fn as_rfc3339(text: &str) -> Option<String> {
-    if rfc3339_micros(text).is_some() {
+    if Timestamp::parse_asked(text).is_some() {
         return Some(text.to_owned());
     }
     [format!("{text}Z"), format!("{text}:00Z")]
         .into_iter()
-        .find(|t| rfc3339_micros(t).is_some())
+        .find(|t| Timestamp::parse_asked(t).is_some())
 }
 
-/// Microseconds since 1970 as a `datetime-local` field holds them, in UTC:
+/// A time as a `datetime-local` field holds it, in UTC:
 /// `YYYY-MM-DDTHH:MM:SS`, to the second, its fraction cut (not rounded):
 /// the field shows no finer time, and none fits it at 320 pixels.
-fn datetime_local(micros: i64) -> String {
-    let calendar::Civil {
+fn datetime_local(time: Timestamp) -> String {
+    let crate::calendar::Civil {
         year,
         month,
         day,
         hour,
         minute,
         second,
-    } = calendar::civil(micros.div_euclid(1_000_000));
+    } = time.civil();
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}")
 }
 
@@ -843,15 +863,24 @@ mod tests {
 
     #[test]
     fn a_time_is_held_as_a_datetime_local_field_holds_it_in_utc_to_the_second() {
-        let micros = rfc3339_micros("2026-11-21T10:00:05.123456+01:00").unwrap_or_default();
-        assert_eq!(datetime_local(micros), "2026-11-21T09:00:05");
+        let at = |text| Timestamp::parse_asked(text).unwrap_or(Timestamp::from_unix_seconds(0));
+        assert_eq!(
+            datetime_local(at("2026-11-21T10:00:05.123456+01:00")),
+            "2026-11-21T09:00:05"
+        );
         // The fraction is cut, not rounded.
-        let micros = rfc3339_micros("2026-11-21T09:00:05.999999Z").unwrap_or_default();
-        assert_eq!(datetime_local(micros), "2026-11-21T09:00:05");
-        let micros = rfc3339_micros("2024-02-29T23:59:59Z").unwrap_or_default();
-        assert_eq!(datetime_local(micros), "2024-02-29T23:59:59");
-        let micros = rfc3339_micros("1970-01-01T00:00:00Z").unwrap_or_default();
-        assert_eq!(datetime_local(micros), "1970-01-01T00:00:00");
+        assert_eq!(
+            datetime_local(at("2026-11-21T09:00:05.999999Z")),
+            "2026-11-21T09:00:05"
+        );
+        assert_eq!(
+            datetime_local(at("2024-02-29T23:59:59Z")),
+            "2024-02-29T23:59:59"
+        );
+        assert_eq!(
+            datetime_local(at("1970-01-01T00:00:00Z")),
+            "1970-01-01T00:00:00"
+        );
     }
 }
 
@@ -866,7 +895,7 @@ mod grant_form_tests {
             grant_form(b"group=ok&access=read&access=write").expect("read");
         assert_eq!(group.as_deref(), Some("ok"));
         assert_eq!(access, None);
-        assert!(!twice);
+        assert_eq!(twice, GroupGiven::Once);
     }
 
     #[test]
@@ -874,7 +903,7 @@ mod grant_form_tests {
         let (group, access, twice) = grant_form(b"group=a&access=read&group=b").expect("read");
         assert_eq!(group, None);
         assert_eq!(access.as_deref(), Some("read"));
-        assert!(twice);
+        assert_eq!(twice, GroupGiven::Twice);
     }
 
     #[test]

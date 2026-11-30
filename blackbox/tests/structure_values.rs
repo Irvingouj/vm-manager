@@ -104,14 +104,14 @@ const OLD_VALIDATORS: [&str; 3] = ["check_name", "is_resource_name", "is_group"]
 ///   set);
 /// - `structure/standin.rs` 1: `action_words`, the SQL text of a referential
 ///   `Action` for a Drizzle definition (a second word of the same variant,
-///   TypeScript's);
-/// - `tool/sharing.rs` 1: `Change::path`, the route's last segment of four
-///   changes (two variants share each word, so it is not a set of words).
+///   TypeScript's).
+///
+/// (`tool/sharing.rs`'s `Change::path` was the fifth: it is now the
+/// `ApiPath` of the change, built from the API's one table.)
 const WORD_FUNCTIONS: &[(&str, usize)] = &[
     ("crates/authz/src/lib.rs", 2),
     ("crates/vibe/src/dashboard/admin_pages.rs", 2),
     ("crates/vibe/src/structure/standin.rs", 1),
-    ("crates/vibe/src/tool/sharing.rs", 1),
 ];
 
 /// Matches on a text with literal arms that remain, each a reader of a
@@ -154,9 +154,11 @@ const HAND_READERS: &[(&str, usize)] = &[
 ];
 
 /// Words of a set compared by hand that remain (7 files, 14). The detector
-/// does not count a list of a name and a computed value (query pairs, form
-/// fields, connection parameters: `[("limit", args.limit)]`), only a table of a
-/// word and a literal or a path. Each row is a word of a set that is a
+/// does not count a list of a name and what a local binding or a field holds
+/// (query pairs, form fields, connection parameters: `[("limit", args.limit)]`,
+/// `("x", value.clone())`); a table of a word and anything else (a literal, a
+/// variant, a call, `Some(..)`, a struct, `.into()` or `.to_owned()` of
+/// those) is a hand map and is counted. Each row is a word of a set that is a
 /// protocol word here, not the set's value:
 ///
 /// - `config.rs` 4: `error`/`warn` are the log level's own reader (a
@@ -192,7 +194,7 @@ const NAME_PARAMETERS: &[(&str, usize)] = &[("crates/vibe/src/usage.rs", 1)];
 
 /// Functions with ONE text parameter named `application`, `resource`,
 /// `group`, `access`, `kind` or `level`, in non-test code, that remain (22
-/// files, 58). Resource, Group and (where a caller holds one) Application
+/// files, 59). Resource, Group and (where a caller holds one) Application
 /// parameters are typed: `resources/*`, `structure/*`, `storage/directory.rs`
 /// for resources, `Which::Named`, `registry::every_application(only)`,
 /// `pages::not_shared`, `own_db/migrate.rs`, `tool/admin.rs`'s `grant_line`.
@@ -205,9 +207,10 @@ const NAME_PARAMETERS: &[(&str, usize)] = &[("crates/vibe/src/usage.rs", 1)];
 /// - `check.rs` 1: `kind_not_allowed(kind)` is the SQL parser's statement
 ///   kind (`SelectInto`, `InsertStmt`, ...), not a Resource's kind: a
 ///   coincidence of the parameter's name;
-/// - `dashboard/admin_pages.rs` 1: `notice_html(.., group)` shows the Group as
+/// - `dashboard/admin_pages.rs` 2: `notice_html(.., group)` shows the Group as
 ///   the redirect's query carried it, which may not be a `Group` (the page
-///   says what it was asked);
+///   says what it was asked); `no_effect(group)` says whether a listed Group
+///   (the wire view's text) breaks the rule of a `Group`, which is its job;
 /// - `dashboard/pages.rs` 2: `refused` and `no_application` show the
 ///   Application name of the address as the request spelled it, before the
 ///   rule is applied: `switch` and `sharing` refuse on a timed-out or oversize
@@ -239,7 +242,7 @@ const NAME_PARAMETERS: &[(&str, usize)] = &[("crates/vibe/src/usage.rs", 1)];
 const NAMED_TEXT_PARAMETERS: &[(&str, usize)] = &[
     ("crates/vibe/src/app_logs.rs", 3),
     ("crates/vibe/src/check.rs", 1),
-    ("crates/vibe/src/dashboard/admin_pages.rs", 1),
+    ("crates/vibe/src/dashboard/admin_pages.rs", 2),
     ("crates/vibe/src/dashboard/pages.rs", 2),
     ("crates/vibe/src/executor/identity.rs", 1),
     ("crates/vibe/src/gateway/args.rs", 1),
@@ -401,17 +404,37 @@ struct Reader<'w> {
     words: &'w BTreeSet<String>,
 }
 
-/// Whether `expr` is what a table of words holds beside a word: a literal, a
-/// path (a variant, a constant), or one of them cast.
-fn is_table_value(expr: &Expr) -> bool {
+/// Whether `expr` reads a local binding or a field (`limit`, `args.limit`,
+/// `value.clone()`, `entry.error.as_deref()`, `&change.changed`): what a list
+/// of keys and the values a variable holds is made of, not what a table of
+/// words holds. A literal, a path with a `::` (a variant, a constant), a
+/// call (`f(X)`, `Some(..)`), a struct and a method called on any of them
+/// (`Level::Read.into()`, `"Read".to_owned()`) are not.
+fn reads_binding(expr: &Expr) -> bool {
     match expr {
-        Expr::Lit(_) | Expr::Path(_) => true,
-        Expr::Paren(paren) => is_table_value(&paren.expr),
-        Expr::Group(group) => is_table_value(&group.expr),
-        Expr::Reference(reference) => is_table_value(&reference.expr),
-        Expr::Cast(cast) => is_table_value(&cast.expr),
+        Expr::Field(_) => true,
+        Expr::Path(path) => {
+            path.path.segments.len() == 1
+                && path.path.segments.first().is_some_and(|s| {
+                    s.ident
+                        .to_string()
+                        .starts_with(|c: char| c.is_lowercase() || c == '_')
+                })
+        }
+        Expr::MethodCall(call) => reads_binding(&call.receiver),
+        Expr::Paren(paren) => reads_binding(&paren.expr),
+        Expr::Group(group) => reads_binding(&group.expr),
+        Expr::Reference(reference) => reads_binding(&reference.expr),
+        Expr::Unary(unary) => reads_binding(&unary.expr),
+        Expr::Cast(cast) => reads_binding(&cast.expr),
+        Expr::Index(index) => reads_binding(&index.expr),
         _ => false,
     }
+}
+
+/// Whether `expr` is what a table of words holds beside a word.
+fn is_table_value(expr: &Expr) -> bool {
+    !reads_binding(expr)
 }
 
 fn string_of(expr: &Expr) -> Option<String> {
@@ -1393,13 +1416,33 @@ fn the_holes_of_the_reader_are_closed() {
     // A table of a word and its label.
     let table = "const T: [(&str, &str); 2] = [(\"read\", \"Read\"), (\"write\", \"Write\")];";
     assert_eq!(found_in(table, &words).word_literals, 2);
-    // A table of a word and a variant is a hand map and is counted; a list of
-    // a name and a computed value (query pairs, parameters) is not.
-    let variants =
-        "fn f() { let _ = [(\"read\", Level::Read as fn() -> u8), (\"write\", Level::Write)]; }";
-    assert_eq!(found_in(variants, &words).word_literals, 2);
-    let pairs = "fn f(a: &Args) { let _ = [(\"read\", a.limit.map(|n| n.to_string())), (\"write\", &a.value), (\"x\", f())]; }";
-    assert_eq!(found_in(pairs, &words).word_literals, 0);
+    // A table of a word and what is not a binding is a hand map, however the
+    // value is written; a list of a name and what a binding holds is not.
+    let counted = [
+        "[(\"read\", Level::Read as fn() -> u8), (\"write\", Level::Write)]",
+        "[(\"read\", Level::Read.into())]",
+        "[(\"read\", Some(Level::Read))]",
+        "[(\"read\", f(X))]",
+        "[(\"read\", \"Read\".to_owned())]",
+        "[(\"read\", Wrapper { level: Level::Read })]",
+    ];
+    for (n, table) in counted.iter().enumerate() {
+        let code = format!("fn f(a: &Args) {{ let _ = {table}; }}");
+        let expected = if n == 0 { 2 } else { 1 };
+        assert_eq!(found_in(&code, &words).word_literals, expected, "{table}");
+    }
+    let not_counted = [
+        "[(\"read\", a.limit.map(|n| n.to_string()))]",
+        "[(\"read\", &a.value)]",
+        "[(\"read\", a.limit)]",
+        "[(\"read\", value.clone())]",
+        "[(\"read\", limit)]",
+        "[(\"read\", a.error.as_deref())]",
+    ];
+    for table in not_counted {
+        let code = format!("fn f(a: &Args, value: String, limit: u8) {{ let _ = {table}; }}");
+        assert_eq!(found_in(&code, &words).word_literals, 0, "{table}");
+    }
     // `cfg(any(test, ..))` is code outside the tests; `cfg(test)` and `all(test, ..)` are not.
     let any = "#[cfg(any(test, feature = \"x\"))] fn f(x: &str) -> bool { x == \"read\" }";
     assert_eq!(found_in(any, &words).word_literals, 1);

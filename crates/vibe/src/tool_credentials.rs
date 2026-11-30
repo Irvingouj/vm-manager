@@ -33,8 +33,9 @@ use hyper::HeaderMap;
 use hyper::header::{AUTHORIZATION, Entry, HeaderValue};
 use tokio_postgres::Client;
 
+use crate::calendar::{Interval, Timestamp, whole_seconds};
 use crate::hidden::HiddenText;
-use crate::platform_db::{DbError, FromRow, PlatformDatabase, column, rfc3339};
+use crate::platform_db::{DbError, FromRow, PlatformDatabase, column};
 use crate::random::{self, NoRandomness};
 use crate::user::{ProviderGroup, User, UserId};
 
@@ -110,8 +111,7 @@ impl fmt::Debug for Digest {
 /// A credential just made, and what was made with it.
 pub struct Made {
     pub credential: Credential,
-    /// RFC 3339, UTC.
-    pub expires_at: String,
+    pub expires_at: Timestamp,
 }
 
 /// Why a credential could not be made.
@@ -142,11 +142,11 @@ pub const SETUP_PREFIX: &str = "vmsc_";
 /// The tool credentials in the platform database.
 pub struct ToolCredentials {
     database: Arc<PlatformDatabase>,
-    /// How long a credential lives, in whole seconds.
-    lifetime_seconds: i64,
+    /// How long a credential lives, at least a second.
+    lifetime: Duration,
     /// How long the Groups of a credential from a sign-in are used before
-    /// they are read again, in whole seconds.
-    renewal_seconds: i64,
+    /// they are read again, at least a second.
+    renewal: Duration,
     /// Whether a credential made without a sign-in of the tool (with the
     /// stand-in, or in the local run) signs anyone in: it states its own
     /// User and Groups, which nobody checked.
@@ -210,10 +210,6 @@ pub struct FromSignIn<'a> {
     pub seal: &'a Seal<'a>,
 }
 
-fn whole_seconds(duration: Duration) -> i64 {
-    i64::try_from(duration.as_secs()).unwrap_or(i64::MAX).max(1)
-}
-
 impl ToolCredentials {
     /// `lifetime` is how long each credential made lives, `renewal` how
     /// long the Groups of one made by a sign-in are used; each at least a
@@ -226,8 +222,8 @@ impl ToolCredentials {
     ) -> Self {
         Self {
             database,
-            lifetime_seconds: whole_seconds(lifetime),
-            renewal_seconds: whole_seconds(renewal),
+            lifetime: whole_seconds(lifetime),
+            renewal: whole_seconds(renewal),
             unchecked,
         }
     }
@@ -264,7 +260,7 @@ impl ToolCredentials {
             None => None,
         };
         let sign_in = from.map(|f| f.sign_in);
-        let lifetime = self.lifetime_seconds;
+        let lifetime = Interval(self.lifetime);
         let row = self
             .database
             .pool()
@@ -299,14 +295,10 @@ impl ToolCredentials {
                     .await?;
                 let row = transaction
                     .query_one(
-                        concat!(
-                            "INSERT INTO tool_credentials
+                        "INSERT INTO tool_credentials
                                  (digest, user_id, groups, expires_at, refresh_token, from_sign_in)
-                             VALUES ($1, $2, $3, now() + $4::bigint * interval '1 second', $5, $6)
-                             RETURNING ",
-                            rfc3339!("expires_at"),
-                            " AS expires_at"
-                        ),
+                             VALUES ($1, $2, $3, now() + $4::interval, $5, $6)
+                             RETURNING expires_at",
                         &[
                             &digest.0.as_slice(),
                             &user.id.as_str(),
@@ -334,7 +326,7 @@ impl ToolCredentials {
             })
             .await?;
         let Some(row) = row else { return Ok(None) };
-        let expires_at: String = row
+        let expires_at: Timestamp = row
             .try_get("expires_at")
             .map_err(|_| DbError::unexpected("a tool credential's expiry"))?;
         Ok(Some(Made {
@@ -348,7 +340,7 @@ impl ToolCredentials {
     /// expired, signed out, or made without a sign-in where those are
     /// [`Unchecked::Refused`].
     pub async fn user_of(&self, digest: Digest) -> Result<Option<Found>, DbError> {
-        let renewal = self.renewal_seconds;
+        let renewal = Interval(self.renewal);
         let unchecked = self.unchecked == Unchecked::Taken;
         let row = self
             .database
@@ -358,7 +350,7 @@ impl ToolCredentials {
                     .query_opt(
                         "SELECT user_id, groups,
                                 from_sign_in
-                                AND renewed_at + $2::bigint * interval '1 second' <= now() AS due
+                                AND renewed_at + $2::interval <= now() AS due
                          FROM tool_credentials
                          WHERE digest = $1 AND expires_at > now()
                            AND (from_sign_in OR $3)",

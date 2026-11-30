@@ -49,6 +49,7 @@ mod control;
 mod dev;
 mod download;
 mod page;
+mod path;
 mod postgres;
 mod rows;
 mod run;
@@ -78,6 +79,7 @@ use super::test_users::TestUsersFile;
 use super::theirs::Theirs;
 use super::wire::{Notice, error_done};
 use super::{Done, Ending, Exit, Output, project_of};
+use crate::calendar::Timestamp;
 use crate::open::{ObjectOnly, Open, lenient};
 use crate::oplog::{LoggedEntry, OperationLog};
 use crate::platform_db::{Cause, DbError, OpenError, PlatformDatabase, seconds_text};
@@ -158,8 +160,8 @@ pub struct RequestArgs {
     pub project: Option<PathBuf>,
     /// The longest the whole run may take, in seconds (1 to 3600; 300
     /// without it).
-    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=3600))]
-    pub timeout: Option<u64>,
+    #[arg(long, value_parser = clap::builder::TypedValueParser::map(clap::value_parser!(u64).range(1..=3600), std::time::Duration::from_secs))]
+    pub timeout: Option<std::time::Duration>,
     #[command(flatten)]
     pub output: Output,
 }
@@ -221,8 +223,8 @@ pub struct OperationLogArgs {
     pub project: Option<PathBuf>,
     /// The longest the whole command may take, in seconds (1 to 3600; 300
     /// without it).
-    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=3600))]
-    pub timeout: Option<u64>,
+    #[arg(long, value_parser = clap::builder::TypedValueParser::map(clap::value_parser!(u64).range(1..=3600), std::time::Duration::from_secs))]
+    pub timeout: Option<std::time::Duration>,
     #[command(flatten)]
     pub output: Output,
 }
@@ -242,8 +244,8 @@ pub struct ChangeHistoryArgs {
     pub project: Option<PathBuf>,
     /// The longest the whole command may take, in seconds (1 to 3600; 300
     /// without it).
-    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=3600))]
-    pub timeout: Option<u64>,
+    #[arg(long, value_parser = clap::builder::TypedValueParser::map(clap::value_parser!(u64).range(1..=3600), std::time::Duration::from_secs))]
+    pub timeout: Option<std::time::Duration>,
     #[command(flatten)]
     pub output: Output,
 }
@@ -256,8 +258,8 @@ pub struct ResetArgs {
     pub project: Option<PathBuf>,
     /// The longest the whole reset may take, in seconds (1 to 3600; 300
     /// without it).
-    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=3600))]
-    pub timeout: Option<u64>,
+    #[arg(long, value_parser = clap::builder::TypedValueParser::map(clap::value_parser!(u64).range(1..=3600), std::time::Duration::from_secs))]
+    pub timeout: Option<std::time::Duration>,
     #[command(flatten)]
     pub output: Output,
 }
@@ -970,7 +972,7 @@ pub(super) async fn request(args: &RequestArgs) -> Result<Done, Ending> {
     // In place before anything starts: from here on these signals end the
     // command (below), not the program, so what it started is stopped.
     let mut signals = Signals::listen(&WHO)?;
-    let limit = args.timeout.map_or(DEFAULT_TIMEOUT, Duration::from_secs);
+    let limit = args.timeout.unwrap_or(DEFAULT_TIMEOUT);
     let command = Command {
         who: &WHO,
         json: args.output.json,
@@ -1294,7 +1296,7 @@ pub(super) async fn local(args: &LocalArgs) -> Result<Done, Ending> {
     let project = project_path(project.as_deref(), WHO_LOCAL.command)?;
     check_local_state(&project, WHO_LOCAL.command)?;
     let local = Local::of(&project);
-    let limit = timeout.map_or(DEFAULT_TIMEOUT, Duration::from_secs);
+    let limit = timeout.unwrap_or(DEFAULT_TIMEOUT);
     let command = Command {
         who: &WHO_LOCAL,
         json,
@@ -1413,7 +1415,7 @@ async fn read_records(
                 say!(
                     text,
                     "{} {} of {}.{} by {} ({}), request {}",
-                    or_null(change.at.as_deref()),
+                    or_null(change.at.map(Timestamp::text).as_deref()),
                     or_null(change.kind.map(crate::own_db::ChangeKind::word)),
                     or_null(change.schema.as_deref()),
                     or_null(change.table.as_deref()),
@@ -1444,7 +1446,7 @@ async fn reset(args: &ResetArgs) -> Result<Done, Ending> {
     let project = project_path(args.project.as_deref(), WHO_RESET.command)?;
     check_local_state(&project, WHO_RESET.command)?;
     let local = Local::of(&project);
-    let limit = args.timeout.map_or(DEFAULT_TIMEOUT, Duration::from_secs);
+    let limit = args.timeout.unwrap_or(DEFAULT_TIMEOUT);
     let command = Command {
         who: &WHO_RESET,
         json: args.output.json,
@@ -1767,7 +1769,7 @@ fn operation_line(entry: &LoggedEntry) -> String {
 fn record_line(entry: &LoggedEntry) -> String {
     format!(
         "{} request {} as {} ({} {})",
-        Theirs::from(entry.time.as_str()),
+        Theirs::from(entry.time.text().as_str()),
         or_null(entry.request.as_deref()),
         or_null(entry.user.as_deref()),
         or_null(entry.application.as_deref()),

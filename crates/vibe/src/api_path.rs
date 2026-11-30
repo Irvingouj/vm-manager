@@ -1,0 +1,547 @@
+//! The API's paths, written once (ADR 0030): what the server registers and
+//! what the tool requests are the same table, so that a path the server
+//! renames is a compile error in the tool and not a failure at a run.
+//!
+//! - [`ApiPattern`] is a path as the server registers it: the axum pattern
+//!   with its `{captures}`, one variant a route. `api::routes` registers
+//!   `ApiPattern::X.word()` and nothing else.
+//! - [`ApiPath`] is a concrete path a client requests: the same variants with
+//!   the parts that fill the captures, each written as one path segment by
+//!   [`crate::percent::encode_segment`] (a part is text the Builder typed,
+//!   and the API's own refusal says what is wrong with it, so a part is not
+//!   checked here). [`ApiPath::pattern`] is the pattern it is a path of.
+//! - [`shape`] holds the queries those paths take: each a type that the
+//!   server reads (`Deserialize`, with its own checked types for the members)
+//!   and the tool writes (`Serialize`, with text and numbers), over
+//!   [`crate::query`]. The names of the parameters are written once, here.
+//!
+//! A test below sends every variant's path, with names that need encoding,
+//! through an axum router registered by the patterns, and holds which pattern
+//! matched and what each capture was.
+
+use std::fmt;
+
+use serde::Serialize;
+
+words! {
+    /// A path of the API as the server registers it, one variant a route.
+    ApiPattern {
+        Me => "/v1/me",
+        Installation => "/v1/installation",
+        ToolSignIns => "/v1/tool-sign-ins",
+        ToolCredentials => "/v1/tool-credentials",
+        CurrentToolCredential => "/v1/tool-credentials/current",
+        Oidc => "/v1/oidc",
+        Applications => "/v1/applications",
+        Application => "/v1/applications/{name}",
+        Versions => "/v1/applications/{name}/versions",
+        Version => "/v1/applications/{name}/versions/{number}",
+        GoBack => "/v1/applications/{name}/go-back",
+        Logs => "/v1/applications/{name}/logs",
+        Contributors => "/v1/applications/{name}/contributors",
+        Sharing => "/v1/applications/{name}/sharing",
+        Disable => "/v1/applications/{name}/disable",
+        Enable => "/v1/applications/{name}/enable",
+        AdminApplications => "/v1/admin/applications",
+        AdminResources => "/v1/admin/resources",
+        AdminResource => "/v1/admin/resources/{name}",
+        AdminGrants => "/v1/admin/grants",
+        OperationLog => "/v1/operation-log",
+        Resources => "/v1/resources",
+        Resource => "/v1/resources/{name}",
+        Grants => "/v1/resources/{name}/grants",
+        Grant => "/v1/resources/{name}/grants/{group}",
+        Structure => "/v1/resources/{name}/structure",
+        Connection => "/v1/resources/{name}/connection",
+        Location => "/v1/resources/{name}/location",
+        OutboundHosts => "/v1/outbound-hosts",
+        OutboundHost => "/v1/outbound-hosts/{entry}",
+    }
+}
+
+/// A concrete path of the API, built of the parts that fill the captures of
+/// its [`ApiPattern`]: `to_string()` is what a client requests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ApiPath<'a> {
+    Me,
+    Installation,
+    ToolSignIns,
+    ToolCredentials,
+    CurrentToolCredential,
+    Oidc,
+    Applications,
+    Application(&'a str),
+    Versions(&'a str),
+    Version(&'a str, u64),
+    GoBack(&'a str),
+    Logs(&'a str),
+    Contributors(&'a str),
+    Sharing(&'a str),
+    Disable(&'a str),
+    Enable(&'a str),
+    AdminApplications,
+    AdminResources,
+    AdminResource(&'a str),
+    AdminGrants,
+    OperationLog,
+    Resources,
+    Resource(&'a str),
+    /// A Resource's Grants, listed or given.
+    Access(&'a str),
+    /// A Grant of a Resource to a Group, ended.
+    GroupAccess(&'a str, &'a str),
+    Structure(&'a str),
+    Connection(&'a str),
+    Location(&'a str),
+    OutboundHosts,
+    OutboundHost(&'a str),
+}
+
+impl ApiPath<'_> {
+    /// The pattern this is a path of.
+    pub(crate) fn pattern(&self) -> ApiPattern {
+        match self {
+            Self::Me => ApiPattern::Me,
+            Self::Installation => ApiPattern::Installation,
+            Self::ToolSignIns => ApiPattern::ToolSignIns,
+            Self::ToolCredentials => ApiPattern::ToolCredentials,
+            Self::CurrentToolCredential => ApiPattern::CurrentToolCredential,
+            Self::Oidc => ApiPattern::Oidc,
+            Self::Applications => ApiPattern::Applications,
+            Self::Application(_) => ApiPattern::Application,
+            Self::Versions(_) => ApiPattern::Versions,
+            Self::Version(..) => ApiPattern::Version,
+            Self::GoBack(_) => ApiPattern::GoBack,
+            Self::Logs(_) => ApiPattern::Logs,
+            Self::Contributors(_) => ApiPattern::Contributors,
+            Self::Sharing(_) => ApiPattern::Sharing,
+            Self::Disable(_) => ApiPattern::Disable,
+            Self::Enable(_) => ApiPattern::Enable,
+            Self::AdminApplications => ApiPattern::AdminApplications,
+            Self::AdminResources => ApiPattern::AdminResources,
+            Self::AdminResource(_) => ApiPattern::AdminResource,
+            Self::AdminGrants => ApiPattern::AdminGrants,
+            Self::OperationLog => ApiPattern::OperationLog,
+            Self::Resources => ApiPattern::Resources,
+            Self::Resource(_) => ApiPattern::Resource,
+            Self::Access(_) => ApiPattern::Grants,
+            Self::GroupAccess(..) => ApiPattern::Grant,
+            Self::Structure(_) => ApiPattern::Structure,
+            Self::Connection(_) => ApiPattern::Connection,
+            Self::Location(_) => ApiPattern::Location,
+            Self::OutboundHosts => ApiPattern::OutboundHosts,
+            Self::OutboundHost(_) => ApiPattern::OutboundHost,
+        }
+    }
+
+    /// This path as what a request is sent to.
+    pub(crate) fn target(&self) -> ApiTarget {
+        ApiTarget(self.to_string())
+    }
+
+    /// This path with `query` after it (`?a=b`, nothing when no member of it
+    /// is given): the one way a client writes a query, from the type the
+    /// server reads it as.
+    pub(crate) fn with_query<Q: Serialize>(
+        &self,
+        query: &Q,
+    ) -> Result<ApiTarget, crate::query::Unwritable> {
+        let text = crate::query::write(query)?;
+        Ok(ApiTarget(if text.is_empty() {
+            self.to_string()
+        } else {
+            format!("{self}?{text}")
+        }))
+    }
+}
+
+/// What a request to the API is sent to: a path of [`ApiPath`], with its
+/// query when it has one. The one type the tool's client takes, so that a
+/// path written by hand is not one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ApiTarget(String);
+
+impl ApiTarget {
+    /// The request target as it is written in the request line.
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// A part as one path segment.
+struct Part<'a>(&'a str);
+
+impl fmt::Display for Part<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str(&crate::percent::encode_segment(self.0))
+    }
+}
+
+impl fmt::Display for ApiPath<'_> {
+    /// The pattern with each `{capture}` filled by its part, in order.
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let number;
+        let (first, second): (Option<&str>, Option<&str>) = match self {
+            Self::Application(a)
+            | Self::Versions(a)
+            | Self::GoBack(a)
+            | Self::Logs(a)
+            | Self::Contributors(a)
+            | Self::Sharing(a)
+            | Self::Disable(a)
+            | Self::Enable(a)
+            | Self::AdminResource(a)
+            | Self::Resource(a)
+            | Self::Access(a)
+            | Self::Structure(a)
+            | Self::Connection(a)
+            | Self::Location(a)
+            | Self::OutboundHost(a) => (Some(a), None),
+            Self::Version(a, n) => {
+                number = n.to_string();
+                (Some(a), Some(number.as_str()))
+            }
+            Self::GroupAccess(a, b) => (Some(a), Some(b)),
+            Self::Me
+            | Self::Installation
+            | Self::ToolSignIns
+            | Self::ToolCredentials
+            | Self::CurrentToolCredential
+            | Self::Oidc
+            | Self::Applications
+            | Self::AdminApplications
+            | Self::AdminResources
+            | Self::AdminGrants
+            | Self::OperationLog
+            | Self::Resources
+            | Self::OutboundHosts => (None, None),
+        };
+        let mut parts = [first, second].into_iter().flatten();
+        let mut rest = self.pattern().word();
+        // A capture with no part would be a variant that does not carry
+        // what its pattern has: written as nothing (and found by the test
+        // of every variant), never an error that `to_string` would panic on.
+        while let Some((before, from)) = rest.split_once('{') {
+            out.write_str(before)?;
+            rest = from.split_once('}').map_or("", |(_, after)| after);
+            if let Some(part) = parts.next() {
+                write!(out, "{}", Part(part))?;
+            }
+        }
+        out.write_str(rest)
+    }
+}
+
+/// The queries the API's paths take, one type each, which the server reads
+/// and the tool writes (ADR 0030). A member's type is a parameter: the server
+/// reads each as the checked type of its own (a [`crate`] `Limit`, a name
+/// that an Application could have), the tool writes text and numbers as the
+/// Builder gave them, so that the API's refusal is what the Builder reads.
+pub(crate) mod shape {
+    use serde::{Deserialize, Serialize};
+
+    /// `?limit` alone: `GET /v1/applications/<name>/versions`, and the
+    /// `limit` of the Operation log's reading beside the filters.
+    #[derive(Debug, Deserialize, Serialize)]
+    pub(crate) struct LimitQuery<L> {
+        pub(crate) limit: Option<L>,
+    }
+
+    /// `GET /v1/applications/<name>/logs`: `?limit`, `?after` and
+    /// `?request`.
+    #[derive(Debug, Deserialize, Serialize)]
+    pub(crate) struct LogsQuery<L, A, R> {
+        pub(crate) limit: Option<L>,
+        pub(crate) after: Option<A>,
+        pub(crate) request: Option<R>,
+    }
+
+    /// `GET /v1/admin/applications` and `GET /v1/admin/resources`: `?limit`
+    /// and `?after`, a name.
+    #[derive(Debug, Deserialize, Serialize)]
+    pub(crate) struct PageQuery<L, A> {
+        pub(crate) limit: Option<L>,
+        pub(crate) after: Option<A>,
+    }
+
+    /// `GET /v1/admin/grants`: `?group`.
+    #[derive(Debug, Deserialize, Serialize)]
+    pub(crate) struct GroupQuery<G> {
+        pub(crate) group: G,
+    }
+
+    /// Two queries written as one, for what the server reads as two types
+    /// that one query holds (the Operation log's filters, which the Dashboard
+    /// reads too, and its `limit`).
+    #[derive(Debug, Serialize)]
+    pub(crate) struct Joined<A, B> {
+        #[serde(flatten)]
+        pub(crate) first: A,
+        #[serde(flatten)]
+        pub(crate) second: B,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::Router;
+    use axum::body::Body;
+    use axum::extract::MatchedPath;
+    use axum::http::{Request, StatusCode};
+    use axum::routing::get;
+    use tower::ServiceExt;
+
+    use super::shape::{GroupQuery, Joined, LimitQuery, LogsQuery, PageQuery};
+    use super::{ApiPath, ApiPattern, ApiTarget};
+    use crate::route_table;
+
+    /// A name with every kind of byte a segment must write as `%XX`.
+    const HARD: &str = "a b/c?d#e%f\u{e9}+&=";
+
+    /// Every variant, built from `name` (and `group`).
+    fn every<'a>(name: &'a str, group: &'a str) -> Vec<ApiPath<'a>> {
+        vec![
+            ApiPath::Me,
+            ApiPath::Installation,
+            ApiPath::ToolSignIns,
+            ApiPath::ToolCredentials,
+            ApiPath::CurrentToolCredential,
+            ApiPath::Oidc,
+            ApiPath::Applications,
+            ApiPath::Application(name),
+            ApiPath::Versions(name),
+            ApiPath::Version(name, 7),
+            ApiPath::GoBack(name),
+            ApiPath::Logs(name),
+            ApiPath::Contributors(name),
+            ApiPath::Sharing(name),
+            ApiPath::Disable(name),
+            ApiPath::Enable(name),
+            ApiPath::AdminApplications,
+            ApiPath::AdminResources,
+            ApiPath::AdminResource(name),
+            ApiPath::AdminGrants,
+            ApiPath::OperationLog,
+            ApiPath::Resources,
+            ApiPath::Resource(name),
+            ApiPath::Access(name),
+            ApiPath::GroupAccess(name, group),
+            ApiPath::Structure(name),
+            ApiPath::Connection(name),
+            ApiPath::Location(name),
+            ApiPath::OutboundHosts,
+            ApiPath::OutboundHost(name),
+        ]
+    }
+
+    /// The router the server's patterns make, each answering which pattern
+    /// matched and the captures as sent (`route_table::segment`, which is how
+    /// the API reads them), for the one path of that pattern.
+    fn router() -> Router {
+        ApiPattern::ALL
+            .iter()
+            .fold(Router::new(), |router, pattern| {
+                let word = pattern.word();
+                route_table::register(
+                    router,
+                    word,
+                    &get(
+                        |matched: MatchedPath, parts: axum::http::request::Parts| async move {
+                            let seen: Vec<String> = ["name", "number", "group", "entry"]
+                                .iter()
+                                .filter_map(|capture| {
+                                    route_table::segment(&parts, capture)
+                                        .map(|part| format!("{capture}={part}"))
+                                })
+                                .collect();
+                            format!("{} {}", matched.as_str(), seen.join(" "))
+                        },
+                    ),
+                )
+            })
+    }
+
+    async fn answer(path: &str) -> (StatusCode, String) {
+        let request = Request::builder().uri(path).body(Body::empty());
+        let Ok(request) = request else {
+            return (StatusCode::BAD_REQUEST, format!("not a uri: {path}"));
+        };
+        let Ok(response) = router().oneshot(request).await;
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap_or_default();
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// `Display` writes a capture with no part as nothing (never an error:
+    /// `to_string` would panic on the tool's path), so a variant that carries
+    /// fewer parts than its pattern has captures is found here: every
+    /// capture of every variant's pattern is filled, by the part in its place.
+    #[test]
+    fn every_variant_carries_exactly_the_parts_its_pattern_has_captures() {
+        for path in every("P1", "P2") {
+            let pattern = path.pattern().word();
+            let captures = pattern.matches('{').count();
+            let sent = path.to_string();
+            assert!(!sent.contains("//") && !sent.contains('{'), "{sent}");
+            let filled = sent.matches("P1").count()
+                + sent.matches("P2").count()
+                + usize::from(sent.ends_with("/7"));
+            assert_eq!(filled, captures, "{sent} for {pattern}");
+            // The pattern's static segments are all there, in order.
+            let statics: Vec<&str> = pattern.split('/').filter(|s| !s.starts_with('{')).collect();
+            let wrote: Vec<&str> = sent.split('/').collect();
+            assert_eq!(statics.len() + captures, wrote.len(), "{sent}");
+        }
+    }
+
+    #[test]
+    fn every_pattern_has_a_variant_and_the_other_way_round() {
+        let paths = every("n", "g");
+        assert_eq!(paths.len(), ApiPattern::ALL.len());
+        let mut made: Vec<&str> = paths.iter().map(|path| path.pattern().word()).collect();
+        made.sort_unstable();
+        let mut written: Vec<&str> = ApiPattern::ALL.iter().map(|p| p.word()).collect();
+        written.sort_unstable();
+        assert_eq!(made, written);
+        written.dedup();
+        assert_eq!(written.len(), ApiPattern::ALL.len(), "a pattern twice");
+    }
+
+    #[tokio::test]
+    async fn the_path_a_client_builds_for_every_variant_matches_the_pattern_the_server_registers() {
+        for (name, group) in [("shop", "staff"), (HARD, "a b/\u{e9}%2F")] {
+            for path in every(name, group) {
+                let sent = path.to_string();
+                assert!(sent.starts_with("/v1/"), "{sent}");
+                assert!(
+                    !sent.contains(['?', '#', ' ']) && sent.matches('/').count() >= 2,
+                    "{sent}: a part leaked"
+                );
+                let (status, said) = answer(&sent).await;
+                assert_eq!(status, StatusCode::OK, "{sent}: {said}");
+                let (matched, captures) = said.split_once(' ').unwrap_or((&said, ""));
+                assert_eq!(matched, path.pattern().word(), "{sent}");
+                let encoded = |text: &str| crate::percent::encode_segment(text);
+                let expected = match path {
+                    ApiPath::Version(..) => {
+                        format!("name={} number=7", encoded(name))
+                    }
+                    ApiPath::GroupAccess(..) => {
+                        format!("name={} group={}", encoded(name), encoded(group))
+                    }
+                    ApiPath::OutboundHost(_) => format!("entry={}", encoded(name)),
+                    ApiPath::Me
+                    | ApiPath::Installation
+                    | ApiPath::ToolSignIns
+                    | ApiPath::ToolCredentials
+                    | ApiPath::CurrentToolCredential
+                    | ApiPath::Oidc
+                    | ApiPath::Applications
+                    | ApiPath::AdminApplications
+                    | ApiPath::AdminResources
+                    | ApiPath::AdminGrants
+                    | ApiPath::OperationLog
+                    | ApiPath::Resources
+                    | ApiPath::OutboundHosts => String::new(),
+                    _ => format!("name={}", encoded(name)),
+                };
+                assert_eq!(captures, expected, "{sent}");
+                // What the API reads back from the segment is the text.
+                for part in captures.split(' ').filter_map(|c| c.split_once('=')) {
+                    let text = crate::percent::decode_with(part.1, crate::percent::Plus::Kept);
+                    assert!(
+                        text.as_deref() == Some(name)
+                            || text.as_deref() == Some(group)
+                            || text.as_deref() == Some("7"),
+                        "{sent}: {part:?} is not a part given"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_query_is_written_from_the_type_the_server_reads_and_only_what_is_given() {
+        let path = ApiPath::Logs("shop");
+        let all: LogsQuery<u16, &str, &str> = LogsQuery {
+            limit: Some(5),
+            after: Some("12"),
+            request: Some("a b&c=d"),
+        };
+        assert_eq!(
+            path.with_query(&all).ok().as_ref().map(ApiTarget::as_str),
+            Some("/v1/applications/shop/logs?limit=5&after=12&request=a+b%26c%3Dd")
+        );
+        let none: LogsQuery<u16, &str, &str> = LogsQuery {
+            limit: None,
+            after: None,
+            request: None,
+        };
+        assert_eq!(
+            path.with_query(&none).ok().as_ref().map(ApiTarget::as_str),
+            Some("/v1/applications/shop/logs")
+        );
+        let page: PageQuery<u16, String> = PageQuery {
+            limit: None,
+            after: Some("zed".to_owned()),
+        };
+        assert_eq!(
+            ApiPath::AdminResources
+                .with_query(&page)
+                .ok()
+                .as_ref()
+                .map(ApiTarget::as_str),
+            Some("/v1/admin/resources?after=zed")
+        );
+        let limit = LimitQuery { limit: Some(3u16) };
+        assert_eq!(
+            ApiPath::Versions("shop")
+                .with_query(&limit)
+                .ok()
+                .as_ref()
+                .map(ApiTarget::as_str),
+            Some("/v1/applications/shop/versions?limit=3")
+        );
+        let group = GroupQuery { group: "a b/c" };
+        assert_eq!(
+            ApiPath::AdminGrants
+                .with_query(&group)
+                .ok()
+                .as_ref()
+                .map(ApiTarget::as_str),
+            Some("/v1/admin/grants?group=a+b%2Fc")
+        );
+        let joined = Joined {
+            first: GroupQuery { group: "g" },
+            second: LimitQuery { limit: Some(2u8) },
+        };
+        assert_eq!(
+            ApiPath::OperationLog
+                .with_query(&joined)
+                .ok()
+                .as_ref()
+                .map(ApiTarget::as_str),
+            Some("/v1/operation-log?group=g&limit=2")
+        );
+    }
+
+    #[test]
+    fn what_is_written_is_read_back_by_the_one_reader_as_the_same_type() {
+        let page: PageQuery<u16, String> = PageQuery {
+            limit: Some(9),
+            after: Some("a b&c".to_owned()),
+        };
+        let Ok(text) = crate::query::write(&page) else {
+            panic!("not written");
+        };
+        let read: Result<PageQuery<String, String>, crate::query::Unread<serde::de::value::Error>> =
+            crate::query::read(&text);
+        let Ok(read) = read else {
+            panic!("not read: {text}");
+        };
+        assert_eq!(read.limit.as_deref(), Some("9"));
+        assert_eq!(read.after.as_deref(), Some("a b&c"));
+    }
+}

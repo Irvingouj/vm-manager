@@ -20,7 +20,10 @@ use hyper::StatusCode;
 use maud::{Markup, html};
 use url::form_urlencoded;
 
-use super::pages::{self, Person, Records, Viewer, disabled_mark, not_deployed, thousands, when};
+use super::pages::{
+    self, Person, Records, Viewer, disabled_mark, not_deployed, thousands, when, when_second,
+};
+use super::path::{DashboardPath, DashboardPattern};
 use crate::api::{AdminResourceView, LogFilter, LogQuery};
 use crate::credentials::NotServed;
 use crate::oidc::connection::Stored;
@@ -33,8 +36,8 @@ use authz::AccessLevel;
 
 type Answer = hyper::Response<http_body_util::Full<bytes::Bytes>>;
 
-/// The list of Resources, and every path under it.
-const RESOURCES_PATH: &str = "/admin/resources";
+/// The list of Resources.
+const RESOURCES_PATH: &str = DashboardPattern::AdminResources.word();
 
 /// The mark of a Resource of `kind`: a Storage Resource's is files', a
 /// database's a cylinder (blackbox/CONTRACT.md, "The tool and the
@@ -43,6 +46,16 @@ fn kind_icon(kind: Option<ResourceKind>) -> Icon {
     match kind {
         Some(ResourceKind::Storage) => Icon::File,
         _ => Icon::Database,
+    }
+}
+
+/// A note beside a Group that breaks the rule of a Group (a stored Grant
+/// edited by hand): it matches nobody, so the Grant has no effect.
+fn no_effect(group: &str) -> Markup {
+    html! {
+        @if crate::resources::Group::check(group).is_err() {
+            " " span.unseen { (Icon::Warn.svg()) "has no effect: not a Group's name" }
+        }
     }
 }
 
@@ -77,21 +90,31 @@ impl Section {
         match self {
             Self::Applications => (
                 "applications",
-                "/admin/applications",
+                DashboardPattern::AdminApplications.word(),
                 "Applications",
                 Icon::Window,
             ),
             Self::OperationLog => (
                 "operation-log",
-                "/admin/operation-log",
+                DashboardPattern::OperationLog.word(),
                 "Operation log",
                 Icon::Log,
             ),
-            Self::Resources => ("resources", "/admin/resources", "Resources", Icon::Database),
-            Self::Outbound => ("outbound", "/admin/outbound", "Outbound", Icon::Outbound),
+            Self::Resources => (
+                "resources",
+                DashboardPattern::AdminResources.word(),
+                "Resources",
+                Icon::Database,
+            ),
+            Self::Outbound => (
+                "outbound",
+                DashboardPattern::Outbound.word(),
+                "Outbound",
+                Icon::Outbound,
+            ),
             Self::Installation => (
                 "installation",
-                "/admin/installation",
+                DashboardPattern::Installation.word(),
                 "Installation",
                 Icon::Server,
             ),
@@ -223,7 +246,7 @@ pub(crate) fn no_application(viewer: &Viewer<'_>, name: &str) -> Answer {
             (theme::state_title(Mark::Info, Icon::Unknown, "No such Application"))
             p data-vm-error="not-found" { "There is no Application named " code { (name) } "." }
             div.actions {
-                a.btn.primary data-vm-back href="/admin/applications" {
+                a.btn.primary data-vm-back href=(DashboardPattern::AdminApplications.word()) {
                     (Icon::Back.svg())
                     "Every Application"
                 }
@@ -250,17 +273,16 @@ fn usage_line(requests: i64, users: i64) -> Markup {
 /// Application and asks; of one disabled already, since when and by whom.
 pub(crate) fn confirm_disable(viewer: &Viewer<'_>, application: &AdminApplication) -> Answer {
     let name = application.name.as_str();
-    let segment = theme::path_segment(name);
     let main = match &application.disabled {
         Some(disabled) => html! {
             div.confirm data-vm-confirm=(name) {
                 (theme::state_title(Mark::Info, Icon::Lock, format!("{name} is disabled already")))
-                p data-vm-disabled=(disabled.since) data-vm-disabled-by=(disabled.by) {
-                    "Disabled on " time datetime=(disabled.since) { (when(&disabled.since)) }
+                p data-vm-disabled=(disabled.since.text()) data-vm-disabled-by=(disabled.by) {
+                    "Disabled on " time datetime=(disabled.since.text()) { (when(disabled.since)) }
                     " by " code.id { (disabled.by) } ". It is enabled again on its page."
                 }
                 div.actions {
-                    a.btn.primary data-vm-back href={"/applications/" (segment)} {
+                    a.btn.primary data-vm-back href=(DashboardPath::Application(name)) {
                         (Icon::Back.svg())
                         "Its page"
                     }
@@ -273,13 +295,13 @@ pub(crate) fn confirm_disable(viewer: &Viewer<'_>, application: &AdminApplicatio
                 p.lead { "From the moment you confirm, its address answers every request that it is disabled, those in flight included. Nothing of it is deleted, and its Contributors can still deploy. \u{201c}Enable " (name) "\u{201d} on its page serves it again." }
                 (usage_line(application.requests, application.users))
                 div.actions {
-                    form data-vm-form="disable" method="post" action={"/admin/applications/" (segment) "/disable"} {
+                    form data-vm-form="disable" method="post" action=(DashboardPath::Disable(name)) {
                         button type="submit" class="danger-fill" {
                             (Icon::Stop.svg())
                             "Disable " (name)
                         }
                     }
-                    a.btn.quiet data-vm-back href={"/applications/" (segment)} { "Keep it serving" }
+                    a.btn.quiet data-vm-back href=(DashboardPath::Application(name)) { "Keep it serving" }
                 }
             }
         },
@@ -325,7 +347,7 @@ pub(crate) fn every_application(
         } @else {
             div.empty { p.first { "There is no Application after this place in the list." } }
         }
-        (pager("/admin/applications", after, next))
+        (pager(DashboardPattern::AdminApplications.word(), after, next))
     };
     section_page(
         StatusCode::OK,
@@ -401,7 +423,7 @@ pub(crate) fn not_a_place(viewer: &Viewer<'_>) -> Answer {
         viewer,
         Section::Applications,
         "Every Application",
-        "/admin/applications",
+        DashboardPattern::AdminApplications.word(),
         "Application",
     )
 }
@@ -442,11 +464,11 @@ fn admin_card(
     html! {
         article.app.card data-vm-application=(name) data-vm-serving=(serving)
             data-vm-requests=(application.requests) data-vm-users=(application.users)
-            data-vm-disabled=[application.disabled.as_ref().map(|d| d.since.as_str())]
+            data-vm-disabled=[application.disabled.as_ref().map(|d| d.since.text())]
         {
             div.text {
                 div.app-head {
-                    h2 { a.name data-vm-details href={"/applications/" (theme::path_segment(name))} { (name) } }
+                    h2 { a.name data-vm-details href=(DashboardPath::Application(name)) { (name) } }
                     @if application.disabled.is_some() {
                         (disabled_mark())
                     } @else if application.serving_version.is_none() {
@@ -495,14 +517,14 @@ fn admin_card(
                     @if let Some(disabled) = &application.disabled {
                         dt { "Disabled" }
                         dd data-vm-disabled-by=(disabled.by) {
-                            "on " time datetime=(disabled.since) { (when(&disabled.since)) }
+                            "on " time datetime=(disabled.since.text()) { (when(disabled.since)) }
                             " by " code.id { (disabled.by) }
                         }
                     }
                     dt { "Made" }
                     dd {
                         "by " code.id { (application.created_by) } " on "
-                        time datetime=(application.created_at) { (when(&application.created_at)) }
+                        time datetime=(application.created_at.text()) { (when(application.created_at)) }
                     }
                 }
                 h3.over { "Declared access" }
@@ -618,9 +640,9 @@ fn log_address(filters: &[(LogFilter, &str)], before: Option<i64>) -> String {
     }
     let query = query.finish();
     if query.is_empty() {
-        "/admin/operation-log".to_owned()
+        DashboardPattern::OperationLog.word().to_owned()
     } else {
-        format!("/admin/operation-log?{query}")
+        format!("{}?{query}", DashboardPattern::OperationLog.word())
     }
 }
 
@@ -632,8 +654,8 @@ fn asked_filters(asked: &LogQuery) -> Vec<(LogFilter, &str)> {
         (LogFilter::Resource, asked.resource.as_deref()),
         (LogFilter::Host, asked.host.as_deref()),
         (LogFilter::Outcome, asked.outcome.as_deref()),
-        (LogFilter::Since, asked.since.as_deref()),
-        (LogFilter::Until, asked.until.as_deref()),
+        (LogFilter::Since, asked.since_asked.as_deref()),
+        (LogFilter::Until, asked.until_asked.as_deref()),
     ]
     .into_iter()
     .filter_map(|(name, value)| value.map(|v| (name, v)))
@@ -728,7 +750,7 @@ fn filter_form(typed: &Typed, error: Option<(LogFilter, &str)>) -> Markup {
         invalid(field).then(|| format!("{}-error", field.word()))
     };
     html! {
-        form.card.filters data-vm-form="operation-log" method="get" action="/admin/operation-log" {
+        form.card.filters data-vm-form="operation-log" method="get" action=(DashboardPattern::OperationLog.word()) {
             div.filter-grid {
                 @for (field, label, value) in [
                     (LogFilter::User, "User id", &typed.user),
@@ -782,7 +804,7 @@ fn filter_form(typed: &Typed, error: Option<(LogFilter, &str)>) -> Markup {
             div.form-actions {
                 button type="submit" class="primary" { "Show entries" }
                 @if typed.any() {
-                    a.btn.quiet data-vm-clear href="/admin/operation-log" { "Clear the filters" }
+                    a.btn.quiet data-vm-clear href=(DashboardPattern::OperationLog.word()) { "Clear the filters" }
                 }
             }
         }
@@ -909,12 +931,9 @@ fn entry_html(
 ) -> Markup {
     let id = entry.id;
     let outcome = entry.outcome;
-    let time = entry.time.as_str();
+    let time = entry.time.text();
     // To the second: `YYYY-MM-DD HH:MM:SS`.
-    let shown_time = match (time.get(..10), time.get(11..19)) {
-        (Some(day), Some(second)) => format!("{day} {second}"),
-        _ => time.to_owned(),
-    };
+    let shown_time = when_second(entry.time);
     let dash = "\u{2014}";
     html! {
         li.entry data-vm-entry=(id) data-vm-outcome=(outcome.word()) data-vm-time=(time) {
@@ -1069,7 +1088,7 @@ pub(crate) fn installation(
                     }
                     dt { "Connected" }
                     dd {
-                        "on " time datetime=(connection.connected_at) { (when(&connection.connected_at)) } " by "
+                        "on " time datetime=(connection.connected_at.text()) { (when(connection.connected_at)) } " by "
                         @if connection.connected_by == "setup-credential" {
                             "the setup credential"
                         } @else {
@@ -1113,7 +1132,7 @@ pub(crate) fn outbound(viewer: &Viewer<'_>, entries: &[crate::outbound::Kept]) -
                                 code.name { (kept.host()) }
                                 span.more {
                                     "added by " code.id { (kept.added_by()) } " on "
-                                    time datetime=(kept.added_at()) { (when(kept.added_at())) }
+                                    time datetime=(kept.added_at().text()) { (when(kept.added_at())) }
                                 }
                             }
                         }
@@ -1203,7 +1222,7 @@ fn resource_card(view: &AdminResourceView) -> Markup {
             article.card.res-card data-vm-resource=(name) data-vm-kind=(kind.word()) data-vm-unusable=[view.problem.as_deref()] {
                 h2 {
                     (kind_icon(Some(kind)).svg())
-                    a.name data-vm-details href={(RESOURCES_PATH) "/" (theme::path_segment(name))} { code { (name) } }
+                    a.name data-vm-details href=(DashboardPath::AdminResource(name)) { code { (name) } }
                     @if view.problem.is_some() {
                         span.pill.err {
                             (Icon::Cross.svg())
@@ -1222,6 +1241,7 @@ fn resource_card(view: &AdminResourceView) -> Markup {
                             li data-vm-grant=(grant.group) data-vm-access=(grant.access.word()) {
                                 (theme::icon(Icon::Group, "The Group"))
                                 span.g { (grant.group) }
+                                (no_effect(&grant.group))
                                 " "
                                 span.lv-pill { (grant.access.word()) }
                             }
@@ -1243,10 +1263,10 @@ fn resource_card(view: &AdminResourceView) -> Markup {
                         dt { "Registered" }
                         dd {
                             "by " code.id { (view.created_by) } " on "
-                            time datetime=(view.created_at) { (when(&view.created_at)) }
+                            time datetime=(view.created_at.text()) { (when(view.created_at)) }
                         }
                     }
-                    a data-vm-operation-log href={"/admin/operation-log?resource=" (theme::query_value(name))} {
+                    a data-vm-operation-log href={(DashboardPattern::OperationLog.word()) "?resource=" (theme::query_value(name))} {
                         (Icon::Log.svg())
                         "Its Operation log"
                     }
@@ -1339,29 +1359,30 @@ pub(crate) fn resource_page(
 /// when (or "not recorded"), and the link that confirms its revoke.
 fn grant_row(resource_name: &str, grant: &crate::resources::GrantEntry) -> Markup {
     let access = grant.level.word();
-    let recorded = match (grant.granted_by.as_deref(), grant.granted_at.as_deref()) {
+    let recorded = match (grant.granted_by.as_deref(), grant.granted_at) {
         (Some(by), Some(at)) => Some((by, at)),
         _ => None,
     };
     html! {
         li.grant-row data-vm-grant=(grant.group) data-vm-access=(access)
             data-vm-granted-by=[recorded.map(|(by, _)| by)]
-            data-vm-granted-at=[recorded.map(|(_, at)| at)]
+            data-vm-granted-at=[recorded.map(|(_, at)| at.text())]
         {
             span.grant-name {
                 (theme::icon(Icon::Group, "The Group"))
                 span.g { (grant.group) }
+                (no_effect(grant.group.as_str()))
             }
             span.lv-pill { (access) }
             span.grant-who {
                 @if let Some((by, at)) = recorded {
-                    "set by " code.id { (by) } " on " time datetime=(at) { (when(at)) }
+                    "set by " code.id { (by) } " on " time datetime=(at.text()) { (when(at)) }
                 } @else {
                     "not recorded"
                 }
             }
             a.btn.quiet.danger data-vm-revoke
-                href={(RESOURCES_PATH) "/" (theme::path_segment(resource_name)) "/revoke?group=" (theme::path_segment(grant.group.as_str()))}
+                href={(DashboardPath::Revoke(resource_name)) "?group=" (theme::path_segment(grant.group.as_str()))}
                 aria-label={"Revoke " (grant.group)}
             {
                 (Icon::Cross.svg())
@@ -1373,7 +1394,6 @@ fn grant_row(resource_name: &str, grant: &crate::resources::GrantEntry) -> Marku
 
 /// The form that sets a Grant on a Resource.
 fn grant_form(resource_name: &str, kind: ResourceKind, form: &GrantForm) -> Markup {
-    let segment = theme::path_segment(resource_name);
     // The levels the kind takes, lowest first: the enum's own list.
     let levels = AccessLevel::ALL
         .iter()
@@ -1387,7 +1407,7 @@ fn grant_form(resource_name: &str, kind: ResourceKind, form: &GrantForm) -> Mark
         }
     };
     html! {
-        form.card data-vm-form="grant" aria-label="Access for a Group" method="post" action={(RESOURCES_PATH) "/" (segment) "/grants"} {
+        form.card data-vm-form="grant" aria-label="Access for a Group" method="post" action=(DashboardPath::Access(resource_name)) {
             div.field {
                 label for="group" { "Group" }
                 p.help id="group-help" { "Written exactly as the company's directory names it." }
@@ -1470,7 +1490,7 @@ fn resource_details(read: &crate::api::AdminResourcePage) -> Markup {
                 dt { "Registered" }
                 dd {
                     "by " code.id { (read.created_by) } " on "
-                    time datetime=(read.created_at) { (when(&read.created_at)) }
+                    time datetime=(read.created_at.text()) { (when(read.created_at)) }
                 }
                 @if let Some(held) = &held {
                     dt { "Logins" }
@@ -1486,7 +1506,7 @@ fn resource_details(read: &crate::api::AdminResourcePage) -> Markup {
                     dd data-vm-location { (location.directory) }
                 }
             }
-            a data-vm-operation-log href={"/admin/operation-log?resource=" (theme::query_value(read.name.as_str()))} {
+            a data-vm-operation-log href={(DashboardPattern::OperationLog.word()) "?resource=" (theme::query_value(read.name.as_str()))} {
                 (Icon::Log.svg())
                 "Its Operation log"
             }
@@ -1536,7 +1556,6 @@ pub(crate) fn confirm_revoke(
 ) -> Answer {
     let group = group.as_str();
     let name = read.name.as_str();
-    let segment = theme::path_segment(name);
     let title = format!("Revoke {group} on {name}");
     let main = match held {
         Some(grant) => {
@@ -1549,14 +1568,14 @@ pub(crate) fn confirm_revoke(
                         ". From the moment you confirm, every Application stops reaching the Resource for the Group's members, unless another of their Groups holds a Grant. A statement or a file being sent then finishes. Nothing of the Resource is deleted; giving the Grant again restores it."
                     }
                     div.actions {
-                        form data-vm-form="revoke" method="post" action={(RESOURCES_PATH) "/" (segment) "/revoke"} {
+                        form data-vm-form="revoke" method="post" action=(DashboardPath::Revoke(name)) {
                             input type="hidden" name="group" value=(group);
                             button type="submit" class="danger-fill" {
                                 (Icon::Stop.svg())
                                 "Revoke " (group)
                             }
                         }
-                        a.btn.quiet data-vm-back href={(RESOURCES_PATH) "/" (segment)} { "Keep the Grant" }
+                        a.btn.quiet data-vm-back href=(DashboardPath::AdminResource(name)) { "Keep the Grant" }
                     }
                 }
             }
@@ -1566,7 +1585,7 @@ pub(crate) fn confirm_revoke(
                 (theme::state_title(Mark::Info, Icon::Unknown, format!("Revoke {group} on {name}?")))
                 p.lead { "The Group " code { (group) } " holds no Grant on " code { (name) }  ", so there is nothing to revoke." }
                 div.actions {
-                    a.btn.quiet data-vm-back href={(RESOURCES_PATH) "/" (segment)} { "Back to " (name) }
+                    a.btn.quiet data-vm-back href=(DashboardPath::AdminResource(name)) { "Back to " (name) }
                 }
             }
         },
@@ -1590,7 +1609,7 @@ fn write_card(
         (theme::state_title(mark, icon, title))
         p data-vm-error=(reason) role="alert" { (paragraph) }
         div.actions {
-            a.btn.primary data-vm-back href={(RESOURCES_PATH) "/" (theme::path_segment(name))} {
+            a.btn.primary data-vm-back href=(DashboardPath::AdminResource(name)) {
                 (Icon::Back.svg())
                 span.vh { "Back to " }
                 (name)
@@ -1697,6 +1716,7 @@ mod tests {
 
     use super::*;
     use crate::api::AdminResourcesView;
+    use crate::calendar::Timestamp;
     use crate::user::User;
     use serde_json::json;
 
@@ -1705,7 +1725,7 @@ mod tests {
             name: "shop".to_owned(),
             description: None,
             created_by: "u".to_owned(),
-            created_at: "2026-01-01T00:00:00Z".to_owned(),
+            created_at: Timestamp::test("2026-01-01T00:00:00Z"),
             serving_version: Some(1),
             latest_version: Some(1),
             declared_access: Some(declared),
@@ -1800,6 +1820,13 @@ mod tests {
         assert!(!html.contains("\"<c"), "{html}");
     }
 
+    #[test]
+    fn a_group_that_breaks_the_rule_is_marked_as_having_no_effect() {
+        assert!(no_effect("a\u{7}b").into_string().contains("has no effect"));
+        assert!(no_effect("").into_string().contains("has no effect"));
+        assert!(no_effect("staff").into_string().is_empty());
+    }
+
     #[tokio::test]
     async fn confirm_revoke_links_to_the_resource() {
         let user = administrator();
@@ -1810,7 +1837,7 @@ mod tests {
             owner: String::new(),
             contact: String::new(),
             created_by: String::new(),
-            created_at: String::new(),
+            created_at: Timestamp::test("2026-01-01T00:00:00Z"),
             usable: true,
             problem: None,
             logins: None,

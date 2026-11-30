@@ -1116,7 +1116,10 @@ impl Front {
             .and_then(|h| h.to_str().ok())
             .unwrap_or_default()
             .to_owned();
-        let own_path = request.uri().path().starts_with("/_vm/");
+        let own_path = request
+            .uri()
+            .path()
+            .starts_with(super::path::LocalPath::Own.word());
         // The project looked at first (and brought up again when it
         // changed) for a request that may be the Application's: at its
         // name, or at another name of the loopback's `.localhost` (the name

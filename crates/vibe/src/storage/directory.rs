@@ -903,7 +903,7 @@ fn metadata(key: String, fd: BorrowedFd<'_>, stat: &Stat) -> Metadata {
         key,
         size: u64::try_from(stat.st_size).unwrap_or(0),
         content_type,
-        modified: stat.st_mtime,
+        modified: crate::calendar::Timestamp::from_unix_seconds(stat.st_mtime),
     }
 }
 
@@ -1252,12 +1252,12 @@ async fn in_time_setting<T: Send + 'static>(
     }
 }
 
-/// Writes `bytes` at `at` in the staging `file`: one `pwrite` job, its
+/// Writes `bytes` at `offset` in the staging `file`: one `pwrite` job, its
 /// own [`OPERATION_TIME`]. A disk that is full fails `full`.
 async fn write(
     file: &Arc<OwnedFd>,
     bytes: Bytes,
-    at: u64,
+    offset: u64,
     files: &Files,
     application: &Arc<str>,
 ) -> Result<(), Failure> {
@@ -1269,7 +1269,7 @@ async fn write(
             while let Some(rest) = bytes.get(written..)
                 && !rest.is_empty()
             {
-                let place = at + u64::try_from(written).unwrap_or(u64::MAX);
+                let place = offset + u64::try_from(written).unwrap_or(u64::MAX);
                 match pwrite(&file, rest, place) {
                     // A write of nothing on a regular file is not a write.
                     Ok(0) => return Err(Failure::Full),
@@ -1387,7 +1387,7 @@ fn land_now(
             content_type: content_type.unwrap_or_else(|| content_type_of(key.as_str()).to_owned()),
             key: key.into_string(),
             size: u64::try_from(stat.st_size).unwrap_or(0),
-            modified: stat.st_mtime,
+            modified: crate::calendar::Timestamp::from_unix_seconds(stat.st_mtime),
         });
     }
     Err(Failure::Unavailable)

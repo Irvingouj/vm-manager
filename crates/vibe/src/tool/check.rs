@@ -85,6 +85,7 @@ use super::{
 };
 use crate::answer::{ErrorWords, NoExtras};
 use crate::api::wire::{ResourceRead, ResourcesView};
+use crate::api_path::ApiPath;
 use crate::open::{ObjectOnly, Open, lenient};
 use crate::resources::{ResourceKind, ResourceName};
 use crate::structure::FIRST_LINE as SCHEMA_FIRST_LINE;
@@ -98,8 +99,8 @@ pub struct CheckArgs {
     pub project: Option<PathBuf>,
     /// The longest the whole check may take, in seconds (1 to 3600; 300
     /// without it).
-    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=3600))]
-    pub timeout: Option<u64>,
+    #[arg(long, value_parser = clap::builder::TypedValueParser::map(clap::value_parser!(u64).range(1..=3600), Duration::from_secs))]
+    pub timeout: Option<Duration>,
     #[command(flatten)]
     pub output: Output,
 }
@@ -168,7 +169,7 @@ pub(super) async fn check(args: &CheckArgs) -> Result<Done, Ending> {
     // the check (below), not the program, so what it started is stopped.
     let mut signals = Signals::listen(&WHO)?;
     let own = Scratch::make(&WHO).map_err(|e| own_folder_failed(&e, &WHO))?;
-    let limit = args.timeout.map_or(DEFAULT_TIMEOUT, Duration::from_secs);
+    let limit = args.timeout.unwrap_or(DEFAULT_TIMEOUT);
     let stage = Cell::new(Stage::SignIn);
     // When a signal comes or the time is up, the check's future is dropped
     // inside `within`: every tool's process group is stopped then. The own
@@ -238,7 +239,10 @@ impl Registry {
 /// The registered Resources and what the signed-in Builder holds:
 /// `GET /v1/resources`.
 pub(super) async fn registry(kept: &super::credential_file::Kept) -> Result<Registry, Ending> {
-    shaped(kept.at(), get_signed_in(kept, "/v1/resources").await?)
+    shaped(
+        kept.at(),
+        get_signed_in(kept, &ApiPath::Resources.target()).await?,
+    )
 }
 
 /// The project's packages, as Node resolves them.
@@ -1153,10 +1157,10 @@ mod registry_tests {
             at(),
             json!({"resources": [
                 {"name": "orders", "kind": "postgres", "description": "", "owner": "o",
-                    "contact": "c", "created_by": "u0", "created_at": "t",
+                    "contact": "c", "created_by": "u0", "created_at": "2026-01-01T00:00:00.000000Z",
                     "your_access": "write"},
                 {"name": "files", "kind": "storage", "description": "", "owner": "o",
-                    "contact": "c", "created_by": "u0", "created_at": "t",
+                    "contact": "c", "created_by": "u0", "created_at": "2026-01-01T00:00:00.000000Z",
                     "your_access": null}]}),
         )
         .unwrap_or_else(|_| unreachable!());

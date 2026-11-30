@@ -104,30 +104,41 @@ impl<'de> Deserialize<'de> for UserId {
 /// stand-in names): any text, with no rule of ours. It is not a [`Group`](crate::resource_name::Group),
 /// the name a Grant holds, and the two meet in one place, [`User::is_in_group`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct ProviderGroup(String);
+pub struct ProviderGroup<'a>(std::borrow::Cow<'a, str>);
 
-impl ProviderGroup {
+impl<'a> ProviderGroup<'a> {
+    /// A Group named by text held elsewhere: no copy, for a comparison.
+    #[must_use]
+    pub fn borrowed(text: &'a str) -> Self {
+        Self(std::borrow::Cow::Borrowed(text))
+    }
+
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
 
+impl ProviderGroup<'static> {
     /// The Groups of a list of the provider's texts.
     #[must_use]
     pub fn all(texts: Vec<String>) -> Vec<Self> {
-        texts.into_iter().map(Self).collect()
+        texts
+            .into_iter()
+            .map(|text| Self(std::borrow::Cow::Owned(text)))
+            .collect()
     }
 }
 
-impl From<String> for ProviderGroup {
+impl From<String> for ProviderGroup<'static> {
     fn from(text: String) -> Self {
-        Self(text)
+        Self(std::borrow::Cow::Owned(text))
     }
 }
 
-impl From<&str> for ProviderGroup {
+impl From<&str> for ProviderGroup<'static> {
     fn from(text: &str) -> Self {
-        Self(text.to_owned())
+        Self(std::borrow::Cow::Owned(text.to_owned()))
     }
 }
 
@@ -158,10 +169,10 @@ struct MadeByNew;
 impl User {
     /// A User of the proven `id` and `groups`.
     #[must_use]
-    pub fn new(id: UserId, groups: Vec<ProviderGroup>) -> Self {
+    pub fn new(id: UserId, groups: Vec<ProviderGroup<'static>>) -> Self {
         Self {
             id: id.into_string(),
-            groups: groups.into_iter().map(|g| g.0).collect(),
+            groups: groups.into_iter().map(|g| g.0.into_owned()).collect(),
             made_by_new: MadeByNew,
         }
     }
@@ -180,7 +191,10 @@ impl User {
     /// Whether the User is in the Group a Grant or a list names: the one
     /// place a [`Group`](crate::resource_name::Group) is compared with a provider's claim.
     pub fn is_in_group(&self, group: &crate::resource_name::Group) -> bool {
-        self.groups.iter().any(|g| g == group.as_str())
+        // A Group that breaks the rule (a stored grant edited by hand) is in
+        // nobody's Groups.
+        crate::resource_name::Group::check(group.as_str()).is_ok()
+            && self.groups.iter().any(|g| g == group.as_str())
     }
 
     /// `{ id, groups }`, as Application code receives it.

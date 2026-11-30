@@ -29,6 +29,7 @@ use super::wire::{ChangedOutput, VisibleTo};
 use super::{Done, Ending, Exit, Output, call, not_success, shaped};
 use crate::api::MAX_ENTRY_BYTES;
 use crate::api::wire::{ApplicationView, ChangeBody, ChangedView, EntryBody, EntryView};
+use crate::api_path::ApiPath;
 use crate::open::Open;
 use crate::resources::fits_text;
 
@@ -259,10 +260,10 @@ pub enum Change {
 }
 
 impl Change {
-    fn path(self) -> &'static str {
+    fn path(self, name: &str) -> ApiPath<'_> {
         match self {
-            Self::Share | Self::Unshare => "sharing",
-            Self::AddContributors | Self::RemoveContributors => "contributors",
+            Self::Share | Self::Unshare => ApiPath::Sharing(name),
+            Self::AddContributors | Self::RemoveContributors => ApiPath::Contributors(name),
         }
     }
 
@@ -298,7 +299,7 @@ async fn read(kept: &Kept, name: &str) -> Result<Result<ApplicationView<'static>
     let answered = call(
         kept,
         Method::GET,
-        &format!("/v1/applications/{name}"),
+        &ApiPath::Application(name).target(),
         None,
         &[StatusCode::OK],
     )
@@ -342,7 +343,7 @@ fn shown(kept: &Kept, application: &ApplicationView<'_>) -> String {
         writeln!(
             text,
             "  Disabled since {} by {}: its address answers that it is disabled, and none of its code runs. Only a Platform administrator enables it again.",
-            Theirs::from(&*disabled.since),
+            disabled.since.text(),
             Theirs::from(&*disabled.by)
         )
         .ok();
@@ -392,7 +393,7 @@ pub(super) async fn change(change: Change, args: &Changed) -> Result<Done, Endin
     let after = call(
         &kept,
         Method::POST,
-        &format!("/v1/applications/{name}/{}", change.path()),
+        &change.path(name).target(),
         Some(Bytes::from(Open::from_typed(&body)?.compact())),
         &[StatusCode::OK],
     )
@@ -608,11 +609,11 @@ mod tests {
     fn application_wire() -> serde_json::Value {
         json!({"name": "shop", "description": "Sells", "address": "shop.example.test",
             "contributors": [{"user": "u1", "name": "Ada", "email": "a@b.test",
-                "added_by": "u0", "added_at": "t"}],
-            "shared_with": [{"group": "g", "added_by": "u0", "added_at": "t"},
-                {"everyone": true, "added_by": "u0", "added_at": "t"}],
+                "added_by": "u0", "added_at": "2026-01-01T00:00:00.000000Z"}],
+            "shared_with": [{"group": "g", "added_by": "u0", "added_at": "2026-01-01T00:00:00.000000Z"},
+                {"everyone": true, "added_by": "u0", "added_at": "2026-01-01T00:00:00.000000Z"}],
             "contributor": true, "serving_version": 2, "latest_version": 2,
-            "created_by": "u0", "created_at": "t", "disabled": null})
+            "created_by": "u0", "created_at": "2026-01-01T00:00:00.000000Z", "disabled": null})
     }
 
     /// An Application as the API answers it is read as the API's own type,
@@ -627,12 +628,14 @@ mod tests {
             "shop (shop.example.test)\n  Sells\n  Serving: Version 2\n  You are one of its Contributors.\n  Contributors:\n    Ada <a@b.test> (u1)\n  Shared with:\n    the Group g\n    everyone who can sign in to example.test\n"
         );
         let mut disabled = application_wire();
-        disabled["disabled"] = json!({"since": "t0", "by": "admin"});
+        disabled["disabled"] = json!({"since": "2026-01-01T00:00:00.000000Z", "by": "admin"});
         disabled["shared_with"] = json!(null);
         let application: ApplicationView<'static> =
             shaped(kept.at(), disabled).unwrap_or_else(|_| unreachable!());
         let text = shown(&kept, &application);
-        assert!(text.contains("  Disabled since t0 by admin: its address answers"));
+        assert!(text.contains(
+            "  Disabled since 2026-01-01T00:00:00.000000Z by admin: its address answers"
+        ));
         assert!(text.contains("only its Contributors see that list"));
     }
 

@@ -505,7 +505,7 @@ fn entry_of<'a>(in_flight: &'a InFlight, activity: Activity, host: Option<&'a st
             .is_in_flight()
             .then_some(in_flight.user.id.as_str()),
         application: &in_flight.application,
-        version: VersionNumber::running(in_flight.version),
+        version: VersionNumber::new(in_flight.version).ok(),
         resource: None,
         actor: Actor::User,
         operation: Operation::Fetch,
@@ -524,12 +524,12 @@ fn unlogged(in_flight: &InFlight, error: &crate::platform_db::DbError) {
     });
 }
 
-fn failed_ending(error: &str, duration_ms: Option<u64>) -> Ending<'_> {
+fn failed_ending(error: &str, duration: Option<Duration>) -> Ending<'_> {
     Ending {
         outcome: Outcome::Failed,
         error: Some(error),
         rows: None,
-        duration_ms,
+        duration,
         began_nothing: false,
     }
 }
@@ -670,7 +670,7 @@ impl Work {
                     ));
                 }
             };
-            let elapsed = || Some(u64::try_from(decided.elapsed().as_millis()).unwrap_or(u64::MAX));
+            let elapsed = || Some(decided.elapsed());
             if holding.is_none() {
                 match self.take_places().await {
                     Ok(places) => holding = Some(places),
@@ -721,7 +721,7 @@ impl Work {
                         outcome: Outcome::Allowed,
                         error: None,
                         rows: None,
-                        duration_ms: elapsed(),
+                        duration: elapsed(),
                         began_nothing: false,
                     };
                     self.finish(id, &ended).await;
@@ -747,7 +747,7 @@ impl Work {
                         outcome: Outcome::Allowed,
                         error: None,
                         rows: None,
-                        duration_ms: elapsed(),
+                        duration: elapsed(),
                         began_nothing: false,
                     };
                     self.finish(id, &ended).await;

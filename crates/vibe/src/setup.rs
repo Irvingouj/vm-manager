@@ -3,7 +3,7 @@
 //! in yet.
 //!
 //! - `vmsc_` and 32 random bytes in base64url; the platform database keeps
-//!   only its SHA-256, and when it ends ([`LIFETIME_SECONDS`] after it was
+//!   only its SHA-256, and when it ends ([`LIFETIME`] after it was
 //!   made, by the database's clock).
 //! - [`make`] deletes every earlier one in the same transaction: there is
 //!   at most one, and a second `vibe setup` ends the first one's.
@@ -11,20 +11,23 @@
 //!   in the transaction that stores the connection,
 //!   crate::oidc::connection); anything else made with it is `401`.
 
+use std::time::Duration;
+
 use tokio_postgres::Client;
 
+use crate::calendar::{Interval, Timestamp};
 use crate::credentials::secret::Secret;
-use crate::platform_db::{DbError, PlatformDatabase, rfc3339};
+use crate::platform_db::{DbError, PlatformDatabase};
 use crate::tool_credentials::SETUP_PREFIX;
 
 /// How long a setup credential is good for: 24 hours.
-pub const LIFETIME_SECONDS: i64 = 24 * 60 * 60;
+pub const LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// A setup credential just made: its text (never printed but once) and
-/// when it ends (RFC 3339, UTC).
+/// when it ends.
 pub struct Made {
     pub credential: Secret,
-    pub expires_at: String,
+    pub expires_at: Timestamp,
 }
 
 /// Makes the setup credential, ending any earlier one. `None` when the
@@ -44,21 +47,17 @@ pub async fn make(database: &PlatformDatabase) -> Result<Option<Made>, DbError> 
                 .await?;
             let row = transaction
                 .query_one(
-                    concat!(
-                        "INSERT INTO setup_credentials (digest, expires_at)
-                         VALUES ($1, now() + $2::bigint * interval '1 second')
-                         RETURNING ",
-                        rfc3339!("expires_at"),
-                        " AS expires_at"
-                    ),
-                    &[&digest.as_slice(), &LIFETIME_SECONDS],
+                    "INSERT INTO setup_credentials (digest, expires_at)
+                         VALUES ($1, now() + $2::interval)
+                         RETURNING expires_at",
+                    &[&digest.as_slice(), &Interval(LIFETIME)],
                 )
                 .await?;
             transaction.commit().await?;
             Ok(row)
         })
         .await?;
-    let expires_at: String = row
+    let expires_at: Timestamp = row
         .try_get("expires_at")
         .map_err(|_| DbError::unexpected("the setup credential's end"))?;
     Ok(Some(Made {

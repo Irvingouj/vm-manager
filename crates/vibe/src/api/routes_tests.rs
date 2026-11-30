@@ -607,6 +607,20 @@ async fn who_may_is_what_the_contract_says_for_every_method_of_every_route() {
 }
 
 #[test]
+fn the_routes_registered_are_exactly_the_patterns_of_api_path_each_once() {
+    // What the tool requests is built of `ApiPath`, whose patterns are
+    // `ApiPattern`: the server registers all of them, and no other.
+    let mut registered: Vec<&str> = registered_paths(Arc::new(Callers4));
+    registered.sort_unstable();
+    let mut patterns: Vec<&str> = crate::api_path::ApiPattern::ALL
+        .iter()
+        .map(|pattern| pattern.word())
+        .collect();
+    patterns.sort_unstable();
+    assert_eq!(registered, patterns);
+}
+
+#[test]
 fn the_policy_table_and_the_routes_registered_are_the_same_set_of_paths() {
     // The paths `routes()` registers come from the code (`Table::register`
     // records each); a route that is not in the table, or a row whose path
@@ -928,7 +942,16 @@ async fn a_path_the_api_does_not_have_is_404_after_who_is_calling_and_the_bound(
             (StatusCode::NOT_FOUND, "not-found"),
             "{path}"
         );
-        assert!(said.text.contains("/v1/me"), "{path}: it lists the paths");
+        // The sentence lists the paths by hand (a text a person reads, with
+        // `<name>` for a capture): every pattern of the table is in it.
+        for pattern in crate::api_path::ApiPattern::ALL {
+            let written = pattern.word().replace('{', "<").replace('}', ">");
+            assert!(
+                said.text.contains(&written),
+                "{path}: it lists {written}: {}",
+                said.text
+            );
+        }
         assert!(
             said.headers.get(header::ALLOW).is_none(),
             "{path}: a 404 has no `allow`"

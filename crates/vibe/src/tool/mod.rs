@@ -89,6 +89,7 @@ use serde_json::Value;
 use self::wire::{ListedResourceOutput, ResourcesOutput};
 use crate::answer::{ErrorBody, ErrorWords, NoExtras};
 use crate::api::wire::{ListedApplicationsView, Refusal, ResourcesView};
+use crate::api_path::{ApiPath, ApiTarget};
 use crate::hidden::HiddenText;
 use crate::open::{Open, OpenError};
 use crate::origin::HTTPS_PORT;
@@ -162,8 +163,12 @@ pub struct SignInArgs {
     #[arg(long)]
     pub no_browser: bool,
     /// How long to wait for the sign-in in the browser, in seconds.
-    #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(10..=600))]
-    pub timeout: u64,
+    #[arg(
+        long,
+        default_value = "300",
+        value_parser = clap::builder::TypedValueParser::map(clap::value_parser!(u64).range(10..=600), std::time::Duration::from_secs)
+    )]
+    pub timeout: std::time::Duration,
     #[command(flatten)]
     pub output: Output,
 }
@@ -913,6 +918,16 @@ fn unexpected(at: Installation<'_>, what: &str) -> Ending {
     )
 }
 
+/// A query could not be written (its members are text and numbers, so this
+/// does not happen): nothing was sent.
+fn unwritten<E>(_: E) -> Ending {
+    Ending::new(
+        Exit::Failed,
+        "unexpected-answer",
+        "the request could not be written: run the command again".to_owned(),
+    )
+}
+
 fn failed(at: Installation<'_>, failure: Failure) -> Ending {
     match failure {
         Failure::Unreachable(why) => unreachable(at, &why),
@@ -974,11 +989,6 @@ fn a_resource_name(text: &str) -> Result<crate::resources::ResourceName, Rejecte
     })
 }
 
-/// The day of an RFC 3339 time: its first ten bytes when it has them.
-fn day_of(time: &str) -> &str {
-    time.get(..10).unwrap_or(time)
-}
-
 /// The folder of the resource `name` in `project`.
 fn resource_folder(project: &Path, name: &str) -> PathBuf {
     resources_folder(project).join(name)
@@ -990,7 +1000,7 @@ fn resources_folder(project: &Path) -> PathBuf {
 }
 
 /// `GET <path>` with the kept credential; the answer's JSON on `200`.
-async fn get_signed_in(kept: &Kept, path: &str) -> Result<Value, Ending> {
+async fn get_signed_in(kept: &Kept, path: &ApiTarget) -> Result<Value, Ending> {
     call(kept, Method::GET, path, None, &[StatusCode::OK])
         .await?
         .map_err(|reply| not_success(kept.at(), &reply))
@@ -1004,7 +1014,7 @@ async fn get_signed_in(kept: &Kept, path: &str) -> Result<Value, Ending> {
 async fn call(
     kept: &Kept,
     method: Method,
-    path: &str,
+    path: &ApiTarget,
     body: Option<Bytes>,
     accepted: &[StatusCode],
 ) -> Result<Result<Value, Reply>, Ending> {
@@ -1154,9 +1164,15 @@ async fn sign_in(args: &SignInArgs) -> Result<Done, Ending> {
         domain: &args.domain,
         route: args.reach.route(),
     };
-    let reply = client::send(&at, Method::GET, "/v1/installation", Sign::Anyone, None)
-        .await
-        .map_err(|f| failed(at, f))?;
+    let reply = client::send(
+        &at,
+        Method::GET,
+        &ApiPath::Installation.target(),
+        Sign::Anyone,
+        None,
+    )
+    .await
+    .map_err(|f| failed(at, f))?;
     if reply.status != StatusCode::OK {
         return Err(not_success(at, &reply));
     }
@@ -1194,7 +1210,7 @@ async fn sign_in(args: &SignInArgs) -> Result<Done, Ending> {
                 } else {
                     browser::Opening::Browser
                 },
-                std::time::Duration::from_secs(args.timeout),
+                args.timeout,
             )
             .await?;
             (shaped::<Made>(at, answer)?, true)
@@ -1258,7 +1274,7 @@ async fn stand_in(args: &SignInArgs, user: &str) -> Result<Made, Ending> {
     let reply = client::send(
         &at,
         Method::POST,
-        "/v1/tool-credentials",
+        &ApiPath::ToolCredentials.target(),
         Sign::StandIn {
             user,
             groups: args.stand_in_groups.as_deref(),
@@ -1286,7 +1302,7 @@ async fn end_at(kept: &Kept) -> bool {
     let reply = client::send(
         &kept.at(),
         Method::DELETE,
-        "/v1/tool-credentials/current",
+        &ApiPath::CurrentToolCredential.target(),
         Sign::Credential(&kept.credential),
         None,
     )
@@ -1334,7 +1350,10 @@ async fn sign_out() -> Result<Done, Ending> {
 async fn whoami() -> Result<Done, Ending> {
     let place = Place::from_environment().map_err(|problem| Ending::credential_file(&problem))?;
     let kept = read_kept(&place)?;
-    let me: Me = shaped(kept.at(), get_signed_in(&kept, "/v1/me").await?)?;
+    let me: Me = shaped(
+        kept.at(),
+        get_signed_in(&kept, &ApiPath::Me.target()).await?,
+    )?;
     Ok(Done::of(
         &WhoAmI {
             domain: &kept.domain,
@@ -1358,8 +1377,10 @@ async fn whoami() -> Result<Done, Ending> {
 async fn resources() -> Result<Done, Ending> {
     let place = Place::from_environment().map_err(|problem| Ending::credential_file(&problem))?;
     let kept = read_kept(&place)?;
-    let list: ResourcesView<'static> =
-        shaped(kept.at(), get_signed_in(&kept, "/v1/resources").await?)?;
+    let list: ResourcesView<'static> = shaped(
+        kept.at(),
+        get_signed_in(&kept, &ApiPath::Resources.target()).await?,
+    )?;
     let mut text = String::new();
     if list.resources.is_empty() {
         say!(
@@ -1422,8 +1443,10 @@ async fn resources() -> Result<Done, Ending> {
 async fn applications() -> Result<Done, Ending> {
     let place = Place::from_environment().map_err(|problem| Ending::credential_file(&problem))?;
     let kept = read_kept(&place)?;
-    let list: ListedApplicationsView<'static> =
-        shaped(kept.at(), get_signed_in(&kept, "/v1/applications").await?)?;
+    let list: ListedApplicationsView<'static> = shaped(
+        kept.at(),
+        get_signed_in(&kept, &ApiPath::Applications.target()).await?,
+    )?;
     let mut text = String::new();
     if list.applications.is_empty() {
         say!(

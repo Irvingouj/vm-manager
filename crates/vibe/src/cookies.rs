@@ -8,6 +8,8 @@
 //! what is dropped is the same whatever the sign-in, so that Application
 //! code never sees nor sets them.
 
+use std::time::Duration;
+
 use hyper::HeaderMap;
 use hyper::header::{COOKIE, HeaderValue};
 
@@ -146,14 +148,22 @@ pub fn judge_set_cookie(value: &[u8]) -> Option<Dropped> {
 }
 
 /// A `Set-Cookie` value of the platform's: `HttpOnly; SameSite=Lax; Path=/`,
-/// no `Domain`, `Secure` over [`Scheme::Https`], living `max_age` seconds (`0`
-/// clears it).
-pub fn set_cookie(name: &str, value: &str, max_age: u64, scheme: Scheme) -> Option<HeaderValue> {
+/// no `Domain`, `Secure` over [`Scheme::Https`], living `max_age`, in whole
+/// seconds (zero clears it).
+pub fn set_cookie(
+    name: &str,
+    value: &str,
+    max_age: Duration,
+    scheme: Scheme,
+) -> Option<HeaderValue> {
     let secure = match scheme {
         Scheme::Https => "; Secure",
         Scheme::Http => "",
     };
-    let text = format!("{name}={value}; Max-Age={max_age}; Path=/; HttpOnly; SameSite=Lax{secure}");
+    let text = format!(
+        "{name}={value}; Max-Age={}; Path=/; HttpOnly; SameSite=Lax{secure}",
+        max_age.as_secs()
+    );
     let mut header = HeaderValue::from_str(&text).ok()?;
     header.set_sensitive(true);
     Some(header)

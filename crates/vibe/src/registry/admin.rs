@@ -1,8 +1,9 @@
 use serde_json::Value;
 use tokio_postgres::{Client, Row};
 
+use crate::calendar::{Finite, Timestamp};
 use crate::log;
-use crate::platform_db::{DbError, FromRow, all, column, rfc3339};
+use crate::platform_db::{DbError, FromRow, all, column};
 
 use super::Registry;
 use super::rows::{Key, disabled_of, number_of, record_of};
@@ -123,16 +124,11 @@ impl Registry {
             let transaction = crate::platform_db::read_only_within(client, limit_time).await?;
             let rows = transaction
                 .query(
-                    concat!(
-                        "WITH p AS (SELECT (now() AT TIME ZONE 'UTC')::date - 29 AS from_day)
-                         SELECT a.name, a.description, a.serving_version, a.created_by, ",
-                        rfc3339!("a.created_at"),
-                        " AS created_at,
+                    "WITH p AS (SELECT (now() AT TIME ZONE 'UTC')::date - 29 AS from_day)
+                         SELECT a.name, a.description, a.serving_version, a.created_by, a.created_at,
                            (SELECT max(n.number) FROM versions n WHERE n.application_id = a.id)
                              AS latest_version,
-                           v.declared_access, ",
-                        rfc3339!("a.disabled_at"),
-                        " AS disabled_at, a.disabled_by,
+                           v.declared_access, a.disabled_at, a.disabled_by,
                            c.kinds, c.names AS entry_names, c.people AS contributor_people,
                            c.emails AS contributor_emails, c.added_by AS contributor_added_by,
                            c.added_at AS contributor_added_at,
@@ -147,9 +143,7 @@ impl Registry {
                                    coalesce(array_agg(w.name ORDER BY f.id), '{}') AS people,
                                    coalesce(array_agg(w.email ORDER BY f.id), '{}') AS emails,
                                    coalesce(array_agg(f.added_by ORDER BY f.id), '{}') AS added_by,
-                                   coalesce(array_agg(",
-                        rfc3339!("f.added_at"),
-                        " ORDER BY f.id), '{}') AS added_at
+                                   coalesce(array_agg(f.added_at ORDER BY f.id), '{}') AS added_at
                             FROM (SELECT e.id, e.kind, e.name, e.added_by, e.added_at
                                   FROM application_entries e
                                   WHERE e.application_id = a.id AND e.list = 'contributors'
@@ -172,8 +166,7 @@ impl Registry {
                          WHERE ($1::text IS NULL OR a.name COLLATE \"C\" > $1::text COLLATE \"C\")
                            AND ($4::text IS NULL OR a.name = $4::text)
                          ORDER BY a.name COLLATE \"C\"
-                         LIMIT $2"
-                    ),
+                         LIMIT $2",
                     &[
                         &after,
                         &limit,
@@ -200,8 +193,7 @@ pub struct AdminApplication {
     pub name: String,
     pub description: Option<String>,
     pub created_by: String,
-    /// RFC 3339, UTC.
-    pub created_at: String,
+    pub created_at: Timestamp,
     pub serving_version: Option<u64>,
     pub latest_version: Option<u64>,
     /// The serving Version's Declared access as it was taken; `None` when
@@ -228,7 +220,7 @@ impl FromRow for AdminApplication {
         let people: Vec<Option<String>> = column(row, "contributor_people")?;
         let emails: Vec<Option<String>> = column(row, "contributor_emails")?;
         let added_by: Vec<String> = column(row, "contributor_added_by")?;
-        let added_at: Vec<String> = column(row, "contributor_added_at")?;
+        let added_at: Vec<Timestamp> = column(row, "contributor_added_at")?;
         let mut contributors = Vec::with_capacity(kinds.len());
         for (((((kind, name), person), email), by), at) in kinds
             .into_iter()
@@ -258,7 +250,10 @@ impl FromRow for AdminApplication {
                 .map(number_of)
                 .transpose()?,
             declared_access: column(row, "declared_access")?,
-            disabled: disabled_of(column(row, "disabled_at")?, column(row, "disabled_by")?),
+            disabled: disabled_of(
+                column::<Finite>(row, "disabled_at")?.0,
+                column(row, "disabled_by")?,
+            ),
             contributors,
             everyone: column(row, "everyone")?,
             groups: column(row, "groups")?,

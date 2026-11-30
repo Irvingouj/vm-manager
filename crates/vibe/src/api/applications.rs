@@ -28,6 +28,7 @@ use super::wire::{
 };
 use super::{ADMIN_READ_TIME, Api, ApiHost};
 use crate::answer::Answer;
+use crate::calendar::Timestamp;
 use crate::log;
 use crate::platform_db::DbError;
 use crate::registry::{
@@ -55,7 +56,7 @@ pub(crate) enum ListChanged {
 /// inside it is written as its type writes it.
 #[derive(Serialize)]
 struct KeptView<'a> {
-    added_at: &'a str,
+    added_at: Timestamp,
     added_by: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     everyone: Option<bool>,
@@ -75,7 +76,7 @@ impl<'a> KeptView<'a> {
             crate::registry::Named::OddGroup(group) => (None, Some(group.as_str()), None),
         };
         Self {
-            added_at: &entry.added_at,
+            added_at: entry.added_at,
             added_by: &entry.added_by,
             everyone,
             group,
@@ -726,7 +727,7 @@ impl Api {
             serving_version: application.serving_version,
             latest_version: application.latest_version,
             created_by: Cow::Borrowed(&application.created_by),
-            created_at: Cow::Borrowed(&application.created_at),
+            created_at: application.created_at,
             disabled: application.disabled.as_ref().map(DisabledView::of),
         }
     }
@@ -744,7 +745,7 @@ mod record_tests {
             name: name.map(str::to_owned),
             email: Some("e@x".into()),
             added_by: "u1".into(),
-            added_at: "2026-01-01T00:00:00Z".into(),
+            added_at: Timestamp::test("2026-01-01T00:00:00.000000Z"),
         }
     }
 
@@ -761,8 +762,8 @@ mod record_tests {
             added: added.iter().map(KeptView::of).collect(),
             removed: removed.iter().map(KeptView::of).collect(),
         };
-        let body = r#""added":[{"added_at":"2026-01-01T00:00:00Z","added_by":"u1","user":"u2"},{"added_at":"2026-01-01T00:00:00Z","added_by":"u1","group":"g"}],"application":"notes","by":"u1""#;
-        let tail = r#""removed":[{"added_at":"2026-01-01T00:00:00Z","added_by":"u1","everyone":true}],"time_ms":0}"#;
+        let body = r#""added":[{"added_at":"2026-01-01T00:00:00.000000Z","added_by":"u1","user":"u2"},{"added_at":"2026-01-01T00:00:00.000000Z","added_by":"u1","group":"g"}],"application":"notes","by":"u1""#;
+        let tail = r#""removed":[{"added_at":"2026-01-01T00:00:00.000000Z","added_by":"u1","everyone":true}],"time_ms":0}"#;
         pin(
             &ContributorsChanged { what: what() },
             Severity::Info,

@@ -25,6 +25,7 @@ use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use http_body_util::Full;
 
+use super::path::OidcPattern;
 use super::tool::ToolParams;
 use super::{CallbackParams, Oidc, SessionParams, SignInParams, pages};
 use crate::origin::{Reached, from_another_origin};
@@ -301,21 +302,27 @@ async fn no_such_page<H: SignInHost>(State(host): State<Arc<H>>) -> PageError {
 /// gate; any other path is `404`.
 pub(crate) fn routes<H: SignInHost>(host: Arc<H>) -> Router {
     let pages = Router::new()
-        .routed("/sign-in", PageRoute::new().reading(sign_in::<H>).finish())
         .routed(
-            "/callback",
+            OidcPattern::SignIn.word(),
+            PageRoute::new().reading(sign_in::<H>).finish(),
+        )
+        .routed(
+            OidcPattern::Callback.word(),
             PageRoute::new().reading(callback::<H>).finish(),
         )
         .routed(
-            "/tool",
+            OidcPattern::Tool.word(),
             PageRoute::new()
                 .reading(tool_begin::<H>)
                 .posting(tool_answer::<H>)
                 .finish(),
         )
-        .routed("/me", PageRoute::new().reading(me::<H>).finish())
         .routed(
-            "/sign-out",
+            OidcPattern::Me.word(),
+            PageRoute::new().reading(me::<H>).finish(),
+        )
+        .routed(
+            OidcPattern::SignOut.word(),
             PageRoute::new()
                 .reading(sign_out_form::<H>)
                 .posting(sign_out::<H>)
@@ -332,7 +339,7 @@ pub(crate) fn routes<H: SignInHost>(host: Arc<H>) -> Router {
 pub(crate) fn session_routes<H: SignInHost>(host: Arc<H>) -> Router {
     let session = Router::new()
         .routed(
-            super::SESSION_PATH,
+            OidcPattern::Session.word(),
             PageRoute::new()
                 .reading(session::<H>)
                 .finish_with(session_needs_a_get::<H>),

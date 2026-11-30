@@ -262,10 +262,10 @@ pub(super) enum Failed {
     NotAnAddress { url: String },
     #[error("{url} is neither http:// nor https://")]
     NotHttp { url: String },
-    #[error("{at} redirects to an address that cannot be read")]
-    RedirectUnreadable { at: String },
-    #[error("{at} redirects to {next}, which is neither https:// nor the mirror's own scheme")]
-    RedirectScheme { at: String, next: String },
+    #[error("{url} redirects to an address that cannot be read")]
+    RedirectUnreadable { url: String },
+    #[error("{url} redirects to {next}, which is neither https:// nor the mirror's own scheme")]
+    RedirectScheme { url: String, next: String },
     #[error("{url} redirects more than {MAX_REDIRECTS} times")]
     TooManyRedirects { url: String },
     #[error("{uri} names no host")]
@@ -436,12 +436,13 @@ async fn fetch(url: &str, into: &Path) -> Result<String, Failed> {
         match get(&at, into).await? {
             Got::Body(sha256) => return Ok(sha256),
             Got::Redirect(location) => {
-                let next = resolve(&at, &location)
-                    .ok_or_else(|| Failed::RedirectUnreadable { at: at.to_string() })?;
+                let next = resolve(&at, &location).ok_or_else(|| Failed::RedirectUnreadable {
+                    url: at.to_string(),
+                })?;
                 let to = next.scheme_str().unwrap_or_default();
                 if to != Scheme::Https.word() && to != scheme {
                     return Err(Failed::RedirectScheme {
-                        at: at.to_string(),
+                        url: at.to_string(),
                         next: next.to_string(),
                     });
                 }
@@ -806,8 +807,8 @@ mod tests {
             (Failed::HomeNotMade { home: PathBuf::from("/h") }, "/h cannot be made".into()),
             (Failed::NotAnAddress { url: "u".into() }, "u is not an address the tool can download from".into()),
             (Failed::NotHttp { url: "u".into() }, "u is neither http:// nor https://".into()),
-            (Failed::RedirectUnreadable { at: uri() }, format!("{u} redirects to an address that cannot be read")),
-            (Failed::RedirectScheme { at: uri(), next: "ftp://x/".to_owned() }, format!("{u} redirects to ftp://x/, which is neither https:// nor the mirror's own scheme")),
+            (Failed::RedirectUnreadable { url: uri() }, format!("{u} redirects to an address that cannot be read")),
+            (Failed::RedirectScheme { url: uri(), next: "ftp://x/".to_owned() }, format!("{u} redirects to ftp://x/, which is neither https:// nor the mirror's own scheme")),
             (Failed::TooManyRedirects { url: "u".into() }, format!("u redirects more than {MAX_REDIRECTS} times")),
             (Failed::NoHost { uri: uri() }, format!("{u} names no host")),
             (Failed::ConnectTimeout { uri: uri() }, format!("{u} did not accept a connection within {} s", CONNECT_TIMEOUT.as_secs())),

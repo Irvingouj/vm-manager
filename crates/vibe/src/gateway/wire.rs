@@ -23,6 +23,7 @@ use serde_json::{Map, Value};
 use authz::AccessLevel;
 
 use super::vocabulary::{FailureKind, LimitWord, ReachWord, Reason};
+use crate::calendar::Seconds;
 use crate::check;
 use crate::log;
 use crate::resources::ResourceKind;
@@ -225,7 +226,7 @@ pub struct Info<'a> {
     pub key: &'a str,
     pub size: u64,
     pub content_type: &'a str,
-    pub last_modified: String,
+    pub last_modified: Seconds,
 }
 
 /// What the glue turns into the `ReadableStream` the id names.
@@ -299,7 +300,7 @@ fn sample_info() -> Info<'static> {
         key: "reports/q3.pdf",
         size: 1234,
         content_type: "application/pdf",
-        last_modified: crate::calendar::rfc3339(1_700_000_000),
+        last_modified: Seconds(crate::calendar::Timestamp::from_unix_seconds(1_700_000_000)),
     }
 }
 

@@ -44,6 +44,7 @@ use super::{
     project_of, read_kept, resource_folder, shaped, unexpected, write_whole,
 };
 use crate::api::wire::{StorageStructureView, StructureAnswer, StructureView};
+use crate::api_path::ApiPath;
 use crate::resources::{ResourceKind, ResourceName};
 use crate::structure::Unsupported;
 use crate::structure::{FIRST_LINE as SCHEMA_FIRST_LINE, Fingerprint};
@@ -222,7 +223,7 @@ impl<'a> Pull<'a> {
     pub(super) async fn fetch(self, kept: &Kept) -> Result<Pulled, Ending> {
         let answered: StructureAnswer<'static> = shaped(
             kept.at(),
-            get_signed_in(kept, &format!("/v1/resources/{}/structure", self.name)).await?,
+            get_signed_in(kept, &ApiPath::Structure(self.name).target()).await?,
         )?;
         let (resource, kind) = match &answered {
             StructureAnswer::Database(view) => (&view.resource, view.kind),
