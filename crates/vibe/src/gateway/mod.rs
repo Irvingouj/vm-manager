@@ -426,19 +426,20 @@ impl Decision {
     /// given to a refused `fetch` or put was drained by the glue's pump and
     /// stayed locked, or was cancelled first and came back unlocked
     /// (`outbound_streams.rs`, "What a refused call does to the body it was
-    /// given", failed under load). So the first poll of such an answer
-    /// always yields, and it is settled after the code's turn every time.
-    /// An answer known at once is [`Decision::answered`].
+    /// given", failed under load). So such an answer is never settled at its
+    /// first poll ([`SettledLater`]), and it is settled after the code's turn
+    /// every time; its work still starts at that first poll, inside the
+    /// call, as it always did. An answer known at once is
+    /// [`Decision::answered`].
     fn pending(
         refused: Option<&'static str>,
         answer: impl Future<Output = Said> + Send + 'static,
     ) -> Self {
         Self {
             refused,
-            answer: Box::pin(async move {
-                tokio::task::yield_now().await;
+            answer: Box::pin(SettledLater::First(Box::pin(async move {
                 answer.await.into_boundary()
-            }),
+            }))),
         }
     }
 
@@ -448,6 +449,52 @@ impl Decision {
 
     fn refused(refusal: &Refusal) -> Self {
         Self::answered(Some(refusal.reason), Said::refusal(refusal))
+    }
+}
+
+/// An answer whose first poll drives its work and never settles it.
+///
+/// The first poll runs the work as far as it goes at once (admission, the
+/// task spawned, what ends it registered): a call the code does not await,
+/// whose request ends before the runtime polls it again, has started all the
+/// same and writes its own entry. What that poll finds ready is held, and
+/// the answer wakes itself, so it is given at the next poll, after the
+/// code's turn.
+enum SettledLater {
+    /// Not polled yet.
+    First(Answer),
+    /// Polled, not ready yet.
+    Running(Answer),
+    /// Ready at the first poll, given at the next (`None` once given).
+    Held(Option<Open>),
+}
+
+impl Future for SettledLater {
+    type Output = Open;
+
+    fn poll(
+        mut self: Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Open> {
+        use std::task::Poll;
+        let this = &mut *self;
+        match this {
+            Self::First(_) => {
+                let Self::First(mut work) = std::mem::replace(this, Self::Held(None)) else {
+                    return Poll::Pending;
+                };
+                match work.as_mut().poll(context) {
+                    Poll::Ready(open) => {
+                        *this = Self::Held(Some(open));
+                        context.waker().wake_by_ref();
+                    }
+                    Poll::Pending => *this = Self::Running(work),
+                }
+                Poll::Pending
+            }
+            Self::Running(work) => work.as_mut().poll(context),
+            Self::Held(open) => open.take().map_or(Poll::Pending, Poll::Ready),
+        }
     }
 }
 
@@ -1724,7 +1771,9 @@ mod tests {
     //! its answer ran: the runtime's one poll inside the code's call (the
     //! vendored `setup_invoke`) finds an answer known at once ready, and an
     //! answer that waits on work not ready, even when that work is done.
-    use std::task::{Context, Waker};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Wake, Waker};
 
     use super::{Decision, Refusal, Said};
 
@@ -1748,5 +1797,54 @@ mod tests {
             Decision::pending(Some("host-not-listed"), std::future::ready(refusal())).answer;
         assert!(answer.as_mut().poll(&mut context).is_pending());
         assert!(answer.as_mut().poll(&mut context).is_ready());
+    }
+
+    /// Counts the wakes it is given.
+    struct Wakes(AtomicUsize);
+
+    impl Wake for Wakes {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn an_answer_ready_at_the_first_poll_wakes_itself_to_be_given_at_the_next() {
+        let wakes = Arc::new(Wakes(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&wakes));
+        let mut context = Context::from_waker(&waker);
+        let mut answer =
+            Decision::pending(Some("host-not-listed"), std::future::ready(refusal())).answer;
+        assert!(answer.as_mut().poll(&mut context).is_pending());
+        assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+        assert!(answer.as_mut().poll(&mut context).is_ready());
+    }
+
+    #[test]
+    fn the_work_of_an_answer_that_waits_starts_at_the_first_poll() {
+        // What a call the code does not await needs: its admission, its task
+        // and what ends it begun inside the call, though its answer is given
+        // later (`storage_stream_ends.rs`, a get waiting for a place).
+        let mut context = Context::from_waker(Waker::noop());
+        let started = Arc::new(AtomicUsize::new(0));
+        let (finish, finished) = tokio::sync::oneshot::channel::<()>();
+        let counted = Arc::clone(&started);
+        let mut answer = Decision::pending(None, async move {
+            counted.fetch_add(1, Ordering::SeqCst);
+            drop(finished.await);
+            refusal()
+        })
+        .answer;
+        assert_eq!(started.load(Ordering::SeqCst), 0);
+        assert!(answer.as_mut().poll(&mut context).is_pending());
+        assert_eq!(
+            started.load(Ordering::SeqCst),
+            1,
+            "started at the first poll"
+        );
+        assert!(answer.as_mut().poll(&mut context).is_pending());
+        assert!(finish.send(()).is_ok());
+        assert!(answer.as_mut().poll(&mut context).is_ready());
+        assert_eq!(started.load(Ordering::SeqCst), 1);
     }
 }

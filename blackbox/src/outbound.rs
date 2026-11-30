@@ -603,6 +603,33 @@ impl Origin {
         self.shared.max_in_flight.load(Ordering::SeqCst)
     }
 
+    /// Waits until everything that reached the origin is over as the origin
+    /// sees it: every connection closed by the other end, and every request
+    /// whose head came recorded in [`Origin::requests`]. A call answered to
+    /// the code may still have its request read here (a body cut short is
+    /// recorded when the origin sees the connection go); a test that counts
+    /// requests from a point waits for this first. Fails the test past
+    /// `within`.
+    pub fn wait_settled(&self, within: Duration) {
+        let settled = poll_until(
+            within,
+            Duration::from_millis(20),
+            || {
+                self.shared.in_flight.load(Ordering::SeqCst) == 0
+                    && self
+                        .connections()
+                        .iter()
+                        .all(|c| c.peer_closed_at.is_some())
+            },
+            |settled| *settled,
+        );
+        assert!(
+            settled,
+            "expected every connection at the origin closed and every request recorded within {within:?}, got {:?}",
+            self.connections()
+        );
+    }
+
     /// Waits for a connection whose other end went away; how long after
     /// `since` it was seen, or `None` when none was within `within`.
     pub fn wait_peer_closed(&self, since: Instant, within: Duration) -> Option<Duration> {
@@ -1500,17 +1527,16 @@ pub fn assert_fetch_entry(
     want("error", error.map_or(Value::Null, |e| json!(e)));
 }
 
-/// A `Result` of waiting for the program's log to hold a `host-call` record
-/// of `fetch` with this outcome for the request.
+/// The `host-call` records of `fetch` the request wrote, read once its
+/// `request` record is in the log: that record is its last (CONTRACT.md),
+/// and the log is read on a thread of the rig's own, so a record the
+/// program wrote before it answered may not have been read yet when the
+/// answer is in.
 pub fn host_call_records(vm: &Vm, response: &Response) -> Vec<Value> {
-    let id = response.request_id();
-    vm.records()
+    vm.records_of(response)
+        .all
         .into_iter()
-        .filter(|r| {
-            r["event"] == "host-call"
-                && r["operation"] == "fetch"
-                && r["request"].as_str() == Some(id.as_str())
-        })
+        .filter(|r| r["event"] == "host-call" && r["operation"] == "fetch")
         .collect()
 }
 

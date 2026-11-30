@@ -990,6 +990,10 @@ fn a_body_given_to_a_call_and_read_at_once_is_sent_whole_or_rejected_and_the_rea
         for state in ["unread", "begun"] {
             for run in 0..20 {
                 let case = format!("call {source}/{state}/run {run}");
+                // The case before may have left a request cut short that the
+                // origin records only when it sees the connection go: it is
+                // that case's, and counted before this one's.
+                w.origin.wait_settled(Duration::from_secs(10));
                 let before = w.origin.requests().len();
                 let spec = json!({
                     "source": source, "state": state, "resource": MARKETING,
