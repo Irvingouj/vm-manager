@@ -17,7 +17,9 @@ use super::error::{ApiError, Contributing, Taken};
 use super::extract::{
     Administrator, ApiJson, ApiJsonOrEmpty, NoMembers, Sends, Signed, WrongMethod,
 };
-use super::forms::{ChangeIn, CreateIn, FormProblem, GoBackIn, VersionIn, list_form};
+use super::forms::{
+    ChangeIn, CreateIn, FormProblem, GoBackIn, OfContributors, OfSharing, VersionIn, list_form,
+};
 use super::inputs::{ApiQuery, AppName, Named, VersionNumber};
 use super::queries::{LogsQuery, VersionsQuery};
 use super::wire::{
@@ -126,7 +128,7 @@ pub(super) async fn contributors<H: ApiHost>(
     State(host): State<Arc<H>>,
     signed: Signed,
     Named(AppName(name)): Named<AppName>,
-    body: ApiJson<ChangeIn<false>>,
+    body: ApiJson<ChangeIn<OfContributors>>,
 ) -> Result<Answer, ApiError> {
     host.api()
         .changed_list(&signed.user, &name, List::Contributors, body)
@@ -138,7 +140,7 @@ pub(super) async fn sharing<H: ApiHost>(
     State(host): State<Arc<H>>,
     signed: Signed,
     Named(AppName(name)): Named<AppName>,
-    body: ApiJson<ChangeIn<true>>,
+    body: ApiJson<ChangeIn<OfSharing>>,
 ) -> Result<Answer, ApiError> {
     host.api()
         .changed_list(&signed.user, &name, List::SharedWith, body)
@@ -403,15 +405,15 @@ impl Api {
     /// `method-not-allowed` (the route's), `not-a-contributor`, `malformed`;
     /// then the change's own refusals ([`Api::make_change`], which the
     /// Dashboard's changes go through too).
-    pub(super) async fn changed_list<const SHARING: bool>(
+    pub(super) async fn changed_list<W>(
         &self,
         user: &User,
         name: &str,
         list: List,
-        body: ApiJson<ChangeIn<SHARING>>,
+        body: ApiJson<ChangeIn<W>>,
     ) -> Result<Answer, ApiError>
     where
-        ChangeIn<SHARING>: Sends,
+        ChangeIn<W>: Sends + serde::de::DeserializeOwned,
     {
         let standing = self.standing_of(name, user).await?;
         if !standing.is_contributor() {

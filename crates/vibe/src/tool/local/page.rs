@@ -32,15 +32,6 @@ pub(super) const COOKIE: &str = "vm_test_user";
 /// The page that chooses the test User.
 pub(super) const CHOOSER: &str = "/_vm/test-user";
 
-/// `value` percent-encoded, and `/` left as-is when `path`.
-pub(super) fn percent_encode(value: &str, path: bool) -> String {
-    if path {
-        crate::percent::encode_path(value)
-    } else {
-        crate::percent::encode_segment(value)
-    }
-}
-
 /// The fields of a form (`application/x-www-form-urlencoded`) or a query.
 pub(super) fn form_fields(text: &str) -> Vec<(String, String)> {
     text.split('&')
@@ -48,8 +39,8 @@ pub(super) fn form_fields(text: &str) -> Vec<(String, String)> {
         .filter_map(|pair| {
             let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
             Some((
-                crate::percent::decode(name, true)?,
-                crate::percent::decode(value, true)?,
+                crate::percent::decode_with(name, crate::percent::Plus::Space)?,
+                crate::percent::decode_with(value, crate::percent::Plus::Space)?,
             ))
         })
         .collect()
@@ -132,7 +123,7 @@ pub(super) fn chosen(location: &str, id: &str) -> Response<Full<Bytes>> {
     let mut response = redirect(StatusCode::SEE_OTHER, location);
     let cookie = format!(
         "{COOKIE}={}; Path=/; HttpOnly; SameSite=Lax",
-        percent_encode(id, false)
+        crate::percent::encode_segment(id)
     );
     if let Ok(value) = HeaderValue::from_str(&cookie) {
         response.headers_mut().insert(SET_COOKIE, value);

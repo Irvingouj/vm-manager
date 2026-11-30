@@ -170,9 +170,9 @@ impl Ingress {
                     name: &listed.name,
                     description: listed.description.as_deref(),
                     relation: if listed.contributor {
-                        "contributor"
+                        pages::Relation::Contributor
                     } else {
-                        "shared"
+                        pages::Relation::Shared
                     },
                     serving: listed.serving_version,
                     open: listed
@@ -248,11 +248,11 @@ impl Ingress {
         // A Platform administrator it is not shared with reads it, and is
         // offered nothing that would be refused.
         let relation = if contributor {
-            "contributor"
+            pages::Relation::Contributor
         } else if opens {
-            "shared"
+            pages::Relation::Shared
         } else {
-            "none"
+            pages::Relation::None
         };
         let block = pages::Block {
             name: &record.name,

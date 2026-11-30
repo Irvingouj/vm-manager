@@ -26,7 +26,7 @@ use super::credential_file::Kept;
 use super::project_tools::{Bounded, Signals, Who};
 use super::theirs::Theirs;
 use super::versions::signed_in_for;
-use super::{Done, Ending, Exit, Output, get_signed_in, json_line, shaped};
+use super::{Done, Ending, Exit, Format, Output, get_signed_in, json_line, shaped};
 use crate::open::Open;
 
 /// `vibe logs`.
@@ -133,21 +133,21 @@ async fn follow(args: &LogsArgs, kept: &Kept) -> Result<Done, Ending> {
 
 async fn following(args: &LogsArgs, kept: &Kept) -> Result<(), Ending> {
     let name = args.application.as_str();
-    let json = args.output.json;
+    let format = args.output.format();
     let request = args.request.as_deref();
     let first = read(kept, name, request, args.after.as_deref(), args.limit).await?;
-    if first.entries.is_empty() && !json {
+    if first.entries.is_empty() && format == Format::Words {
         print(&format!(
             "No entries yet for {name}; waiting for new ones (interrupt to end).\n"
         ))?;
     }
-    print_entries(name, &first.entries, json)?;
+    print_entries(name, &first.entries, format)?;
     let mut next = first.next;
     loop {
         tokio::time::sleep(POLL).await;
         loop {
             let page = read(kept, name, request, Some(&next), Some(FOLLOW_LIMIT)).await?;
-            print_entries(name, &page.entries, json)?;
+            print_entries(name, &page.entries, format)?;
             next = page.next;
             if page.entries.len() < usize::from(FOLLOW_LIMIT) {
                 break;
@@ -172,10 +172,10 @@ struct WithApplication<'a> {
     entry: &'a Open,
 }
 
-fn print_entries(name: &str, entries: &[Open], json: bool) -> Result<(), Ending> {
+fn print_entries(name: &str, entries: &[Open], format: Format) -> Result<(), Ending> {
     let mut text = String::new();
     for entry in entries {
-        if json {
+        if format == Format::Json {
             // An entry that is not an object (not the API's shape) is
             // printed as it is.
             let line = Open::from_typed(&WithApplication {

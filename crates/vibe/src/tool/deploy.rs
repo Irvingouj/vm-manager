@@ -74,13 +74,13 @@ use super::check::{self, Found, Manifest, Registry};
 use super::child::{Kept as KeptOutput, Lines, Sink};
 use super::client::{self, Failure, Sign};
 use super::credential_file::{Kept, Place};
-use super::data_loss::{self, Destroyed};
+use super::data_loss::{self, Destroyed, Rows};
 use super::drizzle::{self, Journal};
 use super::project_tools::{
     Bounded, Cx, DEFAULT_TIMEOUT, Scratch, Signals, TEXT_BYTES, Who, ended, node_is_there,
     own_folder_failed, tool_failed,
 };
-use super::pull::Pull;
+use super::pull::{By, Pull};
 use super::sharing::{entry_words, visible_to_words};
 use super::theirs::Theirs;
 use super::wire::{
@@ -219,7 +219,7 @@ pub(super) async fn deploy(args: &DeployArgs) -> Result<Done, Ending> {
         .saturating_add(Duration::from_secs(5));
     // Whether this deploy created the Application and it has no Version
     // that the tool knows of: set by `send`.
-    let created = Cell::new(false);
+    let created = Cell::new(Origin::Existing);
     let sent = match signals.within(sending, send(&ready, &created)).await {
         Bounded::Ended(sent) => sent,
         Bounded::TimedOut => Err(maybe_live(
@@ -232,7 +232,7 @@ pub(super) async fn deploy(args: &DeployArgs) -> Result<Done, Ending> {
         )),
     };
     sent.map_err(|ending| {
-        if created.get() {
+        if created.get() == Origin::Created {
             created_stays(ending, &ready.name)
         } else {
             ending
@@ -321,9 +321,36 @@ enum Again {
     Unavailable,
     /// A Storage Resource not pulled again: its `storage.json` is used as
     /// it is, with a warning of its own.
-    StorageNotPulled { no_grant: bool },
+    StorageNotPulled { why: NotPulled },
     /// Not registered or not pulled: left to the checks.
     Left,
+}
+
+/// Whether the Application is one this deploy made.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Origin {
+    /// It was there before.
+    Existing,
+    /// This deploy created it.
+    Created,
+}
+
+/// Why a Resource could not be pulled again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NotPulled {
+    /// The User holds no Grant on it.
+    NoGrant,
+    /// Its shared database did not answer.
+    Unavailable,
+}
+
+/// Whether a definition's fingerprint could be read from the project.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Definition {
+    /// It could.
+    Read,
+    /// It could not.
+    Unread,
 }
 
 /// Every step on the machine, in order; what to send.
@@ -401,18 +428,23 @@ async fn prepared(
                 files
             }
             Again::NoGrant | Again::Unavailable => {
-                let unread = match definition_fingerprint(project, name) {
+                let definition = match definition_fingerprint(project, name) {
                     Some(fingerprint) => {
                         structures.insert(name.to_owned(), fingerprint);
-                        false
+                        Definition::Read
                     }
-                    None => true,
+                    None => Definition::Unread,
                 };
-                not_pulled(name, matches!(how, Again::NoGrant), unread, &mut found);
+                let why = if matches!(how, Again::NoGrant) {
+                    NotPulled::NoGrant
+                } else {
+                    NotPulled::Unavailable
+                };
+                not_pulled(name, why, definition, &mut found);
                 Vec::new()
             }
-            Again::StorageNotPulled { no_grant } => {
-                storage_not_pulled(name, no_grant, &mut found);
+            Again::StorageNotPulled { why } => {
+                storage_not_pulled(name, why, &mut found);
                 Vec::new()
             }
             Again::Left => Vec::new(),
@@ -551,8 +583,8 @@ fn changed_preface(changed: &[(String, Vec<String>)], storages: &BTreeSet<String
 /// The warning for a declared Storage Resource that could not be pulled
 /// again: the project's `storage.json` is used as it is. It says nothing of
 /// a structure or of `schema.ts`, which the Resource has none of.
-fn storage_not_pulled(name: &str, no_grant: bool, found: &mut Found) {
-    let why = if no_grant {
+fn storage_not_pulled(name: &str, cause: NotPulled, found: &mut Found) {
+    let why = if cause == NotPulled::NoGrant {
         "you hold no Grant on it"
     } else {
         "its pull did not answer"
@@ -571,13 +603,14 @@ fn storage_not_pulled(name: &str, no_grant: bool, found: &mut Found) {
 /// The warning for a declared database Resource that could not be pulled
 /// again: added to the check's `own-grant-below-declared` for it when the
 /// User holds no Grant, else `structure-not-pulled`.
-fn not_pulled(name: &str, no_grant: bool, unread: bool, found: &mut Found) {
+fn not_pulled(name: &str, cause: NotPulled, definition: Definition, found: &mut Found) {
+    let no_grant = cause == NotPulled::NoGrant;
     let why = if no_grant {
         "you hold no Grant on it"
     } else {
         "its shared database did not answer"
     };
-    let fingerprint = if unread {
+    let fingerprint = if definition == Definition::Unread {
         " Its fingerprint could not be read from the definition's second line, so the Version records none for it."
     } else {
         ""
@@ -629,7 +662,7 @@ async fn pull_again(
     {
         return Ok(Again::Left);
     }
-    let pull = Pull::prepare(project, name, "vibe deploy", true)?;
+    let pull = Pull::prepare(project, name, "vibe deploy", By::Deploy)?;
     match pull.fetch(kept).await {
         Ok(pulled) => Ok(Again::Pulled {
             fingerprint: pulled.fingerprint,
@@ -642,11 +675,13 @@ async fn pull_again(
         // A Storage Resource not pulled again uses the `storage.json` of the
         // project, with a warning of its own: nothing of a structure, which
         // it has none of.
-        Err(ending) if storage && ending.reason == "no-grant" => {
-            Ok(Again::StorageNotPulled { no_grant: true })
-        }
+        Err(ending) if storage && ending.reason == "no-grant" => Ok(Again::StorageNotPulled {
+            why: NotPulled::NoGrant,
+        }),
         Err(ending) if storage && ending.reason == "structure-unavailable" => {
-            Ok(Again::StorageNotPulled { no_grant: false })
+            Ok(Again::StorageNotPulled {
+                why: NotPulled::Unavailable,
+            })
         }
         Err(ending) if ending.reason == "no-grant" => Ok(Again::NoGrant),
         Err(ending) if ending.reason == "structure-unavailable" => Ok(Again::Unavailable),
@@ -1015,7 +1050,7 @@ fn loses_nothing(
                 .ok()
                 .flatten()
             },
-            true,
+            Rows::Counted,
         );
         if !decision.destroyed.is_empty() {
             stopping.push((migration.name.as_str(), decision));
@@ -1266,11 +1301,11 @@ struct SentVersion {
 }
 
 /// The Application created when there is none, then the Version sent.
-async fn send(ready: &Ready, creating: &Cell<bool>) -> Result<Done, Ending> {
+async fn send(ready: &Ready, creating: &Cell<Origin>) -> Result<Done, Ending> {
     let kept = &ready.kept;
     let (application, created) = match &ready.existing {
-        Some(_) => (None, false),
-        None => (Some(create(ready).await?), true),
+        Some(_) => (None, Origin::Existing),
+        None => (Some(create(ready).await?), Origin::Created),
     };
     creating.set(created);
     let application = match (&application, &ready.existing) {
@@ -1301,7 +1336,7 @@ async fn send(ready: &Ready, creating: &Cell<bool>) -> Result<Done, Ending> {
         .as_ref()
         .and_then(|existing| existing.application.serving_version);
     match reply.status {
-        StatusCode::CREATED => creating.set(false),
+        StatusCode::CREATED => creating.set(Origin::Existing),
         StatusCode::UNAUTHORIZED => return Err(sign_in_expired(kept)),
         _ => return Err(refused(kept, &reply, serving)),
     }
@@ -1410,7 +1445,7 @@ pub(super) fn detailed_refusal(reason: &str, message: &str, extras: impl Seriali
 fn deployed(
     ready: &Ready,
     application: &ApplicationView<'_>,
-    created: bool,
+    created: Origin,
     number: u64,
 ) -> Result<Done, Ending> {
     // A deploy is by a Contributor, to whom it is always answered.
@@ -1431,7 +1466,7 @@ fn deployed(
             words(&application.address)
         )
     };
-    text.push_str(if created {
+    text.push_str(if created == Origin::Created {
         ", in an Application this deploy created.\n"
     } else {
         ".\n"
@@ -1467,7 +1502,7 @@ fn deployed(
         &DeployOutput {
             address: &application.address,
             application: &ready.name,
-            created,
+            created: created == Origin::Created,
             disabled: &application.disabled,
             git_commit: &ready.git_commit,
             migrations_applied: &ready.added,

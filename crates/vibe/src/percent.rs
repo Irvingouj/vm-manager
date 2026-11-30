@@ -62,13 +62,6 @@ pub enum Plus {
     Kept,
 }
 
-/// [`decode_with`] with the reading as a `bool` (`true` is a form's): the
-/// local run's (`tool/local/page.rs`, `tool/local/dev.rs`, not migrated yet)
-/// are the callers left. Removed with them.
-pub fn decode(value: &str, form: bool) -> Option<String> {
-    decode_with(value, if form { Plus::Space } else { Plus::Kept })
-}
-
 /// [`decode_with`], saying why a value was refused.
 pub fn decode_checked(value: &str, plus: Plus) -> Result<String, Refused> {
     let bytes = value.as_bytes();

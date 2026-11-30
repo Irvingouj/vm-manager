@@ -510,7 +510,8 @@ pub enum Switch {
 pub enum Standing {
     /// On its list of Contributors.
     Contributor,
-    /// Not a Contributor, and it is shared with them.
+    /// Not a Contributor, and it is shared with them. No reader asks for it
+    /// today; it is kept because the three are the truth of the row.
     Opens,
     /// Neither.
     Neither,

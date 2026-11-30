@@ -888,18 +888,6 @@ impl OwnDatabases {
         }
     }
 
-    /// [`OwnDatabases::pool_for`] with the level as a `bool` (`true` is
-    /// [`Level::Write`]): the local run's (`tool/local/rows.rs`, not
-    /// migrated yet) is the one caller left. Removed with it.
-    pub async fn pool_or_problem(
-        &self,
-        application: &str,
-        write: bool,
-    ) -> Result<Option<Arc<executor::Pool>>, Problem> {
-        self.pool_for(application, if write { Level::Write } else { Level::Read })
-            .await
-    }
-
     /// [`OwnDatabases::pool`], saying why it could not be had: `Ok(None)`
     /// when the Application has no own database.
     pub async fn pool_for(

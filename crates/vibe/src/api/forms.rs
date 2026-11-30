@@ -665,22 +665,30 @@ struct EntryIn {
     everyone: Option<bool>,
 }
 
-/// The body of a change of a list: `SHARING` is whom it is shared with
-/// (`everyone` may be an entry), else its Contributors.
+/// The list a body changes is the Contributors.
+pub(super) struct OfContributors;
+
+/// The list a body changes is whom the Application is shared with
+/// (`everyone` may be an entry).
+pub(super) struct OfSharing;
+
+/// The body of a change of a list, of the list `W` names.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct ChangeIn<const SHARING: bool> {
+#[serde(deny_unknown_fields, bound = "")]
+pub(super) struct ChangeIn<W> {
     #[serde(default, deserialize_with = "given")]
     add: Option<AtMost<MAX_ENTRIES_A_CHANGE, ObjectOnly<EntryIn>>>,
     #[serde(default, deserialize_with = "given")]
     remove: Option<AtMost<MAX_ENTRIES_A_CHANGE, ObjectOnly<EntryIn>>>,
+    #[serde(skip)]
+    list: std::marker::PhantomData<fn() -> W>,
 }
 
-impl Sends for ChangeIn<false> {
+impl Sends for ChangeIn<OfContributors> {
     const FORM: &'static str = CONTRIBUTORS_FORM;
 }
 
-impl Sends for ChangeIn<true> {
+impl Sends for ChangeIn<OfSharing> {
     const FORM: &'static str = SHARING_FORM;
 }
 
@@ -720,7 +728,7 @@ impl EntryIn {
     }
 }
 
-impl<const SHARING: bool> ChangeIn<SHARING> {
+impl<W> ChangeIn<W> {
     /// The change of `list`: `add` and `remove` at least one given, 1 to
     /// [`MAX_ENTRIES_A_CHANGE`] entries in all, none in both (an email
     /// compared letter case ignored).
@@ -1078,7 +1086,7 @@ mod tests {
     #[test]
     fn a_change_is_counted_and_checked_entry_by_entry() {
         let read = |body: &str, list: List| {
-            ApiJson::<ChangeIn<true>>::parse(body.as_bytes())
+            ApiJson::<ChangeIn<OfSharing>>::parse(body.as_bytes())
                 .map(|c| c.into_change(list).map(|_| ()).map_err(|p| p.to_string()))
         };
         let shared = |body: &str| read(body, List::SharedWith).ok();
@@ -1097,7 +1105,7 @@ mod tests {
         // The element past 100 is refused while the array is read, with the
         // refusal of the count (`400` `malformed`, as the count's was).
         assert!(matches!(
-            ApiJson::<ChangeIn<true>>::parse(format!(r#"{{"add":{many}}}"#).as_bytes()),
+            ApiJson::<ChangeIn<OfSharing>>::parse(format!(r#"{{"add":{many}}}"#).as_bytes()),
             Err(ApiError::Malformed {
                 problem: BodyProblem::TooMany { most: 100, .. },
                 ..

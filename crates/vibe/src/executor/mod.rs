@@ -438,10 +438,10 @@ impl Pool {
             self.report("no connection was free in time");
             return Some(unavailable());
         };
-        let (mut connection, taken) = match self.take_idle() {
-            Some(connection) => (connection, Taken::Idle),
+        let (mut connection, stage) = match self.take_idle() {
+            Some(connection) => (connection, Stage::Reused),
             None => match self.open().await {
-                Ok(connection) => (connection, Taken::New),
+                Ok(connection) => (connection, Stage::Opened),
                 Err(_) => return Some(unavailable()),
             },
         };
@@ -462,7 +462,7 @@ impl Pool {
             self.halt(connection).await;
             return None;
         };
-        if run.left == wire::Left::Stale && taken == Taken::Idle {
+        if run.left == wire::Left::Stale && stage == Stage::Reused {
             // An idle connection the server had closed: the statement did
             // not reach it (and nothing is committed without the host's own
             // COMMIT), so it goes once more on a new one.
@@ -531,19 +531,16 @@ impl Pool {
             self.report("no connection was free in time");
             return Err(Cause::TimedOut(checkout));
         };
-        let (connection, taken) = match self.take_idle() {
-            Some(connection) => (connection, Taken::Idle),
-            None => (self.open_or_cause().await?, Taken::New),
+        let (connection, stage) = match self.take_idle() {
+            Some(connection) => (connection, Stage::Reused),
+            None => (self.open_or_cause().await?, Stage::Opened),
         };
         Ok(Held {
             pool: self,
             _permit: permit,
             level,
             connection: Some(connection),
-            stage: match taken {
-                Taken::Idle => Stage::Reused,
-                Taken::New => Stage::Opened,
-            },
+            stage,
         })
     }
 
@@ -631,15 +628,6 @@ pub struct Held<'p> {
     /// `None` once given up: the transaction is over.
     connection: Option<Connection>,
     stage: Stage,
-}
-
-/// Where a connection came from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Taken {
-    /// One of the idle ones: the server may have closed it meanwhile.
-    Idle,
-    /// A new one.
-    New,
 }
 
 /// Where a held connection is in its transaction. A transaction is begun
@@ -885,18 +873,6 @@ impl Held<'_> {
             self.pool.give_back(connection);
         }
         ending
-    }
-
-    /// [`Held::finish`] with the ending as a `bool` (`true` commits): the
-    /// local run's (`tool/local/rows.rs`, not migrated yet) is the one caller
-    /// left. Removed with it.
-    pub async fn end(self, commit: bool) -> Result<(), Failure> {
-        self.finish(if commit {
-            Finish::Commit
-        } else {
-            Finish::Rollback
-        })
-        .await
     }
 
     /// Ends a transaction whose connection was left in an unknown state (a

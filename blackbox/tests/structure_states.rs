@@ -28,12 +28,12 @@
     reason = "test code: a failed expectation is a failing test"
 )]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
 use syn::visit::{self, Visit};
 use syn::{
-    Attribute, FnArg, ImplItem, Item, ItemStruct, Meta, Signature, Token, TraitItem, Type,
+    Attribute, FnArg, ImplItem, Item, Meta, Signature, Token, TraitItem, Type,
     punctuated::Punctuated,
 };
 
@@ -92,28 +92,55 @@ fn is_serde(attrs: &[Attribute]) -> bool {
     })
 }
 
-fn is_bool(ty: &Type) -> bool {
+/// The names `type X = bool;` (also of another such name) gives to `bool`, in
+/// the whole program: a `bool` by another name is a `bool`.
+type Aliases = BTreeSet<String>;
+
+fn is_bool(ty: &Type, aliases: &Aliases) -> bool {
     match ty {
-        Type::Path(p) => p.qself.is_none() && p.path.is_ident("bool"),
-        Type::Reference(r) => is_bool(&r.elem),
-        Type::Paren(p) => is_bool(&p.elem),
-        Type::Group(g) => is_bool(&g.elem),
+        Type::Path(p) => {
+            p.qself.is_none()
+                && p.path
+                    .get_ident()
+                    .is_some_and(|i| i == "bool" || aliases.contains(&i.to_string()))
+        }
+        Type::Reference(r) => is_bool(&r.elem, aliases),
+        Type::Paren(p) => is_bool(&p.elem, aliases),
+        Type::Group(g) => is_bool(&g.elem, aliases),
         _ => false,
     }
 }
 
-/// `Option<bool>`, however spelled, also inside another type.
-fn has_option_bool(ty: &Type) -> bool {
-    struct Find(bool);
-    impl<'ast> Visit<'ast> for Find {
+/// What `ty` holds of `bool`, anywhere in it: a `bool` itself, in a tuple, a
+/// generic argument, a slice, an array, a pointer to a function, a bound
+/// (`impl Fn(bool)`, `impl Into<bool>`, `Box<dyn Fn(bool)>`).
+#[derive(Default)]
+struct Held {
+    /// A `bool` anywhere.
+    any: bool,
+    /// `Option<bool>`.
+    option: bool,
+    /// A tuple of two or more `bool`.
+    tuple: bool,
+}
+
+fn held_by(ty: &Type, aliases: &Aliases) -> Held {
+    struct Find<'a>(Held, &'a Aliases);
+    impl<'ast> Visit<'ast> for Find<'_> {
+        fn visit_type(&mut self, t: &'ast Type) {
+            if is_bool(t, self.1) {
+                self.0.any = true;
+            }
+            visit::visit_type(self, t);
+        }
         fn visit_type_path(&mut self, p: &'ast syn::TypePath) {
             if let Some(last) = p.path.segments.last() {
                 if last.ident == "Option" {
                     if let syn::PathArguments::AngleBracketed(a) = &last.arguments {
                         for arg in &a.args {
                             if let syn::GenericArgument::Type(t) = arg {
-                                if is_bool(t) {
-                                    self.0 = true;
+                                if is_bool(t, self.1) {
+                                    self.0.option = true;
                                 }
                             }
                         }
@@ -122,34 +149,53 @@ fn has_option_bool(ty: &Type) -> bool {
             }
             visit::visit_type_path(self, p);
         }
-    }
-    let mut find = Find(false);
-    find.visit_type(ty);
-    find.0
-}
-
-/// A tuple of two or more `bool`, anywhere in `ty`.
-fn has_bool_tuple(ty: &Type) -> bool {
-    struct Find(bool);
-    impl<'ast> Visit<'ast> for Find {
         fn visit_type_tuple(&mut self, t: &'ast syn::TypeTuple) {
-            if t.elems.iter().filter(|e| is_bool(e)).count() >= 2 {
-                self.0 = true;
+            if t.elems.iter().filter(|e| is_bool(e, self.1)).count() >= 2 {
+                self.0.tuple = true;
             }
             visit::visit_type_tuple(self, t);
         }
     }
-    let mut find = Find(false);
+    let mut find = Find(Held::default(), aliases);
     find.visit_type(ty);
     find.0
 }
 
-#[derive(Default)]
-struct Scan {
-    hits: Hits,
+/// A `#[serde(skip..)]` on a field: it is not on the wire, so the wire's
+/// contract does not hold it.
+fn serde_skipped(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(|a| {
+        a.path().is_ident("serde")
+            && a.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+                .is_ok_and(|metas| {
+                    metas.iter().any(|m| {
+                        m.path().is_ident("skip")
+                            || m.path().is_ident("skip_serializing")
+                            || m.path().is_ident("skip_deserializing")
+                    })
+                })
+    })
 }
 
-impl Scan {
+/// Finds the type aliases of `bool` in `file`, with those already known.
+fn alias_names(file: &syn::File, known: &mut Aliases) {
+    struct Find<'a>(&'a mut Aliases);
+    impl<'ast> Visit<'ast> for Find<'_> {
+        fn visit_item_type(&mut self, t: &'ast syn::ItemType) {
+            if is_bool(&t.ty, self.0) {
+                self.0.insert(t.ident.to_string());
+            }
+        }
+    }
+    Find(known).visit_file(file);
+}
+
+struct Scan<'a> {
+    hits: Hits,
+    aliases: &'a Aliases,
+}
+
+impl Scan<'_> {
     fn signature(&mut self, sig: &Signature) {
         let name = sig.ident.to_string();
         if name == "visit_bool" {
@@ -162,48 +208,109 @@ impl Scan {
                     syn::Pat::Ident(i) => i.ident.to_string(),
                     _ => "_".to_owned(),
                 };
-                if is_bool(&t.ty) || has_bool_tuple(&t.ty) {
+                let held = held_by(&t.ty, self.aliases);
+                if (held.any && !held.option) || held.tuple {
                     self.hits.params.push(format!("{name}({param})"));
                 }
-                option |= has_option_bool(&t.ty);
+                option |= held.option;
+            }
+        }
+        // A `const X: bool` generic, and a bound that holds a `bool`
+        // (`T: Into<bool>`, also in a `where`).
+        for generic in &sig.generics.params {
+            match generic {
+                syn::GenericParam::Const(c) if is_bool(&c.ty, self.aliases) => {
+                    self.hits.params.push(format!("{name}(<{}>)", c.ident));
+                }
+                syn::GenericParam::Type(t) => {
+                    for bound in &t.bounds {
+                        if bound_has_bool(bound, self.aliases) {
+                            self.hits.params.push(format!("{name}(<{}>)", t.ident));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(clause) = &sig.generics.where_clause {
+            for predicate in &clause.predicates {
+                if let syn::WherePredicate::Type(p) = predicate {
+                    if p.bounds.iter().any(|b| bound_has_bool(b, self.aliases)) {
+                        self.hits.params.push(format!("{name}(where)"));
+                    }
+                }
             }
         }
         if let syn::ReturnType::Type(_, ty) = &sig.output {
-            if has_bool_tuple(ty) {
+            let held = held_by(ty, self.aliases);
+            if held.tuple {
                 self.hits.params.push(format!("{name}(-> tuple)"));
             }
-            option |= has_option_bool(ty);
+            option |= held.option;
         }
         if option {
             self.hits.options.push(name);
         }
     }
 
-    fn structure(&mut self, s: &ItemStruct) {
-        if is_serde(&s.attrs) {
-            return;
+    /// A `const X: bool` generic of a type: a state said by a bool.
+    fn const_bools(&mut self, owner: &str, generics: &syn::Generics) {
+        for generic in &generics.params {
+            if let syn::GenericParam::Const(c) = generic {
+                if is_bool(&c.ty, self.aliases) {
+                    self.hits.structs.push(format!("{owner}<{}>", c.ident));
+                }
+            }
         }
-        let name = s.ident.to_string();
+    }
+
+    /// The members of a struct or of one variant: `owner` is its name.
+    /// A serde type's members are the wire's, but a `#[serde(skip)]` one is
+    /// not on it.
+    fn members(&mut self, owner: &str, attrs: &[Attribute], fields: &syn::Fields) {
+        let serde = is_serde(attrs);
         let mut bools = 0;
-        for (i, field) in s.fields.iter().enumerate() {
-            if is_bool(&field.ty) {
+        for (i, field) in fields.iter().enumerate() {
+            if serde && !serde_skipped(&field.attrs) {
+                continue;
+            }
+            let held = held_by(&field.ty, self.aliases);
+            if is_bool(&field.ty, self.aliases) {
                 bools += 1;
             }
-            if has_option_bool(&field.ty) {
-                let field = field
-                    .ident
-                    .as_ref()
-                    .map_or_else(|| i.to_string(), ToString::to_string);
-                self.hits.options.push(format!("{name}.{field}"));
+            let at = field
+                .ident
+                .as_ref()
+                .map_or_else(|| i.to_string(), ToString::to_string);
+            if held.option {
+                self.hits.options.push(format!("{owner}.{at}"));
+            }
+            if held.tuple {
+                self.hits.structs.push(format!("{owner}.{at}"));
             }
         }
         if bools >= 2 {
-            self.hits.structs.push(name);
+            self.hits.structs.push(owner.to_owned());
         }
     }
 }
 
-impl<'ast> Visit<'ast> for Scan {
+fn bound_has_bool(bound: &syn::TypeParamBound, aliases: &Aliases) -> bool {
+    struct Find<'a>(bool, &'a Aliases);
+    impl<'ast> Visit<'ast> for Find<'_> {
+        fn visit_type(&mut self, t: &'ast Type) {
+            if is_bool(t, self.1) {
+                self.0 = true;
+            }
+            visit::visit_type(self, t);
+        }
+    }
+    let mut find = Find(false, aliases);
+    find.visit_type_param_bound(bound);
+    find.0
+}
+
+impl<'ast> Visit<'ast> for Scan<'_> {
     fn visit_item(&mut self, item: &'ast Item) {
         let attrs: &[Attribute] = match item {
             Item::Const(i) => &i.attrs,
@@ -220,8 +327,19 @@ impl<'ast> Visit<'ast> for Scan {
         if is_test(attrs) {
             return;
         }
-        if let Item::Struct(s) = item {
-            self.structure(s);
+        match item {
+            Item::Struct(s) => {
+                self.const_bools(&s.ident.to_string(), &s.generics);
+                self.members(&s.ident.to_string(), &s.attrs, &s.fields);
+            }
+            Item::Enum(e) => {
+                self.const_bools(&e.ident.to_string(), &e.generics);
+                for variant in &e.variants {
+                    let owner = format!("{}::{}", e.ident, variant.ident);
+                    self.members(&owner, &e.attrs, &variant.fields);
+                }
+            }
+            _ => {}
         }
         visit::visit_item(self, item);
     }
@@ -247,13 +365,46 @@ impl<'ast> Visit<'ast> for Scan {
         }
         visit::visit_trait_item(self, item);
     }
+    fn visit_expr_closure(&mut self, c: &'ast syn::ExprClosure) {
+        for input in &c.inputs {
+            if let syn::Pat::Type(t) = input {
+                let held = held_by(&t.ty, self.aliases);
+                if (held.any && !held.option) || held.tuple {
+                    self.hits.params.push("closure(..)".to_owned());
+                }
+                if held.option {
+                    self.hits.options.push("closure".to_owned());
+                }
+            }
+        }
+        visit::visit_expr_closure(self, c);
+    }
 }
 
-fn hits_of(source: &str) -> Hits {
+fn hits_of(source: &str, aliases: &Aliases) -> Hits {
     let file = syn::parse_file(source).expect("a file of the program parses");
-    let mut scan = Scan::default();
+    let mut scan = Scan {
+        hits: Hits::default(),
+        aliases,
+    };
     scan.visit_file(&file);
     scan.hits
+}
+
+/// The aliases of `bool` in `source` and in what is known.
+fn aliases_of(sources: &[&str]) -> Aliases {
+    let files: Vec<syn::File> = sources
+        .iter()
+        .map(|s| syn::parse_file(s).expect("a file of the program parses"))
+        .collect();
+    let mut known = Aliases::new();
+    // An alias of an alias: a few rounds.
+    for _ in 0..4 {
+        for file in &files {
+            alias_names(file, &mut known);
+        }
+    }
+    known
 }
 
 /// Whether `shown` (a path from the repository's root) is a file of tests
@@ -283,7 +434,7 @@ fn all() -> BTreeMap<String, Hits> {
         rust_files(&root().join(folder), &mut files);
     }
     files.sort();
-    let mut out = BTreeMap::new();
+    let mut texts = Vec::new();
     for file in files {
         let shown = file
             .strip_prefix(root())
@@ -294,8 +445,12 @@ fn all() -> BTreeMap<String, Hits> {
         if is_test_module(&shown) {
             continue;
         }
-        let text = fs::read_to_string(&file).unwrap();
-        out.insert(shown, hits_of(&text));
+        texts.push((shown, fs::read_to_string(&file).unwrap()));
+    }
+    let aliases = aliases_of(&texts.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>());
+    let mut out = BTreeMap::new();
+    for (shown, text) in &texts {
+        out.insert(shown.clone(), hits_of(text, &aliases));
     }
     assert!(out.len() > 80, "the source was not found: {}", out.len());
     out
@@ -332,11 +487,15 @@ fn hold(what: &str, found: &BTreeMap<String, Vec<String>>, allowed: &[(&str, usi
 }
 
 fn pick<F: Fn(&Hits) -> &Vec<String>>(pick: F) -> BTreeMap<String, Vec<String>> {
+    let listing = std::env::var_os("VIBE_STATES_LIST").is_some();
     all()
         .into_iter()
         .filter(|(_, h)| !pick(h).is_empty())
         .map(|(f, h)| {
             let v = pick(&h).clone();
+            if listing {
+                println!("HIT {f}: {}", v.join(", "));
+            }
             (f, v)
         })
         .collect()
@@ -344,9 +503,8 @@ fn pick<F: Fn(&Hits) -> &Vec<String>>(pick: F) -> BTreeMap<String, Vec<String>> 
 
 /// A file, how many, and why. Each row is one thing left, and is removed
 /// (the number lowered) with the thing it waits for.
-const TOOL: &str =
-    "tool/** is not migrated yet (another effort edits it): classify and convert then";
 const RUNNER: &str = "called by a file after #100 (the work on a process per Application owns it): the bool crosses that boundary; convert with it";
+const STOP: &str = "a `watch` channel of `bool` for the stop signal, made by runner/mod.rs (after #100, the work on a process per Application owns it): the type crosses that boundary; replace it with a channel of an enum with it";
 
 const PARAMS: &[(&str, usize, &str)] = &[
     (
@@ -354,42 +512,16 @@ const PARAMS: &[(&str, usize, &str)] = &[
         1,
         "`Collected::printed(.., loading)` is called by runner/mod.rs, which is after #100; converted to `Phase` on entry",
     ),
-    ("crates/vibe/src/engine/host.rs", 1, RUNNER),
-    (
-        "crates/vibe/src/executor/mod.rs",
-        1,
-        "`Held::end(commit)` is called by tool/local/rows.rs (not migrated yet); a wrapper of `Held::finish(Finish)`, removed with that caller",
-    ),
+    ("crates/vibe/src/engine/host.rs", 2, RUNNER),
+    ("crates/vibe/src/engine/mod.rs", 1, STOP),
     (
         "crates/vibe/src/gateway/mod.rs",
         5,
         "the `Gateway` trait (`operate`, `fetch`: the declaration and `PlatformGateway`'s impl, four) is called by runner/host.rs with a `bool` (after #100), and `Activity::of` is the one conversion; both go when the runner passes an `Activity`",
     ),
-    (
-        "crates/vibe/src/own_db/mod.rs",
-        1,
-        "`pool_or_problem(.., write)` is called by tool/local/rows.rs (not migrated yet); a wrapper of `pool_for(.., Level)`, removed with that caller",
-    ),
-    (
-        "crates/vibe/src/percent.rs",
-        1,
-        "`decode(.., form)` is called by tool/local/page.rs and tool/local/dev.rs (not migrated yet); a wrapper of `decode_with(.., Plus)`, removed with them",
-    ),
+    ("crates/vibe/src/ingress.rs", 2, STOP),
     ("crates/vibe/src/runner/host.rs", 3, RUNNER),
-    ("crates/vibe/src/tool/admin.rs", 1, TOOL),
-    ("crates/vibe/src/tool/browser.rs", 1, TOOL),
-    ("crates/vibe/src/tool/data_loss.rs", 1, TOOL),
-    ("crates/vibe/src/tool/deploy.rs", 4, TOOL),
-    ("crates/vibe/src/tool/drizzle.rs", 1, TOOL),
-    ("crates/vibe/src/tool/generate.rs", 2, TOOL),
-    ("crates/vibe/src/tool/local/dev.rs", 1, TOOL),
-    ("crates/vibe/src/tool/local/mod.rs", 1, TOOL),
-    ("crates/vibe/src/tool/local/page.rs", 1, TOOL),
-    ("crates/vibe/src/tool/local/run.rs", 4, TOOL),
-    ("crates/vibe/src/tool/local/standins.rs", 2, TOOL),
-    ("crates/vibe/src/tool/logs.rs", 1, TOOL),
-    ("crates/vibe/src/tool/mod.rs", 1, TOOL),
-    ("crates/vibe/src/tool/pull.rs", 4, TOOL),
+    ("crates/vibe/src/runner/mod.rs", 1, STOP),
 ];
 
 const OPTIONS: &[(&str, usize, &str)] = &[];
@@ -413,7 +545,7 @@ const STRUCTS: &[(&str, usize, &str)] = &[
     (
         "crates/vibe/src/outbound/mod.rs",
         1,
-        "`Itself { bare, local }` is built as a struct literal by main.rs and tool/local/run.rs (after #100, tool/**); callers inside the program read `Itself::list_of`",
+        "`Itself { bare, local }` is built as a struct literal by main.rs (after #100); callers inside the program read `Itself::list_of`",
     ),
     (
         "crates/vibe/src/own_db/known.rs",
@@ -436,9 +568,21 @@ const STRUCTS: &[(&str, usize, &str)] = &[
         1,
         "`Written { uses_sql, uses_custom }`: which imports the text written needs, two independent facts",
     ),
-    ("crates/vibe/src/tool/admin.rs", 1, TOOL),
-    ("crates/vibe/src/tool/generate.rs", 1, TOOL),
-    ("crates/vibe/src/tool/local/rows.rs", 1, TOOL),
+    (
+        "crates/vibe/src/tool/admin.rs",
+        1,
+        "`LoginsArgs { no_write, no_structure }`: clap flags that are the command line's contract, each removing a different login, so independent (not one choice)",
+    ),
+    (
+        "crates/vibe/src/tool/sharing.rs",
+        1,
+        "`ChangeArgs<const EVERYONE: bool>`: named as `ChangeArgs<true>` by main.rs, after #100; it is the clap surface only and `changed()` and `Entries` carry the state inside the tool",
+    ),
+    (
+        "crates/vibe/src/tool/generate.rs",
+        1,
+        "`GenerateArgs { allow_data_loss, empty }`: clap flags that are the command line's contract, answering two different questions (may data be lost; write an empty migration); converted to enums (`Loss`) after parsing",
+    ),
 ];
 
 #[test]
@@ -460,9 +604,13 @@ fn bool_fields_that_are_one_state_are_an_enum() {
     );
 }
 
+fn sample(source: &str) -> Hits {
+    hits_of(source, &aliases_of(&[source]))
+}
+
 #[test]
 fn the_reader_sees_what_it_should() {
-    let h = hits_of(
+    let h = sample(
         "fn a(x: bool) {}\n\
          fn b(x: &bool, y: u8) {}\n\
          fn c() -> bool { true }\n\
@@ -480,4 +628,72 @@ fn the_reader_sees_what_it_should() {
     assert_eq!(h.params, ["a(x)", "b(x)", "e(-> tuple)", "m(f)", "t(f)"]);
     assert_eq!(h.options, ["d", "T.c"]);
     assert_eq!(h.structs, ["S"]);
+}
+
+#[test]
+fn the_reader_sees_a_bool_by_another_name_and_inside_another_type() {
+    let h = sample(
+        "type Flag = bool;\n\
+         type Again = Flag;\n\
+         fn a(x: Flag) {}\n\
+         fn b(x: Again) {}\n\
+         fn c(f: impl Fn(bool)) {}\n\
+         fn d(f: fn(bool) -> u8) {}\n\
+         fn e(f: Box<dyn Fn(bool)>) {}\n\
+         fn f(x: Vec<bool>) {}\n\
+         fn g(x: &[bool]) {}\n\
+         fn h(x: [bool; 3]) {}\n\
+         fn i(x: impl Into<bool>) {}\n\
+         fn j<T: Into<bool>>(x: T) {}\n\
+         fn k<T>(x: T) where T: Into<bool> {}\n\
+         fn l<const ON: bool>() {}\n\
+         fn m(x: u8) { let _ = |y: bool| y; let _ = |y| y; }\n\
+         fn n(x: (bool, u8)) {}\n\
+         fn ok(x: u8, y: String) {}\n",
+    );
+    assert_eq!(
+        h.params,
+        [
+            "a(x)",
+            "b(x)",
+            "c(f)",
+            "d(f)",
+            "e(f)",
+            "f(x)",
+            "g(x)",
+            "h(x)",
+            "i(x)",
+            "j(<T>)",
+            "k(where)",
+            "l(<ON>)",
+            "closure(..)",
+            "n(x)"
+        ]
+    );
+}
+
+#[test]
+fn the_reader_sees_variants_and_fields_of_a_bool_state() {
+    let h = sample(
+        "enum E { A { x: bool, y: bool }, B(bool, bool), C(bool), D { x: Option<bool> } }\n\
+         struct S { pair: (bool, bool), maybe: Option<bool>, many: Vec<bool>, n: u8 }\n\
+         #[derive(Serialize, Deserialize)]\n\
+         struct W { a: bool, b: bool, c: Option<bool>, \
+             #[serde(skip)] d: Option<bool>, #[serde(skip)] e: (bool, bool) }\n\
+         #[derive(Deserialize)]\n\
+         enum Wire { A { x: bool, y: bool } }\n\
+         struct G<const ON: bool>;\n",
+    );
+    assert_eq!(h.structs, ["E::A", "E::B", "S.pair", "W.e", "G<ON>"]);
+    assert_eq!(h.options, ["E::D.x", "S.maybe", "W.d"]);
+}
+
+#[test]
+fn a_test_module_and_a_serde_visitor_are_not_read() {
+    let h = sample(
+        "#[cfg(test)] mod t { fn z(x: bool) {} struct S { a: bool, b: bool } }\n\
+         struct V;\n\
+         impl V { fn visit_bool<E>(self, v: bool) {} }\n",
+    );
+    assert!(h.params.is_empty() && h.structs.is_empty() && h.options.is_empty());
 }

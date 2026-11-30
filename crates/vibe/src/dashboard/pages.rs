@@ -186,13 +186,33 @@ impl<'a> Person<'a> {
     }
 }
 
+/// How the viewer stands to an Application.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Relation {
+    Contributor,
+    Shared,
+    /// A Platform administrator it is not shared with.
+    None,
+}
+
+impl Relation {
+    /// The word `data-vm-relation` carries.
+    pub(crate) fn word(self) -> &'static str {
+        match self {
+            Self::Contributor => "contributor",
+            Self::Shared => "shared",
+            Self::None => "none",
+        }
+    }
+}
+
 /// One Application as the list and its own page show it.
 pub(crate) struct Block<'a> {
     pub name: &'a str,
     pub description: Option<&'a str>,
     /// `contributor`, `shared`, or `none` for a Platform administrator it
     /// is not shared with.
-    pub relation: &'static str,
+    pub relation: Relation,
     pub serving: Option<u64>,
     /// Its address with `/`, when a Version serves.
     pub open: Option<String>,
@@ -316,8 +336,9 @@ pub(crate) fn list(
     page_number: i64,
     more: Next,
 ) -> Answer {
-    let (mine, shared): (Vec<&Block<'_>>, Vec<&Block<'_>>) =
-        blocks.iter().partition(|b| b.relation == "contributor");
+    let (mine, shared): (Vec<&Block<'_>>, Vec<&Block<'_>>) = blocks
+        .iter()
+        .partition(|b| b.relation == Relation::Contributor);
     let main = html! {
         h1.page-title { "Your Applications" }
         @for (heading, group) in [("You contribute to", mine), ("Shared with you", shared)] {
@@ -395,7 +416,7 @@ fn application_element(block: &Block<'_>, shown: Shown, content: &Markup) -> Mar
     html! {
         article class={"app " (if whole { "whole" } else { "card" })}
             data-vm-application=(block.name)
-            data-vm-relation=(block.relation)
+            data-vm-relation=(block.relation.word())
             data-vm-serving=(serving)
             data-vm-attention=(attention(block).word())
             data-vm-disabled=[since]
@@ -625,7 +646,7 @@ fn whole(block: &Block<'_>, people: &Markup, notice: Option<Notice>) -> Markup {
             @if let (Some(open), Some(_), None) = (&block.open, block.serving, block.disabled) {
                 (open_link(open, block.name, "btn"))
             }
-            @if block.relation == "none" {
+            @if block.relation == Relation::None {
                 p.lockline {
                     (Icon::Lock.svg())
                     span { "Not shared with you, so you cannot open it: you read this page as a Platform administrator." }
@@ -770,7 +791,7 @@ pub(crate) fn application(
     notice: Option<Notice>,
 ) -> Answer {
     // `relation` is `contributor` for a Contributor, whom the forms are for.
-    let contributor = block.relation == "contributor";
+    let contributor = block.relation == Relation::Contributor;
     let action = format!("/applications/{}/sharing", theme::path_segment(block.name));
     // The notice of a disable is said where the disable is, in the
     // Application, when it is disabled and its Platform administrator sees
@@ -1145,7 +1166,7 @@ mod tests {
         Block {
             name: ODD,
             description: None,
-            relation: "contributor",
+            relation: Relation::Contributor,
             serving: None,
             open: None,
             address: None,

@@ -1361,8 +1361,8 @@ fn grant_form(resource_name: &str, kind: &str, form: &GrantForm) -> Markup {
             ("write", "Write"),
         ]
     };
-    let described = |help: &'static str, error: &'static str, has: bool| -> String {
-        if has {
+    let described = |help: &'static str, error: &'static str, words: Option<&str>| -> String {
+        if words.is_some() {
             format!("{help} {error}")
         } else {
             help.to_owned()
@@ -1375,7 +1375,7 @@ fn grant_form(resource_name: &str, kind: &str, form: &GrantForm) -> Markup {
                 p.help id="group-help" { "Written exactly as the company's directory names it." }
                 div.control {
                     input id="group" type="text" name="group" value=(form.group) autocomplete="off" spellcheck="false"
-                        aria-describedby=(described("group-help", "group-error", form.group_error.is_some()))
+                        aria-describedby=(described("group-help", "group-error", form.group_error.as_deref()))
                         aria-invalid=[form.group_error.is_some().then_some("true")];
                 }
                 @if let Some(words) = &form.group_error { (field_error("group", words)) }
@@ -1384,7 +1384,7 @@ fn grant_form(resource_name: &str, kind: &str, form: &GrantForm) -> Markup {
                 label for="access" { "Access" }
                 div.control {
                     select id="access" name="access"
-                        aria-describedby=(described("access-help", "access-error", form.access_error.is_some()))
+                        aria-describedby=(described("access-help", "access-error", form.access_error.as_deref()))
                         aria-invalid=[form.access_error.is_some().then_some("true")]
                     {
                         @for (value, words) in levels {
