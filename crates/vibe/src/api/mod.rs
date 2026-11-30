@@ -1,22 +1,21 @@
 //! The platform's API, at `api.<domain>` (blackbox/CONTRACT.md, "The
 //! platform's API"): HTTP in, calls on the Application registry, JSON out.
 //!
-//! Interface: [`routes`] for the paths that are routed by axum (ADR 0030),
-//! and [`Api::handle`] for the others, for a request whose User Ingress has
-//! already signed in. The refusals are decided in the contract's order:
-//! `too-large`, `not-an-administrator`, `not-found`, `method-not-allowed`,
-//! `not-a-contributor`, `malformed`, then the rest. Adding an endpoint is a
-//! route in [`routes`] and a handler; the paths not moved yet are a
-//! [`Route`] and a handler.
+//! Interface: [`routes`], the one router of the API (ADR 0030), for a request
+//! whose headers the gate reads itself. Every path is registered there once,
+//! through [`extract::ApiRoute`]: for each method it takes, who may
+//! ([`extract::Who`]) and the handler, behind the gate of [`extract`] (who is
+//! calling, then the body's bound, then who may). The refusals are decided in
+//! the contract's order: `too-large`, `not-an-administrator`, `not-found`,
+//! `method-not-allowed`, `not-a-contributor`, `malformed`, then the rest. A
+//! refusal is an [`ApiError`], written in `error`; a body is an
+//! [`extract::ApiJson`], read (`read`) by the handler once what comes before
+//! it has been checked; a query, a name and a segment are the types of
+//! `inputs`. Adding an endpoint is a route in [`routes`] and a handler.
 //!
-//! **Routed by axum**, each registered once in [`routes`], with the methods
-//! it takes, behind the gate of [`extract`] (who is calling, then the body):
-//! `GET /v1/me`, `GET /v1/installation`, `POST /v1/tool-sign-ins`, `POST
-//! /v1/tool-credentials`, `DELETE /v1/tool-credentials/current`, and `GET`
-//! and `PUT /v1/oidc`. A refusal is an [`ApiError`], written in `error`. Tool
-//! credentials are made and ended there, and `GET /v1/me` says who is signed
-//! in; whether a request was signed in with a tool credential comes from the
-//! gate ([`SignedInWith`]).
+//! Tool credentials are made and ended here, and `GET /v1/me` says who is
+//! signed in; whether a request was signed in with a tool credential comes
+//! from the gate ([`SignedInWith`]).
 //!
 //! Resources, Grants and the Operation log are here too. A Platform
 //! administrator is a member of the Group the OIDC connection in use names
@@ -34,8 +33,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::Router;
-use hyper::{HeaderMap, Method};
+use axum::routing::MethodRouter;
+use axum::{Extension, Router};
+use hyper::HeaderMap;
 
 use crate::app_logs::Logs;
 use crate::oidc::Oidc;
@@ -68,7 +68,7 @@ pub(crate) use admin::{
 };
 pub(crate) use applications::ListChanged;
 pub(crate) use error::Unidentified;
-use extract::{ApiRoute, Policy};
+use extract::{Administrators, Anyone, ApiRoute, Emptied, SetupOrAdministrators, Users};
 pub(crate) use extract::{Caller, Callers, RequestFacts, RequestId};
 pub(crate) use forms::{FormProblem, MAX_ENTRY_BYTES, read_version};
 pub(crate) use queries::{LOG_FILTERS, LogFilter, LogProblem, LogQuery, query_parameters};
@@ -272,227 +272,290 @@ pub(crate) trait ApiHost: Callers {
     fn api(&self) -> &Api;
 }
 
+/// Registers `route` at `pattern`, and at every form of it with some of its
+/// captures empty: the contract's lookups answer a path such as
+/// `/v1/applications//disable` as they answer a name nobody has (and who
+/// may comes first, as everywhere), and the router would otherwise call it
+/// a path the API does not have. Each of those forms carries what says which
+/// segments are the empty ones ([`Emptied`]).
+fn routed<H: ApiHost>(
+    router: Router<Arc<H>>,
+    pattern: &'static str,
+    route: &MethodRouter<Arc<H>>,
+) -> Router<Arc<H>> {
+    let captures: Vec<&str> = pattern
+        .split('/')
+        .filter_map(|segment| segment.strip_prefix('{')?.strip_suffix('}'))
+        .collect();
+    let original: Arc<str> = Arc::from(pattern);
+    let mut router = router.route(pattern, route.clone());
+    for mask in 1u32..(1u32 << captures.len()) {
+        let mut empty = Vec::new();
+        let mut twin = pattern.to_owned();
+        for (at, capture) in captures.iter().enumerate() {
+            if mask & (1 << at) != 0 {
+                twin = twin.replace(&format!("{{{capture}}}"), "");
+                empty.push((*capture).to_owned());
+            }
+        }
+        let emptied = Emptied {
+            pattern: Arc::clone(&original),
+            captures: Arc::from(empty),
+        };
+        router = router.route(&twin, route.clone().layer(Extension(emptied)));
+    }
+    router
+}
+
 /// The paths of the API that axum routes (ADR 0030), each registered once,
-/// with the methods it takes and the gate it goes through. Every other
-/// method of a path here is `405` with `Allow`, after who is calling and the
-/// body, as the contract orders; `HEAD` is never taken. A path that is not
-/// here is not answered by this router.
+/// with, for each method it takes, who may and the handler, behind the gate
+/// that enforces it. Every other method of a path here is `405` with
+/// `Allow`, after who is calling and the body, as the contract orders;
+/// `HEAD` is never taken. A path that is not here is the API's own `404`,
+/// after who is calling.
 pub(crate) fn routes<H: ApiHost>(host: Arc<H>) -> Router {
-    let route = |policy: Policy| ApiRoute::new(&host, policy);
-    let signed = || route(Policy::Signed);
-    let router = Router::new()
-        .route("/v1/me", signed().get(credentials::me::<H>).finish())
-        .route(
-            "/v1/installation",
-            route(Policy::Anyone)
-                .get(credentials::installation::<H>)
-                .finish(),
-        )
-        .route(
-            "/v1/tool-sign-ins",
-            route(Policy::Anyone)
-                .post(credentials::tool_sign_ins::<H>)
-                .finish(),
-        )
-        .route(
-            "/v1/tool-credentials",
-            signed().post(credentials::make_credential::<H>).finish(),
-        )
-        .route(
-            "/v1/tool-credentials/current",
-            signed().delete(credentials::end_credential::<H>).finish(),
-        )
-        .route(
-            "/v1/oidc",
-            route(Policy::SignedOrSetupFor(Method::PUT))
-                .administrators()
-                .get(credentials::oidc_read::<H>)
-                .put(credentials::oidc_connect::<H>)
-                .finish(),
-        )
-        .route(
-            "/v1/applications",
-            signed()
-                .get(applications::list::<H>)
-                .post(applications::create::<H>)
-                .finish(),
-        )
-        .route(
-            "/v1/applications/{name}",
-            signed()
-                .get(applications::show::<H>)
-                .refusing(applications::standing_then_405::<H>)
-                .finish(),
-        )
-        .route(
-            "/v1/applications/{name}/versions",
-            signed()
-                .get(applications::versions::<H>)
-                .post(applications::send_version::<H>)
-                .refusing(applications::standing_then_405::<H>)
-                .finish(),
-        )
-        .route(
-            "/v1/applications/{name}/versions/{number}",
-            signed()
-                .get(applications::version::<H>)
-                .refusing(applications::version_then_405::<H>)
-                .finish(),
-        )
-        .route(
-            "/v1/applications/{name}/go-back",
-            signed()
-                .post(applications::go_back::<H>)
-                .refusing(applications::standing_then_405::<H>)
-                .finish(),
-        )
-        .route(
-            "/v1/applications/{name}/logs",
-            signed()
-                .get(applications::logs::<H>)
-                .refusing(applications::standing_then_405::<H>)
-                .finish(),
-        )
-        .route(
-            "/v1/applications/{name}/contributors",
-            signed()
-                .post(applications::contributors::<H>)
-                .refusing(applications::standing_then_405::<H>)
-                .finish(),
-        )
-        .route(
-            "/v1/applications/{name}/sharing",
-            signed()
-                .post(applications::sharing::<H>)
-                .refusing(applications::standing_then_405::<H>)
-                .finish(),
-        )
-        .route(
-            "/v1/applications/{name}/disable",
-            signed()
-                .post(applications::disable::<H>)
-                .refusing(applications::switch_then_405::<H>)
-                .finish(),
-        )
-        .route(
-            "/v1/applications/{name}/enable",
-            signed()
-                .post(applications::enable::<H>)
-                .refusing(applications::switch_then_405::<H>)
-                .finish(),
-        )
-        .route(
-            "/v1/admin/applications",
-            signed()
-                .administrators()
-                .get(admin::applications::<H>)
-                .finish(),
-        )
-        .route(
-            "/v1/admin/resources",
-            signed()
-                .small()
-                .administrators()
-                .get(admin::resources_list::<H>)
-                .finish(),
-        )
-        .route(
-            "/v1/admin/resources/{name}",
-            signed()
-                .small()
-                .administrators()
-                .get(admin::resource::<H>)
-                .finish(),
-        )
-        .route(
-            "/v1/admin/grants",
-            signed()
-                .small()
-                .administrators()
-                .get(admin::grants::<H>)
-                .finish(),
-        )
-        .route(
-            "/v1/operation-log",
-            signed()
-                .administrators()
-                .get(admin::operation_log::<H>)
-                .finish(),
-        )
-        .route(
-            "/v1/resources",
-            signed()
-                .small()
-                .administrators()
-                .get(resources::list::<H>)
-                .post(resources::register::<H>)
-                .finish(),
-        )
-        .route(
-            "/v1/resources/{name}",
-            signed()
-                .small()
-                .get(resources::show::<H>)
-                .patch(resources::patch::<H>)
-                .delete(resources::remove::<H>)
-                .refusing(resources::found_then_405::<H>)
-                .finish(),
-        )
-        .route(
-            "/v1/resources/{name}/grants",
-            signed()
-                .small()
-                .get(resources::grants_list::<H>)
-                .post(resources::grants_give::<H>)
-                .refusing(resources::grants_then_405::<H>)
-                .finish(),
-        )
-        .route(
-            "/v1/resources/{name}/grants/{group}",
-            signed()
-                .small()
-                .administrators()
-                .delete(resources::grant_revoke::<H>)
-                .finish(),
-        )
-        .route(
-            "/v1/resources/{name}/structure",
-            signed()
-                .small()
-                .get(resources::structure::<H>)
-                .refusing(resources::found_then_405::<H>)
-                .finish(),
-        )
-        .route(
-            "/v1/resources/{name}/connection",
-            signed()
-                .small()
-                .administrators()
-                .put(resources::connection::<H>)
-                .finish(),
-        )
-        .route(
-            "/v1/resources/{name}/location",
-            signed()
-                .small()
-                .administrators()
-                .put(resources::location::<H>)
-                .finish(),
-        )
-        .route(
-            "/v1/outbound-hosts",
-            signed().get(outbound::list::<H>).finish(),
-        )
-        .route(
-            "/v1/outbound-hosts/{entry}",
-            signed()
-                .administrators()
-                .put(outbound::add::<H>)
-                .delete(outbound::remove::<H>)
-                .finish(),
-        )
-        .fallback_service(ApiRoute::unknown_path(&host).with_state(Arc::clone(&host)));
-    router.with_state(host)
+    let route = || ApiRoute::new(&host);
+    let router = Router::new();
+    let router = routed(
+        router,
+        "/v1/me",
+        &route().get(Users, credentials::me::<H>).finish(),
+    );
+    let router = routed(
+        router,
+        "/v1/installation",
+        &route().get(Anyone, credentials::installation::<H>).finish(),
+    );
+    let router = routed(
+        router,
+        "/v1/tool-sign-ins",
+        &route()
+            .post(Anyone, credentials::tool_sign_ins::<H>)
+            .finish(),
+    );
+    let router = routed(
+        router,
+        "/v1/tool-credentials",
+        &route()
+            .post(Users, credentials::make_credential::<H>)
+            .finish(),
+    );
+    let router = routed(
+        router,
+        "/v1/tool-credentials/current",
+        &route()
+            .delete(Users, credentials::end_credential::<H>)
+            .finish(),
+    );
+    let router = routed(
+        router,
+        "/v1/oidc",
+        &route()
+            .administrators()
+            .get(Administrators, credentials::oidc_read::<H>)
+            .put(SetupOrAdministrators, credentials::oidc_connect::<H>)
+            .finish(),
+    );
+    let router = routed(
+        router,
+        "/v1/applications",
+        &route()
+            .get(Users, applications::list::<H>)
+            .post(Users, applications::create::<H>)
+            .finish(),
+    );
+    let router = routed(
+        router,
+        "/v1/applications/{name}",
+        &route()
+            .get(Users, applications::show::<H>)
+            .refusing(applications::standing_then_405::<H>)
+            .finish(),
+    );
+    let router = routed(
+        router,
+        "/v1/applications/{name}/versions",
+        &route()
+            .get(Users, applications::versions::<H>)
+            .post(Users, applications::send_version::<H>)
+            .refusing(applications::standing_then_405::<H>)
+            .finish(),
+    );
+    let router = routed(
+        router,
+        "/v1/applications/{name}/versions/{number}",
+        &route()
+            .get(Users, applications::version::<H>)
+            .refusing(applications::version_then_405::<H>)
+            .finish(),
+    );
+    let router = routed(
+        router,
+        "/v1/applications/{name}/go-back",
+        &route()
+            .post(Users, applications::go_back::<H>)
+            .refusing(applications::standing_then_405::<H>)
+            .finish(),
+    );
+    let router = routed(
+        router,
+        "/v1/applications/{name}/logs",
+        &route()
+            .get(Users, applications::logs::<H>)
+            .refusing(applications::standing_then_405::<H>)
+            .finish(),
+    );
+    let router = routed(
+        router,
+        "/v1/applications/{name}/contributors",
+        &route()
+            .post(Users, applications::contributors::<H>)
+            .refusing(applications::standing_then_405::<H>)
+            .finish(),
+    );
+    let router = routed(
+        router,
+        "/v1/applications/{name}/sharing",
+        &route()
+            .post(Users, applications::sharing::<H>)
+            .refusing(applications::standing_then_405::<H>)
+            .finish(),
+    );
+    let router = routed(
+        router,
+        "/v1/applications/{name}/disable",
+        &route()
+            .post(Administrators, applications::disable::<H>)
+            .refusing(applications::switch_then_405::<H>)
+            .finish(),
+    );
+    let router = routed(
+        router,
+        "/v1/applications/{name}/enable",
+        &route()
+            .post(Administrators, applications::enable::<H>)
+            .refusing(applications::switch_then_405::<H>)
+            .finish(),
+    );
+    let router = routed(
+        router,
+        "/v1/admin/applications",
+        &route()
+            .get(Administrators, admin::applications::<H>)
+            .finish(),
+    );
+    let router = routed(
+        router,
+        "/v1/admin/resources",
+        &route()
+            .small()
+            .get(Administrators, admin::resources_list::<H>)
+            .finish(),
+    );
+    let router = routed(
+        router,
+        "/v1/admin/resources/{name}",
+        &route()
+            .small()
+            .get(Administrators, admin::resource::<H>)
+            .finish(),
+    );
+    let router = routed(
+        router,
+        "/v1/admin/grants",
+        &route()
+            .small()
+            .get(Administrators, admin::grants::<H>)
+            .finish(),
+    );
+    let router = routed(
+        router,
+        "/v1/operation-log",
+        &route()
+            .get(Administrators, admin::operation_log::<H>)
+            .finish(),
+    );
+    let router = routed(
+        router,
+        "/v1/resources",
+        &route()
+            .small()
+            .administrators()
+            .get(Users, resources::list::<H>)
+            .post(Administrators, resources::register::<H>)
+            .finish(),
+    );
+    let router = routed(
+        router,
+        "/v1/resources/{name}",
+        &route()
+            .small()
+            .get(Users, resources::show::<H>)
+            .patch(Administrators, resources::patch::<H>)
+            .delete(Administrators, resources::remove::<H>)
+            .refusing(resources::found_then_405::<H>)
+            .finish(),
+    );
+    let router = routed(
+        router,
+        "/v1/resources/{name}/grants",
+        &route()
+            .small()
+            .administrators()
+            .get(Administrators, resources::grants_list::<H>)
+            .post(Administrators, resources::grants_give::<H>)
+            .refusing(resources::grants_then_405::<H>)
+            .finish(),
+    );
+    let router = routed(
+        router,
+        "/v1/resources/{name}/grants/{group}",
+        &route()
+            .small()
+            .delete(Administrators, resources::grant_revoke::<H>)
+            .finish(),
+    );
+    // Not a path of "Resources and Grants in full": 16 MiB, as any other.
+    let router = routed(
+        router,
+        "/v1/resources/{name}/structure",
+        &route()
+            .get(Users, resources::structure::<H>)
+            .refusing(resources::found_then_405::<H>)
+            .finish(),
+    );
+    let router = routed(
+        router,
+        "/v1/resources/{name}/connection",
+        &route()
+            .small()
+            .put(Administrators, resources::connection::<H>)
+            .finish(),
+    );
+    let router = routed(
+        router,
+        "/v1/resources/{name}/location",
+        &route()
+            .small()
+            .put(Administrators, resources::location::<H>)
+            .finish(),
+    );
+    let router = routed(
+        router,
+        "/v1/outbound-hosts",
+        &route().get(Users, outbound::list::<H>).finish(),
+    );
+    let router = routed(
+        router,
+        "/v1/outbound-hosts/{entry}",
+        &route()
+            .put(Administrators, outbound::add::<H>)
+            .delete(Administrators, outbound::remove::<H>)
+            .finish(),
+    );
+    router
+        .fallback_service(ApiRoute::unknown_path(&host).with_state(Arc::clone(&host)))
+        .with_state(host)
 }
 
 #[cfg(test)]
@@ -526,7 +589,7 @@ mod tests {
 
     #[test]
     fn bodies_are_objects_with_each_key_once_and_no_other_member() {
-        assert!(ApiJson::<CreateIn>::read(br#"{"name":"a","description":"d"}"#).is_ok());
+        assert!(ApiJson::<CreateIn>::parse(br#"{"name":"a","description":"d"}"#).is_ok());
         for body in [
             &br#"["a"]"#[..],
             br#"{"name":"a","name":"b"}"#,
@@ -536,7 +599,7 @@ mod tests {
             b"{\"name\":\"\xff\"}",
         ] {
             assert!(
-                ApiJson::<CreateIn>::read(body).is_err(),
+                ApiJson::<CreateIn>::parse(body).is_err(),
                 "{}",
                 String::from_utf8_lossy(body)
             );
@@ -556,7 +619,7 @@ mod tests {
     #[test]
     fn a_resource_body_problem_never_repeats_the_body() {
         let said = |body: &[u8]| {
-            ApiJson::<RegisterIn>::read(body)
+            ApiJson::<RegisterIn>::parse(body)
                 .err()
                 .map(|error| error.to_string())
                 .unwrap_or_default()
@@ -584,8 +647,23 @@ mod tests {
         let problem = said(
             br#"{"name":"devops","kind":"postgres","description":"d","owner":"o","contact":"c",
             "connection":{"host":"h","port":5432,"database":"d",
-            "read":{"role":"r","password":"p"},"secret-member":1}}"#,
+            "read":{"role":"r","password":"secret-password"},"member-it-wrote":"secret-value"}}"#,
         );
-        assert!(!problem.contains("secret-password"), "{problem}");
+        // An unknown key is echoed (the request wrote it, and the answer
+        // names it by its place); its value never is.
+        assert!(problem.contains("connection.member-it-wrote"), "{problem}");
+        assert!(
+            !problem.contains("secret-password") && !problem.contains("secret-value"),
+            "{problem}"
+        );
+        // And a key is echoed only capped: 64 characters of 300.
+        let long = "k".repeat(300);
+        let body = format!(
+            r#"{{"name":"d","kind":"postgres","description":"d","owner":"o","contact":"c","{long}":"secret-value"}}"#
+        );
+        let problem = said(body.as_bytes());
+        assert!(problem.contains(&"k".repeat(64)), "{problem}");
+        assert!(!problem.contains(&"k".repeat(65)), "{problem}");
+        assert!(!problem.contains("secret-value"), "{problem}");
     }
 }

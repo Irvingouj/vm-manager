@@ -16,12 +16,16 @@ use serde::de::DeserializeOwned;
 use serde::de::value::MapDeserializer;
 
 use super::error::ApiError;
+use super::extract::Emptied;
 
 /// The query, read as `T`: split on `&` and `=`, each key and each value
-/// percent-decoded strictly by [`crate::percent`] (`+` is a space, as a form
-/// writes one), then read by serde's own map reader. A broken escape, in any
-/// key or value, is refused. A parameter given twice that `T` names is
-/// refused (serde's `duplicate field`); one `T` does not name is ignored,
+/// percent-decoded strictly by [`crate::percent`], then read by serde's own
+/// map reader. **One rule on every route:** `+` is a space, as a form writes
+/// one (the readers of the Application's logs and Versions before read it as
+/// a `+`; every other reader of a query read it as a space). A broken
+/// escape, in any key or value, a parameter `T` does not name included, is
+/// refused. A parameter given twice that `T` names is refused (serde's
+/// `duplicate field`); a well-written one `T` does not name is ignored,
 /// with whatever it holds. A pair without `=` has the empty value, and an
 /// empty key names nothing. A value arrives as text: a number is a
 /// [`Limit`], or a type of its own with a `Deserialize` that reads text.
@@ -120,8 +124,21 @@ impl<'de, const MAX: i64> serde::Deserialize<'de> for Limit<MAX> {
 
 /// A segment of the path as it was sent: the part of the path where the
 /// route's pattern has `{capture}`, nothing decoded.
+///
+/// On a route that stands for the path with a segment empty ([`Emptied`]),
+/// that segment is the empty one, and the positions are those of the pattern
+/// it stands for.
 fn segment<'p>(parts: &'p Parts, capture: &str) -> Option<&'p str> {
-    let pattern = parts.extensions.get::<MatchedPath>()?.as_str();
+    let twin = parts.extensions.get::<Emptied>();
+    if let Some(twin) = twin
+        && twin.captures.iter().any(|empty| empty == capture)
+    {
+        return Some("");
+    }
+    let pattern = match twin {
+        Some(twin) => twin.pattern.as_ref(),
+        None => parts.extensions.get::<MatchedPath>()?.as_str(),
+    };
     let at = pattern.split('/').position(|written| {
         written
             .strip_prefix('{')

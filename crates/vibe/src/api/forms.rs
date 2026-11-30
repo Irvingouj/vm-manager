@@ -14,7 +14,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use serde::de::{self, MapAccess, Visitor};
+use serde::de::{self, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
 use super::error::ApiError;
@@ -65,33 +65,103 @@ pub(crate) enum FormProblem {
     MigrationTwice { index: usize },
 }
 
+/// What a collection of a body is read as: the one visitor of this file
+/// ([`Reads`]) calls the method of the shape the body has. What a type does
+/// not read is refused as a value of the wrong type.
+trait Collects<'de>: Sized {
+    /// What is said of the shape asked for.
+    const EXPECTING: &'static str;
+
+    fn from_map<A: MapAccess<'de>>(_: A) -> Result<Self, A::Error> {
+        Err(de::Error::invalid_type(
+            de::Unexpected::Other("an object"),
+            &Self::EXPECTING,
+        ))
+    }
+
+    fn from_seq<A: SeqAccess<'de>>(_: A) -> Result<Self, A::Error> {
+        Err(de::Error::invalid_type(
+            de::Unexpected::Other("an array"),
+            &Self::EXPECTING,
+        ))
+    }
+}
+
+/// The visitor of every [`Collects`].
+struct Reads<C>(std::marker::PhantomData<C>);
+
+impl<'de, C: Collects<'de>> Visitor<'de> for Reads<C> {
+    type Value = C;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(C::EXPECTING)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<C, A::Error> {
+        C::from_map(map)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<C, A::Error> {
+        C::from_seq(seq)
+    }
+}
+
 /// A JSON object as a map of one kind of value, each key once: a key twice
 /// is refused as a member of a struct given twice is.
 #[derive(Debug)]
 pub(crate) struct UniqueMap<V>(pub(crate) BTreeMap<String, V>);
 
+impl<'de, V: Deserialize<'de>> Collects<'de> for UniqueMap<V> {
+    const EXPECTING: &'static str = "a JSON object";
+
+    fn from_map<A: MapAccess<'de>>(mut map: A) -> Result<Self, A::Error> {
+        let mut entries = BTreeMap::new();
+        while let Some((key, value)) = map.next_entry::<String, V>()? {
+            if entries.contains_key(&key) {
+                return Err(de::Error::custom(format_args!("duplicate field `{key}`")));
+            }
+            entries.insert(key, value);
+        }
+        Ok(Self(entries))
+    }
+}
+
 impl<'de, V: Deserialize<'de>> Deserialize<'de> for UniqueMap<V> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Keys<V>(std::marker::PhantomData<V>);
-        impl<'de, V: Deserialize<'de>> Visitor<'de> for Keys<V> {
-            type Value = UniqueMap<V>;
+        deserializer.deserialize_map(Reads(std::marker::PhantomData))
+    }
+}
 
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a JSON object")
-            }
+/// A JSON array of at most `N` elements, **bounded while it is read**: the
+/// element past `N` is refused as it is met, so a body of millions of
+/// elements never becomes a `Vec` of them. The refusal's words are
+/// [`TOO_MANY`], which [`BodyProblem`] reads back.
+#[derive(Debug)]
+pub(crate) struct AtMost<const N: usize, T>(pub(crate) Vec<T>);
 
-            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<UniqueMap<V>, M::Error> {
-                let mut entries = BTreeMap::new();
-                while let Some((key, value)) = map.next_entry::<String, V>()? {
-                    if entries.contains_key(&key) {
-                        return Err(de::Error::custom(format_args!("duplicate field `{key}`")));
-                    }
-                    entries.insert(key, value);
-                }
-                Ok(UniqueMap(entries))
+/// What a list past its bound says (`serde` carries it as a custom error).
+pub(crate) const TOO_MANY: &str = "too many elements: at most ";
+
+impl<'de, const N: usize, T: Deserialize<'de>> Collects<'de> for AtMost<N, T> {
+    const EXPECTING: &'static str = "an array";
+
+    fn from_seq<A: SeqAccess<'de>>(mut seq: A) -> Result<Self, A::Error> {
+        // Grown as it is read: nothing is reserved on what the body says it
+        // holds.
+        let mut items = Vec::new();
+        while let Some(item) = seq.next_element::<T>()? {
+            if items.len() == N {
+                return Err(de::Error::custom(format_args!("{TOO_MANY}{N}")));
             }
+            items.push(item);
         }
-        deserializer.deserialize_map(Keys(std::marker::PhantomData))
+        Ok(Self(items))
+    }
+}
+
+impl<'de, const N: usize, T: Deserialize<'de>> Deserialize<'de> for AtMost<N, T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_seq(Reads(std::marker::PhantomData))
     }
 }
 
@@ -252,7 +322,7 @@ impl VersionIn {
 /// A Version as the local run reads the SDK tooling's: the same reading as
 /// `POST /v1/applications/<name>/versions`.
 pub(crate) fn read_version(body: &[u8]) -> Result<NewVersion, ApiError> {
-    ApiJson::<VersionIn>::read(body)?
+    ApiJson::<VersionIn>::parse(body)?
         .into_new()
         .map_err(|problem| ApiError::Invalid {
             problem,
@@ -330,7 +400,12 @@ pub(super) struct RegisterIn {
     description: String,
     owner: String,
     contact: String,
+    // Given, they are objects: `null` is no more refused for being there
+    // than for being the wrong kind's (a postgres Resource with a
+    // `location`, even `null`, was refused).
+    #[serde(default, deserialize_with = "given")]
     connection: Option<ObjectOnly<ConnectionIn>>,
+    #[serde(default, deserialize_with = "given")]
     location: Option<ObjectOnly<LocationIn>>,
 }
 
@@ -561,9 +636,9 @@ struct EntryIn {
 #[serde(deny_unknown_fields)]
 pub(super) struct ChangeIn<const SHARING: bool> {
     #[serde(default, deserialize_with = "given")]
-    add: Option<Vec<ObjectOnly<EntryIn>>>,
+    add: Option<AtMost<MAX_ENTRIES_A_CHANGE, ObjectOnly<EntryIn>>>,
     #[serde(default, deserialize_with = "given")]
-    remove: Option<Vec<ObjectOnly<EntryIn>>>,
+    remove: Option<AtMost<MAX_ENTRIES_A_CHANGE, ObjectOnly<EntryIn>>>,
 }
 
 impl Sends for ChangeIn<false> {
@@ -621,7 +696,7 @@ impl<const SHARING: bool> ChangeIn<SHARING> {
             .into_iter()
             .zip(&mut lists)
         {
-            let entries = entries.unwrap_or_default();
+            let entries = entries.map(|list| list.0).unwrap_or_default();
             if entries.len() > MAX_ENTRIES_A_CHANGE {
                 return Err(FormProblem::TooManyEntries);
             }
@@ -818,6 +893,7 @@ impl LoginsIn {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::error::{ApiError, BodyProblem};
     use crate::api::extract::NoMembers;
 
     const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -828,7 +904,7 @@ mod tests {
     }
 
     fn said<T: serde::de::DeserializeOwned + Sends>(body: &str) -> Option<String> {
-        ApiJson::<T>::read(body.as_bytes()).err().map(|e| match e {
+        ApiJson::<T>::parse(body.as_bytes()).err().map(|e| match e {
             ApiError::Malformed { problem, .. } => format!("{problem:?}"),
             other => format!("{other}"),
         })
@@ -848,8 +924,8 @@ mod tests {
 
     #[test]
     fn a_body_is_an_object_with_each_member_once_and_no_member_it_does_not_have() {
-        assert!(ApiJson::<CreateIn>::read(br#"{"name":"a"}"#).is_ok());
-        assert!(ApiJson::<CreateIn>::read(br#"{"name":"a","description":null}"#).is_ok());
+        assert!(ApiJson::<CreateIn>::parse(br#"{"name":"a"}"#).is_ok());
+        assert!(ApiJson::<CreateIn>::parse(br#"{"name":"a","description":null}"#).is_ok());
         for body in [
             &br#"["a"]"#[..],
             br#"{"name":"a","name":"b"}"#,
@@ -859,7 +935,7 @@ mod tests {
             b"{\"name\":\"\xff\"}",
         ] {
             assert!(
-                ApiJson::<CreateIn>::read(body).is_err(),
+                ApiJson::<CreateIn>::parse(body).is_err(),
                 "{}",
                 String::from_utf8_lossy(body)
             );
@@ -931,7 +1007,7 @@ mod tests {
     #[test]
     fn a_grant_and_a_go_back_are_checked_after_they_are_read() {
         let read = |body: &str| {
-            ApiJson::<GrantIn>::read(body.as_bytes())
+            ApiJson::<GrantIn>::parse(body.as_bytes())
                 .map(|g| g.into_grant().map_err(|p| p.to_string()))
         };
         assert!(read("{}").is_err());
@@ -946,7 +1022,7 @@ mod tests {
             Some(Err("access is not one of structure, read, write".to_owned()))
         );
         let back = |body: &str| {
-            ApiJson::<GoBackIn>::read(body.as_bytes())
+            ApiJson::<GoBackIn>::parse(body.as_bytes())
                 .map(|b| b.into_versions().map_err(|p| p.to_string()))
         };
         assert!(back(r#"{"from":-1}"#).is_err());
@@ -967,7 +1043,7 @@ mod tests {
     #[test]
     fn a_change_is_counted_and_checked_entry_by_entry() {
         let read = |body: &str, list: List| {
-            ApiJson::<ChangeIn<true>>::read(body.as_bytes())
+            ApiJson::<ChangeIn<true>>::parse(body.as_bytes())
                 .map(|c| c.into_change(list).map(|_| ()).map_err(|p| p.to_string()))
         };
         let shared = |body: &str| read(body, List::SharedWith).ok();
@@ -983,8 +1059,19 @@ mod tests {
         assert!(read(r#"{"add":null}"#, List::SharedWith).is_err());
         assert!(read(r#"{"add":[{"user":null}]}"#, List::SharedWith).is_err());
         let many = format!("[{}]", vec![r#"{"user":"u"}"#; 101].join(","));
+        // The element past 100 is refused while the array is read, with the
+        // refusal of the count (`400` `malformed`, as the count's was).
+        assert!(matches!(
+            ApiJson::<ChangeIn<true>>::parse(format!(r#"{{"add":{many}}}"#).as_bytes()),
+            Err(ApiError::Malformed {
+                problem: BodyProblem::TooMany { most: 100, .. },
+                ..
+            })
+        ));
+        // Past 100 in all is the count's, as before.
+        let fifty = format!("[{}]", vec![r#"{"user":"u"}"#; 51].join(","));
         assert_eq!(
-            shared(&format!(r#"{{"add":{many}}}"#)),
+            shared(&format!(r#"{{"add":{fifty},"remove":{fifty}}}"#)),
             Some(Err("more than 100 entries in one request".to_owned()))
         );
         assert_eq!(
@@ -1033,7 +1120,7 @@ mod tests {
     #[test]
     fn the_texts_and_logins_of_a_resource_are_checked_and_never_repeated() {
         let patch = |body: &str| {
-            ApiJson::<PatchIn>::read(body.as_bytes()).map(|p| {
+            ApiJson::<PatchIn>::parse(body.as_bytes()).map(|p| {
                 p.into_change()
                     .map(|c| c.fields())
                     .map_err(|p| p.to_string())
@@ -1053,7 +1140,7 @@ mod tests {
         );
         assert_eq!(patch(r#"{"owner":"a"}"#).ok(), Some(Ok(vec!["owner"])));
         let logins = |body: &str| {
-            ApiJson::<LoginsIn>::read(body.as_bytes()).map(|l| {
+            ApiJson::<LoginsIn>::parse(body.as_bytes()).map(|l| {
                 l.into_change()
                     .map(|c| c.members)
                     .map_err(|p| p.to_string())
@@ -1080,12 +1167,12 @@ mod tests {
             r#"{"read":{"role":"r","password":"secret-password","x":1}}"#,
             r#"{"read":{"role":"secret-role","password":["secret-password"]}}"#,
         ] {
-            let said = match ApiJson::<LoginsIn>::read(body.as_bytes()) {
+            let said = match ApiJson::<LoginsIn>::parse(body.as_bytes()) {
                 Err(error) => format!("{error:?} {}", ApiError::answer(&error).status),
                 Ok(_) => String::new(),
             };
             assert!(!said.contains("secret"), "{said}");
-            let message = ApiJson::<LoginsIn>::read(body.as_bytes())
+            let message = ApiJson::<LoginsIn>::parse(body.as_bytes())
                 .err()
                 .map(|error| String::from_utf8_lossy(&error.answer().body).into_owned())
                 .unwrap_or_default();
@@ -1097,7 +1184,7 @@ mod tests {
     #[test]
     fn a_registration_is_checked_by_its_kind() {
         let register = |body: &str| {
-            ApiJson::<RegisterIn>::read(body.as_bytes())
+            ApiJson::<RegisterIn>::parse(body.as_bytes())
                 .map(|r| r.into_register().map(|_| ()).map_err(|p| p.to_string()))
         };
         let texts = r#""name":"d","description":"d","owner":"o","contact":"c""#;

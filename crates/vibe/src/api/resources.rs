@@ -60,10 +60,11 @@ pub(super) async fn list<H: ApiHost>(
 
 /// `POST /v1/resources`, by a Platform administrator.
 pub(super) async fn register<H: ApiHost>(
-    State(host): State<Arc<H>>,
     administrator: Administrator,
-    ApiJson(body): ApiJson<RegisterIn>,
+    State(host): State<Arc<H>>,
+    body: ApiJson<RegisterIn>,
 ) -> Result<Answer, ApiError> {
+    let body = body.read()?;
     host.api()
         .register_resource(&administrator.user, body)
         .await
@@ -93,21 +94,21 @@ pub(super) async fn found_then_405<H: ApiHost>(
 
 /// `PATCH /v1/resources/<name>`, by a Platform administrator.
 pub(super) async fn patch<H: ApiHost>(
-    State(host): State<Arc<H>>,
     administrator: Administrator,
+    State(host): State<Arc<H>>,
     Named(ResourceName(name)): Named<ResourceName>,
-    body: Result<ApiJson<PatchIn>, ApiError>,
+    body: ApiJson<PatchIn>,
 ) -> Result<Answer, ApiError> {
     let api = host.api();
     let resource = api.found(&name).await?;
-    api.patch_resource(&administrator.user, &resource, body.map(|body| body.0))
+    api.patch_resource(&administrator.user, &resource, body)
         .await
 }
 
 /// `DELETE /v1/resources/<name>`, by a Platform administrator.
 pub(super) async fn remove<H: ApiHost>(
-    State(host): State<Arc<H>>,
     administrator: Administrator,
+    State(host): State<Arc<H>>,
     Named(ResourceName(name)): Named<ResourceName>,
 ) -> Result<Answer, ApiError> {
     let api = host.api();
@@ -117,32 +118,30 @@ pub(super) async fn remove<H: ApiHost>(
 
 /// `PUT /v1/resources/<name>/connection`, by a Platform administrator.
 pub(super) async fn connection<H: ApiHost>(
-    State(host): State<Arc<H>>,
     administrator: Administrator,
+    State(host): State<Arc<H>>,
     Named(ResourceName(name)): Named<ResourceName>,
-    body: Result<ApiJson<LoginsIn>, ApiError>,
+    body: ApiJson<LoginsIn>,
 ) -> Result<Answer, ApiError> {
     host.api()
-        .connection(&administrator.user, &name, body.map(|body| body.0))
+        .connection(&administrator.user, &name, body)
         .await
 }
 
 /// `PUT /v1/resources/<name>/location`, by a Platform administrator.
 pub(super) async fn location<H: ApiHost>(
-    State(host): State<Arc<H>>,
     administrator: Administrator,
+    State(host): State<Arc<H>>,
     Named(ResourceName(name)): Named<ResourceName>,
-    body: Result<ApiJson<LocationIn>, ApiError>,
+    body: ApiJson<LocationIn>,
 ) -> Result<Answer, ApiError> {
-    host.api()
-        .location(&administrator.user, &name, body.map(|body| body.0))
-        .await
+    host.api().location(&administrator.user, &name, body).await
 }
 
 /// `GET /v1/resources/<name>/grants`, by a Platform administrator.
 pub(super) async fn grants_list<H: ApiHost>(
-    State(host): State<Arc<H>>,
     _administrator: Administrator,
+    State(host): State<Arc<H>>,
     Named(ResourceName(name)): Named<ResourceName>,
 ) -> Result<Answer, ApiError> {
     host.api().grants_listed(&name).await
@@ -150,21 +149,21 @@ pub(super) async fn grants_list<H: ApiHost>(
 
 /// `POST /v1/resources/<name>/grants`, by a Platform administrator.
 pub(super) async fn grants_give<H: ApiHost>(
-    State(host): State<Arc<H>>,
     administrator: Administrator,
+    State(host): State<Arc<H>>,
     Named(ResourceName(name)): Named<ResourceName>,
-    body: Result<ApiJson<GrantIn>, ApiError>,
+    body: ApiJson<GrantIn>,
 ) -> Result<Answer, ApiError> {
     host.api()
-        .grant_given(&administrator.user, &name, body.map(|body| body.0))
+        .grant_given(&administrator.user, &name, body)
         .await
 }
 
 /// A method the Grants' path does not take: `403` for who is not a Platform
 /// administrator, then `404` for a Resource that is not there, then `405`.
 pub(super) async fn grants_then_405<H: ApiHost>(
-    State(host): State<Arc<H>>,
     _administrator: Administrator,
+    State(host): State<Arc<H>>,
     Named(ResourceName(name)): Named<ResourceName>,
     wrong: WrongMethod,
 ) -> ApiError {
@@ -178,8 +177,8 @@ pub(super) async fn grants_then_405<H: ApiHost>(
 /// administrator. The Group is read after the Resource is found: `404`
 /// comes before a Group written wrongly.
 pub(super) async fn grant_revoke<H: ApiHost>(
-    State(host): State<Arc<H>>,
     administrator: Administrator,
+    State(host): State<Arc<H>>,
     Named(ResourceName(name)): Named<ResourceName>,
     group: Result<RawSegment<Group>, ApiError>,
 ) -> Result<Answer, ApiError> {
@@ -623,12 +622,15 @@ impl Api {
         &self,
         user: &User,
         resource: &resources::Resource,
-        body: Result<PatchIn, ApiError>,
+        body: ApiJson<PatchIn>,
     ) -> Result<Answer, ApiError> {
-        let change = body?.into_change().map_err(|problem| ApiError::Invalid {
-            problem,
-            form: PATCH_FORM,
-        })?;
+        let change = body
+            .read()?
+            .into_change()
+            .map_err(|problem| ApiError::Invalid {
+                problem,
+                form: PATCH_FORM,
+            })?;
         // One write of this Resource at a time, from before the row's
         // transaction to memory; a future given up here forgets what memory
         // knows (H1's guard). The check that the program knows it is made
@@ -726,12 +728,15 @@ impl Api {
         &self,
         user: &User,
         resource: &resources::Resource,
-        body: Result<LoginsIn, ApiError>,
+        body: ApiJson<LoginsIn>,
     ) -> Result<Answer, ApiError> {
-        let change = body?.into_change().map_err(|problem| ApiError::Invalid {
-            problem,
-            form: LOGINS_FORM,
-        })?;
+        let change = body
+            .read()?
+            .into_change()
+            .map_err(|problem| ApiError::Invalid {
+                problem,
+                form: LOGINS_FORM,
+            })?;
         if !self.resources.has_vault() {
             return Err(ApiError::NoSecretKey(Sealing::Replacement));
         }
@@ -964,7 +969,7 @@ impl Api {
         &self,
         user: &User,
         name: &str,
-        body: Result<LoginsIn, ApiError>,
+        body: ApiJson<LoginsIn>,
     ) -> Result<Answer, ApiError> {
         let resource = self.found(name).await?;
         if resource.kind == ResourceKind::Storage {
@@ -984,13 +989,13 @@ impl Api {
         &self,
         user: &User,
         name: &str,
-        body: Result<LocationIn, ApiError>,
+        body: ApiJson<LocationIn>,
     ) -> Result<Answer, ApiError> {
         let resource = self.found(name).await?;
         if resource.kind != ResourceKind::Storage {
             return Err(ApiError::WrongKind(WrongKind::IsDatabase));
         }
-        let directory = body?.directory();
+        let directory = body.read()?.directory();
         let Some(root) = &self.storage.root else {
             return Err(ApiError::StorageRefused(
                 storage::directory::Refused::NotConfigured,
@@ -1253,13 +1258,16 @@ impl Api {
         &self,
         user: &User,
         name: &str,
-        body: Result<GrantIn, ApiError>,
+        body: ApiJson<GrantIn>,
     ) -> Result<Answer, ApiError> {
         let resource = self.found(name).await?;
-        let (group, level) = body?.into_grant().map_err(|problem| ApiError::Invalid {
-            problem,
-            form: GRANT_FORM,
-        })?;
+        let (group, level) = body
+            .read()?
+            .into_grant()
+            .map_err(|problem| ApiError::Invalid {
+                problem,
+                form: GRANT_FORM,
+            })?;
         if !resources::level_allowed(resource.kind, level) {
             return Err(ApiError::Invalid {
                 problem: FormProblem::Fixed(

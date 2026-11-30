@@ -28,8 +28,8 @@ pub(super) async fn list<H: ApiHost>(
 
 /// `PUT /v1/outbound-hosts/<entry>`, by a Platform administrator.
 pub(super) async fn add<H: ApiHost>(
-    State(host): State<Arc<H>>,
     administrator: Administrator,
+    State(host): State<Arc<H>>,
     RawSegment(Host(entry)): RawSegment<Host>,
 ) -> Result<Answer, ApiError> {
     host.api().outbound_add(&administrator.user, &entry).await
@@ -37,8 +37,8 @@ pub(super) async fn add<H: ApiHost>(
 
 /// `DELETE /v1/outbound-hosts/<entry>`, by a Platform administrator.
 pub(super) async fn remove<H: ApiHost>(
-    State(host): State<Arc<H>>,
     administrator: Administrator,
+    State(host): State<Arc<H>>,
     RawSegment(Host(entry)): RawSegment<Host>,
 ) -> Result<Answer, ApiError> {
     host.api()

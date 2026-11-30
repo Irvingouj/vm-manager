@@ -15,7 +15,9 @@ use serde::Serialize;
 use serde_json::json;
 
 use super::error::{ApiError, Contributing, Taken};
-use super::extract::{Administrator, ApiJson, ApiJsonOrEmpty, NoMembers, Signed, WrongMethod};
+use super::extract::{
+    Administrator, ApiJson, ApiJsonOrEmpty, NoMembers, Sends, Signed, WrongMethod,
+};
 use super::forms::{ChangeIn, CreateIn, FormProblem, GoBackIn, VersionIn, list_form};
 use super::inputs::{ApiQuery, AppName, Named, VersionNumber};
 use super::queries::{LogsQuery, VersionsQuery};
@@ -75,8 +77,9 @@ pub(super) async fn list<H: ApiHost>(
 pub(super) async fn create<H: ApiHost>(
     State(host): State<Arc<H>>,
     signed: Signed,
-    ApiJson(request): ApiJson<CreateIn>,
+    request: ApiJson<CreateIn>,
 ) -> Result<Answer, ApiError> {
+    let request = request.read()?;
     host.api().create_application(&signed.user, request).await
 }
 
@@ -109,15 +112,10 @@ pub(super) async fn contributors<H: ApiHost>(
     State(host): State<Arc<H>>,
     signed: Signed,
     Named(AppName(name)): Named<AppName>,
-    body: Result<ApiJson<ChangeIn<false>>, ApiError>,
+    body: ApiJson<ChangeIn<false>>,
 ) -> Result<Answer, ApiError> {
     host.api()
-        .changed_list(
-            &signed.user,
-            &name,
-            List::Contributors,
-            body.map(|body| body.0),
-        )
+        .changed_list(&signed.user, &name, List::Contributors, body)
         .await
 }
 
@@ -126,15 +124,10 @@ pub(super) async fn sharing<H: ApiHost>(
     State(host): State<Arc<H>>,
     signed: Signed,
     Named(AppName(name)): Named<AppName>,
-    body: Result<ApiJson<ChangeIn<true>>, ApiError>,
+    body: ApiJson<ChangeIn<true>>,
 ) -> Result<Answer, ApiError> {
     host.api()
-        .changed_list(
-            &signed.user,
-            &name,
-            List::SharedWith,
-            body.map(|body| body.0),
-        )
+        .changed_list(&signed.user, &name, List::SharedWith, body)
         .await
 }
 
@@ -155,11 +148,9 @@ pub(super) async fn send_version<H: ApiHost>(
     State(host): State<Arc<H>>,
     signed: Signed,
     Named(AppName(name)): Named<AppName>,
-    body: Result<ApiJson<VersionIn>, ApiError>,
+    body: ApiJson<VersionIn>,
 ) -> Result<Answer, ApiError> {
-    host.api()
-        .send_version(&signed.user, &name, body.map(|body| body.0))
-        .await
+    host.api().send_version(&signed.user, &name, body).await
 }
 
 /// `GET /v1/applications/<name>/versions/<number>`. A number that cannot
@@ -209,11 +200,9 @@ pub(super) async fn go_back<H: ApiHost>(
     State(host): State<Arc<H>>,
     signed: Signed,
     Named(AppName(name)): Named<AppName>,
-    body: Result<ApiJson<GoBackIn>, ApiError>,
+    body: ApiJson<GoBackIn>,
 ) -> Result<Answer, ApiError> {
-    host.api()
-        .go_back(&signed.user, &name, body.map(|body| body.0))
-        .await
+    host.api().go_back(&signed.user, &name, body).await
 }
 
 /// `GET /v1/applications/<name>/logs`.
@@ -230,10 +219,10 @@ pub(super) async fn logs<H: ApiHost>(
 
 /// `POST /v1/applications/<name>/disable`, by a Platform administrator.
 pub(super) async fn disable<H: ApiHost>(
-    State(host): State<Arc<H>>,
     administrator: Administrator,
+    State(host): State<Arc<H>>,
     Named(AppName(name)): Named<AppName>,
-    body: Result<ApiJsonOrEmpty<NoMembers>, ApiError>,
+    body: ApiJsonOrEmpty<NoMembers>,
 ) -> Result<Answer, ApiError> {
     host.api()
         .switched(&administrator.user, &name, true, body)
@@ -242,10 +231,10 @@ pub(super) async fn disable<H: ApiHost>(
 
 /// `POST /v1/applications/<name>/enable`, by a Platform administrator.
 pub(super) async fn enable<H: ApiHost>(
-    State(host): State<Arc<H>>,
     administrator: Administrator,
+    State(host): State<Arc<H>>,
     Named(AppName(name)): Named<AppName>,
-    body: Result<ApiJsonOrEmpty<NoMembers>, ApiError>,
+    body: ApiJsonOrEmpty<NoMembers>,
 ) -> Result<Answer, ApiError> {
     host.api()
         .switched(&administrator.user, &name, false, body)
@@ -256,8 +245,8 @@ pub(super) async fn enable<H: ApiHost>(
 /// Platform administrator, `404` for an Application that is not there, then
 /// `405`.
 pub(super) async fn switch_then_405<H: ApiHost>(
-    State(host): State<Arc<H>>,
     _administrator: Administrator,
+    State(host): State<Arc<H>>,
     Named(AppName(name)): Named<AppName>,
     wrong: WrongMethod,
 ) -> ApiError {
@@ -361,13 +350,17 @@ impl Api {
         user: &User,
         name: &str,
         list: List,
-        body: Result<ChangeIn<SHARING>, ApiError>,
-    ) -> Result<Answer, ApiError> {
+        body: ApiJson<ChangeIn<SHARING>>,
+    ) -> Result<Answer, ApiError>
+    where
+        ChangeIn<SHARING>: Sends,
+    {
         let standing = self.standing_of(name, user).await?;
         if !standing.contributor {
             return Err(ApiError::NotAContributor(Contributing::Lists));
         }
-        let change = body?
+        let change = body
+            .read()?
             .into_change(list)
             .map_err(|problem| ApiError::Invalid {
                 problem,
@@ -468,16 +461,19 @@ impl Api {
         &self,
         user: &User,
         name: &str,
-        body: Result<VersionIn, ApiError>,
+        body: ApiJson<VersionIn>,
     ) -> Result<Answer, ApiError> {
         let standing = self.standing_of(name, user).await?;
         if !standing.contributor {
             return Err(ApiError::NotAContributor(Contributing::SendVersion));
         }
-        let version = body?.into_new().map_err(|problem| ApiError::Invalid {
-            problem,
-            form: super::forms::VERSION_FORM,
-        })?;
+        let version = body
+            .read()?
+            .into_new()
+            .map_err(|problem| ApiError::Invalid {
+                problem,
+                form: super::forms::VERSION_FORM,
+            })?;
         match self.registry.send_version(name, version, user).await? {
             Sent::Sent(version) => Ok(Answer::json(
                 StatusCode::CREATED,
@@ -534,16 +530,19 @@ impl Api {
         &self,
         user: &User,
         name: &str,
-        body: Result<GoBackIn, ApiError>,
+        body: ApiJson<GoBackIn>,
     ) -> Result<Answer, ApiError> {
         let standing = self.standing_of(name, user).await?;
         if !standing.contributor {
             return Err(ApiError::NotAContributor(Contributing::GoBack));
         }
-        let (from, to) = body?.into_versions().map_err(|problem| ApiError::Invalid {
-            problem,
-            form: super::forms::GO_BACK_FORM,
-        })?;
+        let (from, to) = body
+            .read()?
+            .into_versions()
+            .map_err(|problem| ApiError::Invalid {
+                problem,
+                form: super::forms::GO_BACK_FORM,
+            })?;
         match self.registry.go_back(name, from, to).await? {
             WentBack::WentBack {
                 migrations_not_undone,
@@ -613,10 +612,10 @@ impl Api {
         user: &User,
         name: &str,
         disable: bool,
-        body: Result<ApiJsonOrEmpty<NoMembers>, ApiError>,
+        body: ApiJsonOrEmpty<NoMembers>,
     ) -> Result<Answer, ApiError> {
         self.existing(name).await?;
-        body?;
+        body.read()?;
         match self.switch(user, name, disable).await? {
             Some((application, changed)) => Ok(Answer::json(
                 StatusCode::OK,

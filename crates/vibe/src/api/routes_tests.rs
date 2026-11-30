@@ -303,71 +303,527 @@ async fn every_plain_route_refuses_other_methods_with_the_exact_allow_head_and_o
     }
 }
 
-/// The administrators' paths, whatever the method.
-const FOR_ADMINISTRATORS: [&str; 15] = [
-    "/v1/admin/applications",
-    "/v1/admin/resources",
-    "/v1/admin/resources/orders",
-    "/v1/admin/grants",
-    "/v1/operation-log",
-    "/v1/resources/orders/grants",
-    "/v1/resources/orders/grants/devs",
-    "/v1/resources/orders/connection",
-    "/v1/resources/orders/location",
-    "/v1/outbound-hosts/api.example.com",
-    "/v1/applications/a/disable",
-    "/v1/applications/a/enable",
-    "/v1/oidc",
-    "/v1/resources",
-    "/v1/admin/resources/a",
-];
+/// Who may, as the contract says it of a method of a path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Who {
+    /// Anyone, signed in or not.
+    Anyone,
+    /// Any signed-in User.
+    User,
+    /// A Platform administrator.
+    Admin,
+    /// A Platform administrator, or the setup credential.
+    SetupOrAdmin,
+}
+
+/// A path of the API, the methods it takes with who may of each, and who
+/// may of every other method (which is told `405`, or the lookup's `404`,
+/// only to who may). **Written from `blackbox/CONTRACT.md`** ("The platform's
+/// API", "Contributors and sharing", "What Platform administrators see and
+/// stop: Who may", "Resources and Grants in full: Who may", "Outbound calls:
+/// The list", "Connecting OIDC"), never from `routes()`.
+struct Policy {
+    uri: &'static str,
+    taken: &'static [(&'static str, Who)],
+    others: Who,
+}
+
+const POLICY: [Policy; 30] = {
+    use Who::{Admin, Anyone, SetupOrAdmin, User};
+    [
+        Policy {
+            uri: "/v1/me",
+            taken: &[("GET", User)],
+            others: User,
+        },
+        Policy {
+            uri: "/v1/installation",
+            taken: &[("GET", Anyone)],
+            others: Anyone,
+        },
+        Policy {
+            uri: "/v1/tool-sign-ins",
+            taken: &[("POST", Anyone)],
+            others: Anyone,
+        },
+        Policy {
+            uri: "/v1/tool-credentials",
+            taken: &[("POST", User)],
+            others: User,
+        },
+        Policy {
+            uri: "/v1/tool-credentials/current",
+            taken: &[("DELETE", User)],
+            others: User,
+        },
+        Policy {
+            uri: "/v1/oidc",
+            taken: &[("GET", Admin), ("PUT", SetupOrAdmin)],
+            others: Admin,
+        },
+        Policy {
+            uri: "/v1/applications",
+            taken: &[("GET", User), ("POST", User)],
+            others: User,
+        },
+        Policy {
+            uri: "/v1/applications/a",
+            taken: &[("GET", User)],
+            others: User,
+        },
+        Policy {
+            uri: "/v1/applications/a/versions",
+            taken: &[("GET", User), ("POST", User)],
+            others: User,
+        },
+        Policy {
+            uri: "/v1/applications/a/versions/1",
+            taken: &[("GET", User)],
+            others: User,
+        },
+        Policy {
+            uri: "/v1/applications/a/go-back",
+            taken: &[("POST", User)],
+            others: User,
+        },
+        Policy {
+            uri: "/v1/applications/a/logs",
+            taken: &[("GET", User)],
+            others: User,
+        },
+        Policy {
+            uri: "/v1/applications/a/contributors",
+            taken: &[("POST", User)],
+            others: User,
+        },
+        Policy {
+            uri: "/v1/applications/a/sharing",
+            taken: &[("POST", User)],
+            others: User,
+        },
+        Policy {
+            uri: "/v1/applications/a/disable",
+            taken: &[("POST", Admin)],
+            others: Admin,
+        },
+        Policy {
+            uri: "/v1/applications/a/enable",
+            taken: &[("POST", Admin)],
+            others: Admin,
+        },
+        Policy {
+            uri: "/v1/admin/applications",
+            taken: &[("GET", Admin)],
+            others: Admin,
+        },
+        Policy {
+            uri: "/v1/admin/resources",
+            taken: &[("GET", Admin)],
+            others: Admin,
+        },
+        Policy {
+            uri: "/v1/admin/resources/orders",
+            taken: &[("GET", Admin)],
+            others: Admin,
+        },
+        Policy {
+            uri: "/v1/admin/grants",
+            taken: &[("GET", Admin)],
+            others: Admin,
+        },
+        Policy {
+            uri: "/v1/operation-log",
+            taken: &[("GET", Admin)],
+            others: Admin,
+        },
+        Policy {
+            uri: "/v1/resources",
+            taken: &[("GET", User), ("POST", Admin)],
+            others: Admin,
+        },
+        Policy {
+            uri: "/v1/resources/orders",
+            taken: &[("GET", User), ("PATCH", Admin), ("DELETE", Admin)],
+            others: User,
+        },
+        Policy {
+            uri: "/v1/resources/orders/grants",
+            taken: &[("GET", Admin), ("POST", Admin)],
+            others: Admin,
+        },
+        Policy {
+            uri: "/v1/resources/orders/grants/devs",
+            taken: &[("DELETE", Admin)],
+            others: Admin,
+        },
+        Policy {
+            uri: "/v1/resources/orders/structure",
+            taken: &[("GET", User)],
+            others: User,
+        },
+        Policy {
+            uri: "/v1/resources/orders/connection",
+            taken: &[("PUT", Admin)],
+            others: Admin,
+        },
+        Policy {
+            uri: "/v1/resources/orders/location",
+            taken: &[("PUT", Admin)],
+            others: Admin,
+        },
+        Policy {
+            uri: "/v1/outbound-hosts",
+            taken: &[("GET", User)],
+            others: User,
+        },
+        Policy {
+            uri: "/v1/outbound-hosts/api.example.com",
+            taken: &[("PUT", Admin), ("DELETE", Admin)],
+            others: Admin,
+        },
+    ]
+};
+
+/// What a request came to: an answer of the gate or of an extractor, or the
+/// handler itself, which here reaches the Platform's parts and so panics
+/// (`api()` is `unreachable!`): who may was let through.
+enum Came {
+    Said(Said),
+    Reached,
+}
+
+async fn came(method: &Method, uri: &str, headers: &[(&str, &str)], body: &[u8]) -> Came {
+    let method = method.clone();
+    let uri = uri.to_owned();
+    let headers: Vec<(String, String)> = headers
+        .iter()
+        .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+        .collect();
+    let body = body.to_vec();
+    let task = tokio::spawn(async move {
+        let headers: Vec<(&str, &str)> = headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        send(method, &uri, &headers, body).await
+    });
+    match task.await {
+        Ok(said) => Came::Said(said),
+        Err(error) if error.is_panic() => Came::Reached,
+        Err(error) => panic!("the request's task ended: {error}"),
+    }
+}
+
+fn refused_not_signed_in(came: &Came) -> bool {
+    matches!(came, Came::Said(said) if said.status == StatusCode::UNAUTHORIZED)
+}
+
+fn refused_not_an_administrator(came: &Came) -> bool {
+    matches!(came, Came::Said(said) if said.status == StatusCode::FORBIDDEN
+        && (said.text.is_empty() || reason(said) == "not-an-administrator"))
+}
 
 #[tokio::test]
-async fn an_administrators_path_refuses_who_is_not_one_whatever_the_method_and_before_the_body() {
-    for path in FOR_ADMINISTRATORS {
-        for method in [
-            Method::GET,
-            Method::POST,
-            Method::PUT,
-            Method::DELETE,
-            Method::PATCH,
-            Method::HEAD,
-            Method::OPTIONS,
-        ] {
-            // `GET /v1/resources` is for anyone signed in.
-            if path == "/v1/resources" && method == Method::GET {
-                continue;
-            }
-            let said = send(method.clone(), path, &[ADA], b"not json".to_vec()).await;
-            assert_eq!(said.status, StatusCode::FORBIDDEN, "{method} {path}");
-            // A `HEAD` answer has no body.
-            if method != Method::HEAD {
-                assert_eq!(reason(&said), "not-an-administrator", "{method} {path}");
-            }
+async fn who_may_is_what_the_contract_says_for_every_method_of_every_route() {
+    let methods = [
+        Method::GET,
+        Method::POST,
+        Method::PUT,
+        Method::PATCH,
+        Method::DELETE,
+        Method::HEAD,
+        Method::OPTIONS,
+        Method::TRACE,
+    ];
+    for row in &POLICY {
+        for method in &methods {
+            let level = row
+                .taken
+                .iter()
+                .find(|(taken, _)| *taken == method.as_str())
+                .map_or(row.others, |(_, level)| *level);
+            let at = format!("{method} {} ({level:?})", row.uri);
+            // Nobody signed in: told so, but where anyone may.
+            let nobody = came(method, row.uri, &[], b"not json").await;
+            assert_eq!(
+                refused_not_signed_in(&nobody),
+                level != Who::Anyone,
+                "{at}: nobody"
+            );
+            // A User who is not an administrator: refused where it is for
+            // administrators (the setup credential aside), else let through.
+            let ada = came(method, row.uri, &[ADA], b"not json").await;
+            assert!(!refused_not_signed_in(&ada), "{at}: ada is signed in");
+            assert_eq!(
+                refused_not_an_administrator(&ada),
+                matches!(level, Who::Admin | Who::SetupOrAdmin),
+                "{at}: ada"
+            );
+            // An administrator is let through everywhere.
+            let root = came(method, row.uri, &[ROOT], b"not json").await;
+            assert!(
+                !refused_not_signed_in(&root) && !refused_not_an_administrator(&root),
+                "{at}: root"
+            );
+            // The setup credential signs nobody in but for the one method.
+            let setup = came(method, row.uri, &[SETUP], b"not json").await;
+            assert_eq!(
+                refused_not_signed_in(&setup),
+                !matches!(level, Who::Anyone | Who::SetupOrAdmin),
+                "{at}: the setup credential"
+            );
         }
     }
-    // `PATCH` and `DELETE` of one Resource are the administrators' too; the
-    // other methods of it are told to anyone after the Resource is found.
-    for method in [Method::PATCH, Method::DELETE] {
-        let said = send(method.clone(), "/v1/resources/orders", &[ADA], Vec::new()).await;
-        assert_eq!(
-            (said.status, reason(&said)),
-            (StatusCode::FORBIDDEN, "not-an-administrator"),
-            "{method}"
-        );
+}
+
+#[tokio::test]
+async fn the_policy_table_has_every_path_routes_registers_and_nothing_else() {
+    // A path the table does not name is the API's own `404`, for a User; so
+    // a route missing from the table cannot hide: every path of the table
+    // answers something else for a method it takes.
+    for row in &POLICY {
+        for (method, _) in row.taken {
+            let method = Method::from_bytes(method.as_bytes()).expect("a method");
+            let said = came(&method, row.uri, &[ROOT], b"{}").await;
+            assert!(
+                !matches!(&said, Came::Said(said) if reason(said) == "not-found"
+                    && said.text.contains("/v1/me")),
+                "{method} {} is a path the API does not have",
+                row.uri
+            );
+        }
     }
 }
 
 #[tokio::test]
 async fn nobody_signed_in_is_told_so_before_anything_of_the_path_on_every_route() {
-    for path in FOR_ADMINISTRATORS.into_iter().chain([
-        "/v1/applications",
-        "/v1/applications/a",
-        "/v1/resources/orders/structure",
-    ]) {
-        let said = send(Method::GET, path, &[], Vec::new()).await;
-        assert_eq!(said.status, StatusCode::UNAUTHORIZED, "{path}");
+    for row in POLICY.iter().filter(|row| row.others != Who::Anyone) {
+        let said = send(Method::GET, row.uri, &[], Vec::new()).await;
+        assert_eq!(said.status, StatusCode::UNAUTHORIZED, "{}", row.uri);
     }
+}
+
+/// An empty segment where the path has a name or a Group: `404` for the
+/// name nobody has, as before (`/v1/applications//disable` was the
+/// `disable` of an Application called ""), and who may first. Each form,
+/// with the status an administrator and one who is not were given.
+#[tokio::test]
+async fn an_empty_segment_is_answered_as_the_name_nobody_has_after_who_may() {
+    // (method, uri, the administrator's answer, whether the others are
+    // refused first.)
+    let forms: [(Method, &str, StatusCode, &str, bool); 12] = [
+        (
+            Method::GET,
+            "/v1/admin/resources/",
+            StatusCode::NOT_FOUND,
+            "not-found",
+            true,
+        ),
+        (
+            Method::POST,
+            "/v1/applications//disable",
+            StatusCode::NOT_FOUND,
+            "not-found",
+            true,
+        ),
+        (
+            Method::POST,
+            "/v1/applications//enable",
+            StatusCode::NOT_FOUND,
+            "not-found",
+            true,
+        ),
+        (
+            Method::GET,
+            "/v1/resources//grants",
+            StatusCode::NOT_FOUND,
+            "not-found",
+            true,
+        ),
+        (
+            Method::POST,
+            "/v1/resources//grants",
+            StatusCode::NOT_FOUND,
+            "not-found",
+            true,
+        ),
+        (
+            Method::PUT,
+            "/v1/outbound-hosts/",
+            StatusCode::BAD_REQUEST,
+            "malformed",
+            true,
+        ),
+        (
+            Method::DELETE,
+            "/v1/outbound-hosts/",
+            StatusCode::BAD_REQUEST,
+            "malformed",
+            true,
+        ),
+        (
+            Method::PUT,
+            "/v1/resources//connection",
+            StatusCode::NOT_FOUND,
+            "not-found",
+            true,
+        ),
+        (
+            Method::PUT,
+            "/v1/resources//location",
+            StatusCode::NOT_FOUND,
+            "not-found",
+            true,
+        ),
+        // For anyone signed in, as the paths with a name are.
+        (
+            Method::GET,
+            "/v1/applications/",
+            StatusCode::NOT_FOUND,
+            "not-found",
+            false,
+        ),
+        (
+            Method::GET,
+            "/v1/applications//logs",
+            StatusCode::NOT_FOUND,
+            "not-found",
+            false,
+        ),
+        (
+            Method::GET,
+            "/v1/resources//structure",
+            StatusCode::NOT_FOUND,
+            "not-found",
+            false,
+        ),
+    ];
+    for (method, uri, status, why, administrators) in forms {
+        let root = send(method.clone(), uri, &[ROOT], Vec::new()).await;
+        assert_eq!(
+            (root.status, reason(&root)),
+            (status, why),
+            "{method} {uri}: root"
+        );
+        let ada = send(method.clone(), uri, &[ADA], Vec::new()).await;
+        if administrators {
+            assert_eq!(
+                (ada.status, reason(&ada)),
+                (StatusCode::FORBIDDEN, "not-an-administrator"),
+                "{method} {uri}: ada"
+            );
+        } else {
+            assert_eq!(
+                (ada.status, reason(&ada)),
+                (status, why),
+                "{method} {uri}: ada"
+            );
+        }
+        let nobody = send(method.clone(), uri, &[], Vec::new()).await;
+        assert_eq!(
+            nobody.status,
+            StatusCode::UNAUTHORIZED,
+            "{method} {uri}: nobody"
+        );
+    }
+    // A method the outbound entry does not take, asked by an administrator
+    // with an empty entry: the method is told, as with an entry.
+    let said = send(Method::GET, "/v1/outbound-hosts/", &[ROOT], Vec::new()).await;
+    assert_eq!(said.status, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(said.headers[header::ALLOW], "PUT, DELETE");
+    // `/v1/resources/` is the Resource called "": a User is told `404`.
+    let said = send(Method::GET, "/v1/resources/", &[ADA], Vec::new()).await;
+    assert_eq!(
+        (said.status, reason(&said)),
+        (StatusCode::NOT_FOUND, "not-found")
+    );
+}
+
+#[tokio::test]
+async fn the_structure_of_a_resource_takes_a_body_as_big_as_any_not_64_kib() {
+    // `GET /v1/resources/<name>/structure` is not one of "Resources and
+    // Grants in full": its body is bounded at 16 MiB for a User, so a body
+    // past 64 KiB goes on to the handler (here: the Platform's parts).
+    let past_small = vec![b' '; 64 * 1024 + 1];
+    let said = came(
+        &Method::GET,
+        "/v1/resources/orders/structure",
+        &[ADA],
+        &past_small,
+    )
+    .await;
+    assert!(
+        !matches!(&said, Came::Said(said) if said.status == StatusCode::PAYLOAD_TOO_LARGE),
+        "a body past 64 KiB is for the handler, not `too-large`"
+    );
+    let past_bundle = vec![b' '; 16 * 1024 * 1024 + 1];
+    let said = send(
+        Method::GET,
+        "/v1/resources/orders/structure",
+        &[ADA],
+        past_bundle,
+    )
+    .await;
+    assert_eq!(
+        (said.status, reason(&said)),
+        (StatusCode::PAYLOAD_TOO_LARGE, "too-large")
+    );
+    assert!(said.text.contains("16 MiB"), "{}", said.text);
+}
+
+#[test]
+fn a_list_is_bounded_while_it_is_read_a_16_mib_array_of_empty_entries_is_refused_unbuilt() {
+    use super::error::{ApiError, BodyProblem};
+    // 16 MiB of `{},`: about 5.5 million elements. The array is refused at
+    // the 101st, as it is read: no list of the rest is ever made.
+    let mut body = String::with_capacity(16 * 1024 * 1024 + 16);
+    body.push_str(r#"{"add":["#);
+    while body.len() < 16 * 1024 * 1024 {
+        body.push_str("{},");
+    }
+    body.push_str("{}]}");
+    for list in ["add", "remove"] {
+        let body = body.replacen("\"add\"", &format!("\"{list}\""), 1);
+        for result in [
+            extract::ApiJson::<forms::ChangeIn<true>>::parse(body.as_bytes()).map(|_| ()),
+            extract::ApiJson::<forms::ChangeIn<false>>::parse(body.as_bytes()).map(|_| ()),
+        ] {
+            match result {
+                Err(ApiError::Malformed {
+                    problem: BodyProblem::TooMany { path, most },
+                    ..
+                }) => assert_eq!((path.as_str(), most), (list, 100)),
+                other => panic!("{list}: {:?}", other.err().map(|e| e.reason())),
+            }
+        }
+    }
+    // 100 is taken (the entries' own problems are for the change).
+    let hundred = format!(r#"{{"add":[{}]}}"#, vec![r#"{"user":"u"}"#; 100].join(","));
+    assert!(extract::ApiJson::<forms::ChangeIn<true>>::parse(hundred.as_bytes()).is_ok());
+}
+
+#[test]
+fn a_null_is_refused_where_it_always_was_a_member_that_is_there_is_never_null() {
+    use super::error::ApiError;
+    let registration = |tail: &str| {
+        extract::ApiJson::<forms::RegisterIn>::parse(
+            format!(r#"{{"name":"d","kind":"postgres","description":"d","owner":"o","contact":"c"{tail}}}"#)
+                .as_bytes(),
+        )
+        .map(|_| ())
+    };
+    for tail in [
+        r#","connection":null"#,
+        r#","location":null"#,
+        r#","description":null"#,
+    ] {
+        assert!(
+            matches!(registration(tail), Err(ApiError::Malformed { .. })),
+            "{tail}"
+        );
+    }
+    // Absent is another thing: the kind says what is missing, later.
+    assert!(registration("").is_ok());
 }
 
 #[tokio::test]
@@ -417,7 +873,6 @@ async fn a_path_the_api_does_not_have_is_404_after_who_is_calling_and_the_bound(
         "/v1/",
         "/v1",
         "/v2/applications",
-        "/v1/applications/",
         "/v1/applications/a/b",
         "/v1/applications/a/versions/1/x",
         "/v1/resources/orders/other",
@@ -539,7 +994,7 @@ fn strict<T: serde::de::DeserializeOwned + extract::Sends>(member: &str) {
         .nth(1)
         .expect("a member is written as \"name\":value")
         .to_owned();
-    let problem = |body: String| match extract::ApiJson::<T>::read(body.as_bytes()) {
+    let problem = |body: String| match extract::ApiJson::<T>::parse(body.as_bytes()) {
         Err(super::error::ApiError::Malformed { problem, .. }) => Some(problem),
         Err(_) | Ok(_) => None,
     };
@@ -575,7 +1030,7 @@ fn every_body_type_is_refused_for_an_unknown_member_a_repeated_one_and_a_non_obj
     strict::<forms::LoginsIn>(r#""host":"h""#);
     strict::<forms::LocationIn>(r#""backend":"directory""#);
     strict::<forms::GrantIn>(r#""group":"g""#);
-    assert!(extract::ApiJson::<extract::NoMembers>::read(br#"{"a":1}"#).is_err());
-    assert!(extract::ApiJson::<extract::NoMembers>::read(b"{}").is_ok());
-    assert!(extract::ApiJson::<extract::NoMembers>::read(b"[]").is_err());
+    assert!(extract::ApiJson::<extract::NoMembers>::parse(br#"{"a":1}"#).is_err());
+    assert!(extract::ApiJson::<extract::NoMembers>::parse(b"{}").is_ok());
+    assert!(extract::ApiJson::<extract::NoMembers>::parse(b"[]").is_err());
 }

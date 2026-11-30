@@ -59,6 +59,8 @@ pub(crate) enum BodyProblem {
     Missing(String),
     /// A member the body must not have.
     Unknown(String),
+    /// A list holds more than it may: where, and the most it takes.
+    TooMany { path: String, most: usize },
     /// A member given twice.
     Twice(String),
     /// A member is not of the type asked for: where it is (the names of the
@@ -102,7 +104,24 @@ impl BodyProblem {
                     }
                 })
         };
-        if let Some(name) = named("missing field `", false) {
+        if let Some(most) = said
+            .strip_prefix(super::forms::TOO_MANY)
+            .map(|rest| {
+                rest.chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect::<String>()
+            })
+            .and_then(|digits| digits.parse::<usize>().ok())
+        {
+            // The path ends in the element that was one too many.
+            let list = inside
+                .rsplit_once('[')
+                .map_or(inside.as_str(), |(list, _)| list);
+            Self::TooMany {
+                path: list.to_owned(),
+                most,
+            }
+        } else if let Some(name) = named("missing field `", false) {
             Self::Missing(name)
         } else if let Some(name) = named("unknown field `", true) {
             Self::Unknown(name)
@@ -126,6 +145,9 @@ impl BodyProblem {
             Self::NotAnObject => "it is not a JSON object".to_owned(),
             Self::Missing(name) => format!("{name} is missing"),
             Self::Unknown(name) => format!("{name} is not a member this takes"),
+            Self::TooMany { path, most } => {
+                format!("{path} holds more than the {most} entries a request takes")
+            }
             Self::Twice(name) => format!("{name} is given twice"),
             Self::WrongType { path, line, column } if path.is_empty() => {
                 format!("the body is not of the type asked for, at line {line}, column {column}")

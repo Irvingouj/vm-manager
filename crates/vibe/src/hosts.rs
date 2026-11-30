@@ -4,15 +4,15 @@
 //! through `axum::serve`: the connection, its bounds and its tasks stay in
 //! [`crate::server`].
 //!
-//! **The strangler.** Each of the three surfaces the platform routes itself
-//! (the API at `api.<domain>`, the Dashboard at `dashboard.<domain>`, OIDC's
-//! sign-in at `auth.<domain>`) has a router whose fallback is the old path,
+//! **The strangler.** The two surfaces the platform routes itself and has
+//! not moved wholly (the Dashboard at `dashboard.<domain>`, OIDC's sign-in at
+//! `auth.<domain>`) have a router whose fallback is the old path,
 //! [`Ingress::handle`]. A request's span, its `request` record and the
 //! request id header are made there, once, as before, for every path the
-//! old path still answers. The API's router has routes of its own
-//! ([`crate::api::routes`], batches 1 and 2): for those, [`record_request`]
-//! makes the span, writes the same record and sets the same header, once,
-//! around the route. What is left to the next batches is in ADR 0030.
+//! old path still answers. The API's router has every path of the API
+//! ([`crate::api::routes`], and its own `404` for a path it has not): the
+//! old path answers none of them, and [`record_request`] makes the span,
+//! writes the same record and sets the same header, once, around the route. What is left of the strangler is in ADR 0030.
 //!
 //! **What axum adds is taken off again.** A router, as the top of a request,
 //! gives an answer whose body has an exact size a `content-length` it had not

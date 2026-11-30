@@ -173,8 +173,8 @@ impl From<AdminRead> for ApiError {
 
 /// `GET /v1/admin/resources`, by a Platform administrator.
 pub(super) async fn resources_list<H: ApiHost>(
-    State(host): State<Arc<H>>,
     _administrator: Administrator,
+    State(host): State<Arc<H>>,
     page: Result<ApiQuery<ResourcesPageQuery>, ApiError>,
 ) -> Result<Answer, ApiError> {
     host.api().admin_resources(page.map(|page| page.0)).await
@@ -182,8 +182,8 @@ pub(super) async fn resources_list<H: ApiHost>(
 
 /// `GET /v1/admin/resources/<name>`, by a Platform administrator.
 pub(super) async fn resource<H: ApiHost>(
-    State(host): State<Arc<H>>,
     _administrator: Administrator,
+    State(host): State<Arc<H>>,
     Named(ResourceName(name)): Named<ResourceName>,
 ) -> Result<Answer, ApiError> {
     host.api().admin_resource(&name).await
@@ -191,8 +191,8 @@ pub(super) async fn resource<H: ApiHost>(
 
 /// `GET /v1/admin/grants?group=<group>`, by a Platform administrator.
 pub(super) async fn grants<H: ApiHost>(
-    State(host): State<Arc<H>>,
     _administrator: Administrator,
+    State(host): State<Arc<H>>,
     query: Result<ApiQuery<GroupQuery>, ApiError>,
 ) -> Result<Answer, ApiError> {
     host.api().admin_grants(query.map(|query| query.0)).await
@@ -200,8 +200,8 @@ pub(super) async fn grants<H: ApiHost>(
 
 /// `GET /v1/operation-log`, by a Platform administrator.
 pub(super) async fn operation_log<H: ApiHost>(
-    State(host): State<Arc<H>>,
     _administrator: Administrator,
+    State(host): State<Arc<H>>,
     query: Result<ApiQuery<OperationLogQuery>, ApiError>,
 ) -> Result<Answer, ApiError> {
     host.api().operation_log(query.map(|query| query.0)).await
@@ -209,8 +209,8 @@ pub(super) async fn operation_log<H: ApiHost>(
 
 /// `GET /v1/admin/applications`, by a Platform administrator.
 pub(super) async fn applications<H: ApiHost>(
-    State(host): State<Arc<H>>,
     _administrator: Administrator,
+    State(host): State<Arc<H>>,
     page: Result<ApiQuery<ApplicationsPageQuery>, ApiError>,
 ) -> Result<Answer, ApiError> {
     host.api().every_application(page.map(|page| page.0)).await

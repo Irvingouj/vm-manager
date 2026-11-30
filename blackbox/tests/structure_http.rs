@@ -62,11 +62,14 @@ fn sources() -> Vec<(String, String)> {
 
 /// What builds a router, by file and form. A new place is a review finding:
 /// a route is registered in `api::routes`, through `ApiRoute`.
-const BUILT: [(&str, &str, usize); 8] = [
-    ("crates/vibe/src/api/extract.rs", ".fallback(", 4),
+const BUILT: [(&str, &str, usize); 11] = [
+    ("crates/vibe/src/api/extract.rs", ".fallback(", 3),
     ("crates/vibe/src/api/extract.rs", "MethodRouter", 6),
     ("crates/vibe/src/api/extract.rs", "axum::routing", 1),
-    ("crates/vibe/src/api/mod.rs", ".route(", 30),
+    ("crates/vibe/src/api/mod.rs", ".route(", 2),
+    ("crates/vibe/src/api/mod.rs", "routed(", 30),
+    ("crates/vibe/src/api/mod.rs", "MethodRouter", 2),
+    ("crates/vibe/src/api/mod.rs", "axum::routing", 1),
     ("crates/vibe/src/api/mod.rs", "Router::new(", 1),
     ("crates/vibe/src/api/mod.rs", ".fallback_service(", 1),
     ("crates/vibe/src/hosts.rs", "Router::new(", 2),
@@ -74,8 +77,9 @@ const BUILT: [(&str, &str, usize); 8] = [
 ];
 
 /// The forms that build or wrap a router, which `BUILT` is counted over.
-const FORMS: [&str; 9] = [
+const FORMS: [&str; 10] = [
     ".route(",
+    "routed(",
     "Router::new(",
     ".route_layer(",
     ".fallback_service(",

@@ -3,8 +3,8 @@
 //! In order (blackbox/CONTRACT.md, "Responses the program itself gives"):
 //! a request id; the `Host`; a malformed stand-in sign-in ([`SignIn`]);
 //! then who the User is. On the platform's API (`api.<domain>`, [`Api`]),
-//! the paths axum routes (crate::hosts, `GET /v1/me` and the others in
-//! `api::routes`) do not come here; for the others an `Authorization`
+//! every path of it is axum's (crate::hosts, `api::routes`) and none
+//! comes here; there, an `Authorization`
 //! header, when there is one, decides alone ([`Api::identify`]): a tool
 //! credential ([`ToolCredentials`]) that is alive signs its User in (its
 //! Groups read again first when it came from a sign-in and is due), a

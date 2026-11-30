@@ -1483,7 +1483,7 @@ mod view_tests {
                 serde_json::from_slice::<serde_json::Value>(&text).expect("read"),
                 json!({"name": "shop", "description": description})
             );
-            let read = ApiJson::<CreateIn>::read(&text).expect("taken");
+            let read = ApiJson::<CreateIn>::parse(&text).expect("taken");
             assert_eq!(read.name, "shop");
             assert_eq!(read.description.as_deref(), description);
         }
@@ -1546,7 +1546,7 @@ mod view_tests {
             json!({"add": [{"user": "u1"}, {"email": "a@b.test"}, {"group": "g"},
                 {"everyone": true}]})
         );
-        let change = ApiJson::<ChangeIn<true>>::read(&serde_json::to_vec(&add).expect("written"))
+        let change = ApiJson::<ChangeIn<true>>::parse(&serde_json::to_vec(&add).expect("written"))
             .expect("taken")
             .into_change(List::SharedWith)
             .expect("taken");
@@ -1565,7 +1565,7 @@ mod view_tests {
             json!({"remove": [{"group": "g"}]})
         );
         let change =
-            ApiJson::<ChangeIn<false>>::read(&serde_json::to_vec(&remove).expect("written"))
+            ApiJson::<ChangeIn<false>>::parse(&serde_json::to_vec(&remove).expect("written"))
                 .expect("taken")
                 .into_change(List::Contributors)
                 .expect("taken");
@@ -1580,7 +1580,7 @@ mod view_tests {
             serde_json::to_value(&body).expect("written"),
             json!({"from": 5, "to": 2})
         );
-        let read = ApiJson::<GoBackIn>::read(&serde_json::to_vec(&body).expect("written"))
+        let read = ApiJson::<GoBackIn>::parse(&serde_json::to_vec(&body).expect("written"))
             .expect("taken")
             .into_versions()
             .expect("taken");
@@ -1642,7 +1642,7 @@ mod view_tests {
     fn the_registration_bodies_are_taken_by_the_strict_reader_with_the_same_values() {
         use crate::api::forms::{RegisterIn, ToRegister};
         let read_resource = |text: &[u8]| {
-            ApiJson::<RegisterIn>::read(text)
+            ApiJson::<RegisterIn>::parse(text)
                 .expect("taken")
                 .into_register()
         };
@@ -1719,7 +1719,7 @@ mod view_tests {
             serde_json::to_value(&body).expect("written"),
             json!({"description": "d", "contact": "c"})
         );
-        let read = ApiJson::<PatchIn>::read(&text_of(&body))
+        let read = ApiJson::<PatchIn>::parse(&text_of(&body))
             .expect("taken")
             .into_change()
             .expect("taken");
@@ -1750,7 +1750,7 @@ mod view_tests {
                 "read": {"role": "reader", "password": "pw-reader"}, "write": null,
                 "structure": {"role": "shaper", "password": "pw-shaper"}})
         );
-        let read = ApiJson::<LoginsIn>::read(&text_of(&body))
+        let read = ApiJson::<LoginsIn>::parse(&text_of(&body))
             .expect("taken")
             .into_change()
             .expect("taken");
@@ -1777,7 +1777,7 @@ mod view_tests {
             directory: "/srv/other".into(),
         };
         assert_eq!(
-            ApiJson::<LocationIn>::read(&text_of(&location))
+            ApiJson::<LocationIn>::parse(&text_of(&location))
                 .expect("taken")
                 .directory(),
             "/srv/other"
@@ -1791,7 +1791,7 @@ mod view_tests {
                 serde_json::to_value(&body).expect("written"),
                 json!({"group": "devs", "access": access.word()})
             );
-            let (group, level) = ApiJson::<GrantIn>::read(&text_of(&body))
+            let (group, level) = ApiJson::<GrantIn>::parse(&text_of(&body))
                 .expect("taken")
                 .into_grant()
                 .expect("taken");
