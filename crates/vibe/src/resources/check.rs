@@ -13,10 +13,11 @@
 use std::borrow::Cow;
 use std::time::Duration;
 
+use authz::AccessLevel;
 use serde::{Deserialize, Serialize};
 
 use super::Connection;
-use crate::executor::{self, Param, Password, ProbeFailure, Target};
+use crate::executor::{self, Param, Password, ProbeFailure, ProbeWhy, Target};
 
 /// One login's connection: 5 seconds.
 const CONNECT_WAIT: Duration = Duration::from_secs(5);
@@ -30,88 +31,41 @@ const PROBE_WAIT: Duration = Duration::from_secs(5);
 /// the caller's 10 seconds never name a login that connected as `timed-out`.
 const PROBES_BY: Duration = Duration::from_millis(9_750);
 
-/// Which login this is, as the words the answers use.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Which {
-    Read,
-    Write,
-    Structure,
-}
-
-impl Which {
-    pub fn word(self) -> &'static str {
-        match self {
-            Self::Read => "read",
-            Self::Write => "write",
-            Self::Structure => "structure",
-        }
-    }
-}
-
 /// A login that could not be used, and why.
 #[derive(Clone, Copy, Debug)]
 pub struct Failure {
-    pub login: Which,
-    /// `unreachable`, `refused`, `no-such-database` or `timed-out`.
-    pub why: &'static str,
+    pub login: AccessLevel,
+    pub why: ProbeWhy,
 }
 
 impl Failure {
     /// A login whose check was ended at its bound.
-    pub fn timed_out(login: Which) -> Self {
+    pub fn timed_out(login: AccessLevel) -> Self {
         Self {
             login,
-            why: "timed-out",
+            why: ProbeWhy::TimedOut,
         }
     }
 }
 
-/// Why a login gives a warning.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum WarningReason {
-    ReadLoginCanWrite,
-    LoginSeesNoTable,
-    StructureLoginCanRead,
-    ProbeIncomplete,
-}
-
-impl WarningReason {
-    /// The word on the wire and in the program's log: what serde writes.
-    #[must_use]
-    pub fn word(self) -> &'static str {
-        match self {
-            Self::ReadLoginCanWrite => "read-login-can-write",
-            Self::LoginSeesNoTable => "login-sees-no-table",
-            Self::StructureLoginCanRead => "structure-login-can-read",
-            Self::ProbeIncomplete => "probe-incomplete",
-        }
+words! {
+    /// Why a login gives a warning.
+    WarningReason {
+        ReadLoginCanWrite => "read-login-can-write",
+        LoginSeesNoTable => "login-sees-no-table",
+        StructureLoginCanRead => "structure-login-can-read",
+        ProbeIncomplete => "probe-incomplete",
     }
 }
 
-/// What a login that can do too much can do.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Evidence {
-    Superuser,
-    Membership,
-    Table,
-    Sequence,
-    Schema,
-}
-
-impl Evidence {
-    /// The word on the wire: what serde writes.
-    #[must_use]
-    pub fn word(self) -> &'static str {
-        match self {
-            Self::Superuser => "superuser",
-            Self::Membership => "membership",
-            Self::Table => "table",
-            Self::Sequence => "sequence",
-            Self::Schema => "schema",
-        }
+words! {
+    /// What a login that can do too much can do.
+    Evidence {
+        Superuser => "superuser",
+        Membership => "membership",
+        Table => "table",
+        Sequence => "sequence",
+        Schema => "schema",
     }
 }
 
@@ -121,7 +75,7 @@ impl Evidence {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Warning {
     pub reason: WarningReason,
-    pub login: Which,
+    pub login: AccessLevel,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<Vec<Evidence>>,
     pub message: Cow<'static, str>,
@@ -155,18 +109,18 @@ struct Probed {
 /// Checks every login `connection` gives, or only `only` of them (a
 /// replacement of one login connects only what it is given, unless the
 /// address changes). All at once: at most three connections for one check.
-pub async fn check(connection: &Connection, only: &[Which]) -> Checked {
+pub async fn check(connection: &Connection, only: &[AccessLevel]) -> Checked {
     let by = tokio::time::Instant::now() + PROBES_BY;
-    let read = check_one(connection, Which::Read, &connection.read, only, by);
+    let read = check_one(connection, AccessLevel::Read, &connection.read, only, by);
     let write = async {
         match &connection.write {
-            Some(login) => check_one(connection, Which::Write, login, only, by).await,
+            Some(login) => check_one(connection, AccessLevel::Write, login, only, by).await,
             None => Checked::default(),
         }
     };
     let structure = async {
         match &connection.structure {
-            Some(login) => check_one(connection, Which::Structure, login, only, by).await,
+            Some(login) => check_one(connection, AccessLevel::Structure, login, only, by).await,
             None => Checked::default(),
         }
     };
@@ -182,9 +136,9 @@ pub async fn check(connection: &Connection, only: &[Which]) -> Checked {
 /// One login's check; nothing when `only` does not ask for it.
 async fn check_one(
     connection: &Connection,
-    which: Which,
+    which: AccessLevel,
     login: &super::Login,
-    only: &[Which],
+    only: &[AccessLevel],
     by: tokio::time::Instant,
 ) -> Checked {
     let mut checked = Checked::default();
@@ -198,7 +152,7 @@ async fn check_one(
         login.role().to_owned(),
         Password::new(login.password().to_owned()),
     );
-    if which == Which::Write {
+    if which == AccessLevel::Write {
         // Connected, and asked nothing: the check of a write login is that
         // it connects.
         if let Err(failure) = executor::reach(&target, CONNECT_WAIT).await {
@@ -237,7 +191,7 @@ async fn check_one(
 
 /// The probe did not finish: the login connected, and what it would warn of
 /// is not known.
-fn incomplete(which: Which) -> Warning {
+fn incomplete(which: AccessLevel) -> Warning {
     Warning {
         reason: WarningReason::ProbeIncomplete,
         login: which,
@@ -270,10 +224,10 @@ fn fill(rows: &crate::executor::Rows) -> Probed {
 
 /// The warnings one probed login gives, in the contract's order: what it can
 /// write or read, and then, for the read login, that it reaches no table.
-fn warnings_of(which: Which, probed: &Probed) -> Vec<Warning> {
+fn warnings_of(which: AccessLevel, probed: &Probed) -> Vec<Warning> {
     let mut warnings = Vec::new();
     match which {
-        Which::Read => {
+        AccessLevel::Read => {
             let mut evidence: Vec<Evidence> = Vec::new();
             for (kind, held) in [
                 (Evidence::Superuser, probed.superuser),
@@ -297,7 +251,7 @@ fn warnings_of(which: Which, probed: &Probed) -> Vec<Warning> {
             if !evidence.is_empty() {
                 warnings.push(Warning {
                     reason: WarningReason::ReadLoginCanWrite,
-                    login: Which::Read,
+                    login: AccessLevel::Read,
                     evidence: Some(evidence),
                     message: Cow::Borrowed("the read login is able to write at the shared database. query runs in a read-only transaction whatever the login may do, so nothing is written through it; a login that cannot write is what the platform asks for, so ask its owner whether it can be given a login that only reads"),
                 });
@@ -308,13 +262,13 @@ fn warnings_of(which: Which, probed: &Probed) -> Vec<Warning> {
             if probed.any_table && !probed.sees_table {
                 warnings.push(Warning {
                     reason: WarningReason::LoginSeesNoTable,
-                    login: Which::Read,
+                    login: AccessLevel::Read,
                     evidence: None,
                     message: Cow::Borrowed("the read login holds a privilege on no table of the shared database: nothing is listed in a pull and no query reaches anything unless the write login does. Ask the Resource's contact whether the login should be given a privilege on the tables it needs"),
                 });
             }
         }
-        Which::Structure => {
+        AccessLevel::Structure => {
             let mut evidence: Vec<Evidence> = Vec::new();
             for (kind, held) in [
                 (Evidence::Superuser, probed.superuser),
@@ -333,13 +287,13 @@ fn warnings_of(which: Which, probed: &Probed) -> Vec<Warning> {
             if !evidence.is_empty() {
                 warnings.push(Warning {
                     reason: WarningReason::StructureLoginCanRead,
-                    login: Which::Structure,
+                    login: AccessLevel::Structure,
                     evidence: Some(evidence),
                     message: Cow::Borrowed("the structure login is able to read rows at the shared database. It is there so that pulls never use a login that can read rows: ask its owner whether it can be given a login that holds nothing, or only the catalogs a pull needs"),
                 });
             }
         }
-        Which::Write => {}
+        AccessLevel::Write => {}
     }
     warnings
 }
@@ -444,7 +398,7 @@ mod tests {
 
     use serde_json::json;
 
-    use super::{Evidence, Warning, WarningReason, Which};
+    use super::{AccessLevel, Evidence, Warning, WarningReason};
 
     /// The word of each variant is what serde writes, and a warning is
     /// written with these members and `evidence` only when there is some.
@@ -473,7 +427,11 @@ mod tests {
                 json!(evidence.word())
             );
         }
-        for which in [Which::Read, Which::Write, Which::Structure] {
+        for which in [
+            AccessLevel::Read,
+            AccessLevel::Write,
+            AccessLevel::Structure,
+        ] {
             assert_eq!(
                 serde_json::to_value(which).expect("written"),
                 json!(which.word())
@@ -481,7 +439,7 @@ mod tests {
         }
         let with = Warning {
             reason: WarningReason::ReadLoginCanWrite,
-            login: Which::Read,
+            login: AccessLevel::Read,
             evidence: Some(vec![Evidence::Superuser, Evidence::Table]),
             message: Cow::Borrowed("m"),
         };
@@ -491,7 +449,7 @@ mod tests {
         assert_eq!(serde_json::from_value::<Warning>(wire).expect("read"), with);
         let without = Warning {
             reason: WarningReason::LoginSeesNoTable,
-            login: Which::Read,
+            login: AccessLevel::Read,
             evidence: None,
             message: Cow::Borrowed("m"),
         };

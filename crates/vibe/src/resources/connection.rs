@@ -1,8 +1,10 @@
 use std::sync::Arc;
 
+use authz::AccessLevel;
 use serde::{Deserialize, Serialize};
 
 use crate::executor::{self, Level, Levels, Password, Source, Target};
+use crate::outbound::target::MOST_HOST_BYTES;
 
 use super::{Checked, check};
 
@@ -11,7 +13,7 @@ use super::{Checked, check};
 /// and the structure login. Never printed: its `Debug` shows nothing.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Connection {
-    host: String,
+    host: DatabaseHost,
     pub(super) port: u16,
     database: String,
     pub(super) read: Login,
@@ -22,6 +24,56 @@ pub struct Connection {
     /// structure login"). Absent in what was stored before it existed.
     #[serde(default)]
     pub(super) structure: Option<Login>,
+}
+
+/// The host of a shared database, as a Platform administrator gives it: 1 to
+/// [`MOST_HOST_BYTES`] bytes with no NUL (a name or an address, as the
+/// database is reached; the outbound list's rules of an entry do not apply
+/// to it). Made only by [`DatabaseHost::new`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct DatabaseHost(String);
+
+/// A text that is no database's host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("a database's host is 1 to {MOST_HOST_BYTES} bytes, with no NUL")]
+pub struct NotADatabaseHost;
+
+impl DatabaseHost {
+    pub fn new(text: &str) -> Result<Self, NotADatabaseHost> {
+        Self::from_owned(text.to_owned())
+    }
+
+    pub fn from_owned(text: String) -> Result<Self, NotADatabaseHost> {
+        if text.is_empty() || text.len() > MOST_HOST_BYTES || text.contains('\0') {
+            Err(NotADatabaseHost)
+        } else {
+            Ok(Self(text))
+        }
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+impl AsRef<str> for DatabaseHost {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for DatabaseHost {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        Self::from_owned(text).map_err(serde::de::Error::custom)
+    }
 }
 
 /// A login to a shared database. Never printed: it has no `Debug` of its own,
@@ -96,12 +148,12 @@ impl Connection {
     }
 
     /// Checks the logins this connection gives, or only `only` of them.
-    pub async fn check_logins(&self, only: &[check::Which]) -> Checked {
+    pub async fn check_logins(&self, only: &[AccessLevel]) -> Checked {
         check::check(self, only).await
     }
 
     pub fn host(&self) -> &str {
-        &self.host
+        self.host.as_str()
     }
 
     pub fn port(&self) -> u16 {
@@ -125,19 +177,19 @@ impl Connection {
     }
 
     /// Which logins it gives, in the order read, write, structure.
-    pub fn logins(&self) -> Vec<check::Which> {
-        let mut logins = vec![check::Which::Read];
+    pub fn logins(&self) -> Vec<AccessLevel> {
+        let mut logins = vec![AccessLevel::Read];
         if self.write.is_some() {
-            logins.push(check::Which::Write);
+            logins.push(AccessLevel::Write);
         }
         if self.structure.is_some() {
-            logins.push(check::Which::Structure);
+            logins.push(AccessLevel::Structure);
         }
         logins
     }
 
     pub fn new(
-        host: String,
+        host: DatabaseHost,
         port: u16,
         database: String,
         read: Login,
@@ -157,8 +209,14 @@ impl Connection {
     /// The pools of `resource`: the read login's, and the write login's and
     /// the structure login's if there are, each with `limits`.
     pub(super) fn into_pools(self, resource: &str, limits: &executor::Limits) -> Pools {
-        let target = |login: Login, host: String, database: String| {
-            Target::new(host, self.port, database, login.role, login.password)
+        let target = |login: Login, host: DatabaseHost, database: String| {
+            Target::new(
+                host.into_string(),
+                self.port,
+                database,
+                login.role,
+                login.password,
+            )
         };
         let write = self.write.map(|login| {
             // Copied: each pool owns its target, and this is done once, as
@@ -275,12 +333,47 @@ pub(super) mod sealed {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_database_host_is_1_to_253_bytes_with_no_nul_and_serde_takes_the_same_rule() {
+        let longest = "h".repeat(253);
+        for text in [
+            "db",
+            "db.example",
+            "10.0.0.5",
+            "[::1]",
+            "::1",
+            "名",
+            &longest,
+        ] {
+            assert_eq!(
+                DatabaseHost::new(text).map(DatabaseHost::into_string),
+                Ok(text.to_owned()),
+                "{text}"
+            );
+        }
+        let too_long = "h".repeat(254);
+        for text in ["", "a\0b", &too_long] {
+            assert_eq!(DatabaseHost::new(text), Err(NotADatabaseHost), "{text:?}");
+        }
+        // A host is not an outbound entry: no wildcard, no port is read.
+        assert!(DatabaseHost::new("*.example").is_ok());
+        assert!(DatabaseHost::new("db:5432").is_ok());
+        assert_eq!(
+            serde_json::to_string(&DatabaseHost::new("db").expect("host"))
+                .ok()
+                .as_deref(),
+            Some("\"db\"")
+        );
+        assert!(serde_json::from_str::<DatabaseHost>("\"\"").is_err());
+        assert!(serde_json::from_str::<DatabaseHost>("\"db\"").is_ok());
+    }
+
     /// The bytes that are sealed: a fixed text from the code before the
     /// password had a type that writes itself only through `sealed_form`.
     #[test]
     fn a_connection_is_stored_as_it_always_was() {
         let connection = Connection::new(
-            "db.example".to_owned(),
+            DatabaseHost::new("db.example").expect("a host"),
             5432,
             "app".to_owned(),
             Login::new("reader".to_owned(), "pw-read".to_owned()),

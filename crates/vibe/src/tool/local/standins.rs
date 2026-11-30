@@ -96,7 +96,7 @@ fn resource_folders(project: &Path) -> Vec<String> {
             entries
                 .flatten()
                 .filter_map(|entry| entry.file_name().into_string().ok())
-                .filter(|name| crate::resources::is_resource_name(name))
+                .filter(|name| crate::resources::ResourceName::new(name).is_ok())
                 .collect()
         })
         .unwrap_or_default();
@@ -838,7 +838,7 @@ pub(super) async fn register_storages(
                         "the local Storage of {} (.vibe/local/storage/{}/) cannot be used ({}): {}. Remove that folder if it is in the way, then run {command} again",
                         file.resource,
                         file.resource,
-                        refused.reason(),
+                        refused.reason().word(),
                         refused.message()
                     ),
                 ));

@@ -56,6 +56,7 @@ use url::{Url, form_urlencoded};
 
 use super::client::{self, Installation, Reply, Sign};
 use super::{Ending, Exit, failed, json_of, not_success, refusal, unexpected};
+use crate::answer::RefusalReason;
 use crate::credentials::secret::Secret;
 use crate::oidc::tool::{check_code, shown_code};
 use crate::oidc::under_way::MAX_MACHINE;
@@ -538,7 +539,7 @@ async fn poll(
 /// sign-in-not-confirmed`): the poll asks again.
 fn is_pending(reply: &Reply) -> bool {
     reply.status == StatusCode::CONFLICT
-        && refusal(reply).is_some_and(|refusal| refusal.reason == "sign-in-not-confirmed")
+        && refusal(reply).is_some_and(|refusal| refusal.is(RefusalReason::SignInNotConfirmed))
 }
 
 /// `sign-in-not-finished`: the address again and the command to run.

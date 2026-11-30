@@ -15,8 +15,8 @@ use super::inputs::{Limit, plain_number};
 use crate::app_logs;
 use crate::calendar::rfc3339_micros;
 use crate::oplog;
-use crate::registry::{NameProblem, check_name};
-use crate::resources::{self, is_resource_name};
+use crate::registry::ApplicationName;
+use crate::resources::{self, Group, ResourceName};
 
 const _: () = assert!(super::MAX_ADMIN_PAGE == 100 && oplog::MAX_READ == 1000);
 
@@ -78,7 +78,7 @@ struct ResourceAfter(String);
 impl<'de> Deserialize<'de> for ResourceAfter {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let text = String::deserialize(deserializer)?;
-        if is_resource_name(&text) {
+        if ResourceName::new(&text).is_ok() {
             Ok(Self(text))
         } else {
             Err(serde::de::Error::custom("not a name a Resource could have"))
@@ -111,7 +111,7 @@ struct ApplicationAfter(String);
 impl<'de> Deserialize<'de> for ApplicationAfter {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let text = String::deserialize(deserializer)?;
-        if matches!(check_name(&text), Err(NameProblem::Invalid)) {
+        if ApplicationName::shaped(&text).is_err() {
             Err(serde::de::Error::custom(
                 "not a name an Application could have",
             ))
@@ -146,7 +146,7 @@ struct GroupParam(String);
 impl<'de> Deserialize<'de> for GroupParam {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let text = String::deserialize(deserializer)?;
-        if resources::is_group(&text) {
+        if Group::new(&text).is_ok() {
             Ok(Self(text))
         } else {
             Err(serde::de::Error::custom("not a Group"))
@@ -166,7 +166,7 @@ impl GroupQuery {
     }
 }
 
-/// `GET /v1/operation-log`: the filters of [`LOG_FILTERS`] and `?limit` (1 to
+/// `GET /v1/operation-log`: the filters of [`LogFilter`] (all but `limit`) and `?limit` (1 to
 /// 1000, 100 without it).
 #[derive(Deserialize)]
 pub(super) struct OperationLogQuery {
@@ -186,14 +186,14 @@ impl OperationLogQuery {
     pub(super) fn into_asked(self) -> Result<LogQuery, LogProblem> {
         let mut found = BTreeMap::new();
         for (name, value) in [
-            ("user", self.user),
-            ("application", self.application),
-            ("resource", self.resource),
-            ("host", self.host),
-            ("outcome", self.outcome),
-            ("since", self.since),
-            ("until", self.until),
-            ("before", self.before),
+            (LogFilter::User, self.user),
+            (LogFilter::Application, self.application),
+            (LogFilter::Resource, self.resource),
+            (LogFilter::Host, self.host),
+            (LogFilter::Outcome, self.outcome),
+            (LogFilter::Since, self.since),
+            (LogFilter::Until, self.until),
+            (LogFilter::Before, self.before),
         ] {
             if let Some(value) = value {
                 found.insert(name, value);
@@ -222,53 +222,22 @@ pub(crate) struct LogQuery {
     pub limit: i64,
 }
 
-/// The filters of `GET /v1/operation-log`, as named in a query.
-pub(crate) const LOG_FILTERS: [&str; 8] = [
-    "user",
-    "application",
-    "resource",
-    "host",
-    "outcome",
-    "since",
-    "until",
-    "before",
-];
-
-/// A filter of the Operation log's reading, or its `limit`: the parameter a
-/// value was not taken for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LogFilter {
-    User,
-    Application,
-    Resource,
-    Host,
-    Outcome,
-    Since,
-    Until,
-    Before,
-    /// Refused by [`Limit`] in the API's own words; the Dashboard's page
-    /// matches it.
-    #[expect(
-        dead_code,
-        reason = "the API's `limit` is read as a `Limit`, whose refusal is serde's; the Dashboard's page matches this variant"
-    )]
-    Limit,
-}
-
-impl LogFilter {
-    /// The parameter's name in a query.
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Self::User => "user",
-            Self::Application => "application",
-            Self::Resource => "resource",
-            Self::Host => "host",
-            Self::Outcome => "outcome",
-            Self::Since => "since",
-            Self::Until => "until",
-            Self::Before => "before",
-            Self::Limit => "limit",
-        }
+words! {
+    /// A filter of the Operation log's reading, or its `limit`: the parameter
+    /// a value was not taken for; its word is the parameter's name in a query.
+    #[derive(PartialOrd, Ord, Hash)]
+    LogFilter {
+        User => "user",
+        Application => "application",
+        Resource => "resource",
+        Host => "host",
+        Outcome => "outcome",
+        Since => "since",
+        Until => "until",
+        Before => "before",
+        /// Refused by [`Limit`] in the API's own words; the Dashboard's page
+        /// matches it.
+        Limit => "limit",
     }
 }
 
@@ -302,7 +271,7 @@ impl LogProblem {
             Self::Value(LogFilter::Outcome) => "?outcome must be allowed, refused, failed or unfinished".into(),
             Self::Value(time @ (LogFilter::Since | LogFilter::Until)) => format!(
                 "?{} must be RFC 3339 with a date, a time and an offset (Z or ±hh:mm, + written %2B), up to microseconds",
-                time.name()
+                time.word()
             ),
             Self::Value(LogFilter::Before) => "?before must be a positive whole number, written plainly".into(),
             Self::Value(LogFilter::Limit) => "?limit must be a whole number from 1 to 1000, written plainly".into(),
@@ -311,34 +280,34 @@ impl LogProblem {
 }
 
 impl LogQuery {
-    /// The filters of [`LOG_FILTERS`] given, each decoded once, checked as
+    /// The filters of [`LogFilter`] (all but `limit`) given, each decoded once, checked as
     /// the API checks them, with the API's `limit` of 100. Shared by the
     /// API and the Dashboard's page of the Operation log, which gives what
     /// its form sent here.
-    pub(crate) fn of_filters(mut found: BTreeMap<&str, String>) -> Result<Self, LogProblem> {
+    pub(crate) fn of_filters(mut found: BTreeMap<LogFilter, String>) -> Result<Self, LogProblem> {
         let mut asked = Self {
             limit: 100,
             ..Self::default()
         };
-        if let Some(user) = found.remove("user") {
+        if let Some(user) = found.remove(&LogFilter::User) {
             if !resources::fits_text(&user, MAX_ENTRY_BYTES) {
                 return Err(LogProblem::Value(LogFilter::User));
             }
             asked.user = Some(user);
         }
-        if let Some(application) = found.remove("application") {
-            if matches!(check_name(&application), Err(NameProblem::Invalid)) {
+        if let Some(application) = found.remove(&LogFilter::Application) {
+            if ApplicationName::shaped(&application).is_err() {
                 return Err(LogProblem::Value(LogFilter::Application));
             }
             asked.application = Some(application);
         }
-        if let Some(resource) = found.remove("resource") {
-            if !is_resource_name(&resource) {
+        if let Some(resource) = found.remove(&LogFilter::Resource) {
+            if ResourceName::new(&resource).is_err() {
                 return Err(LogProblem::Value(LogFilter::Resource));
             }
             asked.resource = Some(resource);
         }
-        if let Some(host) = found.remove("host") {
+        if let Some(host) = found.remove(&LogFilter::Host) {
             // An entry whose `host` is exactly this text: whatever a call's
             // host with its port could be, 1 to 260 bytes. (A host that is
             // no entry matches nothing, and is no fault.)
@@ -348,21 +317,15 @@ impl LogQuery {
             }
             asked.host = Some(host);
         }
-        if let Some(outcome) = found.remove("outcome") {
-            if !matches!(
-                outcome.as_str(),
-                "allowed" | "refused" | "failed" | "unfinished"
-            ) {
+        if let Some(outcome) = found.remove(&LogFilter::Outcome) {
+            if oplog::Outcome::of(&outcome).is_none() {
                 return Err(LogProblem::Value(LogFilter::Outcome));
             }
             asked.outcome = Some(outcome);
         }
         let mut times = [None, None];
-        for (at, name, filter) in [
-            (0, "since", LogFilter::Since),
-            (1, "until", LogFilter::Until),
-        ] {
-            if let Some(time) = found.remove(name) {
+        for (at, filter) in [(0, LogFilter::Since), (1, LogFilter::Until)] {
+            if let Some(time) = found.remove(&filter) {
                 let Some(micros) = rfc3339_micros(&time) else {
                     return Err(LogProblem::Value(filter));
                 };
@@ -381,7 +344,7 @@ impl LogQuery {
         {
             return Err(LogProblem::Order);
         }
-        if let Some(before) = found.remove("before") {
+        if let Some(before) = found.remove(&LogFilter::Before) {
             let Some(before) = plain_number(&before) else {
                 return Err(LogProblem::Value(LogFilter::Before));
             };
@@ -414,7 +377,7 @@ mod tests {
         let said = |filters: &[(&'static str, &str)]| {
             let found = filters
                 .iter()
-                .map(|(name, value)| (*name, (*value).to_owned()))
+                .filter_map(|(name, value)| Some((LogFilter::of(name)?, (*value).to_owned())))
                 .collect();
             LogQuery::of_filters(found).err().map(|p| p.message())
         };

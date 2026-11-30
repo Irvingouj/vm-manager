@@ -830,7 +830,7 @@ async fn load_own(target: &Target<'_>, file: &RowsFile) -> Result<u64, Ending> {
             Err(failure) => {
                 let error = match failure {
                     Failure::Database { message, .. } => message,
-                    Failure::Limit(limit) => format!("it passed the limit of {}", limit.name()),
+                    Failure::Limit(limit) => format!("it passed the limit of {}", limit.word()),
                     Failure::Unavailable => "the own database could not be reached".to_owned(),
                 };
                 if held.is_open() {
@@ -913,7 +913,7 @@ async fn remake(
             migration,
             rule,
             message,
-        } => migration_refused(&migration, rule, &message, name),
+        } => migration_refused(&migration, rule.word(), &message, name),
         Problem::Unavailable { step, cause } => own_database_unavailable(step, cause, name),
         Problem::Diverged => {
             PgFailed::new(STEP, "making the own database anew", Cause::Server(None))

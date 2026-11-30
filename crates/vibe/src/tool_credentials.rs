@@ -36,7 +36,7 @@ use tokio_postgres::Client;
 use crate::hidden::HiddenText;
 use crate::platform_db::{DbError, FromRow, PlatformDatabase, column, rfc3339};
 use crate::random::{self, NoRandomness};
-use crate::user::User;
+use crate::user::{User, UserId};
 
 /// How many random bytes a credential is made of.
 pub const CREDENTIAL_BYTES: usize = 32;
@@ -171,7 +171,8 @@ impl FromRow for Found {
     fn from_row(row: &tokio_postgres::Row) -> Result<Self, DbError> {
         Ok(Self {
             user: User {
-                id: column(row, "user_id")?,
+                id: UserId::from_owned(column(row, "user_id")?)
+                    .map_err(|_| DbError::unexpected("a stored user id"))?,
                 groups: column(row, "groups")?,
             },
             due: column(row, "due")?,
@@ -287,7 +288,7 @@ impl ToolCredentials {
                 transaction
                     .execute(
                         "SELECT pg_advisory_xact_lock($1, hashtext($2))",
-                        &[&USER_LOCK, &user.id],
+                        &[&USER_LOCK, &user.id.as_str()],
                     )
                     .await?;
                 transaction
@@ -308,7 +309,7 @@ impl ToolCredentials {
                         ),
                         &[
                             &digest.0.as_slice(),
-                            &user.id,
+                            &user.id.as_str(),
                             &user.groups,
                             &lifetime,
                             &sealed,
@@ -325,7 +326,7 @@ impl ToolCredentials {
                              SELECT made FROM tool_credentials
                              WHERE user_id = $1 AND expires_at > now()
                              ORDER BY made DESC OFFSET $2)",
-                        &[&user.id, &MAX_LIVE],
+                        &[&user.id.as_str(), &MAX_LIVE],
                     )
                     .await?;
                 transaction.commit().await?;

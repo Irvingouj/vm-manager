@@ -9,6 +9,7 @@
 //! the two requests is the API's `serving-changed`, not a surprise).
 //! Text of the installation's reaches words only through [`Theirs`].
 
+use crate::answer::RefusalReason;
 use std::fmt::Write as _;
 
 use bytes::Bytes;
@@ -20,7 +21,7 @@ use super::wire::{GoBackOutput, VersionOutput, VersionsOutput};
 use super::{Done, Ending, Exit, Output, call, get_signed_in, not_success, read_kept, shaped};
 use crate::api::wire::{ApplicationView, GoBackBody, GoneBackView, VersionsView};
 use crate::open::Open;
-use crate::registry::check_name;
+use crate::registry::ApplicationName;
 
 /// `vibe versions`.
 #[derive(clap::Args)]
@@ -52,10 +53,10 @@ pub struct GoBackArgs {
 pub(super) fn signed_in_for(name: &str) -> Result<Kept, Ending> {
     let place = Place::from_environment().map_err(|problem| Ending::credential_file(&problem))?;
     let kept = read_kept(&place)?;
-    if check_name(name).is_err() {
+    if ApplicationName::new(name).is_err() {
         return Err(Ending::new(
             Exit::Refused,
-            "not-found",
+            RefusalReason::NotFound.word(),
             format!(
                 "{} is not the name of an Application: see yours with vibe applications",
                 Theirs::from(name)
@@ -173,7 +174,7 @@ pub(super) async fn go_back(args: &GoBackArgs) -> Result<Done, Ending> {
             };
             return Err(Ending::new(
                 Exit::Refused,
-                "no-previous-version",
+                RefusalReason::NoPreviousVersion.word(),
                 format!(
                     "{name} cannot go back: {why}, so there is nothing to go back to. Nothing was changed"
                 ),

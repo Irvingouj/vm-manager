@@ -9,7 +9,7 @@ use tokio_postgres::{CancelToken, NoTls, Row, Transaction};
 
 use crate::executor::{self, IdentityKey};
 use crate::log;
-use crate::migration_text;
+use crate::migration_text::{self, MigrationRule};
 use crate::platform_db::{FromRow, Verbatim, all};
 
 use super::known::{Known, Names, Secret};
@@ -412,7 +412,7 @@ impl OwnDatabases {
                 if key_now.as_deref() != Some(transaction_key.as_str()) {
                     return Err(Problem::refused(
                         migration,
-                        "transaction-control",
+                        MigrationRule::TransactionControl,
                         "a statement of the migration ended the platform's transaction: the platform applies all of a Version's migrations in one transaction that it begins and commits itself; remove whatever ends, commits or chains it".to_owned(),
                     ));
                 }
@@ -453,7 +453,7 @@ impl OwnDatabases {
                             tables.dedup();
                             return Err(Problem::refused(
                                 migration,
-                                "rewrite-unsteady",
+                                MigrationRule::RewriteUnsteady,
                                 format!(
                                     "{line} of the migration {} wrote anew, in each of the platform's {RUNS} runs of it, a table with history it had not written anew in an earlier run, so the platform never had that table's rows from before it to record each row it changed; tables it was seen to write anew: {}. Make it write the same tables each time it runs",
                                     migration.name,
@@ -496,7 +496,7 @@ impl OwnDatabases {
             if let Some(table) = changed(&before, &after) {
                 return Err(Problem::refused(
                     migration,
-                    "capture-changed",
+                    MigrationRule::CaptureChanged,
                     format!(
                         "a Change history capture trigger of the table {table} was disabled, dropped, renamed or replaced during the migration (also when it is put back as it was, rows changed meanwhile have no history): change rows with the capture as it is, and leave the platform's triggers (named vm_capture_...) alone"
                     ),
@@ -522,7 +522,7 @@ impl OwnDatabases {
             if let Some(row) = problems.first() {
                 let CaptureProblem { rule, message } =
                     CaptureProblem::from_row(row).map_err(|e| unavailable(&e))?;
-                let Some(rule) = rule.word() else {
+                let Some(rule) = MigrationRule::of(&rule) else {
                     return Err(Problem::internal(steps::MIGRATE.said(
                         "applying migrations: a check answered a rule the program does not know",
                     )));
@@ -738,6 +738,19 @@ const REWRITE_RECORD_AFTER: &str = "SELECT vm.rewrite_record_after($1, $2::pg_ca
 const REWRITE_DONE: &str = "SELECT vm.rewrite_done($1, false)";
 const REWRITE_END: &str = "SELECT vm.rewrite_done($1, true)";
 
+words! {
+    /// The SQLSTATEs of the platform's own (`own_db_schema.sql`) that a
+    /// rewrite's reading can raise and a migration is refused for.
+    VmState {
+        /// A cast to json of the Application's.
+        JsonCast => "VM003",
+        /// Row security that applies to a rewrite's reading.
+        RowSecurity => "VM006",
+        /// A rewrite of a table whose rows cannot be paired.
+        NoKey => "VM005",
+    }
+}
+
 /// A reading's or a recording's failure as the Version's answer: what
 /// makes the reading untrue (a cast to json the Application made, row
 /// security that applies to the migration role) and a table whose rows
@@ -756,14 +769,13 @@ fn rewrite_problem(
     error: tokio_postgres::Error,
     failed: &impl Fn(&Migration, tokio_postgres::Error) -> Problem,
 ) -> Problem {
-    let refusal = error.as_db_error().and_then(|db| match db.code().code() {
-        "VM003" => Some((
-            "json-cast",
+    let refusal = error.as_db_error().and_then(|db| match VmState::of(db.code().code())? {
+        VmState::JsonCast => Some((
+            MigrationRule::JsonCast,
             "a cast to json or jsonb from a type of the Application's, whose function is not Postgres's own, exists when the platform reads the rows of a table the migration writes anew, to record each row it changed: reading them would run it. Drop the cast before the statement that writes the table anew".to_owned(),
         )),
-        "VM006" => Some(("rewrite-row-security", db.message().to_owned())),
-        "VM005" => Some(("rewrite-without-key", db.message().to_owned())),
-        _ => None,
+        VmState::RowSecurity => Some((MigrationRule::RewriteRowSecurity, db.message().to_owned())),
+        VmState::NoKey => Some((MigrationRule::RewriteWithoutKey, db.message().to_owned())),
     });
     match refusal {
         Some((rule, message)) => Problem::refused(migration, rule, message),
@@ -905,66 +917,10 @@ impl FromRow for Rewritten {
     }
 }
 
-/// The rule a check of `vm.capture_problems()` answers. The rules are the
-/// ones `own_db_schema.sql` (part of this program) writes, so the set is
-/// closed; a word outside it is [`CaptureRule::Unknown`], which is read
-/// without failing and refused as an internal problem, as it always was.
-#[derive(Clone, Copy)]
-enum CaptureRule {
-    CaptureMissing,
-    Deferrable,
-    JsonCast,
-    InVm,
-    SecurityDefiner,
-    IndexCode,
-    TypeCode,
-    Unknown,
-}
-
-impl CaptureRule {
-    /// The rule's word, as a refusal names it; `None` for a rule unknown.
-    fn word(self) -> Option<&'static str> {
-        match self {
-            Self::CaptureMissing => Some("capture-missing"),
-            Self::Deferrable => Some("deferrable"),
-            Self::JsonCast => Some("json-cast"),
-            Self::InVm => Some("in-vm"),
-            Self::SecurityDefiner => Some("security-definer"),
-            Self::IndexCode => Some("index-code"),
-            Self::TypeCode => Some("type-code"),
-            Self::Unknown => None,
-        }
-    }
-}
-
-impl<'a> tokio_postgres::types::FromSql<'a> for CaptureRule {
-    /// A column of text, read once here; a word not known is
-    /// [`CaptureRule::Unknown`], not a failed read.
-    fn from_sql(
-        ty: &tokio_postgres::types::Type,
-        raw: &'a [u8],
-    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
-        let word = <&str as tokio_postgres::types::FromSql>::from_sql(ty, raw)?;
-        Ok(match word {
-            "capture-missing" => Self::CaptureMissing,
-            "deferrable" => Self::Deferrable,
-            "json-cast" => Self::JsonCast,
-            "in-vm" => Self::InVm,
-            "security-definer" => Self::SecurityDefiner,
-            "index-code" => Self::IndexCode,
-            "type-code" => Self::TypeCode,
-            _ => Self::Unknown,
-        })
-    }
-
-    fn accepts(ty: &tokio_postgres::types::Type) -> bool {
-        <&str as tokio_postgres::types::FromSql>::accepts(ty)
-    }
-}
-
 /// A row of `vm.capture_problems()`: the `rule` and the `message`.
 struct CaptureProblem {
-    rule: CaptureRule,
+    /// The rule's word; [`MigrationRule::of`] says whether it is one we know.
+    rule: String,
     message: String,
 }
 

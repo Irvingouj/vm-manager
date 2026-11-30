@@ -23,7 +23,7 @@ use hyper::header::HeaderValue;
 use hyper::http::request::Parts;
 use hyper::{HeaderMap, Response, StatusCode};
 
-use crate::user::User;
+use crate::user::{User, UserId};
 
 /// Every request header whose name starts with this belongs to the
 /// platform, and is removed before the request reaches Application code.
@@ -142,10 +142,10 @@ impl SignIn for StandInSignIn {
                 kept.push(group.to_owned());
             }
         }
-        SignedIn::User(User {
-            id: id.to_owned(),
-            groups: kept,
-        })
+        match UserId::new(id) {
+            Ok(id) => SignedIn::User(User { id, groups: kept }),
+            Err(_) => SignedIn::Malformed("the stand-in User is not a user id"),
+        }
     }
 
     fn is_stand_in(&self) -> bool {

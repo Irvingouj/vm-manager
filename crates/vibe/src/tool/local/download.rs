@@ -33,6 +33,7 @@
 //! download of its own ends within [`DOWNLOAD_TIMEOUT`] and its unpacking
 //! within [`UNPACK_TIMEOUT`], so anything older is no command's at work.
 
+use crate::origin::Scheme;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
@@ -425,7 +426,7 @@ async fn fetch(url: &str, into: &Path) -> Result<String, Failed> {
         url: url.to_owned(),
     })?;
     let scheme = first.scheme_str().unwrap_or_default().to_owned();
-    if scheme != "https" && scheme != "http" {
+    if scheme != Scheme::Https.word() && scheme != Scheme::Http.word() {
         return Err(Failed::NotHttp {
             url: url.to_owned(),
         });
@@ -438,7 +439,7 @@ async fn fetch(url: &str, into: &Path) -> Result<String, Failed> {
                 let next = resolve(&at, &location)
                     .ok_or_else(|| Failed::RedirectUnreadable { at: at.to_string() })?;
                 let to = next.scheme_str().unwrap_or_default();
-                if to != "https" && to != scheme {
+                if to != Scheme::Https.word() && to != scheme {
                     return Err(Failed::RedirectScheme {
                         at: at.to_string(),
                         next: next.to_string(),
@@ -482,7 +483,7 @@ async fn get(uri: &Uri, into: &Path) -> Result<Got, Failed> {
         .trim_start_matches('[')
         .trim_end_matches(']')
         .to_owned();
-    let tls = uri.scheme_str() == Some("https");
+    let tls = uri.scheme_str() == Some(Scheme::Https.word());
     let port = uri
         .port_u16()
         .unwrap_or(if tls { crate::origin::HTTPS_PORT } else { 80 });

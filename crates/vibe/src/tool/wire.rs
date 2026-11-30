@@ -16,9 +16,9 @@ use super::Done;
 use crate::answer::{ErrorBody, ErrorWords};
 use crate::api::wire::{DisabledView, EntryView};
 use crate::open::{Open, OpenError};
-use crate::registry::Access;
 use crate::resources::ResourceKind;
 use crate::structure::Unsupported;
+use authz::AccessLevel;
 
 /// The members of a report that a reader of it does not name: the command's
 /// own, passed through as they are.
@@ -282,7 +282,7 @@ pub(super) struct ListedResourceOutput<'a> {
     pub description: &'a str,
     pub owner: &'a str,
     pub contact: &'a str,
-    pub your_access: Option<Access>,
+    pub your_access: Option<AccessLevel>,
 }
 
 /// What `vibe pull --json` prints.
@@ -291,7 +291,7 @@ pub(super) struct PullOutput<'a> {
     pub resource: &'a str,
     /// A database's; null for a Storage Resource.
     pub fingerprint: Option<&'a str>,
-    pub your_access: Access,
+    pub your_access: AccessLevel,
     pub files: Vec<PulledFile<'a>>,
     pub unsupported: &'a [Unsupported],
     /// What was done with the test Users file; null for a deploy's pull.
@@ -321,7 +321,7 @@ pub(super) struct TestUsersDone {
 pub(super) struct TestUsersGrant {
     pub group: &'static str,
     pub resource: String,
-    pub access: Access,
+    pub access: AccessLevel,
 }
 
 #[cfg(test)]
@@ -672,21 +672,21 @@ mod tests {
     #[test]
     fn the_pull_output_has_its_members_and_hidden_only_for_a_database() {
         use super::{PullOutput, PulledFile, TestUsersDone, TestUsersGrant};
-        use crate::registry::Access;
+        use authz::AccessLevel;
         let users = TestUsersDone {
             file: "test-users.json",
             changed: true,
             grant: TestUsersGrant {
                 group: "builders",
                 resource: "orders".to_owned(),
-                access: Access::Read,
+                access: AccessLevel::Read,
             },
         };
         let database = Done::of(
             &PullOutput {
                 resource: "orders",
                 fingerprint: Some("ff"),
-                your_access: Access::Read,
+                your_access: AccessLevel::Read,
                 files: vec![PulledFile {
                     path: "a.ts",
                     changed: false,
@@ -706,7 +706,7 @@ mod tests {
             &PullOutput {
                 resource: "files",
                 fingerprint: None,
-                your_access: Access::Write,
+                your_access: AccessLevel::Write,
                 files: Vec::new(),
                 unsupported: &[],
                 test_users: None,

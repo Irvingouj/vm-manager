@@ -20,12 +20,17 @@ use serde::{Deserialize, Deserializer};
 use super::error::ApiError;
 use super::extract::{ApiJson, Sends};
 use crate::open::ObjectOnly;
-use crate::outbound::target::MOST_HOST_BYTES;
 use crate::own_db::Migration;
 use crate::platform_db::IDENTIFIER_BYTES;
-use crate::registry::{Access, Asked, Change, DeclaredAccess, List, Named, NewVersion, Resource};
-use crate::resources::{self, Connection, Login, NewReach, NewResource, ResourceKind, level_of};
+use crate::registry::{
+    ApplicationName, Asked, Change, DeclaredAccess, List, NameProblem, Named, NewVersion, Resource,
+};
+use crate::resources::{
+    self, Connection, DatabaseHost, Login, NewReach, NewResource, ResourceKind,
+};
 use crate::structure;
+use crate::version_number::{GoBack, VersionNumber};
+use authz::AccessLevel;
 
 /// Why a body that is the JSON asked for holds what the path cannot take:
 /// the sentence the API answers `malformed` with. Never a value of the body.
@@ -194,8 +199,32 @@ where
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct CreateIn {
-    pub(super) name: String,
+    name: NameIn,
     pub(super) description: Option<String>,
+}
+
+/// The name a body of a creation gives: the Application's name when it is
+/// one, else why not (`invalid-name` or `reserved-name`, which are not
+/// `malformed`: the body is the JSON asked for). The one reading is
+/// [`ApplicationName::new`], made as the body is read.
+struct NameIn(Result<ApplicationName, NameProblem>);
+
+impl<'de> Deserialize<'de> for NameIn {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        Ok(Self(ApplicationName::new(&text)))
+    }
+}
+
+impl CreateIn {
+    /// The name to create, or the refusal for a text that cannot be one.
+    pub(super) fn into_name(self) -> Result<(ApplicationName, Option<String>), ApiError> {
+        match self.name.0 {
+            Ok(name) => Ok((name, self.description)),
+            Err(NameProblem::Invalid) => Err(ApiError::InvalidName),
+            Err(NameProblem::Reserved) => Err(ApiError::ReservedName),
+        }
+    }
 }
 
 pub(super) const CREATE_FORM: &str = r#"{ "name": "<name>", "description": "<text, optional>" }"#;
@@ -247,7 +276,7 @@ struct DeclaredIn {
 #[serde(deny_unknown_fields)]
 struct DeclaredResourceIn {
     kind: ResourceKind,
-    access: Access,
+    access: AccessLevel,
 }
 
 /// A migration of a Version's body.
@@ -275,7 +304,7 @@ impl VersionIn {
                 access: declared.access,
             };
             if resource.kind == ResourceKind::Storage
-                && matches!(resource.access, Access::Structure)
+                && matches!(resource.access, AccessLevel::Structure)
             {
                 return Err(FormProblem::StorageStructure { name });
             }
@@ -296,11 +325,11 @@ impl VersionIn {
                 }
                 Some(_) => {}
             }
-            if !structure::is_fingerprint(&fingerprint) {
+            let Ok(fingerprint) = structure::Fingerprint::new(&fingerprint) else {
                 return Err(FormProblem::Fixed(
                     "a value of structures is not sha256: and 64 lower-case hex digits",
                 ));
-            }
+            };
             structures.insert(name, fingerprint);
         }
         let mut migrations: Vec<Migration> = Vec::new();
@@ -437,21 +466,27 @@ impl Sends for RegisterIn {
 
 /// Bounds of a text of a Resource, as "Registering a database, checked:
 /// What the fields take" gives them.
+/// The text fields of a Resource's body that `text_bounds` checks, each with
+/// its own sentence for the refusal.
+#[derive(Clone, Copy)]
+enum TextField {
+    Description,
+    Owner,
+    Contact,
+}
+
 fn text_bounds(
     value: &str,
     min: usize,
     max: usize,
     line_ends: bool,
-    field: &'static str,
+    field: TextField,
 ) -> Result<(), FormProblem> {
-    const SIZE: &str = " is not within its bounds";
-    const CONTROL: &str = " has a control character it may not have";
     if value.len() < min || value.len() > max || value.contains('\0') {
         return Err(FormProblem::Fixed(match field {
-            "description" => "description is 2,048 bytes at most, with no NUL",
-            "owner" => "owner is 1 to 256 bytes, with no NUL",
-            "contact" => "contact is 1 to 256 bytes, with no NUL",
-            _ => SIZE,
+            TextField::Description => "description is 2,048 bytes at most, with no NUL",
+            TextField::Owner => "owner is 1 to 256 bytes, with no NUL",
+            TextField::Contact => "contact is 1 to 256 bytes, with no NUL",
         }));
     }
     if value
@@ -459,10 +494,9 @@ fn text_bounds(
         .any(|c| c.is_control() && !(line_ends && (c == '\n' || c == '\r')))
     {
         return Err(FormProblem::Fixed(match field {
-            "description" => "description has a control character other than a line end",
-            "owner" => "owner has a control character",
-            "contact" => "contact has a control character",
-            _ => CONTROL,
+            TextField::Description => "description has a control character other than a line end",
+            TextField::Owner => "owner has a control character",
+            TextField::Contact => "contact has a control character",
         }));
     }
     Ok(())
@@ -486,9 +520,9 @@ impl RegisterIn {
     /// The Resource the body asks to register, its fields within their
     /// bounds and the members of its kind there and none of the other's.
     pub(super) fn into_register(self) -> Result<ToRegister, FormProblem> {
-        text_bounds(&self.description, 0, 2_048, true, "description")?;
-        text_bounds(&self.owner, 1, 256, false, "owner")?;
-        text_bounds(&self.contact, 1, 256, false, "contact")?;
+        text_bounds(&self.description, 0, 2_048, true, TextField::Description)?;
+        text_bounds(&self.owner, 1, 256, false, TextField::Owner)?;
+        text_bounds(&self.contact, 1, 256, false, TextField::Contact)?;
         match self.kind {
             ResourceKind::Postgres => {
                 if self.location.is_some() {
@@ -518,7 +552,8 @@ impl RegisterIn {
         let ObjectOnly(connection) = self.connection.ok_or(FormProblem::Fixed(
             "connection is missing: a postgres Resource has a connection",
         ))?;
-        bounded(&connection.host, 1, MOST_HOST_BYTES, HOST)?;
+        let host =
+            DatabaseHost::from_owned(connection.host).map_err(|_| FormProblem::Fixed(HOST))?;
         bounded(&connection.database, 1, IDENTIFIER_BYTES, DATABASE)?;
         bounded(&connection.read.0.role, 1, IDENTIFIER_BYTES, ROLE)?;
         bounded(&connection.read.0.password, 1, 1_024, PASSWORD)?;
@@ -541,7 +576,7 @@ impl RegisterIn {
             owner: self.owner,
             contact: self.contact,
             reach: NewReach::Database(Connection::new(
-                connection.host,
+                host,
                 connection.port,
                 connection.database,
                 login(connection.read),
@@ -570,12 +605,12 @@ impl Sends for GrantIn {
 impl GrantIn {
     /// The Group, and the level the Grant gives.
     pub(super) fn into_grant(self) -> Result<(String, authz::AccessLevel), FormProblem> {
-        if !resources::is_group(&self.group) {
+        if crate::resources::Group::new(&self.group).is_err() {
             return Err(FormProblem::Fixed(
                 "group is not 1 to 256 bytes without control characters",
             ));
         }
-        let level = level_of(&self.access).ok_or(FormProblem::Fixed(
+        let level = AccessLevel::of(&self.access).ok_or(FormProblem::Fixed(
             "access is not one of structure, read, write",
         ))?;
         Ok((self.group, level))
@@ -601,17 +636,21 @@ impl Sends for GoBackIn {
 impl GoBackIn {
     /// `from`, a positive integer, and `to`, a positive integer below it or
     /// `from - 1` when absent or `null` (0 when `from` is 1: there is none).
-    pub(super) fn into_versions(self) -> Result<(u64, u64), FormProblem> {
-        let from = self.from;
-        if from == 0 {
+    pub(super) fn into_versions(self) -> Result<GoBack, FormProblem> {
+        let Ok(from) = VersionNumber::new(self.from) else {
             return Err(FormProblem::Fixed("from is not a positive integer"));
-        }
+        };
         match self.to {
-            None => Ok((from, from - 1)),
-            Some(to) if to == 0 || to >= from => Err(FormProblem::Fixed(
-                "to is not a positive integer below from: only an earlier Version can be gone back to",
-            )),
-            Some(to) => Ok((from, to)),
+            None => Ok(GoBack {
+                from,
+                to: from.previous(),
+            }),
+            Some(to) => match VersionNumber::new(to) {
+                Ok(to) if to < from => Ok(GoBack { from, to: Some(to) }),
+                _ => Err(FormProblem::Fixed(
+                    "to is not a positive integer below from: only an earlier Version can be gone back to",
+                )),
+            },
         }
     }
 }
@@ -807,13 +846,13 @@ impl PatchIn {
             ));
         }
         if let Some(text) = &self.description {
-            text_bounds(text, 0, 2_048, true, "description")?;
+            text_bounds(text, 0, 2_048, true, TextField::Description)?;
         }
         if let Some(text) = &self.owner {
-            text_bounds(text, 1, 256, false, "owner")?;
+            text_bounds(text, 1, 256, false, TextField::Owner)?;
         }
         if let Some(text) = &self.contact {
-            text_bounds(text, 1, 256, false, "contact")?;
+            text_bounds(text, 1, 256, false, TextField::Contact)?;
         }
         Ok(TextChange {
             description: self.description,
@@ -852,7 +891,7 @@ impl Sends for LoginsIn {
 /// registration's.
 #[derive(Default)]
 pub(super) struct LoginsChange {
-    pub(super) host: Option<String>,
+    pub(super) host: Option<DatabaseHost>,
     pub(super) port: Option<u16>,
     pub(super) database: Option<String>,
     pub(super) read: Option<resources::Login>,
@@ -873,8 +912,8 @@ impl LoginsIn {
         };
         let mut change = LoginsChange::default();
         if let Some(host) = self.host {
-            bounded(&host, 1, MOST_HOST_BYTES, HOST)?;
-            change.host = Some(host);
+            change.host =
+                Some(DatabaseHost::from_owned(host).map_err(|_| FormProblem::Fixed(HOST))?);
             change.members.push("host");
         }
         if let Some(port) = self.port {
@@ -942,6 +981,40 @@ mod tests {
 
     fn declared(resources: &str) -> String {
         format!(r#""declared_access":{{"resources":{resources}}}"#)
+    }
+
+    #[test]
+    fn a_creation_body_gives_its_name_as_the_application_name_and_the_refusals_stay_as_they_were() {
+        let said = |body: &str| {
+            ApiJson::<CreateIn>::parse(body.as_bytes()).map(|b| {
+                b.into_name()
+                    .map(|(name, _)| name.into_string())
+                    .map_err(|e| e.reason().word())
+            })
+        };
+        assert_eq!(
+            said(r#"{"name":"incident-board"}"#).ok(),
+            Some(Ok("incident-board".to_owned()))
+        );
+        for (name, reason) in [
+            ("A", "invalid-name"),
+            ("", "invalid-name"),
+            ("a_b", "invalid-name"),
+            ("-a", "invalid-name"),
+            ("xn--a", "invalid-name"),
+            ("api", "reserved-name"),
+            ("admin", "reserved-name"),
+            ("www", "reserved-name"),
+        ] {
+            assert_eq!(
+                said(&format!(r#"{{"name":"{name}"}}"#)).ok(),
+                Some(Err(reason)),
+                "{name}"
+            );
+        }
+        // Not a text at all is the body that is not the JSON asked for.
+        assert!(said(r#"{"name":5}"#).is_err());
+        assert!(said(r#"{}"#).is_err());
     }
 
     #[test]
@@ -1059,7 +1132,14 @@ mod tests {
             back(r#"{"from":3,"to":3}"#).ok(),
             Some(Err(below.to_owned()))
         );
-        assert_eq!(back(r#"{"from":3}"#).ok(), Some(Ok((3, 2))));
+        let numbers = back(r#"{"from":3}"#).ok().and_then(Result::ok);
+        assert_eq!(
+            numbers.map(|back| (back.from.get(), back.to.map(VersionNumber::get))),
+            Some((3, Some(2)))
+        );
+        // The first Version has none before it.
+        let first = back(r#"{"from":1}"#).ok().and_then(Result::ok);
+        assert_eq!(first.map(|back| back.to), Some(None));
     }
 
     #[test]

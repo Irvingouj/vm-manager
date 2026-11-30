@@ -156,25 +156,14 @@ pub struct Label<'a> {
     pub actor: Option<&'a str>,
 }
 
-/// The isolation level a transaction is begun at (blackbox/CONTRACT.md,
-/// "Transactions: Through the raw interface"). Without one, the database's
-/// default.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Isolation {
-    ReadCommitted,
-    RepeatableRead,
-    Serializable,
-}
-
-impl Isolation {
-    /// The level of one of the three names the contract gives, exactly.
-    pub fn of(name: &str) -> Option<Self> {
-        match name {
-            "read committed" => Some(Self::ReadCommitted),
-            "repeatable read" => Some(Self::RepeatableRead),
-            "serializable" => Some(Self::Serializable),
-            _ => None,
-        }
+words! {
+    /// The isolation level a transaction is begun at (blackbox/CONTRACT.md,
+    /// "Transactions: Through the raw interface"). Without one, the
+    /// database's default. The words are the three names the contract gives.
+    Isolation {
+        ReadCommitted => "read committed",
+        RepeatableRead => "repeatable read",
+        Serializable => "serializable",
     }
 }
 
@@ -284,21 +273,12 @@ impl Rows {
     }
 }
 
-/// Which limit ended a statement.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Limit {
-    Rows,
-    Bytes,
-    Time,
-}
-
-impl Limit {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Rows => "rows",
-            Self::Bytes => "bytes",
-            Self::Time => "time",
-        }
+words! {
+    /// Which limit ended a statement.
+    Limit {
+        Rows => "rows",
+        Bytes => "bytes",
+        Time => "time",
     }
 }
 
@@ -309,7 +289,7 @@ pub enum Failure {
     #[error("the database refused the statement ({code})")]
     Database { code: String, message: String },
     /// A limit ended it.
-    #[error("a limit ended it ({})", .0.name())]
+    #[error("a limit ended it ({})", .0.word())]
     Limit(Limit),
     /// The database could not be reached, refused the login, or the
     /// connection failed. Nothing about the connection is said.
@@ -925,7 +905,7 @@ const CATALOG_PATH: &str = "SET LOCAL search_path = pg_catalog, pg_temp";
 /// Why a check of a Resource's login could not use it (blackbox/CONTRACT.md,
 /// "Resources and Grants in full: Registering a database, checked").
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("{}", self.why())]
+#[error("{}", self.why().word())]
 pub enum ProbeFailure {
     /// The name does not resolve, nothing answers, the connection is refused
     /// or cut, or the server answered in another way.
@@ -941,15 +921,26 @@ pub enum ProbeFailure {
     Incomplete,
 }
 
+words! {
+    /// Why a login could not be used, as the check's answer and the log say
+    /// it: a connection that connected and whose probe did not finish is
+    /// `timed-out` too.
+    ProbeWhy {
+        Unreachable => "unreachable",
+        Refused => "refused",
+        NoSuchDatabase => "no-such-database",
+        TimedOut => "timed-out",
+    }
+}
+
 impl ProbeFailure {
-    /// The word the check's answer and log use.
-    pub fn why(self) -> &'static str {
+    /// What the check's answer and log say of it.
+    pub fn why(self) -> ProbeWhy {
         match self {
-            Self::Unreachable => "unreachable",
-            Self::Refused => "refused",
-            Self::NoSuchDatabase => "no-such-database",
-            Self::TimedOut => "timed-out",
-            Self::Incomplete => "timed-out",
+            Self::Unreachable => ProbeWhy::Unreachable,
+            Self::Refused => ProbeWhy::Refused,
+            Self::NoSuchDatabase => ProbeWhy::NoSuchDatabase,
+            Self::TimedOut | Self::Incomplete => ProbeWhy::TimedOut,
         }
     }
 }

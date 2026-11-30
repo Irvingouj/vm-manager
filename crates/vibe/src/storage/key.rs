@@ -34,38 +34,25 @@ fn is_reserved(segment: &str) -> bool {
         .is_some_and(|start| start.eq_ignore_ascii_case(RESERVED.as_bytes()))
 }
 
-/// A rule of "Keys", in the table's order: when several are broken, the
-/// first is named.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("{}", self.message())]
-pub enum Rule {
-    Empty,
-    TooLong,
-    TooDeep,
-    EmptySegment,
-    SegmentTooLong,
-    DotSegment,
-    Character,
-    NotNfc,
-    Reserved,
+words! {
+    /// A rule of "Keys", in the table's order: when several are broken, the
+    /// first is named. Its word is what `invalid-key` gives.
+    #[derive(thiserror::Error)]
+    #[error("{}", self.message())]
+    Rule {
+        Empty => "empty",
+        TooLong => "too-long",
+        TooDeep => "too-deep",
+        EmptySegment => "empty-segment",
+        SegmentTooLong => "segment-too-long",
+        DotSegment => "dot-segment",
+        Character => "character",
+        NotNfc => "not-nfc",
+        Reserved => "reserved",
+    }
 }
 
 impl Rule {
-    /// The rule's name, as `invalid-key` gives it.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Empty => "empty",
-            Self::TooLong => "too-long",
-            Self::TooDeep => "too-deep",
-            Self::EmptySegment => "empty-segment",
-            Self::SegmentTooLong => "segment-too-long",
-            Self::DotSegment => "dot-segment",
-            Self::Character => "character",
-            Self::NotNfc => "not-nfc",
-            Self::Reserved => "reserved",
-        }
-    }
-
     /// What the key must be, in words: never the key itself.
     pub fn message(self) -> &'static str {
         match self {

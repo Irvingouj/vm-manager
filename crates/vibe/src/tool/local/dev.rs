@@ -968,7 +968,7 @@ impl Front {
         .await?;
         if served.given_to_code {
             self.say_request(
-                &user.id,
+                user.id.as_str(),
                 &wanted.method,
                 &wanted.path,
                 served.parts.status,
@@ -1179,7 +1179,7 @@ impl Front {
                 _ => page::method_not_allowed(),
             };
         }
-        if let Some(what) = path.strip_prefix("/_vm/control/") {
+        if let Some(what) = path.strip_prefix(control::CONTROL_PATH) {
             let held = request
                 .headers()
                 .get(control::SECRET_HEADER)
@@ -1331,19 +1331,19 @@ impl Front {
         let Ok(sent) = crate::open::read_any::<Open>(&body) else {
             return page::plain(StatusCode::BAD_REQUEST, "Not JSON.\n".to_owned());
         };
-        let asked = match what {
-            "request" => sent
+        let asked = match control::Command::of(what) {
+            Some(control::Command::Request) => sent
                 .to_object::<control::RequestBody>()
                 .ok()
                 .and_then(wanted_of)
                 .map(Asked::Request),
-            "read" => sent
+            Some(control::Command::Read) => sent
                 .to_object::<control::ReadingBody>()
                 .ok()
                 .map(reading_of)
                 .map(Asked::Read),
-            "reset" => Some(Asked::Reset),
-            _ => return page::not_found(),
+            Some(control::Command::Reset) => Some(Asked::Reset),
+            None => return page::not_found(),
         };
         let Some(asked) = asked else {
             return page::plain(StatusCode::BAD_REQUEST, "Not a command.\n".to_owned());
@@ -1420,8 +1420,17 @@ impl Front {
         };
         // Copied: the request owns its User, as the file has it now; once
         // a request.
-        let user = Self::chosen(request.headers())
-            .and_then(|id| file.user(&id).map(|u| (u.id.clone(), u.groups.clone())));
+        let user = Self::chosen(request.headers()).and_then(|id| {
+            file.user(&id).map(|u| {
+                (
+                    u.id.clone(),
+                    u.groups
+                        .iter()
+                        .map(|g| g.as_str().to_owned())
+                        .collect::<Vec<_>>(),
+                )
+            })
+        });
         let Some((id, groups)) = user else {
             let page_wanted = matches!(*request.method(), Method::GET | Method::HEAD)
                 && request.headers().get_all(ACCEPT).iter().any(|a| {
@@ -1473,7 +1482,7 @@ impl Front {
                 .get(crate::ingress::REQUEST_ID_HEADER)
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or_default();
-            self.say_request(&id, &method, &path, response.status(), request_id)
+            self.say_request(id.as_str(), &method, &path, response.status(), request_id)
                 .await;
         }
         response

@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use super::error::{ApiError, Unavailable};
 use super::extract::Administrator;
-use super::inputs::{ApiQuery, Named, ResourceName};
+use super::inputs::{ApiQuery, Named, ResourcePath};
 use super::queries::{
     ApplicationsPageQuery, GroupQuery, LogQuery, OperationLogQuery, ResourcesPageQuery,
 };
@@ -22,8 +22,9 @@ use crate::answer::Answer;
 use crate::log;
 use crate::oplog::LoggedEntry;
 use crate::platform_db::DbError;
-use crate::registry::{Access, AdminApplication, DeclaredAccess};
+use crate::registry::{AdminApplication, DeclaredAccess};
 use crate::resources::{self, ResourceKind};
+use crate::storage::directory::{Problem, Refused};
 
 /// The most Grants a Resource's administrator view shows.
 const MAX_GRANTS_SHOWN: usize = 200;
@@ -75,7 +76,7 @@ impl AdminResourcePage {
                 .iter()
                 .map(|entry| AdminGrant {
                     group: entry.group.clone(),
-                    access: Access::from(entry.level),
+                    access: entry.level,
                     granted_by: entry.granted_by.as_deref().map(str::to_owned),
                     granted_at: entry.granted_at.as_deref().map(str::to_owned),
                 })
@@ -96,15 +97,17 @@ pub(crate) enum AdminResourceRead {
 
 /// A Storage Resource's problem as "Storage: When the directory cannot be
 /// used" names it in an administrator's answer.
-fn directory_problem_word(problem: &'static str) -> &'static str {
+fn directory_problem_word(problem: Problem) -> &'static str {
     match problem {
-        "missing" => "directory-missing",
-        "link" => "directory-link",
-        "outside-storage-root" => "outside-storage-root",
-        "not-a-directory" => "not-a-directory",
-        "not-marked" | "marked-for-another" => "directory-in-use",
-        _ => "directory-unusable",
+        Problem::Missing => Refused::Missing,
+        Problem::Link => Refused::Link,
+        Problem::OutsideStorageRoot => Refused::Outside,
+        Problem::NotADirectory => Refused::NotADirectory,
+        Problem::NotMarked | Problem::MarkedForAnother => Refused::InUse,
+        Problem::NoAnswer => Refused::Unusable,
     }
+    .reason()
+    .word()
 }
 
 /// The largest answer of `GET /v1/operation-log`: 4 MiB.
@@ -184,9 +187,9 @@ pub(super) async fn resources_list<H: ApiHost>(
 pub(super) async fn resource<H: ApiHost>(
     _administrator: Administrator,
     State(host): State<Arc<H>>,
-    Named(ResourceName(name)): Named<ResourceName>,
+    Named(ResourcePath(name)): Named<ResourcePath>,
 ) -> Result<Answer, ApiError> {
-    host.api().admin_resource(&name).await
+    host.api().admin_resource(name.as_str()).await
 }
 
 /// `GET /v1/admin/grants?group=<group>`, by a Platform administrator.
@@ -427,7 +430,7 @@ impl Api {
             .iter()
             .map(|entry| AdminGrant {
                 group: entry.group.clone(),
-                access: Access::from(entry.level),
+                access: entry.level,
                 granted_by: entry.granted_by.as_deref().map(str::to_owned),
                 granted_at: entry.granted_at.as_deref().map(str::to_owned),
             })
@@ -476,7 +479,7 @@ impl Api {
                 grants.push(GroupGrantView {
                     resource: resource.name.clone(),
                     kind: resource.kind,
-                    access: Access::from(entry.level),
+                    access: entry.level,
                     granted_by: entry.granted_by.map(|who| who.to_string()),
                     granted_at: entry.granted_at.map(|when| when.to_string()),
                 });

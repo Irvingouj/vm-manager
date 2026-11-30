@@ -175,7 +175,7 @@ pub(super) async fn person_of<C: GenericClient>(
 }
 
 /// The kinds and the names of `entries`, as two arrays for `unnest`.
-fn arrays(entries: &[Named]) -> (Vec<&str>, Vec<&str>) {
+fn arrays(entries: &[Named]) -> (Vec<EntryKind>, Vec<&str>) {
     entries.iter().map(Named::stored).unzip()
 }
 
@@ -185,7 +185,7 @@ fn arrays(entries: &[Named]) -> (Vec<&str>, Vec<&str>) {
 pub(super) async fn removed_from<C: GenericClient>(
     client: &C,
     id: i64,
-    list: &str,
+    list: List,
     entries: &[Named],
 ) -> Result<Vec<Entry>, DbError> {
     if entries.is_empty() {
@@ -221,7 +221,7 @@ pub(super) async fn removed_from<C: GenericClient>(
 pub(super) async fn added_to<C: GenericClient>(
     client: &C,
     id: i64,
-    list: &str,
+    list: List,
     entries: &[Named],
     by: &str,
 ) -> Result<Vec<Entry>, DbError> {

@@ -68,7 +68,7 @@ use crate::credentials::seal::{Sealer, Use};
 use crate::credentials::secret::{Secret, digest, looks_random, s256, same};
 use crate::origin::{AUTH_NAME, DASHBOARD_NAME, Public};
 use crate::platform_db::PlatformDatabase;
-use crate::registry::{Registry, check_name};
+use crate::registry::{ApplicationName, Registry};
 use crate::tool_credentials::ToolCredentials;
 use connection::{Connected, Live};
 use provider::{Configuration, Problem, Tokens};
@@ -253,7 +253,7 @@ pub fn path_only(next: Option<&str>) -> String {
 /// name (one could have), or the Dashboard's (crate::dashboard), which is
 /// signed in to exactly as an Application is.
 pub fn signs_in_to(name: &str) -> bool {
-    name == DASHBOARD_NAME || check_name(name).is_ok()
+    name == DASHBOARD_NAME || ApplicationName::new(name).is_ok()
 }
 
 /// Whether a request asks for a page: a `GET` or `HEAD` whose `Accept` has

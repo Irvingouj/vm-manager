@@ -37,6 +37,9 @@ use tracing_subscriber::layer::{Context, SubscriberExt};
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::{Layer, Registry};
 
+/// The name of the field that carries the request a record was made in.
+const REQUEST: &str = "request";
+
 /// The most a file of records holds before it is started anew.
 pub const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -451,10 +454,10 @@ impl Visit for Taken<'_> {
             .unwrap_or_default();
         if let Some(request) = self.request {
             // A record that has a `request` of its own keeps it.
-            if !fields.contains_key("request")
+            if !fields.contains_key(REQUEST)
                 && let Ok(id) = serde_json::value::to_raw_value(request)
             {
-                fields.insert("request".into(), id);
+                fields.insert(REQUEST.into(), id);
             }
         }
         self.line = assemble(value, time_ms, &fields);
@@ -471,7 +474,7 @@ struct TakenId(Option<String>);
 
 impl Visit for TakenId {
     fn record_str(&mut self, field: &Field, value: &str) {
-        if field.name() == "request" {
+        if field.name() == REQUEST {
             self.0 = Some(value.to_owned());
         }
     }

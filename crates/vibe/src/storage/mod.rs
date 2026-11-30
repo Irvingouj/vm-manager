@@ -167,24 +167,15 @@ pub struct Page {
     pub next: Option<Position>,
 }
 
-/// Why something on the way to a key cannot be reached.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Unreachable {
-    /// The key, or a folder on its way, is a symbolic link.
-    Link,
-    /// The key is something other than a regular file.
-    NotAFile,
-    /// A folder on its way is on another file system than the Resource's.
-    OtherFilesystem,
-}
-
-impl Unreachable {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Link => "link",
-            Self::NotAFile => "not-a-file",
-            Self::OtherFilesystem => "other-filesystem",
-        }
+words! {
+    /// Why something on the way to a key cannot be reached.
+    Unreachable {
+        /// The key, or a folder on its way, is a symbolic link.
+        Link => "link",
+        /// The key is something other than a regular file.
+        NotAFile => "not-a-file",
+        /// A folder on its way is on another file system than the Resource's.
+        OtherFilesystem => "other-filesystem",
     }
 }
 
@@ -205,7 +196,7 @@ pub enum Failure {
     /// A put where a file is a folder of the key, or a folder is the key.
     #[error("a file is a folder of the key, or a folder is the key")]
     KeyConflict,
-    #[error("the key is not reachable ({})", .0.name())]
+    #[error("the key is not reachable ({})", .0.word())]
     NotReachable(Unreachable),
     /// The disk or the quota is full.
     #[error("the disk or the quota is full")]

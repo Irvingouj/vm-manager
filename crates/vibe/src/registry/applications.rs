@@ -98,7 +98,7 @@ impl FromRow for Locked {
 impl Registry {
     /// Creates the Application `name`, with `creator` as its first
     /// Contributor (added by them, when it was created), shared with
-    /// nobody. The name must have passed [`check_name`].
+    /// nobody. The name must have passed [`ApplicationName::new`].
     pub async fn create_application(
         &self,
         name: &str,
@@ -219,7 +219,7 @@ impl Registry {
                             names_person!("$1", "$2"),
                             ")) l ORDER BY $5 AND contributor DESC, name COLLATE \"C\" LIMIT $3 OFFSET $4"
                         ),
-                        &[&user.id, &user.groups, &limit, &offset, &contributors_first],
+                        &[&user.id.as_str(), &user.groups, &limit, &offset, &contributors_first],
                     )
                     .await
                     .map_err(DbError::from)
@@ -294,7 +294,7 @@ impl Registry {
                             can_open!("a.id", "$2", "$3"),
                             " AS can_open FROM applications a WHERE a.name = $1"
                         ),
-                        &[&name, &user.id, &user.groups],
+                        &[&name, &user.id.as_str(), &user.groups],
                     )
                     .await
                     .map_err(DbError::from)
@@ -311,7 +311,7 @@ impl Registry {
     /// resolved first; then what is removed, then what is added; then the
     /// list is counted. Any refusal rolls everything back.
     pub async fn change(&self, name: &str, by: &User, change: Change) -> Result<Changed, DbError> {
-        let list = change.list.stored();
+        let list = change.list;
         let bound = change.list.bound();
         let contributors = change.list == List::Contributors;
         let changed = self
@@ -326,7 +326,7 @@ impl Registry {
                             is_contributor!("a.id", "$2", "$3"),
                             " AS is_contributor FROM applications a WHERE a.name = $1 FOR UPDATE OF a"
                         ),
-                        &[&name, &by.id, &by.groups],
+                        &[&name, &by.id.as_str(), &by.groups],
                     )
                     .await?;
                 let Some(found) = found else {
@@ -362,7 +362,7 @@ impl Registry {
                     }));
                 }
                 let removed = removed_from(&transaction, id, list, &remove).await?;
-                let added = added_to(&transaction, id, list, &add, &by.id).await?;
+                let added = added_to(&transaction, id, list, &add, by.id.as_str()).await?;
                 let counted = transaction
                     .query_one(
                         "SELECT count(*) AS count FROM application_entries

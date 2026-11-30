@@ -35,30 +35,22 @@ use crate::log;
 /// rule; past it nothing is written until one is a minute old.
 pub const MENTIONS: usize = 1_024;
 
-/// The bound a share is of: what the `share-full` record names.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Kind {
-    /// Storage bodies open at once.
-    StorageBodies,
-    /// Storage file jobs waiting for a file thread.
-    FileJobs,
-    /// Outbound calls under way.
-    OutboundCalls,
-    /// Bytes in the arguments of host calls not yet answered.
-    CallArguments,
+words! {
+    /// The bound a share is of: what the `share-full` record names.
+    #[derive(Hash)]
+    Kind {
+        /// Storage bodies open at once.
+        StorageBodies => "storage-bodies",
+        /// Storage file jobs waiting for a file thread.
+        FileJobs => "file-jobs",
+        /// Outbound calls under way.
+        OutboundCalls => "outbound-calls",
+        /// Bytes in the arguments of host calls not yet answered.
+        CallArguments => "call-arguments",
+    }
 }
 
 impl Kind {
-    /// The word the record gives this kind.
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::StorageBodies => "storage-bodies",
-            Self::FileJobs => "file-jobs",
-            Self::OutboundCalls => "outbound-calls",
-            Self::CallArguments => "call-arguments",
-        }
-    }
-
     /// Which of the maps of [`Said`] this kind is remembered in.
     const fn index(self) -> usize {
         match self {
@@ -104,7 +96,7 @@ impl Mentions {
         if self.refused(application, kind) {
             log::report(&ShareFull {
                 application: application.as_ref(),
-                what: kind.name(),
+                what: kind,
             });
         }
     }
@@ -426,7 +418,7 @@ impl Bytes {
 
 log::record_type! {
     /// An Application's share of a bound is full.
-    ShareFull<'a> = "share-full", Warn { application: &'a str, what: &'a str }
+    ShareFull<'a> = "share-full", Warn { application: &'a str, what: Kind }
 }
 
 #[cfg(test)]

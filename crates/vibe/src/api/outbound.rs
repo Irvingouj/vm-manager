@@ -77,12 +77,12 @@ impl Api {
         user: &User,
         entry: &crate::outbound::Entry,
     ) -> Result<Answer, ApiError> {
-        match crate::outbound::Outbound::add(&self.outbound, entry, &user.id).await {
+        match crate::outbound::Outbound::add(&self.outbound, entry, user.id.as_str()).await {
             Ok(put) => {
                 if put.changed {
                     log::report(&OutboundHostAdded {
                         host: put.kept.host(),
-                        by: &user.id,
+                        by: user.id.as_str(),
                     });
                 }
                 Ok(Answer::json(
@@ -110,7 +110,7 @@ impl Api {
         if removed.changed {
             log::report(&OutboundHostRemoved {
                 host: &removed.host,
-                by: &user.id,
+                by: user.id.as_str(),
             });
         }
         Ok(Answer::json(

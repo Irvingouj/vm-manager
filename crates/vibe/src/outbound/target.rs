@@ -9,6 +9,7 @@ use std::net::IpAddr;
 use url::{Host, Url};
 
 use crate::origin::HTTPS_PORT;
+use crate::origin::Scheme;
 
 /// The longest address a call may have, in bytes
 /// ("Outbound calls: Bounds").
@@ -55,7 +56,10 @@ pub fn read(text: &str) -> Result<Target, Option<String>> {
         return Err(None);
     }
     let written = written(&url);
-    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
+    if url.scheme() != Scheme::Https.word()
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
         return Err(written);
     }
     let Some(host) = url.host() else {

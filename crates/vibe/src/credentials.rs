@@ -50,7 +50,7 @@ use tokio_postgres::Client;
 use tokio_postgres::error::SqlState;
 
 use crate::log;
-use crate::platform_db::{DbError, FromRow, PlatformDatabase, column, sql};
+use crate::platform_db::{DbError, FromRow, Ident, PlatformDatabase, column, sql};
 use key::{InstallationKey, KeyProblem};
 use seal::{Sealer, Use};
 use secret::digest;
@@ -59,28 +59,18 @@ pub mod key;
 pub mod seal;
 pub mod secret;
 
-/// Why a sealed database login is not served: the words of the program's
-/// log and of what a Platform administrator reads (blackbox/CONTRACT.md,
-/// "Resources and Grants in full: At start"). A state a Resource or an own
-/// database is held in, not an error: nothing returns it with `?`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NotServed {
-    /// The program has no installation key.
-    NoSecretKey,
-    /// The stored value is still in clear.
-    NotSealed,
-    /// The stored value does not open under the key.
-    DoesNotOpen,
-}
-
-impl NotServed {
-    /// The word: `no-secret-key`, `not-sealed` or `does-not-open`.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::NoSecretKey => "no-secret-key",
-            Self::NotSealed => "not-sealed",
-            Self::DoesNotOpen => "does-not-open",
-        }
+words! {
+    /// Why a sealed database login is not served: the words of the program's
+    /// log and of what a Platform administrator reads (blackbox/CONTRACT.md,
+    /// "Resources and Grants in full: At start"). A state a Resource or an own
+    /// database is held in, not an error: nothing returns it with `?`.
+    NotServed {
+        /// The program has no installation key.
+        NoSecretKey => "no-secret-key",
+        /// The stored value is still in clear.
+        NotSealed => "not-sealed",
+        /// The stored value does not open under the key.
+        DoesNotOpen => "does-not-open",
     }
 }
 
@@ -573,34 +563,24 @@ impl FromRow for OwnPasswords {
     }
 }
 
-/// Which password of an own database this is.
-#[derive(Clone, Copy, Debug)]
-pub enum Password {
-    /// The platform's own role's.
-    Platform,
-    /// The runtime role's, which Application code runs as.
-    Runtime,
-    /// The migration role's, where a row still has one (the form before
-    /// ADR 0017).
-    Owner,
+words! {
+    /// Which password of an own database this is; its word is the start of
+    /// the column that holds it (`<word>_password` of `own_databases`).
+    Password {
+        /// The platform's own role's.
+        Platform => "platform",
+        /// The runtime role's, which Application code runs as.
+        Runtime => "runtime",
+        /// The migration role's, where a row still has one (the form before
+        /// ADR 0017).
+        Owner => "owner",
+    }
 }
 
 impl Password {
     /// The column of `own_databases` that holds it.
-    pub fn column(self) -> &'static str {
-        match self {
-            Self::Platform => "platform_password",
-            Self::Runtime => "runtime_password",
-            Self::Owner => "owner_password",
-        }
-    }
-
-    fn which(self) -> &'static str {
-        match self {
-            Self::Platform => "platform",
-            Self::Runtime => "runtime",
-            Self::Owner => "owner",
-        }
+    pub(crate) fn column(self) -> Ident {
+        Ident::quote(&format!("{}_password", self.word()))
     }
 }
 
@@ -618,7 +598,7 @@ pub fn resource_connection_bound(id: i64, name: &str) -> [u8; 32] {
 pub fn own_database_password_bound(application_id: i64, which: Password) -> [u8; 32] {
     digest(&format!(
         "vm: an own database's password\n{application_id}\n{}",
-        which.which()
+        which.word()
     ))
 }
 
@@ -699,7 +679,7 @@ mod tests {
             (NotServed::NotSealed, "not-sealed"),
             (NotServed::DoesNotOpen, "does-not-open"),
         ] {
-            assert_eq!(reason.as_str(), word);
+            assert_eq!(reason.word(), word);
         }
     }
 

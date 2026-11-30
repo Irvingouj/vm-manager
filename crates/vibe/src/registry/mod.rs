@@ -136,11 +136,10 @@ use types::Lists;
 
 pub use admin::AdminApplication;
 pub use types::{
-    Access, ApplicationRecord, Asked, Change, Changed, Created, Declaration, Declared,
+    ApplicationName, ApplicationRecord, Asked, Change, Changed, Created, Declaration, Declared,
     DeclaredAccess, Disabled, Entry, Found, Held, Kept, List, ListedApplication, Listing,
     MAX_CONTRIBUTORS, MAX_SHARED_WITH, NameProblem, Named, NewVersion, Resource, Seen, Sent,
-    Serving, ShownApplication, ShownPerson, Standing, Stop, VersionRecord, WentBack, check_name,
-    is_dns_label,
+    Serving, ShownApplication, ShownPerson, Standing, Stop, VersionRecord, WentBack, is_dns_label,
 };
 
 pub struct Registry {
@@ -342,10 +341,17 @@ mod tests {
     use super::*;
     use crate::origin::RESERVED_NAMES;
 
+    /// The rule of an Application's name, as `check_name` had it before the
+    /// name became a type: what is accepted, and what is refused as what.
     #[test]
     fn names_are_lower_case_dns_labels_not_punycode_not_the_platforms_own() {
         for name in ["a", "0", "my-app", "x--y", "xn-a", "apis", "my-api", "www1"] {
-            assert_eq!(check_name(name), Ok(()), "{name}");
+            assert_eq!(
+                ApplicationName::new(name).map(ApplicationName::into_string),
+                Ok(name.to_owned()),
+                "{name}"
+            );
+            assert!(ApplicationName::shaped(name).is_ok(), "{name}");
         }
         let long = "a".repeat(64);
         for name in [
@@ -360,10 +366,25 @@ mod tests {
             "xn--",
             long.as_str(),
         ] {
-            assert_eq!(check_name(name), Err(NameProblem::Invalid), "{name}");
+            assert_eq!(
+                ApplicationName::new(name),
+                Err(NameProblem::Invalid),
+                "{name}"
+            );
+            assert_eq!(
+                ApplicationName::shaped(name),
+                Err(NameProblem::Invalid),
+                "{name}"
+            );
         }
         for name in RESERVED_NAMES {
-            assert_eq!(check_name(name), Err(NameProblem::Reserved), "{name}");
+            assert_eq!(
+                ApplicationName::new(name),
+                Err(NameProblem::Reserved),
+                "{name}"
+            );
+            let shaped = ApplicationName::shaped(name).expect("shaped");
+            assert!(shaped.is_reserved(), "{name}");
         }
     }
 }

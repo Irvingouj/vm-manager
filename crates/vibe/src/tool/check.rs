@@ -86,9 +86,9 @@ use super::{
 use crate::answer::{ErrorWords, NoExtras};
 use crate::api::wire::{ResourceRead, ResourcesView};
 use crate::open::{ObjectOnly, Open, lenient};
-use crate::registry::Access;
-use crate::resources::is_resource_name;
+use crate::resources::{ResourceKind, ResourceName};
 use crate::structure::FIRST_LINE as SCHEMA_FIRST_LINE;
+use authz::AccessLevel;
 
 /// `vibe check`.
 #[derive(clap::Args)]
@@ -221,17 +221,17 @@ impl Registry {
             .resources
             .iter()
             .find(|r| r.face.name == name)
-            .map(|r| r.your_access.map(Access::word))
+            .map(|r| r.your_access.map(AccessLevel::word))
     }
 
     /// The kind the Resource `name` is registered with: `None` for one not
     /// registered.
-    pub(super) fn kind_of(&self, name: &str) -> Option<&'static str> {
+    pub(super) fn kind_of(&self, name: &str) -> Option<ResourceKind> {
         self.resources
             .resources
             .iter()
             .find(|r| r.face.name == name)
-            .map(|r| r.face.kind.name())
+            .map(|r| r.face.kind)
     }
 }
 
@@ -734,23 +734,23 @@ pub(super) fn resources(
         // registered (blackbox/CONTRACT.md, "Pulling a Storage Resource,
         // checking and deploying"): one problem is enough, as for a
         // Resource nothing of is registered.
-        if resource.face.kind.name() != kind {
+        if ResourceKind::of(kind) != Some(resource.face.kind) {
             found.problems.push(
                 Notice::new(
                     "resource-kind-mismatch",
-                    format!("manifest.ts declares {name} with kind `{kind}`, and the Resource {name} registered on the installation is of kind `{}`: correct `kind` in manifest.ts, or choose another Resource, then run vibe check again", resource.face.kind.name()),
+                    format!("manifest.ts declares {name} with kind `{kind}`, and the Resource {name} registered on the installation is of kind `{}`: correct `kind` in manifest.ts, or choose another Resource, then run vibe check again", resource.face.kind.word()),
                 )
                 .found_by("resources")
                 .with("resource", name)
                 .with("declared_kind", &kind)
-                .with("registered_kind", &resource.face.kind.name()),
+                .with("registered_kind", &resource.face.kind.word()),
             );
             continue;
         }
-        if is_resource_name(name) {
-            pulled(project, name, kind, found);
+        if ResourceName::new(name).is_ok() {
+            pulled(project, name, resource.face.kind, found);
         }
-        let held = resource.your_access.map(Access::word);
+        let held = resource.your_access.map(AccessLevel::word);
         if rank(held) < rank(Some(access.as_str())) {
             let holding = match held {
                 Some(level) => format!("you hold {name} at {level} only"),
@@ -801,10 +801,10 @@ pub(super) fn resources(
 /// That the declared Resource `name`, of `kind`, is pulled: a database's
 /// two files and a Storage Resource's `storage.json`, each written by
 /// `vibe pull`.
-fn pulled(project: &Path, name: &str, kind: &str, found: &mut Found) {
+fn pulled(project: &Path, name: &str, kind: ResourceKind, found: &mut Found) {
     let mut wrong = Vec::new();
     let mut by_hand = false;
-    if kind == "storage" {
+    if kind == ResourceKind::Storage {
         let shown = format!("resources/{name}/storage.json");
         match storage_file_state(project, name) {
             FirstLine::Generated => {}
@@ -1168,8 +1168,14 @@ mod registry_tests {
                     "your_access": null}]}),
         )
         .unwrap_or_else(|_| unreachable!());
-        assert_eq!(registry.kind_of("orders"), Some("postgres"));
-        assert_eq!(registry.kind_of("files"), Some("storage"));
+        assert_eq!(
+            registry.kind_of("orders"),
+            Some(crate::resources::ResourceKind::Postgres)
+        );
+        assert_eq!(
+            registry.kind_of("files"),
+            Some(crate::resources::ResourceKind::Storage)
+        );
         assert_eq!(registry.kind_of("none"), None);
         assert_eq!(registry.access_of("orders"), Some(Some("write")));
         assert_eq!(registry.access_of("files"), Some(None));

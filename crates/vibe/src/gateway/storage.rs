@@ -53,15 +53,15 @@ use tokio::sync::{mpsc, oneshot};
 use super::Guard as CallGuard;
 use super::args::{Args, Asked, PutBody, Shape, read_storage};
 use super::transaction::ended_why;
-use super::vocabulary::{FailureKind, LimitWord};
+use super::vocabulary::{FailureKind, HostCall, LimitWord};
 use super::wire::{self, Stream};
 use super::{
     APPLICATION_DISABLED, Busy, Decision, Dispatched, Failed, On, OperationLogFailed,
-    OperationsBusy, PlatformGateway, Refusal, Said, Target, actor_name, malformed,
+    OperationsBusy, PlatformGateway, Refusal, Said, Target, malformed,
 };
 use crate::calendar::rfc3339;
 use crate::log;
-use crate::oplog::{Ending, Entry, OperationLog};
+use crate::oplog::{Ending, Entry, Operation, OperationLog, Outcome};
 use crate::resources::ResourceKind;
 use crate::runner::InFlight;
 use crate::storage::bodies::Place;
@@ -71,45 +71,39 @@ use crate::storage::{
 };
 use crate::task::OwnedTask;
 
-/// One of the five operations.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Op {
-    Head,
-    Get,
-    Put,
-    Delete,
-    List,
+words! {
+    /// One of the five operations; its word is the one its statement text
+    /// says (`get <key>`).
+    Op {
+        Head => "head",
+        Get => "get",
+        Put => "put",
+        Delete => "delete",
+        List => "list",
+    }
 }
 
 impl Op {
-    pub(super) fn of(operation: &str) -> Option<Self> {
-        Some(match operation {
-            "storage.head" => Self::Head,
-            "storage.get" => Self::Get,
-            "storage.put" => Self::Put,
-            "storage.delete" => Self::Delete,
-            "storage.list" => Self::List,
-            _ => return None,
-        })
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::Head => "storage.head",
-            Self::Get => "storage.get",
-            Self::Put => "storage.put",
-            Self::Delete => "storage.delete",
-            Self::List => "storage.list",
+    /// The Storage operation a host call is, if it is one.
+    pub(super) fn of_call(call: HostCall) -> Option<Self> {
+        match call {
+            HostCall::StorageHead => Some(Self::Head),
+            HostCall::StorageGet => Some(Self::Get),
+            HostCall::StoragePut => Some(Self::Put),
+            HostCall::StorageDelete => Some(Self::Delete),
+            HostCall::StorageList => Some(Self::List),
+            _ => None,
         }
     }
 
-    fn word(self) -> &'static str {
+    /// What the Operation log calls it.
+    fn operation(self) -> Operation {
         match self {
-            Self::Head => "head",
-            Self::Get => "get",
-            Self::Put => "put",
-            Self::Delete => "delete",
-            Self::List => "list",
+            Self::Head => Operation::StorageHead,
+            Self::Get => Operation::StorageGet,
+            Self::Put => Operation::StoragePut,
+            Self::Delete => Operation::StorageDelete,
+            Self::List => Operation::StorageList,
         }
     }
 
@@ -380,8 +374,8 @@ impl StorageWork {
             application: &self.in_flight.application,
             version: self.in_flight.version,
             resource: self.target.name(),
-            actor: actor_name(self.actor),
-            operation: self.op.name(),
+            actor: self.actor.into(),
+            operation: self.op.operation(),
             statement: Some(&self.statement),
             transaction: None,
             host: None,
@@ -658,7 +652,7 @@ impl StorageWork {
                 // given back unread, when its sending ends.
                 let Opened { metadata, reader } = opened;
                 let ended = Ending {
-                    outcome: "allowed",
+                    outcome: Outcome::Allowed,
                     error: None,
                     rows: Some(1),
                     duration_ms,
@@ -681,7 +675,7 @@ impl StorageWork {
             Ok(done) => {
                 let (rows, answer) = Self::answer(done);
                 let ending = Ending {
-                    outcome: "allowed",
+                    outcome: Outcome::Allowed,
                     error: None,
                     rows,
                     duration_ms,
@@ -822,7 +816,7 @@ impl StorageWork {
         match answer {
             Ok(Ok(metadata)) => {
                 let ending = Ending {
-                    outcome: "allowed",
+                    outcome: Outcome::Allowed,
                     error: None,
                     rows: Some(1),
                     duration_ms,
@@ -998,7 +992,7 @@ fn body_pump(
 
 fn failed_ending(error: &str, duration_ms: Option<u64>) -> Ending<'_> {
     Ending {
-        outcome: "failed",
+        outcome: Outcome::Failed,
         error: Some(error),
         rows: None,
         duration_ms,

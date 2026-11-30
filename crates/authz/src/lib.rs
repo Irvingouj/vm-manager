@@ -11,11 +11,43 @@
 
 /// How much of a Resource a Grant opens. Each level includes the one before:
 /// `Structure` < `Read` < `Write`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+///
+/// The one type for the three words, wherever they are written or read (a
+/// Manifest, a Grant, a refusal, a log field, a column): `word` and `of` are
+/// the only place the words are spelt, and serde reads and writes the same
+/// ones. (This crate has no access to `vibe`'s `words!` macro, so the enum is
+/// written out here; a unit test of `vibe` pins the words.)
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum AccessLevel {
+    #[serde(rename = "structure")]
     Structure,
+    #[serde(rename = "read")]
     Read,
+    #[serde(rename = "write")]
     Write,
+}
+
+impl AccessLevel {
+    /// Every level, lowest first.
+    pub const ALL: &'static [Self] = &[Self::Structure, Self::Read, Self::Write];
+
+    /// The word on the wire, in the log and in a column.
+    #[must_use]
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Structure => "structure",
+            Self::Read => "read",
+            Self::Write => "write",
+        }
+    }
+
+    /// The level a word names, exactly as written.
+    #[must_use]
+    pub fn of(word: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|level| level.word() == word)
+    }
 }
 
 /// A Platform administrator's statement that a Group may reach the Resource
@@ -28,10 +60,32 @@ pub struct Grant<'a> {
 
 /// Who an operation acts as: the User of the request in flight, or the
 /// Application itself (only ever on its own database).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Actor {
+    #[serde(rename = "user")]
     User,
+    #[serde(rename = "application")]
     Application,
+}
+
+impl Actor {
+    /// Both actors.
+    pub const ALL: &'static [Self] = &[Self::User, Self::Application];
+
+    /// The word on the wire, in the log and in a column.
+    #[must_use]
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Application => "application",
+        }
+    }
+
+    /// The actor a word names, exactly as written.
+    #[must_use]
+    pub fn of(word: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|actor| actor.word() == word)
+    }
 }
 
 /// Everything the decision may depend on.
