@@ -643,19 +643,11 @@ const WIDE: &[(&str, usize, &str)] = &[
     ),
 ];
 
-const ROLES: &[(&str, usize, &str)] = &[
-    (
-        "crates/vibe/src/runner/host.rs",
-        1,
-        "take_stream: the runner's host is not ours to edit until #100",
-    ),
-    (
-        "crates/vibe/src/storage/bodies.rs",
-        1,
-        "take_for_sending is destructured as (pump, length) by runner/mod.rs, which is not ours \
-         to edit until #100; the pair becomes a struct with it",
-    ),
-];
+const ROLES: &[(&str, usize, &str)] = &[(
+    "crates/vibe/src/runner/host.rs",
+    1,
+    "take_stream: the runner's host is not ours to edit until #100",
+)];
 
 #[test]
 fn a_tuple_of_three_or_two_of_one_type_is_a_struct() {

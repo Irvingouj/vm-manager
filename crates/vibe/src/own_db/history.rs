@@ -29,7 +29,7 @@
 
 use crate::platform_db::Client;
 use serde::Serialize;
-use serde_json::{Map, Value};
+use serde_json::Value;
 use tokio::time::Instant;
 use tokio_postgres::Row;
 use tokio_postgres::types::Json;
@@ -73,12 +73,27 @@ pub struct HistoryRead {
     pub schema: String,
     pub table: String,
     /// The key's columns and values, as given.
-    pub key: Option<Map<String, Value>>,
+    pub key: Option<HistoryKey>,
     pub limit: i64,
     /// Only changes with a lesser id; `i64::MAX` when not given.
     pub before: i64,
     pub values: Values,
 }
+
+/// One value of a history's `key`: null, a string, a number or a boolean,
+/// written back as the same JSON.
+#[derive(Debug, serde::Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum KeyValue {
+    Null(()),
+    Bool(bool),
+    Number(serde_json::Number),
+    Text(String),
+}
+
+/// A history's `key`: each key column's name and its value, in the order of
+/// the names (written as one JSON object, in that order).
+pub type HistoryKey = std::collections::BTreeMap<String, KeyValue>;
 
 /// What a read answered: `{ columns, types?, changes }`, and how many
 /// changes.
@@ -503,7 +518,7 @@ async fn as_captured(
     held: &mut Held<'_>,
     relation: &Statement,
     table: &Table,
-    key: &Map<String, Value>,
+    key: &HistoryKey,
     deadline: Instant,
 ) -> Result<String, Failure> {
     let current = Statement::join(

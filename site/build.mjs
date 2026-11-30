@@ -13,6 +13,7 @@ import { dirname, join, posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Marked } from "marked";
 import { groups } from "./pages.mjs";
+import { basePath } from "./base.mjs";
 
 const SITE = dirname(fileURLToPath(import.meta.url));
 const REPO = resolve(SITE, "..");
@@ -26,11 +27,10 @@ function baseFromArgs() {
   if (i !== -1 && process.argv[i + 1]) return process.argv[i + 1];
   const eq = process.argv.find((a) => a.startsWith("--base="));
   if (eq) return eq.slice("--base=".length);
-  return process.env.BASE_PATH || "/";
+  return undefined;
 }
-let BASE = baseFromArgs();
-if (!BASE.startsWith("/")) BASE = "/" + BASE;
-if (!BASE.endsWith("/")) BASE += "/";
+// `--base` when given, else `BASE_PATH` (base.mjs).
+const BASE = basePath(baseFromArgs());
 if (/[\s"'<>]/.test(BASE)) {
   console.error(`The base path ${JSON.stringify(BASE)} cannot be used: it must be a URL path such as /vm-manager/.`);
   process.exit(2);

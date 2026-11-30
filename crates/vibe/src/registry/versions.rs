@@ -165,7 +165,7 @@ impl Registry {
         }
         match self
             .own
-            .prepare(id, name, sender.id.as_str(), &version.migrations)
+            .prepare(id, name, &sender.id, &version.migrations)
             .await
         {
             // What the migrations changed is shipped to the Change history:

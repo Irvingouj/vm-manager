@@ -101,9 +101,9 @@ pub enum Place {
 /// A body pump the request's registry owns, and what the answer needs to
 /// send the body itself: the task, and the file's size (the
 /// `content-length` the platform states for a body it sends).
-struct Held {
-    task: OwnedTask,
-    length: Option<u64>,
+pub struct Held {
+    pub task: OwnedTask,
+    pub length: Option<u64>,
 }
 
 /// The bodies one request holds open (in
@@ -337,12 +337,11 @@ impl Bodies {
     /// size, the `content-length` the platform states; `None` when no
     /// such body is held (the request's own body given back unread, whose
     /// length the request stated, or a body already taken).
-    pub fn take_for_sending(&self, id: u64) -> Option<(OwnedTask, Option<u64>)> {
+    pub fn take_for_sending(&self, id: u64) -> Option<Held> {
         let mut held = self.held.lock();
         let at = held.iter().position(|(held, _)| *held == id)?;
         let (_, taken) = held.remove(at);
-        let Held { task, length } = taken;
-        Some((task, length))
+        Some(taken)
     }
 
     /// Takes the put task `task` under this registry's ownership, which
@@ -599,10 +598,12 @@ mod tests {
         let guard = Arc::new(bodies.try_guard(&program, &app("a")).expect("a place"));
         bodies.hold(8, bodies_for_pump(&bodies, guard), Some(2));
         assert!(
-            bodies.take_for_sending(8).is_some_and(|(task, length)| {
-                drop(task);
-                length == Some(2)
-            }),
+            bodies
+                .take_for_sending(8)
+                .is_some_and(|Held { task, length }| {
+                    drop(task);
+                    length == Some(2)
+                }),
             "the pump of the body being sent is taken"
         );
         assert!(bodies.take_for_sending(8).is_none(), "taken once");

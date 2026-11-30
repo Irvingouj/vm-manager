@@ -19,6 +19,7 @@ use sha2::{Digest, Sha256};
 
 use crate::application_name::ApplicationName;
 use crate::hidden::{Hidden, HiddenKey, HiddenText};
+use crate::user::UserId;
 
 /// The length of each of the two keys, in bytes.
 const KEY_LENGTH: usize = 32;
@@ -106,7 +107,7 @@ impl RewriteToken {
 /// only (every other character escaped), so that its bytes are the same
 /// whatever the own database's encoding.
 pub fn identity(
-    user_id: &str,
+    user_id: &UserId,
     application: &ApplicationName,
     actor: &str,
     request: Option<&str>,
@@ -158,7 +159,7 @@ struct Who<'a> {
     application: &'a ApplicationName,
     migration: Option<&'a str>,
     request: Option<&'a str>,
-    user_id: &'a str,
+    user_id: &'a UserId,
 }
 
 #[cfg(test)]
@@ -175,7 +176,8 @@ mod tests {
     #[test]
     fn the_tag_is_bound_to_the_transaction_and_the_identity() {
         let key = IdentityKey::from_parts(&[1; 32], &[2; 32]).unwrap();
-        let who = identity("alice", &"board".into(), "user", Some("r1"), None).expect("written");
+        let who =
+            identity(&"alice".into(), &"board".into(), "user", Some("r1"), None).expect("written");
         let ctx = key.attach("10/1/5", &who);
         assert_eq!(ctx.len(), 64 + who.len());
         assert!(ctx.ends_with(&who));
@@ -187,8 +189,14 @@ mod tests {
     #[test]
     fn a_rewrite_token_is_not_the_attached_identity_and_never_prints() {
         let key = IdentityKey::from_parts(&[1; 32], &[2; 32]).unwrap();
-        let who =
-            identity("alice", &"board".into(), "migration", None, Some("0001_x")).expect("written");
+        let who = identity(
+            &"alice".into(),
+            &"board".into(),
+            "migration",
+            None,
+            Some("0001_x"),
+        )
+        .expect("written");
         let token = key.rewrite_token("10/1/5", &who);
         assert_eq!(format!("{token:?}"), "RewriteToken(<hidden>)");
         assert!(token.as_parameter().ends_with(&who));
@@ -235,8 +243,15 @@ mod tests {
         let (k1, k2) = ([1_u8; 32], [2_u8; 32]);
         let key = IdentityKey::from_parts(&k1, &k2).unwrap();
         for who in [
-            identity("alice", &"board".into(), "user", Some("r1"), None).unwrap(),
-            identity("zoë 😀", &"board".into(), "migration", None, Some("0001_x")).unwrap(),
+            identity(&"alice".into(), &"board".into(), "user", Some("r1"), None).unwrap(),
+            identity(
+                &"zoë 😀".into(),
+                &"board".into(),
+                "migration",
+                None,
+                Some("0001_x"),
+            )
+            .unwrap(),
         ] {
             let attached = key.attach("10/1/5", &who);
             let sql = tag_in_sql(k1, k2, "vm.ctx v1", "10/1/5", &who).await;
@@ -267,8 +282,14 @@ mod tests {
 
     #[test]
     fn the_identity_is_ascii_json() {
-        let who = identity("zoë 😀", &"board".into(), "migration", None, Some("0001_x"))
-            .expect("written");
+        let who = identity(
+            &"zoë 😀".into(),
+            &"board".into(),
+            "migration",
+            None,
+            Some("0001_x"),
+        )
+        .expect("written");
         assert!(who.is_ascii(), "{who}");
         let back: serde_json::Value = serde_json::from_str(&who).unwrap();
         assert_eq!(back["user_id"], "zoë 😀");

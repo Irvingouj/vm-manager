@@ -550,9 +550,12 @@ fn the_sdk_types_say_the_hosts_storage_bounds() {
 /// (`blackbox/src/firefox.rs` and `scripts/gate.sh`, which stops before
 /// anything is built in the tests' own words) and `VIBE_INSTALL_IMAGE`
 /// (`blackbox/src/install.rs` and `scripts/install-gate.sh`, which exports
-/// it). The other variables of the scripts (`VIBE_TEST_SCOPE_CAP`,
-/// `VIBE_TEST_THREADS`, `VIBE_IMAGE`, `VIBE_VERSION`) are read by one script
-/// each and named in no Rust.
+/// it). Of the other variables of the scripts, `VIBE_IMAGE` and
+/// `VIBE_VERSION` are held by `release_versions.rs` (the compose file's and
+/// the Dockerfile's defaults), and `VIBE_TEST_SCOPE_CAP`, `VIBE_TEST_THREADS`
+/// (`scripts/test-capped.sh`), `PORT` (`site/scripts/preview.mjs`) and
+/// `SHOW_ANY` (`sdk/check.js`, a developer's switch) are read by one file each
+/// and named in no other; the site's `BASE_PATH` is the next test's.
 #[test]
 fn the_rig_and_the_scripts_name_their_shared_variables_alike() {
     let firefox = read("blackbox/src/firefox.rs");
@@ -594,5 +597,36 @@ fn the_rig_and_the_scripts_name_their_shared_variables_alike() {
     assert!(
         read("scripts/install-gate.sh").contains("export VIBE_INSTALL_IMAGE"),
         "scripts/install-gate.sh does not export VIBE_INSTALL_IMAGE, which blackbox/src/install.rs reads"
+    );
+}
+
+/// The site's base path is read in one module, `site/base.mjs`, which the
+/// build, the link check and the preview import, and the variable it reads is
+/// the one `site/README.md` tells a person to set.
+#[test]
+fn the_sites_base_path_is_read_in_one_module_by_the_name_the_readme_gives() {
+    const READ: &str = "process.env.BASE_PATH";
+    assert!(
+        read("site/base.mjs").contains(READ),
+        "site/base.mjs no longer reads BASE_PATH by that name: read it here"
+    );
+    for (file, import) in [
+        ("site/build.mjs", "from \"./base.mjs\""),
+        ("site/scripts/check-links.mjs", "from \"../base.mjs\""),
+        ("site/scripts/preview.mjs", "from \"../base.mjs\""),
+    ] {
+        let text = read(file);
+        assert!(
+            !text.contains(READ),
+            "{file} reads BASE_PATH itself: use basePath() of site/base.mjs"
+        );
+        assert!(
+            text.contains(import),
+            "{file} does not import site/base.mjs"
+        );
+    }
+    assert!(
+        read("site/README.md").contains("BASE_PATH=/"),
+        "site/README.md no longer says how to set BASE_PATH, which site/base.mjs reads"
     );
 }

@@ -431,7 +431,7 @@ impl Opened {
             }
         };
         let label = Label {
-            user: self.in_flight.user.id.as_str(),
+            user: &self.in_flight.user.id,
             application: &self.in_flight.application,
             request: &self.in_flight.request,
             actor: self.target.label_actor(self.actor),

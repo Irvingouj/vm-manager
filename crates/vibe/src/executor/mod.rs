@@ -149,7 +149,7 @@ pub enum Level {
 /// Change history rely on.
 #[derive(Clone, Copy, Debug)]
 pub struct Label<'a> {
-    pub user: &'a str,
+    pub user: &'a crate::user::UserId,
     pub application: &'a crate::application_name::ApplicationName,
     pub request: &'a str,
     /// `user` or `application`, on an own database; `None` on a shared one.

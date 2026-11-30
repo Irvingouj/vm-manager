@@ -244,7 +244,8 @@ const NAMED_TEXT_PARAMETERS: &[(&str, usize)] = &[
 ];
 
 /// Fields of text type named like an Application, a Resource, a Group or a
-/// User that remain (26 files, 88; 30 files, 103 before the closing pass). The tool's own arguments of `vibe admin`
+/// User that remain (24 files, 86; 26 files, 88 before the second closing
+/// pass; 30 files, 103 before the closing pass). The tool's own arguments of `vibe admin`
 /// and `vibe pull` that a clap `value_parser` already validated are typed
 /// (`ResourceName`, `Group`, `ApplicationName`, `UserId`), and so are
 /// `own_db/migrate.rs`'s `Work.application` and the resources, structure,
@@ -281,11 +282,9 @@ const NAMED_TEXT_PARAMETERS: &[(&str, usize)] = &[
 /// - the Resource or User a refusal names as Application code sent it:
 ///   `gateway/args.rs` 1, `gateway/transaction.rs` 2, `gateway/wire.rs` 2
 ///   (`Extras::NoGrant`, `Asked`);
-/// - the user of the identity label (`executor/mod.rs` `Label.user`,
-///   `executor/identity.rs` `Who.user_id`): text because the migrator's
-///   sender (`own_db/migrate.rs`) and the local run's `test-rows` reach it as
-///   text; not done in the closing pass (it is a type change through
-///   `own_db/migrate.rs` and `tool/local/rows.rs`), not blocked;
+/// - (the identity label's user, `Label.user` and `Who.user_id`, is a
+///   `UserId` from the request, the migrator's sender and the local run's
+///   loader alike);
 /// - `ingress.rs` 2: #100's file, its own rows;
 /// - the tool's arguments and outputs with no local parser (`tool/versions.rs`,
 ///   `tool/logs.rs`, `tool/sharing.rs`, `tool/local/*`, `tool/deploy.rs`,
@@ -314,8 +313,6 @@ const NAMED_FIELDS_AS_TEXT: &[(&str, usize)] = &[
     ("crates/vibe/src/app_logs.rs", 1),
     ("crates/vibe/src/dashboard/admin.rs", 5),
     ("crates/vibe/src/dashboard/admin_pages.rs", 4),
-    ("crates/vibe/src/executor/identity.rs", 1),
-    ("crates/vibe/src/executor/mod.rs", 1),
     ("crates/vibe/src/gateway/args.rs", 1),
     ("crates/vibe/src/gateway/transaction.rs", 2),
     ("crates/vibe/src/gateway/wire.rs", 2),

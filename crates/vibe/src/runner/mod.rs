@@ -609,13 +609,14 @@ fn outcome(
                         return (Outcome::Failed, None);
                     };
                     let mut held = vec![pump];
-                    let length =
-                        if let Some((pump, length)) = in_flight.bodies.take_for_sending(stream) {
-                            held.push(pump);
-                            length
-                        } else {
-                            None
-                        };
+                    let length = if let Some(crate::storage::bodies::Held { task, length }) =
+                        in_flight.bodies.take_for_sending(stream)
+                    {
+                        held.push(task);
+                        length
+                    } else {
+                        None
+                    };
                     (
                         AnswerBody::Streamed {
                             chunks,

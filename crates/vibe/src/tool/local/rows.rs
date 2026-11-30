@@ -65,6 +65,7 @@ use crate::platform_db::{
     Cause, Connection, DatabaseAddress, DbError, FromRow, Ident, Verbatim, sql,
 };
 use crate::registry::ApplicationName;
+use crate::user::UserId;
 
 /// The folder of the project's test rows.
 const FOLDER: &str = "test-rows";
@@ -796,8 +797,22 @@ async fn application_number(
 /// Runs `file`'s statements in one transaction of the own database's
 /// runtime role, with the identity of test rows attached; the rows they
 /// changed. Their changes are shipped to the Change history after.
+/// The local run's own user `text` (the Builder, the test rows' loader) as a
+/// User's id. Each is a constant that is one, so the refusal is not
+/// expected; it is said as the tool's other failures are.
+fn local_user(text: &str, name: &str) -> Result<UserId, Ending> {
+    UserId::new(text).map_err(|_| {
+        Ending::new(
+            super::super::Exit::Failed,
+            "failed",
+            format!("{name}: {text:?} is not a user id. Run {name} again"),
+        )
+    })
+}
+
 async fn load_own(target: &Target<'_>, file: &RowsFile) -> Result<u64, Ending> {
     let name = target.who.command;
+    let loader = local_user("test-rows", name)?;
     let live = target.live;
     let list = split(file, name).await?;
     const STEP: &str = "test-rows-own-database";
@@ -828,7 +843,7 @@ async fn load_own(target: &Target<'_>, file: &RowsFile) -> Result<u64, Ending> {
     })?;
     let request = format!("test-rows-{request_id}");
     let label = Label {
-        user: "test-rows",
+        user: &loader,
         application: target.application,
         request: &request,
         actor: Some("application"),
@@ -905,6 +920,7 @@ async fn remake(
     database: &str,
 ) -> Result<Vec<String>, Ending> {
     let name = target.who.command;
+    let builder = local_user(BUILDER, name)?;
     let live = target.live;
     let own = &live.own;
     tokio::time::timeout(SHIP_WAIT, own.ship_and_wait(target.application))
@@ -955,7 +971,7 @@ async fn remake(
             PgFailed::new(STEP, "making the own database anew", Cause::Server(None)).ending(name)
         }
     };
-    own.prepare(number, target.application, BUILDER, &[])
+    own.prepare(number, target.application, &builder, &[])
         .await
         .map_err(problem)?;
     let next: i64 = live
@@ -995,7 +1011,7 @@ async fn remake(
     )
     .await?;
     drop(inside);
-    own.prepare(number, target.application, BUILDER, target.migrations)
+    own.prepare(number, target.application, &builder, target.migrations)
         .await
         .map_err(problem)?;
     own.ship(target.application);

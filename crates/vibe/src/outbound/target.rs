@@ -127,8 +127,8 @@ impl Target {
 
     /// Whether the host is the installation's own: its domain or a name
     /// beneath it, whatever the port. Where the domain itself is not its own
-    /// (`Itself::bare` is false: the local run's `localhost`, only the names
-    /// beneath it are its own addresses) the domain alone is not.
+    /// (the local run's `localhost`: only the names beneath it are its own
+    /// addresses) the domain alone is not.
     pub fn is_platform(&self, itself: &super::Itself) -> bool {
         let Where::Name(name) = &self.host else {
             return false;
@@ -139,7 +139,7 @@ impl Target {
             return false;
         }
         if name == domain {
-            return itself.bare;
+            return itself.list == super::ListOf::Installation;
         }
         name.strip_suffix(domain.as_str())
             .is_some_and(|before| before.ends_with('.'))
@@ -150,11 +150,12 @@ impl Target {
 mod tests {
     use super::*;
 
-    fn installation(domain: &str, bare: bool) -> super::super::Itself {
+    use super::super::ListOf;
+
+    fn itself(domain: &str, list: ListOf) -> super::super::Itself {
         super::super::Itself {
             domain: domain.into(),
-            bare,
-            local: false,
+            list,
         }
     }
 
@@ -235,7 +236,7 @@ mod tests {
             "https://app.vm.test./",
         ] {
             assert!(
-                target(text).is_platform(&installation("vm.test", true)),
+                target(text).is_platform(&itself("vm.test", ListOf::Installation)),
                 "{text}"
             );
         }
@@ -247,16 +248,19 @@ mod tests {
             "https://127.0.0.1/",
         ] {
             assert!(
-                !target(text).is_platform(&installation("vm.test", true)),
+                !target(text).is_platform(&itself("vm.test", ListOf::Installation)),
                 "{text}"
             );
         }
         // The local run: names beneath `localhost` are its own, `localhost`
         // itself is not.
         assert!(
-            target("https://app.localhost:1234/").is_platform(&installation("localhost", false))
+            target("https://app.localhost:1234/")
+                .is_platform(&itself("localhost", ListOf::LocalRun))
         );
-        assert!(!target("https://localhost:1234/").is_platform(&installation("localhost", false)));
+        assert!(
+            !target("https://localhost:1234/").is_platform(&itself("localhost", ListOf::LocalRun))
+        );
     }
 
     #[test]

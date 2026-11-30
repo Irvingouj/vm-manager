@@ -533,11 +533,6 @@ const STRUCTS: &[(&str, usize, &str)] = &[
         "`Live`: what is connected (OIDC) and what is served (the Dashboard), two independent facts of the start",
     ),
     (
-        "crates/vibe/src/outbound/mod.rs",
-        1,
-        "`Itself { bare, local }` is built as a struct literal by main.rs (after #100); callers inside the program read `Itself::list_of`",
-    ),
-    (
         "crates/vibe/src/own_db/known.rs",
         1,
         "`Facts`: the columns of one row the platform database answers (a role is the platform's, owns the database, can log in), each independent",

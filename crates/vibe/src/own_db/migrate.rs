@@ -14,6 +14,7 @@ use crate::log;
 use crate::migration_text::{self, MigrationRule};
 use crate::platform_db::{FromRow, SearchPath, Verbatim, all};
 use crate::structure::TableName;
+use crate::user::UserId;
 
 use super::known::{Known, Names, Secret};
 use super::problem::{Migration, Problem, Recorded, continues, steps};
@@ -42,7 +43,7 @@ impl OwnDatabases {
         &self,
         known: &Known,
         application: &ApplicationName,
-        sender: &str,
+        sender: &UserId,
         list: &[Migration],
     ) -> Result<(), Problem> {
         let deadline = Instant::now() + MIGRATION_TIMEOUT;
@@ -826,7 +827,7 @@ struct Work<'a> {
     password: &'a Secret,
     key: &'a IdentityKey,
     application: &'a ApplicationName,
-    sender: &'a str,
+    sender: &'a UserId,
     list: &'a [Migration],
     /// The length of the record of migrations when the text was checked:
     /// `plans` are of `list` from there on.
