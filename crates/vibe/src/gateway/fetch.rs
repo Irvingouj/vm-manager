@@ -600,7 +600,7 @@ enum Next {
     Follow {
         to: Result<Target, Option<String>>,
         method: Method,
-        drop_body: bool,
+        body: request::BodyAfter,
     },
     Fail(Failed),
 }
@@ -737,11 +737,7 @@ impl Work {
                         },
                     );
                 }
-                Next::Follow {
-                    to,
-                    method,
-                    drop_body,
-                } => {
+                Next::Follow { to, method, body } => {
                     let ended = Ending {
                         outcome: Outcome::Allowed,
                         error: None,
@@ -756,7 +752,7 @@ impl Work {
                     redirects += 1;
                     from = Some(text);
                     self.method = method;
-                    if drop_body {
+                    if body == request::BodyAfter::Dropped {
                         self.body = Payloads::None;
                         self.headers.retain(|(name, _)| {
                             ![
@@ -938,20 +934,15 @@ impl Work {
                 }
                 let request::Redirected { method, body } =
                     request::after_redirect(status, &self.method);
-                // The `Next` below keeps a bool, which is not ours to retype here.
-                let drop_body = body == request::BodyAfter::Dropped;
-                if !drop_body && matches!(self.body, Payloads::Stream { .. }) {
+                if body == request::BodyAfter::Sent && matches!(self.body, Payloads::Stream { .. })
+                {
                     return Next::Fail(Failed::body_not_replayable());
                 }
                 let to = match self.target.url.join(location) {
                     Ok(next) => target::read(next.as_str()),
                     Err(_) => Err(None),
                 };
-                Next::Follow {
-                    to,
-                    method,
-                    drop_body,
-                }
+                Next::Follow { to, method, body }
             }
         }
     }
