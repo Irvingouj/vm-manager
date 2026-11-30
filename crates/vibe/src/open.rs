@@ -183,6 +183,24 @@ pub fn read<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, serde_json::Error> {
     serde_json::from_slice::<ObjectOnly<T>>(bytes).map(|only| only.0)
 }
 
+/// Whether `bytes` are JSON as a value of no fixed shape takes it, whatever
+/// their shape: every number within a float's range, every text valid UTF-8
+/// with no lone surrogate, at most 128 levels deep, nothing after it. A
+/// derived reader skips a member its type does not name without those checks
+/// (`serde::de::IgnoredAny`), so it reads texts that are not JSON there; this
+/// is the check that refuses them, for content an outsider fills in and the
+/// program judges (an identity provider's token, keys and documents).
+pub fn whole_json(bytes: &[u8]) -> Result<(), serde_json::Error> {
+    serde_json::from_slice::<Value>(bytes).map(drop)
+}
+
+/// [`read`] of a text first held whole by [`whole_json`]: a member the type
+/// ignores is refused where it is not JSON, as the type's own members are.
+pub fn read_whole<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, serde_json::Error> {
+    whole_json(bytes)?;
+    read(bytes)
+}
+
 /// [`read`] of text.
 pub fn read_str<T: DeserializeOwned>(text: &str) -> Result<T, serde_json::Error> {
     serde_json::from_str::<ObjectOnly<T>>(text).map(|only| only.0)
@@ -403,7 +421,46 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for ObjectOnly<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Open, read, read_any, read_str};
+    use super::{Open, read, read_any, read_str, read_whole, whole_json};
+
+    /// Texts a derived reader takes in a member it ignores and that are no
+    /// JSON: `read` reads each, `whole_json` and `read_whole` refuse each.
+    fn not_json_in_an_ignored_member() -> Vec<(&'static str, Vec<u8>)> {
+        let mut deep = br#"{"name":"a","x":"#.to_vec();
+        deep.extend(std::iter::repeat_n(b'[', 200));
+        deep.extend(std::iter::repeat_n(b']', 200));
+        deep.push(b'}');
+        vec![
+            (
+                "a number past a float",
+                br#"{"name":"a","x":1e400}"#.to_vec(),
+            ),
+            (
+                "bytes that are no UTF-8",
+                b"{\"name\":\"a\",\"x\":\"\xff\"}".to_vec(),
+            ),
+            ("a lone surrogate", br#"{"name":"a","x":"\ud800"}"#.to_vec()),
+            ("deeper than 128", deep),
+        ]
+    }
+
+    #[test]
+    fn read_whole_refuses_what_is_no_json_in_a_member_the_type_ignores() {
+        for (what, body) in not_json_in_an_ignored_member() {
+            assert!(read::<Named>(&body).is_ok(), "read takes {what}");
+            assert!(whole_json(&body).is_err(), "whole_json refuses {what}");
+            assert!(
+                read_whole::<Named>(&body).is_err(),
+                "read_whole refuses {what}"
+            );
+        }
+        assert_eq!(
+            read_whole::<Named>(b"{\"name\":\"a\",\"x\":[1e300,\"\\u00e9\"]}").ok(),
+            Some(Named { name: "a".into() })
+        );
+        assert!(read_whole::<Named>(br#"["a"]"#).is_err());
+        assert!(whole_json(br#"["a"]"#).is_ok());
+    }
 
     #[derive(Debug, PartialEq, serde::Deserialize)]
     struct Pair(String, String);

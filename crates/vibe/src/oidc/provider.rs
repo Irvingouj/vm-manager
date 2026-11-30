@@ -46,7 +46,7 @@ use crate::clock::ClockError;
 use crate::credentials::secret::Secret;
 use crate::hidden::HiddenText;
 use crate::log;
-use crate::open::{Member, ObjectOnly, read, read_any};
+use crate::open::{Member, read, read_whole, whole_json};
 use crate::origin::Scheme;
 use crate::trust::{ConfigError, Refusal};
 
@@ -438,10 +438,7 @@ impl Provider {
         // 408 and 429 are a provider that cannot answer now, as 5xx are;
         // every other 4xx is a refusal.
         if (400..500).contains(&answer.status) && answer.status != 408 && answer.status != 429 {
-            // The provider's `error` code only, never its description.
-            let error = read::<TokenRefusal>(&answer.body)
-                .ok()
-                .and_then(|refusal| refusal.error.is().map(|code| error_code(code)));
+            let error = refusal_code(&answer.body);
             log::report(&IdentityProviderRefused {
                 status: answer.status,
                 error,
@@ -454,28 +451,10 @@ impl Provider {
                 "it answered that it cannot answer now (408, 429 or 5xx), or with another status that is no answer",
             ));
         }
-        // Any JSON is an answer; one that is no object, or has no ID token
-        // (or one that is no text), has no ID token.
-        let json: Member<ObjectOnly<TokenAnswer>> = read_any(&answer.body).map_err(|_| {
-            log_problem("token", "not-json", None);
-            Problem::Unanswered("it answered what is not JSON")
-        })?;
-        let Member::Is(ObjectOnly(json)) = json else {
-            log_problem("token", "no-id-token", None);
-            return Err(Problem::NoIdToken);
-        };
-        let Some(id_token) = json.id_token.is() else {
-            log_problem("token", "no-id-token", None);
-            return Err(Problem::NoIdToken);
-        };
-        // Held as secrets from here on; once a sign-in or renewal.
-        let id_token = Secret::from_text(id_token.as_str().to_owned());
-        let refresh_token = json
-            .refresh_token
-            .is()
-            .map(HiddenText::as_str)
-            .filter(|t| !t.is_empty() && t.len() <= MAX_REFRESH_TOKEN_BYTES)
-            .map(|t| Secret::from_text(t.to_owned()));
+        let Answered {
+            id_token,
+            refresh_token,
+        } = answered(&answer.body)?;
         let claims = self
             .verified(configuration, &id_token, nonce, deadline)
             .await?;
@@ -486,14 +465,53 @@ impl Provider {
     }
 }
 
-/// Whether `body` is JSON at all; what it holds is for the caller to read.
+/// Whether `body` is JSON, whole (`open::whole_json`: every member, also
+/// those the caller's type ignores); what it holds is for the caller to read.
 fn ensure_json(body: &[u8], what: &'static str) -> Result<(), Problem> {
-    read_any::<serde::de::IgnoredAny>(body)
-        .map(|_| ())
-        .map_err(|_| {
-            log_problem(what, "not-json", None);
-            Problem::Unanswered("it answered what is not JSON")
-        })
+    whole_json(body).map_err(|_| {
+        log_problem(what, "not-json", None);
+        Problem::Unanswered("it answered what is not JSON")
+    })
+}
+
+/// The provider's `error` code of a refusal, as the log may show it, never
+/// its description; none when the answer is not JSON, whole, or is no
+/// object with an `error` of text.
+fn refusal_code(body: &[u8]) -> Option<String> {
+    read_whole::<TokenRefusal>(body)
+        .ok()
+        .and_then(|refusal| refusal.error.is().map(|code| error_code(code)))
+}
+
+/// The tokens of the token endpoint's answer to a call that went through.
+struct Answered {
+    id_token: Secret,
+    refresh_token: Option<Secret>,
+}
+
+/// The token endpoint's answer read: JSON, whole, else `not-json`; any JSON
+/// is an answer, and one that is no object, or has no ID token (or one that
+/// is no text), or has a member twice, has no ID token.
+fn answered(body: &[u8]) -> Result<Answered, Problem> {
+    ensure_json(body, "token")?;
+    let Some(TokenAnswer {
+        id_token: Member::Is(id_token),
+        refresh_token,
+    }) = read::<TokenAnswer>(body).ok()
+    else {
+        log_problem("token", "no-id-token", None);
+        return Err(Problem::NoIdToken);
+    };
+    // Held as secrets from here on; once a sign-in or renewal.
+    let refresh_token = refresh_token
+        .is()
+        .map(HiddenText::as_str)
+        .filter(|t| !t.is_empty() && t.len() <= MAX_REFRESH_TOKEN_BYTES)
+        .map(|t| Secret::from_text(t.to_owned()));
+    Ok(Answered {
+        id_token: Secret::from_text(id_token.as_str().to_owned()),
+        refresh_token,
+    })
 }
 
 /// An `error` code of the provider's as the log may show it: a short
@@ -638,8 +656,206 @@ mod tests {
         );
     }
 
-    use super::{ClockError, Expected, Keys, Refused, Secret, judged};
+    use super::{
+        ClockError, Discovery, Expected, Keys, Problem, Provider, Refused, Secret, answered,
+        ensure_json, judged, read, refusal_code,
+    };
+    use crate::credentials::secret::ClientSecret;
+    use crate::oidc::settings::Settings;
     use serde_json::json;
+    use std::sync::Arc;
+
+    /// Members that are no JSON, which a derived reader skips where its type
+    /// does not name them and the reader before it refused (a number past a
+    /// float, bytes that are no UTF-8, a lone surrogate, nesting deeper than
+    /// 128), each in an object beside `start`'s members.
+    fn with_no_json(start: &str) -> Vec<Vec<u8>> {
+        let mut deep = vec![b'['; 200];
+        deep.extend(vec![b']'; 200]);
+        [
+            b"1e400".to_vec(),
+            b"\"\xff\"".to_vec(),
+            br#""\ud800""#.to_vec(),
+            deep,
+        ]
+        .into_iter()
+        .map(|inner| {
+            let mut text = start.as_bytes().to_vec();
+            text.extend_from_slice(br#","x":"#);
+            text.extend(inner);
+            text.push(b'}');
+            text
+        })
+        .collect()
+    }
+
+    const NOT_JSON: Problem = Problem::Unanswered("it answered what is not JSON");
+
+    #[test]
+    fn an_answer_is_json_only_when_every_member_is() {
+        for start in [
+            r#"{"issuer":"https://issuer""#,
+            r#"{"keys":[]"#,
+            r#"{"id_token":"a""#,
+        ] {
+            assert_eq!(ensure_json(format!("{start}}}").as_bytes(), "keys"), Ok(()));
+            for body in with_no_json(start) {
+                assert_eq!(
+                    ensure_json(&body, "keys"),
+                    Err(NOT_JSON),
+                    "{}",
+                    String::from_utf8_lossy(&body)
+                );
+            }
+        }
+        assert_eq!(ensure_json(b"[]", "keys"), Ok(()));
+        assert_eq!(ensure_json(b"{} x", "keys"), Err(NOT_JSON));
+    }
+
+    #[test]
+    fn the_token_answer_is_read_as_before() {
+        let answer = |body: &[u8]| answered(body).map(|_| ());
+        for body in with_no_json(r#"{"id_token":"a""#) {
+            assert_eq!(answer(&body), Err(NOT_JSON));
+        }
+        assert_eq!(answer(b"not json"), Err(NOT_JSON));
+        assert_eq!(answer(b""), Err(NOT_JSON));
+        for body in [
+            &b"[]"[..],
+            b"\"a\"",
+            b"null",
+            b"5",
+            b"{}",
+            br#"{"id_token":5}"#,
+            br#"{"id_token":null}"#,
+            br#"{"id_token":["a"]}"#,
+            br#"{"id_token":"a","id_token":"b"}"#,
+        ] {
+            assert_eq!(
+                answer(body),
+                Err(Problem::NoIdToken),
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+        }
+        let refresh = |body: &[u8]| {
+            answered(body)
+                .ok()
+                .and_then(|got| got.refresh_token)
+                .map(|t| t.expose().to_owned())
+        };
+        assert_eq!(
+            refresh(br#"{"id_token":"a","refresh_token":"r"}"#).as_deref(),
+            Some("r")
+        );
+        for body in [
+            &br#"{"id_token":"a"}"#[..],
+            br#"{"id_token":"a","refresh_token":""}"#,
+            br#"{"id_token":"a","refresh_token":5}"#,
+            br#"{"id_token":"a","refresh_token":null}"#,
+        ] {
+            assert_eq!(refresh(body), None, "{}", String::from_utf8_lossy(body));
+        }
+        let long = format!(
+            r#"{{"id_token":"a","refresh_token":"{}"}}"#,
+            "r".repeat(super::MAX_REFRESH_TOKEN_BYTES + 1)
+        );
+        assert_eq!(refresh(long.as_bytes()), None);
+        let got = answered(br#"{"id_token":"a.b.c","x":[1e300]}"#).expect("an answer");
+        assert_eq!(got.id_token.expose(), "a.b.c");
+    }
+
+    #[test]
+    fn a_refusal_s_code_is_read_only_from_json_with_an_error_of_text() {
+        assert_eq!(
+            refusal_code(br#"{"error":"invalid_grant","error_description":"x"}"#).as_deref(),
+            Some("invalid_grant")
+        );
+        for body in with_no_json(r#"{"error":"invalid_grant""#) {
+            assert_eq!(refusal_code(&body), None);
+        }
+        for body in [
+            &b"[]"[..],
+            b"not json",
+            br#"{"error":5}"#,
+            br#"{"error":null}"#,
+            br#"{}"#,
+        ] {
+            assert_eq!(
+                refusal_code(body),
+                None,
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+        }
+    }
+
+    fn provider() -> Provider {
+        Provider::new(Arc::new(Settings {
+            issuer: "https://issuer".to_owned(),
+            client_id: "client".to_owned(),
+            client_secret: ClientSecret::new(String::new()),
+            groups_claim: "groups".to_owned(),
+            scopes: Vec::new(),
+        }))
+        .expect("a provider")
+    }
+
+    #[test]
+    fn the_discovery_document_is_judged_as_before() {
+        let provider = provider();
+        let judged = |body: &[u8]| {
+            let document: Option<Discovery> = read(body).ok();
+            provider.read_configuration(document.as_ref()).map(|_| ())
+        };
+        let good = json!({
+            "issuer": "https://issuer",
+            "authorization_endpoint": "https://issuer/authorize",
+            "token_endpoint": "https://issuer/token",
+            "jwks_uri": "https://issuer/keys",
+        });
+        assert_eq!(judged(good.to_string().as_bytes()), Ok(()));
+        let another = Err(Problem::Unanswered(
+            "its configuration names another issuer than the connection's",
+        ));
+        let lacks = Err(Problem::Unanswered(
+            "its configuration lacks an endpoint the platform needs (authorization, token or keys), or names one that cannot be used",
+        ));
+        for issuer in [
+            json!("https://issuer/"),
+            json!("https://other"),
+            json!("HTTPS://issuer"),
+            json!(null),
+            json!(5),
+            json!(["https://issuer"]),
+        ] {
+            let mut document = good.clone();
+            document["issuer"] = issuer.clone();
+            assert_eq!(judged(document.to_string().as_bytes()), another, "{issuer}");
+        }
+        for body in [&b"[]"[..], b"\"https://issuer\"", b"null"] {
+            assert_eq!(judged(body), another);
+        }
+        let twice = br#"{"issuer":"https://other","issuer":"https://issuer","authorization_endpoint":"https://issuer/authorize","token_endpoint":"https://issuer/token","jwks_uri":"https://issuer/keys"}"#;
+        assert_eq!(judged(twice), another);
+        for name in ["authorization_endpoint", "token_endpoint", "jwks_uri"] {
+            for endpoint in [
+                json!("http://issuer/x"),
+                json!("https://issuer/x#f"),
+                json!("issuer/x"),
+                json!(5),
+                json!(null),
+            ] {
+                let mut document = good.clone();
+                document[name] = endpoint.clone();
+                assert_eq!(
+                    judged(document.to_string().as_bytes()),
+                    lacks,
+                    "{name} {endpoint}"
+                );
+            }
+        }
+    }
 
     fn expected() -> Expected<'static> {
         Expected {

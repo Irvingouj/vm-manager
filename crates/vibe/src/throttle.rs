@@ -65,6 +65,10 @@ mod tests {
         assert!(!throttle.is_unmarked());
         assert!(!throttle.is_due(EVERY));
         assert!(!throttle.claim(EVERY));
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a test with no runtime lets the period pass on its own thread"
+        )]
         std::thread::sleep(EVERY + Duration::from_millis(20));
         assert!(throttle.is_due(EVERY));
         assert!(throttle.claim(EVERY));

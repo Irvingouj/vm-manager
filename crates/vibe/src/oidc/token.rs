@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 
 use crate::credentials::secret::{Secret, same};
 use crate::hidden::HiddenText;
-use crate::open::{Member, ObjectOnly, read};
+use crate::open::{Member, ObjectOnly, read, read_whole};
 use crate::user::UserId;
 
 /// The clock difference allowed on `exp`, `nbf` and `iat`, in seconds.
@@ -85,9 +85,9 @@ struct Jwk {
 impl Keys {
     /// The keys of a JWKS (the answer's body) that the platform can use (RSA,
     /// and EC on P-256, meant for signatures), at most [`MAX_KEYS`]; `None`
-    /// when it is not a JWKS.
+    /// when it is not a JWKS, or not JSON in a member the platform ignores.
     pub fn read(body: &[u8]) -> Option<Self> {
-        let jwks: Jwks = read(body).ok()?;
+        let jwks: Jwks = read_whole(body).ok()?;
         let keys = jwks
             .keys
             .into_iter()
@@ -313,7 +313,7 @@ pub fn verify(
     let header_fields: Header = URL_SAFE_NO_PAD
         .decode(header)
         .ok()
-        .and_then(|bytes| read(&bytes).ok())
+        .and_then(|bytes| read_whole(&bytes).ok())
         .ok_or(Refused::Invalid("its header cannot be read"))?;
     let Some(alg) = header_fields.alg.is().and_then(|alg| Alg::of(alg)) else {
         return Err(Refused::Invalid("it is not signed with RS256 or ES256"));
@@ -366,8 +366,9 @@ pub fn verify(
     let payload = URL_SAFE_NO_PAD
         .decode(payload)
         .map_err(|_| Refused::Invalid("its claims cannot be read"))?;
+    // Read whole, as JSON in every member, before any claim is judged.
     let claims: Registered =
-        read(&payload).map_err(|_| Refused::Invalid("its claims cannot be read"))?;
+        read_whole(&payload).map_err(|_| Refused::Invalid("its claims cannot be read"))?;
     check_claims(&claims, expected, now)?;
     // The configured Groups claim is any member of the same payload, whatever
     // its name (even a registered one), so the payload is read once more for
@@ -962,6 +963,21 @@ mod tests {
 
     /// The same, with the header as given.
     fn signed_with(header: &Value, claims: &Value) -> (Keys, String) {
+        signed_raw(header.to_string().as_bytes(), claims.to_string().as_bytes())
+    }
+
+    /// The same, with the header's and the claims' bytes as given (what
+    /// `json!` cannot write: a number past a float, bytes that are no UTF-8).
+    fn signed_raw(header: &[u8], claims: &[u8]) -> (Keys, String) {
+        signed_segments(
+            &URL_SAFE_NO_PAD.encode(header),
+            &URL_SAFE_NO_PAD.encode(claims),
+        )
+    }
+
+    /// The same, with the header's and the claims' segments written as given
+    /// (padded, of another alphabet) and signed as they are.
+    fn signed_segments(header: &str, payload: &str) -> (Keys, String) {
         let rng = SystemRandom::new();
         let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng)
             .expect("the operating system gives randomness");
@@ -974,8 +990,6 @@ mod tests {
             "y": URL_SAFE_NO_PAD.encode(&point[33..65]),
         }]});
         let keys = Keys::read(jwks.to_string().as_bytes()).expect("a JWKS");
-        let header = URL_SAFE_NO_PAD.encode(header.to_string());
-        let payload = URL_SAFE_NO_PAD.encode(claims.to_string());
         let input = format!("{header}.{payload}");
         let signature = pair.sign(&rng, input.as_bytes()).expect("a signature");
         let token = format!("{input}.{}", URL_SAFE_NO_PAD.encode(signature.as_ref()));
@@ -998,5 +1012,190 @@ mod tests {
             verify(&token, &keys, &expected, NOW + CLOCK_SKEW + 1).err(),
             Some(Refused::Invalid("it has expired"))
         );
+    }
+
+    /// Members that are no JSON (a number past a float, bytes that are no
+    /// UTF-8, a lone surrogate, nesting deeper than 128): the reader before
+    /// the typed one (`serde_json::Value`) refused the whole text, and a
+    /// derived reader skips a member it does not name without looking.
+    fn not_json() -> Vec<(&'static str, Vec<u8>)> {
+        let mut deep = vec![b'['; 200];
+        deep.extend(vec![b']'; 200]);
+        vec![
+            ("past a float", b"1e400".to_vec()),
+            ("no UTF-8", b"\"\xff\"".to_vec()),
+            ("a lone surrogate", br#""\ud800""#.to_vec()),
+            ("deeper than 128", deep),
+        ]
+    }
+
+    /// `start` (an object's text without its closing brace), a member `x`
+    /// holding `inner`, and the brace.
+    fn with_member(start: &str, inner: &[u8]) -> Vec<u8> {
+        let mut text = start.as_bytes().to_vec();
+        text.extend_from_slice(br#","x":"#);
+        text.extend_from_slice(inner);
+        text.push(b'}');
+        text
+    }
+
+    #[test]
+    fn a_member_that_is_no_json_is_refused_where_the_platform_ignores_it() {
+        let claims = format!(r#"{{"iss":"https://issuer","aud":"client","exp":{NOW},"sub":"u1""#);
+        let expired = format!(
+            r#"{{"iss":"https://issuer","aud":"client","exp":{},"sub":"u1""#,
+            NOW - 1000
+        );
+        let header = r#"{"alg":"ES256","kid":"k1""#;
+        let good_claims = format!("{claims}}}");
+        let good_header = format!("{header}}}");
+        let (keys, token) = signed_raw(good_header.as_bytes(), good_claims.as_bytes());
+        assert!(verify(&token, &keys, &expected_of_the_tests(), NOW).is_ok());
+        for (what, inner) in not_json() {
+            let (keys, token) = signed_raw(&with_member(header, &inner), good_claims.as_bytes());
+            assert_eq!(
+                verify(&token, &keys, &expected_of_the_tests(), NOW).err(),
+                Some(Refused::Invalid("its header cannot be read")),
+                "header, {what}"
+            );
+            // The claims are read whole before any of them is judged: an
+            // expired token whose claims cannot be read says so.
+            for start in [&claims, &expired] {
+                let (keys, token) = signed_raw(good_header.as_bytes(), &with_member(start, &inner));
+                assert_eq!(
+                    verify(&token, &keys, &expected_of_the_tests(), NOW).err(),
+                    Some(Refused::Invalid("its claims cannot be read")),
+                    "claims, {what}"
+                );
+            }
+            let x = URL_SAFE_NO_PAD.encode([1_u8; 32]);
+            let key = format!(r#"{{"kty":"EC","crv":"P-256","x":"{x}","y":"{x}""#);
+            let set = format!(r#"{{"keys":[{key}}}]"#);
+            assert!(
+                Keys::read(&with_member(&set, &inner)).is_none(),
+                "set, {what}"
+            );
+            let mut in_a_key = br#"{"keys":["#.to_vec();
+            in_a_key.extend(with_member(&key, &inner));
+            in_a_key.extend_from_slice(b"]}");
+            assert!(Keys::read(&in_a_key).is_none(), "key, {what}");
+        }
+    }
+
+    #[test]
+    fn a_member_given_twice_is_refused() {
+        let body = payload(json!({ "sub": "u1" })).to_string();
+        let twice_alg = br#"{"alg":"HS256","alg":"ES256","kid":"k1"}"#;
+        let (keys, token) = signed_raw(twice_alg, body.as_bytes());
+        assert_eq!(
+            verify(&token, &keys, &expected_of_the_tests(), NOW).err(),
+            Some(Refused::Invalid("its header cannot be read"))
+        );
+        let twice_iss = format!(
+            r#"{{"iss":"https://other","iss":"https://issuer","aud":"client","exp":{NOW},"sub":"u1"}}"#
+        );
+        let (keys, token) = signed_raw(
+            json!({ "alg": "ES256", "kid": "k1" })
+                .to_string()
+                .as_bytes(),
+            twice_iss.as_bytes(),
+        );
+        assert_eq!(
+            verify(&token, &keys, &expected_of_the_tests(), NOW).err(),
+            Some(Refused::Invalid("its claims cannot be read"))
+        );
+        let x = URL_SAFE_NO_PAD.encode([1_u8; 32]);
+        let key =
+            format!(r#"{{"kty":"EC","crv":"P-256","x":"{x}","y":"{x}","kid":"a","kid":"b"}}"#);
+        let set = Keys::read(format!(r#"{{"keys":[{key}]}}"#).as_bytes()).expect("a set");
+        assert!(set.0.is_empty(), "a key with a member twice is not used");
+        assert!(Keys::read(br#"{"keys":[],"keys":[]}"#).is_none());
+    }
+
+    #[test]
+    fn the_compact_form_is_judged_as_before() {
+        let body = payload(json!({ "sub": "u1" })).to_string();
+        let header = json!({ "alg": "ES256", "kid": "k1" }).to_string();
+        let (keys, token) = signed_raw(header.as_bytes(), body.as_bytes());
+        let verdict = |token: &str| verify(token, &keys, &expected_of_the_tests(), NOW).err();
+        assert_eq!(verdict(&token), None);
+        let mut parts = token.split('.');
+        let (h, p, s) = (
+            parts.next().expect("a header"),
+            parts.next().expect("claims"),
+            parts.next().expect("a signature"),
+        );
+        let not_signed = Some(Refused::Invalid("it is not a signed token"));
+        for form in [
+            String::new(),
+            h.to_owned(),
+            format!("{h}.{p}"),
+            format!("{h}.{p}.{s}.{s}"),
+            format!("{h}.{p}.{s}."),
+        ] {
+            assert_eq!(verdict(&form), not_signed, "{form}");
+        }
+        let unreadable = Some(Refused::Invalid("its signature cannot be read"));
+        for signature in [
+            format!("{s}=="),
+            format!("+{}", s.chars().skip(1).collect::<String>()),
+            "*".into(),
+        ] {
+            assert_eq!(verdict(&format!("{h}.{p}.{signature}")), unreadable);
+        }
+        let not_verified = Some(Refused::Invalid("its signature does not verify"));
+        assert_eq!(verdict(&format!("{h}.{p}.")), not_verified);
+        let other = URL_SAFE_NO_PAD.encode(payload(json!({ "sub": "u2" })).to_string());
+        assert_eq!(verdict(&format!("{h}.{other}.{s}")), not_verified);
+        // A padded header cannot be read; padded claims, signed as they are,
+        // verify and cannot be read.
+        let padded_header = base64::engine::general_purpose::URL_SAFE.encode(&header);
+        assert!(padded_header.ends_with('='));
+        assert_eq!(
+            verdict(&format!("{padded_header}.{p}.{s}")),
+            Some(Refused::Invalid("its header cannot be read"))
+        );
+        let padded_body = ["", " ", "  "]
+            .iter()
+            .map(|space| base64::engine::general_purpose::URL_SAFE.encode(format!("{body}{space}")))
+            .find(|text| text.ends_with('='))
+            .expect("one of three lengths is padded");
+        let (keys, token) = signed_segments(&URL_SAFE_NO_PAD.encode(&header), &padded_body);
+        assert_eq!(
+            verify(&token, &keys, &expected_of_the_tests(), NOW).err(),
+            Some(Refused::Invalid("its claims cannot be read"))
+        );
+    }
+
+    #[test]
+    fn only_rs256_and_es256_by_their_exact_names_are_taken() {
+        let body = payload(json!({ "sub": "u1" }));
+        let verdict = |header: Value| {
+            let (keys, token) = signed_with(&header, &body);
+            verify(&token, &keys, &expected_of_the_tests(), NOW).err()
+        };
+        let not_signed = Some(Refused::Invalid("it is not signed with RS256 or ES256"));
+        for alg in [
+            "none", "None", "NONE", "nOnE", "", "HS256", "HS512", "RS384", "ES384", "PS256",
+            "EdDSA", "ES256 ", " ES256", "Es256",
+        ] {
+            assert_eq!(
+                verdict(json!({ "alg": alg, "kid": "k1" })),
+                not_signed,
+                "{alg}"
+            );
+        }
+        // RS256 is a name taken, and no key of the provider's is an RSA key.
+        assert_eq!(
+            verdict(json!({ "alg": "RS256", "kid": "k1" })),
+            Some(Refused::UnknownKey)
+        );
+        // `typ` is not judged, now as before.
+        for typ in [json!("JWT"), json!("at+jwt"), json!(5), json!(null)] {
+            assert_eq!(
+                verdict(json!({ "alg": "ES256", "kid": "k1", "typ": typ })),
+                None
+            );
+        }
     }
 }
