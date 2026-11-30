@@ -31,6 +31,9 @@ use std::fs;
 mod support;
 use support::{code_of, root, rust_files};
 
+#[path = "support/manifest.rs"]
+mod manifest_reader;
+
 /// Not read until ADR 0024's rewrite is done.
 const NOT_READ: [&str; 5] = [
     "crates/vibe/src/engine/",
@@ -201,9 +204,9 @@ fn no_crate_depends_on_anyhow() {
         "crates/authz/Cargo.toml",
     ] {
         let text = fs::read_to_string(root().join(manifest)).unwrap();
-        let depends = text
-            .lines()
-            .any(|line| line.trim_start().starts_with("anyhow"));
+        let depends = manifest_reader::dependencies(&text)
+            .iter()
+            .any(|name| name == "anyhow");
         assert!(
             !depends,
             "{manifest} depends on anyhow. Errors here are thiserror types that a caller \

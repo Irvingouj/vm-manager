@@ -40,6 +40,9 @@ use support::{read, root, rust_files};
 mod records;
 use records::{Program, RecordType};
 
+#[path = "support/manifest.rs"]
+mod manifest;
+
 const LOG: &str = "crates/vibe/src/log.rs";
 const TOOL: &str = "crates/vibe/src/tool/";
 const MAIN: &str = "crates/vibe/src/main.rs";
@@ -163,36 +166,7 @@ const EVENTS: [(&str, &str); 85] = [
 /// Events the contract does not describe (no `"name"` or `` `name` `` in
 /// CONTRACT.md). Only shrinks: an event the contract now names leaves it
 /// (the test fails on one that is described).
-const UNDESCRIBED: [&str; 28] = [
-    "answer-not-written",
-    "application-unknown",
-    "engine-failed",
-    "history-not-read",
-    "log-entries-unwritten",
-    "oidc-connect-failed",
-    "operation-log-unwritten",
-    "own-database-brought-to-form",
-    "own-database-created",
-    "own-database-failed",
-    "own-database-not-in-form",
-    "own-database-unavailable",
-    "own-databases-not-checked",
-    "platform-database",
-    "platform-database-connection-ended",
-    "platform-database-created",
-    "platform-database-failed",
-    "project-looked-at",
-    "randomness-failed",
-    "resource-unknown",
-    "sessions-unavailable",
-    "shared-database-unavailable",
-    "storage-busy",
-    "storage-threads-left",
-    "structure-unreadable",
-    "tool-credential-ended",
-    "tool-sign-in-ended",
-    "usage-write-failed",
-];
+const UNDESCRIBED: [&str; 0] = [];
 
 const PROGRAM_FOLDERS: [&str; 2] = ["crates/vibe/src", "crates/authz/src"];
 
@@ -299,12 +273,12 @@ fn no_other_logging_crate_is_depended_on() {
             ));
         }
     }
-    for manifest in manifests {
-        let declared = records::dependencies(&read(&manifest));
+    for manifest_path in manifests {
+        let declared = manifest::dependencies(&read(&manifest_path));
         for name in records::FORBIDDEN_CRATES {
             assert!(
                 !declared.iter().any(|d| d == name),
-                "{manifest} depends on `{name}`: the program's log is made through `tracing` \
+                "{manifest_path} depends on `{name}`: the program's log is made through `tracing` \
                  by `crates/vibe/src/log.rs` alone (docs/adr/0028)."
             );
         }
@@ -801,7 +775,7 @@ log = { workspace = true }
 [workspace.dependencies]
 quiet = "1"
 "#;
-    let declared = records::dependencies(manifest);
+    let declared = manifest::dependencies(manifest);
     for name in records::FORBIDDEN_CRATES {
         assert!(declared.iter().any(|d| d == name), "{name} in {declared:?}");
     }

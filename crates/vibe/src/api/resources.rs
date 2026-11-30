@@ -626,10 +626,9 @@ impl Api {
         unsettled.settled();
         // The record is written once the removal is in force, before the
         // cleaning: a request given up meanwhile still has it.
-        log::report(&resources::ResourceRemoved {
-            resource: &resource.name,
-            by: &user.id,
-        });
+        // Written once for the removal: a reading that found the row gone
+        // before `clear_removal` has written it already.
+        resource.report_removal(&user.id);
         let directory_cleaned = match resource.kind {
             // Cleaned only while the directory is held (`forget_removed`):
             // without the hold it is left, and the answer says so.
