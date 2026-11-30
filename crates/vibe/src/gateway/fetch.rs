@@ -128,7 +128,7 @@ fn refusal(reason: &'static str, host: Option<&str>, fix: String) -> Refusal {
 }
 
 /// A refusal every operation has, with the call's `host` in it.
-fn with_host(mut refusal: Refusal, host: Option<&str>) -> Refusal {
+pub(super) fn with_host(mut refusal: Refusal, host: Option<&str>) -> Refusal {
     refusal.details.insert(
         "host".into(),
         host.map_or(Value::Null, |host| Value::String(host.to_owned())),
@@ -137,7 +137,7 @@ fn with_host(mut refusal: Refusal, host: Option<&str>) -> Refusal {
 }
 
 /// A refusal at a redirect holds the host the redirect came from.
-fn redirected(mut refusal: Refusal, from: Option<&str>) -> Refusal {
+pub(super) fn redirected(mut refusal: Refusal, from: Option<&str>) -> Refusal {
     if let Some(from) = from {
         refusal
             .details
@@ -146,7 +146,7 @@ fn redirected(mut refusal: Refusal, from: Option<&str>) -> Refusal {
     refusal
 }
 
-fn not_https(host: Option<&str>) -> Refusal {
+pub(super) fn not_https(host: Option<&str>) -> Refusal {
     refusal(
         NOT_HTTPS,
         host,
@@ -154,7 +154,7 @@ fn not_https(host: Option<&str>) -> Refusal {
     )
 }
 
-fn platform_itself(host: &str) -> Refusal {
+pub(super) fn platform_itself(host: &str) -> Refusal {
     refusal(
         PLATFORM_ITSELF,
         Some(host),
@@ -162,7 +162,7 @@ fn platform_itself(host: &str) -> Refusal {
     )
 }
 
-fn not_listed(host: &str, local: bool) -> Refusal {
+pub(super) fn not_listed(host: &str, local: bool) -> Refusal {
     let fix = if local {
         "locally the list of hosts a call may go to is `outbound.hosts` in `vibe.dev.json`: add the host there; in an installation the list is the Platform administrators' (`vibe outbound` shows it, and a Platform administrator allows a host with `vibe admin outbound add <host>`)"
     } else {
@@ -171,7 +171,7 @@ fn not_listed(host: &str, local: bool) -> Refusal {
     refusal(HOST_NOT_LISTED, Some(host), fix.into())
 }
 
-fn address_not_allowed(host: &str) -> Refusal {
+pub(super) fn address_not_allowed(host: &str) -> Refusal {
     refusal(
         ADDRESS_NOT_ALLOWED,
         Some(host),

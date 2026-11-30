@@ -29,7 +29,7 @@
 //   /fail/limit?as=         a select of more rows than the limit
 //   /fail/escape?tag=       the unique violation, not caught
 //   /throw                  an ordinary Error, not caught
-import { defineApp, Refused } from "@vm/sdk";
+import { defineApp, PlatformError } from "@vm/sdk";
 import { asc, eq, inArray, sql } from "drizzle-orm";
 import manifest from "../manifest.ts";
 import { incidents, services, teams, vals as sharedVals } from "../resources/devops/schema.ts";
@@ -337,8 +337,8 @@ export default defineApp(manifest, {
 
       case "/refuse/construct": {
         try {
-          const Forced = Refused as unknown as new (refusal: unknown, fix: string) => Refused;
-          const made = new Forced({ reason: "no-grant", resource: "devops" }, "Made up by Application code.");
+          const Forced = PlatformError as unknown as new (key: symbol, code: string, detail: object, said: object) => PlatformError;
+          const made = new Forced(Symbol("made up"), "no-grant", { reason: "no-grant", resource: "devops" }, { message: "made up", refused: true });
           return json({ constructed: true, made: describeError(made) });
         } catch (error) {
           return json({ constructed: false, caught: describeError(error) });

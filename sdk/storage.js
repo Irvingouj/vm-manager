@@ -128,7 +128,7 @@ const isPlainObject = (value) => value !== null && typeof value === "object" && 
 /**
  * The handle of the Storage Resource `name`, as `as`. `run(operation,
  * args)` makes one host operation and answers its `ok`, or rejects with
- * `Refused` or `OperationFailed`.
+ * a `PlatformError`.
  */
 export function storageHandle(name, as, run) {
     const target = (more) => ({ resource: name, as, ...more });

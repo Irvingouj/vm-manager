@@ -4,7 +4,7 @@
 // User and as the Application), Drizzle's second argument, `tx` with the
 // same types as its handle, `tx.rollback()`, and the callback's value as
 // what `transaction` resolves to.
-import { defineApp, OperationFailed } from "@vm/sdk";
+import { defineApp, PlatformError } from "@vm/sdk";
 import { eq, sql } from "drizzle-orm";
 import manifest from "../manifest.ts";
 import { incidents } from "../resources/devops/schema.ts";
@@ -46,7 +46,7 @@ export default defineApp(manifest, {
         tx.rollback();
       });
     } catch (error) {
-      if (error instanceof OperationFailed) return Response.json({ kind: error.kind }, { status: 502 });
+      if (error instanceof PlatformError) return Response.json({ kind: error.code }, { status: 502 });
     }
 
     return Response.json({ moved, titles });

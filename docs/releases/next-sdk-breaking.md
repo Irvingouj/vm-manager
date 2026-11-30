@@ -1,0 +1,87 @@
+# The SDK's breaking changes, for the next release's notes
+
+A draft section (ADR 0031). Each change says what an Application's author wrote before, and what they write now.
+
+## One error class: `PlatformError`
+
+`Refused` and `OperationFailed` are gone. An operation the platform refuses, an operation that fails, and an answer the SDK cannot read all reject with a `PlatformError`.
+
+Before:
+
+```ts
+import { OperationFailed, Refused } from "@vm/sdk";
+try { await db.select().from(notes); }
+catch (error) {
+  if (error instanceof Refused && error.refusal.reason === "no-grant") { /* error.refusal.contact */ }
+  if (error instanceof OperationFailed && error.kind === "database") { /* error.code is the SQLSTATE */ }
+}
+```
+
+After:
+
+```ts
+import { PlatformError } from "@vm/sdk";
+try { await db.select().from(notes); }
+catch (error) {
+  if (PlatformError.is(error, "no-grant")) { /* error.detail.contact, error.fix */ }
+  if (PlatformError.is(error, "database")) { /* error.sqlstate, error.detail.message */ }
+  if (error instanceof PlatformError && error.refused) { /* any refusal */ }
+}
+```
+
+| Before | After |
+| --- | --- |
+| `error instanceof Refused` | `error instanceof PlatformError && error.refused` |
+| `error instanceof OperationFailed` | `error instanceof PlatformError && !error.refused` |
+| `error.refusal.reason` | `error.code` |
+| `error.refusal` (the refusal as the host gave it) | `error.detail` (typed for `error.code`; the host's other members are kept) |
+| `error.fix` | `error.fix` (a string for a refusal, `undefined` otherwise) |
+| `error.kind` | `error.code` |
+| `error.code` (the SQLSTATE) | `error.sqlstate` |
+| `error.detail` (the host's error object) | `error.detail` (typed for the code) |
+| `error.name === "Refused"` or `"OperationFailed"` | `error.name === "PlatformError"` |
+
+`error.code` is a refusal reason or a kind of failure (the host's words, generated into the SDK), or one of the SDK's own: `unreadable` (the platform answered something the contract does not promise) and `unknown` (a word this SDK does not know: the platform is newer than the SDK; `error.detail.word` and `error.detail.raw` have what it said, and the operation is still refused or failed as it said). `PlatformError.is(error, "no-grant", "grants-unknown")` narrows `error.code` and `error.detail` to those codes.
+
+`new PlatformError(...)` in Application code does not compile and throws a `TypeError`. A refusal that escapes `fetch` is still the `403` with `{ refusal, fix }`; any other escaping `PlatformError` is still the fixed `500`.
+
+## Types
+
+- Removed: `Refusal` (now `RefusalDetail`), `OperationError` (now `FailureDetail`), `OperationErrorKind` (now `FailureKind`).
+- New: `ErrorCode`, `ErrorDetails`, `UnreadableDetail`, `UnknownDetail`, `UserIdentity`, `RefusalReason`, `ResourceKind`, `StatementReason`, `StructureWord`, `ChangeActor`.
+- `LimitWord` and `AccessLevel` are now generated from the host's words; their members are as before.
+- `RefusalDetail`: `kind`, `declared_kind` and `registered_kind` of `not-declared` and `not-registered` are `ResourceKind` (`"postgres" | "storage"`), not `string`.
+- `FailureDetail` is a union by `kind`: `database` has `code: string`, `limit` has `limit: LimitWord`, `statement` has `reason`, `invalid-key` has `rule`.
+- `Change["actor"]` is `ChangeActor`.
+
+## A wrong-shaped answer throws; it no longer continues
+
+The SDK checks every answer of the platform it reads. Where it used to go on with a guess it now rejects with a `PlatformError` of the code `unreadable`:
+
+| An answer with | Before | After |
+| --- | --- | --- |
+| `ok: null` to a query, an execute or a history | empty rows, or `[]`, or a `TypeError` | `unreadable` |
+| rows that are not a list, a row that is not a list of texts | `[]` | `unreadable` |
+| no `types`, or not one for each column | values left as text | `unreadable` |
+| no `columns` | rows as `{}` | `unreadable` |
+| a Storage `list` with `ok: null`, or `folders` that are not strings | an empty page, or `[1, null]` | `unreadable` |
+| a Storage `get` with no body | a `TypeError` | `unreadable` |
+| a change of the history whose `kind`, `actor` or `structure.change` is not a word of the contract | the word as it came | `unreadable` |
+| `tx.begin` with a missing or non-string `tx` | the callback ran, and `tx.commit` was sent with that `tx` | rejects before the callback runs |
+
+An `unreadable` error reaches the code as itself, not inside Drizzle's "Failed query" error.
+
+The bundler (`vm-sdk` tooling's `bundle`) with no output throws an `Error`; it was a `TypeError`.
+
+## A statement is one operation: `sql`
+
+The SDK no longer reads SQL to tell a read from a write. It sends the host one operation, `sql`, and the host's parser decides: a `SELECT` (with or without `WITH`, and a `VALUES` list) is a `query`, anything else an `execute`. The Operation log and the Authorization decision see `query` or `execute` as before. Differences an Application can see:
+
+- A `VALUES (...)` or `TABLE` statement run through `sql` is a read (the old lexer sent it as a write).
+- A statement Postgres cannot parse is a write: with only `read` Access it is refused `declared-lower` or `no-grant`, where a malformed `select` used to reach the database and fail there with a syntax error.
+
+Versions already deployed carry the old SDK in their bundle and go on sending `query` and `execute`, which the platform accepts as before.
+
+## Package
+
+`vocabulary.js` and `wire.js` are new files of the package; `types.js` (an empty module nobody imported) is no longer shipped. `@vm/sdk`'s exports are unchanged: `.` and `./runtime`.

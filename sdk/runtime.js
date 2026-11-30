@@ -11,11 +11,11 @@
 import { createTableRelationsHelpers, extractTablesRelationalConfig } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { PgProxyTransaction, PgRemoteDatabase, PgRemoteSession } from "drizzle-orm/pg-proxy";
-import { failedOf, OperationFailed, Refused, refusedOf } from "./errors.js";
+import { PlatformError } from "./errors.js";
 import { NOT_SHARED, readHistory } from "./history.js";
 import { storageHandle } from "./storage.js";
-import { decodeRows, encodeParam, hasOwn, memberOf, operationOf, rowsAsObjects } from "./values.js";
-import { isUnreadable, tableOf, unreadable } from "./wire.js";
+import { decodeRows, encodeParam, hasOwn, memberOf, rowsAsObjects } from "./values.js";
+import { failedOf, refusedOf, tableOf, unreadable } from "./wire.js";
 const freeze = Object.freeze;
 /** `env.VM.invoke`, read when an operation is made. */
 function invoke(operation, args) {
@@ -40,12 +40,13 @@ function settle(answer) {
 const run = async (operation, args) => settle(await invoke(operation, args));
 /**
  * Drizzle's proxy callback for one target: each statement is one host
- * operation, `query` for a select and `execute` otherwise, its values asked
- * for as text and read as Drizzle's columns expect them.
+ * operation, `sql`, which the host classifies (a `query` for a select, an
+ * `execute` otherwise: the SDK reads no SQL), its values asked for as text
+ * and read as Drizzle's columns expect them.
  */
 function callback(target) {
     return async (sql, params, method) => {
-        const answer = await invoke(operationOf(sql), {
+        const answer = await invoke("sql", {
             ...target,
             sql,
             params: params.map(encodeParam),
@@ -64,7 +65,7 @@ function callback(target) {
 function ownError(error) {
     let e = error;
     for (let depth = 0; e !== null && typeof e === "object" && depth < 8; depth += 1) {
-        if (e instanceof Refused || e instanceof OperationFailed || isUnreadable(e))
+        if (e instanceof PlatformError)
             return e;
         e = memberOf(e, "cause");
     }
@@ -245,9 +246,11 @@ function context(raw, structures) {
         },
     });
 }
-/** The response of a Refused that escaped `fetch`. */
+/** The response of a refusal that escaped `fetch`. */
 function refusedResponse(error) {
-    return new Response(JSON.stringify({ refusal: error.refusal, fix: error.fix }), {
+    // What the host gave as the refusal: `detail` is it, but for a reason this SDK does not know.
+    const refusal = PlatformError.is(error, "unknown") ? error.detail.raw : error.detail;
+    return new Response(JSON.stringify({ refusal, fix: error.fix }), {
         status: 403,
         headers: { "content-type": "application/json" },
     });
@@ -257,8 +260,8 @@ function refusedResponse(error) {
 const FETCH_WRAPPED = Symbol.for("vm.sdk.fetch");
 /**
  * `fetch` of the platform, its rejections made the SDK's: a refusal
- * (`error.refused`, as the platform's glue leaves it) is a `Refused`, a
- * failure (`error.failure`) an `OperationFailed`. Every other rejection, and
+ * (`error.refused`, as the platform's glue leaves it) is a `PlatformError` that
+ * is `refused`, a failure (`error.failure`) one that is not. Every other rejection, and
  * the `Response` of an allowed call, is left as it is.
  */
 function wrapFetch() {
@@ -314,7 +317,7 @@ export function serve(app, structures) {
                 return await Reflect.apply(handler, app, [request, context(raw, declared)]);
             }
             catch (error) {
-                if (error instanceof Refused)
+                if (error instanceof PlatformError && error.refused)
                     return refusedResponse(error);
                 throw error;
             }

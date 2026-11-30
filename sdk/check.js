@@ -16,6 +16,8 @@
 //   5. A bundle made by the tooling, evaluated, has the errors by their
 //      names: esbuild must not rename the classes.
 //
+//   6. What the host's own writers make (wire-samples.json) is read by wire.js.
+//
 // Behaviour is tested from outside, in blackbox/.
 import fs from "node:fs";
 import os from "node:os";
@@ -133,18 +135,71 @@ function goesToUnknown(checker, node) {
   const contextual = checker.getContextualType(node);
   return contextual !== undefined && (contextual.flags & ts.TypeFlags.Unknown) !== 0;
 }
-const allowed = JSON.parse(fs.readFileSync(path.join(here, "boundaries.json"), "utf8")).boundaries;
-for (const name of new Set([...Object.keys(counts), ...Object.keys(allowed)])) {
-  for (const kind of new Set([...Object.keys(counts[name] ?? {}), ...Object.keys(allowed[name] ?? {})])) {
-    const found = counts[name]?.[kind] ?? 0;
-    const counted = allowed[name]?.[kind] ?? 0;
-    if (found !== counted) {
-      problems.push(
-        `${name}: ${found} \`${kind}\`, boundaries.json counts ${counted}: a cast is a named boundary where the host hands over an untyped value; add one only with its comment, and count it`,
-      );
+// The template and the fixture projects are written with the SDK: what they
+// cast is counted the same way, by syntax alone (a project is compiled by its
+// own tests). The template has none; a fixture counts the ones that force a
+// call past the types on purpose, each file with its reason (`projects`).
+const root = path.resolve(here, "..");
+function tsFilesUnder(folder) {
+  const found = [];
+  if (!fs.existsSync(folder)) return found;
+  for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
+    const full = path.join(folder, entry.name);
+    if (entry.isDirectory()) {
+      if (entry.name !== "node_modules" && !entry.name.startsWith(".")) found.push(...tsFilesUnder(full));
+    } else if (entry.name.endsWith(".ts")) {
+      found.push(full);
     }
   }
+  return found;
 }
+const projectCounts = {};
+for (const file of [
+  ...tsFilesUnder(path.join(root, "crates", "vibe", "template")),
+  ...tsFilesUnder(path.join(root, "blackbox", "fixtures", "sdk")),
+]) {
+  const source = ts.createSourceFile(file, fs.readFileSync(file, "utf8"), ts.ScriptTarget.Latest, true);
+  const name = path.relative(root, file);
+  const bump = (kind) => {
+    projectCounts[name] ??= {};
+    projectCounts[name][kind] = (projectCounts[name][kind] ?? 0) + 1;
+  };
+  const visit = (node) => {
+    if (ts.isAsExpression(node)) {
+      const isConst = ts.isTypeReferenceNode(node.type) && node.type.typeName.getText(source) === "const";
+      if (!isConst) bump("as");
+    } else if (ts.isTypeAssertionExpression(node)) {
+      bump("as");
+    } else if (ts.isNonNullExpression(node)) {
+      bump("non-null");
+    } else if (node.kind === ts.SyntaxKind.AnyKeyword) {
+      bump("any");
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  for (const _ of source.text.matchAll(/@ts-(?:ignore|expect-error|nocheck)/g)) bump("directive");
+}
+
+const table = JSON.parse(fs.readFileSync(path.join(here, "boundaries.json"), "utf8"));
+const allowed = table.boundaries;
+const compare = (found, counted, why) => {
+  for (const name of new Set([...Object.keys(found), ...Object.keys(counted)])) {
+    for (const kind of new Set([...Object.keys(found[name] ?? {}), ...Object.keys(counted[name] ?? {})])) {
+      if (kind === "why") continue;
+      const have = found[name]?.[kind] ?? 0;
+      const want = counted[name]?.[kind] ?? 0;
+      if (have !== want) {
+        problems.push(`${name}: ${have} \`${kind}\`, boundaries.json counts ${want}: ${why}`);
+      }
+    }
+    if (counted[name] !== undefined && typeof counted[name].why !== "string") {
+      problems.push(`${name}: boundaries.json counts casts here and gives no \`why\``);
+    }
+  }
+};
+compare(counts, allowed, "a cast is a named boundary where the host hands over an untyped value; add one only with its comment, and count it");
+compare(projectCounts, table.projects, "a project's cast is counted with its reason in `projects`: it forces a call past the types on purpose, or it is removed");
 
 // 4. The declarations compile with nothing skipped, and the modules load.
 const declared = ts.createProgram([path.join(here, "index.d.ts"), path.join(here, "runtime.d.ts")], {
@@ -178,7 +233,7 @@ try {
   fs.mkdirSync(path.join(project, "src"));
   fs.writeFileSync(
     path.join(project, "src", "index.ts"),
-    `import { defineApp, defineManifest, OperationFailed, Refused } from "@vm/sdk";
+    `import { defineApp, defineManifest, PlatformError } from "@vm/sdk";
 const manifest = defineManifest({ resources: {} });
 async function seen(what: unknown) {
   try {
@@ -189,16 +244,16 @@ async function seen(what: unknown) {
     return {
       name: error.name,
       constructor: error.constructor.name,
-      isRefused: error instanceof Refused,
-      isFailed: error instanceof OperationFailed,
+      isPlatformError: error instanceof PlatformError,
       isError: error instanceof Error,
+      is: PlatformError.is(error, "host-not-listed") ? "host-not-listed" : PlatformError.is(error, "limit") ? "limit" : null,
     };
   }
 }
 export default defineApp(manifest, {
   async fetch() {
     return Response.json({
-      classes: [Refused.name, OperationFailed.name],
+      className: PlatformError.name,
       refused: await seen("refused"),
       failed: await seen("failed"),
     });
@@ -213,7 +268,7 @@ export default defineApp(manifest, {
     const sandbox = {
       Response, Request, URL, TextDecoder, TextEncoder, ReadableStream, Blob, Headers, console,
       fetch: async (url) => {
-        if (String(url).endsWith("refused")) throw { refused: { refusal: { reason: "not-declared" }, fix: "declare it" } };
+        if (String(url).endsWith("refused")) throw { refused: { refusal: { reason: "host-not-listed", host: "example.invalid" }, fix: "ask" } };
         throw { failure: { kind: "limit", limit: "time" } };
       },
     };
@@ -224,9 +279,9 @@ export default defineApp(manifest, {
     });
     const said = await answer.json();
     const want = {
-      classes: ["Refused", "OperationFailed"],
-      refused: { name: "Refused", constructor: "Refused", isRefused: true, isFailed: false, isError: true },
-      failed: { name: "OperationFailed", constructor: "OperationFailed", isRefused: false, isFailed: true, isError: true },
+      className: "PlatformError",
+      refused: { name: "PlatformError", constructor: "PlatformError", isPlatformError: true, isError: true, is: "host-not-listed" },
+      failed: { name: "PlatformError", constructor: "PlatformError", isPlatformError: true, isError: true, is: "limit" },
     };
     if (JSON.stringify(said) !== JSON.stringify(want)) {
       problems.push(`bundle: the errors in a deployed bundle are ${JSON.stringify(said)}, wanted ${JSON.stringify(want)}`);
@@ -234,6 +289,46 @@ export default defineApp(manifest, {
   }
 } finally {
   fs.rmSync(project, { recursive: true, force: true });
+}
+
+// 6. What the host's own writers make (sdk/wire-samples.json, written by
+// crates/vibe/src/gateway/wire_samples.rs, which a host test holds to them)
+// is read by wire.js: every sample parses, a refusal's code is its reason, a
+// failure's its kind, and every refusal reason has a sample.
+{
+  const wire = await import("./wire.js");
+  const vocabulary = await import("./vocabulary.js");
+  const samples = JSON.parse(fs.readFileSync(path.join(here, "wire-samples.json"), "utf8"));
+  const attempt = (what, make) => {
+    try {
+      return make();
+    } catch (error) {
+      problems.push(`wire-samples.json, ${what}: wire.js cannot read what the host writes: ${error instanceof Error ? error.message : String(error)}`);
+      return undefined;
+    }
+  };
+  for (const [i, sample] of samples.tables.entries()) {
+    const table = attempt(`tables[${i}]`, () => wire.tableOf(sample.ok));
+    if (table !== undefined && table.rows.some((row) => row.length !== table.columns.length)) problems.push(`tables[${i}]: a row is not as wide as its columns`);
+  }
+  const reasons = new Set();
+  for (const [i, sample] of samples.refusals.entries()) {
+    const error = attempt(`refusals[${i}]`, () => wire.refusedOf(sample));
+    if (error === undefined) continue;
+    reasons.add(sample.refusal.reason);
+    if (error.code !== sample.refusal.reason || !error.refused) problems.push(`refusals[${i}]: read as the code ${error.code}, not ${sample.refusal.reason}`);
+    if (JSON.stringify(Object.entries(error.detail).sort()) !== JSON.stringify(Object.entries(sample.refusal).sort())) {
+      problems.push(`refusals[${i}]: the detail is not the refusal as the host wrote it`);
+    }
+  }
+  for (const reason of vocabulary.REFUSAL_REASONS) {
+    if (!reasons.has(reason)) problems.push(`wire-samples.json has no refusal of the reason ${reason}: add one to gateway/wire_samples.rs`);
+  }
+  for (const [i, sample] of samples.failures.entries()) {
+    const error = attempt(`failures[${i}]`, () => wire.failedOf(sample));
+    if (error !== undefined && (error.code !== sample.kind || error.refused)) problems.push(`failures[${i}]: read as the code ${error.code}, not ${sample.kind}`);
+  }
+  for (const [i, sample] of samples.infos.entries()) attempt(`infos[${i}]`, () => wire.infoOf(sample));
 }
 
 for (const p of problems) console.log(p);

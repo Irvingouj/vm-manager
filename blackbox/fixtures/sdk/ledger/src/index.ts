@@ -37,7 +37,7 @@
 //                              current_setting('transaction_isolation') and
 //                              ('transaction_read_only') and current_user from
 //                              inside a transaction begun with these options
-import { defineApp, OperationFailed, Refused } from "@vm/sdk";
+import { defineApp, PlatformError } from "@vm/sdk";
 import { TransactionRollbackError, asc, eq, like, sql } from "drizzle-orm";
 import manifest from "../manifest.ts";
 import { incidents } from "../resources/devops/schema.ts";
@@ -62,8 +62,9 @@ class Recorder {
 /** What a caught error was. */
 function describeError(error: unknown): Record<string, unknown> {
   const out: Record<string, unknown> = {
-    isRefused: error instanceof Refused,
-    isOperationFailed: error instanceof OperationFailed,
+    isPlatformError: error instanceof PlatformError,
+    isRefused: error instanceof PlatformError && error.refused,
+    isOperationFailed: error instanceof PlatformError && !error.refused,
     isRollbackError: error instanceof TransactionRollbackError,
     isError: error instanceof Error,
   };
@@ -73,14 +74,16 @@ function describeError(error: unknown): Record<string, unknown> {
   } else {
     out.thrown = String(error);
   }
-  if (error instanceof Refused) {
-    out.refusal = error.refusal;
-    out.fix = error.fix;
-  }
-  if (error instanceof OperationFailed) {
-    out.kind = error.kind;
-    out.code = error.code ?? null;
-    out.detail = error.detail;
+  if (error instanceof PlatformError) {
+    out.errorCode = error.code;
+    if (error.refused) {
+      out.refusal = error.detail;
+      out.fix = error.fix;
+    } else {
+      out.kind = error.code;
+      out.code = error.sqlstate ?? null;
+      out.detail = error.detail;
+    }
   }
   return out;
 }

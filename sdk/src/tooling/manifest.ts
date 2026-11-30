@@ -8,6 +8,8 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import ts from "typescript";
+import type { DeclaredAccess, ResourceKind } from "../types.js";
+import { accessLevelOf, resourceKindOf } from "../vocabulary.js";
 
 /** The platform's own names, which no Application may take (the API's `reserved-name`). */
 const RESERVED = new Set(["api", "auth", "dashboard", "git", "admin", "www"]);
@@ -32,7 +34,7 @@ export interface TakenManifest {
   readonly name: string;
   readonly description: string;
   readonly declared_access: {
-    readonly resources: Readonly<Record<string, { readonly kind: "postgres" | "storage"; readonly access: "read" | "write" }>>;
+    readonly resources: Readonly<Record<string, { readonly kind: ResourceKind; readonly access: DeclaredAccess }>>;
   };
 }
 
@@ -283,7 +285,7 @@ function validate(read: Read, argument: ts.Node): TakenManifest {
       resources.node,
     );
   }
-  const declared: Record<string, { kind: "postgres" | "storage"; access: "read" | "write" }> = {};
+  const declared: Record<string, { kind: ResourceKind; access: DeclaredAccess }> = {};
   for (const [resource, declaration] of resources.entries) {
     const where = `\`resources.${resource}\``;
     if (resource.length === 0) throw invalid("A Resource name in `resources` is empty.", declaration.node);
@@ -305,7 +307,8 @@ function validate(read: Read, argument: ts.Node): TakenManifest {
         declaration.node,
       );
     }
-    if (kind.value !== "postgres" && kind.value !== "storage") {
+    const resourceKind = resourceKindOf(kind.value);
+    if (resourceKind === undefined) {
       throw invalid(
         `${where}.kind is ${JSON.stringify(kind.value)}: the kinds are "postgres" (a shared database) and "storage" (a Storage Resource).`,
         kind.node,
@@ -315,7 +318,7 @@ function validate(read: Read, argument: ts.Node): TakenManifest {
     if (access === undefined) {
       throw invalid(`${where} has no \`access\`: give access: "read" or access: "write".`, declaration.node);
     }
-    if (access.value === "structure" && kind.value === "storage") {
+    if (access.value === "structure" && resourceKind === "storage") {
       throw invalid(
         `${where}.access is "structure": a Storage Resource has two levels, declare "read" or "write".`,
         access.node,
@@ -327,10 +330,11 @@ function validate(read: Read, argument: ts.Node): TakenManifest {
         access.node,
       );
     }
-    if (access.value !== "read" && access.value !== "write") {
+    const level = accessLevelOf(access.value);
+    if (level === undefined || level === "structure") {
       throw invalid(`${where}.access is ${JSON.stringify(access.value)}: it must be "read" or "write".`, access.node);
     }
-    declared[resource] = { kind: kind.value, access: access.value };
+    declared[resource] = { kind: resourceKind, access: level };
   }
   return { name: name.value, description: description.value, declared_access: { resources: declared } };
 }

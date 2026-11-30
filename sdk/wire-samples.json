@@ -1,0 +1,245 @@
+{
+  "//": "Made by crates/vibe/src/gateway/wire_samples.rs. Do not edit: VIBE_WRITE_VOCABULARY=1 cargo test -p vibe --lib wire_samples",
+  "failures": [
+    {
+      "kind": "statement",
+      "message": "the SQL holds several statements: send one statement per operation",
+      "reason": "several-statements"
+    },
+    {
+      "code": "23505",
+      "kind": "database",
+      "message": "duplicate key"
+    },
+    {
+      "kind": "limit",
+      "limit": "rows"
+    },
+    {
+      "kind": "unavailable"
+    },
+    {
+      "kind": "body-failed"
+    }
+  ],
+  "infos": [
+    {
+      "content_type": "application/pdf",
+      "key": "reports/q3.pdf",
+      "last_modified": "2023-11-14T22:13:20Z",
+      "size": 1234
+    }
+  ],
+  "refusals": [
+    {
+      "fix": "the platform does not call addresses inside the company's network or the machine itself, whatever the list says: only a host whose address is on the public Internet can be called",
+      "refusal": {
+        "host": "internal.example.com",
+        "reason": "address-not-allowed"
+      }
+    },
+    {
+      "fix": "a Platform administrator has disabled this Application, so the platform runs none of its operations: nothing in the code is wrong; tell the Builder, who asks their IT",
+      "refusal": {
+        "reason": "application-disabled"
+      }
+    },
+    {
+      "fix": "a Platform administrator has disabled this Application, so the platform runs none of its operations: nothing in the code is wrong; tell the Builder, who asks their IT",
+      "refusal": {
+        "host": "example.com",
+        "reason": "application-disabled"
+      }
+    },
+    {
+      "fix": "the serving Version declares \"devops\" at \"read\" and this operation needs \"write\": declare it at \"write\" and send a new Version",
+      "refusal": {
+        "declared": "read",
+        "needed": "write",
+        "reason": "declared-lower",
+        "resource": "devops"
+      }
+    },
+    {
+      "fix": "the platform is finding out the Grants on the Resource \"devops\" after a change of them whose answer was lost, so the operation was not run: try again shortly",
+      "refusal": {
+        "reason": "grants-unknown",
+        "resource": "devops"
+      }
+    },
+    {
+      "fix": "only a Platform administrator can allow a host: ask one to run `vibe admin outbound add <host>`; `vibe outbound` shows what may be called now",
+      "refusal": {
+        "host": "example.com",
+        "reason": "host-not-listed"
+      }
+    },
+    {
+      "fix": "only a Platform administrator can allow a host: ask one to run `vibe admin outbound add <host>`; `vibe outbound` shows what may be called now",
+      "refusal": {
+        "host": "b.example.com",
+        "reason": "host-not-listed",
+        "redirected_from": "a.example.com"
+      }
+    },
+    {
+      "fix": "the platform could not write the Operation log entry, so the operation was not run: try again shortly",
+      "refusal": {
+        "reason": "log-unavailable",
+        "resource": "devops"
+      }
+    },
+    {
+      "fix": "the platform could not write the Operation log entry, so the operation was not run: try again shortly",
+      "refusal": {
+        "reason": "log-unavailable"
+      }
+    },
+    {
+      "fix": "the platform could not write the Operation log entry, so the operation was not run: try again shortly",
+      "refusal": {
+        "host": "example.com",
+        "reason": "log-unavailable"
+      }
+    },
+    {
+      "fix": "the User \"u-1\" holds no Grant on \"devops\" through their Groups and this operation needs \"read\": ask  for access",
+      "refusal": {
+        "contact": "",
+        "held": null,
+        "needed": "read",
+        "reason": "no-grant",
+        "resource": "devops",
+        "user": "u-1"
+      }
+    },
+    {
+      "fix": "the User \"u-1\" holds only \"structure\" on \"devops\" through their Groups and this operation needs \"read\": ask  for access",
+      "refusal": {
+        "contact": "",
+        "held": "structure",
+        "needed": "read",
+        "reason": "no-grant",
+        "resource": "devops",
+        "user": "u-1"
+      }
+    },
+    {
+      "fix": "no request in flight: call the platform while handling a request, not at the top level of the script, and not from a timer or a reference kept after the request is over",
+      "refusal": {
+        "reason": "no-request"
+      }
+    },
+    {
+      "fix": "no request in flight: call the platform while handling a request, not at the top level of the script, and not from a timer or a reference kept after the request is over",
+      "refusal": {
+        "host": "example.com",
+        "reason": "no-request"
+      }
+    },
+    {
+      "fix": "the serving Version does not declare the Resource \"devops\": add it to declared_access.resources (kind \"postgres\", access \"write\" or higher) and send a new Version",
+      "refusal": {
+        "reason": "not-declared",
+        "resource": "devops"
+      }
+    },
+    {
+      "fix": "the serving Version declares \"devops\" with kind \"postgres\", a database, and this is an operation on Storage: declare it with kind \"storage\" (access \"write\" or higher), or use it as a database with db(...)",
+      "refusal": {
+        "declared_kind": "postgres",
+        "kind": "storage",
+        "reason": "not-declared",
+        "resource": "devops"
+      }
+    },
+    {
+      "fix": "an Application calls the outside over `https:` only, with no user or password in the address: use `https://<host>/...`",
+      "refusal": {
+        "host": "example.com",
+        "reason": "not-https"
+      }
+    },
+    {
+      "fix": "an Application calls the outside over `https:` only, with no user or password in the address: use `https://<host>/...`",
+      "refusal": {
+        "host": null,
+        "reason": "not-https"
+      }
+    },
+    {
+      "fix": "acting as the Application is only for its own database, not the Resource \"devops\": act as the User",
+      "refusal": {
+        "reason": "not-own-database",
+        "resource": "devops"
+      }
+    },
+    {
+      "fix": "no Resource named \"devops\" is registered: check the name, or ask a Platform administrator to register it",
+      "refusal": {
+        "reason": "not-registered",
+        "resource": "devops"
+      }
+    },
+    {
+      "fix": "the Resource \"devops\" is registered as Storage (a place of files), not as a database: declare it with kind \"storage\" and use its files with storage(...)",
+      "refusal": {
+        "kind": "postgres",
+        "reason": "not-registered",
+        "registered_kind": "storage",
+        "resource": "devops"
+      }
+    },
+    {
+      "fix": "an Application does not call the platform itself (its own domain, another Application, or the API) with `fetch`: use the platform's own operations instead",
+      "refusal": {
+        "host": "api.example.test",
+        "reason": "platform-itself"
+      }
+    },
+    {
+      "fix": "the platform has no operation \"nope\" on env.VM",
+      "refusal": {
+        "reason": "unknown-operation"
+      }
+    }
+  ],
+  "tables": [
+    {
+      "ok": {
+        "columns": [
+          "id",
+          "name",
+          "ok"
+        ],
+        "row_count": 2,
+        "rows": [
+          [
+            "1",
+            "a",
+            "t"
+          ],
+          [
+            "2",
+            null,
+            "f"
+          ]
+        ],
+        "types": [
+          23,
+          25,
+          16
+        ]
+      }
+    },
+    {
+      "ok": {
+        "columns": [],
+        "row_count": 0,
+        "rows": [],
+        "rows_affected": 3,
+        "types": []
+      }
+    }
+  ]
+}

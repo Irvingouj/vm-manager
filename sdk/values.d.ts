@@ -5,20 +5,6 @@ export declare const memberOf: (value: unknown, name: string) => unknown;
 /** `Array.isArray`, as a guard for a list of unknown things (not of `any`). */
 export declare const isList: (value: unknown) => value is readonly unknown[];
 /**
- * `query` for a select (also one whose main statement after `with` is a
- * select, and a set operation of selects, which Drizzle writes as
- * `(select ...) union (select ...)`), `execute` otherwise.
- */
-export declare function operationOf(sql: string): "query" | "execute";
-/**
- * The word that says what the statement does (`select`, `insert`,
- * `update`, `delete`, ...), lower-cased: its first word, or, after a `with`
- * list, the main statement's; looking inside a statement that begins with a
- * parenthesis. Comments, quoted identifiers, string constants (also E''
- * and dollar-quoted) and parameters are skipped. Null when there is none.
- */
-export declare function mainVerb(sql: string): string | null;
-/**
  * A parameter as the raw interface takes it: null, a string or a boolean.
  * Numbers and BigInts as their decimal text, a Date as its ISO instant, an
  * array as a Postgres array literal, bytes as `\x` hex, any other object as

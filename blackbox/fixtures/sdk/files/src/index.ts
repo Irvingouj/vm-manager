@@ -45,8 +45,7 @@
 //                                    calls, forced: { answers }
 import {
   defineApp,
-  OperationFailed,
-  Refused,
+  PlatformError,
   type FileInfo,
   type FileList,
   type FileBody,
@@ -110,22 +109,24 @@ function describeList(list: FileList): unknown {
 }
 
 function describeError(e: unknown): unknown {
-  if (e instanceof Refused) {
+  if (e instanceof PlatformError && e.refused) {
     return {
       name: e.name,
       isRefused: true,
       isError: e instanceof Error,
       message: e.message,
-      refusal: e.refusal,
+      errorCode: e.code,
+      refusal: e.detail,
       fix: e.fix,
     };
   }
-  if (e instanceof OperationFailed) {
+  if (e instanceof PlatformError) {
     return {
       name: e.name,
       isOperationFailed: true,
       isError: e instanceof Error,
-      kind: e.kind,
+      errorCode: e.code,
+      kind: e.code,
       detail: e.detail,
     };
   }

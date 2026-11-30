@@ -232,8 +232,10 @@ fn the_released_tool_has_one_list_of_targets() {
 // ---------------------------------------------------------------- the host's words in the SDK
 //
 // The words the host says to Application code are written in Rust (the
-// gateway), and again in the SDK's types (`sdk/src/types.ts`), where Application code is
-// typed against them. Nothing ties the two, so these tests do: a word the
+// gateway), and again in the SDK's vocabulary (`sdk/src/vocabulary.ts`, rendered from the
+// enums of `crates/vibe/src/gateway/vocabulary.rs`), where Application code is typed against
+// them. The enums are the one source; the gateway's writers still write literals, so these
+// tests hold what the gateway writes to the enums: a word the
 // host can say and the types lack makes a correct program not compile (the
 // template's own advice once needed a cast for `host-not-listed`); a word the
 // types have and the host never says is a branch that never runs.
@@ -526,17 +528,19 @@ fn quoted_after(text: &str, before: &str) -> BTreeSet<String> {
 }
 
 /// The words that follow `after` inside the `export type NAME = ...;` of
-/// `sdk/src/types.ts`: its text up to the first empty line.
-fn declared_words(name: &str, after: &str) -> BTreeSet<String> {
-    let dts = read("sdk/src/types.ts");
-    let at = dts
-        .find(&format!("export type {name} ="))
-        .unwrap_or_else(|| panic!("sdk/src/types.ts: no `export type {name} =`"));
-    let body = &dts[at..];
+/// The words of the list `name` in `sdk/src/vocabulary.ts`: the file the
+/// host's own enums render (`crates/vibe/src/gateway/vocabulary.rs`), so that
+/// the words the gateway's source writes are held to the enums' too.
+fn vocabulary_words(name: &str) -> BTreeSet<String> {
+    let text = read("sdk/src/vocabulary.ts");
+    let at = text
+        .find(&format!("export const {name} = ["))
+        .unwrap_or_else(|| panic!("sdk/src/vocabulary.ts: no `export const {name}`"));
+    let body = &text[at..];
     let end = body
-        .find("\n\n")
-        .unwrap_or_else(|| panic!("sdk/src/types.ts: {name} does not end"));
-    quoted_after(&body[..end], after)
+        .find("] as const;")
+        .unwrap_or_else(|| panic!("sdk/src/vocabulary.ts: {name} does not end"));
+    quoted(&body[..end]).into_iter().collect()
 }
 
 /// The gateway's files (every one: any can make a refusal or an answer) and
@@ -579,9 +583,9 @@ fn assert_same_words(what: &str, host: &BTreeSet<String>, sdk: &BTreeSet<String>
     let extra: Vec<_> = sdk.difference(host).collect();
     assert!(
         missing.is_empty() && extra.is_empty(),
-        "the {what} differ between the host ({where_}) and sdk/src/types.ts. The host says, and \
-         the types lack: {missing:?}. The types have, and the host never says: {extra:?}. \
-         Change both, and blackbox/CONTRACT.md."
+        "the {what} differ between the host ({where_}) and sdk/src/vocabulary.ts (the host's enums, rendered). The host's source says, and \
+         the vocabulary lacks: {missing:?}. The vocabulary has, and the host's source never says: {extra:?}. \
+         Change gateway/vocabulary.rs and the source, regenerate the vocabulary, and blackbox/CONTRACT.md."
     );
 }
 
@@ -591,7 +595,7 @@ fn the_sdk_types_every_reason_the_host_refuses_with_and_no_other() {
     assert_all_readable(
         "refusal's reason",
         &words,
-        "write it as a literal or a constant, so that the SDK's `Refusal` can be held to it; \
+        "write it as a literal or a constant, so that the vocabulary's `REFUSAL_REASONS` can be held to it; \
          a constant is a `const NAME: &str = \"word\";` line of the same file or of gateway/mod.rs",
     );
     let host = words.found;
@@ -599,7 +603,7 @@ fn the_sdk_types_every_reason_the_host_refuses_with_and_no_other() {
         host.len() >= 14,
         "the host's refusal reasons were not read: {host:?}"
     );
-    let sdk = declared_words("Refusal", "reason:");
+    let sdk = vocabulary_words("REFUSAL_REASONS");
     assert_same_words("refusal reasons", &host, &sdk, "crates/vibe/src/gateway/");
 }
 
@@ -609,14 +613,14 @@ fn the_sdk_types_every_kind_of_failure_the_host_answers_with_and_no_other() {
     assert_all_readable(
         "failure's kind",
         &words,
-        "write it as a literal or a constant, so that the SDK's `OperationErrorKind` can be held to it",
+        "write it as a literal or a constant, so that the vocabulary's `FAILURE_KINDS` can be held to it",
     );
     let host = words.found;
     assert!(
         host.len() >= 16,
         "the host's kinds of failure were not read: {host:?}"
     );
-    let sdk = declared_words("OperationErrorKind", "|");
+    let sdk = vocabulary_words("FAILURE_KINDS");
     assert_same_words("kinds of failure", &host, &sdk, "crates/vibe/src/gateway/");
 }
 
@@ -626,7 +630,7 @@ fn the_sdk_types_every_limit_the_host_names_and_no_other() {
     assert_all_readable(
         "limit's name",
         &words,
-        "write it as a literal or a constant, so that the SDK's `LimitWord` can be held to it",
+        "write it as a literal or a constant, so that the vocabulary's `LIMIT_WORDS` can be held to it",
     );
     // `Limit::name` of a statement: `Self::Rows => "rows",`.
     let executor = support::code_of(&read("crates/vibe/src/executor/mod.rs"));
@@ -638,7 +642,7 @@ fn the_sdk_types_every_limit_the_host_names_and_no_other() {
     words.found.extend(quoted_after(limit, "=>"));
     let host = words.found;
     assert!(host.len() >= 8, "the host's limits were not read: {host:?}");
-    let sdk = declared_words("LimitWord", "|");
+    let sdk = vocabulary_words("LIMIT_WORDS");
     assert_same_words(
         "limits",
         &host,
@@ -765,8 +769,9 @@ fn the_sdk_package_ships_its_code_and_not_its_own_checks() {
     // table of its casts), its source and its compiler's configuration stay
     // out. A new file of the SDK that is not named there would be missing
     // from the package, so each is either named or one of these.
-    const CHECKS: [&str; 8] = [
+    const CHECKS: [&str; 9] = [
         "check.js",
+        "wire-samples.json",
         "build.js",
         "check-own-structure.d.ts",
         "boundaries.json",

@@ -1,11 +1,13 @@
+import { PlatformError } from "./errors.js";
 import type { StructureChange } from "./types.js";
+import { type ChangeActor } from "./vocabulary.js";
 /**
  * What the SDK throws when the platform's answer is not what the contract
- * says: a plain `Error`, neither a `Refused` nor an `OperationFailed`,
- * which are what the host itself answers.
+ * says: a `PlatformError` of the code `unreadable` (the SDK's own; not a
+ * refusal and not a failure the host reported).
  */
-export declare function unreadable(): Error;
-/** Whether `error` is one `unreadable()` made. */
+export declare function unreadable(what?: string): PlatformError<"unreadable">;
+/** Whether `error` is the one `unreadable()` makes. */
 export declare function isUnreadable(error: unknown): boolean;
 /** One text value of a row (Postgres's own print of it), or null. */
 export type Cell = string | null;
@@ -19,15 +21,13 @@ export interface Table {
 }
 /** The `ok` of `query` and `execute` asked with `values: "text"`. */
 export declare function tableOf(answer: unknown): Table;
-/** The user or the application, or the migration, that made a change. */
-export type Author = "user" | "application" | "migration";
 /** What every change has. */
 export interface WireCommon {
     readonly id: string;
     readonly at: string;
     readonly userId: string;
     readonly application: string;
-    readonly actor: Author;
+    readonly actor: ChangeActor;
     readonly request: string | null;
     readonly migration: string | null;
 }
@@ -78,3 +78,7 @@ export interface WireList {
 }
 /** The `ok` of `storage.list`. */
 export declare function listOf(value: unknown): WireList;
+/** The `PlatformError` of the host's `{ refused: { refusal, fix } }`. */
+export declare function refusedOf(answer: unknown): PlatformError;
+/** The `PlatformError` of the host's `{ error: { kind, ... } }`. */
+export declare function failedOf(answer: unknown): PlatformError;

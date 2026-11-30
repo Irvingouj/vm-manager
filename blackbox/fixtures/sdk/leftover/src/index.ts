@@ -7,7 +7,7 @@
 // and print what they got, each line starting with "LATE " and holding JSON
 // (printing is the only way such code can tell anyone). GET /now uses the
 // same handles while the request is in flight.
-import { defineApp, Refused } from "@vm/sdk";
+import { defineApp, PlatformError } from "@vm/sdk";
 import manifest from "../manifest.ts";
 import { notes } from "./db/schema.ts";
 
@@ -24,7 +24,8 @@ async function attempt(use: () => PromiseLike<unknown[]>): Promise<Outcome> {
 
 function describeError(error: unknown): Record<string, unknown> {
   const out: Record<string, unknown> = {
-    isRefused: error instanceof Refused,
+    isPlatformError: error instanceof PlatformError,
+    isRefused: error instanceof PlatformError && error.refused,
     isError: error instanceof Error,
   };
   if (error instanceof Error) {
@@ -33,8 +34,9 @@ function describeError(error: unknown): Record<string, unknown> {
   } else {
     out.thrown = String(error);
   }
-  if (error instanceof Refused) {
-    out.refusal = error.refusal;
+  if (error instanceof PlatformError && error.refused) {
+    out.errorCode = error.code;
+    out.refusal = error.detail;
     out.fix = error.fix;
   }
   return out;

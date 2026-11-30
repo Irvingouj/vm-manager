@@ -20,6 +20,7 @@ import { type Column, getTableColumns, is } from "drizzle-orm";
 import { getTableConfig, PgTable } from "drizzle-orm/pg-core";
 import type { Run } from "./storage.js";
 import type { Change } from "./types.js";
+import type { OperationActor } from "./vocabulary.js";
 import { decodeRows, encodeParam, memberOf } from "./values.js";
 import { type Cells, historyOf, type WireChange } from "./wire.js";
 
@@ -34,7 +35,7 @@ interface Described {
 }
 
 /** The own database, as a host operation's target. */
-export type OwnTarget = { readonly own: true; readonly as: "user" | "application" };
+export type OwnTarget = { readonly own: true; readonly as: OperationActor };
 
 /** What `history` forced onto a shared database's handle throws. */
 export const NOT_SHARED =

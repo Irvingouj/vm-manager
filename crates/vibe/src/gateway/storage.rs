@@ -562,7 +562,7 @@ fn body_failed() -> Value {
 }
 
 /// A file's metadata as every answer gives it.
-fn metadata_json(metadata: &Metadata) -> Map<String, Value> {
+pub(super) fn metadata_json(metadata: &Metadata) -> Map<String, Value> {
     let mut object = Map::with_capacity(5);
     object.insert("key".into(), metadata.key.as_str().into());
     object.insert("size".into(), metadata.size.into());

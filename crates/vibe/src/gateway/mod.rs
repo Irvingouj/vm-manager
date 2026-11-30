@@ -75,6 +75,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use authz::{AccessLevel, Question};
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::runtime::Handle;
 use tokio::sync::{Semaphore, mpsc, oneshot};
@@ -84,6 +85,10 @@ mod calls;
 mod fetch;
 mod storage;
 mod transaction;
+#[cfg(test)]
+mod vocabulary;
+#[cfg(test)]
+mod wire_samples;
 
 pub(crate) use calls::{Guard, Took};
 pub use calls::{ProgramCalls, RequestCalls, WORD_BYTES, WORD_CALLS, WORD_PROGRAM};
@@ -1171,6 +1176,12 @@ impl Gateway for PlatformGateway {
         match operation {
             "query" => self.on_database(Kind::Query, in_flight, active, args, held),
             "execute" => self.on_database(Kind::Execute, in_flight, active, args, held),
+            // The host says whether the statement reads or writes (the SDK
+            // reads no SQL): a `query` for a SELECT, an `execute` otherwise.
+            "sql" => {
+                let kind = Statement::deserialize(args).map_or(Kind::Query, Statement::kind);
+                self.on_database(kind, in_flight, active, args, held)
+            }
             "history" => self.history(in_flight, active, args, held),
             "tx.begin" => self.begin(in_flight, active, args, held),
             "tx.commit" => self.end(in_flight, active, args, held, true),
@@ -1199,6 +1210,25 @@ impl Gateway for PlatformGateway {
 
     fn fetch(&self, in_flight: &Arc<InFlight>, active: bool, args: &Value) -> FetchDecision {
         self.fetch_call(in_flight, active, args)
+    }
+}
+
+/// The one member of an `sql` call the host reads to decide what it is.
+#[derive(Deserialize)]
+struct Statement<'a> {
+    sql: Option<&'a str>,
+}
+
+impl Statement<'_> {
+    /// A `query` when the statement is a SELECT, an `execute` when it is
+    /// anything else. A call with no readable `sql` is the `query` it would
+    /// be as a `query`, which refuses it as malformed before anything is
+    /// sent.
+    fn kind(self) -> Kind {
+        match self.sql {
+            Some(sql) if !statement::reads(sql) => Kind::Execute,
+            _ => Kind::Query,
+        }
     }
 }
 

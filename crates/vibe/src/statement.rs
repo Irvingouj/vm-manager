@@ -35,6 +35,31 @@ pub const MAX_PARSED_BYTES: usize = 1024 * 1024;
 /// where the cut falls.
 pub const MAX_RECORDED_BYTES: usize = 16 * 1024;
 
+/// Whether the one statement of `sql` is a read: its parse tree's top node is
+/// a `SELECT` (with or without `WITH`; a `VALUES` or `TABLE` list is one to
+/// Postgres's parser too). What does not parse, is longer than
+/// [`MAX_PARSED_BYTES`], or is anything else is not a read: it is run as a
+/// write, where Postgres says what is wrong with it. This is the host's
+/// classification, which the SDK's `sql` operation asks for (ADR 0031): the
+/// SDK reads no SQL of its own.
+pub fn reads(sql: &str) -> bool {
+    use pg_query::NodeEnum;
+    if sql.len() > MAX_PARSED_BYTES {
+        return false;
+    }
+    let Ok(parsed) = pg_query::parse(sql, 0) else {
+        return false;
+    };
+    let mut statements = parsed.protobuf.stmts.iter();
+    let (Some(first), None) = (statements.next(), statements.next()) else {
+        return false;
+    };
+    matches!(
+        first.stmt.as_ref().and_then(|node| node.node.as_ref()),
+        Some(NodeEnum::SelectStmt(_))
+    )
+}
+
 /// `sql` with every constant replaced and its comments removed, or
 /// [`UNPARSED`].
 pub fn without_values(sql: &str) -> String {
@@ -131,6 +156,37 @@ fn cut(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_select_reads_and_every_other_statement_writes() {
+        for reads_it in [
+            "select 1",
+            "  -- a comment\n SELECT * from t where a = $1",
+            "(select 1) union (select 2)",
+            "with a as (select 1) select * from a",
+            "with recursive a(n) as (select 1 union all select n + 1 from a where n < 3) select n from a",
+            "select 'insert into x' as s",
+            "values (1), (2)",
+        ] {
+            assert!(reads(reads_it), "{reads_it}");
+        }
+        for writes_it in [
+            "insert into t values (1)",
+            "update t set a = 1",
+            "delete from t",
+            "with a as (insert into t values (1) returning *) insert into u select * from a",
+            "create table t (a int)",
+            "select 1; select 2",
+            "selec 1",
+            "",
+        ] {
+            assert!(!reads(writes_it), "{writes_it}");
+        }
+        assert!(!reads(&format!(
+            "select '{}'",
+            "a".repeat(MAX_PARSED_BYTES)
+        )));
+    }
 
     #[test]
     fn a_statement_with_only_parameters_is_kept_as_written() {
