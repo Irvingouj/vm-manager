@@ -420,6 +420,10 @@ async fn record_page_request(mut request: Request, next: Next) -> Response {
 /// escape (feature `query`), and `CatchPanicLayer`'s answer to a handler's
 /// panic (`tower-http`, `catch-panic`).
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_types,
+    reason = "the facts are about axum itself, `Path` included: what it does with an escape is why `Named` exists"
+)]
 mod axum_facts {
     use axum::Router;
     use axum::body::Body;

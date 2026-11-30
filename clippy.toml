@@ -7,26 +7,31 @@ allow-expect-in-tests = true
 allow-panic-in-tests = true
 allow-indexing-slicing-in-tests = true
 
+# Not here, though rules 19 and 22 say it, because a file this workspace may
+# not edit (or the harness crate) trips each of them in a real clippy run
+# (2026-11-30). blackbox/tests/structure_classes.rs holds each with a counted
+# table that only shrinks. The entries, to add when the file named is fixed:
+#   uuid::Uuid::new_v4             gateway/transaction.rs (2), tool/local/rows.rs (1)
+#   getrandom::fill               random.rs (the one home), tool/local/{control (2), download, postgres}.rs, tool/project_tools.rs
+#   ring::rand::SystemRandom::new  blackbox/src/{connection, firefox, oidc, ports, tool_sign_ins}.rs
+#   std::fs::rename               disk.rs (the one home), blackbox/src/{own_tls, postgres (2), program}.rs, tool/local/{control, download, postgres}.rs
+#   std::fs::set_permissions      disk.rs, blackbox/src/{generate (2), install, program, storage (2), tool (3)}.rs
+#   std::os::unix::fs::PermissionsExt::from_mode   disk.rs (2), the same blackbox/src files
+#   std::os::unix::fs::OpenOptionsExt::mode        disk.rs, blackbox/src/postgres.rs, tool/local/{control, postgres (5), run}.rs
+#   std::os::unix::fs::DirBuilderExt::mode         disk.rs, blackbox/src/postgres.rs, tool/local/{download (2), postgres}.rs, tool/project_tools.rs
+#   std::fs::File::set_permissions                 disk.rs
+# (`#[expect]` in disk.rs and random.rs would take care of the homes; the
+# other files are not ours to edit.)
+
 # Never an unbounded channel (AGENTS.md, Rust rules): every queue has a stated
 # bound and a stated behaviour when full. `allow-invalid` keeps the entries for
 # crates we do not depend on (yet) from being reported as unresolved paths.
-# Not here, though rules 19 and 22 say it, because a file this workspace may not
-# edit trips each of them (the black-box harness for the mode, rename and
-# SystemRandom entries; gateway/transaction.rs for Uuid::new_v4; tool/local/
-# control.rs for getrandom::fill). blackbox/tests/structure_classes.rs holds them
-# with counted tables that only shrink. The entries, to add when the table is
-# empty:
-# { path = "uuid::Uuid::new_v4", reason = "panics when the random source fails (rule 4): use crate::random::uuid (AGENTS.md, rule 19)" },
-# { path = "getrandom::fill", reason = "the one source of randomness is crate::random (AGENTS.md, rule 19)" },
-# { path = "getrandom::getrandom", reason = "the one source of randomness is crate::random (AGENTS.md, rule 19)", allow-invalid = true },
-# { path = "ring::rand::SystemRandom::new", reason = "the one source of randomness is crate::random (AGENTS.md, rule 19)", allow-invalid = true },
-# { path = "std::fs::rename", reason = "a file lands through crate::disk::write_atomic (AGENTS.md, rule 22)" },
-# { path = "std::fs::set_permissions", reason = "a mode is a named one of crate::disk (AGENTS.md, rule 22)" },
-# { path = "tokio::fs::rename", reason = "a file lands through crate::disk::write_atomic (AGENTS.md, rule 22)", allow-invalid = true },
-# { path = "std::os::unix::fs::OpenOptionsExt::mode", reason = "a mode is a named one of crate::disk (AGENTS.md, rule 22)" },
-# { path = "std::os::unix::fs::PermissionsExt::from_mode", reason = "a mode is a named one of crate::disk (AGENTS.md, rule 22)" },
-
 disallowed-methods = [
+  { path = "getrandom::getrandom", reason = "the one source of randomness is crate::random (AGENTS.md, rule 19)", allow-invalid = true },
+  { path = "uuid::Uuid::new_v7", reason = "a clock and a random source of its own: use crate::random (AGENTS.md, rule 19)", allow-invalid = true },
+  { path = "rand::rng", reason = "the one source of randomness is crate::random (AGENTS.md, rule 19)", allow-invalid = true },
+  { path = "tokio::fs::rename", reason = "a file lands through crate::disk::write_atomic (AGENTS.md, rule 22)", allow-invalid = true },
+  { path = "tokio::fs::set_permissions", reason = "a mode is a named one of crate::disk (AGENTS.md, rule 22)", allow-invalid = true },
   { path = "tokio::sync::mpsc::unbounded_channel", reason = "unbounded: use tokio::sync::mpsc::channel with a stated bound" },
   { path = "std::sync::mpsc::channel", reason = "unbounded: use std::sync::mpsc::sync_channel with a stated bound" },
   { path = "futures::channel::mpsc::unbounded", reason = "unbounded: use futures::channel::mpsc::channel with a stated bound", allow-invalid = true },
@@ -54,4 +59,21 @@ disallowed-types = [
   { path = "futures::channel::mpsc::UnboundedReceiver", reason = "unbounded: use futures::channel::mpsc::Receiver", allow-invalid = true },
   { path = "futures_channel::mpsc::UnboundedSender", reason = "unbounded: use futures_channel::mpsc::Sender", allow-invalid = true },
   { path = "futures_channel::mpsc::UnboundedReceiver", reason = "unbounded: use futures_channel::mpsc::Receiver", allow-invalid = true },
+  # Entries for what the crate's features leave out (`json`, `form`, `query` are off,
+  # Cargo.toml) are `allow-invalid`; `RawQuery` is not listed: the Dashboard's one page
+  # that reads its raw query is a counted exception of structure_http.rs: the feature missing is the first refusal.
+  # The API's HTTP is built one way (AGENTS.md rule 17, ADR 0030): a body is read by
+  # `ApiJson`, a query by `ApiQuery`, a segment by `Named` or `RawSegment`. Axum's own
+  # readers take a broken escape, read `+` as a plus, a repeated key last and a member
+  # no type has; however they are imported, a use of one is refused here.
+  { path = "axum::Json", reason = "a body is read by ApiJson (crates/vibe/src/api/extract.rs), which refuses what the contract refuses", allow-invalid = true },
+  { path = "axum::Form", reason = "a form is read by PageForm (crates/vibe/src/page_input.rs)", allow-invalid = true },
+  { path = "axum::extract::Query", reason = "a query is read by ApiQuery or PageQuery, strictly", allow-invalid = true },
+  { path = "axum::extract::Path", reason = "a segment is read by Named or RawSegment (API), Name (pages)", allow-invalid = true },
+  { path = "axum::extract::RawForm", reason = "a form is read by PageForm", allow-invalid = true },
+  { path = "axum::extract::RawPathParams", reason = "a segment is read by Named or RawSegment, Name", allow-invalid = true },
+  { path = "axum::extract::rejection::JsonRejection", reason = "no axum Json is used", allow-invalid = true },
+  { path = "axum_extra::extract::Query", reason = "a query is read by ApiQuery or PageQuery", allow-invalid = true },
+  { path = "axum_extra::extract::Form", reason = "a form is read by PageForm", allow-invalid = true },
+  { path = "axum_extra::extract::Json", reason = "a body is read by ApiJson", allow-invalid = true },
 ]

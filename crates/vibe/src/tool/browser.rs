@@ -59,6 +59,8 @@ use super::{Ending, Exit, failed, json_of, not_success, refusal, unexpected};
 use crate::credentials::secret::Secret;
 use crate::oidc::tool::{check_code, shown_code};
 use crate::oidc::under_way::MAX_MACHINE;
+use maud::html;
+
 use crate::theme::{self, Icon, Layout, Mark, Place};
 use crate::tool_credentials::MAX_PRESENTED;
 
@@ -337,45 +339,52 @@ fn page(said: Said) -> String {
     let (title, main) = match said {
         Said::SignedIn => (
             "Signed in",
-            format!(
-                "{}<p role=\"status\">You can close this page and go back to the tool.</p>",
-                theme::state_title(Mark::Ok, Icon::Check, "The tool is signed in")
-            ),
+            html! {
+                (theme::state_title(Mark::Ok, Icon::Check, "The tool is signed in"))
+                p role="status" { "You can close this page and go back to the tool." }
+            },
         ),
         Said::NotYet => (
             "Not signed in",
-            format!(
-                "{}<p>This answer is not for the sign-in the tool is waiting for. Run <code>vibe sign-in</code> again if it has ended.</p>",
-                theme::state_title(Mark::Error, Icon::Cross, "The tool is not signed in")
-            ),
+            html! {
+                (theme::state_title(Mark::Error, Icon::Cross, "The tool is not signed in"))
+                p { "This answer is not for the sign-in the tool is waiting for. Run " code { "vibe sign-in" } " again if it has ended." }
+            },
         ),
         Said::Failed => (
             "Not signed in",
-            format!(
-                "{}<p>See what the tool says, then run <code>vibe sign-in</code> again.</p>",
-                theme::state_title(
+            html! {
+                (theme::state_title(
                     Mark::Error,
                     Icon::Cross,
-                    "The tool could not finish signing in"
-                )
-            ),
+                    "The tool could not finish signing in",
+                ))
+                p { "See what the tool says, then run " code { "vibe sign-in" } " again." }
+            },
         ),
         Said::NotHere => (
             "Not here",
-            format!(
-                "{}<p class=\"soft\">This address is the tool's own, for the sign-in it is waiting for.</p>",
-                theme::state_title(Mark::Info, Icon::Unknown, "Nothing is here")
-            ),
+            html! {
+                (theme::state_title(Mark::Info, Icon::Unknown, "Nothing is here"))
+                p.soft { "This address is the tool's own, for the sign-in it is waiting for." }
+            },
         ),
     };
-    theme::page(title, Place::Tool, Layout::Card, &main)
+    theme::page(title, Place::Tool, Layout::Card, &main).into_string()
 }
 
 /// The grant of `GET /?grant=<...>`: only that request, a query of exactly
 /// one `grant` whose value is 1 to [`MAX_PRESENTED`] characters of
 /// `A-Z a-z 0-9 - _`; `None` for anything else.
 fn grant_of(request: &Request<Incoming>) -> Option<Secret> {
-    if request.method() != Method::GET || request.uri().path() != "/" {
+    // Origin-form only (`GET /?grant=..`): a target with a scheme or an
+    // authority (`GET http://x/?grant=..`) is not what the browser sends
+    // here, and hyper would accept it.
+    if request.method() != Method::GET
+        || request.uri().path() != "/"
+        || request.uri().scheme().is_some()
+        || request.uri().authority().is_some()
+    {
         return None;
     }
     let mut grant: Option<Secret> = None;
@@ -657,6 +666,8 @@ mod port_tests {
     async fn anything_but_get_with_one_good_grant_is_404_and_gives_no_grant() {
         let cases = [
             get("/other?grant=abc", ""),
+            get("http://x/?grant=abc", ""),
+            get("http://127.0.0.1/?grant=abc", ""),
             "POST /?grant=abc HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
             get("/", ""),
             get("/?", ""),

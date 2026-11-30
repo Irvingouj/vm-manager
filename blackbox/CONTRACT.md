@@ -152,7 +152,7 @@ An answer that is not a success is:
 | 403 | The User is not a Contributor of the Application | `not-a-contributor` |
 | 403 | The request is for Platform administrators and the User is not one | `not-an-administrator` |
 | 404 | No such Application, Version or path | `not-found` |
-| 405 | A path the API has, with a method it does not have there. `HEAD` and `OPTIONS` are such methods on every path of the API (`HEAD` is not answered as `GET`). The answer carries an `allow` header listing the methods the path has, separated by `, ` (never `HEAD` or `OPTIONS`; their order is not promised); no other answer of the API carries `allow` | `method-not-allowed` |
+| 405 | A path the API has, with a method it does not have there. `HEAD` and `OPTIONS` are such methods on every path of the API (`HEAD` is not answered as `GET`), **after who is calling and who may**: someone not signed in is `401` first, and on a path whose methods are all for Platform administrators (the administrators' paths, and `/v1/resources`, whose `POST` is theirs: every method but `GET` there, `HEAD` and `OPTIONS` included) someone who is not one is `403` `not-an-administrator` first, as for any other method; only a Platform administrator (or, on a path of every User, any signed-in User) is told `405`. The answer carries an `allow` header listing the methods the path has, separated by `, ` (never `HEAD` or `OPTIONS`; their order is not promised); no other answer of the API carries `allow` | `method-not-allowed` |
 | 409 | The Application's name is taken | `name-taken` |
 | 409 | A Version's migrations do not continue the Application's earlier ones | `migrations-diverged` |
 | 413 | A body larger than 16 MiB (exactly 16 MiB is accepted) | `too-large` |
