@@ -505,6 +505,15 @@ impl Resources {
         };
         if removed {
             resource.let_go(&self.unknown);
+            // The record a removal owes is taken here, once: the API clears
+            // `removal` before it calls this when it knows the answer
+            // (`api/resources.rs`, which then writes `resource-removed`
+            // itself), so only a removal whose answer was lost is written
+            // here, by whoever finds the row gone. One race is not closed: a
+            // reading that finds the row gone after the commit and before
+            // the API's `clear_removal` takes the record here, and the API,
+            // which still knows the answer, writes it as well; the program
+            // then says `resource-removed` twice for that one removal.
             if let Some(by) = resource.take_removal() {
                 log::report(&ResourceRemoved {
                     resource: &resource.name,
