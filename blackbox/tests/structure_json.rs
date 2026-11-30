@@ -127,9 +127,11 @@ const JSON_MACRO: [(&str, usize); 65] = [
 ];
 
 /// The words `Value` and `Map` by file.
-const VALUE_AND_MAP: [(&str, usize); 47] = [
+const VALUE_AND_MAP: [(&str, usize); 49] = [
     ("crates/vibe/src/api/admin.rs", 2),
+    ("crates/vibe/src/api/error.rs", 1),
     ("crates/vibe/src/api/forms.rs", 1),
+    ("crates/vibe/src/api/inputs.rs", 1),
     ("crates/vibe/src/api/query.rs", 17),
     ("crates/vibe/src/app_logs.rs", 3),
     ("crates/vibe/src/check.rs", 12),

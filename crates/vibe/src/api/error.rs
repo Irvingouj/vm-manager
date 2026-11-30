@@ -15,6 +15,8 @@
 //! [`Unidentified`] is what the first step, who is calling, refuses with:
 //! the plain-text `401` of someone not signed in, or a `503`.
 
+use std::sync::Arc;
+
 use axum::body::Body;
 use axum::http::header::{ALLOW, CONTENT_TYPE};
 use axum::http::{HeaderValue, Method, StatusCode};
@@ -24,7 +26,6 @@ use http_body_util::Full;
 
 use crate::answer::Answer;
 use crate::platform_db::DbError;
-use crate::sign_in::NOT_SIGNED_IN_REFUSAL;
 
 /// How large a body may be on the path it came to: what the answer says of
 /// the bound it passed.
@@ -52,8 +53,14 @@ pub(crate) enum BodyProblem {
     Unknown(String),
     /// A member given twice.
     Twice(String),
-    /// A member is not of the type asked for, at this place.
-    WrongType { line: usize, column: usize },
+    /// A member is not of the type asked for: where it is (the names of the
+    /// members down to it, as `a.b[2]`; never a value) and the place in the
+    /// text.
+    WrongType {
+        path: String,
+        line: usize,
+        column: usize,
+    },
 }
 
 impl BodyProblem {
@@ -61,7 +68,7 @@ impl BodyProblem {
     /// hold a value (`invalid type: string "..."`), so it is never passed
     /// on: only the member's name, between the backticks serde puts it in
     /// for the three problems that are about a name, and the place.
-    pub(crate) fn of(error: &serde_json::Error) -> Self {
+    pub(crate) fn of(error: &serde_json::Error, path: &serde_path_to_error::Path) -> Self {
         use serde_json::error::Category;
         if error.classify() != Category::Data {
             return Self::NotJson;
@@ -82,6 +89,7 @@ impl BodyProblem {
             Self::NotAnObject
         } else {
             Self::WrongType {
+                path: words_of(path),
                 line: error.line(),
                 column: error.column(),
             }
@@ -96,8 +104,11 @@ impl BodyProblem {
             Self::Missing(name) => format!("{name} is missing"),
             Self::Unknown(name) => format!("{name} is not a member this takes"),
             Self::Twice(name) => format!("{name} is given twice"),
-            Self::WrongType { line, column } => {
-                format!("a member is not of the type asked for, at line {line}, column {column}")
+            Self::WrongType { path, line, column } if path.is_empty() => {
+                format!("the body is not of the type asked for, at line {line}, column {column}")
+            }
+            Self::WrongType { path, line, column } => {
+                format!("{path} is not of the type asked for, at line {line}, column {column}")
             }
         }
     }
@@ -105,6 +116,27 @@ impl BodyProblem {
 
 /// The most characters of a member's name a message repeats.
 const MOST_NAME_CHARS: usize = 64;
+
+/// The path to a member as `a.b[2]`: the names of the members of the shape,
+/// and a name the request wrote itself (a key of a map) cut to
+/// [`MOST_NAME_CHARS`]. Never a value.
+fn words_of(path: &serde_path_to_error::Path) -> String {
+    use serde_path_to_error::Segment;
+    let mut words = String::new();
+    for segment in path.iter() {
+        match segment {
+            Segment::Seq { index } => words.push_str(&format!("[{index}]")),
+            Segment::Map { key } | Segment::Enum { variant: key } => {
+                if !words.is_empty() {
+                    words.push('.');
+                }
+                words.extend(key.chars().take(MOST_NAME_CHARS));
+            }
+            Segment::Unknown => {}
+        }
+    }
+    words
+}
 
 /// Whether serde's `invalid type` text ends in what [`crate::open::ObjectOnly`]
 /// expects. Only a choice between two fixed sentences: the text is never
@@ -150,7 +182,7 @@ pub(crate) enum ApiError {
     #[error("{method} is not allowed")]
     MethodNotAllowed {
         method: Method,
-        allow: &'static [Method],
+        allow: Arc<[Method]>,
     },
     /// `400`: the body is not the JSON asked for.
     #[error("the body is not the JSON asked for")]
@@ -385,9 +417,7 @@ impl IntoResponse for Unidentified {
     fn into_response(self) -> Response {
         match self.answer() {
             Some(answer) => answer.into_response(),
-            None => {
-                crate::theme::own(StatusCode::UNAUTHORIZED, NOT_SIGNED_IN_REFUSAL).map(Body::new)
-            }
+            None => crate::sign_in::not_signed_in_refusal().map(Body::new),
         }
     }
 }
@@ -426,7 +456,7 @@ mod tests {
         assert_eq!(headers["retry-after"], "10");
         let refused = ApiError::MethodNotAllowed {
             method: Method::POST,
-            allow: &[Method::GET, Method::PUT],
+            allow: Arc::from([Method::GET, Method::PUT]),
         };
         let (status, headers, body) = read(refused.into_response()).await;
         assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
@@ -476,9 +506,10 @@ mod tests {
             name: String,
         }
         let problem = |text: &str| {
-            serde_json::from_str::<crate::open::ObjectOnly<Asked>>(text)
+            let mut reader = serde_json::Deserializer::from_str(text);
+            serde_path_to_error::deserialize::<_, crate::open::ObjectOnly<Asked>>(&mut reader)
                 .err()
-                .map(|e| BodyProblem::of(&e))
+                .map(|e| BodyProblem::of(e.inner(), e.path()))
         };
         assert_eq!(problem("{"), Some(BodyProblem::NotJson));
         assert_eq!(problem(""), Some(BodyProblem::NotJson));
@@ -496,7 +527,15 @@ mod tests {
         let cut = problem(r#"{"name":"secret-value-7" "#);
         assert_eq!(cut, Some(BodyProblem::NotJson));
         let wrong = problem(r#"{"name":7}"#).expect("refused");
-        assert!(matches!(wrong, BodyProblem::WrongType { .. }), "{wrong:?}");
+        assert!(
+            matches!(&wrong, BodyProblem::WrongType { path, .. } if path == "name"),
+            "{wrong:?}"
+        );
+        assert!(
+            wrong
+                .words()
+                .starts_with("name is not of the type asked for")
+        );
         for text in [
             r#"{"name":"secret-value-7","x":1}"#,
             r#"{"name":["secret-value-7"]}"#,

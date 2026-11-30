@@ -27,11 +27,13 @@ use std::sync::{Arc, OnceLock};
 
 use axum::body::Body;
 use axum::extract::{FromRequestParts, Request, State};
+use axum::handler::Handler;
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, Method, StatusCode};
+use axum::http::{HeaderMap, Method};
 use axum::middleware::Next;
+use axum::middleware::from_fn_with_state;
 use axum::response::{IntoResponse, Response};
-use axum::routing::MethodFilter;
+use axum::routing::{MethodFilter, MethodRouter};
 use bytes::Bytes;
 use serde::de::DeserializeOwned;
 
@@ -39,7 +41,7 @@ use super::error::{ApiError, BodyProblem, Bound, Unidentified};
 use super::{BODY_READ_TIMEOUT, MAX_BODY_BYTES, MAX_BODY_BYTES_NOT_SIGNED_IN, SignedInWith};
 use crate::body::{self, ReadFailure};
 use crate::open::ObjectOnly;
-use crate::sign_in::{MALFORMED_REFUSAL, SignIn, SignedIn};
+use crate::sign_in::{SignIn, SignedIn};
 use crate::tool_credentials::Digest;
 use crate::user::User;
 
@@ -165,7 +167,7 @@ pub(crate) async fn gate<H: Callers>(
     let (mut parts, body) = request.into_parts();
     let stated = gate.host.sign_in().user_of(&parts);
     if let SignedIn::Malformed(_) = stated {
-        return crate::theme::own(StatusCode::BAD_REQUEST, MALFORMED_REFUSAL).map(Body::new);
+        return crate::sign_in::malformed_refusal().map(Body::new);
     }
     let identity = match gate.policy {
         Policy::Anyone => Identity::Anyone,
@@ -273,24 +275,42 @@ impl<H: Callers> FromRequestParts<Arc<H>> for Connecting {
 
 /// What a body that is read as JSON says of how it should be written, for
 /// the answer to one that is not: `{ "issuer": ... }`.
+///
+/// **Strictness is a property of what implements it.** [`ApiJson`] refuses a
+/// member the type does not have only if the type says
+/// `#[serde(deny_unknown_fields)]`, and a member given twice only where it
+/// is a field of a derived struct (a derive keeps the last of two members of
+/// one name of a map). So the type is a struct with that attribute, and has
+/// no `BTreeMap` or `HashMap` member (a map is a `UniqueMap`, which refuses a
+/// key twice). `blackbox/tests/structure_http.rs` fails on an `impl Sends` for
+/// a type that does not.
 pub(crate) trait Sends {
     const FORM: &'static str;
 }
 
 /// A JSON object read as `T`: only an object (never a sequence standing in
-/// for one), each member once, no member `T` does not have, whatever the
-/// `content-type` says. A problem is `400` `malformed` and names the member
+/// for one), each member of the struct once, no member the struct does not
+/// have (what [`Sends`] holds of `T`), whatever the `content-type` says. A
+/// problem is `400` `malformed` and names the member (its path, as `a.b[2]`)
 /// and the place, never a value.
 pub(crate) struct ApiJson<T>(pub(crate) T);
 
 impl<T: DeserializeOwned + Sends> ApiJson<T> {
     fn read(body: &[u8]) -> Result<T, ApiError> {
-        serde_json::from_slice::<ObjectOnly<T>>(body)
-            .map(|read| read.0)
-            .map_err(|error| ApiError::Malformed {
-                problem: BodyProblem::of(&error),
-                form: T::FORM,
-            })
+        let mut reader = serde_json::Deserializer::from_slice(body);
+        let read = serde_path_to_error::deserialize::<_, ObjectOnly<T>>(&mut reader);
+        let refused = |problem| ApiError::Malformed {
+            problem,
+            form: T::FORM,
+        };
+        match read {
+            // Anything after the object is not JSON.
+            Ok(read) => reader
+                .end()
+                .map(|()| read.0)
+                .map_err(|_| refused(BodyProblem::NotJson)),
+            Err(error) => Err(refused(BodyProblem::of(error.inner(), error.path()))),
+        }
     }
 }
 
@@ -330,17 +350,89 @@ impl<S: Send + Sync, T: DeserializeOwned + Sends> FromRequestParts<S> for ApiJso
 #[serde(deny_unknown_fields)]
 pub(crate) struct NoMembers {}
 
-/// `route` with the refusal of every other method (`HEAD` too: on the API it
-/// is `405`), naming the `allow`ed ones. The gate is on the route, so the
-/// refusal comes after who is calling and the body, as the contract orders.
-pub(crate) fn only<S: Clone + Send + Sync + 'static>(
-    route: axum::routing::MethodRouter<S>,
-    allow: &'static [Method],
-) -> axum::routing::MethodRouter<S> {
-    // axum answers `HEAD` with the `GET` handler when none is given for it:
-    // on the API it is refused as any other method.
-    let refuse = move |method: Method| async move { ApiError::MethodNotAllowed { method, allow } };
-    route.on(MethodFilter::HEAD, refuse).fallback(refuse)
+/// A route of the API, built the one way: the methods it takes, the gate
+/// (who is calling, then the body) of its [`Policy`] on every one of them,
+/// and the refusal of every other method, `HEAD` among them, with `Allow`.
+/// `routes()` is made of nothing else (`structure_http.rs` holds it), so a
+/// route cannot be open, cannot skip the body's bound, and cannot serve `HEAD`
+/// through `GET` (axum does when no `HEAD` is given).
+///
+/// The refusal of a method comes after who is calling and the body, as the
+/// contract orders; for a path that is the administrators' (`administrators`)
+/// it is the `403` of one who is not that comes first, whatever the method.
+pub(crate) struct ApiRoute<H> {
+    gate: Gate<H>,
+    router: MethodRouter<Arc<H>>,
+    allow: Vec<Method>,
+    administrators: bool,
+}
+
+impl<H: Callers> ApiRoute<H> {
+    /// A route that takes no method yet, behind `policy`'s gate.
+    pub(crate) fn new(host: &Arc<H>, policy: Policy) -> Self {
+        Self {
+            gate: Gate::new(host, policy),
+            router: MethodRouter::new(),
+            allow: Vec::new(),
+            administrators: false,
+        }
+    }
+
+    /// Every other method is refused, `403` first for who is not a Platform
+    /// administrator.
+    pub(crate) fn administrators(mut self) -> Self {
+        self.administrators = true;
+        self
+    }
+
+    pub(crate) fn get<T: 'static>(self, handler: impl Handler<T, Arc<H>>) -> Self {
+        self.taking(MethodFilter::GET, Method::GET, handler)
+    }
+
+    pub(crate) fn post<T: 'static>(self, handler: impl Handler<T, Arc<H>>) -> Self {
+        self.taking(MethodFilter::POST, Method::POST, handler)
+    }
+
+    pub(crate) fn put<T: 'static>(self, handler: impl Handler<T, Arc<H>>) -> Self {
+        self.taking(MethodFilter::PUT, Method::PUT, handler)
+    }
+
+    pub(crate) fn delete<T: 'static>(self, handler: impl Handler<T, Arc<H>>) -> Self {
+        self.taking(MethodFilter::DELETE, Method::DELETE, handler)
+    }
+
+    fn taking<T: 'static>(
+        mut self,
+        filter: MethodFilter,
+        method: Method,
+        handler: impl Handler<T, Arc<H>>,
+    ) -> Self {
+        self.router = self.router.on(filter, handler);
+        self.allow.push(method);
+        self
+    }
+
+    /// The route, gated, with every method it does not take refused.
+    pub(crate) fn finish(self) -> MethodRouter<Arc<H>> {
+        let allow: Arc<[Method]> = Arc::from(self.allow);
+        let refused = move |method: Method| {
+            let allow = Arc::clone(&allow);
+            async move { ApiError::MethodNotAllowed { method, allow } }
+        };
+        // axum answers `HEAD` with the `GET` handler when none is given for
+        // it: on the API `HEAD` is refused as any other method.
+        let router = if self.administrators {
+            let refused = move |_: Administrator, method: Method| refused(method);
+            self.router
+                .on(MethodFilter::HEAD, refused.clone())
+                .fallback(refused)
+        } else {
+            self.router
+                .on(MethodFilter::HEAD, refused.clone())
+                .fallback(refused)
+        };
+        router.layer(from_fn_with_state(self.gate, gate::<H>))
+    }
 }
 
 #[cfg(test)]
@@ -433,13 +525,6 @@ mod tests {
         Ok(format!("{by}:{}", body?.0.name))
     }
 
-    async fn other_admin(_: Administrator, method: Method) -> ApiError {
-        ApiError::MethodNotAllowed {
-            method,
-            allow: &[Method::GET, Method::PUT],
-        }
-    }
-
     async fn named(ApiJson(member): ApiJson<Member>) -> String {
         member.name
     }
@@ -461,55 +546,21 @@ mod tests {
 
     fn router() -> Router {
         let host = Arc::new(Fake);
-        let gated = |route: axum::routing::MethodRouter<Arc<Fake>>, policy: Policy| {
-            route.layer(from_fn_with_state(Gate::new(&host, policy), gate::<Fake>))
-        };
+        let route = |policy: Policy| ApiRoute::new(&host, policy);
         Router::new()
-            .route(
-                "/me",
-                gated(
-                    only(on(MethodFilter::GET, who), &[Method::GET]),
-                    Policy::Signed,
-                ),
-            )
-            .route(
-                "/open",
-                gated(
-                    only(on(MethodFilter::GET, open), &[Method::GET]),
-                    Policy::Anyone,
-                ),
-            )
+            .route("/me", route(Policy::Signed).get(who).finish())
+            .route("/open", route(Policy::Anyone).get(open).finish())
             .route(
                 "/admin",
-                gated(
-                    on(MethodFilter::GET, read_admin)
-                        .on(MethodFilter::PUT, put_admin)
-                        .on(MethodFilter::HEAD, other_admin)
-                        .fallback(other_admin),
-                    Policy::SignedOrSetupFor(Method::PUT),
-                ),
+                route(Policy::SignedOrSetupFor(Method::PUT))
+                    .administrators()
+                    .get(read_admin)
+                    .put(put_admin)
+                    .finish(),
             )
-            .route(
-                "/named",
-                gated(
-                    only(on(MethodFilter::POST, named), &[Method::POST]),
-                    Policy::Signed,
-                ),
-            )
-            .route(
-                "/maybe",
-                gated(
-                    only(on(MethodFilter::POST, maybe), &[Method::POST]),
-                    Policy::Signed,
-                ),
-            )
-            .route(
-                "/deferred",
-                gated(
-                    only(on(MethodFilter::POST, deferred), &[Method::POST]),
-                    Policy::Signed,
-                ),
-            )
+            .route("/named", route(Policy::Signed).post(named).finish())
+            .route("/maybe", route(Policy::Signed).post(maybe).finish())
+            .route("/deferred", route(Policy::Signed).post(deferred).finish())
             .route("/ungated", on(MethodFilter::POST, ungated))
             .with_state(host)
     }
@@ -857,7 +908,7 @@ mod tests {
             if name.0 == "known" {
                 ApiError::MethodNotAllowed {
                     method,
-                    allow: &[Method::GET],
+                    allow: Arc::from([Method::GET]),
                 }
             } else {
                 ApiError::NoApplication

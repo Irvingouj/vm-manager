@@ -60,12 +60,11 @@ use serde_json::json;
 use tokio::sync::{mpsc, watch};
 use tokio_postgres::error::SqlState;
 
-use crate::api::{Api, Caller, answered};
+use crate::api::{Api, ApiError, Caller, answered};
 use crate::app_logs::{Collected, Logs};
 use crate::cookies;
 use crate::gateway::Transactions;
 use crate::log;
-use crate::oidc::connection::setup_refused;
 use crate::oidc::sessions::Current;
 use crate::oidc::{Oidc, SESSION_PATH, asks_for_a_page, pages, signs_in_to};
 use crate::origin::{API_NAME, AUTH_NAME, DASHBOARD_NAME, Public, from_another_origin};
@@ -74,7 +73,7 @@ use crate::resources::{READ_BACK_WAIT, Resources};
 use crate::runner::{AnswerBody, InFlight, Outcome, RequestRunner};
 use crate::sent::{Sent, SentControl, SentStream};
 use crate::sign_in::{
-    MALFORMED_REFUSAL, NOT_SIGNED_IN_REFUSAL, RESERVED_HEADER_PREFIX, SignIn, SignedIn,
+    RESERVED_HEADER_PREFIX, SignIn, SignedIn, malformed_refusal, not_signed_in_refusal,
     remove_reserved_headers,
 };
 use crate::task::OwnedTask;
@@ -296,7 +295,7 @@ impl Ingress {
         };
         let stated = self.sign_in.user_of(&parts);
         if let SignedIn::Malformed(_) = stated {
-            return finish(&known, own(StatusCode::BAD_REQUEST, MALFORMED_REFUSAL));
+            return finish(&known, malformed_refusal());
         }
         let name = name_under(&host, &self.domain);
         if name == Some(API_NAME) {
@@ -307,7 +306,7 @@ impl Ingress {
                 Err(refused) => {
                     let response = match refused.answer() {
                         Some(answer) => answered(answer),
-                        None => not_signed_in(),
+                        None => not_signed_in_refusal(),
                     };
                     return finish(&known, response);
                 }
@@ -317,7 +316,9 @@ impl Ingress {
             // read of a request made with it.
             let user = match &signed {
                 Caller::User(user, _) => user,
-                Caller::Setup(_) => return finish(&known, answered(setup_refused())),
+                Caller::Setup(_) => {
+                    return finish(&known, answered(ApiError::SetupRefused.answer()));
+                }
             };
             let known = Known {
                 user: Some(user.id.as_str()),
@@ -357,7 +358,7 @@ impl Ingress {
                     Current::None => {
                         let answer = oidc
                             .not_signed_in(&parts, name, port)
-                            .unwrap_or_else(not_signed_in);
+                            .unwrap_or_else(not_signed_in_refusal);
                         return finish(&known, answer);
                     }
                     Current::Unavailable => return finish(&known, unavailable()),
@@ -367,7 +368,7 @@ impl Ingress {
             None => match stated {
                 SignedIn::User(user) => user,
                 SignedIn::NotSignedIn | SignedIn::Malformed(_) => {
-                    return finish(&known, not_signed_in());
+                    return finish(&known, not_signed_in_refusal());
                 }
             },
         };
@@ -827,12 +828,6 @@ fn disabled(application: &str) -> Response<Full<Bytes>> {
         "The Application {application} has been disabled by a Platform administrator.\n"
     )));
     response
-}
-
-/// The `401` of anyone not signed in, whatever was asked for and however
-/// the sign-in failed.
-fn not_signed_in() -> Response<Full<Bytes>> {
-    own(StatusCode::UNAUTHORIZED, NOT_SIGNED_IN_REFUSAL)
 }
 
 /// `503`: whether the request is signed in cannot be known now.

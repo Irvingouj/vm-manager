@@ -35,8 +35,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
-use axum::middleware::from_fn_with_state;
-use axum::routing::{MethodFilter, MethodRouter, on};
 use bytes::Bytes;
 use hyper::body::Body;
 use hyper::{HeaderMap, Method, StatusCode};
@@ -66,12 +64,15 @@ mod outbound;
 mod query;
 mod resources;
 mod route;
+#[cfg(test)]
+mod routes_tests;
 pub(crate) mod wire;
 pub(crate) use admin::{
     AdminRead, AdminResourcePage, AdminResourceRead, EntriesView, MAX_ADMIN_PAGE, Which,
 };
 pub(crate) use applications::ListChanged;
 pub(crate) use error::{ApiError, Bound, Unidentified, answered};
+use extract::{ApiRoute, Policy};
 pub(crate) use extract::{Caller, Callers, RequestFacts};
 pub(crate) use forms::{FormProblem, MAX_ENTRY_BYTES, read_version};
 pub(crate) use query::{LOG_FILTERS, LogFilter, LogProblem, LogQuery, query_parameters};
@@ -427,67 +428,43 @@ pub(crate) trait ApiHost: Callers {
 /// body, as the contract orders; `HEAD` is never taken. A path that is not
 /// here is not answered by this router.
 pub(crate) fn routes<H: ApiHost>(host: Arc<H>) -> Router {
-    use extract::{Gate, Policy, gate, only};
-    let gated = |route: MethodRouter<Arc<H>>, policy: Policy| {
-        route.layer(from_fn_with_state(Gate::new(&host, policy), gate::<H>))
-    };
+    let route = |policy: Policy| ApiRoute::new(&host, policy);
     let router = Router::new()
         .route(
             "/v1/me",
-            gated(
-                only(on(MethodFilter::GET, credentials::me::<H>), &[Method::GET]),
-                Policy::Signed,
-            ),
+            route(Policy::Signed).get(credentials::me::<H>).finish(),
         )
         .route(
             "/v1/installation",
-            gated(
-                only(
-                    on(MethodFilter::GET, credentials::installation::<H>),
-                    &[Method::GET],
-                ),
-                Policy::Anyone,
-            ),
+            route(Policy::Anyone)
+                .get(credentials::installation::<H>)
+                .finish(),
         )
         .route(
             "/v1/tool-sign-ins",
-            gated(
-                only(
-                    on(MethodFilter::POST, credentials::tool_sign_ins::<H>),
-                    &[Method::POST],
-                ),
-                Policy::Anyone,
-            ),
+            route(Policy::Anyone)
+                .post(credentials::tool_sign_ins::<H>)
+                .finish(),
         )
         .route(
             "/v1/tool-credentials",
-            gated(
-                only(
-                    on(MethodFilter::POST, credentials::make_credential::<H>),
-                    &[Method::POST],
-                ),
-                Policy::Signed,
-            ),
+            route(Policy::Signed)
+                .post(credentials::make_credential::<H>)
+                .finish(),
         )
         .route(
             "/v1/tool-credentials/current",
-            gated(
-                only(
-                    on(MethodFilter::DELETE, credentials::end_credential::<H>),
-                    &[Method::DELETE],
-                ),
-                Policy::Signed,
-            ),
+            route(Policy::Signed)
+                .delete(credentials::end_credential::<H>)
+                .finish(),
         )
         .route(
             "/v1/oidc",
-            gated(
-                on(MethodFilter::GET, credentials::oidc_read::<H>)
-                    .on(MethodFilter::PUT, credentials::oidc_connect::<H>)
-                    .on(MethodFilter::HEAD, credentials::oidc_other::<H>)
-                    .fallback(credentials::oidc_other::<H>),
-                Policy::SignedOrSetupFor(Method::PUT),
-            ),
+            route(Policy::SignedOrSetupFor(Method::PUT))
+                .administrators()
+                .get(credentials::oidc_read::<H>)
+                .put(credentials::oidc_connect::<H>)
+                .finish(),
         );
     router.with_state(host)
 }

@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
 use axum::extract::State;
-use axum::http::Method;
 use bytes::Bytes;
 use hyper::StatusCode;
 use serde::Serialize;
@@ -177,25 +176,14 @@ pub(super) async fn oidc_connect<H: ApiHost>(
             Connecting::Administrator(_) => ApiError::NotSignedIn,
         });
     };
-    Ok(match who {
-        Connecting::Setup(digest) => oidc.connect(body?.0, By::Setup(digest.bytes())).await,
+    let body = body?.0;
+    let connected = match who {
+        Connecting::Setup(digest) => oidc.connect(body, By::Setup(digest.bytes())).await,
         Connecting::Administrator(administrator) => {
-            oidc.connect(body?.0, By::User(&administrator.user.id))
-                .await
+            oidc.connect(body, By::User(&administrator.user.id)).await
         }
-    })
-}
-
-/// Any other method of `/v1/oidc`: `405`, once it is known that the caller
-/// is a Platform administrator (`403` whatever the method is).
-pub(super) async fn oidc_other<H: ApiHost>(
-    _administrator: Administrator,
-    method: Method,
-) -> ApiError {
-    ApiError::MethodNotAllowed {
-        method,
-        allow: &[Method::GET, Method::PUT],
-    }
+    };
+    connected.map_err(|_: crate::oidc::connection::SetupUsedUp| ApiError::SetupRefused)
 }
 
 impl Api {

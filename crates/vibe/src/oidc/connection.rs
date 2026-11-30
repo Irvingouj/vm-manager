@@ -277,14 +277,11 @@ fn invalid_issuer(why: impl std::fmt::Display) -> Answer {
     )
 }
 
-/// The setup credential named was not the live one: `401`.
-pub fn setup_refused() -> Answer {
-    Answer::error(
-        StatusCode::UNAUTHORIZED,
-        "not-signed-in",
-        "the setup credential is used up, replaced or expired: run `vibe setup` again",
-    )
-}
+/// The setup credential named was not the live one when the connection was
+/// stored (used up, replaced or expired in between): the caller answers `401`.
+#[derive(Debug, thiserror::Error)]
+#[error("the setup credential is not the live one")]
+pub struct SetupUsedUp;
 
 impl Oidc {
     /// Takes the connection the platform database holds into use, at
@@ -315,10 +312,10 @@ impl Oidc {
     /// `PUT /v1/oidc`, once who asks has been let through and the program
     /// can take a connection: the body (`400`), the provider (`422`), then
     /// the connection stored and put in use. A refusal changes nothing.
-    pub async fn connect(&self, body: ConnectionBody, by: By<'_>) -> Answer {
+    pub async fn connect(&self, body: ConnectionBody, by: By<'_>) -> Result<Answer, SetupUsedUp> {
         let asked = match check_body(&body) {
             Ok(asked) => asked,
-            Err(refused) => return refused,
+            Err(refused) => return Ok(refused),
         };
         let connected = match Connected::new(asked.settings, &asked.administrators_group) {
             Ok(connected) => connected,
@@ -327,17 +324,17 @@ impl Oidc {
                     "oidc-connect-failed",
                     json!({ "error": message.to_string() }),
                 );
-                return Answer::error(
+                return Ok(Answer::error(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "unavailable",
                     "the platform could not prepare its calls to the identity provider: try again shortly",
-                );
+                ));
             }
         };
         // The provider is asked first; the configuration fetched is kept
         // by the provider that goes into use.
         if let Err(problem) = connected.provider.configuration(None).await {
-            return Answer::error(
+            return Ok(Answer::error(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "identity-provider-unusable",
                 &format!(
@@ -345,7 +342,7 @@ impl Oidc {
                     connected.settings.issuer,
                     problem.reason()
                 ),
-            );
+            ));
         }
         let Some(sealed) = self.client_secrets.seal_bytes(
             connected
@@ -357,16 +354,16 @@ impl Oidc {
             &binding(),
         ) else {
             log::record("randomness-failed", json!({ "for": "the OIDC connection" }));
-            return Answer::error(
+            return Ok(Answer::error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "unavailable",
                 "the platform could not seal the client secret: try again shortly",
-            );
+            ));
         };
         let stored = match store(&self.database, &connected, &sealed, by).await {
             Ok(Some(stored)) => stored,
-            Ok(None) => return setup_refused(),
-            Err(error) => return Answer::unavailable(&error),
+            Ok(None) => return Err(SetupUsedUp),
+            Err(error) => return Ok(Answer::unavailable(&error)),
         };
         log::record(
             "oidc-connected",
@@ -379,7 +376,7 @@ impl Oidc {
         );
         let view = stored.view();
         self.live.set(stored.generation, Arc::new(connected));
-        Answer::json(StatusCode::OK, &view)
+        Ok(Answer::json(StatusCode::OK, &view))
     }
 }
 

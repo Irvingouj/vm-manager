@@ -151,7 +151,7 @@ An answer that is not a success is:
 | 403 | The User is not a Contributor of the Application | `not-a-contributor` |
 | 403 | The request is for Platform administrators and the User is not one | `not-an-administrator` |
 | 404 | No such Application, Version or path | `not-found` |
-| 405 | A path the API has, with a method it does not have there | `method-not-allowed` |
+| 405 | A path the API has, with a method it does not have there (`HEAD` and `OPTIONS` are such methods everywhere on the API). The answer may carry an `allow` header naming the methods the path has, and carries it on every path the API's router answers (ADR 0030: `/v1/me`, `/v1/installation`, `/v1/tool-sign-ins`, `/v1/tool-credentials`, `/v1/tool-credentials/current`, `/v1/oidc` first, the others as they move); `HEAD` is never among them | `method-not-allowed` |
 | 409 | The Application's name is taken | `name-taken` |
 | 409 | A Version's migrations do not continue the Application's earlier ones | `migrations-diverged` |
 | 413 | A body larger than 16 MiB (exactly 16 MiB is accepted) | `too-large` |
