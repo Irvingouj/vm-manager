@@ -41,6 +41,7 @@ use sha2::{Digest, Sha256};
 use crate::credentials::key::{InstallationKey, KeyProblem};
 use crate::credentials::seal::{Sealer, Use};
 use crate::credentials::secret::Secret;
+use crate::hidden::{Hidden, HiddenKey};
 use crate::random;
 
 /// The longest `state` of step 1 taken, in bytes.
@@ -70,7 +71,7 @@ pub const MAX_MACHINE: usize = 64;
 
 /// What the callback of a sign-in of the tool needs, opened.
 pub struct ToolUnderWay {
-    seed: [u8; SEED_BYTES],
+    seed: HiddenKey<SEED_BYTES>,
     /// The challenge, decoded.
     pub challenge: [u8; 32],
     pub port: Option<u16>,
@@ -79,11 +80,11 @@ pub struct ToolUnderWay {
 
 impl ToolUnderWay {
     pub fn nonce(&self) -> Secret {
-        nonce_of(&self.seed)
+        nonce_of(self.seed.expose())
     }
 
     pub fn verifier(&self) -> Secret {
-        verifier_of(&self.seed)
+        verifier_of(self.seed.expose())
     }
 }
 
@@ -95,7 +96,7 @@ pub enum Opened {
 
 /// What the callback needs, opened.
 pub struct UnderWay {
-    seed: [u8; SEED_BYTES],
+    seed: HiddenKey<SEED_BYTES>,
     /// The `state` of step 1.
     pub state: String,
     pub application: String,
@@ -151,11 +152,11 @@ fn now_seconds() -> Option<u64> {
 
 impl UnderWay {
     pub fn nonce(&self) -> Secret {
-        nonce_of(&self.seed)
+        nonce_of(self.seed.expose())
     }
 
     pub fn verifier(&self) -> Secret {
-        verifier_of(&self.seed)
+        verifier_of(self.seed.expose())
     }
 }
 
@@ -201,7 +202,8 @@ impl States {
         if machine.len() > MAX_MACHINE {
             return None;
         }
-        let seed = random::bytes::<SEED_BYTES>().ok()?;
+        let seed: HiddenKey<SEED_BYTES> = Hidden::new(random::bytes::<SEED_BYTES>().ok()?);
+        let (nonce, verifier) = (nonce_of(seed.expose()), verifier_of(seed.expose()));
         let plain = ToolLayout {
             began: now?,
             seed,
@@ -213,8 +215,8 @@ impl States {
         let sealed = self.tool.seal_bytes(plain, browser)?;
         Some(Begun {
             state: Secret::from_text(format!("{TOOL_MARK}{}", URL_SAFE_NO_PAD.encode(sealed))),
-            nonce: nonce_of(&seed),
-            verifier: verifier_of(&seed),
+            nonce,
+            verifier,
         })
     }
 
@@ -245,7 +247,8 @@ impl States {
         if state.len() > MAX_STEP_ONE_STATE || next.len() > MAX_NEXT {
             return None;
         }
-        let seed = random::bytes::<SEED_BYTES>().ok()?;
+        let seed: HiddenKey<SEED_BYTES> = Hidden::new(random::bytes::<SEED_BYTES>().ok()?);
+        let (nonce, verifier) = (nonce_of(seed.expose()), verifier_of(seed.expose()));
         let plain = ApplicationLayout {
             began: now?,
             seed,
@@ -257,8 +260,8 @@ impl States {
         let sealed = self.sealer.seal_bytes(plain, browser)?;
         Some(Begun {
             state: Secret::from_text(URL_SAFE_NO_PAD.encode(sealed)),
-            nonce: nonce_of(&seed),
-            verifier: verifier_of(&seed),
+            nonce,
+            verifier,
         })
     }
 
@@ -313,7 +316,7 @@ impl States {
 /// written, owned where it is read back.
 struct ApplicationLayout<T> {
     began: u64,
-    seed: [u8; SEED_BYTES],
+    seed: HiddenKey<SEED_BYTES>,
     state: T,
     application: T,
     next: T,
@@ -332,7 +335,7 @@ impl<T: AsRef<str>> ApplicationLayout<T> {
         let mut plain =
             Vec::with_capacity(8 + SEED_BYTES + 2 + state.len() + application.len() + next.len());
         plain.extend_from_slice(&self.began.to_be_bytes());
-        plain.extend_from_slice(&self.seed);
+        plain.extend_from_slice(self.seed.expose());
         plain.push(state_length);
         plain.extend_from_slice(state.as_bytes());
         plain.push(name_length);
@@ -355,7 +358,7 @@ impl ApplicationLayout<String> {
         // Owned text out of the opened bytes: once a callback, each bounded.
         Some(Self {
             began: u64::from_be_bytes(*began),
-            seed: *seed,
+            seed: Hidden::new(*seed),
             state: String::from_utf8(state.to_vec()).ok()?,
             application: String::from_utf8(application.to_vec()).ok()?,
             next: String::from_utf8(next.to_vec()).ok()?,
@@ -377,7 +380,7 @@ impl ApplicationLayout<String> {
 /// 0 for none) || machine`.
 struct ToolLayout<T> {
     began: u64,
-    seed: [u8; SEED_BYTES],
+    seed: HiddenKey<SEED_BYTES>,
     challenge: [u8; 32],
     port: u16,
     machine: T,
@@ -388,7 +391,7 @@ impl<T: AsRef<str>> ToolLayout<T> {
         let machine = self.machine.as_ref();
         let mut plain = Vec::with_capacity(8 + SEED_BYTES + 32 + 2 + machine.len());
         plain.extend_from_slice(&self.began.to_be_bytes());
-        plain.extend_from_slice(&self.seed);
+        plain.extend_from_slice(self.seed.expose());
         plain.extend_from_slice(&self.challenge);
         plain.extend_from_slice(&self.port.to_be_bytes());
         plain.extend_from_slice(machine.as_bytes());
@@ -405,7 +408,7 @@ impl ToolLayout<String> {
         // Owned text out of the opened bytes: once a callback, at most 64.
         Some(Self {
             began: u64::from_be_bytes(*began),
-            seed: *seed,
+            seed: Hidden::new(*seed),
             challenge: *challenge,
             port: u16::from_be_bytes(*port),
             machine: String::from_utf8(machine.to_vec()).ok()?,
