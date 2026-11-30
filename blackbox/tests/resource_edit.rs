@@ -125,7 +125,14 @@ fn each_field_and_several_can_be_changed_and_the_answer_is_the_administrators_vi
     for record in &records {
         assert_eq!(record["resource"], RESOURCE);
         assert_eq!(record["by"], administrator().id);
-        let text = record.to_string();
+        // The request's id is random hexadecimal and may hold `c2` or `d2`
+        // by chance: it is no value of the Resource, so it is left out.
+        let mut shown = record.clone();
+        if let Some(members) = shown.as_object_mut() {
+            members.remove("request");
+            members.remove("time_ms");
+        }
+        let text = shown.to_string();
         for value in ["The new description", "Platform team", "c2", "d2", "o2"] {
             assert!(!text.contains(value), "no value in the record: {text}");
         }
