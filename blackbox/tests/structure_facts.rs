@@ -228,3 +228,237 @@ fn the_released_tool_has_one_list_of_targets() {
          scripts/release-check.sh ({script:?}): make the two lists the same"
     );
 }
+
+// ---------------------------------------------------------------- the host's words in the SDK
+//
+// The words the host says to Application code are written in Rust (the
+// gateway), and again in the SDK's `index.d.ts`, where Application code is
+// typed against them. Nothing ties the two, so these tests do: a word the
+// host can say and the types lack makes a correct program not compile (the
+// template's own advice once needed a cast for `host-not-listed`); a word the
+// types have and the host never says is a branch that never runs.
+
+/// The text of `text` before its tests (`#[cfg(test)]`), where fake words may
+/// stand.
+fn before_tests(text: &str) -> &str {
+    text.split("#[cfg(test)]").next().unwrap()
+}
+
+/// Every `const NAME: &str = "value";` of `text`, by name.
+fn text_constants(text: &str) -> BTreeMap<String, String> {
+    text.lines()
+        .filter_map(|line| {
+            let (head, value) = line.split_once(": &str = ")?;
+            let name = head.split_whitespace().last()?;
+            if !head.contains("const ") {
+                return None;
+            }
+            Some((name.to_owned(), quoted(value).into_iter().next()?))
+        })
+        .collect()
+}
+
+/// The words quoted right after each occurrence of `before` in `text` (white
+/// space between them allowed).
+fn quoted_after(text: &str, before: &str) -> BTreeSet<String> {
+    text.split(before)
+        .skip(1)
+        .filter_map(|rest| {
+            let rest = rest.trim_start().strip_prefix('"')?;
+            Some(rest.split('"').next()?.to_owned())
+        })
+        .collect()
+}
+
+/// The words that follow `after` inside the `export type NAME = ...;` of
+/// `index.d.ts`: its text up to the first empty line.
+fn declared_words(name: &str, after: &str) -> BTreeSet<String> {
+    let dts = read("sdk/index.d.ts");
+    let at = dts
+        .find(&format!("export type {name} ="))
+        .unwrap_or_else(|| panic!("sdk/index.d.ts: no `export type {name} =`"));
+    let body = &dts[at..];
+    let end = body
+        .find("\n\n")
+        .unwrap_or_else(|| panic!("sdk/index.d.ts: {name} does not end"));
+    quoted_after(&body[..end], after)
+}
+
+/// The gateway's source (the files that make the answers Application code
+/// reads) and the runner's host calls, before their tests.
+fn answering_sources() -> Vec<(String, String)> {
+    let mut files = Vec::new();
+    support::rust_files(&root().join("crates/vibe/src/gateway"), &mut files);
+    files.push(root().join("crates/vibe/src/runner/host.rs"));
+    files.sort();
+    files
+        .into_iter()
+        .map(|path| {
+            let text = fs::read_to_string(&path).unwrap();
+            (
+                path.strip_prefix(root()).unwrap().display().to_string(),
+                before_tests(&text).to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn the_sdk_types_every_reason_the_host_refuses_with_and_no_other() {
+    let mut host = BTreeSet::new();
+    // `Self::new("not-declared", ...)`, also over two lines.
+    let gateway = read("crates/vibe/src/gateway/mod.rs");
+    let gateway = before_tests(&gateway);
+    host.extend(quoted_after(gateway, "Self::new("));
+    // `pub const GRANTS_UNKNOWN: &str = "grants-unknown";` and its like. Not
+    // refusals Application code receives: the three the constants' own
+    // comments say are the `host-call` record's words (`malformed` and
+    // `limit` are `{ error: { kind } }`, `unavailable` is the same).
+    const RECORD_ONLY: [&str; 3] = ["MALFORMED", "LIMIT", "UNAVAILABLE"];
+    for (name, word) in text_constants(gateway) {
+        let public = gateway.contains(&format!("pub const {name}: &str"));
+        if public && !RECORD_ONLY.contains(&name.as_str()) {
+            host.insert(word);
+        }
+    }
+    // `no-request` is the boundary's.
+    let boundary = text_constants(&read("crates/vibe/src/boundary.rs"));
+    host.insert(boundary["NO_REQUEST_REASON"].clone());
+    // The four of a call to the outside: `const NOT_HTTPS: &str = "not-https";`.
+    let fetch = read("crates/vibe/src/gateway/fetch.rs");
+    let outbound = text_constants(before_tests(&fetch));
+    assert_eq!(
+        outbound.len(),
+        4,
+        "gateway/fetch.rs: the refusal reasons of a call were not read: {outbound:?}"
+    );
+    host.extend(outbound.into_values());
+    assert!(
+        host.len() >= 14,
+        "the host's refusal reasons were not read: {host:?}"
+    );
+
+    let sdk = declared_words("Refusal", "reason:");
+    let missing: Vec<_> = host.difference(&sdk).collect();
+    let extra: Vec<_> = sdk.difference(&host).collect();
+    assert!(
+        missing.is_empty() && extra.is_empty(),
+        "the refusal reasons differ between the gateway (crates/vibe/src/gateway/mod.rs, \
+         boundary.rs, fetch.rs) and `Refusal` in sdk/index.d.ts. The host says, and the types \
+         lack: {missing:?}. The types have, and the host never says: {extra:?}. Change \
+         both, and blackbox/CONTRACT.md's list of reasons."
+    );
+}
+
+#[test]
+fn the_sdk_types_every_kind_of_failure_the_host_answers_with_and_no_other() {
+    let mut host = BTreeSet::new();
+    for (file, text) in answering_sources() {
+        // `"kind": "unavailable"`, and `"kind": NO_TRANSACTION` through its
+        // constant.
+        let constants = text_constants(&text);
+        host.extend(quoted_after(&text, "\"kind\":"));
+        for rest in text.split("\"kind\":").skip(1) {
+            let name: String = rest
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_uppercase() || *c == '_')
+                .collect();
+            if !name.is_empty() {
+                let word = constants
+                    .get(&name)
+                    .unwrap_or_else(|| panic!("{file}: \"kind\": {name} is no text constant"));
+                host.insert(word.clone());
+            }
+        }
+    }
+    assert!(
+        host.len() >= 16,
+        "the host's kinds of failure were not read: {host:?}"
+    );
+    let sdk = declared_words("OperationErrorKind", "|");
+    let missing: Vec<_> = host.difference(&sdk).collect();
+    let extra: Vec<_> = sdk.difference(&host).collect();
+    assert!(
+        missing.is_empty() && extra.is_empty(),
+        "the kinds of failure differ between the gateway (crates/vibe/src/gateway/, \
+         runner/host.rs) and `OperationErrorKind` in sdk/index.d.ts. The host says, and the \
+         types lack: {missing:?}. The types have, and the host never says: {extra:?}. Change \
+         both, and the contract."
+    );
+}
+
+#[test]
+fn the_sdk_types_every_limit_the_host_names_and_no_other() {
+    let mut host = BTreeSet::new();
+    for (_, text) in answering_sources() {
+        // `"limit": "transactions"` and `limit("headers")`.
+        host.extend(quoted_after(&text, "\"limit\":"));
+        host.extend(quoted_after(
+            &text.replace(" limit(", "\u{0}limit("),
+            "\u{0}limit(",
+        ));
+    }
+    // `Limit::name` of a statement: `Self::Rows => "rows",`.
+    let executor = read("crates/vibe/src/executor/mod.rs");
+    let limit = executor
+        .split("impl Limit {")
+        .nth(1)
+        .and_then(|rest| rest.split("\n}\n").next())
+        .expect("executor/mod.rs: no `impl Limit`");
+    host.extend(quoted_after(limit, "=>"));
+    assert!(host.len() >= 8, "the host's limits were not read: {host:?}");
+    let sdk = declared_words("LimitWord", "|");
+    let missing: Vec<_> = host.difference(&sdk).collect();
+    let extra: Vec<_> = sdk.difference(&host).collect();
+    assert!(
+        missing.is_empty() && extra.is_empty(),
+        "the limits differ between the gateway and executor (crates/vibe/src/) and `LimitWord` \
+         in sdk/index.d.ts. The host names, and the types lack: {missing:?}. The types have, \
+         and the host never names: {extra:?}. Change both, and the contract."
+    );
+}
+
+#[test]
+fn the_sdk_package_ships_its_code_and_not_its_own_checks() {
+    // `sdk/package.json`'s `files` names what `npm pack` puts in the package;
+    // the SDK's own checks (check.js, the structure it checks against, the
+    // tsconfig of its strict check) stay out. A new file of the SDK that is
+    // not named there would be missing from the package, so each is either
+    // named or one of these.
+    const CHECKS: [&str; 4] = [
+        "check.js",
+        "check-own-structure.d.ts",
+        "tsconfig.check.json",
+        "package.json",
+    ];
+    let package: serde_json::Value = serde_json::from_str(&read("sdk/package.json")).unwrap();
+    let files: BTreeSet<String> = package["files"]
+        .as_array()
+        .expect("sdk/package.json: no `files`")
+        .iter()
+        .map(|file| file.as_str().unwrap().to_owned())
+        .collect();
+    for check in CHECKS {
+        assert!(
+            !files.contains(check),
+            "sdk/package.json: `files` names {check}, which is the SDK's own check"
+        );
+    }
+    let mut unnamed = Vec::new();
+    for entry in fs::read_dir(root().join("sdk")).unwrap() {
+        let name = entry.unwrap().file_name().to_str().unwrap().to_owned();
+        if !name.starts_with('.')
+            && name != "node_modules"
+            && !CHECKS.contains(&name.as_str())
+            && !files.contains(&name)
+        {
+            unnamed.push(name);
+        }
+    }
+    assert!(
+        unnamed.is_empty(),
+        "sdk/ holds {unnamed:?}, which neither `files` of sdk/package.json names nor is one of \
+         the SDK's own checks: name it, or add it to this test's list of checks"
+    );
+}

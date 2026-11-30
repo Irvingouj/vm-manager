@@ -1,0 +1,17 @@
+{
+  "//": "The SDK's own JavaScript, checked as TypeScript would (the design: one source for code and types). Not part of `npm test` yet: it reports the work the later batches bring to zero. Run: npx tsc -p sdk/tsconfig.check.json",
+  "compilerOptions": {
+    "allowJs": true,
+    "checkJs": true,
+    "strict": true,
+    "noEmit": true,
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "lib": ["ES2022", "DOM"],
+    "skipLibCheck": true,
+    "types": [],
+    "paths": { "@vm/own-structure": ["./check-own-structure.d.ts"] }
+  },
+  "include": ["*.js", "tooling/*.js", "index.d.ts", "check-own-structure.d.ts"]
+}
