@@ -156,7 +156,7 @@ fn the_api_answers_whatever_the_letter_case_or_port_in_host() {
 }
 
 #[test]
-fn fields_the_platform_sets_cannot_be_chosen_when_creating_an_application() {
+fn fields_the_platform_sets_are_refused_when_creating_an_application() {
     let vm = vm();
     let response = vm.api_as(&mallory()).create_application_with(&json!({
         "name": "smuggled",
@@ -168,9 +168,23 @@ fn fields_the_platform_sets_cannot_be_chosen_when_creating_an_application() {
         "address": "api.vm.test",
         "created_at": "1999-01-01T00:00:00Z",
     }));
+    // "Reading is strict": a member the request does not have is refused,
+    // and the refused request made nothing.
+    assert_api_error(&response, 400, "malformed");
+    assert_api_error(
+        &vm.api_as(&mallory()).get_application("smuggled"),
+        404,
+        "not-found",
+    );
+    // The same request without those members is taken, and the platform
+    // sets what it sets.
+    let response = vm.api_as(&mallory()).create_application_with(&json!({
+        "name": "smuggled",
+        "description": "innocent",
+    }));
     assert!(
         response.status == 201,
-        "expected fields the request does not have to be ignored (201), got\n{}",
+        "expected the request with the members it has to be taken (201), got\n{}",
         response.describe()
     );
     {
@@ -209,7 +223,7 @@ fn fields_the_platform_sets_cannot_be_chosen_when_creating_an_application() {
 }
 
 #[test]
-fn fields_the_platform_sets_cannot_be_chosen_when_sending_a_version() {
+fn fields_the_platform_sets_are_refused_when_sending_a_version() {
     let vm = vm();
     two_owners(&vm);
     let bundle = marked_bundle("smuggled");
@@ -226,10 +240,17 @@ fn fields_the_platform_sets_cannot_be_chosen_when_sending_a_version() {
         body[key] = value.clone();
     }
     let before = state_of(&vm.api_as(&alice()), "theirs");
+    // Members the request does not have are refused, and nothing is made.
     let response = vm.api_as(&mallory()).send_version("mine", &body);
+    assert_api_error(&response, 400, "malformed");
+    assert_eq!(vm.api_as(&mallory()).versions("mine").len(), 1);
+    // The request without them is taken, and the platform sets the rest.
+    let response = vm
+        .api_as(&mallory())
+        .send_version("mine", &version_body(&bundle));
     assert!(
         response.status == 201,
-        "expected fields the request does not have to be ignored (201), got\n{}",
+        "expected the request with the members it has to be taken (201), got\n{}",
         response.describe()
     );
     {

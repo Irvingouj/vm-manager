@@ -404,6 +404,20 @@ fn malformed_bodies() -> Vec<(String, Vec<u8>)> {
         "101 entries in add".to_owned(),
         add(&too_many).to_string().into_bytes(),
     ));
+    // More than 100 in either list is refused as the list is read, however
+    // many there are.
+    let too_many_removed: Vec<Value> = (0..=MAX_ENTRIES_A_REQUEST)
+        .map(|n| user(&format!("r{n}")))
+        .collect();
+    bodies.push((
+        "101 entries in remove".to_owned(),
+        remove(&too_many_removed).to_string().into_bytes(),
+    ));
+    let thousands: Vec<Value> = (0..5000).map(|n| user(&format!("t{n}"))).collect();
+    bodies.push((
+        "5000 entries in add".to_owned(),
+        add(&thousands).to_string().into_bytes(),
+    ));
     let added: Vec<Value> = (0..51).map(|n| user(&format!("q{n}"))).collect();
     let removed: Vec<Value> = (0..50).map(|n| group(&format!("g{n}"))).collect();
     bodies.push((
