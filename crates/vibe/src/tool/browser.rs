@@ -44,7 +44,7 @@ use tokio::time::Instant;
 use url::{Url, form_urlencoded};
 
 use super::client::{self, Installation, Reply, Sign};
-use super::{Ending, Exit, error_words, failed, json_of, not_success, unexpected};
+use super::{Ending, Exit, failed, json_of, not_success, refusal, unexpected};
 use crate::credentials::secret::Secret;
 use crate::oidc::tool::{check_code, shown_code};
 use crate::oidc::under_way::MAX_MACHINE;
@@ -471,9 +471,16 @@ async fn poll(
     };
     match reply.status {
         StatusCode::CREATED => json_of(*at, reply.json).map(Some),
-        StatusCode::CONFLICT if error_words(&reply).0 == Some("sign-in-not-confirmed") => Ok(None),
+        _ if is_pending(&reply) => Ok(None),
         _ => Err(not_success(*at, &reply)),
     }
+}
+
+/// Whether the answer says the sign-in is not confirmed yet (`409
+/// sign-in-not-confirmed`): the poll asks again.
+fn is_pending(reply: &Reply) -> bool {
+    reply.status == StatusCode::CONFLICT
+        && refusal(reply).is_some_and(|refusal| refusal.reason == "sign-in-not-confirmed")
 }
 
 /// `sign-in-not-finished`: the address again and the command to run.
@@ -487,4 +494,34 @@ fn not_finished(at: &Installation<'_>, address: &Url, timeout: Duration) -> Endi
             at.options()
         ),
     )
+}
+
+#[cfg(test)]
+mod poll_tests {
+    use hyper::StatusCode;
+    use serde_json::json;
+
+    use super::super::client::Reply;
+    use super::is_pending;
+
+    fn pending(status: StatusCode, json: Option<serde_json::Value>) -> bool {
+        is_pending(&Reply { status, json })
+    }
+
+    #[test]
+    fn a_sign_in_not_confirmed_yet_is_asked_again() {
+        let wire = json!({"error": {"reason": "sign-in-not-confirmed", "message": "m"}});
+        assert!(pending(StatusCode::CONFLICT, Some(wire)));
+    }
+
+    #[test]
+    fn any_other_answer_is_an_ending() {
+        let other = json!({"error": {"reason": "sign-in-expired", "message": "m"}});
+        assert!(!pending(StatusCode::CONFLICT, Some(other)));
+        // The same reason under another status, or no envelope at all.
+        let wire = json!({"error": {"reason": "sign-in-not-confirmed", "message": "m"}});
+        assert!(!pending(StatusCode::BAD_REQUEST, Some(wire)));
+        assert!(!pending(StatusCode::CONFLICT, Some(json!({"error": "x"}))));
+        assert!(!pending(StatusCode::CONFLICT, None));
+    }
 }

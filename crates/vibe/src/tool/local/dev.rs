@@ -71,6 +71,7 @@ use super::super::project_tools::{
 };
 use super::super::test_users::TestUsersFile;
 use super::super::theirs::Theirs;
+use super::super::wire::{Report, Rest};
 use super::super::{Done, Ending, Exit, json_line};
 use super::control::{self, ControlSecret};
 use super::page::{self, COOKIE as TEST_USER_COOKIE};
@@ -79,8 +80,10 @@ use super::run::{self, Base, Brought, Held, Live, Pg, Size};
 use super::walk::{self, Look};
 use super::{
     Command, DRAIN_WAIT, DevArgs, Progress, Reading, Stage, WHO, WHO_DEV, WHO_LOCAL, WHO_RESET,
-    one_line, read_records, request_output, reset_output, standins,
+    or_null, read_records, request_output, reset_output, standins,
 };
+use crate::answer::ErrorWords;
+use crate::open::Open;
 use crate::runner;
 use crate::sent::Sent;
 use crate::server::{self, Handler};
@@ -611,8 +614,8 @@ async fn jobs(
 }
 
 /// The error a command's report holds.
-fn error_of(report: &Done) -> &Value {
-    report.json.get("error").unwrap_or(&Value::Null)
+fn error_of(report: &Done) -> Option<ErrorWords<Rest>> {
+    report.json.to::<Report>().ok().map(|report| report.error)
 }
 
 /// `Done` again: what is printed is kept and sent.
@@ -702,7 +705,8 @@ impl Front {
     /// One line of output: `json` with `--json`, else `words`.
     fn line(&self, json: &Value, words: &str) -> String {
         if self.json {
-            json_line(json)
+            // Cloned once per line, for a line of output.
+            json_line(&Open::from(json.clone()))
         } else {
             format!("{words}\n")
         }
@@ -876,8 +880,8 @@ impl Front {
                 let error = error_of(&report);
                 let words = format!(
                     "The project could not be brought up again ({}): {}",
-                    one_line(error.get("reason").unwrap_or(&Value::Null)),
-                    one_line(error.get("message").unwrap_or(&Value::Null))
+                    or_null(error.as_ref().map(|error| error.reason.as_str())),
+                    or_null(error.as_ref().map(|error| error.message.as_str()))
                 );
                 self.say(json!({ "event": "rebuild-failed", "error": error }), words)
                     .await;
@@ -1247,7 +1251,7 @@ impl Front {
                 &next,
                 &page::Said::Nothing,
             ),
-            Err(ending) => page::failed(error_of(&ending.printed().1)),
+            Err(ending) => page::failed(error_of(&ending.printed().1).as_ref()),
         }
     }
 
@@ -1278,7 +1282,7 @@ impl Front {
         let next = page::local_path(field("next"));
         let (file, pulled) = match self.users(true).await {
             Ok(read) => read,
-            Err(ending) => return page::failed(error_of(&ending.printed().1)),
+            Err(ending) => return page::failed(error_of(&ending.printed().1).as_ref()),
         };
         let user = field("user").unwrap_or_default();
         if file.user(user).is_some() {
@@ -1363,7 +1367,7 @@ impl Front {
             return page::unavailable("vibe dev is busy: try again shortly.").map(Sent::from);
         };
         if let Some((_, report)) = &state.failed {
-            return page::failed(error_of(report)).map(Sent::from);
+            return page::failed(error_of(report).as_ref()).map(Sent::from);
         }
         let Some(session) = state.session.as_ref() else {
             return page::unavailable("vibe dev is starting the local databases over.")
@@ -1371,7 +1375,9 @@ impl Front {
         };
         let file = match users {
             Ok((file, _)) => file,
-            Err(ending) => return page::failed(error_of(&ending.printed().1)).map(Sent::from),
+            Err(ending) => {
+                return page::failed(error_of(&ending.printed().1).as_ref()).map(Sent::from);
+            }
         };
         // Copied: the request owns its User, as the file has it now; once
         // a request.
@@ -1614,4 +1620,71 @@ fn rebuilt_words(brought: &Brought, url: &str) -> String {
     }
     words.push('.');
     words
+}
+
+#[cfg(test)]
+mod error_tests {
+    use http_body_util::BodyExt;
+    use serde_json::json;
+
+    use super::super::super::Done;
+    use super::{error_of, or_null, page};
+
+    fn report(json: serde_json::Value) -> Done {
+        Done::passing(json, String::new())
+    }
+
+    #[test]
+    fn a_report_with_an_envelope_gives_its_words_and_extras() {
+        let error = error_of(&report(json!({"error": {"reason": "build-failed",
+            "message": "does not build", "errors": [], "step": "bundle"}, "other": 1})))
+        .expect("an envelope");
+        assert_eq!(
+            (error.reason.as_str(), error.message.as_str()),
+            ("build-failed", "does not build")
+        );
+        assert_eq!(error.extras.len(), 2);
+    }
+
+    /// A report with no envelope has no error: it was `null`, in the event
+    /// and in the words.
+    #[test]
+    fn a_report_without_an_envelope_has_no_error_and_says_null() {
+        for wire in [json!({"nothing": true}), json!(null), json!({"error": "x"})] {
+            let error = error_of(&report(wire));
+            assert!(error.is_none());
+            assert_eq!(serde_json::to_value(&error).expect("written"), json!(null));
+            assert_eq!(or_null(error.as_ref().map(|e| e.reason.as_str())), "null");
+        }
+        assert_eq!(or_null(Some("a\nb")), "a\\u{a}b");
+    }
+
+    async fn page_of(error: Option<&super::ErrorWords<super::Rest>>) -> String {
+        let response = page::failed(error);
+        assert_eq!(response.status(), hyper::StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("a full body")
+            .to_bytes();
+        String::from_utf8(bytes.to_vec()).expect("a page is text")
+    }
+
+    #[tokio::test]
+    async fn the_page_shows_the_reason_the_text_extras_and_the_message() {
+        let error = error_of(&report(json!({"error": {"reason": "postgres-failed",
+            "message": "it <failed>", "step": "start", "limit_seconds": 5}})))
+        .expect("an envelope");
+        let page = page_of(Some(&error)).await;
+        assert!(page.contains("<code>postgres-failed</code>"));
+        assert!(page.contains("<dt>step</dt><dd><code>start</code></dd>"));
+        assert!(
+            !page.contains("limit_seconds"),
+            "only text members are facts"
+        );
+        assert!(page.contains("it &lt;failed&gt;"));
+        let none = page_of(None).await;
+        assert!(none.contains("<code>failed</code>"));
+    }
 }

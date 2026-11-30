@@ -67,7 +67,7 @@ use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::child::{Kept, Lines, Sink};
@@ -83,6 +83,7 @@ use super::{
     Done, Ending, Exit, Output, get_signed_in, project_of, read_kept, resource_folder,
     resources_folder, shaped,
 };
+use crate::answer::{ErrorWords, NoExtras};
 use crate::resources::is_resource_name;
 use crate::structure::FIRST_LINE as SCHEMA_FIRST_LINE;
 
@@ -355,14 +356,17 @@ pub(super) fn report(found: Found, preface: &str) -> Result<Done, Ending> {
             }
         }
     }
-    let mut body = json!({
-        "ok": count == 0,
-        "problems": problems,
-        "warnings": warnings,
-        "notes": notes,
-    });
     let Some(first) = problems.first() else {
-        return Ok(Done { json: body, text });
+        return Ok(Done::of(
+            &CheckBody {
+                ok: true,
+                problems: &problems,
+                warnings: &warnings,
+                notes: &notes,
+                error: None,
+            },
+            text,
+        )?);
     };
     let s = if count == 1 { "" } else { "s" };
     let message = format!(
@@ -372,13 +376,35 @@ pub(super) fn report(found: Found, preface: &str) -> Result<Done, Ending> {
     if !preface.is_empty() {
         text = format!("{}\n{text}", words(preface.trim_end()));
     }
-    if let Some(object) = body.as_object_mut() {
-        object.insert(
-            "error".into(),
-            json!({ "reason": "check-failed", "message": message }),
-        );
-    }
-    Err(Ending::check_failed(&message, Done { json: body, text }))
+    let report = Done::of(
+        &CheckBody {
+            ok: false,
+            problems: &problems,
+            warnings: &warnings,
+            notes: &notes,
+            error: Some(ErrorWords {
+                reason: "check-failed".to_owned(),
+                // Copied once: the ending below holds the same words, and a
+                // check ends once per command.
+                message: message.clone(),
+                extras: NoExtras {},
+            }),
+        },
+        text,
+    )?;
+    Err(Ending::check_failed(&message, report))
+}
+
+/// What `vibe check --json` prints: whether it passed, what it found, and,
+/// when it did not pass, the error that ends the command.
+#[derive(Serialize)]
+struct CheckBody<'a, P> {
+    ok: bool,
+    problems: &'a [P],
+    warnings: &'a [P],
+    notes: &'a [P],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<ErrorWords>,
 }
 
 pub(super) fn packages(project: &Path, who: &Who) -> Result<Packages, Ending> {
@@ -978,4 +1004,50 @@ pub(super) async fn types(
         found.problems.push(Value::Object(problem));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod report_tests {
+    use serde_json::json;
+
+    use super::{Found, report};
+
+    fn shown(done: &super::Done) -> serde_json::Value {
+        serde_json::to_value(&done.json).expect("a report is written")
+    }
+
+    #[test]
+    fn a_check_with_no_problem_is_ok_and_has_no_error() {
+        let found = Found {
+            problems: vec![],
+            warnings: vec![json!({"reason": "w", "message": "careful"})],
+            notes: vec![],
+        };
+        let done = report(found, "").map_err(|e| e.reason).expect("it passed");
+        assert_eq!(
+            shown(&done),
+            json!({"ok": true, "problems": [],
+                "warnings": [{"reason": "w", "message": "careful"}], "notes": []})
+        );
+    }
+
+    #[test]
+    fn a_check_with_problems_ends_with_the_error_beside_the_report() {
+        let found = Found {
+            problems: vec![json!({"check": "types", "reason": "type-error", "message": "bad"})],
+            warnings: vec![],
+            notes: vec![],
+        };
+        let ending = report(found, "").err().expect("it failed");
+        assert_eq!(ending.reason, "check-failed");
+        let (_, done) = ending.printed();
+        let wire = shown(&done);
+        assert_eq!(wire["ok"], json!(false));
+        assert_eq!(wire["problems"][0]["reason"], json!("type-error"));
+        assert_eq!(wire["error"]["reason"], json!("check-failed"));
+        assert_eq!(
+            wire["error"]["message"],
+            json!("the check found 1 problem; the first: bad")
+        );
+    }
 }

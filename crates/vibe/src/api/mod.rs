@@ -54,6 +54,7 @@ mod outbound;
 mod query;
 mod resources;
 mod route;
+pub(crate) mod wire;
 pub(crate) use admin::{
     AdminRead, AdminResourcePage, AdminResourceRead, AdminResourceView, AdminResourcesView,
     EntriesView, MAX_ADMIN_PAGE, Which,

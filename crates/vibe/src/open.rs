@@ -37,11 +37,45 @@ impl Open {
     pub fn to<T: DeserializeOwned>(&self) -> Result<T, serde_json::Error> {
         T::deserialize(&self.0)
     }
+
+    /// `value` written as JSON and held open: the one place a typed value
+    /// the program made becomes a value of no fixed shape (the tool's
+    /// `Done`, which hands it on to be printed). It fails, with the reason,
+    /// where serde does (only a map with keys that are not text), and never
+    /// holds `null` in its place.
+    pub fn from_typed(value: &impl Serialize) -> Result<Self, OpenError> {
+        serde_json::to_value(value)
+            .map(Self)
+            .map_err(OpenError::from)
+    }
+
+    /// Whether it is JSON `null`.
+    pub fn is_null(&self) -> bool {
+        self.0.is_null()
+    }
+
+    /// The JSON it holds, on one line with no space.
+    pub fn compact(&self) -> String {
+        self.0.to_string()
+    }
+}
+
+/// A value could not be written as JSON.
+#[derive(Debug, thiserror::Error)]
+pub enum OpenError {
+    #[error("a value could not be written as JSON: {0}")]
+    NotWritten(#[from] serde_json::Error),
 }
 
 impl From<Value> for Open {
     fn from(value: Value) -> Self {
         Self(value)
+    }
+}
+
+impl From<&str> for Open {
+    fn from(text: &str) -> Self {
+        Self(Value::from(text))
     }
 }
 
@@ -79,6 +113,26 @@ mod tests {
             let read: Result<Cell, _> = serde_json::from_str(&written);
             assert_eq!(read.ok(), Some(cell));
         }
+    }
+
+    #[test]
+    fn a_typed_value_is_held_as_the_json_it_writes() {
+        #[derive(Serialize)]
+        struct Named {
+            name: &'static str,
+        }
+        let held = Open::from_typed(&Named { name: "ada" }).expect("a struct is written");
+        assert_eq!(held.compact(), r#"{"name":"ada"}"#);
+        assert!(!held.is_null());
+        assert!(Open::default().is_null());
+    }
+
+    #[test]
+    fn a_value_that_cannot_be_written_is_an_error_and_not_null() {
+        use std::collections::BTreeMap;
+        let mut keyed: BTreeMap<(u8, u8), u8> = BTreeMap::new();
+        keyed.insert((1, 2), 3);
+        assert!(Open::from_typed(&keyed).is_err());
     }
 
     #[test]

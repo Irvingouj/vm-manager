@@ -565,7 +565,7 @@ pub(super) async fn pull(args: &PullArgs) -> Result<Done, Ending> {
     {
         object.insert("hidden".into(), json!(hidden));
     }
-    Ok(Done { json, text })
+    Ok(Done::passing(json, text))
 }
 
 /// The generated link of `name` (blackbox/CONTRACT.md, "A project"), with

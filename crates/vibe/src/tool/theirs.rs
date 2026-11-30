@@ -9,7 +9,7 @@
 //! bidirectional mark or override ([`is_escaped`]) as
 //! `\u{<hex>}`. Its JSON form (`Serialize`) is the text itself, which JSON
 //! escapes as JSON does; the tool's `json_line` escapes the rest of what
-//! [`is_escaped`] names. It has no way to hand out its raw text for printing.
+//! [`is_escaped`] names. Its raw text is handed out for JSON only ([`Theirs::for_json`]), never for printing.
 
 use std::fmt::{self, Write as _};
 
@@ -20,6 +20,12 @@ use serde::{Deserialize, Serialize};
 pub struct Theirs(String);
 
 impl Theirs {
+    /// The text as it is, for writing it into JSON (which escapes it as JSON
+    /// does, and [`super::json_line`] the rest): never for words.
+    pub(super) fn for_json(&self) -> &str {
+        &self.0
+    }
+
     /// Whether the text is exactly `other`; for deciding, not for printing.
     pub fn is(&self, other: &str) -> bool {
         self.0 == other

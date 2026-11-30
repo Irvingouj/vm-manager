@@ -249,10 +249,7 @@ const REFUSED: [&str; 6] = [
 /// The API's refusal, with the exit code the contract gives its reason.
 fn refused(kept: &Kept, reply: &Reply) -> Ending {
     let mut ending = not_success(kept.at(), reply);
-    let listed = ending
-        .reason
-        .as_str()
-        .is_some_and(|reason| REFUSED.contains(&reason));
+    let listed = REFUSED.contains(&ending.reason.as_str());
     if ending.code == Exit::Refused.number() && !listed {
         ending.code = Exit::Failed.number();
     }
@@ -281,10 +278,7 @@ pub(super) async fn show(args: &ShowArgs) -> Result<Done, Ending> {
         Err(reply) => return Err(refused(&kept, &reply)),
     };
     let text = shown(&kept, &application);
-    Ok(Done {
-        json: application,
-        text,
-    })
+    Ok(Done::passing(application, text))
 }
 
 /// The words of `vibe show`.
@@ -405,8 +399,8 @@ pub(super) async fn change<const EVERYONE: bool>(
         contributors,
         shared_with,
     ));
-    Ok(Done {
-        json: json!({
+    Ok(Done::passing(
+        json!({
             "application": name,
             "address": address,
             "added": added,
@@ -414,7 +408,7 @@ pub(super) async fn change<const EVERYONE: bool>(
             "visible_to": { "contributors": contributors, "shared_with": shared_with },
         }),
         text,
-    })
+    ))
 }
 
 /// One entry in words: a person by their name and email when known, and
@@ -494,7 +488,53 @@ pub(super) fn visible_to_words(
 
 #[cfg(test)]
 mod tests {
-    use super::entry_text;
+    use hyper::StatusCode;
+    use serde_json::json;
+
+    use super::super::client::{Reply, Route};
+    use super::super::credential_file::{Kept, Secret};
+    use super::super::theirs::Theirs;
+    use super::{REFUSED, entry_text, refused};
+
+    fn kept() -> Kept {
+        Kept {
+            domain: "example.test".to_owned(),
+            route: Route::Plain(std::net::SocketAddr::from(([127, 0, 0, 1], 1))),
+            user: Theirs::from("u"),
+            groups: Vec::new(),
+            credential: Secret::new("a".repeat(43)).unwrap_or_else(|| unreachable!()),
+            expires_at: Theirs::from("t"),
+            through_browser: false,
+        }
+    }
+
+    fn answered(status: StatusCode, reason: &str) -> super::Ending {
+        let json = Some(json!({"error": {"reason": reason, "message": "m"}}));
+        refused(&kept(), &Reply { status, json })
+    }
+
+    /// The reasons the contract names end with `3`; any other refusal is a
+    /// failure (`1`); a platform that could not is `1` too.
+    #[test]
+    fn the_reasons_it_knows_are_refusals_and_the_others_are_failures() {
+        for reason in REFUSED {
+            let ending = answered(StatusCode::CONFLICT, reason);
+            assert_eq!((ending.reason.as_str(), ending.code), (reason, 3));
+        }
+        assert_eq!(answered(StatusCode::CONFLICT, "something-else").code, 1);
+        assert_eq!(
+            answered(StatusCode::SERVICE_UNAVAILABLE, "not-found").code,
+            1
+        );
+        let none = refused(
+            &kept(),
+            &Reply {
+                status: StatusCode::CONFLICT,
+                json: None,
+            },
+        );
+        assert_eq!((none.reason.as_str(), none.code), ("unexpected-answer", 1));
+    }
 
     #[test]
     fn an_entry_is_refused_in_the_words_it_had() {

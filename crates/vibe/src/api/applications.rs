@@ -1,5 +1,7 @@
+use std::borrow::Cow;
+
 use hyper::{Method, StatusCode};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::forms::{
@@ -7,6 +9,7 @@ use super::forms::{
     SHARING_FORM, VERSION_FORM, read_change, read_go_back, read_version,
 };
 use super::query::{logs_query, versions_limit};
+use super::wire::{EmailEntry, EmailOnly, Extras, Listed, MigrationFailed, MigrationRefused};
 use super::{
     ADMIN_READ_TIME, Api, no_application, not_a_contributor, not_a_contributor_of_lists,
     not_a_reader_of_versions, not_shared,
@@ -61,21 +64,21 @@ struct ChangedView<'a> {
 }
 
 /// What an entry names: `user`, `group` or `everyone: true`, one of them.
-#[derive(Serialize)]
-struct NamedView<'a> {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    user: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    group: Option<&'a str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct NamedView<'a> {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    user: Option<Cow<'a, str>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    group: Option<Cow<'a, str>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     everyone: Option<bool>,
 }
 
 impl<'a> NamedView<'a> {
     fn of(named: &'a Named) -> Self {
         let (user, group, everyone) = match named {
-            Named::User(id) => (Some(id.as_str()), None, None),
-            Named::Group(group) => (None, Some(group.as_str()), None),
+            Named::User(id) => (Some(Cow::Borrowed(id.as_str())), None, None),
+            Named::Group(group) => (None, Some(Cow::Borrowed(group.as_str())), None),
             Named::Everyone => (None, None, Some(true)),
         };
         Self {
@@ -86,29 +89,47 @@ impl<'a> NamedView<'a> {
     }
 }
 
+/// A member that is absent, null or text, told apart: `None` when it is
+/// absent (it is not written), `Some(None)` when it is null.
+fn present<'de, 'a, D>(deserializer: D) -> Result<Option<Option<Cow<'a, str>>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(|text| Some(text.map(Cow::Owned)))
+}
+
 /// An entry of a list as the API answers it: what it names; a person's
 /// `name` and `email` (each null when not known); who added it and when.
-#[derive(Serialize)]
-pub(super) struct EntryView<'a> {
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct EntryView<'a> {
     #[serde(flatten)]
     named: NamedView<'a>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    name: Option<Option<&'a str>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    email: Option<Option<&'a str>>,
-    added_by: &'a str,
-    added_at: &'a str,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    name: Option<Option<Cow<'a, str>>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    email: Option<Option<Cow<'a, str>>>,
+    added_by: Cow<'a, str>,
+    added_at: Cow<'a, str>,
 }
 
 impl<'a> EntryView<'a> {
     pub(super) fn of(entry: &'a Entry) -> Self {
         let person = matches!(entry.named, Named::User(_));
+        let text = |text: &'a Option<String>| text.as_deref().map(Cow::Borrowed);
         Self {
             named: NamedView::of(&entry.named),
-            name: person.then_some(entry.name.as_deref()),
-            email: person.then_some(entry.email.as_deref()),
-            added_by: &entry.added_by,
-            added_at: &entry.added_at,
+            name: person.then(|| text(&entry.name)),
+            email: person.then(|| text(&entry.email)),
+            added_by: Cow::Borrowed(&entry.added_by),
+            added_at: Cow::Borrowed(&entry.added_at),
         }
     }
 }
@@ -396,52 +417,52 @@ impl Api {
             ),
             Changed::NoSuchApplication => no_application(),
             Changed::NotAContributor => not_a_contributor_of_lists(),
-            Changed::UnknownEmail(email) => Answer::json(
+            Changed::UnknownEmail(email) => Answer::refusal(
                 StatusCode::UNPROCESSABLE_ENTITY,
-                &json!({ "error": {
-                    "reason": "unknown-email",
-                    "message": format!(
-                        "nobody who signed in here has the email {email:?}: name the person by their user id instead (`vibe whoami` shows it to them), or ask them to sign in once; nothing was changed"
-                    ),
-                    "entry": { "email": email },
-                } }),
+                "unknown-email",
+                &format!(
+                    "nobody who signed in here has the email {email:?}: name the person by their user id instead (`vibe whoami` shows it to them), or ask them to sign in once; nothing was changed"
+                ),
+                Extras::Email(EmailEntry {
+                    entry: EmailOnly { email },
+                }),
             ),
-            Changed::AmbiguousEmail(email) => Answer::json(
+            Changed::AmbiguousEmail(email) => Answer::refusal(
                 StatusCode::CONFLICT,
-                &json!({ "error": {
-                    "reason": "ambiguous-email",
-                    "message": format!(
-                        "more than one person who signed in here has the email {email:?}: name the one you mean by their user id (`vibe whoami` shows it to them); nothing was changed"
-                    ),
-                    "entry": { "email": email },
-                } }),
+                "ambiguous-email",
+                &format!(
+                    "more than one person who signed in here has the email {email:?}: name the one you mean by their user id (`vibe whoami` shows it to them); nothing was changed"
+                ),
+                Extras::Email(EmailEntry {
+                    entry: EmailOnly { email },
+                }),
             ),
-            Changed::LastContributor(removed) => Answer::json(
+            Changed::LastContributor(removed) => Answer::refusal(
                 StatusCode::CONFLICT,
-                &json!({ "error": {
-                    "reason": "last-contributor",
-                    "message": format!(
-                        "removing {} would leave the Application with no Contributor: add another Contributor first (or in the same request); nothing was changed",
-                        described(&removed)
-                    ),
-                    "entries": removed.iter().map(EntryView::of).collect::<Vec<_>>(),
-                } }),
+                "last-contributor",
+                &format!(
+                    "removing {} would leave the Application with no Contributor: add another Contributor first (or in the same request); nothing was changed",
+                    described(&removed)
+                ),
+                Extras::Entries(Listed {
+                    entries: removed.iter().map(EntryView::of).collect(),
+                }),
             ),
             Changed::TooMany(added) => {
                 let (most, what) = match list {
                     List::Contributors => (MAX_CONTRIBUTORS, "Contributors"),
                     List::SharedWith => (MAX_SHARED_WITH, "entries of whom it is shared with"),
                 };
-                Answer::json(
+                Answer::refusal(
                     StatusCode::CONFLICT,
-                    &json!({ "error": {
-                        "reason": "too-many",
-                        "message": format!(
-                            "adding {} would give the Application more than {most} {what}: remove some in the same request, or share with a Group in place of many people; nothing was changed",
-                            described(&added)
-                        ),
-                        "entries": added.iter().map(EntryView::of).collect::<Vec<_>>(),
-                    } }),
+                    "too-many",
+                    &format!(
+                        "adding {} would give the Application more than {most} {what}: remove some in the same request, or share with a Group in place of many people; nothing was changed",
+                        described(&added)
+                    ),
+                    Extras::Entries(Listed {
+                        entries: added.iter().map(EntryView::of).collect(),
+                    }),
                 )
             }
         })
@@ -559,29 +580,35 @@ impl Api {
                     code,
                     message,
                     serving,
-                } => Answer::json(
+                } => Answer::refusal(
                     StatusCode::UNPROCESSABLE_ENTITY,
-                    &json!({ "error": {
-                        "reason": "migration-failed",
-                        "message": format!("the migration {migration:?} failed in the database ({code}): nothing was applied{}; correct it and send the Version again", still_serves(serving)),
-                        "migration": migration,
-                        "code": code,
-                        "database_message": message,
-                    } }),
+                    "migration-failed",
+                    &format!(
+                        "the migration {migration:?} failed in the database ({code}): nothing was applied{}; correct it and send the Version again",
+                        still_serves(serving)
+                    ),
+                    Extras::MigrationFailed(MigrationFailed {
+                        migration,
+                        code,
+                        database_message: message,
+                    }),
                 ),
                 Sent::MigrationRefused {
                     migration,
                     rule,
                     message,
                     serving,
-                } => Answer::json(
+                } => Answer::refusal(
                     StatusCode::UNPROCESSABLE_ENTITY,
-                    &json!({ "error": {
-                        "reason": "migration-refused",
-                        "rule": rule,
-                        "message": format!("the migration {migration:?} breaks the platform's rule {rule}: {message}. Nothing was applied{}", still_serves(serving)),
-                        "migration": migration,
-                    } }),
+                    "migration-refused",
+                    &format!(
+                        "the migration {migration:?} breaks the platform's rule {rule}: {message}. Nothing was applied{}",
+                        still_serves(serving)
+                    ),
+                    Extras::MigrationRefused(MigrationRefused {
+                        migration,
+                        rule: rule.to_owned(),
+                    }),
                 ),
                 Sent::Busy => Answer::error(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -844,6 +871,108 @@ impl Api {
             created_by: &application.created_by,
             created_at: &application.created_at,
             disabled: application.disabled.as_ref().map(DisabledView::of),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+
+    use serde_json::json;
+
+    use super::{EntryView, NamedView, present};
+    use crate::answer::{ErrorBody, ErrorWords};
+    use crate::api::wire::{Extras, Listed, Refusal};
+
+    fn entry(
+        name: Option<Option<&'static str>>,
+        email: Option<Option<&'static str>>,
+    ) -> EntryView<'static> {
+        EntryView {
+            named: NamedView {
+                user: Some(Cow::Borrowed("u1")),
+                group: None,
+                everyone: None,
+            },
+            name: name.map(|n| n.map(Cow::Borrowed)),
+            email: email.map(|n| n.map(Cow::Borrowed)),
+            added_by: Cow::Borrowed("u0"),
+            added_at: Cow::Borrowed("2026-01-01T00:00:00Z"),
+        }
+    }
+
+    /// A member that is null is written null; one that is absent is not
+    /// written; one that is there is text. Read back, each is as it was.
+    #[test]
+    fn a_name_that_is_null_an_email_that_is_absent_and_both_there_round_trip() {
+        let cases = [
+            (
+                entry(Some(None), None),
+                json!({"user": "u1", "name": null,
+                    "added_by": "u0", "added_at": "2026-01-01T00:00:00Z"}),
+            ),
+            (
+                entry(None, Some(None)),
+                json!({"user": "u1", "email": null,
+                    "added_by": "u0", "added_at": "2026-01-01T00:00:00Z"}),
+            ),
+            (
+                entry(Some(Some("Ada")), Some(Some("a@b.test"))),
+                json!({"user": "u1", "name": "Ada", "email": "a@b.test",
+                    "added_by": "u0", "added_at": "2026-01-01T00:00:00Z"}),
+            ),
+        ];
+        for (view, wire) in cases {
+            assert_eq!(serde_json::to_value(&view).expect("written"), wire);
+            let read: EntryView<'static> = serde_json::from_value(wire).expect("read");
+            assert_eq!(read, view);
+        }
+    }
+
+    #[test]
+    fn the_helper_tells_null_from_text_and_a_missing_member_stays_none() {
+        #[derive(serde::Deserialize, Debug, PartialEq)]
+        struct Holder {
+            #[serde(default, deserialize_with = "present")]
+            member: Option<Option<Cow<'static, str>>>,
+        }
+        let read =
+            |wire: serde_json::Value| -> Holder { serde_json::from_value(wire).expect("read") };
+        assert_eq!(read(json!({})).member, None);
+        assert_eq!(read(json!({"member": null})).member, Some(None));
+        assert_eq!(
+            read(json!({"member": "x"})).member,
+            Some(Some(Cow::Borrowed("x")))
+        );
+    }
+
+    #[test]
+    fn last_contributor_and_too_many_carry_their_entries() {
+        for reason in ["last-contributor", "too-many"] {
+            let body = ErrorBody {
+                error: ErrorWords {
+                    reason: reason.to_owned(),
+                    message: "m".to_owned(),
+                    extras: Extras::Entries(Listed {
+                        entries: vec![entry(Some(None), Some(Some("a@b.test")))],
+                    }),
+                },
+            };
+            let wire = serde_json::to_value(&body).expect("written");
+            assert_eq!(
+                wire["error"]["entries"][0],
+                json!({"user": "u1", "name": null, "email": "a@b.test",
+                    "added_by": "u0", "added_at": "2026-01-01T00:00:00Z"})
+            );
+            let read: Refusal = serde_json::from_value(wire).expect("read");
+            assert_eq!(read.reason, reason);
+            assert_eq!(
+                read.extras,
+                Extras::Entries(Listed {
+                    entries: vec![entry(Some(None), Some(Some("a@b.test")))],
+                })
+            );
         }
     }
 }

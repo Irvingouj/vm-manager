@@ -28,6 +28,7 @@ use super::project_tools::{Bounded, Signals, Who};
 use super::theirs::Theirs;
 use super::versions::signed_in_for;
 use super::{Done, Ending, Exit, Output, get_signed_in, json_line, shaped};
+use crate::open::Open;
 
 /// `vibe logs`.
 #[derive(clap::Args)]
@@ -104,10 +105,10 @@ pub(super) async fn logs(args: &LogsArgs) -> Result<Done, Ending> {
         "Next: {next} (vibe logs {name} --after {next} prints what comes after these)."
     )
     .ok();
-    Ok(Done {
-        json: json!({ "application": name, "entries": page.entries, "next": page.next }),
+    Ok(Done::passing(
+        json!({ "application": name, "entries": page.entries, "next": page.next }),
         text,
-    })
+    ))
 }
 
 /// `--follow`: prints as it goes, until a signal or an ending.
@@ -160,7 +161,7 @@ fn print_entries(name: &str, entries: &[Value], json: bool) -> Result<(), Ending
             if let Some(fields) = object.as_object_mut() {
                 fields.insert("application".into(), json!(name));
             }
-            text.push_str(&json_line(&object));
+            text.push_str(&json_line(&Open::from(object)));
         } else {
             entry_words(entry, &mut text);
         }
@@ -263,7 +264,8 @@ struct PrintedWords {
 /// errors indented. An entry not of the API's shape is shown as JSON.
 fn entry_words(entry: &Value, text: &mut String) {
     let Ok(entry) = EntryWords::deserialize(entry) else {
-        text.push_str(&super::json_line(entry));
+        // Cloned once, for an entry that is not of the API's shape.
+        text.push_str(&super::json_line(&Open::from(entry.clone())));
         return;
     };
     if entry.dropped_before > 0 {

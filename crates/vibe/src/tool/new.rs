@@ -75,15 +75,15 @@ pub(super) fn new(args: &NewArgs) -> Result<Done, Ending> {
     for command in NEXT {
         text.push_str(&format!("  {command}\n"));
     }
-    Ok(Done {
-        json: json!({
+    Ok(Done::passing(
+        json!({
             "project": project,
             "name": args.name,
             "files": paths,
             "next": NEXT,
         }),
         text,
-    })
+    ))
 }
 
 /// That `dir` is an empty folder, made (with its parents) if it is not

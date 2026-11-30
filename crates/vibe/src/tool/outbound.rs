@@ -92,10 +92,7 @@ pub async fn list(_args: &OutboundArgs) -> Result<Done, Ending> {
         ));
         say!(words, "{host}   added by {by} on {day}");
     }
-    Ok(Done {
-        json: page,
-        text: words,
-    })
+    Ok(Done::passing(page, words))
 }
 
 /// Which way a change goes.
@@ -160,10 +157,7 @@ pub async fn change(kind: Change, args: &OutboundChangeArgs) -> Result<Done, End
             );
         }
     }
-    Ok(Done {
-        json: answer,
-        text: words,
-    })
+    Ok(Done::passing(answer, words))
 }
 
 /// A host asked for in the Operation log's filter: as the list writes an

@@ -332,14 +332,14 @@ fn answered(body: &[u8], who: &Who) -> Result<Done, Ending> {
         .and_then(Value::as_u64)
         .and_then(|c| u8::try_from(c).ok())
         .unwrap_or(1);
-    let done = Done {
-        json: value.get("json").cloned().unwrap_or(Value::Null),
-        text: value
+    let done = Done::passing(
+        value.get("json").cloned().unwrap_or(Value::Null),
+        value
             .get("text")
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned(),
-    };
+    );
     if code == 0 {
         Ok(done)
     } else {

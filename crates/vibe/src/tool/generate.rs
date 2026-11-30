@@ -48,6 +48,7 @@
 //! one thread, bounded as above; only the tools it runs can take long, and
 //! they are inside the time.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::ffi::OsStr;
 use std::fs::{self, DirBuilder, File};
@@ -55,7 +56,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde::Serialize;
 
 use super::argument::Rejected;
 use super::data_loss::{self, Destroyed, lost, push_statement};
@@ -65,6 +66,7 @@ use super::project_tools::{
     own_folder_failed,
 };
 use super::theirs::Theirs;
+use super::wire::{DataLoss, Destroys, error_done};
 use super::{Done, Ending, Exit, Output, project_of, write_whole};
 use crate::migration_text;
 
@@ -214,7 +216,7 @@ pub(super) async fn generate(args: &GenerateArgs) -> Result<Done, Ending> {
         }
     };
     drop(signals);
-    Ok(done)
+    done
 }
 
 /// The migration to keep, or none when there is nothing to generate.
@@ -422,26 +424,26 @@ fn data_loss_ending(destroyed: &[(usize, Destroyed)], texts: &[String]) -> Endin
         "The migration that src/db/schema.ts now needs destroys data, so nothing was written. {}",
         data_loss::ask_the_builder(&lost(&all), "vibe generate")
     );
-    let destroys: Vec<&Value> = all.iter().map(|d| &d.json).collect();
+    // Cloned once, at the end of a command that stops.
+    let destroys: Vec<Destroys> = all.iter().map(|d| d.destroys.clone()).collect();
     let mut text = format!("{}\n", Theirs::from(message.as_str()));
     text.push_str("The statements that destroy it:\n");
     for statement in &statements {
         push_statement(&mut text, statement);
     }
-    Ending::detailed(
-        Exit::Refused,
+    let shown = error_done(
         "data-loss",
         &message,
-        Done {
-            json: json!({ "error": {
-                "reason": "data-loss",
-                "message": message,
-                "destroys": destroys,
-                "statements": statements,
-            } }),
-            text,
+        DataLoss {
+            destroys,
+            statements: statements.into_iter().map(Cow::Borrowed).collect(),
         },
-    )
+        text,
+    );
+    match shown {
+        Ok(shown) => Ending::detailed(Exit::Refused, "data-loss", &message, shown),
+        Err(error) => Ending::from(error),
+    }
 }
 
 /// That `path` of the project (shown as `shown`) is no symbolic link (one
@@ -602,16 +604,40 @@ fn write(project: &Path, migration: &Migration) -> Result<Vec<String>, Ending> {
     Ok(shown)
 }
 
-fn nothing() -> Done {
-    Done {
-        json: json!({ "generated": null, "files": [] }),
-        text: "The migrations are in step with src/db/schema.ts: there is nothing to generate, and nothing was written.\n".to_owned(),
-    }
+/// What `vibe generate --json` prints: the migration made, or none.
+#[derive(Serialize)]
+struct GeneratedView<'a> {
+    generated: Option<MadeView<'a>>,
+    files: &'a [String],
 }
 
-fn generated(migration: &Migration, files: &[String]) -> Done {
+/// The migration `vibe generate` made.
+#[derive(Serialize)]
+struct MadeView<'a> {
+    name: &'a str,
+    file: String,
+    statements: usize,
+    destroys: Vec<Destroys>,
+}
+
+fn nothing() -> Result<Done, Ending> {
+    Ok(Done::of(
+        &GeneratedView {
+            generated: None,
+            files: &[],
+        },
+        "The migrations are in step with src/db/schema.ts: there is nothing to generate, and nothing was written.\n".to_owned(),
+    )?)
+}
+
+fn generated(migration: &Migration, files: &[String]) -> Result<Done, Ending> {
     let count = migration.statements.len();
-    let destroys: Vec<&Value> = migration.destroyed.iter().map(|d| &d.json).collect();
+    // Cloned once, at the end of the command.
+    let destroys: Vec<Destroys> = migration
+        .destroyed
+        .iter()
+        .map(|d| d.destroys.clone())
+        .collect();
     let file = format!("migrations/{}.sql", migration.tag);
     let tag = Theirs::from(migration.tag.as_str());
     let s = if count == 1 { "" } else { "s" };
@@ -636,23 +662,60 @@ fn generated(migration: &Migration, files: &[String]) -> Done {
         ));
     }
     text.push_str("Read the statements before going on, then commit the three files together.\n");
-    Done {
-        json: json!({
-            "generated": {
-                "name": migration.tag,
-                "file": file,
-                "statements": count,
-                "destroys": destroys,
-            },
-            "files": files,
-        }),
+    Ok(Done::of(
+        &GeneratedView {
+            generated: Some(MadeView {
+                name: &migration.tag,
+                file,
+                statements: count,
+                destroys,
+            }),
+            files,
+        },
         text,
-    }
+    )?)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::migration_name;
+    use super::{GeneratedView, MadeView, migration_name};
+    use crate::tool::json_line;
+    use crate::tool::wire::Destroys;
+
+    /// What `vibe generate --json` prints, as text.
+    #[test]
+    fn the_output_is_written_as_these_literals() {
+        let nothing = super::nothing().map_err(|e| e.reason).expect("written");
+        // What a command prints is a value, whose members are sorted.
+        assert_eq!(
+            json_line(&nothing.json),
+            "{\"files\":[],\"generated\":null}\n"
+        );
+        let files = vec!["a.sql".to_owned()];
+        let made = GeneratedView {
+            generated: Some(MadeView {
+                name: "0001_x",
+                file: "migrations/0001_x.sql".to_owned(),
+                statements: 2,
+                destroys: vec![Destroys::Rows { table: "t".into() }],
+            }),
+            files: &files,
+        };
+        assert_eq!(
+            serde_json::to_string(&made).expect("written"),
+            r#"{"generated":{"name":"0001_x","file":"migrations/0001_x.sql","statements":2,"destroys":[{"what":"rows","table":"t"}]},"files":["a.sql"]}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&MadeView {
+                name: "n",
+                file: "f".to_owned(),
+                statements: 0,
+                destroys: vec![],
+            })
+            .expect("written"),
+            r#"{"name":"n","file":"f","statements":0,"destroys":[]}"#
+        );
+    }
 
     #[test]
     fn a_name_is_refused_in_the_words_it_had() {

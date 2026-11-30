@@ -9,6 +9,7 @@ use super::forms::{
     GRANT_FORM, LOCATION_FORM, LOGINS_FORM, PATCH_FORM, RESOURCE_FORM, ToRegister, read_grant,
     read_location, read_logins_change, read_resource, read_text_change,
 };
+use super::wire::{Extras, LoginFailed, LoginFailure, NoGrant};
 use super::{Api, MAX_GRANTS_LISTED, no_resource};
 use crate::answer::Answer;
 use crate::log;
@@ -51,13 +52,11 @@ fn checks_busy() -> Answer {
 /// `422 login-failed`: every login that failed, in the order read, write,
 /// structure, and nothing of what it holds.
 fn login_failed(failures: &[resources::Failure]) -> Answer {
-    let failed: Vec<Value> = failures
+    let failed: Vec<LoginFailure> = failures
         .iter()
-        .map(|failure| {
-            json!({
-                "login": failure.login.word(),
-                "why": failure.why,
-            })
+        .map(|failure| LoginFailure {
+            login: failure.login.word().to_owned(),
+            why: failure.why.to_owned(),
         })
         .collect();
     let named: Vec<&str> = failures.iter().map(|f| f.login.word()).collect();
@@ -65,11 +64,11 @@ fn login_failed(failures: &[resources::Failure]) -> Answer {
         "the {} login of the Resource cannot be used: nothing was stored. Look at the role and its password at the shared database, and at the host and port; then register the Resource again",
         named.join(", ")
     );
-    Answer::json(
+    Answer::refusal(
         StatusCode::UNPROCESSABLE_ENTITY,
-        &json!({
-            "error": { "reason": "login-failed", "message": message, "failed": failed },
-        }),
+        "login-failed",
+        &message,
+        Extras::LoginFailed(LoginFailed { failed }),
     )
 }
 
@@ -1533,16 +1532,16 @@ impl Api {
                 return Answer::unavailable(&error);
             }
             let contact = resource.contact();
-            return Answer::json(
+            return Answer::refusal(
                 StatusCode::FORBIDDEN,
-                &json!({ "error": {
-                    "reason": "no-grant",
-                    "message": format!(
-                        "you hold no Grant on the Resource {name}: ask {contact} for one, and do not build against {name} until you have it"
-                    ),
-                    "resource": name,
-                    "contact": contact.as_ref(),
-                } }),
+                "no-grant",
+                &format!(
+                    "you hold no Grant on the Resource {name}: ask {contact} for one, and do not build against {name} until you have it"
+                ),
+                Extras::NoGrant(NoGrant {
+                    resource: name.to_owned(),
+                    contact: contact.as_ref().to_owned(),
+                }),
             );
         }
         // A Storage Resource has no structure to pull: the answer is the
