@@ -86,6 +86,11 @@ pub struct Facts {
     /// `#[serde(serialize_with = ..)]` and `#[serde(with = ..)]`: a function
     /// that writes a field out is not an `impl Serialize` and is counted.
     pub serde_with: usize,
+    /// `sleep(..).await` inside a `loop`, `while` or `for`: a wait written as
+    /// look, pause, look again (`crate::wait` is the one loop that does it).
+    /// A `sleep` in a `select!` branch is a timer, has no `.await`, and is
+    /// not counted.
+    pub sleep_loops: usize,
     /// `include!`: code outside the scan.
     pub includes: usize,
     /// A field of a log record (`record_type!`) named like a secret, whatever
@@ -498,6 +503,8 @@ struct Scan {
     /// A name to every path it was imported or aliased as (per file).
     aliases: BTreeMap<String, Vec<Vec<String>>>,
     tainted: HashSet<String>,
+    /// How many `loop`, `while` and `for` bodies the visit is inside of.
+    loops: usize,
 }
 
 impl Scan {
@@ -863,14 +870,44 @@ impl<'ast> Visit<'ast> for Scan {
         }
     }
 
+    fn visit_expr_loop(&mut self, l: &'ast syn::ExprLoop) {
+        self.loops += 1;
+        visit::visit_expr_loop(self, l);
+        self.loops -= 1;
+    }
+    fn visit_expr_while(&mut self, l: &'ast syn::ExprWhile) {
+        self.loops += 1;
+        visit::visit_expr_while(self, l);
+        self.loops -= 1;
+    }
+    fn visit_expr_for_loop(&mut self, l: &'ast syn::ExprForLoop) {
+        self.loops += 1;
+        visit::visit_expr_for_loop(self, l);
+        self.loops -= 1;
+    }
+    fn visit_expr_await(&mut self, a: &'ast syn::ExprAwait) {
+        if self.loops > 0
+            && let Expr::Call(call) = &*a.base
+            && let Expr::Path(p) = &*call.func
+            && p.path.segments.last().is_some_and(|s| s.ident == "sleep")
+        {
+            self.facts.sleep_loops += 1;
+        }
+        visit::visit_expr_await(self, a);
+    }
+
     fn visit_item_fn(&mut self, f: &'ast ItemFn) {
         let saved = std::mem::take(&mut self.tainted);
+        let loops = std::mem::take(&mut self.loops);
         visit::visit_item_fn(self, f);
+        self.loops = loops;
         self.tainted = saved;
     }
     fn visit_impl_item_fn(&mut self, f: &'ast syn::ImplItemFn) {
         let saved = std::mem::take(&mut self.tainted);
+        let loops = std::mem::take(&mut self.loops);
         visit::visit_impl_item_fn(self, f);
+        self.loops = loops;
         self.tainted = saved;
     }
 
@@ -1190,6 +1227,7 @@ pub fn facts_of(source: &str) -> Facts {
         facts: Facts::default(),
         aliases,
         tainted: HashSet::new(),
+        loops: 0,
     };
     // Globs of the module imported are counted by `visit_item_use` as it
     // meets them; the aliases are known from the first pass.

@@ -1069,9 +1069,9 @@ fn absolute_path(text: &str) -> Result<String, Rejected> {
 
 /// A password of the environment: set and not empty, else exit code 2
 /// naming the variable and never a value.
-fn password(login: Login) -> Result<String, Ending> {
+fn password(login: Login) -> Result<crate::hidden::HiddenText, Ending> {
     match crate::config::secret(crate::config::Secret::Password(login)) {
-        Ok(Some(password)) => Ok(password.as_str().to_owned()),
+        Ok(Some(password)) => Ok(password),
         Ok(None) => Err(Ending::new(
             Exit::Usage,
             "usage",

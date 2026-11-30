@@ -716,19 +716,13 @@ impl TryFrom<Open> for StructureAnswer<'_> {
 }
 
 /// One login of a body the tool sends: its role and its password. The
-/// password never prints.
-#[derive(Serialize)]
+/// password never prints (a `Hidden`) and is in the bytes of the one request
+/// that carries it.
+#[derive(Debug, Serialize)]
 pub(crate) struct LoginBody {
     pub role: String,
-    pub password: String,
-}
-
-impl std::fmt::Debug for LoginBody {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("LoginBody")
-            .field("role", &self.role)
-            .finish_non_exhaustive()
-    }
+    #[serde(serialize_with = "crate::hidden::store")]
+    pub password: crate::hidden::HiddenText,
 }
 
 /// A database Resource's connection in the body of a registration.
@@ -1672,7 +1666,7 @@ mod view_tests {
     fn login(role: &str) -> LoginBody {
         LoginBody {
             role: role.to_owned(),
-            password: "pw-".to_owned() + role,
+            password: crate::hidden::HiddenText::new("pw-".to_owned() + role),
         }
     }
 

@@ -32,7 +32,8 @@ struct MeView<'a> {
 /// The answer of `POST /v1/tool-credentials`.
 #[derive(Serialize)]
 struct MadeView<'a> {
-    credential: &'a str,
+    #[serde(serialize_with = "crate::hidden::store")]
+    credential: &'a crate::hidden::HiddenText,
     user: &'a str,
     groups: &'a [String],
     platform_administrator: bool,
@@ -112,7 +113,7 @@ pub(super) async fn make_credential<H: ApiHost>(
     Ok(Answer::json(
         StatusCode::CREATED,
         &MadeView {
-            credential: made.credential.expose(),
+            credential: made.credential.hidden(),
             user: signed.user.id.as_str(),
             groups: &signed.user.groups,
             platform_administrator: host.is_administrator(&signed.user),

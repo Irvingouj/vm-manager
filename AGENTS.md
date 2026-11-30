@@ -91,7 +91,7 @@ One Cargo workspace at the repository root. Lints are set once in the workspace 
 4. **No panic on the serving path.** Outside tests: no `unwrap`, `expect`, `panic!`, `todo!`, indexing or string slicing that can panic. Errors are values.
 5. **No lock held across an `await`**, and no blocking call on an async worker thread.
 6. **Every spawned task has an owner** that holds its handle and ends it. No detached `spawn`.
-7. **Every wait has a timeout**: on the network, on the database, on Application code.
+7. **Every wait has a timeout**: on the network, on the database, on Application code. A wait for something outside the program (a process, a server, a lock, a file) is `crate::wait::until` or `forever`, never a `loop` of `sleep`; what happens inside the program wakes its waiter (`Notify`, `watch`, a joined task); `structure_classes.rs` counts the rest.
 8. **No `as` cast that can truncate or change sign.** Use `try_from`.
 9. **A credential or secret is a type that does not print**: no `Debug` or `Display` that shows the value, and it never enters a log or an error message.
 10. **No `#[allow]` without a reason.** Use `#[expect(..., reason = "...")]`.

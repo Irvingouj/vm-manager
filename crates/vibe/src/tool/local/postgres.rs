@@ -41,6 +41,7 @@ use super::download::{self, Archive};
 use super::{NoRandomness, PgFailed};
 use crate::hidden::HiddenText;
 use crate::platform_db::{Cause, Connection, DatabaseAddress, Ident, Literal, sql};
+use crate::wait::Probe;
 use tokio_postgres::error::SqlState;
 
 /// The variable naming a Postgres the Builder has.
@@ -438,21 +439,28 @@ impl Local {
             })?;
         let mut waiting = Some(waiting);
         let mut held_before = false;
-        loop {
+        // Tried every `LOCK_POLL`; the caller bounds the wait.
+        let found = crate::wait::forever(LOCK_POLL, async || {
             match flock(&file, FlockOperation::NonBlockingLockExclusive) {
-                Ok(()) => return Ok(Taken::Lock(Lock { _file: file })),
+                Ok(()) => Some(Ok(None)),
                 Err(rustix::io::Errno::WOULDBLOCK | rustix::io::Errno::INTR) => {
                     if let Some(found) = other() {
-                        return Ok(Taken::Other(found));
+                        return Some(Ok(Some(found)));
                     }
                     if held_before && let Some(waiting) = waiting.take() {
                         waiting();
                     }
                     held_before = true;
-                    tokio::time::sleep(LOCK_POLL).await;
+                    None
                 }
-                Err(error) => return Err(LocalProblem::CannotLock { path, error }),
+                Err(error) => Some(Err(error)),
             }
+        })
+        .await;
+        match found {
+            Ok(None) => Ok(Taken::Lock(Lock { _file: file })),
+            Ok(Some(found)) => Ok(Taken::Other(found)),
+            Err(error) => Err(LocalProblem::CannotLock { path, error }),
         }
     }
 
@@ -842,9 +850,13 @@ impl Local {
     async fn answers_as_ours(&self, state: &State, port: u16) -> Answer {
         let address = self.superuser_address(state, port, "postgres");
         let started = tokio::time::Instant::now();
-        let connection = loop {
-            match Connection::open(&address.config(CONNECT_WAIT), CONNECT_WAIT).await {
-                Ok(connection) => break connection,
+        // Each kind of failure has its own wait, so the probe says when to
+        // give up; the deadline is the longer of the two.
+        let connection = crate::wait::until(
+            started + READY_WAIT.max(REFUSED_WAIT),
+            LOCK_POLL,
+            async || match Connection::open(&address.config(CONNECT_WAIT), CONNECT_WAIT).await {
+                Ok(connection) => Probe::Done(connection),
                 Err(error) => {
                     let waited = started.elapsed();
                     let again = match error.code() {
@@ -853,12 +865,13 @@ impl Local {
                         // answer in time).
                         None => !error.is_timeout() && waited < REFUSED_WAIT,
                     };
-                    if !again {
-                        return Answer::NotOurs;
-                    }
-                    tokio::time::sleep(LOCK_POLL).await;
+                    if again { Probe::Again } else { Probe::GiveUp }
                 }
-            }
+            },
+        )
+        .await;
+        let Some(connection) = connection else {
+            return Answer::NotOurs;
         };
         let said = tokio::time::timeout(
             CONNECT_WAIT,
@@ -1047,15 +1060,15 @@ enum Answer {
 /// Whether the process `pid` is gone within `limit`.
 async fn gone(pid: Pid, limit: Duration) -> bool {
     let deadline = tokio::time::Instant::now() + limit;
-    loop {
+    crate::wait::until(deadline, POLL, async || {
         if test_kill_process(pid).is_err() {
-            return true;
+            Probe::Done(())
+        } else {
+            Probe::Again
         }
-        if tokio::time::Instant::now() >= deadline {
-            return false;
-        }
-        tokio::time::sleep(POLL).await;
-    }
+    })
+    .await
+    .is_some()
 }
 
 /// The private Postgres, running. Stop it with [`Server::stop`]; dropped
@@ -1197,7 +1210,8 @@ impl Server {
     async fn ready(&mut self, local: &Local) -> Result<(), Ready> {
         let pid_file = local.data().join("postmaster.pid");
         let deadline = tokio::time::Instant::now() + READY_WAIT;
-        loop {
+        let child = &mut self.child;
+        let answer = crate::wait::until(deadline, POLL, async || {
             // The same rule as the leftover's read: a regular file only, no
             // link followed, never a wait on a pipe, its first 4 KiB.
             let ready = super::read_plain_file(&pid_file, PID_BYTES)
@@ -1207,16 +1221,15 @@ impl Server {
                 .and_then(|text| text.lines().nth(7).map(|l| l.trim() == "ready"))
                 .unwrap_or(false);
             if ready {
-                return Ok(());
+                return Probe::Done(Ok(()));
             }
-            if let Ok(Some(status)) = self.child.try_wait() {
-                return Err(Ready::Ended(status));
+            if let Ok(Some(status)) = child.try_wait() {
+                return Probe::Done(Err(Ready::Ended(status)));
             }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(Ready::TimedOut);
-            }
-            tokio::time::sleep(POLL).await;
-        }
+            Probe::Again
+        })
+        .await;
+        answer.unwrap_or(Err(Ready::TimedOut))
     }
 
     /// Stops the server (see the module's text) and waits for it.

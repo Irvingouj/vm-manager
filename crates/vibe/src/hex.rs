@@ -15,6 +15,18 @@ pub fn decode(text: &str) -> Option<Vec<u8>> {
     HEXLOWER_PERMISSIVE.decode(text.as_bytes()).ok()
 }
 
+/// The byte two hex digits spell (either case), without a copy; `None` for
+/// anything else (a sign, a space, another length than two).
+pub fn byte(pair: &[u8]) -> Option<u8> {
+    let mut out = [0_u8; 1];
+    if pair.len() != 2 {
+        return None;
+    }
+    HEXLOWER_PERMISSIVE.decode_mut(pair, &mut out).ok()?;
+    let [byte] = out;
+    Some(byte)
+}
+
 /// The SHA-256 of `bytes`, in lower-case hex.
 pub fn sha256(bytes: &[u8]) -> String {
     encode(&Sha256::digest(bytes))
@@ -48,6 +60,37 @@ mod tests {
         assert_eq!(decode("+f"), None);
         assert_eq!(decode("zz"), None);
         assert_eq!(decode(&encode(b"abc")), Some(b"abc".to_vec()));
+    }
+
+    #[test]
+    fn a_pair_of_digits_is_one_byte_in_either_case_and_nothing_else_is() {
+        assert_eq!(byte(b"00"), Some(0));
+        assert_eq!(byte(b"fF"), Some(255));
+        assert_eq!(byte(b"4a"), Some(0x4a));
+        for bad in [
+            &b""[..],
+            b"f",
+            b"fff",
+            b"+f",
+            b"-1",
+            b" 1",
+            b"zz",
+            b"\xc3\xa9",
+        ] {
+            assert_eq!(byte(bad), None, "{bad:?}");
+        }
+        // Every pair of bytes: the digit reader the percent decoder had.
+        let digit = |b: u8| {
+            char::from(b)
+                .to_digit(16)
+                .and_then(|d| u8::try_from(d).ok())
+        };
+        for high in 0..=u8::MAX {
+            for low in 0..=u8::MAX {
+                let want = digit(high).zip(digit(low)).map(|(h, l)| (h << 4) | l);
+                assert_eq!(byte(&[high, low]), want, "{high} {low}");
+            }
+        }
     }
 
     #[test]

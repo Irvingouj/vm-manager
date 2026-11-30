@@ -23,8 +23,10 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::OnceLock;
 use std::time::Duration;
+
+use parking_lot::Mutex;
 
 use crate::config::{LogLevel, LogSetting};
 use serde::Serialize;
@@ -308,15 +310,12 @@ pub fn install() -> bool {
     static INSTALLED: OnceLock<bool> = OnceLock::new();
     let installed = *INSTALLED.get_or_init(|| {
         let (least, unreadable) = least_level(crate::config::settings().log.clone());
-        *UNREADABLE.lock().unwrap_or_else(PoisonError::into_inner) = unreadable;
+        *UNREADABLE.lock() = unreadable;
         let subscriber = Registry::default().with(Records::new(write_line, least));
         tracing::subscriber::set_global_default(subscriber).is_ok()
     });
     // Outside `get_or_init`: the record below comes back to `install`.
-    let unreadable = UNREADABLE
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .take();
+    let unreadable = UNREADABLE.lock().take();
     if let Some(given) = unreadable {
         report(&LevelUnreadable {
             given: &given,
@@ -454,9 +453,7 @@ fn assemble(event: &str, time_ms: u64, fields: &Fields) -> Option<String> {
 fn write_line(line: &str) {
     if let Some(file) = SINK.get() {
         // Held for this one write, never across an await.
-        file.lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .write(line);
+        file.lock().write(line);
         return;
     }
     let mut err = std::io::stderr().lock();
@@ -618,14 +615,12 @@ pub(crate) fn captured_in_tests(body: impl FnOnce()) -> Vec<String> {
     let into = std::sync::Arc::clone(&lines);
     let subscriber = Registry::default().with(Records::new(
         move |line: &str| {
-            into.lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(line.to_owned());
+            into.lock().push(line.to_owned());
         },
         Level::DEBUG,
     ));
     tracing::subscriber::with_default(subscriber, body);
-    let taken = lines.lock().unwrap_or_else(PoisonError::into_inner);
+    let taken = lines.lock();
     taken.clone()
 }
 
@@ -777,9 +772,7 @@ mod tests {
             let into = Arc::clone(lines);
             tracing::Dispatch::new(Registry::default().with(Records::new(
                 move |line: &str| {
-                    into.lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .push(line.to_owned());
+                    into.lock().push(line.to_owned());
                 },
                 Level::DEBUG,
             )))
@@ -803,7 +796,7 @@ mod tests {
         for handle in threads {
             assert!(handle.join().is_ok());
         }
-        let mut got = lines.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let mut got = lines.lock().clone();
         let mut expected: Vec<String> = (0..2_u64)
             .flat_map(|thread| {
                 (0..1_000_u64).map(move |n| {
@@ -933,14 +926,12 @@ mod tests {
         let into = Arc::clone(&lines);
         let subscriber = Registry::default().with(Records::new(
             move |line: &str| {
-                into.lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push(line.to_owned());
+                into.lock().push(line.to_owned());
             },
             least,
         ));
         tracing::subscriber::with_default(subscriber, body);
-        let taken = lines.lock().unwrap_or_else(PoisonError::into_inner);
+        let taken = lines.lock();
         taken.clone()
     }
 
@@ -993,9 +984,7 @@ mod tests {
         let into = Arc::clone(&lines);
         let dispatch = tracing::Dispatch::new(Registry::default().with(Records::new(
             move |line: &str| {
-                into.lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push(line.to_owned());
+                into.lock().push(line.to_owned());
             },
             Level::DEBUG,
         )));
@@ -1014,7 +1003,7 @@ mod tests {
                 record_at("grant-set", json!({}), 2);
             });
         });
-        let got = lines.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let got = lines.lock().clone();
         assert_eq!(
             got,
             vec![

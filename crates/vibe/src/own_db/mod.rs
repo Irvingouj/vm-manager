@@ -95,6 +95,7 @@ use crate::credentials::{
     seal_own_password,
 };
 use crate::executor::{self, IdentityKey, Level, Levels, Password, Source, Target};
+use crate::hidden::HiddenText;
 use crate::log;
 use crate::platform_db::{
     DatabaseAddress, DbError, FromRow, Ident, PlatformDatabase, Statement, sql,
@@ -306,13 +307,14 @@ impl FromRow for StoredOwn {
 }
 
 /// The column `platform_password` of an own database's row.
-struct StoredPassword(Option<String>);
+struct StoredPassword(Option<HiddenText>);
 
 impl FromRow for StoredPassword {
     type Error = tokio_postgres::Error;
 
     fn from_row(row: &Row) -> Result<Self, tokio_postgres::Error> {
-        row.try_get("platform_password").map(Self)
+        row.try_get::<_, Option<String>>("platform_password")
+            .map(|text| Self(text.map(HiddenText::new)))
     }
 }
 
@@ -562,7 +564,7 @@ impl OwnDatabases {
                 // Stored under its own statement, and the value that is
                 // served is what the row holds afterwards: a row another
                 // program filled meanwhile is not overwritten.
-                let updated: Option<String> = platform
+                let updated: Option<HiddenText> = platform
                     .pool()
                     .run(async |client: &mut Client| {
                         let row = client
@@ -578,7 +580,7 @@ impl OwnDatabases {
                             // is an error, as it always was.
                             Some(row) => row
                                 .try_get::<_, String>("platform_password")
-                                .map(Some)
+                                .map(|text| Some(HiddenText::new(text)))
                                 .map_err(DbError::from),
                             None => Ok(None),
                         }
@@ -604,12 +606,12 @@ impl OwnDatabases {
                             }
                         })
                         .await?
-                        .unwrap_or_default(),
+                        .unwrap_or_else(|| HiddenText::new(String::new())),
                 };
-                if !is_sealed_own_password(&stored) {
+                if !is_sealed_own_password(stored.as_str()) {
                     return Ok(Opened::Clear);
                 }
-                match open_own_password(vault, number, WhichPassword::Platform, &stored) {
+                match open_own_password(vault, number, WhichPassword::Platform, stored.as_str()) {
                     Some(password) => Secret::new(password),
                     None => return Ok(Opened::DoesNotOpen),
                 }

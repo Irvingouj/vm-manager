@@ -79,9 +79,15 @@ impl Credential {
         Ok(Self(HiddenText::new(text)))
     }
 
-    /// The text, for the one answer that hands it out.
+    /// The text, where its digest is made.
     pub fn expose(&self) -> &str {
         self.0.as_str()
+    }
+
+    /// The secret itself, for the one answer that hands it out (written
+    /// through `hidden::store`).
+    pub fn hidden(&self) -> &HiddenText {
+        &self.0
     }
 }
 

@@ -205,16 +205,17 @@ async fn exited(leader: Option<Pid>) -> bool {
     let Some(leader) = leader else {
         return false;
     };
-    loop {
+    crate::wait::forever(EXIT_POLL, async || {
         match waitid(
             WaitId::Pid(leader),
             WaitIdOptions::EXITED | WaitIdOptions::NOWAIT | WaitIdOptions::NOHANG,
         ) {
-            Ok(Some(_)) => return true,
-            Ok(None) => tokio::time::sleep(EXIT_POLL).await,
-            Err(_) => return false,
+            Ok(Some(_)) => Some(true),
+            Ok(None) => None,
+            Err(_) => Some(false),
         }
-    }
+    })
+    .await
 }
 
 /// Runs `<program> <args>` (`program` a path, or a name found on the

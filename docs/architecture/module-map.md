@@ -16,6 +16,7 @@ The package `vibe` (`crates/vibe`) is one crate: the platform program (`vibe ser
 <!-- module-order:begin -->
 - `clock`: the one reader of the system clock, microseconds and milliseconds since 1970, an error when it cannot be read.
 - `throttle`: "at most once in this time": when something was last done.
+- `wait`: waiting for something outside the program (a process, a server, a lock, a file): `until(deadline, pause, probe)`, the one polling loop; what happens inside the program wakes its waiter instead.
 - `open`: the one type for a JSON value of no fixed shape, always a member of a typed shape (ADR 0029).
 - `words`: the one macro for a closed set of words (`words!`), used by the modules that have one; its `Stored` and `UnknownWord` read a set that lives in another crate (ADR 0036). The names with rules have one home each: `application_name::ApplicationName` (re-exported by `registry`), `resource_name::ResourceName` and `resource_name::Group` (re-exported by `resources`).
 - `hidden`: a value never shown: the one secret type, overwritten when dropped, and the one comparison of secrets.
@@ -114,6 +115,7 @@ The first three are three mechanisms on purpose (`task-pool.md`, "Looked at and 
 |---|---|
 | The environment: every variable the program reads, typed, once | `config::settings` (`config::Settings`) |
 | Lower-case hex | `hex` |
+| Waiting for a thing outside the program (a look, a pause, a look) | `wait` |
 | The tool's exit codes by name | `tool::Exit` |
 | The beginning `vibe request` and `vibe local reset` share | `tool::local::open_alone` |
 | Driving a hyper client connection beside its answer | `http_drive::until_answered` |

@@ -35,8 +35,10 @@
 //! statement, the cap, the grace period).
 
 use std::fmt;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
+
+use parking_lot::Mutex;
 
 use authz::AccessLevel;
 use tokio::sync::{mpsc, oneshot};
@@ -149,7 +151,7 @@ impl Transactions {
     /// by its own task, which sees its handle go.
     pub fn end(&self) {
         let handles = {
-            let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut open = self.open.lock();
             open.ended = true;
             std::mem::take(&mut open.handles)
         };
@@ -158,7 +160,7 @@ impl Transactions {
 
     /// The open transaction `id` of this request.
     pub(super) fn find(&self, id: &str) -> Option<Found> {
-        let open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        let open = self.open.lock();
         let handle = open
             .handles
             .iter()
@@ -194,7 +196,7 @@ impl Transactions {
 
     /// [`Self::reserve`] without the record, under the lock.
     fn place(&self, resource: Option<&str>, actor: authz::Actor, access: AccessLevel) -> Reserved {
-        let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut open = self.open.lock();
         if open.ended {
             return Reserved::Ended;
         }

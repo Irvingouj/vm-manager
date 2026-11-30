@@ -84,6 +84,9 @@ const CHECK_CODE_LABEL: &[u8] = b"vm: the check code of a sign-in of the tool\0"
 /// One symbol of Crockford's base32 for a value of five bits: the digits,
 /// then the capital letters without I, L, O and U. Arithmetic and not a
 /// table, so that nothing can be missing (it is total on `value & 31`).
+/// Kept by hand (AGENTS.md, rule 13): `data-encoding` writes the same
+/// symbols (held by a test below) but has no Crockford constant, and a
+/// `Specification` built at run time is fallible, which `check_code` is not.
 fn crockford(value: u8) -> u8 {
     let value = value & 31;
     if value < 10 {
@@ -823,5 +826,48 @@ mod tests {
             );
         }
         assert_eq!(shown_code(&check_code(&challenges[0])).len(), 9);
+    }
+
+    /// The evidence for keeping `crockford` by hand (rule 13): `data-encoding`
+    /// writes the same eight symbols, but has no Crockford constant, and a
+    /// `Specification` is built at run time and returns a `Result`, which the
+    /// infallible `check_code` would have to turn into a refusal or a panic.
+    /// The oracle here is `data-encoding`'s own encoder with Crockford's
+    /// alphabet; there is nothing to decode (a typed code is only upper-cased
+    /// and compared, so `I`, `L` and `O` are not read as `1`, `1` and `0`).
+    #[test]
+    fn data_encoding_with_crockfords_alphabet_writes_what_the_hand_code_writes() {
+        let mut spec = data_encoding::Specification::new();
+        spec.symbols.push_str("0123456789ABCDEFGHJKMNPQRSTVWXYZ");
+        let oracle = spec.encoding().unwrap();
+        let mut challenges: Vec<[u8; 32]> = vec![[0; 32], [255; 32], [7; 32]];
+        for _ in 0..2_000 {
+            challenges.push(crate::random::bytes::<32>().unwrap());
+        }
+        for challenge in &challenges {
+            let hashed = {
+                use sha2::{Digest, Sha256};
+                let mut hash = Sha256::new();
+                hash.update(super::CHECK_CODE_LABEL);
+                hash.update(challenge);
+                let hashed: [u8; 32] = hash.finalize().into();
+                hashed
+            };
+            let want = oracle.encode(&hashed[..5]);
+            assert_eq!(want.as_bytes(), check_code(challenge));
+        }
+        // Every five bytes with one byte at an edge, not only hashes.
+        for edge in [0_u8, 1, 0x7f, 0x80, 0xff] {
+            for at in 0..5 {
+                let mut five = [0x55_u8; 5];
+                five[at] = edge;
+                let [a, b, c, d, e] = five;
+                let bits = u64::from_be_bytes([0, 0, 0, a, b, c, d, e]);
+                let by_hand: Vec<u8> = (0..8)
+                    .map(|i| super::crockford(u8::try_from((bits >> (35 - 5 * i)) & 31).unwrap()))
+                    .collect();
+                assert_eq!(oracle.encode(&five).as_bytes(), by_hand.as_slice());
+            }
+        }
     }
 }

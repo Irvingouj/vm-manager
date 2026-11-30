@@ -333,42 +333,27 @@ fn table(text: &str) -> Result<TableName, Rejected> {
     })
 }
 
-/// Where a command was, for the message of one that ran out of time or was
-/// interrupted.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Stage {
-    Node,
-    Packages,
-    Programs,
-    Waiting,
-    Starting,
-    Standins,
-    Building,
-    Version,
-    Rows,
-    Request,
-    Recording,
-    Reading,
-    Dev,
+words! {
+    /// Where a command was, for the message of one that ran out of time or
+    /// was interrupted. `ALL` is made with the variants, in their order.
+    Stage {
+        Node => "node",
+        Packages => "packages",
+        Programs => "programs",
+        Waiting => "waiting",
+        Starting => "starting",
+        Standins => "standins",
+        Building => "building",
+        Version => "version",
+        Rows => "rows",
+        Request => "request",
+        Recording => "recording",
+        Reading => "reading",
+        Dev => "dev",
+    }
 }
 
 impl Stage {
-    const ALL: [Self; 13] = [
-        Self::Node,
-        Self::Packages,
-        Self::Programs,
-        Self::Waiting,
-        Self::Starting,
-        Self::Standins,
-        Self::Building,
-        Self::Version,
-        Self::Rows,
-        Self::Request,
-        Self::Recording,
-        Self::Reading,
-        Self::Dev,
-    ];
-
     fn words(self) -> &'static str {
         match self {
             Self::Node => "asking node its version",

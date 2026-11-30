@@ -30,46 +30,29 @@ pub const MOST_HEADER_BYTES: usize = 64 * 1024;
 /// a body: the glue pumps a larger one as a stream.
 pub const INLINE_BODY_BYTES: usize = 64 * 1024;
 
-/// Why a call's arguments are none: one fixed sentence for each, never
-/// naming what was sent.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Problem {
-    Shape,
-    Url,
-    UrlLong,
-    MethodWord,
-    MethodType,
-    RedirectWord,
-    RedirectType,
-    Headers,
-    HeadersMany,
-    HeaderShape,
-    HeadersBytes,
-    HeaderName,
-    HeaderValue,
-    Body,
+words! {
+    /// Why a call's arguments are none: one fixed sentence for each
+    /// (`words()`), never naming what was sent. `ALL` is made with the
+    /// variants.
+    Problem {
+        Shape => "shape",
+        Url => "url",
+        UrlLong => "url-long",
+        MethodWord => "method-word",
+        MethodType => "method-type",
+        RedirectWord => "redirect-word",
+        RedirectType => "redirect-type",
+        Headers => "headers",
+        HeadersMany => "headers-many",
+        HeaderShape => "header-shape",
+        HeadersBytes => "headers-bytes",
+        HeaderName => "header-name",
+        HeaderValue => "header-value",
+        Body => "body",
+    }
 }
 
 impl Problem {
-    /// Every problem, in the order of the variants.
-    #[cfg(test)]
-    pub const ALL: &'static [Self] = &[
-        Self::Shape,
-        Self::Url,
-        Self::UrlLong,
-        Self::MethodWord,
-        Self::MethodType,
-        Self::RedirectWord,
-        Self::RedirectType,
-        Self::Headers,
-        Self::HeadersMany,
-        Self::HeaderShape,
-        Self::HeadersBytes,
-        Self::HeaderName,
-        Self::HeaderValue,
-        Self::Body,
-    ];
-
     /// The sentence the answer's `message` carries.
     #[must_use]
     pub const fn words(self) -> &'static str {

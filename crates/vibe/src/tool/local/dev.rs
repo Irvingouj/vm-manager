@@ -435,13 +435,24 @@ async fn start(base: &Base<'_>, progress: &Progress, held: &Held) -> Result<Star
     // be seen twice that far apart, while a listening one's stays. A file
     // seen once is not turned to again; the wait goes on.
     let mut tried: Option<control::Found> = None;
-    while let Some(other) = run::lock_project(base, &local, progress, held, tried.as_ref()).await? {
-        tokio::time::sleep(postgres::LOCK_POLL).await;
-        if control::found_while_waiting(&local, None).is_some_and(|again| again.same(&other)) {
-            return Err(already_running(&other.address()));
+    // Each look first compares the file seen at the one before (a pause
+    // ago), then tries the lock again.
+    crate::wait::forever(postgres::LOCK_POLL, async || {
+        if let Some(seen) = &tried
+            && control::found_while_waiting(&local, None).is_some_and(|again| again.same(seen))
+        {
+            return Some(Err(already_running(&seen.address())));
         }
-        tried = Some(other);
-    }
+        match run::lock_project(base, &local, progress, held, tried.as_ref()).await {
+            Err(ending) => Some(Err(ending)),
+            Ok(None) => Some(Ok(())),
+            Ok(Some(other)) => {
+                tried = Some(other);
+                None
+            }
+        }
+    })
+    .await?;
     let pg = run::start_server(base, &programs, progress, held, Start::Resume).await?;
     let live = Live::open(&pg, base.project, dev_size(), base.who).await?;
     let brought = async {
@@ -747,7 +758,7 @@ impl Front {
 
     /// `http://<application>.localhost:<port>/`.
     fn address(&self, application: &ApplicationName) -> String {
-        format!("http://{application}.localhost:{}/", self.port)
+        format!("{}/", control::local_origin(application, self.port))
     }
 
     /// One line of output: `json` with `--json`, else `words`.
@@ -1143,7 +1154,7 @@ impl Front {
                 let target = request.uri().path_and_query().map_or("/", |p| p.as_str());
                 return page::redirect(
                     StatusCode::TEMPORARY_REDIRECT,
-                    &format!("http://{application}.localhost:{}{target}", self.port),
+                    &format!("{}{target}", control::local_origin(&application, self.port)),
                 )
                 .map(Sent::from);
             }
@@ -1309,7 +1320,7 @@ impl Front {
         request: Request<Incoming>,
         application: &ApplicationName,
     ) -> Response<Full<Bytes>> {
-        let own_origin = format!("http://{application}.localhost:{}", self.port);
+        let own_origin = control::local_origin(application, self.port);
         if let Some(origin) = request.headers().get(ORIGIN)
             && !origin
                 .as_bytes()

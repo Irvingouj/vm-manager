@@ -141,3 +141,4 @@ pub mod trust;
 pub mod usage;
 pub mod user;
 pub mod version_number;
+pub mod wait;

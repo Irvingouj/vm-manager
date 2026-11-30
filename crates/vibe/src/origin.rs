@@ -123,6 +123,15 @@ impl Public {
     /// `<scheme>://<host>[:<port>]`: the origin of the name `host` (an
     /// Application's `<name>.<domain>`, or `auth.<domain>`), for a request
     /// whose `Host` named `host_port` as its port.
+    ///
+    /// Written by hand and not through `url::Url` (AGENTS.md, rule 13, with
+    /// the evidence in the test `url_writes_the_same_origin_for_a_lower_case_name`):
+    /// the host is a name of the program's (a validated label under the
+    /// installation's domain, in lower case as `ingress::host_name` makes it)
+    /// and the scheme and the port are typed, so no operator text is in it;
+    /// `Url` would write another origin for a name with a capital letter and
+    /// would turn a host it refuses into no origin at all, and this answers
+    /// a `String` the caller compares with an `Origin` header.
     pub fn origin(&self, host: &str, host_port: Option<u16>) -> String {
         let port = match self.port {
             Port::Fixed(port) => Some(port),
@@ -227,6 +236,48 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn url_writes_the_same_origin_for_a_lower_case_name() {
+        let by_url = |scheme: &str, host: &str, port: Option<u16>| {
+            let mut text = format!("{scheme}://{host}");
+            if let Some(port) = port {
+                text.push_str(&format!(":{port}"));
+            }
+            url::Url::parse(&text)
+                .unwrap()
+                .origin()
+                .ascii_serialization()
+        };
+        for (public, host, port) in [
+            (Public::new(Scheme::Https, 443), "app.example.test", None),
+            (Public::new(Scheme::Https, 8443), "app.example.test", None),
+            (Public::new(Scheme::Http, 80), "auth.example.test", None),
+            (Public::new(Scheme::Http, 8080), "a-b.example.test", None),
+            (Public::local(), "app.localhost", Some(3000)),
+            (Public::local(), "app.localhost", Some(80)),
+            (Public::local(), "app.localhost", None),
+        ] {
+            let ours = public.origin(host, port);
+            let scheme = public.scheme().word();
+            let shown = match public.port {
+                Port::Fixed(fixed) => Some(fixed),
+                Port::OfTheHost => port,
+            };
+            assert_eq!(ours, by_url(scheme, host, shown), "{ours}");
+        }
+        // Where `Url` differs: a capital letter is written in lower case,
+        // and a host that is no host is no origin.
+        assert_eq!(
+            Public::new(Scheme::Https, 443).origin("App.Example.Test", None),
+            "https://App.Example.Test"
+        );
+        assert_eq!(
+            by_url("https", "App.Example.Test", None),
+            "https://app.example.test"
+        );
+        assert!(url::Url::parse("https://a b.example").is_err());
+    }
 
     #[test]
     fn the_reserved_names_are_said_in_their_order() {

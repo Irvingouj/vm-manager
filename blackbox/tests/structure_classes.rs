@@ -174,10 +174,7 @@ fn hand_shown_secrets(code: &str) -> Vec<String> {
 
 /// Where a hand `Debug` or `Display` of a secret is still written, by file:
 /// each is a type in a folder that is being rewritten.
-const HAND_SHOWN_SECRETS: [(&str, usize); 2] = [
-    // `LoginBody`, with the password the tool sends: its hand `Debug` hides
-    // it; in `api/**`, which this effort does not edit.
-    ("crates/vibe/src/api/wire.rs", 1),
+const HAND_SHOWN_SECRETS: [(&str, usize); 1] = [
     // `Target` shows nothing at all (`Target(<hidden>)`: least exposure, where
     // a database is is not shown either) and `Pool` shows its source and
     // levels and no key. Neither reads a secret; the impl is the point, and
@@ -760,13 +757,9 @@ fn the_scanner_reads_records_exposures_aliases_and_cfgs() {
 /// enum variant's field or a tuple: the type of a secret is `Hidden`. A field
 /// that holds sealed bytes, a hash, a name or a map key is not a secret, and
 /// is listed so that the next one is looked at.
-const BARE_SECRET_FIELDS: [(&str, usize); 14] = [
-    // `MadeView.credential`: the credential answered once, in `api/**` (not edited here).
-    ("crates/vibe/src/api/credentials.rs", 1),
-    // `LoginIn.password` in `api/**` (not edited here); `EntryBounds.key`: a registry entry's key, a name.
-    ("crates/vibe/src/api/forms.rs", 2),
-    // `LoginBody.password`, with its hand `Debug`, in `api/**` (not edited here).
-    ("crates/vibe/src/api/wire.rs", 1),
+const BARE_SECRET_FIELDS: [(&str, usize); 11] = [
+    // `EntryBounds.key`: a registry entry's key, a name (`LoginIn.password` is a `Hidden` now).
+    ("crates/vibe/src/api/forms.rs", 1),
     // A Storage object's key in a call of Application code: a name, not a secret.
     ("crates/vibe/src/gateway/args.rs", 2),
     // `Info.key`: a Storage object's key.
@@ -779,10 +772,8 @@ const BARE_SECRET_FIELDS: [(&str, usize); 14] = [
     ("crates/vibe/src/oidc/tool.rs", 2),
     // The key of a recorded row of an Application's data: data, not a secret.
     ("crates/vibe/src/own_db/history.rs", 2),
-    // `After.key`: a row's key; `TransactionKey`: a row of one column read back, in `own_db/**` (not edited here).
+    // `After.key` and `TransactionKey`: `vm.transaction_key()`, the backend's pid, the virtual transaction id and the transaction's start (read from `own_db_schema.sql`): what tells one transaction from another, a MAC's input and no secret.
     ("crates/vibe/src/own_db/migrate.rs", 2),
-    // `StoredPassword`: the column of the sealed platform password, in `own_db/**` (not edited here).
-    ("crates/vibe/src/own_db/mod.rs", 1),
     // A Storage object's key: its name.
     ("crates/vibe/src/storage/key.rs", 1),
     // `Metadata.key`: a Storage object's key.
@@ -843,9 +834,7 @@ fn a_macro_that_makes_fields_is_one_the_scanner_reads() {
 /// place is a new line here, and the list only shrinks. `HiddenText::as_str`
 /// is the other reader; it cannot be told from any `as_str` without types and
 /// is not counted.
-const EXPOSE_CALLS: [(&str, usize); 23] = [
-    // `MadeView.credential`: the credential answered once to the person who asked for it.
-    ("crates/vibe/src/api/credentials.rs", 1),
+const EXPOSE_CALLS: [(&str, usize); 22] = [
     // `InstallationKey::expose` hands the key's bytes on to the sealing; `to_base64` writes them as text for the local run's file `secret-key` (mode 0600).
     ("crates/vibe/src/credentials/key.rs", 2),
     // the key the sealing's keys are derived from, and the token that is sealed.
@@ -907,7 +896,11 @@ fn a_secret_is_read_out_only_where_it_is_used() {
 /// `#[serde(serialize_with = ..)]` and `#[serde(with = ..)]` by file: a field
 /// written by a function of its own, which is how a secret could leave
 /// without an `impl Serialize` that calls `expose`.
-const SERDE_WITH: [(&str, usize); 6] = [
+const SERDE_WITH: [(&str, usize); 8] = [
+    // `hidden::store` for `MadeView.credential`, the credential answered once to the person who asked for it.
+    ("crates/vibe/src/api/credentials.rs", 1),
+    // `hidden::store` for `LoginBody.password`, sent once in a request's body of the tool.
+    ("crates/vibe/src/api/wire.rs", 1),
     // `as_text`: an entry's id written as a string (`collect_str(&i64)`).
     ("crates/vibe/src/app_logs.rs", 1),
     // `store_password`: a Resource's login written through `sealed_form`, the
@@ -1123,10 +1116,10 @@ const BY_HAND_CONVERSIONS: [&str; 4] = [
     "from_digit(",
 ];
 
-/// Where a conversion is still written by hand: the percent decoder, the one
-/// home of reading hex digits, strict about them, which a crate is not
-/// (`percent_decode` passes a broken escape on).
-const BY_HAND_ALLOWED: [(&str, usize); 1] = [("crates/vibe/src/percent.rs", 1)];
+/// Where a conversion is still written by hand: nowhere. The percent
+/// decoder reads its two digits with `crate::hex::byte` (strict about them,
+/// which `percent_decode` is not: it passes a broken escape on).
+const BY_HAND_ALLOWED: [(&str, usize); 0] = [];
 
 #[test]
 fn conversions_are_a_crate_s_or_a_home_s_and_not_written_again() {
@@ -1282,16 +1275,14 @@ fn a_mode_is_set_by_disk_and_by_nothing_else() {
 }
 
 /// Where a lock of `std::sync` is still named (a path, a glob, an alias, a
-/// renamed import) or a poisoned one recovered by hand: files this change may
-/// not edit (the engine, the runner, the gateway, the log layer). `clippy.toml` cannot ban the types until this table is empty.
-const STD_LOCKS_ALLOWED: [(&str, usize); 8] = [
-    // engine/, runner/, gateway/, log.rs: files this change may not edit.
+/// renamed import) or a poisoned one recovered by hand: the engine and the
+/// runner, which #100 replaces (the gateway and the log layer are
+/// `parking_lot`'s now; no lock of theirs is shared with the engine or the
+/// runner). `clippy.toml` cannot ban the types until this table is empty.
+const STD_LOCKS_ALLOWED: [(&str, usize); 4] = [
+    // engine/, runner/: files #100 owns.
     ("crates/vibe/src/engine/host.rs", 11),
     ("crates/vibe/src/engine/mod.rs", 39),
-    ("crates/vibe/src/gateway/calls.rs", 6),
-    ("crates/vibe/src/gateway/mod.rs", 6),
-    ("crates/vibe/src/gateway/transaction.rs", 6),
-    ("crates/vibe/src/log.rs", 9),
     ("crates/vibe/src/runner/host.rs", 13),
     ("crates/vibe/src/runner/mod.rs", 4),
 ];
@@ -1308,13 +1299,72 @@ fn a_lock_is_parking_lot_s_and_a_poisoned_one_is_not_recovered_by_hand() {
     );
 }
 
+/// Where a `sleep(..).await` is inside a `loop`, `while` or `for`: a wait
+/// written as look, pause, look again. What is waited for outside the program
+/// is `crate::wait::until` or `forever`, and what happens inside it wakes the
+/// waiter (`Notify`, `watch`, a joined task). The rest are pauses that are
+/// right by hand, each with its reason; the list only shrinks.
+const SLEEP_LOOPS_ALLOWED: [(&str, usize); 5] = [
+    // #100's: the engine's thread waits 5 ms for a hold to be let go (`engine/mod.rs`).
+    ("crates/vibe/src/engine/mod.rs", 1),
+    // `RETRY_AFTER` before a new pass of the relay when it was asked again while it ran: a fixed pause bounded by the loop's owner, nothing to grow.
+    ("crates/vibe/src/own_db/relay.rs", 1),
+    // `RELOAD_PAUSE` until a reload of the list succeeds, the loop held by a `Weak`: a fixed pause, no deadline.
+    ("crates/vibe/src/outbound/mod.rs", 1),
+    // 50 ms after an accept error (a file limit, say) so that the loop does not spin: a fixed pause.
+    ("crates/vibe/src/server.rs", 1),
+    // `vibe logs --follow` polls the log on purpose, every `POLL`, until it is interrupted.
+    ("crates/vibe/src/tool/logs.rs", 1),
+];
+
+#[test]
+fn a_wait_is_not_a_loop_of_looks_and_pauses() {
+    let found = counted(&["crates/vibe/src/wait.rs"], |f| f.sleep_loops);
+    hold(
+        "a `sleep(..).await` in a loop",
+        "Wait for a thing outside the program with `crate::wait::until` (or `forever`), and for one \
+         inside it on an event (`Notify`, `watch`, a joined task); a fixed pause that is right by \
+         hand is listed here with its reason (AGENTS.md, rule 7)",
+        &found,
+        &SLEEP_LOOPS_ALLOWED,
+    );
+}
+
+#[test]
+fn the_check_for_sleeps_in_loops_reads_what_it_should() {
+    use scan::facts_of;
+    for (code, n) in [
+        ("async fn f() { loop { tokio::time::sleep(d).await; } }", 1),
+        ("async fn f() { while x() { sleep(d).await; } }", 1),
+        (
+            "async fn f() { for _ in 0..3 { time::sleep(d).await; } }",
+            1,
+        ),
+        // Nested loops count the sleep once.
+        ("async fn f() { loop { while y() { sleep(d).await; } } }", 1),
+        // Not in a loop, a timer in a `select!`, or a sleep not awaited here.
+        ("async fn f() { sleep(d).await; }", 0),
+        (
+            "async fn f() { loop { tokio::select! { () = sleep(d) => {} } } }",
+            0,
+        ),
+        ("async fn f() { loop { let s = sleep(d); } }", 0),
+        // A function inside a loop starts again outside it; a test is skipped.
+        ("async fn f() { sleep(d).await; loop { break; } }", 0),
+        (
+            "#[cfg(test)]\nmod t { async fn f() { loop { sleep(d).await; } } }",
+            0,
+        ),
+    ] {
+        assert_eq!(facts_of(code).sleep_loops, n, "{code}");
+    }
+}
+
 /// Where a time is compared with `<`, `>`, `<=` or `>=` outside `throttle`:
 /// a deadline is not a mark (a deadline is an instant that is waited for, and
 /// is held by the caller), a cache keeps a value with its age, and a map of
 /// marks has one for each kind; none is one "at most once in this time".
-const THROTTLES_ALLOWED: [(&str, usize); 18] = [
-    // A deadline waited for (`now >= deadline`), not a mark.
-    ("crates/vibe/src/app_logs.rs", 1),
+const THROTTLES_ALLOWED: [(&str, usize); 17] = [
     // A deadline.
     ("crates/vibe/src/credentials.rs", 2),
     // A deadline (engine/, not edited here).
@@ -1332,9 +1382,7 @@ const THROTTLES_ALLOWED: [(&str, usize); 18] = [
     // A map of marks, one for each kind said.
     ("crates/vibe/src/shares.rs", 2),
     // States of an enum that hold their own time (opened, closed, said).
-    ("crates/vibe/src/storage/directory.rs", 6),
-    // A deadline.
-    ("crates/vibe/src/storage/files.rs", 1),
+    ("crates/vibe/src/storage/directory.rs", 5),
     // A deadline (`given_up` or `at`).
     ("crates/vibe/src/storage/mod.rs", 1),
     // A deadline.
@@ -1347,8 +1395,10 @@ const THROTTLES_ALLOWED: [(&str, usize); 18] = [
     ("crates/vibe/src/tool/local/dev.rs", 1),
     // A file's age against the time after which a killed download's leftover is removed (`age > STALE_AFTER`), read from the file's mtime: not a mark of the tool's own.
     ("crates/vibe/src/tool/local/download.rs", 1),
-    // Deadlines waited for (`now >= deadline` in `gone` and in `ready`) and how long a connection retry has waited (`waited < READY_WAIT`, `waited < REFUSED_WAIT`): none is an "at most once" mark.
-    ("crates/vibe/src/tool/local/postgres.rs", 4),
+    // How long a connection retry has waited (`waited < READY_WAIT`, `waited < REFUSED_WAIT`): the probe says when to give up, and it is no "at most once" mark.
+    ("crates/vibe/src/tool/local/postgres.rs", 2),
+    // A deadline waited for (`now >= deadline` in `wait::until`), the one loop of looks and pauses.
+    ("crates/vibe/src/wait.rs", 1),
 ];
 
 #[test]
