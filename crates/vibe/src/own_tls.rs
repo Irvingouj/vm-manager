@@ -44,7 +44,6 @@ use rustls::pki_types::{
 };
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
-use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::task::JoinHandle;
 use x509_parser::prelude::{FromDer, GeneralName, X509Certificate, X509Error};
@@ -204,19 +203,36 @@ impl Contents {
     }
 }
 
+log::record_type! {
+    /// A pair of certificate and key was loaded: what the certificate says,
+    /// nothing of the key.
+    TlsCertificateLoaded = "tls-certificate-loaded", Info {
+        names: Vec<String>,
+        not_before: String,
+        not_after: String,
+        fingerprint_sha256: String,
+        valid_now: bool,
+    }
+}
+
+log::record_type! {
+    /// A changed pair was refused; the one in use stays.
+    TlsCertificateRefused = "tls-certificate-refused", Warn { reason: String }
+}
+
 /// A pair that passed every check.
 pub struct Loaded {
     certified: Arc<CertifiedKey>,
     /// What the two files held: to tell a change, never shown.
     digest: [u8; 32],
     /// The `tls-certificate-loaded` record's fields: nothing of the key.
-    record: Value,
+    record: TlsCertificateLoaded,
 }
 
 impl Loaded {
     /// Writes the `tls-certificate-loaded` record.
     pub fn log(&self) {
-        log::record("tls-certificate-loaded", self.record.clone());
+        log::report(&self.record);
     }
 
     /// What the two files held, for [`watch`].
@@ -388,13 +404,13 @@ fn check(files: &Files, domain: &str, read: &Contents) -> Result<Loaded, Problem
     // Only a report (`valid_now`): a clock that cannot be read reads 0, and
     // no certificate is then valid now.
     let now = crate::clock::unix_seconds().unwrap_or(0);
-    let record = json!({
-        "names": names,
-        "not_before": crate::calendar::rfc3339(not_before),
-        "not_after": crate::calendar::rfc3339(not_after),
-        "fingerprint_sha256": fingerprint,
-        "valid_now": not_before <= now && now <= not_after,
-    });
+    let record = TlsCertificateLoaded {
+        names,
+        not_before: crate::calendar::rfc3339(not_before),
+        not_after: crate::calendar::rfc3339(not_after),
+        fingerprint_sha256: fingerprint,
+        valid_now: not_before <= now && now <= not_after,
+    };
     Ok(Loaded {
         certified: Arc::new(certified),
         digest: read.digest(),
@@ -818,10 +834,9 @@ pub async fn watch(files: Files, domain: Arc<str>, in_use: Arc<InUse>, first: [u
                 loaded.log();
             }
             Err(reason) => {
-                log::record(
-                    "tls-certificate-refused",
-                    json!({ "reason": reason.to_string() }),
-                );
+                log::report(&TlsCertificateRefused {
+                    reason: reason.to_string(),
+                });
             }
         }
     }
@@ -830,7 +845,28 @@ pub async fn watch(files: Files, domain: Arc<str>, in_use: Arc<InUse>, first: [u
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::log::{Severity, pin};
     use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+
+    #[test]
+    fn the_records_are_written_as_the_by_name_code_wrote_them() {
+        pin(
+            &TlsCertificateLoaded {
+                names: vec!["*.vibe.test".into(), "vibe.test".into()],
+                not_before: "2026-01-01T00:00:00Z".into(),
+                not_after: "2027-01-01T00:00:00Z".into(),
+                fingerprint_sha256: "ab".into(),
+                valid_now: true,
+            },
+            Severity::Info,
+            r#"{"event":"tls-certificate-loaded","fingerprint_sha256":"ab","names":["*.vibe.test","vibe.test"],"not_after":"2027-01-01T00:00:00Z","not_before":"2026-01-01T00:00:00Z","time_ms":0,"valid_now":true}"#,
+        );
+        pin(
+            &TlsCertificateRefused { reason: "r".into() },
+            Severity::Warn,
+            r#"{"event":"tls-certificate-refused","reason":"r","time_ms":0}"#,
+        );
+    }
 
     fn contents(cert: &str, key: &str) -> Contents {
         Contents {

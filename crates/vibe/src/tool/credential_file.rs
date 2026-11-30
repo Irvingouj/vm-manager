@@ -12,10 +12,9 @@
 //! - The credential is a [`Secret`], which does not print. Problems name
 //!   the path and never repeat what the file holds.
 
-use std::fs::{self, DirBuilder, File, Permissions};
+use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read};
 use std::net::{IpAddr, SocketAddr};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -264,15 +263,11 @@ impl Place {
             Ok(_) => Err(Problem::NotAFolder {
                 folder: folder.clone(),
             }),
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                DirBuilder::new()
-                    .recursive(true)
-                    .mode(disk::PRIVATE_FOLDER)
-                    .create(folder)
-                    .map_err(|e| problem("cannot be made", e))?;
-                fs::set_permissions(folder, Permissions::from_mode(disk::PRIVATE_FOLDER))
-                    .map_err(|e| problem("cannot be made private", e))
-            }
+            Err(error) if error.kind() == ErrorKind::NotFound => disk::make_private_folder(folder)
+                .map_err(|failed| match failed {
+                    disk::PrivateFolder::Make(e) => problem("cannot be made", e),
+                    disk::PrivateFolder::Restrict(e) => problem("cannot be made private", e),
+                }),
             Err(error) => Err(problem("cannot be reached", error)),
         }
     }

@@ -21,6 +21,7 @@ import type {
   AccessLevel,
   ChangeActor,
   FailureKind,
+  KeyRule,
   LimitWord,
   RefusalReason,
   ResourceKind,
@@ -151,7 +152,7 @@ interface FailureFields {
   /** The statement check refused the statement. */
   readonly statement: { readonly reason: StatementReason };
   /** A Storage key broke a rule. */
-  readonly "invalid-key": { readonly rule: string };
+  readonly "invalid-key": { readonly rule: KeyRule };
 }
 
 type FailureExtra<K extends FailureKind> = K extends keyof FailureFields ? FailureFields[K] : unknown;

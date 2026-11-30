@@ -689,14 +689,14 @@ impl Renewal {
     async fn end_at_renewal(&self, subject: Subject, why: &'static str) -> Outcome {
         let ended = match subject {
             Subject::Session(session) => {
-                log::record(
-                    "session-ended",
-                    json!({ "session": session, "reason": why }),
-                );
+                log::report(&SessionEnded {
+                    session,
+                    reason: why,
+                });
                 end_session(&self.database, session).await
             }
             Subject::Tool(digest) => {
-                log::record("tool-credential-ended", json!({ "reason": why }));
+                log::report(&ToolCredentialEnded { reason: why });
                 end_by_digest(&self.database, &digest).await
             }
         };
@@ -815,8 +815,50 @@ struct RenewalState {
 /// The platform database could not be used: the log says why (its message
 /// holds no value of a request's).
 pub fn log_database(error: &DbError) {
-    log::record(
-        "sessions-unavailable",
-        json!({ "error": error.to_string() }),
-    );
+    log::report(&SessionsUnavailable {
+        error: error.to_string(),
+    });
+}
+
+log::record_type! {
+    /// A session was ended at its renewal.
+    SessionEnded = "session-ended", Warn { session: i64, reason: &'static str }
+}
+
+log::record_type! {
+    /// A tool credential was ended at its renewal.
+    ToolCredentialEnded = "tool-credential-ended", Info { reason: &'static str }
+}
+
+log::record_type! {
+    /// The platform database could not be used for sessions.
+    SessionsUnavailable = "sessions-unavailable", Error { error: String }
+}
+
+#[cfg(test)]
+mod record_tests {
+    use super::*;
+    use crate::log::{Severity, pin};
+
+    #[test]
+    fn the_records_are_written_as_the_by_name_code_wrote_them() {
+        pin(
+            &SessionEnded {
+                session: 7,
+                reason: "refused",
+            },
+            Severity::Warn,
+            r#"{"event":"session-ended","reason":"refused","session":7,"time_ms":0}"#,
+        );
+        pin(
+            &ToolCredentialEnded { reason: "refused" },
+            Severity::Info,
+            r#"{"event":"tool-credential-ended","reason":"refused","time_ms":0}"#,
+        );
+        pin(
+            &SessionsUnavailable { error: "e".into() },
+            Severity::Error,
+            r#"{"error":"e","event":"sessions-unavailable","time_ms":0}"#,
+        );
+    }
 }

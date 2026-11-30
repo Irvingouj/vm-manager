@@ -715,6 +715,15 @@ log::record_type! {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_failed_record_is_written_as_the_by_name_callers_wrote_it() {
+        crate::log::pin(
+            &PlatformDatabaseFailed { error: "e".into() },
+            crate::log::Severity::Error,
+            r#"{"error":"e","event":"platform-database-failed","time_ms":0}"#,
+        );
+    }
+
     /// What `quote_identifier` was before it called the crate.
     fn old_quote_identifier(name: &str) -> String {
         format!("\"{}\"", name.replace('"', "\"\""))

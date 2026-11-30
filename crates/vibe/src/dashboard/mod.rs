@@ -330,10 +330,9 @@ impl Ingress {
         let made = match self.api.change_sharing(viewer.user, name, change).await {
             Ok(made) => made,
             Err(error) => {
-                crate::log::record(
-                    "platform-database-failed",
-                    serde_json::json!({ "error": error.to_string() }),
-                );
+                crate::log::report(&crate::platform_db::PlatformDatabaseFailed {
+                    error: error.to_string(),
+                });
                 return pages::refused(viewer, name, &Refusal::Unavailable);
             }
         };
@@ -368,10 +367,9 @@ impl Ingress {
 
     /// The `503` page of a read of the platform database that failed.
     fn unavailable(&self, viewer: &Viewer<'_>, error: &crate::platform_db::DbError) -> Answer {
-        crate::log::record(
-            "platform-database-failed",
-            serde_json::json!({ "error": error.to_string() }),
-        );
+        crate::log::report(&crate::platform_db::PlatformDatabaseFailed {
+            error: error.to_string(),
+        });
         pages::unavailable(viewer)
     }
 

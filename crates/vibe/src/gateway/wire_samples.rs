@@ -19,16 +19,19 @@
 #[cfg(test)]
 mod tests {
     use authz::{AccessLevel, Reason as Why};
+    use std::collections::BTreeMap;
+
     use serde_json::{Value, json};
 
-    use super::super::storage::{Done, info_of};
+    use super::super::storage::Done;
     use super::super::vocabulary::{FailureKind, LimitWord, Reason};
-    use super::super::wire::{Begun, Fetched, Stream, Who, Whoami, Why as Unreached};
+    use super::super::wire::{Why as Unreached, every_answer};
     use super::super::{Failed, Kinds, Refusal, Said, fetch};
     use crate::check;
     use crate::executor::{Rows, Values};
     use crate::resources::ResourceKind;
-    use crate::storage::{Metadata, Page};
+    use crate::storage::key::Rule;
+    use crate::storage::{Metadata, Page, Unreachable};
 
     fn refusals() -> Vec<Refusal> {
         let kinds = |asked, declared, registered| Kinds {
@@ -87,6 +90,18 @@ mod tests {
                 fetch::not_listed("b.example.com", false),
                 Some("a.example.com"),
             ),
+            fetch::redirected(
+                fetch::not_https(Some("b.example.com")),
+                Some("a.example.com"),
+            ),
+            fetch::redirected(
+                fetch::address_not_allowed("internal.example.com"),
+                Some("a.example.com"),
+            ),
+            fetch::redirected(
+                fetch::platform_itself("api.example.test"),
+                Some("a.example.com"),
+            ),
             fetch::with_host(Refusal::no_request(), Some("example.com")),
             fetch::with_host(Refusal::application_disabled(), Some("example.com")),
             fetch::with_host(Refusal::log_unavailable(None), Some("example.com")),
@@ -107,25 +122,38 @@ mod tests {
             Failed::malformed("`sql` must be one statement, as a string"),
             Failed::no_transaction(),
             Failed::read_only_resource("use query"),
-            Failed::invalid_key("empty", "a key is not empty"),
             Failed::key_conflict(),
             Failed::full(),
-            Failed::not_reachable("link"),
             Failed::transaction_aborted(),
             Failed::redirect(),
             Failed::body_not_replayable(),
         ]);
-        all.extend(LimitWord::ALL.iter().map(|limit| Failed::limit(*limit)));
         all.extend(
             [
-                Unreached::Dns,
-                Unreached::Connect,
-                Unreached::Tls,
-                Unreached::Protocol,
+                Rule::Empty,
+                Rule::TooLong,
+                Rule::TooDeep,
+                Rule::EmptySegment,
+                Rule::SegmentTooLong,
+                Rule::DotSegment,
+                Rule::Character,
+                Rule::NotNfc,
+                Rule::Reserved,
             ]
             .into_iter()
-            .map(Failed::unreachable),
+            .map(Failed::invalid_key),
         );
+        all.extend(
+            [
+                Unreachable::Link,
+                Unreachable::NotAFile,
+                Unreachable::OtherFilesystem,
+            ]
+            .into_iter()
+            .map(Failed::not_reachable),
+        );
+        all.extend(LimitWord::ALL.iter().map(|limit| Failed::limit(*limit)));
+        all.extend(Unreached::ALL.iter().copied().map(Failed::unreachable));
         all
     }
 
@@ -138,7 +166,7 @@ mod tests {
     pub fn render() -> String {
         let rows =
             |types: Vec<u32>, columns: Vec<&str>, rows: Vec<Value>, affected: Option<u64>| {
-                wire_of(Said::ok_built(
+                wire_of(Said::rows(
                     Rows {
                         columns: columns.into_iter().map(str::to_owned).collect(),
                         types,
@@ -167,7 +195,24 @@ mod tests {
                 .1,
             )
         };
-        let groups = vec!["builders".to_owned()];
+        // Every answer type of `wire.rs` makes its own samples (the sealed
+        // trait requires them); the file keeps each under its key, the
+        // metadata ones as the bare `ok` the SDK reads.
+        let mut answered: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
+        for (key, saids) in every_answer() {
+            let bare = matches!(key, "infos" | "files");
+            answered.insert(
+                key,
+                saids
+                    .into_iter()
+                    .map(|said| {
+                        let value = wire_of(said);
+                        if bare { value["ok"].clone() } else { value }
+                    })
+                    .collect(),
+            );
+        }
+        let mut of = |key: &str| answered.remove(key).unwrap_or_default();
         let sample = json!({
             "//": "Made by crates/vibe/src/gateway/wire_samples.rs. Do not edit: VIBE_WRITE_VOCABULARY=1 cargo test -p vibe --lib wire_samples",
             "tables": [
@@ -176,21 +221,18 @@ mod tests {
             ],
             "refusals": refusals().iter().map(|r| wire_of(Said::refusal(r))["refused"].clone()).collect::<Vec<_>>(),
             "failures": failures().iter().map(|f| wire_of(Said::failure(f))["error"].clone()).collect::<Vec<_>>(),
-            "infos": [wire_of(Said::ok(&info_of(&metadata())))["ok"].clone()],
-            "heads": [wire_of(Said::ok(&Some(info_of(&metadata())))), wire_of(Said::ok_null())],
-            "files": [wire_of(Said::ok(&super::super::wire::Opened { info: info_of(&metadata()), body: Stream { stream: 7 } }))["ok"].clone()],
+            "infos": of("infos"),
+            "heads": of("heads"),
+            "files": of("files"),
             "lists": [
                 page(vec![metadata()], vec!["reports/old/".into()], Some("sealed-cursor")),
                 page(vec![], vec![], None),
             ],
-            "deletes": [wire_of(Said::ok_empty())],
-            "begins": [wire_of(Said::ok(&Begun { tx: "tx-1" }))],
-            "histories": crate::own_db::history_samples().into_iter().map(|answer| wire_of(Said::ok_built(answer))).collect::<Vec<_>>(),
-            "whoami": [wire_of(Said::ok(&Whoami { user: Who { id: "ada", groups: &groups }, application: "tickets", version: 3, request: "req-1" }))],
-            "fetches": [wire_of(Said::ok(&Fetched {
-                status: 200, status_text: "OK", headers: vec![("content-type", "text/plain".into())],
-                url: "https://example.com/", redirected: false, body: Some(Stream { stream: 9 }),
-            }))],
+            "deletes": of("deletes"),
+            "begins": of("begins"),
+            "histories": crate::own_db::history_samples().into_iter().map(|answer| wire_of(Said::changes(answer))).collect::<Vec<_>>(),
+            "whoami": of("whoami"),
+            "fetches": of("fetches"),
         });
         let mut text = serde_json::to_string_pretty(&sample).unwrap_or_default();
         text.push('\n');

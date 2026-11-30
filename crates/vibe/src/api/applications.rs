@@ -12,7 +12,6 @@ use std::sync::Arc;
 use axum::extract::State;
 use hyper::StatusCode;
 use serde::Serialize;
-use serde_json::json;
 
 use super::error::{ApiError, Contributing, Taken};
 use super::extract::{
@@ -23,7 +22,7 @@ use super::inputs::{ApiQuery, AppName, Named, VersionNumber};
 use super::queries::{LogsQuery, VersionsQuery};
 use super::wire::{
     ApplicationView, ChangedView, DisabledView, EntryView, GoneBackView, ListedApplicationView,
-    ListedApplicationsView, NamedView, SwitchedView, VersionView, VersionsView,
+    ListedApplicationsView, SwitchedView, VersionView, VersionsView,
 };
 use super::{ADMIN_READ_TIME, Api, ApiHost};
 use crate::answer::Answer;
@@ -47,20 +46,35 @@ pub(crate) enum ListChanged {
 
 /// An entry as kept, for the program's log: what it names, who added it
 /// and when; nothing of the person's record.
+///
+/// The members are declared in byte order of their names: the record's keys
+/// were sorted when it was built from a `serde_json::Value`, and an object
+/// inside it is written as its type writes it.
 #[derive(Serialize)]
 struct KeptView<'a> {
-    #[serde(flatten)]
-    named: NamedView<'a>,
-    added_by: &'a str,
     added_at: &'a str,
+    added_by: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    everyone: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    group: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user: Option<&'a str>,
 }
 
 impl<'a> KeptView<'a> {
     fn of(entry: &'a Entry) -> Self {
+        let (user, group, everyone) = match &entry.named {
+            crate::registry::Named::User(id) => (Some(id.as_str()), None, None),
+            crate::registry::Named::Group(group) => (None, Some(group.as_str()), None),
+            crate::registry::Named::Everyone => (None, None, Some(true)),
+        };
         Self {
-            named: NamedView::of(&entry.named),
-            added_by: &entry.added_by,
             added_at: &entry.added_at,
+            added_by: &entry.added_by,
+            everyone,
+            group,
+            user,
         }
     }
 }
@@ -256,6 +270,50 @@ pub(super) async fn switch_then_405<H: ApiHost>(
     }
 }
 
+/// What a change of a list of an Application says in the program's log.
+#[derive(Serialize)]
+pub(crate) struct ListChange<'a> {
+    application: &'a str,
+    by: &'a str,
+    added: Vec<KeptView<'a>>,
+    removed: Vec<KeptView<'a>>,
+}
+
+log::record_type! {
+    /// A Contributor changed the Application's Contributors.
+    ContributorsChanged<'a> = "contributors-changed", Info {
+        #[serde(flatten)]
+        what: ListChange<'a>
+    }
+}
+
+log::record_type! {
+    /// A Contributor changed whom the Application is shared with.
+    SharingChanged<'a> = "sharing-changed", Info {
+        #[serde(flatten)]
+        what: ListChange<'a>
+    }
+}
+
+log::record_type! {
+    /// The own database could not take a Version.
+    OwnDatabaseFailed<'a> = "own-database-failed", Error {
+        application: &'a str,
+        step: &'a str,
+        code: Option<&'a str>,
+    }
+}
+
+log::record_type! {
+    /// An earlier Version serves again.
+    VersionWentBack<'a> = "went-back", Info {
+        application: &'a str,
+        user: &'a str,
+        from: u64,
+        to: u64,
+    }
+}
+
 impl Api {
     pub(super) async fn applications(&self, user: &User) -> Result<Answer, ApiError> {
         let listed = self.registry.listed_for(user, Listing::All).await?;
@@ -420,19 +478,16 @@ impl Api {
         if let Changed::Changed { added, removed, .. } = &made
             && (!added.is_empty() || !removed.is_empty())
         {
-            let event = match list {
-                List::Contributors => "contributors-changed",
-                List::SharedWith => "sharing-changed",
+            let what = ListChange {
+                application: name,
+                by: &user.id,
+                added: added.iter().map(KeptView::of).collect(),
+                removed: removed.iter().map(KeptView::of).collect(),
             };
-            log::record(
-                event,
-                json!({
-                    "application": name,
-                    "by": &user.id,
-                    "added": added.iter().map(KeptView::of).collect::<Vec<_>>(),
-                    "removed": removed.iter().map(KeptView::of).collect::<Vec<_>>(),
-                }),
-            );
+            match list {
+                List::Contributors => log::report(&ContributorsChanged { what }),
+                List::SharedWith => log::report(&SharingChanged { what }),
+            }
         }
         Ok(made)
     }
@@ -480,10 +535,11 @@ impl Api {
                 &VersionView::of(&version),
             )),
             Sent::OwnDatabaseUnavailable { step, cause } => {
-                log::record(
-                    "own-database-failed",
-                    json!({ "application": name, "step": step.words, "code": cause.sqlstate() }),
-                );
+                log::report(&OwnDatabaseFailed {
+                    application: name,
+                    step: step.words,
+                    code: cause.sqlstate(),
+                });
                 Err(ApiError::of_unsent(Sent::OwnDatabaseUnavailable {
                     step,
                     cause,
@@ -547,10 +603,12 @@ impl Api {
             WentBack::WentBack {
                 migrations_not_undone,
             } => {
-                log::record(
-                    "went-back",
-                    json!({ "application": name, "user": &user.id, "from": from, "to": to }),
-                );
+                log::report(&VersionWentBack {
+                    application: name,
+                    user: &user.id,
+                    from,
+                    to,
+                });
                 Ok(Answer::json(
                     StatusCode::OK,
                     &GoneBackView {
@@ -677,5 +735,77 @@ impl Api {
             created_at: Cow::Borrowed(&application.created_at),
             disabled: application.disabled.as_ref().map(DisabledView::of),
         }
+    }
+}
+
+#[cfg(test)]
+mod record_tests {
+    use super::*;
+    use crate::log::{Severity, pin};
+    use crate::registry::Named as Kept;
+
+    fn entry(named: Kept, name: Option<&str>) -> Entry {
+        Entry {
+            named,
+            name: name.map(str::to_owned),
+            email: Some("e@x".into()),
+            added_by: "u1".into(),
+            added_at: "2026-01-01T00:00:00Z".into(),
+        }
+    }
+
+    #[test]
+    fn the_records_are_written_as_the_by_name_code_wrote_them() {
+        let added = [
+            entry(Kept::User("u2".into()), Some("Ann")),
+            entry(Kept::Group("g".into()), None),
+        ];
+        let removed = [entry(Kept::Everyone, None)];
+        let what = || ListChange {
+            application: "notes",
+            by: "u1",
+            added: added.iter().map(KeptView::of).collect(),
+            removed: removed.iter().map(KeptView::of).collect(),
+        };
+        let body = r#""added":[{"added_at":"2026-01-01T00:00:00Z","added_by":"u1","user":"u2"},{"added_at":"2026-01-01T00:00:00Z","added_by":"u1","group":"g"}],"application":"notes","by":"u1""#;
+        let tail = r#""removed":[{"added_at":"2026-01-01T00:00:00Z","added_by":"u1","everyone":true}],"time_ms":0}"#;
+        pin(
+            &ContributorsChanged { what: what() },
+            Severity::Info,
+            &format!(r#"{{{body},"event":"contributors-changed",{tail}"#),
+        );
+        pin(
+            &SharingChanged { what: what() },
+            Severity::Info,
+            &format!(r#"{{{body},"event":"sharing-changed",{tail}"#),
+        );
+        pin(
+            &OwnDatabaseFailed {
+                application: "notes",
+                step: "creating",
+                code: None,
+            },
+            Severity::Error,
+            r#"{"application":"notes","code":null,"event":"own-database-failed","step":"creating","time_ms":0}"#,
+        );
+        pin(
+            &OwnDatabaseFailed {
+                application: "notes",
+                step: "creating",
+                code: Some("42501"),
+            },
+            Severity::Error,
+            r#"{"application":"notes","code":"42501","event":"own-database-failed","step":"creating","time_ms":0}"#,
+        );
+        pin(
+            &VersionWentBack {
+                application: "notes",
+                user: "u1",
+                from: 3,
+                to: 2,
+            },
+            Severity::Info,
+            r#"{"application":"notes","event":"went-back","from":3,"time_ms":0,"to":2,"user":"u1"}"#,
+        );
     }
 }

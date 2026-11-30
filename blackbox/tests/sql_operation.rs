@@ -2,8 +2,8 @@
 //! (CONTRACT.md, "The operation `sql`", "Operations on a shared database"
 //! and "The SDK: What Application code is given"; ADR 0031).
 //!
-//! The SDK sends every statement as `sql`; the host classifies it by its
-//! first statement as a read (decided and logged as a `query`) or a write
+//! The SDK sends every statement as `sql`; the host classifies a text of one
+//! statement as a read (decided and logged as a `query`) or a write
 //! (an `execute`). The Operation log says `query` or `execute`; the
 //! program's log says `sql` in the `host-call` record. An argument member
 //! an operation does not take is refused `malformed` and reaches no

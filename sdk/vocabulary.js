@@ -262,6 +262,37 @@ export function accessLevelOf(word) {
             return member;
     return undefined;
 }
+/** The rule of a Storage key an `invalid-key` failure names. */
+export const KEY_RULES = [
+    "empty",
+    "too-long",
+    "too-deep",
+    "empty-segment",
+    "segment-too-long",
+    "dot-segment",
+    "character",
+    "not-nfc",
+    "reserved",
+];
+/** Each member of `KEY_RULES` by name. */
+export const KeyRuleWords = {
+    empty: "empty",
+    tooLong: "too-long",
+    tooDeep: "too-deep",
+    emptySegment: "empty-segment",
+    segmentTooLong: "segment-too-long",
+    dotSegment: "dot-segment",
+    character: "character",
+    notNfc: "not-nfc",
+    reserved: "reserved",
+};
+/** The member of `KEY_RULES` that `word` is, or undefined. */
+export function keyRuleOf(word) {
+    for (const member of KEY_RULES)
+        if (member === word)
+            return member;
+    return undefined;
+}
 /** The type numbers (Postgres's `pg_type.oid`) the SDK reads as more than text. */
 export const TYPE_BOOL = 16;
 export const TYPE_INT2 = 21;

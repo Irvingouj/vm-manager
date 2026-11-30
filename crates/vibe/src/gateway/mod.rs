@@ -235,12 +235,7 @@ impl Refusal {
                         "the serving Version declares {name:?} with kind \"storage\", a place of files, and this is an operation on a database: use its files with storage(...), or declare a database with kind \"postgres\""
                     ),
                 };
-                Self::not_declared_kinds(
-                    name,
-                    kinds.asked.name(),
-                    kinds.declared.map(ResourceKind::name),
-                    fix,
-                )
+                Self::not_declared_kinds(name, kinds.asked, kinds.declared, fix)
             }
             authz::Reason::NotRegistered if kinds.told(kinds.registered) => {
                 let fix = match (kinds.asked, kinds.registered) {
@@ -254,12 +249,7 @@ impl Refusal {
                         "the Resource {name:?} is registered as Storage (a place of files), not as a database: declare it with kind \"storage\" and use its files with storage(...)"
                     ),
                 };
-                Self::not_registered_kinds(
-                    name,
-                    kinds.asked.name(),
-                    kinds.registered.map(ResourceKind::name),
-                    fix,
-                )
+                Self::not_registered_kinds(name, kinds.asked, kinds.registered, fix)
             }
             authz::Reason::NoRequest => Self::no_request(),
             authz::Reason::NotOwnDatabase => Self::of_resource(
@@ -286,8 +276,8 @@ impl Refusal {
             ),
             authz::Reason::DeclaredLower { declared, needed } => Self::declared_lower(
                 name,
-                level_name(declared),
-                level_name(needed),
+                declared,
+                needed,
                 format!(
                     "the serving Version declares {name:?} at {:?} and this operation needs {:?}: declare it at {:?} and send a new Version",
                     level_name(declared),
@@ -305,8 +295,8 @@ impl Refusal {
                 Self::no_grant(
                     name,
                     user,
-                    level_name(needed),
-                    held.map(level_name),
+                    needed,
+                    held,
                     contact,
                     format!(
                         "the User {user:?} holds {holds} on {name:?} through their Groups and this operation needs {:?}: ask {contact} for access",
@@ -582,9 +572,11 @@ impl PlatformGateway {
             Err(_) if !active => return Decision::refused(&Refusal::no_request()),
             Err(problem) => return malformed(problem.words()),
         };
-        // Parsed once: the kind of an `sql` call, the Operation log's text and
-        // the statement check all read this one parse.
-        let parsed = parse_off_the_worker(call.sql);
+        // Parsed once, here, on the thread that runs the engine's call: the
+        // kind of an `sql` call, the Operation log's text and the statement
+        // check all read this one parse (ADR 0031, "A statement is parsed
+        // once").
+        let parsed = statement::Parsed::of(call.sql);
         let kind = kind.unwrap_or_else(|| {
             if parsed.reads(call.sql) {
                 Kind::Query
@@ -1185,24 +1177,6 @@ impl Gateway for PlatformGateway {
     }
 }
 
-/// Text past this many bytes is parsed where a long wait does not hold up
-/// the runtime's other tasks (ADR 0031, "A statement is parsed once": a
-/// 1 MiB hostile statement took 0.3 to 0.5 s to parse in a debug build).
-const LONG_STATEMENT_BYTES: usize = 64 * 1024;
-
-/// The one parse of a statement. A long one runs under `block_in_place`
-/// when the runtime has other workers to hand its tasks to; a short one
-/// (microseconds) is parsed where it is.
-fn parse_off_the_worker(sql: &str) -> statement::Parsed {
-    let multi = tokio::runtime::Handle::try_current()
-        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
-    if multi && sql.len() > LONG_STATEMENT_BYTES {
-        tokio::task::block_in_place(|| statement::Parsed::of(sql))
-    } else {
-        statement::Parsed::of(sql)
-    }
-}
-
 /// An operation on a database.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
@@ -1494,7 +1468,7 @@ impl Work {
         .unwrap_or(Err(Failure::Limit(crate::executor::Limit::Time)));
         let duration_ms = Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
         let (changes, answer, error) = match read {
-            Ok(read) => (Some(read.changes), Said::ok_built(read.answer), None),
+            Ok(read) => (Some(read.changes), Said::changes(read.answer), None),
             Err(failure) => {
                 let error = Failed::of_executor(&failure).entry_word().to_owned();
                 let answer = self.answer_of(crate::executor::Outcome {
@@ -1625,7 +1599,7 @@ impl Work {
     /// What Application code receives, from the operation's outcome.
     fn answer_of(&self, outcome: Outcome) -> Said {
         match outcome.result {
-            Ok(rows) => Said::ok_built(rows.into_wire(self.kind == Kind::Execute, self.values)),
+            Ok(rows) => Said::rows(rows.into_wire(self.kind == Kind::Execute, self.values)),
             Err(failure) => Said::failure(&Failed::of_executor(&failure)),
         }
     }

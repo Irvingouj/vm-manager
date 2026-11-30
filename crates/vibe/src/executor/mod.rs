@@ -206,8 +206,8 @@ pub enum Source {
     OwnDatabase(Arc<str>),
 }
 
-/// A parameter, sent as text for the server to interpret.
-#[derive(Debug)]
+/// A parameter, sent as text for the server to interpret. It holds what
+/// Application code passed, so it has no `Debug`.
 pub enum Param {
     Null,
     Text(String),

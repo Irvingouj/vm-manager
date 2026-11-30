@@ -1,7 +1,7 @@
 import type { PgTable, PgTransactionConfig } from "drizzle-orm/pg-core";
 import type { PgRemoteDatabase } from "drizzle-orm/pg-proxy";
 import type * as OwnStructureModule from "@vm/own-structure";
-import type { AccessLevel, ChangeActor, FailureKind, LimitWord, RefusalReason, ResourceKind, StatementReason, StructureWord } from "./vocabulary.js";
+import type { AccessLevel, ChangeActor, FailureKind, KeyRule, LimitWord, RefusalReason, ResourceKind, StatementReason, StructureWord } from "./vocabulary.js";
 export type { AccessLevel, ChangeActor, FailureKind, LimitWord, RefusalReason, ResourceKind, StatementReason, StructureWord };
 export declare const contextBrand: unique symbol;
 /** An Access level a Manifest declares. (`structure` is for building only.) */
@@ -132,7 +132,7 @@ interface FailureFields {
     };
     /** A Storage key broke a rule. */
     readonly "invalid-key": {
-        readonly rule: string;
+        readonly rule: KeyRule;
     };
 }
 type FailureExtra<K extends FailureKind> = K extends keyof FailureFields ? FailureFields[K] : unknown;

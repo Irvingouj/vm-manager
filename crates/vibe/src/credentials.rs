@@ -45,7 +45,6 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use serde_json::json;
 use tokio::time::Instant;
 use tokio_postgres::Client;
 use tokio_postgres::error::SqlState;
@@ -449,6 +448,25 @@ fn no_randomness() -> DbError {
     DbError::unexpected("sealing it: the operating system gave no randomness")
 }
 
+log::record_type! {
+    /// Rows of clear values were sealed.
+    CredentialsSealed = "credentials-sealed", Info { resources: u64, own_databases: u64 }
+}
+
+log::record_type! {
+    /// What the sealing cannot reach: earlier copies of the clear values.
+    CredentialsSealedOldCopies = "credentials-sealed-old-copies", Info { message: &'static str }
+}
+
+log::record_type! {
+    /// Rows are still in clear; `null` for a kind whose rows could not be
+    /// found or counted in time.
+    CredentialsSealingIncomplete = "credentials-sealing-incomplete", Error {
+        resources: Option<u64>,
+        own_databases: Option<u64>,
+    }
+}
+
 /// The records of a sealing (blackbox/CONTRACT.md, "Resources and Grants in
 /// full: At start"): `credentials-sealed` and the note of old copies when it
 /// sealed any row, and `credentials-sealing-incomplete` when any row is
@@ -456,32 +474,23 @@ fn no_randomness() -> DbError {
 /// counted in time; nothing when there was nothing to seal and nothing left.
 fn finish(sealed: Sealed, left: Left) -> Sealed {
     if sealed.resources > 0 || sealed.own_databases > 0 {
-        log::record(
-            "credentials-sealed",
-            json!({
-                "resources": sealed.resources,
-                "own_databases": sealed.own_databases,
-            }),
-        );
-        log::record(
-            "credentials-sealed-old-copies",
-            json!({
-                "message": "earlier copies of the clear values remain in backups and in the database server's old files, where this program cannot reach them; the logins of shared databases should be changed at those databases and replaced here (replacing a Resource's logins comes with the next stage of this ticket)",
-            }),
-        );
+        log::report(&CredentialsSealed {
+            resources: sealed.resources,
+            own_databases: sealed.own_databases,
+        });
+        log::report(&CredentialsSealedOldCopies {
+            message: "earlier copies of the clear values remain in backups and in the database server's old files, where this program cannot reach them; the logins of shared databases should be changed at those databases and replaced here (replacing a Resource's logins comes with the next stage of this ticket)",
+        });
     }
     let incomplete = left.resources.is_none()
         || left.own_databases.is_none()
         || left.resources.is_some_and(|n| n > 0)
         || left.own_databases.is_some_and(|n| n > 0);
     if incomplete {
-        log::record(
-            "credentials-sealing-incomplete",
-            json!({
-                "resources": left.resources,
-                "own_databases": left.own_databases,
-            }),
-        );
+        log::report(&CredentialsSealingIncomplete {
+            resources: left.resources,
+            own_databases: left.own_databases,
+        });
     }
     sealed
 }
@@ -652,6 +661,33 @@ pub fn open_own_password(
 
 #[cfg(test)]
 mod tests {
+    use crate::log::{Severity, pin};
+
+    #[test]
+    fn the_records_are_written_as_the_by_name_code_wrote_them() {
+        pin(
+            &super::CredentialsSealed {
+                resources: 2,
+                own_databases: 0,
+            },
+            Severity::Info,
+            r#"{"event":"credentials-sealed","own_databases":0,"resources":2,"time_ms":0}"#,
+        );
+        pin(
+            &super::CredentialsSealedOldCopies { message: "m" },
+            Severity::Info,
+            r#"{"event":"credentials-sealed-old-copies","message":"m","time_ms":0}"#,
+        );
+        pin(
+            &super::CredentialsSealingIncomplete {
+                resources: None,
+                own_databases: Some(3),
+            },
+            Severity::Error,
+            r#"{"event":"credentials-sealing-incomplete","own_databases":3,"resources":null,"time_ms":0}"#,
+        );
+    }
+
     use super::*;
 
     /// The words of the log and of the Platform administrator's view

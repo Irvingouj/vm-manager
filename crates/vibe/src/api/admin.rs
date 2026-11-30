@@ -4,7 +4,7 @@ use std::sync::Arc;
 use axum::extract::State;
 use hyper::StatusCode;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::error::{ApiError, Unavailable};
 use super::extract::Administrator;
@@ -537,10 +537,9 @@ impl Api {
                 Ok((entries, earlier))
             }
             Err(error) => {
-                log::record(
-                    "platform-database-failed",
-                    json!({ "error": error.to_string() }),
-                );
+                log::report(&crate::platform_db::PlatformDatabaseFailed {
+                    error: error.to_string(),
+                });
                 if took_too_long(&error) {
                     Err(AdminRead::TooLong(error))
                 } else {
@@ -615,10 +614,9 @@ impl Api {
         {
             Ok(rows) => rows,
             Err(error) => {
-                log::record(
-                    "platform-database-failed",
-                    json!({ "error": error.to_string() }),
-                );
+                log::report(&crate::platform_db::PlatformDatabaseFailed {
+                    error: error.to_string(),
+                });
                 return Err(if took_too_long(&error) {
                     AdminRead::TooLong(error)
                 } else {

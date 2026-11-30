@@ -10,9 +10,9 @@
 //! it, its folder), a crash's leftover is replaced and a failed write leaves
 //! none.
 
-use std::fs::{self, File, OpenOptions, Permissions};
+use std::fs::{self, DirBuilder, File, OpenOptions, Permissions};
 use std::io::{self, ErrorKind, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 use rustix::fs::RawMode;
@@ -45,6 +45,30 @@ pub struct Atomic<'a> {
     /// The mode of the file, whatever the umask (`None`: the system's
     /// default for a new file).
     pub mode: Option<u32>,
+}
+
+/// Why a private folder was not made.
+#[derive(Debug, thiserror::Error)]
+pub enum PrivateFolder {
+    /// The folder (and what is above it) could not be made.
+    #[error("the folder cannot be made: {0}")]
+    Make(io::Error),
+    /// The folder was made but its mode could not be set whatever the umask.
+    #[error("the folder cannot be made private: {0}")]
+    Restrict(io::Error),
+}
+
+/// `path` made (and what is above it), with [`PRIVATE_FOLDER`] as its mode
+/// whatever the umask: the one way the program makes a folder only its owner
+/// enters.
+pub fn make_private_folder(path: &Path) -> Result<(), PrivateFolder> {
+    DirBuilder::new()
+        .recursive(true)
+        .mode(PRIVATE_FOLDER)
+        .create(path)
+        .map_err(PrivateFolder::Make)?;
+    fs::set_permissions(path, Permissions::from_mode(PRIVATE_FOLDER))
+        .map_err(PrivateFolder::Restrict)
 }
 
 /// Writes `content` to `path` whole or not at all: to `how.temporary`, made
