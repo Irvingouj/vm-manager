@@ -3,8 +3,8 @@
 //! In order (blackbox/CONTRACT.md, "Responses the program itself gives"):
 //! a request id; the `Host`; a malformed stand-in sign-in ([`SignIn`]);
 //! then who the User is. On the platform's API (`api.<domain>`, [`Api`]),
-//! the paths axum routes (crate::hosts, `GET /v1/me` and the others in
-//! `api::routes`) do not come here; for the others an `Authorization`
+//! every path of it is axum's (crate::hosts, `api::routes`) and none
+//! comes here; there, an `Authorization`
 //! header, when there is one, decides alone ([`Api::identify`]): a tool
 //! credential ([`ToolCredentials`]) that is alive signs its User in (its
 //! Groups read again first when it came from a sign-in and is due), a
@@ -12,13 +12,15 @@
 //! else is the `401` of anyone not signed in, whatever stand-in headers
 //! come with it. With
 //! OIDC connected ([`Oidc`]) the sign-in address
-//! (`auth.<domain>`) and every Application's `/_vm/session` are its, and
+//! (`auth.<domain>`) and every address's `/_vm/session` are its (routed by
+//! crate::hosts, which keeps them from here), and
 //! on an Application's address (`<application>.<domain>`) only that
-//! Application's session cookie signs a request in; without, only the
+//! Application's session cookie signs a request in ([`Ingress::signed_in`],
+//! which the Dashboard's gate asks too); without, only the
 //! [`SignIn`] counts. Then a request from another origin than the
 //! Application's own is refused ([`from_another_origin`]), whatever the
-//! sign-in; then the Dashboard's address (`dashboard.<domain>`, signed in
-//! to as an Application is) goes to crate::dashboard; then the Application
+//! sign-in; (the Dashboard, `dashboard.<domain>`, is routed by crate::hosts
+//! to crate::dashboard and does not come here under `vibe serve`;) then the Application
 //! as the registry holds it in memory ([`Registry::find`]; read back, or
 //! `503`, when memory does not know it now); then whether the User can open it (a Contributor, or someone it
 //! is shared with), so that one it is not shared with gets the `403` of the
@@ -54,20 +56,21 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use hyper::body::Body;
 use hyper::header::{CONTENT_LENGTH, HOST, HeaderName, HeaderValue, SET_COOKIE, TRANSFER_ENCODING};
+use hyper::http::request::Parts;
 use hyper::{HeaderMap, Method, Request, Response, StatusCode};
 use openworkers_core::{HttpMethod, HttpRequest, RequestBody};
 use serde_json::json;
 use tokio::sync::{mpsc, watch};
 use tokio_postgres::error::SqlState;
 
-use crate::api::{Api, ApiError, Caller, answered};
+use crate::api::Api;
 use crate::app_logs::{Collected, Logs};
 use crate::cookies;
 use crate::gateway::Transactions;
 use crate::log;
 use crate::oidc::sessions::Current;
-use crate::oidc::{Oidc, SESSION_PATH, asks_for_a_page, pages, signs_in_to};
-use crate::origin::{API_NAME, AUTH_NAME, DASHBOARD_NAME, Public, from_another_origin};
+use crate::oidc::{Oidc, asks_for_a_page, pages, signs_in_to};
+use crate::origin::{AUTH_NAME, Public, from_another_origin};
 use crate::registry::{Found, Registry, check_name};
 use crate::resources::{READ_BACK_WAIT, Resources};
 use crate::runner::{AnswerBody, InFlight, Outcome, RequestRunner};
@@ -79,6 +82,7 @@ use crate::sign_in::{
 use crate::task::OwnedTask;
 use crate::theme::own;
 use crate::tool_credentials::{self, ToolCredentials};
+use crate::user::User;
 
 /// The header that names a request, in every answer and every record.
 pub const REQUEST_ID_HEADER: &str = "x-vm-request-id";
@@ -92,10 +96,6 @@ pub struct GivenToCode;
 /// The longest a disabled Application's page waits for the person's name
 /// (see [`Ingress::disabled_answer`] for the budget it fits in).
 const NAME_READ_WAIT: Duration = Duration::from_millis(300);
-
-/// The longest a client may take to send a request's body (the platform's
-/// own forms of the Dashboard, which still read theirs whole).
-pub(crate) const BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The largest a request's body may be, under `vibe serve` and in the local
 /// run alike (blackbox/CONTRACT.md, "What an Application is handed"): 5 GiB
@@ -252,6 +252,48 @@ impl Ingress {
         }
     }
 
+    /// Who a request to the address of `name` is signed in as, or the answer
+    /// that says why nobody is. With OIDC connected only the Application's
+    /// own cookie, and only on its own address, signs a request in (a page
+    /// without one is sent to sign in, anything else is `401`); without, only
+    /// `stated`, the stand-in's, counts. The Dashboard's address is signed in
+    /// to as an Application's is (crate::dashboard).
+    ///
+    /// The `Err` is boxed because the answer is a whole `Response`, far larger
+    /// than the `User` of the `Ok` (clippy's `result_large_err`); it is read
+    /// once, to be sent.
+    pub(crate) async fn signed_in(
+        &self,
+        parts: &Parts,
+        stated: SignedIn,
+        name: Option<&str>,
+        port: Option<u16>,
+    ) -> Result<User, Box<Response<Full<Bytes>>>> {
+        match self.oidc.as_ref().filter(|o| o.connected().is_some()) {
+            Some(oidc) => {
+                let current = match name.filter(|n| signs_in_to(n)) {
+                    Some(name) => oidc.user_of(parts, name).await,
+                    None => Current::None,
+                };
+                match current {
+                    Current::User { user, .. } => Ok(user),
+                    Current::None => Err(Box::new(
+                        oidc.not_signed_in(parts, name, port)
+                            .unwrap_or_else(not_signed_in_refusal),
+                    )),
+                    Current::Unavailable => Err(Box::new(unavailable())),
+                }
+            }
+            // On an Application's address a tool credential is no sign-in.
+            None => match stated {
+                SignedIn::User(user) => Ok(user),
+                SignedIn::NotSignedIn | SignedIn::Malformed(_) => {
+                    Err(Box::new(not_signed_in_refusal()))
+                }
+            },
+        }
+    }
+
     /// Answers one request: off the wire (`vibe serve`, whose body is
     /// [`hyper::body::Incoming`]) or handed over in the process (the local
     /// run's).
@@ -298,79 +340,9 @@ impl Ingress {
             return finish(&known, malformed_refusal());
         }
         let name = name_under(&host, &self.domain);
-        if name == Some(API_NAME) {
-            // On the API an `Authorization` header decides alone; the
-            // stand-in's headers beside it count for nothing.
-            let signed = match self.api.identify(&parts.headers, stated).await {
-                Ok(signed) => signed,
-                Err(refused) => {
-                    let response = match refused.answer() {
-                        Some(answer) => answered(answer),
-                        None => not_signed_in_refusal(),
-                    };
-                    return finish(&known, response);
-                }
-            };
-            // A setup credential is good for one thing only, which is not
-            // here (`PUT /v1/oidc` is routed in crate::hosts): nothing is
-            // read of a request made with it.
-            let user = match &signed {
-                Caller::User(user, _) => user,
-                Caller::Setup(_) => {
-                    return finish(&known, answered(ApiError::SetupRefused.answer()));
-                }
-            };
-            let known = Known {
-                user: Some(user.id.as_str()),
-                ..known
-            };
-            let answer = self
-                .api
-                .handle(
-                    user,
-                    &id,
-                    &parts.method,
-                    parts.uri.path(),
-                    parts.uri.query(),
-                    body,
-                )
-                .await;
-            return finish(&known, answered(answer));
-        }
-        let user = match self.oidc.as_ref().filter(|o| o.connected().is_some()) {
-            Some(oidc) => {
-                if name == Some(AUTH_NAME) {
-                    return finish(&known, oidc.sign_in_address(&parts, body, port).await);
-                }
-                if let Some(name) = name
-                    && parts.uri.path() == SESSION_PATH
-                {
-                    return finish(&known, oidc.session_step(&parts, name, port).await);
-                }
-                // Only the Application's own cookie, and only on its own
-                // address, signs a request in.
-                let current = match name.filter(|n| signs_in_to(n)) {
-                    Some(name) => oidc.user_of(&parts, name).await,
-                    None => Current::None,
-                };
-                match current {
-                    Current::User { user, .. } => user,
-                    Current::None => {
-                        let answer = oidc
-                            .not_signed_in(&parts, name, port)
-                            .unwrap_or_else(not_signed_in_refusal);
-                        return finish(&known, answer);
-                    }
-                    Current::Unavailable => return finish(&known, unavailable()),
-                }
-            }
-            // On an Application's address a tool credential is no sign-in.
-            None => match stated {
-                SignedIn::User(user) => user,
-                SignedIn::NotSignedIn | SignedIn::Malformed(_) => {
-                    return finish(&known, not_signed_in_refusal());
-                }
-            },
+        let user = match self.signed_in(&parts, stated, name, port).await {
+            Ok(user) => user,
+            Err(refusal) => return finish(&known, *refusal),
         };
         // After the sign-in: a request from another origin than the
         // Application's own is refused, its code not run.
@@ -390,15 +362,6 @@ impl Ingress {
                     "Refused: this request comes from another origin than the Application's own.\n",
                 ),
             );
-        }
-        // The Dashboard (`vibe serve`'s; the local run has none), past its
-        // sign-in and the origin rule, as an Application.
-        if self.decides_opening && name == Some(DASHBOARD_NAME) {
-            let known = Known {
-                user: Some(&user.id),
-                ..known
-            };
-            return finish(&known, self.dashboard(&parts, body, &user, port).await);
         }
         // The Application as memory holds it (no round trip to the
         // platform database): who can open it and which Version serves.
@@ -831,7 +794,7 @@ fn disabled(application: &str) -> Response<Full<Bytes>> {
 }
 
 /// `503`: whether the request is signed in cannot be known now.
-fn unavailable() -> Response<Full<Bytes>> {
+pub(crate) fn unavailable() -> Response<Full<Bytes>> {
     let mut response = own(
         StatusCode::SERVICE_UNAVAILABLE,
         "Unavailable: the sign-in cannot be checked just now. Try again shortly.\n",

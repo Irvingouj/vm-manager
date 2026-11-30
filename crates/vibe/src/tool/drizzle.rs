@@ -236,7 +236,7 @@ fn read_migrations(copy: &Path, sql: &BTreeSet<String>) -> Result<(), Unreadable
             why: format!("is larger than {} MiB", MAX_JOURNAL_BYTES / (1024 * 1024)),
             stray: false,
         })?;
-    let journal: Journal = serde_json::from_slice(&text).map_err(|error| Unreadable {
+    let journal: Journal = crate::open::read(&text).map_err(|error| Unreadable {
         file: journal_file.clone(),
         why: format!("is not the journal drizzle-kit writes ({error})"),
         stray: false,

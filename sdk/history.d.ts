@@ -1,7 +1,7 @@
 import { PgTable } from "drizzle-orm/pg-core";
 import type { Run } from "./storage.js";
 import type { Change } from "./types.js";
-import type { OperationActor } from "./vocabulary.js";
+import { type OperationActor } from "./vocabulary.js";
 /** The own database, as a host operation's target. */
 export type OwnTarget = {
     readonly own: true;

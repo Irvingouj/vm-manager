@@ -13,8 +13,6 @@ use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
-use serde_json::json;
-
 use super::argument::{NOT_AN_APPLICATION_NAME, Rejected};
 use super::template;
 use super::theirs::Theirs;
@@ -38,6 +36,15 @@ pub struct NewArgs {
 
 /// What to run in a new project, in order.
 const NEXT: [&str; 2] = ["npm install", "vibe check"];
+
+/// What `vibe new --json` prints.
+#[derive(serde::Serialize)]
+struct NewOutput<'a> {
+    files: &'a [&'a str],
+    name: &'a str,
+    next: [&'a str; 2],
+    project: &'a str,
+}
 
 fn application_name(text: &str) -> Result<String, Rejected> {
     match check_name(text) {
@@ -75,15 +82,15 @@ pub(super) fn new(args: &NewArgs) -> Result<Done, Ending> {
     for command in NEXT {
         text.push_str(&format!("  {command}\n"));
     }
-    Ok(Done::passing(
-        json!({
-            "project": project,
-            "name": args.name,
-            "files": paths,
-            "next": NEXT,
-        }),
+    Ok(Done::of(
+        &NewOutput {
+            files: &paths,
+            name: &args.name,
+            next: NEXT,
+            project: &project,
+        },
         text,
-    ))
+    )?)
 }
 
 /// That `dir` is an empty folder, made (with its parents) if it is not

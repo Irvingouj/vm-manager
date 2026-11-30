@@ -14,7 +14,7 @@
 // still refused or failed as the host said.
 import { MINT, PlatformError } from "./errors.js";
 import { isList, memberOf } from "./values.js";
-import { accessLevelOf, changeActorOf, failureKindOf, limitWordOf, refusalReasonOf, resourceKindOf, statementReasonOf, structureWordOf, } from "./vocabulary.js";
+import { accessLevelOf, changeActorOf, ChangeKindWords, failureKindOf, limitWordOf, refusalReasonOf, resourceKindOf, statementReasonOf, structureWordOf, } from "./vocabulary.js";
 const UNREADABLE = "the platform answered the operation with something the SDK cannot read";
 /**
  * What the SDK throws when the platform's answer is not what the contract
@@ -125,27 +125,27 @@ function changeOf(value, width) {
             throw unreadable(`a change has a member ${name} that must be null`);
     };
     switch (field("kind")) {
-        case "insert":
+        case ChangeKindWords.insert:
             none("old");
             none("changed");
-            return { ...common, kind: "insert", new: cells(field("new"), width, "the change member new") };
-        case "update":
+            return { ...common, kind: ChangeKindWords.insert, new: cells(field("new"), width, "the change member new") };
+        case ChangeKindWords.update:
             return {
                 ...common,
-                kind: "update",
+                kind: ChangeKindWords.update,
                 old: cells(field("old"), width, "the change member old"),
                 new: cells(field("new"), width, "the change member new"),
                 changed: texts(field("changed"), "the change member changed"),
             };
-        case "delete":
+        case ChangeKindWords.delete:
             none("new");
             none("changed");
-            return { ...common, kind: "delete", old: cells(field("old"), width, "the change member old") };
-        case "structure":
+            return { ...common, kind: ChangeKindWords.delete, old: cells(field("old"), width, "the change member old") };
+        case ChangeKindWords.structure:
             none("old");
             none("new");
             none("changed");
-            return { ...common, kind: "structure", structure: structureOf(field("structure")) };
+            return { ...common, kind: ChangeKindWords.structure, structure: structureOf(field("structure")) };
         default:
             throw unreadable("a change has a kind that is not one of the host's words");
     }

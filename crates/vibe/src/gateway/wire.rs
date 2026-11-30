@@ -26,6 +26,13 @@ use super::vocabulary::{FailureKind, LimitWord, Reason};
 use crate::check;
 use crate::log;
 
+log::record_type! {
+    /// A shape of the gateway could not be written as JSON (a defect).
+    AnswerNotWritten = "answer-not-written", Info {
+        value: Option<()>
+    }
+}
+
 /// An answer made for Application code, kept as what the boundary wants.
 #[derive(Debug)]
 pub struct Said(Value);
@@ -38,7 +45,7 @@ impl Said {
         match serde_json::to_value(shape) {
             Ok(value) => Self(value),
             Err(_) => {
-                log::record("answer-not-written", Value::Null);
+                log::report(&AnswerNotWritten { value: None });
                 Self(Value::Null)
             }
         }

@@ -60,6 +60,18 @@ export declare const LimitWordWords: {
 };
 /** The member of `LIMIT_WORDS` that `word` is, or undefined. */
 export declare function limitWordOf(word: unknown): LimitWord | undefined;
+/** What a change of the Change history was. */
+export declare const CHANGE_KINDS: readonly ["insert", "update", "delete", "structure"];
+export type ChangeKind = (typeof CHANGE_KINDS)[number];
+/** Each member of `CHANGE_KINDS` by name. */
+export declare const ChangeKindWords: {
+    readonly insert: "insert";
+    readonly update: "update";
+    readonly delete: "delete";
+    readonly structure: "structure";
+};
+/** The member of `CHANGE_KINDS` that `word` is, or undefined. */
+export declare function changeKindOf(word: unknown): ChangeKind | undefined;
 /** Who made a change of the Change history. */
 export declare const CHANGE_ACTORS: readonly ["user", "application", "migration"];
 export type ChangeActor = (typeof CHANGE_ACTORS)[number];

@@ -344,7 +344,7 @@ fn read_generated(cx: &Cx<'_>, file: &str, allow_data_loss: bool) -> Result<Migr
         .ok()
         .and_then(|f| drizzle::journal_bytes(f).ok().flatten())
         .ok_or_else(|| unread("has a journal that cannot be read"))?;
-    let entries = serde_json::from_slice::<Journal>(&journal)
+    let entries = crate::open::read::<Journal>(&journal)
         .map_err(|_| unread("has a journal that cannot be read"))?
         .entries;
     let mut tags = entries.iter().rev().map(|e| e.tag.as_str());

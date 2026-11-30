@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use serde_json::Value;
+use tokio_postgres::types::Json;
 use tokio_postgres::{Client, Row};
 
 use crate::platform_db::{DbError, FromRow, all, column, rfc3339};
@@ -10,7 +10,7 @@ use super::Registry;
 use super::rows::{Key, Person, added_to, number_of, person_of, record_of, removed_from};
 use super::types::{
     ApplicationRecord, Asked, Change, Changed, Created, EntryKind, List, ListedApplication,
-    Listing, Lists, Named, ShownApplication, ShownPerson, Standing, declared_of,
+    Listing, Lists, Named, ShownApplication, ShownPerson, Standing, StoredDeclaration,
 };
 
 impl FromRow for ListedApplication {
@@ -56,8 +56,8 @@ impl FromRow for ShownRow {
         Ok(Self {
             name: column(row, "name")?,
             shown: ShownApplication {
-                declared: column::<Option<Value>>(row, "declared_access")?
-                    .map(|stored| declared_of(&stored))
+                declared: column::<Option<Json<StoredDeclaration>>>(row, "declared_access")?
+                    .map(|Json(stored)| stored.levels())
                     .unwrap_or_default(),
                 contributors_count: column(row, "contributors_count")?,
                 contributors,

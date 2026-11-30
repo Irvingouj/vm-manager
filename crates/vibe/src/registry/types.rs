@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
+use crate::open::Open;
 use authz::AccessLevel;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::origin::RESERVED_NAMES;
 use crate::own_db::Migration;
@@ -528,14 +528,14 @@ pub enum Changed {
 pub struct VersionRecord {
     pub application: String,
     pub number: u64,
-    pub declared_access: Value,
+    pub declared_access: Open,
     pub git_commit: String,
     pub bundle_sha256: String,
     /// `[ { name, sha256 } ]`, in order.
-    pub migrations: Value,
+    pub migrations: Open,
     /// `{ "<resource>": "sha256:<hex>" }`: the fingerprint of each shared
     /// structure it was built against; `{}` for a Version sent without.
-    pub structures: Value,
+    pub structures: Open,
     pub created_by: String,
     /// RFC 3339, UTC.
     pub created_at: String,
@@ -614,17 +614,43 @@ impl DeclaredAccess {
     /// left out: it is then not declared, and so refused. A kind not stored
     /// (none was, before Storage) is `postgres`. What is not a Declaration
     /// at all declares nothing.
-    pub fn stored(stored: &Value) -> Self {
-        let read = crate::open::ObjectOnly::<StoredDeclared>::deserialize(stored)
+    pub fn stored<'de, D: serde::Deserializer<'de>>(stored: D) -> Self {
+        StoredDeclaration::deserialize(stored)
+            .map(|read| read.0)
+            .unwrap_or_default()
+    }
+}
+
+/// A Declared access as a row holds it (a `jsonb` column), read as
+/// [`DeclaredAccess::stored`] reads it: whatever the column holds, it is a
+/// Declaration (an empty one when it is not one).
+#[derive(Debug, Default)]
+pub(crate) struct StoredDeclaration(DeclaredAccess);
+
+impl<'de> Deserialize<'de> for StoredDeclaration {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // Held open once, so that a value that is no Declaration declares
+        // nothing instead of failing the row: bounded by the one stored
+        // Declaration, read when a row loads.
+        let open = Open::deserialize(deserializer)?;
+        let read = open
+            .to::<crate::open::ObjectOnly<StoredDeclared>>()
             .ok()
             .map(|only| only.0);
-        Self {
+        Ok(Self(DeclaredAccess {
             resources: read
                 .into_iter()
                 .flat_map(|read| read.resources)
                 .filter_map(|(name, entry)| entry.0.map(|resource| (name, resource)))
                 .collect(),
-        }
+        }))
+    }
+}
+
+impl StoredDeclaration {
+    /// The Access level of each Resource it declares.
+    pub(crate) fn levels(&self) -> Declared {
+        self.0.levels()
     }
 }
 
@@ -688,7 +714,8 @@ impl DeclaredAccess {
 
 /// What the Authorization decision reads of a stored Declared access
 /// ([`DeclaredAccess::stored`]).
-pub(crate) fn declared_of(stored: &Value) -> Declared {
+#[cfg(test)]
+pub(crate) fn declared_of<'de, D: serde::Deserializer<'de>>(stored: D) -> Declared {
     DeclaredAccess::stored(stored).levels()
 }
 
@@ -816,7 +843,7 @@ mod stored_declared_tests {
     /// the kind a database's where there is none.
     #[test]
     fn the_serving_path_keeps_the_readable_entries() {
-        let declared = declared_of(&rows());
+        let declared = declared_of(rows());
         let words: Vec<(&str, ResourceKind, AccessLevel)> = declared
             .iter()
             .map(|(name, Declaration { kind, level })| (name.as_str(), *kind, *level))
@@ -836,10 +863,10 @@ mod stored_declared_tests {
     /// same kinds and levels.
     #[test]
     fn what_administrators_see_is_the_same_read() {
-        let shown = DeclaredAccess::stored(&rows());
+        let shown = DeclaredAccess::stored(rows());
         let names: Vec<&str> = shown.resources.keys().map(String::as_str).collect();
         assert_eq!(names, ["a_no_kind", "b_null_kind", "c_storage", "g_extra"]);
-        assert_eq!(shown.levels(), declared_of(&rows()));
+        assert_eq!(shown.levels(), declared_of(rows()));
         let Resource { kind, .. } = &shown.resources["b_null_kind"];
         assert_eq!(*kind, ResourceKind::Postgres);
     }

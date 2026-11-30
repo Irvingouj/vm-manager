@@ -39,13 +39,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use authz::AccessLevel;
-use serde_json::json;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 
 use super::vocabulary::{FailureKind, LimitWord, Reason};
 use super::wire::Begun;
-use super::{Failed, On, Refusal, Said, Work, actor_name};
+use super::{Failed, On, OperationLogFailed, Refusal, Said, Work, actor_name};
 use crate::executor::{Held, Isolation, Label, Level, Pool};
 use crate::log;
 use crate::oplog::{Ending, Entry, OperationLog};
@@ -498,15 +497,12 @@ impl Opened {
     /// A record of an entry that could not be written or completed. It
     /// carries no request id: it may come after its request ended.
     fn unlogged(&self, error: &crate::platform_db::DbError) {
-        log::record(
-            "operation-log-failed",
-            json!({
-                "application": &*self.in_flight.application,
-                "resource": self.target.name(),
-                "own_database": self.target.name().is_none(),
-                "error": error.to_string(),
-            }),
-        );
+        log::report(&OperationLogFailed {
+            application: &self.in_flight.application,
+            resource: self.target.name(),
+            own_database: self.target.name().is_none(),
+            error: error.to_string(),
+        });
     }
 }
 

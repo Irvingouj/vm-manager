@@ -6,7 +6,7 @@ use hyper::StatusCode;
 use serde::Serialize;
 use serde_json::json;
 
-use super::error::ApiError;
+use super::error::{ApiError, Sealing};
 use super::extract::{
     Administrator, ApiJson, ApiJsonOrEmpty, Connecting, NoMembers, Sends, Signed,
 };
@@ -88,10 +88,10 @@ pub(super) async fn installation<H: ApiHost>(State(host): State<Arc<H>>) -> Answ
 /// is known to sign in through the browser.
 pub(super) async fn tool_sign_ins<H: ApiHost>(
     State(host): State<Arc<H>>,
-    body: Result<ApiJson<TakeBody>, ApiError>,
+    body: ApiJson<TakeBody>,
 ) -> Result<Answer, ApiError> {
     match &host.api().signing.oidc {
-        Some(oidc) => Ok(oidc.take_tool_sign_in(body?.0).await),
+        Some(oidc) => Ok(oidc.take_tool_sign_in(body.read()?).await),
         None => Err(ApiError::SignInNotConfirmed),
     }
 }
@@ -101,12 +101,12 @@ pub(super) async fn tool_sign_ins<H: ApiHost>(
 pub(super) async fn make_credential<H: ApiHost>(
     State(host): State<Arc<H>>,
     signed: Signed,
-    body: Result<ApiJsonOrEmpty<NoMembers>, ApiError>,
+    body: ApiJsonOrEmpty<NoMembers>,
 ) -> Result<Answer, ApiError> {
     if let SignedInWith::ToolCredential(_) = signed.with {
         return Err(ApiError::NotWithAToolCredential);
     }
-    body?;
+    body.read()?;
     let made = match host.api().credentials.make(&signed.user).await {
         Ok(made) => made,
         Err(MakeError::Database(error)) => return Err(ApiError::Database(error)),
@@ -145,8 +145,8 @@ pub(super) async fn end_credential<H: ApiHost>(
 
 /// `GET /v1/oidc`, by a Platform administrator.
 pub(super) async fn oidc_read<H: ApiHost>(
-    State(host): State<Arc<H>>,
     _administrator: Administrator,
+    State(host): State<Arc<H>>,
 ) -> Result<Answer, ApiError> {
     match host.api().oidc_connection().await? {
         Some(stored) => Ok(Answer::json(StatusCode::OK, &stored.view())),
@@ -159,9 +159,9 @@ pub(super) async fn oidc_read<H: ApiHost>(
 /// whatever else is wrong), once the program can take a connection (`409`
 /// when it cannot, before the body is looked at), then the body (`400`).
 pub(super) async fn oidc_connect<H: ApiHost>(
-    State(host): State<Arc<H>>,
     who: Connecting,
-    body: Result<ApiJson<ConnectionBody>, ApiError>,
+    State(host): State<Arc<H>>,
+    body: ApiJson<ConnectionBody>,
 ) -> Result<Answer, ApiError> {
     let api = host.api();
     if let Connecting::Setup(digest) = &who
@@ -176,7 +176,7 @@ pub(super) async fn oidc_connect<H: ApiHost>(
             Connecting::Administrator(_) => ApiError::NotSignedIn,
         });
     };
-    let body = body?.0;
+    let body = body.read()?;
     let connected = match who {
         Connecting::Setup(digest) => oidc.connect(body, By::Setup(digest.bytes())).await,
         Connecting::Administrator(administrator) => {
@@ -194,7 +194,7 @@ impl Api {
             return Err(ApiError::StandInSignIn);
         }
         if self.signing.oidc.is_none() {
-            return Err(ApiError::NoSecretKey);
+            return Err(ApiError::NoSecretKey(Sealing::Oidc));
         }
         Ok(())
     }

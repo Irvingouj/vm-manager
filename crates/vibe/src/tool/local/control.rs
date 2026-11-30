@@ -47,7 +47,7 @@ use hyper::header::{CONTENT_TYPE, HOST, HeaderValue};
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use rustix::fs::{FlockOperation, flock};
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
 
 use super::super::project_tools::Who;
@@ -55,6 +55,7 @@ use super::super::{Done, Ending, Exit};
 use super::NoRandomness;
 use super::postgres::Local;
 use super::{Reading, Wanted};
+use crate::open::Open;
 
 /// The file, in `.vibe/local/`.
 const FILE: &str = "dev.json";
@@ -139,6 +140,13 @@ pub(super) enum WriteFailed {
     Lost,
 }
 
+/// What is sent to `vibe dev` could not be written as JSON.
+#[derive(Debug, thiserror::Error)]
+enum SendFailed {
+    #[error("the request to vibe dev could not be written as JSON ({0})")]
+    NotWritten(#[from] serde_json::Error),
+}
+
 /// A `vibe dev` that did not answer: it could not be reached, or its answer
 /// could not be read.
 #[derive(Debug, thiserror::Error)]
@@ -157,7 +165,12 @@ pub(super) fn write(
     let partial = local
         .dir
         .join(format!("{FILE}.{}", crate::hex::encode(&random)));
-    let text = json!({ "port": port, "application": application, "secret": secret.0 }).to_string();
+    let text = serde_json::to_string(&ControlFile {
+        application: application.to_owned(),
+        port,
+        secret: secret.0.clone(),
+    })
+    .map_err(|e| WriteFailed::Io(std::io::Error::other(e)))?;
     let written = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -221,24 +234,76 @@ fn read(local: &Local) -> Option<Found> {
     // file after the command's check; a pipe or a device is not waited on;
     // only a regular file is read, at most its first `MAX_FILE_BYTES`.
     let bytes = super::read_plain_file(&local.dir.join(FILE), MAX_FILE_BYTES).ok()??;
-    let value: Value = serde_json::from_slice(&bytes).ok()?;
-    let port = u16::try_from(value.get("port")?.as_u64()?).ok()?;
-    let application = value.get("application")?.as_str()?.to_owned();
-    let secret = value.get("secret")?.as_str()?;
+    let file: ControlFile = crate::open::read(&bytes).ok()?;
+    let secret = file.secret;
     if secret.len() != 64 || !secret.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     Some(Found {
-        port,
-        application,
-        secret: ControlSecret(secret.to_owned()),
+        port: file.port,
+        application: file.application,
+        secret: ControlSecret(secret),
     })
+}
+
+/// `.vibe/local/dev.json`: where `vibe dev` listens and its secret. A file
+/// the tool writes and the tool reads, so it is read strictly (no member
+/// the tool does not write); every file v0.1.4 wrote reads
+/// (`old_bytes_of_v0_1_4_read`).
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ControlFile {
+    application: String,
+    port: u16,
+    secret: String,
+}
+
+/// What `vibe request` sends `vibe dev`: the request, its headers' values
+/// and its body in hex (they are bytes).
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RequestBody {
+    #[serde(rename = "as")]
+    pub as_user: String,
+    pub body: String,
+    /// Each header's name and its value in hex.
+    pub headers: Vec<(String, String)>,
+    pub method: String,
+    pub path: String,
+}
+
+/// What `vibe local operation-log` and `change-history` send `vibe dev`.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ReadingBody {
+    pub limit: u16,
+    pub read: WhatToRead,
+    /// The `schema` and `name` of the table whose changes are read; null for
+    /// the Operation log and for every table (absent as null).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table: Option<(String, String)>,
+}
+
+/// What a [`ReadingBody`] reads.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(super) enum WhatToRead {
+    OperationLog,
+    ChangeHistory,
+}
+
+/// What `vibe dev` answers a command: its exit code, and what it prints.
+#[derive(Serialize, Deserialize)]
+pub(super) struct ControlAnswer {
+    pub code: u8,
+    pub json: Open,
+    pub text: String,
 }
 
 /// What a command asks `vibe dev`.
 pub(super) enum Sent {
-    Request(Value),
-    Reading(Value),
+    Request(RequestBody),
+    Reading(ReadingBody),
     Reset,
 }
 
@@ -251,40 +316,50 @@ impl Sent {
         }
     }
 
-    fn body(&self) -> String {
-        match self {
-            Self::Request(value) | Self::Reading(value) => value.to_string(),
+    fn body(&self) -> Result<String, SendFailed> {
+        Ok(match self {
+            Self::Request(body) => serde_json::to_string(body)?,
+            Self::Reading(body) => serde_json::to_string(body)?,
             Self::Reset => "{}".to_owned(),
-        }
+        })
     }
 }
 
 /// What `vibe request` sends: the request, its headers' values and its body
 /// in hex (they are bytes).
-pub(super) fn request_body(wanted: &Wanted<'_>) -> Value {
-    let headers: Vec<Value> = wanted
-        .headers
-        .iter()
-        .map(|(name, value)| json!([name.as_str(), crate::hex::encode(value.as_bytes())]))
-        .collect();
-    json!({
-        "path": wanted.path,
-        "as": wanted.user,
-        "method": wanted.method.as_str(),
-        "headers": headers,
-        "body": crate::hex::encode(&wanted.body),
-    })
+pub(super) fn request_body(wanted: &Wanted<'_>) -> RequestBody {
+    RequestBody {
+        as_user: wanted.user.to_owned(),
+        body: crate::hex::encode(&wanted.body),
+        headers: wanted
+            .headers
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.as_str().to_owned(),
+                    crate::hex::encode(value.as_bytes()),
+                )
+            })
+            .collect(),
+        method: wanted.method.as_str().to_owned(),
+        path: wanted.path.to_owned(),
+    }
 }
 
 /// What `vibe local operation-log` and `change-history` send.
-pub(super) fn reading_body(reading: &Reading) -> Value {
+pub(super) fn reading_body(reading: &Reading) -> ReadingBody {
     match reading {
-        Reading::OperationLog { limit } => json!({ "read": "operation-log", "limit": limit }),
-        Reading::ChangeHistory { limit, table } => json!({
-            "read": "change-history",
-            "limit": limit,
-            "table": table.as_ref().map(|(schema, name)| json!([schema, name])),
-        }),
+        Reading::OperationLog { limit } => ReadingBody {
+            limit: *limit,
+            read: WhatToRead::OperationLog,
+            table: None,
+        },
+        Reading::ChangeHistory { limit, table } => ReadingBody {
+            limit: *limit,
+            read: WhatToRead::ChangeHistory,
+            // Copied: once a command.
+            table: table.clone(),
+        },
     }
 }
 
@@ -317,7 +392,7 @@ fn not_now(status: StatusCode, who: &Who) -> Ending {
 
 /// What `vibe dev` sent back, as the command's result.
 fn answered(body: &[u8], who: &Who) -> Result<Done, Ending> {
-    let value: Value = serde_json::from_slice(body).map_err(|_| {
+    let answer: ControlAnswer = crate::open::read(body).map_err(|_| {
         Ending::new(
             Exit::Failed,
             "failed",
@@ -327,19 +402,11 @@ fn answered(body: &[u8], who: &Who) -> Result<Done, Ending> {
             ),
         )
     })?;
-    let code = value
-        .get("code")
-        .and_then(Value::as_u64)
-        .and_then(|c| u8::try_from(c).ok())
-        .unwrap_or(1);
-    let done = Done::passing(
-        value.get("json").cloned().unwrap_or(Value::Null),
-        value
-            .get("text")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned(),
-    );
+    let code = answer.code;
+    let done = Done {
+        json: answer.json,
+        text: answer.text,
+    };
     if code == 0 {
         Ok(done)
     } else {
@@ -373,7 +440,7 @@ async fn exchange(found: &Found, sent: &Sent) -> Result<(StatusCode, Bytes), Unr
         )
         .header(SECRET_HEADER, secret)
         .header(CONTENT_TYPE, "application/json")
-        .body(Full::new(Bytes::from(sent.body())))
+        .body(Full::new(Bytes::from(sent.body().map_err(|_| Unreached)?)))
         .map_err(|_| Unreached)?;
     let exchange = async {
         let response = sender.send_request(request).await.map_err(|_| Unreached)?;
@@ -424,5 +491,21 @@ mod tests {
             Unreached.to_string(),
             "the running vibe dev could not be reached, or its answer could not be read"
         );
+    }
+}
+
+#[cfg(test)]
+mod old_bytes {
+    use super::ControlFile;
+
+    /// The exact bytes v0.1.4's writer made (`json!(..).to_string()`).
+    #[test]
+    fn old_bytes_of_v0_1_4_read() {
+        let secret = "ab".repeat(32);
+        let text = format!(r#"{{"application":"shop","port":8080,"secret":"{secret}"}}"#);
+        let file: ControlFile = crate::open::read(text.as_bytes()).expect("read");
+        assert_eq!((file.application.as_str(), file.port), ("shop", 8080));
+        assert_eq!(file.secret, secret);
+        assert!(crate::open::read::<ControlFile>(br#"["shop",8080,"s"]"#).is_err());
     }
 }

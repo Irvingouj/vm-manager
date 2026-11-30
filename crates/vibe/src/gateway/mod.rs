@@ -75,7 +75,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use authz::{AccessLevel, Question};
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::runtime::Handle;
 use tokio::sync::{Semaphore, mpsc, oneshot};
 use tokio::task::JoinSet;
@@ -108,6 +108,39 @@ use crate::resources::ResourceKind;
 use crate::resources::{READ_BACK_WAIT, Resource, Resources, level_name};
 use crate::runner::InFlight;
 use crate::statement;
+
+/// What an `operations-busy` record says: the one operation that was not run
+/// (its Application and Resource), or the problem in words.
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+pub(crate) enum Busy<'a> {
+    Problem {
+        problem: &'a str,
+    },
+    Operation {
+        application: &'a str,
+        resource: Option<&'a str>,
+        own_database: bool,
+    },
+}
+
+log::record_type! {
+    /// Too many operations were under way, so one was not run.
+    OperationsBusy<'a> = "operations-busy", Warn {
+        #[serde(flatten)]
+        what: Busy<'a>
+    }
+}
+
+log::record_type! {
+    /// An entry of the Operation log could not be written or completed.
+    OperationLogFailed<'a> = "operation-log-failed", Error {
+        application: &'a str,
+        resource: Option<&'a str>,
+        own_database: bool,
+        error: String
+    }
+}
 
 /// A call with no request in flight.
 pub const NO_REQUEST: &str = Reason::NoRequest.word();
@@ -341,10 +374,11 @@ fn hand_over(
         Ok(()) => {}
         Err(mpsc::error::TrySendError::Closed(_)) => return no_transaction(),
         Err(mpsc::error::TrySendError::Full(_)) => {
-            log::record(
-                "operations-busy",
-                json!({ "problem": "too many operations waiting in one transaction" }),
-            );
+            log::report(&OperationsBusy {
+                what: Busy::Problem {
+                    problem: "too many operations waiting in one transaction",
+                },
+            });
             return Decision::answered(None, Failed::unavailable().into());
         }
     }
@@ -1613,14 +1647,13 @@ impl Work {
     /// Too many operations under way: a refused one is still refused, an
     /// allowed one is not run.
     fn busy(&self) -> Said {
-        log::record(
-            "operations-busy",
-            json!({
-                "application": &*self.in_flight.application,
-                "resource": self.target.name(),
-                "own_database": self.target.name().is_none(),
-            }),
-        );
+        log::report(&OperationsBusy {
+            what: Busy::Operation {
+                application: &self.in_flight.application,
+                resource: self.target.name(),
+                own_database: self.target.name().is_none(),
+            },
+        });
         match &self.refusal {
             Some(refusal) => Said::refusal(refusal),
             None => Failed::unavailable().into(),
@@ -1630,14 +1663,11 @@ impl Work {
     /// A record of an entry that could not be written or completed. It
     /// carries no request id: it may come after its request ended.
     fn unlogged(&self, error: &crate::platform_db::DbError) {
-        log::record(
-            "operation-log-failed",
-            json!({
-                "application": &*self.in_flight.application,
-                "resource": self.target.name(),
-                "own_database": self.target.name().is_none(),
-                "error": error.to_string(),
-            }),
-        );
+        log::report(&OperationLogFailed {
+            application: &self.in_flight.application,
+            resource: self.target.name(),
+            own_database: self.target.name().is_none(),
+            error: error.to_string(),
+        });
     }
 }

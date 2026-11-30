@@ -26,14 +26,17 @@ use hyper::header::{
 };
 use hyper::{Method, Request};
 use openworkers_runtime_v8::runtime::stream_manager::{StreamChunk, StreamId, StreamManager};
-use serde_json::{Value, json};
+use serde_json::Value;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::time::Instant;
 
 use super::transaction::ended_why;
 use super::vocabulary::{FailureKind, LimitWord, OperationActor, Reason};
 use super::wire::{Fetched, Stream, Why};
-use super::{Decision, Failed, MALFORMED, Operations, PlatformGateway, Refusal, Said};
+use super::{
+    Busy, Decision, Failed, MALFORMED, OperationLogFailed, Operations, OperationsBusy,
+    PlatformGateway, Refusal, Said,
+};
 use crate::log;
 use crate::oplog::{Ending, Entry, OperationLog};
 use crate::outbound::request::{self, Args, BodyArg, Redirect};
@@ -405,10 +408,11 @@ impl PlatformGateway {
                         drop(permit);
                         drop(held);
                     }),
-                    Err(_) => log::record(
-                        "operations-busy",
-                        json!({ "problem": "the entry of a refused fetch was not written" }),
-                    ),
+                    Err(_) => log::report(&OperationsBusy {
+                        what: Busy::Problem {
+                            problem: "the entry of a refused fetch was not written",
+                        },
+                    }),
                 }
                 Box::pin(std::future::ready(Said::refusal(refusal)))
             }
@@ -488,15 +492,12 @@ fn entry_of<'a>(in_flight: &'a InFlight, active: bool, host: Option<&'a str>) ->
 }
 
 fn unlogged(in_flight: &InFlight, error: &crate::platform_db::DbError) {
-    log::record(
-        "operation-log-failed",
-        json!({
-            "application": &*in_flight.application,
-            "resource": Option::<&str>::None,
-            "own_database": false,
-            "error": error.to_string(),
-        }),
-    );
+    log::report(&OperationLogFailed {
+        application: &in_flight.application,
+        resource: None,
+        own_database: false,
+        error: error.to_string(),
+    });
 }
 
 fn failed_ending(error: &str, duration_ms: Option<u64>) -> Ending<'_> {

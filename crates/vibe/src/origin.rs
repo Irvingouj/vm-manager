@@ -33,6 +33,18 @@ pub const DASHBOARD_NAME: &str = "dashboard";
 /// its three addresses, and three kept for what may come.
 pub const RESERVED_NAMES: [&str; 6] = [API_NAME, AUTH_NAME, DASHBOARD_NAME, "git", "admin", "www"];
 
+/// Where a request arrived, read once from its `Host` by the service that
+/// routes it (crate::hosts) and left in the request's extensions for the
+/// pages: the host's name in lower case without its port, the platform's own
+/// or an Application's name under the domain when it names one, and the
+/// port it wrote.
+#[derive(Clone, Debug)]
+pub struct Reached {
+    pub host: String,
+    pub name: Option<String>,
+    pub port: Option<u16>,
+}
+
 /// [`RESERVED_NAMES`] as text, in their order, as a refusal says them:
 /// `api, auth, dashboard, git, admin, www`.
 pub fn reserved_names_text() -> String {

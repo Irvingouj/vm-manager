@@ -118,6 +118,27 @@ export function limitWordOf(word: unknown): LimitWord | undefined {
   return undefined;
 }
 
+/** What a change of the Change history was. */
+export const CHANGE_KINDS = [
+  "insert",
+  "update",
+  "delete",
+  "structure",
+] as const;
+export type ChangeKind = (typeof CHANGE_KINDS)[number];
+/** Each member of `CHANGE_KINDS` by name. */
+export const ChangeKindWords = {
+  insert: "insert",
+  update: "update",
+  delete: "delete",
+  structure: "structure",
+} as const;
+/** The member of `CHANGE_KINDS` that `word` is, or undefined. */
+export function changeKindOf(word: unknown): ChangeKind | undefined {
+  for (const member of CHANGE_KINDS) if (member === word) return member;
+  return undefined;
+}
+
 /** Who made a change of the Change history. */
 export const CHANGE_ACTORS = [
   "user",

@@ -20,6 +20,7 @@ import {
   accessLevelOf,
   type AccessLevel,
   changeActorOf,
+  ChangeKindWords,
   type ChangeActor,
   failureKindOf,
   limitWordOf,
@@ -176,27 +177,27 @@ function changeOf(value: unknown, width: number): WireChange {
     if (field(name) !== null) throw unreadable(`a change has a member ${name} that must be null`);
   };
   switch (field("kind")) {
-    case "insert":
+    case ChangeKindWords.insert:
       none("old");
       none("changed");
-      return { ...common, kind: "insert", new: cells(field("new"), width, "the change member new") };
-    case "update":
+      return { ...common, kind: ChangeKindWords.insert, new: cells(field("new"), width, "the change member new") };
+    case ChangeKindWords.update:
       return {
         ...common,
-        kind: "update",
+        kind: ChangeKindWords.update,
         old: cells(field("old"), width, "the change member old"),
         new: cells(field("new"), width, "the change member new"),
         changed: texts(field("changed"), "the change member changed"),
       };
-    case "delete":
+    case ChangeKindWords.delete:
       none("new");
       none("changed");
-      return { ...common, kind: "delete", old: cells(field("old"), width, "the change member old") };
-    case "structure":
+      return { ...common, kind: ChangeKindWords.delete, old: cells(field("old"), width, "the change member old") };
+    case ChangeKindWords.structure:
       none("old");
       none("new");
       none("changed");
-      return { ...common, kind: "structure", structure: structureOf(field("structure")) };
+      return { ...common, kind: ChangeKindWords.structure, structure: structureOf(field("structure")) };
     default:
       throw unreadable("a change has a kind that is not one of the host's words");
   }

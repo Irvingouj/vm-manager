@@ -48,7 +48,6 @@ use std::time::Instant;
 use authz::AccessLevel;
 use bytes::Bytes;
 use openworkers_runtime_v8::runtime::stream_manager::{StreamChunk, StreamId, StreamManager};
-use serde_json::json;
 use tokio::sync::{mpsc, oneshot};
 
 use super::Guard as CallGuard;
@@ -57,8 +56,8 @@ use super::transaction::ended_why;
 use super::vocabulary::{FailureKind, LimitWord};
 use super::wire::{self, Stream};
 use super::{
-    APPLICATION_DISABLED, Decision, Dispatched, Failed, On, PlatformGateway, Refusal, Said, Target,
-    actor_name, malformed,
+    APPLICATION_DISABLED, Busy, Decision, Dispatched, Failed, On, OperationLogFailed,
+    OperationsBusy, PlatformGateway, Refusal, Said, Target, actor_name, malformed,
 };
 use crate::calendar::rfc3339;
 use crate::log;
@@ -323,14 +322,13 @@ impl Dispatched for StorageWork {
     }
 
     fn busy(&self) -> Said {
-        log::record(
-            "operations-busy",
-            json!({
-                "application": &*self.in_flight.application,
-                "resource": self.target.name(),
-                "own_database": false,
-            }),
-        );
+        log::report(&OperationsBusy {
+            what: Busy::Operation {
+                application: &self.in_flight.application,
+                resource: self.target.name(),
+                own_database: false,
+            },
+        });
         match &self.refusal {
             Some(refusal) => Said::refusal(refusal),
             None => Failed::unavailable().into(),
@@ -403,15 +401,12 @@ impl StorageWork {
     }
 
     fn unlogged(&self, error: &crate::platform_db::DbError) {
-        log::record(
-            "operation-log-failed",
-            json!({
-                "application": &*self.in_flight.application,
-                "resource": self.target.name(),
-                "own_database": false,
-                "error": error.to_string(),
-            }),
-        );
+        log::report(&OperationLogFailed {
+            application: &self.in_flight.application,
+            resource: self.target.name(),
+            own_database: false,
+            error: error.to_string(),
+        });
     }
 
     async fn finish(&self, id: i64, ending: &Ending<'_>) {

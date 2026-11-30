@@ -117,6 +117,7 @@ mod render {
 
     use super::{FailureKind, LimitWord, OperationActor, Reason};
     use crate::check::Reason as StatementReason;
+    use crate::own_db::ChangeKind;
 
     // Written by the Change history's own database (`own_db`), not by the
     // gateway: only the SDK's lists are rendered from them.
@@ -333,6 +334,14 @@ mod render {
             "limitWordOf",
             "The bound a `limit` failure names.",
             &words_of(LimitWord::ALL, LimitWord::word),
+        );
+        list(
+            &mut out,
+            "ChangeKind",
+            "CHANGE_KINDS",
+            "changeKindOf",
+            "What a change of the Change history was.",
+            &words_of(ChangeKind::ALL, ChangeKind::word),
         );
         list(
             &mut out,

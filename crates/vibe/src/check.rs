@@ -160,6 +160,22 @@ pub fn check_parsed(parsed: &Parsed) -> Result<(), Refused> {
     walk(&tree)
 }
 
+/// A node of the parser's tree, as JSON.
+type Object = serde_json::Map<String, Value>;
+
+/// The refusal for a tree whose shape the walk does not read: a node it
+/// expects to hold a key and does not (a parser that renamed a key would
+/// otherwise let a forbidden call or relation through unseen). The check
+/// fails closed.
+fn unreadable_tree(what: &str) -> Refused {
+    Refused::new(
+        Reason::Unparsed,
+        format!(
+            "the statement's parse tree has a shape the check does not read ({what}): the statement is refused; send it as one SELECT, INSERT, UPDATE or DELETE"
+        ),
+    )
+}
+
 /// Looks at every object in `tree`, outermost first.
 fn walk(tree: &Value) -> Result<(), Refused> {
     // Bounded by the tree, which is bounded by the statement's length and
@@ -168,12 +184,10 @@ fn walk(tree: &Value) -> Result<(), Refused> {
     while let Some(value) = pending.pop() {
         match value {
             Value::Object(object) => {
-                if let Some(name) = function_name(object) {
+                if let Some(name) = function_name(object)? {
                     refuse_function(name)?;
                 }
-                if let Some(name) = object.get("relname").and_then(Value::as_str)
-                    && object.contains_key("relpersistence")
-                {
+                if let Some(name) = relation_name(object)? {
                     refuse_relation(name)?;
                 }
                 for (key, child) in object {
@@ -182,10 +196,15 @@ fn walk(tree: &Value) -> Result<(), Refused> {
                         if !KINDS.contains(&key.as_str()) {
                             return Err(kind_not_allowed(key));
                         }
-                        if key == "SelectStmt"
-                            && child.get("into_clause").is_some_and(|into| !into.is_null())
-                        {
-                            return Err(kind_not_allowed("SelectInto"));
+                        if key == "SelectStmt" {
+                            // The key is expected in every select; one
+                            // without it is a tree this does not read.
+                            let into = child
+                                .get("into_clause")
+                                .ok_or_else(|| unreadable_tree("a select without `into_clause`"))?;
+                            if !into.is_null() {
+                                return Err(kind_not_allowed("SelectInto"));
+                            }
                         }
                     }
                     pending.push(child);
@@ -199,19 +218,38 @@ fn walk(tree: &Value) -> Result<(), Refused> {
 }
 
 /// The name a call calls, if `object` is a call: the last part of its
-/// `funcname` (the parts before it are the schema).
-fn function_name(object: &serde_json::Map<String, Value>) -> Option<&str> {
+/// `funcname` (the parts before it are the schema). A call whose name is
+/// not where it is expected is refused (see [`unreadable_tree`]).
+fn function_name(object: &Object) -> Result<Option<&str>, Refused> {
     if !object.contains_key("funcformat") {
-        return None;
+        return Ok(None);
     }
     object
-        .get("funcname")?
-        .as_array()?
-        .last()?
-        .get("node")?
-        .get("String")?
-        .get("sval")?
-        .as_str()
+        .get("funcname")
+        .and_then(|parts| parts.as_array())
+        .and_then(|parts| parts.last())
+        .and_then(|part| part.get("node"))
+        .and_then(|node| node.get("String"))
+        .and_then(|string| string.get("sval"))
+        .and_then(|text| text.as_str())
+        .map(Some)
+        .ok_or_else(|| unreadable_tree("a call without a readable `funcname`"))
+}
+
+/// The name a relation names, if `object` is a relation (`relname` and
+/// `relpersistence` together); one with only one of the two is a tree this
+/// does not read.
+fn relation_name(object: &Object) -> Result<Option<&str>, Refused> {
+    match (object.get("relname"), object.contains_key("relpersistence")) {
+        (None, false) => Ok(None),
+        (Some(name), true) => name
+            .as_str()
+            .map(Some)
+            .ok_or_else(|| unreadable_tree("a relation whose `relname` is no text")),
+        (_, _) => Err(unreadable_tree(
+            "a relation with `relname` or `relpersistence` and not both",
+        )),
+    }
 }
 
 fn refuse_function(name: &str) -> Result<(), Refused> {
@@ -389,5 +427,100 @@ mod tests {
         ] {
             assert_eq!(reason(sql), Some(Reason::RelationNotAllowed), "{sql}");
         }
+    }
+
+    /// The tree of `sql`, as the check reads it.
+    fn tree_of(sql: &str) -> Value {
+        let parsed = pg_query::parse(sql, 0).expect("parsed");
+        serde_json::to_value(&parsed.protobuf).expect("a tree")
+    }
+
+    /// Whether some object in `tree` holds `key`.
+    fn holds(tree: &Value, key: &str) -> bool {
+        match tree {
+            Value::Object(object) => {
+                object.contains_key(key) || object.values().any(|child| holds(child, key))
+            }
+            Value::Array(items) => items.iter().any(|child| holds(child, key)),
+            _ => false,
+        }
+    }
+
+    /// The walk reads these keys by name. If the parser crate renames one,
+    /// the check would let what it names through, so each is asserted to be
+    /// in the tree of a statement that has the node (a crate change fails
+    /// here).
+    #[test]
+    fn every_key_the_walk_reads_is_in_the_tree_of_a_statement_that_has_it() {
+        let samples = [
+            (
+                "select f(1)",
+                ["stmts", "stmt", "node", "SelectStmt", "into_clause"].as_slice(),
+            ),
+            (
+                "select a.b.f(1)",
+                ["funcname", "funcformat", "sval", "String"].as_slice(),
+            ),
+            (
+                "select 1 from t",
+                ["relname", "relpersistence", "RangeVar"].as_slice(),
+            ),
+            ("insert into t values (1)", ["InsertStmt"].as_slice()),
+            ("update t set a = 1", ["UpdateStmt"].as_slice()),
+            ("delete from t", ["DeleteStmt"].as_slice()),
+            ("select 1 into x", ["into_clause"].as_slice()),
+            (
+                "merge into t using u on true when matched then delete",
+                ["MergeStmt"].as_slice(),
+            ),
+            ("drop table t", ["DropStmt"].as_slice()),
+        ];
+        for (sql, keys) in samples {
+            let tree = tree_of(sql);
+            for key in keys {
+                assert!(holds(&tree, key), "`{key}` is not in the tree of {sql}");
+            }
+        }
+        // `funcname` holds the call's parts; the walk takes the last one.
+        let tree = tree_of("select s.f(1)");
+        assert_eq!(function_names(&tree), vec!["f".to_owned()]);
+    }
+
+    fn function_names(tree: &Value) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut pending = vec![tree];
+        while let Some(value) = pending.pop() {
+            match value {
+                Value::Object(object) => {
+                    if let Ok(Some(name)) = function_name(object) {
+                        found.push(name.to_owned());
+                    }
+                    pending.extend(object.values());
+                }
+                Value::Array(items) => pending.extend(items),
+                _ => {}
+            }
+        }
+        found
+    }
+
+    /// A tree that lacks a key the walk expects is refused, not passed.
+    #[test]
+    fn a_tree_that_lacks_a_key_the_walk_expects_is_refused() {
+        let refused = |tree: Value| walk(&tree).err().map(|refused| refused.reason);
+        let call = serde_json::json!({"funcformat": "COERCE_EXPLICIT_CALL"});
+        assert_eq!(refused(call), Some(Reason::Unparsed));
+        let renamed = serde_json::json!({"funcformat": "x", "func_name": []});
+        assert_eq!(refused(renamed), Some(Reason::Unparsed));
+        let relation = serde_json::json!({"relname": "t"});
+        assert_eq!(refused(relation), Some(Reason::Unparsed));
+        let relation = serde_json::json!({"relpersistence": "p"});
+        assert_eq!(refused(relation), Some(Reason::Unparsed));
+        let select = serde_json::json!({"SelectStmt": {"target_list": []}});
+        assert_eq!(refused(select), Some(Reason::Unparsed));
+        let into = serde_json::json!({"SelectStmt": {"into_clause": {"rel": {}}}});
+        assert_eq!(refused(into), Some(Reason::KindNotAllowed));
+        let ok = serde_json::json!({"SelectStmt": {"into_clause": null}});
+        assert_eq!(refused(ok), None);
     }
 }
