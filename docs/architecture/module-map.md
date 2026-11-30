@@ -17,9 +17,10 @@ The package `vibe` (`crates/vibe`) is one crate: the platform program (`vibe ser
 - `clock`: the one reader of the system clock, seconds and milliseconds since 1970, an error when it cannot be read.
 - `throttle`: "at most once in this time": when something was last done.
 - `open`: the one type for a JSON value of no fixed shape, always a member of a typed shape (ADR 0029).
+- `hidden`: a value never shown: the one secret type, overwritten when dropped, and the one comparison of secrets.
+- `config`: the one configuration: the environment read once into typed settings (a path, a key that does not print, a level, a pair of files), each a value or an error that names the variable and never its value; no other module reads the environment (ADR 0034).
 - `log`: the program's log, one JSON record per line.
 - `hex`: bytes as lower-case hex, the one encoder.
-- `hidden`: a value never shown: the one secret type, overwritten when dropped, and the one comparison of secrets.
 - `random`: randomness from the operating system, the one source, and the one error when there is none.
 - `disk`: the modes of the program's files and folders by name, and the one write that lands whole or not at all.
 - `http_drive`: driving a hyper client connection beside the answer read from it.
@@ -104,6 +105,7 @@ The first three are three mechanisms on purpose (`task-pool.md`, "Looked at and 
 
 | Thing | Home |
 |---|---|
+| The environment: every variable the program reads, typed, once | `config::settings` (`config::Settings`) |
 | Lower-case hex | `hex` |
 | The tool's exit codes by name | `tool::Exit` |
 | The beginning `vibe request` and `vibe local reset` share | `tool::local::open_alone` |

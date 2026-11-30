@@ -45,10 +45,10 @@ use crate::platform_db::{Cause, Connection, DatabaseAddress};
 use tokio_postgres::error::SqlState;
 
 /// The variable naming a Postgres the Builder has.
-pub(super) const BIN_VARIABLE: &str = "VIBE_LOCAL_POSTGRES_BIN";
+pub(super) const BIN_VARIABLE: &str = crate::config::LOCAL_POSTGRES_BIN;
 
 /// The variable naming a mirror of Maven Central.
-pub(super) const MIRROR_VARIABLE: &str = "VIBE_LOCAL_POSTGRES_MIRROR";
+pub(super) const MIRROR_VARIABLE: &str = crate::config::LOCAL_POSTGRES_MIRROR;
 
 /// The superuser initdb makes.
 const SUPERUSER: &str = "vm_superuser";
@@ -155,7 +155,8 @@ impl Programs {
 /// `$XDG_DATA_HOME/vibe/postgres/` when that is absolute, else
 /// `$HOME/.local/share/vibe/postgres/`.
 fn data_folder() -> Option<PathBuf> {
-    crate::tool::user_folder("XDG_DATA_HOME", ".local/share")
+    crate::config::settings()
+        .data_folder()
         .map(|data| data.join("vibe").join("postgres"))
 }
 
@@ -167,9 +168,11 @@ pub(super) async fn programs(
     command: &str,
     say: impl FnOnce(&str),
 ) -> Result<Programs, super::super::Ending> {
-    if let Some(bin) = std::env::var_os(BIN_VARIABLE).filter(|v| !v.is_empty()) {
-        let bin = PathBuf::from(bin);
-        let programs = Programs { bin };
+    if let Some(bin) = crate::config::settings().local_postgres_bin.as_deref() {
+        // Copied: the folder is kept in the programs, for the run.
+        let programs = Programs {
+            bin: bin.to_path_buf(),
+        };
         return match checked(&programs, own).await {
             Ok(()) => Ok(programs),
             Err(Unchecked::Version(found)) => Err(super::super::Ending::new(
@@ -207,10 +210,17 @@ pub(super) async fn programs(
     };
     let bin = folder.join(archive.folder_name()).join("bin");
     if !bin.join("postgres").is_file() {
-        let base = std::env::var(MIRROR_VARIABLE)
-            .ok()
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| download::MAVEN_CENTRAL.to_owned());
+        let base = match &crate::config::settings().local_postgres_mirror {
+            Ok(Some(mirror)) => mirror.clone(),
+            Ok(None) => download::MAVEN_CENTRAL.to_owned(),
+            Err(problem) => {
+                return Err(super::super::Ending::new(
+                    Exit::Failed,
+                    "postgres-unavailable",
+                    format!("{problem}, then run {command} again"),
+                ));
+            }
+        };
         say(&format!(
             "Postgres {} is not on this machine yet: downloading it, once, from {base} into {} (it is kept there for every project)",
             download::VERSION,

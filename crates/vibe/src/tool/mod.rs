@@ -102,18 +102,6 @@ use wire::{Amendable, Report};
 use crate::registry::is_dns_label;
 use crate::sign_in::MAX_STAND_IN_VALUE_BYTES;
 
-/// One of the user's own folders: what the XDG variable `variable` names
-/// when that is absolute, else `under_home` below `$HOME` when that is
-/// absolute; none when neither is.
-pub(crate) fn user_folder(variable: &str, under_home: &str) -> Option<PathBuf> {
-    let absolute = |name: &str| {
-        std::env::var_os(name)
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-    };
-    absolute(variable).or_else(|| absolute("HOME").map(|home| home.join(under_home)))
-}
-
 /// What `vibe --help` says about exit codes.
 pub const EXIT_CODES: &str = "\
 Exit codes:

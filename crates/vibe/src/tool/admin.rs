@@ -43,21 +43,31 @@ use super::{
 };
 use crate::api::{EntriesView, MAX_ENTRY_BYTES};
 use crate::calendar::rfc3339_micros;
+use crate::config::Login;
 use crate::credentials::secret::ClientSecret;
 use crate::oplog::LoggedEntry;
 use crate::registry::{Access, NameProblem, check_name};
 use crate::resources::{ResourceKind, Warning, WarningReason, is_group, level_name};
 
 /// The variable that holds the client secret.
-const CLIENT_SECRET_VARIABLE: &str = "VIBE_OIDC_CLIENT_SECRET";
-
-/// The variables that hold a Resource login's password, one for each role.
-const READ_PASSWORD: &str = "VIBE_RESOURCE_READ_PASSWORD";
-const WRITE_PASSWORD: &str = "VIBE_RESOURCE_WRITE_PASSWORD";
-const STRUCTURE_PASSWORD: &str = "VIBE_RESOURCE_STRUCTURE_PASSWORD";
+const CLIENT_SECRET_VARIABLE: &str = crate::config::OIDC_CLIENT_SECRET;
 
 /// The variable that holds the setup credential.
-const SETUP_VARIABLE: &str = "VIBE_SETUP_CREDENTIAL";
+const SETUP_VARIABLE: &str = crate::config::SETUP_CREDENTIAL;
+
+/// A secret of the environment (read once by `crate::config`) as text, or
+/// the usage error that says the variable is not text.
+fn secret_variable(secret: &crate::config::SecretText) -> Result<Option<String>, Ending> {
+    match secret {
+        // Copied: the text is written once, into one request's body.
+        Ok(found) => Ok(found.as_ref().map(|text| text.as_str().to_owned())),
+        Err(problem) => Err(Ending::new(
+            Exit::Usage,
+            "usage",
+            format!("{problem}: put its value in it as text, then run the command again"),
+        )),
+    }
+}
 
 /// `vibe admin`.
 #[derive(clap::Args)]
@@ -214,25 +224,26 @@ pub struct RegisterArgs {
     #[arg(long)]
     pub contact: String,
     /// The database's host (postgres).
-    #[arg(long)]
+    #[arg(long, required_if_eq("kind", "postgres"), conflicts_with = "directory")]
     pub host: Option<String>,
     /// The database's port (postgres).
-    #[arg(long, value_parser = clap::value_parser!(u16).range(1..=65535))]
+    #[arg(long, value_parser = clap::value_parser!(u16).range(1..=65535),
+          required_if_eq("kind", "postgres"), conflicts_with = "directory")]
     pub port: Option<u16>,
     /// The database's name (postgres).
-    #[arg(long)]
+    #[arg(long, required_if_eq("kind", "postgres"), conflicts_with = "directory")]
     pub database: Option<String>,
     /// The login the platform reads with (postgres).
-    #[arg(long)]
+    #[arg(long, required_if_eq("kind", "postgres"), conflicts_with = "directory")]
     pub read_role: Option<String>,
     /// The login the platform writes with (postgres).
-    #[arg(long)]
+    #[arg(long, conflicts_with = "directory")]
     pub write_role: Option<String>,
     /// The login the platform reads the structure with (postgres).
-    #[arg(long)]
+    #[arg(long, conflicts_with = "directory")]
     pub structure_role: Option<String>,
     /// The directory, beneath the storage root (storage).
-    #[arg(long, value_parser = absolute_path)]
+    #[arg(long, value_parser = absolute_path, required_if_eq("kind", "storage"))]
     pub directory: Option<String>,
     #[command(flatten)]
     pub output: Output,
@@ -825,13 +836,6 @@ fn entry_line(words: &mut String, entry: &LoggedEntry) {
     }
 }
 
-/// A variable of the environment, as UTF-8 and not empty.
-fn variable(name: &str) -> Option<String> {
-    std::env::var_os(name)
-        .and_then(|value| value.into_string().ok())
-        .filter(|value| !value.is_empty())
-}
-
 /// What `PUT /v1/oidc` is sent: the identity provider's issuer, the client
 /// and its secret, and what the platform reads of the tokens. The secret is
 /// in these bytes once, in the one request, and is never printed or kept.
@@ -880,7 +884,9 @@ fn lenient_texts<'de, D: serde::Deserializer<'de>>(
 }
 
 async fn connect_oidc(args: &ConnectOidcArgs) -> Result<Done, Ending> {
-    let Some(client_secret) = variable(CLIENT_SECRET_VARIABLE).map(ClientSecret::new) else {
+    let Some(client_secret) =
+        secret_variable(&crate::config::settings().oidc_client_secret)?.map(ClientSecret::new)
+    else {
         return Err(Ending::new(
             Exit::Usage,
             "usage",
@@ -912,7 +918,8 @@ async fn connect_oidc(args: &ConnectOidcArgs) -> Result<Done, Ending> {
     // What is kept, when the command goes with the tool's own credential:
     // it outlives the match, which lends where it is reached.
     let kept;
-    let reply = match variable(SETUP_VARIABLE).map(Secret::new) {
+    let reply = match secret_variable(&crate::config::settings().setup_credential)?.map(Secret::new)
+    {
         Some(setup) => {
             let Some(domain) = &args.domain else {
                 return Err(Ending::new(
@@ -1050,31 +1057,36 @@ fn absolute_path(text: &str) -> Result<String, Rejected> {
 
 /// A password of the environment: set and not empty, else exit code 2
 /// naming the variable and never a value.
-fn password(variable: &str) -> Result<String, Ending> {
-    match std::env::var_os(variable) {
-        Some(value) if !value.is_empty() => value.into_string().map_err(|_| {
-            Ending::new(
-                Exit::Usage,
-                "usage",
-                format!("{variable} does not hold UTF-8: put the login's password in it as text, then run the command again"),
-            )
-        }),
-        _ => Err(Ending::new(
+fn password(login: Login) -> Result<String, Ending> {
+    match &crate::config::settings().password(login) {
+        Ok(Some(password)) => Ok(password.as_str().to_owned()),
+        Ok(None) => Err(Ending::new(
             Exit::Usage,
             "usage",
-            format!("a login is given without its password: put it in {variable}, then run the command again"),
+            format!(
+                "a login is given without its password: put it in {}, then run the command again",
+                login.variable()
+            ),
+        )),
+        Err(_) => Err(Ending::new(
+            Exit::Usage,
+            "usage",
+            format!(
+                "{} does not hold UTF-8: put the login's password in it as text, then run the command again",
+                login.variable()
+            ),
         )),
     }
 }
 
-/// One login of a body: its role, and its password from `variable`.
-fn login_of(role: &Option<String>, variable: &str) -> Result<Option<LoginBody>, Ending> {
+/// One login of a body: its role, and its password from its variable.
+fn login_of(role: &Option<String>, login: Login) -> Result<Option<LoginBody>, Ending> {
     match role {
         None => Ok(None),
         // Copied: the role is written once, into one request's body.
         Some(role) => Ok(Some(LoginBody {
             role: role.clone(),
-            password: password(variable)?,
+            password: password(login)?,
         })),
     }
 }
@@ -1270,66 +1282,43 @@ async fn register(args: &RegisterArgs) -> Result<Done, Ending> {
         connection: None,
         location: None,
     };
+    // Which flags go with which kind is clap's (`required_if_eq` and
+    // `conflicts_with` on `RegisterArgs`), so that what is left here is
+    // the typed value of each.
     match kind {
         ResourceKind::Postgres => {
-            let usage = |what: &str| {
-                Ending::new(
-                    Exit::Usage,
-                    "usage",
-                    format!(
-                        "a database Resource registers with {what}: give it, and the login's password in its variable, then run the command again"
-                    ),
-                )
-            };
-            let host = args.host.clone().ok_or_else(|| usage("--host"))?;
-            let port = args.port.ok_or_else(|| usage("--port"))?;
-            let database = args.database.clone().ok_or_else(|| usage("--database"))?;
-            let read = args.read_role.clone().ok_or_else(|| usage("--read-role"))?;
-            if args.directory.is_some() {
+            let (Some(host), Some(port), Some(database), Some(read)) = (
+                args.host.clone(),
+                args.port,
+                args.database.clone(),
+                args.read_role.clone(),
+            ) else {
                 return Err(Ending::new(
                     Exit::Usage,
                     "usage",
-                    "a database Resource registers with --host, --port, --database and --read-role, not --directory: leave it out".to_owned(),
+                    "a database Resource registers with --host, --port, --database and --read-role: give them".to_owned(),
                 ));
-            }
+            };
             body.connection = Some(ConnectionBody {
                 host,
                 port,
                 database,
                 read: LoginBody {
                     role: read,
-                    password: password(READ_PASSWORD)?,
+                    password: password(Login::Read)?,
                 },
-                write: login_of(&args.write_role, WRITE_PASSWORD)?,
-                structure: login_of(&args.structure_role, STRUCTURE_PASSWORD)?,
+                write: login_of(&args.write_role, Login::Write)?,
+                structure: login_of(&args.structure_role, Login::Structure)?,
             });
         }
         ResourceKind::Storage => {
-            let forbidden = [
-                ("--host", args.host.is_some()),
-                ("--port", args.port.is_some()),
-                ("--database", args.database.is_some()),
-                ("--read-role", args.read_role.is_some()),
-                ("--write-role", args.write_role.is_some()),
-                ("--structure-role", args.structure_role.is_some()),
-            ];
-            if let Some((what, _)) = forbidden.iter().find(|(_, given)| *given) {
+            let Some(directory) = args.directory.clone() else {
                 return Err(Ending::new(
                     Exit::Usage,
                     "usage",
-                    format!(
-                        "a storage Resource registers with --directory, not {what}: leave it out"
-                    ),
+                    "a storage Resource registers with --directory: give it".to_owned(),
                 ));
-            }
-            let directory = args.directory.clone().ok_or_else(|| {
-                Ending::new(
-                    Exit::Usage,
-                    "usage",
-                    "a storage Resource registers with --directory: give it, then run the command again"
-                        .to_owned(),
-                )
-            })?;
+            };
             body.location = Some(LocationBody {
                 backend: Backend::Directory,
                 directory,
@@ -1389,17 +1378,17 @@ async fn logins(args: &LoginsArgs) -> Result<Done, Ending> {
         host: args.host.clone(),
         port: args.port,
         database: args.database.clone(),
-        read: login_of(&args.read_role, READ_PASSWORD)?,
+        read: login_of(&args.read_role, Login::Read)?,
         // `--no-write` drops the login: written null.
         write: if args.no_write {
             Some(None)
         } else {
-            login_of(&args.write_role, WRITE_PASSWORD)?.map(Some)
+            login_of(&args.write_role, Login::Write)?.map(Some)
         },
         structure: if args.no_structure {
             Some(None)
         } else {
-            login_of(&args.structure_role, STRUCTURE_PASSWORD)?.map(Some)
+            login_of(&args.structure_role, Login::Structure)?.map(Some)
         },
     };
     if body.host.is_none()

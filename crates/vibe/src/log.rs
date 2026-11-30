@@ -26,6 +26,7 @@ use std::io::{Seek, SeekFrom, Write};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
+use crate::config::{LogLevel, LogSetting};
 use serde::Serialize;
 use serde::ser::{SerializeMap, Serializer};
 use serde_json::value::RawValue;
@@ -232,29 +233,22 @@ thread_local! {
     static FIELDS: RefCell<Option<Fields>> = const { RefCell::new(None) };
 }
 
-/// The variable that names the least level written.
-const LEVEL_VARIABLE: &str = "VIBE_LOG";
-
 /// The records that are written whatever `VIBE_LOG` says.
 fn always_written(event: &str) -> bool {
     matches!(event, "listening" | "log-level-unreadable")
 }
 
-/// What `VIBE_LOG` says: the least level written, and the value that was
-/// none of the four (the record about it is made once the layer is in).
-/// Unset: everything, `debug`.
-fn least_level(given: Option<&std::ffi::OsStr>) -> (Level, Option<String>) {
-    match given.map(|value| value.to_str()) {
-        None => (Level::DEBUG, None),
-        Some(Some("error")) => (Level::ERROR, None),
-        Some(Some("warn")) => (Level::WARN, None),
-        Some(Some("info")) => (Level::INFO, None),
-        Some(Some("debug")) => (Level::DEBUG, None),
-        Some(_) => (
-            Level::DEBUG,
-            given.map(|value| value.to_string_lossy().into_owned()),
-        ),
-    }
+/// What `VIBE_LOG` says (read once by `crate::config`): the least level
+/// written, and the value that was none of the four (the record about it is
+/// made once the layer is in). Unset: everything, `debug`.
+fn least_level(setting: LogSetting) -> (Level, Option<String>) {
+    let level = match setting.least {
+        LogLevel::Error => Level::ERROR,
+        LogLevel::Warn => Level::WARN,
+        LogLevel::Info => Level::INFO,
+        LogLevel::Debug => Level::DEBUG,
+    };
+    (level, setting.unreadable)
 }
 
 /// The value of `VIBE_LOG` that could not be read, until its record is made.
@@ -272,7 +266,7 @@ static UNREADABLE: Mutex<Option<String>> = Mutex::new(None);
 pub fn install() -> bool {
     static INSTALLED: OnceLock<bool> = OnceLock::new();
     let installed = *INSTALLED.get_or_init(|| {
-        let (least, unreadable) = least_level(std::env::var_os(LEVEL_VARIABLE).as_deref());
+        let (least, unreadable) = least_level(crate::config::settings().log.clone());
         *UNREADABLE.lock().unwrap_or_else(PoisonError::into_inner) = unreadable;
         let subscriber = Registry::default().with(Records::new(write_line, least));
         tracing::subscriber::set_global_default(subscriber).is_ok()
@@ -1035,15 +1029,18 @@ mod tests {
             ("info", Level::INFO),
             ("debug", Level::DEBUG),
         ] {
-            assert_eq!(least_level(Some(OsStr::new(given))), (level, None));
+            assert_eq!(
+                least_level(LogSetting::read(Some(OsStr::new(given)))),
+                (level, None)
+            );
         }
-        assert_eq!(least_level(None), (Level::DEBUG, None));
+        assert_eq!(least_level(LogSetting::read(None)), (Level::DEBUG, None));
         assert_eq!(
-            least_level(Some(OsStr::new("loud"))),
+            least_level(LogSetting::read(Some(OsStr::new("loud")))),
             (Level::DEBUG, Some("loud".to_owned()))
         );
         assert_eq!(
-            least_level(Some(OsStr::new(""))),
+            least_level(LogSetting::read(Some(OsStr::new("")))),
             (Level::DEBUG, Some(String::new()))
         );
     }
