@@ -17,11 +17,13 @@
 //! [`escape`] writes text for HTML, and [`own_headers`] gives the platform's
 //! own answers their shared security and caching headers.
 
-use hyper::HeaderMap;
+use bytes::Bytes;
+use http_body_util::Full;
 use hyper::header::{
-    CACHE_CONTROL, CONTENT_SECURITY_POLICY, HeaderValue, REFERRER_POLICY, RETRY_AFTER,
-    X_CONTENT_TYPE_OPTIONS,
+    CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HeaderValue, REFERRER_POLICY,
+    RETRY_AFTER, X_CONTENT_TYPE_OPTIONS,
 };
+use hyper::{HeaderMap, Response, StatusCode};
 
 /// The policy every answer of the platform's own carries.
 pub const OWN_POLICY: &str = "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
@@ -67,6 +69,19 @@ pub fn own_headers(headers: &mut HeaderMap) {
         CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(OWN_POLICY),
     );
+}
+
+/// One of the program's own answers in plain text: `text` with `status`, as
+/// a person reads it, with [`own_headers`].
+pub fn own(status: StatusCode, text: &'static str) -> Response<Full<Bytes>> {
+    let mut response = Response::new(Full::new(Bytes::from_static(text.as_bytes())));
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    own_headers(response.headers_mut());
+    response
 }
 
 /// A `503` asks to try again: the one `retry-after` of the program's own

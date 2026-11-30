@@ -191,7 +191,23 @@ struct Asked {
     administrators_group: String,
 }
 
-const FORM: &str = r#"{ "issuer": "<URL>", "client_id": "<id>", "client_secret": "<secret>", "administrators_group": "<Group>", "groups_claim": "<claim>" (optional), "scopes": "<scope> <scope> ..." (optional) }"#;
+/// The body of `PUT /v1/oidc`, read: an object with exactly these members.
+/// It holds the client secret, so it has no `Debug`, and no message about it
+/// repeats anything of it.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectionBody {
+    issuer: String,
+    client_id: String,
+    client_secret: String,
+    administrators_group: String,
+    groups_claim: Option<String>,
+    scopes: Option<String>,
+}
+
+/// What the body `PUT /v1/oidc` takes looks like, for the answer to one that
+/// does not.
+pub const FORM: &str = r#"{ "issuer": "<URL>", "client_id": "<id>", "client_secret": "<secret>", "administrators_group": "<Group>", "groups_claim": "<claim>" (optional), "scopes": "<scope> <scope> ..." (optional) }"#;
 
 fn malformed(problem: &str) -> Answer {
     Answer::error(
@@ -201,32 +217,15 @@ fn malformed(problem: &str) -> Answer {
     )
 }
 
-/// The body of `PUT /v1/oidc`, read; the refusal when it is not one. No
+/// The body of `PUT /v1/oidc`, checked; the refusal when it is not valid. No
 /// message repeats anything of the body: it holds the client secret.
-fn read_body(body: &[u8]) -> Result<Asked, Answer> {
-    let value: Value = serde_json::from_slice(body).map_err(|_| malformed("it is not JSON"))?;
-    let Value::Object(object) = value else {
-        return Err(malformed("it is not a JSON object"));
-    };
-    let required = |key: &'static str| -> Result<&str, Answer> {
-        object
-            .get(key)
-            .and_then(Value::as_str)
-            .ok_or_else(|| malformed(&format!("{key} is missing, or is not a string")))
-    };
-    let optional = |key: &'static str| -> Result<Option<&str>, Answer> {
-        match object.get(key) {
-            None | Some(Value::Null) => Ok(None),
-            Some(Value::String(text)) => Ok(Some(text.as_str())),
-            Some(_) => Err(malformed(&format!("{key} is not a string"))),
-        }
-    };
-    let issuer = required("issuer")?;
-    let client_id = required("client_id")?;
-    let client_secret = required("client_secret")?;
-    let administrators_group = required("administrators_group")?;
-    let groups_claim = optional("groups_claim")?;
-    let scopes = optional("scopes")?;
+fn check_body(body: &ConnectionBody) -> Result<Asked, Answer> {
+    let issuer = body.issuer.as_str();
+    let client_id = body.client_id.as_str();
+    let client_secret = body.client_secret.as_str();
+    let administrators_group = body.administrators_group.as_str();
+    let groups_claim = body.groups_claim.as_deref();
+    let scopes = body.scopes.as_deref();
     if !crate::resources::fits_text(client_id, MAX_CLIENT_ID) {
         return Err(malformed(
             "client_id must be 1 to 256 bytes without control characters",
@@ -316,8 +315,8 @@ impl Oidc {
     /// `PUT /v1/oidc`, once who asks has been let through and the program
     /// can take a connection: the body (`400`), the provider (`422`), then
     /// the connection stored and put in use. A refusal changes nothing.
-    pub async fn connect(&self, body: &[u8], by: By<'_>) -> Answer {
-        let asked = match read_body(body) {
+    pub async fn connect(&self, body: ConnectionBody, by: By<'_>) -> Answer {
+        let asked = match check_body(&body) {
             Ok(asked) => asked,
             Err(refused) => return refused,
         };

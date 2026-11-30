@@ -1,0 +1,892 @@
+//! What a handler of the axum-routed API is given, written once (ADR 0030).
+//!
+//! **Who is calling, and the body, before routing decides anything.** The
+//! [`gate`] is a layer on a route (with the route's [`Policy`]): in the
+//! order the contract gives it, it reads the stand-in's headers (`400` when
+//! malformed), finds who is calling ([`Callers::identify`], the readers of
+//! `Authorization` and the stand-in staying where they were), refuses a
+//! setup credential on any path but the one it is for, and reads the body,
+//! bounded and timed (`413`, `408`). Only then does the route's method
+//! router run, so a wrong method, a missing right or a body that does not
+//! parse is refused after `401` and `413`, as the contract orders them.
+//!
+//! **What is handed on** is in the request's extensions: [`Identity`] and
+//! [`ReadBody`]. The extractors read them: [`Signed`], [`Administrator`],
+//! [`Connecting`] (who calls), [`ApiJson`] and [`ApiJsonOrEmpty`] (the
+//! body), [`ApiQuery`] (the query), [`Named`] and [`Escaped`] (a segment of
+//! the path). Each refuses with an [`ApiError`], so a handler that takes
+//! `Result<ApiJson<T>, ApiError>` decides when the body's problem is
+//! answered (the contract orders some refusals before a body's).
+//!
+//! **Why not `axum::Json`, `Query` and `Path`** (ADR 0030, "What stays by
+//! hand"): `Json` answers `415` and `422` and its text can repeat a value;
+//! `Query` takes a broken `%` escape as text; `Path` decodes. Ours read the
+//! same bytes the contract speaks of, and never print a value.
+
+use std::sync::{Arc, OnceLock};
+
+use axum::body::Body;
+use axum::extract::{FromRequestParts, Request, State};
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, Method, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use axum::routing::MethodFilter;
+use bytes::Bytes;
+use serde::de::DeserializeOwned;
+
+use super::error::{ApiError, BodyProblem, Bound, Unidentified};
+use super::{BODY_READ_TIMEOUT, MAX_BODY_BYTES, MAX_BODY_BYTES_NOT_SIGNED_IN, SignedInWith};
+use crate::body::{self, ReadFailure};
+use crate::open::ObjectOnly;
+use crate::sign_in::{MALFORMED_REFUSAL, SignIn, SignedIn};
+use crate::tool_credentials::Digest;
+use crate::user::User;
+
+/// Who is calling, as [`Callers::identify`] finds them.
+pub(crate) enum Caller {
+    /// A User, signed in so.
+    User(User, SignedInWith),
+    /// Someone with a setup credential, by its SHA-256: only `PUT /v1/oidc`
+    /// takes it.
+    Setup(Digest),
+}
+
+/// What the gate needs of the program to say who is calling: the sign-in the
+/// program uses, the readers of the credentials, and who is a Platform
+/// administrator. Implemented by the program's ingress (crate::hosts), and
+/// by a scripted one in the tests.
+pub(crate) trait Callers: Send + Sync + 'static {
+    /// The sign-in in use: the stand-in's headers, or the local run's.
+    fn sign_in(&self) -> &dyn SignIn;
+
+    /// Who a request is from: its `Authorization` header decides alone when
+    /// there is one, else `stated`.
+    fn identify(
+        &self,
+        headers: &HeaderMap,
+        stated: SignedIn,
+    ) -> impl Future<Output = Result<Caller, Unidentified>> + Send;
+
+    /// Whether `user` is a Platform administrator now.
+    fn is_administrator(&self, user: &User) -> bool;
+}
+
+/// What the request record of the request says of who asked: set by the gate
+/// once a User is known (also when the request is refused later), read when
+/// the record is written.
+#[derive(Debug, Default)]
+pub(crate) struct RequestFacts {
+    user: OnceLock<String>,
+}
+
+impl RequestFacts {
+    /// The id of the User who asked, once known.
+    pub(crate) fn user(&self) -> Option<&str> {
+        self.user.get().map(String::as_str)
+    }
+
+    fn know_user(&self, id: &str) {
+        // Once a request, for its record: a copy of the id. A second User
+        // is never found for one request, and the first stays if one were.
+        self.user.get_or_init(|| id.to_owned());
+    }
+}
+
+/// A User the gate found, and how they signed in.
+pub(crate) struct SignedUser {
+    pub(crate) user: User,
+    pub(crate) with: SignedInWith,
+}
+
+/// Who is calling, as the gate leaves it in the request's extensions.
+#[derive(Clone)]
+pub(crate) enum Identity {
+    User(Arc<SignedUser>),
+    Setup(Digest),
+    /// The route is anyone's: nobody was looked for.
+    Anyone,
+}
+
+/// The body the gate read, bounded and within its time.
+#[derive(Clone)]
+pub(crate) struct ReadBody(Bytes);
+
+/// What a route lets in.
+#[derive(Clone, Debug)]
+pub(crate) enum Policy {
+    /// Anyone: no `Authorization` is read, no sign-in asked for. The body
+    /// is read as of someone not signed in (64 KiB).
+    Anyone,
+    /// A signed-in User; the setup credential is refused.
+    Signed,
+    /// A signed-in User, or someone with the setup credential when the
+    /// method is this one.
+    SignedOrSetupFor(Method),
+}
+
+impl Policy {
+    fn takes_setup(&self, method: &Method) -> bool {
+        matches!(self, Self::SignedOrSetupFor(only) if only == method)
+    }
+}
+
+/// The state of the gate on one route.
+pub(crate) struct Gate<H> {
+    host: Arc<H>,
+    policy: Policy,
+}
+
+impl<H> Gate<H> {
+    pub(crate) fn new(host: &Arc<H>, policy: Policy) -> Self {
+        Self {
+            host: Arc::clone(host),
+            policy,
+        }
+    }
+}
+
+impl<H> Clone for Gate<H> {
+    fn clone(&self) -> Self {
+        Self {
+            host: Arc::clone(&self.host),
+            policy: self.policy.clone(),
+        }
+    }
+}
+
+/// The layer of a route: who is calling, then the body. See the module's
+/// text for the order.
+pub(crate) async fn gate<H: Callers>(
+    State(gate): State<Gate<H>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let (mut parts, body) = request.into_parts();
+    let stated = gate.host.sign_in().user_of(&parts);
+    if let SignedIn::Malformed(_) = stated {
+        return crate::theme::own(StatusCode::BAD_REQUEST, MALFORMED_REFUSAL).map(Body::new);
+    }
+    let identity = match gate.policy {
+        Policy::Anyone => Identity::Anyone,
+        Policy::Signed | Policy::SignedOrSetupFor(_) => {
+            match gate.host.identify(&parts.headers, stated).await {
+                Ok(Caller::User(user, with)) => {
+                    if let Some(facts) = parts.extensions.get::<Arc<RequestFacts>>() {
+                        facts.know_user(&user.id);
+                    }
+                    Identity::User(Arc::new(SignedUser { user, with }))
+                }
+                Ok(Caller::Setup(digest)) => Identity::Setup(digest),
+                Err(refused) => return refused.into_response(),
+            }
+        }
+    };
+    // A setup credential is good for one thing only: nothing else is read
+    // of a request made with it.
+    if matches!(identity, Identity::Setup(_)) && !gate.policy.takes_setup(&parts.method) {
+        return ApiError::SetupRefused.into_response();
+    }
+    // Someone not signed in sends a short body, or none.
+    let (limit, bound) = match identity {
+        Identity::User(_) => (MAX_BODY_BYTES, Bound::Bundle),
+        Identity::Setup(_) | Identity::Anyone => (MAX_BODY_BYTES_NOT_SIGNED_IN, Bound::Small),
+    };
+    let bytes = match body::read(body, limit, BODY_READ_TIMEOUT).await {
+        Ok(bytes) => bytes,
+        Err(ReadFailure::TooLarge | ReadFailure::Unreadable) => {
+            return ApiError::TooLarge(bound).into_response();
+        }
+        Err(ReadFailure::TimedOut) => return ApiError::TimedOut.into_response(),
+    };
+    parts.extensions.insert(identity);
+    parts.extensions.insert(ReadBody(bytes));
+    next.run(Request::from_parts(parts, Body::empty())).await
+}
+
+/// A User signed in. Without one the answer is `401`: a route that takes
+/// this has a [`Policy`] that lets no one else in, so this is the net.
+pub(crate) struct Signed(Arc<SignedUser>);
+
+impl std::ops::Deref for Signed {
+    type Target = SignedUser;
+
+    fn deref(&self) -> &SignedUser {
+        &self.0
+    }
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for Signed {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, ApiError> {
+        match parts.extensions.get::<Identity>() {
+            Some(Identity::User(user)) => Ok(Self(Arc::clone(user))),
+            _ => Err(ApiError::NotSignedIn),
+        }
+    }
+}
+
+/// A User signed in who is a Platform administrator.
+pub(crate) struct Administrator(Signed);
+
+impl std::ops::Deref for Administrator {
+    type Target = SignedUser;
+
+    fn deref(&self) -> &SignedUser {
+        &self.0
+    }
+}
+
+impl<H: Callers> FromRequestParts<Arc<H>> for Administrator {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, host: &Arc<H>) -> Result<Self, ApiError> {
+        let signed = Signed::from_request_parts(parts, host).await?;
+        if host.is_administrator(&signed.user) {
+            Ok(Self(signed))
+        } else {
+            Err(ApiError::NotAnAdministrator)
+        }
+    }
+}
+
+/// Who connects OIDC: a Platform administrator, or someone with the setup
+/// credential (the only route one reaches).
+pub(crate) enum Connecting {
+    Setup(Digest),
+    Administrator(Administrator),
+}
+
+impl<H: Callers> FromRequestParts<Arc<H>> for Connecting {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, host: &Arc<H>) -> Result<Self, ApiError> {
+        if let Some(Identity::Setup(digest)) = parts.extensions.get::<Identity>() {
+            return Ok(Self::Setup(*digest));
+        }
+        Administrator::from_request_parts(parts, host)
+            .await
+            .map(Self::Administrator)
+    }
+}
+
+/// What a body that is read as JSON says of how it should be written, for
+/// the answer to one that is not: `{ "issuer": ... }`.
+pub(crate) trait Sends {
+    const FORM: &'static str;
+}
+
+/// A JSON object read as `T`: only an object (never a sequence standing in
+/// for one), each member once, no member `T` does not have, whatever the
+/// `content-type` says. A problem is `400` `malformed` and names the member
+/// and the place, never a value.
+pub(crate) struct ApiJson<T>(pub(crate) T);
+
+impl<T: DeserializeOwned + Sends> ApiJson<T> {
+    fn read(body: &[u8]) -> Result<T, ApiError> {
+        serde_json::from_slice::<ObjectOnly<T>>(body)
+            .map(|read| read.0)
+            .map_err(|error| ApiError::Malformed {
+                problem: BodyProblem::of(&error),
+                form: T::FORM,
+            })
+    }
+}
+
+impl<S: Send + Sync, T: DeserializeOwned + Sends> FromRequestParts<S> for ApiJson<T> {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, ApiError> {
+        let body = parts
+            .extensions
+            .get::<ReadBody>()
+            .ok_or(ApiError::Internal)?;
+        Self::read(&body.0).map(Self)
+    }
+}
+
+/// [`ApiJson`], or nothing when the body is empty or only white space.
+pub(crate) struct ApiJsonOrEmpty<T>(pub(crate) Option<T>);
+
+impl<S: Send + Sync, T: DeserializeOwned + Sends> FromRequestParts<S> for ApiJsonOrEmpty<T> {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, ApiError> {
+        let body = parts
+            .extensions
+            .get::<ReadBody>()
+            .ok_or(ApiError::Internal)?;
+        if body.0.iter().all(u8::is_ascii_whitespace) {
+            return Ok(Self(None));
+        }
+        ApiJson::<T>::read(&body.0).map(|json| Self(Some(json)))
+    }
+}
+
+/// An object with no member: the body of a request that takes none (an
+/// empty body is as good).
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NoMembers {}
+
+/// `route` with the refusal of every other method (`HEAD` too: on the API it
+/// is `405`), naming the `allow`ed ones. The gate is on the route, so the
+/// refusal comes after who is calling and the body, as the contract orders.
+pub(crate) fn only<S: Clone + Send + Sync + 'static>(
+    route: axum::routing::MethodRouter<S>,
+    allow: &'static [Method],
+) -> axum::routing::MethodRouter<S> {
+    // axum answers `HEAD` with the `GET` handler when none is given for it:
+    // on the API it is refused as any other method.
+    let refuse = move |method: Method| async move { ApiError::MethodNotAllowed { method, allow } };
+    route.on(MethodFilter::HEAD, refuse).fallback(refuse)
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::Router;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode, header};
+    use axum::middleware::from_fn_with_state;
+    use axum::routing::{MethodFilter, on};
+    use http_body_util::BodyExt;
+    use serde::Deserialize;
+    use tower::ServiceExt;
+
+    use super::super::inputs::{AppName, Named};
+    use super::*;
+    use crate::sign_in::StandInSignIn;
+    use crate::tool_credentials::{Presented, SETUP_PREFIX, presented};
+
+    /// The program as the gate needs it: the stand-in sign-in, a tool
+    /// credential that signs `tool` in, and `root` as the administrator.
+    struct Fake;
+
+    impl Callers for Fake {
+        fn sign_in(&self) -> &dyn SignIn {
+            &StandInSignIn
+        }
+
+        fn identify(
+            &self,
+            headers: &HeaderMap,
+            stated: SignedIn,
+        ) -> impl Future<Output = Result<Caller, Unidentified>> + Send {
+            let presented = presented(headers);
+            async move {
+                match presented {
+                    Presented::Absent => match stated {
+                        SignedIn::User(user) => Ok(Caller::User(user, SignedInWith::Otherwise)),
+                        SignedIn::NotSignedIn | SignedIn::Malformed(_) => {
+                            Err(Unidentified::NotSignedIn)
+                        }
+                    },
+                    Presented::Present(None) => Err(Unidentified::NotSignedIn),
+                    Presented::Setup(digest) => Ok(Caller::Setup(digest)),
+                    Presented::Present(Some(digest)) => Ok(Caller::User(
+                        User {
+                            id: "tool".to_owned(),
+                            groups: Vec::new(),
+                        },
+                        SignedInWith::ToolCredential(digest),
+                    )),
+                }
+            }
+        }
+
+        fn is_administrator(&self, user: &User) -> bool {
+            user.id == "root"
+        }
+    }
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Member {
+        name: String,
+    }
+
+    impl Sends for Member {
+        const FORM: &'static str = r#"{ "name": "<name>" }"#;
+    }
+
+    async fn who(signed: Signed) -> String {
+        signed.user.id.clone()
+    }
+
+    async fn open() -> &'static str {
+        "open"
+    }
+
+    async fn read_admin(_: Administrator) -> &'static str {
+        "read"
+    }
+
+    async fn put_admin(
+        who: Connecting,
+        body: Result<ApiJson<Member>, ApiError>,
+    ) -> Result<String, ApiError> {
+        let by = match who {
+            Connecting::Setup(_) => "setup",
+            Connecting::Administrator(_) => "administrator",
+        };
+        Ok(format!("{by}:{}", body?.0.name))
+    }
+
+    async fn other_admin(_: Administrator, method: Method) -> ApiError {
+        ApiError::MethodNotAllowed {
+            method,
+            allow: &[Method::GET, Method::PUT],
+        }
+    }
+
+    async fn named(ApiJson(member): ApiJson<Member>) -> String {
+        member.name
+    }
+
+    async fn maybe(ApiJsonOrEmpty(body): ApiJsonOrEmpty<NoMembers>) -> &'static str {
+        if body.is_some() { "object" } else { "empty" }
+    }
+
+    /// A conflict that comes before the body's problem is answered.
+    async fn deferred(body: Result<ApiJson<Member>, ApiError>) -> Result<String, ApiError> {
+        Err(ApiError::StandInSignIn)?;
+        Ok(body?.0.name)
+    }
+
+    /// Reached without the gate.
+    async fn ungated(ApiJson(member): ApiJson<Member>) -> String {
+        member.name
+    }
+
+    fn router() -> Router {
+        let host = Arc::new(Fake);
+        let gated = |route: axum::routing::MethodRouter<Arc<Fake>>, policy: Policy| {
+            route.layer(from_fn_with_state(Gate::new(&host, policy), gate::<Fake>))
+        };
+        Router::new()
+            .route(
+                "/me",
+                gated(
+                    only(on(MethodFilter::GET, who), &[Method::GET]),
+                    Policy::Signed,
+                ),
+            )
+            .route(
+                "/open",
+                gated(
+                    only(on(MethodFilter::GET, open), &[Method::GET]),
+                    Policy::Anyone,
+                ),
+            )
+            .route(
+                "/admin",
+                gated(
+                    on(MethodFilter::GET, read_admin)
+                        .on(MethodFilter::PUT, put_admin)
+                        .on(MethodFilter::HEAD, other_admin)
+                        .fallback(other_admin),
+                    Policy::SignedOrSetupFor(Method::PUT),
+                ),
+            )
+            .route(
+                "/named",
+                gated(
+                    only(on(MethodFilter::POST, named), &[Method::POST]),
+                    Policy::Signed,
+                ),
+            )
+            .route(
+                "/maybe",
+                gated(
+                    only(on(MethodFilter::POST, maybe), &[Method::POST]),
+                    Policy::Signed,
+                ),
+            )
+            .route(
+                "/deferred",
+                gated(
+                    only(on(MethodFilter::POST, deferred), &[Method::POST]),
+                    Policy::Signed,
+                ),
+            )
+            .route("/ungated", on(MethodFilter::POST, ungated))
+            .with_state(host)
+    }
+
+    struct Answer {
+        status: StatusCode,
+        headers: HeaderMap,
+        text: String,
+    }
+
+    async fn send(method: Method, uri: &str, headers: &[(&str, &str)], body: Vec<u8>) -> Answer {
+        let mut request = Request::builder().method(method).uri(uri);
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let request = request.body(Body::from(body)).expect("a request");
+        let response = router().oneshot(request).await.expect("infallible");
+        let (parts, body) = response.into_parts();
+        let bytes = body.collect().await.expect("a body").to_bytes();
+        Answer {
+            status: parts.status,
+            headers: parts.headers,
+            text: String::from_utf8_lossy(&bytes).into_owned(),
+        }
+    }
+
+    const ADA: (&str, &str) = ("x-vm-stand-in-user", "ada");
+    const ROOT: (&str, &str) = ("x-vm-stand-in-user", "root");
+
+    fn reason(answer: &Answer) -> String {
+        answer
+            .text
+            .split(r#""reason":""#)
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    #[tokio::test]
+    async fn nobody_signed_in_is_the_plain_401_before_the_body_is_read() {
+        let big = vec![0_u8; MAX_BODY_BYTES_NOT_SIGNED_IN + 1];
+        for headers in [
+            &[][..],
+            &[("authorization", "Bearer ")],
+            &[("authorization", "Basic abc")],
+        ] {
+            let answer = send(Method::POST, "/me", headers, big.clone()).await;
+            assert_eq!(answer.status, StatusCode::UNAUTHORIZED);
+            assert_eq!(answer.text, "Not signed in.\n");
+            assert_eq!(
+                answer.headers[header::CONTENT_TYPE],
+                "text/plain; charset=utf-8"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_signed_in_user_is_who_the_handler_sees_and_a_tool_credential_is_one_too() {
+        let answer = send(Method::GET, "/me", &[ADA], Vec::new()).await;
+        assert_eq!(
+            (answer.status, answer.text.as_str()),
+            (StatusCode::OK, "ada")
+        );
+        let answer = send(
+            Method::GET,
+            "/me",
+            &[ADA, ("authorization", "Bearer vmtc_abc")],
+            Vec::new(),
+        )
+        .await;
+        // The `Authorization` header decides alone.
+        assert_eq!(
+            (answer.status, answer.text.as_str()),
+            (StatusCode::OK, "tool")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_malformed_stand_in_is_400_on_every_route_anyones_too() {
+        for uri in ["/me", "/open", "/admin"] {
+            let answer = send(
+                Method::GET,
+                uri,
+                &[ADA, ("x-vm-stand-in-user", "again")],
+                Vec::new(),
+            )
+            .await;
+            assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{uri}");
+            assert_eq!(
+                answer.text, "Bad request: the sign-in is malformed.\n",
+                "{uri}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_anyones_route_looks_for_nobody() {
+        let answer = send(
+            Method::GET,
+            "/open",
+            &[("authorization", "Bearer vmtc_whatever")],
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(
+            (answer.status, answer.text.as_str()),
+            (StatusCode::OK, "open")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_body_past_its_bound_is_413_before_the_method_and_the_right_are_looked_at() {
+        // Anyone's, and a signed-in user's on a path that takes none: 64 KiB
+        // for anyone, 16 MiB for a User.
+        let small = vec![0_u8; MAX_BODY_BYTES_NOT_SIGNED_IN + 1];
+        let answer = send(Method::POST, "/open", &[], small).await;
+        assert_eq!(answer.status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(reason(&answer), "too-large");
+        assert!(answer.text.contains("64 KiB"), "{}", answer.text);
+        let bundle = vec![0_u8; MAX_BODY_BYTES + 1];
+        let answer = send(Method::POST, "/admin", &[ADA], bundle).await;
+        assert_eq!(
+            answer.status,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "not 403 nor 405"
+        );
+        assert!(answer.text.contains("16 MiB"), "{}", answer.text);
+        // Exactly the bound is taken.
+        let exactly = vec![b' '; MAX_BODY_BYTES_NOT_SIGNED_IN];
+        let answer = send(Method::POST, "/open", &[], exactly).await;
+        assert_eq!(answer.status, StatusCode::METHOD_NOT_ALLOWED);
+    }
+
+    #[tokio::test]
+    async fn the_methods_a_route_does_not_take_are_405_with_allow_head_too() {
+        for method in [
+            Method::POST,
+            Method::PUT,
+            Method::DELETE,
+            Method::PATCH,
+            Method::HEAD,
+            Method::OPTIONS,
+        ] {
+            let answer = send(method.clone(), "/me", &[ADA], Vec::new()).await;
+            assert_eq!(answer.status, StatusCode::METHOD_NOT_ALLOWED, "{method}");
+            assert_eq!(answer.headers[header::ALLOW], "GET", "{method}");
+            if method != Method::HEAD {
+                assert_eq!(reason(&answer), "method-not-allowed", "{method}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_administrators_path_refuses_anyone_else_whatever_the_method() {
+        for method in [
+            Method::GET,
+            Method::PUT,
+            Method::POST,
+            Method::DELETE,
+            Method::PATCH,
+            Method::HEAD,
+        ] {
+            let answer = send(method.clone(), "/admin", &[ADA], b"{}".to_vec()).await;
+            assert_eq!(answer.status, StatusCode::FORBIDDEN, "{method}");
+            if method != Method::HEAD {
+                assert_eq!(reason(&answer), "not-an-administrator", "{method}");
+            }
+        }
+        // An administrator is told 405 for the others, and gets the two.
+        for method in [Method::POST, Method::DELETE, Method::HEAD] {
+            let answer = send(method.clone(), "/admin", &[ROOT], Vec::new()).await;
+            assert_eq!(answer.status, StatusCode::METHOD_NOT_ALLOWED, "{method}");
+            assert_eq!(answer.headers[header::ALLOW], "GET, PUT", "{method}");
+        }
+        let answer = send(Method::GET, "/admin", &[ROOT], Vec::new()).await;
+        assert_eq!(
+            (answer.status, answer.text.as_str()),
+            (StatusCode::OK, "read")
+        );
+        let answer = send(Method::PUT, "/admin", &[ROOT], br#"{"name":"x"}"#.to_vec()).await;
+        assert_eq!(answer.text, "administrator:x");
+    }
+
+    #[tokio::test]
+    async fn a_setup_credential_is_good_for_one_method_of_one_path() {
+        let setup = format!("Bearer {SETUP_PREFIX}abc");
+        let with = [("authorization", setup.as_str())];
+        // Refused before the body is read, on every other path and method.
+        let big = vec![0_u8; MAX_BODY_BYTES_NOT_SIGNED_IN + 1];
+        for (method, uri) in [
+            (Method::GET, "/admin"),
+            (Method::POST, "/admin"),
+            (Method::GET, "/me"),
+            (Method::POST, "/named"),
+            (Method::GET, "/nowhere"),
+        ] {
+            let answer = send(method.clone(), uri, &with, big.clone()).await;
+            if uri == "/nowhere" {
+                continue;
+            }
+            assert_eq!(answer.status, StatusCode::UNAUTHORIZED, "{method} {uri}");
+            assert_eq!(reason(&answer), "not-signed-in", "{method} {uri}");
+            assert!(answer.text.contains("vibe setup"), "{method} {uri}");
+        }
+        // PUT is taken: no right to be an administrator is asked of it, its
+        // body is read as of anyone's (64 KiB), and its problem is the body's.
+        let answer = send(Method::PUT, "/admin", &with, br#"{"name":"x"}"#.to_vec()).await;
+        assert_eq!(answer.text, "setup:x");
+        let answer = send(Method::PUT, "/admin", &with, big).await;
+        assert_eq!(answer.status, StatusCode::PAYLOAD_TOO_LARGE);
+        let answer = send(Method::PUT, "/admin", &with, b"[]".to_vec()).await;
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn a_json_body_is_an_object_with_its_members_once_and_no_content_type_is_asked() {
+        let ok = send(Method::POST, "/named", &[ADA], br#"{"name":"n"}"#.to_vec()).await;
+        assert_eq!((ok.status, ok.text.as_str()), (StatusCode::OK, "n"));
+        let typed = send(
+            Method::POST,
+            "/named",
+            &[ADA, ("content-type", "text/plain")],
+            br#"{"name":"n"}"#.to_vec(),
+        )
+        .await;
+        assert_eq!(typed.status, StatusCode::OK, "no 415");
+        for (body, words) in [
+            (&b"[\"n\"]"[..], "it is not a JSON object"),
+            (b"\"n\"", "it is not a JSON object"),
+            (b"", "it is not JSON"),
+            (b"{", "it is not JSON"),
+            (b"{\"name\":\"\xff\"}", "it is not JSON"),
+            (b"{}", "name is missing"),
+            (br#"{"name":"a","name":"b"}"#, "name is given twice"),
+            (
+                br#"{"name":"a","other":1}"#,
+                "other is not a member this takes",
+            ),
+        ] {
+            let answer = send(Method::POST, "/named", &[ADA], body.to_vec()).await;
+            assert_eq!(
+                answer.status,
+                StatusCode::BAD_REQUEST,
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+            assert_eq!(reason(&answer), "malformed");
+            assert!(answer.text.contains(words), "{words}: {}", answer.text);
+            assert!(
+                answer.text.contains(r#"send { \"name\": \"<name>\" }"#),
+                "{}",
+                answer.text
+            );
+        }
+        let wrong = send(Method::POST, "/named", &[ADA], br#"{"name":7}"#.to_vec()).await;
+        assert_eq!(wrong.status, StatusCode::BAD_REQUEST);
+        assert!(wrong.text.contains("line 1, column"), "{}", wrong.text);
+    }
+
+    #[tokio::test]
+    async fn no_message_about_a_body_repeats_a_value_of_it() {
+        for body in [
+            r#"{"name":["secret-value-1"]}"#,
+            r#"{"name":{"secret":"secret-value-2"}}"#,
+            r#"{"name":"a","secret-value-3":"b"}"#.replace("secret-value-3", "k").as_str(),
+            r#""secret-value-4""#,
+            r#"{"name":secret-value-5}"#,
+            r#"{"name":true,"x":"secret-value-6"}"#,
+        ] {
+            let answer = send(Method::POST, "/named", &[ADA], body.as_bytes().to_vec()).await;
+            assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{body}");
+            assert!(!answer.text.contains("secret"), "{body}: {}", answer.text);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_empty_body_is_taken_where_the_path_takes_none_and_an_object_with_a_member_is_not() {
+        for (body, expected) in [
+            ("", "empty"),
+            (" \n\t", "empty"),
+            ("{}", "object"),
+            (" { } ", "object"),
+        ] {
+            let answer = send(Method::POST, "/maybe", &[ADA], body.as_bytes().to_vec()).await;
+            assert_eq!(answer.text, expected, "{body:?}");
+        }
+        for body in [r#"{"a":1}"#, "[]", "null", "{"] {
+            let answer = send(Method::POST, "/maybe", &[ADA], body.as_bytes().to_vec()).await;
+            assert_eq!(answer.status, StatusCode::BAD_REQUEST, "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_handler_that_takes_the_body_as_a_result_decides_when_its_problem_is_answered() {
+        let answer = send(Method::POST, "/deferred", &[ADA], b"[".to_vec()).await;
+        assert_eq!(answer.status, StatusCode::CONFLICT);
+        assert_eq!(reason(&answer), "stand-in-sign-in");
+    }
+
+    #[tokio::test]
+    async fn a_route_without_its_gate_is_a_500_never_a_guess() {
+        let answer = send(
+            Method::POST,
+            "/ungated",
+            &[ADA],
+            br#"{"name":"n"}"#.to_vec(),
+        )
+        .await;
+        assert_eq!(answer.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(reason(&answer), "internal");
+    }
+
+    #[tokio::test]
+    async fn the_gate_tells_the_record_who_asked_even_when_the_request_is_refused_later() {
+        let facts = Arc::new(RequestFacts::default());
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri("/admin")
+            .header(ADA.0, ADA.1)
+            .body(Body::empty())
+            .expect("a request");
+        request.extensions_mut().insert(Arc::clone(&facts));
+        let response = router().oneshot(request).await.expect("infallible");
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(facts.user(), Some("ada"));
+        // Refused before anyone is known: nobody.
+        let facts = Arc::new(RequestFacts::default());
+        let mut request = Request::builder()
+            .uri("/me")
+            .body(Body::empty())
+            .expect("a request");
+        request.extensions_mut().insert(Arc::clone(&facts));
+        let response = router().oneshot(request).await.expect("infallible");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(facts.user(), None);
+    }
+
+    #[tokio::test]
+    async fn under_an_applications_path_the_lookup_can_come_before_the_405() {
+        // The refusal of a method is a handler like any: one that looks the
+        // Application up first answers `404` before `405`, as the contract
+        // orders (the Applications family, a later batch, does this).
+        async fn lookup_then_refuse(Named(name): Named<AppName>, method: Method) -> ApiError {
+            if name.0 == "known" {
+                ApiError::MethodNotAllowed {
+                    method,
+                    allow: &[Method::GET],
+                }
+            } else {
+                ApiError::NoApplication
+            }
+        }
+        let host = Arc::new(Fake);
+        let route = on(MethodFilter::GET, open).fallback(lookup_then_refuse);
+        let router = Router::new()
+            .route(
+                "/apps/{name}",
+                route.layer(from_fn_with_state(
+                    Gate::new(&host, Policy::Signed),
+                    gate::<Fake>,
+                )),
+            )
+            .with_state(host);
+        for (uri, expected) in [
+            ("/apps/known", 405),
+            ("/apps/unknown", 404),
+            ("/apps/Known", 404),
+        ] {
+            let request = Request::builder()
+                .method(Method::DELETE)
+                .uri(uri)
+                .header(ADA.0, ADA.1)
+                .body(Body::empty())
+                .expect("a request");
+            let response = router.clone().oneshot(request).await.expect("infallible");
+            assert_eq!(response.status().as_u16(), expected, "{uri}");
+        }
+    }
+}

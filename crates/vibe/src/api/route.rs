@@ -51,18 +51,6 @@ pub(super) enum Route<'a> {
     OutboundEntry(&'a str),
     /// `/v1/operation-log`
     OperationLog,
-    /// `/v1/me`
-    Me,
-    /// `/v1/tool-credentials`
-    ToolCredentials,
-    /// `/v1/tool-credentials/current`
-    CurrentToolCredential,
-    /// `/v1/oidc`
-    Oidc,
-    /// `/v1/installation`
-    Installation,
-    /// `/v1/tool-sign-ins`
-    ToolSignIns,
 }
 
 impl Route<'_> {
@@ -81,7 +69,6 @@ impl Route<'_> {
             | Self::AdminResource(_)
             | Self::AdminGrants
             | Self::OperationLog
-            | Self::Oidc
             | Self::Disable(..)
             | Self::AdminApplications
             | Self::OutboundEntry(_) => true,
@@ -124,12 +111,6 @@ impl<'a> Route<'a> {
             ["outbound-hosts"] => Some(Self::OutboundHosts),
             ["outbound-hosts", entry] => Some(Self::OutboundEntry(entry)),
             ["operation-log"] => Some(Self::OperationLog),
-            ["me"] => Some(Self::Me),
-            ["tool-credentials"] => Some(Self::ToolCredentials),
-            ["tool-credentials", "current"] => Some(Self::CurrentToolCredential),
-            ["oidc"] => Some(Self::Oidc),
-            ["installation"] => Some(Self::Installation),
-            ["tool-sign-ins"] => Some(Self::ToolSignIns),
             _ => None,
         }
     }

@@ -117,6 +117,11 @@ The first three are three mechanisms on purpose (`task-pool.md`, "Looked at and 
 | The tool's kept sign-in, a time's day, a project's resource folders | `tool::{signed_in, day_of, resource_folder, resources_folder}` |
 | The names under the domain the platform keeps (`api`, `auth`, `dashboard`, and the reserved ones) | `origin` |
 | An API answer and the error body's shape | `answer::Answer` |
+| A refusal of the axum-routed API: its status, `reason`, `Allow` on a `405`, `Retry-After` on a `503` | `api::ApiError` (`api/error.rs`); an `Answer` as a response, `api::answered` |
+| Who is calling the API, and the bounded, timed read of its body before routing decides anything | `api::Api::identify` and the gate of `api/extract.rs` (`Signed`, `Administrator`, `Connecting`) |
+| A request's JSON body, its query and the names in its path, read for the API | `api::extract::{ApiJson, ApiJsonOrEmpty}`, `api/inputs.rs` (`ApiQuery`, `Named`, `RawSegment`) |
+| An answer of the platform's own in plain text | `theme::own` |
+| The plain-text sentences a request is refused with when its sign-in is malformed or nobody is signed in | `sign_in::{MALFORMED_REFUSAL, NOT_SIGNED_IN_REFUSAL}` |
 | The installation's key, sealing, secrets that do not print | `credentials::{key, seal, secret}` |
 | `SET LOCAL` of a statement and lock timeout | `platform_db::statement_timeout` |
 | A read-only transaction with a statement and lock timeout | `platform_db::read_only_within` |

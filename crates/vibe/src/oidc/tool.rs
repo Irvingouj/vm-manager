@@ -47,7 +47,7 @@ use hyper::body::Body;
 use hyper::header::CONTENT_TYPE;
 use hyper::http::request::Parts;
 use hyper::{Response, StatusCode};
-use serde_json::{Value, json};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio_postgres::Client;
 use url::form_urlencoded;
@@ -617,7 +617,7 @@ impl Oidc {
 
     /// Step 4: `POST /v1/tool-sign-ins`, by anyone, with `{ verifier,
     /// grant? }`.
-    pub async fn take_tool_sign_in(&self, body: &[u8]) -> Answer {
+    pub async fn take_tool_sign_in(&self, body: TakeBody) -> Answer {
         let not_confirmed = || {
             Answer::error(
                 StatusCode::CONFLICT,
@@ -625,10 +625,7 @@ impl Oidc {
                 "no sign-in of the tool with this verifier has been confirmed in the browser (yet): ask again in a few seconds",
             )
         };
-        let (verifier, grant) = match read_take(body) {
-            Ok(read) => read,
-            Err(answer) => return answer,
-        };
+        let TakeBody { verifier, grant } = body;
         if verifier.len() > crate::tool_credentials::MAX_PRESENTED
             || grant
                 .as_ref()
@@ -770,29 +767,10 @@ struct Confirmed {
 }
 
 /// The body of `POST /v1/tool-sign-ins`: a JSON object with a string
-/// `verifier` and, if any, a string `grant`.
-fn read_take(body: &[u8]) -> Result<(String, Option<String>), Answer> {
-    let malformed = |problem: &str| {
-        Answer::error(
-            StatusCode::BAD_REQUEST,
-            "malformed",
-            &format!(
-                "the body is not the JSON asked for ({problem}): send {{ \"verifier\": \"<verifier>\", \"grant\": \"<grant>\" (with a port) }}"
-            ),
-        )
-    };
-    let value: Value = serde_json::from_slice(body).map_err(|_| malformed("it is not JSON"))?;
-    let Value::Object(mut object) = value else {
-        return Err(malformed("it is not a JSON object"));
-    };
-    let verifier = match object.remove("verifier") {
-        Some(Value::String(verifier)) => verifier,
-        _ => return Err(malformed("verifier is missing, or is not a string")),
-    };
-    let grant = match object.remove("grant") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(grant)) => Some(grant),
-        Some(_) => return Err(malformed("grant is not a string")),
-    };
-    Ok((verifier, grant))
+/// `verifier` and, if any, a string `grant`, and no other member.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TakeBody {
+    verifier: String,
+    grant: Option<String>,
 }

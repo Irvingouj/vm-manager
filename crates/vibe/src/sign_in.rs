@@ -33,6 +33,14 @@ pub const STAND_IN_USER_HEADER: &str = "x-vm-stand-in-user";
 /// The stand-in sign-in's header for the User's Groups, comma-separated.
 pub const STAND_IN_GROUPS_HEADER: &str = "x-vm-stand-in-groups";
 
+/// What a request is answered, in plain text, when its sign-in is malformed
+/// (`400`).
+pub const MALFORMED_REFUSAL: &str = "Bad request: the sign-in is malformed.\n";
+
+/// What a request is answered, in plain text, when nobody is signed in
+/// (`401`), however the sign-in failed.
+pub const NOT_SIGNED_IN_REFUSAL: &str = "Not signed in.\n";
+
 /// The longest stand-in header value accepted, in bytes.
 pub const MAX_STAND_IN_VALUE_BYTES: usize = 256;
 
