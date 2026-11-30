@@ -154,7 +154,7 @@ const AFTER_HOLE: [&str; 15] = [
 
 /// A statement that is not a literal, a constant or a typed statement, by
 /// file, function and number of calls (exact), with why.
-const TEXT_ALLOWED: [(&str, &str, usize, &str); 12] = [
+const TEXT_ALLOWED: [(&str, &str, usize, &str); 9] = [
     (
         "crates/vibe/src/executor/wire.rs",
         "encode_host",
@@ -205,27 +205,9 @@ const TEXT_ALLOWED: [(&str, &str, usize, &str); 12] = [
     ),
     (
         "crates/vibe/src/platform_db/prepared.rs",
-        "query_on",
-        2,
-        "sends the statement prepared from the `&'static str` the four methods take (the kept one, and the one prepared again): a `Statement` of `tokio_postgres`, not a text",
-    ),
-    (
-        "crates/vibe/src/platform_db/prepared.rs",
-        "query_one_on",
-        2,
-        "sends the statement prepared from the `&'static str` the four methods take (the kept one, and the one prepared again): a `Statement` of `tokio_postgres`, not a text",
-    ),
-    (
-        "crates/vibe/src/platform_db/prepared.rs",
-        "query_opt_on",
-        2,
-        "sends the statement prepared from the `&'static str` the four methods take (the kept one, and the one prepared again): a `Statement` of `tokio_postgres`, not a text",
-    ),
-    (
-        "crates/vibe/src/platform_db/prepared.rs",
-        "execute_on",
-        2,
-        "sends the statement prepared from the `&'static str` the four methods take (the kept one, and the one prepared again): a `Statement` of `tokio_postgres`, not a text",
+        "send",
+        4,
+        "the four `Operation`s send the statement prepared from the `&'static str` the four methods take: a `Statement` of `tokio_postgres`, not a text",
     ),
 ];
 
@@ -1323,10 +1305,32 @@ fn nothing_prepares_a_statement_outside_the_clients_own_cache() {
     );
 }
 
+/// `code` with the white space around `::` gone and every other run of it one
+/// space, so that `tokio_postgres` and a line break before `::Client` read as
+/// one path.
+fn joined(code: &str) -> String {
+    let mut spaced = String::new();
+    let mut gap = false;
+    for c in code.chars() {
+        if c.is_whitespace() {
+            gap = true;
+        } else {
+            if gap && !spaced.is_empty() {
+                spaced.push(' ');
+            }
+            gap = false;
+            spaced.push(c);
+        }
+    }
+    spaced.replace(" ::", "::").replace(":: ", "::")
+}
+
 /// The words of every `tokio_postgres` path in `code` (the whole path, and
-/// the whole `{..}` group of an import).
+/// the whole `{..}` group of an import), and, as words of their own, `*` for a
+/// glob, `as` for a rename (`use tokio_postgres as pg`, `extern crate`) and
+/// `self` for `{self}`: a way to name a sender that no word of the path shows.
 fn tokio_postgres_words(code: &str) -> Vec<String> {
-    let chars: Vec<char> = code.chars().collect();
+    let chars: Vec<char> = joined(code).chars().collect();
     let name: Vec<char> = "tokio_postgres".chars().collect();
     let mut words = Vec::new();
     let mut at = 0;
@@ -1335,8 +1339,16 @@ fn tokio_postgres_words(code: &str) -> Vec<String> {
             at += 1;
             continue;
         }
+        let before_is_word = at > 0 && (chars[at - 1].is_alphanumeric() || chars[at - 1] == '_');
         let mut end = at + name.len();
+        if before_is_word {
+            at = end;
+            continue;
+        }
         let mut taken = String::new();
+        if chars[end..].starts_with(&[' ', 'a', 's', ' ']) {
+            words.push("as".to_owned());
+        }
         loop {
             if chars[end..].starts_with(&[':', ':']) {
                 end += 2;
@@ -1357,6 +1369,9 @@ fn tokio_postgres_words(code: &str) -> Vec<String> {
                     }
                     break;
                 }
+                if chars.get(end) == Some(&'*') {
+                    words.push("*".to_owned());
+                }
                 while chars
                     .get(end)
                     .is_some_and(|c| c.is_alphanumeric() || *c == '_')
@@ -1368,6 +1383,9 @@ fn tokio_postgres_words(code: &str) -> Vec<String> {
                 break;
             }
         }
+        if taken.contains('*') {
+            words.push("*".to_owned());
+        }
         words.extend(
             taken
                 .split(|c: char| !(c.is_alphanumeric() || c == '_'))
@@ -1376,17 +1394,25 @@ fn tokio_postgres_words(code: &str) -> Vec<String> {
         );
         at = end.max(at + 1);
     }
+    // A rename of the crate: `use tokio_postgres as pg` and `extern crate`.
+    let text = joined(code);
+    if text.contains("extern crate tokio_postgres") {
+        words.push("as".to_owned());
+    }
     words
 }
 
 /// What only `prepared.rs` may name of `tokio_postgres`: the types that send
 /// a statement. A function elsewhere that takes one of them would send a
 /// fixed text unprepared (a `&Client` of the wrapper coerces to it).
-const SENDERS: [&str; 4] = [
+const SENDERS: [&str; 7] = [
     "Client",
     "Transaction",
     "TransactionBuilder",
     "GenericClient",
+    "*",
+    "as",
+    "self",
 ];
 
 #[test]
@@ -1407,7 +1433,9 @@ fn nothing_outside_the_clients_home_names_a_tokio_postgres_sender() {
         let code = support::code_of(&fs::read_to_string(&file).unwrap());
         for word in tokio_postgres_words(&code) {
             if SENDERS.contains(&word.as_str()) {
-                problems.push(format!("{shown} names `tokio_postgres::{word}`"));
+                problems.push(format!(
+                    "{shown} names `tokio_postgres` as `{word}` (a sender, or a way to name one)"
+                ));
             }
         }
     }
@@ -1424,8 +1452,9 @@ fn a_tokio_postgres_sender_is_found_by_any_spelling() {
     };
     assert_eq!(found("use tokio_postgres::Client;"), 1);
     assert_eq!(
+        // The sender and its rename are two findings.
         found("use tokio_postgres::{Config, Row, Transaction as T};"),
-        1
+        2
     );
     assert_eq!(found("fn a(c: &tokio_postgres::Client) {}"), 1);
     assert_eq!(found("use tokio_postgres::{GenericClient, Client};"), 2);
@@ -1434,6 +1463,20 @@ fn a_tokio_postgres_sender_is_found_by_any_spelling() {
         0
     );
     assert_eq!(found("use tokio_postgres::types::{Json, Type};"), 0);
+    // The four ways round the names.
+    assert_eq!(
+        found("use tokio_postgres as pg; fn a(c: &pg::Client) {}"),
+        1
+    );
+    assert_eq!(found("use tokio_postgres::*;"), 1);
+    assert_eq!(found("use tokio_postgres::{*, Row};"), 1);
+    assert_eq!(found("use tokio_postgres::{self as pg};"), 2);
+    assert_eq!(found("extern crate tokio_postgres as pg;"), 2); // the rename, twice found
+    assert_eq!(found("fn a(c: &tokio_postgres\n    ::Client) {}"), 1);
+    assert_eq!(
+        found("fn a(c: &tokio_postgres::\n    Transaction<'_>) {}"),
+        1
+    );
 }
 
 /// A leaked allocation is an unbounded pool of its own (rule 3): nothing in

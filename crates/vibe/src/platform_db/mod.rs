@@ -32,7 +32,7 @@ use tokio_postgres::types::FromSql;
 pub use address::{AddressProblem, DatabaseAddress, FORM, Password, VARIABLE};
 pub(crate) use pool::{Connection, detect_dead_peers};
 pub use pool::{Pool, PoolLimits};
-pub use prepared::{Access, Client, Prepared, Transaction};
+pub use prepared::{Client, Prepared, Transaction};
 #[doc(hidden)]
 pub(crate) use sql::__shown;
 pub(crate) use sql::{Ident, Literal, Statement, Verbatim, sql};
@@ -670,11 +670,7 @@ pub(crate) async fn read_only_within<'a>(
     client: &'a mut Client,
     limit: Duration,
 ) -> Result<Transaction<'a>, DbError> {
-    let transaction = client
-        .build_transaction()
-        .access(Access::ReadOnly)
-        .start()
-        .await?;
+    let transaction = client.build_transaction().read_only().start().await?;
     transaction
         .batch_execute(statement_timeout(limit).sql())
         .await?;

@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
+use crate::platform_db::Client;
 use crate::platform_db::Prepared;
-use crate::platform_db::{Access, Client};
 use sha2::{Digest, Sha256};
 use tokio_postgres::types::Json;
 
@@ -376,7 +376,7 @@ async fn read_structure(client: &mut Client) -> Result<(String, Structure), Prob
     let transaction = client
         .build_transaction()
         .isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
-        .access(Access::ReadOnly)
+        .read_only()
         .start()
         .await
         .map_err(fail)?;

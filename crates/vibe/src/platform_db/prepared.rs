@@ -9,8 +9,9 @@
 //! literal or a `const`, prepare it once on the connection and send the
 //! prepared statement after that (one round trip). A text built at run time
 //! (a [`super::Statement`] or a [`super::Verbatim`], which may hold a
-//! verifier) is not `'static` and does not compile here: it is sent through
-//! `unprepared()`, which prepares it for the one call and keeps nothing. There
+//! verifier) is not `'static` and does not compile here: it is sent, inside a
+//! transaction, through [`Transaction::unprepared`], which prepares it for the
+//! one call and keeps nothing (a [`Client`] has no production path for one). There
 //! is no `Deref` to the inner client: what a caller may do besides the four
 //! methods is written out below (`batch_execute`, `transaction`, ...), so
 //! nothing reaches `tokio_postgres`'s own senders by accident.
@@ -36,8 +37,9 @@
 //! first error is the answer.
 //! In a [`Transaction`] there is no second send: Postgres has ended the
 //! transaction with that error (every later statement is refused until the
-//! rollback), so the text is only forgotten, the error returned, and the next
-//! transaction prepares it afresh. A prepare that fails in a transaction ends
+//! rollback), so the error is returned and the next transaction prepares
+//! afresh. In both cases every statement of the connection is forgotten
+//! (`Cache::forget_all`), so a connection fails at most one transaction. A prepare that fails in a transaction ends
 //! it as an unprepared call would have.
 
 use std::collections::HashMap;
@@ -76,8 +78,11 @@ impl Cache {
         }
     }
 
-    fn forget(&self, text: &'static str) {
-        self.0.lock().remove(text);
+    /// Forgets every statement of the connection: after Postgres refused one
+    /// for a changed table, the others may have been planned on the same
+    /// catalog, and a connection should fail one transaction at most.
+    fn forget_all(&self) {
+        self.0.lock().clear();
     }
 
     #[cfg(test)]
@@ -131,101 +136,97 @@ fn again(on: OnChanged, code: Option<&SqlState>, columns: usize) -> bool {
         && columns > 0
 }
 
-async fn query_on<C: GenericClient>(
-    wire: &C,
-    cache: &Cache,
-    text: &'static str,
-    params: Params<'_>,
-    on: OnChanged,
-) -> Result<Vec<Row>, Error> {
-    let kept = statement(wire, cache, text).await?;
-    match wire.query(&kept, params).await {
-        Err(error) if table_changed(&error) => {
-            cache.forget(text);
-            if !send_again(on, &error, &kept) {
-                return Err(error);
-            }
-            // A text that cannot be prepared again leaves the first error
-            // as the answer, not the preparing's.
-            let Ok(made) = statement(wire, cache, text).await else {
-                return Err(error);
-            };
-            wire.query(&made, params).await
-        }
-        other => other,
+/// The statement to send once more: the new one, or, when preparing it fails,
+/// the error that refused the first (not the preparing's).
+fn prepared_again(first: Error, again: Result<Statement, Error>) -> Result<Statement, Error> {
+    again.map_err(|_| first)
+}
+
+/// One of the four ways to send a prepared statement.
+trait Operation {
+    type Answer;
+
+    fn send<'a, C: GenericClient>(
+        wire: &'a C,
+        statement: &'a Statement,
+        params: Params<'a>,
+    ) -> impl Future<Output = Result<Self::Answer, Error>> + Send + 'a;
+}
+
+struct Rows;
+struct One;
+struct Opt;
+struct Count;
+
+impl Operation for Rows {
+    type Answer = Vec<Row>;
+
+    fn send<'a, C: GenericClient>(
+        wire: &'a C,
+        statement: &'a Statement,
+        params: Params<'a>,
+    ) -> impl Future<Output = Result<Self::Answer, Error>> + Send + 'a {
+        wire.query(statement, params)
     }
 }
 
-async fn query_one_on<C: GenericClient>(
-    wire: &C,
-    cache: &Cache,
-    text: &'static str,
-    params: Params<'_>,
-    on: OnChanged,
-) -> Result<Row, Error> {
-    let kept = statement(wire, cache, text).await?;
-    match wire.query_one(&kept, params).await {
-        Err(error) if table_changed(&error) => {
-            cache.forget(text);
-            if !send_again(on, &error, &kept) {
-                return Err(error);
-            }
-            // A text that cannot be prepared again leaves the first error
-            // as the answer, not the preparing's.
-            let Ok(made) = statement(wire, cache, text).await else {
-                return Err(error);
-            };
-            wire.query_one(&made, params).await
-        }
-        other => other,
+impl Operation for One {
+    type Answer = Row;
+
+    fn send<'a, C: GenericClient>(
+        wire: &'a C,
+        statement: &'a Statement,
+        params: Params<'a>,
+    ) -> impl Future<Output = Result<Self::Answer, Error>> + Send + 'a {
+        wire.query_one(statement, params)
     }
 }
 
-async fn query_opt_on<C: GenericClient>(
-    wire: &C,
-    cache: &Cache,
-    text: &'static str,
-    params: Params<'_>,
-    on: OnChanged,
-) -> Result<Option<Row>, Error> {
-    let kept = statement(wire, cache, text).await?;
-    match wire.query_opt(&kept, params).await {
-        Err(error) if table_changed(&error) => {
-            cache.forget(text);
-            if !send_again(on, &error, &kept) {
-                return Err(error);
-            }
-            // A text that cannot be prepared again leaves the first error
-            // as the answer, not the preparing's.
-            let Ok(made) = statement(wire, cache, text).await else {
-                return Err(error);
-            };
-            wire.query_opt(&made, params).await
-        }
-        other => other,
+impl Operation for Opt {
+    type Answer = Option<Row>;
+
+    fn send<'a, C: GenericClient>(
+        wire: &'a C,
+        statement: &'a Statement,
+        params: Params<'a>,
+    ) -> impl Future<Output = Result<Self::Answer, Error>> + Send + 'a {
+        wire.query_opt(statement, params)
     }
 }
 
-async fn execute_on<C: GenericClient>(
+impl Operation for Count {
+    type Answer = u64;
+
+    fn send<'a, C: GenericClient>(
+        wire: &'a C,
+        statement: &'a Statement,
+        params: Params<'a>,
+    ) -> impl Future<Output = Result<Self::Answer, Error>> + Send + 'a {
+        wire.execute(statement, params)
+    }
+}
+
+/// `text` sent as `O` on `wire` with its kept statement. When Postgres
+/// refuses that for a changed table (`0A000`, in a transaction or not), every
+/// statement of the connection is forgotten, so that the connection fails at
+/// most one transaction; outside a transaction, and for a statement with
+/// result columns, the text is prepared again and sent once more.
+async fn sent<O: Operation, C: GenericClient>(
     wire: &C,
     cache: &Cache,
     text: &'static str,
     params: Params<'_>,
     on: OnChanged,
-) -> Result<u64, Error> {
+) -> Result<O::Answer, Error> {
     let kept = statement(wire, cache, text).await?;
-    match wire.execute(&kept, params).await {
+    match O::send(wire, &kept, params).await {
         Err(error) if table_changed(&error) => {
-            cache.forget(text);
+            cache.forget_all();
             if !send_again(on, &error, &kept) {
                 return Err(error);
             }
-            // A text that cannot be prepared again leaves the first error
-            // as the answer, not the preparing's.
-            let Ok(made) = statement(wire, cache, text).await else {
-                return Err(error);
-            };
-            wire.execute(&made, params).await
+            let made = prepared_again(error, statement(wire, cache, text).await)?;
+            O::send(wire, &made, params).await
         }
         other => other,
     }
@@ -283,6 +284,12 @@ impl Client {
         &self.inner
     }
 
+    /// The kept statement for `text` (prepared if it was not).
+    #[cfg(test)]
+    pub(crate) async fn statement_for_test(&self, text: &'static str) -> Result<Statement, Error> {
+        statement(&self.inner, &self.cache, text).await
+    }
+
     /// How many texts are prepared on this connection.
     #[cfg(test)]
     pub(crate) fn prepared_count(&self) -> usize {
@@ -325,16 +332,16 @@ impl Client {
         TransactionBuilder {
             client: self,
             isolation: None,
-            access: Access::ReadWrite,
+            writes: Writes::AsTheSessionHas,
         }
     }
 
     pub async fn query(&self, text: &'static str, params: Params<'_>) -> Result<Vec<Row>, Error> {
-        query_on(&self.inner, &self.cache, text, params, OnChanged::SendAgain).await
+        sent::<Rows, _>(&self.inner, &self.cache, text, params, OnChanged::SendAgain).await
     }
 
     pub async fn query_one(&self, text: &'static str, params: Params<'_>) -> Result<Row, Error> {
-        query_one_on(&self.inner, &self.cache, text, params, OnChanged::SendAgain).await
+        sent::<One, _>(&self.inner, &self.cache, text, params, OnChanged::SendAgain).await
     }
 
     pub async fn query_opt(
@@ -342,11 +349,11 @@ impl Client {
         text: &'static str,
         params: Params<'_>,
     ) -> Result<Option<Row>, Error> {
-        query_opt_on(&self.inner, &self.cache, text, params, OnChanged::SendAgain).await
+        sent::<Opt, _>(&self.inner, &self.cache, text, params, OnChanged::SendAgain).await
     }
 
     pub async fn execute(&self, text: &'static str, params: Params<'_>) -> Result<u64, Error> {
-        execute_on(&self.inner, &self.cache, text, params, OnChanged::SendAgain).await
+        sent::<Count, _>(&self.inner, &self.cache, text, params, OnChanged::SendAgain).await
     }
 }
 
@@ -372,18 +379,19 @@ impl Prepared for Client {
     }
 }
 
-/// What a transaction may do.
+/// What a transaction asks of Postgres about writing.
 #[derive(Clone, Copy)]
-pub enum Access {
+enum Writes {
+    /// Nothing: the session's `default_transaction_read_only` decides.
+    AsTheSessionHas,
     ReadOnly,
-    ReadWrite,
 }
 
-/// How a transaction begins: its isolation level and what it may do.
+/// How a transaction begins: its isolation level, and `READ ONLY` when asked.
 pub struct TransactionBuilder<'a> {
     client: &'a mut Client,
     isolation: Option<IsolationLevel>,
-    access: Access,
+    writes: Writes,
 }
 
 impl<'a> TransactionBuilder<'a> {
@@ -392,18 +400,18 @@ impl<'a> TransactionBuilder<'a> {
         self
     }
 
-    pub fn access(mut self, access: Access) -> Self {
-        self.access = access;
+    /// `READ ONLY`; without it the transaction says nothing about writing.
+    pub fn read_only(mut self) -> Self {
+        self.writes = Writes::ReadOnly;
         self
     }
 
     pub async fn start(self) -> Result<Transaction<'a>, Error> {
         let cache = Arc::clone(&self.client.cache);
-        let mut builder = self
-            .client
-            .inner
-            .build_transaction()
-            .read_only(matches!(self.access, Access::ReadOnly));
+        let mut builder = self.client.inner.build_transaction();
+        if matches!(self.writes, Writes::ReadOnly) {
+            builder = builder.read_only(true);
+        }
         if let Some(level) = self.isolation {
             builder = builder.isolation_level(level);
         }
@@ -440,11 +448,11 @@ impl Transaction<'_> {
     }
 
     pub async fn query(&self, text: &'static str, params: Params<'_>) -> Result<Vec<Row>, Error> {
-        query_on(&self.inner, &self.cache, text, params, OnChanged::Fail).await
+        sent::<Rows, _>(&self.inner, &self.cache, text, params, OnChanged::Fail).await
     }
 
     pub async fn query_one(&self, text: &'static str, params: Params<'_>) -> Result<Row, Error> {
-        query_one_on(&self.inner, &self.cache, text, params, OnChanged::Fail).await
+        sent::<One, _>(&self.inner, &self.cache, text, params, OnChanged::Fail).await
     }
 
     pub async fn query_opt(
@@ -452,11 +460,11 @@ impl Transaction<'_> {
         text: &'static str,
         params: Params<'_>,
     ) -> Result<Option<Row>, Error> {
-        query_opt_on(&self.inner, &self.cache, text, params, OnChanged::Fail).await
+        sent::<Opt, _>(&self.inner, &self.cache, text, params, OnChanged::Fail).await
     }
 
     pub async fn execute(&self, text: &'static str, params: Params<'_>) -> Result<u64, Error> {
-        execute_on(&self.inner, &self.cache, text, params, OnChanged::Fail).await
+        sent::<Count, _>(&self.inner, &self.cache, text, params, OnChanged::Fail).await
     }
 }
 
@@ -710,6 +718,127 @@ mod tests {
                 client.batch_execute("DROP TABLE gone").await?;
                 let error = client.query_one(READ, &[]).await.unwrap_err();
                 assert_eq!(error.code(), Some(&SqlState::UNDEFINED_TABLE));
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refusal_in_a_transaction_forgets_every_statement_of_the_connection() {
+        let database = database().await;
+        database
+            .pool()
+            .run(async |client| {
+                client
+                    .batch_execute(
+                        "CREATE TABLE changed_in (a int); INSERT INTO changed_in VALUES (1)",
+                    )
+                    .await?;
+                const READ: &str = "SELECT * FROM changed_in";
+                const OTHER: &str = "SELECT 5::int8 AS n";
+                client.query_one(READ, &[]).await?;
+                client.query_one(OTHER, &[]).await?;
+                assert_eq!(client.prepared_count(), 2);
+                client
+                    .batch_execute("ALTER TABLE changed_in ADD COLUMN b int")
+                    .await?;
+                let transaction = client.transaction().await?;
+                assert!(transaction.query_one(READ, &[]).await.is_err());
+                transaction.rollback().await?;
+                // Both are gone: the other one is prepared afresh, once.
+                assert_eq!(client.prepared_count(), 0);
+                client.query_one(OTHER, &[]).await?;
+                client.query_one(OTHER, &[]).await?;
+                assert_eq!(client.prepared_count(), 1);
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_transaction_says_nothing_about_writing_unless_it_is_read_only() {
+        let database = database().await;
+        database
+            .pool()
+            .run(async |client| {
+                client
+                    .batch_execute("SET default_transaction_read_only = on")
+                    .await?;
+                // No `READ WRITE` is sent: the session's default decides.
+                let default = client.build_transaction().start().await?;
+                let shown = default
+                    .unprepared()
+                    .query_one("SHOW transaction_read_only", &[])
+                    .await?;
+                assert_eq!(shown.try_get::<_, String>(0)?, "on");
+                default.rollback().await?;
+                client
+                    .batch_execute("SET default_transaction_read_only = off")
+                    .await?;
+                let reading = client.build_transaction().read_only().start().await?;
+                let refused = reading
+                    .execute("CREATE TEMP TABLE nothing_here (a int)", &[])
+                    .await
+                    .unwrap_err();
+                assert_eq!(refused.code(), Some(&SqlState::READ_ONLY_SQL_TRANSACTION));
+                reading.rollback().await?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_transaction_dropped_without_a_commit_is_rolled_back() {
+        let database = database().await;
+        database
+            .pool()
+            .run(async |client| {
+                client.batch_execute("CREATE TABLE rolled (a int)").await?;
+                {
+                    let transaction = client.transaction().await?;
+                    transaction
+                        .execute("INSERT INTO rolled VALUES (1)", &[])
+                        .await?;
+                }
+                let row = client
+                    .query_one("SELECT count(*)::int8 AS n FROM rolled", &[])
+                    .await?;
+                assert_eq!(row.try_get::<_, i64>("n")?, 0);
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn when_preparing_again_fails_the_first_error_is_the_answer() {
+        let database = database().await;
+        database
+            .pool()
+            .run(async |client| {
+                client
+                    .batch_execute("CREATE TABLE twice (a int); INSERT INTO twice VALUES (1)")
+                    .await?;
+                const READ: &str = "SELECT * FROM twice";
+                client.query_one(READ, &[]).await?;
+                client
+                    .batch_execute("ALTER TABLE twice ADD COLUMN b int")
+                    .await?;
+                // A real first error, `0A000`, from the kept statement; a real
+                // second one, from a text that cannot be prepared.
+                let kept = client.statement_for_test(READ).await?;
+                let first = client.unprepared().query_one(&kept, &[]).await.unwrap_err();
+                assert!(table_changed(&first));
+                let second = client.unprepared().prepare("SELECT * FROM nowhere").await;
+                let answer = prepared_again(first, second);
+                let error = answer.err().unwrap();
+                assert!(
+                    table_changed(&error),
+                    "the first error, not the preparing's"
+                );
                 Ok(())
             })
             .await
