@@ -127,7 +127,7 @@ const JSON_MACRO: [(&str, usize); 65] = [
 ];
 
 /// The words `Value` and `Map` by file.
-const VALUE_AND_MAP: [(&str, usize); 49] = [
+const VALUE_AND_MAP: [(&str, usize); 50] = [
     ("crates/vibe/src/api/admin.rs", 2),
     ("crates/vibe/src/api/error.rs", 1),
     ("crates/vibe/src/api/forms.rs", 1),
@@ -147,6 +147,7 @@ const VALUE_AND_MAP: [(&str, usize); 49] = [
     ("crates/vibe/src/oidc/provider.rs", 11),
     ("crates/vibe/src/oidc/sessions.rs", 2),
     ("crates/vibe/src/oidc/token.rs", 33),
+    ("crates/vibe/src/page_input.rs", 1),
     ("crates/vibe/src/outbound/request.rs", 20),
     ("crates/vibe/src/own_db/history.rs", 31),
     ("crates/vibe/src/own_db/migrate.rs", 1),
@@ -180,11 +181,10 @@ const VALUE_AND_MAP: [(&str, usize); 49] = [
 ];
 
 /// `.get("` by file, in files that mention `serde_json`.
-const GET_BY_NAME: [(&str, usize); 19] = [
+const GET_BY_NAME: [(&str, usize); 18] = [
     ("crates/vibe/src/api/admin.rs", 1),
     ("crates/vibe/src/api/forms.rs", 9),
     ("crates/vibe/src/check.rs", 9),
-    ("crates/vibe/src/dashboard/admin.rs", 2),
     ("crates/vibe/src/gateway/mod.rs", 17),
     ("crates/vibe/src/gateway/storage.rs", 3),
     ("crates/vibe/src/oidc/provider.rs", 5),
@@ -221,9 +221,8 @@ const AS_OBJECT_OR_ARRAY: [(&str, usize); 9] = [
 
 /// Indexing by a string literal (`x["key"]`) by file, in files that
 /// mention `serde_json` or `Value`.
-const INDEX_BY_NAME: [(&str, usize); 7] = [
+const INDEX_BY_NAME: [(&str, usize); 6] = [
     ("crates/vibe/src/api/admin.rs", 1),
-    ("crates/vibe/src/dashboard/admin.rs", 3),
     ("crates/vibe/src/tool/data_loss.rs", 1),
     ("crates/vibe/src/tool/local/dev.rs", 8),
     ("crates/vibe/src/tool/local/mod.rs", 32),
