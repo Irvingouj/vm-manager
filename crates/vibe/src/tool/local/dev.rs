@@ -1369,7 +1369,7 @@ impl Front {
             return page::plain(StatusCode::BAD_REQUEST, "Not read whole.\n".to_owned());
         };
         // Whatever the command, a body that is not JSON is refused first.
-        let Ok(sent) = crate::open::read_any::<Open>(&body) else {
+        let Ok(sent) = Open::read(&body) else {
             return page::plain(StatusCode::BAD_REQUEST, "Not JSON.\n".to_owned());
         };
         let asked = match control::Command::of(what) {

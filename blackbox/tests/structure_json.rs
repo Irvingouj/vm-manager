@@ -123,16 +123,49 @@ const INDEX_BY_NAME: [(&str, usize); 1] = [("crates/vibe/src/tool/data_loss.rs",
 /// (`Said::of`), in `open.rs`.
 const TO_AND_FROM_VALUE: [(&str, usize); 1] = [("crates/vibe/src/check.rs", 1)];
 
-/// A `serde_json` reader called by name, by file. The API's extractor
-/// (`api/extract.rs`) reads the request's body by its own rules (a streaming
-/// reader that bounds depth and size, with `serde_path_to_error` naming the
-/// member). `tool/data_loss.rs` and `tool/drizzle.rs` read a big file as a
-/// stream with a visitor, never holding it. (`tool/test_users.rs` reads its
-/// ordered tree through `open::read_any`.)
-const BARE_READERS: [(&str, usize); 3] = [
-    ("crates/vibe/src/api/extract.rs", 1),
-    ("crates/vibe/src/tool/data_loss.rs", 1),
-    ("crates/vibe/src/tool/drizzle.rs", 1),
+/// A `serde_json` reader called by name, or imported so that it can be
+/// called by a short name, by file (ADR 0029 and its addendum of
+/// 2026-11-30). Every reader of JSON text is in `open.rs`, and each holds the
+/// whole text to JSON's rules: a derived reader skips a member its type does
+/// not name without checking it is JSON (a number past a float, bytes that
+/// are no UTF-8, a lone surrogate, nesting past `serde_json`'s limit of 127
+/// levels), so a reader elsewhere would take a text the program refuses as not JSON. The API's
+/// body is `open::read_traced` (with the member's path), a drizzle snapshot
+/// `open::whole_json_from` and `open::read_seed`, a value of no fixed shape
+/// `Open::read`.
+///
+/// - `log.rs` 1: a record's fields read back from the text `serde_json`
+///   wrote on the line before, never an outsider's; a second pass on every
+///   record would buy nothing.
+const BARE_READERS: [(&str, usize); 1] = [("crates/vibe/src/log.rs", 1)];
+
+/// A column read as `tokio_postgres::types::Json<T>` with a `T` that is not
+/// `Open`, by file: `Json<T>` reads the column's text with
+/// `serde_json::from_slice`, which skips a member `T` ignores without
+/// checking it, and a `jsonb` holds a number as a `numeric`, which reaches
+/// past a float. A column an Application or a person fills is read as
+/// `Json<Open>` (every member read) and then `Open::to`. Each row here is a
+/// column only the program writes, through `Json(&typed)` from the same type,
+/// or one its own statement builds with `jsonb_agg(jsonb_build_object(..))`
+/// of the platform's tables, never Application data:
+///
+/// - `registry/versions.rs` 1, `registry/admin.rs` 1 (of 2),
+///   `registry/applications.rs` 1 (of 2), `registry/rows.rs` 1 (of 3):
+///   `declared_access` and `serving_declared_access`, the
+///   `StoredDeclaration` the program wrote at deploy.
+/// - `registry/admin.rs` 1, `registry/applications.rs` 1: `contributors`,
+///   `registry/rows.rs` 1: `entries`, built by the statement beside them
+///   from the registry's own rows.
+/// - `registry/rows.rs` 1: `recorded_of`'s `migrations`, the
+///   `StoredMigrations` the program wrote.
+/// - `own_db/structure.rs` 1: `pending`, the `StoredStructure` the program
+///   wrote (`Json(structure)`).
+const TYPED_COLUMNS: [(&str, usize); 5] = [
+    ("crates/vibe/src/own_db/structure.rs", 1),
+    ("crates/vibe/src/registry/admin.rs", 2),
+    ("crates/vibe/src/registry/applications.rs", 2),
+    ("crates/vibe/src/registry/rows.rs", 3),
+    ("crates/vibe/src/registry/versions.rs", 1),
 ];
 
 /// A hand-written `impl` of `Serialize`, `Deserialize`, `Visitor` or
@@ -281,10 +314,72 @@ fn values_and_maps(code: &str) -> usize {
 /// sequence), a list or an `Open` through `read_any`, the member of a held
 /// value through `Open::to_object`.
 fn bare_readers(code: &str) -> usize {
-    occurrences(code, "serde_json::from_slice")
-        + occurrences(code, "serde_json::from_str")
-        + occurrences(code, "serde_json::from_reader")
-        + occurrences(code, "serde_json::Deserializer::from_")
+    // A `use` is counted once, by `json_imports`, and not again as a path.
+    let mut paths = String::new();
+    let mut rest = code;
+    while let Some(at) = rest.find("use serde_json") {
+        paths.push_str(&rest[..at]);
+        rest = rest[at..].find(';').map_or("", |end| &rest[at + end..]);
+    }
+    paths.push_str(rest);
+    let called = occurrences(&paths, "serde_json::from_slice")
+        + occurrences(&paths, "serde_json::from_str")
+        + occurrences(&paths, "serde_json::from_reader")
+        + occurrences(&paths, "serde_json::Deserializer::from_")
+        + occurrences(&paths, "serde_json::de::")
+        + occurrences(&paths, "serde_json::StreamDeserializer");
+    called + json_imports(code)
+}
+
+/// The `use` of `serde_json` that brings a reader in under a short name
+/// (`use serde_json::from_slice;`, `use serde_json::{from_str, Value};`,
+/// `use serde_json::Deserializer;`, `use serde_json::de;`, a glob) or the
+/// crate under another name (`use serde_json as json;`): one each.
+fn json_imports(code: &str) -> usize {
+    const READERS: [&str; 6] = [
+        "from_slice",
+        "from_str",
+        "from_reader",
+        "Deserializer",
+        "StreamDeserializer",
+        "de",
+    ];
+    let mut found = 0;
+    for (at, _) in code.match_indices("use serde_json") {
+        let rest = &code[at + "use serde_json".len()..];
+        let Some(end) = rest.find(';') else {
+            continue;
+        };
+        let item = &rest[..end];
+        if item.trim_start().starts_with("as ") || item.contains('*') {
+            found += 1;
+            continue;
+        }
+        let names = item.trim_start_matches("::");
+        let names = names.trim_start_matches('{').trim_end_matches('}');
+        found += names
+            .split(',')
+            .map(|name| name.split_whitespace().next().unwrap_or(""))
+            .map(|name| name.split("::").next().unwrap_or(""))
+            .filter(|name| READERS.contains(name))
+            .count();
+    }
+    found
+}
+
+/// A `Json<T>` of `tokio_postgres` whose `T` is not `Open`: the column's text
+/// read by a derived reader (`TYPED_COLUMNS`).
+fn typed_columns(code: &str) -> usize {
+    if !code.contains("types::Json") {
+        return 0;
+    }
+    code.match_indices("Json<")
+        .filter(|(at, _)| !code[..*at].chars().next_back().is_some_and(is_word))
+        .filter(|(at, _)| {
+            let inner = &code[at + "Json<".len()..];
+            !(inner.starts_with("Open>") || inner.starts_with("crate::open::Open>"))
+        })
+        .count()
 }
 
 /// `into_value(`: an `Open` taken back to a `Value`.
@@ -553,12 +648,67 @@ fn no_member_is_indexed_by_a_name() {
 #[test]
 fn no_reader_is_called_by_name() {
     check(
-        "`serde_json::from_slice`, `from_str`, `from_reader`",
+        "a `serde_json` reader (`from_slice`, `from_str`, `from_reader`, `Deserializer`, `de`)",
         bare_readers,
         &BARE_READERS,
-        "Read through `crate::open::read` (a struct, from an object only), `read_any` (a list or \
-         an `Open`) or `Open::to_object`: one reader, so that no site forgets to refuse a \
-         sequence.",
+        "Read through `crate::open::read` (a struct, from an object only), `read_any` (a list), \
+         `Open::read` (a value of no fixed shape), `read_seed`, `read_traced` or \
+         `Open::to_object`: one home, so that no site forgets to refuse a sequence or to hold a \
+         member the type ignores to JSON's rules.",
+    );
+}
+
+#[test]
+fn no_column_is_read_into_a_type_past_open() {
+    check(
+        "`Json<T>` of a column with a `T` that is not `Open`",
+        typed_columns,
+        &TYPED_COLUMNS,
+        "Read the column as `Json<Open>` and the type from it with `Open::to` or \
+         `Open::to_object`: a derived reader of the column's text skips a member it does not \
+         name without checking that it is JSON.",
+    );
+}
+
+#[test]
+fn the_reader_counters_count_every_spelling() {
+    // Called by its path.
+    assert_eq!(bare_readers("serde_json::from_slice(b)"), 1);
+    assert_eq!(bare_readers("serde_json::from_str(t)"), 1);
+    assert_eq!(bare_readers("serde_json::from_reader(r)"), 1);
+    assert_eq!(bare_readers("serde_json::Deserializer::from_slice(b)"), 1);
+    assert_eq!(bare_readers("serde_json::Deserializer::from_reader(r)"), 1);
+    assert_eq!(bare_readers("serde_json::de::from_slice(b)"), 1);
+    assert_eq!(bare_readers("serde_json::StreamDeserializer::new(r)"), 1);
+    // Imported under a short name, or the crate under another.
+    assert_eq!(bare_readers("use serde_json::from_slice;"), 1);
+    assert_eq!(bare_readers("use serde_json::{from_str, Value};"), 1);
+    assert_eq!(bare_readers("use serde_json::{from_reader as r, json};"), 1);
+    assert_eq!(bare_readers("use serde_json::Deserializer;"), 1);
+    assert_eq!(bare_readers("use serde_json::de::Deserializer;"), 1);
+    assert_eq!(bare_readers("use serde_json::de;"), 1);
+    assert_eq!(bare_readers("use serde_json::*;"), 1);
+    assert_eq!(bare_readers("use serde_json as json;"), 1);
+    // What is no reader of text.
+    assert_eq!(bare_readers("use serde_json::{Map, Value, json};"), 0);
+    assert_eq!(bare_readers("use serde_json::value::RawValue;"), 0);
+    assert_eq!(
+        bare_readers("crate::open::read(b); Open::read(b); serde_json::to_vec(&x)"),
+        0
+    );
+    assert_eq!(
+        bare_readers("HeaderValue::from_str(t); u8::from_str_radix(d, 16)"),
+        0
+    );
+    // A column read into a type, beside `Open`.
+    let columns = "use tokio_postgres::types::Json;\n\
+        column::<Json<Open>>(row, \"a\"); column::<Json<crate::open::Open>>(row, \"b\");\n\
+        column::<Json<Declared>>(row, \"c\"); let v: Option<Json<Vec<String>>> = x;";
+    assert_eq!(typed_columns(columns), 2);
+    assert_eq!(typed_columns("column::<Json<Declared>>(row, \"c\")"), 0);
+    assert_eq!(
+        typed_columns("use tokio_postgres::types::Json; let x: MyJson<T> = y;"),
+        0
     );
 }
 

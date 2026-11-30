@@ -46,7 +46,7 @@ use crate::clock::ClockError;
 use crate::credentials::secret::Secret;
 use crate::hidden::HiddenText;
 use crate::log;
-use crate::open::{Member, read, read_whole, whole_json};
+use crate::open::{Member, read, whole_json};
 use crate::origin::Scheme;
 use crate::trust::{ConfigError, Refusal};
 
@@ -478,7 +478,7 @@ fn ensure_json(body: &[u8], what: &'static str) -> Result<(), Problem> {
 /// its description; none when the answer is not JSON, whole, or is no
 /// object with an `error` of text.
 fn refusal_code(body: &[u8]) -> Option<String> {
-    read_whole::<TokenRefusal>(body)
+    read::<TokenRefusal>(body)
         .ok()
         .and_then(|refusal| refusal.error.is().map(|code| error_code(code)))
 }

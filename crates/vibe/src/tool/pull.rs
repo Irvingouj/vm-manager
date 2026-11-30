@@ -966,4 +966,31 @@ mod storage_file_tests {
         assert!(!storage_generated(br#"["x"]"#));
         assert!(!storage_generated(b"not json"));
     }
+
+    /// A member the reader ignores, or reads leniently, that is no JSON (a
+    /// number past a float, bytes that are no UTF-8, a lone surrogate,
+    /// nesting past `serde_json`'s limit) makes the file one that cannot be
+    /// read, as the first release's reader (a `serde_json::Value`) had it.
+    #[test]
+    fn a_storage_json_with_a_member_that_is_no_json_cannot_be_read() {
+        let mut deep = vec![b'['; 200];
+        deep.extend(vec![b']'; 200]);
+        for inner in [
+            b"1e400".to_vec(),
+            b"\"\xff\"".to_vec(),
+            br#""\ud800""#.to_vec(),
+            deep,
+        ] {
+            for member in ["note", "kind"] {
+                let mut text = format!(
+                    r#"{{"generated":"{STORAGE_GENERATED}","resource":"files","contact":"c","{member}":"#
+                )
+                .into_bytes();
+                text.extend_from_slice(&inner);
+                text.push(b'}');
+                assert!(read_storage_file(&text).is_none(), "{member}");
+                assert!(!storage_generated(&text), "{member}");
+            }
+        }
+    }
 }

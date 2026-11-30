@@ -598,12 +598,13 @@ pub(super) fn snapshot_types<'w>(
             .insert(column);
     }
     let mut types = BTreeMap::new();
-    let mut reader = serde_json::Deserializer::from_slice(bytes);
-    let read = Snapshot {
-        wanted: &by_table,
-        types: &mut types,
-    }
-    .deserialize(&mut reader);
+    let read = crate::open::read_seed(
+        bytes,
+        Snapshot {
+            wanted: &by_table,
+            types: &mut types,
+        },
+    );
     if read.is_err() {
         types.clear();
     }
@@ -793,4 +794,57 @@ pub(super) fn destroyed(found: Vec<FoundAt>, from: &BTreeMap<ColumnKey, String>)
         destroyed.push(one);
     }
     destroyed
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::{ColumnKey, ColumnRef, snapshot_types};
+
+    fn snapshot(extra: &[u8]) -> Vec<u8> {
+        let mut text = br#"{"version":"7","tables":{"public.t":{"name":"t","schema":"","columns":{"a":{"name":"a","type":"integer"}}}},"x":"#.to_vec();
+        text.extend_from_slice(extra);
+        text.push(b'}');
+        text
+    }
+
+    fn wanted() -> [ColumnRef<'static>; 1] {
+        [ColumnRef {
+            schema: "public",
+            table: "t",
+            column: "a",
+        }]
+    }
+
+    /// The type of a wanted column is read where the snapshot is JSON
+    /// whole; a member the reader skips that is no JSON (a number past a
+    /// float, bytes that are no UTF-8, a lone surrogate, nesting past
+    /// `serde_json`'s limit) makes it a snapshot that cannot be read, which
+    /// gives no type.
+    #[test]
+    fn a_snapshot_is_read_only_when_it_is_json_whole() {
+        let read = snapshot_types(&snapshot(b"[1e300,null]"), wanted());
+        let key = ColumnKey {
+            schema: "public".to_owned(),
+            table: "t".to_owned(),
+            column: "a".to_owned(),
+        };
+        assert_eq!(read.get(&key).map(String::as_str), Some("integer"));
+        let mut deep = vec![b'['; 200];
+        deep.extend(vec![b']'; 200]);
+        for inner in [
+            b"1e400".to_vec(),
+            b"\"\xff\"".to_vec(),
+            br#""\ud800""#.to_vec(),
+            deep,
+        ] {
+            assert!(
+                snapshot_types(&snapshot(&inner), wanted()).is_empty(),
+                "{}",
+                String::from_utf8_lossy(&inner)
+            );
+        }
+        let mut trailing = snapshot(b"1");
+        trailing.extend_from_slice(b" x");
+        assert!(snapshot_types(&trailing, wanted()).is_empty());
+    }
 }

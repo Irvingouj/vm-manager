@@ -43,7 +43,7 @@ use super::{
 };
 use crate::body::{self, ReadFailure};
 use crate::log::RequestFacts;
-use crate::open::ObjectOnly;
+use crate::open::TracedError;
 use crate::route_table::{Head, Taking};
 use crate::sign_in::{SignIn, SignedIn};
 use crate::tool_credentials::Digest;
@@ -443,21 +443,20 @@ impl<T: DeserializeOwned + Sends> ApiJson<T> {
     /// for one), each member of the struct once, no member the struct does
     /// not have (what [`Sends`] holds of `T`), whatever the `content-type`
     /// says. A problem is `400` `malformed` and names the member (its path,
-    /// as `a.b[2]`) and the place, never a value.
+    /// as `a.b[2]`) and the place, never a value. The body is JSON whole,
+    /// also in a member a nested type ignores (`open::read_traced`).
     pub(crate) fn parse(bytes: &[u8]) -> Result<T, ApiError> {
-        let mut reader = serde_json::Deserializer::from_slice(bytes);
-        let read = serde_path_to_error::deserialize::<_, ObjectOnly<T>>(&mut reader);
         let refused = |problem| ApiError::Malformed {
             problem,
             form: T::FORM,
         };
-        match read {
-            // Anything after the object is not JSON.
-            Ok(read) => reader
-                .end()
-                .map(|()| read.0)
-                .map_err(|_| refused(BodyProblem::NotJson)),
-            Err(error) => Err(refused(BodyProblem::of(error.inner(), error.path()))),
+        match crate::open::read_traced::<T>(bytes) {
+            Ok(read) => Ok(read),
+            Err(TracedError::At(error)) => {
+                Err(refused(BodyProblem::of(error.inner(), error.path())))
+            }
+            // Anything after the object, or a member that is not JSON.
+            Err(TracedError::NotJson(_)) => Err(refused(BodyProblem::NotJson)),
         }
     }
 
@@ -1170,6 +1169,64 @@ mod tests {
         assert_eq!(reason(&answer), "stand-in-sign-in");
         let answer = send(Method::POST, "/named", &[ADA], b"[".to_vec()).await;
         assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+    }
+
+    /// A body whose nested type ignores a member it does not name: that
+    /// member must still be JSON (a number past a float, bytes that are no
+    /// UTF-8, a lone surrogate, nesting past `serde_json`'s limit are refused as
+    /// `malformed`, not JSON), and JSON there is taken.
+    #[test]
+    fn a_member_a_nested_type_ignores_is_held_to_json() {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Outer {
+            #[expect(dead_code, reason = "read only to be judged")]
+            inner: Inner,
+        }
+        #[derive(Deserialize)]
+        struct Inner {
+            #[expect(dead_code, reason = "read only to be judged")]
+            name: String,
+        }
+        impl Sends for Outer {
+            const FORM: &'static str = r#"{ "inner": { "name": "<name>" } }"#;
+        }
+        let with = |inner: &[u8]| {
+            let mut body = br#"{"inner":{"name":"a","x":"#.to_vec();
+            body.extend_from_slice(inner);
+            body.extend_from_slice(b"}}");
+            body
+        };
+        let mut deep = vec![b'['; 200];
+        deep.extend(vec![b']'; 200]);
+        for inner in [
+            b"1e400".to_vec(),
+            b"\"\xff\"".to_vec(),
+            br#""\ud800""#.to_vec(),
+            deep,
+        ] {
+            let read = ApiJson::<Outer>::parse(&with(&inner));
+            assert!(
+                matches!(
+                    read,
+                    Err(ApiError::Malformed {
+                        problem: BodyProblem::NotJson,
+                        ..
+                    })
+                ),
+                "{}",
+                String::from_utf8_lossy(&inner)
+            );
+        }
+        assert!(ApiJson::<Outer>::parse(&with(b"[1e300,{\"y\":null}]")).is_ok());
+        // What the type itself refuses keeps its words.
+        assert!(matches!(
+            ApiJson::<Member>::parse(br#"{"name":"a","x":1e400}"#),
+            Err(ApiError::Malformed {
+                problem: BodyProblem::Unknown(_),
+                ..
+            })
+        ));
     }
 
     #[tokio::test]

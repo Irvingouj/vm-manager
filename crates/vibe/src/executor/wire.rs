@@ -1413,7 +1413,7 @@ fn decode(type_oid: u32, text: &[u8]) -> Open {
             .ok()
             .and_then(serde_json::Number::from_f64)
             .map(Open::number),
-        oid::JSON | oid::JSONB => crate::open::read_any_str(&text).ok(),
+        oid::JSON | oid::JSONB => Open::read_str(&text).ok(),
         _ => None,
     };
     typed.unwrap_or_else(|| Open::text(text.into_owned()))

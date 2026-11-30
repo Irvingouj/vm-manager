@@ -1216,7 +1216,7 @@ pub(super) async fn bundle(
             )
         }),
         Some(2) => {
-            let answer: Option<BundleAnswer> = crate::open::read_any::<Open>(ran.out.bytes())
+            let answer: Option<BundleAnswer> = Open::read(ran.out.bytes())
                 .ok()
                 .and_then(|open| open.to_object::<BundleAnswer>().ok());
             let Some(BundleAnswer {

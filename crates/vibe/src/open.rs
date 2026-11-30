@@ -32,6 +32,18 @@ use serde_json::Value;
 pub struct Open(Value);
 
 impl Open {
+    /// `bytes` read as a value of no fixed shape: an answer, a file or a
+    /// cell held as it is. Every member is read into the value, so the text
+    /// is held to JSON's rules whole ([`whole_json`]) in this one pass.
+    pub fn read(bytes: &[u8]) -> Result<Self, serde_json::Error> {
+        serde_json::from_slice(bytes).map(Self)
+    }
+
+    /// [`Open::read`] of text.
+    pub fn read_str(text: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(text).map(Self)
+    }
+
     /// The value read as `T`: a reader that needs a member of it makes a
     /// type for it and reads it here, never by walking the value.
     pub fn to<T: DeserializeOwned>(&self) -> Result<T, serde_json::Error> {
@@ -173,48 +185,161 @@ where
         .unwrap_or_default())
 }
 
+// The readers of JSON text (ADR 0029, and its addendum of 2026-11-30 on
+// whole JSON). Every text the program reads as JSON is read here, and every
+// reader here holds the whole text to JSON's rules, also in the members the
+// type does not name: a derived reader skips such a member through
+// `serde::de::IgnoredAny`, and `serde_json` skips it without its checks (a
+// number past a float, bytes that are no UTF-8, a lone surrogate, nesting
+// past `serde_json`'s limit are all skipped as if they were JSON). The typed
+// read goes first, so a text it refuses is refused with the words it was
+// before; a text it takes is then held whole by [`whole_json`], one more pass
+// that holds nothing. `blackbox/tests/structure_json.rs` holds that no other file calls
+// a reader of `serde_json`.
+
 /// `bytes` read as a `T` from a JSON object, and from nothing else: the
 /// one reader of a file or an answer the program does not make in the same
 /// breath (ADR 0029). A derived struct reader also takes a sequence (its
 /// members in order), which would read `["storage", "read"]` as a
 /// Resource; this refuses it. Trailing characters are refused as
-/// `serde_json` does. For a `T` that is a list or a scalar, [`read_any`].
+/// `serde_json` does, and so is a text that is not JSON in a member `T`
+/// ignores ([`whole_json`]). For a `T` that is a list or a scalar,
+/// [`read_any`].
 pub fn read<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, serde_json::Error> {
-    serde_json::from_slice::<ObjectOnly<T>>(bytes).map(|only| only.0)
+    let read = serde_json::from_slice::<ObjectOnly<T>>(bytes)?;
+    whole_json(bytes)?;
+    Ok(read.0)
 }
 
 /// Whether `bytes` are JSON as a value of no fixed shape takes it, whatever
 /// their shape: every number within a float's range, every text valid UTF-8
-/// with no lone surrogate, at most 128 levels deep, nothing after it. A
-/// derived reader skips a member its type does not name without those checks
-/// (`serde::de::IgnoredAny`), so it reads texts that are not JSON there; this
-/// is the check that refuses them, for content an outsider fills in and the
-/// program judges (an identity provider's token, keys and documents).
+/// with no lone surrogate, no deeper than `serde_json`'s limit (127 levels),
+/// nothing after it. A derived reader skips a member its type does not name
+/// without those checks (`serde::de::IgnoredAny`), so it reads texts that
+/// are not JSON there; this is the check that refuses them. It reads every value through
+/// `deserialize_any`, as a `serde_json::Value` is read, and keeps none of
+/// it ([`Checked`]): what it costs is one more pass over the text, and a
+/// text with an escape copied once into `serde_json`'s scratch buffer.
 pub fn whole_json(bytes: &[u8]) -> Result<(), serde_json::Error> {
-    serde_json::from_slice::<Value>(bytes).map(drop)
+    serde_json::from_slice::<Checked>(bytes).map(drop)
 }
 
-/// [`read`] of a text first held whole by [`whole_json`]: a member the type
-/// ignores is refused where it is not JSON, as the type's own members are.
-pub fn read_whole<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, serde_json::Error> {
-    whole_json(bytes)?;
-    read(bytes)
+/// [`whole_json`] of what `reader` gives, read as it comes and never held
+/// (a file of any size: `tool/drizzle.rs`'s snapshots).
+pub fn whole_json_from(reader: impl std::io::Read) -> Result<(), serde_json::Error> {
+    let mut json = serde_json::Deserializer::from_reader(reader);
+    Checked::deserialize(&mut json)?;
+    json.end()
 }
 
 /// [`read`] of text.
 pub fn read_str<T: DeserializeOwned>(text: &str) -> Result<T, serde_json::Error> {
-    serde_json::from_str::<ObjectOnly<T>>(text).map(|only| only.0)
+    read(text.as_bytes())
 }
 
-/// `bytes` read as a `T` that is not an object (a list, a text, an
-/// [`Open`]): the same reader, with no object required.
+/// `bytes` read as a `T` that is not an object (a list, a text): the same
+/// reader, with no object required. An [`Open`] is read by [`Open::read`],
+/// which holds every member and so needs no second pass.
 pub fn read_any<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, serde_json::Error> {
-    serde_json::from_slice(bytes)
+    let read = serde_json::from_slice::<T>(bytes)?;
+    whole_json(bytes)?;
+    Ok(read)
 }
 
 /// [`read_any`] of text.
 pub fn read_any_str<T: DeserializeOwned>(text: &str) -> Result<T, serde_json::Error> {
-    serde_json::from_str(text)
+    read_any(text.as_bytes())
+}
+
+/// `bytes` read by `seed` (a reader that streams a large text into what it
+/// keeps, `tool/data_loss.rs`'s snapshot), then held whole like [`read`]:
+/// nothing may follow the value, and a member the seed skips must be JSON.
+pub fn read_seed<'de, S: serde::de::DeserializeSeed<'de>>(
+    bytes: &'de [u8],
+    seed: S,
+) -> Result<S::Value, serde_json::Error> {
+    let mut json = serde_json::Deserializer::from_slice(bytes);
+    let read = seed.deserialize(&mut json)?;
+    json.end()?;
+    whole_json(bytes)?;
+    Ok(read)
+}
+
+/// `bytes` read as a `T` from a JSON object, with the path of the member a
+/// refusal is about (`a.b[2]`): the API's reader of a request's body
+/// (`api::extract::ApiJson`). Held whole like [`read`].
+pub fn read_traced<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, TracedError> {
+    let mut json = serde_json::Deserializer::from_slice(bytes);
+    let read = serde_path_to_error::deserialize::<_, ObjectOnly<T>>(&mut json)?;
+    json.end().map_err(TracedError::NotJson)?;
+    whole_json(bytes).map_err(TracedError::NotJson)?;
+    Ok(read.0)
+}
+
+/// Why [`read_traced`] did not read a `T`.
+#[derive(Debug, thiserror::Error)]
+pub enum TracedError {
+    /// The typed reading failed, at a member it names.
+    #[error("{0}")]
+    At(#[from] serde_path_to_error::Error<serde_json::Error>),
+    /// The text is not JSON past what the type read: something follows the
+    /// object, or a member the type ignores is not JSON.
+    #[error("{0}")]
+    NotJson(serde_json::Error),
+}
+
+/// A JSON value read only to be held to JSON's rules and dropped: every
+/// value through `deserialize_any`, as a `serde_json::Value` is read (which
+/// checks a number's range, a text's UTF-8 and escapes, and the depth), and
+/// nothing kept.
+struct Checked;
+
+impl<'de> Deserialize<'de> for Checked {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(Checked)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for Checked {
+    type Value = Checked;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Checked, E> {
+        Ok(Checked)
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Checked, E> {
+        Ok(Checked)
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Checked, E> {
+        Ok(Checked)
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Checked, E> {
+        Ok(Checked)
+    }
+
+    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Checked, E> {
+        Ok(Checked)
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Checked, E> {
+        Ok(Checked)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Checked, A::Error> {
+        while seq.next_element::<Checked>()?.is_some() {}
+        Ok(Checked)
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Checked, A::Error> {
+        while map.next_entry::<Checked, Checked>()?.is_some() {}
+        Ok(Checked)
+    }
 }
 
 /// The cells of the rows a database answered, each row a JSON array: what a
@@ -421,10 +546,13 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for ObjectOnly<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Open, read, read_any, read_str, read_whole, whole_json};
+    use super::{
+        Open, TracedError, read, read_any, read_any_str, read_seed, read_str, read_traced,
+        whole_json, whole_json_from,
+    };
 
     /// Texts a derived reader takes in a member it ignores and that are no
-    /// JSON: `read` reads each, `whole_json` and `read_whole` refuse each.
+    /// JSON: every reader of this file refuses each.
     fn not_json_in_an_ignored_member() -> Vec<(&'static str, Vec<u8>)> {
         let mut deep = br#"{"name":"a","x":"#.to_vec();
         deep.extend(std::iter::repeat_n(b'[', 200));
@@ -444,22 +572,97 @@ mod tests {
         ]
     }
 
+    /// A derived reader of its own, as the program read before every reader
+    /// held the text whole: it takes each of the texts.
+    fn skipped_unread(body: &[u8]) -> bool {
+        serde_json::from_slice::<Named>(body).is_ok()
+    }
+
     #[test]
-    fn read_whole_refuses_what_is_no_json_in_a_member_the_type_ignores() {
+    fn every_reader_refuses_what_is_no_json_in_a_member_the_type_ignores() {
         for (what, body) in not_json_in_an_ignored_member() {
-            assert!(read::<Named>(&body).is_ok(), "read takes {what}");
+            assert!(skipped_unread(&body), "a derived reader alone takes {what}");
             assert!(whole_json(&body).is_err(), "whole_json refuses {what}");
             assert!(
-                read_whole::<Named>(&body).is_err(),
-                "read_whole refuses {what}"
+                whole_json_from(&body[..]).is_err(),
+                "whole_json_from refuses {what}"
+            );
+            assert!(read::<Named>(&body).is_err(), "read refuses {what}");
+            assert!(read_any::<Named>(&body).is_err(), "read_any refuses {what}");
+            if let Ok(text) = std::str::from_utf8(&body) {
+                assert!(read_str::<Named>(text).is_err(), "read_str refuses {what}");
+                assert!(
+                    read_any_str::<Named>(text).is_err(),
+                    "read_any_str refuses {what}"
+                );
+                assert!(
+                    Open::read_str(text).is_err(),
+                    "Open::read_str refuses {what}"
+                );
+            }
+            assert!(Open::read(&body).is_err(), "Open::read refuses {what}");
+            assert!(
+                matches!(read_traced::<Named>(&body), Err(TracedError::NotJson(_))),
+                "read_traced refuses {what} as no JSON"
+            );
+            assert!(
+                read_seed(&body, std::marker::PhantomData::<Named>).is_err(),
+                "read_seed refuses {what}"
             );
         }
+    }
+
+    #[test]
+    fn every_reader_takes_json_in_a_member_the_type_ignores() {
+        let body = b"{\"name\":\"a\",\"x\":[1e300,\"\\u00e9\",{\"y\":null}],\"z\":-1}";
+        let named = Some(Named { name: "a".into() });
+        assert!(whole_json(body).is_ok());
+        assert!(whole_json_from(&body[..]).is_ok());
+        assert_eq!(read::<Named>(body).ok(), named);
+        assert_eq!(read_any::<Named>(body).ok(), named);
+        assert_eq!(read_traced::<Named>(body).ok(), named);
         assert_eq!(
-            read_whole::<Named>(b"{\"name\":\"a\",\"x\":[1e300,\"\\u00e9\"]}").ok(),
-            Some(Named { name: "a".into() })
+            read_seed(body, std::marker::PhantomData::<Named>).ok(),
+            named
         );
-        assert!(read_whole::<Named>(br#"["a"]"#).is_err());
+        assert!(Open::read(body).is_ok());
+        // Nesting is taken exactly as deep as a value of no fixed shape
+        // takes it (`serde_json`'s limit: 127 levels, the object counted),
+        // in a member the type ignores too.
+        let nested = |levels: usize| {
+            let mut text = br#"{"name":"a","x":"#.to_vec();
+            text.extend(std::iter::repeat_n(b'[', levels - 1));
+            text.extend(std::iter::repeat_n(b']', levels - 1));
+            text.push(b'}');
+            text
+        };
+        for levels in 120..=135 {
+            assert_eq!(
+                read::<Named>(&nested(levels)).is_ok(),
+                Open::read(&nested(levels)).is_ok(),
+                "{levels} levels"
+            );
+        }
+        assert!(read::<Named>(&nested(127)).is_ok());
+        assert!(read::<Named>(&nested(128)).is_err());
+        assert!(skipped_unread(&nested(128)));
+        assert!(read::<Named>(br#"["a"]"#).is_err());
         assert!(whole_json(br#"["a"]"#).is_ok());
+        assert!(whole_json(br#"{"a":1} x"#).is_err());
+        assert!(whole_json_from(&br#"{"a":1} x"#[..]).is_err());
+        assert!(read_seed(br#"{"name":"a"} x"#, std::marker::PhantomData::<Named>).is_err());
+    }
+
+    #[test]
+    fn read_traced_names_the_member_where_the_type_refuses() {
+        let Err(TracedError::At(error)) = read_traced::<Named>(br#"{"name":7,"x":1e400}"#) else {
+            panic!("a member of the wrong type is refused at its path");
+        };
+        assert_eq!(error.path().to_string(), "name");
+        assert!(matches!(
+            read_traced::<Named>(br#"{"name":"a"} x"#),
+            Err(TracedError::NotJson(_))
+        ));
     }
 
     #[derive(Debug, PartialEq, serde::Deserialize)]

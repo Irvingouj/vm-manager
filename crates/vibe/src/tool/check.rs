@@ -437,7 +437,7 @@ pub(super) async fn manifest(
     let answer: Option<ManifestAnswer> = if ran.out.over {
         None
     } else {
-        crate::open::read_any::<Open>(ran.out.bytes())
+        Open::read(ran.out.bytes())
             .ok()
             .map(|open| open.to_object::<ManifestAnswer>().unwrap_or_default())
     };

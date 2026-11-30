@@ -187,7 +187,12 @@ fn fields_of(fields: &impl Serialize) -> Fields {
         }
         return object;
     };
-    if let Ok(object) = crate::open::read_str::<Fields>(&text) {
+    // Text `serde_json` wrote a line above, never an outsider's: read back
+    // without `open`'s second pass over it, which every record would pay
+    // (counted in `structure_json.rs`, `BARE_READERS`).
+    if let Ok(object) =
+        serde_json::from_str::<crate::open::ObjectOnly<Fields>>(&text).map(|only| only.0)
+    {
         return object;
     }
     let mut object = Fields::new();

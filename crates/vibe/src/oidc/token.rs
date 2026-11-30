@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 
 use crate::credentials::secret::{Secret, same};
 use crate::hidden::HiddenText;
-use crate::open::{Member, ObjectOnly, read, read_whole};
+use crate::open::{Member, ObjectOnly, read};
 use crate::user::UserId;
 
 /// The clock difference allowed on `exp`, `nbf` and `iat`, in seconds.
@@ -87,7 +87,7 @@ impl Keys {
     /// and EC on P-256, meant for signatures), at most [`MAX_KEYS`]; `None`
     /// when it is not a JWKS, or not JSON in a member the platform ignores.
     pub fn read(body: &[u8]) -> Option<Self> {
-        let jwks: Jwks = read_whole(body).ok()?;
+        let jwks: Jwks = read(body).ok()?;
         let keys = jwks
             .keys
             .into_iter()
@@ -313,7 +313,7 @@ pub fn verify(
     let header_fields: Header = URL_SAFE_NO_PAD
         .decode(header)
         .ok()
-        .and_then(|bytes| read_whole(&bytes).ok())
+        .and_then(|bytes| read(&bytes).ok())
         .ok_or(Refused::Invalid("its header cannot be read"))?;
     let Some(alg) = header_fields.alg.is().and_then(|alg| Alg::of(alg)) else {
         return Err(Refused::Invalid("it is not signed with RS256 or ES256"));
@@ -368,7 +368,7 @@ pub fn verify(
         .map_err(|_| Refused::Invalid("its claims cannot be read"))?;
     // Read whole, as JSON in every member, before any claim is judged.
     let claims: Registered =
-        read_whole(&payload).map_err(|_| Refused::Invalid("its claims cannot be read"))?;
+        read(&payload).map_err(|_| Refused::Invalid("its claims cannot be read"))?;
     check_claims(&claims, expected, now)?;
     // The configured Groups claim is any member of the same payload, whatever
     // its name (even a registered one), so the payload is read once more for

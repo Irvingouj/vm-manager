@@ -2888,4 +2888,22 @@ mod old_bytes {
             Some(V0_1_4)
         );
     }
+
+    /// A member the marker's reader ignores must still be JSON, as it was
+    /// when the marker was read as a `serde_json::Value` (v0.1.4): a marker
+    /// with a number past a float, a lone surrogate or nesting past
+    /// `serde_json`'s limit there names no Resource.
+    #[test]
+    fn a_marker_with_a_member_that_is_no_json_is_not_read() {
+        let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+        for inner in ["1e400", r#""\ud800""#, deep.as_str()] {
+            let text = format!(r#"{{"resource":"files","note":{inner}}}"#);
+            assert!(
+                crate::open::read_str::<MarkerFile>(&text).is_err(),
+                "{inner}"
+            );
+        }
+        let text = r#"{"resource":"files","note":[1e300,"é"]}"#;
+        assert!(crate::open::read_str::<MarkerFile>(text).is_ok());
+    }
 }

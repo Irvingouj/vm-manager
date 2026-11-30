@@ -673,7 +673,7 @@ fn answer(
     let mut rows = shaped.rows.into_iter();
     let count = kept.len();
     let parse = |text: Option<String>| {
-        text.and_then(|t| crate::open::read_any_str::<Open>(&t).ok())
+        text.and_then(|t| Open::read_str(&t).ok())
             .unwrap_or_default()
     };
     let mut changes = Vec::with_capacity(count);

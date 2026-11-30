@@ -269,13 +269,11 @@ fn read_migrations(copy: &Path, sql: &BTreeSet<String>) -> Result<(), Unreadable
             why: format!("cannot be read ({error})"),
             stray: Stray::Absent,
         })?;
-        serde_json::from_reader::<_, serde::de::IgnoredAny>(io::BufReader::new(opened)).map_err(
-            |error| Unreadable {
-                file,
-                why: format!("is not a snapshot drizzle-kit writes ({error})"),
-                stray: Stray::Absent,
-            },
-        )?;
+        crate::open::whole_json_from(io::BufReader::new(opened)).map_err(|error| Unreadable {
+            file,
+            why: format!("is not a snapshot drizzle-kit writes ({error})"),
+            stray: Stray::Absent,
+        })?;
     }
 
     let tags: BTreeSet<String> = journal

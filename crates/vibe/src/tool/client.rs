@@ -359,7 +359,7 @@ where
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.starts_with("application/json"));
         let json = if is_json {
-            crate::open::read_any(&body).ok()
+            Open::read(&body).ok()
         } else {
             None
         };
