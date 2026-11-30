@@ -2038,7 +2038,7 @@ mod application_view_tests {
                 "added_by": "u0", "added_at": "2026-01-01T00:00:00.000000Z"}],
             "shared_with": {"everyone": false, "groups": 1, "people": 2},
             "disabled": {"since": "2026-01-01T00:00:00.000000Z", "by": "admin"},
-            "usage": {"days": 30, "from": "t1", "requests": 5, "users": 2}}],
+            "usage": {"days": 30, "from": "2026-01-01", "requests": 5, "users": 2}}],
             "next": "shop"})
     }
 

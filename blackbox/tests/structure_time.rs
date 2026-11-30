@@ -726,18 +726,11 @@ const NAMED: &[(&str, usize, &str)] = &[
 ];
 const UNCAST: &[(&str, usize, &str)] = &[];
 const SYSTEM_CLOCK: &[(&str, usize, &str)] = &[];
-const SQL: &[(&str, usize, &str)] = &[
-    (
-        "crates/vibe/src/own_db_schema.sql",
-        1,
-        "`EXTRACT(epoch FROM transaction_timestamp())` in the history trigger of an Application's own database: the Change history key is the commit's microseconds since the epoch as text (`<n>` after `/`), which the stored rows already have; the tenant's own schema runs in the tenant's database, where the program's types are not",
-    ),
-    (
-        "crates/vibe/src/registry/admin.rs",
-        1,
-        "`to_char(p.from_day, 'YYYY-MM-DD')`: a `date` column, a day and not a point in time, written as the API's `usage.from` text (`AdminApplication.usage_from`); no type holds a day yet",
-    ),
-];
+const SQL: &[(&str, usize, &str)] = &[(
+    "crates/vibe/src/own_db_schema.sql",
+    1,
+    "`EXTRACT(epoch FROM transaction_timestamp())` in the history trigger of an Application's own database: the Change history key is the commit's microseconds since the epoch as text (`<n>` after `/`), which the stored rows already have; the tenant's own schema runs in the tenant's database, where the program's types are not",
+)];
 const ARITHMETIC: &[(&str, usize, &str)] = &[];
 
 #[test]

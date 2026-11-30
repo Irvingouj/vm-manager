@@ -186,6 +186,7 @@ impl DatabaseAddress {
         if let Some(password) = &self.password {
             config.password(password.expose());
         }
+        super::detect_dead_peers(&mut config);
         config
     }
 }

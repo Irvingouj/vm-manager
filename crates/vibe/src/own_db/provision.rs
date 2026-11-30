@@ -734,6 +734,7 @@ impl OwnDatabases {
             .dbname(&names.database)
             .application_name("vibe")
             .connect_timeout(CONNECT_TIMEOUT);
+        crate::platform_db::detect_dead_peers(&mut config);
         config.options(crate::platform_db::startup_options(search_path, None));
         Connection::open(&config, CONNECT_TIMEOUT).await
     }

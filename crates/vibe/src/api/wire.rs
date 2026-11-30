@@ -28,7 +28,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::answer::{ErrorBody, NoExtras, RefusalReason};
-use crate::calendar::Timestamp;
+use crate::calendar::{Day, Timestamp};
 use crate::open::Open;
 pub(crate) use crate::own_db::Recorded;
 use crate::registry::{DeclaredAccess, Entry, Named, VersionRecord};
@@ -413,7 +413,7 @@ pub(crate) struct AdminApplicationView<'a> {
     pub contributors: Vec<EntryView<'a>>,
     pub shared_with: SharedCountsView,
     pub disabled: Option<DisabledView<'a>>,
-    pub usage: UsageView<'a>,
+    pub usage: UsageView,
 }
 
 /// How many it is shared with.
@@ -426,9 +426,9 @@ pub(crate) struct SharedCountsView {
 
 /// An Application's use in the last `days` days.
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
-pub(crate) struct UsageView<'a> {
+pub(crate) struct UsageView {
     pub days: u8,
-    pub from: Cow<'a, str>,
+    pub from: Day,
     pub requests: i64,
     pub users: i64,
 }
@@ -1452,7 +1452,7 @@ mod view_tests {
                 disabled: None,
                 usage: UsageView {
                     days: 30,
-                    from: Cow::Borrowed("t0"),
+                    from: Day::test("2026-01-01"),
                     requests: 5,
                     users: 2,
                 },
@@ -1470,7 +1470,7 @@ mod view_tests {
                 "declared_more": 3, "contributors": [entry_wire()],
                 "shared_with": {"everyone": false, "groups": 1, "people": 2},
                 "disabled": null,
-                "usage": {"days": 30, "from": "t0", "requests": 5, "users": 2}}],
+                "usage": {"days": 30, "from": "2026-01-01", "requests": 5, "users": 2}}],
                 "next": "shop"}),
         );
     }

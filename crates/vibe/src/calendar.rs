@@ -337,6 +337,100 @@ impl ToSql for Timestamp {
     to_sql_checked!();
 }
 
+/// Days from 1970-01-01 to 2000-01-01, the epoch of a Postgres `date`.
+const POSTGRES_EPOCH_DAYS: i64 = 10_957;
+
+/// A day of the civil calendar, with no time of day and no zone: what a
+/// `date` column holds. Read from the column by `FromSql`, written as JSON in
+/// the one form `YYYY-MM-DD` by `Serialize`, read from that text by
+/// `Deserialize`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Day {
+    /// Whole days since 1970-01-01, before it negative.
+    unix_days: i64,
+}
+
+impl Day {
+    /// The day `YYYY-MM-DD` (a year before 1 with a `-`, as [`Timestamp::text`]
+    /// writes it).
+    pub(crate) fn text(self) -> String {
+        // A `date` column holds an `i32` of days: the seconds fit an `i64`.
+        Timestamp::from_unix_seconds(self.unix_days.saturating_mul(86_400)).day()
+    }
+
+    /// The day [`Day::text`] wrote, `None` for a text that is not a day of
+    /// the calendar (a month 13, a February 30, a year of other than four
+    /// digits).
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        if text.len() != 10 {
+            return None;
+        }
+        let at_midnight = Timestamp::parse_asked(&format!("{text}T00:00:00Z"))?;
+        Some(Self {
+            unix_days: at_midnight.unix_days(),
+        })
+    }
+}
+
+/// For a person: the same text as [`Day::text`]; a word an outsider reads is
+/// `text`, a method.
+impl std::fmt::Display for Day {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text())
+    }
+}
+
+impl Serialize for Day {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.text())
+    }
+}
+
+impl<'de> Deserialize<'de> for Day {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Text;
+        impl Visitor<'_> for Text {
+            type Value = Day;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a day as YYYY-MM-DD text")
+            }
+            fn visit_str<E: de::Error>(self, text: &str) -> Result<Day, E> {
+                Day::parse(text).ok_or_else(|| E::custom("not a day as YYYY-MM-DD text"))
+            }
+        }
+        deserializer.deserialize_str(Text)
+    }
+}
+
+impl<'a> FromSql<'a> for Day {
+    fn from_sql(
+        ty: &Type,
+        raw: &'a [u8],
+    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        let _ = ty;
+        let days = postgres_protocol::types::date_from_sql(raw)?;
+        if days == i32::MAX || days == i32::MIN {
+            return Err(Box::new(TimestampError::Infinite));
+        }
+        Ok(Self {
+            unix_days: i64::from(days) + POSTGRES_EPOCH_DAYS,
+        })
+    }
+
+    fn accepts(ty: &Type) -> bool {
+        *ty == Type::DATE
+    }
+}
+
+#[cfg(test)]
+impl Day {
+    /// The day `text` says, for the tests' fixtures; 1970-01-01 for a text
+    /// that is none.
+    pub(crate) fn test(text: &str) -> Self {
+        Self::parse(text).unwrap_or(Self { unix_days: 0 })
+    }
+}
+
 /// A civil date and time in UTC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Civil {
@@ -518,7 +612,7 @@ fn parse_rfc3339(text: &str, years: Years) -> Option<Timestamp> {
 mod tests {
     use std::time::Duration;
 
-    use super::{Timestamp, civil, rfc3339};
+    use super::{Day, Timestamp, civil, rfc3339};
 
     #[test]
     fn rfc3339_of_known_instants() {
@@ -732,5 +826,66 @@ mod tests {
             super::Finite::from_sql_null(&Type::TIMESTAMPTZ).ok(),
             Some(super::Finite(None))
         );
+    }
+
+    /// A `date` column is read as the day it holds and written as
+    /// `YYYY-MM-DD` (what `to_char(.., 'YYYY-MM-DD')` made of it): the days
+    /// are counted from 2000-01-01, a day before it is negative.
+    #[test]
+    fn a_day_is_read_from_a_date_column_and_written_as_its_text() {
+        use tokio_postgres::types::{FromSql, Type};
+        let table: [(i32, &str); 6] = [
+            (0, "2000-01-01"),
+            (-1, "1999-12-31"),
+            (59, "2000-02-29"),
+            (-10_957, "1970-01-01"),
+            (-36_524, "1900-01-01"),
+            (9_496, "2025-12-31"),
+        ];
+        for (days, text) in table {
+            let day = Day::from_sql(&Type::DATE, &days.to_be_bytes()).ok();
+            assert_eq!(day.map(Day::text).as_deref(), Some(text), "{days} days");
+            assert_eq!(
+                day.and_then(|d| serde_json::to_string(&d).ok()),
+                Some(format!("\"{text}\""))
+            );
+            // Round trip through the text.
+            assert_eq!(Day::parse(text), day, "{text}");
+            assert_eq!(
+                serde_json::from_str::<Day>(&format!("\"{text}\"")).ok(),
+                day
+            );
+        }
+    }
+
+    #[test]
+    fn a_day_of_a_leap_year_and_a_day_that_is_none_of_the_calendar() {
+        assert!(Day::parse("2024-02-29").is_some());
+        for refused in [
+            "2023-02-29",
+            "2026-13-01",
+            "2026-00-10",
+            "2026-11-31",
+            "2026-1-01",
+            "26-11-01",
+            "2026-11-011",
+            "2026-11-01T00:00:00Z",
+            "",
+        ] {
+            assert_eq!(Day::parse(refused), None, "{refused:?}");
+            assert!(serde_json::from_str::<Day>(&format!("{refused:?}")).is_err());
+        }
+    }
+
+    #[test]
+    fn a_date_of_infinity_is_an_error_and_not_a_panic() {
+        use tokio_postgres::types::{FromSql, Type};
+        for infinite in [i32::MAX, i32::MIN] {
+            let error = Day::from_sql(&Type::DATE, &infinite.to_be_bytes());
+            assert!(error.is_err(), "{infinite}");
+        }
+        // A cut-short value is an error as well.
+        assert!(Day::from_sql(&Type::DATE, &[0, 1]).is_err());
+        assert!(!<Day as FromSql>::accepts(&Type::TIMESTAMPTZ));
     }
 }

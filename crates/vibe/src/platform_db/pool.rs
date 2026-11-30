@@ -23,6 +23,43 @@ use super::prepared::Client;
 use super::DbError;
 use crate::log;
 
+/// How long a connection sits idle before the first keepalive probe goes out.
+/// With [`KEEPALIVE_INTERVAL`] and [`KEEPALIVE_RETRIES`] a peer that went
+/// away without a close or a reset (a dropped network path) is found at the
+/// latest `15 + 3 * 5 = 30` seconds after its last answer, well inside a
+/// minute; `tokio-postgres`'s default is 2 hours, so a pooled connection
+/// that died quietly would be reused and its operation would wait the whole
+/// operation limit (ADR 0038, "The pool stays ours").
+const KEEPALIVE_IDLE: Duration = Duration::from_secs(15);
+/// The time between keepalive probes once the first has gone unanswered.
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
+/// How many probes go unanswered before the kernel ends the connection.
+const KEEPALIVE_RETRIES: u32 = 3;
+/// How long sent data may stay unacknowledged before the kernel ends the
+/// connection (Linux's `TCP_USER_TIMEOUT`; `tokio-postgres` ignores it
+/// elsewhere): a connection with a request in flight on a dead path ends
+/// inside this time and not at the operation's 20 seconds.
+const TCP_USER_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Has the kernel notice a peer that is gone: TCP keepalive probes on an idle
+/// connection and a limit on unacknowledged data, so that the connection task
+/// ends, `is_closed()` turns true and [`Pool`] does not hand the connection
+/// out again. Every connection the program opens to a Postgres server goes
+/// through here: the platform database (`DatabaseAddress::config`), an own
+/// database's migration and platform roles (`own_db/provision.rs`) and the
+/// relay's (`own_db/relay.rs`). The platform's address is a URL with no
+/// query, so the operator has no setting of these to keep; they are chosen
+/// here and are not a setting (a technical bound). They do nothing on a Unix
+/// socket.
+pub(crate) fn detect_dead_peers(config: &mut Config) -> &mut Config {
+    config
+        .keepalives(true)
+        .keepalives_idle(KEEPALIVE_IDLE)
+        .keepalives_interval(KEEPALIVE_INTERVAL)
+        .keepalives_retries(KEEPALIVE_RETRIES)
+        .tcp_user_timeout(TCP_USER_TIMEOUT)
+}
+
 /// The pool's bounds. Each is a bound on connections or on time.
 #[derive(Clone, Debug)]
 pub struct PoolLimits {

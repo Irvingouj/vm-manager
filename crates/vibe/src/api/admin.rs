@@ -699,7 +699,7 @@ impl Api {
             disabled: application.disabled.as_ref().map(DisabledView::of),
             usage: UsageView {
                 days: 30,
-                from: Cow::Borrowed(&application.usage_from),
+                from: application.usage_from,
                 requests: application.requests,
                 users: application.users,
             },

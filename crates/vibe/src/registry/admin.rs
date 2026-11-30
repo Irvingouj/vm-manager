@@ -2,7 +2,7 @@ use crate::platform_db::Client;
 use serde_json::Value;
 use tokio_postgres::Row;
 
-use crate::calendar::{Finite, Timestamp};
+use crate::calendar::{Day, Finite, Timestamp};
 use crate::log;
 use crate::platform_db::{DbError, FromRow, all, column};
 
@@ -157,7 +157,7 @@ impl Registry {
                            c.emails AS contributor_emails, c.added_by AS contributor_added_by,
                            c.added_at AS contributor_added_at,
                            s.everyone, s.groups, s.people AS shared_people,
-                           to_char(p.from_day, 'YYYY-MM-DD') AS usage_from, u.requests, u.users
+                           p.from_day AS usage_from, u.requests, u.users
                          FROM p, applications a
                          LEFT JOIN versions v ON v.application_id = a.id
                                              AND v.number = a.serving_version
@@ -230,7 +230,7 @@ pub struct AdminApplication {
     pub people: i64,
     pub disabled: Option<Disabled>,
     /// The first day usage is counted from (`YYYY-MM-DD`, UTC).
-    pub usage_from: String,
+    pub usage_from: Day,
     pub requests: i64,
     pub users: i64,
 }

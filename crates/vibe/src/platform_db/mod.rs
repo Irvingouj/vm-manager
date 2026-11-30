@@ -30,7 +30,7 @@ use tokio_postgres::error::SqlState;
 use tokio_postgres::types::FromSql;
 
 pub use address::{AddressProblem, DatabaseAddress, FORM, Password, VARIABLE};
-pub(crate) use pool::Connection;
+pub(crate) use pool::{Connection, detect_dead_peers};
 pub use pool::{Pool, PoolLimits};
 pub use prepared::{Access, Client, Prepared, Transaction};
 #[doc(hidden)]
@@ -775,5 +775,26 @@ mod tests {
             .unwrap_or_else(|e| panic!("{e}"));
         let config = address.config(Duration::from_secs(1));
         assert_eq!(config.get_options(), Some(CONFORMING_STRINGS));
+    }
+
+    /// A peer that went away without a close is found by the kernel well
+    /// inside a minute (idle + retries * interval), not after the 2 hours
+    /// `tokio-postgres` waits.
+    #[test]
+    fn address_config_has_the_kernel_notice_a_dead_peer() {
+        let address = DatabaseAddress::parse("postgres://u:p@localhost:5432/d")
+            .unwrap_or_else(|e| panic!("{e}"));
+        let config = address.config(Duration::from_secs(1));
+        assert!(config.get_keepalives());
+        let idle = config.get_keepalives_idle();
+        let interval = config.get_keepalives_interval().unwrap_or_default();
+        let retries = config.get_keepalives_retries().unwrap_or_default();
+        assert!(retries > 0 && !interval.is_zero());
+        assert!(idle + interval * retries < Duration::from_secs(40));
+        assert!(
+            config
+                .get_tcp_user_timeout()
+                .is_some_and(|t| *t <= Duration::from_secs(30))
+        );
     }
 }

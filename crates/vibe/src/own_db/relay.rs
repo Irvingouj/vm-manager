@@ -596,6 +596,7 @@ impl Courier {
                 crate::platform_db::SearchPath::Pinned,
                 Some(STEP_TIMEOUT),
             ));
+        crate::platform_db::detect_dead_peers(&mut config);
         let (client, connection) =
             tokio::time::timeout(super::CONNECT_TIMEOUT, config.connect(NoTls))
                 .await

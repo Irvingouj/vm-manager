@@ -1766,7 +1766,7 @@ mod tests {
 
     use super::*;
     use crate::api::AdminResourcesView;
-    use crate::calendar::Timestamp;
+    use crate::calendar::{Day, Timestamp};
     use crate::user::User;
     use serde_json::json;
 
@@ -1784,7 +1784,7 @@ mod tests {
             groups: 0,
             people: 0,
             disabled: None,
-            usage_from: "2026-01-01".to_owned(),
+            usage_from: Day::test("2026-01-01"),
             requests: 0,
             users: 0,
         }

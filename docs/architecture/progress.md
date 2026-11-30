@@ -159,3 +159,39 @@ Written by a delegated model from a brief (part of it with a script); every conv
 - Three hardenings (H1 to H3): the program's own connections set `standard_conforming_strings`; a stored kind is typed and a name in a link is encoded before a page shows it; the clock has one reader and an unreadable clock refuses a sign-in instead of counting as 0. Reviewed by an agent that had not written it (no defect; four gaps in tests and one misleading sentence, fixed). Run: `~/vm-work/v/summary-s1.txt`, 27 lines, each `exit=0` (unit tests 252 passed, `s1-unit.log`).
 - axum batch 0 (ADR 0030): `axum` 0.8.9 and `tower` in the build; `hosts` holds a router for the API, the Dashboard and OIDC that falls through to the old path; an Application's request never enters a router. The review found that axum adds `Content-Length` and empties a `HEAD` body at the top of a router: the old path's answer is put back as it was, pinned by unit tests. Run: `~/vm-work/v/summary-a0.txt`, 33 lines, each `exit=0` (unit tests 249 passed, `a0-unit.log`).
 - Both merged and run together: `~/vm-work/v/summary-m3.txt`, 16 lines, each `exit=0` (unit tests 288 passed, `m3-unit.log`).
+
+## Round 19 (2026-11-29 to 30): the SDK is one TypeScript program, and the JSON is typed (ADRs 0029, 0031)
+
+- The SDK is `sdk/src/*.ts`, compiled by `tsc` with every strict flag, the output committed (commit 90d5671); one error class, `PlatformError`, with a typed `code`, replaces `Refused` and `OperationFailed` (70da954, 76b252f); the host's words (refusal reasons, kinds of failure, limits, type numbers, Resource kinds, Access levels) are generated into `sdk/src/vocabulary.ts` from the Rust enums and a unit test fails when the committed file differs; the SDK reads each answer of the host through one checked parse in `wire.ts` and what it sends is held to `sdk/wire-samples.json`, which the host's own readers read (cc4ac99, e70795c, 3a14cda). The host decides whether a statement reads (`pg_query`), the SDK's SQL lexer is gone. The fixtures share one helper file. `structure_facts.rs` holds ten pairs of facts written in two files.
+- JSON batches 3 and 4 (e00e4e6, 97573b8, 9683cdb): the API's views and the tool's readers of them are one set of types; the platform database's JSON, the tool's files and what the tool prints are types; the gateway's answers and arguments are serde types and its words enums (fe3192d, 9db4fd6).
+- What the commits say was run is in their messages and was not repeated in the closing pass, which ran only the checks named in round 25.
+
+## Round 20: axum routes every surface (ADR 0030, rule 17)
+
+- Every route of the API is an axum handler registered once through `ApiRoute` (c6b40fd, 5244f5c, 0ffb120, 0fe507b); the Dashboard and the sign-in address through `PageRoute` (167153c, 3816f9d); a body is read when its route asks, to a bound, by `body::read`; a query by `query::read`; a refusal is an `ApiError` or a surface's `PageError`; one layer writes the `request` record (`hosts::record`) (05acc4d, caa9a74). The contract says how a request is read: strict bodies, one rule for a query, `Allow` on a `405`, a field given twice on a page (92ccf06).
+- The API's paths and the pages' are one table (`ApiPattern`, `ApiPath`), the tool's too (b45cf55). `structure_http.rs` holds all of it with counted exceptions that only shrink.
+
+## Round 21: one mechanism for each recurring concern (ADRs 0033, 0034, 0035; rules 18 to 27)
+
+- Secrets are `Hidden<T>`; randomness is `random`; the session MAC is `IdentityKey::tag` and the sealed sign-in state has a layout type; conversions have one home; files land through `disk`; locks are `parking_lot`'s outside the engine, the runner, the gateway and the log layer; "at most once" is `Throttle`; an HTTP client call is made of `client`; the tool's port is served by hyper (ce956ec, 91c0541, 9f668ee). `structure_classes.rs` reads the source as a syntax tree (`syn`, imports resolved) (ed1b80d).
+- Every HTML page is built by `maud::html!`; `theme::escape` is gone (0ebffb6). The environment is read once into typed `config::Settings`, and a command's arguments are clap's (c17d115).
+
+## Round 22: the log's records are types
+
+- Every record the program writes is a type that names its event and its level (`Record`); `log::record(name, ..)` stays for 9 calls in four files that wait for #100 (97573b8, fd5bb99, f7023a9, d4ec2ab, a52e309, e05e322). `structure_log.rs` has one table of the 85 events and holds it both ways against the source; the contract describes every event.
+
+## Round 23: words, names, states and SQL (ADRs 0036, 0037, 0038; rules 28 to 30)
+
+- A closed set of words is one enum made by `words!`; an Application's name, a Resource's name, a Group, a user id, a version number are newtypes with one constructor (fb2e383, f814d82, 5d68836, 7a3c7ce). A state a caller picks is an enum, never a `bool` (f4f8fdd, c072459). SQL text is a literal and a hole is a typed piece (`Ident`, `Literal`, `Statement`, `Verbatim`; f371197).
+- A statement of the platform database is prepared once a connection (`platform_db::Client`, measured, d0554ec); transactions and helpers share it, there is no `Deref` to `tokio-postgres`, and the pool stays ours, with the reasons written (230bd04).
+
+## Round 24: time and shapes (ADRs 0039, 0040; rules 31 and 32)
+
+- A point in time is a `Timestamp` and a length of time a `Duration`, read from and bound to the database as themselves (396898e). Values that travel together have names: tuples of three or more, of one type twice, or with roles across a public edge are structs (60116f0).
+
+## Round 25 (2026-11-30): the closing pass
+
+- `task-pool.md`: every row that did not say `done` was checked against the code and its structure test and rewritten (done, partly with the count of what is left, or open with the evidence); "What is still by hand" lists the rest with counts and reasons, and "Found in the closing sweep" lists seven classes nobody had listed (C1 to C7), open, not fixed.
+- `calendar::Day`: a `date` column is read, written as `YYYY-MM-DD` and read back as a type; the one `to_char` of `registry/admin.rs` and its row in `structure_time.rs` are gone. `usage.from` is the same text as before (`black-box admin_usage`, 3 passed; `dashboard_admin_applications`, 8 passed).
+- A pooled connection that died with no close or reset is now found by the kernel inside 30 seconds: TCP keepalive (idle 15 s, interval 5 s, 3 probes) and a 30 s user timeout on every connection to a Postgres server (`platform_db::detect_dead_peers`; ADR 0038, "The pool stays ours"). Not tested against a real dropped network path.
+- Run in this pass: `cargo fmt --all --check`; `cargo clippy --workspace --all-targets -- -D warnings` (exit 0); `cargo test -p vibe --lib` (677 passed, 2 ignored); the 18 `structure_*.rs` files each through `scripts/test-capped.sh` (every one `ok`); `admin_usage` and `dashboard_admin_applications` through it. No full gate.
