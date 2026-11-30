@@ -53,8 +53,8 @@
 use std::io::{ErrorKind, Write};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -193,7 +193,7 @@ struct Front {
     json: bool,
     /// The Application's name, as the last bring-up gave it. Held only to
     /// read or replace, never across an await.
-    application: std::sync::RwLock<Arc<str>>,
+    application: parking_lot::RwLock<Arc<str>>,
     secret: Arc<ControlSecret>,
     state: RwLock<State>,
     jobs: mpsc::Sender<Job>,
@@ -279,7 +279,7 @@ pub(in super::super) async fn dev(args: &DevArgs) -> Result<Done, Ending> {
         project: Arc::from(project.as_path()),
         port: args.port,
         json,
-        application: std::sync::RwLock::new(Arc::clone(&application)),
+        application: parking_lot::RwLock::new(Arc::clone(&application)),
         secret,
         state: RwLock::new(State {
             session: Some(Session { pg, live }),
@@ -727,12 +727,7 @@ async fn look_at(project: &Path) -> Looked {
 
 impl Front {
     fn application(&self) -> Arc<str> {
-        Arc::clone(
-            &self
-                .application
-                .read()
-                .unwrap_or_else(PoisonError::into_inner),
-        )
+        Arc::clone(&self.application.read())
     }
 
     /// `http://<application>.localhost:<port>/`.
@@ -781,10 +776,7 @@ impl Front {
     /// dev` says it too.
     async fn named(&self, application: &str) {
         let changed = {
-            let mut name = self
-                .application
-                .write()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut name = self.application.write();
             if &**name == application {
                 false
             } else {
@@ -1150,21 +1142,15 @@ impl Front {
     /// another's.
     fn which(&self, host: &str, application: &str) -> Which {
         let host = host.trim().to_ascii_lowercase();
-        let (name, port) = if host.starts_with('[') {
-            match host.split_once(']') {
-                Some((inside, "")) => (format!("{inside}]"), None),
-                Some((inside, after)) => match after.strip_prefix(':') {
-                    Some(port) => (format!("{inside}]"), Some(port.to_owned())),
-                    None => return Which::Other,
-                },
-                None => return Which::Other,
-            }
-        } else {
-            match host.rsplit_once(':') {
-                Some((name, port)) => (name.to_owned(), Some(port.to_owned())),
-                None => (host.clone(), None),
-            }
+        let Ok(split) = crate::host_port::split(&host) else {
+            return Which::Other;
         };
+        let name = if split.bracketed {
+            format!("[{}]", split.host)
+        } else {
+            split.host.to_owned()
+        };
+        let port = split.port;
         if let Some(port) = port
             && port.parse::<u16>().ok() != Some(self.port)
         {
@@ -1506,10 +1492,10 @@ impl Handler for Front {
 /// port).
 fn is_localhost_name(host: &str) -> bool {
     let name = host.trim().to_ascii_lowercase();
-    let name = name
-        .rsplit_once(':')
-        .map_or(name.as_str(), |(name, _)| name);
-    name.ends_with(".localhost")
+    match crate::host_port::split(&name) {
+        Ok(split) => !split.bracketed && split.host.ends_with(".localhost"),
+        Err(_) => false,
+    }
 }
 
 /// Whose a `Host` is.
@@ -1576,26 +1562,12 @@ async fn read_body(body: Incoming, limit: usize) -> Option<Bytes> {
     }
 }
 
-/// Hex digits back to their bytes.
-fn unhex(text: &str) -> Option<Vec<u8>> {
-    if !text.len().is_multiple_of(2) {
-        return None;
-    }
-    text.as_bytes()
-        .chunks(2)
-        .map(|pair| {
-            let digits = std::str::from_utf8(pair).ok()?;
-            u8::from_str_radix(digits, 16).ok()
-        })
-        .collect()
-}
-
 /// The request a `vibe request` sent.
 fn wanted_of(sent: control::RequestBody) -> Option<Wanted> {
     let mut headers = Vec::new();
     for (name, value) in &sent.headers {
         let name = HeaderName::from_bytes(name.as_bytes()).ok()?;
-        let value = HeaderValue::from_bytes(&unhex(value)?).ok()?;
+        let value = HeaderValue::from_bytes(&crate::hex::decode(value)?).ok()?;
         headers.push((name, value));
     }
     Some(Wanted {
@@ -1603,7 +1575,7 @@ fn wanted_of(sent: control::RequestBody) -> Option<Wanted> {
         user: sent.as_user,
         method: Method::from_bytes(sent.method.as_bytes()).ok()?,
         headers,
-        body: Bytes::from(unhex(&sent.body)?),
+        body: Bytes::from(crate::hex::decode(&sent.body)?),
     })
 }
 

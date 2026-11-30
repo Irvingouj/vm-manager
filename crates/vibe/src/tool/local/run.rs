@@ -26,7 +26,9 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
+
+use parking_lot::Mutex;
 
 use bytes::{Bytes, BytesMut};
 use http_body_util::{BodyExt, Full};
@@ -98,22 +100,18 @@ pub(super) struct Held {
 
 impl Held {
     fn keep_server(&self, server: Server) {
-        *self.server.lock().unwrap_or_else(PoisonError::into_inner) = Some(server);
+        *self.server.lock() = Some(server);
     }
 
     pub(super) fn keep_lock(&self, lock: postgres::Lock) {
-        *self.lock.lock().unwrap_or_else(PoisonError::into_inner) = Some(lock);
+        *self.lock.lock() = Some(lock);
     }
 
     /// Stops the private Postgres, if it runs, and waits for it. Every
     /// connection to it was dropped before (see the module's text of
     /// `local`).
     pub(super) async fn stop_server(&self) {
-        let server = self
-            .server
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
+        let server = self.server.lock().take();
         if let Some(server) = server {
             server.stop().await;
         }
@@ -122,12 +120,7 @@ impl Held {
     /// Stops the private Postgres, then lets go of the lock.
     pub(super) async fn release(&self) {
         self.stop_server().await;
-        drop(
-            self.lock
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take(),
-        );
+        drop(self.lock.lock().take());
     }
 }
 
@@ -190,11 +183,8 @@ pub(super) async fn lock_project(
     // started anew by every run, so that it does not grow from run to run
     // (and bounded while one runs: see crate::log).
     let nofollow = super::nofollow().ok_or_else(|| super::no_flags(name))?;
-    if let Ok(file) = OpenOptions::new()
-        .create(true)
-        .write(true)
+    if let Ok(file) = crate::disk::private_file(OpenOptions::new().create(true).write(true))
         .truncate(true)
-        .mode(0o600)
         // A link planted at `vibe.log` is not followed, even now.
         .custom_flags(nofollow)
         .open(local.dir.join("vibe.log"))

@@ -149,10 +149,9 @@ fn build() -> Result<(), Failed> {
     }
 
     let lock = read_json(&lock)?;
-    let mut versions = format!(
-        "/// The SDK's version, as `sdk/package.json` gives it.\npub const SDK: &str = {};\n",
-        quoted(sdk_version)
-    );
+    // The versions reach the program as compile-time environment variables
+    // (`env!` in `tool/template.rs`), not as a file it includes.
+    println!("cargo::rustc-env=VIBE_VERSION_SDK={sdk_version}");
     for (name, constant) in LOCKED {
         let version = lock
             .get("packages")
@@ -160,15 +159,8 @@ fn build() -> Result<(), Failed> {
             .and_then(|p| p.get("version"))
             .and_then(Value::as_str)
             .ok_or(Failed::NotLocked { name })?;
-        versions.push_str(&format!(
-            "/// The version of `{name}` in the root's `package-lock.json`.\npub const {constant}: &str = {};\n",
-            quoted(version)
-        ));
+        println!("cargo::rustc-env=VIBE_VERSION_{constant}={version}");
     }
-    fs::write(out.join("versions.rs"), versions).map_err(|source| Failed::Write {
-        what: "versions.rs",
-        source,
-    })?;
 
     let files = package_files(&sdk, package.files.as_deref().ok_or(Failed::NoFiles)?)?;
     let tarball = tarball(&sdk, &files)?;
@@ -235,11 +227,6 @@ fn read_json(path: &Path) -> Result<Value, Failed> {
         path: path.display().to_string(),
         source,
     })
-}
-
-/// `text` as a Rust string literal.
-fn quoted(text: &str) -> String {
-    format!("{text:?}")
 }
 
 /// Every file under `dir`, by path relative to `root` with `/` between

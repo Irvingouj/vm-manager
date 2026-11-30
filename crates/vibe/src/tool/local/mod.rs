@@ -482,10 +482,10 @@ fn project_path(given: Option<&Path>, command: &str) -> Result<PathBuf, Ending> 
 /// secret of the local run.
 #[derive(Debug, thiserror::Error)]
 pub(super) enum NoRandomness {
-    #[error("no randomness for a password ({0})")]
-    Password(getrandom::Error),
-    #[error("the system gave no randomness ({0})")]
-    System(getrandom::Error),
+    #[error("no randomness for a password")]
+    Password,
+    #[error("the system gave no randomness")]
+    System,
     #[error("the operating system gave no randomness for the installation's key")]
     InstallationKey,
 }
@@ -1919,14 +1919,13 @@ mod tests {
 
     #[test]
     fn no_randomness_says_what_it_said() {
-        let error = || getrandom::Error::UNSUPPORTED;
         assert_eq!(
-            NoRandomness::Password(error()).to_string(),
-            format!("no randomness for a password ({})", error())
+            NoRandomness::Password.to_string(),
+            "no randomness for a password"
         );
         assert_eq!(
-            NoRandomness::System(error()).to_string(),
-            format!("the system gave no randomness ({})", error())
+            NoRandomness::System.to_string(),
+            "the system gave no randomness"
         );
         assert_eq!(
             NoRandomness::InstallationKey.to_string(),

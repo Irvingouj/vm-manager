@@ -74,8 +74,19 @@ impl InstallationKey {
         Some(Self(Hidden::new(bytes)))
     }
 
-    /// The bytes, where a key for one use is made from them, and where the
-    /// local run writes its key to its file.
+    /// The key as base64 text and a newline, the content of the local run's
+    /// file: made in a buffer of its final size, so that nothing is
+    /// reallocated (and left unwiped); wiped when dropped.
+    pub fn to_base64_line(&self) -> zeroize::Zeroizing<String> {
+        use base64::Engine as _;
+        let size = base64::encoded_len(KEY_BYTES, true).map_or(0, |n| n.saturating_add(1));
+        let mut line = zeroize::Zeroizing::new(String::with_capacity(size));
+        base64::engine::general_purpose::STANDARD.encode_string(self.0.expose(), &mut line);
+        line.push('\n');
+        line
+    }
+
+    /// The bytes, where a key for one use is made from them.
     pub fn expose(&self) -> &[u8; KEY_BYTES] {
         self.0.expose()
     }

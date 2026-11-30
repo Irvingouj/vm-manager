@@ -1,12 +1,18 @@
 //! Bytes as lower-case hex: digests, fingerprints, random names and
 //! credentials. The one encoder of the program and of the tool.
 
-use data_encoding::HEXLOWER;
+use data_encoding::{HEXLOWER, HEXLOWER_PERMISSIVE};
 use sha2::{Digest, Sha256};
 
 /// `bytes` in lower-case hex: `data-encoding`'s `HEXLOWER`.
 pub fn encode(bytes: &[u8]) -> String {
     HEXLOWER.encode(bytes)
+}
+
+/// The bytes `text` spells in hex, upper or lower case; `None` for an odd
+/// number of digits or a character that is not a hex digit.
+pub fn decode(text: &str) -> Option<Vec<u8>> {
+    HEXLOWER_PERMISSIVE.decode(text.as_bytes()).ok()
 }
 
 /// The SHA-256 of `bytes`, in lower-case hex.
@@ -31,6 +37,17 @@ mod tests {
             text.push(char::from_digit(u32::from(byte & 0x0f), 16).unwrap_or('0'));
         }
         text
+    }
+
+    #[test]
+    fn hex_is_read_back_in_either_case_and_nothing_else_is() {
+        assert_eq!(decode("00ff"), Some(vec![0, 255]));
+        assert_eq!(decode("00FF"), Some(vec![0, 255]));
+        assert_eq!(decode(""), Some(Vec::new()));
+        assert_eq!(decode("f"), None);
+        assert_eq!(decode("+f"), None);
+        assert_eq!(decode("zz"), None);
+        assert_eq!(decode(&encode(b"abc")), Some(b"abc".to_vec()));
     }
 
     #[test]
