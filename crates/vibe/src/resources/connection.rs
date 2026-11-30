@@ -1,4 +1,3 @@
-use std::fmt;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -10,7 +9,7 @@ use super::{Checked, check};
 /// Where a Resource's database is and its logins, as the Platform
 /// administrator gave them: the read login, and optionally the write login
 /// and the structure login. Never printed: its `Debug` shows nothing.
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Connection {
     host: String,
     pub(super) port: u16,
@@ -25,17 +24,37 @@ pub struct Connection {
     pub(super) structure: Option<Login>,
 }
 
-/// A login to a shared database. Never printed: it has no `Debug` of its
-/// own, and the [`Connection`] that holds it shows nothing.
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+/// A login to a shared database. Never printed: it has no `Debug` of its own,
+/// and the [`Connection`] that holds it shows nothing. Its password is a
+/// [`Password`] (a hidden text), stored as the text it is (it is sealed whole
+/// in the platform database).
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Login {
     pub(super) role: String,
-    password: String,
+    #[serde(serialize_with = "store_password")]
+    password: Password,
+}
+
+/// A login's password is written where the login is sealed: through its
+/// `sealed_form`, the named place.
+fn store_password<S: serde::Serializer>(
+    password: &Password,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serde::Serialize::serialize(&password.sealed_form(), serializer)
 }
 
 impl Login {
     pub fn new(role: String, password: String) -> Self {
-        Self { role, password }
+        Self {
+            role,
+            password: Password::new(password),
+        }
+    }
+
+    /// Whether the two are the same login: the password in constant time.
+    pub fn same(&self, other: &Self) -> bool {
+        self.role == other.role && self.password.same(&other.password)
     }
 
     /// The role's name, where a check needs it.
@@ -45,17 +64,37 @@ impl Login {
 
     /// The password, where a check connects with it. Never printed.
     pub fn password(&self) -> &str {
-        &self.password
+        self.password.expose()
     }
 }
 
-impl fmt::Debug for Connection {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+/// Whether two optional logins are the same.
+fn same_login(a: Option<&Login>, b: Option<&Login>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.same(b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+impl std::fmt::Debug for Connection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Connection(<hidden>)")
     }
 }
 
 impl Connection {
+    /// Whether the two are the same connection: the passwords compared in
+    /// constant time (a `Connection` has no `==`).
+    pub fn same(&self, other: &Self) -> bool {
+        self.host == other.host
+            && self.port == other.port
+            && self.database == other.database
+            && self.read.same(&other.read)
+            && same_login(self.write.as_ref(), other.write.as_ref())
+            && same_login(self.structure.as_ref(), other.structure.as_ref())
+    }
+
     /// Checks the logins this connection gives, or only `only` of them.
     pub async fn check_logins(&self, only: &[check::Which]) -> Checked {
         check::check(self, only).await
@@ -119,13 +158,7 @@ impl Connection {
     /// the structure login's if there are, each with `limits`.
     pub(super) fn into_pools(self, resource: &str, limits: &executor::Limits) -> Pools {
         let target = |login: Login, host: String, database: String| {
-            Target::new(
-                host,
-                self.port,
-                database,
-                login.role,
-                Password::new(login.password),
-            )
+            Target::new(host, self.port, database, login.role, login.password)
         };
         let write = self.write.map(|login| {
             // Copied: each pool owns its target, and this is done once, as
@@ -235,5 +268,39 @@ pub(super) mod sealed {
 
     pub(in crate::resources) fn open_location(stored: &[u8]) -> Option<crate::storage::Location> {
         serde_json::from_slice(stored).ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The bytes that are sealed: a fixed text from the code before the
+    /// password had a type that writes itself only through `sealed_form`.
+    #[test]
+    fn a_connection_is_stored_as_it_always_was() {
+        let connection = Connection::new(
+            "db.example".to_owned(),
+            5432,
+            "app".to_owned(),
+            Login::new("reader".to_owned(), "pw-read".to_owned()),
+            Some(Login::new("writer".to_owned(), "pw-write".to_owned())),
+            None,
+        );
+        let expected = r#"{"host":"db.example","port":5432,"database":"app","read":{"role":"reader","password":"pw-read"},"write":{"role":"writer","password":"pw-write"},"structure":null}"#;
+        assert_eq!(
+            serde_json::to_string(&connection).ok().as_deref(),
+            Some(expected)
+        );
+        let back: Result<Connection, _> = serde_json::from_str(expected);
+        assert!(back.is_ok_and(|back| back.same(&connection)));
+    }
+
+    #[test]
+    fn a_password_differs_by_one_character_and_is_not_the_same() {
+        let a = Login::new("r".to_owned(), "abc".to_owned());
+        assert!(a.same(&Login::new("r".to_owned(), "abc".to_owned())));
+        assert!(!a.same(&Login::new("r".to_owned(), "abd".to_owned())));
+        assert!(!a.same(&Login::new("s".to_owned(), "abc".to_owned())));
     }
 }

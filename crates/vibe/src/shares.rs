@@ -10,7 +10,7 @@
 //! ([`crate::gateway::ProgramCalls`]), so a call is decided by one lock and
 //! one refusal. Both keep one small entry for each Application that holds
 //! or waits for something, gone when it holds nothing; taken only under a
-//! `std::sync::Mutex`, never across an await. An operation takes its
+//! `Mutex`, never across an await. An operation takes its
 //! Application's place first, and holds none of the program's while it
 //! waits for it: an Application at its share takes nothing from the others
 //! by asking for more.
@@ -22,9 +22,10 @@
 //! one is a minute old. A refusal for the program's bound writes none.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::Instant;
 
+use parking_lot::Mutex;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant as Deadline;
 
@@ -132,7 +133,7 @@ impl Mentions {
         now: Instant,
         keep: impl FnOnce() -> Arc<str>,
     ) -> bool {
-        let mut said = self.said.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut said = self.said.lock();
         let Some(map) = said.by_kind.get_mut(kind.index()) else {
             return false;
         };
@@ -172,7 +173,7 @@ impl Mentions {
     /// How many pairs are remembered (for the tests).
     #[cfg(test)]
     pub(crate) fn remembered(&self) -> usize {
-        self.said.lock().unwrap_or_else(PoisonError::into_inner).len
+        self.said.lock().len
     }
 }
 
@@ -224,7 +225,7 @@ impl Places {
     /// Application's name is cloned only when its entry is made, or for
     /// the count that keeps it.
     fn count(&self, application: &Arc<str>) -> (Counted, Arc<Semaphore>) {
-        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut entries = self.entries.lock();
         if let Some(slot) = entries.get_mut(application.as_ref()) {
             slot.users = slot.users.saturating_add(1);
             let places = Arc::clone(&slot.places);
@@ -258,7 +259,7 @@ impl Places {
     /// entry and its permit are taken under one lock, and an entry made for
     /// a place that was not free goes with it.
     pub fn try_place(&self, application: &Arc<str>) -> Option<Place> {
-        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut entries = self.entries.lock();
         let made = if entries.contains_key(application.as_ref()) {
             false
         } else {
@@ -327,10 +328,7 @@ impl Places {
     /// How many Applications have an entry (for the tests).
     #[cfg(test)]
     pub(crate) fn entries(&self) -> usize {
-        self.entries
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .len()
+        self.entries.lock().len()
     }
 }
 
@@ -344,7 +342,7 @@ struct Counted {
 
 impl Drop for Counted {
     fn drop(&mut self) {
-        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut entries = self.entries.lock();
         if let Some(slot) = entries.get_mut(self.application.as_ref()) {
             slot.users = slot.users.saturating_sub(1);
             if slot.users == 0 {

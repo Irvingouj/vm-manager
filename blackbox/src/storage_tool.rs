@@ -233,9 +233,9 @@ pub fn kind_of(page: &Page, resource: &str) -> Option<String> {
 /// A refusal is answered `403` with `{ refusal, fix }`, as the local tests'
 /// database handler answers it (`blackbox/src/local.rs`, `handler`); an
 /// operation that failed without being refused (a key the rules refuse) is
-/// answered `400` with `{ failed: <error.kind>, rule }`.
+/// answered `400` with `{ failed: <error.code>, rule }`.
 pub fn storage_handler() -> String {
-    r#"import { defineApp, OperationFailed, Refused } from "@vm/sdk";
+    r#"import { defineApp, PlatformError } from "@vm/sdk";
 import manifest from "../manifest.ts";
 
 export default defineApp(manifest, {
@@ -278,11 +278,12 @@ export default defineApp(manifest, {
           return Response.json({ user: ctx.user().id });
       }
     } catch (error) {
-      if (error instanceof Refused) {
-        return Response.json({ refusal: error.refusal, fix: error.fix }, { status: 403 });
+      if (error instanceof PlatformError && error.refused) {
+        return Response.json({ refusal: error.detail, fix: error.fix }, { status: 403 });
       }
-      if (error instanceof OperationFailed) {
-        return Response.json({ failed: error.kind, rule: error.detail.rule ?? null }, { status: 400 });
+      if (error instanceof PlatformError) {
+        const rule = "rule" in error.detail ? error.detail.rule : null;
+        return Response.json({ failed: error.code, rule: rule ?? null }, { status: 400 });
       }
       throw error;
     }

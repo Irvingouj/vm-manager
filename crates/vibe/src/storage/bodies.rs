@@ -33,6 +33,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use parking_lot::Mutex;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 use crate::shares::{Kind, Mentions, Place as Shared};
@@ -112,20 +113,20 @@ pub struct Bodies {
     places: Arc<Semaphore>,
     /// The bodies' pumps, by their stream id. Locked only to put in, take
     /// out or look, never across an await.
-    held: std::sync::Mutex<Vec<(u64, Held)>>,
+    held: Mutex<Vec<(u64, Held)>>,
     /// Known lengths retained for host-fed bodies moved into the engine's
     /// stand-ins. The pump can finish when the bounded bridge has copied all
     /// its bytes, before the engine gives the remainder to a Gateway call.
     /// At most one entry per bounded host call, and cleared at request end.
-    retained_lengths: std::sync::Mutex<HashMap<u64, u64>>,
+    retained_lengths: Mutex<HashMap<u64, u64>>,
     /// The puts under way: their tasks, by an id of this registry's own,
     /// so that one still running when its request ends is given its bound
     /// and ended after it (never left detached).
-    puts: std::sync::Mutex<Vec<(u64, OwnedTask)>>,
+    puts: Mutex<Vec<(u64, OwnedTask)>>,
     /// The tasks that give a given-up put its bound and end it after; held
     /// so that this registry (which they also hold, briefly) outlives them
     /// and they are ended with it.
-    reapers: std::sync::Mutex<Vec<OwnedTask>>,
+    reapers: Mutex<Vec<OwnedTask>>,
     /// The next put id.
     next_put: AtomicU64,
     /// The request is over: nothing more opens, the puts are given up,
@@ -138,10 +139,10 @@ impl Default for Bodies {
         let (ended, _) = watch::channel(false);
         Self {
             places: Arc::new(Semaphore::new(PER_REQUEST)),
-            held: std::sync::Mutex::new(Vec::new()),
-            retained_lengths: std::sync::Mutex::new(HashMap::new()),
-            puts: std::sync::Mutex::new(Vec::new()),
-            reapers: std::sync::Mutex::new(Vec::new()),
+            held: Mutex::new(Vec::new()),
+            retained_lengths: Mutex::new(HashMap::new()),
+            puts: Mutex::new(Vec::new()),
+            reapers: Mutex::new(Vec::new()),
             next_put: AtomicU64::new(1),
             ended,
         }
@@ -274,10 +275,7 @@ impl Bodies {
     /// ([`Bodies::take_for_sending`]). A pump that ended takes its own
     /// entry out again ([`Bodies::release`]).
     pub fn hold(&self, id: u64, task: OwnedTask, length: Option<u64>) {
-        let mut held = self
-            .held
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut held = self.held.lock();
         if self.is_ended() {
             // The request is over and the answer with it: nothing will
             // read this body, and nobody will take its pump over.
@@ -291,28 +289,17 @@ impl Bodies {
     /// the body. A body given to a response to be sent is not (its pump was
     /// taken over), nor one that ended.
     pub fn holds(&self, id: u64) -> bool {
-        self.held
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .any(|(held, _)| *held == id)
+        self.held.lock().iter().any(|(held, _)| *held == id)
     }
 
     /// The size the pump of the body `id` was held with, when it is held
     /// and one was given (a stored file's body: its size).
     pub fn length_of(&self, id: u64) -> Option<u64> {
-        if let Some(length) = self
-            .retained_lengths
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&id)
-            .copied()
-        {
+        if let Some(length) = self.retained_lengths.lock().get(&id).copied() {
             return Some(length);
         }
         self.held
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .iter()
             .find(|(held, _)| *held == id)
             .and_then(|(_, held)| held.length)
@@ -325,10 +312,7 @@ impl Bodies {
         let Some(length) = self.length_of(id) else {
             return;
         };
-        let mut retained = self
-            .retained_lengths
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut retained = self.retained_lengths.lock();
         if !self.is_ended() {
             retained.insert(id, length);
         }
@@ -340,10 +324,7 @@ impl Bodies {
     /// A body read to its end, cancelled or failed therefore leaves no
     /// entry here.
     pub fn release(&self, id: u64) {
-        let mut held = self
-            .held
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut held = self.held.lock();
         if let Some(at) = held.iter().position(|(held, _)| *held == id) {
             held.remove(at);
         }
@@ -356,10 +337,7 @@ impl Bodies {
     /// such body is held (the request's own body given back unread, whose
     /// length the request stated, or a body already taken).
     pub fn take_for_sending(&self, id: u64) -> Option<(OwnedTask, Option<u64>)> {
-        let mut held = self
-            .held
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut held = self.held.lock();
         let at = held.iter().position(|(held, _)| *held == id)?;
         let (_, taken) = held.remove(at);
         let Held { task, length } = taken;
@@ -373,10 +351,7 @@ impl Bodies {
     /// remove its staging file and ended after that. `None` when the
     /// request is already over: the put never starts.
     pub fn own_put(&self, task: OwnedTask) -> Option<u64> {
-        let mut puts = self
-            .puts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut puts = self.puts.lock();
         if self.is_ended() {
             return None;
         }
@@ -388,10 +363,7 @@ impl Bodies {
     /// The put `id` has ended (answered, its staging file removed or
     /// landed): its task goes, its handle dropped.
     pub fn release_put(&self, id: u64) {
-        let mut puts = self
-            .puts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut puts = self.puts.lock();
         if let Some(at) = puts.iter().position(|(put, _)| *put == id) {
             puts.remove(at);
         }
@@ -404,12 +376,7 @@ impl Bodies {
     /// body can first be transferred to the connection.
     pub fn end_puts(self: &Arc<Self>) {
         self.ended.send_replace(true);
-        let puts = std::mem::take(
-            &mut *self
-                .puts
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
+        let puts = std::mem::take(&mut *self.puts.lock());
         for (_, task) in puts {
             // The reaper holds this registry, so this one lives until the
             // reaper is done — the request's other parts do not end it
@@ -419,10 +386,7 @@ impl Bodies {
                 task.wait(PUT_REAP).await;
                 drop(keeper);
             });
-            self.reapers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(reaper);
+            self.reapers.lock().push(reaper);
         }
     }
 
@@ -431,16 +395,8 @@ impl Bodies {
     /// ended by `end_puts`.
     pub fn end(self: &Arc<Self>) {
         self.end_puts();
-        self.retained_lengths
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
-        let held = std::mem::take(
-            &mut *self
-                .held
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
+        self.retained_lengths.lock().clear();
+        let held = std::mem::take(&mut *self.held.lock());
         drop(held);
     }
 }
@@ -454,26 +410,11 @@ impl Drop for Bodies {
         // on any more, and nothing of a put is left that a next load of
         // the Resource would not clear.
         self.ended.send_replace(true);
-        let held = std::mem::take(
-            &mut *self
-                .held
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
+        let held = std::mem::take(&mut *self.held.lock());
         drop(held);
-        let puts = std::mem::take(
-            &mut *self
-                .puts
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
+        let puts = std::mem::take(&mut *self.puts.lock());
         drop(puts);
-        let reapers = std::mem::take(
-            &mut *self
-                .reapers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
+        let reapers = std::mem::take(&mut *self.reapers.lock());
         drop(reapers);
     }
 }
@@ -646,10 +587,10 @@ mod tests {
         let guard = Arc::new(bodies.try_guard(&program, &app("a")).expect("a place"));
         let pump = bodies_for_pump(&bodies, guard);
         bodies.hold(7, pump, Some(1024));
-        assert_eq!(bodies.held.lock().expect("the lock").len(), 1);
+        assert_eq!(bodies.held.lock().len(), 1);
         bodies.release(7);
         assert!(
-            bodies.held.lock().expect("the lock").is_empty(),
+            bodies.held.lock().is_empty(),
             "a pump that ended leaves no entry"
         );
         // The answer takes the pump of the body it sends; a body already
@@ -681,13 +622,13 @@ mod tests {
         let bodies = Arc::new(Bodies::default());
         let id = bodies.own_put(forever()).expect("the request is not over");
         assert_eq!(
-            bodies.puts.lock().expect("the lock").len(),
+            bodies.puts.lock().len(),
             1,
             "the put task is held by the request"
         );
         bodies.release_put(id);
         assert!(
-            bodies.puts.lock().expect("the lock").is_empty(),
+            bodies.puts.lock().is_empty(),
             "a put that ended leaves no task behind"
         );
         // A put owned when the request ends is given its bound and reaped;
@@ -696,7 +637,7 @@ mod tests {
         bodies.own_put(forever());
         bodies.end();
         assert!(
-            bodies.puts.lock().expect("the lock").is_empty(),
+            bodies.puts.lock().is_empty(),
             "the puts are taken for their reaping at the end"
         );
         assert!(

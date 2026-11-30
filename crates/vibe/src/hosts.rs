@@ -47,7 +47,7 @@ use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::http::header::{CONTENT_LENGTH, HOST};
 use axum::middleware::{Next, from_fn, from_fn_with_state};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use hyper::HeaderMap;
 use hyper::body::Incoming;
@@ -310,7 +310,14 @@ impl ApiHost for Ingress {
 /// request is served carries the id), and, after the answer is made, writes
 /// the `request` record and names the request on the answer.
 async fn record_request(mut request: Request, next: Next) -> Response {
-    let id: Arc<str> = uuid::Uuid::new_v4().to_string().into();
+    // No randomness is no id: the API answers `503` `unavailable` in its
+    // envelope (rule 19). `api::ApiError` is private to `api`, so the answer
+    // is the one for what cannot be asked just now, `Unidentified`'s: the
+    // same status and reason, another sentence.
+    let Ok(id) = crate::random::uuid() else {
+        return Unidentified::SignInUnreachable.into_response();
+    };
+    let id: Arc<str> = id.to_string().into();
     let span = crate::log::request_span(&id);
     // What the gate learns of who asked, for the record.
     let facts = Arc::new(RequestFacts::default());
@@ -376,7 +383,12 @@ async fn refuse_a_malformed_stand_in<H: StandsIn>(
 /// [`record_request`] for the pages: the same span, record and header, the
 /// User from what the surface's gate learned ([`Visited`]).
 async fn record_page_request(mut request: Request, next: Next) -> Response {
-    let id: Arc<str> = uuid::Uuid::new_v4().to_string().into();
+    // No randomness is no id: a page answers as it does when the sign-in
+    // cannot be checked, the plain `503` (rule 19).
+    let Ok(id) = crate::random::uuid() else {
+        return crate::ingress::unavailable().map(Body::new);
+    };
+    let id: Arc<str> = id.to_string().into();
     let span = crate::log::request_span(&id);
     let visited = Arc::new(Visited::default());
     request.extensions_mut().insert(Arc::clone(&visited));

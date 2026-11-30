@@ -45,9 +45,10 @@ pub struct Itself {
 }
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::Arc;
 use std::time::Duration;
 
+use parking_lot::{Mutex, RwLock};
 use tokio::sync::mpsc;
 use tokio_postgres::Client;
 
@@ -177,7 +178,7 @@ pub struct Outbound {
     /// The one read-back of the table, started by the first write whose
     /// outcome is unknown; owned here and ended when this is dropped, before the
     /// fields below (a field is dropped in the order it is declared).
-    read_back: std::sync::Mutex<ReadBack>,
+    read_back: Mutex<ReadBack>,
     database: Arc<PlatformDatabase>,
     /// One writer at a time: the rows and the memory change in the order
     /// the writes are answered, never one before another. A write holds it
@@ -249,29 +250,21 @@ impl Outbound {
             database,
             turn: tokio::sync::Mutex::new(()),
             list: RwLock::new(list),
-            read_back: std::sync::Mutex::new(ReadBack::default()),
+            read_back: Mutex::new(ReadBack::default()),
         })
     }
 
     /// Whether `host` on `port` may be called, from memory: no database is
     /// read and none is waited for (blackbox/CONTRACT.md, "The list").
     pub fn allows(&self, host: &str, port: u16) -> bool {
-        self.list
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .allows(host, port)
+        self.list.read().allows(host, port)
     }
 
     /// Every entry, in the byte order of its text, as the API answers them.
     pub fn entries(&self) -> Vec<Kept> {
         // Cloned to answer with: the page or the answer is written after
         // the lock is let go, and it needs what it shows.
-        self.list
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entries()
-            .cloned()
-            .collect()
+        self.list.read().entries().cloned().collect()
     }
 
     /// Adds `entry`, by `by`: in the platform database and then in memory,
@@ -407,18 +400,12 @@ impl Outbound {
 
     /// The entry `text` out of memory. The caller holds the turn.
     fn forget(&self, text: &str) {
-        self.list
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(text);
+        self.list.write().remove(text);
     }
 
     /// `kept` in memory. The caller holds the turn.
     fn remember(&self, kept: Kept) {
-        self.list
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(kept);
+        self.list.write().insert(kept);
     }
 
     /// Starts the one read-back task if it is not started yet. Called on
@@ -427,10 +414,7 @@ impl Outbound {
     /// task's handle is held in `read_back.task`, and ended when the
     /// [`Outbound`] is dropped.
     fn ensure_read_back(self: &Arc<Self>) {
-        let mut read_back = self
-            .read_back
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut read_back = self.read_back.lock();
         if read_back.task.is_none() {
             let (ask, mut asked) = mpsc::channel(1);
             let this = Arc::downgrade(self);
@@ -461,10 +445,7 @@ impl Outbound {
     /// turn too). It only signals (a channel of one): it spawns nothing and
     /// may be called from a `Drop` in any context.
     fn read_back_later(&self) {
-        let read_back = self
-            .read_back
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let read_back = self.read_back.lock();
         if let Some(ask) = &read_back.ask {
             // A full channel already holds a request the task reads after
             // its attempt under way, which began after the last forget.
@@ -486,7 +467,7 @@ impl Outbound {
             let rows = read_rows(&self.database).await?;
             let (list, unreadable) = list_from(rows);
             log_unreadable(unreadable);
-            *self.list.write().unwrap_or_else(PoisonError::into_inner) = list;
+            *self.list.write() = list;
             Ok::<(), DbError>(())
         })
         .await;

@@ -49,7 +49,9 @@
 
 use std::collections::HashMap;
 use std::error::Error;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+
+use parking_lot::Mutex;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -302,7 +304,12 @@ impl Ingress {
         B: Body<Data = Bytes> + Send + Unpin + 'static,
         B::Error: Into<Box<dyn Error + Send + Sync>>,
     {
-        let id: Arc<str> = uuid::Uuid::new_v4().to_string().into();
+        // No randomness is no id: the answer of a request whose sign-in
+        // cannot be checked, the plain `503` (rule 19).
+        let Ok(id) = crate::random::uuid() else {
+            return unavailable().map(Sent::from);
+        };
+        let id: Arc<str> = id.to_string().into();
         // Every record made while the request is served carries its id: the
         // span goes with the future across awaits, never held as a guard.
         let span = crate::log::request_span(&id);
@@ -724,6 +731,15 @@ pub(crate) fn name_under<'a>(host: &'a str, domain: &str) -> Option<&'a str> {
 
 /// The `Host` without its port, in lower case, and its port; `None` when
 /// there is none.
+///
+/// Kept by hand and not moved to [`crate::host_port::split`] (checked on
+/// 2026-11-30, `host_name_is_what_it_was` pins every case): this routes by
+/// the `Host` and keeps what split would change. A bracketed address keeps
+/// its brackets in the name (`[::1]:80` is `[::1]`, split gives `::1`), a
+/// port that is not all digits leaves the whole text as the name (`[::1]:x`
+/// and `a:b` are names, split gives a port `x` and `b`), and a `]` followed by
+/// anything is still a name. Each of those is a different Application
+/// route, so the change would be a change of what a request reaches.
 pub(crate) fn host_name(value: &HeaderValue) -> Option<(String, Option<u16>)> {
     let text = value.to_str().ok()?.trim();
     let (name, port) = match text.rsplit_once(':') {
@@ -932,10 +948,7 @@ impl Pump {
 
     /// How the body ended, once it has; `None` while it is being read.
     fn ended(&self) -> Option<BodyEnd> {
-        *self
-            .ended
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        *self.ended.lock()
     }
 
     /// Takes the task, for a body the response sends itself: it must go on
@@ -1035,10 +1048,49 @@ const BODY_FAILED: &str =
 
 /// Notes how the body ended, once.
 fn finish_body(ended: &Mutex<Option<BodyEnd>>, kind: BodyEnd) {
-    let mut ended = ended
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut ended = ended.lock();
     if ended.is_none() {
         *ended = Some(kind);
+    }
+}
+
+#[cfg(test)]
+mod host_name_tests {
+    use super::host_name;
+    use hyper::header::HeaderValue;
+
+    fn of(text: &str) -> Option<(String, Option<u16>)> {
+        host_name(&HeaderValue::from_str(text).unwrap())
+    }
+
+    /// What `host_name` answered before it was looked at again: the cases a
+    /// route depends on, port, case, trailing dot, brackets, empty.
+    #[test]
+    fn host_name_is_what_it_was() {
+        let name = |n: &str, p: Option<u16>| Some((n.to_owned(), p));
+        assert_eq!(of("board.example.com"), name("board.example.com", None));
+        assert_eq!(
+            of("Board.Example.COM:8080"),
+            name("board.example.com", Some(8080))
+        );
+        assert_eq!(
+            of("  board.example.com:80 "),
+            name("board.example.com", Some(80))
+        );
+        assert_eq!(of("board.example.com."), name("board.example.com.", None));
+        assert_eq!(
+            of("board.example.com.:81"),
+            name("board.example.com.", Some(81))
+        );
+        assert_eq!(of("[::1]"), name("[::1]", None));
+        assert_eq!(of("[::1]:80"), name("[::1]", Some(80)));
+        assert_eq!(of("[::1]:x"), name("[::1]:x", None));
+        assert_eq!(of("a:b"), name("a:b", None));
+        assert_eq!(of("a:"), name("a", None));
+        assert_eq!(of("a:99999"), name("a", None));
+        assert_eq!(of(":80"), None);
+        assert_eq!(of(""), None);
+        assert_eq!(of("   "), None);
+        assert_eq!(of(":"), None);
     }
 }

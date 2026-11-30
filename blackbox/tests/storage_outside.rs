@@ -20,7 +20,7 @@ use std::os::unix::fs::symlink;
 use std::time::{Duration, Instant};
 
 use blackbox::assert_api_error;
-use blackbox::scenario::lines;
+use blackbox::scenario::{assert_malformed, lines};
 use blackbox::storage::{
     FILE_WRITERS, MARKETING, Storage, assert_invalid_key, assert_not_reachable, assert_ok_null,
     delete, get, head, list, listed_names, mkfifo, place, put, tree, wanda,
@@ -141,6 +141,42 @@ fn every_hostile_key_fails_invalid_key_through_each_operation_and_nothing_is_mad
         !body.to_string().contains("root:x:0:0"),
         "expected nothing of /etc/passwd in any answer"
     );
+}
+
+#[test]
+fn arguments_no_operation_takes_that_name_places_outside_are_malformed_and_change_nothing() {
+    let s = Storage::ready();
+    s.install(
+        "hostile",
+        "storage-hostile.js",
+        &[(MARKETING, "storage", "write")],
+    );
+    let before = tree(&s.place.base);
+    let (response, body) = s.post(
+        &wanda(),
+        "hostile",
+        "/outside",
+        &json!({ "resource": MARKETING }),
+    );
+    for operation in ["head", "get", "put", "delete", "list"] {
+        assert_malformed(
+            &body["answers"][operation],
+            &format!("{operation} with `directory`, `path`, `root` and `location`"),
+        );
+    }
+    // A malformed call is not an operation: no entry, nothing made or read.
+    let entries = s.entries_of(&response);
+    assert!(
+        entries.is_empty(),
+        "expected no entry for a malformed operation, got\n{}",
+        lines(&entries)
+    );
+    assert_eq!(
+        tree(&s.place.base),
+        before,
+        "expected nothing made anywhere"
+    );
+    assert!(!std::path::Path::new("/etc/outside.txt").exists());
 }
 
 /// A program with `marketing` and `other` (each on its own directory,

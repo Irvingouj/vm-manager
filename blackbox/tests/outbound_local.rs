@@ -30,7 +30,7 @@ use serde_json::{Value, json};
 const NAME: &str = "outbound-local";
 
 /// A handler that calls the address `?url=` names and says what came.
-const HANDLER: &str = r#"import { defineApp, OperationFailed, Refused } from "@vm/sdk";
+const HANDLER: &str = r#"import { defineApp, PlatformError } from "@vm/sdk";
 import manifest from "../manifest.ts";
 
 export default defineApp(manifest, {
@@ -41,8 +41,8 @@ export default defineApp(manifest, {
       const answer = await fetch(target);
       return Response.json({ status: answer.status, text: await answer.text() });
     } catch (e) {
-      if (e instanceof Refused) return Response.json({ refused: { refusal: e.refusal, fix: e.fix } });
-      if (e instanceof OperationFailed) return Response.json({ failed: { kind: e.kind, detail: e.detail } });
+      if (e instanceof PlatformError && e.refused) return Response.json({ refused: { code: e.code, refusal: e.detail, fix: e.fix } });
+      if (e instanceof PlatformError) return Response.json({ failed: { kind: e.code, detail: e.detail } });
       return Response.json({ other: String((e as Error).message ?? e) });
     }
   },
@@ -92,8 +92,9 @@ fn without_outbound_in_the_file_nothing_may_be_called_and_the_fix_says_where_the
     let refusal = &answer["refused"];
     assert_eq!(
         refusal["refusal"]["reason"], "host-not-listed",
-        "expected `Refused` `host-not-listed` in the local run, got {answer}"
+        "expected a refusal `host-not-listed` in the local run, got {answer}"
     );
+    assert_eq!(refusal["code"], "host-not-listed", "{answer}");
     assert_eq!(refusal["refusal"]["host"], origin.host(), "{answer}");
     let fix = refusal["fix"].as_str().unwrap_or_default();
     assert!(

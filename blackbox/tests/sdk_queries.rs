@@ -328,3 +328,43 @@ fn the_own_database_as_the_application_inserts_updates_selects_and_deletes_one_o
  {
     own_database_sequence_as("application");
 }
+
+/// The `operation` of each `host-call` record of the request this answers,
+/// in log order.
+fn host_call_operations(sdk: &Sdk, response: &blackbox::Response) -> Vec<String> {
+    sdk.vm()
+        .records_of(response)
+        .host_calls()
+        .iter()
+        .map(|r| r["operation"].as_str().unwrap_or_default().to_owned())
+        .collect()
+}
+
+#[test]
+fn the_sdk_sends_a_statement_as_the_operation_sql_and_the_log_says_query_or_execute() {
+    let sdk = Sdk::board();
+    // A read, a write on a shared database, and statements of the own
+    // database as both actors: each is one host call named `sql` in the
+    // program's log, while the Operation log still names what the host
+    // decided (`query` or `execute`).
+    for (path, entries) in [
+        ("/shared/select", vec![shared_op("query", RESOURCE)]),
+        (
+            "/shared/write?marker=sql-name-3d9a",
+            vec![
+                shared_op("execute", OPS),
+                shared_op("execute", OPS),
+                shared_op("execute", OPS),
+            ],
+        ),
+    ] {
+        let (response, body) = sdk.get_ok(&ann(), path);
+        let operations = host_call_operations(&sdk, &response);
+        assert_eq!(
+            operations,
+            vec!["sql"; entries.len()],
+            "{path}: expected one `host-call` record named `sql` for each statement, got {operations:?}"
+        );
+        assert_one_entry_per_statement(&sdk, &response, &body, &ann(), &entries, path);
+    }
+}

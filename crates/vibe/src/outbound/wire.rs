@@ -30,7 +30,6 @@ use rustls::pki_types::ServerName;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::time::{Instant, Sleep};
-use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
 use super::address;
@@ -110,7 +109,6 @@ pub async fn connect(
         Where::Address(address) => ServerName::IpAddress((*address).into()),
         Where::Name(name) => ServerName::try_from(name.clone()).map_err(|_| NotConnected::Tls)?,
     };
-    let connector = TlsConnector::from(Arc::clone(tls));
     tokio::time::timeout_at(by, async {
         let mut last = NotConnected::Connect;
         for address in &addresses {
@@ -120,8 +118,7 @@ pub async fn connect(
                     // A call is a request and its answer: nothing waits
                     // for more to send.
                     drop(stream.set_nodelay(true));
-                    return connector
-                        .connect(server_name.clone(), stream)
+                    return crate::client::tls(tls, server_name.clone(), stream)
                         .await
                         .map_err(|_| NotConnected::Tls);
                 }
@@ -177,12 +174,15 @@ pub async fn exchange(
     request: Request<Payload>,
     uploaded: &Arc<AtomicU8>,
 ) -> Result<Head, Failed> {
-    let (mut sender, connection) = hyper::client::conn::http1::Builder::new()
-        .max_headers(MOST_HEADERS)
-        .max_buf_size(2 * MOST_HEADER_BYTES)
-        .handshake(TokioIo::new(stream))
-        .await
-        .map_err(|_| Failed::Protocol)?;
+    let (mut sender, connection) = crate::client::handshake(
+        stream,
+        Some(crate::client::Limits {
+            max_headers: MOST_HEADERS,
+            max_buf: 2 * MOST_HEADER_BYTES,
+        }),
+    )
+    .await
+    .map_err(|_| Failed::Protocol)?;
     let mut connection: Connection = Box::pin(connection);
     let sent = sender.send_request(request);
     tokio::pin!(sent);

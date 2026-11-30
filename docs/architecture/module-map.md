@@ -15,13 +15,19 @@ The package `vibe` (`crates/vibe`) is one crate: the platform program (`vibe ser
 
 <!-- module-order:begin -->
 - `clock`: the one reader of the system clock, seconds and milliseconds since 1970, an error when it cannot be read.
+- `throttle`: "at most once in this time": when something was last done.
 - `open`: the one type for a JSON value of no fixed shape, always a member of a typed shape (ADR 0029).
 - `log`: the program's log, one JSON record per line.
 - `hex`: bytes as lower-case hex, the one encoder.
+- `hidden`: a value never shown: the one secret type, overwritten when dropped, and the one comparison of secrets.
+- `random`: randomness from the operating system, the one source, and the one error when there is none.
+- `disk`: the modes of the program's files and folders by name, and the one write that lands whole or not at all.
 - `http_drive`: driving a hyper client connection beside the answer read from it.
+- `client`: the parts of an HTTP/1.1 client call: TLS with the trust passed in, hyper's handshake, one request and its answer read whole to a bound.
 - `calendar`: dates: seconds to a civil date and back, RFC 3339 written and read.
 - `body`: reading a bounded request body within a time bound.
 - `percent`: percent-encoding and strict percent-decoding of UTF-8 text.
+- `host_port`: `host[:port]` split in two, the one splitter, which keeps an IPv6 address in brackets whole.
 - `user`: a User, as the platform knows one.
 - `task`: a spawned task and the value that owns it.
 - `statement`: a statement without its values, for the Operation log.
@@ -102,6 +108,7 @@ The first three are three mechanisms on purpose (`task-pool.md`, "Looked at and 
 | The tool's exit codes by name | `tool::Exit` |
 | The beginning `vibe request` and `vibe local reset` share | `tool::local::open_alone` |
 | Driving a hyper client connection beside its answer | `http_drive::until_answered` |
+| An HTTP/1.1 client call's handshake, TLS and bounded body | `client` |
 | Postgres's identifier limit, 63 bytes | `platform_db::IDENTIFIER_BYTES` |
 | A Resource's kind read from its name | `resources::ResourceKind::of` |
 | The reserved names as a refusal says them | `origin::reserved_names_text` |

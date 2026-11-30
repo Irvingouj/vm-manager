@@ -66,9 +66,10 @@ use std::io::{Read as _, Write as _};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use parking_lot::{Mutex, MutexGuard};
 use rustix::fs::{AtFlags, CWD, Dev, Dir, FileType, Mode, OFlags, RawMode, Stat, XattrFlags};
 use rustix::io::Errno;
 
@@ -79,7 +80,9 @@ use super::{
     ListQuery, Metadata, OPERATION_TIME, Op, PAGE, Page, Position, Source, Unreachable, Until,
     content_type_of, is_content_type,
 };
+use crate::disk;
 use crate::log;
+use crate::random;
 use bytes::{Bytes, BytesMut};
 use openworkers_runtime_v8::runtime::stream_manager::StreamChunk;
 use rustix::io::{pread, pwrite};
@@ -104,12 +107,13 @@ pub const PUT_TRIES: usize = 4;
 /// The most bytes of a marker read.
 const MARKER_BYTES: u64 = 4096;
 
-/// The mode of a file a put writes, and of a folder it makes. The types of a
-/// mode and of a filesystem's number (`st_dev`) are the system's (`RawMode`,
+/// The mode of a file a put writes, and of a folder it makes
+/// ([`disk::STORAGE_FILE`], [`disk::STORAGE_FOLDER`]). The types of a mode
+/// and of a filesystem's number (`st_dev`) are the system's (`RawMode`,
 /// `Dev`): 32 and 64 bits on Linux, 16 and 32 on macOS, where the tool's
 /// local run uses this code.
-const FILE_MODE: RawMode = 0o640;
-const FOLDER_MODE: RawMode = 0o750;
+const FILE_MODE: RawMode = disk::STORAGE_FILE;
+const FOLDER_MODE: RawMode = disk::STORAGE_FOLDER;
 
 /// The directory of a Resource, opened.
 #[derive(Debug)]
@@ -438,11 +442,7 @@ impl Directory {
     /// `None` when it was usable at the last look (one that has not been
     /// looked at yet is not usable until its opening).
     pub fn problem(&self) -> Option<&'static str> {
-        let state = self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let state = self.inner.state.lock();
         match &*state {
             State::Open { .. } => None,
             State::Closed { problem, .. } => Some(problem.name()),
@@ -451,12 +451,7 @@ impl Directory {
 
     /// The directory's identity while it is open.
     fn identity(&self) -> Option<Arc<Opened>> {
-        match &*self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-        {
+        match &*self.inner.state.lock() {
             State::Open { opened, .. } => Some(Arc::clone(opened)),
             State::Closed { .. } => None,
         }
@@ -519,7 +514,7 @@ impl Inner {
     /// is let go and the path opened again. On a file thread.
     fn opened(self: &Arc<Self>) -> Result<Arc<Opened>, Failure> {
         let next = {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut state = self.state.lock();
             match &mut *state {
                 State::Open { opened, checked } if checked.elapsed() < RETRY => {
                     Next::Use(Arc::clone(opened))
@@ -562,7 +557,7 @@ impl Inner {
     /// `storage-unavailable` at once when it could be used before or the
     /// problem is another, else at most every [`SAY_AGAIN`].
     fn settle(&self, opened: Result<Opened, Problem>) -> Option<Arc<Opened>> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.state.lock();
         let now = Instant::now();
         match opened {
             Ok(opened) => {
@@ -603,7 +598,7 @@ impl Inner {
     /// The opening at start was not answered in time: `no-answer`, said
     /// once, unless the opening has said something meanwhile.
     fn no_answer(&self) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.state.lock();
         if let State::Closed {
             problem,
             said: said @ None,
@@ -711,9 +706,19 @@ fn marker_of(name: &str) -> Result<String, Refused> {
 /// The beginning of the name of every staging file this run of the
 /// program writes: `put-<a mark made once, at the first>-`. What an
 /// earlier run left has another.
-fn this_run() -> &'static str {
+///
+/// `None` when the operating system gave no randomness for it: no put is
+/// staged then, and nothing of an earlier run is removed. A failed draw is
+/// not kept: the next call draws again, and only a mark that was made is made
+/// once for the life of the program.
+fn this_run() -> Option<&'static str> {
     static RUN: OnceLock<String> = OnceLock::new();
-    RUN.get_or_init(|| format!("put-{}-", uuid::Uuid::new_v4().simple()))
+    if let Some(mark) = RUN.get() {
+        return Some(mark.as_str());
+    }
+    let mark = format!("put-{}-", random::hex::<16>().ok()?);
+    // Two calls that draw at once keep the first mark set.
+    Some(RUN.get_or_init(|| mark).as_str())
 }
 
 /// Removes what is in `.vibe-staging/` that an earlier run left (a crash),
@@ -721,6 +726,9 @@ fn this_run() -> &'static str {
 /// the staging files of this run's puts, which may be under way, are
 /// spared (their names begin with [`this_run`]).
 fn empty_staging(opened: &Opened) {
+    let Some(mark) = this_run() else {
+        return;
+    };
     let Ok(staging) = staging(opened) else {
         return;
     };
@@ -732,7 +740,7 @@ fn empty_staging(opened: &Opened) {
         if name == b"." || name == b".." {
             continue;
         }
-        if name.starts_with(this_run().as_bytes()) {
+        if name.starts_with(mark.as_bytes()) {
             continue;
         }
         if entry.file_type() != FileType::Directory {
@@ -1169,7 +1177,10 @@ impl Directory {
             move || {
                 let opened = inner.opened()?;
                 let staging = staging(&opened)?;
-                let name = format!("{}{}", this_run(), uuid::Uuid::new_v4().simple());
+                let (Some(mark), Ok(unique)) = (this_run(), random::hex::<16>()) else {
+                    return Err(Failure::Unavailable);
+                };
+                let name = format!("{mark}{unique}");
                 let fd = rustix::fs::openat(
                     &staging,
                     name.as_str(),
@@ -1452,10 +1463,7 @@ impl super::Reader for FileReader {
         // Taken under the lock and given back after the job answers: the
         // body's pump is the only reader, so the place is this reader's
         // alone.
-        let at = *self
-            .at
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let at = *self.at.lock();
         let size = self.size;
         Box::pin(async move {
             let room = size.saturating_sub(at);
@@ -1495,11 +1503,7 @@ impl super::Reader for FileReader {
                     // The place the next read starts from. The lock is
                     // taken again after the job, never held across the
                     // await.
-                    *self
-                        .at
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                        at + u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                    *self.at.lock() = at + u64::try_from(bytes.len()).unwrap_or(u64::MAX);
                     super::Read::Chunk(bytes)
                 }
                 // The file was found shorter while it was read, or the
@@ -2180,7 +2184,7 @@ impl Root {
         // Held only for a directory beneath the root; kept as the path's
         // whole segments, which is what a check compares claims by.
         self.beneath(&segments)?;
-        let mut claims = self.claims.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut claims = self.claims.lock();
         if claims.len() >= CLAIMS {
             return None;
         }
@@ -2424,7 +2428,7 @@ impl Root {
         let slot = Arc::new(Mutex::new(Some(prepared)));
         let job = |root: Arc<Self>, slot: Arc<Mutex<Option<Prepared>>>| {
             move || {
-                let prepared = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+                let prepared = slot.lock().take();
                 if let Some(prepared) = prepared {
                     root.undo_now(prepared);
                 }
@@ -2463,10 +2467,7 @@ impl Root {
 
     /// The registration `claim` is over (registered, or undone).
     pub fn release(&self, claim: u64) {
-        self.claims
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|c| c.id != claim);
+        self.claims.lock().retain(|c| c.id != claim);
     }
 
     fn check_and_mark(
@@ -2661,23 +2662,9 @@ impl Root {
 
     /// The claims, locked: waiting at most `wait` for a registration whose
     /// checks hold them.
-    fn claims_within(
-        &self,
-        wait: Duration,
-    ) -> Result<std::sync::MutexGuard<'_, Vec<Claim>>, Refused> {
-        let deadline = Instant::now() + wait;
-        loop {
-            match self.claims.try_lock() {
-                Ok(claims) => return Ok(claims),
-                Err(std::sync::TryLockError::Poisoned(poisoned)) => {
-                    return Ok(poisoned.into_inner());
-                }
-                Err(std::sync::TryLockError::WouldBlock) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                Err(std::sync::TryLockError::WouldBlock) => return Err(Refused::Busy),
-            }
-        }
+    fn claims_within(&self, wait: Duration) -> Result<MutexGuard<'_, Vec<Claim>>, Refused> {
+        // On a file thread: waiting here blocks that thread and nothing else.
+        self.claims.try_lock_for(wait).ok_or(Refused::Busy)
     }
 }
 
@@ -2729,12 +2716,13 @@ fn holds(opened: &Opened, other: &Opened, root: (Dev, u64)) -> bool {
 /// file system keeps `user.` extended attributes: shown by making a file,
 /// setting one on it, and removing it.
 fn probe(opened: &Opened) -> Result<(), Refused> {
-    let name = format!(".vibe-probe-{}", uuid::Uuid::new_v4().simple());
+    let unique = random::hex::<16>().map_err(|_| Refused::Unusable)?;
+    let name = format!(".vibe-probe-{unique}");
     let fd = rustix::fs::openat(
         &opened.fd,
         name.as_str(),
         OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::from_raw_mode(0o600),
+        Mode::from_raw_mode(disk::PRIVATE_FILE_RAW),
     )
     .map_err(|_| Refused::NotWritable)?;
     let kept = rustix::fs::fsetxattr(

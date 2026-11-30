@@ -9,12 +9,15 @@
 //! environment, never printed. It seals the local platform database's
 //! Resources and own databases as an installation's does.
 //!
-//! [`InstallationKey`] has no `Debug` and no `Display`, and no message
+//! [`InstallationKey`] has no `Display` and a (derived) `Debug` that shows
+//! `<hidden>` and nothing of the key, and no message
 //! about the variable ever repeats its value.
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use ring::rand::{SecureRandom, SystemRandom};
+
+use crate::hidden::{Hidden, HiddenKey};
+use crate::random;
 
 /// Why a key could not be had: a message for the operator, never the key
 /// or the text it was read from.
@@ -44,7 +47,8 @@ pub const VARIABLE: &str = "VIBE_SECRET_KEY";
 pub const KEY_BYTES: usize = 32;
 
 /// The installation's key.
-pub struct InstallationKey([u8; KEY_BYTES]);
+#[derive(Debug)]
+pub struct InstallationKey(HiddenKey<KEY_BYTES>);
 
 impl InstallationKey {
     /// The key in `VIBE_SECRET_KEY`: `None` when the variable is not set; a
@@ -73,21 +77,20 @@ impl InstallationKey {
             .map_err(|_| KeyProblem::Wrong(wrong()))?;
         let key = <[u8; KEY_BYTES]>::try_from(bytes.as_slice())
             .map_err(|_| KeyProblem::Wrong(wrong()))?;
-        Ok(Self(key))
+        Ok(Self(Hidden::new(key)))
     }
 
     /// 32 bytes from the operating system's random source; `None` when it
     /// gives no randomness.
     pub fn random() -> Option<Self> {
-        let mut bytes = [0_u8; KEY_BYTES];
-        SystemRandom::new().fill(&mut bytes).ok()?;
-        Some(Self(bytes))
+        let bytes = random::bytes::<KEY_BYTES>().ok()?;
+        Some(Self(Hidden::new(bytes)))
     }
 
     /// The bytes, where a key for one use is made from them, and where the
     /// local run writes its key to its file.
     pub fn expose(&self) -> &[u8; KEY_BYTES] {
-        &self.0
+        self.0.expose()
     }
 }
 

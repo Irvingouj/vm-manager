@@ -58,7 +58,9 @@
 //! use it is [`Current::Unavailable`].
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
+
+use parking_lot::Mutex;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -168,11 +170,7 @@ struct Entry {
 
 impl Drop for Entry {
     fn drop(&mut self) {
-        self.renewal
-            .under_way
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.subject);
+        self.renewal.under_way.lock().remove(&self.subject);
     }
 }
 
@@ -447,11 +445,7 @@ impl Sessions {
     /// the module's text).
     async fn renew(&self, subject: Subject) -> Outcome {
         let (mut outcome, start) = {
-            let mut under_way = self
-                .renewal
-                .under_way
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut under_way = self.renewal.under_way.lock();
             if let Some(outcome) = under_way.get(&subject) {
                 (outcome.clone(), None)
             } else if under_way.len() >= MAX_RENEWALS {
@@ -467,7 +461,7 @@ impl Sessions {
                 renewal: Arc::clone(&self.renewal),
                 subject,
             };
-            let mut tasks = self.tasks.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut tasks = self.tasks.lock();
             while tasks.try_join_next().is_some() {}
             tasks.spawn(async move {
                 let came = entry.renewal.run(subject).await;
