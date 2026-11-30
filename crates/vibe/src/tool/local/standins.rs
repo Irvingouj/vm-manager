@@ -472,14 +472,14 @@ async fn ready_or_stop(
     let marked = tokio::time::timeout(
         STATEMENT_WAIT,
         superuser.query_opt(
-            "SELECT shobj_description(oid, 'pg_database') FROM pg_catalog.pg_database WHERE datname = $1",
+            "SELECT shobj_description(oid, 'pg_database') AS mark FROM pg_catalog.pg_database WHERE datname = $1",
             &[&database],
         ),
     )
     .await
     .map_err(|_| Refused::timed_out().failed("stand-in-mark-read", of("reading the mark")))?
     .map_err(|e| Refused::of(&e).failed("stand-in-mark-read", of("reading the mark")))?;
-    let mark: Option<String> = marked.and_then(|row| row.try_get(0).ok());
+    let mark: Option<String> = marked.and_then(|row| row.try_get("mark").ok());
     let made = mark.as_deref() != Some(file.mark.as_str());
     for role in [&owner, &reader, &writer] {
         run(
@@ -670,12 +670,12 @@ pub(super) async fn remove_others(superuser: &Client, kept: &[&str]) -> Result<(
             .map_err(|e| failed(Refused::of(&e)))
             .map(|rows| {
                 rows.iter()
-                    .filter_map(|row| row.try_get::<_, String>(0).ok())
+                    .filter_map(|row| row.try_get::<_, String>("name").ok())
                     .collect::<Vec<String>>()
             })
     };
     let databases = listed(
-        "SELECT datname FROM pg_catalog.pg_database WHERE datname ~ '^standin_[0-9a-f]{16}$'",
+        "SELECT datname AS name FROM pg_catalog.pg_database WHERE datname ~ '^standin_[0-9a-f]{16}$'",
     )
     .await?;
     for database in databases.iter().filter(|d| !kept.contains(&d.as_str())) {
@@ -692,7 +692,7 @@ pub(super) async fn remove_others(superuser: &Client, kept: &[&str]) -> Result<(
         }
     }
     let roles = listed(
-        "SELECT rolname FROM pg_catalog.pg_roles WHERE rolname ~ '^standin_[0-9a-f]{16}_(owner|read|write)$'",
+        "SELECT rolname AS name FROM pg_catalog.pg_roles WHERE rolname ~ '^standin_[0-9a-f]{16}_(owner|read|write)$'",
     )
     .await?;
     for role in &roles {

@@ -19,18 +19,19 @@
 
 use std::time::Duration;
 
-use crate::platform_db::{DbError, PlatformDatabase, column, rfc3339};
+use crate::platform_db::{DbError, FromRow, PlatformDatabase, all, column, rfc3339};
 use serde::de::IntoDeserializer;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio_postgres::Client;
 
-/// The columns [`entry_of`] reads, in its order.
+/// The columns [`LoggedEntry`] reads, each by its label (`FromRow`).
 macro_rules! ENTRY_COLUMNS {
     () => {
         concat!(
             "id, ",
             rfc3339!("time"),
+            " AS time",
             ", request, user_id, application, version, resource, operation,
                statement, outcome, reason, error, rows, duration_ms,
                actor, own_database, transaction_id, host"
@@ -202,7 +203,7 @@ impl OperationLog {
                     ],
                 )
                 .await?;
-            row.try_get(0).map_err(DbError::from)
+            column(&row, "id")
         })
         .await
     }
@@ -289,7 +290,7 @@ impl OperationLog {
                     &[&request, &user, &resource],
                 )
                 .await?;
-            row.try_get(0).map_err(DbError::from)
+            column(&row, "id")
         })
         .await
     }
@@ -348,7 +349,7 @@ impl OperationLog {
                     .map_err(DbError::from)
             })
             .await?;
-        rows.iter().map(entry_of).collect()
+        all(&rows)
     }
 
     /// One page of the entries that match `filter` (blackbox/CONTRACT.md,
@@ -440,7 +441,7 @@ impl OperationLog {
             Err(_) => return Err(DbError::timed_out("reading the Operation log", limit_time)),
         };
         let matched = match rows.first() {
-            Some(row) => column::<i64>(row, 18)?,
+            Some(row) => column::<i64>(row, "n")?,
             None => 0,
         };
         let limit = usize::try_from(filter.limit).unwrap_or(usize::MAX);
@@ -450,7 +451,7 @@ impl OperationLog {
             if entries.len() >= limit {
                 break;
             }
-            let entry = entry_of(row)?;
+            let entry = LoggedEntry::from_row(row)?;
             let size = serde_json::to_vec(&entry).map_or(usize::MAX, |b| b.len().saturating_add(1));
             if !entries.is_empty() && taken.saturating_add(size) > max_bytes {
                 break;
@@ -484,7 +485,7 @@ impl OperationLog {
                     .map_err(DbError::from)
             })
             .await?;
-        rows.iter().map(entry_of).collect()
+        all(&rows)
     }
 }
 
@@ -508,32 +509,36 @@ pub struct Filter<'a> {
     pub limit: i64,
 }
 
-/// One entry as the API answers it, from a row of [`ENTRY_COLUMNS`].
-fn entry_of(row: &tokio_postgres::Row) -> Result<LoggedEntry, DbError> {
-    // An `actor` or an `outcome` outside the words below fails the whole
-    // read: the table's CHECKs allow only those words, so another one was
-    // written by a newer program, and showing it as a known word would
-    // say what the entry did wrongly.
-    Ok(LoggedEntry {
-        id: column(row, 0)?,
-        time: column(row, 1)?,
-        request: column(row, 2)?,
-        user: column(row, 3)?,
-        application: column(row, 4)?,
-        version: column(row, 5)?,
-        resource: column(row, 6)?,
-        actor: Actor::of(&column::<String>(row, 14)?)?,
-        own_database: column(row, 15)?,
-        operation: column(row, 7)?,
-        statement: column(row, 8)?,
-        outcome: Outcome::of(&column::<String>(row, 9)?)?,
-        reason: column(row, 10)?,
-        error: column(row, 11)?,
-        rows: column(row, 12)?,
-        duration_ms: column(row, 13)?,
-        transaction: column(row, 16)?,
-        host: column(row, 17)?,
-    })
+impl FromRow for LoggedEntry {
+    type Error = DbError;
+
+    /// One entry as the API answers it, from a row of [`ENTRY_COLUMNS`].
+    fn from_row(row: &tokio_postgres::Row) -> Result<Self, DbError> {
+        // An `actor` or an `outcome` outside the words below fails the whole
+        // read: the table's CHECKs allow only those words, so another one was
+        // written by a newer program, and showing it as a known word would
+        // say what the entry did wrongly. Each enum reads itself (`FromSql`).
+        Ok(Self {
+            id: column(row, "id")?,
+            time: column(row, "time")?,
+            request: column(row, "request")?,
+            user: column(row, "user_id")?,
+            application: column(row, "application")?,
+            version: column(row, "version")?,
+            resource: column(row, "resource")?,
+            actor: column(row, "actor")?,
+            own_database: column(row, "own_database")?,
+            operation: column(row, "operation")?,
+            statement: column(row, "statement")?,
+            outcome: column(row, "outcome")?,
+            reason: column(row, "reason")?,
+            error: column(row, "error")?,
+            rows: column(row, "rows")?,
+            duration_ms: column(row, "duration_ms")?,
+            transaction: column(row, "transaction_id")?,
+            host: column(row, "host")?,
+        })
+    }
 }
 
 /// Who an entry's operation acted as, as the Operation log writes it
@@ -566,6 +571,22 @@ impl Actor {
     }
 }
 
+impl<'a> tokio_postgres::types::FromSql<'a> for Actor {
+    /// A column of text, read through [`Actor::of`]: the one place its words
+    /// are read.
+    fn from_sql(
+        ty: &tokio_postgres::types::Type,
+        raw: &'a [u8],
+    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        let word = <&str as tokio_postgres::types::FromSql>::from_sql(ty, raw)?;
+        Ok(Self::of(word)?)
+    }
+
+    fn accepts(ty: &tokio_postgres::types::Type) -> bool {
+        <&str as tokio_postgres::types::FromSql>::accepts(ty)
+    }
+}
+
 /// How an entry's operation ended, as the Operation log writes it
 /// (`outcome`, in the platform database's CHECK).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -595,6 +616,22 @@ impl Outcome {
     fn of(word: &str) -> Result<Self, DbError> {
         Self::deserialize(IntoDeserializer::<serde::de::value::Error>::into_deserializer(word))
             .map_err(|_| DbError::unexpected("an outcome the Operation log does not know"))
+    }
+}
+
+impl<'a> tokio_postgres::types::FromSql<'a> for Outcome {
+    /// A column of text, read through [`Outcome::of`]: the one place its words
+    /// are read.
+    fn from_sql(
+        ty: &tokio_postgres::types::Type,
+        raw: &'a [u8],
+    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        let word = <&str as tokio_postgres::types::FromSql>::from_sql(ty, raw)?;
+        Ok(Self::of(word)?)
+    }
+
+    fn accepts(ty: &tokio_postgres::types::Type) -> bool {
+        <&str as tokio_postgres::types::FromSql>::accepts(ty)
     }
 }
 
@@ -701,7 +738,80 @@ pub(crate) mod testing {
 mod tests {
     use super::testing::{failed, refused};
     use super::{Actor, LoggedEntry, Outcome};
+    use crate::platform_db::testing::{fresh_address, limits};
+    use crate::platform_db::{Cause, DbError, PlatformDatabase, column};
     use serde_json::Value;
+    use tokio_postgres::types::{FromSql, Type};
+
+    /// A row from the real server with one text column `name` holding `word`.
+    async fn row_with(word: &str) -> tokio_postgres::Row {
+        let database = PlatformDatabase::connect(&fresh_address(), &limits())
+            .await
+            .unwrap();
+        let word = word.to_owned();
+        database
+            .pool()
+            .run(async move |client: &mut tokio_postgres::Client| {
+                client
+                    .query_one("SELECT $1::text AS actor, $1::text AS outcome", &[&word])
+                    .await
+                    .map_err(DbError::from)
+            })
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_actor_and_an_outcome_read_from_a_real_row_and_an_unknown_word_is_the_error_of_its_reader()
+     {
+        let row = row_with("failed").await;
+        assert_eq!(
+            column::<Outcome>(&row, "outcome").ok(),
+            Some(Outcome::Failed)
+        );
+        let row = row_with("application").await;
+        assert_eq!(
+            column::<Actor>(&row, "actor").ok(),
+            Some(Actor::Application)
+        );
+        let row = row_with("robot").await;
+        let error = column::<Actor>(&row, "actor").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unexpected answer from the platform database: an actor the Operation log does not know"
+        );
+        assert_eq!(error.cause(), &Cause::Server(None));
+        let error = column::<Outcome>(&row, "outcome").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "unexpected answer from the platform database: an outcome the Operation log does not know"
+        );
+    }
+
+    #[test]
+    fn actor_and_outcome_read_themselves_from_a_text_column() {
+        for actor in [Actor::User, Actor::Application, Actor::Platform] {
+            assert_eq!(
+                Actor::from_sql(&Type::TEXT, actor.word().as_bytes()).ok(),
+                Some(actor)
+            );
+        }
+        for outcome in [
+            Outcome::Allowed,
+            Outcome::Refused,
+            Outcome::Failed,
+            Outcome::Unfinished,
+        ] {
+            assert_eq!(
+                Outcome::from_sql(&Type::VARCHAR, outcome.word().as_bytes()).ok(),
+                Some(outcome)
+            );
+        }
+        assert!(Actor::from_sql(&Type::TEXT, b"robot").is_err());
+        assert!(Outcome::from_sql(&Type::TEXT, b"maybe").is_err());
+        assert!(!Actor::accepts(&Type::INT8));
+        assert!(Outcome::accepts(&Type::TEXT));
+    }
 
     /// The eighteen members of an entry, as the API has always named them.
     const MEMBERS: [&str; 18] = [

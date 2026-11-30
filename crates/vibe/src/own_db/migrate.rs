@@ -5,11 +5,12 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use tokio::time::Instant;
-use tokio_postgres::{CancelToken, NoTls, Transaction};
+use tokio_postgres::{CancelToken, NoTls, Row, Transaction};
 
 use crate::executor::{self, IdentityKey};
 use crate::log;
 use crate::migration_text;
+use crate::platform_db::{FromRow, all};
 
 use super::known::{Known, Names, Secret};
 use super::problem::{Migration, Problem, Recorded, continues, steps};
@@ -74,17 +75,8 @@ impl OwnDatabases {
                 )
                 .await
                 .map_err(|e| Problem::postgres(steps::MIGRATIONS_RECORD, &e))?;
-            let mut applied = Vec::with_capacity(rows.len());
-            for row in &rows {
-                applied.push(Recorded {
-                    name: row
-                        .try_get(0)
-                        .map_err(|e| Problem::postgres(steps::MIGRATIONS_RECORD, &e))?,
-                    sha256: row
-                        .try_get(1)
-                        .map_err(|e| Problem::postgres(steps::MIGRATIONS_RECORD, &e))?,
-                });
-            }
+            let applied = all::<Recorded>(&rows)
+                .map_err(|e| Problem::postgres(steps::MIGRATIONS_RECORD, &e))?;
             Ok::<_, Problem>((key, applied))
         })
         .await
@@ -269,11 +261,12 @@ impl OwnDatabases {
         let transaction_key: String = within(
             deadline,
             &cancel,
-            transaction.query_one("SELECT vm.transaction_key()", &[]),
+            transaction.query_one("SELECT vm.transaction_key() AS transaction_key", &[]),
         )
         .await
         .ok_or_else(timed_out)?
-        .and_then(|row| row.try_get(0))
+        .and_then(|row| TransactionKey::from_row(&row))
+        .map(|key| key.0)
         .map_err(|e| unavailable(&e))?;
         let failed = |migration: &Migration, error: tokio_postgres::Error| match error.as_db_error()
         {
@@ -331,11 +324,12 @@ impl OwnDatabases {
             let structure_before: serde_json::Value = within(
                 deadline,
                 &cancel,
-                transaction.query_one("SELECT vm.structure_snapshot()", &[]),
+                transaction.query_one("SELECT vm.structure_snapshot() AS structure_snapshot", &[]),
             )
             .await
             .ok_or_else(timed_out)?
-            .and_then(|row| row.try_get(0))
+            .and_then(|row| StructureSnapshot::from_row(&row))
+            .map(|snapshot| snapshot.0)
             .map_err(|e| failed(migration, e))?;
             // Each statement, then `SET CONSTRAINTS ALL IMMEDIATE`: the
             // deferred triggers the migration left run there, and may
@@ -391,7 +385,7 @@ impl OwnDatabases {
                     let (ran, after) = tokio::join!(
                         transaction.query_typed(statement, &[]),
                         transaction.query_typed_one(
-                            "SELECT vm.transaction_key(), vm.rewrites_seen()",
+                            "SELECT vm.transaction_key() AS transaction_key, vm.rewrites_seen() AS rewrites_seen",
                             &[]
                         ),
                     );
@@ -402,10 +396,11 @@ impl OwnDatabases {
                 .map_err(|e| unavailable(&e))?;
                 ran.map_err(|e| failed(migration, e))?;
                 let (key_now, seen): (Option<String>, bool) = match after {
-                    Ok(row) => (
-                        row.try_get(0).ok(),
-                        row.try_get(1).map_err(|e| unavailable(&e))?,
-                    ),
+                    Ok(row) => {
+                        let After { key, seen } =
+                            After::from_row(&row).map_err(|e| unavailable(&e))?;
+                        (key, seen)
+                    }
                     Err(_) => (None, false),
                 };
                 if key_now.as_deref() != Some(transaction_key.as_str()) {
@@ -427,10 +422,12 @@ impl OwnDatabases {
                     let mut read = Vec::with_capacity(rewritten.len());
                     let mut new = BTreeSet::new();
                     for row in &rewritten {
-                        let relid: u32 = row.try_get(0).map_err(|e| unavailable(&e))?;
-                        let schema: String = row.try_get(1).map_err(|e| unavailable(&e))?;
-                        let table: String = row.try_get(2).map_err(|e| unavailable(&e))?;
-                        let was_read: bool = row.try_get(3).map_err(|e| unavailable(&e))?;
+                        let Rewritten {
+                            relid,
+                            schema,
+                            table,
+                            was_read,
+                        } = Rewritten::from_row(row).map_err(|e| unavailable(&e))?;
                         let name = (schema, table);
                         if was_read {
                             read.push(relid);
@@ -517,9 +514,9 @@ impl OwnDatabases {
             .ok_or_else(timed_out)?
             .map_err(|e| failed(migration, e))?;
             if let Some(row) = problems.first() {
-                let rule: &str = row.try_get(0).map_err(|e| unavailable(&e))?;
-                let message: String = row.try_get(1).map_err(|e| unavailable(&e))?;
-                let rule = match rule {
+                let CaptureProblem { rule, message } =
+                    CaptureProblem::from_row(row).map_err(|e| unavailable(&e))?;
+                let rule = match rule.as_str() {
                     "capture-missing" => "capture-missing",
                     "deferrable" => "deferrable",
                     "json-cast" => "json-cast",
@@ -825,6 +822,126 @@ async fn plan(pending: &[Migration]) -> Result<Vec<Vec<Range<usize>>>, Problem> 
         .map_err(|_| Problem::internal(steps::MIGRATIONS_TEXT))?
 }
 
+/// A row of one column `transaction_key`.
+struct TransactionKey(String);
+
+impl FromRow for TransactionKey {
+    type Error = tokio_postgres::Error;
+
+    fn from_row(row: &Row) -> Result<Self, tokio_postgres::Error> {
+        row.try_get("transaction_key").map(Self)
+    }
+}
+
+/// A row of one column `structure_snapshot`.
+struct StructureSnapshot<T>(T);
+
+impl<T: tokio_postgres::types::FromSqlOwned> FromRow for StructureSnapshot<T> {
+    type Error = tokio_postgres::Error;
+
+    fn from_row(row: &Row) -> Result<Self, tokio_postgres::Error> {
+        row.try_get("structure_snapshot").map(Self)
+    }
+}
+
+/// A row of `vm.applied_migrations()`.
+struct AppliedRow {
+    place: i32,
+    name: String,
+    sha256: String,
+    sql_sha256: String,
+}
+
+impl FromRow for AppliedRow {
+    type Error = tokio_postgres::Error;
+
+    fn from_row(row: &Row) -> Result<Self, tokio_postgres::Error> {
+        Ok(Self {
+            place: row.try_get("place")?,
+            name: row.try_get("name")?,
+            sha256: row.try_get("sha256")?,
+            sql_sha256: row.try_get("sql_sha256")?,
+        })
+    }
+}
+
+/// A row of `vm.capture_state()`.
+struct CaptureRow {
+    table_oid: u32,
+    table_name: String,
+    triggers: String,
+}
+
+impl FromRow for CaptureRow {
+    type Error = tokio_postgres::Error;
+
+    fn from_row(row: &Row) -> Result<Self, tokio_postgres::Error> {
+        Ok(Self {
+            table_oid: row.try_get("table_oid")?,
+            table_name: row.try_get("table_name")?,
+            triggers: row.try_get("triggers")?,
+        })
+    }
+}
+
+/// A row of `vm.rewrite_after()`: a table (`relid`, `s`, `n`) and whether
+/// the statement read it (`read`).
+struct Rewritten {
+    relid: u32,
+    schema: String,
+    table: String,
+    was_read: bool,
+}
+
+impl FromRow for Rewritten {
+    type Error = tokio_postgres::Error;
+
+    fn from_row(row: &Row) -> Result<Self, tokio_postgres::Error> {
+        Ok(Self {
+            relid: row.try_get("relid")?,
+            schema: row.try_get("s")?,
+            table: row.try_get("n")?,
+            was_read: row.try_get("read")?,
+        })
+    }
+}
+
+/// A row of `vm.capture_problems()`: the `rule` and the `message`.
+struct CaptureProblem {
+    rule: String,
+    message: String,
+}
+
+impl FromRow for CaptureProblem {
+    type Error = tokio_postgres::Error;
+
+    fn from_row(row: &Row) -> Result<Self, tokio_postgres::Error> {
+        Ok(Self {
+            rule: row.try_get("rule")?,
+            message: row.try_get("message")?,
+        })
+    }
+}
+
+/// What the question after a migration's statement answers: the
+/// transaction's key (`transaction_key`; `None` if it cannot be read) and
+/// whether a table was rewritten (`rewrites_seen`).
+struct After {
+    key: Option<String>,
+    seen: bool,
+}
+
+impl FromRow for After {
+    type Error = tokio_postgres::Error;
+
+    fn from_row(row: &Row) -> Result<Self, tokio_postgres::Error> {
+        Ok(Self {
+            key: row.try_get("transaction_key").ok(),
+            seen: row.try_get("rewrites_seen")?,
+        })
+    }
+}
+
 /// The record of migrations as `vm.applied_migrations()` reads it: place,
 /// name, sha256 recorded, sha256 of the text kept; in order of place.
 async fn read_record(
@@ -833,15 +950,10 @@ async fn read_record(
     let rows = transaction
         .query("SELECT * FROM vm.applied_migrations()", &[])
         .await?;
-    let mut record = Vec::with_capacity(rows.len());
-    for row in &rows {
-        record.push((
-            row.try_get(0)?,
-            row.try_get(1)?,
-            row.try_get(2)?,
-            row.try_get(3)?,
-        ));
-    }
+    let mut record: Vec<(i32, String, String, String)> = all::<AppliedRow>(&rows)?
+        .into_iter()
+        .map(|r| (r.place, r.name, r.sha256, r.sql_sha256))
+        .collect();
     record.sort_by_key(|(place, ..)| *place);
     Ok(record)
 }
@@ -854,10 +966,10 @@ pub(super) async fn capture_state(
     let rows = transaction
         .query("SELECT * FROM vm.capture_state()", &[])
         .await?;
-    let mut state = Vec::with_capacity(rows.len());
-    for row in &rows {
-        state.push((row.try_get(0)?, row.try_get(1)?, row.try_get(2)?));
-    }
+    let mut state: CaptureState = all::<CaptureRow>(&rows)?
+        .into_iter()
+        .map(|r| (r.table_oid, r.table_name, r.triggers))
+        .collect();
     state.sort_by_key(|(oid, ..)| *oid);
     Ok(state)
 }

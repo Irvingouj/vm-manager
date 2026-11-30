@@ -60,7 +60,7 @@ use tokio_postgres::Client;
 use tokio_postgres::types::Json;
 
 use crate::log;
-use crate::platform_db::{DbError, PlatformDatabase, rfc3339};
+use crate::platform_db::{DbError, FromRow, PlatformDatabase, all, column, rfc3339};
 use crate::runner::InFlight;
 
 /// Entries waiting for the writer. When full, an entry is dropped and
@@ -404,7 +404,7 @@ pub async fn read(
                             concat!(
                                 "SELECT e.id, ",
                                 rfc3339!("e.made_at"),
-                                ", e.request, e.version, e.user_id, e.method, e.path,
+                                " AS made_at, e.request, e.version, e.user_id, e.method, e.path,
                                        e.status, e.printed, e.uncaught, e.truncated,
                                        e.dropped_before
                                      FROM log_entries e
@@ -423,7 +423,7 @@ pub async fn read(
                             concat!(
                                 "SELECT * FROM (SELECT e.id, ",
                                 rfc3339!("e.made_at"),
-                                ", e.request, e.version, e.user_id, e.method, e.path,
+                                " AS made_at, e.request, e.version, e.user_id, e.method, e.path,
                                        e.status, e.printed, e.uncaught, e.truncated,
                                        e.dropped_before
                                      FROM log_entries e
@@ -442,32 +442,16 @@ pub async fn read(
             // entries made later come.
             let last = if rows.is_empty() && query.after.is_none() {
                 let row = client
-                    .query_one("SELECT coalesce(max(id), 0) FROM log_entries", &[])
+                    .query_one("SELECT coalesce(max(id), 0) AS last FROM log_entries", &[])
                     .await?;
-                Some(row.try_get::<_, i64>(0)?)
+                Some(row.try_get::<_, i64>("last")?)
             } else {
                 None
             };
             Ok((rows, last))
         })
         .await?;
-    let mut entries = Vec::with_capacity(rows.len());
-    for row in &rows {
-        entries.push(EntryView {
-            id: row.try_get::<_, i64>(0)?,
-            time: row.try_get(1)?,
-            request: row.try_get(2)?,
-            version: number(row.try_get::<_, i32>(3)?)?,
-            user: row.try_get(4)?,
-            method: row.try_get(5)?,
-            path: row.try_get(6)?,
-            status: number(row.try_get::<_, i32>(7)?)?,
-            printed: row.try_get(8)?,
-            uncaught: row.try_get(9)?,
-            truncated: row.try_get(10)?,
-            dropped_before: number(row.try_get::<_, i64>(11)?)?,
-        });
-    }
+    let entries: Vec<EntryView> = all(&rows)?;
     let next = match (entries.last(), &query.after, last) {
         (Some(entry), _, _) => entry.id.to_string(),
         // Copied: the answer is written from it; a cursor is a few digits.
@@ -529,6 +513,27 @@ pub struct EntryView {
     uncaught: Value,
     truncated: bool,
     dropped_before: u64,
+}
+
+impl FromRow for EntryView {
+    type Error = DbError;
+
+    fn from_row(row: &tokio_postgres::Row) -> Result<Self, DbError> {
+        Ok(Self {
+            id: column(row, "id")?,
+            time: column(row, "made_at")?,
+            request: column(row, "request")?,
+            version: number(column::<i32>(row, "version")?)?,
+            user: column(row, "user_id")?,
+            method: column(row, "method")?,
+            path: column(row, "path")?,
+            status: number(column::<i32>(row, "status")?)?,
+            printed: column(row, "printed")?,
+            uncaught: column(row, "uncaught")?,
+            truncated: column(row, "truncated")?,
+            dropped_before: number(column::<i64>(row, "dropped_before")?)?,
+        })
+    }
 }
 
 /// A cursor is text.

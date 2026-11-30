@@ -62,7 +62,7 @@ use crate::answer::Answer;
 use crate::cookies;
 use crate::credentials::secret::{Secret, digest, looks_random, same};
 use crate::log;
-use crate::platform_db::DbError;
+use crate::platform_db::{DbError, FromRow, all, column};
 use crate::tool_credentials::{FromSignIn, MakeError, NotSealed};
 use crate::user::User;
 
@@ -196,6 +196,45 @@ fn read_query(query: Option<&str>) -> Option<Asked> {
 }
 
 /// A sign-in awaiting an answer, as `POST /tool` finds it.
+impl FromRow for Awaiting {
+    type Error = DbError;
+
+    fn from_row(row: &tokio_postgres::Row) -> Result<Self, DbError> {
+        let challenge: Vec<u8> = column(row, "challenge")?;
+        let port: Option<i32> = column(row, "port")?;
+        Ok(Self {
+            id: column(row, "id")?,
+            browser: column(row, "browser")?,
+            challenge: <[u8; 32]>::try_from(challenge.as_slice())
+                .map_err(|_| DbError::unexpected("a sign-in of the tool's challenge"))?,
+            port: port.and_then(|p| u16::try_from(p).ok()),
+            machine: column(row, "machine")?,
+            user: column(row, "user_id")?,
+            name: column(row, "name")?,
+            email: column(row, "email")?,
+        })
+    }
+}
+
+impl FromRow for Confirmed {
+    type Error = DbError;
+
+    fn from_row(row: &tokio_postgres::Row) -> Result<Self, DbError> {
+        let digest: Vec<u8> = column(row, "digest")?;
+        let grant: Option<Vec<u8>> = column(row, "grant_digest")?;
+        Ok(Self {
+            id: column(row, "id")?,
+            digest: <[u8; 32]>::try_from(digest.as_slice())
+                .map_err(|_| DbError::unexpected("a sign-in of the tool's digest"))?,
+            with_port: column(row, "with_port")?,
+            grant: grant.and_then(|g| <[u8; 32]>::try_from(g.as_slice()).ok()),
+            user: column(row, "user_id")?,
+            groups: column(row, "groups")?,
+            refresh_token: column(row, "refresh_token")?,
+        })
+    }
+}
+
 struct Awaiting {
     id: i64,
     browser: Vec<u8>,
@@ -470,20 +509,7 @@ impl Oidc {
             })
             .await?;
         let Some(row) = row else { return Ok(None) };
-        let bad = |_| DbError::unexpected("a sign-in of the tool");
-        let challenge: Vec<u8> = row.try_get(2).map_err(bad)?;
-        let port: Option<i32> = row.try_get(3).map_err(bad)?;
-        Ok(Some(Awaiting {
-            id: row.try_get(0).map_err(bad)?,
-            browser: row.try_get(1).map_err(bad)?,
-            challenge: <[u8; 32]>::try_from(challenge.as_slice())
-                .map_err(|_| DbError::unexpected("a sign-in of the tool's challenge"))?,
-            port: port.and_then(|p| u16::try_from(p).ok()),
-            machine: row.try_get(4).map_err(bad)?,
-            user: row.try_get(5).map_err(bad)?,
-            name: row.try_get(6).map_err(bad)?,
-            email: row.try_get(7).map_err(bad)?,
-        }))
+        Ok(Some(Awaiting::from_row(&row)?))
     }
 
     async fn declined(&self, awaiting: &Awaiting) -> Result<Page, DbError> {
@@ -572,7 +598,7 @@ impl Oidc {
                     return Ok(None);
                 };
                 let wrong: i32 = row
-                    .try_get(0)
+                    .try_get("wrong_codes")
                     .map_err(|_| DbError::unexpected("a count of wrong check codes"))?;
                 let wrong = wrong.saturating_add(1);
                 if wrong >= MAX_WRONG_CODES {
@@ -726,7 +752,7 @@ impl Oidc {
             .run(async |client: &mut Client| {
                 client
                     .query(
-                        "SELECT id, digest, port IS NOT NULL, grant_digest, user_id, groups,
+                        "SELECT id, digest, port IS NOT NULL AS with_port, grant_digest, user_id, groups,
                                 refresh_token
                          FROM tool_sign_ins
                          WHERE challenge = $1 AND confirmed
@@ -738,23 +764,7 @@ impl Oidc {
                     .map_err(DbError::from)
             })
             .await?;
-        let bad = |_| DbError::unexpected("a confirmed sign-in of the tool");
-        let mut confirmed = Vec::with_capacity(rows.len());
-        for row in &rows {
-            let digest: Vec<u8> = row.try_get(1).map_err(bad)?;
-            let grant: Option<Vec<u8>> = row.try_get(3).map_err(bad)?;
-            confirmed.push(Confirmed {
-                id: row.try_get(0).map_err(bad)?,
-                digest: <[u8; 32]>::try_from(digest.as_slice())
-                    .map_err(|_| DbError::unexpected("a sign-in of the tool's digest"))?,
-                with_port: row.try_get(2).map_err(bad)?,
-                grant: grant.and_then(|g| <[u8; 32]>::try_from(g.as_slice()).ok()),
-                user: row.try_get(4).map_err(bad)?,
-                groups: row.try_get(5).map_err(bad)?,
-                refresh_token: row.try_get(6).map_err(bad)?,
-            });
-        }
-        Ok(confirmed)
+        all(&rows)
     }
 }
 

@@ -3,10 +3,10 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError, RwLock};
 
 use tokio::sync::Semaphore;
-use tokio_postgres::Client;
+use tokio_postgres::{Client, Row};
 
 use crate::log;
-use crate::platform_db::{DbError, column, rfc3339};
+use crate::platform_db::{Count, DbError, FromRow, Id, column, rfc3339};
 use crate::storage::Location;
 use crate::storage::directory::HeldPath;
 
@@ -20,6 +20,42 @@ use super::{
     Inserted, LocationChanged, MAX_RESOURCES, Registered, Removed, Replaced, ResourceKind,
     Resources,
 };
+
+/// The texts of a Resource's row: `description`, `owner` and `contact`.
+struct StoredTexts {
+    description: String,
+    owner: String,
+    contact: String,
+}
+
+impl FromRow for StoredTexts {
+    type Error = DbError;
+
+    fn from_row(row: &Row) -> Result<Self, DbError> {
+        Ok(Self {
+            description: column(row, "description")?,
+            owner: column(row, "owner")?,
+            contact: column(row, "contact")?,
+        })
+    }
+}
+
+/// What registering a Resource answers: its `id` and `created_at`.
+struct InsertedRow {
+    id: i64,
+    created_at: String,
+}
+
+impl FromRow for InsertedRow {
+    type Error = DbError;
+
+    fn from_row(row: &Row) -> Result<Self, DbError> {
+        Ok(Self {
+            id: column(row, "id")?,
+            created_at: column(row, "created_at")?,
+        })
+    }
+}
 
 impl Resources {
     /// Registers `new`, by `by`. The name must have passed
@@ -49,10 +85,10 @@ impl Resources {
                 transaction
                     .batch_execute("LOCK TABLE resources IN SHARE ROW EXCLUSIVE MODE")
                     .await?;
-                let count: i64 = transaction
-                    .query_one("SELECT count(*) FROM resources", &[])
-                    .await
-                    .and_then(|row| row.try_get(0))?;
+                let counted = transaction
+                    .query_one("SELECT count(*) AS count FROM resources", &[])
+                    .await?;
+                let Count(count) = Count::from_row(&counted)?;
                 if usize::try_from(count).unwrap_or(usize::MAX) >= MAX_RESOURCES {
                     return Ok(Inserted::TooMany);
                 }
@@ -63,13 +99,13 @@ impl Resources {
                                 "a database Resource cannot be registered without the key",
                             )
                         })?;
-                        let id: i64 = transaction
+                        let next = transaction
                             .query_one(
-                                "SELECT nextval(pg_get_serial_sequence('resources', 'id'))",
+                                "SELECT nextval(pg_get_serial_sequence('resources', 'id')) AS id",
                                 &[],
                             )
-                            .await
-                            .and_then(|row| row.try_get(0))?;
+                            .await?;
+                        let Id(id) = Id::from_row(&next)?;
                         let stored =
                             sealed::seal(connection, vault, id, &new.name).ok_or_else(|| {
                                 DbError::unexpected("a Resource's connection cannot be sealed")
@@ -83,7 +119,8 @@ impl Resources {
                                      VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
                                      ON CONFLICT (name) DO NOTHING
                                      RETURNING id, ",
-                                    rfc3339!("created_at")
+                                    rfc3339!("created_at"),
+                                    " AS created_at"
                                 ),
                                 &[
                                     &id,
@@ -110,7 +147,8 @@ impl Resources {
                                      VALUES ($1, $2, $3, $4, $5, $6, $7)
                                      ON CONFLICT (name) DO NOTHING
                                      RETURNING id, ",
-                                    rfc3339!("created_at")
+                                    rfc3339!("created_at"),
+                                    " AS created_at"
                                 ),
                                 &[
                                     &new.name,
@@ -145,9 +183,10 @@ impl Resources {
             // reads it (`find`).
             Err(error) => return Err(error),
         };
+        let registered = InsertedRow::from_row(&row)?;
         let resource = Arc::new(Resource {
-            id: column(&row, 0)?,
-            created_at: column(&row, 1)?,
+            id: registered.id,
+            created_at: registered.created_at,
             kind,
             reach: match new.reach {
                 NewReach::Database(connection) => {
@@ -211,19 +250,14 @@ impl Resources {
                     transaction.commit().await?;
                     return Ok(None);
                 };
-                let read = |at: usize| row.try_get::<_, String>(at).map_err(DbError::from);
-                let description = match description {
-                    Some(text) => text.to_owned(),
-                    None => read(0)?,
-                };
-                let owner = match owner {
-                    Some(text) => text.to_owned(),
-                    None => read(1)?,
-                };
-                let contact = match contact {
-                    Some(text) => text.to_owned(),
-                    None => read(2)?,
-                };
+                let StoredTexts {
+                    description: stored_description,
+                    owner: stored_owner,
+                    contact: stored_contact,
+                } = StoredTexts::from_row(&row)?;
+                let description = description.map_or(stored_description, str::to_owned);
+                let owner = owner.map_or(stored_owner, str::to_owned);
+                let contact = contact.map_or(stored_contact, str::to_owned);
                 transaction
                     .execute(
                         "UPDATE resources
@@ -275,7 +309,7 @@ impl Resources {
                     transaction.commit().await?;
                     return Ok(Replaced::NoSuchResource);
                 };
-                let stored: Vec<u8> = row.try_get(0)?;
+                let stored: Vec<u8> = row.try_get("connection")?;
                 if let Some(expected) = expected {
                     // The logins as written: another replacement between the
                     // finding and this write is `changed-meanwhile`. The row
@@ -341,7 +375,7 @@ impl Resources {
                     transaction.commit().await?;
                     return Ok(LocationChanged::NoSuchResource);
                 };
-                let stored: Vec<u8> = row.try_get(0)?;
+                let stored: Vec<u8> = row.try_get("connection")?;
                 let current = sealed::open_location(&stored).ok_or_else(|| {
                     DbError::unexpected("a Resource's stored location cannot be read")
                 })?;
@@ -389,10 +423,13 @@ impl Resources {
                     transaction.commit().await?;
                     return Ok(None);
                 };
-                let grants: i64 = transaction
-                    .query_one("SELECT count(*) FROM grants WHERE resource_id = $1", &[&id])
-                    .await
-                    .and_then(|row| row.try_get(0))?;
+                let counted = transaction
+                    .query_one(
+                        "SELECT count(*) AS count FROM grants WHERE resource_id = $1",
+                        &[&id],
+                    )
+                    .await?;
+                let Count(grants) = Count::from_row(&counted)?;
                 transaction
                     .execute("DELETE FROM grants WHERE resource_id = $1", &[&id])
                     .await?;

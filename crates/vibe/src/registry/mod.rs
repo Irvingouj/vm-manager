@@ -75,7 +75,7 @@ use tokio_postgres::Client;
 
 use crate::log;
 use crate::own_db::OwnDatabases;
-use crate::platform_db::{DbError, PlatformDatabase, column};
+use crate::platform_db::{DbError, FromRow, PlatformDatabase, column};
 
 /// SQL: whether the entry `e` (of `application_entries`) names the person
 /// whose id is `$user` and whose Groups are `$groups` (a `text[]`): them,
@@ -130,7 +130,7 @@ mod rows;
 mod types;
 mod versions;
 
-use rows::serving_at;
+use rows::{Loaded, LoadedEntry};
 use types::Lists;
 
 pub use admin::AdminApplication;
@@ -192,14 +192,16 @@ impl Registry {
                     .await?;
                 let locked: Vec<i64> = locked
                     .iter()
-                    .map(|row| column::<i64>(row, 0))
+                    .map(|row| column::<i64>(row, "id"))
                     .collect::<Result<_, _>>()?;
                 // Statements after the locks: their snapshots are later.
                 let applications = transaction
                     .query(
                         "SELECT a.id, a.name, a.lists_generation, a.serving_generation,
-                                a.id = ANY ($1), v.number, v.bundle, v.declared_access,
-                                a.disabled_at IS NOT NULL, a.disabled_generation
+                                a.id = ANY ($1) AS locked, v.number AS serving_number,
+                                v.bundle AS serving_bundle,
+                                v.declared_access AS serving_declared_access,
+                                a.disabled_at IS NOT NULL AS disabled, a.disabled_generation
                          FROM applications a
                          LEFT JOIN versions v ON v.application_id = a.id
                                              AND v.number = a.serving_version
@@ -220,33 +222,24 @@ impl Registry {
             .await?;
         let mut lists: HashMap<i64, Lists> = HashMap::new();
         for row in &entries {
-            lists
-                .entry(column(row, 0)?)
-                .or_default()
-                .add(&Named::of_stored(column(row, 1)?, column(row, 2)?)?);
+            let LoadedEntry { application, named } = LoadedEntry::from_row(row)?;
+            lists.entry(application).or_default().add(&named);
         }
         let forgotten = AtomicU64::new(0);
         let mut held = HashMap::with_capacity(applications.len());
         let mut unknown = Vec::new();
         for row in &applications {
-            let id: i64 = column(row, 0)?;
-            let name: Arc<str> = Arc::from(column::<&str>(row, 1)?);
-            if !column::<bool>(row, 4)? {
+            let loaded = Loaded::from_row(row)?;
+            let name: Arc<str> = Arc::from(loaded.name.as_str());
+            if !loaded.locked {
                 unknown.push(Arc::clone(&name));
                 let epoch = forgotten.fetch_add(1, Ordering::Relaxed);
                 let seen = Seen::default();
                 held.insert(name, Held::Unknown { seen, epoch });
                 continue;
             }
-            let mut read = lists.remove(&id).unwrap_or_default();
-            read.generation = column(row, 2)?;
-            let kept = Kept {
-                lists: Arc::new(read),
-                serving: serving_at(&name, row, 5)?.map(Arc::new),
-                serving_generation: column(row, 3)?,
-                disabled: column(row, 8)?,
-                disabled_generation: column(row, 9)?,
-            };
+            let read = lists.remove(&loaded.id).unwrap_or_default();
+            let kept = loaded.kept.into_kept(&name, read);
             held.insert(name, Held::Known(Arc::new(kept)));
         }
         if !unknown.is_empty() {
@@ -295,7 +288,7 @@ impl Registry {
             })
             .await?;
         match row {
-            Some(row) => column(&row, 0),
+            Some(row) => column(&row, "name"),
             None => Ok(None),
         }
     }

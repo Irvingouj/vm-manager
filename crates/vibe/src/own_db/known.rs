@@ -9,6 +9,7 @@ use tokio_postgres::Row;
 use crate::credentials::NotServed;
 use crate::executor::IdentityKey;
 use crate::log;
+use crate::platform_db::FromRow;
 
 use super::problem::{Problem, steps};
 use super::{FORM, VERIFIER_TIMEOUT, relay};
@@ -190,8 +191,10 @@ pub(super) struct Facts {
     owner_sessions: i64,
 }
 
-impl Facts {
-    pub(super) fn of(row: &Row) -> Result<Self, tokio_postgres::Error> {
+impl FromRow for Facts {
+    type Error = tokio_postgres::Error;
+
+    fn from_row(row: &Row) -> Result<Self, tokio_postgres::Error> {
         Ok(Self {
             form: row.try_get("form")?,
             platform_role: row.try_get("platform_role")?,
@@ -200,7 +203,9 @@ impl Facts {
             owner_sessions: row.try_get("owner_sessions")?,
         })
     }
+}
 
+impl Facts {
     /// Whether the own database must be brought to [`FORM`].
     pub(super) fn earlier(&self) -> bool {
         self.form < FORM || !self.platform_role || !self.owned_by_platform_role

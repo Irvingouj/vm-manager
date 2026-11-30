@@ -86,11 +86,11 @@ use tokio_postgres::{Client, Row};
 use crate::credentials::{NotServed, Vault};
 use crate::executor;
 use crate::log;
-use crate::platform_db::{DbError, PlatformDatabase, column, rfc3339};
+use crate::platform_db::{DbError, FromRow, PlatformDatabase, column, rfc3339};
 use crate::storage::{Directory, Files, Location};
 
 use self::connection::sealed;
-use self::read_back::granted_of;
+use self::read_back::GrantOfResource;
 use self::resource::{Database, Granted, Grants, Reach, Texts, unserved};
 
 /// The kinds of Resource there are.
@@ -126,6 +126,71 @@ pub fn level_name(level: AccessLevel) -> &'static str {
         AccessLevel::Structure => "structure",
         AccessLevel::Read => "read",
         AccessLevel::Write => "write",
+    }
+}
+
+/// A Resource as [`RESOURCE_COLUMNS`] read it, before the vault opens its
+/// connection ([`Resources::resource_of`]).
+pub(crate) struct StoredResource {
+    id: i64,
+    name: String,
+    description: String,
+    owner: String,
+    contact: String,
+    connection: Vec<u8>,
+    created_by: String,
+    created_at: String,
+    kind: String,
+    grants_revision: i64,
+}
+
+impl FromRow for StoredResource {
+    type Error = DbError;
+
+    fn from_row(row: &Row) -> Result<Self, DbError> {
+        Ok(Self {
+            id: column(row, "id")?,
+            name: column(row, "name")?,
+            description: column(row, "description")?,
+            owner: column(row, "owner")?,
+            contact: column(row, "contact")?,
+            connection: column(row, "connection")?,
+            created_by: column(row, "created_by")?,
+            created_at: column(row, "created_at")?,
+            kind: column(row, "kind")?,
+            grants_revision: column(row, "grants_revision")?,
+        })
+    }
+}
+
+impl FromRow for StoredLevel {
+    type Error = DbError;
+
+    /// The column `access`.
+    fn from_row(row: &Row) -> Result<Self, DbError> {
+        column(row, "access")
+    }
+}
+
+/// An Access level as a column stores it (`grants.access`): a word read by
+/// [`level_of`], the one place its words are read; a word it does not know
+/// fails the read.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StoredLevel(pub AccessLevel);
+
+impl<'a> tokio_postgres::types::FromSql<'a> for StoredLevel {
+    fn from_sql(
+        ty: &tokio_postgres::types::Type,
+        raw: &'a [u8],
+    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        let word = <&str as tokio_postgres::types::FromSql>::from_sql(ty, raw)?;
+        level_of(word)
+            .map(Self)
+            .ok_or_else(|| DbError::unexpected("a Grant of an unknown Access level").into())
+    }
+
+    fn accepts(ty: &tokio_postgres::types::Type) -> bool {
+        <&str as tokio_postgres::types::FromSql>::accepts(ty)
     }
 }
 
@@ -343,7 +408,7 @@ pub fn read_backs() -> Arc<Semaphore> {
 const RESOURCE_COLUMNS: &str = concat!(
     "r.id, r.name, r.description, r.owner, r.contact, r.connection, r.created_by, ",
     rfc3339!("r.created_at"),
-    ", r.kind, r.grants_revision"
+    " AS created_at, r.kind, r.grants_revision"
 );
 
 impl Resources {
@@ -387,7 +452,7 @@ impl Resources {
                     .query(
                         &format!(
                             "SELECT g.resource_id, g.group_name, g.access, g.revision,
-                                    g.granted_by, {}
+                                    g.granted_by, {} AS granted_at
                                FROM grants g",
                             rfc3339!("g.granted_at")
                         ),
@@ -400,7 +465,7 @@ impl Resources {
             .await?;
         let locked: HashSet<i64> = locked
             .iter()
-            .map(|row| column::<i64>(row, 0))
+            .map(|row| column::<i64>(row, "id"))
             .collect::<Result<_, _>>()?;
         let this = Self {
             database,
@@ -415,16 +480,15 @@ impl Resources {
         };
         let mut read: BTreeMap<i64, BTreeMap<String, Granted>> = BTreeMap::new();
         for row in &grants {
-            let id: i64 = column(row, 0)?;
-            let (group, granted) = granted_of(row, 1)?;
-            read.entry(id)
+            let GrantOfResource { resource, grant } = GrantOfResource::from_row(row)?;
+            read.entry(resource)
                 .or_default()
-                .insert(group.to_owned(), granted);
+                .insert(grant.group, grant.granted);
         }
         let mut unknown = Vec::new();
         let mut all = BTreeMap::new();
         for row in &resources {
-            let resource = this.resource_of(row)?;
+            let resource = this.resource_of(StoredResource::from_row(row)?)?;
             // One record for each database Resource not served, at start.
             resource.mention_unserved(true);
             let grants = read.remove(&resource.id).unwrap_or_default();
@@ -474,13 +538,22 @@ impl Resources {
     /// ([`Directory::opening`]). A database Resource whose connection does
     /// not open, or with no key to open it, is [`Reach::Unserved`] and not
     /// an error: the Resource exists, and is not served.
-    fn resource_of(&self, row: &Row) -> Result<Resource, DbError> {
-        let id: i64 = column(row, 0)?;
-        let name: String = column(row, 1)?;
-        let kind: &str = column(row, 8)?;
-        let (kind, reach) = match kind {
+    fn resource_of(&self, stored: StoredResource) -> Result<Resource, DbError> {
+        let StoredResource {
+            id,
+            name,
+            description,
+            owner,
+            contact,
+            connection,
+            created_by,
+            created_at,
+            kind,
+            grants_revision,
+        } = stored;
+        let (kind, reach) = match kind.as_str() {
             "storage" => {
-                let location = sealed::open_location(column(row, 5)?).ok_or_else(|| {
+                let location = sealed::open_location(&connection).ok_or_else(|| {
                     DbError::unexpected("a Storage Resource's stored location cannot be read")
                 })?;
                 let backend = match location {
@@ -494,7 +567,7 @@ impl Resources {
                 (ResourceKind::Storage, Reach::Storage(RwLock::new(backend)))
             }
             _ => {
-                let stored: Vec<u8> = column(row, 5)?;
+                let stored = connection;
                 let reach = match &self.vault {
                     Some(vault) if !crate::credentials::seal::is_sealed(&stored) => {
                         // The clear form of before, which the sealing at start
@@ -521,19 +594,18 @@ impl Resources {
                 (ResourceKind::Postgres, reach)
             }
         };
-        let grants_revision: i64 = column(row, 9)?;
         Ok(Resource {
             id,
             kind,
             reach,
             name,
             texts: RwLock::new(Texts {
-                description: Arc::from(column::<String>(row, 2)?),
-                owner: Arc::from(column::<String>(row, 3)?),
-                contact: Arc::from(column::<String>(row, 4)?),
+                description: Arc::from(description),
+                owner: Arc::from(owner),
+                contact: Arc::from(contact),
             }),
-            created_by: column(row, 6)?,
-            created_at: column(row, 7)?,
+            created_by,
+            created_at,
             grants: RwLock::new(Grants::Known {
                 grants: BTreeMap::new(),
                 revision: grants_revision,
@@ -587,6 +659,37 @@ impl Resources {
 mod tests {
     use super::resource::reading_wins;
     use super::*;
+    use crate::platform_db::testing::{fresh_address, limits};
+    use crate::platform_db::{Cause, PlatformDatabase};
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_access_level_reads_from_a_real_row_and_an_unknown_word_is_the_error_of_its_reader()
+    {
+        let database = PlatformDatabase::connect(&fresh_address(), &limits())
+            .await
+            .unwrap();
+        let read = async |word: &'static str| {
+            let row = database
+                .pool()
+                .run(async move |client: &mut Client| {
+                    client
+                        .query_one("SELECT $1::text AS access", &[&word])
+                        .await
+                        .map_err(DbError::from)
+                })
+                .await
+                .unwrap();
+            StoredLevel::from_row(&row)
+        };
+        assert_eq!(read("write").await.unwrap().0, AccessLevel::Write);
+        assert_eq!(read("structure").await.unwrap().0, AccessLevel::Structure);
+        let error = read("admin").await.err().unwrap();
+        assert_eq!(
+            error.to_string(),
+            "unexpected answer from the platform database: a Grant of an unknown Access level"
+        );
+        assert_eq!(error.cause(), &Cause::Server(None));
+    }
 
     #[test]
     fn a_kind_is_read_from_the_name_it_writes_and_from_no_other() {

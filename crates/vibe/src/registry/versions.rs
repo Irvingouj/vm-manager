@@ -1,15 +1,86 @@
 use std::sync::Arc;
 
 use serde_json::Value;
-use tokio_postgres::Client;
+use tokio_postgres::{Client, Row};
 
 use crate::own_db::{NotToTheEnd, Problem, continues};
-use crate::platform_db::{DbError, column, rfc3339};
+use crate::platform_db::{DbError, FromRow, column, rfc3339};
 use crate::user::User;
 
 use super::Registry;
-use super::rows::{number_of, recorded_of, version_of};
+use super::rows::{number_of, recorded_of};
 use super::types::{NewVersion, Sent, Serving, VersionRecord, WentBack, declared_of};
+use crate::own_db::Recorded;
+
+/// What sending a Version first reads of the Application: its `id`,
+/// whether the sender is a Contributor (`is_contributor`), the migrations
+/// of its latest Version (`migrations`) and the Version serving
+/// (`serving_version`, for the words of a refusal).
+struct SendFound {
+    id: i64,
+    contributor: bool,
+    previous: Vec<Recorded>,
+    serving: Option<u64>,
+}
+
+impl FromRow for SendFound {
+    type Error = DbError;
+
+    fn from_row(row: &Row) -> Result<Self, DbError> {
+        Ok(Self {
+            id: column(row, "id")?,
+            contributor: column(row, "is_contributor")?,
+            previous: recorded_of(column::<Option<Value>>(row, "migrations")?.as_ref()),
+            serving: column::<Option<i32>>(row, "serving_version")?
+                .map(number_of)
+                .transpose()?,
+        })
+    }
+}
+
+/// The Version just inserted, as the record the API answers, and the
+/// Application's new `serving_generation`.
+struct SentRow {
+    generation: i64,
+    record: VersionRecord,
+}
+
+impl FromRow for SentRow {
+    type Error = DbError;
+
+    fn from_row(row: &Row) -> Result<Self, DbError> {
+        Ok(Self {
+            generation: column(row, "serving_generation")?,
+            record: VersionRecord::from_row(row)?,
+        })
+    }
+}
+
+/// What switching the serving Version answers: the new `serving_generation`,
+/// the migrations of the Version switched to (`migrations`) and of the latest
+/// (`latest_migrations`), and the switched-to Version's `bundle` and
+/// `declared_access`.
+struct Switched {
+    generation: i64,
+    to_list: Vec<Recorded>,
+    latest: Vec<Recorded>,
+    bundle: Arc<str>,
+    declared: Arc<super::types::Declared>,
+}
+
+impl FromRow for Switched {
+    type Error = DbError;
+
+    fn from_row(row: &Row) -> Result<Self, DbError> {
+        Ok(Self {
+            generation: column(row, "serving_generation")?,
+            to_list: recorded_of(column::<Option<Value>>(row, "migrations")?.as_ref()),
+            latest: recorded_of(column::<Option<Value>>(row, "latest_migrations")?.as_ref()),
+            bundle: Arc::from(column::<&str>(row, "bundle")?),
+            declared: Arc::new(declared_of(&column::<Value>(row, "declared_access")?)),
+        })
+    }
+}
 
 impl Registry {
     /// Sends a Version of `name` as `sender`, who must be a Contributor. Its
@@ -56,8 +127,9 @@ impl Registry {
                         concat!(
                             "SELECT a.id, ",
                             is_contributor!("a.id", "$2", "$3"),
-                            ", (SELECT v.migrations FROM versions v WHERE v.application_id = a.id
-                                ORDER BY v.number DESC LIMIT 1),
+                            " AS is_contributor, (SELECT v.migrations FROM versions v
+                                WHERE v.application_id = a.id
+                                ORDER BY v.number DESC LIMIT 1) AS migrations,
                                a.serving_version
                              FROM applications a WHERE a.name = $1"
                         ),
@@ -70,15 +142,15 @@ impl Registry {
         let Some(found) = found else {
             return Ok(Sent::NoSuchApplication);
         };
-        let id: i64 = column(&found, 0)?;
-        if !column::<bool>(&found, 1)? {
+        let SendFound {
+            id,
+            contributor,
+            previous,
+            serving,
+        } = SendFound::from_row(&found)?;
+        if !contributor {
             return Ok(Sent::NotAContributor);
         }
-        let previous = recorded_of(column::<Option<Value>>(&found, 2)?.as_ref());
-        // For the words of a refusal: the Version serving when it was sent.
-        let serving = column::<Option<i32>>(&found, 3)?
-            .map(number_of)
-            .transpose()?;
         if !continues(&previous, &version.migrations) {
             return Ok(Sent::Diverged);
         }
@@ -160,13 +232,13 @@ impl Registry {
                 let found = transaction
                     .query_one(
                         "SELECT (SELECT v.migrations FROM versions v WHERE v.application_id = a.id
-                                 ORDER BY v.number DESC LIMIT 1)
+                                 ORDER BY v.number DESC LIMIT 1) AS migrations
                          FROM applications a WHERE a.id = $1
                          FOR UPDATE",
                         &[&id],
                     )
                     .await?;
-                let previous = recorded_of(column::<Option<Value>>(&found, 0)?.as_ref());
+                let previous = recorded_of(column::<Option<Value>>(&found, "migrations")?.as_ref());
                 if !continues(&previous, &list) {
                     return Ok(None);
                 }
@@ -189,10 +261,13 @@ impl Registry {
                                 WHERE id = $1
                                 RETURNING serving_generation
                             )
-                            SELECT number, declared_access, git_commit, bundle_sha256, migrations,
+                            SELECT (SELECT a.name FROM applications a WHERE a.id = $1)
+                                     AS application,
+                                   number, declared_access, git_commit, bundle_sha256, migrations,
                                    created_by, ",
                             rfc3339!("created_at"),
-                            ", structures, (SELECT serving_generation FROM serving) FROM sent"
+                            " AS created_at, structures,
+                             (SELECT serving_generation FROM serving) AS serving_generation FROM sent"
                         ),
                         &[
                             &id,
@@ -206,21 +281,11 @@ impl Registry {
                         ],
                     )
                     .await?;
-                let generation: i64 = column(&row, 8)?;
+                let SentRow { generation, record } = SentRow::from_row(&row)?;
                 transaction.commit().await?;
                 Ok(Some((
                     generation,
-                    VersionRecord {
-                        application: name.to_owned(),
-                        number: number_of(column(&row, 0)?)?,
-                        declared_access: column(&row, 1)?,
-                        git_commit: column(&row, 2)?,
-                        bundle_sha256: column(&row, 3)?,
-                        migrations: column(&row, 4)?,
-                        created_by: column(&row, 5)?,
-                        created_at: column(&row, 6)?,
-                        structures: column(&row, 7)?,
-                    },
+                    record,
                 )))
             })
             .await;
@@ -280,7 +345,7 @@ impl Registry {
                         )
                         SELECT s.serving_generation, v.bundle, v.declared_access, v.migrations,
                                (SELECT l.migrations FROM versions l WHERE l.application_id = s.id
-                                ORDER BY l.number DESC LIMIT 1)
+                                ORDER BY l.number DESC LIMIT 1) AS latest_migrations
                         FROM switched s
                         JOIN versions v ON v.application_id = s.id AND v.number = $3",
                         &[&name, &from_stored, &to_stored],
@@ -292,8 +357,13 @@ impl Registry {
                     transaction.commit().await?;
                     return Ok(None);
                 };
-                let to_list = recorded_of(column::<Option<Value>>(&row, 3)?.as_ref());
-                let latest = recorded_of(column::<Option<Value>>(&row, 4)?.as_ref());
+                let Switched {
+                    generation,
+                    to_list,
+                    latest,
+                    bundle,
+                    declared,
+                } = Switched::from_row(&row)?;
                 let migrations_not_undone: Vec<String> = latest
                     .into_iter()
                     .filter(|m| !to_list.iter().any(|t| t.name == m.name))
@@ -302,10 +372,9 @@ impl Registry {
                 let serving = Serving {
                     application: Arc::from(name),
                     version: to,
-                    bundle: Arc::from(column::<&str>(&row, 1)?),
-                    declared: Arc::new(declared_of(&column::<Value>(&row, 2)?)),
+                    bundle,
+                    declared,
                 };
-                let generation: i64 = column(&row, 0)?;
                 transaction.commit().await?;
                 Ok(Some((serving, generation, migrations_not_undone)))
             })
@@ -345,7 +414,9 @@ impl Registry {
             })
             .await?;
         let serving = match row {
-            Some(row) => column::<Option<i32>>(&row, 0)?.map(number_of).transpose()?,
+            Some(row) => column::<Option<i32>>(&row, "serving_version")?
+                .map(number_of)
+                .transpose()?,
             None => None,
         };
         Ok(if serving == Some(from) {
@@ -370,10 +441,10 @@ impl Registry {
                 client
                     .query(
                         concat!(
-                            "SELECT a.name, v.number, v.declared_access, v.git_commit,
+                            "SELECT a.name AS application, v.number, v.declared_access, v.git_commit,
                                     v.bundle_sha256, v.created_by, ",
                             rfc3339!("v.created_at"),
-                            ", v.migrations, v.structures FROM applications a
+                            " AS created_at, v.migrations, v.structures FROM applications a
                               LEFT JOIN LATERAL (
                                   SELECT * FROM versions n WHERE n.application_id = a.id
                                   ORDER BY n.number DESC LIMIT $2) v ON true
@@ -391,8 +462,8 @@ impl Registry {
         }
         let mut versions = Vec::with_capacity(rows.len());
         for row in &rows {
-            if column::<Option<i32>>(row, 1)?.is_some() {
-                versions.push(version_of(row)?);
+            if column::<Option<i32>>(row, "number")?.is_some() {
+                versions.push(VersionRecord::from_row(row)?);
             }
         }
         Ok(Some(versions))
@@ -410,10 +481,10 @@ impl Registry {
                 client
                     .query_opt(
                         concat!(
-                            "SELECT a.name, v.number, v.declared_access, v.git_commit,
+                            "SELECT a.name AS application, v.number, v.declared_access, v.git_commit,
                                     v.bundle_sha256, v.created_by, ",
                             rfc3339!("v.created_at"),
-                            ", v.migrations, v.structures FROM applications a
+                            " AS created_at, v.migrations, v.structures FROM applications a
                               JOIN versions v ON v.application_id = a.id
                               WHERE a.name = $1 AND v.number = $2"
                         ),
@@ -423,6 +494,6 @@ impl Registry {
                     .map_err(DbError::from)
             })
             .await?;
-        row.as_ref().map(version_of).transpose()
+        row.as_ref().map(VersionRecord::from_row).transpose()
     }
 }

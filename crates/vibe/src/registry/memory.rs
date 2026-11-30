@@ -5,11 +5,11 @@ use tokio::time::Instant;
 use tokio_postgres::Client;
 
 use crate::log;
-use crate::platform_db::{DbError, column};
+use crate::platform_db::{DbError, FromRow, column};
 
 use super::Registry;
-use super::rows::serving_at;
-use super::types::{Began, Found, Held, Kept, Lists, Named, Seen, Serving, Stop};
+use super::rows::ReadBack;
+use super::types::{Began, Found, Held, Kept, Lists, Seen, Serving, Stop};
 
 impl Registry {
     /// [`Registry::find`], with the Application's [`Stop`] when memory
@@ -141,16 +141,17 @@ impl Registry {
                 let Some(found) = found else {
                     return Ok(None);
                 };
-                let id: i64 = column(&found, 0)?;
+                let id: i64 = column(&found, "id")?;
                 let row = transaction
                     .query_one(
                         "SELECT a.lists_generation, a.serving_generation,
-                                v.number, v.bundle, v.declared_access,
+                                v.number AS serving_number, v.bundle AS serving_bundle,
+                                v.declared_access AS serving_declared_access,
                                 ARRAY(SELECT e.kind FROM application_entries e
-                                      WHERE e.application_id = a.id ORDER BY e.id),
+                                      WHERE e.application_id = a.id ORDER BY e.id) AS kinds,
                                 ARRAY(SELECT e.name FROM application_entries e
-                                      WHERE e.application_id = a.id ORDER BY e.id),
-                                a.disabled_at IS NOT NULL, a.disabled_generation
+                                      WHERE e.application_id = a.id ORDER BY e.id) AS names,
+                                a.disabled_at IS NOT NULL AS disabled, a.disabled_generation
                          FROM applications a
                          LEFT JOIN versions v ON v.application_id = a.id
                                              AND v.number = a.serving_version
@@ -163,22 +164,7 @@ impl Registry {
             })
             .await?;
         let Some(row) = row else { return Ok(None) };
-        let mut lists = Lists {
-            generation: column(&row, 0)?,
-            ..Lists::default()
-        };
-        let kinds: Vec<&str> = column(&row, 5)?;
-        let names: Vec<String> = column(&row, 6)?;
-        for (kind, named) in kinds.into_iter().zip(names) {
-            lists.add(&Named::of_stored(kind, named)?);
-        }
-        Ok(Some(Kept {
-            lists: Arc::new(lists),
-            serving: serving_at(name, &row, 2)?.map(Arc::new),
-            serving_generation: column(&row, 1)?,
-            disabled: column(&row, 7)?,
-            disabled_generation: column(&row, 8)?,
-        }))
+        Ok(Some(ReadBack::from_row(&row)?.into_kept(name)))
     }
 
     /// Puts into memory the lists a creation (`created`) or a change

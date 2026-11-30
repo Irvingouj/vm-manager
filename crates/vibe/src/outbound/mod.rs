@@ -51,7 +51,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_postgres::Client;
 
-use crate::platform_db::{DbError, PlatformDatabase, column, rfc3339};
+use crate::platform_db::{DbError, FromRow, PlatformDatabase, all, column, rfc3339};
 use crate::task::OwnedTask;
 
 /// The most entries the list holds, enforced where it is written.
@@ -513,21 +513,20 @@ impl Outbound {
                         concat!(
                             "SELECT added_by, ",
                             rfc3339!("added_at"),
-                            " FROM outbound_hosts WHERE host = $1"
+                            " AS added_at FROM outbound_hosts WHERE host = $1"
                         ),
                         &[&text],
                     )
                     .await?;
                 if let Some(row) = found {
-                    let added_by: String = column(&row, 0)?;
-                    let added_at: String = column(&row, 1)?;
+                    let Added { added_by, added_at } = Added::from_row(&row)?;
                     transaction.commit().await?;
                     return Ok(Found::There { added_by, added_at });
                 }
                 let row = transaction
-                    .query_one("SELECT count(*) FROM outbound_hosts", &[])
+                    .query_one("SELECT count(*) AS count FROM outbound_hosts", &[])
                     .await?;
-                let count: i64 = column(&row, 0)?;
+                let count: i64 = column(&row, "count")?;
                 if usize::try_from(count).unwrap_or(MOST) >= MOST {
                     transaction.rollback().await?;
                     return Ok(Found::Full);
@@ -537,13 +536,13 @@ impl Outbound {
                         concat!(
                             "INSERT INTO outbound_hosts (host, added_by) VALUES ($1, $2)
                              RETURNING added_by, ",
-                            rfc3339!("added_at")
+                            rfc3339!("added_at"),
+                            " AS added_at"
                         ),
                         &[&text, &by],
                     )
                     .await?;
-                let added_by: String = column(&row, 0)?;
-                let added_at: String = column(&row, 1)?;
+                let Added { added_by, added_at } = Added::from_row(&row)?;
                 transaction.commit().await?;
                 Ok(Found::Inserted { added_by, added_at })
             })
@@ -581,6 +580,40 @@ enum Found {
     Full,
 }
 
+/// Who added a host and when: the columns `added_by` and `added_at`.
+struct Added {
+    added_by: String,
+    added_at: String,
+}
+
+impl FromRow for Added {
+    type Error = DbError;
+
+    fn from_row(row: &tokio_postgres::Row) -> Result<Self, DbError> {
+        Ok(Self {
+            added_by: column(row, "added_by")?,
+            added_at: column(row, "added_at")?,
+        })
+    }
+}
+
+/// A row of `outbound_hosts`: its `host` and [`Added`].
+struct StoredHost {
+    host: String,
+    added: Added,
+}
+
+impl FromRow for StoredHost {
+    type Error = DbError;
+
+    fn from_row(row: &tokio_postgres::Row) -> Result<Self, DbError> {
+        Ok(Self {
+            host: column(row, "host")?,
+            added: Added::from_row(row)?,
+        })
+    }
+}
+
 /// The rows of the table as `(host, added_by, added_at)`, at most [`MOST`]
 /// of them in the byte order of `host`, read under the table's `EXCLUSIVE`
 /// lock: a write in flight (its table or row lock, held until its commit)
@@ -612,21 +645,16 @@ async fn read_rows(database: &PlatformDatabase) -> Result<Vec<(String, String, S
                     concat!(
                         "SELECT host, added_by, ",
                         rfc3339!("added_at"),
-                        " FROM outbound_hosts ORDER BY host COLLATE \"C\" LIMIT $1"
+                        " AS added_at FROM outbound_hosts ORDER BY host COLLATE \"C\" LIMIT $1"
                     ),
                     &[&limit],
                 )
                 .await?;
             transaction.commit().await?;
-            let mut read = Vec::with_capacity(rows.len());
-            for row in &rows {
-                read.push((
-                    column::<String>(row, 0)?,
-                    column::<String>(row, 1)?,
-                    column::<String>(row, 2)?,
-                ));
-            }
-            Ok(read)
+            Ok(all::<StoredHost>(&rows)?
+                .into_iter()
+                .map(|h| (h.host, h.added.added_by, h.added.added_at))
+                .collect())
         })
         .await
 }

@@ -179,6 +179,16 @@ impl DbError {
 impl From<tokio_postgres::Error> for DbError {
     fn from(error: tokio_postgres::Error) -> Self {
         let cause = Cause::of(&error);
+        // A column a `FromSql` of ours refused (an enum reading itself): the
+        // message is the one its reader made, not tokio-postgres's wrapping.
+        if let Some(inner) =
+            std::error::Error::source(&error).and_then(|source| source.downcast_ref::<Self>())
+        {
+            return Self {
+                cause: inner.cause.clone(),
+                message: inner.message.clone(),
+            };
+        }
         match error.as_db_error() {
             Some(db) => Self {
                 cause,
@@ -361,15 +371,36 @@ impl PlatformDatabase {
     }
 }
 
+/// What the server says of its version: `version` and `version_num`.
+struct ServerVersion {
+    version: String,
+    number: String,
+}
+
+impl FromRow for ServerVersion {
+    type Error = DbError;
+
+    fn from_row(row: &Row) -> Result<Self, DbError> {
+        Ok(Self {
+            version: row
+                .try_get("version")
+                .map_err(|_| DbError::unexpected("the server's version"))?,
+            number: row
+                .try_get("version_num")
+                .map_err(|_| DbError::unexpected("the server's version number"))?,
+        })
+    }
+}
+
 /// Whether `PUBLIC` has `CONNECT` on the database `client` is connected to.
 async fn public_may_connect(client: &Client) -> Result<bool, DbError> {
     client
         .query_one(
-            "SELECT pg_catalog.has_database_privilege('public', pg_catalog.current_database(), 'CONNECT')",
+            "SELECT pg_catalog.has_database_privilege('public', pg_catalog.current_database(), 'CONNECT') AS public_may_connect",
             &[],
         )
         .await
-        .and_then(|row| row.try_get::<_, bool>(0))
+        .and_then(|row| row.try_get::<_, bool>("public_may_connect"))
         .map_err(DbError::from)
 }
 
@@ -454,17 +485,12 @@ async fn supported(
         let row = connection
             .client()
             .query_one(
-                "SELECT pg_catalog.current_setting('server_version'), \
-                        pg_catalog.current_setting('server_version_num')",
+                "SELECT pg_catalog.current_setting('server_version') AS version, \
+                        pg_catalog.current_setting('server_version_num') AS version_num",
                 &[],
             )
             .await?;
-        let version: String = row
-            .try_get(0)
-            .map_err(|_| DbError::unexpected("the server's version"))?;
-        let number: String = row
-            .try_get(1)
-            .map_err(|_| DbError::unexpected("the server's version number"))?;
+        let ServerVersion { version, number } = ServerVersion::from_row(&row)?;
         let number = number
             .trim()
             .parse::<u32>()
@@ -567,9 +593,56 @@ pub(crate) fn quote_literal(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
 }
 
-/// A `Row`'s column at `index`, with the platform database's error type.
-pub(crate) fn column<'a, T: FromSql<'a>>(row: &'a Row, index: usize) -> Result<T, DbError> {
-    row.try_get(index).map_err(DbError::from)
+/// A `Row`'s column called `name` (its label in the statement's `SELECT`,
+/// `AS` where it is an expression or would repeat in a join), with the
+/// platform database's error type. A row is read by the names of its columns,
+/// never by their position (AGENTS.md, rule 16): a reordered `SELECT` must not
+/// read one column as another.
+pub(crate) fn column<'a, T: FromSql<'a>>(row: &'a Row, name: &str) -> Result<T, DbError> {
+    row.try_get(name).map_err(DbError::from)
+}
+
+/// A type read from one row of a statement, by the names of its columns.
+/// Implemented beside the type, next to the statement (or the column-list
+/// constant) that makes the row, so that the two are read together: every
+/// body that reads two columns or more is the `from_row` of such an `impl`
+/// (`blackbox/tests/structure_rows.rs`). Its error is `DbError` where the
+/// reader is the platform database's, and Postgres's own error where the
+/// caller maps it itself (the own databases' `Problem`).
+pub(crate) trait FromRow: Sized {
+    /// What a column that cannot be read, or a value that is no good, gives.
+    type Error: From<tokio_postgres::Error>;
+
+    /// The value `row` holds.
+    fn from_row(row: &Row) -> Result<Self, Self::Error>;
+}
+
+/// A row of one column `count` (`SELECT count(*) AS count ..`).
+pub(crate) struct Count(pub i64);
+
+impl FromRow for Count {
+    type Error = DbError;
+
+    fn from_row(row: &Row) -> Result<Self, DbError> {
+        column(row, "count").map(Self)
+    }
+}
+
+/// A row of one column `id` (`RETURNING id`, `nextval(..) AS id`).
+pub(crate) struct Id(pub i64);
+
+impl FromRow for Id {
+    type Error = DbError;
+
+    fn from_row(row: &Row) -> Result<Self, DbError> {
+        column(row, "id").map(Self)
+    }
+}
+
+/// Every row of an answer read as a `T`, in the answer's order; the first row
+/// that cannot be read ends it.
+pub(crate) fn all<T: FromRow>(rows: &[Row]) -> Result<Vec<T>, T::Error> {
+    rows.iter().map(T::from_row).collect()
 }
 
 #[cfg(test)]

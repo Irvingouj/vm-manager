@@ -2,13 +2,13 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, PoisonError};
 
 use tokio::time::Instant;
-use tokio_postgres::{Client, Config};
+use tokio_postgres::{Client, Config, Row};
 
 use crate::credentials::{
     NotServed, Password as WhichPassword, open_own_password, seal_own_password,
 };
 use crate::log;
-use crate::platform_db::{Connection, DbError, quote_identifier, quote_literal};
+use crate::platform_db::{Connection, DbError, FromRow, quote_identifier, quote_literal};
 
 use super::known::{FACTS, Facts, Known, Names, REPLACEMENT_EVERY, Secret, verifiers};
 use super::problem::{Problem, steps};
@@ -17,6 +17,26 @@ use super::{
     MIGRATIONS_LOCK, OwnDatabases, PLATFORM_SCHEMA, SETUP_TIMEOUT, TAKE_OVER_VM, TERMINATE_WAIT_MS,
     vm_grants,
 };
+
+/// An own database's sealed passwords and whether it is `ready`: the
+/// columns `platform_password`, `runtime_password` and `ready`.
+struct StoredPasswords {
+    platform: String,
+    runtime: String,
+    ready: bool,
+}
+
+impl FromRow for StoredPasswords {
+    type Error = tokio_postgres::Error;
+
+    fn from_row(row: &Row) -> Result<Self, tokio_postgres::Error> {
+        Ok(Self {
+            platform: row.try_get("platform_password")?,
+            runtime: row.try_get("runtime_password")?,
+            ready: row.try_get("ready")?,
+        })
+    }
+}
 
 impl OwnDatabases {
     /// An own database that is not served, at its next use — a request that
@@ -299,8 +319,11 @@ impl OwnDatabases {
                     )
                     .await
                     ?;
-                let stored_platform: String = row.try_get(0)?;
-                let stored_runtime: String = row.try_get(1)?;
+                let StoredPasswords {
+                    platform: stored_platform,
+                    runtime: stored_runtime,
+                    ready,
+                } = StoredPasswords::from_row(&row)?;
                 let opened = open_own_password(vault, number, WhichPassword::Platform, &stored_platform)
                     .zip(open_own_password(vault, number, WhichPassword::Runtime, &stored_runtime));
                 let (platform_password, runtime_password) = match opened {
@@ -325,7 +348,7 @@ impl OwnDatabases {
                 };
                 Ok((
                     Known::new(number, platform_password, runtime_password),
-                    row.try_get(2)?,
+                    ready,
                 ))
             })
             .await
@@ -369,11 +392,11 @@ impl OwnDatabases {
                 ] {
                     let exists: bool = transaction
                         .query_one(
-                            "SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1)",
+                            "SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = $1) AS present",
                             &[role],
                         )
                         .await
-                        .and_then(|row| row.try_get(0))
+                        .and_then(|row| row.try_get("present"))
                         ?;
                     // What an earlier attempt or form made is set again: a
                     // role of this name is this platform's, by its name.
@@ -442,12 +465,12 @@ impl OwnDatabases {
                 let transaction = client.transaction().await?;
                 let owner: Option<String> = transaction
                     .query_opt(
-                        "SELECT pg_get_userbyid(datdba)::text FROM pg_database WHERE datname = $1",
+                        "SELECT pg_get_userbyid(datdba)::text AS owner FROM pg_database WHERE datname = $1",
                         &[&names.database],
                     )
                     .await
                     ?
-                    .map(|row| row.try_get(0))
+                    .map(|row| row.try_get("owner"))
                     .transpose()
                     ?;
                 match owner {
@@ -529,7 +552,7 @@ impl OwnDatabases {
                 .await
                 .map_err(|e| fail(&e))?;
             for row in &take_over {
-                let statement: &str = row.try_get(0).map_err(|e| fail(&e))?;
+                let statement: &str = row.try_get("s").map_err(|e| fail(&e))?;
                 transaction
                     .batch_execute(statement)
                     .await
@@ -587,7 +610,7 @@ impl OwnDatabases {
             .pool()
             .run(async |client: &mut Client| {
                 let row = client.query_opt(FACTS, &[&prefix, &Some(number)]).await?;
-                row.map(|row| Facts::of(&row))
+                row.map(|row| Facts::from_row(&row))
                     .transpose()
                     .map_err(DbError::from)
             })
@@ -687,11 +710,11 @@ impl OwnDatabases {
                 let transaction = client.transaction().await?;
                 let until: String = transaction
                     .query_one(
-                        "SELECT (pg_catalog.clock_timestamp() + $1::text::pg_catalog.interval)::pg_catalog.text",
+                        "SELECT (pg_catalog.clock_timestamp() + $1::text::pg_catalog.interval)::pg_catalog.text AS until",
                         &[&LOGIN_VALID],
                     )
                     .await
-                    .and_then(|row| row.try_get(0))
+                    .and_then(|row| row.try_get("until"))
                     ?;
                 transaction
                     .batch_execute(&format!(

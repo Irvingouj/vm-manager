@@ -5,10 +5,10 @@ use tokio_postgres::{Client, GenericClient};
 
 use crate::log;
 use crate::oplog::WRITE_TIMEOUT;
-use crate::platform_db::DbError;
+use crate::platform_db::{DbError, FromRow, all};
 
 use super::known::{Known, Names};
-use super::problem::{Problem, steps};
+use super::problem::{Problem, Recorded, steps};
 use super::{COMPARE_EVERY, OwnDatabases, SETUP_TIMEOUT};
 
 impl OwnDatabases {
@@ -113,7 +113,7 @@ impl OwnDatabases {
                 .await
                 .map_err(|e| Problem::postgres(steps::CAPTURE, &e))?;
             rows.iter()
-                .filter_map(|row| row.try_get::<_, String>(0).ok())
+                .filter_map(|row| row.try_get::<_, String>("uncaptured").ok())
                 .collect()
         };
         let (_, now) = read_structure(connection.client_mut()).await?;
@@ -164,11 +164,11 @@ impl OwnDatabases {
                            ON CONFLICT (application_id) DO UPDATE
                            SET tables = excluded.tables, pending = NULL, pending_record = NULL
                            RETURNING application_id)
-                         SELECT count(*) FROM kept",
+                         SELECT count(*) AS count FROM kept",
                         &[&number, &application, &tables],
                     )
                     .await
-                    .and_then(|row| row.try_get::<_, i64>(0))
+                    .and_then(|row| row.try_get::<_, i64>("count"))
                     .map_err(DbError::from)
             }),
         )
@@ -208,16 +208,7 @@ impl OwnDatabases {
                 steps::KEPT.said("reading what is kept of the own database: not as written"),
             )
         };
-        let tables = structure_of(&row.try_get::<_, serde_json::Value>(0).map_err(unreadable)?);
-        let pending = row
-            .try_get::<_, Option<serde_json::Value>>(1)
-            .map_err(unreadable)?
-            .map(|p| structure_of(&p));
-        let pending_record: Option<String> = row.try_get(2).map_err(unreadable)?;
-        Ok(Some(Kept {
-            tables,
-            pending: pending.zip(pending_record),
-        }))
+        Ok(Some(Kept::from_row(&row).map_err(unreadable)?))
     }
 
     /// Keeps `structure` as what `number`'s own database is; nothing
@@ -387,19 +378,52 @@ async fn read_structure(client: &mut Client) -> Result<(String, Structure), Prob
         )
         .await
         .map_err(fail)?;
-    let mut migrations = Vec::with_capacity(record.len());
-    for row in &record {
-        migrations.push((
-            row.try_get::<_, String>(0).map_err(fail)?,
-            row.try_get::<_, String>(1).map_err(fail)?,
-        ));
-    }
+    let migrations = all::<Recorded>(&record).map_err(fail)?;
     let structure = structure_rows(&transaction).await.map_err(fail)?;
     transaction.commit().await.map_err(fail)?;
     Ok((
-        record_digest(migrations.iter().map(|(n, s)| (n.as_str(), s.as_str()))),
+        record_digest(
+            migrations
+                .iter()
+                .map(|m| (m.name.as_str(), m.sha256.as_str())),
+        ),
         structure,
     ))
+}
+
+/// A row of `vm.structure_state()`: a table (`table_name`) and its `digest`.
+struct TableDigest {
+    table: String,
+    digest: String,
+}
+
+impl FromRow for TableDigest {
+    type Error = tokio_postgres::Error;
+
+    fn from_row(row: &tokio_postgres::Row) -> Result<Self, tokio_postgres::Error> {
+        Ok(Self {
+            table: row.try_get("table_name")?,
+            digest: row.try_get("digest")?,
+        })
+    }
+}
+
+/// What is kept of an own database's structure: the columns `tables`,
+/// `pending` and `pending_record`.
+impl FromRow for Kept {
+    type Error = tokio_postgres::Error;
+
+    fn from_row(row: &tokio_postgres::Row) -> Result<Self, tokio_postgres::Error> {
+        let tables = structure_of(&row.try_get::<_, serde_json::Value>("tables")?);
+        let pending = row
+            .try_get::<_, Option<serde_json::Value>>("pending")?
+            .map(|p| structure_of(&p));
+        let pending_record: Option<String> = row.try_get("pending_record")?;
+        Ok(Self {
+            tables,
+            pending: pending.zip(pending_record),
+        })
+    }
 }
 
 /// `vm.structure_state()`, on whichever session.
@@ -410,8 +434,8 @@ pub(super) async fn structure_rows(
         .query("SELECT * FROM vm.structure_state()", &[])
         .await?;
     let mut structure = Structure::new();
-    for row in &rows {
-        structure.insert(row.try_get(0)?, row.try_get(1)?);
+    for TableDigest { table, digest } in all::<TableDigest>(&rows)? {
+        structure.insert(table, digest);
     }
     Ok(structure)
 }

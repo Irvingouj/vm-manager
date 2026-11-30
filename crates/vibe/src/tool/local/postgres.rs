@@ -851,7 +851,7 @@ impl Local {
         .await
         .ok()
         .and_then(Result::ok)
-        .and_then(|row| row.try_get::<_, String>(0).ok());
+        .and_then(|row| row.try_get::<_, String>("data_directory").ok());
         drop(connection);
         let theirs = said.and_then(|s| fs::canonicalize(s).ok());
         let mine = fs::canonicalize(self.data()).ok();

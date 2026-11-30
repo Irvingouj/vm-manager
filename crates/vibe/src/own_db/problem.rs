@@ -1,6 +1,8 @@
 use std::time::Duration;
 
-use crate::platform_db::{Cause, DbError};
+use tokio_postgres::Row;
+
+use crate::platform_db::{Cause, DbError, FromRow};
 
 /// One migration of a Version, as `drizzle-kit` generated it.
 #[derive(Debug)]
@@ -24,6 +26,19 @@ impl Migration {
 pub struct Recorded {
     pub name: String,
     pub sha256: String,
+}
+
+/// A migration as the own database's record holds it, by the columns
+/// `name` and `sha256`.
+impl FromRow for Recorded {
+    type Error = tokio_postgres::Error;
+
+    fn from_row(row: &Row) -> Result<Self, tokio_postgres::Error> {
+        Ok(Self {
+            name: row.try_get("name")?,
+            sha256: row.try_get("sha256")?,
+        })
+    }
 }
 
 /// Whether `list` begins with exactly `earlier`: the same names and texts,

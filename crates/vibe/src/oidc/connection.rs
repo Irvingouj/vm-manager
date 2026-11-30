@@ -33,7 +33,7 @@ use super::settings::{self, DEFAULT_GROUPS_CLAIM, Settings};
 use crate::answer::Answer;
 use crate::credentials::secret::ClientSecret;
 use crate::log;
-use crate::platform_db::{DbError, PlatformDatabase, rfc3339};
+use crate::platform_db::{DbError, FromRow, PlatformDatabase, column, rfc3339};
 use crate::trust::ConfigError;
 
 /// The longest client id taken, in bytes.
@@ -90,22 +90,42 @@ impl Stored {
 const COLUMNS: &str = concat!(
     "issuer, client_id, client_secret, groups_claim, scopes, administrators_group, ",
     rfc3339!("connected_at"),
-    ", connected_by, generation"
+    " AS connected_at, connected_by, generation"
 );
 
-fn stored(row: &tokio_postgres::Row) -> Result<Stored, DbError> {
-    let bad = |_| DbError::unexpected("the OIDC connection");
-    Ok(Stored {
-        issuer: row.try_get(0).map_err(bad)?,
-        client_id: row.try_get(1).map_err(bad)?,
-        client_secret: row.try_get(2).map_err(bad)?,
-        groups_claim: row.try_get(3).map_err(bad)?,
-        scopes: row.try_get(4).map_err(bad)?,
-        administrators_group: row.try_get(5).map_err(bad)?,
-        connected_at: row.try_get(6).map_err(bad)?,
-        connected_by: row.try_get(7).map_err(bad)?,
-        generation: row.try_get(8).map_err(bad)?,
-    })
+/// The connection before a replacement: `issuer` and `client_id`.
+struct Earlier {
+    issuer: String,
+    client_id: String,
+}
+
+impl FromRow for Earlier {
+    type Error = DbError;
+
+    fn from_row(row: &tokio_postgres::Row) -> Result<Self, DbError> {
+        Ok(Self {
+            issuer: column(row, "issuer")?,
+            client_id: column(row, "client_id")?,
+        })
+    }
+}
+
+impl FromRow for Stored {
+    type Error = DbError;
+
+    fn from_row(row: &tokio_postgres::Row) -> Result<Self, DbError> {
+        Ok(Self {
+            issuer: column(row, "issuer")?,
+            client_id: column(row, "client_id")?,
+            client_secret: column(row, "client_secret")?,
+            groups_claim: column(row, "groups_claim")?,
+            scopes: column(row, "scopes")?,
+            administrators_group: column(row, "administrators_group")?,
+            connected_at: column(row, "connected_at")?,
+            connected_by: column(row, "connected_by")?,
+            generation: column(row, "generation")?,
+        })
+    }
 }
 
 /// The connection the platform database holds, if any.
@@ -122,7 +142,7 @@ pub async fn read(database: &PlatformDatabase) -> Result<Option<Stored>, DbError
                 .map_err(DbError::from)
         })
         .await?;
-    row.as_ref().map(stored).transpose()
+    row.as_ref().map(Stored::from_row).transpose()
 }
 
 /// Who makes a connection.
@@ -444,10 +464,12 @@ async fn store(
                     ],
                 )
                 .await?;
-            let changed = earlier.is_some_and(|row| {
-                row.try_get::<_, String>(0).ok().as_deref() != Some(settings.issuer.as_str())
-                    || row.try_get::<_, String>(1).ok().as_deref()
-                        != Some(settings.client_id.as_str())
+            let changed = earlier.is_some_and(|row| match Earlier::from_row(&row) {
+                Ok(earlier) => {
+                    earlier.issuer != settings.issuer || earlier.client_id != settings.client_id
+                }
+                // What cannot be read is not the same.
+                Err(_) => true,
             });
             if changed {
                 for statement in [
@@ -459,7 +481,7 @@ async fn store(
                 }
             }
             transaction.commit().await?;
-            stored(&row).map(Some)
+            Stored::from_row(&row).map(Some)
         })
         .await
 }

@@ -4,14 +4,36 @@ use authz::AccessLevel;
 use tokio_postgres::Client;
 
 use crate::log;
-use crate::platform_db::{DbError, rfc3339};
+use crate::platform_db::{Count, DbError, FromRow, rfc3339};
 
 use super::read_back::ReadBack;
 use super::resource::{GrantUnsettled, Granted, Resource};
 use super::{
-    GrantChange, GrantWritten, MAX_GRANTS, READ_BACK_WAIT, Resources, WRITE_ROW_WAIT,
-    WRITE_TURN_WAIT, WrittenGrant, level_name, level_of,
+    GrantChange, GrantWritten, MAX_GRANTS, READ_BACK_WAIT, Resources, StoredLevel, WRITE_ROW_WAIT,
+    WRITE_TURN_WAIT, WrittenGrant, level_name,
 };
+
+/// A row of one column `revision` (the next of `grant_revisions`).
+struct Revision(i64);
+
+impl FromRow for Revision {
+    type Error = DbError;
+
+    fn from_row(row: &tokio_postgres::Row) -> Result<Self, DbError> {
+        crate::platform_db::column(row, "revision").map(Self)
+    }
+}
+
+/// A row of one column `granted_at` (RFC 3339, UTC).
+struct GrantedAt(String);
+
+impl FromRow for GrantedAt {
+    type Error = DbError;
+
+    fn from_row(row: &tokio_postgres::Row) -> Result<Self, DbError> {
+        crate::platform_db::column(row, "granted_at").map(Self)
+    }
+}
 
 impl Resources {
     /// Sets `group`'s Grant on `resource` to `level` for the local run,
@@ -82,21 +104,16 @@ impl Resources {
                 if locked.is_none() {
                     return Ok(WrittenGrant::NoSuchResource);
                 }
-                let was: Option<String> = transaction
+                let was: Option<AccessLevel> = transaction
                     .query_opt(
                         "SELECT access FROM grants
                           WHERE resource_id = $1 AND group_name = $2",
                         &[&resource.id, &group],
                     )
                     .await?
-                    .map(|row| row.try_get(0))
-                    .transpose()?;
-                let was = match was {
-                    Some(text) => Some(level_of(&text).ok_or_else(|| {
-                        DbError::unexpected("a Grant of an unknown Access level")
-                    })?),
-                    None => None,
-                };
+                    .map(|row| StoredLevel::from_row(&row))
+                    .transpose()?
+                    .map(|stored| stored.0);
                 if was == Some(level) {
                     // The same level again writes nothing: no row, no
                     // counter, no record.
@@ -107,22 +124,22 @@ impl Resources {
                     // Under the row's lock every write of this Resource's
                     // Grants takes its turn, so the count is exact: no two
                     // new Groups can both find room at 1,000.
-                    let count: i64 = transaction
+                    let counted = transaction
                         .query_one(
-                            "SELECT count(*) FROM grants WHERE resource_id = $1",
+                            "SELECT count(*) AS count FROM grants WHERE resource_id = $1",
                             &[&resource.id],
                         )
-                        .await
-                        .and_then(|row| row.try_get(0))?;
+                        .await?;
+                    let Count(count) = Count::from_row(&counted)?;
                     if usize::try_from(count).unwrap_or(usize::MAX) >= MAX_GRANTS {
                         transaction.commit().await?;
                         return Ok(WrittenGrant::TooMany);
                     }
                 }
-                let revision: i64 = transaction
-                    .query_one("SELECT nextval('grant_revisions')", &[])
-                    .await
-                    .and_then(|row| row.try_get(0))?;
+                let next = transaction
+                    .query_one("SELECT nextval('grant_revisions') AS revision", &[])
+                    .await?;
+                let Revision(revision) = Revision::from_row(&next)?;
                 let row = transaction
                     .query_one(
                         &format!(
@@ -133,13 +150,13 @@ impl Resources {
                              SET access = EXCLUDED.access, revision = EXCLUDED.revision,
                                  granted_by = EXCLUDED.granted_by,
                                  granted_at = EXCLUDED.granted_at
-                             RETURNING {}",
+                             RETURNING {} AS granted_at",
                             rfc3339!("granted_at")
                         ),
                         &[&resource.id, &group, &access, &revision, &by],
                     )
                     .await?;
-                let granted_at: String = row.try_get(0)?;
+                let GrantedAt(granted_at) = GrantedAt::from_row(&row)?;
                 transaction
                     .execute(
                         "UPDATE resources SET grants_revision = $2 WHERE id = $1",
@@ -259,13 +276,11 @@ impl Resources {
                         revision: 0,
                     });
                 };
-                let text: String = row.try_get(0)?;
-                let was = level_of(&text)
-                    .ok_or_else(|| DbError::unexpected("a Grant of an unknown Access level"))?;
-                let revision: i64 = transaction
-                    .query_one("SELECT nextval('grant_revisions')", &[])
-                    .await
-                    .and_then(|row| row.try_get(0))?;
+                let was = StoredLevel::from_row(&row)?.0;
+                let next = transaction
+                    .query_one("SELECT nextval('grant_revisions') AS revision", &[])
+                    .await?;
+                let Revision(revision) = Revision::from_row(&next)?;
                 transaction
                     .execute(
                         "UPDATE resources SET grants_revision = $2 WHERE id = $1",

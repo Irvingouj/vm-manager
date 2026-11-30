@@ -33,7 +33,7 @@ use hyper::HeaderMap;
 use hyper::header::{AUTHORIZATION, Entry, HeaderValue};
 use tokio_postgres::Client;
 
-use crate::platform_db::{DbError, PlatformDatabase, rfc3339};
+use crate::platform_db::{DbError, FromRow, PlatformDatabase, column, rfc3339};
 use crate::user::User;
 
 /// How many random bytes a credential is made of.
@@ -160,6 +160,22 @@ pub enum Unchecked {
     Refused,
 }
 
+/// A presented credential that is alive, by the columns `user_id`, `groups`
+/// and `due`.
+impl FromRow for Found {
+    type Error = DbError;
+
+    fn from_row(row: &tokio_postgres::Row) -> Result<Self, DbError> {
+        Ok(Self {
+            user: User {
+                id: column(row, "user_id")?,
+                groups: column(row, "groups")?,
+            },
+            due: column(row, "due")?,
+        })
+    }
+}
+
 /// A presented credential that is alive.
 pub struct Found {
     /// Its User, with the Groups as last read.
@@ -284,7 +300,8 @@ impl ToolCredentials {
                                  (digest, user_id, groups, expires_at, refresh_token, from_sign_in)
                              VALUES ($1, $2, $3, now() + $4::bigint * interval '1 second', $5, $6)
                              RETURNING ",
-                            rfc3339!("expires_at")
+                            rfc3339!("expires_at"),
+                            " AS expires_at"
                         ),
                         &[
                             &digest.0.as_slice(),
@@ -314,7 +331,7 @@ impl ToolCredentials {
             .await?;
         let Some(row) = row else { return Ok(None) };
         let expires_at: String = row
-            .try_get(0)
+            .try_get("expires_at")
             .map_err(|_| DbError::unexpected("a tool credential's expiry"))?;
         Ok(Some(Made {
             credential,
@@ -337,7 +354,7 @@ impl ToolCredentials {
                     .query_opt(
                         "SELECT user_id, groups,
                                 from_sign_in
-                                AND renewed_at + $2::bigint * interval '1 second' <= now()
+                                AND renewed_at + $2::bigint * interval '1 second' <= now() AS due
                          FROM tool_credentials
                          WHERE digest = $1 AND expires_at > now()
                            AND (from_sign_in OR $3)",
@@ -348,14 +365,7 @@ impl ToolCredentials {
             })
             .await?;
         let Some(row) = row else { return Ok(None) };
-        let unexpected = |_| DbError::unexpected("a tool credential's User");
-        Ok(Some(Found {
-            user: User {
-                id: row.try_get(0).map_err(unexpected)?,
-                groups: row.try_get(1).map_err(unexpected)?,
-            },
-            due: row.try_get(2).map_err(unexpected)?,
-        }))
+        Ok(Some(Found::from_row(&row)?))
     }
 
     /// Ends a credential at once.
