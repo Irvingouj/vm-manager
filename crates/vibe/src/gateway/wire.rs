@@ -17,20 +17,23 @@
 //! ([`Said`]), and takes a `Value` built elsewhere for a result's rows
 //! (`executor::wire`) and a history (`own_db`), which are those modules'.
 
-use std::borrow::Cow;
-
 use serde::Serialize;
 use serde_json::{Map, Value};
 
-use super::vocabulary::{FailureKind, LimitWord, Reason};
+use authz::AccessLevel;
+
+use super::vocabulary::{
+    AccessWord, FailureKind, KeyRule, KindWord, LimitWord, ReachWord, Reason, UnreachableWord,
+};
 use crate::check;
 use crate::log;
+use crate::resources::ResourceKind;
 
 log::record_type! {
-    /// A shape of the gateway could not be written as JSON (a defect).
-    AnswerNotWritten = "answer-not-written", Info {
-        value: Option<()>
-    }
+    /// A shape of the gateway could not be written as JSON: a defect, the
+    /// answer is then `null`. (A record of this event is new with the typed
+    /// answers; before them nothing could fail to be written.)
+    AnswerNotWritten = "answer-not-written", Error {}
 }
 
 /// An answer made for Application code, kept as what the boundary wants.
@@ -45,22 +48,34 @@ impl Said {
         match serde_json::to_value(shape) {
             Ok(value) => Self(value),
             Err(_) => {
-                log::report(&AnswerNotWritten { value: None });
+                log::report(&AnswerNotWritten {});
                 Self(Value::Null)
             }
         }
     }
 
-    /// `{ ok: body }`, as Application code receives an allowed answer.
+    /// `{ ok: body }`, as Application code receives an allowed answer. Only
+    /// a type of this file is an [`Answer`]: a map or a tuple made on the
+    /// spot does not compile.
     #[must_use]
-    pub fn ok<T: Serialize>(body: &T) -> Self {
+    pub fn ok<T: Answer>(body: &T) -> Self {
         Self::of(&Allowed { ok: body })
     }
 
-    /// `{ ok: body }` for a body written by another module as a `Value`:
-    /// a result's rows and a history.
+    /// `{ ok: body }` for a result's rows, which `executor::wire` writes (a
+    /// cell is a value of the column's type, so the body is a `Value`).
     #[must_use]
-    pub fn ok_built(body: Value) -> Self {
+    pub fn rows(body: Value) -> Self {
+        Self::built(body)
+    }
+
+    /// `{ ok: body }` for a history, which `own_db` writes whole.
+    #[must_use]
+    pub fn changes(body: Value) -> Self {
+        Self::built(body)
+    }
+
+    fn built(body: Value) -> Self {
         // Moved in, not serialised again.
         let mut wire = Map::with_capacity(1);
         wire.insert("ok".into(), body);
@@ -76,7 +91,9 @@ impl Said {
     /// `{ ok: null }`.
     #[must_use]
     pub fn ok_null() -> Self {
-        Self::ok(&None::<Nothing>)
+        Self::of(&Allowed {
+            ok: &None::<Nothing>,
+        })
     }
 
     /// `{ error: { kind, ... } }`.
@@ -105,6 +122,45 @@ impl Said {
     pub fn into_boundary(self) -> Value {
         self.0
     }
+}
+
+/// What `Said::ok` takes: an answer of this file, and no other shape. A new
+/// one is made here, with the samples the SDK's reader of it is held to
+/// (`wire_samples.rs`): without them the tests do not build.
+pub trait Answer: Serialize + sealed::Sealed {
+    /// Answers of every shape this type has, as they are written (test only:
+    /// the SDK's `sdk/wire-samples.json` is made of them).
+    #[cfg(test)]
+    fn samples() -> Vec<Said>;
+}
+
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// Declares the answers of this file: each is sealed, and keyed in the list
+/// of samples by the name the SDK's file has for it.
+macro_rules! answers {
+    ($($ty:ty => $key:literal),* $(,)?) => {
+        $(impl sealed::Sealed for $ty {})*
+
+        /// Every answer type with its samples (test only).
+        #[cfg(test)]
+        pub(super) fn every_answer() -> Vec<(&'static str, Vec<Said>)> {
+            vec![$(($key, <$ty as Answer>::samples())),*]
+        }
+    };
+}
+
+answers! {
+    Nothing => "deletes",
+    Begun<'_> => "begins",
+    Whoami<'_> => "whoami",
+    Info<'_> => "infos",
+    Option<Info<'_>> => "heads",
+    Opened<'_> => "files",
+    Listed<'_> => "listed",
+    Fetched<'_> => "fetches",
 }
 
 #[derive(Serialize)]
@@ -209,6 +265,121 @@ pub struct Fetched<'a> {
     pub body: Option<Stream>,
 }
 
+impl Answer for Nothing {
+    #[cfg(test)]
+    fn samples() -> Vec<Said> {
+        vec![Said::ok_empty()]
+    }
+}
+
+impl Answer for Begun<'_> {
+    #[cfg(test)]
+    fn samples() -> Vec<Said> {
+        vec![Said::ok(&Begun { tx: "tx-1" })]
+    }
+}
+
+impl Answer for Whoami<'_> {
+    #[cfg(test)]
+    fn samples() -> Vec<Said> {
+        let groups = vec!["builders".to_owned()];
+        vec![Said::ok(&Whoami {
+            user: Who {
+                id: "ada",
+                groups: &groups,
+            },
+            application: "tickets",
+            version: 3,
+            request: "req-1",
+        })]
+    }
+}
+
+#[cfg(test)]
+fn sample_info() -> Info<'static> {
+    Info {
+        key: "reports/q3.pdf",
+        size: 1234,
+        content_type: "application/pdf",
+        last_modified: crate::calendar::rfc3339(1_700_000_000),
+    }
+}
+
+impl Answer for Info<'_> {
+    #[cfg(test)]
+    fn samples() -> Vec<Said> {
+        vec![Said::ok(&sample_info())]
+    }
+}
+
+impl Answer for Option<Info<'_>> {
+    #[cfg(test)]
+    fn samples() -> Vec<Said> {
+        vec![Said::ok(&Some(sample_info())), Said::ok_null()]
+    }
+}
+
+impl Answer for Opened<'_> {
+    #[cfg(test)]
+    fn samples() -> Vec<Said> {
+        vec![Said::ok(&Opened {
+            info: sample_info(),
+            body: Stream { stream: 7 },
+        })]
+    }
+}
+
+impl Answer for Listed<'_> {
+    #[cfg(test)]
+    fn samples() -> Vec<Said> {
+        let folders = vec!["reports/old/".to_owned()];
+        vec![
+            Said::ok(&Listed {
+                files: vec![sample_info()],
+                folders: &folders,
+                cursor: Some("sealed-cursor"),
+            }),
+            Said::ok(&Listed {
+                files: Vec::new(),
+                folders: &[],
+                cursor: None,
+            }),
+        ]
+    }
+}
+
+impl Answer for Fetched<'_> {
+    #[cfg(test)]
+    fn samples() -> Vec<Said> {
+        let head = |headers: Vec<(&'static str, String)>, redirected, body| Fetched {
+            status: 200,
+            status_text: "OK",
+            headers,
+            url: "https://example.com/",
+            redirected,
+            body,
+        };
+        vec![
+            Said::ok(&head(
+                vec![("content-type", "text/plain".into())],
+                false,
+                Some(Stream { stream: 9 }),
+            )),
+            // No body (a `HEAD`, a `204`), and a redirect that was followed.
+            Said::ok(&head(Vec::new(), false, None)),
+            Said::ok(&head(
+                vec![
+                    ("content-type", "text/plain".into()),
+                    ("set-cookie", "a=1".into()),
+                    ("set-cookie", "b=2".into()),
+                ],
+                true,
+                Some(Stream { stream: 11 }),
+            )),
+        ]
+    }
+}
+
 // ------------------------------------------------------------------- failures
 
 /// An operation's failure: `{ kind, ... }`, with what its kind says besides.
@@ -226,7 +397,7 @@ pub struct Failed {
 enum Detail {
     Bare {},
     Message {
-        message: Cow<'static, str>,
+        message: &'static str,
     },
     Limit {
         limit: LimitWord,
@@ -240,26 +411,19 @@ enum Detail {
         message: String,
     },
     InvalidKey {
-        rule: &'static str,
+        rule: KeyRule,
         message: &'static str,
     },
     NotReachable {
-        reason: &'static str,
+        reason: UnreachableWord,
     },
     Unreachable {
-        why: Why,
+        why: ReachWord,
     },
 }
 
 /// Why a `fetch` could not reach the host.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Why {
-    Dns,
-    Connect,
-    Tls,
-    Protocol,
-}
+pub use super::vocabulary::ReachWord as Why;
 
 impl Failed {
     fn bare(kind: FailureKind) -> Self {
@@ -269,12 +433,10 @@ impl Failed {
         }
     }
 
-    fn message(kind: FailureKind, message: impl Into<Cow<'static, str>>) -> Self {
+    fn message(kind: FailureKind, message: &'static str) -> Self {
         Self {
             kind,
-            detail: Detail::Message {
-                message: message.into(),
-            },
+            detail: Detail::Message { message },
         }
     }
 
@@ -295,7 +457,7 @@ impl Failed {
 
     /// Arguments that cannot be read; the sentence never names what was sent.
     #[must_use]
-    pub fn malformed(problem: impl Into<Cow<'static, str>>) -> Self {
+    pub fn malformed(problem: &'static str) -> Self {
         Self::message(FailureKind::Malformed, problem)
     }
 
@@ -340,10 +502,13 @@ impl Failed {
 
     /// A Storage key broke a rule.
     #[must_use]
-    pub fn invalid_key(rule: &'static str, message: &'static str) -> Self {
+    pub fn invalid_key(rule: crate::storage::key::Rule) -> Self {
         Self {
             kind: FailureKind::InvalidKey,
-            detail: Detail::InvalidKey { rule, message },
+            detail: Detail::InvalidKey {
+                rule: rule.into(),
+                message: rule.message(),
+            },
         }
     }
 
@@ -367,10 +532,10 @@ impl Failed {
 
     /// A key that names something that is not a plain file.
     #[must_use]
-    pub fn not_reachable(reason: &'static str) -> Self {
+    pub fn not_reachable(why: crate::storage::Unreachable) -> Self {
         Self {
             kind: FailureKind::NotReachable,
-            detail: Detail::NotReachable { reason },
+            detail: Detail::NotReachable { reason: why.into() },
         }
     }
 
@@ -469,26 +634,26 @@ enum Extras {
     },
     DeclaredElsewhere {
         resource: String,
-        kind: &'static str,
+        kind: KindWord,
         #[serde(skip_serializing_if = "Option::is_none")]
-        declared_kind: Option<&'static str>,
+        declared_kind: Option<KindWord>,
     },
     RegisteredElsewhere {
         resource: String,
-        kind: &'static str,
+        kind: KindWord,
         #[serde(skip_serializing_if = "Option::is_none")]
-        registered_kind: Option<&'static str>,
+        registered_kind: Option<KindWord>,
     },
     DeclaredLower {
         resource: String,
-        declared: &'static str,
-        needed: &'static str,
+        declared: AccessWord,
+        needed: AccessWord,
     },
     NoGrant {
         resource: String,
         user: String,
-        needed: &'static str,
-        held: Option<&'static str>,
+        needed: AccessWord,
+        held: Option<AccessWord>,
         contact: String,
     },
 }
@@ -557,16 +722,16 @@ impl Refusal {
     /// declared as, when it is another).
     pub(super) fn not_declared_kinds(
         resource: &str,
-        asked: &'static str,
-        other: Option<&'static str>,
+        asked: ResourceKind,
+        other: Option<ResourceKind>,
         fix: String,
     ) -> Self {
         Self::new(
             Reason::NotDeclared,
             Extras::DeclaredElsewhere {
                 resource: resource.to_owned(),
-                kind: asked,
-                declared_kind: other,
+                kind: asked.into(),
+                declared_kind: other.map(KindWord::from),
             },
             fix,
         )
@@ -575,16 +740,16 @@ impl Refusal {
     /// `not-registered`, saying the kinds.
     pub(super) fn not_registered_kinds(
         resource: &str,
-        asked: &'static str,
-        other: Option<&'static str>,
+        asked: ResourceKind,
+        other: Option<ResourceKind>,
         fix: String,
     ) -> Self {
         Self::new(
             Reason::NotRegistered,
             Extras::RegisteredElsewhere {
                 resource: resource.to_owned(),
-                kind: asked,
-                registered_kind: other,
+                kind: asked.into(),
+                registered_kind: other.map(KindWord::from),
             },
             fix,
         )
@@ -593,16 +758,16 @@ impl Refusal {
     /// `declared-lower`.
     pub(super) fn declared_lower(
         resource: &str,
-        declared: &'static str,
-        needed: &'static str,
+        declared: AccessLevel,
+        needed: AccessLevel,
         fix: String,
     ) -> Self {
         Self::new(
             Reason::DeclaredLower,
             Extras::DeclaredLower {
                 resource: resource.to_owned(),
-                declared,
-                needed,
+                declared: declared.into(),
+                needed: needed.into(),
             },
             fix,
         )
@@ -612,8 +777,8 @@ impl Refusal {
     pub(super) fn no_grant(
         resource: &str,
         user: &str,
-        needed: &'static str,
-        held: Option<&'static str>,
+        needed: AccessLevel,
+        held: Option<AccessLevel>,
         contact: &str,
         fix: String,
     ) -> Self {
@@ -622,8 +787,8 @@ impl Refusal {
             Extras::NoGrant {
                 resource: resource.to_owned(),
                 user: user.to_owned(),
-                needed,
-                held,
+                needed: needed.into(),
+                held: held.map(AccessWord::from),
                 contact: contact.to_owned(),
             },
             fix,

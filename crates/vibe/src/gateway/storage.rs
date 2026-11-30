@@ -507,8 +507,7 @@ impl StorageWork {
     /// The key's rules and a put's bound: `Err` is a failure before
     /// anything is touched, with its entry's `error` and its answer.
     fn check(&mut self, asked: Asked) -> Result<Checked, NotChecked> {
-        let invalid =
-            |rule: keys::Rule| NotChecked::new(Failed::invalid_key(rule.name(), rule.message()));
+        let invalid = |rule: keys::Rule| NotChecked::new(Failed::invalid_key(rule));
         match (self.op, asked) {
             (op, Asked::Key(key)) => match Key::new(key) {
                 Ok(key) => Ok(match op {
@@ -1015,7 +1014,7 @@ fn failed(failure: Failure) -> Failed {
         Failure::Time => Failed::limit(LimitWord::Time),
         Failure::BodyFailed => Failed::body_failed(),
         Failure::KeyConflict => Failed::key_conflict(),
-        Failure::NotReachable(why) => Failed::not_reachable(why.name()),
+        Failure::NotReachable(why) => Failed::not_reachable(why),
         Failure::Full => Failed::full(),
         Failure::Unavailable | Failure::Stopped => Failed::unavailable(),
     }

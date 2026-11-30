@@ -17,6 +17,7 @@ The package `vibe` (`crates/vibe`) is one crate: the platform program (`vibe ser
 - `clock`: the one reader of the system clock, seconds and milliseconds since 1970, an error when it cannot be read.
 - `throttle`: "at most once in this time": when something was last done.
 - `open`: the one type for a JSON value of no fixed shape, always a member of a typed shape (ADR 0029).
+- `words`: the one macro for a closed set of words (`words!`), used by the modules that have one.
 - `log`: the program's log, one JSON record per line.
 - `hex`: bytes as lower-case hex, the one encoder.
 - `hidden`: a value never shown: the one secret type, overwritten when dropped, and the one comparison of secrets.

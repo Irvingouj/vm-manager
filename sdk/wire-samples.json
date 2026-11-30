@@ -42,21 +42,12 @@
       "message": "use query"
     },
     {
-      "kind": "invalid-key",
-      "message": "a key is not empty",
-      "rule": "empty"
-    },
-    {
       "kind": "key-conflict",
       "message": "a file and a folder of the same name cannot both exist: a file is a folder of this key, or this key is a folder of other files"
     },
     {
       "kind": "full",
       "message": "the disk or the quota of the Storage Resource is full: ask the Resource's contact to make room"
-    },
-    {
-      "kind": "not-reachable",
-      "reason": "link"
     },
     {
       "kind": "transaction-aborted",
@@ -67,6 +58,63 @@
     },
     {
       "kind": "body-not-replayable"
+    },
+    {
+      "kind": "invalid-key",
+      "message": "a key must not be empty",
+      "rule": "empty"
+    },
+    {
+      "kind": "invalid-key",
+      "message": "a key is at most 1,024 bytes of UTF-8",
+      "rule": "too-long"
+    },
+    {
+      "kind": "invalid-key",
+      "message": "a key has at most 64 segments separated by /",
+      "rule": "too-deep"
+    },
+    {
+      "kind": "invalid-key",
+      "message": "a key has no empty segment: no / at its start or its end, and no //",
+      "rule": "empty-segment"
+    },
+    {
+      "kind": "invalid-key",
+      "message": "no segment of a key is longer than 255 bytes",
+      "rule": "segment-too-long"
+    },
+    {
+      "kind": "invalid-key",
+      "message": "no segment of a key is . or ..",
+      "rule": "dot-segment"
+    },
+    {
+      "kind": "invalid-key",
+      "message": "a key holds no control character, no \\ and no bidirectional mark",
+      "rule": "character"
+    },
+    {
+      "kind": "invalid-key",
+      "message": "a key must be in Unicode normalisation form C (NFC): normalise it before using it",
+      "rule": "not-nfc"
+    },
+    {
+      "kind": "invalid-key",
+      "message": "no segment of a key begins with .vibe-: those names are the platform's",
+      "rule": "reserved"
+    },
+    {
+      "kind": "not-reachable",
+      "reason": "link"
+    },
+    {
+      "kind": "not-reachable",
+      "reason": "not-a-file"
+    },
+    {
+      "kind": "not-reachable",
+      "reason": "other-filesystem"
     },
     {
       "kind": "limit",
@@ -130,6 +178,41 @@
           ]
         ],
         "redirected": false,
+        "status": 200,
+        "statusText": "OK",
+        "url": "https://example.com/"
+      }
+    },
+    {
+      "ok": {
+        "body": null,
+        "headers": [],
+        "redirected": false,
+        "status": 200,
+        "statusText": "OK",
+        "url": "https://example.com/"
+      }
+    },
+    {
+      "ok": {
+        "body": {
+          "$stream": 11
+        },
+        "headers": [
+          [
+            "content-type",
+            "text/plain"
+          ],
+          [
+            "set-cookie",
+            "a=1"
+          ],
+          [
+            "set-cookie",
+            "b=2"
+          ]
+        ],
+        "redirected": true,
         "status": 200,
         "statusText": "OK",
         "url": "https://example.com/"
@@ -431,6 +514,14 @@
       }
     },
     {
+      "fix": "the platform does not call addresses inside the company's network or the machine itself, whatever the list says: only a host whose address is on the public Internet can be called",
+      "refusal": {
+        "host": "internal.example.com",
+        "reason": "address-not-allowed",
+        "redirected_from": "a.example.com"
+      }
+    },
+    {
       "fix": "a Platform administrator has disabled this Application, so the platform runs none of its operations: nothing in the code is wrong; tell the Builder, who asks their IT",
       "refusal": {
         "reason": "application-disabled"
@@ -560,6 +651,14 @@
       }
     },
     {
+      "fix": "an Application calls the outside over `https:` only, with no user or password in the address: use `https://<host>/...`",
+      "refusal": {
+        "host": "b.example.com",
+        "reason": "not-https",
+        "redirected_from": "a.example.com"
+      }
+    },
+    {
       "fix": "acting as the Application is only for its own database, not the Resource \"devops\": act as the User",
       "refusal": {
         "reason": "not-own-database",
@@ -587,6 +686,14 @@
       "refusal": {
         "host": "api.example.test",
         "reason": "platform-itself"
+      }
+    },
+    {
+      "fix": "an Application does not call the platform itself (its own domain, another Application, or the API) with `fetch`: use the platform's own operations instead",
+      "refusal": {
+        "host": "api.example.test",
+        "reason": "platform-itself",
+        "redirected_from": "a.example.com"
       }
     },
     {

@@ -14,7 +14,7 @@
 // still refused or failed as the host said.
 import { MINT, PlatformError } from "./errors.js";
 import { isList, memberOf } from "./values.js";
-import { accessLevelOf, changeActorOf, ChangeKindWords, failureKindOf, limitWordOf, refusalReasonOf, resourceKindOf, statementReasonOf, structureWordOf, } from "./vocabulary.js";
+import { accessLevelOf, changeActorOf, ChangeKindWords, failureKindOf, keyRuleOf, limitWordOf, refusalReasonOf, resourceKindOf, statementReasonOf, structureWordOf, } from "./vocabulary.js";
 const UNREADABLE = "the platform answered the operation with something the SDK cannot read";
 /**
  * What the SDK throws when the platform's answer is not what the contract
@@ -350,7 +350,10 @@ function failureDetailOf(kind, error) {
             return { ...common, kind, reason };
         }
         case "invalid-key":
-            return { ...common, kind, rule: text(error.rule, "the failure member rule") };
+            const rule = keyRuleOf(error.rule);
+            if (rule === undefined)
+                throw unreadable("an invalid-key failure has a rule that is not one of the host's words");
+            return { ...common, kind, rule };
         default:
             return { ...common, kind };
     }

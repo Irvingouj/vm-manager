@@ -1068,8 +1068,9 @@ fn each_application_reads_only_its_own_changes_whatever_is_passed() {
                 }
             }
         }
-        // Naming the other Application changes nothing: `application` is
-        // not an argument of `history`, and is ignored.
+        // Naming the other Application reads nothing of it: `application`
+        // is not an argument of `history`, and a read that gives it is
+        // `malformed`.
         let other = if application == APP { "twin" } else { APP };
         let (_, answer) = read(
             &own,
@@ -1081,10 +1082,9 @@ fn each_application_reads_only_its_own_changes_whatever_is_passed() {
                 &json!({ "key": { "id": 7 }, "application": other }),
             ),
         );
-        let changes = ok_changes(&answer, "a read naming another Application");
-        assert!(
-            changes.len() == 2 && changes.iter().all(|c| c["application"] == application),
-            "{application} naming {other}: expected only its own two changes, got {answer}"
+        assert_malformed(
+            &answer,
+            &format!("{application} naming {other} in an argument `history` does not take"),
         );
     }
 }
@@ -1243,11 +1243,12 @@ fn an_uncommitted_change_is_not_read_and_a_committed_one_is() {
             "{}: a change of an open transaction is not in a read",
             context(2)
         );
-        assert_eq!(
-            ok_changes(&answers[3], &context(3)).len(),
-            0,
-            "{}: a read never takes a transaction: `tx` is not an argument of `history`, and is ignored",
-            context(3)
+        assert_malformed(
+            &answers[3],
+            &format!(
+                "{}: a read never takes a transaction: `tx` is not an argument of `history`",
+                context(3)
+            ),
         );
         let committed = ok_changes(&answers[5], &context(5));
         assert_eq!(committed.len(), 1, "{}: the committed insert", context(5));

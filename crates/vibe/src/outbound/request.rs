@@ -22,6 +22,14 @@ pub const INLINE_BODY_BYTES: usize = 64 * 1024;
 #[error("{0}")]
 pub struct RequestProblem(&'static str);
 
+impl RequestProblem {
+    /// The sentence, as a fixed text.
+    #[must_use]
+    pub const fn words(self) -> &'static str {
+        self.0
+    }
+}
+
 /// What a redirect does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Redirect {

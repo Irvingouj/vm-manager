@@ -9,8 +9,11 @@
 //! whose value is not what the contract takes says its own sentence; a
 //! shape that is wrong as a whole (not an object, a member the operation
 //! does not take) says the operation's. The sentence travels through serde's
-//! error as the index of its [`Problem`]; what serde says on its own (it
-//! names fields, it quotes values) is never passed on.
+//! value: a member reader never fails, it gives the member's [`Problem`] as
+//! the member's value (a [`Given`]), and the one reader of each operation says
+//! the first one in the order of its members; what serde says on its own
+//! (it names fields, it quotes values) is never passed on, and nothing is
+//! compared as text.
 //!
 //! An absent member and a `null` one are different things here, as they
 //! always were: `null` is a value of the wrong kind unless the contract
@@ -22,14 +25,13 @@
 //! `serde_json::Map`; it is made here, from a typed key, at one place
 //! ([`key_map`]).
 
-use std::collections::BTreeMap;
-use std::fmt;
-
 use serde::de::{Deserializer, IgnoredAny};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value};
+use std::collections::BTreeMap;
 
 use crate::executor::{Isolation, Param, Values};
+use crate::open::ObjectOnly;
 use crate::own_db::HistoryRead;
 use crate::platform_db::IDENTIFIER_BYTES;
 use crate::storage::cursor::Sealer;
@@ -39,7 +41,6 @@ use crate::storage::{DEFAULT_PAGE, PAGE, Position, is_content_type};
 /// it over (`crate::boundary` keeps a `serde_json::Value`): the one type the
 /// readers below take, so that no other part of the gateway holds a `Value`
 /// of arguments.
-#[derive(Debug)]
 pub struct Args(Value);
 
 impl Args {
@@ -97,8 +98,8 @@ pub enum Problem {
 }
 
 impl Problem {
-    /// Every problem, in the order of the variants: the index is what
-    /// travels through serde's error.
+    /// Every problem, in the order of the variants.
+    #[cfg(test)]
     pub const ALL: &'static [Self] = &[
         Self::Actor,
         Self::Own,
@@ -220,29 +221,6 @@ impl Problem {
     }
 }
 
-/// What a problem travels as through serde's error.
-struct Carried(Problem);
-
-const MARK: &str = "\u{1}problem:";
-
-impl fmt::Display for Carried {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let index = Problem::ALL.iter().position(|p| *p == self.0).unwrap_or(0);
-        write!(f, "{MARK}{index}")
-    }
-}
-
-/// The problem a serde error carries, if it is one of ours.
-fn carried(error: &impl fmt::Display) -> Option<Problem> {
-    let text = error.to_string();
-    let index = text.strip_prefix(MARK)?.parse::<usize>().ok()?;
-    Problem::ALL.get(index).copied()
-}
-
-fn fail<E: serde::de::Error>(problem: Problem) -> E {
-    E::custom(Carried(problem))
-}
-
 /// Why the arguments cannot be read: a fixed sentence that never names what
 /// was sent (the answer's `message`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -257,14 +235,29 @@ impl Malformed {
     }
 }
 
-/// `T` from `args`, its problem the one a member says, or `shape` when the
-/// arguments are wrong as a whole.
+/// A member of the arguments, when given: what it is, or the problem with it.
+/// A member reader never fails the read of the whole, so that the problem
+/// that is said is chosen by the operation's reader, in its order, and is
+/// never read back out of an error's text.
+type Given<T> = Option<Result<T, Problem>>;
+
+/// The member as the operation's reader takes it: absent, or its value, or
+/// the problem it has.
+fn got<T>(given: Given<T>) -> Result<Option<T>, Malformed> {
+    given.transpose().map_err(Malformed)
+}
+
+/// `T` from `args`, which must be an object (a sequence is refused, as a
+/// derived reader would take its members in order); anything else wrong as a
+/// whole is `shape`.
 fn read<'de, T, D>(args: D, shape: Problem) -> Result<T, Malformed>
 where
     T: Deserialize<'de>,
-    D: Deserializer<'de, Error = serde_json::Error>,
+    D: Deserializer<'de>,
 {
-    T::deserialize(args).map_err(|error| Malformed(carried(&error).unwrap_or(shape)))
+    ObjectOnly::<T>::deserialize(args)
+        .map(|only| only.0)
+        .map_err(|_| Malformed(shape))
 }
 
 // ------------------------------------------------------------ member readers
@@ -273,8 +266,8 @@ where
 /// `$problem`.
 macro_rules! member {
     ($name:ident, $t:ty, $problem:expr) => {
-        fn $name<'de, D: Deserializer<'de>>(d: D) -> Result<Option<$t>, D::Error> {
-            <$t>::deserialize(d).map(Some).map_err(|_| fail($problem))
+        fn $name<'de, D: Deserializer<'de>>(d: D) -> Result<Given<$t>, D::Error> {
+            Ok(Some(<$t>::deserialize(d).map_err(|_| $problem)))
         }
     };
 }
@@ -282,10 +275,8 @@ macro_rules! member {
 /// The same, borrowed from the arguments it is read from.
 macro_rules! member_ref {
     ($name:ident, $problem:expr) => {
-        fn $name<'de, D: Deserializer<'de>>(d: D) -> Result<Option<&'de str>, D::Error> {
-            <&'de str>::deserialize(d)
-                .map(Some)
-                .map_err(|_| fail($problem))
+        fn $name<'de, D: Deserializer<'de>>(d: D) -> Result<Given<&'de str>, D::Error> {
+            Ok(Some(<&'de str>::deserialize(d).map_err(|_| $problem)))
         }
     };
 }
@@ -305,41 +296,37 @@ member!(storage_resource, String, Problem::StorageResource);
 #[derive(Clone, Copy, Debug)]
 struct Own;
 
-impl<'de> Deserialize<'de> for Own {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        match bool::deserialize(d) {
-            Ok(true) => Ok(Self),
-            _ => Err(fail(Problem::Own)),
-        }
-    }
+/// `own` as `problem` says when it is not exactly `true`.
+fn own_as<'de, D: Deserializer<'de>>(d: D, problem: Problem) -> Result<Given<Own>, D::Error> {
+    Ok(Some(match bool::deserialize(d) {
+        Ok(true) => Ok(Own),
+        _ => Err(problem),
+    }))
 }
 
-fn own_member<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Own>, D::Error> {
-    Own::deserialize(d).map(Some)
+fn own_member<'de, D: Deserializer<'de>>(d: D) -> Result<Given<Own>, D::Error> {
+    own_as(d, Problem::Own)
 }
 
 /// `own` of a history, whose sentence is its own.
-fn history_own<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Own>, D::Error> {
-    match bool::deserialize(d) {
-        Ok(true) => Ok(Some(Own)),
-        _ => Err(fail(Problem::HistoryOwn)),
-    }
+fn history_own<'de, D: Deserializer<'de>>(d: D) -> Result<Given<Own>, D::Error> {
+    own_as(d, Problem::HistoryOwn)
 }
 
 /// `own` of Storage: never taken.
-fn storage_own<'de, D: Deserializer<'de>>(d: D) -> Result<Option<IgnoredAny>, D::Error> {
+fn storage_own<'de, D: Deserializer<'de>>(d: D) -> Result<Given<()>, D::Error> {
     IgnoredAny::deserialize(d)?;
-    Err(fail(Problem::StorageOwn))
+    Ok(Some(Err(Problem::StorageOwn)))
 }
 
 /// Who a statement runs as: the words of [`crate::gateway::vocabulary::OperationActor`].
-fn actor_member<'de, D: Deserializer<'de>>(d: D) -> Result<Option<authz::Actor>, D::Error> {
+fn actor_member<'de, D: Deserializer<'de>>(d: D) -> Result<Given<authz::Actor>, D::Error> {
     use super::vocabulary::OperationActor;
-    match OperationActor::deserialize(d) {
-        Ok(OperationActor::User) => Ok(Some(authz::Actor::User)),
-        Ok(OperationActor::Application) => Ok(Some(authz::Actor::Application)),
-        Err(_) => Err(fail(Problem::Actor)),
-    }
+    Ok(Some(match OperationActor::deserialize(d) {
+        Ok(OperationActor::User) => Ok(authz::Actor::User),
+        Ok(OperationActor::Application) => Ok(authz::Actor::Application),
+        Err(_) => Err(Problem::Actor),
+    }))
 }
 
 /// How the values of a result come: `"text"`.
@@ -349,11 +336,11 @@ enum ValuesWord {
     Text,
 }
 
-fn values_member<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Values>, D::Error> {
-    match ValuesWord::deserialize(d) {
-        Ok(ValuesWord::Text) => Ok(Some(Values::Text)),
-        Err(_) => Err(fail(Problem::Values)),
-    }
+fn values_member<'de, D: Deserializer<'de>>(d: D) -> Result<Given<Values>, D::Error> {
+    Ok(Some(match ValuesWord::deserialize(d) {
+        Ok(ValuesWord::Text) => Ok(Values::Text),
+        Err(_) => Err(Problem::Values),
+    }))
 }
 
 /// A parameter as the raw interface takes it.
@@ -376,30 +363,30 @@ fn param_of(wire: ParamWire) -> Param {
     }
 }
 
-/// A parameter or a problem with it.
-struct OneParam(Param);
+/// A parameter or the problem with it: a parameter that is none of the kinds
+/// does not fail the read of the list.
+struct OneParam(Result<Param, Problem>);
 
 impl<'de> Deserialize<'de> for OneParam {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        ParamWire::deserialize(d)
-            .map(|wire| Self(param_of(wire)))
-            .map_err(|_| fail(Problem::Param))
+        Ok(Self(
+            ParamWire::deserialize(d)
+                .map(param_of)
+                .map_err(|_| Problem::Param),
+        ))
     }
 }
 
 /// `params`: an array of parameters, or `null`, which is none.
-fn params_member<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<Param>>, D::Error> {
-    match Option::<Vec<OneParam>>::deserialize(d) {
-        Ok(params) => Ok(Some(
-            params
-                .unwrap_or_default()
-                .into_iter()
-                .map(|p| p.0)
-                .collect(),
-        )),
-        Err(error) if carried(&error).is_some() => Err(error),
-        Err(_) => Err(fail(Problem::Params)),
-    }
+fn params_member<'de, D: Deserializer<'de>>(d: D) -> Result<Given<Vec<Param>>, D::Error> {
+    Ok(Some(match Option::<Vec<OneParam>>::deserialize(d) {
+        Ok(params) => params
+            .unwrap_or_default()
+            .into_iter()
+            .map(|one| one.0)
+            .collect(),
+        Err(_) => Err(Problem::Params),
+    }))
 }
 
 // ---------------------------------------------------------------- call, begin
@@ -429,19 +416,19 @@ fn target_of<'a>(own: Option<Own>, resource: Option<&'a str>) -> Result<Target<'
 #[serde(deny_unknown_fields)]
 struct CallWire<'a> {
     #[serde(default, deserialize_with = "tx_member", borrow)]
-    tx: Option<&'a str>,
+    tx: Given<&'a str>,
     #[serde(default, deserialize_with = "own_member")]
-    own: Option<Own>,
+    own: Given<Own>,
     #[serde(default, deserialize_with = "text", borrow)]
-    resource: Option<&'a str>,
+    resource: Given<&'a str>,
     #[serde(rename = "as", default, deserialize_with = "actor_member")]
-    actor: Option<authz::Actor>,
+    actor: Given<authz::Actor>,
     #[serde(default, deserialize_with = "values_member")]
-    values: Option<Values>,
+    values: Given<Values>,
     #[serde(default, deserialize_with = "sql_member", borrow)]
-    sql: Option<&'a str>,
+    sql: Given<&'a str>,
     #[serde(default, deserialize_with = "params_member")]
-    params: Option<Vec<Param>>,
+    params: Given<Vec<Param>>,
 }
 
 /// The arguments of `query`, `execute` and `sql` (blackbox/CONTRACT.md,
@@ -449,7 +436,6 @@ struct CallWire<'a> {
 /// exactly one of `own: true` and `resource`; `as` absent, `"user"` or
 /// `"application"`; or instead of all three `tx`, a transaction's id
 /// ("Transactions"); `values` absent or `"text"` ("The SDK: Values").
-#[derive(Debug)]
 pub struct Call<'a> {
     pub target: Target<'a>,
     pub actor: authz::Actor,
@@ -462,20 +448,27 @@ impl<'a> Call<'a> {
     /// The arguments, read.
     pub fn read(args: &'a Args) -> Result<Self, Malformed> {
         let wire: CallWire<'a> = read(&args.0, Problem::CallShape)?;
-        let (target, actor) = match wire.tx {
+        let tx = got(wire.tx)?;
+        let own = got(wire.own)?;
+        let resource = got(wire.resource)?;
+        let actor = got(wire.actor)?;
+        let values = got(wire.values)?;
+        let sql = got(wire.sql)?;
+        let params = got(wire.params)?;
+        let (target, actor) = match tx {
             Some(id) => {
-                if wire.own.is_some() || wire.resource.is_some() || wire.actor.is_some() {
+                if own.is_some() || resource.is_some() || actor.is_some() {
                     return Err(Malformed(Problem::TxWithTarget));
                 }
                 // The transaction's own actor is used, not this.
                 (Target::Tx(id), authz::Actor::User)
             }
             None => (
-                target_of(wire.own, wire.resource)?,
-                wire.actor.unwrap_or(authz::Actor::User),
+                target_of(own, resource)?,
+                actor.unwrap_or(authz::Actor::User),
             ),
         };
-        let sql = wire.sql.ok_or(Malformed(Problem::Sql))?;
+        let sql = sql.ok_or(Malformed(Problem::Sql))?;
         if sql.contains('\0') {
             return Err(Malformed(Problem::SqlNul));
         }
@@ -483,8 +476,8 @@ impl<'a> Call<'a> {
             target,
             actor,
             sql,
-            params: wire.params.unwrap_or_default(),
-            values: wire.values.unwrap_or_default(),
+            params: params.unwrap_or_default(),
+            values: values.unwrap_or_default(),
         })
     }
 }
@@ -497,34 +490,36 @@ enum AccessWord {
     Write,
 }
 
-fn access_member<'de, D: Deserializer<'de>>(d: D) -> Result<Option<authz::AccessLevel>, D::Error> {
-    match AccessWord::deserialize(d) {
-        Ok(AccessWord::Read) => Ok(Some(authz::AccessLevel::Read)),
-        Ok(AccessWord::Write) => Ok(Some(authz::AccessLevel::Write)),
-        Err(_) => Err(fail(Problem::Access)),
-    }
+fn access_member<'de, D: Deserializer<'de>>(d: D) -> Result<Given<authz::AccessLevel>, D::Error> {
+    Ok(Some(match AccessWord::deserialize(d) {
+        Ok(AccessWord::Read) => Ok(authz::AccessLevel::Read),
+        Ok(AccessWord::Write) => Ok(authz::AccessLevel::Write),
+        Err(_) => Err(Problem::Access),
+    }))
 }
 
-fn isolation_member<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Isolation>, D::Error> {
-    let name = String::deserialize(d).map_err(|_| fail::<D::Error>(Problem::Isolation))?;
-    Isolation::of(&name)
-        .map(Some)
-        .ok_or_else(|| fail(Problem::Isolation))
+fn isolation_member<'de, D: Deserializer<'de>>(d: D) -> Result<Given<Isolation>, D::Error> {
+    Ok(Some(
+        String::deserialize(d)
+            .ok()
+            .and_then(|name| Isolation::of(&name))
+            .ok_or(Problem::Isolation),
+    ))
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BeginWire<'a> {
     #[serde(default, deserialize_with = "own_member")]
-    own: Option<Own>,
+    own: Given<Own>,
     #[serde(default, deserialize_with = "text", borrow)]
-    resource: Option<&'a str>,
+    resource: Given<&'a str>,
     #[serde(rename = "as", default, deserialize_with = "actor_member")]
-    actor: Option<authz::Actor>,
+    actor: Given<authz::Actor>,
     #[serde(default, deserialize_with = "access_member")]
-    access: Option<authz::AccessLevel>,
+    access: Given<authz::AccessLevel>,
     #[serde(default, deserialize_with = "isolation_member")]
-    isolation: Option<Isolation>,
+    isolation: Given<Isolation>,
 }
 
 /// The arguments of `tx.begin` (blackbox/CONTRACT.md, "Transactions: Through
@@ -542,11 +537,16 @@ impl<'a> Begin<'a> {
     /// The arguments, read.
     pub fn read(args: &'a Args) -> Result<Self, Malformed> {
         let wire: BeginWire<'a> = read(&args.0, Problem::BeginShape)?;
+        let own = got(wire.own)?;
+        let resource = got(wire.resource)?;
+        let actor = got(wire.actor)?;
+        let access = got(wire.access)?;
+        let isolation = got(wire.isolation)?;
         Ok(Self {
-            target: target_of(wire.own, wire.resource)?,
-            actor: wire.actor.unwrap_or(authz::Actor::User),
-            access: wire.access.ok_or(Malformed(Problem::Access))?,
-            isolation: wire.isolation,
+            target: target_of(own, resource)?,
+            actor: actor.unwrap_or(authz::Actor::User),
+            access: access.ok_or(Malformed(Problem::Access))?,
+            isolation,
         })
     }
 }
@@ -555,13 +555,13 @@ impl<'a> Begin<'a> {
 #[serde(deny_unknown_fields)]
 struct EndWire<'a> {
     #[serde(default, deserialize_with = "tx_member", borrow)]
-    tx: Option<&'a str>,
+    tx: Given<&'a str>,
 }
 
 /// The id of the transaction `tx.commit` and `tx.rollback` name.
 pub fn read_end(args: &Args) -> Result<&str, Malformed> {
     let wire: EndWire<'_> = read(&args.0, Problem::EndShape)?;
-    wire.tx.ok_or(Malformed(Problem::TxType))
+    got(wire.tx)?.ok_or(Malformed(Problem::TxType))
 }
 
 // -------------------------------------------------------------------- history
@@ -579,16 +579,12 @@ enum KeyValue {
 /// A history's `key`: an object of such values.
 struct KeyWire(BTreeMap<String, KeyValue>);
 
-impl<'de> Deserialize<'de> for KeyWire {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        BTreeMap::<String, KeyValue>::deserialize(d)
-            .map(Self)
-            .map_err(|_| fail(Problem::Key))
-    }
-}
-
-fn key_columns<'de, D: Deserializer<'de>>(d: D) -> Result<Option<KeyWire>, D::Error> {
-    KeyWire::deserialize(d).map(Some)
+fn key_columns<'de, D: Deserializer<'de>>(d: D) -> Result<Given<KeyWire>, D::Error> {
+    Ok(Some(
+        ObjectOnly::<BTreeMap<String, KeyValue>>::deserialize(d)
+            .map(|only| KeyWire(only.0))
+            .map_err(|_| Problem::Key),
+    ))
 }
 
 /// The most changes one `history` answers; and how many when `limit` is
@@ -599,32 +595,32 @@ const HISTORY_DEFAULT_LIMIT: i64 = 100;
 /// The longest name of a schema or table `history` takes, in bytes.
 const HISTORY_NAME_BYTES: usize = IDENTIFIER_BYTES;
 
-fn history_limit<'de, D: Deserializer<'de>>(d: D) -> Result<Option<i64>, D::Error> {
-    match i64::deserialize(d) {
-        Ok(limit) if (1..=HISTORY_LIMIT).contains(&limit) => Ok(Some(limit)),
-        _ => Err(fail(Problem::HistoryLimit)),
-    }
+fn history_limit<'de, D: Deserializer<'de>>(d: D) -> Result<Given<i64>, D::Error> {
+    Ok(Some(match i64::deserialize(d) {
+        Ok(limit) if (1..=HISTORY_LIMIT).contains(&limit) => Ok(limit),
+        _ => Err(Problem::HistoryLimit),
+    }))
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct HistoryWire {
     #[serde(default, deserialize_with = "history_own")]
-    own: Option<Own>,
+    own: Given<Own>,
     #[serde(rename = "as", default, deserialize_with = "actor_member")]
-    actor: Option<authz::Actor>,
+    actor: Given<authz::Actor>,
     #[serde(default, deserialize_with = "table_member")]
-    table: Option<String>,
+    table: Given<String>,
     #[serde(default, deserialize_with = "schema_member")]
-    schema: Option<String>,
+    schema: Given<String>,
     #[serde(default, deserialize_with = "key_columns")]
-    key: Option<KeyWire>,
+    key: Given<KeyWire>,
     #[serde(default, deserialize_with = "history_limit")]
-    limit: Option<i64>,
+    limit: Given<i64>,
     #[serde(default, deserialize_with = "before_member")]
-    before: Option<String>,
+    before: Given<String>,
     #[serde(default, deserialize_with = "values_member")]
-    values: Option<Values>,
+    values: Given<Values>,
 }
 
 /// The `key` of a [`HistoryRead`], as `own_db` takes it: the one place a
@@ -650,17 +646,25 @@ fn key_map(key: BTreeMap<String, KeyValue>) -> Map<String, Value> {
 /// 1000; `before` a string of decimal digits; `values` as for `query`.
 pub fn read_history(args: &Args) -> Result<(authz::Actor, HistoryRead), Malformed> {
     let wire: HistoryWire = read(&args.0, Problem::HistoryShape)?;
-    if wire.own.is_none() {
+    let own = got(wire.own)?;
+    let actor = got(wire.actor)?;
+    let table = got(wire.table)?;
+    let schema = got(wire.schema)?;
+    let key = got(wire.key)?;
+    let limit = got(wire.limit)?;
+    let before = got(wire.before)?;
+    let values = got(wire.values)?;
+    if own.is_none() {
         return Err(Malformed(Problem::HistoryOwn));
     }
-    let table = wire.table.ok_or(Malformed(Problem::Table))?;
-    let schema = wire.schema.unwrap_or_else(|| "public".to_owned());
+    let table = table.ok_or(Malformed(Problem::Table))?;
+    let schema = schema.unwrap_or_else(|| "public".to_owned());
     // No name in Postgres is longer (NAMEDATALEN - 1); this also bounds
     // what of the caller's goes into the entry's `statement`.
     if table.len() > HISTORY_NAME_BYTES || schema.len() > HISTORY_NAME_BYTES {
         return Err(Malformed(Problem::Names));
     }
-    let before = match wire.before {
+    let before = match before {
         None => i64::MAX,
         Some(id) if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) => {
             // An id past the greatest there can be leaves nothing out.
@@ -669,14 +673,14 @@ pub fn read_history(args: &Args) -> Result<(authz::Actor, HistoryRead), Malforme
         Some(_) => return Err(Malformed(Problem::Before)),
     };
     Ok((
-        wire.actor.unwrap_or(authz::Actor::User),
+        actor.unwrap_or(authz::Actor::User),
         HistoryRead {
             schema,
             table,
-            key: wire.key.map(|key| key_map(key.0)),
-            limit: wire.limit.unwrap_or(HISTORY_DEFAULT_LIMIT),
+            key: key.map(|key| key_map(key.0)),
+            limit: limit.unwrap_or(HISTORY_DEFAULT_LIMIT),
             before,
-            values: wire.values.unwrap_or_default(),
+            values: values.unwrap_or_default(),
         },
     ))
 }
@@ -686,7 +690,6 @@ pub fn read_history(args: &Args) -> Result<(authz::Actor, HistoryRead), Malforme
 /// A put's body as the raw interface's arguments carry it: what the
 /// platform's glue (crate::runner's `prelude.js`) made of what the code
 /// passed.
-#[derive(Debug)]
 pub enum PutBody {
     /// `null`: an empty file.
     Empty,
@@ -723,87 +726,123 @@ struct Marker {
     busy: Option<bool>,
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum BodyWire {
-    Empty(()),
-    Text(String),
-    Marker(Marker),
+/// Reads a put's `body` in one pass, taking the text by ownership (no copy
+/// of a string the code passed) and a marker as a map only: a sequence is
+/// no marker.
+struct BodyReader;
+
+impl<'de> serde::de::Visitor<'de> for BodyReader {
+    type Value = Result<PutBody, Problem>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a body")
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(Ok(PutBody::Empty))
+    }
+
+    fn visit_string<E: serde::de::Error>(self, text: String) -> Result<Self::Value, E> {
+        Ok(Ok(PutBody::Text(text)))
+    }
+
+    fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<Self::Value, E> {
+        // Only a deserializer that cannot hand the text over owned comes here
+        // (the engine's arguments are a `Value`, which does): the copy is
+        // the text's own, at most the arguments' 8 MiB bound.
+        Ok(Ok(PutBody::Text(text.to_owned())))
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+        Ok(
+            match Marker::deserialize(serde::de::value::MapAccessDeserializer::new(map)) {
+                Ok(marker) => marker.body(),
+                Err(_) => Err(Problem::BodyKinds),
+            },
+        )
+    }
 }
 
-fn body_member<'de, D: Deserializer<'de>>(d: D) -> Result<Option<PutBody>, D::Error> {
-    let body = BodyWire::deserialize(d).map_err(|_| fail::<D::Error>(Problem::BodyKinds))?;
-    Ok(Some(match body {
-        BodyWire::Empty(()) => PutBody::Empty,
-        BodyWire::Text(text) => PutBody::Text(text),
-        BodyWire::Marker(marker) => match marker {
-            Marker {
+impl Marker {
+    /// What the marker says the body is.
+    fn body(self) -> Result<PutBody, Problem> {
+        match self {
+            Self {
                 native: Some(id),
                 pumped: None,
                 length: None,
                 locked: None,
                 closed: None,
                 busy: None,
-            } => PutBody::Native(id),
-            Marker {
+            } => Ok(PutBody::Native(id)),
+            Self {
                 native: None,
                 pumped: Some(id),
                 length,
                 locked: None,
                 closed: None,
                 busy: None,
-            } => PutBody::Pumped { id, length },
-            Marker {
+            } => Ok(PutBody::Pumped { id, length }),
+            Self {
                 native: None,
                 pumped: None,
                 length: None,
                 locked: Some(true),
                 closed: None,
                 busy: None,
-            } => return Err(fail(Problem::BodyLocked)),
-            Marker {
+            } => Err(Problem::BodyLocked),
+            Self {
                 native: None,
                 pumped: None,
                 length: None,
                 locked: None,
                 closed: Some(true),
                 busy: None,
-            } => return Err(fail(Problem::BodyRead)),
-            Marker {
+            } => Err(Problem::BodyRead),
+            Self {
                 native: None,
                 pumped: None,
                 length: None,
                 locked: None,
                 closed: None,
                 busy: Some(true),
-            } => PutBody::Busy,
-            _ => return Err(fail(Problem::BodyKinds)),
-        },
+            } => Ok(PutBody::Busy),
+            _ => Err(Problem::BodyKinds),
+        }
+    }
+}
+
+fn body_member<'de, D: Deserializer<'de>>(d: D) -> Result<Given<PutBody>, D::Error> {
+    Ok(Some(
+        d.deserialize_any(BodyReader)
+            .unwrap_or(Err(Problem::BodyKinds)),
+    ))
+}
+
+fn content_type_checked<'de, D: Deserializer<'de>>(d: D) -> Result<Given<String>, D::Error> {
+    Ok(Some(match content_type_member(d)? {
+        Some(Ok(given)) if is_content_type(&given) => Ok(given),
+        _ => Err(Problem::ContentType),
     }))
 }
 
-fn content_type_checked<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
-    match content_type_member(d)? {
-        Some(given) if is_content_type(&given) => Ok(Some(given)),
-        _ => Err(fail(Problem::ContentType)),
-    }
+fn delimiter_member<'de, D: Deserializer<'de>>(d: D) -> Result<Given<bool>, D::Error> {
+    Ok(Some(match String::deserialize(d) {
+        Ok(d) if d == "/" => Ok(true),
+        _ => Err(Problem::Delimiter),
+    }))
 }
 
-fn delimiter_member<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
-    match String::deserialize(d) {
-        Ok(d) if d == "/" => Ok(Some(true)),
-        _ => Err(fail(Problem::Delimiter)),
-    }
-}
-
-fn page_member<'de, D: Deserializer<'de>>(d: D) -> Result<Option<usize>, D::Error> {
-    match u64::deserialize(d)
-        .ok()
-        .and_then(|n| usize::try_from(n).ok())
-    {
-        Some(limit) if (1..=PAGE).contains(&limit) => Ok(Some(limit)),
-        _ => Err(fail(Problem::StorageLimit)),
-    }
+fn page_member<'de, D: Deserializer<'de>>(d: D) -> Result<Given<usize>, D::Error> {
+    Ok(Some(
+        match u64::deserialize(d)
+            .ok()
+            .and_then(|n| usize::try_from(n).ok())
+        {
+            Some(limit) if (1..=PAGE).contains(&limit) => Ok(limit),
+            _ => Err(Problem::StorageLimit),
+        },
+    ))
 }
 
 member!(cursor_member, String, Problem::CursorType);
@@ -813,49 +852,49 @@ member!(cursor_member, String, Problem::CursorType);
 #[serde(deny_unknown_fields)]
 struct KeyWireArgs {
     #[serde(default, deserialize_with = "storage_resource")]
-    resource: Option<String>,
+    resource: Given<String>,
     #[serde(rename = "own", default, deserialize_with = "storage_own")]
-    _own: Option<IgnoredAny>,
+    _own: Given<()>,
     #[serde(rename = "as", default, deserialize_with = "actor_member")]
-    actor: Option<authz::Actor>,
+    actor: Given<authz::Actor>,
     #[serde(default, deserialize_with = "key_member")]
-    key: Option<String>,
+    key: Given<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PutWireArgs {
     #[serde(default, deserialize_with = "storage_resource")]
-    resource: Option<String>,
+    resource: Given<String>,
     #[serde(rename = "own", default, deserialize_with = "storage_own")]
-    _own: Option<IgnoredAny>,
+    _own: Given<()>,
     #[serde(rename = "as", default, deserialize_with = "actor_member")]
-    actor: Option<authz::Actor>,
+    actor: Given<authz::Actor>,
     #[serde(default, deserialize_with = "key_member")]
-    key: Option<String>,
+    key: Given<String>,
     #[serde(default, deserialize_with = "body_member")]
-    body: Option<PutBody>,
+    body: Given<PutBody>,
     #[serde(default, deserialize_with = "content_type_checked")]
-    content_type: Option<String>,
+    content_type: Given<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ListWireArgs {
     #[serde(default, deserialize_with = "storage_resource")]
-    resource: Option<String>,
+    resource: Given<String>,
     #[serde(rename = "own", default, deserialize_with = "storage_own")]
-    _own: Option<IgnoredAny>,
+    _own: Given<()>,
     #[serde(rename = "as", default, deserialize_with = "actor_member")]
-    actor: Option<authz::Actor>,
+    actor: Given<authz::Actor>,
     #[serde(default, deserialize_with = "prefix_member")]
-    prefix: Option<String>,
+    prefix: Given<String>,
     #[serde(default, deserialize_with = "delimiter_member")]
-    delimiter: Option<bool>,
+    delimiter: Given<bool>,
     #[serde(default, deserialize_with = "page_member")]
-    limit: Option<usize>,
+    limit: Given<usize>,
     #[serde(default, deserialize_with = "cursor_member")]
-    cursor: Option<String>,
+    cursor: Given<String>,
 }
 
 /// Which of the five Storage operations is asked, for what its arguments
@@ -869,7 +908,6 @@ pub enum Shape {
 }
 
 /// What a Storage operation asks, its arguments read.
-#[derive(Debug)]
 pub enum Asked {
     /// head, get, delete.
     Key(String),
@@ -887,7 +925,6 @@ pub enum Asked {
 }
 
 /// The Storage arguments read.
-#[derive(Debug)]
 pub struct StorageArgs {
     pub resource: String,
     pub actor: authz::Actor,
@@ -895,38 +932,55 @@ pub struct StorageArgs {
 }
 
 /// Reads the arguments of a Storage operation of `shape`, strictly. `args`
-/// is moved in: a put's body is moved on, never copied.
+/// is moved in, and a put's text is moved on from it, never copied.
 pub fn read_storage(shape: Shape, args: Args, cursors: &Sealer) -> Result<StorageArgs, Malformed> {
     match shape {
         Shape::Key => {
             let wire: KeyWireArgs = read(args.0, Problem::StorageShape)?;
+            let resource = got(wire.resource)?;
+            got(wire._own)?;
+            let actor = got(wire.actor)?;
+            let key = got(wire.key)?;
             Ok(StorageArgs {
-                resource: wire.resource.ok_or(Malformed(Problem::StorageResource))?,
-                actor: wire.actor.unwrap_or(authz::Actor::User),
-                asked: Asked::Key(wire.key.ok_or(Malformed(Problem::FileKey))?),
+                resource: resource.ok_or(Malformed(Problem::StorageResource))?,
+                actor: actor.unwrap_or(authz::Actor::User),
+                asked: Asked::Key(key.ok_or(Malformed(Problem::FileKey))?),
             })
         }
         Shape::Put => {
             let wire: PutWireArgs = read(args.0, Problem::StorageShape)?;
-            let resource = wire.resource.ok_or(Malformed(Problem::StorageResource))?;
-            let key = wire.key.ok_or(Malformed(Problem::FileKey))?;
-            let body = wire.body.ok_or(Malformed(Problem::BodyMissing))?;
+            let resource = got(wire.resource)?;
+            got(wire._own)?;
+            let actor = got(wire.actor)?;
+            let key = got(wire.key)?;
+            let body = got(wire.body)?;
+            let content_type = got(wire.content_type)?;
+            let resource = resource.ok_or(Malformed(Problem::StorageResource))?;
+            let key = key.ok_or(Malformed(Problem::FileKey))?;
+            let body = body.ok_or(Malformed(Problem::BodyMissing))?;
             Ok(StorageArgs {
                 resource,
-                actor: wire.actor.unwrap_or(authz::Actor::User),
+                actor: actor.unwrap_or(authz::Actor::User),
                 asked: Asked::Put {
                     key,
                     body,
-                    content_type: wire.content_type,
+                    content_type,
                 },
             })
         }
         Shape::List => {
             let wire: ListWireArgs = read(args.0, Problem::StorageShape)?;
-            let resource = wire.resource.ok_or(Malformed(Problem::StorageResource))?;
-            let prefix = wire.prefix.unwrap_or_default();
-            let delimiter = wire.delimiter.unwrap_or(false);
-            let after = match wire.cursor {
+            let resource = got(wire.resource)?;
+            got(wire._own)?;
+            let actor = got(wire.actor)?;
+            let prefix = got(wire.prefix)?;
+            let delimiter = got(wire.delimiter)?;
+            let limit = got(wire.limit)?;
+            let cursor = got(wire.cursor)?;
+            let resource = resource.ok_or(Malformed(Problem::StorageResource))?;
+            let prefix = prefix.unwrap_or_default();
+            let delimiter = delimiter.unwrap_or(false);
+            let after = match cursor {
                 None => None,
                 Some(cursor) => Some(
                     cursors
@@ -936,11 +990,11 @@ pub fn read_storage(shape: Shape, args: Args, cursors: &Sealer) -> Result<Storag
             };
             Ok(StorageArgs {
                 resource,
-                actor: wire.actor.unwrap_or(authz::Actor::User),
+                actor: actor.unwrap_or(authz::Actor::User),
                 asked: Asked::List {
                     prefix,
                     delimiter,
-                    limit: wire.limit.unwrap_or(DEFAULT_PAGE),
+                    limit: limit.unwrap_or(DEFAULT_PAGE),
                     after,
                 },
             })
@@ -1024,11 +1078,33 @@ mod tests {
     }
 
     #[test]
-    fn a_problem_travels_through_serde_as_itself_and_nothing_else_does() {
-        for problem in Problem::ALL {
-            assert_eq!(carried(&Carried(*problem)), Some(*problem));
-        }
-        assert_eq!(carried(&"unknown field `x`"), None);
+    fn a_sequence_is_never_the_arguments_object() {
+        // A derived reader would take these in the order of its members.
+        assert_eq!(
+            history(&json!([true, "user", "t"])),
+            Some(Problem::HistoryShape)
+        );
+        assert_eq!(
+            problem(read_end(&Args::of(json!(["t1"])))),
+            Some(Problem::EndShape)
+        );
+        assert_eq!(
+            storage(Shape::List, json!(["res"])),
+            Some(Problem::StorageShape)
+        );
+        assert_eq!(
+            storage(
+                Shape::Put,
+                json!({"resource": "r", "key": "k", "body": [7]})
+            ),
+            Some(Problem::BodyKinds)
+        );
+        assert_eq!(call(&json!(["x"])), Some(Problem::CallShape));
+        assert_eq!(begin(&json!([true])), Some(Problem::BeginShape));
+        assert_eq!(
+            history(&json!({"own": true, "table": "t", "key": [1]})),
+            Some(Problem::Key)
+        );
     }
 
     #[test]
