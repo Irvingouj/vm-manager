@@ -2049,8 +2049,8 @@ mod view_tests {
             "unsupported": [{"schema": "public", "table": "t", "column": "c",
                 "type": "money"}], "standin_sql": ["select 1"], "contact": "c", "hidden": 0});
         round_trip(&database, wire.clone());
-        // A structure answer is a database's when it has a fingerprint, and
-        // a storage Resource's when it has not.
+        // A structure answer is read by its `kind`, as the shape of that
+        // kind.
         let read: StructureAnswer<'static> = serde_json::from_value(wire).expect("read");
         assert!(matches!(read, StructureAnswer::Database(_)));
         let storage = json!({"resource": "files", "kind": "storage", "your_access": null,

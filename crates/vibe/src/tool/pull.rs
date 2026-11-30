@@ -737,8 +737,9 @@ mod view_tests {
         }
     }
 
-    /// A database's structure has a fingerprint; a Storage Resource's has
-    /// none; anything else is an unexpected answer.
+    /// An answer is read by its `kind`: a database's is a structure with a
+    /// fingerprint, a Storage Resource's has none; anything else is an
+    /// unexpected answer.
     #[test]
     fn a_structure_is_a_databases_or_a_storage_resources_and_nothing_else() {
         let database: StructureAnswer<'static> = shaped(

@@ -983,7 +983,10 @@ async fn connect_oidc(args: &ConnectOidcArgs) -> Result<Done, Ending> {
     Ok(Done::passing(connection, text))
 }
 
-/// `--kind`: the two kinds of Resource.
+/// `--kind`: the two kinds of Resource. A function, not `clap::ValueEnum`:
+/// that would put clap's own refusal words and a possible-values list into
+/// the help, and the refusal here is the tool's sentence (exit code 2 either
+/// way).
 fn kind(text: &str) -> Result<ResourceKind, Rejected> {
     ResourceKind::of(text).ok_or(Rejected::Fixed(
         "a Resource's kind is `postgres` or `storage`",
@@ -2180,8 +2183,9 @@ mod resource_view_tests {
     }
 
     /// Where the tool prints the API's answer again as its view, an answer
-    /// with every member prints as the same JSON: a member the API adds to
-    /// the shared view is printed too.
+    /// with every member prints as the same JSON. The view is the one type
+    /// the API writes, so a member added to it is printed by construction;
+    /// this pins the members it has today.
     #[test]
     fn a_printed_view_is_the_answer_it_was_read_from() {
         use super::Done;

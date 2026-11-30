@@ -530,8 +530,14 @@ struct StoredEntry(Option<Resource>);
 
 impl<'de> Deserialize<'de> for StoredEntry {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // Held open once so that a failed read leaves the others readable:
+        // bounded by the one stored Declaration, read when a row loads.
         let open = crate::open::Open::deserialize(deserializer)?;
-        Ok(Self(open.to::<Resource>().ok()))
+        Ok(Self(
+            open.to::<crate::open::ObjectOnly<Resource>>()
+                .ok()
+                .map(|only| only.0),
+        ))
     }
 }
 
@@ -550,7 +556,9 @@ impl DeclaredAccess {
     /// (none was, before Storage) is `postgres`. What is not a Declaration
     /// at all declares nothing.
     pub fn stored(stored: &Value) -> Self {
-        let read = StoredDeclared::deserialize(stored).ok();
+        let read = crate::open::ObjectOnly::<StoredDeclared>::deserialize(stored)
+            .ok()
+            .map(|only| only.0);
         Self {
             resources: read
                 .into_iter()
@@ -739,7 +747,10 @@ mod stored_declared_tests {
             "e_bad_access": {"kind": "postgres", "access": "root"},
             "f_not_an_object": 7,
             "g_extra": {"kind": "postgres", "access": "read", "note": [1]},
-            "h_no_access": {"kind": "storage"}}})
+            "h_no_access": {"kind": "storage"},
+            "i_kind_is_a_number": {"kind": 5, "access": "read"},
+            "j_array_entry": ["postgres", "write"],
+            "k_array_of_one": [{"access": "write"}]}})
     }
 
     /// What the serving path keeps of old rows: the readable entries, with
@@ -772,6 +783,23 @@ mod stored_declared_tests {
         assert_eq!(shown.levels(), declared_of(&rows()));
         let Resource { kind, .. } = &shown.resources["b_null_kind"];
         assert_eq!(*kind, ResourceKind::Postgres);
+    }
+
+    /// A sequence is not an object: serde's derived readers take one as a
+    /// struct's members in order, and an entry or a Declaration stored so
+    /// grants nothing.
+    #[test]
+    fn a_sequence_declares_nothing_at_either_level() {
+        for stored in [
+            json!([{"a": {"access": "read"}}]),
+            json!([{"a": {"access": "read"}}, 1]),
+            json!({"resources": [{"access": "read"}]}),
+        ] {
+            assert!(declared_of(&stored).is_empty(), "{stored}");
+            assert!(DeclaredAccess::stored(&stored).resources.is_empty());
+        }
+        let entry = json!({"resources": {"a": ["postgres", "write"], "b": ["storage", "read"]}});
+        assert!(declared_of(&entry).is_empty());
     }
 
     #[test]
