@@ -65,15 +65,14 @@ impl<T: Zeroize + Clone> Clone for Hidden<T> {
     }
 }
 
-/// Two secrets are equal in a time that does not depend on where they
-/// differ.
-impl<T: Zeroize + AsRef<[u8]>> PartialEq for Hidden<T> {
-    fn eq(&self, other: &Self) -> bool {
+impl<T: Zeroize + AsRef<[u8]>> Hidden<T> {
+    /// Whether the two hold the same value, in a time that does not depend
+    /// on where they differ. There is no `==` on a `Hidden`: this is the one
+    /// comparison of two secrets.
+    pub fn same(&self, other: &Self) -> bool {
         same(self.0.as_ref(), other.0.as_ref())
     }
 }
-
-impl<T: Zeroize + AsRef<[u8]>> Eq for Hidden<T> {}
 
 impl HiddenText {
     /// The text as a `&str`, where it is sent, hashed or sealed.
@@ -82,13 +81,31 @@ impl HiddenText {
     }
 }
 
-/// A secret is written and read as the value it holds, for the shapes that
-/// store one (a Resource's login, which is stored in the platform database
-/// as it was given). A shape that is sent to a person never holds one.
-impl<T: Zeroize + Serialize> Serialize for Hidden<T> {
+/// A secret written as the value it holds: only where it is sealed or stored
+/// (a Resource's login, sealed whole in the platform database). `Hidden` has
+/// no `Serialize`, so a derived one on a type that holds a secret does not
+/// compile; the field says so with `#[serde(serialize_with = "hidden::store")]`.
+pub struct Stored<'a, T: Zeroize>(&'a Hidden<T>);
+
+impl<T: Zeroize + Serialize> Serialize for Stored<'_, T> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        (*self.0).serialize(serializer)
+        (*self.0.0).serialize(serializer)
     }
+}
+
+impl<T: Zeroize> Hidden<T> {
+    /// The secret as it is stored: see [`Stored`].
+    pub fn sealed_form(&self) -> Stored<'_, T> {
+        Stored(self)
+    }
+}
+
+/// `serialize_with` for a field that holds a `Hidden` that is stored.
+pub fn store<T: Zeroize + Serialize, S: Serializer>(
+    secret: &Hidden<T>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    secret.sealed_form().serialize(serializer)
 }
 
 impl<'de, T: Zeroize + Deserialize<'de>> Deserialize<'de> for Hidden<T> {
@@ -127,26 +144,26 @@ mod tests {
 
     #[test]
     fn equal_values_are_equal_and_others_are_not() {
-        assert!(HiddenText::new("abc".to_owned()) == HiddenText::new("abc".to_owned()));
-        assert!(HiddenText::new("abc".to_owned()) != HiddenText::new("abd".to_owned()));
-        assert!(HiddenText::new("abc".to_owned()) != HiddenText::new("ab".to_owned()));
-        assert!(Hidden::new([1_u8; 3]) == Hidden::new([1_u8; 3]));
+        assert!(HiddenText::new("abc".to_owned()).same(&HiddenText::new("abc".to_owned())));
+        assert!(!HiddenText::new("abc".to_owned()).same(&HiddenText::new("abd".to_owned())));
+        assert!(!HiddenText::new("abc".to_owned()).same(&HiddenText::new("ab".to_owned())));
+        assert!(Hidden::new([1_u8; 3]).same(&Hidden::new([1_u8; 3])));
     }
 
     #[test]
     fn a_clone_holds_the_same_value() {
         let text = HiddenText::new("abc".to_owned());
         let copy = text.clone();
-        assert!(copy == text);
+        assert!(copy.same(&text));
         assert_eq!(copy.expose(), "abc");
         assert_eq!(text.as_str(), "abc");
     }
 
     #[test]
-    fn serde_reads_and_writes_the_value_itself() {
+    fn serde_reads_the_value_and_writes_it_only_through_the_stored_form() {
         let text = HiddenText::new("abc".to_owned());
         assert_eq!(
-            serde_json::to_string(&text).ok().as_deref(),
+            serde_json::to_string(&text.sealed_form()).ok().as_deref(),
             Some("\"abc\"")
         );
         let back: Result<HiddenText, _> = serde_json::from_str("\"abc\"");

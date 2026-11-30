@@ -6,8 +6,9 @@
 //!
 //! [`Vault`] holds the two keys of the installation's key, one for each use
 //! (crate::credentials::seal): [`Use::ResourceConnection`] and
-//! [`Use::OwnDatabasePassword`]. Nothing here has a `Debug` or a `Display`:
-//! a connection, a password and the key are values that do not print.
+//! [`Use::OwnDatabasePassword`]. Nothing here has a `Display`, and a `Debug` of what
+//! holds a secret shows `<hidden>` (or nothing): a connection, a password and
+//! the key are values that do not print.
 //!
 //! **Bound to its row.** A Resource's connection is sealed with
 //! [`resource_connection_bound`] as the associated data: a fixed label, the

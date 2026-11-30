@@ -45,8 +45,6 @@ pub struct Atomic<'a> {
     /// The mode of the file, whatever the umask (`None`: the system's
     /// default for a new file).
     pub mode: Option<u32>,
-    /// Flags added to the open (`O_NOFOLLOW`); 0 for none.
-    pub flags: i32,
 }
 
 /// Writes `content` to `path` whole or not at all: to `how.temporary`, made
@@ -62,9 +60,6 @@ pub fn write_atomic(path: &Path, content: &[u8], how: &Atomic<'_>) -> io::Result
     options.write(true).create_new(true);
     if let Some(mode) = how.mode {
         options.mode(mode);
-    }
-    if how.flags != 0 {
-        options.custom_flags(how.flags);
     }
     let written = options
         .open(how.temporary)
@@ -116,7 +111,6 @@ mod tests {
         let how = Atomic {
             temporary: &temporary,
             mode: Some(PRIVATE_FILE),
-            flags: 0,
         };
         write_atomic(&path, b"one", &how).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"one");
@@ -138,7 +132,6 @@ mod tests {
         let how = Atomic {
             temporary: &temporary,
             mode: None,
-            flags: 0,
         };
         write_atomic(&path, b"whole", &how).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"whole");
@@ -155,7 +148,6 @@ mod tests {
         let there = Atomic {
             temporary: &folder.join("missing").join(".kept.tmp"),
             mode: None,
-            flags: 0,
         };
         assert!(write_atomic(&lost, b"x", &there).is_err());
         fs::remove_dir_all(folder).unwrap();

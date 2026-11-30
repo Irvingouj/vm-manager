@@ -19,10 +19,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::Full;
 use hyper::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HOST, HeaderValue, USER_AGENT};
 use hyper::{Method, Request};
-use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
 use tokio::time::Instant;
 use url::Url;
@@ -155,48 +154,30 @@ impl Client {
         if tls {
             let name = rustls::pki_types::ServerName::try_from(host.to_owned())
                 .map_err(|_| Failure::Unreachable)?;
-            let stream = tokio_rustls::TlsConnector::from(Arc::clone(&self.tls))
-                .connect(name, stream)
+            let stream = crate::client::tls(&self.tls, name, stream)
                 .await
                 .map_err(|error| match crate::trust::refusal(&error) {
                     Some(refusal) => Failure::Certificate(refusal),
                     None => Failure::Unreachable,
                 })?;
-            send(TokioIo::new(stream), request).await
+            send(stream, request).await
         } else {
-            send(TokioIo::new(stream), request).await
+            send(stream, request).await
         }
     }
 }
 
 /// The request on one connection, and its answer read whole.
-async fn send<T>(io: TokioIo<T>, request: Request<Full<Bytes>>) -> Result<Answer, Failure>
+async fn send<T>(io: T, request: Request<Full<Bytes>>) -> Result<Answer, Failure>
 where
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let (mut sender, connection) = hyper::client::conn::http1::handshake(io)
-        .await
-        .map_err(|_| Failure::Unreachable)?;
-    let answer = async {
-        let response = sender
-            .send_request(request)
-            .await
-            .map_err(|_| Failure::Unreachable)?;
-        let status = response.status().as_u16();
-        let body = Limited::new(response.into_body(), MAX_BODY_BYTES)
-            .collect()
-            .await
-            .map_err(|error| {
-                if error.is::<http_body_util::LengthLimitError>() {
-                    Failure::TooLarge
-                } else {
-                    Failure::Unreachable
-                }
-            })?
-            .to_bytes();
-        Ok(Answer { status, body })
-    };
-    // The connection is driven here, beside the answer, and dropped with
-    // this future: nothing is spawned.
-    crate::http_drive::until_answered(connection, answer).await
+    match crate::client::exchange_whole(io, request, MAX_BODY_BYTES).await {
+        Ok(answered) => Ok(Answer {
+            status: answered.status,
+            body: answered.body,
+        }),
+        Err(crate::client::Whole::TooLarge) => Err(Failure::TooLarge),
+        Err(crate::client::Whole::Failed) => Err(Failure::Unreachable),
+    }
 }

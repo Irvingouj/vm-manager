@@ -81,6 +81,7 @@ pub mod body;
 pub mod boundary;
 pub mod calendar;
 pub mod check;
+pub mod client;
 pub mod clock;
 pub mod cookies;
 pub mod credentials;

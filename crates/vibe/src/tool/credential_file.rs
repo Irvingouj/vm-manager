@@ -311,7 +311,6 @@ impl Place {
             &Atomic {
                 temporary: &temporary,
                 mode: Some(disk::PRIVATE_FILE),
-                flags: 0,
             },
         )
         .map_err(problem)

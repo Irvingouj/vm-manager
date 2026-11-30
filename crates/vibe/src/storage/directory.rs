@@ -688,13 +688,18 @@ fn marker_of(name: &str) -> String {
 /// program writes: `put-<a mark made once, at the first>-`. What an
 /// earlier run left has another.
 ///
-/// `None` when the operating system gave no randomness for it (kept for the
-/// life of the program): no put is staged then, and nothing of an earlier
-/// run is removed.
+/// `None` when the operating system gave no randomness for it: no put is
+/// staged then, and nothing of an earlier run is removed. A failed draw is
+/// not kept: the next call draws again, and only a mark that was made is made
+/// once for the life of the program.
 fn this_run() -> Option<&'static str> {
-    static RUN: OnceLock<Option<String>> = OnceLock::new();
-    RUN.get_or_init(|| random::hex::<16>().ok().map(|mark| format!("put-{mark}-")))
-        .as_deref()
+    static RUN: OnceLock<String> = OnceLock::new();
+    if let Some(mark) = RUN.get() {
+        return Some(mark.as_str());
+    }
+    let mark = format!("put-{}-", random::hex::<16>().ok()?);
+    // Two calls that draw at once keep the first mark set.
+    Some(RUN.get_or_init(|| mark).as_str())
 }
 
 /// Removes what is in `.vibe-staging/` that an earlier run left (a crash),

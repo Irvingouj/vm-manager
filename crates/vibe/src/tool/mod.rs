@@ -821,7 +821,6 @@ fn write_whole(path: &Path, content: &[u8], tag: &str) -> io::Result<()> {
         &crate::disk::Atomic {
             temporary: &temporary,
             mode: None,
-            flags: 0,
         },
     )
 }

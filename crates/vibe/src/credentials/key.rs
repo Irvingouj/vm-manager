@@ -9,7 +9,8 @@
 //! environment, never printed. It seals the local platform database's
 //! Resources and own databases as an installation's does.
 //!
-//! [`InstallationKey`] has no `Display` and a `Debug` that shows nothing, and no message
+//! [`InstallationKey`] has no `Display` and a (derived) `Debug` that shows
+//! `<hidden>` and nothing of the key, and no message
 //! about the variable ever repeats its value.
 
 use base64::Engine;

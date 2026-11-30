@@ -23,7 +23,9 @@
 //! `4xx` of the token endpoint is a refusal, logged as
 //! `identity-provider-refused` with its `error` code only.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
+
+use parking_lot::Mutex;
 use std::time::Duration;
 
 use tokio::time::Instant;
@@ -108,7 +110,7 @@ struct Kept<T> {
 struct KeyState {
     kept: Option<Kept<Keys>>,
     /// When the keys were last asked for, whatever came of it.
-    asked: Option<Instant>,
+    asked: crate::throttle::Throttle,
 }
 
 /// The identity provider.
@@ -135,10 +137,7 @@ impl Provider {
         deadline: Option<Instant>,
     ) -> Result<Arc<Configuration>, Problem> {
         {
-            let kept = self
-                .configuration
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let kept = self.configuration.lock();
             if let Some(kept) = kept.as_ref().filter(|k| k.at.elapsed() < KEPT_FOR) {
                 return Ok(Arc::clone(&kept.value));
             }
@@ -151,10 +150,7 @@ impl Provider {
             ))?;
         let json = self.get_json(&address, "configuration", deadline).await?;
         let configuration = Arc::new(self.read_configuration(&json)?);
-        *self
-            .configuration
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Some(Kept {
+        *self.configuration.lock() = Some(Kept {
             value: Arc::clone(&configuration),
             at: Instant::now(),
         });
@@ -236,12 +232,12 @@ impl Provider {
         deadline: Option<Instant>,
     ) -> Result<Arc<Keys>, Problem> {
         {
-            let mut state = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
+            let state = self.keys.lock();
             if !again && let Some(kept) = state.kept.as_ref().filter(|k| k.at.elapsed() < KEPT_FOR)
             {
                 return Ok(Arc::clone(&kept.value));
             }
-            state.asked = Some(Instant::now());
+            state.asked.mark();
         }
         let json = self
             .get_json(&configuration.jwks_uri, "keys", deadline)
@@ -251,10 +247,7 @@ impl Provider {
             return Err(Problem::Unanswered("its keys cannot be read"));
         };
         let keys = Arc::new(keys);
-        self.keys
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .kept = Some(Kept {
+        self.keys.lock().kept = Some(Kept {
             value: Arc::clone(&keys),
             at: Instant::now(),
         });
@@ -264,12 +257,7 @@ impl Provider {
     /// Whether the keys may be fetched again for an unknown key now; if so,
     /// the time is taken, so that others wait their minute.
     fn may_ask_again(&self) -> bool {
-        let mut state = self.keys.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.asked.is_some_and(|at| at.elapsed() < REFETCH_EVERY) {
-            return false;
-        }
-        state.asked = Some(Instant::now());
-        true
+        self.keys.lock().asked.claim(REFETCH_EVERY)
     }
 
     /// An ID token checked with the provider's keys, fetched again once

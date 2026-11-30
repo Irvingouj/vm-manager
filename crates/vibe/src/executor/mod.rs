@@ -56,16 +56,21 @@ use wire::{Connection, Exchange, WireError};
 
 pub use crate::platform_db::Password;
 
-/// Where a shared database is and the login to use. Its `Debug` shows the
-/// host, the port, the database and the role and never the password, and no
-/// error made from it repeats any of it.
-#[derive(Debug)]
+/// Where a shared database is and the login to use. Never printed: its
+/// `Debug` shows nothing (where it is and as which role are not shown either,
+/// least exposure), and no error made from it repeats any of it.
 pub struct Target {
     host: String,
     port: u16,
     database: String,
     role: String,
     password: Password,
+}
+
+impl fmt::Debug for Target {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Target(<hidden>)")
+    }
 }
 
 impl Target {
@@ -843,7 +848,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn no_password_of_a_target_is_printed() {
+    fn nothing_of_a_target_is_printed() {
         let target = Target::new(
             "db.example".into(),
             6543,
@@ -852,10 +857,15 @@ mod tests {
             Password::new("secret-password".into()),
         );
         let printed = format!("{target:?}");
-        // Where a database is and as which role are not secrets; the
-        // password is (a `Hidden`).
-        assert!(!printed.contains("secret-password"), "{printed}");
-        assert!(printed.contains("<hidden>"), "{printed}");
+        for hidden in [
+            "db.example",
+            "6543",
+            "secret_db",
+            "secret_role",
+            "secret-password",
+        ] {
+            assert!(!printed.contains(hidden), "{printed}");
+        }
         let pool = Pool::new(
             Source::Resource("devops".into()),
             Levels::Only(Level::Write),

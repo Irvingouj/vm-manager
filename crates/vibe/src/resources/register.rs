@@ -316,7 +316,10 @@ impl Resources {
                     // is the very Resource held, by its id, so the seal is
                     // bound to that id and name.
                     let current = sealed::open(&stored, vault, id, resource_name);
-                    if current.as_ref() != Some(expected) {
+                    if !current
+                        .as_ref()
+                        .is_some_and(|current| current.same(expected))
+                    {
                         transaction.commit().await?;
                         return Ok(Replaced::ChangedMeanwhile);
                     }

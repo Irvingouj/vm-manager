@@ -61,8 +61,9 @@ const USER_LOCK: i32 = 0x766d_7463;
 /// says otherwise: 30 days.
 pub const DEFAULT_LIFETIME: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
-/// A tool credential's text. It has no `Debug` or `Display`: the only way to
-/// its text is [`Credential::expose`], called where the one answer that
+/// A tool credential's text. It has no `Display`, and its `Debug` shows
+/// `Credential(<hidden>)` (a derived one over a [`HiddenText`]): the only way
+/// to its text is [`Credential::expose`], called where the one answer that
 /// holds it is written.
 #[derive(Debug)]
 pub struct Credential(HiddenText);

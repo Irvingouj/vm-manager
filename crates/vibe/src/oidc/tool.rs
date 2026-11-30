@@ -37,12 +37,9 @@
 //! in eight characters of Crockford's base32 (digits and capital letters
 //! without `I`, `L`, `O` and `U`). The tool shows it; the page never does.
 
-use std::sync::LazyLock;
-
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
-use data_encoding::{Encoding, Specification};
 use http_body_util::Full;
 use hyper::http::request::Parts;
 use hyper::{Response, StatusCode};
@@ -81,31 +78,45 @@ pub const LOWEST_PORT: u16 = 1024;
 
 const CHECK_CODE_LABEL: &[u8] = b"vm: the check code of a sign-in of the tool\0";
 
-/// Crockford's base32: digits and capital letters without I, L, O and U.
-/// `data-encoding` has the RFC 4648 alphabet and builds this one from its
-/// symbols; five bytes are eight symbols, no padding. `None` only if the
-/// specification were wrong, which a unit test says it is not.
-static CROCKFORD: LazyLock<Option<Encoding>> = LazyLock::new(|| {
-    let mut specification = Specification::new();
-    specification
-        .symbols
-        .push_str("0123456789ABCDEFGHJKMNPQRSTVWXYZ");
-    specification.encoding().ok()
-});
+/// One symbol of Crockford's base32 for a value of five bits: the digits,
+/// then the capital letters without I, L, O and U. Arithmetic and not a
+/// table, so that nothing can be missing (it is total on `value & 31`).
+fn crockford(value: u8) -> u8 {
+    let value = value & 31;
+    if value < 10 {
+        b'0' + value
+    } else {
+        let letter = value - 10;
+        b'A' + letter
+            + u8::from(letter >= 8)
+            + u8::from(letter >= 10)
+            + u8::from(letter >= 12)
+            + u8::from(letter >= 17)
+    }
+}
 
 /// The check code of a challenge, without its hyphen: eight characters of
-/// Crockford's base32 ([`CROCKFORD`]) of the first five bytes of the hash.
+/// Crockford's base32 (five bits each, no padding) of the first five bytes
+/// of the hash. It cannot fail: `hashed` is an array, and its first five
+/// bytes are named by a pattern.
 pub fn check_code(challenge: &[u8; 32]) -> [u8; 8] {
     let mut hash = Sha256::new();
     hash.update(CHECK_CODE_LABEL);
     hash.update(challenge);
     let hashed: [u8; 32] = hash.finalize().into();
-    let first_five = hashed.first_chunk::<5>();
-    CROCKFORD
-        .as_ref()
-        .zip(first_five)
-        .and_then(|(encoding, five)| <[u8; 8]>::try_from(encoding.encode(five).into_bytes()).ok())
-        .unwrap_or([b'0'; 8])
+    let [a, b, c, d, e, ..] = hashed;
+    let bits = u64::from_be_bytes([0, 0, 0, a, b, c, d, e]);
+    let symbol = |shift: u32| crockford(u8::try_from((bits >> shift) & 31).unwrap_or(0));
+    [
+        symbol(35),
+        symbol(30),
+        symbol(25),
+        symbol(20),
+        symbol(15),
+        symbol(10),
+        symbol(5),
+        symbol(0),
+    ]
 }
 
 /// The check code as shown: `XXXX-XXXX`.
@@ -629,22 +640,22 @@ impl Oidc {
             )
         };
         let TakeBody { verifier, grant } = body;
-        if verifier.len() > crate::tool_credentials::MAX_PRESENTED
+        if verifier.as_str().len() > crate::tool_credentials::MAX_PRESENTED
             || grant
                 .as_ref()
-                .is_some_and(|g| g.len() > crate::tool_credentials::MAX_PRESENTED)
+                .is_some_and(|g| g.as_str().len() > crate::tool_credentials::MAX_PRESENTED)
         {
             return not_confirmed();
         }
         let Some(connected) = self.connected() else {
             return not_confirmed();
         };
-        let challenge: [u8; 32] = Sha256::digest(verifier.as_bytes()).into();
+        let challenge: [u8; 32] = Sha256::digest(verifier.as_str().as_bytes()).into();
         let found = match self.confirmed_of(&challenge).await {
             Ok(found) => found,
             Err(error) => return Answer::unavailable(&error),
         };
-        let grant = grant.as_deref().map(digest);
+        let grant = grant.as_ref().map(|g| g.as_str()).map(digest);
         // The two ways are kept apart: a request that carries a grant,
         // whatever it is, takes only a sign-in begun with a port, and only
         // with that sign-in's grant; one without takes only a sign-in begun
@@ -758,17 +769,22 @@ struct Confirmed {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TakeBody {
-    verifier: String,
-    grant: Option<String>,
+    verifier: crate::hidden::HiddenText,
+    grant: Option<crate::hidden::HiddenText>,
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{check_code, shown_code};
+    use super::{check_code, crockford, shown_code};
+
+    #[test]
+    fn every_value_of_five_bits_has_its_symbol_of_crockfords_alphabet() {
+        let symbols: Vec<u8> = (0..32).map(crockford).collect();
+        assert_eq!(symbols, b"0123456789ABCDEFGHJKMNPQRSTVWXYZ");
+    }
 
     #[test]
     fn the_check_code_is_eight_characters_of_crockfords_alphabet_and_is_what_it_was() {
-        assert!(super::CROCKFORD.is_some(), "the specification is valid");
         let challenges: [[u8; 32]; 4] = [
             [0; 32],
             [255; 32],

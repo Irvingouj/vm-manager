@@ -1,22 +1,25 @@
-//! One formal mechanism a concern (AGENTS.md, rules 18 to 28; docs/adr/0033):
+//! One formal mechanism a concern (AGENTS.md, rules 18 to 24; docs/adr/0033):
 //! this reads the program's source and fails on the way a concern was done
 //! by hand before its one home existed:
 //!
-//! - H9, a secret: a hand `impl Debug`/`Display` for a type whose name or
-//!   field says secret, password, key, token or credential; `fill(0)`; a
-//!   constant-time comparison outside `hidden`;
-//! - H26, the MAC of an Application's session: its domain words written in
-//!   Rust once each, in `executor/identity.rs`;
-//! - H27, the sealed sign-in state: its layouts written and read in one
-//!   type each;
-//! - H17, randomness: `getrandom`, `ring::rand` and `Uuid::new_v4` outside
-//!   `random`;
+//! - a secret (rule 18): a hand `impl Debug`/`Display` for a type that holds
+//!   a field named like a secret, whatever the impl writes; a field named like
+//!   a secret that is a bare `String`, bytes or an array; `fill(0)` and its
+//!   spellings; a constant-time comparison outside `hidden`;
+//! - randomness (rule 19): `getrandom`, `ring::rand` and `Uuid::new_v4`
+//!   outside `random`;
+//! - the MAC of an Application's session and the sealed sign-in state
+//!   (rule 20): written once each;
+//! - conversions (rule 21), files (rule 22), locks (rule 23), throttles
+//!   (rule 24).
 //!
-//! The exceptions that remain are named below with their number, and the
-//! number must be exact: one that is removed makes the test fail until the
-//! number is lowered, so the lists only shrink. Each remaining exception is
-//! in a folder another effort is rewriting (the API, the Dashboard, OIDC,
-//! the tool), and goes when that is done.
+//! What clippy can say by type it says (`clippy.toml`: `Uuid::now_v7`,
+//! `rand::*`); this holds the rest, by reading files, where a file this
+//! workspace may not edit would otherwise fail the build.
+//!
+//! The exceptions that remain are named below with their number and a
+//! reason, and the number must be exact: one that is removed makes the test
+//! fail until the number is lowered, so the lists only shrink.
 //!
 //! Files only: nothing is built. Not read: vendored code and test modules.
 #![allow(
@@ -176,11 +179,8 @@ fn block_of(text: &str) -> &str {
 }
 
 /// The types that `impl Debug for` or `impl Display for` is written by hand
-/// for, in `code`, that say secret by their name or a member's, and whose
-/// impl either writes a word of hiding (the way a secret was hidden before
-/// `Hidden`) or reads a member that says secret (the way it would be
-/// shown). An impl that shows a chosen part of a type that holds a secret,
-/// and reads no member that says so, is not this.
+/// for, in `code`, that say secret by their name or a member's, whatever the
+/// body of the impl writes.
 fn hand_shown_secrets(code: &str) -> Vec<String> {
     let mut found = Vec::new();
     for (at, _) in code.match_indices("impl") {
@@ -205,21 +205,25 @@ fn hand_shown_secrets(code: &str) -> Vec<String> {
         if !words.iter().any(|w| says_secret(w)) {
             continue;
         }
-        let body = block_of(&code[at..]);
-        let hides = body.contains("hidden") || body.contains("(..)\"");
-        let reads = body
-            .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '.'))
-            .any(|word| word.starts_with("self.") && says_secret(word));
-        if hides || reads {
-            found.push(name);
-        }
+        // Whatever the impl writes: a hand impl for such a type is a finding,
+        // because what it shows is read by hand each time the type changes.
+        found.push(name);
     }
     found
 }
 
 /// Where a hand `Debug` or `Display` of a secret is still written, by file:
 /// each is a type in a folder that is being rewritten.
-const HAND_SHOWN_SECRETS: [(&str, usize); 0] = [];
+const HAND_SHOWN_SECRETS: [(&str, usize); 2] = [
+    // `LoginBody`, with the password the tool sends: its hand `Debug` hides
+    // it; in `api/**`, which this effort does not edit.
+    ("crates/vibe/src/api/wire.rs", 1),
+    // `Target` shows nothing at all (`Target(<hidden>)`: least exposure, where
+    // a database is is not shown either) and `Pool` shows its source and
+    // levels and no key. Neither reads a secret; the impl is the point, and
+    // stays one line each.
+    ("crates/vibe/src/executor/mod.rs", 2),
+];
 
 #[test]
 fn the_reader_of_hand_shown_secrets_reads_what_it_should() {
@@ -234,10 +238,14 @@ fn the_reader_of_hand_shown_secrets_reads_what_it_should() {
                 impl fmt::Debug for Keyed { fn f() { f.write_str(\"Keyed(<hidden>)\") } }\n\
                 impl<T> fmt::Debug for Wrapper<T> { }\n\
                 struct Pool { target: Target, key: Option<u8> }\n\
-                impl fmt::Debug for Pool { fn f() { f.debug_struct(\"Pool\").finish_non_exhaustive() } }";
+                impl fmt::Debug for Pool { fn f() { f.debug_struct(\"Pool\").finish_non_exhaustive() } }\n\
+                struct Shown { token: Hidden }\n\
+                impl fmt::Debug for Shown { fn f() { f.write_str(\"anything at all\") } }";
+    // A body that hides, one that shows a member and one that says anything
+    // are all findings; a type with no word of a secret is not.
     assert_eq!(
         hand_shown_secrets(code),
-        ["Password", "Target", "Holder", "Keyed"]
+        ["Password", "Target", "Holder", "Keyed", "Pool", "Shown"]
     );
 }
 
@@ -260,17 +268,39 @@ fn a_secret_is_never_shown_by_a_hand_impl() {
 }
 
 /// Overwriting a secret by hand: the compiler may drop a write nobody reads
-/// after. `zeroize` (in `Hidden`) is the one way.
+/// after. `zeroize` (in `Hidden`) is the one way. Every spelling counts:
+/// `fill(0)`, `fill(0x00)`, `fill(0_u8)`, `fill(b'\0')`, `iter_mut()` followed
+/// by an assignment of zero, `for b in x.iter_mut() { *b = 0 }`, `write_bytes`.
 fn hand_wipes(code: &str) -> usize {
-    code.matches(".fill(0)").count()
-        + code.matches(".fill(0_u8)").count()
+    let mut found = code.matches(".fill(0").count()
+        + code.matches(".fill(b'\\0')").count()
+        + code.matches("write_bytes(").count()
         + code.matches("impl Drop for").count()
-            * usize::from(code.contains("zeroize") || code.contains(".fill("))
+            * usize::from(code.contains("zeroize") || code.contains(".fill("));
+    for (at, _) in code.match_indices("iter_mut()") {
+        let after: String = code[at..].chars().take(90).collect();
+        let squeezed: String = after.split_whitespace().collect();
+        let zeroed = ["0", "0x00", "0_u8", "0u8", "b'\\0'"].iter().any(|zero| {
+            [';', ')', '}', ',']
+                .iter()
+                .any(|end| squeezed.contains(&format!("={zero}{end}")))
+        });
+        if zeroed {
+            found += 1;
+        }
+    }
+    found
 }
 
 #[test]
 fn the_reader_of_hand_wipes_reads_what_it_should() {
     assert_eq!(hand_wipes("bytes.fill(0);\nother.fill(0_u8);"), 2);
+    assert_eq!(
+        hand_wipes("bytes.fill(0x00); b.fill(0u8); c.fill(b'\\0');"),
+        3
+    );
+    assert_eq!(hand_wipes("for b in key.iter_mut() { *b = 0; }"), 1);
+    assert_eq!(hand_wipes("key.iter_mut().for_each(|b| *b = 0x00);"), 1);
     assert_eq!(hand_wipes("let x = 1;"), 0);
 }
 
@@ -383,6 +413,144 @@ fn a_secret_is_a_hidden_value_and_not_a_bare_string() {
     );
 }
 
+/// The words that make a named field a secret's.
+const FIELD_WORDS: [&str; 6] = [
+    "secret",
+    "password",
+    "token",
+    "credential",
+    "verifier",
+    "key",
+];
+
+/// Whether `ty` is the bare value of a secret: text, bytes, an array of bytes,
+/// `Bytes`, possibly inside an `Option`.
+fn is_bare(ty: &str) -> bool {
+    let ty: String = ty.split_whitespace().collect();
+    let ty = ty
+        .strip_prefix("Option<")
+        .and_then(|t| t.strip_suffix('>'))
+        .unwrap_or(&ty);
+    ty == "String"
+        || ty == "Vec<u8>"
+        || ty == "Bytes"
+        || ty == "Box<[u8]>"
+        || (ty.starts_with("[u8;") && ty.ends_with(']'))
+}
+
+/// The fields, in the named-field structs of `code`, whose name says secret
+/// (`secret`, `password`, `token`, `credential`, `verifier`, `key`) and whose
+/// type is bare; each as `Struct.field`.
+fn bare_secret_fields(code: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for (at, _) in code.match_indices("struct ") {
+        let rest = &code[at + "struct ".len()..];
+        let name: String = rest
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect();
+        let after = &rest[name.len()..];
+        // Generics and where clauses are skipped to the brace; a tuple or a
+        // unit struct has none.
+        let head_end = after.find(['{', ';', '(']);
+        let Some(head_end) = head_end else { continue };
+        if !after[head_end..].starts_with('{') {
+            continue;
+        }
+        let body = block_of(&after[head_end..]);
+        let inside = body.trim_start_matches('{').trim_end_matches('}');
+        // Fields are split at the commas that are not inside <> () [].
+        let mut depth = 0_i32;
+        let mut start = 0;
+        let mut fields = Vec::new();
+        for (i, c) in inside.char_indices() {
+            match c {
+                '<' | '(' | '[' => depth += 1,
+                '>' | ')' | ']' => depth -= 1,
+                ',' if depth == 0 => {
+                    fields.push(&inside[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        fields.push(&inside[start..]);
+        for field in fields {
+            let Some((left, ty)) = field.split_once(':') else {
+                continue;
+            };
+            let field_name = left.split_whitespace().last().unwrap_or("");
+            let lower = field_name.to_ascii_lowercase();
+            if FIELD_WORDS.iter().any(|w| lower.contains(w)) && is_bare(ty) {
+                found.push(format!("{name}.{field_name}"));
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn the_reader_of_bare_secret_fields_reads_what_it_should() {
+    let code = "pub struct Body { issuer: String, pub client_secret: String, pub(super) token: Option<String>, \
+                key: [u8; 32], password: Password, verifier: HiddenText, refresh_token: Vec<u8>, \
+                keys: Vec<Vec<u8>>, name: String }\n\
+                struct Generic<T> where T: Copy { api_key: Bytes, other: T }\n\
+                struct Tuple(String);\n\
+                struct Unit;";
+    assert_eq!(
+        bare_secret_fields(code),
+        [
+            "Body.client_secret",
+            "Body.token",
+            "Body.key",
+            "Body.refresh_token",
+            "Generic.api_key"
+        ]
+    );
+}
+
+/// Where a field named like a secret is still bare, with the reason. A field
+/// that holds sealed bytes, a hash, a name or a map key is not a secret, and
+/// is listed so that the next one is looked at; one that is a secret is in a
+/// file this effort may not edit.
+const BARE_SECRET_FIELDS: [(&str, usize); 9] = [
+    // The body of `PUT /v1/login` as the tool's server reads it; in `api/**`,
+    // which this effort does not edit (its hand `Debug` is counted below).
+    ("crates/vibe/src/api/wire.rs", 1),
+    // Sealed bytes of the client secret (ciphertext), as the database holds them.
+    ("crates/vibe/src/oidc/connection.rs", 1),
+    // Sealed bytes of a refresh token (ciphertext), as the database holds them.
+    ("crates/vibe/src/oidc/sessions.rs", 1),
+    ("crates/vibe/src/oidc/tool.rs", 1),
+    // The key of a recorded row of an Application's data: data, not a secret.
+    ("crates/vibe/src/own_db/history.rs", 1),
+    ("crates/vibe/src/own_db/migrate.rs", 1),
+    // The key of a Storage object: its name.
+    ("crates/vibe/src/storage/mod.rs", 1),
+    // A credential the tool holds in memory (`Made`) and writes to its file;
+    // in `tool/**`, which this effort does not edit.
+    ("crates/vibe/src/tool/credential_file.rs", 1),
+    ("crates/vibe/src/tool/mod.rs", 1),
+];
+
+#[test]
+fn a_field_named_like_a_secret_is_a_hidden_value() {
+    let mut found = BTreeMap::new();
+    for (file, code) in sources() {
+        let bare = bare_secret_fields(&code);
+        if !bare.is_empty() {
+            found.insert(file, bare.len());
+        }
+    }
+    hold(
+        "a field named like a secret that is a bare `String`, bytes or array",
+        "Make it a `crate::hidden::HiddenText` or `HiddenKey` (AGENTS.md, rule 18); sealed bytes or a hash \
+         are not a secret and are listed with their reason",
+        &found,
+        &BARE_SECRET_FIELDS,
+    );
+}
+
 /// Counts of `needles` in each file's code, outside `home`.
 fn counted_outside(home: &str, needles: &[&str]) -> BTreeMap<String, usize> {
     let mut found = BTreeMap::new();
@@ -455,13 +623,10 @@ const RANDOMNESS_WORDS: [&str; 4] = [
     "Uuid::new_v4",
 ];
 
-/// Where a source of randomness is still named outside `random`: the
-/// tool's local run, the request ids of `hosts` and `ingress`, the
-/// transaction names of the gateway.
-const RANDOMNESS_OUTSIDE: [(&str, usize); 9] = [
+/// Where a source of randomness is still named outside `random`: files this
+/// change may not edit (the gateway's transaction names, the tool).
+const RANDOMNESS_OUTSIDE: [(&str, usize); 7] = [
     ("crates/vibe/src/gateway/transaction.rs", 2),
-    ("crates/vibe/src/hosts.rs", 1),
-    ("crates/vibe/src/ingress.rs", 1),
     ("crates/vibe/src/tool/local/control.rs", 2),
     ("crates/vibe/src/tool/local/download.rs", 2),
     ("crates/vibe/src/tool/local/mod.rs", 2),
@@ -484,18 +649,23 @@ fn randomness_comes_from_the_random_module() {
 
 /// Conversions written out beside a crate or a home that does them: base64's
 /// alphabet, hex digits read by hand, the last colon of a `host:port`.
-const BY_HAND_CONVERSIONS: [&str; 5] = [
+const BY_HAND_CONVERSIONS: [&str; 9] = [
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
     "from_str_radix(",
     ".to_digit(16)",
     "from_digit(",
     "rsplit_once(':')",
+    "rfind(':')",
+    "split(':')",
+    "rsplit(':')",
+    "splitn(2, ':')",
 ];
 
 /// Where a conversion is still written by hand: the percent decoder (the one
 /// home of reading hex digits, strict about them, which a crate is not:
-/// `percent_decode` passes a broken escape on), and the places in the tool
-/// and the ingress that another effort is rewriting.
+/// `percent_decode` passes a broken escape on), `ingress::host_name` (keeps
+/// what `host_port::split` would change: see its comment and its test), and
+/// the tool's local run (`tool/**`, not edited here).
 const BY_HAND_ALLOWED: [(&str, usize); 3] = [
     ("crates/vibe/src/ingress.rs", 1),
     ("crates/vibe/src/percent.rs", 1),
@@ -517,8 +687,10 @@ fn conversions_are_a_crate_s_or_a_home_s_and_not_written_again() {
     );
 }
 
-/// The octal literal of a file mode (`0o600`, `0o750`): three or four
-/// digits after `0o`.
+/// A file mode written by hand: an octal literal of three or four digits
+/// (`0o600`, `0o6_00`, `0o640_u32`) anywhere, and any number written in the
+/// call of `mode(` or `from_mode(` (`.mode(384)`, `from_mode(0x180)`): a
+/// mode is a name from `disk`.
 fn octal_modes(code: &str) -> usize {
     let mut found = 0;
     let mut rest = code;
@@ -526,7 +698,8 @@ fn octal_modes(code: &str) -> usize {
         let after = &rest[at + 2..];
         let digits = after
             .chars()
-            .take_while(|c| ('0'..='7').contains(c))
+            .take_while(|c| ('0'..='7').contains(c) || *c == '_')
+            .filter(|c| *c != '_')
             .count();
         let before = rest[..at].chars().next_back();
         let part_of_word = before.is_some_and(|c| c.is_alphanumeric() || c == '_');
@@ -534,6 +707,21 @@ fn octal_modes(code: &str) -> usize {
             found += 1;
         }
         rest = after;
+    }
+    // A number given straight to a mode call, in any base.
+    for call in ["mode(", "from_mode("] {
+        for (at, _) in code.match_indices(call) {
+            let before = code[..at].chars().next_back();
+            if before.is_some_and(|c| c.is_alphanumeric() || c == '_') {
+                continue;
+            }
+            let argument = code[at + call.len()..].trim_start();
+            let literal = argument.starts_with(|c: char| c.is_ascii_digit());
+            // `0o` was counted above.
+            if literal && !argument.starts_with("0o") {
+                found += 1;
+            }
+        }
     }
     found
 }
@@ -545,12 +733,19 @@ fn the_reader_of_octal_modes_reads_what_it_should() {
         3
     );
     assert_eq!(octal_modes("let x = 0o7; let y = 0o12345; 0b0o600"), 0);
+    // The bypasses: underscores in the digits, a decimal or hex number given
+    // to a mode call; a name is not a finding.
+    assert_eq!(octal_modes("let m = 0o6_00;"), 1);
+    assert_eq!(
+        octal_modes("options.mode(384); Permissions::from_mode(0x180);"),
+        2
+    );
+    assert_eq!(octal_modes("options.mode(PRIVATE_FILE); x.mode(mode);"), 0);
 }
 
 /// Where a mode is still an octal literal and where a file is still written
-/// by hand beside `disk`: the local run's files in the tool (`vibe dev`'s
-/// control file, the local Postgres's state and key, its downloads) and the
-/// scratch folder of the project tools.
+/// by hand beside `disk`: the tool's local run and the project tools
+/// (`tool/**`, not edited here).
 const OCTAL_MODES_ALLOWED: [(&str, usize); 6] = [
     ("crates/vibe/src/tool/local/control.rs", 1),
     ("crates/vibe/src/tool/local/download.rs", 2),
@@ -591,9 +786,43 @@ const ATOMIC_WRITES_ALLOWED: [(&str, usize); 3] = [
     ("crates/vibe/src/tool/local/postgres.rs", 1),
 ];
 
+/// How many times `code` renames a file: a call of `fs::rename(`, a bare
+/// `rename(` through `use std::fs::rename` (also renamed, `rename as mv`, or
+/// in a `{..}` list), `tokio::fs::rename`.
+fn renames(code: &str) -> usize {
+    let mut found = code.matches("fs::rename(").count() + code.matches("fs::rename;").count();
+    for (at, _) in code.match_indices("use std::fs::{") {
+        let list = code[at..].split('}').next().unwrap_or("");
+        found += list
+            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .filter(|w| *w == "rename")
+            .count();
+    }
+    if code.contains("fs::rename as ") {
+        found += 1;
+    }
+    found
+}
+
+#[test]
+fn the_reader_of_renames_reads_what_it_should() {
+    assert_eq!(renames("std::fs::rename(a, b)?; fs::rename(c, d)?;"), 2);
+    assert_eq!(renames("use std::fs::rename;\nrename(a, b)?;"), 1);
+    assert_eq!(renames("use std::fs::{File, rename};"), 1);
+    assert_eq!(renames("use std::fs::rename as mv;\nmv(a, b)?;"), 1);
+    assert_eq!(renames("tokio::fs::rename(a, b).await?;"), 1);
+    assert_eq!(renames("let renamed = name.rename();"), 0);
+}
+
 #[test]
 fn a_file_lands_through_write_atomic_and_not_a_rename_written_again() {
-    let found = counted_outside("crates/vibe/src/disk.rs", &["fs::rename("]);
+    let mut found = BTreeMap::new();
+    for (file, code) in outside("crates/vibe/src/disk.rs") {
+        let n = renames(&code);
+        if n > 0 {
+            found.insert(file, n);
+        }
+    }
     hold(
         "a rename onto a target (an atomic write by hand)",
         "Write through `crate::disk::write_atomic`: the temporary file, the mode, the sync, the \
@@ -618,9 +847,31 @@ fn std_lock_uses(code: &str) -> usize {
         for word in named.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
             if matches!(
                 word,
-                "Mutex" | "MutexGuard" | "RwLock" | "RwLockReadGuard" | "RwLockWriteGuard"
+                "Mutex"
+                    | "MutexGuard"
+                    | "RwLock"
+                    | "RwLockReadGuard"
+                    | "RwLockWriteGuard"
+                    | "Condvar"
             ) {
                 found += 1;
+            }
+        }
+    }
+    // `use std::sync;` (or `use std::{.., sync, ..}`) and then `sync::Mutex`:
+    // the module imported, the type named through it. A path through
+    // `tokio::sync::` or `parking_lot` is not this.
+    let module_imported = code.contains("use std::sync;")
+        || code.contains("use std::sync as ")
+        || code.contains("use std::{sync")
+        || code.contains(", sync,")
+        || code.contains(", sync}");
+    if module_imported {
+        for kind in ["Mutex", "RwLock", "Condvar"] {
+            for (at, _) in code.match_indices(&format!("sync::{kind}")) {
+                if !code[..at].ends_with("std::") && !code[..at].ends_with("tokio::") {
+                    found += 1;
+                }
             }
         }
     }
@@ -638,24 +889,29 @@ fn the_reader_of_std_locks_reads_what_it_should() {
                 use std::sync::atomic::Ordering;";
     // `Mutex` and `PoisonError` in the list and the call, and the two paths.
     assert_eq!(std_lock_uses(code), 5);
+    // The bypasses: the module imported, a renamed import, a Condvar.
+    assert_eq!(
+        std_lock_uses("use std::sync;\nlet m = sync::Mutex::new(0);"),
+        1
+    );
+    assert_eq!(std_lock_uses("use std::sync::{Arc, Mutex as Lock};"), 1);
+    assert_eq!(std_lock_uses("use std::sync::Condvar;"), 1);
+    assert_eq!(
+        std_lock_uses("use std::sync;\nlet m = tokio::sync::Mutex::new(0);"),
+        0
+    );
 }
 
-/// Where a lock of `std::sync` is still used and a poisoned one recovered by
-/// hand: the engine and the runner (ADR 0024 is rewriting them), the
-/// gateway, OIDC, the ingress, the log (whose records another effort is
-/// retyping) and the tool's local run. Everything else holds `parking_lot`
-/// locks, which do not poison, so there is nothing to recover.
-const STD_LOCKS_ALLOWED: [(&str, usize); 15] = [
+/// Where a lock of `std::sync` is still used: files this change may not edit
+/// (the engine, the runner, the gateway, the log layer, the tool's local run).
+/// `clippy.toml` cannot ban the types until this table is empty (see there).
+const STD_LOCKS_ALLOWED: [(&str, usize); 11] = [
     ("crates/vibe/src/engine/host.rs", 7),
     ("crates/vibe/src/engine/mod.rs", 23),
     ("crates/vibe/src/gateway/calls.rs", 4),
     ("crates/vibe/src/gateway/mod.rs", 4),
     ("crates/vibe/src/gateway/transaction.rs", 5),
-    ("crates/vibe/src/ingress.rs", 5),
-    ("crates/vibe/src/log.rs", 5),
-    ("crates/vibe/src/oidc/connection.rs", 4),
-    ("crates/vibe/src/oidc/provider.rs", 7),
-    ("crates/vibe/src/oidc/sessions.rs", 5),
+    ("crates/vibe/src/log.rs", 7),
     ("crates/vibe/src/runner/host.rs", 13),
     ("crates/vibe/src/runner/mod.rs", 4),
     ("crates/vibe/src/tool/local/dev.rs", 5),
@@ -682,30 +938,127 @@ fn a_lock_is_parking_lot_s_and_a_poisoned_one_is_not_recovered_by_hand() {
 }
 
 /// "At most once in this time" written as a comparison of an `Instant`'s age
-/// with a period, where `Throttle` is the one type for it.
-const THROTTLE_WORDS: [&str; 4] = [
-    ".elapsed() <",
-    ".elapsed() >=",
-    ".elapsed() >",
-    ".elapsed() <=",
-];
+/// with a period, where `Throttle` is the one type for it: an `.elapsed()` (or
+/// `duration_since`) whose statement compares with `<`, `>`, `<=` or `>=`,
+/// whatever follows it (`.as_secs() >`, `.as_millis() <`).
+fn age_comparisons(code: &str) -> usize {
+    let mut found = 0;
+    for needle in [
+        ".elapsed()",
+        ".duration_since(",
+        ".saturating_duration_since(",
+    ] {
+        for (at, _) in code.match_indices(needle) {
+            let statement: String = code[at..]
+                .chars()
+                .take_while(|c| !matches!(c, ';' | '{' | '}'))
+                .take(80)
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            let statement = statement.replace("->", "").replace("=>", "");
+            if statement.contains('<') || statement.contains('>') {
+                found += 1;
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn the_reader_of_age_comparisons_reads_what_it_should() {
+    assert_eq!(age_comparisons("if at.elapsed() < EVERY { return; }"), 1);
+    assert_eq!(age_comparisons("if at.elapsed().as_secs() >= 5 { x }"), 1);
+    assert_eq!(
+        age_comparisons("let late = now.duration_since(then) > LIMIT;"),
+        1
+    );
+    assert_eq!(
+        age_comparisons("let took = started.elapsed();\nlog(took);"),
+        0
+    );
+    assert_eq!(
+        age_comparisons("let ms = started.elapsed().as_millis();"),
+        0
+    );
+}
 
 /// Where such a comparison is still written: OIDC (3: the keys' refetch and
 /// how long they are kept), and the directory of a Storage Resource (3: how
 /// long an opening or a failure holds, and when a problem is said again,
 /// which are states of an enum and not a single mark).
-const THROTTLES_ALLOWED: [(&str, usize); 2] = [
-    ("crates/vibe/src/oidc/provider.rs", 3),
+const THROTTLES_ALLOWED: [(&str, usize); 5] = [
+    ("crates/vibe/src/oidc/provider.rs", 2),
+    // A map of marks, one for each kind of thing said (what a mention is
+    // said about, an accept failure): a `Throttle` is one mark.
+    ("crates/vibe/src/server.rs", 1),
+    ("crates/vibe/src/shares.rs", 2),
     ("crates/vibe/src/storage/directory.rs", 3),
+    // In the tool's local run (`tool/**`, not edited here).
+    ("crates/vibe/src/tool/local/download.rs", 1),
 ];
 
 #[test]
 fn at_most_once_in_a_time_is_a_throttle() {
-    let found = counted_outside("crates/vibe/src/throttle.rs", &THROTTLE_WORDS);
+    let mut found = BTreeMap::new();
+    for (file, code) in outside("crates/vibe/src/throttle.rs") {
+        let n = age_comparisons(&code);
+        if n > 0 {
+            found.insert(file, n);
+        }
+    }
     hold(
         "an age compared with a period by hand",
         "Ask a `crate::throttle::Throttle` (`claim`, `is_due`, `mark`) (AGENTS.md, rule 24)",
         &found,
         &THROTTLES_ALLOWED,
+    );
+}
+
+#[test]
+fn a_hidden_value_has_no_equality_and_no_blanket_serialize() {
+    let hidden = sources()
+        .into_iter()
+        .find(|(file, _)| file == "crates/vibe/src/hidden.rs")
+        .unwrap()
+        .1;
+    for banned in [
+        "PartialEq for Hidden",
+        "Eq for Hidden",
+        "Serialize for Hidden",
+        "derive(PartialEq",
+        "Display for Hidden",
+    ] {
+        assert!(
+            !hidden.contains(banned),
+            "`Hidden` must not have `{banned}` (AGENTS.md, rule 18)"
+        );
+    }
+    assert!(
+        hidden.contains("Serialize for Stored"),
+        "the one place a secret is written"
+    );
+}
+
+/// The handshake and the TLS of an HTTP/1.1 client call, written again
+/// where `client` is their home.
+const CLIENT_WORDS: [&str; 2] = ["http1::handshake", "TlsConnector::from("];
+
+/// Where the same shape is still written: the tool (`tool/client.rs`, the
+/// local run's `download.rs` and `control.rs`), in `tool/**`, which this
+/// change does not edit; each also builds its own TLS connector (the server's `http1::Builder` is a server, not counted).
+const CLIENT_OUTSIDE: [(&str, usize); 3] = [
+    ("crates/vibe/src/tool/client.rs", 2),
+    ("crates/vibe/src/tool/local/control.rs", 1),
+    ("crates/vibe/src/tool/local/download.rs", 2),
+];
+
+#[test]
+fn an_http_client_call_is_made_of_the_client_module() {
+    let found = counted_outside("crates/vibe/src/client.rs", &CLIENT_WORDS);
+    hold(
+        "a client handshake or TLS connector written outside `client`",
+        "Use `crate::client` (`tls`, `handshake`, `exchange_whole`, `read_bounded`) (AGENTS.md, rule 25)",
+        &found,
+        &CLIENT_OUTSIDE,
     );
 }

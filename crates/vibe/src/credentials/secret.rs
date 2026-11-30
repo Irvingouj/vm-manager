@@ -1,8 +1,8 @@
 //! Values that must never be shown: the client secret, cookie values,
 //! one-time codes, `state`, `nonce`, PKCE verifiers, refresh tokens, ID
 //! tokens. Each is a [`Secret`] or a [`ClientSecret`], types over
-//! [`crate::hidden::Hidden`], with no `Display` and a `Debug` that shows
-//! nothing: the only way to the text is `expose`, called
+//! [`crate::hidden::Hidden`], with no `Display` and a (derived) `Debug`
+//! that shows `<hidden>` and nothing of the value: the only way to the text is `expose`, called
 //! where the value is sent or hashed. The platform database holds only the
 //! SHA-256 of a cookie value or a code ([`digest`]).
 

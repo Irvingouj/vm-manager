@@ -45,9 +45,10 @@ pub enum AddressProblem {
 }
 
 /// A password of a Postgres role: a [`HiddenText`] of its own meaning. It is
-/// written and read as the text it is, where a Resource's login is stored
-/// (sealed whole in the platform database).
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+/// read as the text it is, where a Resource's login is stored (sealed whole
+/// in the platform database); it is written by [`Password::sealed_form`] and
+/// compared by [`Password::same`] and in no other way.
+#[derive(Clone, Debug, serde::Deserialize)]
 #[serde(transparent)]
 pub struct Password(HiddenText);
 
@@ -59,6 +60,16 @@ impl Password {
     /// The text, where a connection logs in with it.
     pub fn expose(&self) -> &str {
         self.0.as_str()
+    }
+
+    /// The text as it is stored: see [`crate::hidden::Stored`].
+    pub fn sealed_form(&self) -> crate::hidden::Stored<'_, String> {
+        self.0.sealed_form()
+    }
+
+    /// Whether the two are the same password, in constant time.
+    pub fn same(&self, other: &Self) -> bool {
+        self.0.same(&other.0)
     }
 }
 

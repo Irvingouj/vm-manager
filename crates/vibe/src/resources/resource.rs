@@ -339,7 +339,7 @@ impl Resource {
         };
         let state = state.read();
         match (&*state, read) {
-            (Database::Served { connection, .. }, Ok(read)) => connection == read,
+            (Database::Served { connection, .. }, Ok(read)) => connection.same(read),
             (Database::Unserved(unserved), Err(problem)) => unserved.problem == problem,
             _ => false,
         }
