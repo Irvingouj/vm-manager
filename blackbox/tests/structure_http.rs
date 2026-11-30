@@ -71,14 +71,12 @@ fn sources() -> Vec<(String, String)> {
 
 /// What builds a router, by file and form. A new place is a review finding:
 /// a route is registered in `api::routes`, through `ApiRoute`.
-const BUILT: [(&str, &str, usize); 10] = [
-    ("crates/vibe/src/api/extract.rs", ".fallback(", 3),
-    ("crates/vibe/src/api/extract.rs", "MethodRouter", 6),
+const BUILT: [(&str, &str, usize); 8] = [
+    ("crates/vibe/src/api/extract.rs", ".fallback(", 2),
+    ("crates/vibe/src/api/extract.rs", "MethodRouter", 5),
     ("crates/vibe/src/api/extract.rs", "axum::routing", 1),
     ("crates/vibe/src/api/mod.rs", ".route(", 2),
-    ("crates/vibe/src/api/mod.rs", "routed(", 30),
-    ("crates/vibe/src/api/mod.rs", "MethodRouter", 2),
-    ("crates/vibe/src/api/mod.rs", "axum::routing", 1),
+    ("crates/vibe/src/api/mod.rs", "table.register(", 30),
     ("crates/vibe/src/api/mod.rs", "Router::new(", 1),
     ("crates/vibe/src/api/mod.rs", ".fallback_service(", 1),
     ("crates/vibe/src/hosts.rs", "Router::new(", 1),
@@ -105,7 +103,7 @@ const PAGES_BUILT: [(&str, &str, usize); 11] = [
 /// The forms that build or wrap a router, which `BUILT` is counted over.
 const FORMS: [&str; 10] = [
     ".route(",
-    "routed(",
+    "table.register(",
     "Router::new(",
     ".route_layer(",
     ".fallback_service(",
@@ -116,21 +114,21 @@ const FORMS: [&str; 10] = [
     "axum::routing",
 ];
 
-/// The API's files, where a reason has one writer, `error.rs` first. Not
-/// `wire.rs`: it is the one type the tool reads an answer by too, so it
-/// names the reasons whose extras it reads (a reader of them, not a writer).
-const MOVED: [&str; 11] = [
-    "crates/vibe/src/api/error.rs",
+/// The one file that writes a reason and a refusal's status.
+const ERROR_RS: &str = "crates/vibe/src/api/error.rs";
+
+/// The API's files that name reasons without writing them: `wire.rs` is the
+/// one type the tool reads an answer by too, so it names the reasons whose
+/// extras it reads (a reader of them, not a writer). Every other file of
+/// `api/`, present or to come, is held ([`api_sources`]).
+const NAMES_REASONS: [&str; 1] = ["crates/vibe/src/api/wire.rs"];
+
+/// The files of `api/` where a method is named: the gate and the route
+/// builder (`extract.rs`), and the refusal that holds the method (`error.rs`).
+/// Every other file, present or to come, never names one.
+const NAMES_METHODS: [&str; 2] = [
     "crates/vibe/src/api/extract.rs",
-    "crates/vibe/src/api/inputs.rs",
-    "crates/vibe/src/api/credentials.rs",
-    "crates/vibe/src/api/admin.rs",
-    "crates/vibe/src/api/applications.rs",
-    "crates/vibe/src/api/forms.rs",
-    "crates/vibe/src/api/mod.rs",
-    "crates/vibe/src/api/outbound.rs",
-    "crates/vibe/src/api/queries.rs",
-    "crates/vibe/src/api/resources.rs",
+    "crates/vibe/src/api/error.rs",
 ];
 
 /// A status that is an answer to a success, which a handler may write.
@@ -160,45 +158,139 @@ fn count(code: &str, form: &str) -> usize {
         .count()
 }
 
-/// Whether `code` takes axum's `Json`, `Query` or `Path` in any way.
+/// The readers of axum's that the API's and the pages' own extractors stand in
+/// for (docs/adr/0030). `clippy.toml` refuses the types too (`disallowed-types`),
+/// and `Cargo.toml` leaves axum's `json`, `form` and `query` features off; this
+/// is the third line, over the text, in any spelling of the import.
+const AXUM_READERS: [&str; 7] = [
+    "Json",
+    "Form",
+    "Query",
+    "Path",
+    "RawQuery",
+    "RawForm",
+    "RawPathParams",
+];
+
+/// The words of `text`.
+fn words_of(text: &str) -> Vec<&str> {
+    text.split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|word| !word.is_empty())
+        .collect()
+}
+
+/// What `code` takes of axum's own readers, in any way it can be written:
+/// named in a `use` of `axum` (plain, grouped, renamed with `as`, glob of
+/// `axum::extract::*`), by a full path, by a module's alias
+/// (`use axum::extract as e;` then `e::Query`), or anything of `axum_extra`.
 fn takes_axums_own_readers(code: &str) -> Vec<String> {
     let mut found = Vec::new();
-    for form in [
-        "axum::Json",
-        "axum::extract::Json",
-        "axum::extract::Query",
-        "axum::extract::Path",
-    ] {
-        if code.contains(form) {
-            found.push(form.to_owned());
+    let mut aliases: Vec<String> = Vec::new();
+    for statement in code.split(';') {
+        let statement = statement.trim_start();
+        let after_use = statement
+            .strip_prefix("pub(crate) use ")
+            .or_else(|| statement.strip_prefix("pub use "))
+            .or_else(|| statement.strip_prefix("use "));
+        let Some(imports) = after_use else { continue };
+        let words = words_of(imports);
+        if !words.contains(&"axum") {
+            continue;
         }
-    }
-    // `use axum::extract::{Path, ..}`.
-    let mut rest = code;
-    while let Some(at) = rest.find("axum::extract::{") {
-        let inside = &rest[at..];
-        let end = inside.find('}').unwrap_or(inside.len());
-        for word in inside[..end].split(|c: char| !c.is_alphanumeric() && c != '_') {
-            if ["Json", "Query", "Path"].contains(&word) {
-                found.push(format!("axum::extract::{{{word}}}"));
+        for word in &words {
+            if AXUM_READERS.contains(word) {
+                found.push(format!("use of {word}"));
             }
         }
-        rest = &inside[end..];
+        if imports.contains("extract::*") || imports.contains("axum::*") {
+            found.push("use of a glob of axum".to_owned());
+        }
+        // `use axum::extract as e` and `use axum as a`: the alias.
+        for (at, _) in imports.match_indices(" as ") {
+            let before = words_of(&imports[..at]).last().copied().unwrap_or_default();
+            if ["axum", "extract"].contains(&before)
+                && let Some(alias) = words_of(&imports[at + 4..]).first()
+            {
+                aliases.push((*alias).to_owned());
+            }
+        }
+    }
+    for name in AXUM_READERS {
+        for path in [
+            format!("axum::{name}"),
+            format!("axum::extract::{name}"),
+            format!("axum::extract::rejection::{name}"),
+        ] {
+            let at_word_end = |at: usize, len: usize| {
+                !code[at + len..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_')
+            };
+            if code
+                .match_indices(&path)
+                .any(|(at, text)| at_word_end(at, text.len()))
+            {
+                found.push(format!("the path {path}"));
+            }
+        }
+        for alias in &aliases {
+            if code.contains(&format!("{alias}::{name}")) {
+                found.push(format!("the alias {alias}::{name}"));
+            }
+        }
+    }
+    if code.contains("axum_extra") {
+        found.push("axum_extra".to_owned());
     }
     found
 }
 
-/// The names `impl Sends for X` is written for.
+/// The types an `impl .. Sends for X` is written for, however `X` is spelled:
+/// `A`, `a::B`, `C<'a>`, `D<true>`, `&E`.
 fn sent_types(code: &str) -> Vec<String> {
-    code.match_indices("impl Sends for ")
-        .map(|(at, text)| {
-            code[at + text.len()..]
-                .split(|c: char| !c.is_alphanumeric() && c != '_')
+    code.match_indices("Sends for ")
+        .filter(|(at, _)| {
+            !code[..*at]
+                .chars()
+                .next_back()
+                .is_some_and(|before| before.is_alphanumeric() || before == '_')
+        })
+        .filter_map(|(at, text)| {
+            let rest = &code[at + text.len()..];
+            let head = rest.split(['{', '\n']).next().unwrap_or_default();
+            let head = head.split(" where ").next().unwrap_or_default();
+            // The path before the generics, then its last segment.
+            let path = head.split('<').next().unwrap_or_default();
+            path.trim()
+                .trim_start_matches('&')
+                .rsplit("::")
                 .next()
-                .unwrap_or_default()
-                .to_owned()
+                .map(|name| name.trim().to_owned())
+                .filter(|name| !name.is_empty())
         })
         .collect()
+}
+
+/// Where the attributes of the item that starts at `at` begin: the lines
+/// right above it, up to (not including) a line that ends the item before
+/// (`}`, `;` or `{`) or a blank one. A struct directly after another, with no
+/// blank line, does not take the first one's attributes.
+fn attribute_start(code: &str, at: usize) -> usize {
+    let line_start = code[..at].rfind('\n').map_or(0, |newline| newline + 1);
+    let mut from = line_start;
+    while from > 0 {
+        let before = &code[..from - 1];
+        let previous = before.rfind('\n').map_or(0, |newline| newline + 1);
+        let line = code[previous..from - 1].trim();
+        let ends_an_item =
+            line.is_empty() || line.ends_with('}') || line.ends_with(';') || line.ends_with('{');
+        if ends_an_item {
+            break;
+        }
+        from = previous;
+    }
+    from
 }
 
 /// Every declaration of `struct name` in `code` (attributes included, from
@@ -212,7 +304,7 @@ fn structs_of<'c>(code: &'c str, name: &str) -> Vec<&'c str> {
         format!("struct {name}<"),
     ] {
         for (at, _) in code.match_indices(&head) {
-            let from = code[..at].rfind("\n\n").map_or(0, |blank| blank + 2);
+            let from = attribute_start(code, at);
             let rest = &code[at..];
             let to = rest.find("\n}").map_or(rest.len(), |end| end + 2);
             found.push(&code[from..at + to]);
@@ -235,6 +327,57 @@ fn is_strict_and_closed(declaration: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Whether a declaration read from a body holds a list or a map that is not
+/// bounded while it is read: `AtMost<N, T>` and `UniqueMap<N, V>` are the
+/// bounded ones, and their text holds no `Vec` or map of its own.
+fn is_bounded(declaration: &str) -> Result<(), &'static str> {
+    for list in [
+        "Vec<",
+        "VecDeque<",
+        "BTreeSet<",
+        "HashSet<",
+        "BTreeMap<",
+        "HashMap<",
+        "&[",
+        ": [",
+    ] {
+        if declaration.contains(list) {
+            return Err("it has a list or a map that is not `AtMost` or `UniqueMap<N, _>`");
+        }
+    }
+    if declaration.contains("UniqueMap<") && !declaration.contains("UniqueMap<MAX_") {
+        // A bound is a named constant (`MAX_..`), so that it is written once.
+        return Err("a `UniqueMap` without a named bound (`UniqueMap<MAX_.., _>`)");
+    }
+    if declaration.contains("AtMost<") && !declaration.contains("AtMost<MAX_") {
+        return Err("an `AtMost` without a named bound (`AtMost<MAX_.., _>`)");
+    }
+    Ok(())
+}
+
+/// The type names a declaration's text mentions that are declared as structs
+/// that derive `Deserialize` somewhere in the program.
+fn nested_structs<'c>(
+    declaration: &str,
+    all: &'c BTreeMap<String, Vec<(String, String)>>,
+) -> Vec<&'c str> {
+    let mut seen = Vec::new();
+    // Past the struct's own name.
+    let body = declaration
+        .split_once("struct ")
+        .map_or(declaration, |(_, rest)| rest);
+    let own = words_of(body).first().copied().unwrap_or_default();
+    for word in words_of(body).into_iter().skip(1) {
+        if word != own
+            && !seen.contains(&word)
+            && let Some((name, _)) = all.get_key_value(word)
+        {
+            seen.push(name.as_str());
+        }
+    }
+    seen
+}
+
 /// The literals of the arms of `fn reason`, in `error.rs`'s text, and the
 /// text of that function.
 fn reasons_of(error_rs: &str) -> (Vec<String>, String) {
@@ -253,18 +396,6 @@ fn reasons_of(error_rs: &str) -> (Vec<String>, String) {
 
 #[test]
 fn the_readers_read_what_they_should() {
-    let code = "use axum::extract::{FromRequestParts, Path};\n\
-                use axum::Json;\n\
-                use axum::extract::State;\n";
-    assert_eq!(
-        takes_axums_own_readers(code),
-        ["axum::Json", "axum::extract::{Path}"]
-    );
-    assert!(takes_axums_own_readers("use axum::extract::{State, Request};").is_empty());
-
-    let code = "impl Sends for A { }\nimpl Sends for B_2 {\n}\n";
-    assert_eq!(sent_types(code), ["A", "B_2"]);
-
     let strict = "#[derive(Deserialize)]\n#[serde(deny_unknown_fields)]\npub struct A {\n    x: String,\n}\n";
     assert_eq!(structs_of(strict, "A"), [strict.trim_end_matches('\n')]);
     assert!(is_strict_and_closed(strict).is_ok());
@@ -307,18 +438,6 @@ fn the_readers_read_what_they_should() {
 }
 
 #[test]
-fn axums_own_json_query_and_path_are_not_used() {
-    for (file, code) in sources() {
-        let found = takes_axums_own_readers(&code);
-        assert!(
-            found.is_empty(),
-            "{file} takes {found:?}: a body is read by `ApiJson`, a query by `ApiQuery`, a \
-             segment by `Named` or `RawSegment` (docs/adr/0030)."
-        );
-    }
-}
-
-#[test]
 fn routers_are_built_where_the_table_says_and_only_there() {
     let mut found: BTreeMap<(String, &str), usize> = BTreeMap::new();
     for (file, code) in sources() {
@@ -340,54 +459,151 @@ fn routers_are_built_where_the_table_says_and_only_there() {
     );
 }
 
-#[test]
-fn a_type_apijson_reads_refuses_unknown_members_and_has_none_of_no_shape() {
-    let sources = sources();
-    let mut seen = Vec::new();
-    for (file, code) in &sources {
-        for name in sent_types(code) {
-            // The declarations that are read (derive `Deserialize`): a
-            // response's type of the same name is not.
-            let read: Vec<&str> = sources
-                .iter()
-                .flat_map(|(_, other)| structs_of(other, &name))
-                .filter(|declaration| declaration.contains("Deserialize"))
-                .collect();
-            assert!(
-                !read.is_empty(),
-                "{file}: `impl Sends for {name}` has no struct"
-            );
-            for declaration in read {
-                if let Err(why) = is_strict_and_closed(declaration) {
-                    panic!("{file}: {name} is read by `ApiJson` but {why}:\n{declaration}");
-                }
-            }
-            seen.push(name);
+/// Every struct that derives `Deserialize` in the program (tests out), by name:
+/// where it is and its declaration.
+fn read_everywhere() -> BTreeMap<String, Vec<(String, String)>> {
+    let mut all: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    for (file, code) in sources() {
+        if file.ends_with("_tests.rs") {
+            continue;
+        }
+        for (name, declaration) in read_structs(&code) {
+            all.entry(name)
+                .or_default()
+                .push((file.clone(), declaration.to_owned()));
         }
     }
-    assert!(
-        seen.len() >= 3,
-        "no `impl Sends for` was found: {seen:?}; the reader does not read the source"
-    );
+    all
+}
+
+/// What is wrong, if anything, with the types a body is read into, from every
+/// `Sends` type down: each struct refuses an unknown member, has no member of
+/// no fixed shape, holds no list or map that is not bounded while it is read
+/// (`AtMost`, `UniqueMap<N, _>`), and a struct nested in it is read as an
+/// object (`ObjectOnly`). Whatever file a type is in.
+fn what_a_body_type_gets_wrong(
+    sent: &[String],
+    all: &BTreeMap<String, Vec<(String, String)>>,
+) -> Vec<String> {
+    let mut wrong = Vec::new();
+    let mut queue: Vec<String> = sent.to_vec();
+    let mut visited: Vec<String> = Vec::new();
+    while let Some(name) = queue.pop() {
+        if visited.contains(&name) {
+            continue;
+        }
+        visited.push(name.clone());
+        let Some(declarations) = all.get(&name) else {
+            wrong.push(format!(
+                "{name}: read by a body but no struct of it derives `Deserialize`"
+            ));
+            continue;
+        };
+        for (file, declaration) in declarations {
+            if let Err(why) = is_strict_and_closed(declaration) {
+                wrong.push(format!("{file}: {name} is read from a body but {why}"));
+            }
+            if let Err(why) = is_bounded(declaration) {
+                wrong.push(format!("{file}: {name} is read from a body but {why}"));
+            }
+            for nested in nested_structs(declaration, all) {
+                for (at, _) in declaration.match_indices(nested) {
+                    let before = &declaration[..at];
+                    let whole_word = !before
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| c.is_alphanumeric() || c == '_');
+                    let after = declaration[at + nested.len()..].chars().next();
+                    let ends_word = !after.is_some_and(|c| c.is_alphanumeric() || c == '_');
+                    if whole_word
+                        && ends_word
+                        && !before.ends_with("struct ")
+                        && !before.ends_with("ObjectOnly<")
+                    {
+                        wrong.push(format!(
+                            "{file}: {name} holds {nested} but not as `ObjectOnly<{nested}>`: a derived struct also reads a JSON array"
+                        ));
+                    }
+                }
+                queue.push(nested.to_owned());
+            }
+        }
+    }
+    wrong
 }
 
 #[test]
-fn a_reason_has_one_writer_among_the_moved_api_files() {
-    let sources = sources();
-    let text = |file: &str| {
-        sources
-            .iter()
-            .find(|(shown, _)| shown == file)
-            .map(|(_, code)| code.as_str())
-            .unwrap()
-    };
-    let (reasons, function) = reasons_of(text(MOVED[0]));
-    assert!(reasons.len() >= 12, "{reasons:?}");
-    for file in MOVED {
-        let mut code = text(file).to_owned();
-        if file == MOVED[0] {
-            code = code.replace(&function, "");
+fn a_type_apijson_reads_refuses_unknown_members_is_closed_and_bounded_in_every_file() {
+    let mut sent = Vec::new();
+    for (file, code) in sources() {
+        if file.ends_with("_tests.rs") {
+            continue;
         }
+        sent.extend(sent_types(&code));
+    }
+    assert!(
+        sent.len() >= 12,
+        "few `Sends for` were found: {sent:?}; the reader does not read the source"
+    );
+    let wrong = what_a_body_type_gets_wrong(&sent, &read_everywhere());
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn what_a_body_type_gets_wrong_is_found_in_a_sibling_nested_and_unbounded_struct() {
+    let code = "#[derive(Deserialize)]\n#[serde(deny_unknown_fields)]\nstruct A {\n    b: ObjectOnly<B>,\n    c: C,\n}\n\
+                #[derive(Deserialize)]\nstruct B {\n    x: Vec<u8>,\n}\n\
+                #[derive(Deserialize)]\n#[serde(deny_unknown_fields)]\nstruct C {\n    m: UniqueMap<5, u8>,\n    l: AtMost<MAX_L, u8>,\n}\n";
+    let mut all: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    for (name, declaration) in read_structs(code) {
+        all.entry(name)
+            .or_default()
+            .push(("f.rs".to_owned(), declaration.to_owned()));
+    }
+    // B follows A with no blank line: it does not inherit A's attribute.
+    let wrong = what_a_body_type_gets_wrong(&["A".to_owned()], &all);
+    let said = wrong.join("\n");
+    assert!(
+        said.contains("B is read from a body but it does not refuse unknown"),
+        "{said}"
+    );
+    assert!(
+        said.contains("B is read from a body but it has a list"),
+        "{said}"
+    );
+    assert!(
+        said.contains("A holds C but not as `ObjectOnly<C>`"),
+        "{said}"
+    );
+    assert!(
+        said.contains("C is read from a body but a `UniqueMap` without a named bound"),
+        "{said}"
+    );
+    assert!(!said.contains("A is read"), "{said}");
+    // A type no struct of derives `Deserialize` for.
+    assert!(!what_a_body_type_gets_wrong(&["Z".to_owned()], &all).is_empty());
+}
+
+#[test]
+fn a_reason_has_one_writer_among_the_files_of_the_api() {
+    let sources = api_sources();
+    let error = sources
+        .iter()
+        .find(|(file, _)| file == ERROR_RS)
+        .map(|(_, code)| code.as_str())
+        .unwrap();
+    let (reasons, function) = reasons_of(error);
+    assert!(reasons.len() >= 12, "{reasons:?}");
+    assert!(sources.len() >= 10, "{}", sources.len());
+    for (file, code) in &sources {
+        if NAMES_REASONS.contains(&file.as_str()) {
+            continue;
+        }
+        let code = if file == ERROR_RS {
+            code.replace(&function, "")
+        } else {
+            code.clone()
+        };
         for reason in &reasons {
             assert!(
                 !code.contains(&format!("\"{reason}\"")),
@@ -410,6 +626,12 @@ fn api_sources() -> Vec<(String, String)> {
         .collect()
 }
 
+/// Whether `code` sets a status by a number: `.status(404)`, `.status(200 + n)`.
+fn status_by_number(code: &str) -> bool {
+    code.match_indices(".status(")
+        .any(|(at, text)| code[at + text.len()..].starts_with(|c: char| c.is_ascii_digit()))
+}
+
 /// Each `StatusCode::NAME` in `code`.
 fn statuses_in(code: &str) -> Vec<String> {
     code.match_indices("StatusCode::")
@@ -426,7 +648,7 @@ fn statuses_in(code: &str) -> Vec<String> {
 #[test]
 fn a_refusal_is_written_by_api_error_and_a_body_is_read_by_the_extractor() {
     for (file, code) in api_sources() {
-        if file != MOVED[0] {
+        if file != ERROR_RS {
             let refusals: Vec<String> = statuses_in(&code)
                 .into_iter()
                 .filter(|status| !SUCCESS.contains(&status.as_str()))
@@ -441,12 +663,22 @@ fn a_refusal_is_written_by_api_error_and_a_body_is_read_by_the_extractor() {
                 "Answer::malformed(",
                 "Answer::not_found(",
                 "Answer::method_not_allowed(",
+                "StatusCode as",
+                "StatusCode::from_u16",
+                "StatusCode::from_bytes",
+                "StatusCode::try_from",
             ] {
                 assert!(
                     !code.contains(form),
                     "{file} makes a refusal with `{form}`: it is an `ApiError`"
                 );
             }
+        }
+        if file != ERROR_RS && status_by_number(&code) {
+            panic!(
+                "{file} sets a status by number (`.status(<digits>)`, `StatusCode(..)`): a \
+                 refusal's status is `ApiError::status`'s"
+            );
         }
         if !READERS.contains(&file.as_str()) {
             for form in [
@@ -478,18 +710,16 @@ fn a_handler_never_tests_the_method_or_routes_by_hand() {
                 "{file} has `{form}`: a route is `ApiRoute`'s"
             );
         }
-        // The files of handlers: a method is the route's, never a handler's.
-        if [
-            "admin.rs",
-            "applications.rs",
-            "outbound.rs",
-            "resources.rs",
-            "credentials.rs",
-        ]
-        .iter()
-        .any(|name| file.ends_with(name))
-        {
-            for form in ["Method::", "method ==", "method !=", "*method"] {
+        // Every other file: a method is the route's, never a handler's.
+        if !NAMES_METHODS.contains(&file.as_str()) {
+            for form in [
+                "Method::",
+                "method ==",
+                "method !=",
+                "*method",
+                "hyper::Method",
+                "http::Method",
+            ] {
                 assert!(
                     !code.contains(form),
                     "{file} compares or names a method (`{form}`): which methods a path takes is \
@@ -522,7 +752,7 @@ fn read_structs(code: &str) -> Vec<(String, &str)> {
         if name.is_empty() {
             continue;
         }
-        let from = code[..at].rfind("\n\n").map_or(0, |blank| blank + 2);
+        let from = attribute_start(code, at);
         let to = rest.find("\n}").map_or(rest.len(), |end| end + 2);
         let declaration = &code[from..at + "struct ".len() + to];
         let attributes = &code[from..at];
@@ -751,4 +981,244 @@ fn a_bare_extractor_is_found() {
         .len(),
         2
     );
+}
+
+/// Where the API's input is read by hand, by file and form, counted: the
+/// extractors of `inputs.rs` (a query's pairs; the `+` and the escapes are
+/// `percent`'s) read a query; nothing else of `api/` takes a request's query,
+/// its `Uri`, or splits a query on `&`. The count only shrinks.
+const API_HAND_READ: [(&str, &str, usize); 3] = [
+    ("crates/vibe/src/api/inputs.rs", ".query()", 1),
+    ("crates/vibe/src/api/inputs.rs", ".split('&')", 1),
+    ("crates/vibe/src/api/inputs.rs", "percent::decode", 3),
+];
+
+/// The forms a query or a body of the API is not read by outside its
+/// extractors.
+const API_HAND_FORMS: [&str; 8] = [
+    "form_urlencoded::parse",
+    ".split('&')",
+    "percent::decode",
+    ".query()",
+    "RawQuery",
+    "OriginalUri",
+    "Uri",
+    "serde_json::from_slice",
+];
+
+/// How many times each hand reader of the API is written in `code`.
+fn api_hand_readers(code: &str) -> BTreeMap<&'static str, usize> {
+    let mut found = BTreeMap::new();
+    for form in API_HAND_FORMS {
+        let n = count(code, form);
+        if n > 0 {
+            found.insert(form, n);
+        }
+    }
+    found
+}
+
+#[test]
+fn the_api_reads_its_queries_through_its_extractors_and_nowhere_by_hand() {
+    let mut found: BTreeMap<(String, &str), usize> = BTreeMap::new();
+    for (file, code) in api_sources() {
+        for (form, n) in api_hand_readers(&code) {
+            found.insert((file.clone(), form), n);
+        }
+    }
+    let table: BTreeMap<(String, &str), usize> = API_HAND_READ
+        .into_iter()
+        .map(|(file, form, n)| ((file.to_owned(), form), n))
+        .collect();
+    assert_eq!(
+        found, table,
+        "a query is read by hand, or a handler takes the `Uri`, in the API's code (or the count \
+         fell: lower it). A query is read by `ApiQuery` (crates/vibe/src/api/inputs.rs)."
+    );
+}
+
+#[test]
+fn the_api_hand_readers_are_found_where_they_are_written() {
+    let found = api_hand_readers(
+        "p.uri.query(); q.split('&'); async fn h(uri: Uri, RawQuery(q): RawQuery) {} x.query(); MyUriThing",
+    );
+    assert_eq!(found[".split('&')"], 1);
+    assert_eq!(found["Uri"], 1);
+    assert_eq!(found["RawQuery"], 2);
+    assert_eq!(found[".query()"], 2);
+}
+
+/// What `code` takes of `axum::routing`: the names in a `use` of it, and any
+/// full path (`axum::routing::get`).
+fn routing_taken(code: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for statement in code.split(';') {
+        let statement = statement.trim_start();
+        let Some(imports) = statement
+            .strip_prefix("pub(crate) use ")
+            .or_else(|| statement.strip_prefix("use "))
+        else {
+            continue;
+        };
+        if imports.contains("routing") && imports.contains("axum") {
+            found.extend(
+                words_of(imports)
+                    .into_iter()
+                    .filter(|word| !["axum", "routing"].contains(word))
+                    .map(str::to_owned),
+            );
+        }
+    }
+    for (at, text) in code.match_indices("axum::routing::") {
+        let name = words_of(&code[at + text.len()..])
+            .first()
+            .copied()
+            .unwrap_or_default();
+        found.push(name.to_owned());
+    }
+    found
+}
+
+#[test]
+fn the_apis_routes_are_registered_in_routes_through_api_route_and_no_file_takes_axums_routing() {
+    let sources = api_sources();
+    for (file, code) in &sources {
+        let taken = routing_taken(code);
+        if file == "crates/vibe/src/api/extract.rs" {
+            // The route builder: only the types it wraps a method router in.
+            for name in &taken {
+                assert!(
+                    ["MethodFilter", "MethodRouter"].contains(&name.as_str()),
+                    "{file} takes axum::routing::{name}: a method is `ApiRoute::get` and its kin"
+                );
+            }
+        } else {
+            assert!(
+                taken.is_empty(),
+                "{file} takes axum::routing::{taken:?}: a route is made by `ApiRoute` and \
+                 registered by `routes()` (crates/vibe/src/api/mod.rs)"
+            );
+            for form in ["MethodRouter", "MethodFilter"] {
+                assert!(!code.contains(form), "{file} names {form}");
+            }
+        }
+    }
+    let (_, mod_rs) = sources
+        .iter()
+        .find(|(file, _)| file == "crates/vibe/src/api/mod.rs")
+        .unwrap();
+    // `routes()` is made of nothing else: each path is registered with what
+    // `ApiRoute` made (`Finished`, the one type `register` takes).
+    assert_eq!(
+        count(mod_rs, "table.register("),
+        count(mod_rs, "&route()"),
+        "every `table.register(` takes a route `ApiRoute` made"
+    );
+    assert!(count(mod_rs, "&route()") >= 30);
+    assert!(
+        sources
+            .iter()
+            .any(|(_, code)| code.contains("pub(crate) struct Finished<H>(MethodRouter")),
+        "the type `register` takes has a private field"
+    );
+}
+
+#[test]
+fn the_axum_readers_are_taken_in_no_spelling_and_the_features_are_off() {
+    let cargo = std::fs::read_to_string(root().join("Cargo.toml")).unwrap();
+    let axum_line = cargo
+        .lines()
+        .find(|line| line.starts_with("axum = "))
+        .unwrap();
+    for feature in ["json", "form", "query", "default"] {
+        assert!(
+            !axum_line.contains(&format!("\"{feature}\"")),
+            "axum's `{feature}` feature is on: {axum_line}"
+        );
+    }
+    assert!(
+        axum_line.contains("default-features = false"),
+        "{axum_line}"
+    );
+    let clippy = std::fs::read_to_string(root().join("clippy.toml")).unwrap();
+    for name in [
+        "axum::Json",
+        "axum::Form",
+        "axum::extract::Query",
+        "axum::extract::Path",
+    ] {
+        assert!(
+            clippy.contains(&format!("path = \"{name}\"")),
+            "clippy.toml does not refuse {name}"
+        );
+    }
+    let mut found: BTreeMap<(String, String), usize> = BTreeMap::new();
+    for (file, code) in sources() {
+        for what in takes_axums_own_readers(&code) {
+            *found.entry((file.clone(), what)).or_default() += 1;
+        }
+    }
+    let allowed: BTreeMap<(String, String), usize> = AXUM_READER_EXCEPTIONS
+        .into_iter()
+        .map(|(file, what, n)| ((file.to_owned(), what.to_owned()), n))
+        .collect();
+    assert_eq!(
+        found, allowed,
+        "a file takes axum's own `Json`, `Form`, `Query`, `Path` or a raw reader (or the count \
+         fell: lower it): a body is read by `ApiJson`, a query by `ApiQuery`, a segment by \
+         `Named` or `RawSegment`, and the pages' by `PageForm`, `PageQuery`, `Name`"
+    );
+}
+
+/// What takes one of axum's readers, counted. The Dashboard's page of the
+/// Operation log reads its raw query to give a repeated parameter its own
+/// words; `clippy.toml` leaves `RawQuery` out for it. The count only shrinks.
+const AXUM_READER_EXCEPTIONS: [(&str, &str, usize); 1] =
+    [("crates/vibe/src/dashboard/routes.rs", "use of RawQuery", 1)];
+
+#[test]
+fn every_spelling_of_an_axum_reader_is_found() {
+    for (code, wanted) in [
+        ("use axum::Json;", "use of Json"),
+        ("use axum::{Json, Router};", "use of Json"),
+        ("use axum::extract::{Path as P, State};", "use of Path"),
+        ("use axum::extract::{self, Query};", "use of Query"),
+        (
+            "fn f(_: axum::extract::Query<()>) {}",
+            "the path axum::extract::Query",
+        ),
+        ("fn f(_: axum::Form<()>) {}", "the path axum::Form"),
+        (
+            "use axum::extract as e; fn f(_: e::RawForm) {}",
+            "the alias e::RawForm",
+        ),
+        (
+            "use axum as a; fn f(_: a::Json<()>) {}",
+            "the alias a::Json",
+        ),
+        ("use axum_extra::extract::Query;", "axum_extra"),
+        (
+            "pub(crate) use axum::extract::RawPathParams;",
+            "use of RawPathParams",
+        ),
+    ] {
+        let found = takes_axums_own_readers(code);
+        assert!(found.iter().any(|f| f == wanted), "{code}: {found:?}");
+    }
+    for code in [
+        "use axum::extract::{State, Request};",
+        "fn f(_: axum::extract::Request) {}",
+        "use crate::api::extract::ApiJson;",
+        "fn f(_: PathBuf, _: JsonView) {}",
+    ] {
+        assert!(takes_axums_own_readers(code).is_empty(), "{code}");
+    }
+    assert_eq!(
+        sent_types(
+            "impl<'a> Sends for crate::x::A<'a> {}\nimpl Sends for B<const N: usize> {}\nimpl Sends for ChangeIn<true> {\n}\nimpl Sends for &C where X: Y {}"
+        ),
+        ["A", "B", "ChangeIn", "C"]
+    );
+    assert!(routing_taken("use axum::routing::{get, MethodRouter};").contains(&"get".to_owned()));
+    assert_eq!(routing_taken("x(axum::routing::post(h))"), ["post"]);
 }

@@ -7,8 +7,8 @@
 //! lets a page run no script, load nothing and be shown inside no other
 //! page (`theme::OWN_POLICY`). A page has no script.
 //! Everything of the project's or the Builder's on a page (an id, a name,
-//! a message) is escaped as HTML (`theme::escape`), in text and in attributes
-//! alike; a `Location` holds only bytes from `!` to `~`; what is
+//! a message) is escaped by `maud`, which builds every page (ADR 0034, rule 26),
+//! in text and in attributes alike; a `Location` holds only bytes from `!` to `~`; what is
 //! percent-encoded keeps only letters, digits, `-`, `.`, `_` and `~` (and
 //! `/` in a path). A page is dressed by the one theme (crate::theme).
 
@@ -23,7 +23,8 @@ use hyper::{Response, StatusCode};
 use super::super::test_users::{TestUser, TestUsersFile};
 use super::super::wire::Rest;
 use crate::answer::ErrorWords;
-use crate::theme::{self, Icon, Layout, Mark, Place, escape};
+use crate::theme::{self, Icon, Layout, Mark, NoticeAttrs, Place, Role};
+use maud::{Markup, html};
 
 /// The cookie that holds the chosen test User.
 pub(super) const COOKIE: &str = "vm_test_user";
@@ -87,25 +88,24 @@ fn own(status: StatusCode, content_type: &'static str, body: String) -> Response
 }
 
 /// A whole page: `title` (the platform's own text), `heading` (its one
-/// `<h1>`, HTML) and `body` (already HTML), as one card or, with
-/// `layout`, in a column.
+/// `<h1>`) and `body`, as one card or, with `layout`, in a column.
 fn page(
     status: StatusCode,
     title: &str,
-    heading: &str,
+    heading: &Markup,
     layout: Layout,
-    body: &str,
+    body: &Markup,
 ) -> Response<Full<Bytes>> {
-    let title = escape(title);
     own(
         status,
         "text/html; charset=utf-8",
         theme::page(
-            &title,
+            title,
             Place::LocalRun,
             layout,
-            &format!("{heading}\n{body}"),
-        ),
+            &html! { (heading) "\n" (body) },
+        )
+        .into_string(),
     )
 }
 
@@ -148,21 +148,22 @@ pub(super) fn not_found() -> Response<Full<Bytes>> {
         "Not found",
         &theme::state_title(Mark::Info, Icon::Unknown, "No such page"),
         Layout::Card,
-        "<p>The local run's page is <a href=\"/_vm/test-user\">/_vm/test-user</a>, where the test User is chosen.</p>\n",
+        &html! {
+            p { "The local run's page is " a href="/_vm/test-user" { "/_vm/test-user" } ", where the test User is chosen." }
+        },
     )
 }
 
 /// `421`: a `Host` that is not the Application's.
 pub(super) fn misdirected(address: &str) -> Response<Full<Bytes>> {
-    let address = escape(address);
     page(
         StatusCode::MISDIRECTED_REQUEST,
         "Not this address",
         &theme::state_title(Mark::Info, Icon::Unknown, "Not this address"),
         Layout::Card,
-        &format!(
-            "<p>The local run answers only at the Application's own address: <a href=\"{address}\">{address}</a>. Nothing was done.</p>\n"
-        ),
+        &html! {
+            p { "The local run answers only at the Application's own address: " a href=(address) { (address) } ". Nothing was done." }
+        },
     )
 }
 
@@ -173,7 +174,7 @@ pub(super) fn method_not_allowed() -> Response<Full<Bytes>> {
         "Method not allowed",
         &theme::state_title(Mark::Info, Icon::Unknown, "Method not allowed"),
         Layout::Card,
-        "<p>This page takes GET and POST.</p>\n",
+        &html! { p { "This page takes GET and POST." } },
     );
     response.headers_mut().insert(
         hyper::header::ALLOW,
@@ -189,7 +190,7 @@ pub(super) fn other_origin() -> Response<Full<Bytes>> {
         "Not from this address",
         &theme::state_title(Mark::Error, Icon::Cross, "Not from this address"),
         Layout::Card,
-        "<p>A test User is chosen only from the local run's own page. Nothing was chosen.</p>\n",
+        &html! { p { "A test User is chosen only from the local run's own page. Nothing was chosen." } },
     )
 }
 
@@ -210,36 +211,36 @@ pub(super) fn unavailable(why: &str) -> Response<Full<Bytes>> {
         "Not now",
         &theme::state_title(Mark::Warn, Icon::Later, "Not now"),
         Layout::Card,
-        &format!("<p>{}</p>\n", escape(why)),
+        &html! { p { (why) } },
     )
 }
 
 /// `500`: the project as it is now does not build (or its test Users, its
 /// migrations or its test rows fail): the reason and the message the
-/// command gives, escaped. The reason and the other facts of the failure
-/// are a list of name and value under the title, the message after them.
+/// command gives. The reason and the other facts of the failure are a
+/// list of name and value under the title, the message after them.
 pub(super) fn failed(error: Option<&ErrorWords<Rest>>) -> Response<Full<Bytes>> {
     let reason = error.map_or("failed", |error| error.reason.as_str());
     let message = error.map_or("", |error| error.message.as_str());
-    let mut facts = format!(
-        "<dl class=\"facts\"><dt>Reason</dt><dd><code>{}</code></dd>",
-        escape(reason)
-    );
-    for (name, value) in error.iter().flat_map(|error| &error.extras) {
-        if let Ok(value) = value.to::<String>() {
-            facts.push_str(&format!(
-                "<dt>{}</dt><dd><code>{}</code></dd>",
-                escape(name),
-                escape(&value)
-            ));
+    let extras: Vec<(&str, String)> = error
+        .iter()
+        .flat_map(|error| &error.extras)
+        .filter_map(|(name, value)| Some((name.as_str(), value.to::<String>().ok()?)))
+        .collect();
+    let body = html! {
+        dl.facts {
+            dt { "Reason" }
+            dd { code { (reason) } }
+            @for (name, value) in &extras {
+                dt { (name) }
+                dd { code { (value) } }
+            }
         }
-    }
-    facts.push_str("</dl>\n");
-    let body = format!(
-        "{facts}<pre class=\"message\">{}</pre>\n\
-         <p class=\"lead\">Every request is answered with this page until the project is corrected; the first request after a change tries again.</p>\n",
-        escape(message)
-    );
+        "\n"
+        pre.message { (message) }
+        "\n"
+        p.lead { "Every request is answered with this page until the project is corrected; the first request after a change tries again." }
+    };
     page(
         StatusCode::INTERNAL_SERVER_ERROR,
         "The project does not build",
@@ -296,88 +297,79 @@ pub(super) fn chooser(
     next: &str,
     said: &Said<'_>,
 ) -> Response<Full<Bytes>> {
-    let mut body = String::new();
-    if let Said::NotInFile(id) = said {
-        body.push_str(&theme::notice(
-            Mark::Error,
-            "role=\"alert\"",
-            &format!(
-                "<code>{}</code> is not a test User of vibe.dev.json: choose one of those below.",
-                escape(id)
-            ),
-        ));
-    }
-    body.push_str(&format!(
-        "<p class=\"lead\"><code>{}</code> is given each request as the User chosen here, from vibe.dev.json as it is now.</p>\n<ul class=\"users\">\n",
-        escape(application)
-    ));
-    for user in &file.users {
-        let is_chosen = chosen == Some(user.id.as_str());
-        let id = escape(&user.id);
-        // The form holds the whole card, its hidden `user` first: one
-        // button for each User, and everything said of them inside it.
-        body.push_str("<li class=\"card\">");
-        body.push_str(&format!(
-            "<form method=\"post\" action=\"/_vm/test-user\"><input type=\"hidden\" name=\"user\" value=\"{id}\"><input type=\"hidden\" name=\"next\" value=\"{}\"><div class=\"text\">",
-            escape(next)
-        ));
-        let name = user.display_name.as_deref().map(escape);
-        body.push_str(&format!(
-            "<div class=\"user-head\"><span class=\"name\">{}</span>",
-            name.as_deref().unwrap_or(&id)
-        ));
-        if is_chosen {
-            body.push_str(&format!(
-                "<span class=\"pill on\">{}Chosen</span>",
-                Icon::Check.svg()
-            ));
+    let body = html! {
+        @if let Said::NotInFile(id) = said {
+            (theme::notice(
+                Mark::Error,
+                NoticeAttrs {
+                    role: Some(Role::Alert),
+                    ..NoticeAttrs::default()
+                },
+                html! { code { (id) } " is not a test User of vibe.dev.json: choose one of those below." },
+            ))
         }
-        body.push_str("</div>");
-        if user.email.is_some() || name.is_some() {
-            body.push_str("<p class=\"ident\">");
-            if let Some(email) = &user.email {
-                body.push_str(&escape(email));
+        p.lead { code { (application) } " is given each request as the User chosen here, from vibe.dev.json as it is now." }
+        "\n"
+        ul.users {
+            "\n"
+            @for user in &file.users {
+                @let is_chosen = chosen == Some(user.id.as_str());
+                @let name = user.display_name.as_deref();
+                @let shown = name.unwrap_or(user.id.as_str());
+                // The form holds the whole card, its hidden `user` first: one
+                // button for each User, and everything said of them inside it.
+                li.card {
+                    form method="post" action="/_vm/test-user" {
+                        input type="hidden" name="user" value=(user.id);
+                        input type="hidden" name="next" value=(next);
+                        div.text {
+                            div.user-head {
+                                span.name { (shown) }
+                                @if is_chosen {
+                                    span.pill.on {
+                                        (Icon::Check.svg())
+                                        "Chosen"
+                                    }
+                                }
+                            }
+                            @if user.email.is_some() || name.is_some() {
+                                p.ident {
+                                    @if let Some(email) = &user.email { (email) }
+                                    @if name.is_some() { code.id { (user.id) } }
+                                }
+                            }
+                            ul.tags {
+                                li {
+                                    (theme::icon(Icon::Group, "Groups:"))
+                                    @if user.groups.is_empty() {
+                                        "no Group"
+                                    } @else {
+                                        (user.groups.join(", "))
+                                    }
+                                }
+                                @for (resource, kind) in pulled {
+                                    li { code { (resource) } " " (access(file, user, resource, kind)) }
+                                }
+                            }
+                        }
+                        button type="submit" {
+                            // The contract promises one button for each User,
+                            // the chosen one included: there it goes on as
+                            // them, it does not choose.
+                            (if is_chosen { "Go on as this User" } else { "Be this User" })
+                            span.vh { " " (shown) }
+                        }
+                    }
+                }
+                "\n"
             }
-            if name.is_some() {
-                body.push_str(&format!("<code class=\"id\">{id}</code>"));
-            }
-            body.push_str("</p>");
         }
-        body.push_str(&format!(
-            "<ul class=\"tags\"><li>{}",
-            theme::icon(Icon::Group, "Groups:")
-        ));
-        if user.groups.is_empty() {
-            body.push_str("no Group");
-        } else {
-            let groups: Vec<String> = user.groups.iter().map(|g| escape(g)).collect();
-            body.push_str(&groups.join(", "));
-        }
-        body.push_str("</li>");
-        for (resource, kind) in pulled {
-            body.push_str(&format!(
-                "<li><code>{}</code> {}</li>",
-                escape(resource),
-                access(file, user, resource, kind)
-            ));
-        }
-        body.push_str(&format!(
-            "</ul></div><button type=\"submit\">{}<span class=\"vh\"> {}</span></button></form></li>\n",
-            // The contract promises one button for each User, the chosen
-            // one included: there it goes on as them, it does not choose.
-            if is_chosen {
-                "Go on as this User"
-            } else {
-                "Be this User"
-            },
-            name.as_deref().unwrap_or(&id)
-        ));
-    }
-    body.push_str("</ul>\n");
+        "\n"
+    };
     page(
         status,
         "Choose the test User",
-        "<h1>Choose the test User</h1>",
+        &html! { h1 { "Choose the test User" } },
         Layout::Column,
         &body,
     )

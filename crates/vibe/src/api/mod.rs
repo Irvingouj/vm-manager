@@ -33,7 +33,6 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::routing::MethodRouter;
 use axum::{Extension, Router};
 use hyper::HeaderMap;
 
@@ -68,7 +67,9 @@ pub(crate) use admin::{
 };
 pub(crate) use applications::ListChanged;
 pub(crate) use error::Unidentified;
-use extract::{Administrators, Anyone, ApiRoute, Emptied, SetupOrAdministrators, Users};
+use extract::{
+    Administrators, Anyone, ApiRoute, Emptied, Finished, SetupOrAdministrators, Then, Users,
+};
 pub(crate) use extract::{Caller, Callers, RequestFacts, RequestId};
 pub(crate) use forms::{FormProblem, MAX_ENTRY_BYTES, read_version};
 pub(crate) use queries::{LOG_FILTERS, LogFilter, LogProblem, LogQuery};
@@ -272,39 +273,47 @@ pub(crate) trait ApiHost: Callers {
     fn api(&self) -> &Api;
 }
 
-/// Registers `route` at `pattern`, and at every form of it with some of its
-/// captures empty: the contract's lookups answer a path such as
-/// `/v1/applications//disable` as they answer a name nobody has (and who
-/// may comes first, as everywhere), and the router would otherwise call it
-/// a path the API does not have. Each of those forms carries what says which
-/// segments are the empty ones ([`Emptied`]).
-fn routed<H: ApiHost>(
+/// The router being built, and the paths registered in it (`routes()` drops
+/// the list; the tests read it to hold the table of who may against it).
+struct Table<H> {
     router: Router<Arc<H>>,
-    pattern: &'static str,
-    route: &MethodRouter<Arc<H>>,
-) -> Router<Arc<H>> {
-    let captures: Vec<&str> = pattern
-        .split('/')
-        .filter_map(|segment| segment.strip_prefix('{')?.strip_suffix('}'))
-        .collect();
-    let original: Arc<str> = Arc::from(pattern);
-    let mut router = router.route(pattern, route.clone());
-    for mask in 1u32..(1u32 << captures.len()) {
-        let mut empty = Vec::new();
-        let mut twin = pattern.to_owned();
-        for (at, capture) in captures.iter().enumerate() {
-            if mask & (1 << at) != 0 {
-                twin = twin.replace(&format!("{{{capture}}}"), "");
-                empty.push((*capture).to_owned());
+    paths: Vec<&'static str>,
+}
+
+impl<H: ApiHost> Table<H> {
+    /// Registers `route` at `pattern`, and at every form of it with some of
+    /// its captures empty: the contract's lookups answer a path such as
+    /// `/v1/applications//disable` as they answer a name nobody has (and who
+    /// may comes first, as everywhere), and the router would otherwise call
+    /// it a path the API does not have. Each of those forms carries what says
+    /// which segments are the empty ones ([`Emptied`]). Only what
+    /// [`ApiRoute::finish`] makes is taken.
+    fn register(&mut self, pattern: &'static str, route: &Finished<H>) {
+        let route = route.router();
+        let captures: Vec<&str> = pattern
+            .split('/')
+            .filter_map(|segment| segment.strip_prefix('{')?.strip_suffix('}'))
+            .collect();
+        let original: Arc<str> = Arc::from(pattern);
+        self.paths.push(pattern);
+        let mut router = std::mem::take(&mut self.router).route(pattern, route.clone());
+        for mask in 1u32..(1u32 << captures.len()) {
+            let mut empty = Vec::new();
+            let mut twin = pattern.to_owned();
+            for (at, capture) in captures.iter().enumerate() {
+                if mask & (1 << at) != 0 {
+                    twin = twin.replace(&format!("{{{capture}}}"), "");
+                    empty.push((*capture).to_owned());
+                }
             }
+            let emptied = Emptied {
+                pattern: Arc::clone(&original),
+                captures: Arc::from(empty),
+            };
+            router = router.route(&twin, route.clone().layer(Extension(emptied)));
         }
-        let emptied = Emptied {
-            pattern: Arc::clone(&original),
-            captures: Arc::from(empty),
-        };
-        router = router.route(&twin, route.clone().layer(Extension(emptied)));
+        self.router = router;
     }
-    router
 }
 
 /// The paths of the API that axum routes (ADR 0030), each registered once,
@@ -314,41 +323,40 @@ fn routed<H: ApiHost>(
 /// `HEAD` is never taken. A path that is not here is the API's own `404`,
 /// after who is calling.
 pub(crate) fn routes<H: ApiHost>(host: Arc<H>) -> Router {
+    built(host).0
+}
+
+/// [`routes`], and the paths it registered, each once.
+fn built<H: ApiHost>(host: Arc<H>) -> (Router, Vec<&'static str>) {
     let route = || ApiRoute::new(&host);
-    let router = Router::new();
-    let router = routed(
-        router,
-        "/v1/me",
-        &route().get(Users, credentials::me::<H>).finish(),
-    );
-    let router = routed(
-        router,
+    let mut table = Table {
+        router: Router::new(),
+        paths: Vec::new(),
+    };
+    table.register("/v1/me", &route().get(Users, credentials::me::<H>).finish());
+    table.register(
         "/v1/installation",
         &route().get(Anyone, credentials::installation::<H>).finish(),
     );
-    let router = routed(
-        router,
+    table.register(
         "/v1/tool-sign-ins",
         &route()
             .post(Anyone, credentials::tool_sign_ins::<H>)
             .finish(),
     );
-    let router = routed(
-        router,
+    table.register(
         "/v1/tool-credentials",
         &route()
             .post(Users, credentials::make_credential::<H>)
             .finish(),
     );
-    let router = routed(
-        router,
+    table.register(
         "/v1/tool-credentials/current",
         &route()
             .delete(Users, credentials::end_credential::<H>)
             .finish(),
     );
-    let router = routed(
-        router,
+    table.register(
         "/v1/oidc",
         &route()
             .administrators()
@@ -356,127 +364,111 @@ pub(crate) fn routes<H: ApiHost>(host: Arc<H>) -> Router {
             .put(SetupOrAdministrators, credentials::oidc_connect::<H>)
             .finish(),
     );
-    let router = routed(
-        router,
+    table.register(
         "/v1/applications",
         &route()
             .get(Users, applications::list::<H>)
             .post(Users, applications::create::<H>)
             .finish(),
     );
-    let router = routed(
-        router,
+    table.register(
         "/v1/applications/{name}",
         &route()
             .get(Users, applications::show::<H>)
-            .refusing(applications::standing_then_405::<H>)
+            .refusing(Then::Application)
             .finish(),
     );
-    let router = routed(
-        router,
+    table.register(
         "/v1/applications/{name}/versions",
         &route()
             .get(Users, applications::versions::<H>)
             .post(Users, applications::send_version::<H>)
-            .refusing(applications::standing_then_405::<H>)
+            .refusing(Then::Application)
             .finish(),
     );
-    let router = routed(
-        router,
+    table.register(
         "/v1/applications/{name}/versions/{number}",
         &route()
             .get(Users, applications::version::<H>)
-            .refusing(applications::version_then_405::<H>)
+            .refusing(Then::ApplicationVersion)
             .finish(),
     );
-    let router = routed(
-        router,
+    table.register(
         "/v1/applications/{name}/go-back",
         &route()
             .post(Users, applications::go_back::<H>)
-            .refusing(applications::standing_then_405::<H>)
+            .refusing(Then::Application)
             .finish(),
     );
-    let router = routed(
-        router,
+    table.register(
         "/v1/applications/{name}/logs",
         &route()
             .get(Users, applications::logs::<H>)
-            .refusing(applications::standing_then_405::<H>)
+            .refusing(Then::Application)
             .finish(),
     );
-    let router = routed(
-        router,
+    table.register(
         "/v1/applications/{name}/contributors",
         &route()
             .post(Users, applications::contributors::<H>)
-            .refusing(applications::standing_then_405::<H>)
+            .refusing(Then::Application)
             .finish(),
     );
-    let router = routed(
-        router,
+    table.register(
         "/v1/applications/{name}/sharing",
         &route()
             .post(Users, applications::sharing::<H>)
-            .refusing(applications::standing_then_405::<H>)
+            .refusing(Then::Application)
             .finish(),
     );
-    let router = routed(
-        router,
+    table.register(
         "/v1/applications/{name}/disable",
         &route()
             .post(Administrators, applications::disable::<H>)
-            .refusing(applications::switch_then_405::<H>)
+            .refusing(Then::ApplicationSwitch)
             .finish(),
     );
-    let router = routed(
-        router,
+    table.register(
         "/v1/applications/{name}/enable",
         &route()
             .post(Administrators, applications::enable::<H>)
-            .refusing(applications::switch_then_405::<H>)
+            .refusing(Then::ApplicationSwitch)
             .finish(),
     );
-    let router = routed(
-        router,
+    table.register(
         "/v1/admin/applications",
         &route()
             .get(Administrators, admin::applications::<H>)
             .finish(),
     );
-    let router = routed(
-        router,
+    table.register(
         "/v1/admin/resources",
         &route()
             .small()
             .get(Administrators, admin::resources_list::<H>)
             .finish(),
     );
-    let router = routed(
-        router,
+    table.register(
         "/v1/admin/resources/{name}",
         &route()
             .small()
             .get(Administrators, admin::resource::<H>)
             .finish(),
     );
-    let router = routed(
-        router,
+    table.register(
         "/v1/admin/grants",
         &route()
             .small()
             .get(Administrators, admin::grants::<H>)
             .finish(),
     );
-    let router = routed(
-        router,
+    table.register(
         "/v1/operation-log",
         &route()
             .get(Administrators, admin::operation_log::<H>)
             .finish(),
     );
-    let router = routed(
-        router,
+    table.register(
         "/v1/resources",
         &route()
             .small()
@@ -485,30 +477,27 @@ pub(crate) fn routes<H: ApiHost>(host: Arc<H>) -> Router {
             .post(Administrators, resources::register::<H>)
             .finish(),
     );
-    let router = routed(
-        router,
+    table.register(
         "/v1/resources/{name}",
         &route()
             .small()
             .get(Users, resources::show::<H>)
             .patch(Administrators, resources::patch::<H>)
             .delete(Administrators, resources::remove::<H>)
-            .refusing(resources::found_then_405::<H>)
+            .refusing(Then::Resource)
             .finish(),
     );
-    let router = routed(
-        router,
+    table.register(
         "/v1/resources/{name}/grants",
         &route()
             .small()
             .administrators()
             .get(Administrators, resources::grants_list::<H>)
             .post(Administrators, resources::grants_give::<H>)
-            .refusing(resources::grants_then_405::<H>)
+            .refusing(Then::ResourceGrants)
             .finish(),
     );
-    let router = routed(
-        router,
+    table.register(
         "/v1/resources/{name}/grants/{group}",
         &route()
             .small()
@@ -516,46 +505,49 @@ pub(crate) fn routes<H: ApiHost>(host: Arc<H>) -> Router {
             .finish(),
     );
     // Not a path of "Resources and Grants in full": 16 MiB, as any other.
-    let router = routed(
-        router,
+    table.register(
         "/v1/resources/{name}/structure",
         &route()
             .get(Users, resources::structure::<H>)
-            .refusing(resources::found_then_405::<H>)
+            .refusing(Then::Resource)
             .finish(),
     );
-    let router = routed(
-        router,
+    table.register(
         "/v1/resources/{name}/connection",
         &route()
             .small()
             .put(Administrators, resources::connection::<H>)
             .finish(),
     );
-    let router = routed(
-        router,
+    table.register(
         "/v1/resources/{name}/location",
         &route()
             .small()
             .put(Administrators, resources::location::<H>)
             .finish(),
     );
-    let router = routed(
-        router,
+    table.register(
         "/v1/outbound-hosts",
         &route().get(Users, outbound::list::<H>).finish(),
     );
-    let router = routed(
-        router,
+    table.register(
         "/v1/outbound-hosts/{entry}",
         &route()
             .put(Administrators, outbound::add::<H>)
             .delete(Administrators, outbound::remove::<H>)
             .finish(),
     );
-    router
-        .fallback_service(ApiRoute::unknown_path(&host).with_state(Arc::clone(&host)))
-        .with_state(host)
+    let router = table
+        .router
+        .fallback_service(ApiRoute::unknown_path(&host))
+        .with_state(host);
+    (router, table.paths)
+}
+
+/// The paths `routes()` registers, from the code.
+#[cfg(test)]
+pub(crate) fn registered_paths<H: ApiHost>(host: Arc<H>) -> Vec<&'static str> {
+    built(host).1
 }
 
 #[cfg(test)]

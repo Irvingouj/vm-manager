@@ -7,15 +7,17 @@
 //!
 //! [`STYLE`] is the stylesheet, written once and never built per request.
 //! It names no address (no `url(`, `@import` or `@font-face`): the fonts
-//! are the reader's own, and the marks are inline `<svg>` ([`LOGO`] and the
+//! are the reader's own, and the marks are inline `<svg>` ([`logo`] and the
 //! notices' [`Mark`]s), so a page whose policy is `default-src 'none';
 //! style-src 'unsafe-inline'` loads nothing. [`page`] writes the shell every
-//! page shares: `<!doctype html>`, `lang="en"`, the viewport and
-//! `color-scheme` metas, the one `<style>`, the slim header and the main
-//! column or the one centred card.
+//! page shares: the doctype, `lang="en"`, the viewport and `color-scheme`
+//! metas, the one `<style>`, the slim header and the main column or the one
+//! centred card.
 //!
-//! [`escape`] writes text for HTML, and [`own_headers`] gives the platform's
-//! own answers their shared security and caching headers.
+//! Every page is built by `maud::html!`, which escapes what it interpolates
+//! (ADR 0034, rule 26): this module is the one home of the markup the pages
+//! share, and [`STYLE`] its one `PreEscaped`. [`own_headers`] gives the
+//! platform's own answers their shared security and caching headers.
 
 use bytes::Bytes;
 use http_body_util::Full;
@@ -24,6 +26,7 @@ use hyper::header::{
     RETRY_AFTER, X_CONTENT_TYPE_OPTIONS,
 };
 use hyper::{HeaderMap, Response, StatusCode};
+use maud::{DOCTYPE, Markup, PreEscaped, Render, html};
 
 /// The policy every answer of the platform's own carries.
 pub const OWN_POLICY: &str = "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
@@ -31,33 +34,17 @@ pub const OWN_POLICY: &str = "default-src 'none'; style-src 'unsafe-inline'; fra
 /// How long a `503` asks to wait, in seconds.
 const RETRY_AFTER_SECONDS: &str = "10";
 
-/// `text` escaped as HTML, for text and for an attribute's value in double
-/// quotes alike.
-pub fn escape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-/// `segment` as one path segment of a link in an attribute's value in double
-/// quotes: percent-encoded, then escaped. A name of `[a-z0-9-]` is unchanged.
+/// `segment` as one path segment of a link: percent-encoded. A name of
+/// `[a-z0-9-]` is unchanged. The attribute that holds it is escaped by
+/// `maud`; it does not encode a URL, this does.
 pub fn path_segment(segment: &str) -> String {
-    escape(&crate::percent::encode_segment(segment))
+    crate::percent::encode_segment(segment)
 }
 
-/// `value` as one query value of a link in an attribute's value in double
-/// quotes: form-urlencoded, then escaped. A name of `[a-z0-9-]` is unchanged.
+/// `value` as one query value of a link: form-urlencoded. A name of
+/// `[a-z0-9-]` is unchanged.
 pub fn query_value(value: &str) -> String {
-    escape(&url::form_urlencoded::byte_serialize(value.as_bytes()).collect::<String>())
+    url::form_urlencoded::byte_serialize(value.as_bytes()).collect::<String>()
 }
 
 /// The headers every answer of the platform's own carries.
@@ -407,11 +394,23 @@ h1{font-size:1.875rem;line-height:2.25rem}
 "#;
 
 /// The product's mark: the small vermilion triangle of the website.
-pub const LOGO: &str = "<svg class=\"logo\" viewBox=\"0 0 16 16\" aria-hidden=\"true\" focusable=\"false\"><path d=\"M1 2h14L8 15z\" fill=\"currentColor\"/></svg>";
+pub fn logo() -> Markup {
+    html! {
+        svg.logo viewBox="0 0 16 16" aria-hidden="true" focusable="false" {
+            path d="M1 2h14L8 15z" fill="currentColor" {}
+        }
+    }
+}
 
 /// The chevron drawn over a `<select>` (its own arrow is turned off so that
 /// it looks the same in every browser).
-pub const CHEVRON: &str = "<svg class=\"chevron\" viewBox=\"0 0 16 16\" aria-hidden=\"true\" focusable=\"false\"><path d=\"M4 6l4 4 4-4\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.75\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>";
+pub fn chevron() -> Markup {
+    html! {
+        svg.chevron viewBox="0 0 16 16" aria-hidden="true" focusable="false" {
+            path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" {}
+        }
+    }
+}
 
 /// The mark a notice carries beside its words, so that its kind is never
 /// said by colour alone.
@@ -428,25 +427,45 @@ pub enum Mark {
 }
 
 impl Mark {
-    /// The notice's class and its inline `<svg>`.
-    pub fn parts(self) -> (&'static str, &'static str) {
+    /// The notice's class.
+    pub fn class(self) -> &'static str {
         match self {
-            Self::Ok => (
-                "ok",
-                "<svg class=\"ico\" viewBox=\"0 0 20 20\" aria-hidden=\"true\" focusable=\"false\"><circle cx=\"10\" cy=\"10\" r=\"8.25\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\"/><path d=\"M6.5 10.25l2.25 2.25 4.75-5\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.75\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></svg>",
-            ),
-            Self::Error => (
-                "error",
-                "<svg class=\"ico\" viewBox=\"0 0 20 20\" aria-hidden=\"true\" focusable=\"false\"><circle cx=\"10\" cy=\"10\" r=\"8.25\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\"/><path d=\"M7.25 7.25l5.5 5.5M12.75 7.25l-5.5 5.5\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.75\" stroke-linecap=\"round\"/></svg>",
-            ),
-            Self::Warn => (
-                "warn",
-                "<svg class=\"ico\" viewBox=\"0 0 20 20\" aria-hidden=\"true\" focusable=\"false\"><path d=\"M10 2.75l8 14.5H2z\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linejoin=\"round\"/><path d=\"M10 8v4.25\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.75\" stroke-linecap=\"round\"/><circle cx=\"10\" cy=\"14.75\" r=\"1\" fill=\"currentColor\"/></svg>",
-            ),
-            Self::Info => (
-                "plain",
-                "<svg class=\"ico\" viewBox=\"0 0 20 20\" aria-hidden=\"true\" focusable=\"false\"><circle cx=\"10\" cy=\"10\" r=\"8.25\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.5\"/><path d=\"M10 9v5\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1.75\" stroke-linecap=\"round\"/><circle cx=\"10\" cy=\"6.25\" r=\"1\" fill=\"currentColor\"/></svg>",
-            ),
+            Self::Ok => "ok",
+            Self::Error => "error",
+            Self::Warn => "warn",
+            Self::Info => "plain",
+        }
+    }
+
+    /// The notice's inline `<svg>`.
+    pub fn svg(self) -> Markup {
+        match self {
+            Self::Ok => html! {
+                svg.ico viewBox="0 0 20 20" aria-hidden="true" focusable="false" {
+                    circle cx="10" cy="10" r="8.25" fill="none" stroke="currentColor" stroke-width="1.5" {}
+                    path d="M6.5 10.25l2.25 2.25 4.75-5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" {}
+                }
+            },
+            Self::Error => html! {
+                svg.ico viewBox="0 0 20 20" aria-hidden="true" focusable="false" {
+                    circle cx="10" cy="10" r="8.25" fill="none" stroke="currentColor" stroke-width="1.5" {}
+                    path d="M7.25 7.25l5.5 5.5M12.75 7.25l-5.5 5.5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" {}
+                }
+            },
+            Self::Warn => html! {
+                svg.ico viewBox="0 0 20 20" aria-hidden="true" focusable="false" {
+                    path d="M10 2.75l8 14.5H2z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" {}
+                    path d="M10 8v4.25" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" {}
+                    circle cx="10" cy="14.75" r="1" fill="currentColor" {}
+                }
+            },
+            Self::Info => html! {
+                svg.ico viewBox="0 0 20 20" aria-hidden="true" focusable="false" {
+                    circle cx="10" cy="10" r="8.25" fill="none" stroke="currentColor" stroke-width="1.5" {}
+                    path d="M10 9v5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" {}
+                    circle cx="10" cy="6.25" r="1" fill="currentColor" {}
+                }
+            },
         }
     }
 }
@@ -512,138 +531,173 @@ pub enum Icon {
 }
 
 impl Icon {
-    /// The drawing, 20 by 20, in the current colour.
-    pub fn svg(self) -> &'static str {
+    /// The drawing's shapes, 20 by 20, in the current colour.
+    fn shapes(self) -> Markup {
         match self {
-            Self::Open => {
-                "<svg class=\"i\" viewBox=\"0 0 20 20\" aria-hidden=\"true\" focusable=\"false\"><path d=\"M11.5 3.5h5v5M16.5 3.5L9 11M14.5 11.5v4a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1h4\"/></svg>"
-            }
-            Self::Back => {
-                "<svg class=\"i\" viewBox=\"0 0 20 20\" aria-hidden=\"true\" focusable=\"false\"><path d=\"M16 10H4.5M9 5l-5 5 5 5\"/></svg>"
-            }
-            Self::Forward => {
-                "<svg class=\"i\" viewBox=\"0 0 20 20\" aria-hidden=\"true\" focusable=\"false\"><path d=\"M4 10h11.5M11 5l5 5-5 5\"/></svg>"
-            }
-            Self::Person => {
-                "<svg class=\"i\" viewBox=\"0 0 20 20\" aria-hidden=\"true\" focusable=\"false\"><circle cx=\"10\" cy=\"6.5\" r=\"3.25\"/><path d=\"M3.5 17c.8-3.3 3.4-5 6.5-5s5.7 1.7 6.5 5\"/></svg>"
-            }
-            Self::Group => {
-                "<svg class=\"i\" viewBox=\"0 0 20 20\" aria-hidden=\"true\" focusable=\"false\"><circle cx=\"7.5\" cy=\"7\" r=\"2.75\"/><path d=\"M2 16.5c.6-2.8 2.7-4.25 5.5-4.25s4.9 1.45 5.5 4.25\"/><circle cx=\"14\" cy=\"6\" r=\"2.25\"/><path d=\"M14.5 10.75c2 .25 3.25 1.5 3.75 3.75\"/></svg>"
-            }
-            Self::Everyone => {
-                "<svg class=\"i\" viewBox=\"0 0 20 20\" aria-hidden=\"true\" focusable=\"false\"><circle cx=\"10\" cy=\"10\" r=\"7.25\"/><path d=\"M2.75 10h14.5M10 2.75c2 2.1 3 4.5 3 7.25s-1 5.15-3 7.25c-2-2.1-3-4.5-3-7.25s1-5.15 3-7.25z\"/></svg>"
-            }
-            Self::Lock => {
-                "<svg class=\"i\" viewBox=\"0 0 20 20\" aria-hidden=\"true\" focusable=\"false\"><rect x=\"4\" y=\"9\" width=\"12\" height=\"8.5\" rx=\"1.5\"/><path d=\"M7 9V6.5a3 3 0 0 1 6 0V9\"/></svg>"
-            }
-            Self::Empty => {
-                "<svg class=\"i\" viewBox=\"0 0 20 20\" aria-hidden=\"true\" focusable=\"false\"><circle cx=\"10\" cy=\"10\" r=\"6.75\" stroke-dasharray=\"2.6 2.7\"/></svg>"
-            }
-            Self::Check => {
-                "<svg class=\"i\" viewBox=\"0 0 20 20\" aria-hidden=\"true\" focusable=\"false\"><circle cx=\"10\" cy=\"10\" r=\"7.75\"/><path d=\"M6.5 10.25l2.25 2.25 4.75-5\"/></svg>"
-            }
-            Self::Warn => {
-                "<svg class=\"i\" viewBox=\"0 0 20 20\" aria-hidden=\"true\" focusable=\"false\"><path d=\"M10 2.75l8 14.5H2z\"/><path d=\"M10 8v4.25\"/><circle cx=\"10\" cy=\"14.75\" r=\".6\"/></svg>"
-            }
-            Self::Cross => {
-                "<svg class=\"i\" viewBox=\"0 0 20 20\" aria-hidden=\"true\" focusable=\"false\"><circle cx=\"10\" cy=\"10\" r=\"7.75\"/><path d=\"M7.25 7.25l5.5 5.5M12.75 7.25l-5.5 5.5\"/></svg>"
-            }
-            Self::Unknown => {
-                "<svg class=\"i\" viewBox=\"0 0 20 20\" aria-hidden=\"true\" focusable=\"false\"><circle cx=\"10\" cy=\"10\" r=\"7.75\"/><path d=\"M7.75 7.75a2.25 2.25 0 1 1 3.1 2.1c-.5.25-.85.7-.85 1.25v.4\"/><circle cx=\"10\" cy=\"14\" r=\".6\"/></svg>"
-            }
-            Self::Pending => {
-                "<svg class=\"i\" viewBox=\"0 0 20 20\" aria-hidden=\"true\" focusable=\"false\"><circle cx=\"10\" cy=\"10\" r=\"7.75\"/><circle cx=\"6.5\" cy=\"10\" r=\".6\"/><circle cx=\"10\" cy=\"10\" r=\".6\"/><circle cx=\"13.5\" cy=\"10\" r=\".6\"/></svg>"
-            }
-            Self::Later => {
-                "<svg class=\"i\" viewBox=\"0 0 20 20\" aria-hidden=\"true\" focusable=\"false\"><circle cx=\"10\" cy=\"10\" r=\"7.75\"/><path d=\"M10 6v4.25l2.75 1.75\"/></svg>"
-            }
-            Self::Terminal => {
-                "<svg class=\"i\" viewBox=\"0 0 20 20\" aria-hidden=\"true\" focusable=\"false\"><rect x=\"2.75\" y=\"3.75\" width=\"14.5\" height=\"12.5\" rx=\"1.5\"/><path d=\"M6 8l2.5 2L6 12M10.5 12.5H14\"/></svg>"
-            }
-            Self::Window => {
-                "<svg class=\"i\" viewBox=\"0 0 20 20\" aria-hidden=\"true\" focusable=\"false\"><rect x=\"2.75\" y=\"3.75\" width=\"14.5\" height=\"12.5\" rx=\"1.5\"/><path d=\"M2.75 7.75h14.5\"/></svg>"
-            }
-            Self::Leave => {
-                "<svg class=\"i\" viewBox=\"0 0 20 20\" aria-hidden=\"true\" focusable=\"false\"><path d=\"M8 3.5H4.5a1 1 0 0 0-1 1v11a1 1 0 0 0 1 1H8M12.5 6.5L16 10l-3.5 3.5M16 10H7.5\"/></svg>"
-            }
-            Self::Shield => {
-                "<svg class=\"i\" viewBox=\"0 0 20 20\" aria-hidden=\"true\" focusable=\"false\"><path d=\"M10 2.5l6 2.25v4.5c0 3.9-2.55 6.9-6 8.25-3.45-1.35-6-4.35-6-8.25v-4.5z\"/><path d=\"M7.5 10l1.75 1.75 3.25-3.5\"/></svg>"
-            }
-            Self::Activity => {
-                "<svg class=\"i\" viewBox=\"0 0 20 20\" aria-hidden=\"true\" focusable=\"false\"><path d=\"M2.5 10.5h3l2-5 3.5 9 2-4h4.5\"/></svg>"
-            }
-            Self::Log => {
-                "<svg class=\"i\" viewBox=\"0 0 20 20\" aria-hidden=\"true\" focusable=\"false\"><path d=\"M7.5 5.5h9M7.5 10h9M7.5 14.5h9\"/><circle cx=\"4\" cy=\"5.5\" r=\".6\"/><circle cx=\"4\" cy=\"10\" r=\".6\"/><circle cx=\"4\" cy=\"14.5\" r=\".6\"/></svg>"
-            }
-            Self::Database => {
-                "<svg class=\"i\" viewBox=\"0 0 20 20\" aria-hidden=\"true\" focusable=\"false\"><ellipse cx=\"10\" cy=\"5\" rx=\"6\" ry=\"2.25\"/><path d=\"M4 5v10c0 1.25 2.7 2.25 6 2.25s6-1 6-2.25V5M4 10c0 1.25 2.7 2.25 6 2.25s6-1 6-2.25\"/></svg>"
-            }
-            Self::File => {
-                "<svg class=\"i\" viewBox=\"0 0 20 20\" aria-hidden=\"true\" focusable=\"false\"><path d=\"M5 2.75h6l4 4v10.5H5z\"/><path d=\"M11 2.75v4h4\"/></svg>"
-            }
-            Self::Server => {
-                "<svg class=\"i\" viewBox=\"0 0 20 20\" aria-hidden=\"true\" focusable=\"false\"><rect x=\"3\" y=\"3.5\" width=\"14\" height=\"5.5\" rx=\"1.25\"/><rect x=\"3\" y=\"11\" width=\"14\" height=\"5.5\" rx=\"1.25\"/><path d=\"M6 6.25h.01M6 13.75h.01\"/></svg>"
-            }
-            Self::Stop => {
-                "<svg class=\"i\" viewBox=\"0 0 20 20\" aria-hidden=\"true\" focusable=\"false\"><circle cx=\"10\" cy=\"10\" r=\"7.25\"/><path d=\"M4.9 15.1L15.1 4.9\"/></svg>"
-            }
-            Self::Play => {
-                "<svg class=\"i\" viewBox=\"0 0 20 20\" aria-hidden=\"true\" focusable=\"false\"><path d=\"M6.5 4.5v11l9-5.5z\"/></svg>"
-            }
-            Self::Outbound => {
-                "<svg class=\"i\" viewBox=\"0 0 20 20\" aria-hidden=\"true\" focusable=\"false\"><circle cx=\"7.5\" cy=\"11.5\" r=\"4.75\"/><path d=\"M10.5 8.5l6.5-5.5M12.5 3h4.5v4.5\"/></svg>"
-            }
+            Self::Open => html! {
+                path d="M11.5 3.5h5v5M16.5 3.5L9 11M14.5 11.5v4a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1h4" {}
+            },
+            Self::Back => html! {
+                path d="M16 10H4.5M9 5l-5 5 5 5" {}
+            },
+            Self::Forward => html! {
+                path d="M4 10h11.5M11 5l5 5-5 5" {}
+            },
+            Self::Person => html! {
+                circle cx="10" cy="6.5" r="3.25" {}
+                path d="M3.5 17c.8-3.3 3.4-5 6.5-5s5.7 1.7 6.5 5" {}
+            },
+            Self::Group => html! {
+                circle cx="7.5" cy="7" r="2.75" {}
+                path d="M2 16.5c.6-2.8 2.7-4.25 5.5-4.25s4.9 1.45 5.5 4.25" {}
+                circle cx="14" cy="6" r="2.25" {}
+                path d="M14.5 10.75c2 .25 3.25 1.5 3.75 3.75" {}
+            },
+            Self::Everyone => html! {
+                circle cx="10" cy="10" r="7.25" {}
+                path d="M2.75 10h14.5M10 2.75c2 2.1 3 4.5 3 7.25s-1 5.15-3 7.25c-2-2.1-3-4.5-3-7.25s1-5.15 3-7.25z" {}
+            },
+            Self::Lock => html! {
+                rect x="4" y="9" width="12" height="8.5" rx="1.5" {}
+                path d="M7 9V6.5a3 3 0 0 1 6 0V9" {}
+            },
+            Self::Empty => html! {
+                circle cx="10" cy="10" r="6.75" stroke-dasharray="2.6 2.7" {}
+            },
+            Self::Check => html! {
+                circle cx="10" cy="10" r="7.75" {}
+                path d="M6.5 10.25l2.25 2.25 4.75-5" {}
+            },
+            Self::Warn => html! {
+                path d="M10 2.75l8 14.5H2z" {}
+                path d="M10 8v4.25" {}
+                circle cx="10" cy="14.75" r=".6" {}
+            },
+            Self::Cross => html! {
+                circle cx="10" cy="10" r="7.75" {}
+                path d="M7.25 7.25l5.5 5.5M12.75 7.25l-5.5 5.5" {}
+            },
+            Self::Unknown => html! {
+                circle cx="10" cy="10" r="7.75" {}
+                path d="M7.75 7.75a2.25 2.25 0 1 1 3.1 2.1c-.5.25-.85.7-.85 1.25v.4" {}
+                circle cx="10" cy="14" r=".6" {}
+            },
+            Self::Pending => html! {
+                circle cx="10" cy="10" r="7.75" {}
+                circle cx="6.5" cy="10" r=".6" {}
+                circle cx="10" cy="10" r=".6" {}
+                circle cx="13.5" cy="10" r=".6" {}
+            },
+            Self::Later => html! {
+                circle cx="10" cy="10" r="7.75" {}
+                path d="M10 6v4.25l2.75 1.75" {}
+            },
+            Self::Terminal => html! {
+                rect x="2.75" y="3.75" width="14.5" height="12.5" rx="1.5" {}
+                path d="M6 8l2.5 2L6 12M10.5 12.5H14" {}
+            },
+            Self::Window => html! {
+                rect x="2.75" y="3.75" width="14.5" height="12.5" rx="1.5" {}
+                path d="M2.75 7.75h14.5" {}
+            },
+            Self::Leave => html! {
+                path d="M8 3.5H4.5a1 1 0 0 0-1 1v11a1 1 0 0 0 1 1H8M12.5 6.5L16 10l-3.5 3.5M16 10H7.5" {}
+            },
+            Self::Shield => html! {
+                path d="M10 2.5l6 2.25v4.5c0 3.9-2.55 6.9-6 8.25-3.45-1.35-6-4.35-6-8.25v-4.5z" {}
+                path d="M7.5 10l1.75 1.75 3.25-3.5" {}
+            },
+            Self::Activity => html! {
+                path d="M2.5 10.5h3l2-5 3.5 9 2-4h4.5" {}
+            },
+            Self::Log => html! {
+                path d="M7.5 5.5h9M7.5 10h9M7.5 14.5h9" {}
+                circle cx="4" cy="5.5" r=".6" {}
+                circle cx="4" cy="10" r=".6" {}
+                circle cx="4" cy="14.5" r=".6" {}
+            },
+            Self::Database => html! {
+                ellipse cx="10" cy="5" rx="6" ry="2.25" {}
+                path d="M4 5v10c0 1.25 2.7 2.25 6 2.25s6-1 6-2.25V5M4 10c0 1.25 2.7 2.25 6 2.25s6-1 6-2.25" {}
+            },
+            Self::File => html! {
+                path d="M5 2.75h6l4 4v10.5H5z" {}
+                path d="M11 2.75v4h4" {}
+            },
+            Self::Server => html! {
+                rect x="3" y="3.5" width="14" height="5.5" rx="1.25" {}
+                rect x="3" y="11" width="14" height="5.5" rx="1.25" {}
+                path d="M6 6.25h.01M6 13.75h.01" {}
+            },
+            Self::Stop => html! {
+                circle cx="10" cy="10" r="7.25" {}
+                path d="M4.9 15.1L15.1 4.9" {}
+            },
+            Self::Play => html! {
+                path d="M6.5 4.5v11l9-5.5z" {}
+            },
+            Self::Outbound => html! {
+                circle cx="7.5" cy="11.5" r="4.75" {}
+                path d="M10.5 8.5l6.5-5.5M12.5 3h4.5v4.5" {}
+            },
+        }
+    }
+
+    /// The drawing as a mark hidden from a screen reader.
+    pub fn svg(self) -> Markup {
+        html! {
+            svg.i viewBox="0 0 20 20" aria-hidden="true" focusable="false" { (self.shapes()) }
         }
     }
 }
 
 /// `icon` and its words for a reader who cannot see it, hidden from sight
-/// (`words`, HTML, escaped already; empty for a mark whose words are
-/// visible beside it).
-pub fn icon(icon: Icon, words: &str) -> String {
-    if words.is_empty() {
-        icon.svg().to_owned()
-    } else {
-        format!("{}<span class=\"vh\">{words}</span>", icon.svg())
+/// (`words` plain text; empty for a mark whose words are visible beside
+/// it).
+pub fn icon(icon: Icon, words: &str) -> Markup {
+    html! {
+        (icon.svg())
+        @if !words.is_empty() {
+            span.vh { (words) }
+        }
     }
 }
 
 /// `icon` as a mark that carries meaning by itself: an image with a name
 /// (`role="img"`, `aria-label` of `name`, the platform's own words), with
 /// `class` beside `i` for its colour.
-pub fn named(icon: Icon, name: &str, class: &str) -> String {
-    icon.svg()
-        .replacen("class=\"i\"", &format!("class=\"i {class}\""), 1)
-        .replacen(
-            "aria-hidden=\"true\" focusable=\"false\"",
-            &format!("role=\"img\" aria-label=\"{name}\" focusable=\"false\""),
-            1,
-        )
+pub fn named(icon: Icon, name: &str, class: &str) -> Markup {
+    html! {
+        svg class={"i " (class)} viewBox="0 0 20 20" role="img" aria-label=(name) focusable="false" {
+            (icon.shapes())
+        }
+    }
 }
 
 /// A page's one `<h1>` with the mark of its state before it (`mark`'s
 /// colour and drawing), so that the state is seen before it is read:
-/// `words` (HTML) are the title.
-pub fn state_title(mark: Mark, icon: Icon, words: &str) -> String {
-    let (class, _) = mark.parts();
-    format!(
-        "<h1 class=\"state {}\">{}<span>{words}</span></h1>",
-        if class == "error" { "err" } else { class },
-        icon.svg()
-    )
+/// `words` are the title.
+pub fn state_title(mark: Mark, icon: Icon, words: impl Render) -> Markup {
+    let class = mark.class();
+    html! {
+        h1 class={"state " (if class == "error" { "err" } else { class })} {
+            (icon.svg())
+            span { (words) }
+        }
+    }
 }
 
 /// Which family of pages a page is of: what its header says.
 #[derive(Clone, Copy)]
 pub enum Place<'a> {
     /// The Dashboard: the mark is a link to its list, and the header's
-    /// right holds whom it is for (`who`, HTML).
-    Dashboard { who: &'a str },
+    /// right holds whom it is for (`who`).
+    Dashboard { who: &'a Markup },
     /// The sign-in address, and the pages an Application's address answers
     /// in the platform's name: the mark and the name, then which
-    /// installation it is (`installation`, its domain, HTML escaped
-    /// already) when it is known. No word of a place: the person may be
-    /// signing out, or refused an Application, not signing in.
+    /// installation it is (`installation`, its domain) when it is known.
+    /// No word of a place: the person may be signing out, or refused an
+    /// Application, not signing in.
     SignIn { installation: Option<&'a str> },
     /// The local run (`vibe dev`).
     LocalRun,
@@ -660,58 +714,115 @@ pub enum Layout {
     Card,
 }
 
-/// A whole page: `title` is the `<title>` (HTML, escaped already), `main`
-/// the content (HTML, everything not the platform's own escaped already).
-pub fn page(title: &str, place: Place<'_>, layout: Layout, main: &str) -> String {
-    let (brand, right) = match place {
-        Place::Dashboard { who } => (
-            format!(
-                "<a class=\"brand\" href=\"/\">{LOGO}<span>Vibe Manager</span><span class=\"place\">Dashboard</span></a>"
-            ),
-            who,
-        ),
-        Place::SignIn { installation } => (
-            brand_text(installation.map(|at| format!("<span class=\"place host\">{at}</span>"))),
-            "",
-        ),
-        Place::LocalRun => (
-            brand_text(Some("<span class=\"place\">Local run</span>".to_owned())),
-            "",
-        ),
-        Place::Tool => (
-            brand_text(Some("<span class=\"place\">The tool</span>".to_owned())),
-            "",
-        ),
-    };
-    let (open, close) = match layout {
-        Layout::Column => ("<main class=\"column\">", "</main>"),
-        Layout::Card => ("<main class=\"lone\"><div class=\"card\">", "</div></main>"),
-    };
-    format!(
-        "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">\
-         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
-         <meta name=\"color-scheme\" content=\"light dark\">\
-         <title>{title}</title><style>{STYLE}</style></head>\n\
-         <body><header class=\"top\"><div class=\"top-in\">{brand}{right}</div></header>\n\
-         {open}{main}{close}</body></html>\n"
-    )
+/// A whole page: `title` is the `<title>`, `main` the content.
+pub fn page(title: &str, place: Place<'_>, layout: Layout, main: &Markup) -> Markup {
+    html! {
+        (DOCTYPE)
+        html lang="en" {
+            head {
+                meta charset="utf-8";
+                meta name="viewport" content="width=device-width, initial-scale=1";
+                meta name="color-scheme" content="light dark";
+                title { (title) }
+                // The one constant text the program owns that is not
+                // markup (rule 26): the stylesheet.
+                style { (PreEscaped(STYLE)) }
+            }
+            body {
+                header.top {
+                    div.top-in {
+                        @match place {
+                            Place::Dashboard { who } => {
+                                a.brand href="/" {
+                                    (logo())
+                                    span { "Vibe Manager" }
+                                    span.place { "Dashboard" }
+                                }
+                                (who)
+                            }
+                            Place::SignIn { installation } => {
+                                (brand_text(installation.map(|at| html! { span.place.host { (at) } })))
+                            }
+                            Place::LocalRun => {
+                                (brand_text(Some(html! { span.place { "Local run" } })))
+                            }
+                            Place::Tool => {
+                                (brand_text(Some(html! { span.place { "The tool" } })))
+                            }
+                        }
+                    }
+                }
+                @match layout {
+                    Layout::Column => main.column { (main) },
+                    Layout::Card => main.lone { div.card { (main) } },
+                }
+            }
+        }
+    }
 }
 
 /// The header's mark and name with no link (a page of the sign-in address
 /// or of the local run promises its links, and this is none of them), and
-/// `place` (HTML) after them.
-fn brand_text(place: Option<String>) -> String {
-    format!(
-        "<span class=\"brand\">{LOGO}<span>Vibe Manager</span>{}</span>",
-        place.unwrap_or_default()
-    )
+/// `place` after them.
+fn brand_text(place: Option<Markup>) -> Markup {
+    html! {
+        span.brand {
+            (logo())
+            span { "Vibe Manager" }
+            @if let Some(place) = place { (place) }
+        }
+    }
 }
 
-/// A notice: its mark and `words` (HTML), in a `<p>` with `attributes`
-/// (HTML, e.g. `role="status" data-vm-notice="shared"`).
-pub fn notice(mark: Mark, attributes: &str, words: &str) -> String {
-    let (class, svg) = mark.parts();
-    format!("<p class=\"notice {class}\" {attributes}>{svg}<span>{words}</span></p>")
+/// The `role` of a notice.
+#[derive(Clone, Copy)]
+pub enum Role {
+    /// `status`: said politely.
+    Status,
+    /// `alert`: said at once.
+    Alert,
+}
+
+impl Role {
+    fn word(self) -> &'static str {
+        match self {
+            Self::Status => "status",
+            Self::Alert => "alert",
+        }
+    }
+}
+
+/// The attributes a notice carries beside its class, in the order they are
+/// written: all `None` for a notice that has none.
+#[derive(Clone, Copy, Default)]
+pub struct NoticeAttrs<'a> {
+    pub id: Option<&'a str>,
+    pub role: Option<Role>,
+    /// `data-vm-notice`.
+    pub notice: Option<&'a str>,
+    /// `data-vm-error`.
+    pub error: Option<&'a str>,
+    /// `data-vm-unusable`.
+    pub unusable: Option<&'a str>,
+    /// `data-vm-disabled-notice`, a flag.
+    pub disabled_notice: bool,
+}
+
+/// A notice: its mark and `words`, in a `<p>` with `attrs`.
+pub fn notice(mark: Mark, attrs: NoticeAttrs<'_>, words: impl Render) -> Markup {
+    html! {
+        p class={"notice " (mark.class())}
+            id=[attrs.id]
+            role=[attrs.role.map(Role::word)]
+            data-vm-notice=[attrs.notice]
+            data-vm-error=[attrs.error]
+            data-vm-unusable=[attrs.unusable]
+            data-vm-disabled-notice[attrs.disabled_notice]
+        {
+            (mark.svg())
+            span { (words) }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -719,13 +830,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_path_segment_is_encoded_then_escaped() {
+    fn a_path_segment_is_encoded() {
         assert_eq!(path_segment("my-app-2"), "my-app-2");
         assert_eq!(path_segment("a b/\"<'&"), "a%20b%2F%22%3C%27%26");
     }
 
     #[test]
-    fn a_query_value_is_form_encoded_then_escaped() {
+    fn a_query_value_is_form_encoded() {
         assert_eq!(query_value("my-app-2"), "my-app-2");
         assert_eq!(query_value("a b/\"<'&"), "a+b%2F%22%3C%27%26");
     }
@@ -746,9 +857,11 @@ mod tests {
                 installation: Some("vm.test"),
             },
             Layout::Card,
-            "<h1>T</h1>",
-        );
+            &html! { h1 { "T" } },
+        )
+        .into_string();
         assert_eq!(html.matches("<style>").count(), 1);
+        assert!(html.starts_with("<!DOCTYPE html>"));
         assert!(html.contains("<html lang=\"en\">"));
         assert!(html.contains("<meta name=\"color-scheme\" content=\"light dark\">"));
         assert!(html.contains("<meta name=\"viewport\""));
@@ -761,19 +874,78 @@ mod tests {
     }
 
     #[test]
+    fn a_title_and_an_installation_are_escaped() {
+        let html = page(
+            "<b>&",
+            Place::SignIn {
+                installation: Some("\"><i>"),
+            },
+            Layout::Column,
+            &html! {},
+        )
+        .into_string();
+        assert!(html.contains("<title>&lt;b&gt;&amp;</title>"), "{html}");
+        assert!(html.contains("&quot;&gt;&lt;i&gt;"), "{html}");
+        assert!(!html.contains("<i>") && !html.contains("<b>"), "{html}");
+    }
+
+    #[test]
     fn a_named_mark_is_an_image_with_a_name_and_not_hidden() {
-        let mark = named(Icon::Check, "Allowed", "mark allowed");
+        let mark = named(Icon::Check, "Allowed", "mark allowed").into_string();
         assert!(mark.starts_with("<svg class=\"i mark allowed\""));
         assert!(mark.contains("role=\"img\" aria-label=\"Allowed\""));
         assert!(!mark.contains("aria-hidden"));
     }
 
     #[test]
+    fn a_mark_closes_its_shapes() {
+        // An unclosed `<path>` in an `<svg>` would swallow the shapes after it.
+        let group = Icon::Group.svg().into_string();
+        assert_eq!(
+            group.matches("<path").count(),
+            group.matches("</path>").count()
+        );
+        assert_eq!(
+            group.matches("<circle").count(),
+            group.matches("</circle>").count()
+        );
+    }
+
+    #[test]
     fn a_state_title_is_one_h1_with_its_mark() {
-        let title = state_title(Mark::Error, Icon::Cross, "Not changed");
+        let title = state_title(Mark::Error, Icon::Cross, "Not changed").into_string();
         assert!(title.starts_with("<h1 class=\"state err\"><svg"));
         assert!(title.ends_with("<span>Not changed</span></h1>"));
-        assert!(icon(Icon::Lock, "Locked").contains("<span class=\"vh\">Locked</span>"));
-        assert_eq!(icon(Icon::Lock, ""), Icon::Lock.svg());
+        assert!(
+            icon(Icon::Lock, "Locked")
+                .into_string()
+                .contains("<span class=\"vh\">Locked</span>")
+        );
+        assert_eq!(
+            icon(Icon::Lock, "").into_string(),
+            Icon::Lock.svg().into_string()
+        );
+    }
+
+    #[test]
+    fn a_notice_writes_only_the_attributes_it_has() {
+        let none = notice(Mark::Warn, NoticeAttrs::default(), "x").into_string();
+        assert!(none.starts_with("<p class=\"notice warn\"><svg"), "{none}");
+        let some = notice(
+            Mark::Ok,
+            NoticeAttrs {
+                role: Some(Role::Status),
+                notice: Some("a\"b"),
+                ..NoticeAttrs::default()
+            },
+            "x",
+        )
+        .into_string();
+        assert!(
+            some.starts_with(
+                "<p class=\"notice ok\" role=\"status\" data-vm-notice=\"a&quot;b\"><svg"
+            ),
+            "{some}"
+        );
     }
 }

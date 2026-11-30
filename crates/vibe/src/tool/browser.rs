@@ -59,6 +59,8 @@ use super::{Ending, Exit, failed, json_of, not_success, refusal, unexpected};
 use crate::credentials::secret::Secret;
 use crate::oidc::tool::{check_code, shown_code};
 use crate::oidc::under_way::MAX_MACHINE;
+use maud::html;
+
 use crate::theme::{self, Icon, Layout, Mark, Place};
 use crate::tool_credentials::MAX_PRESENTED;
 
@@ -337,38 +339,38 @@ fn page(said: Said) -> String {
     let (title, main) = match said {
         Said::SignedIn => (
             "Signed in",
-            format!(
-                "{}<p role=\"status\">You can close this page and go back to the tool.</p>",
-                theme::state_title(Mark::Ok, Icon::Check, "The tool is signed in")
-            ),
+            html! {
+                (theme::state_title(Mark::Ok, Icon::Check, "The tool is signed in"))
+                p role="status" { "You can close this page and go back to the tool." }
+            },
         ),
         Said::NotYet => (
             "Not signed in",
-            format!(
-                "{}<p>This answer is not for the sign-in the tool is waiting for. Run <code>vibe sign-in</code> again if it has ended.</p>",
-                theme::state_title(Mark::Error, Icon::Cross, "The tool is not signed in")
-            ),
+            html! {
+                (theme::state_title(Mark::Error, Icon::Cross, "The tool is not signed in"))
+                p { "This answer is not for the sign-in the tool is waiting for. Run " code { "vibe sign-in" } " again if it has ended." }
+            },
         ),
         Said::Failed => (
             "Not signed in",
-            format!(
-                "{}<p>See what the tool says, then run <code>vibe sign-in</code> again.</p>",
-                theme::state_title(
+            html! {
+                (theme::state_title(
                     Mark::Error,
                     Icon::Cross,
-                    "The tool could not finish signing in"
-                )
-            ),
+                    "The tool could not finish signing in",
+                ))
+                p { "See what the tool says, then run " code { "vibe sign-in" } " again." }
+            },
         ),
         Said::NotHere => (
             "Not here",
-            format!(
-                "{}<p class=\"soft\">This address is the tool's own, for the sign-in it is waiting for.</p>",
-                theme::state_title(Mark::Info, Icon::Unknown, "Nothing is here")
-            ),
+            html! {
+                (theme::state_title(Mark::Info, Icon::Unknown, "Nothing is here"))
+                p.soft { "This address is the tool's own, for the sign-in it is waiting for." }
+            },
         ),
     };
-    theme::page(title, Place::Tool, Layout::Card, &main)
+    theme::page(title, Place::Tool, Layout::Card, &main).into_string()
 }
 
 /// The grant of `GET /?grant=<...>`: only that request, a query of exactly

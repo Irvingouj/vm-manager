@@ -59,4 +59,21 @@ disallowed-types = [
   { path = "futures::channel::mpsc::UnboundedReceiver", reason = "unbounded: use futures::channel::mpsc::Receiver", allow-invalid = true },
   { path = "futures_channel::mpsc::UnboundedSender", reason = "unbounded: use futures_channel::mpsc::Sender", allow-invalid = true },
   { path = "futures_channel::mpsc::UnboundedReceiver", reason = "unbounded: use futures_channel::mpsc::Receiver", allow-invalid = true },
+  # Entries for what the crate's features leave out (`json`, `form`, `query` are off,
+  # Cargo.toml) are `allow-invalid`; `RawQuery` is not listed: the Dashboard's one page
+  # that reads its raw query is a counted exception of structure_http.rs: the feature missing is the first refusal.
+  # The API's HTTP is built one way (AGENTS.md rule 17, ADR 0030): a body is read by
+  # `ApiJson`, a query by `ApiQuery`, a segment by `Named` or `RawSegment`. Axum's own
+  # readers take a broken escape, read `+` as a plus, a repeated key last and a member
+  # no type has; however they are imported, a use of one is refused here.
+  { path = "axum::Json", reason = "a body is read by ApiJson (crates/vibe/src/api/extract.rs), which refuses what the contract refuses", allow-invalid = true },
+  { path = "axum::Form", reason = "a form is read by PageForm (crates/vibe/src/page_input.rs)", allow-invalid = true },
+  { path = "axum::extract::Query", reason = "a query is read by ApiQuery or PageQuery, strictly", allow-invalid = true },
+  { path = "axum::extract::Path", reason = "a segment is read by Named or RawSegment (API), Name (pages)", allow-invalid = true },
+  { path = "axum::extract::RawForm", reason = "a form is read by PageForm", allow-invalid = true },
+  { path = "axum::extract::RawPathParams", reason = "a segment is read by Named or RawSegment, Name", allow-invalid = true },
+  { path = "axum::extract::rejection::JsonRejection", reason = "no axum Json is used", allow-invalid = true },
+  { path = "axum_extra::extract::Query", reason = "a query is read by ApiQuery or PageQuery", allow-invalid = true },
+  { path = "axum_extra::extract::Form", reason = "a form is read by PageForm", allow-invalid = true },
+  { path = "axum_extra::extract::Json", reason = "a body is read by ApiJson", allow-invalid = true },
 ]
