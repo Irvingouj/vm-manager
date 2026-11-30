@@ -5,8 +5,8 @@
 //! the Declared access its `manifest` printed.
 //!
 //! What each call answers and that it is exactly one host operation;
-//! refusals as `Refused` with the kinds of a mismatch, failures as
-//! `OperationFailed`, and what escapes `fetch`; arguments of the wrong type
+//! refusals as `PlatformError` with the kinds of a mismatch, failures as
+//! `PlatformError` too, and what escapes `fetch`; arguments of the wrong type
 //! a `TypeError` with nothing sent; a body put and read back with the
 //! readers, and an upload of the request's own body; hostile keys forced
 //! past the types. The body as a stream, every kind a put takes and what
@@ -272,9 +272,13 @@ fn assert_refused(answer: &Value, refusal: &Value, context: &str) {
     let error = &answer["error"];
     assert_eq!(
         error["isRefused"], true,
-        "{context}: expected a `Refused`, got {answer}"
+        "{context}: expected a `PlatformError` that is a refusal, got {answer}"
     );
-    assert_eq!(error["name"], "Refused", "{context}: {answer}");
+    assert_eq!(error["name"], "PlatformError", "{context}: {answer}");
+    assert_eq!(
+        error["errorCode"], refusal["reason"],
+        "{context}: expected error.code to be the reason, got {answer}"
+    );
     assert_eq!(error["isError"], true, "{context}: {answer}");
     assert_eq!(
         &error["refusal"], refusal,
@@ -290,7 +294,7 @@ fn assert_refused(answer: &Value, refusal: &Value, context: &str) {
 }
 
 #[test]
-fn refusals_reject_with_refused_and_a_mismatch_carries_the_kinds() {
+fn refusals_reject_with_a_platform_error_and_a_mismatch_carries_the_kinds() {
     let s = files();
     let before = tree(&s.place.base);
     assert_refused(
@@ -341,15 +345,17 @@ fn refusals_reject_with_refused_and_a_mismatch_carries_the_kinds() {
 }
 
 #[test]
-fn a_failure_rejects_with_operation_failed_and_what_escapes_fetch_is_a_403_or_the_fixed_500() {
+fn a_failure_rejects_with_a_platform_error_and_what_escapes_fetch_is_a_403_or_the_fixed_500() {
     let s = files();
     let failed = caught(&s, &wanda(), "invalid-key");
     let error = &failed["error"];
     assert_eq!(
         error["isOperationFailed"], true,
-        "expected an `OperationFailed`, got {failed}"
+        "expected a `PlatformError` that is not a refusal, got {failed}"
     );
     assert_eq!(error["isError"], true, "{failed}");
+    assert_eq!(error["name"], "PlatformError", "{failed}");
+    assert_eq!(error["errorCode"], "invalid-key", "{failed}");
     assert_eq!(error["kind"], "invalid-key", "{failed}");
     assert_eq!(
         error["detail"]["kind"], "invalid-key",
@@ -484,7 +490,7 @@ fn hostile_keys_forced_past_the_types_end_at_the_host() {
                     answer["error"]["detail"]["rule"].as_str()
                 ),
                 (Some("invalid-key"), Some(rule)),
-                "{operation} of {label}: expected OperationFailed invalid-key {rule}, got {answer}"
+                "{operation} of {label}: expected a PlatformError, code invalid-key, rule {rule}, got {answer}"
             );
         }
         let listed = &body["answers"][label]["list"];

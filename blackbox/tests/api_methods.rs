@@ -126,7 +126,6 @@ fn head_and_options_are_405_on_the_api_and_are_not_answered_as_get() {
         "/v1/applications/board",
         "/v1/applications/board/versions",
         "/v1/applications/board/logs",
-        "/v1/resources",
     ] {
         for method in ["HEAD", "OPTIONS"] {
             let answer = vm.api_as(&alice()).request(path).method(method).send();
@@ -143,6 +142,28 @@ fn head_and_options_are_405_on_the_api_and_are_not_answered_as_get() {
                 "{context}: expected `allow` to list GET and neither HEAD nor OPTIONS, got {listed:?}"
             );
         }
+    }
+    // `/v1/resources` has `GET` for every User and `POST` for administrators
+    // only, and every other method is the administrators' (as before the
+    // move to axum): a User who is not one is `403` first, for `HEAD` and
+    // `OPTIONS` as for `POST`; an administrator is told `405`.
+    for method in ["HEAD", "OPTIONS", "POST", "DELETE"] {
+        let answer = vm
+            .api_as(&alice())
+            .request("/v1/resources")
+            .method(method)
+            .send();
+        assert_api_error_or_empty_403(&answer, method);
+    }
+    for method in ["HEAD", "OPTIONS", "DELETE"] {
+        let answer = vm
+            .api_as(&administrator())
+            .request("/v1/resources")
+            .method(method)
+            .send();
+        assert_eq!(answer.status, 405, "{method}: {}", answer.describe());
+        let listed = allowed(&answer);
+        assert_eq!(listed, set(&["GET", "POST"]), "{method}");
     }
     // A `GET` of the same paths is answered, and an answer that is not a
     // `405` has no `allow`.
@@ -177,5 +198,14 @@ fn head_is_refused_after_who_is_calling_as_any_other_method_is() {
             .method(method)
             .send();
         assert_eq!(answer.status, 403, "{method}: {}", answer.describe());
+    }
+}
+
+/// `403` for who is not a Platform administrator; a `HEAD` answer has no body
+/// to read a reason from.
+fn assert_api_error_or_empty_403(answer: &Response, method: &str) {
+    assert_eq!(answer.status, 403, "{method}: {}", answer.describe());
+    if method != "HEAD" {
+        assert_api_error(answer, 403, "not-an-administrator");
     }
 }

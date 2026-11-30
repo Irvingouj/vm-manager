@@ -54,10 +54,10 @@ use crate::hidden::Hidden;
 use crate::log;
 
 /// The variable that names the certificate file.
-pub const CERT_VARIABLE: &str = crate::config::TLS_CERT_FILE;
+pub const CERT_VARIABLE: &str = crate::config::Variable::TlsCertFile.name();
 
 /// The variable that names the key file.
-pub const KEY_VARIABLE: &str = crate::config::TLS_KEY_FILE;
+pub const KEY_VARIABLE: &str = crate::config::Variable::TlsKeyFile.name();
 
 /// The largest file taken, of either.
 pub const MAX_FILE_BYTES: u64 = 1024 * 1024;

@@ -4,8 +4,8 @@
 //! `default-src 'none'`, `frame-ancestors 'none'` and `form-action
 //! 'self'`), the one theme of the platform's pages (crate::theme), no
 //! script, no outside resource.
-//! Everything that is not the platform's own text is escaped as HTML
-//! (`theme::escape`), in text and in attributes alike.
+//! Every page is built by `maud::html!`, which escapes everything that is
+//! interpolated, in text and in attributes alike (ADR 0034, rule 26).
 //!
 //! The `data-vm-...` attributes are what the contract names for a test (and
 //! a Coding agent) to read; the page says the same for a person, by the
@@ -34,11 +34,12 @@ use bytes::Bytes;
 use http_body_util::Full;
 use hyper::header::{ALLOW, CONTENT_TYPE, HeaderValue, LOCATION};
 use hyper::{Response, StatusCode};
+use maud::{Markup, html};
 
 use super::Seen;
 use crate::registry::{Declaration, Declared, MAX_SHARED_WITH, Named};
 use crate::resources::level_name;
-use crate::theme::{self, CHEVRON, Icon, Layout, Mark, Place, escape, own_headers, retry_after};
+use crate::theme::{self, Icon, Layout, Mark, NoticeAttrs, Place, Role, own_headers, retry_after};
 use crate::user::User;
 
 type Answer = Response<Full<Bytes>>;
@@ -91,10 +92,10 @@ impl<'a> Person<'a> {
         }
     }
 
-    /// The attributes of a person's element beyond its kind and id:
-    /// `data-vm-unseen` for one never seen.
-    pub(super) fn marks(&self) -> &'static str {
-        if self.unseen { " data-vm-unseen" } else { "" }
+    /// Whether the person's element carries `data-vm-unseen`: one never
+    /// seen.
+    pub(super) fn is_unseen(&self) -> bool {
+        self.unseen
     }
 
     /// `user`, `group` or `everyone`, and the id or the Group.
@@ -111,52 +112,43 @@ impl<'a> Person<'a> {
     /// loudest, the email and the id small beneath it; for one the
     /// platform has never seen, a mark and words saying so and to check
     /// the id, as the tool says it (crate::tool::sharing's `entry_words`).
-    pub(super) fn row(&self) -> String {
+    pub(super) fn row(&self) -> Markup {
         match self.named {
-            Named::User(id) => {
-                let mut lines = String::new();
-                let id = escape(id);
-                match (self.name, self.email) {
-                    (Some(name), email) => {
-                        lines.push_str(&format!("<span class=\"name\">{}</span>", escape(name)));
-                        lines.push_str("<span class=\"more\">");
-                        if let Some(email) = email {
-                            lines.push_str(&escape(email));
+            Named::User(id) => html! {
+                (theme::icon(Icon::Person, "A person:"))
+                span.lines {
+                    @match (self.name, self.email) {
+                        (Some(name), email) => {
+                            span.name { (name) }
+                            span.more {
+                                @if let Some(email) = email { (email) }
+                                code.id { (id) }
+                            }
                         }
-                        lines.push_str(&format!("<code class=\"id\">{id}</code></span>"));
+                        (None, Some(email)) => {
+                            span.name { (email) }
+                            span.more { code.id { (id) } }
+                        }
+                        (None, None) => {
+                            span.name { code.id.as-name { (id) } }
+                        }
                     }
-                    (None, Some(email)) => {
-                        lines.push_str(&format!(
-                            "<span class=\"name\">{}</span><span class=\"more\"><code class=\"id\">{id}</code></span>",
-                            escape(email)
-                        ));
-                    }
-                    (None, None) => {
-                        lines.push_str(&format!(
-                            "<span class=\"name\"><code class=\"id as-name\">{id}</code></span>"
-                        ));
+                    @if self.unseen {
+                        span.unseen {
+                            (Icon::Warn.svg())
+                            "not seen signing in here yet: check the id"
+                        }
                     }
                 }
-                if self.unseen {
-                    lines.push_str(&format!(
-                        "<span class=\"unseen\">{}not seen signing in here yet: check the id</span>",
-                        Icon::Warn.svg()
-                    ));
-                }
-                format!(
-                    "{}<span class=\"lines\">{lines}</span>",
-                    theme::icon(Icon::Person, "A person:")
-                )
-            }
-            Named::Group(group) => format!(
-                "{}<span class=\"lines\"><span class=\"name\">{}</span></span>",
-                theme::icon(Icon::Group, "The Group"),
-                escape(group)
-            ),
-            Named::Everyone => format!(
-                "{}<span class=\"lines\"><span class=\"name\">Everyone who can sign in here</span></span>",
-                Icon::Everyone.svg()
-            ),
+            },
+            Named::Group(group) => html! {
+                (theme::icon(Icon::Group, "The Group"))
+                span.lines { span.name { (group) } }
+            },
+            Named::Everyone => html! {
+                (Icon::Everyone.svg())
+                span.lines { span.name { "Everyone who can sign in here" } }
+            },
         }
     }
 
@@ -164,8 +156,8 @@ impl<'a> Person<'a> {
     /// else the email, else the id; the Group; everyone.
     fn object(&self) -> String {
         match self.named {
-            Named::User(id) => escape(self.name.or(self.email).unwrap_or(id)),
-            Named::Group(group) => format!("the Group {}", escape(group)),
+            Named::User(id) => self.name.or(self.email).unwrap_or(id).to_owned(),
+            Named::Group(group) => format!("the Group {group}"),
             Named::Everyone => "everyone".to_owned(),
         }
     }
@@ -233,50 +225,50 @@ pub(crate) enum Refusal {
     TimedOut,
 }
 
-/// A page: `title` (escaped already) and `main`, the platform's own HTML
-/// with anything else in it escaped already.
+/// A page: `title` and `main`, the content under the Dashboard's header.
+/// Whatever is interpolated is escaped by `maud`.
 pub(super) fn page(
     status: StatusCode,
     viewer: &Viewer<'_>,
     title: &str,
     layout: Layout,
-    main: &str,
+    main: &Markup,
 ) -> Answer {
-    let id = escape(&viewer.user.id);
-    let person = match &viewer.name {
-        Some(name) => format!(
-            "<span class=\"name\">{}</span> <code class=\"id\">{id}</code>",
-            escape(name)
-        ),
-        None => format!("<code class=\"id as-name\">{id}</code>"),
+    let id = viewer.user.id.as_str();
+    let who = html! {
+        div.who {
+            // The way in to the pages of Platform administrators: a shield,
+            // the word beside it from 40rem up (hidden from sight, not from
+            // a reader who hears it, below that).
+            @if viewer.admin {
+                a.btn.quiet.compact.admin-link data-vm-admin href="/admin/applications" {
+                    (Icon::Shield.svg())
+                    span.word { "Administration" }
+                }
+            }
+            p.person data-vm-user=(id) {
+                span.vh { "Signed in as " }
+                @match &viewer.name {
+                    Some(name) => {
+                        span.name { (name) }
+                        " "
+                        code.id { (id) }
+                    }
+                    None => { code.id.as-name { (id) } }
+                }
+            }
+            @if let Some(at) = viewer.sign_out.as_deref() {
+                a.btn.quiet.compact href=(at) { "Sign out" }
+            }
+        }
     };
-    let sign_out = viewer.sign_out.as_deref().map_or_else(String::new, |at| {
-        format!(
-            "<a class=\"btn quiet compact\" href=\"{}\">Sign out</a>",
-            escape(at)
-        )
-    });
-    // The way in to the pages of Platform administrators: a shield, the
-    // word beside it from 40rem up (hidden from sight, not from a reader
-    // who hears it, below that).
-    let admin = if viewer.admin {
-        format!(
-            "<a class=\"btn quiet compact admin-link\" data-vm-admin href=\"/admin/applications\">{}<span class=\"word\">Administration</span></a>",
-            Icon::Shield.svg()
-        )
-    } else {
-        String::new()
-    };
-    let who = format!(
-        "<div class=\"who\">{admin}<p class=\"person\" data-vm-user=\"{id}\"><span class=\"vh\">Signed in as </span>{person}</p>{sign_out}</div>"
-    );
     let html = theme::page(
         &format!("{title} \u{2014} Dashboard"),
         Place::Dashboard { who: &who },
         layout,
         main,
     );
-    let mut response = Response::new(Full::new(Bytes::from(html)));
+    let mut response = Response::new(Full::new(Bytes::from(html.into_string())));
     *response.status_mut() = status;
     let headers = response.headers_mut();
     headers.insert(
@@ -301,53 +293,49 @@ pub(crate) fn list(
     page_number: i64,
     more: bool,
 ) -> Answer {
-    let mut main = String::from("<h1 class=\"page-title\">Your Applications</h1>");
     let (mine, shared): (Vec<&Block<'_>>, Vec<&Block<'_>>) =
         blocks.iter().partition(|b| b.relation == "contributor");
-    for (heading, group) in [("You contribute to", mine), ("Shared with you", shared)] {
-        if group.is_empty() {
-            continue;
+    let main = html! {
+        h1.page-title { "Your Applications" }
+        @for (heading, group) in [("You contribute to", mine), ("Shared with you", shared)] {
+            @if !group.is_empty() {
+                section.group {
+                    h2.over { (heading) }
+                    ul.apps {
+                        @for block in group {
+                            li { (card(block)) }
+                        }
+                    }
+                }
+            }
         }
-        main.push_str(&format!(
-            "<section class=\"group\"><h2 class=\"over\">{heading}</h2><ul class=\"apps\">"
-        ));
-        for block in group {
-            main.push_str("<li>");
-            card(&mut main, block);
-            main.push_str("</li>");
+        @if blocks.is_empty() {
+            @if page_number == 1 {
+                div.empty {
+                    p.first { "Nothing is shared with you yet, and you contribute to no Application." }
+                    p { "An Application is made with the command-line tool " code { "vibe" } ": a Coding agent runs it for you." }
+                }
+            } @else {
+                div.empty { p.first { "There is no Application on this page." } }
+            }
         }
-        main.push_str("</ul></section>");
-    }
-    if blocks.is_empty() {
-        if page_number == 1 {
-            main.push_str(
-                "<div class=\"empty\"><p class=\"first\">Nothing is shared with you yet, and you contribute to no Application.</p>\
-                 <p>An Application is made with the command-line tool <code>vibe</code>: a Coding agent runs it for you.</p></div>",
-            );
-        } else {
-            main.push_str(
-                "<div class=\"empty\"><p class=\"first\">There is no Application on this page.</p></div>",
-            );
+        @if page_number > 1 || more {
+            nav.pages aria-label="Pages" {
+                @if page_number > 1 {
+                    a.btn data-vm-previous href={"/?page=" (page_number - 1)} {
+                        (Icon::Back.svg())
+                        "Previous page"
+                    }
+                }
+                @if more {
+                    a.btn.next data-vm-next href={"/?page=" (page_number + 1)} {
+                        "Next page"
+                        (Icon::Forward.svg())
+                    }
+                }
+            }
         }
-    }
-    if page_number > 1 || more {
-        main.push_str("<nav class=\"pages\" aria-label=\"Pages\">");
-        if page_number > 1 {
-            main.push_str(&format!(
-                "<a class=\"btn\" data-vm-previous href=\"/?page={}\">{}Previous page</a>",
-                page_number - 1,
-                Icon::Back.svg()
-            ));
-        }
-        if more {
-            main.push_str(&format!(
-                "<a class=\"btn next\" data-vm-next href=\"/?page={}\">Next page{}</a>",
-                page_number + 1,
-                Icon::Forward.svg()
-            ));
-        }
-        main.push_str("</nav>");
-    }
+    };
     page(
         StatusCode::OK,
         viewer,
@@ -357,28 +345,33 @@ pub(crate) fn list(
     )
 }
 
-/// The attributes every element of an Application carries, in the list
-/// and on its own page.
-fn application_attributes(block: &Block<'_>, name: &str, since: bool) -> String {
+/// An Application's element, in the list and on its own page: the
+/// attributes every one carries, around `content`. `since`: whether
+/// `data-vm-disabled` says since when (and by whom, to a Platform
+/// administrator), as on its own page, or is a flag, as on the list.
+fn application_element(block: &Block<'_>, whole: bool, content: &Markup) -> Markup {
     let serving = block
         .serving
         .map_or_else(|| "none".to_owned(), |number| number.to_string());
-    let mut attributes = format!(
-        "data-vm-application=\"{name}\" data-vm-relation=\"{}\" data-vm-serving=\"{serving}\" data-vm-attention=\"{}\"",
-        block.relation,
-        attention(block).word()
-    );
-    if let Some(disabled) = block.disabled {
-        if since {
-            attributes.push_str(&format!(" data-vm-disabled=\"{}\"", escape(disabled)));
-            if let Some(by) = block.admin.as_ref().and_then(|a| a.disabled_by) {
-                attributes.push_str(&format!(" data-vm-disabled-by=\"{}\"", escape(by)));
-            }
-        } else {
-            attributes.push_str(" data-vm-disabled");
+    let since = block.disabled.filter(|_| whole);
+    let by = block
+        .admin
+        .as_ref()
+        .and_then(|a| a.disabled_by)
+        .filter(|_| since.is_some());
+    html! {
+        article class={"app " (if whole { "whole" } else { "card" })}
+            data-vm-application=(block.name)
+            data-vm-relation=(block.relation)
+            data-vm-serving=(serving)
+            data-vm-attention=(attention(block).word())
+            data-vm-disabled=[since]
+            data-vm-disabled[block.disabled.is_some() && !whole]
+            data-vm-disabled-by=[by]
+        {
+            (content)
         }
     }
-    attributes
 }
 
 /// An RFC 3339 time as a person reads it: `2026-11-21 16:25 UTC`; the
@@ -392,62 +385,64 @@ pub(super) fn when(rfc3339: &str) -> String {
 
 /// The mark of an Application a Platform administrator has disabled: a
 /// lock and the word.
-pub(super) fn disabled_mark() -> String {
-    format!(
-        "<span class=\"pill err\" data-vm-disabled-mark>{}Disabled</span>",
-        Icon::Lock.svg()
-    )
+pub(super) fn disabled_mark() -> Markup {
+    html! {
+        span.pill.err data-vm-disabled-mark {
+            (Icon::Lock.svg())
+            "Disabled"
+        }
+    }
 }
 
 /// The mark of an Application no Version serves: a dashed circle and the
 /// words.
-pub(super) fn not_deployed() -> String {
-    format!(
-        "<span class=\"pill\">{}Not deployed</span>",
-        Icon::Empty.svg()
-    )
+pub(super) fn not_deployed() -> Markup {
+    html! {
+        span.pill {
+            (Icon::Empty.svg())
+            "Not deployed"
+        }
+    }
 }
 
 /// The link that opens an Application at its address: the mark of
 /// opening and the word, the name for a reader who hears it.
-fn open_link(open: &str, name: &str, class: &str) -> String {
-    format!(
-        "<a class=\"{class}\" data-vm-open href=\"{}\">{}Open<span class=\"vh\"> {name}</span></a>",
-        escape(open),
-        Icon::Open.svg()
-    )
+fn open_link(open: &str, name: &str, class: &str) -> Markup {
+    html! {
+        a class=(class) data-vm-open href=(open) {
+            (Icon::Open.svg())
+            "Open"
+            span.vh { " " (name) }
+        }
+    }
 }
 
 /// One Application as a card of the list: its name (a link to its own
 /// page), its state (not deployed; a part that will refuse the person),
 /// its description, and the way to open it.
-fn card(out: &mut String, block: &Block<'_>) {
-    let name = escape(block.name);
+fn card(block: &Block<'_>) -> Markup {
     let segment = theme::path_segment(block.name);
-    out.push_str(&format!(
-        "<article class=\"app card\" {}><div class=\"text\"><div class=\"app-head\">\
-         <h3><a class=\"name\" data-vm-details href=\"/applications/{segment}\">{name}</a></h3>",
-        application_attributes(block, &name, false)
-    ));
-    if block.disabled.is_some() {
-        out.push_str(&disabled_mark());
-    } else if block.serving.is_none() {
-        out.push_str(&not_deployed());
-    } else if let Some(mark) = attention(block).mark() {
-        out.push_str(&mark);
-    }
-    out.push_str("</div>");
-    if let Some(description) = block.description {
-        out.push_str(&format!(
-            "<p class=\"desc\" data-vm-description>{}</p>",
-            escape(description)
-        ));
-    }
-    out.push_str("</div>");
-    if let (Some(open), Some(_), None) = (&block.open, block.serving, block.disabled) {
-        out.push_str(&open_link(open, &name, "btn"));
-    }
-    out.push_str("</article>");
+    let content = html! {
+        div.text {
+            div.app-head {
+                h3 { a.name data-vm-details href={"/applications/" (segment)} { (block.name) } }
+                @if block.disabled.is_some() {
+                    (disabled_mark())
+                } @else if block.serving.is_none() {
+                    (not_deployed())
+                } @else if let Some(mark) = attention(block).mark() {
+                    (mark)
+                }
+            }
+            @if let Some(description) = block.description {
+                p.desc data-vm-description { (description) }
+            }
+        }
+        @if let (Some(open), Some(_), None) = (&block.open, block.serving, block.disabled) {
+            (open_link(open, block.name, "btn"))
+        }
+    };
+    application_element(block, false, &content)
 }
 
 /// The worst standing among the Resources the serving Version declares:
@@ -475,17 +470,19 @@ impl Attention {
     /// The mark a card of the list carries when a part of the Application
     /// will not work for the person (whom to ask, and which part, are on
     /// its own page); none for [`Attention::None`].
-    fn mark(self) -> Option<String> {
+    fn mark(self) -> Option<Markup> {
         let (class, icon, words) = match self {
             Self::MissingAccess => ("err", Icon::Cross, "Missing access"),
             Self::NotRegistered => ("warn", Icon::Warn, "Not set up"),
             Self::Unknown => ("", Icon::Pending, "Access unknown"),
             Self::None => return None,
         };
-        Some(format!(
-            "<span class=\"pill {class}\">{}{words}</span>",
-            icon.svg()
-        ))
+        Some(html! {
+            span class={"pill " (class)} {
+                (icon.svg())
+                (words)
+            }
+        })
     }
 }
 
@@ -526,139 +523,162 @@ fn standing(declared: AccessLevel, seen: &Seen) -> (&'static str, &'static str) 
 /// One Application on its own page: its name and Version, its
 /// description, the way to open it beside its address, who can open it,
 /// and the Resources it uses.
-fn whole(out: &mut String, block: &Block<'_>, people: &str, notice: Option<Notice>) {
-    let name = escape(block.name);
-    out.push_str(&format!(
-        "<article class=\"app whole\" {}><div class=\"app-head\"><h1>{name}</h1>",
-        application_attributes(block, &name, true)
-    ));
-    match block.serving {
-        Some(number) => out.push_str(&format!(
-            "<span class=\"pill ver\"><span aria-hidden=\"true\">v{number}</span><span class=\"vh\">Version {number}</span></span>"
-        )),
-        None => out.push_str(&not_deployed()),
-    }
-    out.push_str("</div>");
-    if let Some(description) = block.description {
-        out.push_str(&format!(
-            "<p class=\"desc\" data-vm-description>{}</p>",
-            escape(description)
-        ));
-    }
-    if let Some(since) = block.disabled {
-        let at = format!(
-            "<time datetime=\"{}\">{}</time>",
-            escape(since),
-            escape(&when(since))
-        );
-        let by = block.admin.as_ref().and_then(|a| a.disabled_by);
-        match (by, notice) {
-            // A Platform administrator who has just disabled it: the
-            // notice of the change says when and by whom, once.
-            (Some(by), Some(Notice::Disabled)) => out.push_str(&theme::notice(
-                Mark::Ok,
-                "role=\"status\" data-vm-notice=\"disabled\"",
-                &format!(
-                    "Disabled on {at} by <code class=\"id\">{}</code>: its address answers every request that it is disabled.",
-                    escape(by)
-                ),
-            )),
-            (Some(by), _) => out.push_str(&theme::notice(
-                Mark::Warn,
-                "data-vm-disabled-notice",
-                &format!(
-                    "Disabled on {at} by <code class=\"id\">{}</code>: its address answers every request that it is disabled.",
-                    escape(by)
-                ),
-            )),
-            (None, _) => out.push_str(&theme::notice(
-                Mark::Warn,
-                "data-vm-disabled-notice",
-                &format!(
-                    "A Platform administrator disabled this Application on {at}. Only a Platform administrator enables it again: ask your company's IT."
-                ),
-            )),
-        }
-    }
-    out.push_str("<div class=\"actions\">");
-    if let (Some(open), Some(_), None) = (&block.open, block.serving, block.disabled) {
-        out.push_str(&open_link(open, &name, "btn"));
-    }
-    if block.relation == "none" {
-        out.push_str(&format!(
-            "<p class=\"lockline\">{}<span>Not shared with you, so you cannot open it: you read this page as a Platform administrator.</span></p>",
-            Icon::Lock.svg()
-        ));
-    }
-    if let Some(address) = &block.address {
-        out.push_str(&format!(
-            "<code class=\"id address\">{}</code>",
-            escape(address)
-        ));
-    }
-    out.push_str("</div>");
-    if let Some(admin) = &block.admin {
-        admin_strip(out, block, admin, &name);
-    }
-    if block.serving.is_some()
-        && let Some(declared) = block.declared
-        && !declared.is_empty()
-    {
-        out.push_str(
-            "<section class=\"section\"><h2>Resources it uses</h2><table class=\"res\">\
-             <thead><tr><th scope=\"col\">Resource</th><th scope=\"col\">Needs</th><th scope=\"col\">You hold</th></tr></thead><tbody>",
-        );
-        for (resource, level) in declared {
-            if let Some(seen) = block.seen.get(resource.as_str()) {
-                resource_row(out, resource, level, seen);
+fn whole(block: &Block<'_>, people: &Markup, notice: Option<Notice>) -> Markup {
+    let disabled_by = block.admin.as_ref().and_then(|a| a.disabled_by);
+    let content = html! {
+        div.app-head {
+            h1 { (block.name) }
+            @match block.serving {
+                Some(number) => {
+                    span.pill.ver {
+                        span aria-hidden="true" { "v" (number) }
+                        span.vh { "Version " (number) }
+                    }
+                }
+                None => { (not_deployed()) }
             }
         }
-        out.push_str("</tbody></table></section>");
-    }
-    out.push_str(people);
-    out.push_str("</article>");
+        @if let Some(description) = block.description {
+            p.desc data-vm-description { (description) }
+        }
+        @if let Some(since) = block.disabled {
+            @let at = html! { time datetime=(since) { (when(since)) } };
+            @match (disabled_by, notice) {
+                // A Platform administrator who has just disabled it: the
+                // notice of the change says when and by whom, once.
+                (Some(by), Some(Notice::Disabled)) => {
+                    (theme::notice(
+                        Mark::Ok,
+                        NoticeAttrs {
+                            role: Some(Role::Status),
+                            notice: Some("disabled"),
+                            ..NoticeAttrs::default()
+                        },
+                        html! {
+                            "Disabled on " (at) " by " code.id { (by) }
+                            ": its address answers every request that it is disabled."
+                        },
+                    ))
+                }
+                (Some(by), _) => {
+                    (theme::notice(
+                        Mark::Warn,
+                        NoticeAttrs {
+                            disabled_notice: true,
+                            ..NoticeAttrs::default()
+                        },
+                        html! {
+                            "Disabled on " (at) " by " code.id { (by) }
+                            ": its address answers every request that it is disabled."
+                        },
+                    ))
+                }
+                (None, _) => {
+                    (theme::notice(
+                        Mark::Warn,
+                        NoticeAttrs {
+                            disabled_notice: true,
+                            ..NoticeAttrs::default()
+                        },
+                        html! {
+                            "A Platform administrator disabled this Application on " (at)
+                            ". Only a Platform administrator enables it again: ask your company's IT."
+                        },
+                    ))
+                }
+            }
+        }
+        div.actions {
+            @if let (Some(open), Some(_), None) = (&block.open, block.serving, block.disabled) {
+                (open_link(open, block.name, "btn"))
+            }
+            @if block.relation == "none" {
+                p.lockline {
+                    (Icon::Lock.svg())
+                    span { "Not shared with you, so you cannot open it: you read this page as a Platform administrator." }
+                }
+            }
+            @if let Some(address) = &block.address {
+                code.id.address { (address) }
+            }
+        }
+        @if let Some(admin) = &block.admin {
+            (admin_strip(block, admin))
+        }
+        @if block.serving.is_some()
+            && let Some(declared) = block.declared
+            && !declared.is_empty()
+        {
+            section.section {
+                h2 { "Resources it uses" }
+                table.res {
+                    thead {
+                        tr {
+                            th scope="col" { "Resource" }
+                            th scope="col" { "Needs" }
+                            th scope="col" { "You hold" }
+                        }
+                    }
+                    tbody {
+                        @for (resource, level) in declared {
+                            @if let Some(seen) = block.seen.get(resource.as_str()) {
+                                (resource_row(resource, level, seen))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (people)
+    };
+    application_element(block, true, &content)
 }
 
 /// What a Platform administrator has on an Application's own page: its
 /// usage, the way to its Operation log, and the way to disable it (a link
-/// to the page that confirms it) or the button that enables it. `name` is
-/// escaped already.
-fn admin_strip(out: &mut String, block: &Block<'_>, admin: &AdminSees<'_>, name: &str) {
+/// to the page that confirms it) or the button that enables it.
+fn admin_strip(block: &Block<'_>, admin: &AdminSees<'_>) -> Markup {
     let segment = theme::path_segment(block.name);
     let query = theme::query_value(block.name);
-    out.push_str(&format!(
-        "<div class=\"admin-strip\"><p class=\"usage-line\" data-vm-usage data-vm-requests=\"{r}\" data-vm-users=\"{u}\">\
-         {}<span class=\"num\">{rs}</span> {} by {}<span class=\"num\">{us}</span> {} in the last 30 days</p><div class=\"actions\">\
-         <a class=\"btn quiet compact\" data-vm-operation-log href=\"/admin/operation-log?application={query}\">{}Operation log</a>",
-        Icon::Activity.svg(),
-        if admin.requests == 1 { "request" } else { "requests" },
-        Icon::Person.svg(),
-        if admin.users == 1 { "User" } else { "Users" },
-        Icon::Log.svg(),
-        r = admin.requests,
-        u = admin.users,
-        rs = thousands(admin.requests),
-        us = thousands(admin.users),
-    ));
-    if block.disabled.is_some() {
-        out.push_str(&format!(
-            "<form data-vm-form=\"enable\" method=\"post\" action=\"/admin/applications/{segment}/enable\"><button type=\"submit\" class=\"primary\">{}Enable {name}</button></form>",
-            Icon::Play.svg()
-        ));
-    } else {
-        out.push_str(&format!(
-            "<a class=\"btn quiet danger\" data-vm-disable href=\"/admin/applications/{segment}/disable\">{}Disable<span class=\"vh\"> {name}</span></a>",
-            Icon::Stop.svg()
-        ));
+    html! {
+        div.admin-strip {
+            p.usage-line data-vm-usage data-vm-requests=(admin.requests) data-vm-users=(admin.users) {
+                (Icon::Activity.svg())
+                span.num { (thousands(admin.requests)) }
+                " " (if admin.requests == 1 { "request" } else { "requests" }) " by "
+                (Icon::Person.svg())
+                span.num { (thousands(admin.users)) }
+                " " (if admin.users == 1 { "User" } else { "Users" }) " in the last 30 days"
+            }
+            div.actions {
+                a.btn.quiet.compact data-vm-operation-log href={"/admin/operation-log?application=" (query)} {
+                    (Icon::Log.svg())
+                    "Operation log"
+                }
+                @if block.disabled.is_some() {
+                    form data-vm-form="enable" method="post" action={"/admin/applications/" (segment) "/enable"} {
+                        button type="submit" class="primary" {
+                            (Icon::Play.svg())
+                            "Enable " (block.name)
+                        }
+                    }
+                } @else {
+                    a.btn.quiet.danger data-vm-disable href={"/admin/applications/" (segment) "/disable"} {
+                        (Icon::Stop.svg())
+                        "Disable"
+                        span.vh { " " (block.name) }
+                    }
+                }
+            }
+        }
     }
-    out.push_str("</div></div>");
 }
 
 /// One declared Resource and the User's standing with it: a mark in the
 /// standing's colour (its name hidden beside it for a reader who hears
 /// it), its kind, what it needs, what they hold, and whom to ask where they
 /// hold too little.
-fn resource_row(out: &mut String, name: &str, declaration: &Declaration, seen: &Seen) {
+fn resource_row(name: &str, declaration: &Declaration, seen: &Seen) -> Markup {
     let declared = declaration.level;
     let declared_name = level_name(declared);
     let (yours, standing) = standing(declared, seen);
@@ -666,43 +686,45 @@ fn resource_row(out: &mut String, name: &str, declaration: &Declaration, seen: &
         (Some(resource), "lower" | "none") => Some(resource.contact().to_string()),
         _ => None,
     };
-    out.push_str(&format!("<tr class=\"{standing}\" data-vm-resource=\"{}\" data-vm-kind=\"{}\" data-vm-declared=\"{declared_name}\" data-vm-yours=\"{yours}\" data-vm-standing=\"{standing}\"",
-        escape(name),
-        declaration.kind.name()
-    ));
-    if let Some(ask) = &ask {
-        out.push_str(&format!(" data-vm-ask=\"{}\"", escape(ask)));
-    }
     let (icon, said, held) = match standing {
-        "enough" => (Icon::Check, "Enough:", yours.to_owned()),
+        "enough" => (Icon::Check, "Enough:", yours),
         "lower" => (
             Icon::Warn,
             "Too low, so what needs more is refused for you:",
-            yours.to_owned(),
+            yours,
         ),
         "none" => (
             Icon::Cross,
             "No access, so this part is refused for you:",
-            "nothing".to_owned(),
+            "nothing",
         ),
-        "not-registered" => (
-            Icon::Unknown,
-            "Works for nobody yet:",
-            "not registered".to_owned(),
-        ),
-        _ => (Icon::Pending, "Cannot tell:", "cannot tell now".to_owned()),
+        "not-registered" => (Icon::Unknown, "Works for nobody yet:", "not registered"),
+        _ => (Icon::Pending, "Cannot tell:", "cannot tell now"),
     };
-    out.push_str(&format!(
-        "><td><div class=\"it\">{}<div><code>{}</code>",
-        theme::icon(icon, said),
-        escape(name)
-    ));
-    if let Some(ask) = &ask {
-        out.push_str(&format!("<p class=\"ask\">Ask {}.</p>", escape(ask)));
+    html! {
+        tr class=(standing)
+            data-vm-resource=(name)
+            data-vm-kind=(declaration.kind.name())
+            data-vm-declared=(declared_name)
+            data-vm-yours=(yours)
+            data-vm-standing=(standing)
+            data-vm-ask=[ask.as_deref()]
+        {
+            td {
+                div.it {
+                    (theme::icon(icon, said))
+                    div {
+                        code { (name) }
+                        @if let Some(ask) = &ask {
+                            p.ask { "Ask " (ask) "." }
+                        }
+                    }
+                }
+            }
+            td.lv data-label="needs" { (declared_name) }
+            td.lv data-label="you hold" { (held) }
+        }
     }
-    out.push_str(&format!(
-        "</div></div></td><td class=\"lv\" data-label=\"needs\">{declared_name}</td><td class=\"lv\" data-label=\"you hold\">{held}</td></tr>"
-    ));
 }
 
 /// `GET /applications/<name>`: the Application; whom it is shared with
@@ -715,12 +737,7 @@ pub(crate) fn application(
     contributor: bool,
     notice: Option<Notice>,
 ) -> Answer {
-    let name = escape(block.name);
     let action = format!("/applications/{}/sharing", theme::path_segment(block.name));
-    let mut main = format!(
-        "<nav class=\"crumbs\" aria-label=\"Back\"><a class=\"btn quiet compact back\" href=\"/\">{}Your Applications</a></nav>",
-        Icon::Back.svg()
-    );
     // The notice of a disable is said where the disable is, in the
     // Application, when it is disabled and its Platform administrator sees
     // by whom ([`whole`]).
@@ -730,112 +747,139 @@ pub(crate) fn application(
             .admin
             .as_ref()
             .is_some_and(|a| a.disabled_by.is_some());
-    if let Some(notice) = notice.filter(|_| !said_inside) {
-        let (value, mark, words) = match notice {
-            Notice::Shared => ("shared", Mark::Ok, "Shared: they can open it now."),
-            Notice::Unshared => (
-                "unshared",
-                Mark::Ok,
-                "Unshared: whoever it was shared with that way can no longer open it.",
-            ),
-            Notice::Nothing => ("nothing", Mark::Info, "Nothing changed: it was so already."),
-            Notice::Disabled => (
-                "disabled",
-                Mark::Ok,
-                "Disabled: its address answers every request that it is disabled.",
-            ),
-            Notice::Enabled => (
-                "enabled",
-                Mark::Ok,
-                "Enabled: its address serves every request again.",
-            ),
-        };
-        main.push_str(&theme::notice(
-            mark,
-            &format!("role=\"status\" data-vm-notice=\"{value}\""),
-            words,
-        ));
-    }
-    let mut people = String::from("<section class=\"section\"><h2>Who can open it</h2>");
-    people.push_str("<div class=\"sub\"><h3 class=\"over\">Contributors</h3>");
-    if contributor {
-        people.push_str(
-            "<p class=\"small soft\">Changed with the command-line tool <code>vibe</code></p>",
-        );
-    }
-    people.push_str("</div><ul class=\"rows\">");
-    for person in &block.contributors {
-        let (kind, id) = person.kind();
-        people.push_str(&format!(
-            "<li data-vm-contributor=\"{kind}\" data-vm-id=\"{}\"{}><span class=\"who-is\">{}</span></li>",
-            escape(id.unwrap_or_default()),
-            person.marks(),
-            person.row()
-        ));
-    }
-    people.push_str("</ul>");
-    match shared {
-        None => people.push_str(&format!(
-            "<p class=\"lockline after\">{}<span>Only its Contributors see whom else it is shared with.</span></p>",
-            Icon::Lock.svg()
-        )),
-        Some([]) => {
-            people.push_str("<p class=\"soft after\">Only its Contributors can open it.</p>");
-        }
-        Some(entries) => {
-            people.push_str("<div class=\"sub\"><h3 class=\"over\">Shared with</h3></div><ul class=\"rows\">");
-            for person in entries {
-                let (kind, id) = person.kind();
-                people.push_str(&format!("<li data-vm-shared=\"{kind}\""));
-                if let Some(id) = id {
-                    people.push_str(&format!(" data-vm-id=\"{}\"", escape(id)));
+    let people = html! {
+        section.section {
+            h2 { "Who can open it" }
+            div.sub {
+                h3.over { "Contributors" }
+                @if contributor {
+                    p.small.soft { "Changed with the command-line tool " code { "vibe" } }
                 }
-                people.push_str(&format!(
-                    "{}><span class=\"who-is\">{}</span>",
-                    person.marks(),
-                    person.row()
-                ));
-                if contributor {
-                    people.push_str(&format!(
-                        "<form data-vm-form=\"unshare\" method=\"post\" action=\"{action}\">\
-                         <input type=\"hidden\" name=\"action\" value=\"unshare\">\
-                         <input type=\"hidden\" name=\"kind\" value=\"{kind}\">\
-                         <input type=\"hidden\" name=\"value\" value=\"{}\">\
-                         <button type=\"submit\" class=\"quiet danger\">Unshare<span class=\"vh\"> {}</span></button></form>",
-                        escape(id.unwrap_or_default()),
-                        person.object()
-                    ));
-                }
-                people.push_str("</li>");
             }
-            people.push_str("</ul>");
+            ul.rows {
+                @for person in &block.contributors {
+                    @let (kind, id) = person.kind();
+                    li data-vm-contributor=(kind) data-vm-id=(id.unwrap_or_default()) data-vm-unseen[person.is_unseen()] {
+                        span.who-is { (person.row()) }
+                    }
+                }
+            }
+            @match shared {
+                None => {
+                    p.lockline.after {
+                        (Icon::Lock.svg())
+                        span { "Only its Contributors see whom else it is shared with." }
+                    }
+                }
+                Some([]) => {
+                    p.soft.after { "Only its Contributors can open it." }
+                }
+                Some(entries) => {
+                    div.sub { h3.over { "Shared with" } }
+                    ul.rows {
+                        @for person in entries {
+                            @let (kind, id) = person.kind();
+                            li data-vm-shared=(kind) data-vm-id=[id] data-vm-unseen[person.is_unseen()] {
+                                span.who-is { (person.row()) }
+                                @if contributor {
+                                    form data-vm-form="unshare" method="post" action=(action) {
+                                        input type="hidden" name="action" value="unshare";
+                                        input type="hidden" name="kind" value=(kind);
+                                        input type="hidden" name="value" value=(id.unwrap_or_default());
+                                        button type="submit" class="quiet danger" {
+                                            "Unshare"
+                                            span.vh { " " (person.object()) }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            @if !contributor && shared.is_some() {
+                p.lockline.after {
+                    (Icon::Lock.svg())
+                    span { "Only its Contributors change whom it is shared with." }
+                }
+            }
+            @if contributor {
+                form.share.card data-vm-form="share" method="post" action=(action) aria-label={"Share " (block.name)} {
+                    input type="hidden" name="action" value="share";
+                    div.field {
+                        label for="kind" { "Share with" }
+                        div.control {
+                            select id="kind" name="kind" {
+                                option value="email" { "a person, by email address" }
+                                option value="user" { "a person, by user id" }
+                                option value="group" { "a Group" }
+                                option value="everyone" { "everyone who can sign in" }
+                            }
+                            (theme::chevron())
+                        }
+                    }
+                    div.field {
+                        label for="value" { "Email address, user id or Group" }
+                        p.help id="value-help" { "Empty for everyone." }
+                        div.control {
+                            input id="value" type="text" name="value" autocomplete="off" spellcheck="false" aria-describedby="value-help";
+                        }
+                    }
+                    div.form-actions {
+                        button type="submit" class="primary" {
+                            "Share"
+                            span.vh { " " (block.name) }
+                        }
+                    }
+                }
+            }
         }
-    }
-    if !contributor && shared.is_some() {
-        people.push_str(&format!(
-            "<p class=\"lockline after\">{}<span>Only its Contributors change whom it is shared with.</span></p>",
-            Icon::Lock.svg()
-        ));
-    }
-    if contributor {
-        people.push_str(&format!(
-            "<form class=\"share card\" data-vm-form=\"share\" method=\"post\" action=\"{action}\" aria-label=\"Share {name}\">\
-             <input type=\"hidden\" name=\"action\" value=\"share\">\
-             <div class=\"field\"><label for=\"kind\">Share with</label>\
-             <div class=\"control\"><select id=\"kind\" name=\"kind\">\
-             <option value=\"email\">a person, by email address</option>\
-             <option value=\"user\">a person, by user id</option>\
-             <option value=\"group\">a Group</option>\
-             <option value=\"everyone\">everyone who can sign in</option></select>{CHEVRON}</div></div>\
-             <div class=\"field\"><label for=\"value\">Email address, user id or Group</label>\
-             <p class=\"help\" id=\"value-help\">Empty for everyone.</p>\
-             <div class=\"control\"><input id=\"value\" type=\"text\" name=\"value\" autocomplete=\"off\" spellcheck=\"false\" aria-describedby=\"value-help\"></div></div>\
-             <div class=\"form-actions\"><button type=\"submit\" class=\"primary\">Share<span class=\"vh\"> {name}</span></button></div></form>"
-        ));
-    }
-    people.push_str("</section>");
-    whole(&mut main, block, &people, notice);
-    page(StatusCode::OK, viewer, &name, Layout::Column, &main)
+    };
+    let main = html! {
+        nav.crumbs aria-label="Back" {
+            a.btn.quiet.compact.back href="/" {
+                (Icon::Back.svg())
+                "Your Applications"
+            }
+        }
+        @if let Some(notice) = notice.filter(|_| !said_inside) {
+            (notice_of_change(notice))
+        }
+        (whole(block, &people, notice))
+    };
+    page(StatusCode::OK, viewer, block.name, Layout::Column, &main)
+}
+
+/// What a change led to, said once above the Application.
+fn notice_of_change(notice: Notice) -> Markup {
+    let (value, mark, words) = match notice {
+        Notice::Shared => ("shared", Mark::Ok, "Shared: they can open it now."),
+        Notice::Unshared => (
+            "unshared",
+            Mark::Ok,
+            "Unshared: whoever it was shared with that way can no longer open it.",
+        ),
+        Notice::Nothing => ("nothing", Mark::Info, "Nothing changed: it was so already."),
+        Notice::Disabled => (
+            "disabled",
+            Mark::Ok,
+            "Disabled: its address answers every request that it is disabled.",
+        ),
+        Notice::Enabled => (
+            "enabled",
+            Mark::Ok,
+            "Enabled: its address serves every request again.",
+        ),
+    };
+    theme::notice(
+        mark,
+        NoticeAttrs {
+            role: Some(Role::Status),
+            notice: Some(value),
+            ..NoticeAttrs::default()
+        },
+        words,
+    )
 }
 
 /// `303` to `location`, on the Dashboard.
@@ -860,79 +904,86 @@ pub(crate) fn see_other(location: &str) -> Answer {
 /// A change of sharing refused: the API's status and reason, the words for
 /// a person, and the way back to the Application's page.
 pub(crate) fn refused(viewer: &Viewer<'_>, application: &str, refusal: &Refusal) -> Answer {
-    let name = escape(application);
     let (status, reason, words) = match refusal {
         Refusal::NotFound => (
             StatusCode::NOT_FOUND,
             "not-found",
-            format!("There is no Application named <code>{name}</code>."),
+            html! { "There is no Application named " code { (application) } "." },
         ),
         Refusal::NotAContributor => (
             StatusCode::FORBIDDEN,
             "not-a-contributor",
-            "Only the Application's Contributors change whom it is shared with, and you are not one of them: ask one of them.".to_owned(),
+            html! { "Only the Application's Contributors change whom it is shared with, and you are not one of them: ask one of them." },
         ),
         Refusal::Malformed(problem) => (
             StatusCode::BAD_REQUEST,
             "malformed",
-            format!("{} Fill in the form again.", escape(problem)),
+            html! { (problem) " Fill in the form again." },
         ),
         Refusal::UnknownEmail(email) => (
             StatusCode::UNPROCESSABLE_ENTITY,
             "unknown-email",
-            format!(
-                "Nobody who signed in here has the email address <code>{}</code>. Share with the person's user id instead (they see it when they sign in to the Dashboard), or ask them to sign in here once.",
-                escape(email)
-            ),
+            html! {
+                "Nobody who signed in here has the email address " code { (email) }
+                ". Share with the person's user id instead (they see it when they sign in to the Dashboard), or ask them to sign in here once."
+            },
         ),
         Refusal::AmbiguousEmail(email) => (
             StatusCode::CONFLICT,
             "ambiguous-email",
-            format!(
-                "More than one person who signed in here has the email address <code>{}</code>. Share with the user id of the one you mean instead.",
-                escape(email)
-            ),
+            html! {
+                "More than one person who signed in here has the email address " code { (email) }
+                ". Share with the user id of the one you mean instead."
+            },
         ),
         Refusal::TooMany => (
             StatusCode::CONFLICT,
             "too-many",
-            format!(
-                "It is shared with {} entries already, the most it can be. Unshare some first, or share with a Group in place of many people.",
-                thousands(MAX_SHARED_WITH)
-            ),
+            html! {
+                "It is shared with " (thousands(MAX_SHARED_WITH))
+                " entries already, the most it can be. Unshare some first, or share with a Group in place of many people."
+            },
         ),
         Refusal::LastContributor => (
             StatusCode::CONFLICT,
             "last-contributor",
-            "That would leave the Application with no Contributor.".to_owned(),
+            html! { "That would leave the Application with no Contributor." },
         ),
         Refusal::Unavailable => (
             StatusCode::SERVICE_UNAVAILABLE,
             "unavailable",
-            "The platform could not make this change just now, and cannot tell yet whether it was made. Look at the Application's page again shortly before trying again.".to_owned(),
+            html! { "The platform could not make this change just now, and cannot tell yet whether it was made. Look at the Application's page again shortly before trying again." },
         ),
         Refusal::TimedOut => (
             StatusCode::REQUEST_TIMEOUT,
             "timed-out",
-            "The form did not arrive in time: send it again.".to_owned(),
+            html! { "The form did not arrive in time: send it again." },
         ),
     };
-    let main = format!(
-        "{}<p class=\"said\" data-vm-error=\"{reason}\" role=\"alert\">{words}</p>\
-         <div class=\"actions\"><a class=\"btn primary\" data-vm-back href=\"/applications/{}\">{}<span class=\"vh\">Back to </span>{name}</a></div>",
-        theme::state_title(Mark::Error, Icon::Cross, "Not changed"),
-        theme::path_segment(application),
-        Icon::Back.svg()
-    );
+    let main = html! {
+        (theme::state_title(Mark::Error, Icon::Cross, "Not changed"))
+        p.said data-vm-error=(reason) role="alert" { (words) }
+        div.actions {
+            a.btn.primary data-vm-back href={"/applications/" (theme::path_segment(application))} {
+                (Icon::Back.svg())
+                span.vh { "Back to " }
+                (application)
+            }
+        }
+    };
     page(status, viewer, "Not changed", Layout::Card, &main)
 }
 
 /// The way back from a page that says one thing: the list.
-fn back() -> String {
-    format!(
-        "<div class=\"actions\"><a class=\"btn primary\" href=\"/\">{}Your Applications</a></div>",
-        Icon::Back.svg()
-    )
+fn back() -> Markup {
+    html! {
+        div.actions {
+            a.btn.primary href="/" {
+                (Icon::Back.svg())
+                "Your Applications"
+            }
+        }
+    }
 }
 
 /// `1,000`.
@@ -951,17 +1002,16 @@ pub(super) fn thousands(n: i64) -> String {
 /// `403`: the Application is not shared with the person. Names no
 /// Contributor and nothing else of it.
 pub(crate) fn not_shared(viewer: &Viewer<'_>, application: &str) -> Answer {
-    let name = escape(application);
     page(
         StatusCode::FORBIDDEN,
         viewer,
         "Not shared with you",
         Layout::Card,
-        &format!(
-            "{}<p>To open <code>{name}</code> or see it here, ask one of its Contributors to share it with you.</p>{}",
-            theme::state_title(Mark::Info, Icon::Lock, "Not shared with you"),
-            back()
-        ),
+        &html! {
+            (theme::state_title(Mark::Info, Icon::Lock, "Not shared with you"))
+            p { "To open " code { (application) } " or see it here, ask one of its Contributors to share it with you." }
+            (back())
+        },
     )
 }
 
@@ -972,15 +1022,14 @@ pub(crate) fn no_application(viewer: &Viewer<'_>, application: &str) -> Answer {
         viewer,
         "No such Application",
         Layout::Card,
-        &format!(
-            "{}{}",
-            theme::state_title(
+        &html! {
+            (theme::state_title(
                 Mark::Info,
                 Icon::Unknown,
-                &format!("No Application named <code>{}</code>", escape(application))
-            ),
-            back()
-        ),
+                html! { "No Application named " code { (application) } },
+            ))
+            (back())
+        },
     )
 }
 
@@ -991,11 +1040,10 @@ pub(crate) fn not_found(viewer: &Viewer<'_>) -> Answer {
         viewer,
         "No such page",
         Layout::Card,
-        &format!(
-            "{}{}",
-            theme::state_title(Mark::Info, Icon::Unknown, "No such page"),
-            back()
-        ),
+        &html! {
+            (theme::state_title(Mark::Info, Icon::Unknown, "No such page"))
+            (back())
+        },
     )
 }
 
@@ -1006,11 +1054,10 @@ pub(crate) fn method_not_allowed(viewer: &Viewer<'_>, allow: &'static str) -> An
         viewer,
         "Method not allowed",
         Layout::Card,
-        &format!(
-            "{}{}",
-            theme::state_title(Mark::Info, Icon::Unknown, "Method not allowed"),
-            back()
-        ),
+        &html! {
+            (theme::state_title(Mark::Info, Icon::Unknown, "Method not allowed"))
+            (back())
+        },
     );
     response
         .headers_mut()
@@ -1025,12 +1072,16 @@ pub(crate) fn bad_page(viewer: &Viewer<'_>) -> Answer {
         viewer,
         "No such page",
         Layout::Card,
-        &format!(
-            "{}<p>The pages of the list are numbered from 1 to 10000.</p>\
-             <div class=\"actions\"><a class=\"btn primary\" href=\"/\">{}The first page</a></div>",
-            theme::state_title(Mark::Info, Icon::Unknown, "No such page"),
-            Icon::Back.svg()
-        ),
+        &html! {
+            (theme::state_title(Mark::Info, Icon::Unknown, "No such page"))
+            p { "The pages of the list are numbered from 1 to 10000." }
+            div.actions {
+                a.btn.primary href="/" {
+                    (Icon::Back.svg())
+                    "The first page"
+                }
+            }
+        },
     )
 }
 
@@ -1041,10 +1092,10 @@ pub(crate) fn unavailable(viewer: &Viewer<'_>) -> Answer {
         viewer,
         "Try again shortly",
         Layout::Card,
-        &format!(
-            "{}<p>The Dashboard cannot be shown just now.</p>",
-            theme::state_title(Mark::Warn, Icon::Later, "Try again shortly")
-        ),
+        &html! {
+            (theme::state_title(Mark::Warn, Icon::Later, "Try again shortly"))
+            p { "The Dashboard cannot be shown just now." }
+        },
     )
 }
 
@@ -1106,8 +1157,7 @@ mod tests {
     #[test]
     fn the_card_links_to_the_encoded_name() {
         let seen = BTreeMap::new();
-        let mut out = String::new();
-        card(&mut out, &block(&seen, false));
+        let out = card(&block(&seen, false)).into_string();
         assert!(
             out.contains("href=\"/applications/a%20b%2F%22%3Cc\""),
             "{out}"
@@ -1123,8 +1173,7 @@ mod tests {
             let Some(admin) = block.admin.as_ref() else {
                 panic!("the block has an admin part");
             };
-            let mut out = String::new();
-            admin_strip(&mut out, &block, admin, &escape(ODD));
+            let out = admin_strip(&block, admin).into_string();
             assert!(
                 out.contains("operation-log?application=a+b%2F%22%3Cc\""),
                 "{out}"

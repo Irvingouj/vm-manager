@@ -50,21 +50,22 @@ use crate::registry::{Access, NameProblem, check_name};
 use crate::resources::{ResourceKind, Warning, WarningReason, is_group, level_name};
 
 /// The variable that holds the client secret.
-const CLIENT_SECRET_VARIABLE: &str = crate::config::OIDC_CLIENT_SECRET;
+const CLIENT_SECRET_VARIABLE: &str = crate::config::Variable::OidcClientSecret.name();
 
 /// The variable that holds the setup credential.
-const SETUP_VARIABLE: &str = crate::config::SETUP_CREDENTIAL;
+const SETUP_VARIABLE: &str = crate::config::Variable::SetupCredential.name();
 
-/// A secret of the environment (read once by `crate::config`) as text, or
-/// the usage error that says the variable is not text.
-fn secret_variable(secret: &crate::config::SecretText) -> Result<Option<String>, Ending> {
-    match secret {
-        // Copied: the text is written once, into one request's body.
-        Ok(found) => Ok(found.as_ref().map(|text| text.as_str().to_owned())),
+/// A secret of the environment, read now by `crate::config` and handed on
+/// as text, or the usage error that says the variable is not text.
+fn secret_variable(secret: crate::config::Secret) -> Result<Option<String>, Ending> {
+    match crate::config::secret(secret) {
+        // Copied: the text is written once, into one request's body, and
+        // the caller drops it.
+        Ok(found) => Ok(found.map(|text| text.as_str().to_owned())),
         Err(problem) => Err(Ending::new(
             Exit::Usage,
             "usage",
-            format!("{problem}: put its value in it as text, then run the command again"),
+            format!("{problem}, then run the command again"),
         )),
     }
 }
@@ -885,7 +886,7 @@ fn lenient_texts<'de, D: serde::Deserializer<'de>>(
 
 async fn connect_oidc(args: &ConnectOidcArgs) -> Result<Done, Ending> {
     let Some(client_secret) =
-        secret_variable(&crate::config::settings().oidc_client_secret)?.map(ClientSecret::new)
+        secret_variable(crate::config::Secret::OidcClientSecret)?.map(ClientSecret::new)
     else {
         return Err(Ending::new(
             Exit::Usage,
@@ -918,8 +919,7 @@ async fn connect_oidc(args: &ConnectOidcArgs) -> Result<Done, Ending> {
     // What is kept, when the command goes with the tool's own credential:
     // it outlives the match, which lends where it is reached.
     let kept;
-    let reply = match secret_variable(&crate::config::settings().setup_credential)?.map(Secret::new)
-    {
+    let reply = match secret_variable(crate::config::Secret::SetupCredential)?.map(Secret::new) {
         Some(setup) => {
             let Some(domain) = &args.domain else {
                 return Err(Ending::new(
@@ -1058,7 +1058,7 @@ fn absolute_path(text: &str) -> Result<String, Rejected> {
 /// A password of the environment: set and not empty, else exit code 2
 /// naming the variable and never a value.
 fn password(login: Login) -> Result<String, Ending> {
-    match &crate::config::settings().password(login) {
+    match crate::config::secret(crate::config::Secret::Password(login)) {
         Ok(Some(password)) => Ok(password.as_str().to_owned()),
         Ok(None) => Err(Ending::new(
             Exit::Usage,
@@ -1269,6 +1269,59 @@ fn resource_block(words: &mut String, resource: &AdminResourceView) {
     }
 }
 
+/// Where a registered Resource is, by its kind, as clap let it through:
+/// `required_if_eq` and `conflicts_with` on [`RegisterArgs`] hold that each
+/// kind has its own flags and none of the other's.
+enum Placement<'a> {
+    Database {
+        host: &'a str,
+        port: u16,
+        database: &'a str,
+        read_role: &'a str,
+    },
+    Directory {
+        directory: &'a str,
+    },
+}
+
+/// A registration clap should not have passed: a bug, not a usage error.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "the command line passed a {kind} registration without {flag}: that is a defect of the tool"
+)]
+struct NotHeldByClap {
+    kind: &'static str,
+    flag: &'static str,
+}
+
+impl<'a> TryFrom<&'a RegisterArgs> for Placement<'a> {
+    type Error = NotHeldByClap;
+
+    fn try_from(args: &'a RegisterArgs) -> Result<Self, NotHeldByClap> {
+        let missing = |kind, flag| NotHeldByClap { kind, flag };
+        match args.kind {
+            ResourceKind::Postgres => Ok(Self::Database {
+                host: args.host.as_deref().ok_or(missing("postgres", "--host"))?,
+                port: args.port.ok_or(missing("postgres", "--port"))?,
+                database: args
+                    .database
+                    .as_deref()
+                    .ok_or(missing("postgres", "--database"))?,
+                read_role: args
+                    .read_role
+                    .as_deref()
+                    .ok_or(missing("postgres", "--read-role"))?,
+            }),
+            ResourceKind::Storage => Ok(Self::Directory {
+                directory: args
+                    .directory
+                    .as_deref()
+                    .ok_or(missing("storage", "--directory"))?,
+            }),
+        }
+    }
+}
+
 /// `vibe admin resource register`.
 async fn register(args: &RegisterArgs) -> Result<Done, Ending> {
     let kind = args.kind;
@@ -1283,45 +1336,34 @@ async fn register(args: &RegisterArgs) -> Result<Done, Ending> {
         location: None,
     };
     // Which flags go with which kind is clap's (`required_if_eq` and
-    // `conflicts_with` on `RegisterArgs`), so that what is left here is
-    // the typed value of each.
-    match kind {
-        ResourceKind::Postgres => {
-            let (Some(host), Some(port), Some(database), Some(read)) = (
-                args.host.clone(),
-                args.port,
-                args.database.clone(),
-                args.read_role.clone(),
-            ) else {
-                return Err(Ending::new(
-                    Exit::Usage,
-                    "usage",
-                    "a database Resource registers with --host, --port, --database and --read-role: give them".to_owned(),
-                ));
-            };
+    // `conflicts_with` on `RegisterArgs`); `Placement` is the typed value
+    // of what clap let through.
+    match Placement::try_from(args)
+        .map_err(|impossible| Ending::new(Exit::Failed, "unexpected", impossible.to_string()))?
+    {
+        Placement::Database {
+            host,
+            port,
+            database,
+            read_role,
+        } => {
             body.connection = Some(ConnectionBody {
-                host,
+                // Copied: each text is written once, into one request's body.
+                host: host.to_owned(),
                 port,
-                database,
+                database: database.to_owned(),
                 read: LoginBody {
-                    role: read,
+                    role: read_role.to_owned(),
                     password: password(Login::Read)?,
                 },
                 write: login_of(&args.write_role, Login::Write)?,
                 structure: login_of(&args.structure_role, Login::Structure)?,
             });
         }
-        ResourceKind::Storage => {
-            let Some(directory) = args.directory.clone() else {
-                return Err(Ending::new(
-                    Exit::Usage,
-                    "usage",
-                    "a storage Resource registers with --directory: give it".to_owned(),
-                ));
-            };
+        Placement::Directory { directory } => {
             body.location = Some(LocationBody {
                 backend: Backend::Directory,
-                directory,
+                directory: directory.to_owned(),
             });
         }
     }

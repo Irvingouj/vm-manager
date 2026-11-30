@@ -45,10 +45,10 @@ use crate::platform_db::{Cause, Connection, DatabaseAddress};
 use tokio_postgres::error::SqlState;
 
 /// The variable naming a Postgres the Builder has.
-pub(super) const BIN_VARIABLE: &str = crate::config::LOCAL_POSTGRES_BIN;
+pub(super) const BIN_VARIABLE: &str = crate::config::Variable::LocalPostgresBin.name();
 
 /// The variable naming a mirror of Maven Central.
-pub(super) const MIRROR_VARIABLE: &str = crate::config::LOCAL_POSTGRES_MIRROR;
+pub(super) const MIRROR_VARIABLE: &str = crate::config::Variable::LocalPostgresMirror.name();
 
 /// The superuser initdb makes.
 const SUPERUSER: &str = "vm_superuser";
@@ -168,6 +168,18 @@ pub(super) async fn programs(
     command: &str,
     say: impl FnOnce(&str),
 ) -> Result<Programs, super::super::Ending> {
+    // A mirror that is no address is refused before any work begins,
+    // whether or not a download is needed.
+    let mirror = match &crate::config::settings().local_postgres_mirror {
+        Ok(mirror) => mirror.as_deref(),
+        Err(problem) => {
+            return Err(super::super::Ending::new(
+                Exit::Failed,
+                "postgres-unavailable",
+                format!("{problem}, then run {command} again"),
+            ));
+        }
+    };
     if let Some(bin) = crate::config::settings().local_postgres_bin.as_deref() {
         // Copied: the folder is kept in the programs, for the run.
         let programs = Programs {
@@ -210,17 +222,7 @@ pub(super) async fn programs(
     };
     let bin = folder.join(archive.folder_name()).join("bin");
     if !bin.join("postgres").is_file() {
-        let base = match &crate::config::settings().local_postgres_mirror {
-            Ok(Some(mirror)) => mirror.clone(),
-            Ok(None) => download::MAVEN_CENTRAL.to_owned(),
-            Err(problem) => {
-                return Err(super::super::Ending::new(
-                    Exit::Failed,
-                    "postgres-unavailable",
-                    format!("{problem}, then run {command} again"),
-                ));
-            }
-        };
+        let base = mirror.map_or_else(|| download::MAVEN_CENTRAL.to_owned(), str::to_owned);
         say(&format!(
             "Postgres {} is not on this machine yet: downloading it, once, from {base} into {} (it is kept there for every project)",
             download::VERSION,

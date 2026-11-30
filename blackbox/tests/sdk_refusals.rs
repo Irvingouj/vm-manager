@@ -2,12 +2,13 @@
 //! and "What Application code is given"):
 //!
 //! - an operation the host refuses, made through Drizzle, rejects with
-//!   `Refused`: `error instanceof Refused` in Application code, with
-//!   `refusal` as the host gave it, `fix`, `name` `"Refused"` and `message`
+//!   `PlatformError`: `error instanceof PlatformError` in Application code,
+//!   with `refused` true, `code` the refusal's reason, `detail` the refusal
+//!   as the host gave it, `fix`, `name` `"PlatformError"` and `message`
 //!   `"<reason>: <fix>"`; for `no-grant`, and, forced past the types with a
 //!   cast, for `not-declared`, `declared-lower` and `not-own-database`;
-//! - `new Refused(...)` at run time throws a `TypeError`;
-//! - a `Refused` that escapes `fetch` is the `403` with `{ refusal, fix }`;
+//! - `new PlatformError(...)` at run time throws a `TypeError`;
+//! - a refusal that escapes `fetch` is the `403` with `{ refusal, fix }`;
 //!   any other error is still the fixed `500`;
 //! - a handle kept and used after its request is over is refused by the
 //!   host with `no-request`, or its code simply never runs.
@@ -27,31 +28,41 @@ use blackbox::sdk::{LEFTOVER, Sdk, ann, nobody};
 use serde_json::{Value, json};
 
 /// Fails unless `caught` (the fixture's description of a caught error) is a
-/// `Refused` carrying exactly `refusal`, a `fix` of at least a few words,
-/// `name` `Refused` and `message` `"<reason>: <fix>"`. Returns the fix.
+/// `PlatformError` that is a refusal, with `code` the refusal's reason,
+/// `detail` exactly `refusal`, a `fix` of at least a few words, `name`
+/// `PlatformError` and `message` `"<reason>: <fix>"`. Returns the fix.
 fn assert_refused(caught: &Value, refusal: &Value, context: &str) -> String {
+    assert_eq!(
+        caught["isPlatformError"],
+        json!(true),
+        "{context}: expected `error instanceof PlatformError` to be true in Application code, got {caught}"
+    );
     assert_eq!(
         caught["isRefused"],
         json!(true),
-        "{context}: expected `error instanceof Refused` to be true in Application code, got {caught}"
+        "{context}: expected `error.refused` to be true, got {caught}"
     );
     assert_eq!(
         caught["isError"],
         json!(true),
-        "{context}: expected a Refused to be an Error, got {caught}"
+        "{context}: expected a PlatformError to be an Error, got {caught}"
     );
     assert_eq!(
         caught["isOperationFailed"],
         json!(false),
-        "{context}: a refusal is not an OperationFailed, got {caught}"
+        "{context}: a refusal is not a failure (`refused` is true), got {caught}"
     );
     assert_eq!(
-        caught["name"], "Refused",
-        "{context}: expected error.name \"Refused\", got {caught}"
+        caught["name"], "PlatformError",
+        "{context}: expected error.name \"PlatformError\", got {caught}"
+    );
+    assert_eq!(
+        caught["errorCode"], refusal["reason"],
+        "{context}: expected error.code to be the refusal's reason, got {caught}"
     );
     assert_eq!(
         &caught["refusal"], refusal,
-        "{context}: expected error.refusal to be the refusal as the host gave it, got {caught}"
+        "{context}: expected error.detail to be the refusal as the host gave it, got {caught}"
     );
     let fix = caught["fix"].as_str().unwrap_or_default().to_owned();
     assert!(
@@ -182,13 +193,13 @@ fn the_application_on_a_shared_resource_forced_past_the_types_is_refused_not_own
 }
 
 #[test]
-fn a_refused_that_escapes_fetch_is_a_403_with_the_refusal_and_the_fix() {
+fn a_refusal_that_escapes_fetch_is_a_403_with_the_refusal_and_the_fix() {
     let sdk = Sdk::board();
     let response = sdk.get(&nobody(), "/refuse/escape");
     assert_eq!(
         response.status,
         403,
-        "expected an escaped Refused to become `403`, got\n{}",
+        "expected an escaped refusal (a PlatformError) to become `403`, got\n{}",
         response.describe()
     );
     let content_type = response.header("content-type").unwrap_or_default();
@@ -230,18 +241,18 @@ fn a_refused_that_escapes_fetch_is_a_403_with_the_refusal_and_the_fix() {
 }
 
 #[test]
-fn application_code_cannot_make_a_refused_at_run_time() {
+fn application_code_cannot_make_a_platform_error_at_run_time() {
     let sdk = Sdk::board();
     let (_, body) = sdk.get_ok(&ann(), "/refuse/construct");
     assert_eq!(
         body["constructed"],
         json!(false),
-        "expected `new Refused(...)` to throw in Application code, got {body}"
+        "expected `new PlatformError(...)` to throw in Application code, got {body}"
     );
     assert_eq!(
         body["caught"]["isTypeError"],
         json!(true),
-        "expected `new Refused(...)` to throw a TypeError, got {body}"
+        "expected `new PlatformError(...)` to throw a TypeError, got {body}"
     );
 }
 
@@ -320,8 +331,9 @@ fn handles_used_after_the_response_are_refused_with_no_request() {
             let caught = &said[actor]["caught"];
             assert!(
                 caught["isRefused"] == json!(true)
+                    && caught["errorCode"] == json!("no-request")
                     && caught["refusal"] == json!({ "reason": "no-request" }),
-                "expected the kept handle ({actor}) used after the response to reject with Refused no-request, got {said}"
+                "expected the kept handle ({actor}) used after the response to reject with a PlatformError, code no-request, refused, got {said}"
             );
         }
     }

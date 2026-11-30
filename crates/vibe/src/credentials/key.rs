@@ -38,7 +38,7 @@ impl From<KeyProblem> for String {
 }
 
 /// The variable that holds the key.
-pub const VARIABLE: &str = crate::config::SECRET_KEY;
+pub const VARIABLE: &str = crate::config::Variable::SecretKey.name();
 
 /// How many bytes the key is.
 pub const KEY_BYTES: usize = 32;
@@ -52,10 +52,9 @@ impl InstallationKey {
     /// message naming the variable, never its value, when it is set to
     /// anything but 32 bytes in base64 (empty included).
     pub fn from_environment() -> Result<Option<Self>, KeyProblem> {
-        match &crate::config::settings().secret_key {
-            Ok(None) => Ok(None),
-            // Copied: a key is 32 bytes, and the settings keep theirs.
-            Ok(Some(key)) => Ok(Some(Self(key.clone()))),
+        // Read now and handed over: no copy is kept by the configuration.
+        match crate::config::installation_key() {
+            Ok(key) => Ok(key.map(Self)),
             Err(problem) => Err(KeyProblem::Wrong(problem.to_string())),
         }
     }

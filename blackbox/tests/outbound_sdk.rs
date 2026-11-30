@@ -1,8 +1,8 @@
 //! Outbound calls through the SDK (CONTRACT.md, "Outbound calls: What
 //! Application code does"): with `@vm/sdk` imported a refusal of `fetch`
-//! rejects with `Refused` (its `refusal` and `fix`), one that escapes the
+//! rejects with a `PlatformError` that is a refusal (its `code`, `detail` and `fix`), one that escapes the
 //! handler is the `403` with `{ refusal, fix }` as for any operation; a
-//! failure rejects with `OperationFailed` (`kind`, `detail`), and escaping
+//! failure rejects with a `PlatformError` that is not (`code`, `detail`), and escaping
 //! the handler it is the platform's fixed `500`. The fixture project is
 //! `fixtures/sdk/outbound`, built with the SDK's tooling.
 #![allow(
@@ -51,16 +51,17 @@ fn encode(text: &str) -> String {
 }
 
 #[test]
-fn a_refusal_rejects_with_refused_that_has_its_refusal_and_fix() {
+fn a_refusal_rejects_with_a_platform_error_that_has_its_refusal_and_fix() {
     let (o, origin) = started_closed();
     let response = get(&o, &format!("/caught?url={}", encode(&origin.url("/x"))));
     assert_eq!(response.status, 200, "{}", response.describe());
     let caught = response.json();
     assert_eq!(
         caught["isRefused"], true,
-        "expected a `Refused`, got {caught}"
+        "expected a `PlatformError` with `refused` true, got {caught}"
     );
-    assert_eq!(caught["name"], "Refused", "{caught}");
+    assert_eq!(caught["name"], "PlatformError", "{caught}");
+    assert_eq!(caught["errorCode"], "host-not-listed", "{caught}");
     assert_eq!(caught["isError"], true, "{caught}");
     assert_eq!(caught["refusal"]["reason"], "host-not-listed", "{caught}");
     assert_eq!(caught["refusal"]["host"], origin.host(), "{caught}");
@@ -116,7 +117,7 @@ fn a_listed_call_resolves_with_the_answer_whatever_its_status() {
 }
 
 #[test]
-fn a_failure_rejects_with_operation_failed_that_has_its_kind_and_detail() {
+fn a_failure_rejects_with_a_platform_error_that_has_its_kind_and_detail() {
     let (o, _origin) = started();
     let port = blackbox::ports::chosen().unwrap();
     o.allow(&format!("localhost:{port}"));
@@ -131,9 +132,10 @@ fn a_failure_rejects_with_operation_failed_that_has_its_kind_and_detail() {
     let caught = response.json();
     assert_eq!(
         caught["isFailed"], true,
-        "expected an `OperationFailed`, got {caught}"
+        "expected a `PlatformError` with `refused` false, got {caught}"
     );
-    assert_eq!(caught["name"], "OperationFailed", "{caught}");
+    assert_eq!(caught["name"], "PlatformError", "{caught}");
+    assert_eq!(caught["errorCode"], "unreachable", "{caught}");
     assert_eq!(caught["kind"], "unreachable", "{caught}");
     assert_eq!(caught["detail"]["kind"], "unreachable", "{caught}");
     assert_eq!(caught["detail"]["why"], "connect", "{caught}");

@@ -18,7 +18,7 @@ The package `vibe` (`crates/vibe`) is one crate: the platform program (`vibe ser
 - `throttle`: "at most once in this time": when something was last done.
 - `open`: the one type for a JSON value of no fixed shape, always a member of a typed shape (ADR 0029).
 - `hidden`: a value never shown: the one secret type, overwritten when dropped, and the one comparison of secrets.
-- `config`: the one configuration: the environment read once into typed settings (a path, a key that does not print, a level, a pair of files), each a value or an error that names the variable and never its value; no other module reads the environment (ADR 0034).
+- `config`: the one configuration: the environment read once into typed settings (a path, a key that does not print, a level, a pair of files), each a value or an error that names the variable and never its value; no other module reads the environment (ADR 0035).
 - `log`: the program's log, one JSON record per line.
 - `hex`: bytes as lower-case hex, the one encoder.
 - `random`: randomness from the operating system, the one source, and the one error when there is none.
@@ -35,7 +35,7 @@ The package `vibe` (`crates/vibe`) is one crate: the platform program (`vibe ser
 - `boundary`: the messages shared by the program and an Application's engine.
 - `cookies`: the platform's cookies, kept from Application code.
 - `origin`: the addresses a browser reaches, the names under the domain that are the platform's own, and the rule that refuses a request from another origin.
-- `theme`: the one theme of every page of the platform's own.
+- `theme`: the one theme of every page of the platform's own, and the markup they share (the shell, the marks, the notice), written in `maud::html!` (ADR 0035).
 - `page_input`: what a page of the platform's own takes in: a query and a form's body, read strictly as a serde type (`PageQuery`, `PageForm`).
 - `page_routes`: the one way the Dashboard's and the sign-in address's routes are built: `PageRoute` (the methods a route takes, `405` for the rest), the gate outside the router, and `Surface`, which each surface fills in with its host, its refusals and whether its `405` says `Allow`.
 - `trust`: the certificate authorities the program trusts for the HTTPS connections it makes.
@@ -152,4 +152,4 @@ The first three are three mechanisms on purpose (`task-pool.md`, "Looked at and 
 | Taking a connection to the platform database, with its three timeouts | `platform_db::Pool::run` |
 | The tool's transport to the installation | `tool::client` |
 | Running a child process with a time limit | `tool::child` |
-| The pages' stylesheet and shell, HTML escaping, shared own-response headers and policy, `Retry-After` of a 503 (`theme::retry_after`) | `theme` |
+| The pages' stylesheet and shell, the marks and the notice (`maud::html!`, which escapes), shared own-response headers and policy, `Retry-After` of a 503 (`theme::retry_after`) | `theme` |

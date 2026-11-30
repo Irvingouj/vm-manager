@@ -1,24 +1,32 @@
-//! The program's one configuration: what its environment says, read once
-//! and typed (AGENTS.md, rule 26; docs/adr/0034).
+//! The program's one configuration: what its environment says, typed
+//! (AGENTS.md, rule 27; docs/adr/0035).
 //!
-//! [`Settings`] is built once from the process environment, the first time
-//! [`settings`] is called, and every member is a type: a path, a key that
-//! does not print ([`Hidden`]), a level, a pair of files. A setting that can
-//! be malformed holds a `Result` with a [`ConfigError`] that names the
-//! variable and what was wrong, never its value. The module that needs a
-//! setting takes it from here and says the error in its own words; nothing
-//! else in the program reads the environment or the command line's raw
-//! words (clap does the arguments, and `main.rs` hands them on as types).
+//! The environment is a closed set: [`Variable`] has one variant for each
+//! variable the program reads, its name written once, and the one reader
+//! ([`from_process`]) takes a `Variable`, so reading a new variable means
+//! adding a variant here (and a name in `blackbox/tests/structure_config.rs`).
 //!
-//! The members are checked when a role takes them, not all together:
-//! `vibe serve` takes the trust, the key and the TLS pair at start, in that
-//! order, and stops with the first that is wrong; the tool takes its own and
-//! is never stopped by a variable only the platform reads.
+//! Two kinds of setting, by what they are:
 //!
-//! A value of the environment that is a secret is kept in a [`Hidden`] and
-//! is never in an error. The environment itself is read through one
-//! function ([`Settings::read_with`] takes the reader, so that a test gives
-//! it a table and sets nothing in the process).
+//! - **What is not a secret** is [`Settings`], built once, the first time
+//!   [`settings`] is called, from the environment: a path, a level, a pair of
+//!   files. A member that can be wrong holds a `Result` with a
+//!   [`ConfigError`] that names the variable and never its value.
+//! - **A secret** (the installation's key, the client secret, the setup
+//!   credential, a login's password, the database address) is not kept in
+//!   `Settings` or in any `static`: it is read when its caller takes it
+//!   ([`secret`], [`installation_key`]), handed over as a [`Hidden`], and
+//!   wiped when the caller drops it. `vibe serve` never holds the passwords
+//!   of `vibe admin resource register`.
+//!
+//! The members are checked when a role takes them, not all together: the
+//! tool takes its own and is never stopped by a variable only the platform
+//! reads. [`for_serve`] is what `vibe serve` takes at start, in the order of
+//! its start-up failures, for `main.rs` to call first.
+//!
+//! The environment is read through one call; [`Settings::read_with`] and
+//! the `_with` functions take the reader, so a test gives it a table and
+//! sets nothing in the process (tests do not set variables either).
 
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
@@ -29,26 +37,49 @@ use base64::engine::general_purpose::STANDARD;
 
 use crate::hidden::{Hidden, HiddenKey, HiddenText};
 
-/// The file of certificates the program trusts besides the built-in ones.
-pub const CA_FILE: &str = "VIBE_CA_FILE";
-/// The installation's key: 32 random bytes in base64.
-pub const SECRET_KEY: &str = "VIBE_SECRET_KEY";
-/// The certificate file of the program's own TLS.
-pub const TLS_CERT_FILE: &str = "VIBE_TLS_CERT_FILE";
-/// The private key file of the program's own TLS.
-pub const TLS_KEY_FILE: &str = "VIBE_TLS_KEY_FILE";
-/// The least level of the log written.
-pub const LOG: &str = "VIBE_LOG";
-/// The folder of a Postgres the local run uses.
-pub const LOCAL_POSTGRES_BIN: &str = "VIBE_LOCAL_POSTGRES_BIN";
-/// The mirror the local run downloads Postgres from.
-pub const LOCAL_POSTGRES_MIRROR: &str = "VIBE_LOCAL_POSTGRES_MIRROR";
-/// The identity provider's client secret, for `vibe admin connect-oidc`.
-pub const OIDC_CLIENT_SECRET: &str = "VIBE_OIDC_CLIENT_SECRET";
-/// The setup credential, for `vibe admin connect-oidc`.
-pub const SETUP_CREDENTIAL: &str = "VIBE_SETUP_CREDENTIAL";
-/// The tool's browser.
-pub const BROWSER: &str = "BROWSER";
+macro_rules! variables {
+    ($($variant:ident = $name:literal,)*) => {
+        /// A variable of the environment the program reads: the whole set.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum Variable {
+            $($variant,)*
+        }
+
+        impl Variable {
+            /// Every variable, once.
+            pub const ALL: &'static [Variable] = &[$(Self::$variant,)*];
+
+            /// The variable's name.
+            pub const fn name(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $name,)*
+                }
+            }
+        }
+    };
+}
+
+variables! {
+    CaFile = "VIBE_CA_FILE",
+    SecretKey = "VIBE_SECRET_KEY",
+    TlsCertFile = "VIBE_TLS_CERT_FILE",
+    TlsKeyFile = "VIBE_TLS_KEY_FILE",
+    DatabaseUrl = "VIBE_DATABASE_URL",
+    Log = "VIBE_LOG",
+    LocalPostgresBin = "VIBE_LOCAL_POSTGRES_BIN",
+    LocalPostgresMirror = "VIBE_LOCAL_POSTGRES_MIRROR",
+    OidcClientSecret = "VIBE_OIDC_CLIENT_SECRET",
+    SetupCredential = "VIBE_SETUP_CREDENTIAL",
+    ResourceReadPassword = "VIBE_RESOURCE_READ_PASSWORD",
+    ResourceWritePassword = "VIBE_RESOURCE_WRITE_PASSWORD",
+    ResourceStructurePassword = "VIBE_RESOURCE_STRUCTURE_PASSWORD",
+    Browser = "BROWSER",
+    Display = "DISPLAY",
+    WaylandDisplay = "WAYLAND_DISPLAY",
+    XdgConfigHome = "XDG_CONFIG_HOME",
+    XdgDataHome = "XDG_DATA_HOME",
+    Home = "HOME",
+}
 
 /// The bytes of the installation's key.
 pub const KEY_BYTES: usize = 32;
@@ -60,9 +91,12 @@ pub enum ConfigError {
     /// The variable is not text (UTF-8).
     #[error("{variable} is not UTF-8: set it to text")]
     NotUtf8 { variable: &'static str },
+    /// The variable is not set (or empty) and the role needs it.
+    #[error("{variable} is not set")]
+    NotSet { variable: &'static str },
     /// `VIBE_SECRET_KEY` is set to something that is not a key.
     #[error(
-        "{SECRET_KEY} is not an installation's key: it must be 32 random bytes in base64, as `openssl rand -base64 32` makes them"
+        "VIBE_SECRET_KEY is not an installation's key: it must be 32 random bytes in base64, as `openssl rand -base64 32` makes them"
     )]
     NotAKey,
     /// One of the two files of the program's own TLS is named, the other not.
@@ -71,6 +105,9 @@ pub enum ConfigError {
         set: &'static str,
         missing: &'static str,
     },
+    /// The variable is not an http:// or https:// address with a host.
+    #[error("{variable} is not an http:// or https:// address with a host")]
+    NotAnAddress { variable: &'static str },
 }
 
 /// The levels of the log a person can ask for.
@@ -127,29 +164,54 @@ pub enum Login {
 }
 
 impl Login {
-    /// The variable that holds the password of this role's login.
+    fn variable_of(self) -> Variable {
+        match self {
+            Self::Read => Variable::ResourceReadPassword,
+            Self::Write => Variable::ResourceWritePassword,
+            Self::Structure => Variable::ResourceStructurePassword,
+        }
+    }
+
+    /// The name of the variable that holds the password of this role's login.
     pub const fn variable(self) -> &'static str {
         match self {
-            Self::Read => "VIBE_RESOURCE_READ_PASSWORD",
-            Self::Write => "VIBE_RESOURCE_WRITE_PASSWORD",
-            Self::Structure => "VIBE_RESOURCE_STRUCTURE_PASSWORD",
+            Self::Read => Variable::ResourceReadPassword.name(),
+            Self::Write => Variable::ResourceWritePassword.name(),
+            Self::Structure => Variable::ResourceStructurePassword.name(),
         }
     }
 }
 
-/// A secret of the environment: not set (or empty), or text; the
-/// variable's name is in the error when it is not text.
-pub type SecretText = Result<Option<HiddenText>, ConfigError>;
+/// The secrets that are text, each read when it is taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Secret {
+    /// `VIBE_OIDC_CLIENT_SECRET`.
+    OidcClientSecret,
+    /// `VIBE_SETUP_CREDENTIAL`.
+    SetupCredential,
+    /// A login's password.
+    Password(Login),
+    /// `VIBE_DATABASE_URL`: its address holds the password.
+    DatabaseUrl,
+}
 
-/// The configuration, read once.
+impl Secret {
+    fn variable(self) -> Variable {
+        match self {
+            Self::OidcClientSecret => Variable::OidcClientSecret,
+            Self::SetupCredential => Variable::SetupCredential,
+            Self::Password(login) => login.variable_of(),
+            Self::DatabaseUrl => Variable::DatabaseUrl,
+        }
+    }
+}
+
+/// The non-secret configuration, read once.
 #[derive(Debug)]
 pub struct Settings {
     /// `VIBE_CA_FILE`: empty counts as not set. The file itself is read and
     /// judged by `crate::trust`, which says the words.
     pub ca_file: Option<PathBuf>,
-    /// `VIBE_SECRET_KEY`: not set is `None`; anything but 32 bytes in
-    /// base64 (empty included) is an error.
-    pub secret_key: Result<Option<HiddenKey<KEY_BYTES>>, ConfigError>,
     /// `VIBE_TLS_CERT_FILE` and `VIBE_TLS_KEY_FILE`: both or neither, empty
     /// counting as not set.
     pub tls: Result<Option<TlsFiles>, ConfigError>,
@@ -158,16 +220,10 @@ pub struct Settings {
     /// `VIBE_LOCAL_POSTGRES_BIN`: empty counts as not set.
     pub local_postgres_bin: Option<PathBuf>,
     /// `VIBE_LOCAL_POSTGRES_MIRROR`: the base address, empty counting as
-    /// not set; the download judges the address when it connects.
+    /// not set; text, and an http:// or https:// address with a host.
+    // A `String`, not a `Url`: the download builds its addresses from the
+    // text and judges each as it fetches it.
     pub local_postgres_mirror: Result<Option<String>, ConfigError>,
-    /// `VIBE_OIDC_CLIENT_SECRET`.
-    pub oidc_client_secret: SecretText,
-    /// `VIBE_SETUP_CREDENTIAL`.
-    pub setup_credential: SecretText,
-    /// The passwords of a database Resource's logins, by role.
-    read_password: SecretText,
-    write_password: SecretText,
-    structure_password: SecretText,
     /// `BROWSER`'s words: empty when not set or blank.
     pub browser: Vec<String>,
     /// Whether the machine has a display (`DISPLAY` or `WAYLAND_DISPLAY`).
@@ -178,38 +234,28 @@ pub struct Settings {
     home: Option<PathBuf>,
 }
 
-/// The process's configuration, read from its environment the first time it
-/// is asked for.
+type Reader<'a> = &'a dyn Fn(Variable) -> Option<OsString>;
+
+/// The process's non-secret configuration, read from its environment the
+/// first time it is asked for.
 pub fn settings() -> &'static Settings {
     static READ: OnceLock<Settings> = OnceLock::new();
     READ.get_or_init(|| Settings::read_with(&from_process))
 }
 
 /// The one read of the process's environment.
-fn from_process(name: &str) -> Option<OsString> {
-    std::env::var_os(name)
+fn from_process(variable: Variable) -> Option<OsString> {
+    std::env::var_os(variable.name())
 }
 
 /// A value that is set and not empty.
-fn given(read: &dyn Fn(&str) -> Option<OsString>, name: &str) -> Option<OsString> {
-    read(name).filter(|value| !value.is_empty())
-}
-
-/// A secret text: set and not empty, as UTF-8.
-fn secret_text(read: &dyn Fn(&str) -> Option<OsString>, variable: &'static str) -> SecretText {
-    given(read, variable)
-        .map(|value| {
-            value
-                .into_string()
-                .map(Hidden::new)
-                .map_err(|_| ConfigError::NotUtf8 { variable })
-        })
-        .transpose()
+fn given(read: Reader<'_>, variable: Variable) -> Option<OsString> {
+    read(variable).filter(|value| !value.is_empty())
 }
 
 /// An absolute path of the environment.
-fn absolute(read: &dyn Fn(&str) -> Option<OsString>, name: &str) -> Option<PathBuf> {
-    read(name)
+fn absolute(read: Reader<'_>, variable: Variable) -> Option<PathBuf> {
+    read(variable)
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
 }
@@ -222,40 +268,93 @@ pub fn key_from_base64(text: &str) -> Option<HiddenKey<KEY_BYTES>> {
     Some(Hidden::new(key))
 }
 
+/// A secret text: set and not empty, as UTF-8; read now, held by the caller.
+pub fn secret(secret: Secret) -> Result<Option<HiddenText>, ConfigError> {
+    secret_with(&from_process, secret)
+}
+
+/// [`secret`] from a reader.
+pub fn secret_with(
+    read: &dyn Fn(Variable) -> Option<OsString>,
+    secret: Secret,
+) -> Result<Option<HiddenText>, ConfigError> {
+    let variable = secret.variable();
+    given(read, variable)
+        .map(|value| {
+            value
+                .into_string()
+                .map(Hidden::new)
+                .map_err(|_| ConfigError::NotUtf8 {
+                    variable: variable.name(),
+                })
+        })
+        .transpose()
+}
+
+/// The installation's key, read when it is taken: `None` when not set;
+/// anything but 32 bytes in base64 (empty included) is an error.
+pub fn installation_key() -> Result<Option<HiddenKey<KEY_BYTES>>, ConfigError> {
+    installation_key_with(&from_process)
+}
+
+/// [`installation_key`] from a reader.
+pub fn installation_key_with(
+    read: &dyn Fn(Variable) -> Option<OsString>,
+) -> Result<Option<HiddenKey<KEY_BYTES>>, ConfigError> {
+    read(Variable::SecretKey)
+        .map(|value| {
+            value
+                .into_string()
+                .ok()
+                .and_then(|text| key_from_base64(&text))
+                .ok_or(ConfigError::NotAKey)
+        })
+        .transpose()
+}
+
+/// What `vibe serve` takes of the environment at start, in the order of its
+/// start-up failures: the program's own TLS pair, the installation's key,
+/// the platform database's address (set and text; `platform_db` judges its
+/// form). The first that is wrong is the error. The trust file is judged by
+/// `crate::trust`, which reads it. `main.rs` calls this first.
+pub fn for_serve() -> Result<(), ConfigError> {
+    for_serve_with(&from_process)
+}
+
+/// [`for_serve`] from a reader.
+pub fn for_serve_with(read: Reader<'_>) -> Result<(), ConfigError> {
+    Settings::read_with(read).tls?;
+    installation_key_with(read)?;
+    match secret_with(read, Secret::DatabaseUrl)? {
+        Some(_) => Ok(()),
+        None => Err(ConfigError::NotSet {
+            variable: Variable::DatabaseUrl.name(),
+        }),
+    }
+}
+
 impl Settings {
-    /// The settings `read` gives, a variable's name to its value.
-    pub fn read_with(read: &dyn Fn(&str) -> Option<OsString>) -> Self {
-        let secret_key = read(SECRET_KEY)
-            .map(|value| {
-                value
-                    .into_string()
-                    .ok()
-                    .and_then(|text| key_from_base64(&text))
-                    .ok_or(ConfigError::NotAKey)
-            })
-            .transpose();
-        let tls = match (given(read, TLS_CERT_FILE), given(read, TLS_KEY_FILE)) {
+    /// The settings `read` gives.
+    pub fn read_with(read: Reader<'_>) -> Self {
+        let tls = match (
+            given(read, Variable::TlsCertFile),
+            given(read, Variable::TlsKeyFile),
+        ) {
             (None, None) => Ok(None),
             (Some(cert), Some(key)) => Ok(Some(TlsFiles {
                 cert: PathBuf::from(cert),
                 key: PathBuf::from(key),
             })),
             (Some(_), None) => Err(ConfigError::OneWithoutTheOther {
-                set: TLS_CERT_FILE,
-                missing: TLS_KEY_FILE,
+                set: Variable::TlsCertFile.name(),
+                missing: Variable::TlsKeyFile.name(),
             }),
             (None, Some(_)) => Err(ConfigError::OneWithoutTheOther {
-                set: TLS_KEY_FILE,
-                missing: TLS_CERT_FILE,
+                set: Variable::TlsKeyFile.name(),
+                missing: Variable::TlsCertFile.name(),
             }),
         };
-        let local_postgres_mirror = given(read, LOCAL_POSTGRES_MIRROR)
-            .map(OsString::into_string)
-            .transpose()
-            .map_err(|_| ConfigError::NotUtf8 {
-                variable: LOCAL_POSTGRES_MIRROR,
-            });
-        let browser = read(BROWSER)
+        let browser = read(Variable::Browser)
             .map(|value| {
                 value
                     .to_string_lossy()
@@ -265,33 +364,18 @@ impl Settings {
             })
             .unwrap_or_default();
         Self {
-            ca_file: given(read, CA_FILE).map(PathBuf::from),
-            secret_key,
+            ca_file: given(read, Variable::CaFile).map(PathBuf::from),
             tls,
-            log: LogSetting::read(read(LOG).as_deref()),
-            local_postgres_bin: given(read, LOCAL_POSTGRES_BIN).map(PathBuf::from),
-            local_postgres_mirror,
-            oidc_client_secret: secret_text(read, OIDC_CLIENT_SECRET),
-            setup_credential: secret_text(read, SETUP_CREDENTIAL),
-            read_password: secret_text(read, Login::Read.variable()),
-            write_password: secret_text(read, Login::Write.variable()),
-            structure_password: secret_text(read, Login::Structure.variable()),
+            log: LogSetting::read(read(Variable::Log).as_deref()),
+            local_postgres_bin: given(read, Variable::LocalPostgresBin).map(PathBuf::from),
+            local_postgres_mirror: mirror(read),
             browser,
-            display: ["DISPLAY", "WAYLAND_DISPLAY"]
-                .iter()
-                .any(|name| given(read, name).is_some()),
-            config_home: absolute(read, "XDG_CONFIG_HOME"),
-            data_home: absolute(read, "XDG_DATA_HOME"),
-            home: absolute(read, "HOME"),
-        }
-    }
-
-    /// The password of a login's role.
-    pub fn password(&self, login: Login) -> &SecretText {
-        match login {
-            Login::Read => &self.read_password,
-            Login::Write => &self.write_password,
-            Login::Structure => &self.structure_password,
+            display: [Variable::Display, Variable::WaylandDisplay]
+                .into_iter()
+                .any(|variable| given(read, variable).is_some()),
+            config_home: absolute(read, Variable::XdgConfigHome),
+            data_home: absolute(read, Variable::XdgDataHome),
+            home: absolute(read, Variable::Home),
         }
     }
 
@@ -309,6 +393,21 @@ impl Settings {
     }
 }
 
+/// The mirror: text, and an `http://` or `https://` address with a host.
+fn mirror(read: Reader<'_>) -> Result<Option<String>, ConfigError> {
+    let variable = Variable::LocalPostgresMirror.name();
+    let Some(value) = given(read, Variable::LocalPostgresMirror) else {
+        return Ok(None);
+    };
+    let text = value
+        .into_string()
+        .map_err(|_| ConfigError::NotUtf8 { variable })?;
+    match url::Url::parse(&text) {
+        Ok(url) if matches!(url.scheme(), "http" | "https") && url.has_host() => Ok(Some(text)),
+        _ => Err(ConfigError::NotAnAddress { variable }),
+    }
+}
+
 fn folder(xdg: Option<&PathBuf>, home: Option<&PathBuf>, under_home: &str) -> Option<PathBuf> {
     xdg.cloned()
         .or_else(|| home.map(|home| home.join(under_home)))
@@ -320,47 +419,85 @@ mod tests {
 
     use super::*;
 
-    fn settings_of(pairs: &[(&str, &str)]) -> Settings {
-        let table: BTreeMap<String, OsString> = pairs
+    fn table(pairs: &[(&str, &str)]) -> BTreeMap<String, OsString> {
+        pairs
             .iter()
             .map(|(name, value)| ((*name).to_owned(), OsString::from(*value)))
-            .collect();
-        Settings::read_with(&|name| table.get(name).cloned())
+            .collect()
+    }
+
+    fn settings_of(pairs: &[(&str, &str)]) -> Settings {
+        let table = table(pairs);
+        Settings::read_with(&|variable| table.get(variable.name()).cloned())
+    }
+
+    fn serve_of(pairs: &[(&str, &str)]) -> Result<(), ConfigError> {
+        let table = table(pairs);
+        for_serve_with(&|variable| table.get(variable.name()).cloned())
+    }
+
+    fn secret_of(pairs: &[(&str, &str)], which: Secret) -> Result<Option<HiddenText>, ConfigError> {
+        let table = table(pairs);
+        secret_with(&|variable| table.get(variable.name()).cloned(), which)
+    }
+
+    fn key_of(pairs: &[(&str, &str)]) -> Result<Option<HiddenKey<KEY_BYTES>>, ConfigError> {
+        let table = table(pairs);
+        installation_key_with(&|variable| table.get(variable.name()).cloned())
+    }
+
+    #[cfg(unix)]
+    fn non_utf8() -> OsString {
+        std::os::unix::ffi::OsStringExt::from_vec(vec![0xff, 0xfe])
+    }
+
+    #[cfg(not(unix))]
+    fn non_utf8() -> OsString {
+        OsString::from("x")
+    }
+
+    #[test]
+    fn the_names_are_each_written_once_and_are_the_closed_set() {
+        let mut names: Vec<&str> = Variable::ALL.iter().map(|v| v.name()).collect();
+        let all = names.len();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), all);
+        assert_eq!(Login::Write.variable(), "VIBE_RESOURCE_WRITE_PASSWORD");
     }
 
     #[test]
     fn nothing_set_is_the_defaults() {
         let s = settings_of(&[]);
         assert_eq!(s.ca_file, None);
-        assert!(matches!(s.secret_key, Ok(None)));
         assert_eq!(s.tls, Ok(None));
         assert_eq!(s.log, LogSetting::read(None));
         assert_eq!(s.log.least, LogLevel::Debug);
         assert!(s.browser.is_empty() && !s.display);
         assert_eq!(s.config_folder(), None);
+        assert!(matches!(key_of(&[]), Ok(None)));
     }
 
     #[test]
     fn a_key_is_32_bytes_in_base64_and_nothing_else_and_is_never_shown() {
         let good = STANDARD.encode([7_u8; KEY_BYTES]);
-        let s = settings_of(&[(SECRET_KEY, &good)]);
-        let key = s.secret_key.as_ref().unwrap().as_ref().unwrap();
+        let key = key_of(&[("VIBE_SECRET_KEY", &good)]).unwrap().unwrap();
         assert_eq!(key.expose(), &[7_u8; KEY_BYTES]);
-        assert!(!format!("{s:?}").contains(&good));
+        assert!(!format!("{key:?}").contains(&good));
         for bad in ["", "not base64 !!", "aGVsbG8="] {
-            let s = settings_of(&[(SECRET_KEY, bad)]);
-            assert_eq!(s.secret_key.as_ref().err(), Some(&ConfigError::NotAKey));
-            assert!(!s.secret_key.unwrap_err().to_string().contains("aGVsbG8"));
+            let problem = key_of(&[("VIBE_SECRET_KEY", bad)]).unwrap_err();
+            assert_eq!(problem, ConfigError::NotAKey);
+            assert!(!problem.to_string().contains("aGVsbG8"));
         }
     }
 
     #[test]
     fn the_tls_files_are_both_or_neither_and_empty_is_not_set() {
         assert_eq!(
-            settings_of(&[(TLS_CERT_FILE, ""), (TLS_KEY_FILE, "")]).tls,
+            settings_of(&[("VIBE_TLS_CERT_FILE", ""), ("VIBE_TLS_KEY_FILE", "")]).tls,
             Ok(None)
         );
-        let both = settings_of(&[(TLS_CERT_FILE, "/c"), (TLS_KEY_FILE, "/k")]).tls;
+        let both = settings_of(&[("VIBE_TLS_CERT_FILE", "/c"), ("VIBE_TLS_KEY_FILE", "/k")]).tls;
         assert_eq!(
             both,
             Ok(Some(TlsFiles {
@@ -369,17 +506,17 @@ mod tests {
             }))
         );
         assert_eq!(
-            settings_of(&[(TLS_CERT_FILE, "/c")]).tls,
+            settings_of(&[("VIBE_TLS_CERT_FILE", "/c")]).tls,
             Err(ConfigError::OneWithoutTheOther {
-                set: TLS_CERT_FILE,
-                missing: TLS_KEY_FILE
+                set: "VIBE_TLS_CERT_FILE",
+                missing: "VIBE_TLS_KEY_FILE"
             })
         );
         assert_eq!(
-            settings_of(&[(TLS_KEY_FILE, "/k")]).tls,
+            settings_of(&[("VIBE_TLS_KEY_FILE", "/k")]).tls,
             Err(ConfigError::OneWithoutTheOther {
-                set: TLS_KEY_FILE,
-                missing: TLS_CERT_FILE
+                set: "VIBE_TLS_KEY_FILE",
+                missing: "VIBE_TLS_CERT_FILE"
             })
         );
     }
@@ -404,33 +541,58 @@ mod tests {
 
     #[test]
     fn a_secret_is_text_set_and_not_empty_and_the_error_names_only_the_variable() {
-        let s = settings_of(&[(OIDC_CLIENT_SECRET, "hunter2")]);
-        let secret = s.oidc_client_secret.as_ref().unwrap().as_ref().unwrap();
+        let secret = secret_of(
+            &[("VIBE_OIDC_CLIENT_SECRET", "hunter2")],
+            Secret::OidcClientSecret,
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(secret.as_str(), "hunter2");
-        assert!(!format!("{s:?}").contains("hunter2"));
+        assert!(!format!("{secret:?}").contains("hunter2"));
         assert!(matches!(
-            settings_of(&[(SETUP_CREDENTIAL, "")]).setup_credential,
+            secret_of(&[("VIBE_SETUP_CREDENTIAL", "")], Secret::SetupCredential),
             Ok(None)
         ));
-        let not_text =
-            Settings::read_with(&|name| (name == Login::Write.variable()).then(non_utf8));
+        let read =
+            |variable: Variable| (variable == Variable::ResourceWritePassword).then(non_utf8);
+        let problem = secret_with(&read, Secret::Password(Login::Write)).unwrap_err();
         assert_eq!(
-            not_text.password(Login::Write).as_ref().err(),
-            Some(&ConfigError::NotUtf8 {
+            problem,
+            ConfigError::NotUtf8 {
                 variable: "VIBE_RESOURCE_WRITE_PASSWORD"
+            }
+        );
+        assert!(matches!(
+            secret_with(&read, Secret::Password(Login::Read)),
+            Ok(None)
+        ));
+    }
+
+    #[test]
+    fn serve_takes_the_tls_pair_then_the_key_then_the_database_in_that_order() {
+        let url = ("VIBE_DATABASE_URL", "postgres://u:p@h/d");
+        assert_eq!(serve_of(&[url]), Ok(()));
+        assert_eq!(
+            serve_of(&[]),
+            Err(ConfigError::NotSet {
+                variable: "VIBE_DATABASE_URL"
             })
         );
-        assert!(matches!(not_text.password(Login::Read), Ok(None)));
-    }
-
-    #[cfg(unix)]
-    fn non_utf8() -> OsString {
-        std::os::unix::ffi::OsStringExt::from_vec(vec![0xff, 0xfe])
-    }
-
-    #[cfg(not(unix))]
-    fn non_utf8() -> OsString {
-        OsString::from("x")
+        assert_eq!(
+            serve_of(&[("VIBE_SECRET_KEY", "no")]),
+            Err(ConfigError::NotAKey)
+        );
+        assert!(matches!(
+            serve_of(&[("VIBE_TLS_KEY_FILE", "/k"), ("VIBE_SECRET_KEY", "no")]),
+            Err(ConfigError::OneWithoutTheOther { .. })
+        ));
+        let good = STANDARD.encode([1_u8; KEY_BYTES]);
+        assert_eq!(serve_of(&[url, ("VIBE_SECRET_KEY", &good)]), Ok(()));
+        let problem = serve_of(&[
+            ("VIBE_DATABASE_URL", "postgres://u:hunter2@h/d"),
+            ("VIBE_SECRET_KEY", "no"),
+        ]);
+        assert!(!format!("{problem:?}").contains("hunter2"));
     }
 
     #[test]
@@ -445,29 +607,47 @@ mod tests {
 
     #[test]
     fn the_browser_is_its_words_and_a_display_is_either_variable() {
-        let s = settings_of(&[(BROWSER, " firefox  --new-tab "), ("WAYLAND_DISPLAY", "w")]);
+        let s = settings_of(&[
+            ("BROWSER", " firefox  --new-tab "),
+            ("WAYLAND_DISPLAY", "w"),
+        ]);
         assert_eq!(s.browser, ["firefox", "--new-tab"]);
         assert!(s.display);
         assert!(!settings_of(&[("DISPLAY", "")]).display);
     }
 
     #[test]
-    fn the_mirror_and_the_postgres_folder_are_empty_when_blank_and_the_mirror_is_text() {
-        let s = settings_of(&[(LOCAL_POSTGRES_BIN, ""), (LOCAL_POSTGRES_MIRROR, "")]);
+    fn the_mirror_is_text_and_an_http_address_with_a_host_and_empty_is_not_set() {
+        let s = settings_of(&[
+            ("VIBE_LOCAL_POSTGRES_BIN", ""),
+            ("VIBE_LOCAL_POSTGRES_MIRROR", ""),
+        ]);
         assert_eq!(
             (s.local_postgres_bin, s.local_postgres_mirror),
             (None, Ok(None))
         );
-        let s = settings_of(&[(LOCAL_POSTGRES_MIRROR, "https://m.example")]);
+        let s = settings_of(&[("VIBE_LOCAL_POSTGRES_MIRROR", "https://m.example/maven")]);
         assert_eq!(
             s.local_postgres_mirror,
-            Ok(Some("https://m.example".to_owned()))
+            Ok(Some("https://m.example/maven".to_owned()))
         );
-        let s = Settings::read_with(&|name| (name == LOCAL_POSTGRES_MIRROR).then(non_utf8));
+        for bad in ["m.example", "ftp://m.example", "https://", "not a url"] {
+            let s = settings_of(&[("VIBE_LOCAL_POSTGRES_MIRROR", bad)]);
+            assert_eq!(
+                s.local_postgres_mirror,
+                Err(ConfigError::NotAnAddress {
+                    variable: "VIBE_LOCAL_POSTGRES_MIRROR"
+                }),
+                "{bad}"
+            );
+        }
+        let s = Settings::read_with(&|variable| {
+            (variable == Variable::LocalPostgresMirror).then(non_utf8)
+        });
         assert_eq!(
             s.local_postgres_mirror,
             Err(ConfigError::NotUtf8 {
-                variable: LOCAL_POSTGRES_MIRROR
+                variable: "VIBE_LOCAL_POSTGRES_MIRROR"
             })
         );
     }

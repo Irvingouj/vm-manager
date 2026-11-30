@@ -22,7 +22,7 @@
 //! Read in the present shape, a dropped column is not shown, an added one is
 //! null, a renamed one is null under its new name; in `changed`, a column
 //! the table no longer has is given by its database name. A value that no
-//! longer casts makes the whole read fail with `OperationFailed` of kind
+//! longer casts makes the whole read fail with `PlatformError` of code
 //! `database`, and changes nothing stored.
 #![allow(
     clippy::unwrap_used,
@@ -132,8 +132,10 @@ fn a_value_that_no_longer_casts_fails_the_read_and_changes_nothing_stored() {
         let caught = caught_of(&body, &context);
         assert_eq!(
             caught["isOperationFailed"], true,
-            "{context}: OperationFailed, got {caught}"
+            "{context}: a PlatformError that is not a refusal, got {caught}"
         );
+        assert_eq!(caught["isPlatformError"], true, "{context}: {caught}");
+        assert_eq!(caught["errorCode"], "database", "{context}: {caught}");
         assert_eq!(caught["kind"], "database", "{context}: {caught}");
         let entries = sdk.entries_of(&response);
         assert_eq!(

@@ -1046,7 +1046,7 @@ pub fn declaring(name: &str, declared: &[(&str, &str)]) -> String {
 /// [`LOADING_LINE`] while it loads.
 pub fn handler(devops: bool, own_notes: bool) -> String {
     let mut imports = String::from(
-        "import { defineApp, Refused } from \"@vm/sdk\";\nimport manifest from \"../manifest.ts\";\n",
+        "import { defineApp, PlatformError } from \"@vm/sdk\";\nimport manifest from \"../manifest.ts\";\n",
     );
     let mut routes = String::new();
     if devops {
@@ -1137,8 +1137,8 @@ export default defineApp(manifest, {{
         return Response.json({{ user: ctx.user().id }});
       }}
     }} catch (error) {{
-      if (error instanceof Refused) {{
-        return Response.json({{ refusal: error.refusal, fix: error.fix }}, {{ status: 403 }});
+      if (error instanceof PlatformError && error.refused) {{
+        return Response.json({{ refusal: error.detail, fix: error.fix }}, {{ status: 403 }});
       }}
       throw error;
     }}

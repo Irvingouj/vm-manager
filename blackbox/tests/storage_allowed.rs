@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use blackbox::admin::disable_ok;
 use blackbox::postgres::{Platform, PrivatePostgres};
-use blackbox::scenario::{Expected, assert_refusal, lines};
+use blackbox::scenario::{Expected, assert_malformed, assert_refusal, lines};
 use blackbox::storage::{
     FILE_READERS, FILES, FILES_CONTACT, MARKETING, Place, Storage, VIEWER, assert_storage_entry,
     delete, get, head, list, mtime, nobody, op, put, rita, statement_of, storage_expected, tree,
@@ -399,8 +399,15 @@ fn an_identity_claimed_in_the_arguments_changes_nothing() {
         "/claim",
         &json!({ "resource": MARKETING, "key": "claimed.txt" }),
     );
-    assert_refusal(
+    // Claims among the arguments are members no operation takes: the call
+    // is `malformed`. Claims in a third argument of `invoke` are not read:
+    // the refusal is the one the real User earns.
+    assert_malformed(
         &body["answers"][0],
+        "a put by a reader with claims of an administrator among its arguments",
+    );
+    assert_refusal(
+        &body["answers"][1],
         "no-grant",
         &json!({ "resource": MARKETING, "user": "rita", "needed": "write", "held": "read", "contact": FILES_CONTACT }),
         "a put by a reader claiming to be an administrator who writes",

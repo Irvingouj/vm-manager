@@ -29,7 +29,7 @@ use rustls::pki_types::pem::PemObject;
 use rustls::{CertificateError, ClientConfig, RootCertStore};
 
 /// The variable that names the file.
-pub const VARIABLE: &str = crate::config::CA_FILE;
+pub const VARIABLE: &str = crate::config::Variable::CaFile.name();
 
 /// The largest file taken.
 pub const MAX_FILE_BYTES: u64 = 1024 * 1024;

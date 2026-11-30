@@ -179,6 +179,37 @@ fn a_download_that_fails_is_postgres_unavailable_and_leaves_nothing_that_looks_c
 }
 
 #[test]
+fn a_mirror_that_is_no_address_stops_the_command_before_any_work_begins() {
+    // `Local::new()` has a Postgres of its own: the mirror is refused all
+    // the same, because a malformed setting is not left for a download.
+    let local = Local::new();
+    let project = local_project(&local.machine, "pg-bad-mirror", &[]);
+    for bad in [
+        "m.example",
+        "ftp://m.example/maven2",
+        "https://",
+        "not an address",
+    ] {
+        let run = local.request_with_env(
+            &project.dir,
+            "/",
+            OUTSIDER,
+            &[],
+            &[("VIBE_LOCAL_POSTGRES_MIRROR", bad)],
+        );
+        let message = run.json_error(1, "postgres-unavailable");
+        assert!(
+            message.contains("VIBE_LOCAL_POSTGRES_MIRROR"),
+            "{bad}: expected the message to name the variable, got {message:?}"
+        );
+        assert!(
+            local.processes().is_empty(),
+            "{bad}: expected no Postgres to have been started"
+        );
+    }
+}
+
+#[test]
 fn a_download_larger_than_256_mib_is_postgres_unavailable() {
     let huge = Mirror::start(Serving::Huge);
     let local = Local::new().without_bin().with_mirror(&huge.base_url());

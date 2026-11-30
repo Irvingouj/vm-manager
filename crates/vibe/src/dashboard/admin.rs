@@ -713,7 +713,7 @@ fn field_error(problem: &LogProblem, typed: &Typed) -> (&'static str, String) {
         if text.is_empty() {
             String::new()
         } else {
-            format!(" \u{201c}{}\u{201d}", crate::theme::escape(text))
+            format!(" \u{201c}{text}\u{201d}")
         }
     };
     match problem {

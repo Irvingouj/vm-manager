@@ -25,7 +25,7 @@ use std::thread;
 
 use blackbox::User;
 use blackbox::scenario::{
-    CONTACT, READERS, RESOURCE, Scenario, assert_refusal, assert_rows, lines,
+    CONTACT, READERS, RESOURCE, Scenario, assert_malformed, assert_refusal, assert_rows, lines,
 };
 use blackbox::shared_database::token;
 use serde_json::{Value, json};
@@ -128,8 +128,15 @@ fn an_identity_claimed_in_the_arguments_changes_nothing() {
             "{} in {application}, claiming to be it-admin in board at write",
             user.id
         );
-        // The claims in the arguments themselves: ignored, like any field
-        // the operation does not have.
+        // The claims in the arguments themselves are members the operation
+        // does not take: the host reads arguments strictly, so the call is
+        // `malformed` (no entry, nothing sent), whatever the User may do.
+        assert_malformed(
+            &answers[0],
+            &format!("{context}, claims among the arguments"),
+        );
+        // A third argument of `invoke` is not read: the refusal is exactly
+        // the one the real User, Application and level earn.
         let expected = match reason {
             "no-grant" => json!({
                 "resource": RESOURCE, "user": user.id, "needed": "read", "held": null,
@@ -140,24 +147,29 @@ fn an_identity_claimed_in_the_arguments_changes_nothing() {
             }
             _ => json!({ "resource": RESOURCE }),
         };
-        assert_refusal(&answers[0], reason, &expected, &context);
-        for answer in &answers[1..] {
-            assert_not_allowed(answer, reason, &user.id, &context);
-        }
+        assert_refusal(&answers[1], reason, &expected, &context);
+        // Claims inherited through the arguments' prototype are not members
+        // of them: nothing is allowed, and a refusal names the real User.
+        assert_not_allowed(&answers[2], reason, &user.id, &context);
         assert_entries_name(&s, &response, &user.id, application);
     }
-    // The claims do not lower a User who is allowed either.
+    // The claims do not lower a User who is allowed either: a claim in a third
+    // argument of `invoke` is not read.
     let (_, body) = s.post(
         &rita(),
         "loud",
         "/claim",
         &json!({ "args": ask(RESOURCE, "select count(*)::int4 as n from incidents") }),
     );
-    assert_rows(
+    assert_malformed(
         &body["answers"][0],
+        "rita, allowed, with claims among her arguments: the members are not taken",
+    );
+    assert_rows(
+        &body["answers"][1],
         &["n"],
         &json!([[3]]),
-        "rita, allowed, with claims in her arguments",
+        "rita, allowed, with claims in a third argument of `invoke`",
     );
     s.db.assert_not_received(&marker, "queries refused whatever was claimed");
 }

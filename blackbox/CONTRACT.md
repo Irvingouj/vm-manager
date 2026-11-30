@@ -87,6 +87,7 @@ Checked in this order:
 | `request` | `request`, `application` (or null), `version` (or null), `user` (or null), `method`, `path`, `status` |
 
 - **Every record made while a request is served carries its `request`** (ADR 0028): beside the four above, any other record the program writes on a request's way through it (a Grant set or revoked through the API, a Resource registered, a Version deployed, the platform database failing under an API call, a cookie dropped) has a member `request` with that request's id, the value of the response's `x-vm-request-id`. So everything the log holds about one request is found by one id. A record made outside any request (at start, by a task that runs on its own time such as the writer of Logs or the reader of a Resource's reach) has no `request` member, and nothing else about a record changes.
+- `operation` in a `host-call` record is the name the Application's code called, as sent: `query`, `execute`, `sql` (what the SDK sends for every statement; the Operation log entry of that call says `query` or `execute`), `history`, `tx.begin`, `storage.get`, `fetch`, and so on, a name the host does not know included (refused `unknown-operation`).
 - `request` in these records is the value of `x-vm-request-id`. `user` is the User's id. `level` is the name of the console method. `path` is the path without the query.
 - For a `400` or `401`, `application` and `user` are null. For a `404`, `user` is the signed-in User's id and `application` is null.
 - The `request` record is written last for its request, before the response is sent: no record carrying a request's id comes after it, also when the Application left calls unawaited. A `host-call` record is written when the host decides, and an allowed one always names its request.
@@ -151,7 +152,7 @@ An answer that is not a success is:
 | 403 | The User is not a Contributor of the Application | `not-a-contributor` |
 | 403 | The request is for Platform administrators and the User is not one | `not-an-administrator` |
 | 404 | No such Application, Version or path | `not-found` |
-| 405 | A path the API has, with a method it does not have there. `HEAD` and `OPTIONS` are such methods on every path of the API (`HEAD` is not answered as `GET`). The answer carries an `allow` header listing the methods the path has, separated by `, ` (never `HEAD` or `OPTIONS`; their order is not promised); no other answer of the API carries `allow` | `method-not-allowed` |
+| 405 | A path the API has, with a method it does not have there. `HEAD` and `OPTIONS` are such methods on every path of the API (`HEAD` is not answered as `GET`), **after who is calling and who may**: someone not signed in is `401` first, and on a path whose methods are all for Platform administrators (the administrators' paths, and `/v1/resources`, whose `POST` is theirs: every method but `GET` there, `HEAD` and `OPTIONS` included) someone who is not one is `403` `not-an-administrator` first, as for any other method; only a Platform administrator (or, on a path of every User, any signed-in User) is told `405`. The answer carries an `allow` header listing the methods the path has, separated by `, ` (never `HEAD` or `OPTIONS`; their order is not promised); no other answer of the API carries `allow` | `method-not-allowed` |
 | 409 | The Application's name is taken | `name-taken` |
 | 409 | A Version's migrations do not continue the Application's earlier ones | `migrations-diverged` |
 | 413 | A body larger than 16 MiB (exactly 16 MiB is accepted) | `too-large` |
@@ -248,7 +249,7 @@ env.VM.invoke("query", { resource: "devops", sql: "select id, title from inciden
 - Answer when it ran: `{ ok: { columns: ["id", "title"], rows: [[1, "..."], ...], row_count: 2 } }`. A value is `null`, a boolean, a number (for `int2`, `int4`, `float4`, `float8`), parsed JSON (for `json`, `jsonb`), and otherwise the text Postgres prints for it (so `int8`, `numeric`, timestamps and `uuid` are strings). The SDK ticket may refine this.
 - Answer when Postgres refused or failed the statement: `{ error: { kind: "database", code: "<SQLSTATE>", message: "<Postgres's message>" } }`.
 - A result of more than 10,000 rows or 8 MiB, or a statement running longer than 10 seconds, is ended: `{ error: { kind: "limit", limit: "rows" | "bytes" | "time" } }`. (The ticket on limits makes these settable.)
-- Malformed arguments (arguments that are not an object; `resource` or `sql` missing or not a string; `params` not an array; a param that is an object or an array): `{ error: { kind: "malformed", message } }`, and nothing reaches any database. Arguments the operation does not have are ignored and never take effect.
+- Malformed arguments (arguments that are not an object; `resource` or `sql` missing or not a string; `params` not an array; a param that is an object or an array): `{ error: { kind: "malformed", message } }`, and nothing reaches any database. An argument the operation does not take (a member not named here, for `query`, `execute` and `sql` alike) is `malformed` too, and nothing reaches any database: the host reads an operation's arguments strictly, as the section on reading says.
 - A shared database that cannot be reached or refuses the Resource's login: `{ error: { kind: "unavailable" } }`, with nothing about the connection in it.
 - The program does not change the session's `TimeZone` or `DateStyle`: values print as the shared database is set to print them.
 
@@ -436,6 +437,15 @@ env.VM.invoke("query",   { resource: "devops", sql, params })          // as bef
 - The identity label has a fourth setting, `vm.actor`: `user` or `application`. `vm.user` is the User in flight for both actors. It stays a label here too; what cannot be forged is `vm.identity()` ("Identity and Change history in the own database").
 - Before an Application's first Version there is no own database; there is also no Version to serve, so no operation can reach that state.
 
+### The operation `sql`
+
+`env.VM.invoke("sql", args)` is the operation the SDK sends for every statement (ADR 0031): the SDK does not read SQL to tell a read from a write, the host does. `args` are those of `query` and `execute` (the target and actor above, `tx`, `sql`, `params`, `values`), read as for them.
+
+- **The host classifies the statement by its first statement.** When it is a `SELECT` (with or without `WITH`, a set operation of selects, a `VALUES` list or a `TABLE` statement) the call is a `query`; any other statement is an `execute`. Only the first statement of the text counts: that more than one statement is refused is the statement check's, after the decision, as for `query` and `execute`. A text Postgres cannot parse is classified by its first token that is not a comment: `select`, `with` or `(` is a `query` (and fails at the database with its syntax error, as a `query` does), anything else, an empty text included, is an `execute`.
+- **From there on the call is the operation it was classified as, in every respect**: the Access level it needs (`read` for a `query`, `write` for an `execute`; so a statement that writes, sent as `sql` to a Resource declared at `read`, is refused `declared-lower`), the Authorization decision and its order, the statement check, the transaction it runs in, the limits, the answer. Its Operation log entry says `query` or `execute`, never `sql`, and holds the statement without values as for them.
+- **The program's log** has one `host-call` record for the call, as for any operation, whose `operation` is `sql` (not `query` or `execute`) with the call's `outcome` and, when refused, its `reason`. A `query` or an `execute` sent as such is recorded under its own name, as before.
+- A host that does not know `sql` (one older than the SDK) refuses it as any operation it does not know: `unknown-operation`. Deploy the platform before the Applications whose SDK sends `sql`; a Version already deployed carries the SDK it was built with and goes on sending `query` and `execute`, which are accepted as before.
+
 ### In the Operation log
 
 Every entry gains `"actor": "user" | "application"` and `"own_database": true | false`. For the own database `resource` is null. `user` is the User in flight for both actors.
@@ -608,7 +618,7 @@ export default defineManifest({
 ### What Application code is given
 
 ```ts
-import { defineApp, Refused } from "@vm/sdk";
+import { defineApp, PlatformError } from "@vm/sdk";
 import manifest from "../manifest.ts";
 
 export default defineApp(manifest, {
@@ -625,7 +635,7 @@ export default defineApp(manifest, {
 - `ctx.user()`: the User of the request in flight. `id: string`, `groups: readonly string[]`. (The sign-in ticket adds the email and the display name.)
 - `ctx.user().db(name)`: a shared database declared in the Manifest, as the User. `ctx.user().ownDb()`: the own database, as the User. `ctx.app().ownDb()`: the own database, as the Application. In the types `ctx.app()` has nothing else. At run time `ctx.app().db(name)` exists all the same, so that code forced past the types gets the host's refusal `not-own-database` and its fix, not a `TypeError`.
 - A handle is a Drizzle database (`drizzle-orm/pg-proxy`), typed with that database's structure, relational queries (`db.query.<table>`) included.
-- **Every statement Drizzle sends is exactly one host operation**: `query` when the statement is a `select` (also one that begins with `with` and whose main statement is a `select`, and a set operation of selects such as `union`), `execute` otherwise; with `resource: <name>` or `own: true`, and `as: "user"` or `"application"`. So each shows as one Operation log entry, with the statement Drizzle built, without values.
+- **Every statement Drizzle sends is exactly one host operation**, named `sql`, with `resource: <name>` or `own: true`, and `as: "user"` or `"application"` (the raw interface's `query` and `execute` stay as they are). The SDK does not read the statement: the host classifies it by its first statement (see "The operation `sql`" below) as a read, which it decides and logs as a `query`, or a write, which it decides and logs as an `execute`. So each shows as one Operation log entry, `query` for a `select` (also one that begins with `with` and whose main statement is a `select`, and a set operation of selects such as `union`) and `execute` otherwise, with the statement Drizzle built, without values. The program's log has one `host-call` record for it, whose `operation` is `sql`, not `query` or `execute`.
 - The handles offer no raw SQL: there is no `execute` on them. (Drizzle's `sql` fragments inside a typed query remain, as ADR 0012 says; the database role is the boundary, not the types.) `transaction` comes with its own ticket.
 - A context holds no identity. Application code gets a context only in `fetch`, so it has no handle at the top level. A handle kept and used after its request is over is refused by the host with `no-request`, like any operation (or its code simply never runs, as "The raw host interface" says).
 
@@ -653,15 +663,22 @@ The same holds for parameters: in `values(...)`, `set(...)` and `where(...)`, an
 
 For this the raw interface gained one optional argument; its answers without it are unchanged:
 
-- `query` and `execute` take `values: "text"`. With it, every non-null value in `rows` is the text Postgres printed, as a string, and the answer gains `"types": [<the type OID of each column>, ...]`, numbers in the order of `columns`. The SDK asks for this on every operation and reads the values as Drizzle's columns expect them.
+- `query`, `execute` and `sql` take `values: "text"`. With it, every non-null value in `rows` is the text Postgres printed, as a string, and the answer gains `"types": [<the type OID of each column>, ...]`, numbers in the order of `columns`. The SDK asks for this on every operation and reads the values as Drizzle's columns expect them.
 - Any other `values` (another string, not a string, `null`) is `{ error: { kind: "malformed", ... } }`.
 
 ### Refusals and failures
 
-- An operation the host refuses rejects with `Refused`: `error instanceof Refused` is true in Application code, also for an operation made through Drizzle (the SDK takes Drizzle's own error wrapper off). `error.refusal` is the refusal as the host gave it (`reason` and its details), `error.fix` the sentence that says what to do, `error.name` is `"Refused"`, and `error.message` is `"<reason>: <fix>"`.
-- Application code cannot make a `Refused` or an `OperationFailed`: `new Refused(...)` is a compile error, and at run time it throws a `TypeError`.
-- A `Refused` that escapes `fetch` becomes the response `403` with `content-type: application/json` and the body `{ "refusal": { ... }, "fix": "..." }`.
-- An operation that fails without being refused rejects with `OperationFailed` (also an `Error`, also `instanceof`-checkable through Drizzle): `error.kind` is the host's `error.kind` (`database`, `statement`, `limit`, `unavailable`, ...), `error.code` the SQLSTATE when `kind` is `database`, `error.detail` the host's whole error object. Escaping `fetch`, it is an uncaught error like any other: the program's fixed `500`.
+The SDK has one error class, `PlatformError` (exported from `@vm/sdk`; an `Error`). Everything an operation can end in other than an answer rejects with one: a refusal, a failure, and an answer the SDK cannot read. There are no classes `Refused` and `OperationFailed`.
+
+- `error instanceof PlatformError` is true in Application code, also for an operation made through Drizzle (the SDK takes Drizzle's own error wrapper off); `error.name` is `"PlatformError"`.
+- `error.code` is a word: the host's `reason` when the host refused the operation, the host's `error.kind` when it failed (`database`, `statement`, `limit`, `unavailable`, `invalid-key`, `transaction-aborted`, ...), or one of the SDK's own two, `unreadable` and `unknown` (below). `error.refused` is `true` for a refusal and `false` for a failure and for `unreadable`; for `unknown` it is what the platform said. `PlatformError.is(error, "no-grant", ...)` is true when `error` is a `PlatformError` of one of those codes.
+- `error.detail` is what the host said of that code, as the host gave it: the whole `refusal` object (`reason` and its details) for a refusal, the whole `error` object (`kind` and its details) for a failure, members the SDK does not read included. `error.fix` is the sentence that says what to do, for a refusal, and `undefined` for a failure. `error.sqlstate` is the SQLSTATE when `code` is `database`, and `undefined` otherwise.
+- `error.message` is `"<reason>: <fix>"` for a refusal. For a failure it names the kind (and the SQLSTATE and the database's message when it has them); no test compares more of it.
+- **`unreadable`**: the platform answered the operation with something this contract does not promise (an answer that is not the shape of its operation, a member of the wrong type, a word of a set of the contract that it is not in). The operation rejects with `code` `unreadable`, `refused` `false`, and a message that says what could not be read; the SDK does not go on with a guess (no empty rows, no values left as text). It reaches the code as itself, not inside Drizzle's "Failed query" error. This is reachable only from a host that answers wrongly, so no black-box test shows it: `sdk/check.js` holds it.
+- **`unknown`**: the platform refused or failed an operation with a word this SDK does not know (a platform newer than the SDK), or with one it knows but without the members the contract gives it. The operation still rejects as the platform said: `refused` is what the platform said (`true` for a refusal, so that an escaping one is still the `403`), `error.detail` has `word` (what the platform said, or `null`) and `raw` (its object). Also held by `sdk/check.js`.
+- Application code cannot make a `PlatformError`: `new PlatformError(...)` is a compile error, and at run time it throws a `TypeError`.
+- A refusal that escapes `fetch` (a `PlatformError` with `refused` `true`) becomes the response `403` with `content-type: application/json` and the body `{ "refusal": { ... }, "fix": "..." }`. A `PlatformError` that is not a refusal and escapes `fetch` is an uncaught error like any other: the program's fixed `500`.
+- What `JSON.stringify(error)` gives for a `PlatformError` is not promised.
 
 ### The types
 
@@ -671,7 +688,7 @@ The types are guidance for the Coding agent, not the boundary (ADR 0014). These 
 - `insert`, `update` or `delete` through a handle declared at `read`: the message contains `'devops' is declared at 'read' in manifest.ts. Declare it at 'write' to change rows.`
 - `ctx.user().db("devops")` when `devops` is declared and its structure has no generated link: using the handle fails with a message that contains `The structure of 'devops' has not been pulled.`
 - `ctx.app().db(...)`: `Property 'db' does not exist on type 'ActingAsApplication'.`
-- `new Refused(...)`: the constructor is private.
+- `new PlatformError(...)`: the constructor is private.
 - `execute` on any handle: it does not exist.
 - A context cannot be made by Application code from an object literal.
 
@@ -693,8 +710,9 @@ const moved = await ctx.user().ownDb().transaction(async (tx) => {
 - Every handle has `transaction`: a shared database, the own database as the User, the own database as the Application. `tx` is a Drizzle database on the same target, with the same types (through a handle declared at `read`, `tx` offers reads only).
 - When the callback returns, the transaction is committed and `transaction` resolves to what the callback returned. When it throws or rejects, everything is rolled back and `transaction` rejects with that same error. `tx.rollback()` is Drizzle's: it rolls back and `transaction` rejects with Drizzle's `TransactionRollbackError`, as Drizzle makes it (`error instanceof TransactionRollbackError`; Drizzle 0.45 gives it the `name` `DrizzleError`).
 - The second argument is Drizzle's: `isolationLevel` (`read committed`, `repeatable read`, `serializable`) and `accessMode` (`read write`, `read only`). Through a handle declared at `read` the transaction is always read-only. The SDK begins the transaction with `access: "read"` when the handle is declared at `read` or `accessMode` is `read only`, and with `access: "write"` otherwise.
+- An answer of `tx.begin` that has no `tx` that is a text is a `PlatformError` of code `unreadable` that rejects `transaction` before the callback runs and before anything else is sent.
 - **Nesting is refused.** `tx.transaction(...)` rejects with an `Error` whose message contains `Transactions cannot be nested`, and nothing is sent to the host. It is not in the types of `tx`.
-- A commit that cannot be made (a statement in the transaction had failed and the Application went on) rejects with `OperationFailed` of kind `transaction-aborted`; everything was rolled back.
+- A commit that cannot be made (a statement in the transaction had failed and the Application went on) rejects with a `PlatformError` of code `transaction-aborted` (`refused` `false`); everything was rolled back.
 - Statements go one at a time on the transaction's connection, in the order Application code awaited them.
 
 ### Through the raw interface
@@ -705,10 +723,10 @@ Three operations and one argument. A transaction belongs to the request that beg
   - It is decided like an operation that needs `access` on that target: the same refusals in the same order (`no-request`, `not-own-database`, `not-declared`, `not-registered`, `declared-lower`, `no-grant`). On the own database both are allowed.
   - `read` begins a read-only transaction: on a shared database as the read login, on the own database as the runtime role. `write` begins a read-write one: the write login (a Resource registered without one answers `read-only-resource` as `execute` does), or the runtime role.
   - It takes one connection from that pool and keeps it until the transaction ends. A pool with none to give within the usual wait answers `unavailable`.
-- `query` and `execute` take `tx: "<id>"` **instead of** `resource`, `own` and `as` (any of those beside `tx` is `malformed`): the statement runs in that transaction, as its target and actor. Each is still one operation: decided again (a Grant taken away meanwhile refuses it), checked by the statement check, limited, and logged. `execute` in a transaction begun with `access: "read"` is refused as it would be outside (`declared-lower`, `no-grant`), or fails in the database, which refuses the write.
+- `query`, `execute` and `sql` take `tx: "<id>"` **instead of** `resource`, `own` and `as` (any of those beside `tx` is `malformed`): the statement runs in that transaction, as its target and actor. Each is still one operation: decided again (a Grant taken away meanwhile refuses it), checked by the statement check, limited, and logged. `execute` in a transaction begun with `access: "read"` is refused as it would be outside (`declared-lower`, `no-grant`), or fails in the database, which refuses the write.
   - **In a transaction begun with `access: "write"`, every statement needs `write`, `query` included.** There a `query` runs as the write login in a read-write transaction, where Postgres would let it write (`with moved as (insert ... returning ...) select ...`); outside a transaction a `query` is held to reading by its read-only transaction. So a User whose Grant is lowered from `write` to `read` while such a transaction is open has its next statement refused `no-grant` with `needed` `write`, whether it is a `query` or an `execute`. The Operation log entry still says `query`.
-- `env.VM.invoke("tx.commit", { tx })` and `env.VM.invoke("tx.rollback", { tx })` answer `{ ok: {} }` and end the transaction. Neither is decided again: a commit keeps what was allowed when it was done. A `tx` that is missing or not a string is `malformed`, here and on `query` and `execute`. Committing a transaction in which a statement had failed rolls it back and answers `{ error: { kind: "transaction-aborted", message } }`.
-- An id that is not an open transaction **of the request in flight** answers `{ error: { kind: "no-transaction", message } }`, for every one of `query`, `execute`, `tx.commit` and `tx.rollback`: never begun, already ended, ended by the host, or begun by another request. The answer does not say which. An id is opaque and cannot be guessed. Such a use has no Operation log entry: nothing was touched (the program's log has its `host-call` record).
+- `env.VM.invoke("tx.commit", { tx })` and `env.VM.invoke("tx.rollback", { tx })` answer `{ ok: {} }` and end the transaction. Neither is decided again: a commit keeps what was allowed when it was done. A `tx` that is missing or not a string is `malformed`, here and on `query`, `execute` and `sql`. Committing a transaction in which a statement had failed rolls it back and answers `{ error: { kind: "transaction-aborted", message } }`.
+- An id that is not an open transaction **of the request in flight** answers `{ error: { kind: "no-transaction", message } }`, for every one of `query`, `execute`, `sql`, `tx.commit` and `tx.rollback`: never begun, already ended, ended by the host, or begun by another request. The answer does not say which. An id is opaque and cannot be guessed. Such a use has no Operation log entry: nothing was touched (the program's log has its `host-call` record).
 - A statement that Postgres refuses leaves the transaction open and aborted, as Postgres does: later statements fail with SQLSTATE `25P02` until it is rolled back.
 
 ### What the host does on its own
@@ -817,7 +835,7 @@ Code a migration leaves in the database can run later with the migration role's 
 **Checked before every commit that could carry a change.** On the own database, an `execute` outside a transaction, and the commit of a transaction begun with `access: "write"`, end like this: the host makes deferred constraints immediate, closes every cursor (one declared `WITH HOLD` never runs its query), and checks that **the statement or the transaction changed neither the structure of a table nor the capture on one**. If it did:
 
 - everything the statement or the transaction did is rolled back, what it did to the structure and the capture included;
-- the answer is `{ error: { kind: "database", code: "VM004", message } }`, from `execute` or from `tx.commit` (through the SDK: `OperationFailed` of kind `database` with that code); the message says that an Application's structure changes in migrations only;
+- the answer is `{ error: { kind: "database", code: "VM004", message } }`, from `execute` or from `tx.commit` (through the SDK: a `PlatformError` of code `database` with that code as its `sqlstate`); the message says that an Application's structure changes in migrations only;
 - the Operation log entry (of the `execute`, or of the `commit`) is `failed` with `error` `VM004`; the transaction is over, as after any commit.
 
 At the least these are such a change, whoever's rights the statement that made them ran with, whoever comes to own what it made, and however it came to run:
@@ -909,18 +927,18 @@ for (const change of changes) {
 | `migration` | `string \| null` | The migration's name, for `migration`; `null` otherwise. |
 
 - `old` and `new` are rows exactly as `select()` from that table gives them: the same properties, and each value as "The SDK: Values" promises for its column (a `bigint({ mode: "bigint" })` exact beyond 2^53, a `timestamp` a `Date`, a `numeric` a string with every digit, `jsonb` the value, an array an array). A row read from the history equals the row a `select()` gave at that time.
-- **They are read in the table's present shape.** A column a later migration dropped is not shown; a column added later is `null` in rows from before it; a renamed column is `null` under its new name in rows from before the rename. In `changed`, a column the Drizzle table does not declare (one the table no longer has) is given by its database name, after the others. A value that no longer fits its column's present type (a later migration changed the type and the old value does not cast to it) makes a read whose answer would hold it fail whole with `OperationFailed` of kind `database` (its one Operation log entry is `failed`, with the SQLSTATE as `error`): the Application cannot read that part of the table's history through the SDK until the structure fits again (a read whose `limit` and `before` keep such a change out of the answer is not touched by it). What is stored is never changed by this; a `query` on `vm.history` through the raw interface still shows it.
+- **They are read in the table's present shape.** A column a later migration dropped is not shown; a column added later is `null` in rows from before it; a renamed column is `null` under its new name in rows from before the rename. In `changed`, a column the Drizzle table does not declare (one the table no longer has) is given by its database name, after the others. A value that no longer fits its column's present type (a later migration changed the type and the old value does not cast to it) makes a read whose answer would hold it fail whole with a `PlatformError` of code `database` (its one Operation log entry is `failed`, with the SQLSTATE as `error`): the Application cannot read that part of the table's history through the SDK until the structure fits again (a read whose `limit` and `before` keep such a change out of the answer is not touched by it). What is stored is never changed by this; a `query` on `vm.history` through the raw interface still shows it.
 
 ### An operation like any other
 
 - Each `history(...)` call is exactly one host operation: a `query` on the own database, as the handle's actor, for the request in flight. It has one Operation log entry (`operation` `query`, `resource` null, the actor, `outcome`, `rows` the number of changes answered) whose `statement` reads from `vm.history` and holds no value: not the key, not the limit.
-- It is decided and limited as any `query`: with no request in flight it is refused `no-request` (rejects with `Refused`), should such code ever run (through the SDK it does not: once the response is given, neither a timer nor the continuation of an awaited call runs, so no black-box test shows this); the limits on rows, bytes and time apply (`OperationFailed` of kind `limit`).
+- It is decided and limited as any `query`: with no request in flight it is refused `no-request` (rejects with a `PlatformError` of code `no-request`), should such code ever run (through the SDK it does not: once the response is given, neither a timer nor the continuation of an awaited call runs, so no black-box test shows this); the limits on rows, bytes and time apply (a `PlatformError` of code `limit`).
 - Whoever can use the Application can read all of its history through it, as the Application's code decides (ADR 0005). The history says who changed a row; it does not restrict who may read that.
 
 ### Only its own, and only to read
 
 - The history an Application reads is its own database's. There is nothing by which Application code can name another Application's own database: `own: true` is always the database of the Application in flight. Two Applications with a table of the same name and a row of the same key each read only their own changes.
-- The SDK has no call that writes, changes or deletes history, and exports no table object for `vm.history`. An Application that declares `vm.history` as a Drizzle table of its own and inserts, updates or deletes through it gets `OperationFailed` of kind `database` with code `42501` (the runtime role may only read it), and the history is unchanged. So is one that does the same through the raw interface.
+- The SDK has no call that writes, changes or deletes history, and exports no table object for `vm.history`. An Application that declares `vm.history` as a Drizzle table of its own and inserts, updates or deletes through it gets a `PlatformError` of code `database` with `sqlstate` `42501` (the runtime role may only read it), and the history is unchanged. So is one that does the same through the raw interface.
 
 ## The Change history in the platform database (ticket: The Change history lives in the platform database, shipped from an outbox)
 
@@ -968,7 +986,7 @@ env.VM.invoke("history", { own: true, as: "user", schema: "public", table: "task
                            key: { id: 7 }, limit: 100, before: "1234", values: "text" })
 ```
 
-- `own` must be exactly `true` (there is no history of a shared database); `as` is as for `query`. `table` is a string; `schema` is a string and defaults to `public`; neither is longer than 63 bytes (no table is named so). `key`, `limit`, `before` and `values` are optional: `key` an object whose values are each `null`, a string, a number or a boolean; `limit` an integer from 1 to 1000, by default 100; `before` a string of decimal digits; `values` as for `query`. Anything else, `null` for any of them included, is `{ error: { kind: "malformed", message } }`, and nothing reaches any database. Arguments the operation does not have are ignored, as everywhere.
+- `own` must be exactly `true` (there is no history of a shared database); `as` is as for `query`. `table` is a string; `schema` is a string and defaults to `public`; neither is longer than 63 bytes (no table is named so). `key`, `limit`, `before` and `values` are optional: `key` an object whose values are each `null`, a string, a number or a boolean; `limit` an integer from 1 to 1000, by default 100; `before` a string of decimal digits; `values` as for `query`. Anything else, `null` for any of them included, is `{ error: { kind: "malformed", message } }`, and nothing reaches any database. An argument the operation does not take is `malformed` too, as for `query`.
 - It is decided as a `query` on the own database is: allowed for both actors whenever a request is in flight, refused `no-request` otherwise, refused `log-unavailable` when its Operation log entry cannot be written. It is not an operation of a transaction: it never takes a `transaction`, and what an open transaction has changed and not committed is not in it.
 - Answer: `{ ok: { columns, types?, changes: [ ... ] } }`, **newest first**. `columns` are the table's columns as it is now, in its order (`types` their type OIDs, with `values: "text"`). Each change:
 
@@ -994,7 +1012,7 @@ env.VM.invoke("history", { own: true, as: "user", schema: "public", table: "task
 - Each call is exactly one host operation `history` (no longer a `query`), with one Operation log entry as above.
 - `Change<T>["kind"]` is `"insert" | "update" | "delete" | "structure"`, and a change has one more property, `structure`: `null` for a row's change; for `structure` an object (below), with `old`, `new`, `changed` and (in what the host answers) `key` null. Its type is exported as `StructureChange`: a union discriminated by `change`, each member with exactly the properties the table below gives it (`column`, `from`, `to`, `type`, `partition` strings; `columns` a `string[]`). `Change<T>` is narrowed by `kind`: for `"structure"`, `structure` is a `StructureChange` and `old`, `new` and `changed` are `null`; for the others `structure` is `null`.
 - `id` is the change's id in `change_history`.
-- The last paragraphs of "Only its own, and only to read" now read: the SDK has no call that writes, changes or deletes history; there is no table for an Application to declare. `vm.history` does not exist, and whatever an Application sends at the outbox (declared as a Drizzle table of its own, or through the raw interface) fails with `OperationFailed` of kind `database`, code `42501`, and changes nothing.
+- The last paragraphs of "Only its own, and only to read" now read: the SDK has no call that writes, changes or deletes history; there is no table for an Application to declare. `vm.history` does not exist, and whatever an Application sends at the outbox (declared as a Drizzle table of its own, or through the raw interface) fails with a `PlatformError` of code `database`, `sqlstate` `42501`, and changes nothing.
 
 ### Changes of structure that change data
 
@@ -1612,6 +1630,7 @@ vibe request <path> --as <test user> [--method <METHOD>] [--header "<name>: <val
 
 1. **A private Postgres**, version 18 (the one downloaded is 18.6.0: `io/zonky/test/postgres/embedded-postgres-binaries-<platform>/18.6.0/embedded-postgres-binaries-<platform>-18.6.0.jar` under the base address). Its programs are looked for in the user's own folder: `$XDG_DATA_HOME/vibe/postgres/` when that variable holds an absolute path, else `$HOME/.local/share/vibe/postgres/`. When they are not there they are downloaded once, into that folder (made with mode `0700`): the build for this machine from `https://repo1.maven.org/maven2` (the archive `io.zonky.test.postgres:embedded-postgres-binaries-<platform>`), checked against the SHA-256 the program carries for it before anything of it is unpacked or run, and unpacked beside its final place and renamed, so that an interrupted download leaves nothing that looks complete. The words of that run (not the JSON) say that Postgres is being downloaded, once, and where to.
    - `VIBE_LOCAL_POSTGRES_MIRROR=<base URL>` is used in place of `https://repo1.maven.org/maven2` (a company's mirror); the checksum is the program's all the same, so a mirror cannot hand over another archive. A download that fails, is cut short, is larger than 256 MiB or has another checksum: reason `postgres-unavailable`, exit code `1`, nothing left in the folder but what was complete before, and the message says what failed and names the two variables. What a download that was killed outright left there (a part of an archive, a folder half unpacked) is removed by the next download once it is 15 minutes old; a younger one may be another command's, at work, and is left.
+   - A `VIBE_LOCAL_POSTGRES_MIRROR` that is not text, or is not an `http://` or `https://` address with a host, stops the command before any work begins (whether or not a download is needed): reason `postgres-unavailable`, exit code `1`, naming the variable and never repeating it.
    - `VIBE_LOCAL_POSTGRES_BIN=<directory>` names a Postgres 18 the Builder already has (`postgres`, `initdb`, `pg_ctl`): it is used, and nothing is downloaded. The version is the number after `(PostgreSQL)` in what `postgres --version` says, whatever follows it (a distribution's note in brackets, `beta1`). A directory without them, or of another version: `postgres-unavailable`.
    - A machine the program has no build for: `postgres-unavailable`, naming `VIBE_LOCAL_POSTGRES_BIN`.
    - Nothing needs Docker, administrator rights, or anything installed by hand; nothing is written outside the user's own folder, the project and `TMPDIR`.
@@ -1866,6 +1885,7 @@ vibe admin connect-oidc --domain <domain> --connect <ip:port> \
 ```
 
 - `VIBE_OIDC_CLIENT_SECRET`, in the tool's environment and never on the command line, is required (without it: exit code `2`). With `VIBE_SETUP_CREDENTIAL` in the environment the command is made with the setup credential, and `--domain` says where (required then: without it, exit code `2`); the installation is reached as `vibe sign-in` reaches it ("Where the tool connects"): over HTTPS, with `--port` and `--resolve` when given, or over plain HTTP at a loopback `--connect` (until the ticket of that section `--connect` was required here too). Without it the command is made with the tool's own credential, at the installation it is signed in to and the way the credential file keeps (`--domain`, `--port`, `--resolve` and `--connect` are each exit code `2` then), and its User must be a Platform administrator.
+- A `VIBE_OIDC_CLIENT_SECRET` or a `VIBE_SETUP_CREDENTIAL` that is set and is not text (UTF-8) is exit code `2`, nothing asked, with a message that names the variable, says it is not text and never shows a value (a value that is not text is not "not set").
 - `--issuer`, `--client-id`, `--groups-claim` (`groups` without it) and `--scopes` (`openid profile email offline_access` without it; `openid` always among them) mean what "Sign-in and sessions: Starting with OIDC" said of the options of `vibe serve` that are gone now. `--administrators-group` names the Group whose members are Platform administrators (1 to 256 bytes, no control characters).
 - It prints the connection: `{ "issuer", "client_id", "groups_claim", "scopes": [...], "administrators_group", "connected_at", "connected_by" }` (`connected_by` is the User's id, or `setup-credential`). Neither secret is ever printed, and neither is kept on the Builder's machine.
 - Reasons of its own: `setup-credential-refused` (exit code `3`: the installation answered `401` to the setup credential; the message says it is used up, replaced or expired and to run `vibe setup` again). The API's refusals keep their reasons, as for every command.
@@ -2981,7 +3001,7 @@ resources: {
 ### Through the SDK
 
 ```ts
-import { defineApp, Refused, OperationFailed } from "@vm/sdk";
+import { defineApp, PlatformError } from "@vm/sdk";
 
 export default defineApp(manifest, {
   async fetch(request, ctx) {
@@ -3045,7 +3065,7 @@ export interface Storage<Name extends string = string> extends ReadOnlyStorage<N
 - `ctx.user().db(name)` takes only names declared `postgres`, and `storage(name)` only names declared `storage`.
 - Besides the members above, `ReadOnlyStorage<Name>` carries `put` and `delete` typed so that no call of them compiles (their `this` is the message of "Compile errors" below, which is how the compiler comes to say it); `Storage<Name>` declares them as above.
 - Each call is exactly one host operation (below), and so one Operation log entry. `files`, `folders` and `cursor` are the host's answer; `lastModified` is a `Date` of the host's time. `get` resolves once the file is open and `put` once the file has landed whole; a body read afterwards, or one written while the put waits, is not part of the call's answer.
-- A refusal rejects with `Refused`, a failure with `OperationFailed` (`kind` the host's `error.kind`, `detail` its whole error), as for databases ("The SDK: Refusals and failures"). A `Refused` that escapes `fetch` is the `403` with `{ refusal, fix }`; an `OperationFailed` the fixed `500`.
+- A refusal and a failure reject with a `PlatformError` (`code` the host's reason or `error.kind`, `refused`, `detail` its whole object), as for databases ("The SDK: Refusals and failures"). A refusal that escapes `fetch` is the `403` with `{ refusal, fix }`; a failure the fixed `500`.
 - A `put` whose `body` is none of the six, or whose stream is locked or already read, a `key` that is not a string, `options` of the wrong shape (not an object, or a member of the wrong type, such as `prefix: 5`): a `TypeError`, and nothing is sent to the host. Everything else (the key's rules, the bounds) is the host's to decide, so that it is logged.
 - A stream given to a `put` is the put's from the call on, as a body given to `fetch` is: it is locked (`stream.locked` is true as soon as `put` has returned its Promise), so the code can neither read it nor cancel it (`stream.cancel()` rejects with a `TypeError`, and the put goes on). The way a stream of the code's own fails a put is to error (its source's `controller.error(...)`, or a rejection in `pull`): the put then fails `body-failed`. Through the raw interface the same holds of a stream given as `body`.
 - A chunk of a stream given to a `put` is bytes (a `Uint8Array`, any other `ArrayBufferView`, an `ArrayBuffer`) or a string, which is written as UTF-8; an empty chunk writes nothing. A chunk that is anything else (a number, an object, `null`) fails the put `body-failed`, as a stream that errors does, and nothing lands: a chunk is never left out of a file that then lands as if whole.
@@ -3088,7 +3108,7 @@ A key is taken when every one of these holds; otherwise the operation fails `{ e
 
 ### Through the raw interface
 
-Five operations. Each takes `resource` (the Resource's name) and optionally `as`, as `query` does ("Operations on the own database"): `as: "application"` is refused `not-own-database`; `own` is `malformed` here. Arguments the operation does not have are ignored.
+Five operations. Each takes `resource` (the Resource's name) and optionally `as`, as `query` does ("Operations on the own database"): `as: "application"` is refused `not-own-database`; `own` is `malformed` here, and so is any other argument the operation does not take.
 
 ```js
 env.VM.invoke("storage.head",   { resource: "marketing", key: "reports/q3.pdf" })
@@ -3326,8 +3346,8 @@ const answer = await fetch("https://api.example.com/v1/items?since=5", {
 
 - `fetch(input, init)` as the standard has it, with `method`, `headers`, `body` and `redirect` (`"follow"`, `"manual"`, `"error"`); a `Request` given as `input` is read for the same. It resolves with a `Response`: `status`, `statusText`, `headers`, `url` (the last address called), `redirected`, and a `body` that is a stream the host feeds as it comes from the other side, in chunks of at most 64 KiB. Nothing of an answer is in the Application's memory until its code reads it: `return fetch(url)` and `new Response(answer.body, ...)` pass the bytes from the other side to the client natively, as a stored file's body is passed ("Storage", "A file is a handle").
 - `body` is a string, bytes (`ArrayBuffer`, a view), a `ReadableStream`, `URLSearchParams`, `FormData`, a `Blob`, or nothing. A stream is sent as it is produced (chunked); `request.body` and a stored file's `body` given as `body` go from their source to the other side natively. The others are sent with their `content-length`.
-- **A refusal rejects.** Without the SDK the rejection is an `Error` with a property `refused`: `{ refusal: { reason, host }, fix }`, the same shape `env.VM.invoke` answers. With the SDK (`@vm/sdk` imported, as every Application made by `vibe new` has it) it is a `Refused` with that `refusal` and `fix`; one that escapes the handler is the `403` with `{ refusal, fix }`, as for any operation.
-- **A failure rejects** with an `Error` with a property `failure`: `{ kind, ... }`; with the SDK an `OperationFailed` (`kind`, `detail`). The kinds are below.
+- **A refusal rejects.** Without the SDK the rejection is an `Error` with a property `refused`: `{ refusal: { reason, host }, fix }`, the same shape `env.VM.invoke` answers. With the SDK (`@vm/sdk` imported, as every Application made by `vibe new` has it) it is a `PlatformError` with `refused` `true`, `code` the reason, `detail` that `refusal` and that `fix`; one that escapes the handler is the `403` with `{ refusal, fix }`, as for any operation.
+- **A failure rejects** with an `Error` with a property `failure`: `{ kind, ... }`; with the SDK a `PlatformError` with `refused` `false` (`code` the kind, `detail` the failure). The kinds are below.
 - An answer of any status is an answer, not a failure: a `404` or a `500` of the other side resolves.
 - Called with no request in flight: refused `no-request`.
 
@@ -3418,7 +3438,7 @@ vibe admin outbound remove <host> [--json]
 
 ### The instruction file
 
-`AGENTS.md` of a new project (`vibe new`) says, in one short paragraph: that `fetch` to the outside is allowed only to hosts the Platform administrators listed, over `https`; that `vibe outbound` shows them; that a call elsewhere rejects with `Refused` and the reason `host-not-listed`, which the agent reports to the Builder rather than works around; and how to allow a host for the local run.
+`AGENTS.md` of a new project (`vibe new`) says, in one short paragraph: that `fetch` to the outside is allowed only to hosts the Platform administrators listed, over `https`; that `vibe outbound` shows them; that a call elsewhere rejects with a `PlatformError` whose `code` is `host-not-listed`, which the agent reports to the Builder rather than works around; and how to allow a host for the local run.
 
 ### What this does not close
 
