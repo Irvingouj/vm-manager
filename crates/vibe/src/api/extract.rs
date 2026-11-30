@@ -23,7 +23,7 @@
 //! `Query` takes a broken `%` escape as text; `Path` decodes. Ours read the
 //! same bytes the contract speaks of, and never print a value.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use axum::body::Body;
 use axum::extract::{FromRequestParts, Request, State};
@@ -42,7 +42,9 @@ use super::{
     ApiHost, BODY_READ_TIMEOUT, MAX_BODY_BYTES, MAX_BODY_BYTES_NOT_SIGNED_IN, SignedInWith,
 };
 use crate::body::{self, ReadFailure};
+use crate::log::RequestFacts;
 use crate::open::ObjectOnly;
+use crate::route_table::{Head, Taking};
 use crate::sign_in::{SignIn, SignedIn};
 use crate::tool_credentials::Digest;
 use crate::user::User;
@@ -74,27 +76,6 @@ pub(crate) trait Callers: Send + Sync + 'static {
 
     /// Whether `user` is a Platform administrator now.
     fn is_administrator(&self, user: &User) -> bool;
-}
-
-/// What the request record of the request says of who asked: set by the gate
-/// once a User is known (also when the request is refused later), read when
-/// the record is written.
-#[derive(Debug, Default)]
-pub(crate) struct RequestFacts {
-    user: OnceLock<String>,
-}
-
-impl RequestFacts {
-    /// The id of the User who asked, once known.
-    pub(crate) fn user(&self) -> Option<&str> {
-        self.user.get().map(String::as_str)
-    }
-
-    fn know_user(&self, id: &str) {
-        // Once a request, for its record: a copy of the id. A second User
-        // is never found for one request, and the first stays if one were.
-        self.user.get_or_init(|| id.to_owned());
-    }
 }
 
 /// The id of the request, which its record and the entries of the Operation
@@ -227,22 +208,14 @@ takes_first!(SetupOrAdministrators, Connecting);
 #[derive(Clone, Copy)]
 struct Proven(Level);
 
-/// A segment of the path the route's pattern has `{capture}` for, written
-/// empty: a route that stands for the path with that segment empty, which
-/// the contract's lookups answer as they answer a name nobody has
-/// (`/v1/applications//disable`). `pattern` is the route's with its
-/// captures, whose positions the segments are read at.
-#[derive(Clone)]
-pub(crate) struct Emptied {
-    pub(crate) pattern: Arc<str>,
-    pub(crate) captures: Arc<[String]>,
-}
-
 /// The state of the gate on one route.
 pub(crate) struct Gate<H> {
     host: Arc<H>,
     /// What each method it takes lets in.
     rules: Arc<[(Method, Level)]>,
+    /// The methods the route takes ([`crate::route_table::Taking`]), for the
+    /// `Allow` of the refusal of any other.
+    allowed: Arc<[Method]>,
     /// What every other method lets in: where the refusal of the method
     /// comes after who may.
     others: Level,
@@ -256,6 +229,7 @@ impl<H> Clone for Gate<H> {
         Self {
             host: Arc::clone(&self.host),
             rules: Arc::clone(&self.rules),
+            allowed: Arc::clone(&self.allowed),
             others: self.others,
             small: self.small,
         }
@@ -273,13 +247,6 @@ impl<H> Gate<H> {
     /// Whether the route asks who is calling at all.
     fn reads_identity(&self) -> bool {
         self.others != Level::Anyone || self.rules.iter().any(|(_, l)| *l != Level::Anyone)
-    }
-
-    fn allow(&self) -> Arc<[Method]> {
-        self.rules
-            .iter()
-            .map(|(method, _)| method.clone())
-            .collect()
     }
 }
 
@@ -326,10 +293,10 @@ pub(crate) async fn gate<H: Callers>(
 ) -> Response {
     let (mut parts, body) = request.into_parts();
     let level = gate.level_of(&parts.method);
-    let stated = gate.host.sign_in().user_of(&parts);
-    if let SignedIn::Malformed(_) = stated {
-        return crate::sign_in::malformed_refusal().map(Body::new);
-    }
+    let stated = match crate::sign_in::stated(gate.host.sign_in(), &parts) {
+        Ok(stated) => stated,
+        Err(refusal) => return (*refusal).map(Body::new),
+    };
     let identity = if gate.reads_identity() {
         match gate.host.identify(&parts.headers, stated).await {
             Ok(Caller::User(user, with)) => {
@@ -372,7 +339,7 @@ pub(crate) async fn gate<H: Callers>(
     }
     parts.extensions.insert(identity);
     parts.extensions.insert(ReadBody(bytes));
-    parts.extensions.insert(Allowed(gate.allow()));
+    parts.extensions.insert(Allowed(Arc::clone(&gate.allowed)));
     parts.extensions.insert(Proven(level));
     next.run(Request::from_parts(parts, Body::empty())).await
 }
@@ -585,12 +552,12 @@ pub(crate) enum Then {
 /// it is the `403` of one who is not that comes first, whatever the method.
 pub(crate) struct ApiRoute<H> {
     host: Arc<H>,
-    router: MethodRouter<Arc<H>>,
+    /// The methods the route takes and the refusal of the others: what the
+    /// pages' routes are built of too ([`crate::route_table`]).
+    taking: Taking<Arc<H>>,
     rules: Vec<(Method, Level)>,
     others: Option<Level>,
     small: bool,
-    /// A refusal of its own was given ([`ApiRoute::refusing`]).
-    refusing: bool,
 }
 
 impl<H: ApiHost> ApiRoute<H> {
@@ -613,11 +580,11 @@ impl<H: Callers> ApiRoute<H> {
     pub(crate) fn new(host: &Arc<H>) -> Self {
         Self {
             host: Arc::clone(host),
-            router: MethodRouter::new(),
+            // `HEAD` is refused on the API as any other method.
+            taking: Taking::new(Head::Refused),
             rules: Vec::new(),
             others: None,
             small: false,
-            refusing: false,
         }
     }
 
@@ -633,11 +600,7 @@ impl<H: Callers> ApiRoute<H> {
     /// so no handler that does anything else can stand for the methods a path
     /// does not have.
     fn on_wrong<T: 'static>(mut self, handler: impl Handler<T, Arc<H>>) -> Self {
-        self.router = self
-            .router
-            .on(MethodFilter::HEAD, handler.clone())
-            .fallback(handler);
-        self.refusing = true;
+        self.taking = self.taking.refuse_others(handler);
         self
     }
 
@@ -695,7 +658,9 @@ impl<H: Callers> ApiRoute<H> {
         _who: W,
         handler: impl Handler<T, Arc<H>>,
     ) -> Self {
-        self.router = self.router.on(filter, handler);
+        self.taking = self
+            .taking
+            .take(filter, std::slice::from_ref(&method), handler);
         self.rules.push((method, W::LEVEL));
         self
     }
@@ -718,23 +683,25 @@ impl<H: Callers> ApiRoute<H> {
 
     /// The route, gated, with every method it does not take refused.
     pub(crate) fn finish(self) -> Finished<H> {
-        let state = Gate {
-            host: Arc::clone(&self.host),
-            others: self.others(),
-            rules: Arc::from(self.rules),
-            small: self.small,
-        };
-        // axum answers `HEAD` with the `GET` handler when none is given for
-        // it: on the API `HEAD` is refused as any other method.
-        let router = if self.refusing {
-            self.router
+        let others = self.others();
+        let taking = if self.taking.refuses_others() {
+            self.taking
         } else {
             let refused = move |wrong: WrongMethod| async move { wrong.error() };
-            self.router
-                .on(MethodFilter::HEAD, refused)
-                .fallback(refused)
+            self.taking.refuse_others(refused)
         };
-        Finished(router.layer(from_fn_with_state(state, gate::<H>)))
+        let state = Gate {
+            host: Arc::clone(&self.host),
+            others,
+            rules: Arc::from(self.rules),
+            allowed: Arc::from(taking.methods()),
+            small: self.small,
+        };
+        Finished(
+            taking
+                .into_router()
+                .layer(from_fn_with_state(state, gate::<H>)),
+        )
     }
 
     /// What answers a path the API does not have: after who is calling and
@@ -753,6 +720,7 @@ impl<H: Callers> ApiRoute<H> {
         let state = Gate {
             host: Arc::clone(host),
             rules: Arc::from([]),
+            allowed: Arc::from([]),
             others: Level::Users,
             small: false,
         };
@@ -792,11 +760,9 @@ mod tests {
             let presented = presented(headers);
             async move {
                 match presented {
-                    Presented::Absent => match stated {
-                        SignedIn::User(user) => Ok(Caller::User(user, SignedInWith::Otherwise)),
-                        SignedIn::NotSignedIn | SignedIn::Malformed(_) => {
-                            Err(Unidentified::NotSignedIn)
-                        }
+                    Presented::Absent => match stated.into_user() {
+                        Some(user) => Ok(Caller::User(user, SignedInWith::Otherwise)),
+                        None => Err(Unidentified::NotSignedIn),
                     },
                     Presented::Present(None) => Err(Unidentified::NotSignedIn),
                     Presented::Setup(digest) => Ok(Caller::Setup(digest)),

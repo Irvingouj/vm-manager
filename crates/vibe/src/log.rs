@@ -338,6 +338,30 @@ pub fn request_span(id: &str) -> tracing::Span {
     tracing::info_span!(target: TARGET, "request", request = id)
 }
 
+/// What the `request` record of a request says of who asked, for every
+/// surface that routes with axum (the API's gate, the Dashboard's and the
+/// sign-in address's): set once a User is known (also when the request is
+/// refused later), read when the record is written (crate::hosts, the one
+/// layer that writes it).
+#[derive(Debug, Default)]
+pub struct RequestFacts {
+    user: OnceLock<String>,
+}
+
+impl RequestFacts {
+    /// The id of the User who asked, once known.
+    pub fn user(&self) -> Option<&str> {
+        self.user.get().map(String::as_str)
+    }
+
+    /// Notes the User. A second is never found for one request, and the
+    /// first stays if one were.
+    pub fn know_user(&self, id: &str) {
+        // Once a request, for its record: a copy of the id.
+        self.user.get_or_init(|| id.to_owned());
+    }
+}
+
 /// The level of a record made by name ([`record`]), from its event name:
 /// the table of the events the callers of [`record`] write, and no others.
 /// Those callers are `main.rs`, `runner/`, and `engine/`, which the work on

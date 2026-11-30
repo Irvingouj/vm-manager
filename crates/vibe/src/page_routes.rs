@@ -28,22 +28,23 @@ use axum::extract::{Request, State};
 use axum::handler::Handler;
 use axum::http::header::ALLOW;
 use axum::http::request::Parts;
-use axum::http::{Extensions, Method, StatusCode};
+use axum::http::{Extensions, HeaderValue, Method, StatusCode};
 use axum::middleware::{Next, from_fn, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodFilter, MethodRouter};
 use tower::Layer;
 
 use crate::page_input::EmptyName;
+use crate::route_table::{Head, Taking, allow_header};
 
 /// What a route's own fallback refuses with.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Refusal {
     /// No such page (a path with no name in it where the route has one).
     NotFound,
     /// The route does not take the method; `allow` is the methods it takes,
-    /// written as the contract writes them.
-    MethodNotAllowed { allow: &'static str },
+    /// written as the contract writes them ([`allow_header`]).
+    MethodNotAllowed { allow: HeaderValue },
 }
 
 /// A surface of pages: what it asks of the program, how it refuses, and what
@@ -69,60 +70,63 @@ pub(crate) trait Surface: 'static {
     ) -> impl Future<Output = Result<(), Response>> + Send;
 }
 
-/// A route of a surface, built the one way: the methods it takes, and the
-/// refusal of every other.
+/// A route of a surface, built the one way ([`Taking`], which the API's routes
+/// are built of too): the methods it takes, and the refusal of every other.
 pub(crate) struct PageRoute<S: Surface> {
-    router: MethodRouter<Arc<S::Host>>,
-    reads: bool,
-    posts: bool,
+    taking: Taking<Arc<S::Host>>,
     surface: PhantomData<fn() -> S>,
 }
 
 impl<S: Surface> PageRoute<S> {
     pub(crate) fn new() -> Self {
         Self {
-            router: MethodRouter::new(),
-            reads: false,
-            posts: false,
+            // `HEAD` answers as `GET` on the pages, without the body.
+            taking: Taking::new(Head::WithGet),
             surface: PhantomData,
         }
     }
 
     /// `GET` and `HEAD`, which answer alike (`HEAD` without the body).
     pub(crate) fn reading<T: 'static>(mut self, handler: impl Handler<T, Arc<S::Host>>) -> Self {
-        self.router = self
-            .router
-            .on(MethodFilter::GET.or(MethodFilter::HEAD), handler);
-        self.reads = true;
+        self.taking = self.taking.take(
+            MethodFilter::GET.or(MethodFilter::HEAD),
+            &[Method::GET, Method::HEAD],
+            handler,
+        );
         self
     }
 
     pub(crate) fn posting<T: 'static>(mut self, handler: impl Handler<T, Arc<S::Host>>) -> Self {
-        self.router = self.router.on(MethodFilter::POST, handler);
-        self.posts = true;
+        self.taking = self
+            .taking
+            .take(MethodFilter::POST, &[Method::POST], handler);
         self
     }
 
     /// The route, with every method it does not take refused with the
     /// surface's `405` and the `Allow` of the ones it does.
     pub(crate) fn finish(self) -> MethodRouter<Arc<S::Host>> {
-        let allow = match (self.reads, self.posts) {
-            (true, false) => "GET, HEAD",
-            (false, true) => "POST",
-            (true, true) => "GET, HEAD, POST",
-            (false, false) => "",
-        };
-        self.router.fallback(
-            move |State(host): State<Arc<S::Host>>, empty: EmptyName, parts: Parts, _: Method| async move {
-                // A path with no name in it is no page.
-                let refusal = if empty.0 {
-                    Refusal::NotFound
-                } else {
-                    Refusal::MethodNotAllowed { allow }
-                };
-                S::refused(&host, &parts.extensions, refusal).into_response()
-            },
-        )
+        let allow = allow_header(self.taking.methods());
+        self.taking
+            .refuse_others(
+                move |State(host): State<Arc<S::Host>>,
+                      empty: EmptyName,
+                      parts: Parts,
+                      _: Method| {
+                    // A header value is shared, not copied.
+                    let allow = allow.clone();
+                    async move {
+                        // A path with no name in it is no page.
+                        let refusal = if empty.0 {
+                            Refusal::NotFound
+                        } else {
+                            Refusal::MethodNotAllowed { allow }
+                        };
+                        S::refused(&host, &parts.extensions, refusal).into_response()
+                    }
+                },
+            )
+            .into_router()
     }
 
     /// The route, with every method it does not take answered by `refusal`
@@ -131,7 +135,7 @@ impl<S: Surface> PageRoute<S> {
         self,
         refusal: impl Handler<T, Arc<S::Host>>,
     ) -> MethodRouter<Arc<S::Host>> {
-        self.router.fallback(refusal)
+        self.taking.refuse_others(refusal).into_router()
     }
 }
 

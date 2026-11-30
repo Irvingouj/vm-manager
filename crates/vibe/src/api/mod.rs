@@ -33,7 +33,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::{Extension, Router};
+use axum::Router;
 use hyper::HeaderMap;
 
 use crate::app_logs::Logs;
@@ -45,6 +45,7 @@ use crate::platform_db::DbError;
 use crate::platform_db::PlatformDatabase;
 use crate::registry::Registry;
 use crate::resources::{ResourceKind, Resources};
+use crate::route_table;
 use crate::sign_in::SignedIn;
 use crate::storage::Storage;
 use crate::tool_credentials::{self, Digest, Presented, ToolCredentials};
@@ -67,12 +68,10 @@ pub(crate) use admin::{
 };
 pub(crate) use applications::ListChanged;
 pub(crate) use error::Unidentified;
-use extract::{
-    Administrators, Anyone, ApiRoute, Emptied, Finished, SetupOrAdministrators, Then, Users,
-};
-pub(crate) use extract::{Caller, Callers, RequestFacts, RequestId};
+use extract::{Administrators, Anyone, ApiRoute, Finished, SetupOrAdministrators, Then, Users};
+pub(crate) use extract::{Caller, Callers, RequestId};
 pub(crate) use forms::{FormProblem, MAX_ENTRY_BYTES, read_version};
-pub(crate) use queries::{LogFilter, LogProblem, LogQuery};
+pub(crate) use queries::{LogFilter, LogParams, LogProblem, LogQuery};
 pub(crate) use wire::{AdminResourceView, AdminResourcesView};
 
 /// How the installation signs people in, as the API needs it.
@@ -230,10 +229,10 @@ impl Api {
         stated: SignedIn,
     ) -> Result<Caller, Unidentified> {
         match tool_credentials::presented(headers) {
-            Presented::Absent => match stated {
-                SignedIn::User(user) => Ok(Caller::User(user, SignedInWith::Otherwise)),
-                SignedIn::NotSignedIn | SignedIn::Malformed(_) => Err(Unidentified::NotSignedIn),
-            },
+            Presented::Absent => stated
+                .into_user()
+                .map(|user| Caller::User(user, SignedInWith::Otherwise))
+                .ok_or(Unidentified::NotSignedIn),
             Presented::Present(None) => Err(Unidentified::NotSignedIn),
             Presented::Setup(digest) => Ok(Caller::Setup(digest)),
             Presented::Present(Some(digest)) => match self.credentials.user_of(digest).await {
@@ -282,37 +281,12 @@ struct Table<H> {
 
 impl<H: ApiHost> Table<H> {
     /// Registers `route` at `pattern`, and at every form of it with some of
-    /// its captures empty: the contract's lookups answer a path such as
-    /// `/v1/applications//disable` as they answer a name nobody has (and who
-    /// may comes first, as everywhere), and the router would otherwise call
-    /// it a path the API does not have. Each of those forms carries what says
-    /// which segments are the empty ones ([`Emptied`]). Only what
-    /// [`ApiRoute::finish`] makes is taken.
+    /// its captures empty ([`route_table::register`], which the pages' routes
+    /// are registered by too). Only what [`ApiRoute::finish`] makes is taken.
     fn register(&mut self, pattern: &'static str, route: &Finished<H>) {
-        let route = route.router();
-        let captures: Vec<&str> = pattern
-            .split('/')
-            .filter_map(|segment| segment.strip_prefix('{')?.strip_suffix('}'))
-            .collect();
-        let original: Arc<str> = Arc::from(pattern);
         self.paths.push(pattern);
-        let mut router = std::mem::take(&mut self.router).route(pattern, route.clone());
-        for mask in 1u32..(1u32 << captures.len()) {
-            let mut empty = Vec::new();
-            let mut twin = pattern.to_owned();
-            for (at, capture) in captures.iter().enumerate() {
-                if mask & (1 << at) != 0 {
-                    twin = twin.replace(&format!("{{{capture}}}"), "");
-                    empty.push((*capture).to_owned());
-                }
-            }
-            let emptied = Emptied {
-                pattern: Arc::clone(&original),
-                captures: Arc::from(empty),
-            };
-            router = router.route(&twin, route.clone().layer(Extension(emptied)));
-        }
-        self.router = router;
+        self.router =
+            route_table::register(std::mem::take(&mut self.router), pattern, route.router());
     }
 }
 

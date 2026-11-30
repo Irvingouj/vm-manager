@@ -30,6 +30,7 @@ use super::{CallbackParams, Oidc, SessionParams, SignInParams, pages};
 use crate::origin::{Reached, from_another_origin};
 use crate::page_input::{At, FormError, PageForm, PageQuery};
 use crate::page_routes::{self, Refusal, Surface};
+use crate::route_table::Routed;
 
 type Answer = hyper::Response<Full<Bytes>>;
 
@@ -299,20 +300,20 @@ async fn no_such_page<H: SignInHost>(State(host): State<Arc<H>>) -> PageError {
 /// gate; any other path is `404`.
 pub(crate) fn routes<H: SignInHost>(host: Arc<H>) -> Router {
     let pages = Router::new()
-        .route("/sign-in", PageRoute::new().reading(sign_in::<H>).finish())
-        .route(
+        .routed("/sign-in", PageRoute::new().reading(sign_in::<H>).finish())
+        .routed(
             "/callback",
             PageRoute::new().reading(callback::<H>).finish(),
         )
-        .route(
+        .routed(
             "/tool",
             PageRoute::new()
                 .reading(tool_begin::<H>)
                 .posting(tool_answer::<H>)
                 .finish(),
         )
-        .route("/me", PageRoute::new().reading(me::<H>).finish())
-        .route(
+        .routed("/me", PageRoute::new().reading(me::<H>).finish())
+        .routed(
             "/sign-out",
             PageRoute::new()
                 .reading(sign_out_form::<H>)
@@ -329,7 +330,7 @@ pub(crate) fn routes<H: SignInHost>(host: Arc<H>) -> Router {
 /// and `HEAD` is the `400` page of a failed sign-in.
 pub(crate) fn session_routes<H: SignInHost>(host: Arc<H>) -> Router {
     let session = Router::new()
-        .route(
+        .routed(
             super::SESSION_PATH,
             PageRoute::new()
                 .reading(session::<H>)

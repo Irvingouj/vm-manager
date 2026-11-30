@@ -1099,7 +1099,7 @@ pub(crate) fn not_found(viewer: &Viewer<'_>) -> Answer {
 }
 
 /// `405`, with `allow`.
-pub(crate) fn method_not_allowed(viewer: &Viewer<'_>, allow: &'static str) -> Answer {
+pub(crate) fn method_not_allowed(viewer: &Viewer<'_>, allow: HeaderValue) -> Answer {
     let mut response = page(
         StatusCode::METHOD_NOT_ALLOWED,
         viewer,
@@ -1110,9 +1110,7 @@ pub(crate) fn method_not_allowed(viewer: &Viewer<'_>, allow: &'static str) -> An
             (back())
         },
     );
-    response
-        .headers_mut()
-        .insert(ALLOW, HeaderValue::from_static(allow));
+    response.headers_mut().insert(ALLOW, allow);
     response
 }
 

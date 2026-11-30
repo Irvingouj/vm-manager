@@ -77,8 +77,7 @@ use crate::resources::{READ_BACK_WAIT, Resources};
 use crate::runner::{AnswerBody, InFlight, Outcome, RequestRunner};
 use crate::sent::{Sent, SentControl, SentStream};
 use crate::sign_in::{
-    RESERVED_HEADER_PREFIX, SignIn, SignedIn, malformed_refusal, not_signed_in_refusal,
-    remove_reserved_headers,
+    RESERVED_HEADER_PREFIX, SignIn, SignedIn, not_signed_in_refusal, remove_reserved_headers,
 };
 use crate::task::OwnedTask;
 use crate::theme::own;
@@ -286,12 +285,9 @@ impl Ingress {
                 }
             }
             // On an Application's address a tool credential is no sign-in.
-            None => match stated {
-                SignedIn::User(user) => Ok(user),
-                SignedIn::NotSignedIn | SignedIn::Malformed(_) => {
-                    Err(Box::new(not_signed_in_refusal()))
-                }
-            },
+            None => stated
+                .into_user()
+                .ok_or_else(|| Box::new(not_signed_in_refusal())),
         }
     }
 
@@ -341,10 +337,10 @@ impl Ingress {
                 own(StatusCode::BAD_REQUEST, "Bad request: no Host header.\n"),
             );
         };
-        let stated = self.sign_in.user_of(&parts);
-        if let SignedIn::Malformed(_) = stated {
-            return finish(&known, malformed_refusal());
-        }
+        let stated = match crate::sign_in::stated(&*self.sign_in, &parts) {
+            Ok(stated) => stated,
+            Err(refusal) => return finish(&known, *refusal),
+        };
         let name = name_under(&host, &self.domain);
         let user = match self.signed_in(&parts, stated, name, port).await {
             Ok(user) => user,

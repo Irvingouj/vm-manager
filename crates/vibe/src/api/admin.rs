@@ -10,7 +10,7 @@ use super::error::{ApiError, Unavailable};
 use super::extract::Administrator;
 use super::inputs::{ApiQuery, Named, ResourcePath};
 use super::queries::{
-    ApplicationsPageQuery, GroupQuery, LogQuery, OperationLogQuery, ResourcesPageQuery,
+    ApplicationsPageQuery, GroupQuery, LogParams, LogQuery, OperationLogLimit, ResourcesPageQuery,
 };
 use super::wire::{
     AdminApplicationView, AdminApplicationsView, AdminGrant, AdminLocation, AdminResourceView,
@@ -205,9 +205,12 @@ pub(super) async fn grants<H: ApiHost>(
 pub(super) async fn operation_log<H: ApiHost>(
     _administrator: Administrator,
     State(host): State<Arc<H>>,
-    query: Result<ApiQuery<OperationLogQuery>, ApiError>,
+    filters: Result<ApiQuery<LogParams>, ApiError>,
+    limit: Result<ApiQuery<OperationLogLimit>, ApiError>,
 ) -> Result<Answer, ApiError> {
-    host.api().operation_log(query.map(|query| query.0)).await
+    host.api()
+        .operation_log(filters.map(|f| f.0), limit.map(|l| l.0))
+        .await
 }
 
 /// `GET /v1/admin/applications`, by a Platform administrator.
@@ -499,10 +502,11 @@ impl Api {
     /// stop: Reading the Operation log").
     pub(super) async fn operation_log(
         &self,
-        query: Result<OperationLogQuery, ApiError>,
+        filters: Result<LogParams, ApiError>,
+        limit: Result<OperationLogLimit, ApiError>,
     ) -> Result<Answer, ApiError> {
-        let asked = query?
-            .into_asked()
+        let asked = filters?
+            .into_asked(&limit?)
             .map_err(|problem| ApiError::BadQuery(problem.message()))?;
         match self.read_operation_log(&asked).await {
             Ok((entries, earlier)) => Ok(Answer::json(

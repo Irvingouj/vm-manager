@@ -64,6 +64,35 @@ pub enum SignedIn {
     Malformed(&'static str),
 }
 
+impl SignedIn {
+    /// The User the stand-in's (or the local run's) headers name, or nobody:
+    /// a malformed one signs nobody in. What the API's and the Dashboard's
+    /// gates take as the stand-in's answer when no other credential decides.
+    pub fn into_user(self) -> Option<User> {
+        match self {
+            Self::User(user) => Some(user),
+            Self::NotSignedIn | Self::Malformed(_) => None,
+        }
+    }
+}
+
+/// What `sign_in` says of `request`, or the `400` that a malformed sign-in is
+/// answered whatever the address and the path: the one place the stand-in's
+/// headers are refused, for the API's gate and the pages' layer alike.
+///
+/// The `Err` is boxed because the answer is a whole `Response`, far larger
+/// than the `SignedIn` of the `Ok` (clippy's `result_large_err`); it is read
+/// once, to be sent.
+pub fn stated(
+    sign_in: &dyn SignIn,
+    request: &Parts,
+) -> Result<SignedIn, Box<Response<Full<Bytes>>>> {
+    match sign_in.user_of(request) {
+        SignedIn::Malformed(_) => Err(Box::new(malformed_refusal())),
+        stated => Ok(stated),
+    }
+}
+
 /// A way of establishing the User of a request.
 pub trait SignIn: Send + Sync {
     fn user_of(&self, request: &Parts) -> SignedIn;
