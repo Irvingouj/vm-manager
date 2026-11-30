@@ -18,8 +18,12 @@ use hyper::{Method, StatusCode};
 use super::credential_file::{Kept, Place};
 use super::theirs::Theirs;
 use super::wire::{GoBackOutput, VersionOutput, VersionsOutput};
-use super::{Done, Ending, Exit, Output, call, get_signed_in, not_success, read_kept, shaped};
+use super::{
+    Done, Ending, Exit, Output, call, get_signed_in, not_success, read_kept, shaped, unwritten,
+};
 use crate::api::wire::{ApplicationView, GoBackBody, GoneBackView, VersionsView};
+use crate::api_path::ApiPath;
+use crate::api_path::shape::LimitQuery;
 use crate::open::Open;
 use crate::registry::ApplicationName;
 
@@ -69,7 +73,7 @@ pub(super) fn signed_in_for(name: &str) -> Result<Kept, Ending> {
 async fn application(kept: &Kept, name: &str) -> Result<ApplicationView<'static>, Ending> {
     shaped(
         kept.at(),
-        get_signed_in(kept, &format!("/v1/applications/{name}")).await?,
+        get_signed_in(kept, &ApiPath::Application(name).target()).await?,
     )
 }
 
@@ -77,14 +81,13 @@ pub(super) async fn versions(args: &VersionsArgs) -> Result<Done, Ending> {
     let name = args.application.as_str();
     let kept = signed_in_for(name)?;
     let application = application(&kept, name).await?;
-    let list: VersionsView<'static> = shaped(
-        kept.at(),
-        get_signed_in(
-            &kept,
-            &format!("/v1/applications/{name}/versions?limit={}", args.limit),
-        )
-        .await?,
-    )?;
+    let limit = LimitQuery {
+        limit: Some(args.limit),
+    };
+    let target = ApiPath::Versions(name)
+        .with_query(&limit)
+        .map_err(unwritten)?;
+    let list: VersionsView<'static> = shaped(kept.at(), get_signed_in(&kept, &target).await?)?;
     let serving = application.serving_version;
     // Numbers run from 1 without a gap: those before the first printed are
     // the ones not shown.
@@ -200,7 +203,7 @@ pub(super) async fn go_back(args: &GoBackArgs) -> Result<Done, Ending> {
     let gone = call(
         &kept,
         Method::POST,
-        &format!("/v1/applications/{name}/go-back"),
+        &ApiPath::GoBack(name).target(),
         Some(body),
         &[StatusCode::OK],
     )

@@ -90,7 +90,7 @@ use crate::runner;
 use crate::sent::Sent;
 use crate::server::{self, Handler};
 use crate::sign_in::ChosenTestUser;
-use crate::user::User;
+use crate::user::{ProviderGroup, User};
 
 /// Connections served at once.
 const CONNECTIONS: usize = 256;
@@ -1117,7 +1117,10 @@ impl Front {
             .and_then(|h| h.to_str().ok())
             .unwrap_or_default()
             .to_owned();
-        let own_path = request.uri().path().starts_with("/_vm/");
+        let own_path = request
+            .uri()
+            .path()
+            .starts_with(super::path::LocalPath::Own.word());
         // The project looked at first (and brought up again when it
         // changed) for a request that may be the Application's: at its
         // name, or at another name of the loopback's `.localhost` (the name
@@ -1491,7 +1494,7 @@ impl Front {
         parts.extensions.insert(ChosenTestUser(User::new(
             // Copied: the line printed after names the User too.
             id.clone(),
-            groups,
+            ProviderGroup::all(groups),
         )));
         let response = session
             .live

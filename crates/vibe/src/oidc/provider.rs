@@ -113,6 +113,8 @@ pub struct Tokens {
 }
 
 /// One field of a call to the token endpoint's form: its name and value.
+/// The value may be a secret (a code, a verifier, a refresh token), so the
+/// type has no `Debug` and never prints.
 struct FormField<'a> {
     name: &'a str,
     value: &'a str,

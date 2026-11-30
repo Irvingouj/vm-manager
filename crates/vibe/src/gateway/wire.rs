@@ -259,6 +259,10 @@ pub struct FetchedHeader<'a> {
     pub value: String,
 }
 
+// A hand `Serialize`, kept on purpose: `#[serde(into = "[..; 2]")]` needs
+// `Clone` and would copy the name and the value of every header of every
+// fetch answer; this writes the borrowed pair as it stands, the same
+// `[name, value]` bytes.
 impl Serialize for FetchedHeader<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         (self.name, &self.value).serialize(serializer)

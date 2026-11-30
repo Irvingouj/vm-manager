@@ -32,12 +32,13 @@ pub(super) enum Look {
     TooMany,
 }
 
-/// Looks at the project in `project`; the number of entries looked at.
+/// What a look at a project found, and how many entries it looked at.
 pub(super) struct Walked {
     pub(super) look: Look,
     pub(super) entries: usize,
 }
 
+/// Looks at the project in `project`; the number of entries looked at.
 pub(super) fn look(project: &Path) -> Walked {
     let mut hash = Sha256::new();
     let mut entries: usize = 0;

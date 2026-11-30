@@ -34,6 +34,7 @@ use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 
+use crate::api_path::ApiTarget;
 use crate::origin::HTTPS_PORT;
 
 use super::credential_file::Secret;
@@ -166,7 +167,7 @@ pub enum Failure {
 pub async fn send(
     installation: &Installation<'_>,
     method: Method,
-    path: &str,
+    path: &ApiTarget,
     sign: Sign<'_>,
     body: Option<Bytes>,
 ) -> Result<Reply, Failure> {
@@ -178,7 +179,7 @@ pub async fn send(
 pub async fn send_waiting(
     installation: &Installation<'_>,
     method: Method,
-    path: &str,
+    path: &ApiTarget,
     sign: Sign<'_>,
     body: Option<Bytes>,
     answer_timeout: Duration,
@@ -286,14 +287,14 @@ struct NotWritten;
 fn request(
     installation: &Installation<'_>,
     method: Method,
-    path: &str,
+    path: &ApiTarget,
     sign: Sign<'_>,
     body: Option<Bytes>,
 ) -> Result<Request<Full<Bytes>>, NotWritten> {
     let host = HeaderValue::try_from(installation.host()).map_err(|_| NotWritten)?;
     let mut builder = Request::builder()
         .method(method)
-        .uri(path)
+        .uri(path.as_str())
         .header(HOST, host);
     match sign {
         Sign::Anyone => {}

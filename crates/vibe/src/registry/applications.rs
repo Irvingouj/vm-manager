@@ -51,7 +51,7 @@ impl FromRow for ShownRow {
             kinds.into_iter().zip(entries).zip(people).zip(emails)
         {
             contributors.push(ShownPerson {
-                named: Named::of_stored(kind, name)?,
+                named: Named::of_stored(kind, name),
                 name: person,
                 email,
             });
@@ -361,7 +361,7 @@ impl Registry {
                         match one {
                             Asked::Entry(named) => into.push(named),
                             Asked::Email(email) => match person_of(&transaction, &email).await? {
-                                Person::One(id) => into.push(Named::User(id)),
+                                Person::One(named) => into.push(named),
                                 Person::Nobody => return Ok(Changed::UnknownEmail(email)),
                                 Person::Several => return Ok(Changed::AmbiguousEmail(email)),
                             },
@@ -378,6 +378,7 @@ impl Registry {
                         Named::User(name) => name.into_string(),
                         Named::Group(name) => name.into_string(),
                         Named::Everyone => "everyone".to_owned(),
+                        Named::OddUser(name) | Named::OddGroup(name) => name,
                     }));
                 }
                 let removed = removed_from(&transaction, id, list, &remove).await?;

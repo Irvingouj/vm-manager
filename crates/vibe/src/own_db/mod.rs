@@ -460,7 +460,10 @@ impl OwnDatabases {
                 }
             };
             match opened {
-                Opened::Values(platform_password, runtime_password) => {
+                Opened::Values {
+                    platform: platform_password,
+                    runtime: runtime_password,
+                } => {
                     known.insert(
                         Arc::new(name.clone()),
                         Arc::new(Known::new(number, platform_password, runtime_password)),
@@ -616,14 +619,17 @@ impl OwnDatabases {
             Some(password) => Secret::new(password),
             None => return Ok(Opened::DoesNotOpen),
         };
-        Ok(Opened::Values(platform_password, runtime))
+        Ok(Opened::Values {
+            platform: platform_password,
+            runtime,
+        })
     }
 }
 
 /// What opening an own database's stored passwords came to.
 enum Opened {
     /// Both open; the own database is served.
-    Values(Secret, Secret),
+    Values { platform: Secret, runtime: Secret },
     /// No key was given: not served, and no value opened.
     NoKey,
     /// A password is still in the clear form of before: the sealing at

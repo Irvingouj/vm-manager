@@ -15,9 +15,21 @@
 //!   mean, so a pairing that is truly local to a caller but public has a
 //!   counted row with its reason ("roles").
 //!
+//! - a tuple struct or a tuple variant with three or more unnamed fields, or
+//!   two of one type (`struct S(A, A)`, `E::V(A, B, C)`): "wide" too. One
+//!   field (a newtype) and two of different types are not flagged.
+//!
 //! Not read: a local binding's or a closure's type (a pairing consumed at
-//! once), a tuple inside a macro's tokens, and a file that is a
-//! `#[cfg(test)]` module of its own.
+//! once), a tuple inside a macro's tokens, a positional bound written as a
+//! function-trait (`Fn(A, A)`, `FnMut(A, B, C)`: its parameters are a
+//! signature of their own, not a tuple), and a file that is a
+//! `#[cfg(test)]` module of its own. An alias is looked up by its name in
+//! the file that has it, else by the one type every file that has that name
+//! gives it; a name two files give different types is not guessed in a third
+//! file, and two of one name with different types in one file fail the test.
+//! The environment variable `VIBE_SHAPES_LIST`
+//! only prints the hits; `structure_config` reads `crates/vibe/src` only, so
+//! a variable read in `blackbox/tests` is not counted there.
 //!
 //! The exceptions that remain are named below with their number and a
 //! reason, and the number must be exact: one that is removed makes the test
@@ -219,7 +231,9 @@ fn is_header(first: &str, second: &str) -> bool {
     last(first) == "HeaderName" && last(second) == "HeaderValue"
 }
 
-fn aliases_of_files(files: &[syn::File]) -> Aliases {
+/// The aliases of one file (`name`, the type it stands for): two of one name
+/// in a file are told apart by nothing a name can say, so they fail.
+fn aliases_in(file: &syn::File) -> Aliases {
     struct Find<'a>(&'a mut Aliases);
     impl<'ast> Visit<'ast> for Find<'_> {
         fn visit_item(&mut self, item: &'ast Item) {
@@ -230,17 +244,54 @@ fn aliases_of_files(files: &[syn::File]) -> Aliases {
             }
             if let Item::Type(t) = item {
                 if !is_test(&t.attrs) {
-                    self.0.insert(t.ident.to_string(), (*t.ty).clone());
+                    let name = t.ident.to_string();
+                    if let Some(before) = self.0.insert(name.clone(), (*t.ty).clone()) {
+                        assert!(
+                            without_lifetimes(&before) == without_lifetimes(&t.ty),
+                            "two type aliases of one file are named `{name}` with different \
+                             types: rename one, aliases are read by name"
+                        );
+                    }
                 }
             }
             visit::visit_item(self, item);
         }
     }
     let mut out = Aliases::new();
-    for file in files {
-        Find(&mut out).visit_file(file);
-    }
+    Find(&mut out).visit_file(file);
     out
+}
+
+/// What each file reads an alias as: its own aliases first, then one that
+/// every file that has it agrees on. A name that two files give different
+/// types to is read as written in a file that has no alias of its own by
+/// that name (it is not guessed).
+fn aliases_for(files: &[syn::File]) -> Vec<Aliases> {
+    let own: Vec<Aliases> = files.iter().map(aliases_in).collect();
+    let mut agreed: BTreeMap<String, Option<Type>> = BTreeMap::new();
+    for aliases in &own {
+        for (name, ty) in aliases {
+            match agreed.get(name) {
+                None => {
+                    agreed.insert(name.clone(), Some(ty.clone()));
+                }
+                Some(Some(before)) if without_lifetimes(before) != without_lifetimes(ty) => {
+                    agreed.insert(name.clone(), None);
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    own.into_iter()
+        .map(|mut mine| {
+            for (name, ty) in &agreed {
+                if let Some(ty) = ty {
+                    mine.entry(name.clone()).or_insert_with(|| ty.clone());
+                }
+            }
+            mine
+        })
+        .collect()
 }
 
 fn public(vis: &Visibility) -> bool {
@@ -324,6 +375,19 @@ impl Scan<'_> {
     }
 
     fn fields(&mut self, owner: &str, public_owner: bool, fields: &Fields, inherits: bool) {
+        if let Fields::Unnamed(unnamed) = fields {
+            let n = unnamed.unnamed.len();
+            let same = n == 2 && {
+                let mut types = unnamed
+                    .unnamed
+                    .iter()
+                    .map(|f| shown(&f.ty, self.aliases, 0));
+                types.next() == types.next()
+            };
+            if n >= 3 || same {
+                self.hits.wide.push(format!("{owner}(..)"));
+            }
+        }
         for (i, field) in fields.iter().enumerate() {
             let at = field
                 .ident
@@ -448,12 +512,12 @@ fn hits_of(source: &str, aliases: &Aliases) -> Hits {
     scan.hits
 }
 
-fn aliases_of(sources: &[&str]) -> Aliases {
+fn aliases_of(sources: &[&str]) -> Vec<Aliases> {
     let files: Vec<syn::File> = sources
         .iter()
         .map(|s| syn::parse_file(s).expect("a file of the program parses"))
         .collect();
-    aliases_of_files(&files)
+    aliases_for(&files)
 }
 
 /// Whether `shown` (a path from the repository's root) is a file of tests
@@ -497,8 +561,8 @@ fn all() -> BTreeMap<String, Hits> {
     }
     let aliases = aliases_of(&texts.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>());
     let mut out = BTreeMap::new();
-    for (shown, text) in &texts {
-        out.insert(shown.clone(), hits_of(text, &aliases));
+    for ((shown, text), aliases) in texts.iter().zip(&aliases) {
+        out.insert(shown.clone(), hits_of(text, aliases));
     }
     assert!(out.len() > 80, "the source was not found: {}", out.len());
     out
@@ -604,7 +668,7 @@ fn a_public_pair_with_two_roles_is_a_struct() {
 }
 
 fn sample(source: &str) -> Hits {
-    hits_of(source, &aliases_of(&[source]))
+    hits_of(source, &aliases_of(&[source])[0])
 }
 
 #[test]
@@ -625,7 +689,13 @@ fn the_reader_sees_a_wide_tuple_in_every_place() {
          fn e(f: impl Fn((u8, u8))) {}\n\
          fn f<I: Iterator<Item = (u8, u8)>>(i: I) {}\n\
          fn g<I>(i: I) where I: Iterator<Item = (u8, u8)> {}\n\
-         fn h(x: (&'a str, &str)) {}\n",
+         fn h(x: (&'a str, &str)) {}\n\
+         struct W1(u8, u8, u8);\n\
+         struct W2(String, String);\n\
+         enum V { A(u8, u16, u32), B(String, String), C(u8, u16), D(u8) }\n\
+         struct Ok1(u8, u16);\n\
+         struct New(u8);\n\
+         fn bound(f: impl Fn(u8, u8)) {}\n",
     );
     assert_eq!(
         h.wide,
@@ -648,9 +718,29 @@ fn the_reader_sees_a_wide_tuple_in_every_place() {
             "e(f)",
             "f(<I>)",
             "g(where)",
-            "h(x)"
+            "h(x)",
+            "W1(..)",
+            "W2(..)",
+            "V::A(..)",
+            "V::B(..)"
         ]
     );
+}
+
+#[test]
+#[should_panic(expected = "two type aliases of one file are named")]
+fn two_aliases_of_one_name_in_a_file_with_different_types_fail() {
+    aliases_of(&["type A = (u8, u8);\nmod m { type A = String; }"]);
+}
+
+#[test]
+fn an_alias_two_files_name_differently_is_read_in_its_own_file_only() {
+    let own = aliases_of(&["type A = String;", "type A = u8;", "fn x() {}"]);
+    let read = |n: usize, source: &str| hits_of(source, &own[n]);
+    // Each file reads its own `A`; the file without one does not guess.
+    assert_eq!(read(0, "fn a(x: (A, String)) {}").wide, ["a(x)"]);
+    assert!(read(1, "fn a(x: (A, String)) {}").wide.is_empty());
+    assert!(read(2, "fn a(x: (A, String)) {}").wide.is_empty());
 }
 
 #[test]

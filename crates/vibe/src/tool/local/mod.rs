@@ -49,6 +49,7 @@ mod control;
 mod dev;
 mod download;
 mod page;
+mod path;
 mod postgres;
 mod rows;
 mod run;

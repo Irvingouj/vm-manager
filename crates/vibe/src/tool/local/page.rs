@@ -37,7 +37,7 @@ use crate::query::Field;
 pub(super) const COOKIE: &str = "vm_test_user";
 
 /// The page that chooses the test User.
-pub(super) const CHOOSER: &str = "/_vm/test-user";
+pub(super) const CHOOSER: &str = super::path::LocalPath::Chooser.word();
 
 /// The fields of a form (`application/x-www-form-urlencoded`) or a query.
 pub(super) fn form_fields(text: &str) -> Vec<Field> {
@@ -147,7 +147,7 @@ pub(super) fn not_found() -> Response<Full<Bytes>> {
         &theme::state_title(Mark::Info, Icon::Unknown, "No such page"),
         Layout::Card,
         &html! {
-            p { "The local run's page is " a href="/_vm/test-user" { "/_vm/test-user" } ", where the test User is chosen." }
+            p { "The local run's page is " a href=(CHOOSER) { (CHOOSER) } ", where the test User is chosen." }
         },
     )
 }
@@ -313,7 +313,7 @@ pub(super) fn chooser(
                 // The form holds the whole card, its hidden `user` first: one
                 // button for each User, and everything said of them inside it.
                 li.card {
-                    form method="post" action="/_vm/test-user" {
+                    form method="post" action=(CHOOSER) {
                         input type="hidden" name="user" value=(user.id);
                         input type="hidden" name="next" value=(next);
                         div.text {

@@ -50,6 +50,7 @@ use crate::log;
 use crate::oplog::{Ending, Entry, Operation, OperationLog, Outcome};
 use crate::own_db::OwnDatabases;
 use crate::runner::InFlight;
+use crate::version_number::VersionNumber;
 
 /// At most this many transactions open at once per request.
 pub const PER_REQUEST: usize = 4;
@@ -382,7 +383,7 @@ impl Opened {
             request: Some(&self.in_flight.request),
             user: Some(self.in_flight.user.id.as_str()),
             application: &self.in_flight.application,
-            version: self.in_flight.version,
+            version: VersionNumber::new(self.in_flight.version).ok(),
             resource: self.target.name(),
             actor: self.actor.into(),
             operation,

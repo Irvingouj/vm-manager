@@ -40,17 +40,17 @@ pub enum Json {
     Object(Vec<Member>),
 }
 
-/// One member of an object: its key and its value.
+/// One member of an object: its name (the JSON key) and its value.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Member {
-    pub label: String,
+    pub name: String,
     pub value: Json,
 }
 
 impl Member {
     fn new(key: &str, value: Json) -> Self {
         Self {
-            label: key.to_owned(),
+            name: key.to_owned(),
             value,
         }
     }
@@ -59,7 +59,7 @@ impl Member {
 impl Json {
     fn get(&self, key: &str) -> Option<&Json> {
         match self {
-            Self::Object(entries) => entries.iter().find(|m| m.label == key).map(|m| &m.value),
+            Self::Object(entries) => entries.iter().find(|m| m.name == key).map(|m| &m.value),
             _ => None,
         }
     }
@@ -68,7 +68,7 @@ impl Json {
         match self {
             Self::Object(entries) => entries
                 .iter_mut()
-                .find(|m| m.label == key)
+                .find(|m| m.name == key)
                 .map(|m| &mut m.value),
             _ => None,
         }
@@ -143,9 +143,9 @@ impl<'de> Visitor<'de> for JsonVisitor {
         let mut entries: Vec<Member> = Vec::new();
         while let Some((key, value)) = map.next_entry::<String, Json>()? {
             // A key given twice: the last one counts, as JSON readers take it.
-            match entries.iter_mut().find(|m| m.label == key) {
+            match entries.iter_mut().find(|m| m.name == key) {
                 Some(entry) => entry.value = value,
-                None => entries.push(Member { label: key, value }),
+                None => entries.push(Member { name: key, value }),
             }
         }
         Ok(Json::Object(entries))
@@ -169,7 +169,7 @@ impl Serialize for Json {
             Self::Object(entries) => {
                 let mut map = serializer.serialize_map(Some(entries.len()))?;
                 for member in entries {
-                    map.serialize_entry(&member.label, &member.value)?;
+                    map.serialize_entry(&member.name, &member.value)?;
                 }
                 map.end()
             }
@@ -534,11 +534,11 @@ impl TestUsersFile {
             return false;
         };
         let mut changed = false;
-        if !entries.iter().any(|m| m.label == "users") {
+        if !entries.iter().any(|m| m.name == "users") {
             entries.push(Member::new("users", Json::Array(Vec::new())));
             changed = true;
         }
-        if !entries.iter().any(|m| m.label == "grants") {
+        if !entries.iter().any(|m| m.name == "grants") {
             entries.push(Member::new("grants", Json::Array(Vec::new())));
             changed = true;
         }

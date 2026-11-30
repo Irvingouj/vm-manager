@@ -33,6 +33,18 @@ impl ResourceName {
         if fits { Ok(()) } else { Err(NotAResourceName) }
     }
 
+    /// The name a stored row holds, as written. A row whose name breaks the
+    /// rule can only be made by editing the database by hand (every write of
+    /// the program makes a `ResourceName` by [`ResourceName::new`]); it is
+    /// loaded and listed as it was before the types (ADR 0036), and is
+    /// reached by no request: every request path makes a `ResourceName` of
+    /// the text it was sent, with the rule, and no valid name equals it.
+    /// Only the readers of stored rows call this.
+    #[must_use]
+    pub(crate) fn from_stored(text: String) -> Self {
+        Self(text)
+    }
+
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
@@ -99,6 +111,15 @@ impl Group {
         } else {
             Err(NotAGroup)
         }
+    }
+
+    /// The Group a stored grant holds, as written. As for
+    /// [`ResourceName::from_stored`], a row that breaks the rule is only
+    /// made by hand; it is listed as written and [`crate::user::User::is_in_group`]
+    /// matches it to nobody. Only the readers of stored rows call this.
+    #[must_use]
+    pub(crate) fn from_stored(text: String) -> Self {
+        Self(text)
     }
 
     /// The Group of a text already owned (what a path's decoding made).

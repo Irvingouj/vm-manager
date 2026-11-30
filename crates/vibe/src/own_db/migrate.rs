@@ -104,7 +104,7 @@ impl OwnDatabases {
                     known,
                     password: &password,
                     key: &key,
-                    application: application.as_str(),
+                    application,
                     sender,
                     list,
                     checked_from: applied.len(),
@@ -310,7 +310,7 @@ impl OwnDatabases {
             // The migration's own identity, valid in this transaction only.
             let who = executor::identity(
                 work.sender,
-                work.application,
+                work.application.as_str(),
                 "migration",
                 None,
                 Some(&migration.name),
@@ -557,7 +557,7 @@ impl OwnDatabases {
             // before its first statement.
             let recording = executor::identity(
                 work.sender,
-                work.application,
+                work.application.as_str(),
                 "platform",
                 None,
                 Some(&migration.name),
@@ -603,8 +603,14 @@ impl OwnDatabases {
         }
         // The record, under the platform's own identity, which no migration
         // can attach; then read back.
-        let platform = executor::identity(work.sender, work.application, "platform", None, None)
-            .map_err(|_| unwritten())?;
+        let platform = executor::identity(
+            work.sender,
+            work.application.as_str(),
+            "platform",
+            None,
+            None,
+        )
+        .map_err(|_| unwritten())?;
         let ctx = work.key.attach(&transaction_key, &platform);
         within(
             deadline,
@@ -716,7 +722,7 @@ impl OwnDatabases {
             match settled {
                 Ok(()) => work.known.mark_compared(),
                 Err(problem) => log::report(&StructureNotKept {
-                    application: work.application,
+                    application: work.application.as_str(),
                     problem: problem.step(),
                 }),
             }
@@ -824,7 +830,7 @@ struct Work<'a> {
     /// The migration role's password for this time.
     password: &'a Secret,
     key: &'a IdentityKey,
-    application: &'a str,
+    application: &'a ApplicationName,
     sender: &'a str,
     list: &'a [Migration],
     /// The length of the record of migrations when the text was checked:

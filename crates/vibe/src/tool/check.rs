@@ -85,6 +85,7 @@ use super::{
 };
 use crate::answer::{ErrorWords, NoExtras};
 use crate::api::wire::{ResourceRead, ResourcesView};
+use crate::api_path::ApiPath;
 use crate::open::{ObjectOnly, Open, lenient};
 use crate::resources::{ResourceKind, ResourceName};
 use crate::structure::FIRST_LINE as SCHEMA_FIRST_LINE;
@@ -220,7 +221,7 @@ impl Registry {
         self.resources
             .resources
             .iter()
-            .find(|r| r.face.name.as_str() == name)
+            .find(|r| r.face.name == name)
             .map(|r| r.your_access.map(AccessLevel::word))
     }
 
@@ -230,7 +231,7 @@ impl Registry {
         self.resources
             .resources
             .iter()
-            .find(|r| r.face.name.as_str() == name)
+            .find(|r| r.face.name == name)
             .map(|r| r.face.kind)
     }
 }
@@ -238,7 +239,10 @@ impl Registry {
 /// The registered Resources and what the signed-in Builder holds:
 /// `GET /v1/resources`.
 pub(super) async fn registry(kept: &super::credential_file::Kept) -> Result<Registry, Ending> {
-    shaped(kept.at(), get_signed_in(kept, "/v1/resources").await?)
+    shaped(
+        kept.at(),
+        get_signed_in(kept, &ApiPath::Resources.target()).await?,
+    )
 }
 
 /// The project's packages, as Node resolves them.
@@ -698,7 +702,7 @@ pub(super) fn resources(
         .resources
         .resources
         .iter()
-        .map(|r| (r.face.name.as_str(), r))
+        .map(|r| (r.face.name.as_ref(), r))
         .collect();
     for (name, access) in declared {
         let kind = kinds.get(name).map_or("postgres", String::as_str);

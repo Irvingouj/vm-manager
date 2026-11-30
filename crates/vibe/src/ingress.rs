@@ -219,9 +219,10 @@ impl Ingress {
             }
             .flatten();
             let sign_out = format!(
-                "{}/sign-out",
+                "{}{}",
                 self.public
-                    .origin(&format!("{AUTH_NAME}.{}", self.domain), port)
+                    .origin(&format!("{AUTH_NAME}.{}", self.domain), port),
+                crate::oidc::path::OidcPattern::SignOut.word()
             );
             Person {
                 name,
@@ -864,10 +865,6 @@ const FRAMING_HEADERS: [&str; 7] = [
     "trailer",
 ];
 
-/// The Application's own headers on its answer: the platform's headers are
-/// the platform's to set, the framing headers are the platform's alone, and
-/// no code sets the platform's cookies or a cookie the other Applications
-/// would be sent.
 /// The headers the Application's code gave, as text pairs from the runner
 /// (after #100), read as names and values; one that is not a header is gone.
 fn code_headers(code: Vec<(String, String)>) -> impl Iterator<Item = (HeaderName, HeaderValue)> {
@@ -879,6 +876,10 @@ fn code_headers(code: Vec<(String, String)>) -> impl Iterator<Item = (HeaderName
     })
 }
 
+/// The Application's own headers on its answer: the platform's headers are
+/// the platform's to set, the framing headers are the platform's alone, and
+/// no code sets the platform's cookies or a cookie the other Applications
+/// would be sent.
 fn copy_headers(
     headers: &mut HeaderMap,
     in_flight: &InFlight,

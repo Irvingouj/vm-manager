@@ -112,6 +112,7 @@ use crate::resources::ResourceKind;
 use crate::resources::{Resource, Resources, read_back_deadline};
 use crate::runner::InFlight;
 use crate::statement;
+use crate::version_number::VersionNumber;
 
 /// The Application a request runs for, as the type: the one place the
 /// gateway makes it from the runner's text (`InFlight.application` is text
@@ -1377,7 +1378,7 @@ impl Work {
                 .is_in_flight()
                 .then_some(self.in_flight.user.id.as_str()),
             application: &self.in_flight.application,
-            version: self.in_flight.version,
+            version: VersionNumber::new(self.in_flight.version).ok(),
             resource: self.target.name(),
             actor: self.actor.into(),
             operation: self.kind.operation(),

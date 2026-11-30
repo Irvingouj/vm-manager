@@ -12,6 +12,7 @@ use serde::{Deserialize, Deserializer};
 
 use super::forms::MAX_ENTRY_BYTES;
 use super::inputs::{Limit, plain_number};
+use crate::api_path::shape::{self, LimitQuery, PageQuery};
 use crate::app_logs;
 use crate::calendar::Timestamp;
 use crate::oplog;
@@ -25,10 +26,7 @@ const MAX_VERSIONS: i64 = 1000;
 
 /// `GET /v1/applications/<name>/versions`: `?limit`, the newest 1 to 1000;
 /// all of them (up to 1000) without it.
-#[derive(Deserialize)]
-pub(super) struct VersionsQuery {
-    limit: Option<Limit<MAX_VERSIONS>>,
-}
+pub(super) type VersionsQuery = LimitQuery<Limit<MAX_VERSIONS>>;
 
 impl VersionsQuery {
     pub(super) fn limit(&self) -> u16 {
@@ -39,7 +37,7 @@ impl VersionsQuery {
 }
 
 /// A cursor of the logs: the decimal digits of an entry's `id`, or `0`.
-struct Cursor(i64, String);
+pub(super) struct Cursor(i64, String);
 
 impl<'de> Deserialize<'de> for Cursor {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -52,12 +50,7 @@ impl<'de> Deserialize<'de> for Cursor {
 
 /// `GET /v1/applications/<name>/logs`: `?limit` (1 to 1000, 100 without it),
 /// `?after` (a cursor) and `?request`.
-#[derive(Deserialize)]
-pub(super) struct LogsQuery {
-    limit: Option<Limit<1000>>,
-    after: Option<Cursor>,
-    request: Option<String>,
-}
+pub(super) type LogsQuery = shape::LogsQuery<Limit<1000>, Cursor, String>;
 
 impl LogsQuery {
     pub(super) fn into_query(self) -> app_logs::Query {
@@ -75,7 +68,7 @@ impl LogsQuery {
 }
 
 /// A name a Resource could have, as `?after` takes it.
-struct ResourceAfter(String);
+pub(super) struct ResourceAfter(String);
 
 impl<'de> Deserialize<'de> for ResourceAfter {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -96,11 +89,7 @@ pub(super) struct Page<L> {
 
 /// `GET /v1/admin/resources`: `?after` (a Resource's name) and `?limit`
 /// (1 to 100, 100 without it).
-#[derive(Deserialize)]
-pub(super) struct ResourcesPageQuery {
-    after: Option<ResourceAfter>,
-    limit: Option<Limit<100>>,
-}
+pub(super) type ResourcesPageQuery = PageQuery<Limit<100>, ResourceAfter>;
 
 impl ResourcesPageQuery {
     pub(super) fn into_page(self) -> Page<usize> {
@@ -117,7 +106,7 @@ impl ResourcesPageQuery {
 
 /// A name an Application could have (a reserved one too), as `?after` takes
 /// it.
-struct ApplicationAfter(String);
+pub(super) struct ApplicationAfter(String);
 
 impl<'de> Deserialize<'de> for ApplicationAfter {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -134,11 +123,7 @@ impl<'de> Deserialize<'de> for ApplicationAfter {
 
 /// `GET /v1/admin/applications`: `?after` (an Application's name) and
 /// `?limit` (1 to [`super::MAX_ADMIN_PAGE`], that many without it).
-#[derive(Deserialize)]
-pub(super) struct ApplicationsPageQuery {
-    after: Option<ApplicationAfter>,
-    limit: Option<Limit<100>>,
-}
+pub(super) type ApplicationsPageQuery = PageQuery<Limit<100>, ApplicationAfter>;
 
 impl ApplicationsPageQuery {
     pub(super) fn into_page(self) -> Page<u8> {
@@ -155,7 +140,7 @@ impl ApplicationsPageQuery {
 
 /// A Group, as `?group` takes it: 1 to 256 bytes without a control
 /// character.
-struct GroupParam(Group);
+pub(super) struct GroupParam(Group);
 
 impl<'de> Deserialize<'de> for GroupParam {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -167,10 +152,7 @@ impl<'de> Deserialize<'de> for GroupParam {
 }
 
 /// `GET /v1/admin/grants`: `?group`, one Group.
-#[derive(Deserialize)]
-pub(super) struct GroupQuery {
-    group: GroupParam,
-}
+pub(super) type GroupQuery = shape::GroupQuery<GroupParam>;
 
 impl GroupQuery {
     pub(super) fn group(self) -> Group {
@@ -184,7 +166,7 @@ impl GroupQuery {
 /// Dashboard's page of the log reads its query and its form as this (the page
 /// takes no `limit`, which this does not name, so a `limit` there is
 /// ignored).
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, serde::Serialize)]
 pub(crate) struct LogParams {
     pub(crate) user: Option<String>,
     pub(crate) application: Option<String>,
@@ -238,10 +220,7 @@ impl LogParams {
 /// `?limit` of `GET /v1/operation-log` (1 to 1000, 100 without it): read
 /// beside [`LogParams`], which the Dashboard's page reads too and which has
 /// no `limit`.
-#[derive(Deserialize)]
-pub(super) struct OperationLogLimit {
-    limit: Option<Limit<1000>>,
-}
+pub(super) type OperationLogLimit = LimitQuery<Limit<1000>>;
 
 /// The filters of `GET /v1/operation-log`, read and checked.
 #[derive(Debug, Default)]

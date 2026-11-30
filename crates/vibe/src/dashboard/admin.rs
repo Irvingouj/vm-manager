@@ -18,6 +18,7 @@ use super::Ingress;
 use super::admin_pages::GrantNotice;
 use super::admin_pages::{self, LogShown, Section, Typed};
 use super::pages::{self, Notice, Refusal, Viewer};
+use super::path::{DashboardPath, DashboardPattern};
 pub(crate) use crate::api::LogParams;
 use crate::api::{
     AdminRead, AdminResourceRead, LogFilter, LogProblem, LogQuery, MAX_ADMIN_PAGE, Which,
@@ -26,7 +27,7 @@ use crate::calendar::Timestamp;
 use crate::page_input::{
     FormError, FormProblem as Unread, PageForm, fields_of, read_pairs_leaving_repeats,
 };
-use crate::registry::{ApplicationName, Switch};
+use crate::registry::{ApplicationName, Switch, SwitchChange};
 use crate::resource_name::ResourceName;
 use crate::resources::GrantWritten;
 
@@ -35,7 +36,11 @@ type Answer = Response<Full<Bytes>>;
 /// Whether `path` is one of the pages of Platform administrators: `/admin`
 /// or under `/admin/`.
 pub(super) fn is_admin_path(path: &str) -> bool {
-    path == "/admin" || path.starts_with("/admin/")
+    let admin = DashboardPattern::Admin.word();
+    path == admin
+        || path
+            .strip_prefix(admin)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// The query of the pages that take an `after`: the name the page of a list
@@ -73,13 +78,23 @@ struct GrantFields {
 struct GrantRead {
     group: Option<String>,
     access: Option<String>,
-    twice: Option<&'static str>,
+    twice: GroupGiven,
+}
+
+/// How often a Grant's form gave the Group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GroupGiven {
+    /// Once or not at all.
+    Once,
+    /// Twice or more: as if it were not given, and the form says so.
+    Twice,
 }
 
 fn grant_form(bytes: &[u8]) -> Result<GrantRead, Unread> {
     let (group, twice) = match fields_of::<GroupField>(bytes) {
-        Ok(found) => (found.group, None),
-        Err(Unread::Fields(FormError::Twice(field))) => (None, Some(field)),
+        Ok(found) => (found.group, GroupGiven::Once),
+        // `GroupField` has one field, so a field given twice is the Group.
+        Err(Unread::Fields(FormError::Twice(_))) => (None, GroupGiven::Twice),
         Err(refused) => return Err(refused),
     };
     let access = match fields_of::<AccessField>(bytes) {
@@ -149,10 +164,14 @@ impl Ingress {
     /// `GET /admin/applications/<name>/disable`: the page that confirms
     /// it, with its usage from a reading of every Application.
     pub(super) async fn confirm_disable(&self, viewer: &Viewer<'_>, name: &str) -> Answer {
-        if ApplicationName::check(name).is_err() {
+        let Ok(typed) = ApplicationName::new(name) else {
             return admin_pages::no_application(viewer, name);
-        }
-        match self.api.read_every_application(Which::Named(name), 1).await {
+        };
+        match self
+            .api
+            .read_every_application(Which::Named(&typed), 1)
+            .await
+        {
             Ok(read) => match read.rows.first() {
                 Some(application) => admin_pages::confirm_disable(viewer, application),
                 None => admin_pages::no_application(viewer, name),
@@ -199,12 +218,16 @@ impl Ingress {
         };
         match self.api.switch(viewer.user, &typed, switch).await {
             Ok(Some(switched)) => {
-                let notice = match (switched.changed, switch) {
-                    (false, _) => Notice::Nothing,
-                    (true, Switch::Disable) => Notice::Disabled,
-                    (true, Switch::Enable) => Notice::Enabled,
+                let notice = match (switched.change, switch) {
+                    (SwitchChange::AlreadyThere, _) => Notice::Nothing,
+                    (SwitchChange::Made, Switch::Disable) => Notice::Disabled,
+                    (SwitchChange::Made, Switch::Enable) => Notice::Enabled,
                 };
-                pages::see_other(&format!("/applications/{name}?changed={}", notice.word()))
+                pages::see_other(&format!(
+                    "{}?changed={}",
+                    DashboardPath::Application(name),
+                    notice.word()
+                ))
             }
             Ok(None) => admin_pages::no_application(viewer, name),
             Err(error) => {
@@ -391,7 +414,7 @@ impl Ingress {
                 "A Group is 1 to 256 bytes of UTF-8 without a control character: write it exactly as the company's directory names it."
                     .to_owned(),
             ),
-            None if twice == Some("group") => {
+            None if twice == GroupGiven::Twice => {
                 Some("The form gives the Group twice: give it once.".to_owned())
             }
             None => Some(
@@ -461,7 +484,8 @@ impl Ingress {
                     GrantNotice::Changed
                 };
                 pages::see_other(&format!(
-                    "/admin/resources/{name}?changed={}&group={}",
+                    "{}?changed={}&group={}",
+                    DashboardPath::AdminResource(name),
                     changed.word(),
                     crate::percent::encode_segment(group.as_str())
                 ))
@@ -550,7 +574,8 @@ impl Ingress {
             .await
         {
             Ok(GrantWritten::Written(change)) => pages::see_other(&format!(
-                "/admin/resources/{name}?changed={}&group={}",
+                "{}?changed={}&group={}",
+                DashboardPath::AdminResource(name),
                 if change.changed {
                     GrantNotice::Revoked
                 } else {
@@ -887,7 +912,7 @@ mod grant_form_tests {
         } = grant_form(b"group=ok&access=read&access=write").expect("read");
         assert_eq!(group.as_deref(), Some("ok"));
         assert_eq!(access, None);
-        assert_eq!(twice, None);
+        assert_eq!(twice, GroupGiven::Once);
     }
 
     #[test]
@@ -899,7 +924,7 @@ mod grant_form_tests {
         } = grant_form(b"group=a&access=read&group=b").expect("read");
         assert_eq!(group, None);
         assert_eq!(access.as_deref(), Some("read"));
-        assert_eq!(twice, Some("group"));
+        assert_eq!(twice, GroupGiven::Twice);
     }
 
     #[test]

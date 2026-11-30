@@ -441,6 +441,10 @@ log::record_type! {
 }
 
 /// The Grants of rows `group_name, access, revision`, by Group.
+///
+/// A row whose Group fails the rule of a `Group` (no write of the program
+/// stores one; it can only be edited by hand) is kept as written, as before
+/// the types, and matches no User.
 fn grants_of(stored: Vec<StoredGrant>) -> BTreeMap<Group, Granted> {
     stored
         .into_iter()
@@ -462,7 +466,7 @@ impl FromRow for StoredGrant {
         let granted_by: Option<String> = column(row, "granted_by")?;
         let granted_at = column::<Finite>(row, "granted_at")?.0;
         Ok(Self {
-            group: column(row, "group_name")?,
+            group: Group::from_stored(column::<String>(row, "group_name")?),
             granted: Granted {
                 level: StoredLevel::from_row(row)?.0,
                 revision: column(row, "revision")?,
@@ -487,5 +491,59 @@ impl FromRow for GrantOfResource {
             resource: column(row, "resource_id")?,
             grant: StoredGrant::from_row(row)?,
         })
+    }
+}
+
+#[cfg(test)]
+mod grants_of_tests {
+    use super::*;
+
+    fn stored(group: &str) -> StoredGrant {
+        StoredGrant {
+            group: Group::from_stored(group.to_owned()),
+            granted: Granted {
+                level: authz::AccessLevel::Read,
+                revision: 1,
+                granted_by: None,
+                granted_at: None,
+            },
+        }
+    }
+
+    /// The reload path (`row_of`, `grants_of`) and the start-up load
+    /// (`read.entry(..).insert(grant.group, ..)`) both keep a stored Group
+    /// that breaks the rule as written, and it matches nobody.
+    #[test]
+    fn a_stored_grant_whose_group_breaks_the_rule_is_kept_as_written_and_matches_nobody() {
+        let kept = grants_of(vec![stored("staff"), stored(""), stored("a\u{7}b")]);
+        assert_eq!(kept.len(), 3);
+        assert!(kept.contains_key("a\u{7}b") && kept.contains_key(""));
+        let user = crate::user::User::new(
+            crate::user::UserId::new("ada").expect("a user id"),
+            crate::user::ProviderGroup::all(vec!["staff".into(), "a\u{7}b".into(), String::new()]),
+        );
+        let matching: Vec<&str> = kept
+            .keys()
+            .filter(|group| user.is_in_group(group))
+            .map(Group::as_str)
+            .collect();
+        assert_eq!(matching, ["staff"]);
+    }
+
+    /// A Resource's stored name that breaks the rule is carried as written
+    /// (loaded and listed), and equals no valid name.
+    #[test]
+    fn a_stored_resource_name_that_breaks_the_rule_is_kept_as_written() {
+        let odd = ResourceName::from_stored("Not A Name".to_owned());
+        assert_eq!(odd.as_str(), "Not A Name");
+        assert!(
+            ResourceName::new("Not A Name").is_ok_and(|n| n != odd)
+                || ResourceName::new("Not A Name").is_err()
+        );
+        let mut all = BTreeMap::new();
+        all.insert(odd, 1);
+        all.insert(ResourceName::new("orders").expect("a name"), 2);
+        assert_eq!(all.len(), 2);
+        assert!(all.contains_key("Not A Name"));
     }
 }

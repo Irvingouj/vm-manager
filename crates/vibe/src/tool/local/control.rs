@@ -256,8 +256,8 @@ struct ControlFile {
 }
 
 /// A header `vibe request` sends: its name and its value in hex. On the wire
-/// it is the list `[name, value]`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// it is the list `[name, value]`. No `Debug`: a value may be an `Authorization`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "[String; 2]", into = "[String; 2]")]
 pub(super) struct SentHeader {
     pub name: String,
@@ -336,7 +336,7 @@ words! {
 }
 
 /// The path a command is sent to, before its [`Command`] word.
-pub(super) const CONTROL_PATH: &str = "/_vm/control/";
+pub(super) const CONTROL_PATH: &str = super::path::LocalPath::Control.word();
 
 impl Sent {
     fn path(&self) -> String {

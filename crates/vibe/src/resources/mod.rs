@@ -133,7 +133,7 @@ impl FromRow for StoredResource {
     fn from_row(row: &Row) -> Result<Self, DbError> {
         Ok(Self {
             id: column(row, "id")?,
-            name: column(row, "name")?,
+            name: ResourceName::from_stored(column(row, "name")?),
             description: column(row, "description")?,
             owner: column(row, "owner")?,
             contact: column(row, "contact")?,

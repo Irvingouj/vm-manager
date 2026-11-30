@@ -16,11 +16,9 @@ use super::argument::Rejected;
 use super::theirs::Theirs;
 use super::{Done, Ending, Output, call, get_signed_in, not_success, shaped, signed_in};
 use crate::api::wire::{OutboundAddedView, OutboundHostsView, OutboundRemovedView};
+use crate::api_path::ApiPath;
 use crate::open::Open;
 use crate::outbound::{Entry, MAX_FILTER_BYTES};
-
-/// The list.
-const LIST: &str = "/v1/outbound-hosts";
 
 /// `vibe outbound`.
 #[derive(clap::Args)]
@@ -70,7 +68,10 @@ fn entry(text: &str) -> Result<String, Rejected> {
 /// `vibe outbound`: `GET /v1/outbound-hosts`, by anyone signed in.
 pub async fn list(_args: &OutboundArgs) -> Result<Done, Ending> {
     let kept = signed_in()?;
-    let page: OutboundHostsView<'static> = shaped(kept.at(), get_signed_in(&kept, LIST).await?)?;
+    let page: OutboundHostsView<'static> = shaped(
+        kept.at(),
+        get_signed_in(&kept, &ApiPath::OutboundHosts.target()).await?,
+    )?;
     let mut words = String::new();
     if page.hosts.is_empty() {
         say!(
@@ -106,7 +107,7 @@ impl Change {
 /// `vibe admin outbound add <host>` and `remove <host>`.
 pub async fn change(kind: Change, args: &OutboundChangeArgs) -> Result<Done, Ending> {
     let kept = signed_in()?;
-    let path = format!("{LIST}/{}", crate::percent::encode_segment(&args.host));
+    let path = ApiPath::OutboundHost(&args.host).target();
     let answer = call(&kept, kind.method(), &path, None, &[StatusCode::OK])
         .await?
         .map_err(|reply| not_success(kept.at(), &reply))?;

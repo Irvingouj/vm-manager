@@ -34,7 +34,7 @@ use crate::log;
 use crate::platform_db::DbError;
 use crate::registry::{
     ApplicationName, ApplicationRecord, Change, Changed, Created, Entry, List, Listing, Sent,
-    Standing, Switch, Switched, WentBack,
+    Standing, Switch, SwitchChange, Switched, WentBack,
 };
 use crate::user::User;
 use crate::version_number::{GoBack, VersionNumber};
@@ -73,6 +73,8 @@ impl<'a> KeptView<'a> {
             crate::registry::Named::User(id) => (Some(id.as_str()), None, None),
             crate::registry::Named::Group(group) => (None, Some(group.as_str()), None),
             crate::registry::Named::Everyone => (None, None, Some(true)),
+            crate::registry::Named::OddUser(id) => (Some(id.as_str()), None, None),
+            crate::registry::Named::OddGroup(group) => (None, Some(group.as_str()), None),
         };
         Self {
             added_at: entry.added_at,
@@ -615,7 +617,7 @@ impl Api {
                 Ok(Answer::json(
                     StatusCode::OK,
                     &GoneBackView {
-                        application: Cow::Borrowed(name),
+                        application: Cow::Borrowed(name.as_str()),
                         serving_version: to.map_or(0, VersionNumber::get),
                         was: from.get(),
                         migrations_not_undone: migrations_not_undone
@@ -679,7 +681,7 @@ impl Api {
                 StatusCode::OK,
                 &SwitchedView {
                     application: self.view(&switched.application, user),
-                    changed: switched.changed,
+                    changed: switched.change == SwitchChange::Made,
                 },
             )),
             // Gone meanwhile.

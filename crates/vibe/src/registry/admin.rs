@@ -17,7 +17,16 @@ use super::types::{
 /// changed it.
 pub struct Switched {
     pub application: ApplicationRecord,
-    pub changed: bool,
+    pub change: SwitchChange,
+}
+
+/// What a disable or an enable did to an Application.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwitchChange {
+    /// It was in the other state and now is in this one.
+    Made,
+    /// It was in this state already.
+    AlreadyThere,
 }
 
 impl Registry {
@@ -111,7 +120,11 @@ impl Registry {
         }
         Ok(Some(Switched {
             application: record,
-            changed,
+            change: if changed {
+                SwitchChange::Made
+            } else {
+                SwitchChange::AlreadyThere
+            },
         }))
     }
 
@@ -126,7 +139,7 @@ impl Registry {
     pub async fn every_application(
         &self,
         after: Option<&str>,
-        only: Option<&str>,
+        only: Option<&ApplicationName>,
         limit: i64,
         limit_time: std::time::Duration,
     ) -> Result<Vec<AdminApplication>, DbError> {
@@ -177,7 +190,12 @@ impl Registry {
                            AND ($4::text IS NULL OR a.name = $4::text)
                          ORDER BY a.name COLLATE \"C\"
                          LIMIT $2",
-                    &[&after, &limit, &MAX_CONTRIBUTORS, &only],
+                    &[
+                        &after,
+                        &limit,
+                        &MAX_CONTRIBUTORS,
+                        &only.map(ApplicationName::as_str),
+                    ],
                 )
                 .await?;
             transaction.commit().await?;
@@ -236,7 +254,7 @@ impl FromRow for AdminApplication {
             .zip(added_at)
         {
             contributors.push(Entry {
-                named: Named::of_stored(kind, name)?,
+                named: Named::of_stored(kind, name),
                 name: person,
                 email,
                 added_by: by,

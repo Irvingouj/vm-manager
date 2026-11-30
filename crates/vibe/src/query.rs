@@ -158,6 +158,22 @@ impl<'de, E: serde::de::Error> IntoDeserializer<'de, E> for Text {
     }
 }
 
+/// A query could not be written as text: a member that is not a scalar or an
+/// option of one, which the API's query types never have.
+#[derive(Debug, thiserror::Error)]
+#[error("a query is written of members that are text, numbers or options of them")]
+pub struct Unwritable(#[from] serde_urlencoded::ser::Error);
+
+/// `query` written as a query's text, `a=b&c=d` (nothing when no member is
+/// given, no `?`): the one writer, the counterpart of [`read`], over the one
+/// type the server reads (ADR 0030). A member that is `None` is left out; a
+/// byte but letters, digits and `*-._` is `%XX` and a space `+`, which
+/// [`read`] takes back as a space. `serde_urlencoded` is the de facto crate
+/// for it.
+pub fn write<T: serde::Serialize>(query: &T) -> Result<String, Unwritable> {
+    Ok(serde_urlencoded::to_string(query)?)
+}
+
 /// What a visitor makes (serde's own type, nothing of JSON).
 type Read<'de, V> = <V as Visitor<'de>>::Value;
 

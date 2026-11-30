@@ -39,6 +39,7 @@
 mod admin;
 mod admin_pages;
 mod pages;
+mod path;
 pub(crate) mod routes;
 #[cfg(test)]
 pub(crate) mod routes_tests;
@@ -61,6 +62,7 @@ use crate::resource_name::Group;
 use crate::resources::{Resource, read_back_deadline};
 use crate::user::{User, UserId};
 use pages::{Notice, Refusal, Viewer};
+use path::DashboardPath;
 use routes::Standing;
 
 /// How many Applications a page of the list holds.
@@ -101,9 +103,10 @@ impl Ingress {
                 .ok()
                 .flatten();
             let sign_out = format!(
-                "{}/sign-out",
+                "{}{}",
                 self.public
-                    .origin(&format!("{AUTH_NAME}.{}", self.domain), port)
+                    .origin(&format!("{AUTH_NAME}.{}", self.domain), port),
+                crate::oidc::path::OidcPattern::SignOut.word()
             );
             Standing {
                 user,
@@ -219,7 +222,7 @@ impl Ingress {
         let opens = record.can_open(user);
         let administrator = self.api.is_administrator(user);
         if !opens && !administrator {
-            return pages::not_shared(viewer, name);
+            return pages::not_shared(viewer, &typed);
         }
         let shown = match self.registry.shown(&[name], 0).await {
             Ok(shown) => shown,
@@ -228,7 +231,11 @@ impl Ingress {
         // A Platform administrator sees its usage: one reading of every
         // Application, as `GET /v1/admin/applications` answers it.
         let usage = if administrator {
-            match self.api.read_every_application(Which::Named(name), 1).await {
+            match self
+                .api
+                .read_every_application(Which::Named(&typed), 1)
+                .await
+            {
                 Ok(read) => match read.rows.first() {
                     Some(row) => Some((row.requests, row.users)),
                     None => return pages::no_application(viewer, name),
@@ -373,7 +380,8 @@ impl Ingress {
                     _ => Notice::Unshared,
                 };
                 return pages::see_other(&format!(
-                    "/applications/{name}?changed={}",
+                    "{}?changed={}",
+                    DashboardPath::Application(name),
                     changed.word()
                 ));
             }

@@ -15,7 +15,6 @@ use super::types::{
     ApplicationRecord, Declared, Disabled, Entry, EntryKind, Kept, List, Lists, Named, Serving,
     StoredDeclaration, VersionRecord,
 };
-use crate::user::UserId;
 
 /// How an Application is looked up.
 #[derive(Clone, Copy)]
@@ -137,7 +136,7 @@ impl FromRow for Entry {
     fn from_row(row: &Row) -> Result<Self, DbError> {
         let kind: EntryKind = column(row, "kind")?;
         Ok(Self {
-            named: Named::of_stored(kind, column(row, "entry_name")?)?,
+            named: Named::of_stored(kind, column(row, "entry_name")?),
             name: column(row, "person_name")?,
             email: column(row, "person_email")?,
             added_by: column(row, "added_by")?,
@@ -146,9 +145,9 @@ impl FromRow for Entry {
     }
 }
 
-/// Who the platform knows by an email.
+/// Who the platform knows by an email (the one found is `Named::User`, or `Named::OddUser` when a stored id breaks the rule, as written).
 pub(super) enum Person {
-    One(UserId),
+    One(Named),
     Nobody,
     Several,
 }
@@ -167,10 +166,10 @@ pub(super) async fn person_of<C: GenericClient>(
         .await?;
     Ok(match rows.as_slice() {
         [] => Person::Nobody,
-        [one] => Person::One(
-            UserId::from_owned(column::<String>(one, "id")?)
-                .map_err(|_| DbError::unexpected("a person whose id is no User id"))?,
-        ),
+        [one] => Person::One(Named::of_stored(
+            EntryKind::User,
+            column::<String>(one, "id")?,
+        )),
         _ => Person::Several,
     })
 }
@@ -416,7 +415,7 @@ impl FromRow for ReadBack {
             .into_iter()
             .zip(names)
             .map(|(kind, name)| Named::of_stored(kind, name))
-            .collect::<Result<_, DbError>>()?;
+            .collect();
         Ok(Self {
             kept: KeptRow::from_row(row)?,
             entries,
@@ -470,7 +469,7 @@ impl FromRow for LoadedEntry {
     fn from_row(row: &Row) -> Result<Self, DbError> {
         Ok(Self {
             application: column(row, "application_id")?,
-            named: Named::of_stored(column(row, "kind")?, column(row, "name")?)?,
+            named: Named::of_stored(column(row, "kind")?, column(row, "name")?),
         })
     }
 }

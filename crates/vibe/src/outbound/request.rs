@@ -169,21 +169,29 @@ pub fn platform_sets(name: &HeaderName) -> bool {
 /// one) with no body; every other redirect sends the method and the body
 /// again.
 pub fn after_redirect(status: u16, method: &'static str) -> Redirected {
-    let (method, drop_body) = match (status, method) {
-        (303, "HEAD") => ("HEAD", true),
-        (303, _) => ("GET", true),
-        (301 | 302, "POST") => ("GET", true),
-        (_, method) => (method, false),
+    let (method, body) = match (status, method) {
+        (303, "HEAD") => ("HEAD", BodyAfter::Dropped),
+        (303, _) => ("GET", BodyAfter::Dropped),
+        (301 | 302, "POST") => ("GET", BodyAfter::Dropped),
+        (_, method) => (method, BodyAfter::Sent),
     };
-    Redirected { method, drop_body }
+    Redirected { method, body }
 }
 
-/// What a redirect goes on with: the method, and whether the body is
-/// dropped.
+/// What a redirect goes on with: the method, and what becomes of the body.
+/// What becomes of a request's body when a redirect is followed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BodyAfter {
+    /// The body is sent again.
+    Sent,
+    /// The body is dropped.
+    Dropped,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Redirected {
     pub method: &'static str,
-    pub drop_body: bool,
+    pub body: BodyAfter,
 }
 
 /// Whether a redirect to another host or port keeps this header.
@@ -1139,63 +1147,63 @@ mod tests {
             after_redirect(303, "POST"),
             Redirected {
                 method: "GET",
-                drop_body: true
+                body: BodyAfter::Dropped
             }
         );
         assert_eq!(
             after_redirect(303, "PUT"),
             Redirected {
                 method: "GET",
-                drop_body: true
+                body: BodyAfter::Dropped
             }
         );
         assert_eq!(
             after_redirect(303, "HEAD"),
             Redirected {
                 method: "HEAD",
-                drop_body: true
+                body: BodyAfter::Dropped
             }
         );
         assert_eq!(
             after_redirect(301, "POST"),
             Redirected {
                 method: "GET",
-                drop_body: true
+                body: BodyAfter::Dropped
             }
         );
         assert_eq!(
             after_redirect(302, "POST"),
             Redirected {
                 method: "GET",
-                drop_body: true
+                body: BodyAfter::Dropped
             }
         );
         assert_eq!(
             after_redirect(301, "GET"),
             Redirected {
                 method: "GET",
-                drop_body: false
+                body: BodyAfter::Sent
             }
         );
         assert_eq!(
             after_redirect(302, "PUT"),
             Redirected {
                 method: "PUT",
-                drop_body: false
+                body: BodyAfter::Sent
             }
         );
         assert_eq!(
             after_redirect(307, "POST"),
             Redirected {
                 method: "POST",
-                drop_body: false
+                body: BodyAfter::Sent
             }
         );
         assert_eq!(
             after_redirect(308, "DELETE"),
             Redirected {
                 method: "DELETE",
-                drop_body: false
+                body: BodyAfter::Sent
             }
         );
     }

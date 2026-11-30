@@ -200,7 +200,7 @@ pub(super) async fn structure<H: ApiHost>(
 impl<'a> ResourceView<'a> {
     fn of(resource: &'a resources::Resource) -> Self {
         Self {
-            name: Cow::Borrowed(&resource.name),
+            name: Cow::Borrowed(resource.name.as_str()),
             kind: resource.kind,
             description: Cow::Owned(resource.description().to_string()),
             owner: Cow::Owned(resource.owner().to_string()),
@@ -579,7 +579,7 @@ impl Api {
                 // Only the first 100 are copied; the rest are counted.
                 if declared.len() < 100 {
                     declared.push(RemovedDeclaredBy {
-                        application: typed.clone(),
+                        application: typed.as_str().to_owned(),
                         version: serving.version,
                         access: declaration.level,
                     });
@@ -660,7 +660,7 @@ impl Api {
         Ok(Answer::json(
             StatusCode::OK,
             &RemoveView {
-                name: Cow::Borrowed(&resource.name),
+                name: Cow::Borrowed(resource.name.as_str()),
                 kind: resource.kind,
                 grants_removed,
                 declared_by: declared,
@@ -1074,7 +1074,7 @@ impl Api {
             return Ok(Answer::json(
                 StatusCode::OK,
                 &LocationChangedView {
-                    resource: Cow::Borrowed(name),
+                    resource: Cow::Borrowed(name.as_str()),
                     location: location_now,
                     changed: false,
                     files_moved: false,
@@ -1155,7 +1155,7 @@ impl Api {
                 Ok(Answer::json(
                     StatusCode::OK,
                     &LocationChangedView {
-                        resource: Cow::Borrowed(name),
+                        resource: Cow::Borrowed(name.as_str()),
                         location: AdminLocation {
                             backend: Backend::Directory,
                             directory: new_path.to_string_lossy().into_owned(),
@@ -1191,7 +1191,7 @@ impl Api {
                 Ok(Answer::json(
                     StatusCode::OK,
                     &LocationChangedView {
-                        resource: Cow::Borrowed(name),
+                        resource: Cow::Borrowed(name.as_str()),
                         location: AdminLocation {
                             backend: Backend::Directory,
                             directory: new_path.to_string_lossy().into_owned(),
@@ -1266,7 +1266,7 @@ impl Api {
             grants: grants
                 .iter()
                 .map(|entry| GrantView {
-                    group: Cow::Borrowed(&entry.group),
+                    group: Cow::Borrowed(entry.group.as_str()),
                     access: entry.level,
                     granted_by: entry.granted_by.as_deref().map(Cow::Borrowed),
                     granted_at: entry.granted_at,
@@ -1309,8 +1309,8 @@ impl Api {
             GrantWritten::Written(change) => Ok(Answer::json(
                 StatusCode::OK,
                 &GrantSet {
-                    resource: Cow::Borrowed(&resource.name),
-                    group: Cow::Borrowed(&group),
+                    resource: Cow::Borrowed(resource.name.as_str()),
+                    group: Cow::Borrowed(group.as_str()),
                     access: level,
                     changed: change.changed,
                     was: change.was,
@@ -1346,8 +1346,8 @@ impl Api {
             GrantWritten::Written(change) => Ok(Answer::json(
                 StatusCode::OK,
                 &GrantRevoked {
-                    resource: Cow::Borrowed(&resource.name),
-                    group: Cow::Borrowed(&group),
+                    resource: Cow::Borrowed(resource.name.as_str()),
+                    group: Cow::Borrowed(group.as_str()),
                     changed: change.changed,
                     was: change.was,
                 },
@@ -1432,7 +1432,7 @@ impl Api {
             let answer = Answer::json(
                 StatusCode::OK,
                 &StorageStructureView {
-                    resource: Cow::Borrowed(name),
+                    resource: Cow::Borrowed(name.as_str()),
                     kind: ResourceKind::Storage,
                     your_access: held,
                     contact: Cow::Owned(resource.contact().to_string()),
@@ -1497,7 +1497,7 @@ impl Api {
             let answer = Answer::json(
                 StatusCode::OK,
                 &StructureView {
-                    resource: Cow::Borrowed(name),
+                    resource: Cow::Borrowed(name.as_str()),
                     kind: ResourceKind::Postgres,
                     fingerprint: Cow::Borrowed(pulled.fingerprint.as_str()),
                     your_access: held,

@@ -1,6 +1,8 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
+use crate::registry::ApplicationName;
+
 use axum::extract::State;
 use hyper::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -21,7 +23,7 @@ use super::{ADMIN_READ_TIME, Api, ApiHost, MAX_GRANTS_LISTED, took_too_long};
 use crate::answer::Answer;
 use crate::calendar::Timestamp;
 use crate::log;
-use crate::oplog::LoggedEntry;
+use crate::oplog::{LoggedEntry, Older};
 use crate::platform_db::DbError;
 use crate::registry::{AdminApplication, DeclaredAccess};
 use crate::resource_name::ResourceName;
@@ -60,7 +62,7 @@ impl AdminResourcePage {
         let shown = self.grants.len().min(MAX_GRANTS_SHOWN);
         let entries = self.grants.get(..shown).unwrap_or(self.grants.as_slice());
         AdminResourceView {
-            name: self.name.clone(),
+            name: self.name.as_str().to_owned(),
             kind: self.kind,
             description: self.description.clone(),
             owner: self.owner.clone(),
@@ -77,7 +79,7 @@ impl AdminResourcePage {
             grants: entries
                 .iter()
                 .map(|entry| AdminGrant {
-                    group: entry.group.clone(),
+                    group: entry.group.as_str().to_owned(),
                     access: entry.level,
                     granted_by: entry.granted_by.as_deref().map(str::to_owned),
                     granted_at: entry.granted_at,
@@ -244,7 +246,7 @@ pub(crate) enum Which<'a> {
     /// without it).
     After(Option<&'a str>),
     /// The one Application of this name.
-    Named(&'a str),
+    Named(&'a ApplicationName),
 }
 
 /// A page of every Application, as read: its Applications by name, each
@@ -454,14 +456,14 @@ impl Api {
         let grants = entries
             .iter()
             .map(|entry| AdminGrant {
-                group: entry.group.clone(),
+                group: entry.group.as_str().to_owned(),
                 access: entry.level,
                 granted_by: entry.granted_by.as_deref().map(str::to_owned),
                 granted_at: entry.granted_at,
             })
             .collect();
         AdminResourceView {
-            name: resource.name.clone(),
+            name: resource.name.as_str().to_owned(),
             kind: resource.kind,
             description: resource.description().to_string(),
             owner: resource.owner().to_string(),
@@ -502,7 +504,7 @@ impl Api {
             };
             if let Some(entry) = entry {
                 grants.push(GroupGrantView {
-                    resource: resource.name.clone(),
+                    resource: resource.name.as_str().to_owned(),
                     kind: resource.kind,
                     access: entry.level,
                     granted_by: entry.granted_by.map(|who| who.to_string()),
@@ -513,7 +515,7 @@ impl Api {
         Ok(Answer::json(
             StatusCode::OK,
             &GroupGrantsView {
-                group: Cow::Borrowed(group),
+                group: Cow::Borrowed(group.as_str()),
                 grants,
             },
         ))
@@ -555,7 +557,7 @@ impl Api {
         let max_bytes = MAX_LOG_ANSWER_BYTES - envelope;
         match self.log.filtered(&filter, max_bytes, ADMIN_READ_TIME).await {
             Ok(read) => {
-                let earlier = if read.more {
+                let earlier = if read.older == Older::Match {
                     read.entries.first().map(|e| e.id)
                 } else {
                     None

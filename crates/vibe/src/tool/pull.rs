@@ -44,7 +44,8 @@ use super::{
     project_of, read_kept, resource_folder, shaped, unexpected, write_whole,
 };
 use crate::api::wire::{StorageStructureView, StructureAnswer, StructureView};
-use crate::resources::ResourceKind;
+use crate::api_path::ApiPath;
+use crate::resources::{ResourceKind, ResourceName};
 use crate::structure::Unsupported;
 use crate::structure::{FIRST_LINE as SCHEMA_FIRST_LINE, Fingerprint};
 use authz::AccessLevel;
@@ -54,7 +55,7 @@ use authz::AccessLevel;
 pub struct PullArgs {
     /// The Resource whose structure to pull.
     #[arg(value_parser = a_resource_name)]
-    pub resource: String,
+    pub resource: ResourceName,
     /// The project to write into; without it, the current directory.
     #[arg(long)]
     pub project: Option<PathBuf>,
@@ -126,14 +127,23 @@ pub(super) enum Kind {
     Deploy,
 }
 
-/// What a pull did.
 /// One file a pull looked at: its path relative to the project, and
 /// whether it was written.
 pub(super) struct FileDone {
     pub shown: String,
-    pub changed: bool,
+    pub state: FileState,
 }
 
+/// What a pull did with a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FileState {
+    /// Its content changed, so it was written.
+    Written,
+    /// Its content was as it should be; it was not touched.
+    Unchanged,
+}
+
+/// What a pull did.
 pub(super) struct Pulled {
     /// `Some` for a database, with its fingerprint; `None` for a Storage
     /// Resource, which has no structure.
@@ -229,13 +239,13 @@ impl<'a> Pull<'a> {
     pub(super) async fn fetch(self, kept: &Kept) -> Result<Pulled, Ending> {
         let answered: StructureAnswer<'static> = shaped(
             kept.at(),
-            get_signed_in(kept, &format!("/v1/resources/{}/structure", self.name)).await?,
+            get_signed_in(kept, &ApiPath::Structure(self.name).target()).await?,
         )?;
         let (resource, kind) = match &answered {
             StructureAnswer::Database(view) => (&view.resource, view.kind),
             StructureAnswer::Storage(view) => (&view.resource, view.kind),
         };
-        if resource.as_str() != self.name {
+        if resource != self.name {
             return Err(unexpected(
                 kept.at(),
                 "its answer is not the structure of the Resource asked for",
@@ -366,7 +376,11 @@ impl<'a> Pull<'a> {
             }
             written.push(FileDone {
                 shown: file.shown.clone(),
-                changed,
+                state: if changed {
+                    FileState::Written
+                } else {
+                    FileState::Unchanged
+                },
             });
         }
         let test_users = wrote_test_users(project, name, your_access, test_users, made, command)?;
@@ -451,7 +465,11 @@ impl<'a> Pull<'a> {
             unsupported: Vec::new(),
             files: vec![FileDone {
                 shown: file.shown,
-                changed,
+                state: if changed {
+                    FileState::Written
+                } else {
+                    FileState::Unchanged
+                },
             }],
             test_users,
         })
@@ -500,7 +518,7 @@ fn wrote_test_users(
 pub(super) async fn pull(args: &PullArgs) -> Result<Done, Ending> {
     let project = project_of(args.project.as_deref(), "vibe pull")?;
     let name = &args.resource;
-    let pull = Pull::prepare(&project, name, "vibe pull", By::Pull)?;
+    let pull = Pull::prepare(&project, name.as_str(), "vibe pull", By::Pull)?;
     let place = Place::from_environment().map_err(|problem| Ending::credential_file(&problem))?;
     let kept = read_kept(&place)?;
     let pulled = pull.fetch(&kept).await?;
@@ -525,8 +543,11 @@ pub(super) async fn pull(args: &PullArgs) -> Result<Done, Ending> {
             pulled.your_access.word(),
         )
     };
-    for FileDone { shown, changed } in &pulled.files {
-        let what = if *changed { "written" } else { "unchanged" };
+    for FileDone { shown, state } in &pulled.files {
+        let what = match state {
+            FileState::Written => "written",
+            FileState::Unchanged => "unchanged",
+        };
         text.push_str(&format!("  {shown}: {what}\n"));
     }
     if let Some(hidden) = pulled.hidden
@@ -551,7 +572,7 @@ pub(super) async fn pull(args: &PullArgs) -> Result<Done, Ending> {
     }
     Ok(Done::of(
         &PullOutput {
-            resource: name,
+            resource: name.as_str(),
             fingerprint: pulled.fingerprint.as_ref().map(Fingerprint::as_str),
             your_access: pulled.your_access,
             files: pulled
@@ -559,7 +580,7 @@ pub(super) async fn pull(args: &PullArgs) -> Result<Done, Ending> {
                 .iter()
                 .map(|file| PulledFile {
                     path: &file.shown,
-                    changed: file.changed,
+                    changed: file.state == FileState::Written,
                 })
                 .collect(),
             unsupported: &pulled.unsupported,

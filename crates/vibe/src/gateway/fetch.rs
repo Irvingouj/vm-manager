@@ -46,6 +46,7 @@ use crate::outbound::{Itself, ListOf, Outbound, PrivateRanges, Program};
 use crate::runner::InFlight;
 use crate::storage::bodies::Bodies;
 use crate::task::OwnedTask;
+use crate::version_number::VersionNumber;
 
 /// The longest the headers of an answer may take, from the decision.
 const HEAD_TIME: Duration = Duration::from_secs(30);
@@ -504,7 +505,7 @@ fn entry_of<'a>(in_flight: &'a InFlight, activity: Activity, host: Option<&'a st
             .is_in_flight()
             .then_some(in_flight.user.id.as_str()),
         application: &in_flight.application,
-        version: in_flight.version,
+        version: VersionNumber::new(in_flight.version).ok(),
         resource: None,
         actor: Actor::User,
         operation: Operation::Fetch,
@@ -934,8 +935,10 @@ impl Work {
                 if redirects >= MOST_REDIRECTS {
                     return Next::Fail(limit(LimitWord::Redirects));
                 }
-                let request::Redirected { method, drop_body } =
+                let request::Redirected { method, body } =
                     request::after_redirect(status, self.method);
+                // The `Next` below keeps a bool, which is not ours to retype here.
+                let drop_body = body == request::BodyAfter::Dropped;
                 if !drop_body && matches!(self.body, Payloads::Stream { .. }) {
                     return Next::Fail(Failed::body_not_replayable());
                 }

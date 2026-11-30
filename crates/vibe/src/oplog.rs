@@ -22,6 +22,7 @@ use std::time::Duration;
 use crate::calendar::Timestamp;
 use crate::platform_db::{DbError, FromRow, PlatformDatabase, Statement, all, column, sql};
 use crate::resource_name::ResourceName;
+use crate::version_number::VersionNumber;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio_postgres::Client;
@@ -50,7 +51,10 @@ pub struct Entry<'a> {
     pub request: Option<&'a str>,
     pub user: Option<&'a str>,
     pub application: &'a str,
-    pub version: u64,
+    /// The Version running the request; `None` for a number that is no
+    /// Version's (0), which the log refuses to write rather than write as
+    /// another number.
+    pub version: Option<VersionNumber>,
     /// The Resource; `None` on the Application's own database.
     pub resource: Option<&'a str>,
     pub actor: Actor,
@@ -106,7 +110,16 @@ fn own_database(entry: &Entry<'_>) -> bool {
 /// whether an older entry matches.
 pub struct Filtered {
     pub entries: Vec<LoggedEntry>,
-    pub more: bool,
+    pub older: Older,
+}
+
+/// Whether an entry older than those read matches the filter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Older {
+    /// One does.
+    Match,
+    /// None does.
+    None,
 }
 
 impl OperationLog {
@@ -470,9 +483,13 @@ impl OperationLog {
             taken = taken.saturating_add(size);
             entries.push(entry);
         }
-        let more = i64::try_from(entries.len()).map_or(true, |kept| kept < matched);
+        let older = if i64::try_from(entries.len()).map_or(true, |kept| kept < matched) {
+            Older::Match
+        } else {
+            Older::None
+        };
         entries.reverse();
-        Ok(Filtered { entries, more })
+        Ok(Filtered { entries, older })
     }
 
     /// The entries of the request `request`, oldest first, as the API
@@ -675,8 +692,9 @@ pub struct LoggedEntry {
     pub host: Option<String>,
 }
 
-fn version_of(version: u64) -> Result<i32, DbError> {
-    i32::try_from(version).map_err(too_large)
+fn version_of(version: Option<VersionNumber>) -> Result<i32, DbError> {
+    let version = version.ok_or_else(|| DbError::unexpected("an entry of no Version"))?;
+    i32::try_from(version.get()).map_err(too_large)
 }
 
 /// The whole milliseconds of `duration`, as the `duration_ms` column holds them.
@@ -790,6 +808,15 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "unexpected answer from the platform database: an outcome the Operation log does not know"
+        );
+    }
+
+    #[test]
+    fn an_entry_of_a_number_that_is_no_version_is_refused_not_rewritten() {
+        assert!(super::version_of(crate::version_number::VersionNumber::new(0).ok()).is_err());
+        assert_eq!(
+            super::version_of(crate::version_number::VersionNumber::new(3).ok()).ok(),
+            Some(3)
         );
     }
 
