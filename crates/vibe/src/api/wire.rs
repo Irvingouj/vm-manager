@@ -1831,7 +1831,7 @@ mod view_tests {
                 .expect("taken")
                 .into_grant()
                 .expect("taken");
-            assert_eq!(group, "devs");
+            assert_eq!(group.as_str(), "devs");
             assert_eq!(level, access);
         }
     }

@@ -22,6 +22,7 @@
 //! history ([`OwnDatabases::ship_and_wait`]).
 
 use crate::answer::RefusalReason;
+use crate::registry::ApplicationName;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -585,7 +586,7 @@ pub(super) struct RowsLoaded<'a> {
 
 /// What bringing the project up did.
 pub(super) struct Brought {
-    pub application: String,
+    pub application: ApplicationName,
     pub version: u64,
     /// Those this bring-up applied.
     pub migrations_applied: Vec<String>,
@@ -853,8 +854,18 @@ pub(super) async fn bring_up(
         .map(|m| crate::own_db::Migration::new(m.name.clone(), m.sql.clone()))
         .collect();
 
+    // The manifest's name is text from the SDK's tooling: the edge. A name
+    // the platform does not take is refused as `vibe deploy` refuses it
+    // (before this, the local registry would have made an Application of it).
+    let Ok(application) = ApplicationName::shaped(&manifest.name) else {
+        return Err(tool_failed(
+            "the SDK's tooling (manifest)",
+            "gave a name the platform does not take",
+            who,
+        ));
+    };
     progress.set(Stage::Version);
-    let (number, mut applied) = local_version(live, &manifest, version, who).await?;
+    let (number, mut applied) = local_version(live, &application, &manifest, version, who).await?;
 
     progress.set(Stage::Rows);
     let loaded = rows::load(
@@ -862,7 +873,7 @@ pub(super) async fn bring_up(
             project: base.project,
             pg,
             live,
-            application: &manifest.name,
+            application: &application,
             migrations: &list,
             who,
         },
@@ -875,7 +886,7 @@ pub(super) async fn bring_up(
         applied = remade;
     }
     Ok(Brought {
-        application: manifest.name,
+        application,
         version: number,
         migrations_applied: applied,
         standins: standins
@@ -1072,6 +1083,7 @@ async fn standins_of(
 /// it. Its number, and the migrations this sending applied.
 async fn local_version(
     live: &Live,
+    application: &ApplicationName,
     manifest: &check::Manifest,
     version: NewVersion,
     who: &Who,
@@ -1080,10 +1092,10 @@ async fn local_version(
     let failed =
         |e: DbError| database_failed("local-version", "making the local Version", &e, name);
     let registry = &live.registry;
-    let latest = match registry.application(&manifest.name).await.map_err(failed)? {
+    let latest = match registry.application(application).await.map_err(failed)? {
         None => {
             registry
-                .create_application(&manifest.name, manifest.description.as_deref(), BUILDER)
+                .create_application(application, manifest.description.as_deref(), BUILDER)
                 .await
                 .map_err(failed)?;
             None
@@ -1091,7 +1103,7 @@ async fn local_version(
         Some(record) => match record.latest_version {
             Some(number) => match crate::version_number::VersionNumber::new(number) {
                 Ok(number) => registry
-                    .version(&manifest.name, number)
+                    .version(application, number)
                     .await
                     .map_err(failed)?,
                 Err(_) => None,
@@ -1137,19 +1149,19 @@ async fn local_version(
     });
     // The local run's Builder, in no Group: the Contributor who created
     // the local Application.
-    let builder = crate::user::User {
-        id: crate::user::UserId::new(BUILDER)
+    let builder = crate::user::User::new(
+        crate::user::UserId::new(BUILDER)
             .map_err(|_| tool_failed(name, "the local run's Builder is not a user id", who))?,
-        groups: Vec::new(),
-    };
+        Vec::new(),
+    );
     match registry
-        .send_version(&manifest.name, version, &builder)
+        .send_version(application, version, &builder)
         .await
         .map_err(failed)?
     {
         Sent::Sent(record) => {
             registry
-                .forget_versions(&manifest.name, KEPT_VERSIONS)
+                .forget_versions(application, KEPT_VERSIONS)
                 .await
                 .map_err(failed)?;
             Ok((record.number, added))
@@ -1272,7 +1284,7 @@ fn incomplete(part: &str, what: &str) -> Notice {
 /// request runs meanwhile.
 pub(super) async fn serve_and_collect(
     live: &Live,
-    application: &str,
+    application: &ApplicationName,
     asked: &Asked<'_>,
     progress: &Progress,
     who: &Who,
@@ -1290,16 +1302,16 @@ pub(super) async fn serve_and_collect(
         // A cheap copy: `Bytes` is shared.
         .body(Full::new(asked.body.clone()))
         .map_err(|e| tool_failed(name, &format!("cannot make the request ({e})"), who))?;
-    request.extensions_mut().insert(ChosenTestUser(User {
+    request.extensions_mut().insert(ChosenTestUser(User::new(
         // Copied: the request owns its User; once a request.
-        id: asked.user.id.clone(),
-        groups: asked
+        asked.user.id.clone(),
+        asked
             .user
             .groups
             .iter()
             .map(|g| g.as_str().to_owned())
             .collect(),
-    }));
+    )));
     let response = live.ingress.handle(request).await;
     let given_to_code = response.extensions().get::<GivenToCode>().is_some();
     let (parts, body) = response.into_parts();

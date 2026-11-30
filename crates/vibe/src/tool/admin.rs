@@ -397,7 +397,7 @@ fn any_application_name(text: &str) -> Result<String, Rejected> {
 }
 
 fn group_name(text: &str) -> Result<String, Rejected> {
-    if Group::new(text).is_ok() {
+    if Group::check(text).is_ok() {
         Ok(text.to_owned())
     } else {
         Err(Rejected::Fixed(

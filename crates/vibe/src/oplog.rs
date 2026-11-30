@@ -577,6 +577,21 @@ words! {
 
 sql_words!(Operation, "an operation the Operation log does not know");
 
+impl Operation {
+    /// Whether it is an operation on a Storage Resource (`storage.*`).
+    #[must_use]
+    pub fn is_storage(self) -> bool {
+        matches!(
+            self,
+            Self::StorageHead
+                | Self::StorageGet
+                | Self::StoragePut
+                | Self::StorageDelete
+                | Self::StorageList
+        )
+    }
+}
+
 words! {
     /// Who an entry's operation acted as, as the Operation log writes it
     /// (`actor`, in the platform database's CHECK). `authz::Actor` has the

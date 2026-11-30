@@ -270,12 +270,12 @@ pub(crate) struct GroupPath(pub(crate) crate::resources::Group);
 
 impl Escaped for GroupPath {
     const CAPTURE: &'static str = "group";
-    const BROKEN: &'static str = "the GroupPath in the path is not percent-encoded UTF-8: send it percent-encoded as one path segment";
+    const BROKEN: &'static str = "the Group in the path is not percent-encoded UTF-8: send it percent-encoded as one path segment";
 
     fn read(decoded: String) -> Result<Self, WhatIsWrong> {
         match crate::resources::Group::from_owned(decoded) {
             Ok(group) => Ok(Self(group)),
-            Err(_) => Err(WhatIsWrong("the GroupPath in the path is not 1 to 256 bytes of UTF-8 without a control character: send the GroupPath percent-encoded as one path segment".to_owned()))
+            Err(_) => Err(WhatIsWrong("the Group in the path is not 1 to 256 bytes of UTF-8 without a control character: send the Group percent-encoded as one path segment".to_owned()))
         }
     }
 }
@@ -296,6 +296,7 @@ impl Escaped for Host {
 
 #[cfg(test)]
 mod tests {
+    use super::{Escaped, GroupPath};
     use axum::Router;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
@@ -471,5 +472,19 @@ mod tests {
             assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}");
             assert!(body.contains(r#""reason":"malformed""#), "{uri}: {body}");
         }
+    }
+
+    /// The words a client reads name the Group, not the type that holds it.
+    #[test]
+    fn a_refusal_of_a_group_in_the_path_says_the_group() {
+        assert!(GroupPath::BROKEN.starts_with("the Group in the path is not percent-encoded"));
+        let refused = GroupPath::read(String::new()).err().map(|wrong| wrong.0);
+        let said = refused.expect("an empty group is refused");
+        assert!(
+            said.starts_with("the Group in the path is not 1 to 256 bytes"),
+            "{said}"
+        );
+        assert!(said.contains("send the Group percent-encoded"), "{said}");
+        assert!(!said.contains("GroupPath"), "{said}");
     }
 }

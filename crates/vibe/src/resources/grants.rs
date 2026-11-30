@@ -64,7 +64,7 @@ impl Resources {
                 ReadBack::Unknown => return Ok(GrantWritten::Unknown),
             }
         }
-        self.set_grant(&found, group.as_str(), level, None).await
+        self.set_grant(&found, group, level, None).await
     }
 
     /// Sets `group`'s Grant on `resource` to `level` as `by`, in the
@@ -78,7 +78,7 @@ impl Resources {
     pub async fn set_grant(
         &self,
         resource: &Resource,
-        group: &str,
+        group: &Group,
         level: AccessLevel,
         by: Option<&str>,
     ) -> Result<GrantWritten, DbError> {
@@ -109,7 +109,7 @@ impl Resources {
                     .query_opt(
                         "SELECT access FROM grants
                           WHERE resource_id = $1 AND group_name = $2",
-                        &[&resource.id, &group],
+                        &[&resource.id, &group.as_str()],
                     )
                     .await?
                     .map(|row| StoredLevel::from_row(&row))
@@ -154,7 +154,7 @@ impl Resources {
                              RETURNING {} AS granted_at",
                             rfc3339!("granted_at")
                         ),
-                        &[&resource.id, &group, &access, &revision, &by],
+                        &[&resource.id, &group.as_str(), &access, &revision, &by],
                     )
                     .await?;
                 let GrantedAt(granted_at) = GrantedAt::from_row(&row)?;
@@ -192,7 +192,7 @@ impl Resources {
                 );
                 log::report(&GrantSet {
                     resource: &resource.name,
-                    group,
+                    group: group.as_str(),
                     access,
                     was: was.map(AccessLevel::word),
                     by,
@@ -235,7 +235,7 @@ impl Resources {
     pub async fn revoke_grant(
         &self,
         resource: &Resource,
-        group: &str,
+        group: &Group,
         by: Option<&str>,
     ) -> Result<GrantWritten, DbError> {
         let mut unsettled = GrantUnsettled::new(self, resource, group, "revoke", None, by);
@@ -262,7 +262,7 @@ impl Resources {
                         "DELETE FROM grants
                           WHERE resource_id = $1 AND group_name = $2
                           RETURNING access",
-                        &[&resource.id, &group],
+                        &[&resource.id, &group.as_str()],
                     )
                     .await?;
                 let Some(row) = removed else {
@@ -300,7 +300,7 @@ impl Resources {
                         resource.uninstall(group, revision);
                         log::report(&GrantRevoked {
                             resource: &resource.name,
-                            group,
+                            group: group.as_str(),
                             was: was.word(),
                             by,
                         });
@@ -342,7 +342,7 @@ impl Resources {
     pub async fn write_grant(
         &self,
         resource: &Resource,
-        group: &str,
+        group: &Group,
         level: Option<AccessLevel>,
         by: &str,
     ) -> Result<GrantWritten, DbError> {

@@ -1150,7 +1150,7 @@ fn request_output(
     let mut warnings = brought.said.warnings.clone();
     warnings.extend(served.warnings.iter().cloned());
     let output = RequestOutput {
-        application: &brought.application,
+        application: brought.application.as_str(),
         as_user: asked.user.id.as_str(),
         body: shown.text.as_deref(),
         body_base64: shown.base64.as_deref(),
@@ -1476,7 +1476,7 @@ async fn reset_alone(
 /// What `vibe local reset` prints.
 fn reset_output(brought: &Brought) -> Result<Done, Ending> {
     let output = ResetOutput {
-        application: &brought.application,
+        application: brought.application.as_str(),
         migrations_applied: &brought.migrations_applied,
         notes: &brought.said.notes,
         reset: true,

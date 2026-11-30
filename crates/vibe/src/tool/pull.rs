@@ -446,7 +446,7 @@ fn wrote_test_users(
         Some(file) => file,
         None => return Ok(None),
     };
-    let changed = test_users.copy_grant(name, access.word()) || made;
+    let changed = test_users.copy_grant(name, access) || made;
     if changed {
         let text = test_users.text().map_err(|_| {
             Ending::new(

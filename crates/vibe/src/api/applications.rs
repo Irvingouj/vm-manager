@@ -104,7 +104,7 @@ pub(super) async fn show<H: ApiHost>(
     signed: Signed,
     Named(AppName(name)): Named<AppName>,
 ) -> Result<Answer, ApiError> {
-    host.api().application(&signed.user, name.as_str()).await
+    host.api().application(&signed.user, &name).await
 }
 
 /// A method a path of an Application does not take: `404` first for an
@@ -115,7 +115,7 @@ pub(super) async fn standing_then_405<H: ApiHost>(
     Named(AppName(name)): Named<AppName>,
     wrong: WrongMethod,
 ) -> ApiError {
-    match host.api().standing(name.as_str(), &signed.user).await {
+    match host.api().standing(&name, &signed.user).await {
         Ok(Some(_)) => wrong.error(),
         Ok(None) => ApiError::NoApplication,
         Err(error) => error.into(),
@@ -130,7 +130,7 @@ pub(super) async fn contributors<H: ApiHost>(
     body: ApiJson<ChangeIn<false>>,
 ) -> Result<Answer, ApiError> {
     host.api()
-        .changed_list(&signed.user, name.as_str(), List::Contributors, body)
+        .changed_list(&signed.user, &name, List::Contributors, body)
         .await
 }
 
@@ -142,7 +142,7 @@ pub(super) async fn sharing<H: ApiHost>(
     body: ApiJson<ChangeIn<true>>,
 ) -> Result<Answer, ApiError> {
     host.api()
-        .changed_list(&signed.user, name.as_str(), List::SharedWith, body)
+        .changed_list(&signed.user, &name, List::SharedWith, body)
         .await
 }
 
@@ -154,7 +154,7 @@ pub(super) async fn versions<H: ApiHost>(
     query: Result<ApiQuery<VersionsQuery>, ApiError>,
 ) -> Result<Answer, ApiError> {
     host.api()
-        .versions(&signed.user, name.as_str(), query.map(|query| query.0))
+        .versions(&signed.user, &name, query.map(|query| query.0))
         .await
 }
 
@@ -165,9 +165,7 @@ pub(super) async fn send_version<H: ApiHost>(
     Named(AppName(name)): Named<AppName>,
     body: ApiJson<VersionIn>,
 ) -> Result<Answer, ApiError> {
-    host.api()
-        .send_version(&signed.user, name.as_str(), body)
-        .await
+    host.api().send_version(&signed.user, &name, body).await
 }
 
 /// `GET /v1/applications/<name>/versions/<number>`. A number that cannot
@@ -180,7 +178,7 @@ pub(super) async fn version<H: ApiHost>(
 ) -> Result<Answer, ApiError> {
     let api = host.api();
     let version = api
-        .readable_version(&signed.user, name.as_str(), number.map(|number| number.0.0))
+        .readable_version(&signed.user, &name, number.map(|number| number.0.0))
         .await?;
     Ok(Answer::json(StatusCode::OK, &VersionView::of(&version)))
 }
@@ -197,7 +195,7 @@ pub(super) async fn version_then_405<H: ApiHost>(
     wrong: WrongMethod,
 ) -> ApiError {
     let api = host.api();
-    let Some(standing) = (match api.standing(name.as_str(), &signed.user).await {
+    let Some(standing) = (match api.standing(&name, &signed.user).await {
         Ok(found) => found,
         Err(error) => return error.into(),
     }) else {
@@ -206,10 +204,7 @@ pub(super) async fn version_then_405<H: ApiHost>(
     if !api.may_read(standing, &signed.user) {
         return wrong.error();
     }
-    match api
-        .version_of(name.as_str(), number.map(|number| number.0.0))
-        .await
-    {
+    match api.version_of(&name, number.map(|number| number.0.0)).await {
         Ok(_) => wrong.error(),
         Err(error) => error,
     }
@@ -222,7 +217,7 @@ pub(super) async fn go_back<H: ApiHost>(
     Named(AppName(name)): Named<AppName>,
     body: ApiJson<GoBackIn>,
 ) -> Result<Answer, ApiError> {
-    host.api().go_back(&signed.user, name.as_str(), body).await
+    host.api().go_back(&signed.user, &name, body).await
 }
 
 /// `GET /v1/applications/<name>/logs`.
@@ -233,7 +228,7 @@ pub(super) async fn logs<H: ApiHost>(
     query: Result<ApiQuery<LogsQuery>, ApiError>,
 ) -> Result<Answer, ApiError> {
     host.api()
-        .logs(&signed.user, name.as_str(), query.map(|query| query.0))
+        .logs(&signed.user, &name, query.map(|query| query.0))
         .await
 }
 
@@ -245,7 +240,7 @@ pub(super) async fn disable<H: ApiHost>(
     body: ApiJsonOrEmpty<NoMembers>,
 ) -> Result<Answer, ApiError> {
     host.api()
-        .switched(&administrator.user, name.as_str(), true, body)
+        .switched(&administrator.user, &name, true, body)
         .await
 }
 
@@ -257,7 +252,7 @@ pub(super) async fn enable<H: ApiHost>(
     body: ApiJsonOrEmpty<NoMembers>,
 ) -> Result<Answer, ApiError> {
     host.api()
-        .switched(&administrator.user, name.as_str(), false, body)
+        .switched(&administrator.user, &name, false, body)
         .await
 }
 
@@ -270,7 +265,7 @@ pub(super) async fn switch_then_405<H: ApiHost>(
     Named(AppName(name)): Named<AppName>,
     wrong: WrongMethod,
 ) -> ApiError {
-    match host.api().existing(name.as_str()).await {
+    match host.api().existing(&name).await {
         Ok(()) => wrong.error(),
         Err(error) => error,
     }
@@ -347,7 +342,7 @@ impl Api {
         let (name, description) = request.into_name()?;
         let created = self
             .registry
-            .create_application(name.as_str(), description.as_deref(), user.id.as_str())
+            .create_application(&name, description.as_deref(), user.id.as_str())
             .await?;
         match created {
             Created::Created(application) => Ok(Answer::json(
@@ -361,7 +356,11 @@ impl Api {
     /// `GET /v1/applications/<name>`: by whoever can open it, and by a
     /// Platform administrator (blackbox/CONTRACT.md, "Contributors and
     /// sharing: On the platform's API").
-    pub(super) async fn application(&self, user: &User, name: &str) -> Result<Answer, ApiError> {
+    pub(super) async fn application(
+        &self,
+        user: &User,
+        name: &ApplicationName,
+    ) -> Result<Answer, ApiError> {
         let Some(application) = self.find(name).await? else {
             return Err(ApiError::NoApplication);
         };
@@ -376,17 +375,14 @@ impl Api {
     /// database.
     pub(super) async fn standing(
         &self,
-        name: &str,
+        name: &ApplicationName,
         user: &User,
     ) -> Result<Option<Standing>, DbError> {
-        if ApplicationName::new(name).is_err() {
-            return Ok(None);
-        }
         self.registry.standing(name, user).await
     }
 
     /// `standing`, or `404`.
-    async fn standing_of(&self, name: &str, user: &User) -> Result<Standing, ApiError> {
+    async fn standing_of(&self, name: &ApplicationName, user: &User) -> Result<Standing, ApiError> {
         self.standing(name, user)
             .await?
             .ok_or(ApiError::NoApplication)
@@ -408,7 +404,7 @@ impl Api {
     pub(super) async fn changed_list<const SHARING: bool>(
         &self,
         user: &User,
-        name: &str,
+        name: &ApplicationName,
         list: List,
         body: ApiJson<ChangeIn<SHARING>>,
     ) -> Result<Answer, ApiError>
@@ -449,7 +445,7 @@ impl Api {
     pub(crate) async fn change_sharing(
         &self,
         user: &User,
-        name: &str,
+        name: &ApplicationName,
         change: Result<Change, FormProblem>,
     ) -> Result<ListChanged, DbError> {
         let Some(standing) = self.standing(name, user).await? else {
@@ -472,7 +468,7 @@ impl Api {
     async fn make_change(
         &self,
         user: &User,
-        name: &str,
+        name: &ApplicationName,
         change: Change,
     ) -> Result<Changed, DbError> {
         let list = change.list;
@@ -481,7 +477,7 @@ impl Api {
             && (!added.is_empty() || !removed.is_empty())
         {
             let what = ListChange {
-                application: name,
+                application: name.as_str(),
                 by: user.id.as_str(),
                 added: added.iter().map(KeptView::of).collect(),
                 removed: removed.iter().map(KeptView::of).collect(),
@@ -497,7 +493,7 @@ impl Api {
     pub(super) async fn versions(
         &self,
         user: &User,
-        name: &str,
+        name: &ApplicationName,
         query: Result<VersionsQuery, ApiError>,
     ) -> Result<Answer, ApiError> {
         let standing = self.standing_of(name, user).await?;
@@ -517,7 +513,7 @@ impl Api {
     pub(super) async fn send_version(
         &self,
         user: &User,
-        name: &str,
+        name: &ApplicationName,
         body: ApiJson<VersionIn>,
     ) -> Result<Answer, ApiError> {
         let standing = self.standing_of(name, user).await?;
@@ -538,7 +534,7 @@ impl Api {
             )),
             Sent::OwnDatabaseUnavailable { step, cause } => {
                 log::report(&OwnDatabaseFailed {
-                    application: name,
+                    application: name.as_str(),
                     step: step.words,
                     code: cause.sqlstate(),
                 });
@@ -555,7 +551,7 @@ impl Api {
     /// number that cannot name one and for one that is not there.
     pub(super) async fn version_of(
         &self,
-        name: &str,
+        name: &ApplicationName,
         number: Result<VersionNumber, ApiError>,
     ) -> Result<crate::registry::VersionRecord, ApiError> {
         let number = number?;
@@ -571,7 +567,7 @@ impl Api {
     pub(super) async fn readable_version(
         &self,
         user: &User,
-        name: &str,
+        name: &ApplicationName,
         number: Result<VersionNumber, ApiError>,
     ) -> Result<crate::registry::VersionRecord, ApiError> {
         let standing = self.standing_of(name, user).await?;
@@ -587,7 +583,7 @@ impl Api {
     pub(super) async fn go_back(
         &self,
         user: &User,
-        name: &str,
+        name: &ApplicationName,
         body: ApiJson<GoBackIn>,
     ) -> Result<Answer, ApiError> {
         let standing = self.standing_of(name, user).await?;
@@ -607,7 +603,7 @@ impl Api {
                 migrations_not_undone,
             } => {
                 log::report(&VersionWentBack {
-                    application: name,
+                    application: name.as_str(),
                     user: user.id.as_str(),
                     from: from.get(),
                     to: to.map_or(0, VersionNumber::get),
@@ -615,7 +611,7 @@ impl Api {
                 Ok(Answer::json(
                     StatusCode::OK,
                     &GoneBackView {
-                        application: Cow::Borrowed(name),
+                        application: Cow::Borrowed(name.as_str()),
                         serving_version: to.map_or(0, VersionNumber::get),
                         was: from.get(),
                         migrations_not_undone: migrations_not_undone
@@ -635,7 +631,7 @@ impl Api {
     pub(super) async fn logs(
         &self,
         user: &User,
-        name: &str,
+        name: &ApplicationName,
         query: Result<LogsQuery, ApiError>,
     ) -> Result<Answer, ApiError> {
         let standing = self.standing_of(name, user).await?;
@@ -649,10 +645,7 @@ impl Api {
 
     /// The Application `name` exists: `404` when it does not, also for a
     /// name none can have. Within [`ADMIN_READ_TIME`].
-    pub(super) async fn existing(&self, name: &str) -> Result<(), ApiError> {
-        if ApplicationName::new(name).is_err() {
-            return Err(ApiError::NoApplication);
-        }
+    pub(super) async fn existing(&self, name: &ApplicationName) -> Result<(), ApiError> {
         let found = match tokio::time::timeout(ADMIN_READ_TIME, self.registry.application(name))
             .await
         {
@@ -671,7 +664,7 @@ impl Api {
     pub(super) async fn switched(
         &self,
         user: &User,
-        name: &str,
+        name: &ApplicationName,
         disable: bool,
         body: ApiJsonOrEmpty<NoMembers>,
     ) -> Result<Answer, ApiError> {
@@ -699,12 +692,9 @@ impl Api {
     pub(crate) async fn switch(
         &self,
         user: &User,
-        name: &str,
+        name: &ApplicationName,
         disable: bool,
     ) -> Result<Option<(ApplicationRecord, bool)>, DbError> {
-        if ApplicationName::new(name).is_err() {
-            return Ok(None);
-        }
         self.registry
             .set_disabled(name, disable, user.id.as_str(), ADMIN_READ_TIME)
             .await
@@ -712,10 +702,7 @@ impl Api {
 
     /// The Application `name`; `None` also for a name no Application can
     /// have, without asking the database.
-    async fn find(&self, name: &str) -> Result<Option<ApplicationRecord>, DbError> {
-        if ApplicationName::new(name).is_err() {
-            return Ok(None);
-        }
+    async fn find(&self, name: &ApplicationName) -> Result<Option<ApplicationRecord>, DbError> {
         self.registry.application(name).await
     }
 

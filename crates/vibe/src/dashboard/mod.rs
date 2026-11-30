@@ -202,10 +202,10 @@ impl Ingress {
         port: Option<u16>,
     ) -> Answer {
         let user = viewer.user;
-        if ApplicationName::new(name).is_err() {
+        let Ok(typed) = ApplicationName::new(name) else {
             return pages::no_application(viewer, name);
-        }
-        let record = match self.registry.application(name).await {
+        };
+        let record = match self.registry.application(&typed).await {
             Ok(Some(record)) => record,
             Ok(None) => return pages::no_application(viewer, name),
             Err(error) => return self.unavailable(viewer, &error),
@@ -333,7 +333,12 @@ impl Ingress {
                 remove,
             }
         });
-        let made = match self.api.change_sharing(viewer.user, name, change).await {
+        // A name no Application can have is the `404` the API's list-changing
+        // code answered for it.
+        let Ok(typed) = ApplicationName::new(name) else {
+            return pages::refused(viewer, name, &Refusal::NotFound);
+        };
+        let made = match self.api.change_sharing(viewer.user, &typed, change).await {
             Ok(made) => made,
             Err(error) => {
                 crate::log::report(&crate::platform_db::PlatformDatabaseFailed {

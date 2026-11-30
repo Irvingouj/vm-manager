@@ -628,7 +628,7 @@ async fn pull_again(
         return Ok(Again::Left);
     };
     let storage = kind == ResourceKind::Storage;
-    if ResourceName::new(name).is_err()
+    if ResourceName::check(name).is_err()
         || registry.access_of(name).is_none()
         || if storage {
             !check::is_storage_pulled(project, name)
@@ -682,7 +682,7 @@ fn definition_fingerprint(project: &Path, name: &str) -> Option<Fingerprint> {
 /// another Version serves).
 async fn application(kept: &Kept, manifest: &Manifest) -> Result<Option<Existing>, Ending> {
     let name = &manifest.name;
-    if ApplicationName::new(name).is_err() {
+    if ApplicationName::check(name).is_err() {
         return Err(tool_failed(
             "the SDK's tooling (manifest)",
             "gave a name the platform does not take",
@@ -1343,6 +1343,10 @@ fn refused(kept: &Kept, reply: &client::Reply, serving: Option<u64>) -> Ending {
     let reason = refusal
         .as_ref()
         .and_then(|refusal| RefusalReason::of(&refusal.reason));
+    // Whether the answer carried a reason at all, a word of a newer server
+    // included: the exit code of a conflict or a too large Version does not
+    // depend on knowing the word (exit codes are contract).
+    let carried = refusal.is_some();
     match (reply.status, reason) {
         (StatusCode::UNPROCESSABLE_ENTITY, Some(RefusalReason::MigrationFailed)) => {
             let failed = match refusal.map(|refusal| refusal.extras) {
@@ -1386,7 +1390,7 @@ fn refused(kept: &Kept, reply: &client::Reply, serving: Option<u64>) -> Ending {
                 Extras::MigrationRefused(refused),
             )
         }
-        (StatusCode::CONFLICT | StatusCode::PAYLOAD_TOO_LARGE, Some(_)) => {
+        (StatusCode::CONFLICT | StatusCode::PAYLOAD_TOO_LARGE, _) if carried => {
             // Not a person's to decide: a failure of the Version's own.
             let mut ending = not_success(kept.at(), reply);
             ending.code = Exit::Failed.number();
@@ -1652,6 +1656,30 @@ mod refusal_tests {
 
     fn refusal(status: StatusCode, json: Option<Value>) -> super::Ending {
         refused(&kept(), &Reply { status, json }, Some(2))
+    }
+
+    /// A reason word this program does not know (a newer server's) still
+    /// ends a conflict or a too large Version as a failure of the Version's
+    /// own, exit 1, as every reason word did.
+    #[test]
+    fn an_unknown_word_at_409_and_413_is_exit_1_and_no_reason_is_the_usual() {
+        for status in [StatusCode::CONFLICT, StatusCode::PAYLOAD_TOO_LARGE] {
+            let unknown = refusal(
+                status,
+                Some(json!({"error": {"reason": "a-newer-word", "message": "m"}})),
+            );
+            assert_eq!(unknown.reason.as_str(), "a-newer-word", "{status}");
+            assert_eq!(unknown.printed().0, 1, "{status}");
+            let known = refusal(
+                status,
+                Some(json!({"error": {"reason": "migrations-diverged", "message": "m"}})),
+            );
+            assert_eq!(known.printed().0, 1, "{status}");
+            // No reason at all is the usual not-a-success ending (what the
+            // arm's `carried` guard leaves alone): the answer is unexpected.
+            let bare = refusal(status, None);
+            assert_eq!(bare.reason.as_str(), "unexpected-answer", "{status}");
+        }
     }
 
     #[test]

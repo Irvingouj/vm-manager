@@ -17,7 +17,7 @@ The package `vibe` (`crates/vibe`) is one crate: the platform program (`vibe ser
 - `clock`: the one reader of the system clock, seconds and milliseconds since 1970, an error when it cannot be read.
 - `throttle`: "at most once in this time": when something was last done.
 - `open`: the one type for a JSON value of no fixed shape, always a member of a typed shape (ADR 0029).
-- `words`: the one macro for a closed set of words (`words!`), used by the modules that have one; its `Stored` and `UnknownWord` read a set that lives in another crate (ADR 0036). The names with rules have one home each: `registry::ApplicationName`, `resources::ResourceName` and `resources::Group`.
+- `words`: the one macro for a closed set of words (`words!`), used by the modules that have one; its `Stored` and `UnknownWord` read a set that lives in another crate (ADR 0036). The names with rules have one home each: `application_name::ApplicationName` (re-exported by `registry`), `resources::ResourceName` and `resources::Group`.
 - `hidden`: a value never shown: the one secret type, overwritten when dropped, and the one comparison of secrets.
 - `config`: the one configuration: the environment read once into typed settings (a path, a key that does not print, a level, a pair of files), each a value or an error that names the variable and never its value; no other module reads the environment (ADR 0035).
 - `log`: the program's log, one JSON record per line.
@@ -37,6 +37,7 @@ The package `vibe` (`crates/vibe`) is one crate: the platform program (`vibe ser
 - `boundary`: the messages shared by the program and an Application's engine.
 - `cookies`: the platform's cookies, kept from Application code.
 - `origin`: the addresses a browser reaches, the names under the domain that are the platform's own, and the rule that refuses a request from another origin.
+- `application_name`: an Application's name, its subdomain, and the one rule of it (`ApplicationName`, `is_dns_label`); `registry` re-exports it.
 - `theme`: the one theme of every page of the platform's own, and the markup they share (the shell, the marks, the notice), written in `maud::html!` (ADR 0035).
 - `page_input`: what a page of the platform's own takes in: a query and a form's body, read strictly as a serde type (`PageQuery`, `PageForm`).
 - `page_routes`: the one way the Dashboard's and the sign-in address's routes are built: `PageRoute` (the methods a route takes, `405` for the rest), the gate outside the router, and `Surface`, which each surface fills in with its host, its refusals and whether its `405` says `Allow`.

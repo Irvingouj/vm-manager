@@ -604,16 +604,18 @@ impl Sends for GrantIn {
 
 impl GrantIn {
     /// The Group, and the level the Grant gives.
-    pub(super) fn into_grant(self) -> Result<(String, authz::AccessLevel), FormProblem> {
-        if crate::resources::Group::new(&self.group).is_err() {
+    pub(super) fn into_grant(
+        self,
+    ) -> Result<(crate::resources::Group, authz::AccessLevel), FormProblem> {
+        let Ok(group) = crate::resources::Group::from_owned(self.group) else {
             return Err(FormProblem::Fixed(
                 "group is not 1 to 256 bytes without control characters",
             ));
-        }
+        };
         let level = AccessLevel::of(&self.access).ok_or(FormProblem::Fixed(
             "access is not one of structure, read, write",
         ))?;
-        Ok((self.group, level))
+        Ok((group, level))
     }
 }
 

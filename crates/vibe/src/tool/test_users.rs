@@ -499,7 +499,8 @@ impl TestUsersFile {
     /// file: the User `builder` there (kept as it is, in the Group
     /// `builder`), and the Grant of the Group `builder` on `resource`
     /// replaced or added. Whether anything changed.
-    pub fn copy_grant(&mut self, resource: &str, access: &str) -> bool {
+    pub fn copy_grant(&mut self, resource: &str, access: AccessLevel) -> bool {
+        let access = access.word();
         let Json::Object(entries) = &mut self.whole else {
             return false;
         };

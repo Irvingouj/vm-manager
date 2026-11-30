@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering;
 use tokio::time::Instant;
 use tokio_postgres::{CancelToken, NoTls, Row, Transaction};
 
+use crate::application_name::ApplicationName;
 use crate::executor::{self, IdentityKey};
 use crate::log;
 use crate::migration_text::{self, MigrationRule};
@@ -38,7 +39,7 @@ impl OwnDatabases {
     pub(super) async fn migrate(
         &self,
         known: &Known,
-        application: &str,
+        application: &ApplicationName,
         sender: &str,
         list: &[Migration],
     ) -> Result<(), Problem> {
@@ -102,7 +103,7 @@ impl OwnDatabases {
                     known,
                     password: &password,
                     key: &key,
-                    application,
+                    application: application.as_str(),
                     sender,
                     list,
                     checked_from: applied.len(),
@@ -124,7 +125,7 @@ impl OwnDatabases {
             // Tried again before the own database is next used.
             known.in_form.store(false, Ordering::Release);
             log::report(&MigrationRoleNotClosed {
-                application,
+                application: application.as_str(),
                 problem: problem.step(),
             });
         }

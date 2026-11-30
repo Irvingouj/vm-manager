@@ -624,7 +624,10 @@ impl GeneratedCode {
 }
 
 words! {
-    /// `pg_constraint.contype` of the constraints a pull lists.
+    /// `pg_constraint.contype` of the constraints a pull lists. A code
+    /// outside these three is not reached: the statement (`CONSTRAINTS`)
+    /// filters `contype` to `p`, `u` and `f` in the catalog, so the
+    /// unreadable-row error for another is a guard, not a path.
     ConstraintCode {
         Primary => "p",
         Unique => "u",

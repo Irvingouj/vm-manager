@@ -122,7 +122,7 @@ impl Ingress {
             Err(_) => return admin_pages::not_a_place(viewer),
         };
         if let Some(after) = &after
-            && ApplicationName::shaped(after).is_err()
+            && ApplicationName::check_shaped(after).is_err()
         {
             return admin_pages::not_a_place(viewer);
         }
@@ -151,7 +151,7 @@ impl Ingress {
     /// `GET /admin/applications/<name>/disable`: the page that confirms
     /// it, with its usage from a reading of every Application.
     pub(super) async fn confirm_disable(&self, viewer: &Viewer<'_>, name: &str) -> Answer {
-        if ApplicationName::new(name).is_err() {
+        if ApplicationName::check(name).is_err() {
             return admin_pages::no_application(viewer, name);
         }
         match self.api.read_every_application(Which::Named(name), 1).await {
@@ -196,7 +196,10 @@ impl Ingress {
                 );
             }
         }
-        match self.api.switch(viewer.user, name, disable).await {
+        let Ok(typed) = ApplicationName::new(name) else {
+            return admin_pages::no_application(viewer, name);
+        };
+        match self.api.switch(viewer.user, &typed, disable).await {
             Ok(Some((_, changed))) => {
                 let notice = match (changed, disable) {
                     (false, _) => Notice::Nothing,
@@ -290,7 +293,7 @@ impl Ingress {
             Err(_) => return admin_pages::resources_not_a_place(viewer),
         };
         if let Some(after) = &after
-            && crate::resources::ResourceName::new(after).is_err()
+            && crate::resources::ResourceName::check(after).is_err()
         {
             return admin_pages::resources_not_a_place(viewer);
         }
@@ -374,7 +377,7 @@ impl Ingress {
         };
         let level = access.as_deref().and_then(authz::AccessLevel::of);
         let group_error = match &group {
-            Some(group) if crate::resources::Group::new(group).is_ok() => None,
+            Some(group) if crate::resources::Group::check(group).is_ok() => None,
             Some(_) => Some(
                 "A Group is 1 to 256 bytes of UTF-8 without a control character: write it exactly as the company's directory names it."
                     .to_owned(),
@@ -423,7 +426,10 @@ impl Ingress {
             );
         }
         // Both were found good above; a level is never made up here.
-        let (Some(group), Some(level)) = (group, level) else {
+        let (Some(group), Some(level)) = (
+            group.and_then(|g| crate::resources::Group::from_owned(g).ok()),
+            level,
+        ) else {
             return admin_pages::resource_not_taken(
                 viewer,
                 name,
@@ -448,7 +454,7 @@ impl Ingress {
                 pages::see_other(&format!(
                     "/admin/resources/{name}?changed={}&group={}",
                     changed.word(),
-                    crate::percent::encode_segment(&group)
+                    crate::percent::encode_segment(group.as_str())
                 ))
             }
             Ok(GrantWritten::TooMany) => admin_pages::resource_not_taken(
@@ -491,10 +497,14 @@ impl Ingress {
             Ok(found) => found.group,
             Err(_) => return admin_pages::revoke_malformed(viewer, name),
         };
-        let Some(group) = group.filter(|group| crate::resources::Group::new(group).is_ok()) else {
+        let Some(group) = group.and_then(|group| crate::resources::Group::from_owned(group).ok())
+        else {
             return admin_pages::revoke_malformed(viewer, name);
         };
-        let held = read.grants.iter().find(|grant| grant.group == group);
+        let held = read
+            .grants
+            .iter()
+            .find(|grant| grant.group == group.as_str());
         admin_pages::confirm_revoke(viewer, &read, &group, held)
     }
 
@@ -514,9 +524,11 @@ impl Ingress {
             Err(Unread::Fields(_)) => return admin_pages::revoke_malformed(viewer, name),
             Err(refused) => return form_not_taken(viewer, name, &refused),
         };
-        let group = match form.group {
-            Some(group) if crate::resources::Group::new(&group).is_ok() => group,
-            _ => return admin_pages::revoke_malformed(viewer, name),
+        let Some(group) = form
+            .group
+            .and_then(|group| crate::resources::Group::from_owned(group).ok())
+        else {
+            return admin_pages::revoke_malformed(viewer, name);
         };
         match self
             .resources
@@ -531,7 +543,7 @@ impl Ingress {
                     GrantNotice::Nothing
                 }
                 .word(),
-                crate::percent::encode_segment(&group)
+                crate::percent::encode_segment(group.as_str())
             )),
             Ok(GrantWritten::NoSuchResource) => admin_pages::no_resource(viewer, name),
             Ok(GrantWritten::Unknown) => admin_pages::resource_finding_out(viewer, name),
@@ -808,10 +820,8 @@ fn form_not_taken(viewer: &Viewer<'_>, name: &str, problem: &Unread) -> Answer {
 fn resource_notice(query: Option<ResourceParams>) -> Option<(GrantNotice, String)> {
     let found = query?;
     let changed = GrantNotice::of(found.changed.as_deref()?)?;
-    let group = found.group?;
-    crate::resources::Group::new(&group)
-        .is_ok()
-        .then_some((changed, group))
+    let group = crate::resources::Group::from_owned(found.group?).ok()?;
+    Some((changed, group.into_string()))
 }
 
 #[cfg(test)]

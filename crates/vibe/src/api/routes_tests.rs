@@ -38,10 +38,7 @@ impl Callers for Callers4 {
                 Presented::Present(None) => Err(Unidentified::NotSignedIn),
                 Presented::Setup(digest) => Ok(Caller::Setup(digest)),
                 Presented::Present(Some(digest)) => Ok(Caller::User(
-                    User {
-                        id: "tool".into(),
-                        groups: Vec::new(),
-                    },
+                    User::new("tool".into(), Vec::new()),
                     SignedInWith::ToolCredential(digest),
                 )),
             }

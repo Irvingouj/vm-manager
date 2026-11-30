@@ -9,13 +9,14 @@ use crate::platform_db::{DbError, FromRow, column};
 
 use super::Registry;
 use super::rows::ReadBack;
+use super::types::ApplicationName;
 use super::types::{Began, Found, Held, Kept, Lists, Seen, Serving, Stop};
 
 impl Registry {
     /// [`Registry::find`], with the Application's [`Stop`] when memory
     /// knows it: both read under one lock, so that a disable put into
     /// memory after this fires the one answered.
-    pub fn find_for_request(&self, name: &str) -> (Found, Option<Arc<Stop>>) {
+    pub fn find_for_request(&self, name: &ApplicationName) -> (Found, Option<Arc<Stop>>) {
         let all = self.held.read();
         match all.get(name) {
             None => (Found::NoSuchApplication, None),
@@ -27,7 +28,7 @@ impl Registry {
                         Some(stop) => Arc::clone(stop),
                         None => {
                             let stop = Arc::new(Stop::default());
-                            stops.insert(Arc::from(name), Arc::clone(&stop));
+                            stops.insert(Arc::new(name.clone()), Arc::clone(&stop));
                             stop
                         }
                     }
@@ -41,7 +42,7 @@ impl Registry {
     /// [`Registry::held`] written: a disable fires the Application's
     /// [`Stop`]; an enable leaves a fired one behind, so that the next
     /// request gets a new one.
-    fn settle_stop(&self, name: &str, disabled: bool) {
+    fn settle_stop(&self, name: &ApplicationName, disabled: bool) {
         let mut stops = self.stops.lock();
         if disabled {
             if let Some(stop) = stops.get(name) {
@@ -54,7 +55,7 @@ impl Registry {
 
     /// The Application `name` as memory has it: no round trip, and the
     /// lock is held for the lookup alone.
-    pub fn find(&self, name: &str) -> Found {
+    pub fn find(&self, name: &ApplicationName) -> Found {
         match self.held.read().get(name) {
             None => Found::NoSuchApplication,
             Some(Held::Unknown { .. }) => Found::NotKnown,
@@ -64,7 +65,7 @@ impl Registry {
 
     /// Whether `name` may be served: memory knows it to have a serving
     /// Version, or does not know it now (it is read back at its request).
-    pub fn may_serve(&self, name: &str) -> bool {
+    pub fn may_serve(&self, name: &ApplicationName) -> bool {
         match self.find(name) {
             Found::Known(kept) => kept.serving.is_some(),
             Found::NotKnown => true,
@@ -79,7 +80,11 @@ impl Registry {
     /// (one more is refused at once), done by `deadline` (the request's,
     /// shared by all its readings), and refused at once while a write of it
     /// is on its way (the row is locked).
-    pub async fn read_back(&self, name: &str, deadline: Instant) -> Result<bool, DbError> {
+    pub async fn read_back(
+        &self,
+        name: &ApplicationName,
+        deadline: Instant,
+    ) -> Result<bool, DbError> {
         let Ok(_permit) = self.reading_back.try_acquire() else {
             return Err(DbError::unexpected("too many read-backs at once"));
         };
@@ -111,7 +116,7 @@ impl Registry {
     /// is after the lock was got, the generations, the serving Version
     /// with its bundle, and the entries of both lists. `None` for no such
     /// Application.
-    async fn kept_of(&self, name: &str) -> Result<Option<Kept>, DbError> {
+    async fn kept_of(&self, name: &ApplicationName) -> Result<Option<Kept>, DbError> {
         let row = self
             .database
             .pool()
@@ -125,7 +130,7 @@ impl Registry {
                 let found = transaction
                     .query_opt(
                         "SELECT id FROM applications WHERE name = $1 FOR SHARE NOWAIT",
-                        &[&name],
+                        &[&name.as_str()],
                     )
                     .await?;
                 let Some(found) = found else {
@@ -163,7 +168,7 @@ impl Registry {
     /// further. An Application memory does not hold that was not just
     /// created (its creation's answer was lost) is held as not known: its
     /// serving Version is read back at a request.
-    pub(super) fn install_lists(&self, name: &str, lists: Lists, created: bool) {
+    pub(super) fn install_lists(&self, name: &ApplicationName, lists: Lists, created: bool) {
         let mut all = self.held.write();
         match all.get_mut(name) {
             None => {
@@ -184,7 +189,7 @@ impl Registry {
                         epoch: self.forgotten.fetch_add(1, Ordering::Relaxed),
                     }
                 };
-                all.insert(Arc::from(name), held);
+                all.insert(Arc::new(name.clone()), held);
             }
             Some(Held::Known(kept)) => {
                 if kept.lists.generation < lists.generation {
@@ -202,7 +207,12 @@ impl Registry {
     /// forgotten Application it only raises `seen`. An Application memory
     /// does not hold (its creation's answer was lost) is held as not known:
     /// its lists are read back at a request.
-    pub(super) fn install_serving(&self, name: &str, serving: Serving, generation: i64) {
+    pub(super) fn install_serving(
+        &self,
+        name: &ApplicationName,
+        serving: Serving,
+        generation: i64,
+    ) {
         let mut all = self.held.write();
         match all.get_mut(name) {
             None => {
@@ -211,7 +221,7 @@ impl Registry {
                     ..Seen::default()
                 };
                 let epoch = self.forgotten.fetch_add(1, Ordering::Relaxed);
-                all.insert(Arc::from(name), Held::Unknown { seen, epoch });
+                all.insert(Arc::new(name.clone()), Held::Unknown { seen, epoch });
             }
             Some(Held::Known(kept)) => {
                 if kept.serving_generation < generation {
@@ -236,7 +246,7 @@ impl Registry {
     /// disable of a higher generation fires the Application's [`Stop`] (the
     /// requests in flight hold it) and an enable takes a fired one away. An
     /// Application memory does not hold is held as not known.
-    pub(super) fn install_disabled(&self, name: &str, disabled: bool, generation: i64) {
+    pub(super) fn install_disabled(&self, name: &ApplicationName, disabled: bool, generation: i64) {
         let mut all = self.held.write();
         match all.get_mut(name) {
             None => {
@@ -245,7 +255,7 @@ impl Registry {
                     ..Seen::default()
                 };
                 let epoch = self.forgotten.fetch_add(1, Ordering::Relaxed);
-                all.insert(Arc::from(name), Held::Unknown { seen, epoch });
+                all.insert(Arc::new(name.clone()), Held::Unknown { seen, epoch });
                 // Requests begun while it was known hold its stop.
                 self.settle_stop(name, disabled);
             }
@@ -280,13 +290,13 @@ impl Registry {
     /// Application only when it was forgotten before the read began, and
     /// what was read is at least of the generations reported since; never
     /// over one memory knows (its writes keep it).
-    fn install_read(&self, name: &str, kept: Kept, began: Began) {
+    fn install_read(&self, name: &ApplicationName, kept: Kept, began: Began) {
         let mut all = self.held.write();
         let disabled = kept.disabled;
         match all.get_mut(name) {
             None => {
                 if matches!(began, Began::Nothing) {
-                    all.insert(Arc::from(name), Held::Known(Arc::new(kept)));
+                    all.insert(Arc::new(name.clone()), Held::Known(Arc::new(kept)));
                     self.settle_stop(name, disabled);
                 }
             }
@@ -311,8 +321,8 @@ impl Registry {
     /// back once it is settled. A name memory does not hold is held as not
     /// known only when the database has the Application (`exists`: it was
     /// found there before the write); a lost creation adds nothing.
-    pub(super) fn after_lost(&self, name: &str, exists: bool) {
-        log::report(&super::ApplicationUnknown::of_one(name));
+    pub(super) fn after_lost(&self, name: &ApplicationName, exists: bool) {
+        log::report(&super::ApplicationUnknown::of_one(name.as_str()));
         let epoch = self.forgotten.fetch_add(1, Ordering::Relaxed);
         let mut all = self.held.write();
         match all.get_mut(name) {
@@ -329,7 +339,7 @@ impl Registry {
             }
             None if exists => {
                 let seen = Seen::default();
-                all.insert(Arc::from(name), Held::Unknown { seen, epoch });
+                all.insert(Arc::new(name.clone()), Held::Unknown { seen, epoch });
             }
             None => {}
         }

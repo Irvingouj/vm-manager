@@ -104,10 +104,20 @@ use crate::executor::{Failure, Held, Label, Level, Outcome, Param, Pool, Values}
 use crate::log;
 use crate::oplog::{self, Ending, Entry, Operation, OperationLog};
 use crate::own_db::{HistoryRead, OwnDatabases};
+use crate::registry::ApplicationName;
 use crate::resources::ResourceKind;
 use crate::resources::{READ_BACK_WAIT, Resource, Resources};
 use crate::runner::InFlight;
 use crate::statement;
+
+/// The Application a request runs for, as the type: the one place the
+/// gateway makes it from the runner's text (`InFlight.application` is text
+/// until the runner is retyped, after #100). A Version only serves under a
+/// name the registry made, so `None` is not reached; the caller answers
+/// `unavailable` (or ships nothing) if it were.
+pub(crate) fn application_name(in_flight: &InFlight) -> Option<ApplicationName> {
+    ApplicationName::shaped(&in_flight.application).ok()
+}
 
 /// What an `operations-busy` record says: the one operation that was not run
 /// (its Application and Resource), or the problem in words.
@@ -1172,8 +1182,17 @@ impl Gateway for PlatformGateway {
                 version: in_flight.version,
                 request: &in_flight.request,
             })),
-            // The storage calls were taken above.
-            Some(_) | None => Decision::refused(&Refusal::unknown_operation(operation)),
+            // The storage calls were taken above (`storage::Op::of_call`),
+            // and are named here so that a new `HostCall` without an arm is
+            // a compile error, not an `unknown-operation` at run time.
+            Some(
+                HostCall::StorageHead
+                | HostCall::StorageGet
+                | HostCall::StoragePut
+                | HostCall::StorageDelete
+                | HostCall::StorageList,
+            )
+            | None => Decision::refused(&Refusal::unknown_operation(operation)),
         }
     }
 
@@ -1367,13 +1386,14 @@ impl Work {
                 }
             }
             On::Own => {
-                own_pool = self
-                    .own
-                    .pool(
-                        &self.in_flight.application,
-                        matches!(self.kind, Kind::Execute),
-                    )
-                    .await;
+                own_pool = match application_name(&self.in_flight) {
+                    Some(name) => {
+                        self.own
+                            .pool(&name, matches!(self.kind, Kind::Execute))
+                            .await
+                    }
+                    None => None,
+                };
                 match &own_pool {
                     Some(pool) => Arc::clone(pool),
                     // A serving Version means a ready own database: reached
@@ -1435,8 +1455,12 @@ impl Work {
         // What a write committed on the own database is shipped to the
         // Change history once it is answered: asked for now, not waited for
         // (blackbox/CONTRACT.md, "Shipping: When").
-        if self.kind == Kind::Execute && matches!(self.target, On::Own) && outcome.result.is_ok() {
-            self.own.ship(&self.in_flight.application);
+        if self.kind == Kind::Execute
+            && matches!(self.target, On::Own)
+            && outcome.result.is_ok()
+            && let Some(name) = application_name(&self.in_flight)
+        {
+            self.own.ship(&name);
         }
         let ending = self.ending_of(&outcome);
         if let Err(error) = self.log.finish(id, &ending).await {
@@ -1465,13 +1489,15 @@ impl Work {
         };
         let started = tokio::time::Instant::now();
         let deadline = started + HISTORY_TIME;
-        let read = tokio::time::timeout_at(
-            deadline,
-            self.own
-                .read_history(&self.in_flight.application, pool, read, label, deadline),
-        )
-        .await
-        .unwrap_or(Err(Failure::Limit(crate::executor::Limit::Time)));
+        let read = match application_name(&self.in_flight) {
+            Some(name) => tokio::time::timeout_at(
+                deadline,
+                self.own.read_history(&name, pool, read, label, deadline),
+            )
+            .await
+            .unwrap_or(Err(Failure::Limit(crate::executor::Limit::Time))),
+            None => Err(Failure::Unavailable),
+        };
         let duration_ms = Some(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
         let (changes, answer, error) = match read {
             Ok(read) => (Some(read.changes), Said::changes(read.answer), None),

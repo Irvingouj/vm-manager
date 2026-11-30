@@ -40,7 +40,7 @@ impl Resources {
         if let Some(found) = self.get(name) {
             return Ok(Some(found));
         }
-        if ResourceName::new(name).is_err() {
+        if ResourceName::check(name).is_err() {
             return Ok(None);
         }
         let read = self

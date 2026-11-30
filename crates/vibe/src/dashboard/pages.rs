@@ -1163,10 +1163,7 @@ mod tests {
     }
 
     fn user() -> User {
-        User {
-            id: "ada".into(),
-            groups: vec![],
-        }
+        User::new("ada".into(), vec![])
     }
 
     #[test]

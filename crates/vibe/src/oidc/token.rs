@@ -211,10 +211,12 @@ pub fn verify(
         return Err(Refused::Invalid("it is not a signed token"));
     };
     let header_fields = object(header).ok_or(Refused::Invalid("its header cannot be read"))?;
-    let alg = match header_fields.get("alg").and_then(Value::as_str) {
-        Some("RS256") => Alg::Rs256,
-        Some("ES256") => Alg::Es256,
-        _ => return Err(Refused::Invalid("it is not signed with RS256 or ES256")),
+    let Some(alg) = header_fields
+        .get("alg")
+        .and_then(Value::as_str)
+        .and_then(Alg::of)
+    else {
+        return Err(Refused::Invalid("it is not signed with RS256 or ES256"));
     };
     if header_fields.contains_key("crit") {
         return Err(Refused::Invalid(

@@ -75,7 +75,18 @@ const NAME_KINDS: [&str; 5] = ["application", "resource", "group", "user", "host
 
 /// The validators that were the rule of a name before its type had it.
 /// The names of parameters that hold an Application's, a Resource's or a Group's name.
-const NAMED_TEXT: [&str; 3] = ["application", "resource", "group"];
+const NAMED_TEXT: [&str; 6] = [
+    "application",
+    "resource",
+    "group",
+    "access",
+    "kind",
+    "level",
+];
+
+/// The names of fields that hold an Application's, a Resource's, a Group's or
+/// a User's name or id.
+const NAMED_FIELDS: [&str; 5] = ["application", "resource", "group", "user", "user_id"];
 
 const OLD_VALIDATORS: [&str; 3] = ["check_name", "is_resource_name", "is_group"];
 
@@ -86,106 +97,211 @@ const OLD_VALIDATORS: [&str; 3] = ["check_name", "is_resource_name", "is_group"]
 /// Word functions that remain: an enum or a bool turned into a word by hand.
 ///
 /// - `authz` 2: `AccessLevel::word` and `Actor::word`, held by `HAND_SETS`;
-/// - `structure/standin.rs` 1: `action_words`, the Drizzle name of an
-///   `Action` (`words!`' word is Postgres's; this one is TypeScript's, a
-///   second word of the same variant);
+/// - `dashboard/admin_pages.rs` 2: the label a filter or a notice shows for a
+///   case, a word for a person on a page, kept with its page (the wire words
+///   are the enums' own);
+/// - `structure/standin.rs` 1: `action_words`, the Drizzle name of an `Action`
+///   (a second word of the same variant, TypeScript's);
 /// - `tool/sharing.rs` 1: `Change::path`, the route's last segment of four
 ///   changes (two variants share each word, so it is not a set of words).
 const WORD_FUNCTIONS: &[(&str, usize)] = &[
     ("crates/authz/src/lib.rs", 2),
+    ("crates/vibe/src/dashboard/admin_pages.rs", 2),
     ("crates/vibe/src/structure/standin.rs", 1),
     ("crates/vibe/src/tool/sharing.rs", 1),
 ];
 
-/// Matches on a text with literal arms that remain, each a true protocol
-/// reader that cannot be an enum of ours:
+/// Matches on a text with literal arms that remain, each a reader of a
+/// grammar or of other people's words that is not a set of ours (13 files, 21):
 ///
-/// - `calendar.rs` 2: `Z`/`z` and `+`/`-`, the characters of an RFC 3339
-///   offset (a grammar, not a set of words of ours);
-/// - `log.rs` 1: an event's name to its level (the table of events: the
-///   names are the types' own `EVENT` constants, one per record type, and
-///   the by-name function is a counted exception until #100);
-/// - `storage/mod.rs` 1: a file extension to its content type (an open
-///   registry of other people's extensions, with a default for the rest).
+/// - `calendar.rs` 2: RFC 3339's `Z`/`z` and `+`/`-`;
+/// - `config.rs` 2: the log level of an environment variable and a URL scheme
+///   (`http`/`https`), parsed once into `Settings`, with an error naming the
+///   variable; the level's clap reader is the same list;
+/// - `gateway/fetch.rs` 2: HTTP method and scheme texts of an Application's
+///   outbound call, an open protocol set;
+/// - `log.rs` 2: an event's name to its level (the types' own `EVENT`
+///   constants; the by-name function is a counted exception until #100);
+/// - `outbound/request.rs` 3: HTTP methods and header names of other people's
+///   protocol;
+/// - `own_db/history.rs` 1, `own_db/provision.rs` 1: Postgres's own names
+///   (`json`/`jsonb`, a setting's unit);
+/// - `storage/mod.rs` 1: a file extension to its content type (an open registry);
+/// - `structure/catalogs.rs` 2: Postgres catalog texts (`t`/`true`) read from
+///   `pg_catalog`;
+/// - `tool/browser.rs` 1: a URL scheme;
+/// - `tool/data_loss.rs` 2: Postgres type names;
+/// - `tool/local/rows.rs` 1: the local database's own type names;
+/// - `tool/mod.rs` 1: the `--identity` values of the tool before clap reads
+///   them (`none`, `stand-in`, `oidc`), kept in one reader beside its help.
 const HAND_READERS: &[(&str, usize)] = &[
     ("crates/vibe/src/calendar.rs", 2),
-    ("crates/vibe/src/log.rs", 1),
+    ("crates/vibe/src/config.rs", 2),
+    ("crates/vibe/src/gateway/fetch.rs", 2),
+    ("crates/vibe/src/log.rs", 2),
+    ("crates/vibe/src/outbound/request.rs", 3),
+    ("crates/vibe/src/own_db/history.rs", 1),
+    ("crates/vibe/src/own_db/provision.rs", 1),
     ("crates/vibe/src/storage/mod.rs", 1),
+    ("crates/vibe/src/structure/catalogs.rs", 2),
+    ("crates/vibe/src/tool/browser.rs", 1),
+    ("crates/vibe/src/tool/data_loss.rs", 2),
+    ("crates/vibe/src/tool/local/rows.rs", 1),
+    ("crates/vibe/src/tool/mod.rs", 1),
 ];
 
-/// Words of a set compared by hand that remain: none.
-const WORD_LITERALS: &[(&str, usize)] = &[];
+/// Words of a set compared by hand that remain (14 files, 49). They are
+/// names of a query, a form or a command's arguments that also are a word of a
+/// set (`application`, `resource`, `user`, `host`, `since`, `until`, `limit`,
+/// `read`, `write`, `structure`, `group`, `email`): the name of a field in a
+/// table of field and value, not the set's value:
+///
+/// - `api/forms.rs`, `dashboard/admin.rs`, `dashboard/admin_pages.rs`,
+///   `oplog.rs`, `tool/admin.rs`, `tool/sharing.rs`: the field names of the
+///   operation-log filter, the grant form and the sharing arguments, once
+///   each, beside the type that holds them;
+/// - `config.rs`, `tool/browser.rs`, `outbound/request.rs`: a log level or a
+///   URL scheme, read once;
+/// - `executor/wire.rs`, `own_db/history.rs`, `structure/catalogs.rs`,
+///   `tool/local/mod.rs`, `tool/mod.rs`: a Postgres connection parameter, a
+///   catalog text, an output field or an identity word of the tool.
+///
+/// Not individually migrated; the detector counts them so that none is added.
+const WORD_LITERALS: &[(&str, usize)] = &[
+    ("crates/vibe/src/api/forms.rs", 2),
+    ("crates/vibe/src/config.rs", 4),
+    ("crates/vibe/src/dashboard/admin.rs", 1),
+    ("crates/vibe/src/dashboard/admin_pages.rs", 10),
+    ("crates/vibe/src/executor/wire.rs", 2),
+    ("crates/vibe/src/oplog.rs", 4),
+    ("crates/vibe/src/outbound/request.rs", 1),
+    ("crates/vibe/src/own_db/history.rs", 1),
+    ("crates/vibe/src/structure/catalogs.rs", 2),
+    ("crates/vibe/src/tool/admin.rs", 15),
+    ("crates/vibe/src/tool/browser.rs", 2),
+    ("crates/vibe/src/tool/local/mod.rs", 1),
+    ("crates/vibe/src/tool/mod.rs", 1),
+    ("crates/vibe/src/tool/sharing.rs", 3),
+];
 
 /// Functions with two or more name parameters of a text type that remain:
 ///
-/// - `tool/local/dev.rs` 1: `which(host, application)`, a request's `Host`
-///   header (raw text from the wire, an open set) and the Application the
-///   local server serves; the two cannot be confused by a caller, since the
-///   function is private to the one server and its one call site.
-const NAME_PARAMETERS: &[(&str, usize)] = &[("crates/vibe/src/tool/local/dev.rs", 1)];
+/// - `usage.rs` 1: `Usage::count(application, user)`, called from the ingress
+///   with the runner's `InFlight` (`Arc<str>` application and the user id as
+///   text); the pair is made by the one caller. After #100: the runner holds
+///   both as the types, and this takes them.
+const NAME_PARAMETERS: &[(&str, usize)] = &[("crates/vibe/src/usage.rs", 1)];
 
-/// Functions with ONE text parameter named `application`, `resource` or
-/// `group`, in non-test code, that remain. Not a defect in each case: the
-/// parameter is bound to SQL (`as_str()` at the call is fine), is the
-/// raw text of a request, a manifest or a command line at an edge, or is the
-/// constructor of the newtype itself. Where a function is called with a name
-/// already made, it should take the type; the count only shrinks:
+/// Functions with ONE text parameter named `application`, `resource`,
+/// `group`, `access`, `kind` or `level`, in non-test code, that remain (32
+/// files, 78). The reasons by place:
 ///
-/// - `own_db/*` (27): the per-Application database's provisioning, history,
-///   relay and structure functions; the name arrives as the schema's text
-///   and goes to SQL, and the callers hold the type;
-/// - `resources/*` (13): the Resource store and its constructor, the newtype's
-///   own home and the SQL edge;
-/// - `oidc/*`, `dashboard/*`, `ingress.rs`, `gateway/wire.rs`: a name read
-///   out of a path, a cookie, a form or a header, which the function turns
-///   into the type or compares as text;
-/// - `tool/local/*`: the local server's request routing, over a request's
-///   raw text;
-/// - `structure/*`, `storage/cursor.rs`, `app_logs.rs`, `shares.rs`,
-///   `registry/mod.rs`, `executor/identity.rs`, `user.rs`: SQL binding or a
-///   text keyed to an owner.
+/// - bound to SQL, with `as_str()` at the call and the type held by the
+///   callers (`resources/*`, `structure/*`, `storage/*`, `shares.rs`,
+///   `usage.rs`, `app_logs.rs`, `outbound/limits.rs`);
+/// - the runner's text, the callers hold `InFlight`'s `Arc<str>` application
+///   (`gateway/*`, `outbound/wire.rs`, `executor/identity.rs`, `ingress.rs`;
+///   after #100 these take the type: the gateway edge `application_name` makes
+///   it once);
+/// - a page's or a log line's display of a name that failed to validate, so it
+///   cannot be the type (`dashboard/*`, `oidc/mod.rs`'s `not_signed_in`,
+///   `tool/admin.rs`'s `grant_line`, `tool/local/*`, `check.rs`, and
+///   `tool/test_users.rs`'s `copy_grant`, whose resource is the name as the
+///   project's own JSON file spells it; its access is `AccessLevel` now);
+/// - the constructors and readers of the newtypes (`registry/mod.rs`,
+///   `resources/resource.rs`) and `user.rs`'s `is_in`, which compares a
+///   provider's group claim (an open text, not a `Group`).
 ///
-/// Migrating these is follow-up work; none of them can be transposed with a
-/// second name (that is the other table), so a wrong call needs a wrong
-/// name rather than a swapped pair.
+/// Migrating these is follow-up work; none can be transposed with a second
+/// name (that is `NAME_PARAMETERS`).
 const NAMED_TEXT_PARAMETERS: &[(&str, usize)] = &[
     ("crates/vibe/src/app_logs.rs", 3),
-    ("crates/vibe/src/dashboard/admin_pages.rs", 3),
+    ("crates/vibe/src/check.rs", 1),
+    ("crates/vibe/src/dashboard/admin_pages.rs", 4),
     ("crates/vibe/src/dashboard/pages.rs", 3),
     ("crates/vibe/src/executor/identity.rs", 1),
-    ("crates/vibe/src/gateway/wire.rs", 4),
-    ("crates/vibe/src/ingress.rs", 4),
-    ("crates/vibe/src/oidc/mod.rs", 4),
-    ("crates/vibe/src/oidc/pages.rs", 2),
-    ("crates/vibe/src/oidc/routes.rs", 2),
-    ("crates/vibe/src/oidc/sessions.rs", 3),
-    ("crates/vibe/src/oidc/under_way.rs", 2),
-    ("crates/vibe/src/own_db/history.rs", 4),
-    ("crates/vibe/src/own_db/known.rs", 1),
-    ("crates/vibe/src/own_db/migrate.rs", 1),
-    ("crates/vibe/src/own_db/mod.rs", 12),
-    ("crates/vibe/src/own_db/provision.rs", 4),
-    ("crates/vibe/src/own_db/relay.rs", 2),
-    ("crates/vibe/src/own_db/structure.rs", 3),
+    ("crates/vibe/src/gateway/args.rs", 1),
+    ("crates/vibe/src/gateway/calls.rs", 3),
+    ("crates/vibe/src/gateway/mod.rs", 1),
+    ("crates/vibe/src/gateway/transaction.rs", 2),
+    ("crates/vibe/src/gateway/wire.rs", 5),
+    ("crates/vibe/src/oidc/mod.rs", 1),
+    ("crates/vibe/src/outbound/limits.rs", 3),
+    ("crates/vibe/src/outbound/wire.rs", 1),
     ("crates/vibe/src/registry/mod.rs", 1),
     ("crates/vibe/src/resources/connection.rs", 1),
-    ("crates/vibe/src/resources/grants.rs", 3),
     ("crates/vibe/src/resources/mod.rs", 2),
     ("crates/vibe/src/resources/read_back.rs", 2),
-    ("crates/vibe/src/resources/resource.rs", 5),
-    ("crates/vibe/src/shares.rs", 1),
+    ("crates/vibe/src/resources/resource.rs", 2),
+    ("crates/vibe/src/shares.rs", 10),
+    ("crates/vibe/src/storage/bodies.rs", 2),
     ("crates/vibe/src/storage/cursor.rs", 3),
+    ("crates/vibe/src/storage/directory.rs", 12),
+    ("crates/vibe/src/storage/files.rs", 2),
     ("crates/vibe/src/structure/catalogs.rs", 1),
     ("crates/vibe/src/structure/definition.rs", 1),
     ("crates/vibe/src/structure/mod.rs", 4),
-    ("crates/vibe/src/tool/local/control.rs", 1),
-    ("crates/vibe/src/tool/local/dev.rs", 8),
-    ("crates/vibe/src/tool/local/page.rs", 2),
-    ("crates/vibe/src/tool/local/rows.rs", 1),
-    ("crates/vibe/src/tool/local/run.rs", 1),
+    ("crates/vibe/src/tool/admin.rs", 1),
+    ("crates/vibe/src/tool/local/page.rs", 1),
     ("crates/vibe/src/tool/local/standins.rs", 2),
     ("crates/vibe/src/tool/test_users.rs", 1),
+    ("crates/vibe/src/usage.rs", 1),
     ("crates/vibe/src/user.rs", 1),
+];
+
+/// Fields of text type named like an Application, a Resource, a Group or a
+/// User that remain. Each is one of: a JSON view or request body of the API or
+/// of the tool (the wire's text, which the type at the edge was read from or is
+/// written to: `api/*`, `tool/*`, `dashboard/admin*.rs`, `gateway/wire.rs`,
+/// `gateway/args.rs`); a row of the operation log or the app log read back as
+/// text for display (`oplog.rs`, `app_logs.rs`, `own_db/history.rs`); the
+/// runner's own text (`executor/*`, `registry/types.rs`'s `Serving.application`,
+/// `ingress.rs`, after #100); or the authz crate's own (`authz/src/lib.rs`,
+/// which holds no vibe type). The count only shrinks.
+///
+/// After #100: the runner reads `User.id` as text (`in_flight.user.id.clone()`
+/// is a `String` in `RequestHead`), so `user.rs` holds the field as a `String`
+/// that only `User::new(UserId, ..)` can fill (a private marker field stops a
+/// struct literal outside the module); the field is named `id`, which this
+/// table does not scan for. It becomes a `UserId` with the runner.
+const NAMED_FIELDS_AS_TEXT: &[(&str, usize)] = &[
+    ("crates/authz/src/lib.rs", 1),
+    ("crates/vibe/src/api/applications.rs", 3),
+    ("crates/vibe/src/api/credentials.rs", 2),
+    ("crates/vibe/src/api/forms.rs", 3),
+    ("crates/vibe/src/api/queries.rs", 6),
+    ("crates/vibe/src/api/wire.rs", 18),
+    ("crates/vibe/src/app_logs.rs", 5),
+    ("crates/vibe/src/dashboard/admin.rs", 7),
+    ("crates/vibe/src/dashboard/admin_pages.rs", 4),
+    ("crates/vibe/src/executor/identity.rs", 2),
+    ("crates/vibe/src/executor/mod.rs", 2),
+    ("crates/vibe/src/gateway/args.rs", 1),
+    ("crates/vibe/src/gateway/calls.rs", 1),
+    ("crates/vibe/src/gateway/transaction.rs", 2),
+    ("crates/vibe/src/gateway/wire.rs", 3),
+    ("crates/vibe/src/ingress.rs", 2),
+    ("crates/vibe/src/oplog.rs", 11),
+    ("crates/vibe/src/own_db/history.rs", 4),
+    ("crates/vibe/src/own_db/migrate.rs", 1),
+    ("crates/vibe/src/registry/types.rs", 2),
+    ("crates/vibe/src/resources/read_back.rs", 1),
+    ("crates/vibe/src/resources/resource.rs", 1),
+    ("crates/vibe/src/shares.rs", 1),
+    ("crates/vibe/src/storage/directory.rs", 2),
+    ("crates/vibe/src/structure/catalogs.rs", 1),
+    ("crates/vibe/src/tool/admin.rs", 10),
+    ("crates/vibe/src/tool/deploy.rs", 2),
+    ("crates/vibe/src/tool/local/control.rs", 2),
+    ("crates/vibe/src/tool/local/dev.rs", 1),
+    ("crates/vibe/src/tool/local/mod.rs", 4),
+    ("crates/vibe/src/tool/local/run.rs", 2),
+    ("crates/vibe/src/tool/local/standins.rs", 3),
+    ("crates/vibe/src/tool/logs.rs", 3),
+    ("crates/vibe/src/tool/pull.rs", 3),
+    ("crates/vibe/src/tool/sharing.rs", 2),
+    ("crates/vibe/src/tool/versions.rs", 2),
+    ("crates/vibe/src/tool/wire.rs", 7),
 ];
 
 // ---------------------------------------------------------------------------
@@ -196,10 +312,10 @@ fn is_test_attr(attr: &Attribute) -> bool {
         return true;
     }
     if path.is_ident("cfg") {
-        let text = quote_tokens(attr);
-        return text.contains("test")
-            && !text.contains("not (test)")
-            && !text.contains("not(test)");
+        // Test code is `cfg(test)` or `cfg(all(test, ..))`; `cfg(any(test,
+        // ..))` is compiled outside the tests too, and is read.
+        let text: String = quote_tokens(attr).split_whitespace().collect();
+        return text == "test" || text.starts_with("all(test");
     }
     false
 }
@@ -230,6 +346,9 @@ struct Found {
     named_text: usize,
     named_text_functions: Vec<String>,
     reader_arms: Vec<Vec<String>>,
+    /// Fields of text type named like an Application, a Resource, a Group or a User.
+    named_fields: usize,
+    named_field_list: Vec<String>,
     old_validators: usize,
     /// `words!` sets: `(set, words)`.
     sets: Vec<(String, Vec<String>)>,
@@ -251,6 +370,16 @@ fn string_of(expr: &Expr) -> Option<String> {
         Expr::Paren(paren) => string_of(&paren.expr),
         Expr::Group(group) => string_of(&group.expr),
         Expr::Reference(reference) => string_of(&reference.expr),
+        // `== Some("x")`.
+        Expr::Call(call) => match (&*call.func, call.args.first()) {
+            (Expr::Path(path), Some(arg))
+                if call.args.len() == 1
+                    && path.path.segments.last().is_some_and(|s| s.ident == "Some") =>
+            {
+                string_of(arg)
+            }
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -366,12 +495,7 @@ fn pattern_is_plain(pat: &Pat) -> bool {
 }
 
 fn pattern_literals(pat: &Pat) -> usize {
-    match pat {
-        Pat::Lit(lit) => usize::from(matches!(lit.lit, Lit::Str(_))),
-        Pat::Or(or) => or.cases.iter().map(pattern_literals).sum(),
-        Pat::Reference(r) => pattern_literals(&r.pat),
-        _ => 0,
-    }
+    pattern_strings(pat).len()
 }
 
 fn pattern_strings(pat: &Pat) -> Vec<String> {
@@ -382,6 +506,11 @@ fn pattern_strings(pat: &Pat) -> Vec<String> {
         },
         Pat::Or(or) => or.cases.iter().flat_map(pattern_strings).collect(),
         Pat::Reference(r) => pattern_strings(&r.pat),
+        // `Some("x")`, `Ok("x")`, `(Some("x"), _)`, `["x", ..]`.
+        Pat::TupleStruct(t) => t.elems.iter().flat_map(pattern_strings).collect(),
+        Pat::Tuple(t) => t.elems.iter().flat_map(pattern_strings).collect(),
+        Pat::Slice(t) => t.elems.iter().flat_map(pattern_strings).collect(),
+        Pat::Paren(p) => pattern_strings(&p.pat),
         _ => Vec::new(),
     }
 }
@@ -389,11 +518,32 @@ fn pattern_strings(pat: &Pat) -> Vec<String> {
 fn is_text_type(ty: &Type) -> bool {
     match ty {
         Type::Reference(reference) => is_text_type(&reference.elem),
-        Type::Path(path) => path
-            .path
-            .segments
-            .last()
-            .is_some_and(|last| last.ident == "String" || last.ident == "str"),
+        Type::Path(path) => path.path.segments.last().is_some_and(|last| {
+            if last.ident == "String" || last.ident == "str" {
+                return true;
+            }
+            // `Option<&str>`, `Cow<str>`, `Arc<str>`, `Box<str>`.
+            if matches!(
+                last.ident.to_string().as_str(),
+                "Option" | "Cow" | "Arc" | "Box" | "Rc"
+            ) && let syn::PathArguments::AngleBracketed(args) = &last.arguments
+            {
+                return args.args.iter().any(|arg| match arg {
+                    syn::GenericArgument::Type(inner) => is_text_type(inner),
+                    _ => false,
+                });
+            }
+            false
+        }),
+        // `impl AsRef<str>`, `impl Into<String>`.
+        Type::ImplTrait(imp) => imp.bounds.iter().any(|bound| match bound {
+            syn::TypeParamBound::Trait(t) => t.path.segments.last().is_some_and(|last| {
+                matches!(last.ident.to_string().as_str(), "AsRef" | "Into")
+                    && matches!(&last.arguments, syn::PathArguments::AngleBracketed(args)
+                        if args.args.iter().any(|a| matches!(a, syn::GenericArgument::Type(t) if is_text_type(t))))
+            }),
+            _ => false,
+        }),
         _ => false,
     }
 }
@@ -512,6 +662,68 @@ impl<'ast> Visit<'ast> for Reader<'_> {
         visit::visit_expr_binary(self, binary);
     }
 
+    /// `if let Some("x") = ..`, `while let ..`.
+    fn visit_expr_let(&mut self, expr: &'ast syn::ExprLet) {
+        for value in pattern_strings(&expr.pat) {
+            self.word(&value);
+        }
+        visit::visit_expr_let(self, expr);
+    }
+
+    /// `x.starts_with("w")`, `.contains("w")`, `.eq_ignore_ascii_case("w")`.
+    fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+        let method = call.method.to_string();
+        if matches!(
+            method.as_str(),
+            "starts_with" | "ends_with" | "contains" | "eq_ignore_ascii_case" | "eq"
+        ) {
+            for arg in &call.args {
+                if let Some(value) = string_of(arg) {
+                    self.word(&value);
+                }
+            }
+        }
+        visit::visit_expr_method_call(self, call);
+    }
+
+    /// `[("read", ..), ("write", ..)]`: a table of a word and its label.
+    fn visit_expr_array(&mut self, array: &'ast syn::ExprArray) {
+        for element in &array.elems {
+            if let Expr::Tuple(tuple) = element {
+                for part in &tuple.elems {
+                    if let Some(value) = string_of(part) {
+                        self.word(&value);
+                    }
+                }
+            }
+        }
+        visit::visit_expr_array(self, array);
+    }
+
+    /// `matches!(x, Some("w") | None)`.
+    fn visit_expr_macro(&mut self, expr: &'ast syn::ExprMacro) {
+        if expr.mac.path.is_ident("matches") {
+            let parsed = expr
+                .mac
+                .parse_body_with(|input: syn::parse::ParseStream<'_>| {
+                    let _subject: Expr = input.parse()?;
+                    let _comma: syn::Token![,] = input.parse()?;
+                    Pat::parse_multi_with_leading_vert(input)
+                });
+            if let Ok(pat) = parsed {
+                for value in pattern_strings(&pat) {
+                    self.word(&value);
+                }
+                let strings = pattern_strings(&pat).len();
+                if strings >= 2 {
+                    self.found.hand_readers += 1;
+                    self.found.reader_arms.push(pattern_strings(&pat));
+                }
+            }
+        }
+        visit::visit_expr_macro(self, expr);
+    }
+
     fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
         if let Expr::Path(path) = &*call.func {
             if let Some(last) = path.path.segments.last() {
@@ -543,6 +755,19 @@ impl Reader<'_> {
     }
 
     fn structure(&mut self, s: &ItemStruct) {
+        if let syn::Fields::Named(fields) = &s.fields {
+            for field in &fields.named {
+                if let Some(ident) = &field.ident
+                    && is_text_type(&field.ty)
+                    && NAMED_FIELDS.contains(&ident.to_string().as_str())
+                {
+                    self.found.named_fields += 1;
+                    self.found
+                        .named_field_list
+                        .push(format!("{}.{ident}", s.ident));
+                }
+            }
+        }
         let name = s.ident.to_string();
         if matches!(name.as_str(), "ApplicationName" | "ResourceName" | "Group") {
             let open = match &s.fields {
@@ -620,12 +845,72 @@ fn hand_set_words(file: &syn::File) -> Vec<(String, Vec<String>)> {
     sets
 }
 
+/// The files whose `mod x;` line carries `#[cfg(test)]`, as shown paths.
+fn files_declared_under_cfg_test(files: &[std::path::PathBuf]) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    for file in files {
+        let Ok(text) = fs::read_to_string(file) else {
+            continue;
+        };
+        found.extend(test_modules(&text, file));
+    }
+    found
+}
+
+fn test_modules(text: &str, file: &std::path::Path) -> Vec<String> {
+    let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let Some(parent) = file.parent() else {
+        return Vec::new();
+    };
+    let folder = if matches!(stem, "mod" | "lib" | "main") {
+        parent.to_path_buf()
+    } else {
+        parent.join(stem)
+    };
+    let mut out = Vec::new();
+    let mut under_test = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with("#[") {
+            let compact: String = line.split_whitespace().collect();
+            if compact == "#[cfg(test)]" || compact.starts_with("#[cfg(all(test") {
+                under_test = true;
+            }
+            continue;
+        }
+        if under_test {
+            let rest = line
+                .strip_prefix("pub(crate) ")
+                .or_else(|| line.strip_prefix("pub "))
+                .unwrap_or(line);
+            if let Some(name) = rest.strip_prefix("mod ").and_then(|r| r.strip_suffix(';')) {
+                for candidate in [
+                    folder.join(format!("{name}.rs")),
+                    folder.join(name).join("mod.rs"),
+                ] {
+                    let shown = candidate
+                        .strip_prefix(root())
+                        .ok()
+                        .and_then(|p| p.to_str())
+                        .map(|p| p.replace('\\', "/"));
+                    if let Some(shown) = shown {
+                        out.push(shown);
+                    }
+                }
+            }
+        }
+        under_test = false;
+    }
+    out
+}
+
 fn read_sources() -> Vec<(String, syn::File)> {
     let mut files = Vec::new();
     for folder in ["crates/vibe/src", "crates/authz/src"] {
         rust_files(&root().join(folder), &mut files);
     }
     files.sort();
+    let test_files = files_declared_under_cfg_test(&files);
     let mut parsed = Vec::new();
     for file in files {
         let shown = file
@@ -637,11 +922,12 @@ fn read_sources() -> Vec<(String, syn::File)> {
         if NOT_READ.iter().any(|skip| shown.starts_with(skip)) {
             continue;
         }
-        // A file declared under `#[cfg(test)]` (`api/routes_tests.rs`).
-        if shown.ends_with("tests.rs") {
+        let text = fs::read_to_string(&file).unwrap();
+        // A file is test code when its `mod` line carries `#[cfg(test)]`
+        // (`api/routes_tests.rs`), not when its name says so.
+        if test_files.contains(&shown) {
             continue;
         }
-        let text = fs::read_to_string(&file).unwrap();
         let tree = syn::parse_file(&text).unwrap_or_else(|e| panic!("{shown}: {e}"));
         parsed.push((shown, tree));
     }
@@ -853,7 +1139,7 @@ fn no_function_takes_two_names_as_texts() {
         for (file, tree) in &parsed {
             let found = read(tree, &words);
             if !found.named_text_functions.is_empty() {
-                eprintln!("NAMEDTEXT {file}: {}", found.named_text_functions.len());
+                eprintln!("NAMEDTEXT {file}: {:?}", found.named_text_functions);
             }
         }
     }
@@ -878,6 +1164,26 @@ fn a_function_with_one_name_as_text_is_counted() {
 }
 
 #[test]
+fn a_field_with_a_name_as_text_is_counted() {
+    let parsed = read_sources();
+    let words = BTreeSet::new();
+    if std::env::var_os("VIBE_VALUES_LIST").is_some() {
+        for (file, tree) in &parsed {
+            let found = read(tree, &words);
+            if !found.named_field_list.is_empty() {
+                eprintln!("NAMEDFIELD {file}: {:?}", found.named_field_list);
+            }
+        }
+    }
+    hold(
+        "fields of text type named application, resource, group, user or user_id",
+        "Hold `ApplicationName`, `ResourceName`, `Group` or `UserId`.",
+        &counts(&parsed, &words, |f| f.named_fields),
+        NAMED_FIELDS_AS_TEXT,
+    );
+}
+
+#[test]
 fn the_rule_of_a_name_is_its_types_constructor() {
     let parsed = read_sources();
     let words = BTreeSet::new();
@@ -896,7 +1202,7 @@ fn the_rule_of_a_name_is_its_types_constructor() {
     }
     // The three types exist, each once.
     for (name, home) in [
-        ("ApplicationName", "crates/vibe/src/registry/types.rs"),
+        ("ApplicationName", "crates/vibe/src/application_name.rs"),
         ("ResourceName", "crates/vibe/src/resources/mod.rs"),
         ("Group", "crates/vibe/src/resources/mod.rs"),
     ] {
@@ -1000,6 +1306,56 @@ fn one_name_as_text_is_found() {
     assert_eq!(found_in(other, &[]).named_text, 0);
     let test_only = "#[cfg(test)] fn f(resource: &str) {}";
     assert_eq!(found_in(test_only, &[]).named_text, 0);
+}
+
+#[test]
+fn the_holes_of_the_reader_are_closed() {
+    let words = ["read", "write"];
+    // A word inside `Some(..)`, a tuple, `if let`, `matches!`.
+    let some = "fn f(x: Option<&str>) -> bool { match x { Some(\"read\") => true, _ => false } }";
+    assert_eq!(found_in(some, &words).word_literals, 1);
+    let tuple =
+        "fn f(x: (&str, u8)) -> u8 { match x { (\"read\", _) => 1, (\"write\", _) => 2, _ => 0 } }";
+    let found = found_in(tuple, &words);
+    assert_eq!((found.word_literals, found.hand_readers), (2, 1));
+    let if_let = "fn f(x: Option<&str>) { if let Some(\"read\") = x {} }";
+    assert_eq!(found_in(if_let, &words).word_literals, 1);
+    let matched = "fn f(x: &str) -> bool { matches!(x, \"read\" | \"write\") }";
+    let found = found_in(matched, &words);
+    assert_eq!((found.word_literals, found.hand_readers), (2, 1));
+    // `== Some("x")` and the string methods.
+    let eq = "fn f(x: Option<&str>) -> bool { x == Some(\"read\") }";
+    assert_eq!(found_in(eq, &words).word_literals, 1);
+    let methods = "fn f(x: &str) -> bool { x.starts_with(\"read\") || x.contains(\"write\") || x.eq_ignore_ascii_case(\"read\") }";
+    assert_eq!(found_in(methods, &words).word_literals, 3);
+    // A table of a word and its label.
+    let table = "const T: [(&str, &str); 2] = [(\"read\", \"Read\"), (\"write\", \"Write\")];";
+    assert_eq!(found_in(table, &words).word_literals, 2);
+    // `cfg(any(test, ..))` is code outside the tests; `cfg(test)` and `all(test, ..)` are not.
+    let any = "#[cfg(any(test, feature = \"x\"))] fn f(x: &str) -> bool { x == \"read\" }";
+    assert_eq!(found_in(any, &words).word_literals, 1);
+    let all = "#[cfg(all(test, unix))] fn f(x: &str) -> bool { x == \"read\" }";
+    assert_eq!(found_in(all, &words).word_literals, 0);
+    // Text types: `Option<&str>`, `Cow<str>`, `impl AsRef<str>`; and the new kinds.
+    for ty in [
+        "Option<&str>",
+        "Cow<'_, str>",
+        "impl AsRef<str>",
+        "Arc<str>",
+    ] {
+        let code = format!("fn f(application: {ty}) {{}}");
+        assert_eq!(found_in(&code, &[]).named_text, 1, "{ty}");
+    }
+    for name in ["access", "kind", "level"] {
+        let code = format!("fn f({name}: &str) {{}}");
+        assert_eq!(found_in(&code, &[]).named_text, 1, "{name}");
+    }
+    // A field of text type named like a name.
+    let field =
+        "struct S { application: String, user_id: Option<String>, n: String, group: Group }";
+    assert_eq!(found_in(field, &[]).named_fields, 2);
+    let test_field = "#[cfg(test)] struct S { application: String }";
+    assert_eq!(found_in(test_field, &[]).named_fields, 0);
 }
 
 #[test]

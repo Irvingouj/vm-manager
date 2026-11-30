@@ -944,7 +944,7 @@ fn signed_in() -> Result<Kept, Ending> {
 /// A command-line argument that names a Resource, or the words that refuse
 /// it.
 fn a_resource_name(text: &str) -> Result<String, Rejected> {
-    if crate::resources::ResourceName::new(text).is_ok() {
+    if crate::resources::ResourceName::check(text).is_ok() {
         Ok(text.to_owned())
     } else {
         Err(Rejected::Fixed(

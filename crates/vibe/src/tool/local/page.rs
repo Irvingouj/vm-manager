@@ -23,6 +23,7 @@ use hyper::{Response, StatusCode};
 use super::super::test_users::{TestUser, TestUsersFile};
 use super::super::wire::Rest;
 use crate::answer::ErrorWords;
+use crate::registry::ApplicationName;
 use crate::resources::{Group, ResourceKind};
 use crate::theme::{self, Icon, Layout, Mark, NoticeAttrs, Place, Role};
 use authz::AccessLevel;
@@ -285,7 +286,7 @@ pub(super) enum Said<'a> {
 /// and a check.
 pub(super) fn chooser(
     status: StatusCode,
-    application: &str,
+    application: &ApplicationName,
     file: &TestUsersFile,
     pulled: &[(String, String)],
     chosen: Option<&str>,

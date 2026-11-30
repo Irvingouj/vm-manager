@@ -94,7 +94,7 @@ fn resource_folders(project: &Path) -> Vec<String> {
             entries
                 .flatten()
                 .filter_map(|entry| entry.file_name().into_string().ok())
-                .filter(|name| crate::resources::ResourceName::new(name).is_ok())
+                .filter(|name| crate::resources::ResourceName::check(name).is_ok())
                 .collect()
         })
         .unwrap_or_default();
@@ -128,8 +128,10 @@ pub(super) fn pulled(project: &Path, kinds: &BTreeMap<String, String>, command: 
         // kinds' files; a folder it does not declare is a Storage Resource
         // when its `storage.json` is there, and a database otherwise.
         let storage = match kinds.get(&name).map(String::as_str) {
-            Some("storage") => true,
-            Some(_) => false,
+            Some(kind) => {
+                crate::resources::ResourceKind::of(kind)
+                    == Some(crate::resources::ResourceKind::Storage)
+            }
             None => has_storage_file(project, &name),
         };
         if storage {

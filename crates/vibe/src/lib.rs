@@ -80,6 +80,7 @@ mod words;
 pub mod answer;
 pub mod api;
 pub mod app_logs;
+pub mod application_name;
 pub mod body;
 pub mod boundary;
 pub mod calendar;

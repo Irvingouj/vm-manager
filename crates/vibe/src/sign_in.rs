@@ -143,7 +143,7 @@ impl SignIn for StandInSignIn {
             }
         }
         match UserId::new(id) {
-            Ok(id) => SignedIn::User(User { id, groups: kept }),
+            Ok(id) => SignedIn::User(User::new(id, kept)),
             Err(_) => SignedIn::Malformed("the stand-in User is not a user id"),
         }
     }

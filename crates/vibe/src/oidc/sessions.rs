@@ -76,6 +76,7 @@ use crate::credentials::seal::Sealer;
 use crate::credentials::secret::Secret;
 use crate::log;
 use crate::platform_db::{DbError, FromRow, PlatformDatabase, column, rfc3339};
+use crate::registry::ApplicationName;
 use crate::tool_credentials::end_by_digest;
 use crate::user::{User, UserId};
 
@@ -128,7 +129,7 @@ pub enum Current {
 /// A one-time code shown, used up.
 pub struct TakenCode {
     pub session: i64,
-    pub application: String,
+    pub application: ApplicationName,
     pub state_digest: Vec<u8>,
     /// Whether it was at most [`CODE_SECONDS`] old.
     pub fresh: bool,
@@ -190,11 +191,11 @@ impl FromRow for Found {
     fn from_row(row: &Row) -> Result<Self, DbError> {
         Ok(Self {
             id: column(row, "id")?,
-            user: User {
-                id: UserId::from_owned(column(row, "user_id")?)
+            user: User::new(
+                UserId::from_owned(column(row, "user_id")?)
                     .map_err(|_| DbError::unexpected("a stored user id"))?,
-                groups: column(row, "groups")?,
-            },
+                column(row, "groups")?,
+            ),
             due: column(row, "due")?,
         })
     }
@@ -223,11 +224,11 @@ impl FromRow for RenewalState {
     fn from_row(row: &Row) -> Result<Self, DbError> {
         let digest: Vec<u8> = column(row, "digest")?;
         Ok(Self {
-            user: User {
-                id: UserId::from_owned(column(row, "user_id")?)
+            user: User::new(
+                UserId::from_owned(column(row, "user_id")?)
                     .map_err(|_| DbError::unexpected("a stored user id"))?,
-                groups: column(row, "groups")?,
-            },
+                column(row, "groups")?,
+            ),
             due: column(row, "due")?,
             refresh_token: column(row, "refresh_token")?,
             digest: <[u8; 32]>::try_from(digest.as_slice())
@@ -390,7 +391,7 @@ impl Sessions {
     pub async fn application(
         &self,
         digest: &[u8; 32],
-        application: &str,
+        application: &ApplicationName,
     ) -> Result<Option<Found>, DbError> {
         let renewal = self.renewal.renewal_seconds;
         let row = self
@@ -403,7 +404,7 @@ impl Sessions {
                                 s.renewed_at + $3::bigint * interval '1 second' <= now() AS due
                          FROM application_sessions a JOIN sessions s ON s.id = a.session_id
                          WHERE a.digest = $1 AND a.application = $2 AND s.ends_at > now()",
-                        &[&digest.as_slice(), &application, &renewal],
+                        &[&digest.as_slice(), &application.as_str(), &renewal],
                     )
                     .await
                     .map_err(DbError::from)
@@ -510,7 +511,7 @@ impl Sessions {
     pub async fn make_code(
         &self,
         session: i64,
-        application: &str,
+        application: &ApplicationName,
         code: &[u8; 32],
         state: &[u8; 32],
     ) -> Result<(), DbError> {
@@ -528,7 +529,12 @@ impl Sessions {
                     .execute(
                         "INSERT INTO session_codes (digest, session_id, application, state_digest)
                          VALUES ($1, $2, $3, $4)",
-                        &[&code.as_slice(), &session, &application, &state.as_slice()],
+                        &[
+                            &code.as_slice(),
+                            &session,
+                            &application.as_str(),
+                            &state.as_slice(),
+                        ],
                     )
                     .await
                     .map_err(DbError::from)
@@ -564,7 +570,7 @@ impl Sessions {
     pub async fn begin_application(
         &self,
         session: i64,
-        application: &str,
+        application: &ApplicationName,
         digest: &[u8; 32],
     ) -> Result<bool, DbError> {
         self.database
@@ -574,7 +580,7 @@ impl Sessions {
                 transaction
                     .execute(
                         "DELETE FROM application_sessions WHERE session_id = $1 AND application = $2",
-                        &[&session, &application],
+                        &[&session, &application.as_str()],
                     )
                     .await
                     ?;
@@ -582,7 +588,7 @@ impl Sessions {
                     .execute(
                         "INSERT INTO application_sessions (digest, session_id, application)
                          SELECT $3, id, $2 FROM sessions WHERE id = $1 AND ends_at > now()",
-                        &[&session, &application, &digest.as_slice()],
+                        &[&session, &application.as_str(), &digest.as_slice()],
                     )
                     .await
                     ?;
@@ -659,7 +665,7 @@ impl Renewal {
             return Outcome::Unavailable;
         };
         let tokens = match connected.provider.refresh(&token, deadline).await {
-            Ok(tokens) if tokens.claims.sub == state.user.id => tokens,
+            Ok(tokens) if tokens.claims.sub.as_str() == state.user.id => tokens,
             Ok(_) => return self.end_at_renewal(session, "another-sub").await,
             Err(Problem::Unanswered(_)) => return Outcome::Unavailable,
             Err(Problem::Refused) => return self.end_at_renewal(session, "refused").await,
@@ -676,10 +682,7 @@ impl Renewal {
             None => None,
         };
         match self.renewed(session, &tokens.claims, sealed).await {
-            Ok(true) => Outcome::User(User {
-                id: tokens.claims.sub,
-                groups: tokens.claims.groups,
-            }),
+            Ok(true) => Outcome::User(User::new(tokens.claims.sub, tokens.claims.groups)),
             Ok(false) => Outcome::None,
             Err(error) => {
                 log_database(&error);
