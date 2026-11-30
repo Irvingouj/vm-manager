@@ -94,6 +94,41 @@ Checked in this order:
 - A `printed` record from code that runs after its request ended, or while a script loads, has a null `request`.
 - "No Application code ran" for a request means: no `printed`, `uncaught` or `host-call` record carries its id.
 
+### What else the log records
+
+Each record is one object a line with `event` and `time_ms`, as above, and the member `request` when it is made while a request is served. A record has one level (see "Which records are written"). A member named `error` or `problem` whose text comes from a failure is text for a person, not compared: nothing reads its words. A member that says it is `null` is written as `null`; one that says it is absent is not written at all. Nothing in these records holds a password, a key, a token or a connection's address with its secret.
+
+| `event` | Level | Written when | Fields |
+|---|---|---|---|
+| `platform-database` | `info` | at start, once the platform database is open and its structure is in step | `database` (name), `server` (`host:port`), `steps_applied` (the numbers of the steps of structure applied by this start, an array, empty when none), `structure_step` (the number of steps the program knows) |
+| `platform-database-created` | `info` | at start, when the platform database did not exist and the program created it | `database`, `server` |
+| `platform-database-connection-ended` | `warn` | a connection of the platform database's pool ended with an error while the program ran | `error` (text) |
+| `platform-database-failed` | `error` | a read or write of the platform database that a request needed failed (the answer is `503` `unavailable`, or the Dashboard's `503` page); not written for a write that only waits on a lock | `error` (text) |
+| `sessions-unavailable` | `error` | the platform database could not be used to find, renew or end a session or a tool credential | `error` (text) |
+| `usage-write-failed` | `error` | the write of the counts of requests of Usage failed or did not end in time; those counts are not tried again | `requests` (the number of requests not written), `error` (text) |
+| `log-entries-unwritten` | `error` | a batch of Logs entries could not be written (or not within its time); they are counted as dropped and the next entry kept for that Application tells how many | `entries` (the number of entries in the batch), `error` (text) |
+| `operation-log-unwritten` | `error` | the Operation log's entry of a `vibe pull` could not be completed once the pull had ended | `resource`, `error` (text) |
+| `application-unknown` | `warn` | the program does not know the state of an Application until it is read back: at start, for the Applications that were locked by a write of another program at that moment, and later when the answer of a write to one Application was lost | `applications` (an array of names; present only for the first case, absent in the second), `application` (a name; present only for the second case, absent in the first) |
+| `resource-unknown` | `info` | a Resource's registration could not be read back (it is read again at its next use) | `resource`, `error` (text) |
+| `own-database-created` | `info` | an Application's own database was created (or finished after an earlier attempt left it half made) | `application`, `database` (its name) |
+| `own-database-brought-to-form` | `info` | an own database that was in an earlier form, or had a migration role open, was brought to the form the program expects | `application`, `database`, `form` (the number of the form, an integer) |
+| `own-database-not-in-form` | `warn` | at start, an own database could not be brought to the form the program expects; it is not served until it can be | `application`, `problem` (a fixed description) |
+| `own-databases-not-checked` | `warn` | at start, the own databases could not be listed to be brought to form | `error` (text) |
+| `own-database-failed` | `error` | a Version sent could not be taken by the Application's own database (the answer is `503` `unavailable`) | `application`, `step` (a fixed description of the step that failed), `code` (the SQLSTATE, or `null` when the failure has none) |
+| `own-database-unavailable` | `warn` | an Application's own database could not be used for an operation of its code | `application`, `problem` (a fixed description, never anything of the connection) |
+| `shared-database-unavailable` | `warn` | a shared database (a Resource) could not be used for an operation of an Application's code | `resource`, `problem` (a fixed description, never anything of the connection) |
+| `structure-unreadable` | `error` | the catalogs of a database answered something the program does not read (a newer Postgres, or a defect); the operation is unavailable | `problem` (a fixed description) |
+| `history-not-read` | `warn` | the change history of an Application could not be read whole (the answer to its code is unavailable; never a row's values left out) | `application`, `table` (the table whose changes failed; absent when the failure is of the whole read), `problem` (a fixed description) |
+| `answer-not-written` | `error` | an answer the gateway makes for an Application's code could not be written as JSON, a defect: the code receives `null` (the SDK names it `unreadable`) | none |
+| `storage-busy` | `warn` | a Storage operation was refused because the pool of file threads and its queue were full for the time it may wait | `waiting` (the size of the queue, 64), `threads` (the number of file threads, 8) |
+| `storage-threads-left` | `warn` | when the pool of file threads was let go, some did not end | `threads` (how many did not end) |
+| `engine-failed` | `error` | the engine could not run an Application's code: either its Version's code could not be loaded or run (`application`, the name), or the engine's thread could not build its runtime (`error`, text) | `application` (a name; only in the first case, absent in the second), `error` (text; only in the second case, absent in the first) |
+| `randomness-failed` | `error` | the operating system gave no randomness for something that needed it; the operation is `503` `unavailable` | `for` (what the randomness was for: `a tool credential`, `the OIDC connection` or `a transaction's id`) |
+| `oidc-connect-failed` | `warn` | `PUT /v1/oidc` could not prepare the platform's calls to the identity provider (the answer is `503` `unavailable`; nothing was changed) | `error` (text) |
+| `tool-credential-ended` | `info` | a tool credential was ended when its renewal at the identity provider came to nothing | `reason` (one of the reasons of `session-ended`: `refused`, `no-refresh-token`, `unreadable-refresh-token`, `no-id-token`, `invalid-id-token`, `another-sub`) |
+| `tool-sign-in-ended` | `info` | a sign-in of the tool was ended by the platform after five wrong check codes | `reason` (`wrong-check-codes`) |
+| `project-looked-at` | `debug` | only in the local run's own log (`.vibe/local/vibe.log`, not the terminal): a look at the project's files took longer than 50 milliseconds | `entries` (the number of files and folders looked at), `micros` (how long it took, in microseconds) |
+
 ### What an Application is handed
 
 - An Application's code is its serving Version's bundle: a classic script that registers its handler by assigning `globalThis.default = { fetch(request, ctx) { ... } }`. `fetch` may be async and returns a `Response`.
