@@ -43,19 +43,28 @@ pub fn sign_in_name(scheme: Scheme) -> &'static str {
     }
 }
 
+/// One `name=value` pair of a `Cookie` header.
+struct Crumb<'a> {
+    name: &'a [u8],
+    value: &'a [u8],
+}
+
 /// The name and the value of one `name=value` pair of a `Cookie` header,
 /// spaces around each trimmed; a pair without `=` is a nameless cookie.
-fn pair(part: &[u8]) -> (&[u8], &[u8]) {
+fn pair(part: &[u8]) -> Crumb<'_> {
     let part = part.trim_ascii();
     match part.iter().position(|b| *b == b'=') {
         Some(at) => {
             let (name, value) = part.split_at(at);
-            (
-                name.trim_ascii(),
-                value.get(1..).unwrap_or_default().trim_ascii(),
-            )
+            Crumb {
+                name: name.trim_ascii(),
+                value: value.get(1..).unwrap_or_default().trim_ascii(),
+            }
         }
-        None => (&[], part),
+        None => Crumb {
+            name: &[],
+            value: part,
+        },
     }
 }
 
@@ -67,8 +76,8 @@ pub fn find<'h>(headers: &'h HeaderMap, name: &str) -> Option<&'h str> {
         .iter()
         .flat_map(|value| value.as_bytes().split(|b| *b == b';'))
         .map(pair)
-        .find(|(n, _)| *n == name.as_bytes())
-        .and_then(|(_, value)| std::str::from_utf8(value).ok())
+        .find(|crumb| crumb.name == name.as_bytes())
+        .and_then(|crumb| std::str::from_utf8(crumb.value).ok())
 }
 
 fn is_platform(name: &[u8]) -> bool {
@@ -83,7 +92,7 @@ pub fn remove_platform_cookies(headers: &mut HeaderMap) {
         value
             .as_bytes()
             .split(|b| *b == b';')
-            .any(|part| is_platform(pair(part).0))
+            .any(|part| is_platform(pair(part).name))
     });
     if !holds {
         return;
@@ -94,7 +103,7 @@ pub fn remove_platform_cookies(headers: &mut HeaderMap) {
     for value in headers.get_all(COOKIE) {
         for part in value.as_bytes().split(|b| *b == b';') {
             let trimmed = part.trim_ascii();
-            if trimmed.is_empty() || is_platform(pair(part).0) {
+            if trimmed.is_empty() || is_platform(pair(part).name) {
                 continue;
             }
             if !kept.is_empty() {
@@ -130,13 +139,17 @@ words! {
 pub fn judge_set_cookie(value: &[u8]) -> Option<Dropped> {
     let mut parts = value.split(|b| *b == b';');
     let first = parts.next().unwrap_or_default();
-    let (name, rest) = pair(first);
-    let named = if name.is_empty() { pair(rest).0 } else { name };
+    let Crumb { name, value: rest } = pair(first);
+    let named = if name.is_empty() {
+        pair(rest).name
+    } else {
+        name
+    };
     if is_platform(named) {
         return Some(Dropped::PlatformName);
     }
     let domain = parts.any(|attribute| {
-        let name = pair(attribute).0;
+        let name = pair(attribute).name;
         let name = if name.is_empty() {
             attribute.trim_ascii()
         } else {

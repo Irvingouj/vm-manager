@@ -17,6 +17,7 @@ use crate::throttle::Throttle;
 
 use super::connection::{Connection, HeldPools, Pools};
 use super::read_back::ReachRead;
+use super::register::StoredTexts;
 use super::{Group, PendingLocation, ResourceKind, ResourceName, Resources};
 
 /// A Resource being registered.
@@ -102,6 +103,12 @@ pub(super) struct Granted {
     pub(super) granted_at: Option<Timestamp>,
 }
 
+/// A bounded page of Grants and how many more there are.
+pub struct GrantsPage {
+    pub entries: Vec<GrantEntry>,
+    pub more: usize,
+}
+
 /// One Grant as the API shows it: its Group, level, who set it last and
 /// when.
 #[derive(Clone, Debug)]
@@ -180,6 +187,14 @@ pub struct Resource {
     pub(super) location_change: Mutex<Option<PendingLocation>>,
 }
 
+/// Where a pull of a Resource's structure goes: the pool it uses and the
+/// names of the read and write roles it asks Postgres about.
+pub struct PullTarget {
+    pub pool: Arc<executor::Pool>,
+    pub read_role: String,
+    pub write_role: Option<String>,
+}
+
 /// What of a Resource a Platform administrator may change without touching
 /// its logins.
 #[derive(Debug)]
@@ -187,6 +202,16 @@ pub(super) struct Texts {
     pub(super) description: Arc<str>,
     pub(super) owner: Arc<str>,
     pub(super) contact: Arc<str>,
+}
+
+impl Texts {
+    fn of(stored: StoredTexts) -> Self {
+        Self {
+            description: Arc::from(stored.description),
+            owner: Arc::from(stored.owner),
+            contact: Arc::from(stored.contact),
+        }
+    }
 }
 
 /// Which logins a Resource that is served has, and nothing else of them.
@@ -225,12 +250,8 @@ impl Resource {
     }
 
     /// Takes new texts, as a change of them committed.
-    pub fn set_texts(&self, description: Arc<str>, owner: Arc<str>, contact: Arc<str>) {
-        *self.texts.write() = Texts {
-            description,
-            owner,
-            contact,
-        };
+    pub fn set_texts(&self, texts: StoredTexts) {
+        *self.texts.write() = Texts::of(texts);
     }
 
     /// Why this database Resource is not served now; `None` for one that
@@ -302,7 +323,7 @@ impl Resource {
     /// and the read and write role names the pull asks Postgres about, in
     /// one look under the Resource's lock; nothing of the connection but
     /// the two names is copied.
-    pub fn structure_and_roles(&self) -> Option<(Arc<executor::Pool>, String, Option<String>)> {
+    pub fn structure_and_roles(&self) -> Option<PullTarget> {
         let Reach::Database(state) = &self.reach else {
             return None;
         };
@@ -310,13 +331,13 @@ impl Resource {
         match &*state {
             Database::Served { pools, connection } => {
                 let pool = pools.structure.as_ref().unwrap_or(&pools.read);
-                Some((
-                    Arc::clone(pool),
-                    connection.read_login().role().to_owned(),
-                    connection
+                Some(PullTarget {
+                    pool: Arc::clone(pool),
+                    read_role: connection.read_login().role().to_owned(),
+                    write_role: connection
                         .write_login()
                         .map(|login| login.role().to_owned()),
-                ))
+                })
             }
             Database::Unserved(_) => None,
         }
@@ -493,7 +514,7 @@ impl Resource {
 
     /// At most `limit` Grants, by Group in byte order, and how many more;
     /// only that many are copied. `None` while memory does not know them.
-    pub fn grants_page(&self, limit: usize) -> Option<(Vec<GrantEntry>, usize)> {
+    pub fn grants_page(&self, limit: usize) -> Option<GrantsPage> {
         let grants = self.grants.read();
         match &*grants {
             Grants::Known { grants, .. } => {
@@ -502,9 +523,15 @@ impl Resource {
                     page.push(GrantEntry::of(group, granted));
                 }
                 let more = grants.len().saturating_sub(page.len());
-                Some((page, more))
+                Some(GrantsPage {
+                    entries: page,
+                    more,
+                })
             }
-            Grants::LetGo => Some((Vec::new(), 0)),
+            Grants::LetGo => Some(GrantsPage {
+                entries: Vec::new(),
+                more: 0,
+            }),
             Grants::Unknown { .. } => None,
         }
     }
@@ -636,7 +663,7 @@ impl Resource {
     pub(super) fn install_read(
         &self,
         read: BTreeMap<Group, Granted>,
-        texts: (String, String, String),
+        texts: StoredTexts,
         reach: Option<ReachRead>,
         revision: i64,
         began: u64,
@@ -654,12 +681,7 @@ impl Resource {
         // The row whole, taken together with its Grants: its texts, and its
         // logins (the pools of its opened connection, or why it is not
         // served).
-        let (description, owner, contact) = texts;
-        *self.texts.write() = Texts {
-            description: Arc::from(description),
-            owner: Arc::from(owner),
-            contact: Arc::from(contact),
-        };
+        *self.texts.write() = Texts::of(texts);
         let storage_changed = matches!(reach, Some(ReachRead::Storage(_)));
         match (&self.reach, reach) {
             (Reach::Database(state), Some(ReachRead::Database(database))) => {

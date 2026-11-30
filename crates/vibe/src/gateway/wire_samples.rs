@@ -363,7 +363,7 @@ mod tests {
                     },
                     cursor.map(str::to_owned),
                 ))
-                .1,
+                .said,
             )
         };
         // Every answer type of `wire.rs` makes its own samples (the sealed

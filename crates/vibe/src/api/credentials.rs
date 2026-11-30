@@ -41,10 +41,10 @@ struct MadeView<'a> {
 
 /// The answer of `GET /v1/installation`.
 #[derive(Serialize)]
-struct InstallationView<'a> {
-    domain: &'a str,
-    sign_in: &'static str,
-    sign_in_address: Option<String>,
+pub(crate) struct InstallationView<'a> {
+    pub(crate) domain: &'a str,
+    pub(crate) sign_in: &'static str,
+    pub(crate) sign_in_address: Option<String>,
 }
 
 impl Sends for NoMembers {
@@ -73,15 +73,7 @@ pub(super) async fn me<H: ApiHost>(State(host): State<Arc<H>>, signed: Signed) -
 
 /// `GET /v1/installation`, by anyone: how to sign in.
 pub(super) async fn installation<H: ApiHost>(State(host): State<Arc<H>>) -> Answer {
-    let (domain, sign_in, sign_in_address) = host.api().installation_facts();
-    Answer::json(
-        StatusCode::OK,
-        &InstallationView {
-            domain,
-            sign_in,
-            sign_in_address,
-        },
-    )
+    Answer::json(StatusCode::OK, &host.api().installation_facts())
 }
 
 /// `POST /v1/tool-sign-ins`, by anyone. The body is read once the program
@@ -204,7 +196,7 @@ impl Api {
 
     /// What `GET /v1/installation` answers: the domain, how people sign in
     /// (`oidc`, `stand-in` or `none`), and with OIDC the sign-in address.
-    pub(crate) fn installation_facts(&self) -> (&str, &'static str, Option<String>) {
+    pub(crate) fn installation_facts(&self) -> InstallationView<'_> {
         let connected = self.signing.oidc.as_ref().and_then(|o| o.connected());
         let (sign_in, address) = match connected {
             Some(_) => (
@@ -217,7 +209,11 @@ impl Api {
             None if self.signing.stand_in => ("stand-in", None),
             None => ("none", None),
         };
-        (&self.domain, sign_in, address)
+        InstallationView {
+            domain: &self.domain,
+            sign_in,
+            sign_in_address: address,
+        }
     }
 
     /// The OIDC connection as `GET /v1/oidc` reads it; `None` when OIDC is

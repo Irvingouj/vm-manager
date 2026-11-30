@@ -216,11 +216,20 @@ impl<'de> Deserialize<'de> for NameIn {
     }
 }
 
+/// The Application a creation asks for: its name and its description.
+pub(super) struct NewApplication {
+    pub name: ApplicationName,
+    pub description: Option<String>,
+}
+
 impl CreateIn {
     /// The name to create, or the refusal for a text that cannot be one.
-    pub(super) fn into_name(self) -> Result<(ApplicationName, Option<String>), ApiError> {
+    pub(super) fn into_name(self) -> Result<NewApplication, ApiError> {
         match self.name.0 {
-            Ok(name) => Ok((name, self.description)),
+            Ok(name) => Ok(NewApplication {
+                name,
+                description: self.description,
+            }),
             Err(NameProblem::Invalid) => Err(ApiError::InvalidName),
             Err(NameProblem::Reserved) => Err(ApiError::ReservedName),
         }
@@ -627,9 +636,7 @@ impl Sends for GrantIn {
 
 impl GrantIn {
     /// The Group, and the level the Grant gives.
-    pub(super) fn into_grant(
-        self,
-    ) -> Result<(crate::resources::Group, authz::AccessLevel), FormProblem> {
+    pub(super) fn into_grant(self) -> Result<GrantAsked, FormProblem> {
         let Ok(group) = crate::resources::Group::from_owned(self.group) else {
             return Err(FormProblem::Fixed(
                 "group is not 1 to 256 bytes without control characters",
@@ -638,8 +645,15 @@ impl GrantIn {
         let level = AccessLevel::of(&self.access).ok_or(FormProblem::Fixed(
             "access is not one of structure, read, write",
         ))?;
-        Ok((group, level))
+        Ok(GrantAsked { group, level })
     }
+}
+
+/// A Grant a body asks for: the Group, and the level it gives.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct GrantAsked {
+    pub group: crate::resources::Group,
+    pub level: authz::AccessLevel,
 }
 
 /// `POST /v1/applications/<name>/go-back`
@@ -1031,7 +1045,7 @@ mod tests {
         let said = |body: &str| {
             ApiJson::<CreateIn>::parse(body.as_bytes()).map(|b| {
                 b.into_name()
-                    .map(|(name, _)| name.into_string())
+                    .map(|asked| asked.name.into_string())
                     .map_err(|e| e.reason().word())
             })
         };

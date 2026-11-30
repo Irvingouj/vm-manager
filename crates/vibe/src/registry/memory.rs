@@ -14,15 +14,28 @@ use super::types::{
     Began, Found, Held, Kept, Lists, ListsWrittenBy, LostWrite, Seen, Serving, Stop, Switch,
 };
 
+/// What [`Registry::find_for_request`] answers: the Application as memory
+/// knows it, and its [`Stop`] when memory knows it.
+pub struct ForRequest {
+    pub found: Found,
+    pub stop: Option<Arc<Stop>>,
+}
+
 impl Registry {
     /// [`Registry::find`], with the Application's [`Stop`] when memory
     /// knows it: both read under one lock, so that a disable put into
     /// memory after this fires the one answered.
-    pub fn find_for_request(&self, name: &ApplicationName) -> (Found, Option<Arc<Stop>>) {
+    pub fn find_for_request(&self, name: &ApplicationName) -> ForRequest {
         let all = self.held.read();
         match all.get(name) {
-            None => (Found::NoSuchApplication, None),
-            Some(Held::Unknown { .. }) => (Found::NotKnown, None),
+            None => ForRequest {
+                found: Found::NoSuchApplication,
+                stop: None,
+            },
+            Some(Held::Unknown { .. }) => ForRequest {
+                found: Found::NotKnown,
+                stop: None,
+            },
             Some(Held::Known(kept)) => {
                 let stop = {
                     let mut stops = self.stops.lock();
@@ -35,7 +48,10 @@ impl Registry {
                         }
                     }
                 };
-                (Found::Known(Arc::clone(kept)), Some(stop))
+                ForRequest {
+                    found: Found::Known(Arc::clone(kept)),
+                    stop: Some(stop),
+                }
             }
         }
     }

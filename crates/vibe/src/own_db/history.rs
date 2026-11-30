@@ -41,6 +41,7 @@ use crate::executor::{self, Failure, Finish, Held, Label, Level, Limit, Param, R
 use crate::log;
 use crate::open::Open;
 use crate::platform_db::{DbError, FromRow, Ident, Literal, Statement, column, sql};
+use crate::structure::TableName;
 
 /// The most bytes of `old` and `new` (as `jsonb` text) a read takes from
 /// the platform database: an answer larger than the operation's byte
@@ -231,13 +232,26 @@ const STRUCTURE: &str = changes_query!(
 
 /// The settings the capture pins (crate::own_db's `own_db_schema.sql`,
 /// `vm.capture()`), under which a key is turned back into `jsonb`.
-const CAPTURE_SETTINGS: [(&str, &str); 5] = [
-    ("TimeZone", "UTC"),
-    ("extra_float_digits", "1"),
-    ("IntervalStyle", "postgres"),
-    ("DateStyle", "ISO, YMD"),
-    ("bytea_output", "hex"),
+const CAPTURE_SETTINGS: [Setting<'static>; 5] = [
+    Setting::new("TimeZone", "UTC"),
+    Setting::new("extra_float_digits", "1"),
+    Setting::new("IntervalStyle", "postgres"),
+    Setting::new("DateStyle", "ISO, YMD"),
+    Setting::new("bytea_output", "hex"),
 ];
+
+/// A setting of the session and the value it is set to.
+#[derive(Clone, Copy)]
+struct Setting<'a> {
+    name: &'a str,
+    value: &'a str,
+}
+
+impl<'a> Setting<'a> {
+    const fn new(name: &'a str, value: &'a str) -> Self {
+        Self { name, value }
+    }
+}
 
 impl OwnDatabases {
     /// Reads the history of `read`'s table of `application`'s own database
@@ -494,10 +508,10 @@ async fn as_captured(
 ) -> Result<String, Failure> {
     let current = Statement::join(
         ", ",
-        CAPTURE_SETTINGS.iter().map(|(name, _)| {
+        CAPTURE_SETTINGS.iter().map(|setting| {
             sql!(
                 "pg_catalog.current_setting({name})",
-                name = Literal::quote(name)
+                name = Literal::quote(setting.name)
             )
         }),
     );
@@ -510,14 +524,14 @@ async fn as_captured(
     )
     .await?;
     let saved: Vec<String> = saved.first_texts();
-    let set = |values: &mut dyn Iterator<Item = (&str, &str)>| {
+    let set = |values: &mut dyn Iterator<Item = Setting<'_>>| {
         let each = Statement::join(
             ", ",
-            values.map(|(name, value)| {
+            values.map(|setting| {
                 sql!(
                     "pg_catalog.set_config({name}, {value}, true)",
-                    name = Literal::quote(name),
-                    value = Literal::quote(value)
+                    name = Literal::quote(setting.name),
+                    value = Literal::quote(setting.value)
                 )
             }),
         );
@@ -553,7 +567,7 @@ async fn as_captured(
         let back = set(&mut CAPTURE_SETTINGS
             .iter()
             .zip(&saved)
-            .map(|((name, _), value)| (*name, value.as_str())));
+            .map(|(setting, value)| Setting::new(setting.name, value.as_str())));
         run(held, &back, Vec::new(), Values::Text, deadline).await?;
     }
     captured.first_text(0).ok_or(Failure::Unavailable)
@@ -728,17 +742,18 @@ impl HistoryAnswer {
 }
 
 /// The newest `limit` changes of the Change history, newest first, of every
-/// Application and table, or of the table `table` (`(schema, table)`): each
+/// Application and table, or of the table `table`: each
 /// as it is recorded, `old` and `new` the rows by column name, `id` as
 /// text. For the local run's `vibe local change-history`, which reads the
 /// private platform database whole.
 pub async fn recorded(
     platform: &crate::platform_db::PlatformDatabase,
-    table: Option<(&str, &str)>,
+    table: Option<&TableName>,
     limit: u16,
 ) -> Result<Vec<RecordedChange>, DbError> {
     let limit = i64::from(limit);
-    let (schema, name) = table.unzip();
+    let schema = table.map(|t| t.schema.as_str());
+    let name = table.map(|t| t.name.as_str());
     let rows = platform
         .pool()
         .run(async |client: &mut Client| {

@@ -13,13 +13,14 @@ use crate::executor::{self, IdentityKey};
 use crate::log;
 use crate::migration_text::{self, MigrationRule};
 use crate::platform_db::{FromRow, SearchPath, Verbatim, all};
+use crate::structure::TableName;
 
 use super::known::{Known, Names, Secret};
 use super::problem::{Migration, Problem, Recorded, continues, steps};
 use super::structure::{Occasion, record_digest, structure_rows};
 use super::{
-    CANCEL_GRACE, CLOSE_TIMEOUT, CaptureState, MIGRATION_TIMEOUT, MIGRATIONS_LOCK, OwnDatabases,
-    read_key,
+    CANCEL_GRACE, CLOSE_TIMEOUT, CaptureRow, CaptureState, MIGRATION_TIMEOUT, MIGRATIONS_LOCK,
+    OwnDatabases, read_key,
 };
 
 impl OwnDatabases {
@@ -258,9 +259,9 @@ impl OwnDatabases {
             .map_err(|e| unavailable(&e))?;
         let recorded: Vec<Recorded> = applied
             .iter()
-            .map(|(_, name, sha256, _)| Recorded {
-                name: name.clone(),
-                sha256: sha256.clone(),
+            .map(|row| Recorded {
+                name: row.recorded.name.clone(),
+                sha256: row.recorded.sha256.clone(),
             })
             .collect();
         if !continues(&recorded, work.list) {
@@ -381,13 +382,17 @@ impl OwnDatabases {
                         "a deferred trigger it left to run at its end".to_owned(),
                     ),
                 };
-                let remembered = learnt.get(&(place, number));
+                let at = StatementAt {
+                    migration: place,
+                    statement: number,
+                };
+                let remembered = learnt.get(&at);
                 let reading = found.is_empty() && remembered.is_some();
                 if reading {
                     let names: Vec<&str> = remembered
                         .into_iter()
                         .flatten()
-                        .flat_map(|(schema, table)| [schema.as_str(), table.as_str()])
+                        .flat_map(|t| [t.schema.as_str(), t.name.as_str()])
                         .collect();
                     within(
                         deadline,
@@ -448,15 +453,13 @@ impl OwnDatabases {
                     for row in &rewritten {
                         let Rewritten {
                             relid,
-                            schema,
                             table,
                             was_read,
                         } = Rewritten::from_row(row).map_err(|e| unavailable(&e))?;
-                        let name = (schema, table);
                         if was_read {
                             read.push(relid);
-                        } else if !remembered.is_some_and(|known| known.contains(&name)) {
-                            new.insert(name);
+                        } else if !remembered.is_some_and(|known| known.contains(&table)) {
+                            new.insert(table);
                         }
                     }
                     if !new.is_empty() {
@@ -465,7 +468,7 @@ impl OwnDatabases {
                                 .into_iter()
                                 .flatten()
                                 .chain(&new)
-                                .map(|(schema, table)| format!("{schema}.{table}"))
+                                .map(|t| format!("{}.{}", t.schema, t.name))
                                 .collect();
                             tables.sort();
                             tables.dedup();
@@ -479,7 +482,7 @@ impl OwnDatabases {
                                 ),
                             ));
                         }
-                        found.entry((place, number)).or_default().extend(new);
+                        found.entry(at).or_default().extend(new);
                     } else if !read.is_empty() && found.is_empty() {
                         within(
                             deadline,
@@ -643,15 +646,15 @@ impl OwnDatabases {
             .map_err(|e| unavailable(&e))?;
         let expected = applied
             .iter()
-            .map(|(_, name, sha256, _)| (name.as_str(), sha256.as_str()))
+            .map(|row| (row.recorded.name.as_str(), row.recorded.sha256.as_str()))
             .chain(pending.iter().map(|m| (m.name.as_str(), m.sha256.as_str())));
         let as_written = record.len() == applied.len().saturating_add(pending.len())
             && record.iter().zip(expected).enumerate().all(
-                |(index, ((place, name, sha256, sql_sha256), (want_name, want_sha256)))| {
-                    usize::try_from(*place).is_ok_and(|p| p == index)
-                        && name == want_name
-                        && sha256 == want_sha256
-                        && sql_sha256 == want_sha256
+                |(index, (row, (want_name, want_sha256)))| {
+                    usize::try_from(row.place).is_ok_and(|p| p == index)
+                        && row.recorded.name == want_name
+                        && row.recorded.sha256 == want_sha256
+                        && row.sql_sha256 == want_sha256
                 },
             );
         if !as_written {
@@ -667,11 +670,7 @@ impl OwnDatabases {
             .await
             .ok_or_else(timed_out)?
             .map_err(|e| unavailable(&e))?;
-        let record = record_digest(
-            record
-                .iter()
-                .map(|(_, name, sha256, _)| (name.as_str(), sha256.as_str())),
-        );
+        let record = record_digest(record.iter().map(|row| &row.recorded));
         // No comparison runs from here until what is kept is settled.
         let _comparing = tokio::time::timeout_at(deadline, work.known.comparing.lock())
             .await
@@ -751,7 +750,15 @@ enum Round {
 /// migration's place in the list, the statement's in the migration, its
 /// `SET CONSTRAINTS ALL IMMEDIATE` after the last), the tables with history
 /// it was seen to write anew, by schema and name as the migration began.
-type Learnt = BTreeMap<(usize, usize), BTreeSet<(String, String)>>;
+type Learnt = BTreeMap<StatementAt, BTreeSet<TableName>>;
+
+/// Where a statement is: the migration's place in the list, and the
+/// statement's in the migration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct StatementAt {
+    migration: usize,
+    statement: usize,
+}
 
 /// How a run of [`OwnDatabases::apply`] ended, when no rule was broken.
 enum Ran {
@@ -892,8 +899,7 @@ impl<T: tokio_postgres::types::FromSqlOwned> FromRow for StructureSnapshot<T> {
 /// A row of `vm.applied_migrations()`.
 struct AppliedRow {
     place: i32,
-    name: String,
-    sha256: String,
+    recorded: Recorded,
     sql_sha256: String,
 }
 
@@ -903,20 +909,13 @@ impl FromRow for AppliedRow {
     fn from_row(row: &Row) -> Result<Self, tokio_postgres::Error> {
         Ok(Self {
             place: row.try_get("place")?,
-            name: row.try_get("name")?,
-            sha256: row.try_get("sha256")?,
+            recorded: Recorded::from_row(row)?,
             sql_sha256: row.try_get("sql_sha256")?,
         })
     }
 }
 
-/// A row of `vm.capture_state()`.
-struct CaptureRow {
-    table_oid: u32,
-    table_name: String,
-    triggers: String,
-}
-
+/// A row of `vm.capture_state()`: [`CaptureRow`].
 impl FromRow for CaptureRow {
     type Error = tokio_postgres::Error;
 
@@ -933,8 +932,7 @@ impl FromRow for CaptureRow {
 /// the statement read it (`read`).
 struct Rewritten {
     relid: u32,
-    schema: String,
-    table: String,
+    table: TableName,
     was_read: bool,
 }
 
@@ -944,8 +942,10 @@ impl FromRow for Rewritten {
     fn from_row(row: &Row) -> Result<Self, tokio_postgres::Error> {
         Ok(Self {
             relid: row.try_get("relid")?,
-            schema: row.try_get("s")?,
-            table: row.try_get("n")?,
+            table: TableName {
+                schema: row.try_get("s")?,
+                name: row.try_get("n")?,
+            },
             was_read: row.try_get("read")?,
         })
     }
@@ -992,15 +992,12 @@ impl FromRow for After {
 /// name, sha256 recorded, sha256 of the text kept; in order of place.
 async fn read_record(
     transaction: &Transaction<'_>,
-) -> Result<Vec<(i32, String, String, String)>, tokio_postgres::Error> {
+) -> Result<Vec<AppliedRow>, tokio_postgres::Error> {
     let rows = transaction
         .query("SELECT * FROM vm.applied_migrations()", &[])
         .await?;
-    let mut record: Vec<(i32, String, String, String)> = all::<AppliedRow>(&rows)?
-        .into_iter()
-        .map(|r| (r.place, r.name, r.sha256, r.sql_sha256))
-        .collect();
-    record.sort_by_key(|(place, ..)| *place);
+    let mut record = all::<AppliedRow>(&rows)?;
+    record.sort_by_key(|r| r.place);
     Ok(record)
 }
 
@@ -1012,11 +1009,8 @@ pub(super) async fn capture_state(
     let rows = transaction
         .query("SELECT * FROM vm.capture_state()", &[])
         .await?;
-    let mut state: CaptureState = all::<CaptureRow>(&rows)?
-        .into_iter()
-        .map(|r| (r.table_oid, r.table_name, r.triggers))
-        .collect();
-    state.sort_by_key(|(oid, ..)| *oid);
+    let mut state: CaptureState = all::<CaptureRow>(&rows)?;
+    state.sort_by_key(|r| r.table_oid);
     Ok(state)
 }
 
@@ -1026,12 +1020,15 @@ pub(super) async fn capture_state(
 pub(super) fn changed<'a>(before: &'a CaptureState, after: &CaptureState) -> Option<&'a str> {
     let now: HashMap<u32, &str> = after
         .iter()
-        .map(|(oid, _, triggers)| (*oid, triggers.as_str()))
+        .map(|r| (r.table_oid, r.triggers.as_str()))
         .collect();
     before
         .iter()
-        .find(|(oid, _, triggers)| now.get(oid).is_some_and(|t| *t != triggers.as_str()))
-        .map(|(_, table, _)| table.as_str())
+        .find(|r| {
+            now.get(&r.table_oid)
+                .is_some_and(|t| *t != r.triggers.as_str())
+        })
+        .map(|r| r.table_name.as_str())
 }
 
 /// `work` until `deadline`; past it the statement running is cancelled and

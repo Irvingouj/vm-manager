@@ -252,13 +252,30 @@ pub struct Listed<'a> {
     pub cursor: Option<&'a str>,
 }
 
+/// A header of a fetch's answer: its name and its value as text. On the
+/// wire it is the list `[name, value]`, which the glue reads.
+pub struct FetchedHeader<'a> {
+    pub name: &'a str,
+    pub value: String,
+}
+
+// A hand `Serialize`, kept on purpose: `#[serde(into = "[..; 2]")]` needs
+// `Clone` and would copy the name and the value of every header of every
+// fetch answer; this writes the borrowed pair as it stands, the same
+// `[name, value]` bytes.
+impl Serialize for FetchedHeader<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        (self.name, &self.value).serialize(serializer)
+    }
+}
+
 /// The `ok` of a `fetch`.
 #[derive(Serialize)]
 pub struct Fetched<'a> {
     pub status: u16,
     #[serde(rename = "statusText")]
     pub status_text: &'a str,
-    pub headers: Vec<(&'a str, String)>,
+    pub headers: Vec<FetchedHeader<'a>>,
     pub url: &'a str,
     pub redirected: bool,
     pub body: Option<Stream>,
@@ -350,7 +367,11 @@ impl Answer for Listed<'_> {
 impl Answer for Fetched<'_> {
     #[cfg(test)]
     fn samples() -> Vec<Said> {
-        let head = |headers: Vec<(&'static str, String)>, redirected, body| Fetched {
+        let header = |name, value: &str| FetchedHeader {
+            name,
+            value: value.to_owned(),
+        };
+        let head = |headers: Vec<FetchedHeader<'static>>, redirected, body| Fetched {
             status: 200,
             status_text: "OK",
             headers,
@@ -360,7 +381,7 @@ impl Answer for Fetched<'_> {
         };
         vec![
             Said::ok(&head(
-                vec![("content-type", "text/plain".into())],
+                vec![header("content-type", "text/plain")],
                 false,
                 Some(Stream { stream: 9 }),
             )),
@@ -368,9 +389,9 @@ impl Answer for Fetched<'_> {
             Said::ok(&head(Vec::new(), false, None)),
             Said::ok(&head(
                 vec![
-                    ("content-type", "text/plain".into()),
-                    ("set-cookie", "a=1".into()),
-                    ("set-cookie", "b=2".into()),
+                    header("content-type", "text/plain"),
+                    header("set-cookie", "a=1"),
+                    header("set-cookie", "b=2"),
                 ],
                 true,
                 Some(Stream { stream: 11 }),

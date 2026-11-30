@@ -32,7 +32,7 @@ use tokio::time::Instant;
 
 use super::transaction::ended_why;
 use super::vocabulary::{FailureKind, LimitWord, Reason};
-use super::wire::{Fetched, Stream, Why};
+use super::wire::{Fetched, FetchedHeader, Stream, Why};
 use super::{
     Activity, Busy, Decision, Failed, MALFORMED, OperationLogFailed, Operations, OperationsBusy,
     PlatformGateway, Refusal, Said,
@@ -935,7 +935,10 @@ impl Work {
                 if redirects >= MOST_REDIRECTS {
                     return Next::Fail(limit(LimitWord::Redirects));
                 }
-                let (method, drop_body) = request::after_redirect(status, self.method);
+                let request::Redirected { method, body } =
+                    request::after_redirect(status, self.method);
+                // The `Next` below keeps a bool, which is not ours to retype here.
+                let drop_body = body == request::BodyAfter::Dropped;
                 if !drop_body && matches!(self.body, Payloads::Stream { .. }) {
                     return Next::Fail(Failed::body_not_replayable());
                 }
@@ -993,7 +996,7 @@ impl Work {
             self.in_flight.bodies.hold(id, pump, length);
             Some(id)
         };
-        let headers: Vec<(&str, String)> = parts
+        let headers: Vec<FetchedHeader<'_>> = parts
             .headers
             .iter()
             .filter(|(name, _)| {
@@ -1002,7 +1005,10 @@ impl Work {
                     "connection" | "transfer-encoding" | "keep-alive"
                 )
             })
-            .map(|(name, value)| (name.as_str(), latin1(value.as_bytes())))
+            .map(|(name, value)| FetchedHeader {
+                name: name.as_str(),
+                value: latin1(value.as_bytes()),
+            })
             .collect();
         Said::ok(&Fetched {
             status: status.as_u16(),

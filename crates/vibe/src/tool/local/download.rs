@@ -59,32 +59,41 @@ pub(super) const MAVEN_CENTRAL: &str = "https://repo1.maven.org/maven2";
 /// zonky's builds of [`VERSION`] this program has a checksum for: Rust's
 /// `(OS, ARCH)`, zonky's name of the platform, and the SHA-256 of the jar,
 /// as Maven Central publishes it beside the jar (`<jar>.sha256`).
-const ARCHIVES: [(&str, &str, &str, &str); 4] = [
-    (
-        "linux",
-        "x86_64",
-        "linux-amd64",
-        "008ee189eaa7ca2b58bd01dd950291e638b998392cf982297acd4779ec898ac1",
-    ),
-    (
-        "linux",
-        "aarch64",
-        "linux-arm64v8",
-        "5f54e016723afa6213925a8acb939bac52944b1d348f65c7a20f0cd2928c31be",
-    ),
-    (
-        "macos",
-        "x86_64",
-        "darwin-amd64",
-        "690941008aac9ee360820fde9bb7870a4f3dcac5e9e2f9e45e42333a436ad0f9",
-    ),
-    (
-        "macos",
-        "aarch64",
-        "darwin-arm64v8",
-        "8f6ed6f38195b50a40712ada8b2a12060b6193c1a6977a6eb5cff053bb5a1b89",
-    ),
+const ARCHIVES: [Build; 4] = [
+    Build {
+        os: "linux",
+        arch: "x86_64",
+        platform: "linux-amd64",
+        sha256: "008ee189eaa7ca2b58bd01dd950291e638b998392cf982297acd4779ec898ac1",
+    },
+    Build {
+        os: "linux",
+        arch: "aarch64",
+        platform: "linux-arm64v8",
+        sha256: "5f54e016723afa6213925a8acb939bac52944b1d348f65c7a20f0cd2928c31be",
+    },
+    Build {
+        os: "macos",
+        arch: "x86_64",
+        platform: "darwin-amd64",
+        sha256: "690941008aac9ee360820fde9bb7870a4f3dcac5e9e2f9e45e42333a436ad0f9",
+    },
+    Build {
+        os: "macos",
+        arch: "aarch64",
+        platform: "darwin-arm64v8",
+        sha256: "8f6ed6f38195b50a40712ada8b2a12060b6193c1a6977a6eb5cff053bb5a1b89",
+    },
 ];
+
+/// One of zonky's builds this program knows: the machine it is for, zonky's
+/// name of the platform and the jar's checksum.
+struct Build {
+    os: &'static str,
+    arch: &'static str,
+    platform: &'static str,
+    sha256: &'static str,
+}
 
 /// The largest archive taken; the download stops there.
 const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
@@ -126,8 +135,11 @@ impl Archive {
     pub(super) fn for_this_machine() -> Option<Self> {
         ARCHIVES
             .iter()
-            .find(|(os, arch, _, _)| *os == std::env::consts::OS && *arch == std::env::consts::ARCH)
-            .map(|(_, _, platform, sha256)| Self { platform, sha256 })
+            .find(|b| b.os == std::env::consts::OS && b.arch == std::env::consts::ARCH)
+            .map(|b| Self {
+                platform: b.platform,
+                sha256: b.sha256,
+            })
     }
 
     /// The folder of the folder downloaded into that holds it once
@@ -571,7 +583,10 @@ where
         uri: uri.to_string(),
         error,
     };
-    let (mut sender, connection) = crate::client::handshake(io, None).await.map_err(failed)?;
+    let crate::client::Handshaken {
+        mut sender,
+        connection,
+    } = crate::client::handshake(io, None).await.map_err(failed)?;
     let answer = async {
         let response = tokio::time::timeout(READ_TIMEOUT, sender.send_request(request))
             .await

@@ -202,9 +202,12 @@ impl Platform {
         let registry = Arc::new(registry);
         let resources = Arc::new(resources);
         let outbound = Arc::new(outbound);
-        let (logs, writer) = app_logs::start(Arc::clone(&database));
+        let app_logs::Started { logs, writer } = app_logs::start(Arc::clone(&database));
         let logs = Arc::new(logs);
-        let (usage, usage_writer) = usage::start(Arc::clone(&database));
+        let usage::Started {
+            usage,
+            writer: usage_writer,
+        } = usage::start(Arc::clone(&database));
         let log = Arc::new(OperationLog::new(Arc::clone(&database)));
         let storage = Arc::new(Storage {
             files,

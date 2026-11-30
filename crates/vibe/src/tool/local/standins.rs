@@ -179,24 +179,28 @@ pub(super) fn pulled(project: &Path, kinds: &BTreeMap<String, String>, command: 
 /// The names of the pulled Resources of `project`, by their files (a
 /// folder is one name), for the page that shows each pulled Resource's
 /// access; the Manifest is not read there.
-pub(super) fn pulled_names(
-    project: &Path,
-    kinds: &BTreeMap<String, String>,
-) -> Vec<(ResourceName, ResourceKind)> {
+pub(super) fn pulled_names(project: &Path, kinds: &BTreeMap<String, String>) -> Vec<PulledName> {
     let pulled = pulled(project, kinds, "");
-    let mut names: Vec<(ResourceName, ResourceKind)> = pulled
+    let mut names: Vec<PulledName> = pulled
         .files
         .into_iter()
-        .map(|file| (file.resource, ResourceKind::Postgres))
+        .map(|file| PulledName {
+            resource: file.resource,
+            kind: ResourceKind::Postgres,
+        })
         .collect();
-    names.extend(
-        pulled
-            .storages
-            .into_iter()
-            .map(|file| (file.resource, ResourceKind::Storage)),
-    );
-    names.sort_by(|a, b| a.0.cmp(&b.0));
+    names.extend(pulled.storages.into_iter().map(|file| PulledName {
+        resource: file.resource,
+        kind: ResourceKind::Storage,
+    }));
+    names.sort_by(|a, b| a.resource.cmp(&b.resource));
     names
+}
+
+/// A pulled Resource's name and its kind.
+pub(super) struct PulledName {
+    pub resource: ResourceName,
+    pub kind: ResourceKind,
 }
 
 /// Whether `resources/<name>/storage.json` is there at all, a link
@@ -341,9 +345,31 @@ pub(super) struct Standin {
     pub resource: ResourceName,
     pub contact: String,
     pub database: String,
-    pub read: (String, Secret),
-    pub write: (String, Secret),
-    pub made: bool,
+    pub read: RoleLogin,
+    pub write: RoleLogin,
+    pub origin: Origin,
+}
+
+/// A login of a stand-in: its role and the secret it signs in with.
+pub(super) struct RoleLogin {
+    pub role: String,
+    pub secret: Secret,
+}
+
+/// Whether this run made what it prepared for a pulled Resource, or found
+/// it there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Origin {
+    /// This run made it, because it was not there.
+    Made,
+    /// It was there already (a reset empties it and keeps it).
+    Found,
+}
+
+/// A pulled Resource's stand-in or folder, and whether this run made it.
+pub(super) struct Placed {
+    pub resource: ResourceName,
+    pub origin: Origin,
 }
 
 /// The name of the stand-in database of `resource`.
@@ -561,9 +587,15 @@ async fn ready_or_stop(
         resource: file.resource.clone(),
         contact: file.contact.clone(),
         database,
-        read: (reader, read),
-        write: (writer, write),
-        made,
+        read: RoleLogin {
+            role: reader,
+            secret: read,
+        },
+        write: RoleLogin {
+            role: writer,
+            secret: write,
+        },
+        origin: if made { Origin::Made } else { Origin::Found },
     })
 }
 
@@ -771,7 +803,7 @@ pub(super) async fn register_storages(
     unusable: &[ResourceName],
     start: Start,
     command: &str,
-) -> Result<Vec<(ResourceName, bool)>, Ending> {
+) -> Result<Vec<Placed>, Ending> {
     // Copied: the plan owns its names on its own thread; once a bring-up.
     let make: Vec<ResourceName> = pulled.iter().map(|file| file.resource.clone()).collect();
     let keep: Vec<ResourceName> = unusable.to_vec();
@@ -805,13 +837,13 @@ pub(super) async fn register_storages(
         }
     };
     drop(guard);
-    let planned: BTreeMap<ResourceName, (PathBuf, bool)> = planned
+    let planned: BTreeMap<ResourceName, (PathBuf, Origin)> = planned
         .into_iter()
-        .map(|(name, folder, made)| (name, (folder, made)))
+        .map(|p| (p.name, (p.folder, p.origin)))
         .collect();
     let mut made = Vec::with_capacity(pulled.len());
     for file in pulled {
-        let Some((folder, was_made)) = planned.get(&file.resource) else {
+        let Some((folder, origin)) = planned.get(&file.resource) else {
             // Not planned is not a folder: plan made every usable one.
             return Err(super::run::read_failed(command));
         };
@@ -869,7 +901,10 @@ pub(super) async fn register_storages(
         match resources.register(new, BUILDER).await {
             Ok(_) => {
                 root.release(prepared.claim());
-                made.push((file.resource.clone(), *was_made));
+                made.push(Placed {
+                    resource: file.resource.clone(),
+                    origin: *origin,
+                });
             }
             Err(error) => {
                 root.undo(&storage.files, prepared).await;
@@ -911,7 +946,11 @@ fn state_stopped(command: &str) -> Ending {
 
 /// One Storage Resource's folder, planned: its name, its path, and whether
 /// this run makes it because it was not there.
-type Planned = (ResourceName, PathBuf, bool);
+struct Planned {
+    name: ResourceName,
+    folder: PathBuf,
+    origin: Origin,
+}
 
 /// The local state's Storage folders, off the async worker: the `make`
 /// ones made (and, with [`Start::Fresh`], emptied but for their marks), the `keep`
@@ -1038,7 +1077,11 @@ fn plan(
         }
         // `made` is true only when this run made the folder because it was
         // not there; a reset empties one that was there and keeps it.
-        planned.push((name, folder, !existed));
+        planned.push(Planned {
+            name,
+            folder,
+            origin: if existed { Origin::Found } else { Origin::Made },
+        });
     }
     Ok(Some(planned))
 }

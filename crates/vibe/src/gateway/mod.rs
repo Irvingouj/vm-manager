@@ -96,7 +96,7 @@ pub use fetch::FetchDecision;
 pub use transaction::{CAP, PER_REQUEST, Transactions};
 pub use wire::{Failed, Refusal, Said};
 
-use args::{Args, Begin, Call, Target, read_end, read_history};
+use args::{Args, Begin, Call, HistoryAsked, Target, read_end, read_history};
 use vocabulary::{FailureKind, HostCall, LimitWord, Reason};
 
 use crate::check;
@@ -849,7 +849,7 @@ impl PlatformGateway {
         args: &Args,
         held: Option<Guard>,
     ) -> Decision {
-        let (actor, read) = match read_history(args) {
+        let HistoryAsked { actor, read } = match read_history(args) {
             Ok(read) => read,
             Err(_) if activity.has_ended() => return Decision::refused(&Refusal::no_request()),
             Err(problem) => return malformed(problem.words()),

@@ -275,13 +275,21 @@ pub enum Named {
 
 impl Named {
     /// The kind and the name as stored.
-    pub(super) fn stored(&self) -> (EntryKind, &str) {
+    pub(super) fn stored_kind(&self) -> EntryKind {
         match self {
-            Self::User(id) => (EntryKind::User, id.as_str()),
-            Self::Group(group) => (EntryKind::Group, group.as_str()),
-            Self::Everyone => (EntryKind::Everyone, ""),
-            Self::OddUser(id) => (EntryKind::User, id),
-            Self::OddGroup(group) => (EntryKind::Group, group),
+            Self::User(_) | Self::OddUser(_) => EntryKind::User,
+            Self::Group(_) | Self::OddGroup(_) => EntryKind::Group,
+            Self::Everyone => EntryKind::Everyone,
+        }
+    }
+
+    /// The name as stored: empty for everyone.
+    pub(super) fn stored_name(&self) -> &str {
+        match self {
+            Self::User(id) => id.as_str(),
+            Self::Group(group) => group.as_str(),
+            Self::OddUser(text) | Self::OddGroup(text) => text,
+            Self::Everyone => "",
         }
     }
 
@@ -846,8 +854,10 @@ mod lists_tests {
         let odd_group = Named::of_stored(EntryKind::Group, String::new());
         assert_eq!(odd_user, Named::OddUser("bad\u{7}id".to_owned()));
         assert_eq!(odd_group, Named::OddGroup(String::new()));
-        assert_eq!(odd_user.stored(), (EntryKind::User, "bad\u{7}id"));
-        assert_eq!(odd_group.stored(), (EntryKind::Group, ""));
+        assert_eq!(odd_user.stored_kind(), EntryKind::User);
+        assert_eq!(odd_user.stored_name(), "bad\u{7}id");
+        assert_eq!(odd_group.stored_kind(), EntryKind::Group);
+        assert_eq!(odd_group.stored_name(), "");
         let user = User::new(
             UserId::new("ada").expect("a user id"),
             vec![ProviderGroup::from("")],

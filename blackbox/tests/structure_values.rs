@@ -159,14 +159,16 @@ const HAND_READERS: &[(&str, usize)] = &[
 /// `("x", value.clone())`); a table of a word and anything else (a literal, a
 /// variant, a call, `Some(..)`, a struct, `.into()` or `.to_owned()` of
 /// those) is a hand map and is counted. Each row is a word of a set that is a
-/// protocol word here, not the set's value:
+/// protocol word here, not the set's value. `own_db/history.rs`'s `postgres`,
+/// a value of Postgres's `IntervalStyle` setting, is no row any more: it is
+/// not one of our sets' words, and the detector read it as one only while it
+/// sat in a tuple; it is a `Setting` now.
 ///
 /// - `config.rs` 4: `error`/`warn` are the log level's own reader (a
 ///   `Level` of `tracing`, not our `Outcome`/`Severity` words) and
 ///   `http`/`https` the URL schemes of an issuer address;
 /// - `outbound/request.rs` 1: the `host` header of an Application's outbound
 ///   request (other people's protocol);
-/// - `own_db/history.rs` 1: Postgres's `IntervalStyle` value `postgres`;
 /// - `structure/catalogs.rs` 2: the catalog text `t` (`pg_catalog` booleans);
 /// - `tool/browser.rs` 2: the URL schemes `http`/`https` the tool opens;
 /// - `tool/mod.rs` 1: the `--identity` word `none`, read in the one reader
@@ -177,7 +179,6 @@ const HAND_READERS: &[(&str, usize)] = &[
 const WORD_LITERALS: &[(&str, usize)] = &[
     ("crates/vibe/src/config.rs", 4),
     ("crates/vibe/src/outbound/request.rs", 1),
-    ("crates/vibe/src/own_db/history.rs", 1),
     ("crates/vibe/src/structure/catalogs.rs", 2),
     ("crates/vibe/src/tool/browser.rs", 2),
     ("crates/vibe/src/tool/mod.rs", 1),
@@ -284,8 +285,13 @@ const NAMED_TEXT_PARAMETERS: &[(&str, usize)] = &[
 ///   `EntryIn.group` become a type in `into_asked`, with `entry-bounds`);
 /// - filters and forms as typed: `api/queries.rs` 6 (`LogParams`,
 ///   `LogQuery`, an admin's filter on the Operation log: an invalid value
-///   must match nothing, as before), `dashboard/admin.rs` 4 and
-///   `dashboard/admin_pages.rs` 4 (forms and the admin's typed filter);
+///   must match nothing, as before), `dashboard/admin.rs` 5 (the `group` of
+///   the Resource page's query, the revoke's query, the revoke's form, the
+///   Grant form's reading and its one-field reading: `ResourceParams`,
+///   `RevokeParams`, `GrantFields`, `GrantRead`, `GroupField`; the text typed
+///   is shown again beside the refusal of an invalid one, which a `Group`
+///   cannot hold) and `dashboard/admin_pages.rs`
+///   4 (the forms' fields and the admin's typed filter);
 /// - history as written: `oplog.rs` 10 (`Entry` carries the runner's
 ///   application and user texts, and `resource` as Application code sent it,
 ///   because a refused operation on a non-name is logged with that text;
@@ -322,7 +328,7 @@ const NAMED_FIELDS_AS_TEXT: &[(&str, usize)] = &[
     ("crates/vibe/src/api/queries.rs", 6),
     ("crates/vibe/src/api/wire.rs", 18),
     ("crates/vibe/src/app_logs.rs", 5),
-    ("crates/vibe/src/dashboard/admin.rs", 4),
+    ("crates/vibe/src/dashboard/admin.rs", 5),
     ("crates/vibe/src/dashboard/admin_pages.rs", 4),
     ("crates/vibe/src/executor/identity.rs", 2),
     ("crates/vibe/src/executor/mod.rs", 2),

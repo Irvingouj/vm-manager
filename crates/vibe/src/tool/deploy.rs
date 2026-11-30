@@ -82,7 +82,7 @@ use super::project_tools::{
     Bounded, Cx, DEFAULT_TIMEOUT, Scratch, Signals, TEXT_BYTES, Who, ended, node_is_there,
     own_folder_failed, tool_failed,
 };
-use super::pull::{By, Pull};
+use super::pull::{By, FileState, Pull};
 use super::sharing::{entry_words, visible_to_words};
 use super::theirs::Theirs;
 use super::wire::{
@@ -679,7 +679,7 @@ async fn pull_again(
             files: pulled
                 .files
                 .into_iter()
-                .filter_map(|(shown, written)| written.then_some(shown))
+                .filter_map(|file| (file.state == FileState::Written).then_some(file.shown))
                 .collect(),
         }),
         // A Storage Resource not pulled again uses the `storage.json` of the
@@ -840,12 +840,34 @@ impl Sink for Uncommitted {
 
 /// `git <args>` in the project: how it ended, its standard output, and its
 /// words; `git-missing` when there is no `git` on the `PATH`.
-async fn git(cx: &Cx<'_>, args: &[&str]) -> Result<(bool, String, String), Ending> {
+async fn git(cx: &Cx<'_>, args: &[&str]) -> Result<GitRan, Ending> {
     let args: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
     let ran = run_git(cx, &args, KeptOutput::up_to(TEXT_BYTES)).await?;
     let out = ran.out.text();
     let words = cx.words(&ran.err.text(), "");
-    Ok((ran.status.success(), out, words))
+    Ok(GitRan {
+        end: if ran.status.success() {
+            GitEnd::Succeeded
+        } else {
+            GitEnd::Failed
+        },
+        out,
+        words,
+    })
+}
+
+/// How a `git` ended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GitEnd {
+    Succeeded,
+    Failed,
+}
+
+/// What a `git` came to: how it ended, its standard output and its words.
+struct GitRan {
+    end: GitEnd,
+    out: String,
+    words: String,
 }
 
 async fn run_git<O: Sink>(
@@ -883,16 +905,20 @@ async fn committed(cx: &Cx<'_>) -> Result<String, Ending> {
             ),
         )
     };
-    let (ok, prefix, words) = git(cx, &["rev-parse", "--show-prefix"]).await?;
-    if !ok {
-        return Err(not_a_repository(&format!("git says: {words}")));
+    let found = git(cx, &["rev-parse", "--show-prefix"]).await?;
+    if found.end == GitEnd::Failed {
+        return Err(not_a_repository(&format!("git says: {}", found.words)));
     }
-    let prefix = prefix.strip_suffix('\n').unwrap_or(&prefix).to_owned();
-    let (ok, head, _) = git(cx, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).await?;
-    if !ok {
+    let prefix = found
+        .out
+        .strip_suffix('\n')
+        .unwrap_or(&found.out)
+        .to_owned();
+    let found = git(cx, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).await?;
+    if found.end == GitEnd::Failed {
         return Err(not_a_repository("the repository has no commit yet"));
     }
-    let head = head.trim().to_owned();
+    let head = found.out.trim().to_owned();
     if head.len() != 40 || !head.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(Ending::new(
             Exit::Failed,
@@ -1085,7 +1111,7 @@ fn loses_nothing(
     let mut items = Vec::new();
     let mut text = String::new();
     for (name, decision) in &stopping {
-        let all: Vec<&Destroyed> = decision.destroyed.iter().map(|(_, d)| d).collect();
+        let all: Vec<&Destroyed> = decision.destroyed.iter().collect();
         lost.push(format!("{name}: {}", data_loss::lost(&all)));
         let statements = data_loss::destroying(&decision.destroyed, &decision.statements);
         text.push_str(&format!(

@@ -59,7 +59,9 @@ impl LogsQuery {
                 .limit
                 .and_then(|limit| u16::try_from(limit.0).ok())
                 .unwrap_or(100),
-            after: self.after.map(|Cursor(id, text)| (id, text)),
+            after: self
+                .after
+                .map(|Cursor(id, given)| app_logs::After { id, given }),
             request: self.request,
         }
     }
@@ -79,17 +81,26 @@ impl<'de> Deserialize<'de> for ResourceAfter {
     }
 }
 
+/// A page asked for: the name it comes after, and how many of them at most.
+pub(super) struct Page<L> {
+    pub after: Option<String>,
+    pub limit: L,
+}
+
 /// `GET /v1/admin/resources`: `?after` (a Resource's name) and `?limit`
 /// (1 to 100, 100 without it).
 pub(super) type ResourcesPageQuery = PageQuery<Limit<100>, ResourceAfter>;
 
 impl ResourcesPageQuery {
-    pub(super) fn into_page(self) -> (Option<String>, usize) {
+    pub(super) fn into_page(self) -> Page<usize> {
         let limit = self
             .limit
             .and_then(|limit| usize::try_from(limit.0).ok())
             .unwrap_or(100);
-        (self.after.map(|after| after.0), limit)
+        Page {
+            after: self.after.map(|after| after.0),
+            limit,
+        }
     }
 }
 
@@ -115,12 +126,15 @@ impl<'de> Deserialize<'de> for ApplicationAfter {
 pub(super) type ApplicationsPageQuery = PageQuery<Limit<100>, ApplicationAfter>;
 
 impl ApplicationsPageQuery {
-    pub(super) fn into_page(self) -> (Option<String>, u8) {
+    pub(super) fn into_page(self) -> Page<u8> {
         let limit = self
             .limit
             .and_then(|limit| u8::try_from(limit.0).ok())
             .unwrap_or(super::MAX_ADMIN_PAGE);
-        (self.after.map(|after| after.0), limit)
+        Page {
+            after: self.after.map(|after| after.0),
+            limit,
+        }
     }
 }
 
@@ -164,18 +178,25 @@ pub(crate) struct LogParams {
     pub(crate) before: Option<String>,
 }
 
+/// A filter of the Operation log and the value it was given, if any.
+pub(crate) struct Given {
+    pub filter: LogFilter,
+    pub value: Option<String>,
+}
+
 impl LogParams {
     /// Each filter with the value it was given, in [`LogFilter`]'s order.
-    pub(crate) fn given(self) -> [(LogFilter, Option<String>); 8] {
+    pub(crate) fn given(self) -> [Given; 8] {
+        let given = |filter, value| Given { filter, value };
         [
-            (LogFilter::User, self.user),
-            (LogFilter::Application, self.application),
-            (LogFilter::Resource, self.resource),
-            (LogFilter::Host, self.host),
-            (LogFilter::Outcome, self.outcome),
-            (LogFilter::Since, self.since),
-            (LogFilter::Until, self.until),
-            (LogFilter::Before, self.before),
+            given(LogFilter::User, self.user),
+            given(LogFilter::Application, self.application),
+            given(LogFilter::Resource, self.resource),
+            given(LogFilter::Host, self.host),
+            given(LogFilter::Outcome, self.outcome),
+            given(LogFilter::Since, self.since),
+            given(LogFilter::Until, self.until),
+            given(LogFilter::Before, self.before),
         ]
     }
 
@@ -183,9 +204,9 @@ impl LogParams {
     /// (1 to 1000, 100 without it).
     pub(super) fn into_asked(self, limit: &OperationLogLimit) -> Result<LogQuery, LogProblem> {
         let mut found = BTreeMap::new();
-        for (name, value) in self.given() {
+        for Given { filter, value } in self.given() {
             if let Some(value) = value {
-                found.insert(name, value);
+                found.insert(filter, value);
             }
         }
         let mut asked = LogQuery::of_filters(found)?;

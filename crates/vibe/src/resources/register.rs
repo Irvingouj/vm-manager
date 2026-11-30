@@ -25,10 +25,10 @@ use super::{
 };
 
 /// The texts of a Resource's row: `description`, `owner` and `contact`.
-struct StoredTexts {
-    description: String,
-    owner: String,
-    contact: String,
+pub struct StoredTexts {
+    pub description: String,
+    pub owner: String,
+    pub contact: String,
 }
 
 impl FromRow for StoredTexts {
@@ -229,7 +229,7 @@ impl Resources {
         description: Option<&str>,
         owner: Option<&str>,
         contact: Option<&str>,
-    ) -> Result<Option<(String, String, String)>, DbError> {
+    ) -> Result<Option<StoredTexts>, DbError> {
         self.database
             .pool()
             .run(async |client: &mut Client| {
@@ -262,7 +262,11 @@ impl Resources {
                     )
                     .await?;
                 transaction.commit().await?;
-                Ok(Some((description, owner, contact)))
+                Ok(Some(StoredTexts {
+                    description,
+                    owner,
+                    contact,
+                }))
             })
             .await
     }

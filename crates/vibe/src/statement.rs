@@ -137,9 +137,13 @@ impl Parsed {
             else {
                 return UNPARSED.to_owned();
             };
-            tokens.push((start, end, token.token()));
+            tokens.push(Scanned {
+                start,
+                end,
+                kind: token.token(),
+            });
         }
-        tokens.sort_by_key(|(start, _, _)| *start);
+        tokens.sort_by_key(|t| t.start);
         rebuild(sql, &tokens).unwrap_or_else(|| UNPARSED.to_owned())
     }
 }
@@ -150,15 +154,24 @@ pub fn without_values(sql: &str) -> String {
     Parsed::of(sql).without_values(sql)
 }
 
+/// A token of the scan: where it starts and ends in the text, and what it
+/// is.
+#[derive(Clone, Copy)]
+struct Scanned {
+    start: usize,
+    end: usize,
+    kind: Token,
+}
+
 /// The text again from its tokens, constants replaced and comments
 /// dropped. `None` when the tokens do not account for every character that
 /// is not white space: then something was not understood, and nothing of
 /// the text is kept.
-fn rebuild(sql: &str, tokens: &[(usize, usize, Token)]) -> Option<String> {
+fn rebuild(sql: &str, tokens: &[Scanned]) -> Option<String> {
     let mut next = highest_parameter(sql, tokens).checked_add(1)?;
     let mut text = String::with_capacity(sql.len().min(MAX_RECORDED_BYTES));
     let mut at = 0;
-    for &(start, end, kind) in tokens {
+    for &Scanned { start, end, kind } in tokens {
         let between = sql.get(at..start)?;
         if !between.chars().all(char::is_whitespace) {
             return None;
@@ -199,11 +212,11 @@ fn is_constant(kind: Token) -> bool {
 }
 
 /// The highest `$n` the statement has, or 0.
-fn highest_parameter(sql: &str, tokens: &[(usize, usize, Token)]) -> u64 {
+fn highest_parameter(sql: &str, tokens: &[Scanned]) -> u64 {
     tokens
         .iter()
-        .filter(|(_, _, kind)| *kind == Token::Param)
-        .filter_map(|&(start, end, _)| sql.get(start..end)?.strip_prefix('$')?.parse().ok())
+        .filter(|t| t.kind == Token::Param)
+        .filter_map(|t| sql.get(t.start..t.end)?.strip_prefix('$')?.parse().ok())
         .max()
         .unwrap_or(0)
 }

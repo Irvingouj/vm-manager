@@ -32,8 +32,14 @@ pub(super) enum Look {
     TooMany,
 }
 
+/// What a look at a project found, and how many entries it looked at.
+pub(super) struct Walked {
+    pub(super) look: Look,
+    pub(super) entries: usize,
+}
+
 /// Looks at the project in `project`; the number of entries looked at.
-pub(super) fn look(project: &Path) -> (Look, usize) {
+pub(super) fn look(project: &Path) -> Walked {
     let mut hash = Sha256::new();
     let mut entries: usize = 0;
     // Folders still to read, each with its path inside the project. Bound:
@@ -55,7 +61,10 @@ pub(super) fn look(project: &Path) -> (Look, usize) {
             };
             entries = entries.saturating_add(1);
             if entries > MAX_ENTRIES {
-                return (Look::TooMany, entries);
+                return Walked {
+                    look: Look::TooMany,
+                    entries,
+                };
             }
             // The entry's own metadata: a link is not followed.
             found.push((entry.file_name(), entry.metadata().ok()));
@@ -97,5 +106,8 @@ pub(super) fn look(project: &Path) -> (Look, usize) {
             }
         }
     }
-    (Look::Seen(hash.finalize().into()), entries)
+    Walked {
+        look: Look::Seen(hash.finalize().into()),
+        entries,
+    }
 }

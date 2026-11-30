@@ -37,20 +37,39 @@ pub enum Json {
     Number(serde_json::Number),
     String(String),
     Array(Vec<Json>),
-    Object(Vec<(String, Json)>),
+    Object(Vec<Member>),
+}
+
+/// One member of an object: its name (the JSON key) and its value.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Member {
+    pub name: String,
+    pub value: Json,
+}
+
+impl Member {
+    fn new(key: &str, value: Json) -> Self {
+        Self {
+            name: key.to_owned(),
+            value,
+        }
+    }
 }
 
 impl Json {
     fn get(&self, key: &str) -> Option<&Json> {
         match self {
-            Self::Object(entries) => entries.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            Self::Object(entries) => entries.iter().find(|m| m.name == key).map(|m| &m.value),
             _ => None,
         }
     }
 
     fn get_mut(&mut self, key: &str) -> Option<&mut Json> {
         match self {
-            Self::Object(entries) => entries.iter_mut().find(|(k, _)| k == key).map(|(_, v)| v),
+            Self::Object(entries) => entries
+                .iter_mut()
+                .find(|m| m.name == key)
+                .map(|m| &mut m.value),
             _ => None,
         }
     }
@@ -121,12 +140,12 @@ impl<'de> Visitor<'de> for JsonVisitor {
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Json, A::Error> {
-        let mut entries: Vec<(String, Json)> = Vec::new();
+        let mut entries: Vec<Member> = Vec::new();
         while let Some((key, value)) = map.next_entry::<String, Json>()? {
             // A key given twice: the last one counts, as JSON readers take it.
-            match entries.iter_mut().find(|(k, _)| *k == key) {
-                Some(entry) => entry.1 = value,
-                None => entries.push((key, value)),
+            match entries.iter_mut().find(|m| m.name == key) {
+                Some(entry) => entry.value = value,
+                None => entries.push(Member { name: key, value }),
             }
         }
         Ok(Json::Object(entries))
@@ -149,8 +168,8 @@ impl Serialize for Json {
             }
             Self::Object(entries) => {
                 let mut map = serializer.serialize_map(Some(entries.len()))?;
-                for (key, value) in entries {
-                    map.serialize_entry(key, value)?;
+                for member in entries {
+                    map.serialize_entry(&member.name, &member.value)?;
                 }
                 map.end()
             }
@@ -440,13 +459,13 @@ fn checked(whole: Json) -> Result<TestUsersFile, FileProblem> {
             access,
         });
     }
-    let (outbound_hosts, outbound_private) = outbound_of(whole.get("outbound"))?;
+    let Outbound { hosts, private } = outbound_of(whole.get("outbound"))?;
     Ok(TestUsersFile {
         whole,
         users: read_users,
         grants: read_grants,
-        outbound_hosts,
-        outbound_private,
+        outbound_hosts: hosts,
+        outbound_private: private,
     })
 }
 
@@ -454,9 +473,12 @@ fn checked(whole: Json) -> Result<TestUsersFile, FileProblem> {
 /// run"): `{ "hosts": [entries], "private": [ranges] }`, both optional, at
 /// most 1,000 entries and 16 ranges, each as the list and the option take
 /// them. What is wrong, where.
-fn outbound_of(value: Option<&Json>) -> Result<(Vec<String>, Vec<String>), FileProblem> {
+fn outbound_of(value: Option<&Json>) -> Result<Outbound, FileProblem> {
     let Some(value) = value else {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok(Outbound {
+            hosts: Vec::new(),
+            private: Vec::new(),
+        });
     };
     if !matches!(value, Json::Object(_)) {
         return Err(FileProblem::Fixed(
@@ -491,7 +513,14 @@ fn outbound_of(value: Option<&Json>) -> Result<(Vec<String>, Vec<String>), FileP
     if let Err(problem) = crate::outbound::PrivateRanges::parse(&private) {
         return Err(FileProblem::OutboundNotRanges(problem));
     }
-    Ok((hosts, private))
+    Ok(Outbound { hosts, private })
+}
+
+/// What `outbound` of the file holds: its hosts and its private ranges, as
+/// written.
+struct Outbound {
+    hosts: Vec<String>,
+    private: Vec<String>,
 }
 
 impl TestUsersFile {
@@ -505,12 +534,12 @@ impl TestUsersFile {
             return false;
         };
         let mut changed = false;
-        if !entries.iter().any(|(k, _)| k == "users") {
-            entries.push(("users".to_owned(), Json::Array(Vec::new())));
+        if !entries.iter().any(|m| m.name == "users") {
+            entries.push(Member::new("users", Json::Array(Vec::new())));
             changed = true;
         }
-        if !entries.iter().any(|(k, _)| k == "grants") {
-            entries.push(("grants".to_owned(), Json::Array(Vec::new())));
+        if !entries.iter().any(|m| m.name == "grants") {
+            entries.push(Member::new("grants", Json::Array(Vec::new())));
             changed = true;
         }
         if let Some(Json::Array(users)) = self.whole.get_mut("users") {
@@ -528,13 +557,10 @@ impl TestUsersFile {
                 }
                 None => {
                     users.push(Json::Object(vec![
-                        ("id".to_owned(), Json::text(BUILDER)),
-                        (
-                            "displayName".to_owned(),
-                            Json::text("The Builder (your own access)"),
-                        ),
-                        ("email".to_owned(), Json::text("builder@example.com")),
-                        ("groups".to_owned(), Json::Array(vec![Json::text(BUILDER)])),
+                        Member::new("id", Json::text(BUILDER)),
+                        Member::new("displayName", Json::text("The Builder (your own access)")),
+                        Member::new("email", Json::text("builder@example.com")),
+                        Member::new("groups", Json::Array(vec![Json::text(BUILDER)])),
                     ]));
                     changed = true;
                 }
@@ -556,9 +582,9 @@ impl TestUsersFile {
                 }
                 None => {
                     grants.push(Json::Object(vec![
-                        ("group".to_owned(), Json::text(BUILDER)),
-                        ("resource".to_owned(), Json::text(resource)),
-                        ("access".to_owned(), Json::text(access)),
+                        Member::new("group", Json::text(BUILDER)),
+                        Member::new("resource", Json::text(resource)),
+                        Member::new("access", Json::text(access)),
                     ]));
                     changed = true;
                 }

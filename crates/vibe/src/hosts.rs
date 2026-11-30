@@ -100,7 +100,7 @@ impl Surface {
 fn reached_of(headers: &hyper::HeaderMap, domain: &str) -> Option<Reached> {
     // One allocation for the host, lower-cased; the name under the domain,
     // when there is one, is copied once a request.
-    let (host, port) = headers.get(HOST).and_then(ingress::host_name)?;
+    let ingress::HostName { name: host, port } = headers.get(HOST).and_then(ingress::host_name)?;
     let name = ingress::name_under(&host, domain).map(str::to_owned);
     Some(Reached { host, name, port })
 }

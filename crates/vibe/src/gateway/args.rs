@@ -634,7 +634,7 @@ fn key_map(key: BTreeMap<String, KeyValue>) -> Map<String, Value> {
 /// given, neither longer than 63 bytes; `key` an object whose values are
 /// each null, a string, a number or a boolean; `limit` an integer from 1 to
 /// 1000; `before` a string of decimal digits; `values` as for `query`.
-pub fn read_history(args: &Args) -> Result<(authz::Actor, HistoryRead), Malformed> {
+pub fn read_history(args: &Args) -> Result<HistoryAsked, Malformed> {
     let wire: HistoryWire = read(&args.0, Problem::HistoryShape)?;
     let own = got(wire.own)?;
     let actor = got(wire.actor)?;
@@ -662,9 +662,9 @@ pub fn read_history(args: &Args) -> Result<(authz::Actor, HistoryRead), Malforme
         }
         Some(_) => return Err(Malformed(Problem::Before)),
     };
-    Ok((
-        actor.unwrap_or(authz::Actor::User),
-        HistoryRead {
+    Ok(HistoryAsked {
+        actor: actor.unwrap_or(authz::Actor::User),
+        read: HistoryRead {
             schema,
             table,
             key: key.map(|key| key_map(key.0)),
@@ -672,7 +672,13 @@ pub fn read_history(args: &Args) -> Result<(authz::Actor, HistoryRead), Malforme
             before,
             values: values.unwrap_or_default(),
         },
-    ))
+    })
+}
+
+/// A `history` call read: who it is as, and what it asks for.
+pub struct HistoryAsked {
+    pub actor: authz::Actor,
+    pub read: HistoryRead,
 }
 
 // -------------------------------------------------------------------- storage
@@ -1255,7 +1261,7 @@ mod tests {
             history(&json!({"own": true, "table": "t", "values": 1})),
             Some(Problem::Values)
         );
-        let (actor, read) = read_history(&Args::of(json!({
+        let HistoryAsked { actor, read } = read_history(&Args::of(json!({
             "own": true, "as": "application", "table": "t", "key": {"id": 1, "n": null},
             "limit": 5, "before": "99999999999999999999", "values": "text"
         })))

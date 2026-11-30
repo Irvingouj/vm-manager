@@ -174,7 +174,10 @@ pub async fn exchange(
     request: Request<Payload>,
     uploaded: &Arc<AtomicU8>,
 ) -> Result<Head, Failed> {
-    let (mut sender, connection) = crate::client::handshake(
+    let crate::client::Handshaken {
+        mut sender,
+        connection,
+    } = crate::client::handshake(
         stream,
         Some(crate::client::Limits {
             max_headers: MOST_HEADERS,

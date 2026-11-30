@@ -18,7 +18,8 @@ use super::extract::{
     Administrator, ApiJson, ApiJsonOrEmpty, NoMembers, Sends, Signed, WrongMethod,
 };
 use super::forms::{
-    ChangeIn, CreateIn, FormProblem, GoBackIn, OfContributors, OfSharing, VersionIn, list_form,
+    ChangeIn, CreateIn, FormProblem, GoBackIn, NewApplication, OfContributors, OfSharing,
+    VersionIn, list_form,
 };
 use super::inputs::{ApiQuery, AppName, Named, VersionPath};
 use super::queries::{LogsQuery, VersionsQuery};
@@ -33,7 +34,7 @@ use crate::log;
 use crate::platform_db::DbError;
 use crate::registry::{
     ApplicationName, ApplicationRecord, Change, Changed, Created, Entry, List, Listing, Sent,
-    Standing, Switch, WentBack,
+    Standing, Switch, SwitchChange, Switched, WentBack,
 };
 use crate::user::User;
 use crate::version_number::{GoBack, VersionNumber};
@@ -344,7 +345,7 @@ impl Api {
         user: &User,
         request: CreateIn,
     ) -> Result<Answer, ApiError> {
-        let (name, description) = request.into_name()?;
+        let NewApplication { name, description } = request.into_name()?;
         let created = self
             .registry
             .create_application(&name, description.as_deref(), user.id.as_str())
@@ -676,11 +677,11 @@ impl Api {
         self.existing(name).await?;
         body.read()?;
         match self.switch(user, name, switch).await? {
-            Some((application, changed)) => Ok(Answer::json(
+            Some(switched) => Ok(Answer::json(
                 StatusCode::OK,
                 &SwitchedView {
-                    application: self.view(&application, user),
-                    changed,
+                    application: self.view(&switched.application, user),
+                    changed: switched.change == SwitchChange::Made,
                 },
             )),
             // Gone meanwhile.
@@ -699,7 +700,7 @@ impl Api {
         user: &User,
         name: &ApplicationName,
         switch: Switch,
-    ) -> Result<Option<(ApplicationRecord, bool)>, DbError> {
+    ) -> Result<Option<Switched>, DbError> {
         self.registry
             .set_disabled(name, switch, user.id.as_str(), ADMIN_READ_TIME)
             .await

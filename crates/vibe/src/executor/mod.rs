@@ -849,13 +849,13 @@ impl Held<'_> {
         } else {
             wire::Checking::Unchecked
         };
-        let (ending, clean) = connection
+        let ended = connection
             .end_transaction(finish, checking, self.pool.limits.grace)
             .await;
-        if clean {
+        if ended.left == wire::Left::Reusable {
             self.pool.give_back(connection);
         }
-        ending
+        ended.result
     }
 
     /// Ends a transaction whose connection was left in an unknown state (a

@@ -682,7 +682,7 @@ impl StorageWork {
                 }
             }
             Ok(done) => {
-                let (rows, answer) = Self::answer(done);
+                let Answered { rows, said: answer } = Self::answer(done);
                 let ending = Ending {
                     outcome: Outcome::Allowed,
                     error: None,
@@ -905,8 +905,8 @@ impl StorageWork {
     /// The answer and the entry's `rows`, for an operation that opens no
     /// body (a get that answered a file is answered in
     /// [`StorageWork::run_open`], its body a stream).
-    pub(super) fn answer(done: Done) -> (Option<u64>, Said) {
-        match done {
+    pub(super) fn answer(done: Done) -> Answered {
+        let (rows, said) = match done {
             Done::Head(None) | Done::Get(None) => (Some(0), Said::ok_null()),
             Done::Head(Some(metadata)) => (Some(1), Said::ok(&Some(info_of(&metadata)))),
             Done::Get(Some(_)) => {
@@ -926,8 +926,16 @@ impl StorageWork {
                     }),
                 )
             }
-        }
+        };
+        Answered { rows, said }
     }
+}
+
+/// What an operation that opens no body answers: the entry's `rows`, and
+/// the answer.
+pub(super) struct Answered {
+    pub rows: Option<u64>,
+    pub said: Said,
 }
 
 /// Feeds a get's opened file into the stream the code reads: a chunk a

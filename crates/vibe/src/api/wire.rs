@@ -1222,7 +1222,7 @@ mod view_tests {
     use super::*;
     use crate::api::extract::ApiJson;
     use crate::api::forms::{
-        ChangeIn, CreateIn, GoBackIn, OfContributors, OfSharing, read_version,
+        ChangeIn, CreateIn, GoBackIn, NewApplication, OfContributors, OfSharing, read_version,
     };
     use crate::registry::{Asked, List};
 
@@ -1506,7 +1506,10 @@ mod view_tests {
                 json!({"name": "shop", "description": description})
             );
             let read = ApiJson::<CreateIn>::parse(&text).expect("taken");
-            let (name, read_description) = read
+            let NewApplication {
+                name,
+                description: read_description,
+            } = read
                 .into_name()
                 .map_err(|error| error.reason().word())
                 .expect("a name");
@@ -1815,7 +1818,7 @@ mod view_tests {
 
     #[test]
     fn the_location_and_grant_bodies_are_taken_by_the_strict_readers() {
-        use crate::api::forms::{GrantIn, LocationIn};
+        use crate::api::forms::{GrantAsked, GrantIn, LocationIn};
         let location = LocationBody {
             backend: Backend::Directory,
             directory: "/srv/other".into(),
@@ -1839,7 +1842,7 @@ mod view_tests {
                 serde_json::to_value(&body).expect("written"),
                 json!({"group": "devs", "access": access.word()})
             );
-            let (group, level) = ApiJson::<GrantIn>::parse(&text_of(&body))
+            let GrantAsked { group, level } = ApiJson::<GrantIn>::parse(&text_of(&body))
                 .expect("taken")
                 .into_grant()
                 .expect("taken");

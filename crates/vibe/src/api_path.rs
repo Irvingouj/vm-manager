@@ -89,7 +89,10 @@ pub(crate) enum ApiPath<'a> {
     /// A Resource's Grants, listed or given.
     Access(&'a str),
     /// A Grant of a Resource to a Group, ended.
-    GroupAccess(&'a str, &'a str),
+    GroupAccess {
+        resource: &'a str,
+        group: &'a str,
+    },
     Structure(&'a str),
     Connection(&'a str),
     Location(&'a str),
@@ -125,7 +128,7 @@ impl ApiPath<'_> {
             Self::Resources => ApiPattern::Resources,
             Self::Resource(_) => ApiPattern::Resource,
             Self::Access(_) => ApiPattern::Grants,
-            Self::GroupAccess(..) => ApiPattern::Grant,
+            Self::GroupAccess { .. } => ApiPattern::Grant,
             Self::Structure(_) => ApiPattern::Structure,
             Self::Connection(_) => ApiPattern::Connection,
             Self::Location(_) => ApiPattern::Location,
@@ -201,7 +204,7 @@ impl fmt::Display for ApiPath<'_> {
                 number = n.to_string();
                 (Some(a), Some(number.as_str()))
             }
-            Self::GroupAccess(a, b) => (Some(a), Some(b)),
+            Self::GroupAccess { resource, group } => (Some(resource), Some(group)),
             Self::Me
             | Self::Installation
             | Self::ToolSignIns
@@ -325,7 +328,10 @@ mod tests {
             ApiPath::Resources,
             ApiPath::Resource(name),
             ApiPath::Access(name),
-            ApiPath::GroupAccess(name, group),
+            ApiPath::GroupAccess {
+                resource: name,
+                group,
+            },
             ApiPath::Structure(name),
             ApiPath::Connection(name),
             ApiPath::Location(name),
@@ -428,7 +434,7 @@ mod tests {
                     ApiPath::Version(..) => {
                         format!("name={} number=7", encoded(name))
                     }
-                    ApiPath::GroupAccess(..) => {
+                    ApiPath::GroupAccess { .. } => {
                         format!("name={} group={}", encoded(name), encoded(group))
                     }
                     ApiPath::OutboundHost(_) => format!("entry={}", encoded(name)),

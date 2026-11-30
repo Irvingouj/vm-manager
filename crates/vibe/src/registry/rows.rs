@@ -173,7 +173,10 @@ pub(super) async fn person_of<C: Prepared>(client: &C, email: &str) -> Result<Pe
 
 /// The kinds and the names of `entries`, as two arrays for `unnest`.
 fn arrays(entries: &[Named]) -> (Vec<EntryKind>, Vec<&str>) {
-    entries.iter().map(Named::stored).unzip()
+    (
+        entries.iter().map(Named::stored_kind).collect(),
+        entries.iter().map(Named::stored_name).collect(),
+    )
 }
 
 /// Removes `entries` (those there) from the list `list` of the Application

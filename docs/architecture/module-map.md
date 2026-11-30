@@ -62,7 +62,7 @@ The package `vibe` (`crates/vibe`) is one crate: the platform program (`vibe ser
 - `storage`: Storage: files under the installation's storage root.
 - `tool_credentials`: the credentials the tool signs in to the API with.
 - `usage`: how many requests each User made of each Application, by day.
-- `structure`: the Structure puller.
+- `structure`: the Structure puller, and `TableName` (`schema` and `name` of a table, written as the pair `[schema, name]`), which the Own-database provisioner and the tool name tables with.
 - `setup`: the setup credential.
 - `own_db`: the Own-database provisioner and migrator.
 - `resources`: the Resources and their Grants, in memory in step with the platform database.

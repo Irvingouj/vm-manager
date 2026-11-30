@@ -1661,7 +1661,11 @@ async fn revoke(args: &RevokeArgs) -> Result<Done, Ending> {
     let answer: GrantRevoked<'static> = send_signed_in(
         &kept,
         Method::DELETE,
-        &ApiPath::GroupAccess(args.resource.as_str(), args.group.as_str()).target(),
+        &ApiPath::GroupAccess {
+            resource: args.resource.as_str(),
+            group: args.group.as_str(),
+        }
+        .target(),
         &(),
     )
     .await?;

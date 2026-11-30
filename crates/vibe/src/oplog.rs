@@ -106,6 +106,22 @@ fn own_database(entry: &Entry<'_>) -> bool {
     entry.resource.is_none() && entry.operation != Operation::Fetch
 }
 
+/// What [`OperationLog::filtered`] read: the entries, oldest first, and
+/// whether an older entry matches.
+pub struct Filtered {
+    pub entries: Vec<LoggedEntry>,
+    pub older: Older,
+}
+
+/// Whether an entry older than those read matches the filter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Older {
+    /// One does.
+    Match,
+    /// None does.
+    None,
+}
+
 impl OperationLog {
     pub fn new(database: Arc<PlatformDatabase>) -> Self {
         Self { database }
@@ -374,7 +390,7 @@ impl OperationLog {
         filter: &Filter<'_>,
         max_bytes: usize,
         limit_time: Duration,
-    ) -> Result<(Vec<LoggedEntry>, bool), DbError> {
+    ) -> Result<Filtered, DbError> {
         let mut conditions: Vec<Statement> = Vec::new();
         let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = Vec::new();
         for (column, value) in [
@@ -467,9 +483,13 @@ impl OperationLog {
             taken = taken.saturating_add(size);
             entries.push(entry);
         }
-        let more = i64::try_from(entries.len()).map_or(true, |kept| kept < matched);
+        let older = if i64::try_from(entries.len()).map_or(true, |kept| kept < matched) {
+            Older::Match
+        } else {
+            Older::None
+        };
         entries.reverse();
-        Ok((entries, more))
+        Ok(Filtered { entries, older })
     }
 
     /// The entries of the request `request`, oldest first, as the API

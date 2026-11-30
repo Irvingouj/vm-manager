@@ -86,8 +86,6 @@ use super::{
 use crate::answer::ErrorWords;
 use crate::open::Open;
 use crate::registry::ApplicationName;
-use crate::resource_name::ResourceName;
-use crate::resources::ResourceKind;
 use crate::runner;
 use crate::sent::Sent;
 use crate::server::{self, Handler};
@@ -725,9 +723,12 @@ async fn look_at(project: &Path) -> Looked {
     // Copied: the walk owns its path on its own thread; once a look.
     let project = project.to_path_buf();
     let started = tokio::time::Instant::now();
-    let (look, entries) = run::off_thread(move || walk::look(&project))
+    let walk::Walked { look, entries } = run::off_thread(move || walk::look(&project))
         .await
-        .unwrap_or((Look::TooMany, 0));
+        .unwrap_or(walk::Walked {
+            look: Look::TooMany,
+            entries: 0,
+        });
     let looked = Looked {
         look,
         entries,
@@ -1252,7 +1253,7 @@ impl Front {
     async fn users(
         &self,
         pulled_names: Pulled,
-    ) -> Result<(TestUsersFile, Vec<(ResourceName, ResourceKind)>), Ending> {
+    ) -> Result<(TestUsersFile, Vec<standins::PulledName>), Ending> {
         let with_pulled = pulled_names == Pulled::Listed;
         let kinds = if with_pulled {
             self.manifest_kinds().await
@@ -1267,7 +1268,7 @@ impl Front {
             } else {
                 Vec::new()
             };
-            pulled.sort_by(|a, b| a.0.cmp(&b.0));
+            pulled.sort_by(|a, b| a.resource.cmp(&b.resource));
             Ok((file, pulled))
         })
         .await
@@ -1284,8 +1285,8 @@ impl Front {
             .uri()
             .query()
             .map(page::form_fields)
-            .and_then(|fields| fields.into_iter().find(|(n, _)| n == "next"))
-            .map(|(_, v)| v);
+            .and_then(|fields| fields.into_iter().find(|f| f.name == "next"))
+            .map(|f| f.value);
         let next = page::local_path(next.as_deref());
         let chosen = Self::chosen(request.headers());
         match self.users(Pulled::Listed).await {
@@ -1327,8 +1328,8 @@ impl Front {
         let field = |name: &str| {
             fields
                 .iter()
-                .find(|(n, _)| n == name)
-                .map(|(_, v)| v.as_str())
+                .find(|f| f.name == name)
+                .map(|f| f.value.as_str())
         };
         let next = page::local_path(field("next"));
         let (file, pulled) = match self.users(Pulled::Listed).await {
@@ -1603,9 +1604,9 @@ async fn read_body(body: Incoming, limit: usize) -> Option<Bytes> {
 /// The request a `vibe request` sent.
 fn wanted_of(sent: control::RequestBody) -> Option<Wanted> {
     let mut headers = Vec::new();
-    for (name, value) in &sent.headers {
-        let name = HeaderName::from_bytes(name.as_bytes()).ok()?;
-        let value = HeaderValue::from_bytes(&crate::hex::decode(value)?).ok()?;
+    for sent_header in &sent.headers {
+        let name = HeaderName::from_bytes(sent_header.name.as_bytes()).ok()?;
+        let value = HeaderValue::from_bytes(&crate::hex::decode(&sent_header.value_hex)?).ok()?;
         headers.push((name, value));
     }
     Some(Wanted {
@@ -1647,8 +1648,8 @@ fn rebuilt_words(brought: &Brought, url: &str) -> String {
     let made: Vec<String> = brought
         .standins
         .iter()
-        .filter(|(_, made)| *made)
-        .map(|(resource, _)| Theirs::from(resource.as_str()).to_string())
+        .filter(|placed| placed.origin == standins::Origin::Made)
+        .map(|placed| Theirs::from(placed.resource.as_str()).to_string())
         .collect();
     if !made.is_empty() {
         words.push_str(&format!("; stand-ins made: {}", made.join(", ")));
@@ -1657,9 +1658,9 @@ fn rebuilt_words(brought: &Brought, url: &str) -> String {
         let storages: Vec<String> = brought
             .storages
             .iter()
-            .map(|(resource, made)| {
-                let resource = Theirs::from(resource.as_str());
-                if *made {
+            .map(|placed| {
+                let resource = Theirs::from(placed.resource.as_str());
+                if placed.origin == standins::Origin::Made {
                     format!("{resource} (made, .vibe/local/storage/{resource})")
                 } else {
                     format!("{resource} (.vibe/local/storage/{resource})")
@@ -1671,7 +1672,13 @@ fn rebuilt_words(brought: &Brought, url: &str) -> String {
     let loaded: Vec<String> = brought
         .test_rows
         .iter()
-        .map(|(file, rows)| format!("{} ({rows} rows)", Theirs::from(file.as_str())))
+        .map(|loaded| {
+            format!(
+                "{} ({} rows)",
+                Theirs::from(loaded.name.as_str()),
+                loaded.rows
+            )
+        })
         .collect();
     if !loaded.is_empty() {
         words.push_str(&format!("; test rows loaded: {}", loaded.join(", ")));

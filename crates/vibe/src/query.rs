@@ -29,26 +29,36 @@ use serde::de::{DeserializeOwned, IntoDeserializer, Visitor};
 #[error("a key or a value has a broken escape")]
 pub struct BrokenEscape;
 
-/// The pairs of `text`, split on `&` and `=` and decoded strictly.
-pub fn pairs_of(text: &str) -> Result<Vec<(String, String)>, BrokenEscape> {
+/// One parameter of a query or a field of a form, decoded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Field {
+    pub name: String,
+    pub value: String,
+}
+
+/// The fields of `text`, split on `&` and `=` and decoded strictly.
+pub fn pairs_of(text: &str) -> Result<Vec<Field>, BrokenEscape> {
     text.split('&')
         .map(|pair| {
             let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-            let key = crate::percent::decode_with(key, crate::percent::Plus::Space)
+            let name = crate::percent::decode_with(key, crate::percent::Plus::Space)
                 .ok_or(BrokenEscape)?;
             let value = crate::percent::decode_with(value, crate::percent::Plus::Space)
                 .ok_or(BrokenEscape)?;
-            Ok((key, value))
+            Ok(Field { name, value })
         })
         .collect()
 }
 
 /// `pairs` read as `T`, as serde reads a map of text.
 pub fn deserialize<T: DeserializeOwned, E: serde::de::Error>(
-    pairs: impl IntoIterator<Item = (String, String)>,
+    pairs: impl IntoIterator<Item = Field>,
 ) -> Result<T, E> {
-    let reader =
-        MapDeserializer::<_, E>::new(pairs.into_iter().map(|(key, value)| (key, Text(value))));
+    let reader = MapDeserializer::<_, E>::new(
+        pairs
+            .into_iter()
+            .map(|field| (field.name, Text(field.value))),
+    );
     T::deserialize(reader)
 }
 
@@ -74,7 +84,7 @@ pub fn read<T: DeserializeOwned, E: serde::de::Error>(text: &str) -> Result<T, U
     let reader = MapDeserializer::<_, E>::new(
         pairs_of(text)?
             .into_iter()
-            .map(|(key, value)| (key, Text(value))),
+            .map(|field| (field.name, Text(field.value))),
     );
     let declared = Cell::new(&[][..]);
     let named = Declared {

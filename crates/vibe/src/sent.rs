@@ -261,16 +261,22 @@ pub struct SentWatch {
 }
 
 /// The control a handler is given and the watch its connection keeps.
-pub fn pair() -> (SentControl, SentWatch) {
+pub fn pair() -> SentPair {
     let (streaming, streaming_rx) = watch::channel(false);
     let (cut, cut_rx) = watch::channel(0_u64);
-    (
-        SentControl { streaming, cut },
-        SentWatch {
+    SentPair {
+        control: SentControl { streaming, cut },
+        watch: SentWatch {
             streaming: streaming_rx,
             cut: cut_rx,
         },
-    )
+    }
+}
+
+/// The two ends of [`pair`].
+pub struct SentPair {
+    pub control: SentControl,
+    pub watch: SentWatch,
 }
 
 impl SentControl {
