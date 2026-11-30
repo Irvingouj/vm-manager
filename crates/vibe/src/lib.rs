@@ -86,6 +86,7 @@ pub mod calendar;
 pub mod check;
 pub mod client;
 pub mod clock;
+pub mod config;
 pub mod cookies;
 pub mod credentials;
 pub mod dashboard;

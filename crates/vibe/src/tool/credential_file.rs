@@ -192,7 +192,7 @@ pub struct Place {
 impl Place {
     /// The folder from the environment; a message when there is none.
     pub fn from_environment() -> Result<Self, Problem> {
-        match super::user_folder("XDG_CONFIG_HOME", ".config") {
+        match crate::config::settings().config_folder() {
             Some(config) => Ok(Self {
                 folder: config.join("vibe"),
             }),

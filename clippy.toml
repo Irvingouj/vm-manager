@@ -25,6 +25,24 @@ allow-indexing-slicing-in-tests = true
 # Never an unbounded channel (AGENTS.md, Rust rules): every queue has a stated
 # bound and a stated behaviour when full. `allow-invalid` keeps the entries for
 # crates we do not depend on (yet) from being reported as unresolved paths.
+# Not here, though rule 27 says it: std::env::{var, var_os, vars, vars_os, args,
+# args_os, set_var, remove_var}. Clippy reads every target of the workspace, and
+# files this effort may not edit trip each entry (crates/vibe/src/main.rs's
+# database_address; crates/vibe/build.rs and the black-box harness in
+# blackbox/src, which is a different program that sets and reads variables of
+# its own). blackbox/tests/structure_config.rs holds the program's source with a
+# counted table that only shrinks. The entries, to add when main.rs's line is
+# gone and the harness and the build script are given #[expect(clippy::disallowed_methods, reason = "..")]
+# (and crates/vibe/src/config.rs, the one home, the same):
+# { path = "std::env::var", reason = "the environment is read once, by crate::config (AGENTS.md, rule 27)" },
+# { path = "std::env::var_os", reason = "the environment is read once, by crate::config (AGENTS.md, rule 27)" },
+# { path = "std::env::vars", reason = "the environment is read once, by crate::config (AGENTS.md, rule 27)" },
+# { path = "std::env::vars_os", reason = "the environment is read once, by crate::config (AGENTS.md, rule 27)" },
+# { path = "std::env::args", reason = "the command line is read by clap, once (AGENTS.md, rule 27)" },
+# { path = "std::env::args_os", reason = "the command line is read by clap, once (AGENTS.md, rule 27)" },
+# { path = "std::env::set_var", reason = "the process's environment is not changed by the program (AGENTS.md, rule 27)" },
+# { path = "std::env::remove_var", reason = "the process's environment is not changed by the program (AGENTS.md, rule 27)" },
+
 disallowed-methods = [
   { path = "getrandom::getrandom", reason = "the one source of randomness is crate::random (AGENTS.md, rule 19)", allow-invalid = true },
   { path = "uuid::Uuid::new_v4", reason = "the one source of randomness is crate::random (AGENTS.md, rule 19): crate::random::uuid()", allow-invalid = true },

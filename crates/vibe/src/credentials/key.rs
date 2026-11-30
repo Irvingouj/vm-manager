@@ -13,9 +13,6 @@
 //! `<hidden>` and nothing of the key, and no message
 //! about the variable ever repeats its value.
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
-
 use crate::hidden::{Hidden, HiddenKey};
 use crate::random;
 
@@ -41,7 +38,7 @@ impl From<KeyProblem> for String {
 }
 
 /// The variable that holds the key.
-pub const VARIABLE: &str = "VIBE_SECRET_KEY";
+pub const VARIABLE: &str = crate::config::Variable::SecretKey.name();
 
 /// How many bytes the key is.
 pub const KEY_BYTES: usize = 32;
@@ -55,29 +52,19 @@ impl InstallationKey {
     /// message naming the variable, never its value, when it is set to
     /// anything but 32 bytes in base64 (empty included).
     pub fn from_environment() -> Result<Option<Self>, KeyProblem> {
-        let Some(value) = std::env::var_os(VARIABLE) else {
-            return Ok(None);
-        };
-        let wrong = || {
-            format!(
-                "{VARIABLE} is not an installation's key: it must be 32 random bytes in base64, as `openssl rand -base64 32` makes them"
-            )
-        };
-        let value = value
-            .into_string()
-            .map_err(|_| KeyProblem::Wrong(wrong()))?;
-        Ok(Some(Self::from_base64(&value, wrong)?))
+        // Read now and handed over: no copy is kept by the configuration.
+        match crate::config::installation_key() {
+            Ok(key) => Ok(key.map(Self)),
+            Err(problem) => Err(KeyProblem::Wrong(problem.to_string())),
+        }
     }
 
     /// The key of this base64 text, whose problem `wrong` says in words
     /// that never repeat the text: 32 bytes in base64, and nothing else.
     pub fn from_base64(text: &str, wrong: impl Fn() -> String) -> Result<Self, KeyProblem> {
-        let bytes = STANDARD
-            .decode(text.trim())
-            .map_err(|_| KeyProblem::Wrong(wrong()))?;
-        let key = <[u8; KEY_BYTES]>::try_from(bytes.as_slice())
-            .map_err(|_| KeyProblem::Wrong(wrong()))?;
-        Ok(Self(Hidden::new(key)))
+        crate::config::key_from_base64(text)
+            .map(Self)
+            .ok_or_else(|| KeyProblem::Wrong(wrong()))
     }
 
     /// 32 bytes from the operating system's random source; `None` when it

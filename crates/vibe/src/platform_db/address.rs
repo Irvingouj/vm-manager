@@ -10,7 +10,7 @@ use crate::host_port::{self, HostPort, SplitProblem};
 use crate::percent::Refused;
 
 /// The environment variable that names the platform database.
-pub const VARIABLE: &str = "VIBE_DATABASE_URL";
+pub const VARIABLE: &str = crate::config::Variable::DatabaseUrl.name();
 
 /// The form `VIBE_DATABASE_URL` takes, for messages.
 pub const FORM: &str = "postgres://<role>:<password>@<host>:<port>/<platform database>";
