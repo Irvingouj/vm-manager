@@ -767,7 +767,10 @@ async fn load_own(target: &Target<'_>, file: &RowsFile) -> Result<u64, Ending> {
             return Err(PgFailed::new(STEP, WHAT, Cause::Server(None)).ending(name));
         }
     };
-    let request = format!("test-rows-{}", uuid::Uuid::new_v4());
+    let Ok(request_id) = crate::random::uuid() else {
+        return Err(PgFailed::new(STEP, WHAT, Cause::Server(None)).ending(name));
+    };
+    let request = format!("test-rows-{request_id}");
     let label = Label {
         user: "test-rows",
         application: target.application,

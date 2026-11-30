@@ -130,6 +130,10 @@ pub(super) enum Reserved {
     Full,
     /// The request is over.
     Ended,
+    /// The operating system gave no randomness for the id: the transaction
+    /// cannot be told apart from a guessable one, so none is made
+    /// (`unavailable`).
+    NoRandomness,
 }
 
 /// A transaction just added to the request: what its task is given.
@@ -169,8 +173,8 @@ impl Transactions {
 
     /// Adds a transaction on `resource` (`None`: the own database) acting
     /// as `actor`, unless [`PER_REQUEST`] are open. Its id is made here:
-    /// 64 hex digits from the operating system's random source (two version
-    /// 4 UUIDs, 244 random bits), which cannot be guessed.
+    /// 64 hex digits from `crate::random` (two version 4 UUIDs, 244 random
+    /// bits), which cannot be guessed; with no randomness there is none.
     pub(super) fn reserve(
         &self,
         resource: Option<&str>,
@@ -185,11 +189,15 @@ impl Transactions {
         if open.handles.len() >= PER_REQUEST {
             return Reserved::Full;
         }
-        let id: Arc<str> = Arc::from(format!(
-            "{}{}",
-            uuid::Uuid::new_v4().simple(),
-            uuid::Uuid::new_v4().simple()
-        ));
+        let id: Arc<str> = match (crate::random::uuid(), crate::random::uuid()) {
+            (Ok(first), Ok(second)) => Arc::from(format!("{}{}", first.simple(), second.simple())),
+            (Err(_), _) | (_, Err(_)) => {
+                log::report(&crate::random::RandomnessFailed {
+                    wanted: crate::random::Wanted::TransactionId,
+                });
+                return Reserved::NoRandomness;
+            }
+        };
         let (commands, receiver) = mpsc::channel(QUEUE);
         let (alive, signal) = oneshot::channel();
         open.handles.push(Handle {

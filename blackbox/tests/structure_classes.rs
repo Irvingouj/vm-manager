@@ -454,6 +454,137 @@ fn the_scanner_reads_what_it_should() {
     assert_eq!(f.randomness, 1);
 }
 
+/// What a macro's arguments hold is read: as expressions where they parse as
+/// a comma-separated list (`format!`, `write!`, `println!`, `assert*!`,
+/// `vec![a, b]`, `matches!` when its pattern is an expression), as tokens
+/// where they do not (`select!`'s arms, `json!`, `vec![x; n]`, a pattern with a
+/// guard): paths resolved through the file's imports, methods with their number
+/// of arguments, string literals. One sample for each form and each detector.
+#[test]
+fn what_is_inside_a_macro_is_read_too() {
+    use scan::facts_of;
+    // Randomness: a path (aliased too), a literal, in each form.
+    for code in [
+        r#"fn f() { let a = format!("{}", uuid::Uuid::new_v4()); }"#,
+        r#"fn f() { write!(w, "{} {}", 1, Uuid::new_v4()); }"#,
+        r#"fn f() { println!("{}", getrandom::fill(&mut b)); }"#,
+        r#"fn f() { assert_eq!(a, uuid::Uuid::new_v4()); }"#,
+        r#"fn f() { assert!(matches!(x, Some(_)), "{}", uuid::Uuid::new_v4()); }"#,
+        r#"fn f() { let v = vec![uuid::Uuid::new_v4(), b]; }"#,
+        // Not a list of expressions: tokens.
+        r#"fn f() { let v = vec![uuid::Uuid::new_v4(); 3]; }"#,
+        r#"fn f() { let j = json!({ "id": uuid::Uuid::new_v4().to_string() }); }"#,
+        r#"fn f() { let h = html! { p { (uuid::Uuid::new_v4()) } }; }"#,
+        r#"fn f() { tokio::select! { x = a => { uuid::Uuid::new_v4(); } _ = b => {} } }"#,
+        r#"fn f() { matches!(x, Foo::A(_) if uuid::Uuid::new_v4() == y); }"#,
+        r#"fn f() { let a = format!("{}", ::getrandom::fill(&mut b)); }"#,
+        "use getrandom as g;\nfn f() { format!(\"{:?}\", g::fill(&mut b)); }",
+        "use uuid::Uuid as U;\nfn f() { format!(\"{}\", U::new_v4()); }",
+        r#"fn f() { tokio::select! { _ = a => { open("/dev/urandom"); } } }"#,
+        // A macro in an item position, in a statement, in a pattern's guard,
+        // in a macro in a macro.
+        r#"record! { Event = "e" { id: String = uuid::Uuid::new_v4() } }"#,
+        r#"fn f() { format!("{}", format!("{}", uuid::Uuid::new_v4())); }"#,
+        r#"fn f() { json!({ "a": format!("{}", uuid::Uuid::new_v4()) }); }"#,
+    ] {
+        assert!(facts_of(code).randomness >= 1, "{code}");
+    }
+    // A method or a variable named like a word is not a path to it.
+    for code in [
+        r#"fn f() { format!("{}", x.getrandom()); }"#,
+        r#"fn f() { json!({ "k": x.rand_core() }); }"#,
+        r#"fn f() { let j = json!({ "uuid": a.new_v4() }); }"#,
+        r#"fn f() { format!("{}", uuid::Builder::from_random_bytes(b)); }"#,
+    ] {
+        assert_eq!(facts_of(code).randomness, 0, "{code}");
+    }
+    // Locks, renames, modes, the client, the trust, the sealed forms.
+    for (code, pick) in [
+        (
+            r#"fn f() { format!("{:?}", std::sync::Mutex::new(1)); }"#,
+            (|f: &scan::Facts| f.std_locks) as fn(&scan::Facts) -> usize,
+        ),
+        (
+            r#"fn f() { json!({ "a": std::sync::RwLock::new(1) }); }"#,
+            |f| f.std_locks,
+        ),
+        (
+            r#"fn f() { println!("{:?}", std::fs::rename(a, b)); }"#,
+            |f| f.renames,
+        ),
+        (
+            r#"fn f() { select! { _ = a => { std::fs::rename(a, b); } } }"#,
+            |f| f.renames,
+        ),
+        (r#"fn f() { dbg!(std::fs::set_permissions(p, m)); }"#, |f| {
+            f.modes
+        }),
+        (r#"fn f() { json!({ "m": o.mode(0o600) }); }"#, |f| f.modes),
+        (
+            r#"fn f() { select! { _ = a => { o.set_mode(1); } } }"#,
+            |f| f.modes,
+        ),
+        (
+            r#"fn f() { format!("{:?}", std::os::unix::fs::PermissionsExt::from_mode(1)); }"#,
+            |f| f.modes,
+        ),
+        (
+            r#"fn f() { json!({ "c": rustls::ClientConfig::builder() }); }"#,
+            |f| f.trust_builders,
+        ),
+        (
+            r#"fn f() { assert!(ClientConfig::builder().is_ok()); }"#,
+            |f| f.trust_builders,
+        ),
+        (
+            r#"fn f() { select! { _ = a => { tokio_native_tls::TlsConnector::new(); } } }"#,
+            |f| f.client_words,
+        ),
+        (
+            r#"fn f() { format!("{:?}", hyper::client::conn::http1::handshake(io)); }"#,
+            |f| f.client_words,
+        ),
+        (r#"fn f() { json!({ "s": p.sealed_form() }); }"#, |f| {
+            f.sealed_callers
+        }),
+        (
+            r#"fn f() { format!("{}", crate::hidden::store(a, b)); }"#,
+            |f| f.sealed_callers,
+        ),
+        (r#"fn f() { format!("{}", a.split(':').count()); }"#, |f| {
+            f.colon_splits
+        }),
+        (
+            r#"fn f() { let t = Instant::now(); assert!(t.elapsed() < d); }"#,
+            |f| f.age_compares,
+        ),
+        (
+            r#"fn f() { let t = Instant::now(); assert!(x > 1, "{}", t.elapsed() < d); }"#,
+            |f| f.age_compares,
+        ),
+    ] {
+        assert_eq!(pick(&facts_of(code)), 1, "{code}");
+    }
+    // A hand `Serialize` that exposes a secret inside a macro; a `Drop` that
+    // writes inside one.
+    let f = facts_of(
+        "impl Serialize for A { fn serialize(&self) { write!(w, \"{}\", self.0.expose()); } }\n\
+         impl Serialize for B { fn serialize(&self) { json!({ \"a\": self.0.expose() }); } }\n\
+         impl Serialize for C { fn serialize(&self) { format!(\"{}\", self.0.len()); } }\n\
+         impl Drop for D { fn drop(&mut self) { debug_assert!({ self.0.fill(0); true }); } }\n\
+         impl Drop for E { fn drop(&mut self) { select! { _ = a => { self.0.clear(); } } } }\n\
+         impl Drop for F { fn drop(&mut self) { println!(\"{}\", self.0.len()); } }",
+    );
+    assert_eq!(f.serialize_exposers, ["A", "B"]);
+    assert_eq!(f.drop_writes, ["D", "E"]);
+    // What is a test is still not read, macros or not.
+    let f = facts_of(
+        "#[cfg(test)]\nmod t { fn f() { format!(\"{}\", Uuid::new_v4()); } }\n\
+         #[test]\nfn x() { json!({ \"a\": Uuid::new_v4() }); }",
+    );
+    assert_eq!(f.randomness, 0);
+}
+
 /// A secret is never a bare `String`, bytes or array, in a named field, an
 /// enum variant's field or a tuple: the type of a secret is `Hidden`. A field
 /// that holds sealed bytes, a hash, a name or a map key is not a secret, and

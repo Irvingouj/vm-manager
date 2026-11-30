@@ -4,9 +4,17 @@
 //! `cfg(test)` or `#[test]` skipped by its attribute. Used by
 //! `structure_classes.rs`; every detector has a sample in its self-test.
 //!
-//! Read: what is code in a file. Not read: what is inside a macro's
-//! arguments (`tokio::select!`, `format!`, `matches!`), which `syn` leaves as
-//! tokens.
+//! Read: what is code in a file, and what is inside a macro's arguments
+//! (`format!`, `write!`, `assert!`, `matches!`, `tokio::select!`, `json!`,
+//! `vec!`), which `syn` leaves as tokens: where they parse as comma-separated
+//! expressions (`format!("{}", Uuid::new_v4())`) they are read as expressions
+//! and every detector sees them; where they do not (`select!` arms, `json!`
+//! objects, `vec![x; n]`, a pattern in `matches!`) the tokens are read for
+//! the paths (`a::b::c`, resolved through the file's imports like any path),
+//! the methods (`.name(..)`, with the number of its arguments) and the
+//! string literals they hold, which every detector that looks at those sees
+//! too. What the token reading cannot see is what needs the tree: a
+//! comparison of times, a `fill(0)`, and the locals a macro declares.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -19,10 +27,14 @@
 
 use std::collections::{BTreeMap, HashSet};
 
+use proc_macro2::{Delimiter, Spacing, TokenStream, TokenTree};
+use syn::parse::Parser;
+use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
 use syn::{
     Attribute, BinOp, Expr, ExprAssign, ExprBinary, ExprCall, ExprLit, ExprMethodCall, Fields,
-    ImplItem, Item, ItemFn, ItemImpl, ItemUse, Lit, Local, Pat, Path, TraitItem, Type, UseTree,
+    ImplItem, Item, ItemFn, ItemImpl, ItemUse, Lit, Local, Macro, Pat, Path, Token, TraitItem,
+    Type, UseTree,
 };
 
 /// What a file holds of each concern, counted.
@@ -250,6 +262,102 @@ impl<'ast> Visit<'ast> for Uses {
     }
 }
 
+/// What the tokens of a macro that is no list of expressions hold.
+#[derive(Default)]
+struct Tokens {
+    /// `a::b::c`, as written (an alias is not resolved yet).
+    paths: Vec<Vec<String>>,
+    /// `.name(..)`: the name and how many arguments it is given.
+    methods: Vec<(String, usize)>,
+    /// What a string literal says.
+    strings: Vec<String>,
+}
+
+/// How many arguments a parenthesized group gives: its top-level commas, and
+/// one more when it is not empty.
+fn arguments(group: &proc_macro2::Group) -> usize {
+    let mut commas = 0;
+    let mut any = false;
+    let mut last_comma = false;
+    for token in group.stream() {
+        any = true;
+        last_comma = false;
+        if let TokenTree::Punct(p) = &token {
+            if p.as_char() == ',' {
+                commas += 1;
+                last_comma = true;
+            }
+        }
+    }
+    if !any {
+        0
+    } else if last_comma {
+        commas
+    } else {
+        commas + 1
+    }
+}
+
+fn walk_tokens(stream: TokenStream, out: &mut Tokens) {
+    let tokens: Vec<TokenTree> = stream.into_iter().collect();
+    let punct = |at: usize, c: char, spacing: Option<Spacing>| {
+        matches!(tokens.get(at), Some(TokenTree::Punct(p))
+            if p.as_char() == c && spacing.is_none_or(|s| p.spacing() == s))
+    };
+    let mut i = 0;
+    while i < tokens.len() {
+        match &tokens[i] {
+            TokenTree::Ident(ident) => {
+                if i > 0 && punct(i - 1, '.', None) {
+                    // A method (or a field): its arguments, when it is called.
+                    let args = match tokens.get(i + 1) {
+                        Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis => {
+                            Some(arguments(g))
+                        }
+                        _ => None,
+                    };
+                    if let Some(args) = args {
+                        out.methods.push((ident.to_string(), args));
+                    }
+                    i += 1;
+                    continue;
+                }
+                let mut path = vec![ident.to_string()];
+                let mut at = i + 1;
+                while punct(at, ':', Some(Spacing::Joint))
+                    && punct(at + 1, ':', None)
+                    && matches!(tokens.get(at + 2), Some(TokenTree::Ident(_)))
+                {
+                    if let Some(TokenTree::Ident(next)) = tokens.get(at + 2) {
+                        path.push(next.to_string());
+                    }
+                    at += 3;
+                }
+                out.paths.push(path);
+                i = at;
+            }
+            TokenTree::Group(group) => {
+                walk_tokens(group.stream(), out);
+                i += 1;
+            }
+            TokenTree::Literal(literal) => {
+                out.strings.push(literal.to_string());
+                i += 1;
+            }
+            TokenTree::Punct(_) => i += 1,
+        }
+    }
+}
+
+/// A macro's arguments, when they are comma-separated expressions
+/// (`format!`, `write!`, `println!`, `assert*!`, `vec![a, b]`, `dbg!`).
+fn macro_exprs(mac: &Macro) -> Option<Vec<Expr>> {
+    Punctuated::<Expr, Token![,]>::parse_terminated
+        .parse2(mac.tokens.clone())
+        .ok()
+        .map(|list| list.into_iter().collect())
+}
+
 fn join(path: &[String]) -> String {
     path.join("::")
 }
@@ -397,6 +505,40 @@ impl Scan {
                     }
                 }
             }
+            fn visit_macro(&mut self, mac: &'ast Macro) {
+                if let Some(exprs) = macro_exprs(mac) {
+                    for expr in &exprs {
+                        self.visit_expr(expr);
+                    }
+                    return;
+                }
+                let mut tokens = Tokens::default();
+                walk_tokens(mac.tokens.clone(), &mut tokens);
+                for (name, _) in &tokens.methods {
+                    if [
+                        "elapsed",
+                        "duration_since",
+                        "saturating_duration_since",
+                        "checked_duration_since",
+                    ]
+                    .contains(&name.as_str())
+                    {
+                        self.hit = true;
+                    }
+                }
+                for path in &tokens.paths {
+                    if let [.., kind, now] = path.as_slice() {
+                        if (kind == "Instant" || kind == "SystemTime") && now == "now" {
+                            self.hit = true;
+                        }
+                    }
+                    if let [only] = path.as_slice() {
+                        if self.tainted.contains(only) {
+                            self.hit = true;
+                        }
+                    }
+                }
+            }
         }
         let mut m = Mentions {
             tainted: &self.tainted,
@@ -450,6 +592,36 @@ impl<'ast> Visit<'ast> for Scan {
             }
         }
         visit::visit_trait_item(self, item);
+    }
+
+    fn visit_macro(&mut self, mac: &'ast Macro) {
+        self.visit_path(&mac.path);
+        if let Some(exprs) = macro_exprs(mac) {
+            for expr in &exprs {
+                self.visit_expr(expr);
+            }
+            return;
+        }
+        let mut tokens = Tokens::default();
+        walk_tokens(mac.tokens.clone(), &mut tokens);
+        for path in tokens.paths {
+            let full = self.resolve_segments(path);
+            self.count_path(&full);
+        }
+        for (name, args) in tokens.methods {
+            match name.as_str() {
+                "write_volatile" | "write_bytes" => self.facts.wipes += 1,
+                "set_permissions" => self.facts.modes += 1,
+                "mode" | "set_mode" if args == 1 => self.facts.modes += 1,
+                "sealed_form" => self.facts.sealed_callers += 1,
+                _ => {}
+            }
+        }
+        for text in tokens.strings {
+            if text.contains("/dev/urandom") || text.contains("/dev/random") {
+                self.facts.randomness += 1;
+            }
+        }
     }
 
     fn visit_item_use(&mut self, item: &'ast ItemUse) {
@@ -615,6 +787,29 @@ impl<'ast> Visit<'ast> for Scan {
                         }
                         visit::visit_expr_method_call(self, call);
                     }
+                    fn visit_macro(&mut self, mac: &'ast Macro) {
+                        if let Some(exprs) = macro_exprs(mac) {
+                            for expr in &exprs {
+                                self.visit_expr(expr);
+                            }
+                            return;
+                        }
+                        let mut tokens = Tokens::default();
+                        walk_tokens(mac.tokens.clone(), &mut tokens);
+                        if tokens.methods.iter().any(|(name, _)| {
+                            [
+                                "fill",
+                                "fill_with",
+                                "copy_from_slice",
+                                "write_volatile",
+                                "write_bytes",
+                                "clear",
+                            ]
+                            .contains(&name.as_str())
+                        }) {
+                            self.0 = true;
+                        }
+                    }
                 }
                 let mut writes = Writes(false);
                 writes.visit_item_impl(imp);
@@ -630,6 +825,19 @@ impl<'ast> Visit<'ast> for Scan {
                             self.0 = true;
                         }
                         visit::visit_expr_method_call(self, call);
+                    }
+                    fn visit_macro(&mut self, mac: &'ast Macro) {
+                        if let Some(exprs) = macro_exprs(mac) {
+                            for expr in &exprs {
+                                self.visit_expr(expr);
+                            }
+                            return;
+                        }
+                        let mut tokens = Tokens::default();
+                        walk_tokens(mac.tokens.clone(), &mut tokens);
+                        if tokens.methods.iter().any(|(name, _)| name == "expose") {
+                            self.0 = true;
+                        }
                     }
                 }
                 let mut exposes = Exposes(false);

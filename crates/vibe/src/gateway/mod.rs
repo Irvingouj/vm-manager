@@ -723,6 +723,11 @@ impl PlatformGateway {
                         .await
                 });
             }
+            transaction::Reserved::NoRandomness => {
+                return self.dispatch(work, None, |work: Work| async move {
+                    work.failed_unsent(Failed::unavailable()).await
+                });
+            }
         };
         let level = match begin.access {
             AccessLevel::Write => Level::Write,
