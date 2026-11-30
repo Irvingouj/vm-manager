@@ -59,6 +59,7 @@ mod template;
 mod test_users;
 mod theirs;
 mod versions;
+mod wire;
 
 pub use admin::{AdminArgs, usage_problem as admin_usage_problem};
 pub use check::CheckArgs;
@@ -74,6 +75,7 @@ pub use pull::PullArgs;
 pub use sharing::{ChangeArgs, ContributorsArgs, ContributorsCommand, ShowArgs};
 pub use versions::{GoBackArgs, VersionsArgs};
 
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Write};
 use std::net::{IpAddr, SocketAddr};
@@ -82,14 +84,18 @@ use std::process::ExitCode;
 
 use bytes::Bytes;
 use hyper::{Method, StatusCode};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::answer::{ErrorBody, ErrorWords, NoExtras};
+use crate::api::wire::Refusal;
+use crate::open::{Open, OpenError};
 use crate::origin::HTTPS_PORT;
 use argument::Rejected;
 use client::{Failure, Installation, Reply, Route, Sign};
 use credential_file::{Found, Kept, Place, Secret};
 use theirs::Theirs;
+use wire::{Amendable, Report};
 
 use crate::registry::is_dns_label;
 use crate::sign_in::MAX_STAND_IN_VALUE_BYTES;
@@ -228,10 +234,11 @@ impl Said {
         }
     }
 
-    fn json(&self) -> Value {
+    /// The text as it is, for JSON only.
+    fn for_json(&self) -> &str {
         match self {
-            Self::Ours(text) => json!(text),
-            Self::Theirs(text) => json!(text),
+            Self::Ours(text) => text,
+            Self::Theirs(text) => text.for_json(),
         }
     }
 }
@@ -283,8 +290,8 @@ impl From<u8> for Exit {
 /// How a command that did not end with `0` ended.
 struct Ending {
     code: u8,
-    /// Only ever printed in JSON.
-    reason: Value,
+    /// Only ever printed in JSON, and compared.
+    reason: String,
     message: Said,
     /// What is printed instead of the error alone: with `--json` this
     /// object (which holds the `error`), else these words.
@@ -295,7 +302,7 @@ impl Ending {
     fn new(code: impl Into<Exit>, reason: &str, message: String) -> Self {
         Self {
             code: code.into().number(),
-            reason: json!(reason),
+            reason: reason.to_owned(),
             message: Said::Ours(message),
             detail: None,
         }
@@ -313,7 +320,7 @@ impl Ending {
     fn detailed(code: Exit, reason: &str, message: &str, detail: Done) -> Self {
         Self {
             code: code.number(),
-            reason: json!(reason),
+            reason: reason.to_owned(),
             message: Said::Theirs(Theirs::from(message)),
             detail: Some(Box::new(detail)),
         }
@@ -324,15 +331,50 @@ impl Ending {
     fn theirs(code: Exit, reason: &str, message: &str) -> Self {
         Self {
             code: code.number(),
-            reason: json!(reason),
+            reason: reason.to_owned(),
             message: Said::Theirs(Theirs::from(message)),
             detail: None,
         }
     }
 
+    /// This ending's error alone, as `--json` prints it. The reason and the
+    /// message are copied into the envelope: an ending is made once, at the
+    /// end of a command.
+    fn body(&self) -> Result<Open, OpenError> {
+        Open::from_typed(&ErrorBody {
+            error: ErrorWords {
+                reason: self.reason.clone(),
+                message: self.message.for_json().to_owned(),
+                extras: NoExtras {},
+            },
+        })
+    }
+
     /// The same ending with `sentence` (the tool's own words) after its
-    /// message, and `field: value` beside its reason in the JSON error.
-    fn amended(self, sentence: &str, field: &str, value: Value) -> Self {
+    /// message, and `field: value` beside its reason in the JSON error. When
+    /// the amended JSON cannot be written (`value` is a type serde cannot
+    /// write) the original ending is returned as it was, with its own reason
+    /// and exit code.
+    fn amended(self, sentence: &str, field: &str, value: &impl Serialize) -> Self {
+        match self.amended_detail(sentence, field, value) {
+            Ok(detail) => Self {
+                detail: Some(Box::new(detail)),
+                ..self
+            },
+            Err(_) => self,
+        }
+    }
+
+    /// What [`Ending::amended`] prints: this ending's detail (or its error
+    /// alone) with the sentence after its message and the field beside its
+    /// reason. What is not an error's JSON has nothing to amend; a message
+    /// that was not there stays not there.
+    fn amended_detail(
+        &self,
+        sentence: &str,
+        field: &str,
+        value: &impl Serialize,
+    ) -> Result<Done, OpenError> {
         let join = |message: &str| {
             let message = message.trim_end();
             let ended = if message.is_empty() || message.ends_with('.') {
@@ -342,32 +384,23 @@ impl Ending {
             };
             format!("{message}{ended} {sentence}")
         };
-        let (mut json, text) = match self.detail {
-            Some(detail) => {
-                let Done { json, text } = *detail;
-                (json, join(&text))
-            }
-            None => (
-                json!({ "error": { "reason": &self.reason, "message": self.message.json() } }),
-                join(&self.message.words()),
-            ),
+        let (json, text) = match &self.detail {
+            Some(detail) => (detail.json.clone(), join(&detail.text)),
+            None => (self.body()?, join(&self.message.words())),
         };
-        if let Some(error) = json.get_mut("error").and_then(Value::as_object_mut) {
-            if let Some(Value::String(message)) = error.get_mut("message") {
-                *message = join(message);
+        let value = Open::from_typed(value)?;
+        let json = match json.to::<Amendable>() {
+            Ok(mut report) => {
+                report.error.message = report.error.message.map(|message| join(&message));
+                report.error.extras.insert(field.to_owned(), value);
+                Open::from_typed(&report)?
             }
-            error.insert(field.into(), value);
-        }
-        Self {
-            code: self.code,
-            reason: self.reason,
-            // Not printed: the detail is.
-            message: self.message,
-            detail: Some(Box::new(Done {
-                json,
-                text: format!("{text}\n"),
-            })),
-        }
+            Err(_) => json,
+        };
+        Ok(Done {
+            json,
+            text: format!("{text}\n"),
+        })
     }
 
     /// What [`run`] prints of this ending: its exit code, the JSON (with
@@ -376,10 +409,20 @@ impl Ending {
         match self.detail {
             Some(report) => (self.code, *report),
             None => {
-                let json =
-                    json!({ "error": { "reason": self.reason, "message": self.message.json() } });
                 let text = format!("{}\n", self.message.words());
-                (self.code, Done { json, text })
+                match self.body() {
+                    Ok(json) => (self.code, Done { json, text }),
+                    // Not a thing that can happen to a body of two texts:
+                    // the words are still printed, and the JSON says
+                    // nothing rather than something else.
+                    Err(error) => (
+                        self.code,
+                        Done {
+                            json: Open::default(),
+                            text: format!("{text}{error}\n"),
+                        },
+                    ),
+                }
             }
         }
     }
@@ -390,10 +433,9 @@ impl Ending {
     fn from_printed(code: u8, report: Done) -> Self {
         let reason = report
             .json
-            .get("error")
-            .and_then(|error| error.get("reason"))
-            .cloned()
-            .unwrap_or(Value::Null);
+            .to::<Report>()
+            .map(|report| report.error.reason)
+            .unwrap_or_default();
         Self {
             code,
             reason,
@@ -407,18 +449,54 @@ impl Ending {
     }
 }
 
+/// A typed value of the tool's own that could not be written as JSON ends
+/// the command: the tool made something it cannot say. That happens only
+/// for a value whose type serde cannot write (a map with keys that are not
+/// text): none of the tool's types is one today, so this ending is not seen.
+/// Where an ending was being amended, the original ending is kept instead
+/// (see [`Ending::amended`]).
+impl From<OpenError> for Ending {
+    fn from(error: OpenError) -> Self {
+        Self::new(
+            Exit::Failed,
+            "output-not-written",
+            format!(
+                "the tool could not write its own output ({error}): tell whoever maintains the tool"
+            ),
+        )
+    }
+}
+
 /// What a command printed when it ended with `0`.
 struct Done {
-    json: Value,
+    json: Open,
     text: String,
 }
 
 impl Done {
+    /// What the command printed, `json` being content the tool did not make
+    /// (the API's answer as it came) or that a later batch of ADR 0029 has
+    /// still to type.
+    fn passing(json: Value, text: String) -> Self {
+        Self {
+            json: Open::from(json),
+            text,
+        }
+    }
+
+    /// What the command printed, `value` being a type of the tool's own.
+    fn of(value: &impl Serialize, text: String) -> Result<Self, OpenError> {
+        Ok(Self {
+            json: Open::from_typed(value)?,
+            text,
+        })
+    }
+
     /// A command that printed as it went (`vibe logs --follow`): nothing more
     /// is printed at its end.
     fn printed() -> Self {
         Self {
-            json: Value::Null,
+            json: Open::default(),
             text: String::new(),
         }
     }
@@ -536,7 +614,7 @@ pub fn run(command: Command) -> ExitCode {
         Err(ending) => {
             // A wrong command line is the usage text on standard error,
             // whatever `--json` asks: nothing was asked of the installation.
-            let usage = ending.reason == json!("usage");
+            let usage = ending.reason == "usage";
             let (code, report) = ending.printed();
             let written = if json && !usage {
                 write_to(&mut io::stdout().lock(), &json_line(&report.json))
@@ -566,8 +644,8 @@ pub fn run(command: Command) -> ExitCode {
 /// so they are escaped here too (all are in the BMP: four hex digits).
 /// Outside strings the compact form holds no control character, so this
 /// changes only strings, and only how they are written.
-fn json_line(value: &Value) -> String {
-    escaped_line(&value.to_string())
+fn json_line(value: &Open) -> String {
+    escaped_line(&value.compact())
 }
 
 /// `written` with the characters [`theirs::is_escaped`] names as `\u`
@@ -588,8 +666,8 @@ fn escaped_line(written: &str) -> String {
 /// `value`, an object, as [`json_line`] writes it, its members first in
 /// `order` (those it has), then the others as [`json_line`] orders them:
 /// for an output whose contract orders its members.
-fn json_line_ordered(value: &Value, order: &[&str]) -> String {
-    let Some(object) = value.as_object() else {
+fn json_line_ordered(value: &Open, order: &[&str]) -> String {
+    let Ok(object) = value.to::<BTreeMap<String, Open>>() else {
         return json_line(value);
     };
     let mut written = String::from("{");
@@ -601,7 +679,12 @@ fn json_line_ordered(value: &Value, order: &[&str]) -> String {
         if n > 0 {
             written.push(',');
         }
-        put!(written, "{}:{}", Value::from(key.as_str()), member);
+        put!(
+            written,
+            "{}:{}",
+            Open::from(key.as_str()).compact(),
+            member.compact()
+        );
     }
     written.push('}');
     escaped_line(&written)
@@ -835,18 +918,19 @@ fn failed(at: Installation<'_>, failure: Failure) -> Ending {
 /// An answer that is not the success asked for: the API's own refusal (its
 /// reason and message), else what kind of answer it was.
 fn not_success(at: Installation<'_>, reply: &Reply) -> Ending {
-    match error_words(reply) {
-        (Some(reason), Some(message)) => {
+    // A refusal without a message is no refusal the API wrote.
+    match refusal(reply).filter(|refusal| !refusal.message.is_empty()) {
+        Some(refusal) => {
             // The platform could not do it now: a failure, not a refusal.
             let code = if reply.status.is_server_error() { 1 } else { 3 };
             Ending {
                 code,
-                reason: json!(reason),
-                message: Said::Theirs(Theirs::from(message)),
+                reason: refusal.reason,
+                message: Said::Theirs(Theirs::from(refusal.message.as_str())),
                 detail: None,
             }
         }
-        _ => unexpected(
+        None => unexpected(
             at,
             &format!(
                 "it answered {} where the API answers otherwise",
@@ -942,14 +1026,14 @@ fn json_of(at: Installation<'_>, json: Option<Value>) -> Result<Value, Ending> {
     json.ok_or_else(|| unexpected(at, "its answer is not JSON"))
 }
 
-/// The `reason` and the `message` of the API's error body
-/// (`{"error": {"reason", "message"}}`) in `reply`, those it has.
-fn error_words(reply: &Reply) -> (Option<&str>, Option<&str>) {
-    let error = reply.json.as_ref().and_then(|body| body.get("error"));
-    (
-        error.and_then(|e| e.get("reason")).and_then(Value::as_str),
-        error.and_then(|e| e.get("message")).and_then(Value::as_str),
-    )
+/// The API's refusal in `reply`, when its body is one: `None` for an answer
+/// that is not JSON, or whose JSON is not the error envelope. It is read
+/// into owned texts, once, at the end of a command.
+fn refusal(reply: &Reply) -> Option<Refusal> {
+    reply
+        .json
+        .as_ref()
+        .and_then(|body| Refusal::deserialize(body).ok())
 }
 
 /// `value` (owned or borrowed) read as `T`, else an unexpected answer.
@@ -1107,8 +1191,8 @@ async fn sign_in(args: &SignInArgs) -> Result<Done, Ending> {
         "The sign-in lasts until {}; then run vibe sign-in again.",
         kept.expires_at
     );
-    Ok(Done {
-        json: json!({
+    Ok(Done::passing(
+        json!({
             "user": kept.user,
             "groups": kept.groups,
             "platform_administrator": made.platform_administrator,
@@ -1116,7 +1200,7 @@ async fn sign_in(args: &SignInArgs) -> Result<Done, Ending> {
             "expires_at": kept.expires_at,
         }),
         text,
-    })
+    ))
 }
 
 /// The stand-in's sign-in: `POST /v1/tool-credentials` as `user`.
@@ -1192,30 +1276,30 @@ async fn sign_out() -> Result<Done, Ending> {
             domain.unwrap_or("the installation")
         ),
     };
-    Ok(Done {
-        json: json!({ "signed_out": removed, "ended_at_installation": removed && ended }),
+    Ok(Done::passing(
+        json!({ "signed_out": removed, "ended_at_installation": removed && ended }),
         text,
-    })
+    ))
 }
 
 async fn whoami() -> Result<Done, Ending> {
     let place = Place::from_environment().map_err(|problem| Ending::credential_file(&problem))?;
     let kept = read_kept(&place)?;
     let me: Me = shaped(kept.at(), get_signed_in(&kept, "/v1/me").await?)?;
-    Ok(Done {
-        text: who_in_words(
-            &kept.domain,
-            &me.user,
-            &me.groups,
-            me.platform_administrator,
-        ),
-        json: json!({
+    Ok(Done::passing(
+        json!({
             "user": me.user,
             "groups": me.groups,
             "platform_administrator": me.platform_administrator,
             "domain": kept.domain,
         }),
-    })
+        who_in_words(
+            &kept.domain,
+            &me.user,
+            &me.groups,
+            me.platform_administrator,
+        ),
+    ))
 }
 
 /// A Resource as the tool shows it: its public face and the Builder's
@@ -1281,10 +1365,7 @@ async fn resources() -> Result<Done, Ending> {
         }
         text.push('\n');
     }
-    Ok(Done {
-        json: json!({ "resources": list.resources }),
-        text,
-    })
+    Ok(Done::passing(json!({ "resources": list.resources }), text))
 }
 
 /// An Application as `GET /v1/applications` lists it.
@@ -1338,10 +1419,10 @@ async fn applications() -> Result<Done, Ending> {
         }
         text.push('\n');
     }
-    Ok(Done {
-        json: json!({ "applications": list.applications }),
+    Ok(Done::passing(
+        json!({ "applications": list.applications }),
         text,
-    })
+    ))
 }
 
 #[cfg(test)]
@@ -1420,5 +1501,254 @@ mod tests {
         assert_eq!(Exit::Usage.number(), 2);
         assert_eq!(Exit::Refused.number(), 3);
         assert_eq!(Exit::NotSignedIn.number(), 4);
+    }
+}
+
+/// What the tool does with the API's error envelope: the reader
+/// ([`refusal`], [`not_success`]) and the tool's own ending ([`Ending`]).
+#[cfg(test)]
+mod refusal_tests {
+    use hyper::StatusCode;
+    use serde_json::{Value, json};
+
+    use super::client::{Reply, Route};
+    use super::{Done, Ending, Exit, Installation, Open, not_success, refusal};
+
+    fn at() -> Installation<'static> {
+        Installation {
+            domain: "example.test",
+            route: Route::Plain(std::net::SocketAddr::from(([127, 0, 0, 1], 1))),
+        }
+    }
+
+    fn reply(status: StatusCode, json: Option<Value>) -> Reply {
+        Reply { status, json }
+    }
+
+    /// What a report prints with `--json`, as a value to compare.
+    fn shown(done: &Done) -> Value {
+        serde_json::to_value(&done.json).expect("a report is written")
+    }
+
+    #[test]
+    fn a_refusal_with_extras_is_the_reason_and_the_message() {
+        let wire = json!({"error": {"reason": "migration-failed", "message": "it failed",
+            "migration": "0001_a", "code": "42P01", "database_message": "no such table"}});
+        let ending = not_success(at(), &reply(StatusCode::UNPROCESSABLE_ENTITY, Some(wire)));
+        assert_eq!(ending.reason, "migration-failed");
+        assert_eq!(ending.code, Exit::Refused.number());
+        assert_eq!(ending.message.words(), "it failed");
+    }
+
+    #[test]
+    fn a_refusal_without_extras_is_read_alike() {
+        let wire = json!({"error": {"reason": "not-found", "message": "no such thing"}});
+        let ending = not_success(at(), &reply(StatusCode::NOT_FOUND, Some(wire)));
+        assert_eq!((ending.reason.as_str(), ending.code), ("not-found", 3));
+    }
+
+    /// The platform could not do it now: a failure (`1`), not a refusal.
+    #[test]
+    fn a_server_error_is_a_failure() {
+        let wire = json!({"error": {"reason": "unavailable", "message": "later"}});
+        let ending = not_success(at(), &reply(StatusCode::SERVICE_UNAVAILABLE, Some(wire)));
+        assert_eq!((ending.reason.as_str(), ending.code), ("unavailable", 1));
+    }
+
+    /// An answer that is not the envelope is "unexpected", whatever else it
+    /// holds, as it was; so is one that says a reason and no message (the
+    /// reader has an empty message then).
+    #[test]
+    fn an_answer_that_is_not_an_envelope_is_unexpected() {
+        for json in [
+            None,
+            Some(json!({"error": "text"})),
+            Some(json!({"error": {"reason": "x"}})),
+            Some(json!({"error": {"message": "m"}})),
+            Some(json!({"error": {"reason": 3, "message": "m"}})),
+            Some(json!({"other": 1})),
+            Some(json!([1])),
+        ] {
+            let ending = not_success(at(), &reply(StatusCode::CONFLICT, json));
+            assert_eq!(ending.reason, "unexpected-answer");
+            assert_eq!(ending.code, Exit::Failed.number());
+        }
+        // The reason alone is read, for the callers that need no message.
+        let only = reply(
+            StatusCode::CONFLICT,
+            Some(json!({"error": {"reason": "x"}})),
+        );
+        assert_eq!(refusal(&only).map(|r| r.reason).as_deref(), Some("x"));
+        assert!(refusal(&reply(StatusCode::CONFLICT, Some(json!({"error": "t"})))).is_none());
+    }
+
+    #[test]
+    fn an_ending_prints_its_reason_and_its_message() {
+        let (code, done) = Ending::new(Exit::Refused, "usage", "wrong".to_owned()).printed();
+        assert_eq!(code, 3);
+        assert_eq!(
+            shown(&done),
+            json!({"error": {"reason": "usage", "message": "wrong"}})
+        );
+        assert_eq!(done.text, "wrong\n");
+        // The installation's text is raw in JSON and escaped in words.
+        let (_, done) = Ending::theirs(Exit::Refused, "x", "a\nb").printed();
+        assert_eq!(
+            shown(&done),
+            json!({"error": {"reason": "x", "message": "a\nb"}})
+        );
+        assert_eq!(done.text, "a\\u{a}b\n");
+    }
+
+    #[test]
+    fn an_amended_ending_has_the_sentence_and_the_field() {
+        let ending = Ending::new(Exit::Failed, "unreachable", "no answer".to_owned()).amended(
+            "It stays.",
+            "created",
+            &true,
+        );
+        let (_, done) = ending.printed();
+        assert_eq!(
+            shown(&done),
+            json!({"error": {"reason": "unreachable", "message": "no answer. It stays.",
+                "created": true}})
+        );
+        assert_eq!(done.text, "no answer. It stays.\n");
+    }
+
+    /// An ending with a report of its own keeps the report's other members
+    /// and its error's extras.
+    #[test]
+    fn an_amended_ending_with_a_detail_keeps_the_detail() {
+        let detail = Done::passing(
+            json!({"error": {"reason": "check-failed", "message": "bad.", "files": ["a"]},
+                "problems": [1]}),
+            "bad.\n".to_owned(),
+        );
+        let ending = Ending::detailed(Exit::Failed, "check-failed", "bad.", detail)
+            .amended("Fix.", "created", &true);
+        let (_, done) = ending.printed();
+        assert_eq!(
+            shown(&done),
+            json!({"error": {"reason": "check-failed", "message": "bad. Fix.", "files": ["a"],
+                "created": true}, "problems": [1]})
+        );
+    }
+
+    /// A detail that holds no error is printed as it was, untouched.
+    #[test]
+    fn an_amended_ending_whose_detail_has_no_error_is_left_as_it_is() {
+        let detail = Done::passing(json!({"problems": [1]}), "t\n".to_owned());
+        let ending =
+            Ending::detailed(Exit::Failed, "x", "m", detail).amended("S.", "created", &true);
+        let (_, done) = ending.printed();
+        assert_eq!(shown(&done), json!({"problems": [1]}));
+    }
+
+    #[test]
+    fn an_ending_made_from_a_printed_report_has_its_reason() {
+        let printed = Done::passing(
+            json!({"error": {"reason": "postgres-failed", "message": "m"}}),
+            "m\n".to_owned(),
+        );
+        assert_eq!(Ending::from_printed(1, printed).reason, "postgres-failed");
+        let other = Done::passing(json!({"nothing": true}), String::new());
+        assert_eq!(Ending::from_printed(1, other).reason, "");
+    }
+
+    /// The go-back order: its members first, then the others sorted, on an
+    /// object given in another order.
+    #[test]
+    fn the_ordered_line_puts_the_named_members_first() {
+        let given = Open::from(json!({
+            "zeta": 1, "warnings": [], "application": "a", "was": 2, "address": "x",
+            "serving_version": 3, "migrations_not_undone": [], "disabled": false, "alpha": 0
+        }));
+        let order = [
+            "application",
+            "address",
+            "serving_version",
+            "was",
+            "migrations_not_undone",
+            "disabled",
+            "warnings",
+        ];
+        assert_eq!(
+            super::json_line_ordered(&given, &order),
+            "{\"application\":\"a\",\"address\":\"x\",\"serving_version\":3,\"was\":2,\"migrations_not_undone\":[],\"disabled\":false,\"warnings\":[],\"alpha\":0,\"zeta\":1}\n"
+        );
+        // What is not an object is a plain line.
+        assert_eq!(
+            super::json_line_ordered(&Open::from(json!([2, 1])), &order),
+            "[2,1]\n"
+        );
+    }
+
+    /// A value that cannot be written leaves the original ending as it was,
+    /// with its reason, its exit code and its words.
+    #[test]
+    fn an_amendment_that_cannot_be_written_keeps_the_original_ending() {
+        struct Unwritable;
+        impl serde::Serialize for Unwritable {
+            fn serialize<S: serde::Serializer>(&self, _: S) -> Result<S::Ok, S::Error> {
+                Err(serde::ser::Error::custom("no"))
+            }
+        }
+        let ending =
+            Ending::new(Exit::Refused, "x", "m".to_owned()).amended("S.", "f", &Unwritable);
+        assert_eq!((ending.reason.as_str(), ending.code), ("x", 3));
+        assert!(ending.detail.is_none());
+        assert_eq!(ending.message.words(), "m");
+        let detail = Done::passing(
+            json!({"error": {"reason": "y", "message": "bad."}}),
+            "bad.\n".to_owned(),
+        );
+        let ending =
+            Ending::detailed(Exit::Failed, "y", "bad.", detail).amended("S.", "f", &Unwritable);
+        assert_eq!((ending.reason.as_str(), ending.code), ("y", 1));
+        let (_, done) = ending.printed();
+        assert_eq!(done.text, "bad.\n");
+        assert_eq!(
+            shown(&done),
+            json!({"error": {"reason": "y", "message": "bad."}})
+        );
+    }
+
+    /// An error whose `message` was not there is amended without one.
+    #[test]
+    fn an_amendment_does_not_write_a_message_that_was_not_there() {
+        let detail = Done::passing(
+            json!({"error": {"reason": "x", "files": ["a"]}}),
+            "t\n".to_owned(),
+        );
+        let (_, done) = Ending::detailed(Exit::Failed, "x", "", detail)
+            .amended("S.", "created", &true)
+            .printed();
+        assert_eq!(
+            shown(&done),
+            json!({"error": {"reason": "x", "files": ["a"], "created": true}})
+        );
+    }
+
+    /// What `printed` gives, sent and made an ending again, prints the same
+    /// (extras and all): the path of a `vibe dev` that answers a command.
+    #[test]
+    fn a_printed_ending_with_extras_makes_the_same_ending_again() {
+        let first = super::deploy::detailed_refusal(
+            "test-rows-failed",
+            "bad",
+            json!({"file": "a.sql", "statement": "x", "error": "y"}),
+        );
+        let (code, done) = first.printed();
+        let again = Ending::from_printed(code, Done::passing(shown(&done), done.text.clone()));
+        assert_eq!(again.reason, "test-rows-failed");
+        let (code_again, done_again) = again.printed();
+        assert_eq!(code_again, code);
+        assert_eq!(shown(&done_again), shown(&done));
+        assert_eq!(
+            shown(&done),
+            json!({"error": {"reason": "test-rows-failed", "message": "bad",
+                "file": "a.sql", "statement": "x", "error": "y"}})
+        );
     }
 }

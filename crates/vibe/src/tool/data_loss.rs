@@ -35,8 +35,8 @@ use pg_query::protobuf::node::Node as N;
 use pg_query::protobuf::{AlterTableType, Node, ObjectType, Token, TypeName, a_const};
 use serde::Deserialize;
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
-use serde_json::{Value, json};
 
+use super::wire::Destroys;
 use crate::migration_text::Parsed;
 
 /// A column, by schema, table and name.
@@ -620,7 +620,7 @@ impl<'de> Visitor<'de> for Tables<'_> {
 
 /// One thing a migration destroys: as `destroys` lists it, and in words.
 pub(super) struct Destroyed {
-    pub json: Value,
+    pub destroys: Destroys,
     pub words: String,
 }
 
@@ -636,7 +636,7 @@ pub(super) fn destroyed(
         let one = match found {
             Found::Table(table) => Destroyed {
                 words: format!("the table {table} and every row in it"),
-                json: json!({ "what": "table", "table": table }),
+                destroys: Destroys::Table { table },
             },
             Found::Column {
                 schema,
@@ -648,7 +648,7 @@ pub(super) fn destroyed(
                     words: format!(
                         "the column {column} of the table {table} and every value in it"
                     ),
-                    json: json!({ "what": "column", "table": table, "column": column }),
+                    destroys: Destroys::Column { table, column },
                 }
             }
             Found::Type {
@@ -677,16 +677,21 @@ pub(super) fn destroyed(
                     words: format!(
                         "the values of the column {column} of the table {table} that do not fit its new type {to} ({was}, and {to} is not wider: such values are cut, or the migration fails)"
                     ),
-                    json: json!({ "what": "type", "table": table, "column": column, "from": old, "to": to }),
+                    destroys: Destroys::Type {
+                        table,
+                        column,
+                        from: old.cloned(),
+                        to,
+                    },
                 }
             }
             Found::Schema(schema) => Destroyed {
                 words: format!("the schema {schema} and everything in it"),
-                json: json!({ "what": "schema", "schema": schema }),
+                destroys: Destroys::Schema { schema },
             },
             Found::Rows(table) => Destroyed {
                 words: format!("rows of the table {table} (it deletes or truncates them)"),
-                json: json!({ "what": "rows", "table": table }),
+                destroys: Destroys::Rows { table },
             },
         };
         destroyed.push((index, one));

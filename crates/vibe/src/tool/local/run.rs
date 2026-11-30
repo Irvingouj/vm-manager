@@ -47,6 +47,7 @@ use super::{
     DOMAIN, DRAIN_WAIT, KEPT_VERSIONS, NO_COMMIT, PLATFORM_WAIT, PgFailed, Progress, Stage,
     control, database_failed, local_state_failed, open_failed, rows,
 };
+use crate::api::wire::{Extras, MigrationFailed, MigrationRefused};
 use crate::api::{Api, Signing, read_version};
 use crate::app_logs::{self, Query, Writer};
 use crate::executor;
@@ -1162,11 +1163,11 @@ pub(super) fn migration_failed(migration: &str, code: &str, message: &str, name:
     deploy::detailed_refusal(
         "migration-failed",
         &said,
-        &[
-            ("migration", migration),
-            ("code", code),
-            ("database_message", message),
-        ],
+        Extras::MigrationFailed(MigrationFailed {
+            migration: migration.to_owned(),
+            code: code.to_owned(),
+            database_message: message.to_owned(),
+        }),
     )
 }
 
@@ -1177,7 +1178,10 @@ pub(super) fn migration_refused(migration: &str, rule: &str, message: &str, name
     deploy::detailed_refusal(
         "migration-refused",
         &said,
-        &[("migration", migration), ("rule", rule)],
+        Extras::MigrationRefused(MigrationRefused {
+            migration: migration.to_owned(),
+            rule: rule.to_owned(),
+        }),
     )
 }
 

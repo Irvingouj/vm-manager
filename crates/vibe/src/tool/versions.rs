@@ -180,8 +180,8 @@ pub(super) async fn versions(args: &VersionsArgs) -> Result<Done, Ending> {
             })
         })
         .collect();
-    Ok(Done {
-        json: json!({
+    Ok(Done::passing(
+        json!({
             "application": name,
             "address": application.address,
             "serving_version": serving,
@@ -189,7 +189,7 @@ pub(super) async fn versions(args: &VersionsArgs) -> Result<Done, Ending> {
             "versions": versions,
         }),
         text,
-    })
+    ))
 }
 
 pub(super) async fn go_back(args: &GoBackArgs) -> Result<Done, Ending> {
@@ -278,5 +278,5 @@ pub(super) async fn go_back(args: &GoBackArgs) -> Result<Done, Ending> {
             object.insert("warnings".into(), json!([warning]));
         }
     }
-    Ok(Done { json, text })
+    Ok(Done::passing(json, text))
 }

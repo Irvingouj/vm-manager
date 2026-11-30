@@ -374,6 +374,14 @@ fn sql_files(project: &Path) -> Result<Vec<String>, NotAFile> {
     Ok(stems)
 }
 
+/// What `test-rows-failed` carries beside its reason and its message.
+#[derive(serde::Serialize)]
+struct TestRowsFailed<'a> {
+    file: &'a str,
+    statement: &'a str,
+    error: &'a str,
+}
+
 /// `test-rows-failed` for `file`, beside `statement` (its first line) and
 /// `error` (the database's message, or what is wrong).
 fn failed(file: &str, statement: &str, error: &str, name: &str) -> Ending {
@@ -389,7 +397,11 @@ fn failed(file: &str, statement: &str, error: &str, name: &str) -> Ending {
     deploy::detailed_refusal(
         "test-rows-failed",
         &message,
-        &[("file", file), ("statement", statement), ("error", error)],
+        TestRowsFailed {
+            file,
+            statement,
+            error,
+        },
     )
 }
 
@@ -911,6 +923,21 @@ async fn remake(
 #[cfg(test)]
 mod tests {
     use super::{NotAFile, Unreadable};
+
+    /// `test-rows-failed` is written as this literal: reason, message, then
+    /// the three members.
+    #[test]
+    fn test_rows_failed_is_written_as_this_literal() {
+        let (code, done) = super::failed("a.sql", "insert 1", "bad", "vibe dev").printed();
+        assert_eq!(code, 1);
+        let wire: serde_json::Value =
+            serde_json::from_str(&done.json.compact()).expect("a report is JSON");
+        assert_eq!(wire["error"]["reason"], "test-rows-failed");
+        assert_eq!(wire["error"]["file"], "a.sql");
+        assert_eq!(wire["error"]["statement"], "insert 1");
+        assert_eq!(wire["error"]["error"], "bad");
+        assert_eq!(wire["error"].as_object().map(|o| o.len()), Some(5));
+    }
 
     /// The sentences are those of the HEAD closure (they returned a `String` as the error).
     #[test]

@@ -21,6 +21,8 @@ use hyper::header::{
 use hyper::{Response, StatusCode};
 
 use super::super::test_users::{TestUser, TestUsersFile};
+use super::super::wire::Rest;
+use crate::answer::ErrorWords;
 use crate::theme::{self, Icon, Layout, Mark, Place, escape};
 
 /// The cookie that holds the chosen test User.
@@ -216,25 +218,20 @@ pub(super) fn unavailable(why: &str) -> Response<Full<Bytes>> {
 /// migrations or its test rows fail): the reason and the message the
 /// command gives, escaped. The reason and the other facts of the failure
 /// are a list of name and value under the title, the message after them.
-pub(super) fn failed(error: &serde_json::Value) -> Response<Full<Bytes>> {
-    let reason = error["reason"].as_str().unwrap_or("failed");
-    let message = error["message"].as_str().unwrap_or_default();
+pub(super) fn failed(error: Option<&ErrorWords<Rest>>) -> Response<Full<Bytes>> {
+    let reason = error.map_or("failed", |error| error.reason.as_str());
+    let message = error.map_or("", |error| error.message.as_str());
     let mut facts = format!(
         "<dl class=\"facts\"><dt>Reason</dt><dd><code>{}</code></dd>",
         escape(reason)
     );
-    if let Some(fields) = error.as_object() {
-        for (name, value) in fields {
-            if name == "reason" || name == "message" {
-                continue;
-            }
-            if let Some(value) = value.as_str() {
-                facts.push_str(&format!(
-                    "<dt>{}</dt><dd><code>{}</code></dd>",
-                    escape(name),
-                    escape(value)
-                ));
-            }
+    for (name, value) in error.iter().flat_map(|error| &error.extras) {
+        if let Ok(value) = value.to::<String>() {
+            facts.push_str(&format!(
+                "<dt>{}</dt><dd><code>{}</code></dd>",
+                escape(name),
+                escape(&value)
+            ));
         }
     }
     facts.push_str("</dl>\n");

@@ -19,14 +19,16 @@ use bytes::Bytes;
 use hyper::{Method, StatusCode};
 use serde_json::{Value, json};
 
+use crate::api::wire::{Extras, LoginFailed};
+
 use super::argument::{NOT_AN_APPLICATION_NAME, Rejected};
 use super::client::{self, Installation, Sign};
 use super::credential_file::{Kept, Place, Secret};
 use super::theirs::Theirs;
 use super::{
-    Done, Ending, Exit, Output, Reach, a_resource_name, call, day_of, domain, error_words, failed,
-    get_signed_in, json_of, not_success, read_kept, shaped, shell_word, sign_in_expired, signed_in,
-    unexpected,
+    Done, Ending, Exit, Output, Reach, a_resource_name, call, day_of, domain, failed,
+    get_signed_in, json_of, not_success, read_kept, refusal, shaped, shell_word, sign_in_expired,
+    signed_in, unexpected,
 };
 use crate::api::{EntriesView, MAX_ENTRY_BYTES};
 use crate::calendar::rfc3339_micros;
@@ -567,10 +569,7 @@ async fn applications(args: &ApplicationsArgs) -> Result<Done, Ending> {
             Theirs::from(options_of(&more).as_str())
         );
     }
-    Ok(Done {
-        json: page,
-        text: words,
-    })
+    Ok(Done::passing(page, words))
 }
 
 /// One Application of the list, in words: a block of lines.
@@ -754,10 +753,7 @@ async fn switch(args: &SwitchArgs, disable: bool) -> Result<Done, Ending> {
     if !disable {
         json.insert("serving_version".into(), json!(serving));
     }
-    Ok(Done {
-        json: Value::Object(json),
-        text: words,
-    })
+    Ok(Done::passing(Value::Object(json), words))
 }
 
 /// `vibe admin operation-log`: one page of `GET /v1/operation-log`.
@@ -803,10 +799,7 @@ async fn operation_log(args: &OperationLogArgs) -> Result<Done, Ending> {
             Theirs::from(options_of(&again).as_str())
         );
     }
-    Ok(Done {
-        json: answer,
-        text: words,
-    })
+    Ok(Done::passing(answer, words))
 }
 
 /// One entry in words: a line of what it records, its statement on the
@@ -1014,10 +1007,7 @@ async fn connect_oidc(args: &ConnectOidcArgs) -> Result<Done, Ending> {
         text_of("connected_at"),
         text_of("connected_by")
     );
-    Ok(Done {
-        json: connection,
-        text,
-    })
+    Ok(Done::passing(connection, text))
 }
 
 /// `--kind`: the two kinds of Resource.
@@ -1097,39 +1087,37 @@ async fn send_signed_in(
 /// each login that failed, and the API's answer as it is with `--json`;
 /// every other as the tool says them everywhere.
 fn reply_ending(kept: &Kept, reply: &client::Reply) -> Ending {
-    let Some(body) = reply.json.clone() else {
+    let (Some(body), Some(refusal)) = (reply.json.clone(), refusal(reply)) else {
         return not_success(kept.at(), reply);
     };
-    let (reason, message) = error_words(reply);
-    if reason != Some("login-failed") {
+    if refusal.reason != "login-failed" {
         return not_success(kept.at(), reply);
     }
-    let error = body.get("error");
     let mut text = String::new();
-    if let Some(failed) = error
-        .and_then(|error| error.get("failed"))
-        .and_then(Value::as_array)
-    {
+    if let Extras::LoginFailed(LoginFailed { failed }) = &refusal.extras {
         for failure in failed {
             say!(
                 text,
                 "the {} login failed: {}",
-                self::text(failure, "login"),
-                self::text(failure, "why")
+                Theirs::from(failure.login.as_str()),
+                Theirs::from(failure.why.as_str())
             );
         }
     }
     text.push_str(
         "Look at the role and its password at the shared database, and at the host and port; then run the command again.\n",
     );
-    let message = message
-        .unwrap_or("a login of the Resource cannot be used")
-        .to_owned();
+    // An answer that names no message is told in these words.
+    let message = if refusal.message.is_empty() {
+        "a login of the Resource cannot be used"
+    } else {
+        refusal.message.as_str()
+    };
     Ending::detailed(
         Exit::Refused,
         "login-failed",
-        &message,
-        Done { json: body, text },
+        message,
+        Done::passing(body, text),
     )
 }
 
@@ -1183,10 +1171,7 @@ async fn resources(args: &ResourcesArgs) -> Result<Done, Ending> {
             }
         }
     }
-    Ok(Done {
-        json: page,
-        text: words,
-    })
+    Ok(Done::passing(page, words))
 }
 
 /// One Resource in words: its face, its logins, whether it is served, its
@@ -1361,10 +1346,7 @@ async fn register(args: &RegisterArgs) -> Result<Done, Ending> {
         "No Group has access until a Platform administrator gives a Grant: vibe admin grant {} --group <group> --access <level>.",
         text(&answer, "name")
     );
-    Ok(Done {
-        json: answer,
-        text: words,
-    })
+    Ok(Done::passing(answer, words))
 }
 
 /// The warnings of a registration or a replacement, one line each.
@@ -1474,10 +1456,7 @@ async fn logins(args: &LoginsArgs) -> Result<Done, Ending> {
     if was_not_served && answer.get("usable").and_then(Value::as_bool) == Some(true) {
         say!(words, "The Resource is served now.");
     }
-    Ok(Done {
-        json: answer,
-        text: words,
-    })
+    Ok(Done::passing(answer, words))
 }
 
 /// `vibe admin resource edit`.
@@ -1524,10 +1503,7 @@ async fn edit(args: &EditArgs) -> Result<Done, Ending> {
         text(&answer, "name"),
         changed.join(", ")
     );
-    Ok(Done {
-        json: answer,
-        text: words,
-    })
+    Ok(Done::passing(answer, words))
 }
 
 /// `vibe admin resource location`.
@@ -1562,10 +1538,7 @@ async fn location(args: &LocationArgs) -> Result<Done, Ending> {
             Theirs::from(directory)
         );
     }
-    Ok(Done {
-        json: answer,
-        text: words,
-    })
+    Ok(Done::passing(answer, words))
 }
 
 /// `vibe admin resource remove`.
@@ -1629,10 +1602,7 @@ async fn remove(args: &RemoveArgs) -> Result<Done, Ending> {
             None => {}
         }
     }
-    Ok(Done {
-        json: answer,
-        text: words,
-    })
+    Ok(Done::passing(answer, words))
 }
 
 /// `vibe admin grant <resource> --group <group> --access <level>`.
@@ -1672,10 +1642,7 @@ async fn grant(args: &GrantArgs) -> Result<Done, Ending> {
             "The Group {group} already held {access} on {resource}: nothing changed."
         ),
     }
-    Ok(Done {
-        json: answer,
-        text: words,
-    })
+    Ok(Done::passing(answer, words))
 }
 
 /// `vibe admin revoke <resource> --group <group>`.
@@ -1708,10 +1675,7 @@ async fn revoke(args: &RevokeArgs) -> Result<Done, Ending> {
             "The Group {group} held none on {resource}: nothing changed."
         );
     }
-    Ok(Done {
-        json: answer,
-        text: words,
-    })
+    Ok(Done::passing(answer, words))
 }
 
 /// A Grant in words: who set it and when, or `not recorded` for one from
@@ -1806,10 +1770,7 @@ async fn grants(args: &GrantsArgs) -> Result<Done, Ending> {
             answer
         }
     };
-    Ok(Done {
-        json: answer,
-        text: words,
-    })
+    Ok(Done::passing(answer, words))
 }
 
 /// Which of `grants`' two lists was asked for.
@@ -1943,7 +1904,92 @@ mod tests {
         assert_eq!(ending.as_ref().map(|e| e.code), Some(1));
         assert_eq!(
             ending.map(|e| e.reason),
-            Some(serde_json::json!("unexpected-answer"))
+            Some("unexpected-answer".to_owned())
         );
+    }
+
+    mod login_failed {
+        use hyper::StatusCode;
+        use serde_json::json;
+
+        use super::super::reply_ending;
+        use crate::tool::client::{Reply, Route};
+        use crate::tool::credential_file::{Kept, Secret};
+        use crate::tool::theirs::Theirs;
+
+        fn kept() -> Kept {
+            Kept {
+                domain: "example.test".to_owned(),
+                route: Route::Plain(std::net::SocketAddr::from(([127, 0, 0, 1], 1))),
+                user: Theirs::from("u"),
+                groups: Vec::new(),
+                credential: Secret::new("a".repeat(43)).unwrap_or_else(|| unreachable!()),
+                expires_at: Theirs::from("t"),
+                through_browser: false,
+            }
+        }
+
+        fn reply(json: Option<serde_json::Value>) -> Reply {
+            Reply {
+                status: StatusCode::UNPROCESSABLE_ENTITY,
+                json,
+            }
+        }
+
+        #[test]
+        fn each_failed_login_is_a_line_and_the_answer_is_printed_as_it_is() {
+            let wire = json!({"error": {"reason": "login-failed", "message": "bad logins",
+                "failed": [{"login": "read", "why": "refused"}, {"login": "write", "why": "timed-out"}]}});
+            let ending = reply_ending(&kept(), &reply(Some(wire.clone())));
+            let (code, done) = ending.printed();
+            assert_eq!(code, 3);
+            assert!(done.text.starts_with(
+                "the read login failed: refused\nthe write login failed: timed-out\nLook at the role"
+            ));
+            assert_eq!(
+                serde_json::to_value(&done.json).expect("a report is written"),
+                wire
+            );
+        }
+
+        #[test]
+        fn without_its_list_the_refusal_still_ends_in_words() {
+            let wire = json!({"error": {"reason": "login-failed", "message": "bad logins"}});
+            let (code, done) = reply_ending(&kept(), &reply(Some(wire))).printed();
+            assert_eq!(code, 3);
+            assert!(done.text.starts_with("Look at the role"));
+        }
+
+        /// A `login-failed` that names no message ended with exit 3 and
+        /// these words, as it did.
+        #[test]
+        fn without_a_message_the_refusal_is_told_in_the_default_sentence() {
+            let wire = json!({"error": {"reason": "login-failed",
+                "failed": [{"login": "read", "why": "refused"}]}});
+            let ending = reply_ending(&kept(), &reply(Some(wire)));
+            assert_eq!((ending.code, ending.reason.as_str()), (3, "login-failed"));
+            assert_eq!(
+                ending.message.words(),
+                "a login of the Resource cannot be used"
+            );
+            let (code, done) = ending.printed();
+            assert_eq!(code, 3);
+            assert!(done.text.starts_with("the read login failed: refused\n"));
+        }
+
+        #[test]
+        fn another_reason_and_a_body_that_is_no_envelope_are_the_tools_usual() {
+            let other = json!({"error": {"reason": "too-many", "message": "m"}});
+            assert_eq!(
+                reply_ending(&kept(), &reply(Some(other))).reason,
+                "too-many"
+            );
+            for json in [None, Some(json!({"error": "x"}))] {
+                assert_eq!(
+                    reply_ending(&kept(), &reply(json)).reason,
+                    "unexpected-answer"
+                );
+            }
+        }
     }
 }

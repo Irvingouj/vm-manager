@@ -68,6 +68,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use hyper::header::{HeaderName, HeaderValue};
 use hyper::{Method, Uri};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::argument::Rejected;
@@ -75,6 +76,7 @@ use super::check::Packages;
 use super::project_tools::{Bounded, DEFAULT_TIMEOUT, Scratch, Signals, Who, own_folder_failed};
 use super::test_users::TestUsersFile;
 use super::theirs::Theirs;
+use super::wire::error_done;
 use super::{Done, Ending, Exit, Output, project_of};
 use crate::oplog::{LoggedEntry, OperationLog};
 use crate::platform_db::{Cause, DbError, OpenError, PlatformDatabase, seconds_text};
@@ -842,33 +844,48 @@ impl PgFailed {
             "The private Postgres of the local run failed while {}: {cause}{said}. Its own words are in .vibe/local/postgres.log. Run {command} again; vibe local reset starts the local databases and the local Storage over (their test rows and files are lost)",
             self.what
         );
-        let mut error = Map::new();
-        error.insert("reason".into(), json!("postgres-failed"));
-        error.insert("message".into(), json!(message));
-        error.insert("step".into(), json!(self.step));
-        error.insert("cause".into(), json!(self.cause.name()));
-        if let Some(limit) = self.cause.limit() {
-            let seconds = if limit.subsec_nanos() == 0 {
-                json!(limit.as_secs())
-            } else {
-                json!(limit.as_secs_f64())
-            };
-            error.insert("limit_seconds".into(), seconds);
-        }
-        if let Some(code) = self.cause.sqlstate() {
-            error.insert("sqlstate".into(), json!(code));
-        }
-        Ending {
-            code: super::Exit::Failed.number(),
-            reason: json!("postgres-failed"),
-            // Not printed: the detail is.
-            message: super::Said::Ours(String::new()),
-            detail: Some(Box::new(Done {
-                json: json!({ "error": Value::Object(error) }),
-                text: format!("{message}\n"),
-            })),
+        let extras = PostgresFailedExtras {
+            step: self.step,
+            cause: self.cause.name(),
+            limit_seconds: self.cause.limit().map(|limit| {
+                if limit.subsec_nanos() == 0 {
+                    Seconds::Whole(limit.as_secs())
+                } else {
+                    Seconds::Fractional(limit.as_secs_f64())
+                }
+            }),
+            sqlstate: self.cause.sqlstate(),
+        };
+        match error_done("postgres-failed", &message, extras, format!("{message}\n")) {
+            Ok(shown) => Ending {
+                code: super::Exit::Failed.number(),
+                reason: "postgres-failed".to_owned(),
+                // Not printed: the detail is.
+                message: super::Said::Ours(String::new()),
+                detail: Some(Box::new(shown)),
+            },
+            Err(error) => Ending::from(error),
         }
     }
+}
+
+/// What `postgres-failed` carries beside its reason and its message.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+struct PostgresFailedExtras<'a> {
+    step: &'a str,
+    cause: &'a str,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    limit_seconds: Option<Seconds>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sqlstate: Option<&'a str>,
+}
+
+/// A time in seconds: a whole number when it is one.
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+enum Seconds {
+    Whole(u64),
+    Fractional(f64),
 }
 
 fn database_failed(step: &'static str, what: &str, error: &DbError, command: &str) -> Ending {
@@ -1147,7 +1164,7 @@ fn request_output(brought: &Brought, served: &Served, asked: &run::Asked<'_>) ->
         "notes": brought.said.notes,
     });
     let text = in_words(&json, &shown, &served.operations);
-    Done { json, text }
+    Done::passing(json, text)
 }
 
 /// The body in `path`, at most [`MAX_BODY_BYTES`].
@@ -1229,14 +1246,8 @@ pub(super) async fn local(args: &LocalArgs) -> Result<Done, Ending> {
     if found.is_none() && !local.has_run() {
         // Nothing made, nothing downloaded.
         return Ok(match reading {
-            Reading::OperationLog { .. } => Done {
-                json: json!({ "entries": [] }),
-                text: "No local run was made in this project yet (vibe request makes one): the local Operation log is empty.\n".to_owned(),
-            },
-            Reading::ChangeHistory { .. } => Done {
-                json: json!({ "changes": [] }),
-                text: "No local run was made in this project yet (vibe request makes one): the local Change history is empty.\n".to_owned(),
-            },
+            Reading::OperationLog { .. } => Done::passing(json!({ "entries": [] }), "No local run was made in this project yet (vibe request makes one): the local Operation log is empty.\n".to_owned()),
+            Reading::ChangeHistory { .. } => Done::passing(json!({ "changes": [] }), "No local run was made in this project yet (vibe request makes one): the local Change history is empty.\n".to_owned()),
         });
     }
     let sent = control::Sent::Reading(control::reading_body(&reading));
@@ -1309,10 +1320,7 @@ async fn read_records(
                 }
                 text.push('\n');
             }
-            Ok(Done {
-                json: json!({ "entries": entries }),
-                text,
-            })
+            Ok(Done::passing(json!({ "entries": entries }), text))
         }
         Reading::ChangeHistory { limit, table } => {
             let table = table.as_ref().map(|(s, t)| (s.as_str(), t.as_str()));
@@ -1342,10 +1350,7 @@ async fn read_records(
                 }
                 text.push('\n');
             }
-            Ok(Done {
-                json: json!({ "changes": changes }),
-                text,
-            })
+            Ok(Done::passing(json!({ "changes": changes }), text))
         }
     }
 }
@@ -1417,7 +1422,7 @@ fn reset_output(brought: &Brought) -> Done {
         brought.version
     );
     text.push_str(&brought_in_words(&json));
-    Done { json, text }
+    Done::passing(json, text)
 }
 
 /// What a bring-up did, in words: the migrations it applied, the stand-ins
@@ -1669,6 +1674,79 @@ fn record_line(entry: &LoggedEntry) -> String {
 /// the words showed a member that was `null`.
 fn or_null(text: Option<&str>) -> String {
     text.map_or_else(|| "null".to_owned(), |text| Theirs::from(text).to_string())
+}
+
+/// `postgres-failed`: what it carries beside its reason and its message.
+#[cfg(test)]
+mod postgres_failed_tests {
+    use std::time::Duration;
+
+    use serde_json::json;
+
+    use super::{PgFailed, PostgresFailedExtras, Seconds};
+    use crate::platform_db::Cause;
+
+    fn shown(failed: &PgFailed) -> serde_json::Value {
+        let (_, done) = failed.ending("vibe dev").printed();
+        let mut wire = serde_json::to_value(&done.json).expect("a report is written");
+        // The message is the tool's sentence: not what is held here.
+        if let Some(error) = wire.get_mut("error").and_then(|e| e.as_object_mut()) {
+            error.remove("message");
+        }
+        wire
+    }
+
+    #[test]
+    fn a_whole_number_of_seconds_is_an_integer_and_a_fraction_a_float() {
+        let whole = PgFailed::timed_out("start", "starting", Duration::from_secs(5));
+        assert_eq!(
+            shown(&whole),
+            json!({"error": {"reason": "postgres-failed", "step": "start",
+                "cause": "timed-out", "limit_seconds": 5}})
+        );
+        let part = PgFailed::timed_out("start", "starting", Duration::from_millis(1500));
+        assert_eq!(
+            shown(&part),
+            json!({"error": {"reason": "postgres-failed", "step": "start",
+                "cause": "timed-out", "limit_seconds": 1.5}})
+        );
+    }
+
+    #[test]
+    fn a_limit_and_an_sqlstate_are_absent_when_there_are_none() {
+        let lost = PgFailed::new("connect", "connecting", Cause::Connection);
+        let wire = shown(&lost);
+        assert_eq!(wire["error"]["step"], json!("connect"));
+        assert!(wire["error"].get("limit_seconds").is_none());
+        assert!(wire["error"].get("sqlstate").is_none());
+    }
+
+    #[test]
+    fn the_extras_read_back_as_written() {
+        let extras = PostgresFailedExtras {
+            step: "s",
+            cause: "server",
+            limit_seconds: Some(Seconds::Fractional(0.5)),
+            sqlstate: Some("23505"),
+        };
+        let wire = serde_json::to_value(&extras).expect("written");
+        assert_eq!(
+            wire,
+            json!({"step": "s", "cause": "server", "limit_seconds": 0.5, "sqlstate": "23505"})
+        );
+        // Borrowed texts are read from text, not from a value.
+        let written = wire.to_string();
+        assert_eq!(
+            serde_json::from_str::<PostgresFailedExtras>(&written).expect("read"),
+            extras
+        );
+        let whole = serde_json::to_value(Seconds::Whole(7)).expect("written");
+        assert_eq!(whole, json!(7));
+        assert_eq!(
+            serde_json::from_value::<Seconds>(whole).expect("read"),
+            Seconds::Whole(7)
+        );
+    }
 }
 
 #[cfg(test)]

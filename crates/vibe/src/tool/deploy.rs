@@ -51,6 +51,7 @@
 //! Text of the installation's and of the project's reaches words only
 //! through [`Theirs`].
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -62,7 +63,10 @@ use std::time::Duration;
 use bytes::Bytes;
 use hyper::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
+
+use crate::api::wire::{Extras, MigrationFailed, MigrationRefused, Refusal};
+use crate::open::Open;
 
 use super::check::{self, Found, Manifest, Registry};
 use super::child::{Kept as KeptOutput, Lines, Sink};
@@ -77,9 +81,10 @@ use super::project_tools::{
 use super::pull::Pull;
 use super::sharing::{entry_words, visible_to_words};
 use super::theirs::Theirs;
+use super::wire::{BuildFailed, DataLossMigrations, MigrationLoss, UncommittedChanges, error_done};
 use super::{
-    Done, Ending, Exit, Output, call, error_words, get_signed_in, not_success, project_of,
-    read_kept, resource_folder, shaped, sign_in_expired,
+    Done, Ending, Exit, Output, call, get_signed_in, not_success, project_of, read_kept, refusal,
+    resource_folder, shaped, sign_in_expired,
 };
 use crate::migration_text;
 use crate::registry::check_name;
@@ -234,7 +239,7 @@ pub(super) async fn deploy(args: &DeployArgs) -> Result<Done, Ending> {
 /// Version of it was taken: the Application stays, and the error says so
 /// (`"created": true` beside its reason, and a sentence after its message).
 fn created_stays(ending: Ending, name: &str) -> Ending {
-    let unsure = ending.reason == json!("unreachable") || ending.reason == json!("interrupted");
+    let unsure = ending.reason == "unreachable" || ending.reason == "interrupted";
     let sentence = if unsure {
         format!(
             "This deploy created the Application {name}, which stays: unless the Version went live, {name} now exists with no Version (nothing is at its address), and the next vibe deploy will send its first Version."
@@ -244,7 +249,7 @@ fn created_stays(ending: Ending, name: &str) -> Ending {
             "This deploy created the Application {name}, which stays: it now exists with no Version (nothing is at its address), and the next vibe deploy will send its first Version."
         )
     };
-    ending.amended(&sentence, "created", json!(true))
+    ending.amended(&sentence, "created", &true)
 }
 
 /// An ending while the Version was being sent: it may or may not have gone
@@ -648,14 +653,14 @@ async fn pull_again(
         // A Storage Resource not pulled again uses the `storage.json` of the
         // project, with a warning of its own: nothing of a structure, which
         // it has none of.
-        Err(ending) if storage && ending.reason == json!("no-grant") => {
+        Err(ending) if storage && ending.reason == "no-grant" => {
             Ok(Again::StorageNotPulled { no_grant: true })
         }
-        Err(ending) if storage && ending.reason == json!("structure-unavailable") => {
+        Err(ending) if storage && ending.reason == "structure-unavailable" => {
             Ok(Again::StorageNotPulled { no_grant: false })
         }
-        Err(ending) if ending.reason == json!("no-grant") => Ok(Again::NoGrant),
-        Err(ending) if ending.reason == json!("structure-unavailable") => Ok(Again::Unavailable),
+        Err(ending) if ending.reason == "no-grant" => Ok(Again::NoGrant),
+        Err(ending) if ending.reason == "structure-unavailable" => Ok(Again::Unavailable),
         Err(ending) => Err(ending),
     }
 }
@@ -897,21 +902,15 @@ fn uncommitted(named: &Named) -> Ending {
         "files of the project are not committed (changed, staged, removed or untracked): {}{and_more}. A deploy sends the commit the project is at, so everything must be committed: commit them (or add what is not part of the Application to .gitignore), then run vibe deploy again; nothing was sent",
         files.join(", ")
     );
-    let mut error = Map::new();
-    error.insert("reason".into(), json!("uncommitted-changes"));
-    error.insert("message".into(), json!(message));
-    error.insert("files".into(), json!(files));
-    if more > 0 {
-        error.insert("more".into(), json!(more));
-    }
-    Ending::detailed(
+    detailed(
         Exit::Failed,
         "uncommitted-changes",
         &message,
-        Done {
-            json: json!({ "error": error }),
-            text: format!("{}\n", Theirs::from(message.as_str())),
+        UncommittedChanges {
+            files: files.iter().map(|file| Cow::Borrowed(*file)).collect(),
+            more: (more > 0).then_some(more),
         },
+        format!("{}\n", Theirs::from(message.as_str())),
     )
 }
 
@@ -1047,30 +1046,28 @@ fn loses_nothing(
         for statement in &statements {
             data_loss::push_statement(&mut text, statement);
         }
-        items.push(json!({
-            "migration": name,
-            "destroys": all.iter().map(|d| &d.json).collect::<Vec<_>>(),
-            "statements": statements,
-        }));
+        // Cloned once, at the end of a command that stops.
+        items.push(MigrationLoss {
+            migration: Cow::Borrowed(name),
+            destroys: all.iter().map(|d| d.destroys.clone()).collect(),
+            statements: statements.into_iter().map(Cow::Borrowed).collect(),
+        });
     }
     let message = format!(
         "A migration this Version adds destroys data, and the Application already has a Version, so the rows are there now: this is asked again at deploy, even when vibe generate was allowed to write it, and nothing was sent. {}",
         data_loss::ask_the_builder(&lost.join("; "), "vibe deploy")
     );
     let text = format!("{}\n{text}", Theirs::from(message.as_str()));
-    Err(Ending::detailed(
-        Exit::Refused,
+    let shown = error_done(
         "data-loss",
         &message,
-        Done {
-            json: json!({ "error": {
-                "reason": "data-loss",
-                "message": message,
-                "migrations": items,
-            } }),
-            text,
-        },
-    ))
+        DataLossMigrations { migrations: items },
+        text,
+    );
+    Err(match shown {
+        Ok(shown) => Ending::detailed(Exit::Refused, "data-loss", &message, shown),
+        Err(error) => Ending::from(error),
+    })
 }
 
 /// Step 8: the latest Version's migrations are the beginning of the
@@ -1148,7 +1145,7 @@ pub(super) async fn bundle(
                 ));
             };
             let mut errors = match error.get_mut("errors").map(Value::take) {
-                Some(Value::Array(errors)) => errors,
+                Some(Value::Array(errors)) => errors.into_iter().map(Open::from).collect(),
                 _ => Vec::new(),
             };
             errors.truncate(MAX_BUILD_ERRORS);
@@ -1167,18 +1164,12 @@ pub(super) async fn bundle(
                 )
             };
             let message = format!("{said}. {next}");
-            Err(Ending::detailed(
+            Err(detailed(
                 Exit::Failed,
                 "build-failed",
                 &message,
-                Done {
-                    json: json!({ "error": {
-                        "reason": "build-failed",
-                        "message": message,
-                        "errors": errors,
-                    } }),
-                    text: format!("{}\n", Theirs::from(message.as_str())),
-                },
+                BuildFailed { errors },
+                format!("{}\n", Theirs::from(message.as_str())),
             ))
         }
         _ => Err(tool_failed(
@@ -1257,7 +1248,7 @@ async fn create(ready: &Ready) -> Result<Application, Ending> {
 
 /// Whether `reply` is the API's refusal with this `reason`.
 fn refusal_is(reply: &client::Reply, reason: &str) -> bool {
-    error_words(reply).0 == Some(reason)
+    refusal(reply).is_some_and(|refusal| refusal.reason == reason)
 }
 
 /// What `POST .../versions` answers.
@@ -1324,33 +1315,41 @@ async fn send(ready: &Ready, creating: &Cell<bool>) -> Result<Done, Ending> {
 
 /// What the installation answered instead of the Version.
 fn refused(kept: &Kept, reply: &client::Reply, serving: Option<u64>) -> Ending {
-    let error = reply.json.as_ref().and_then(|body| body.get("error"));
-    let field = |name: &str| error.and_then(|e| e.get(name)).and_then(Value::as_str);
-    match (reply.status, field("reason")) {
+    let refusal = refusal(reply);
+    let reason = refusal.as_ref().map(|refusal| refusal.reason.as_str());
+    match (reply.status, reason) {
         (StatusCode::UNPROCESSABLE_ENTITY, Some("migration-failed")) => {
-            let migration = field("migration").unwrap_or_default();
-            let code = field("code").unwrap_or_default();
-            let database = field("database_message").unwrap_or_default();
+            let failed = match refusal.map(|refusal| refusal.extras) {
+                Some(Extras::MigrationFailed(failed)) => failed,
+                _ => MigrationFailed::default(),
+            };
             let serving = serving
                 .map(|n| format!(" Version {n} goes on serving."))
                 .unwrap_or_default();
+            let MigrationFailed {
+                migration,
+                code,
+                database_message: database,
+            } = &failed;
             let message = format!(
                 "The migration {migration} failed in the Application's own database: {database} (SQLSTATE {code}). Nothing was changed: the Application's own database is as it was.{serving} The rows already there may not fit what the migration does (a column made NOT NULL over rows without a value, say): tell the Builder, correct src/db/schema.ts or the migration while it is not deployed, commit, then run vibe deploy again"
             );
             detailed_refusal(
                 "migration-failed",
                 &message,
-                &[
-                    ("migration", migration),
-                    ("code", code),
-                    ("database_message", database),
-                ],
+                Extras::MigrationFailed(failed),
             )
         }
         (StatusCode::UNPROCESSABLE_ENTITY, Some("migration-refused")) => {
-            let migration = field("migration").unwrap_or_default();
-            let rule = field("rule").unwrap_or_default();
-            let said = field("message").unwrap_or_default();
+            let (said, refused) = match refusal {
+                Some(Refusal {
+                    message,
+                    extras: Extras::MigrationRefused(refused),
+                    ..
+                }) => (message, refused),
+                Some(Refusal { message, .. }) => (message, MigrationRefused::default()),
+                None => (String::new(), MigrationRefused::default()),
+            };
             let ended = if said.ends_with('.') { "" } else { "." };
             let message = format!(
                 "The installation refused the Version: {said}{ended} Correct the migration while it is not deployed, commit, then run vibe deploy again"
@@ -1358,7 +1357,7 @@ fn refused(kept: &Kept, reply: &client::Reply, serving: Option<u64>) -> Ending {
             detailed_refusal(
                 "migration-refused",
                 &message,
-                &[("migration", migration), ("rule", rule)],
+                Extras::MigrationRefused(refused),
             )
         }
         (StatusCode::CONFLICT | StatusCode::PAYLOAD_TOO_LARGE, Some(_)) => {
@@ -1371,23 +1370,31 @@ fn refused(kept: &Kept, reply: &client::Reply, serving: Option<u64>) -> Ending {
     }
 }
 
-/// A refusal of the installation's with fields of its own beside the
-/// reason and the message.
-pub(super) fn detailed_refusal(reason: &str, message: &str, fields: &[(&str, &str)]) -> Ending {
-    let mut error = Map::new();
-    error.insert("reason".into(), json!(reason));
-    error.insert("message".into(), json!(message));
-    for (name, value) in fields {
-        error.insert((*name).into(), json!(value));
+/// A refusal with members of its own beside the reason and the message: an
+/// ending of `code` whose words are `message` and whose JSON is the envelope
+/// with `extras`.
+pub(super) fn detailed(
+    code: Exit,
+    reason: &str,
+    message: &str,
+    extras: impl Serialize,
+    text: String,
+) -> Ending {
+    match error_done(reason, message, extras, text) {
+        Ok(shown) => Ending::detailed(code, reason, message, shown),
+        Err(error) => Ending::from(error),
     }
-    Ending::detailed(
+}
+
+/// A refusal of the installation's (or of the local run's, which says the
+/// same) with `extras` beside the reason and the message.
+pub(super) fn detailed_refusal(reason: &str, message: &str, extras: impl Serialize) -> Ending {
+    detailed(
         Exit::Failed,
         reason,
         message,
-        Done {
-            json: json!({ "error": error }),
-            text: format!("{}\n", Theirs::from(message)),
-        },
+        extras,
+        format!("{}\n", Theirs::from(message)),
     )
 }
 
@@ -1445,8 +1452,8 @@ fn deployed(ready: &Ready, application: &Application, created: bool, number: u64
             text.push_str(&format!("  - {reason}: {}\n", words(message)));
         }
     }
-    Done {
-        json: json!({
+    Done::passing(
+        json!({
             "application": ready.name,
             "address": application.address,
             "disabled": application.disabled,
@@ -1464,5 +1471,198 @@ fn deployed(ready: &Ready, application: &Application, created: bool, number: u64
             "notes": ready.notes,
         }),
         text,
+    )
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use hyper::StatusCode;
+    use serde_json::{Value, json};
+
+    use super::super::client::{Reply, Route};
+    use super::super::credential_file::{Kept, Secret};
+    use super::super::theirs::Theirs;
+    use super::refused;
+
+    fn kept() -> Kept {
+        Kept {
+            domain: "example.test".to_owned(),
+            route: Route::Plain(std::net::SocketAddr::from(([127, 0, 0, 1], 1))),
+            user: Theirs::from("u"),
+            groups: Vec::new(),
+            credential: Secret::new("a".repeat(43)).unwrap_or_else(|| unreachable!()),
+            expires_at: Theirs::from("t"),
+            through_browser: false,
+        }
+    }
+
+    /// What a report prints with `--json`, as a value to compare.
+    fn shown(done: &super::Done) -> Value {
+        serde_json::to_value(&done.json).expect("a report is written")
+    }
+
+    fn refusal(status: StatusCode, json: Option<Value>) -> super::Ending {
+        refused(&kept(), &Reply { status, json }, Some(2))
+    }
+
+    #[test]
+    fn a_failed_migration_is_told_with_its_three_members() {
+        let ending = refusal(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Some(
+                json!({"error": {"reason": "migration-failed", "message": "m",
+                "migration": "0001_a", "code": "42P01", "database_message": "no such table"}}),
+            ),
+        );
+        let (code, done) = ending.printed();
+        assert_eq!(code, 1);
+        assert!(done.text.contains("The migration 0001_a failed"));
+        assert!(done.text.contains("no such table (SQLSTATE 42P01)"));
+        assert!(done.text.contains("Version 2 goes on serving."));
+        assert_eq!(
+            shown(&done)["error"]["migration"],
+            json!("0001_a"),
+            "the tool's own JSON names the members the installation sent"
+        );
+    }
+
+    /// A refusal that lost its extras still ends the same way, with empty
+    /// words in their place.
+    #[test]
+    fn a_failed_migration_without_its_extras_has_empty_words() {
+        let ending = refusal(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Some(json!({"error": {"reason": "migration-failed", "message": "m"}})),
+        );
+        let (_, done) = ending.printed();
+        assert!(done.text.contains("The migration  failed"));
+        assert_eq!(shown(&done)["error"]["code"], json!(""));
+    }
+
+    #[test]
+    fn a_refused_migration_names_its_rule() {
+        let ending = refusal(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Some(
+                json!({"error": {"reason": "migration-refused", "message": "it drops",
+                "migration": "0002_b", "rule": "no-drop"}}),
+            ),
+        );
+        let (_, done) = ending.printed();
+        assert!(
+            done.text
+                .contains("The installation refused the Version: it drops.")
+        );
+        assert_eq!(shown(&done)["error"]["rule"], json!("no-drop"));
+        assert_eq!(shown(&done)["error"]["migration"], json!("0002_b"));
+    }
+
+    /// An answer with no `message` was told in the migration's words, each
+    /// member it has kept, with exit code 1.
+    #[test]
+    fn a_failed_migration_without_a_message_or_with_some_extras_is_still_told() {
+        let ending = refusal(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Some(
+                json!({"error": {"reason": "migration-failed", "migration": "0001_a",
+                "database_message": "boom"}}),
+            ),
+        );
+        assert_eq!(ending.code, 1);
+        let (_, done) = ending.printed();
+        assert!(done.text.contains("The migration 0001_a failed"));
+        assert!(done.text.contains("boom (SQLSTATE )"));
+        let wire = shown(&done);
+        assert_eq!(wire["error"]["migration"], json!("0001_a"));
+        assert_eq!(wire["error"]["database_message"], json!("boom"));
+        assert_eq!(wire["error"]["code"], json!(""));
+
+        let ending = refusal(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Some(json!({"error": {"reason": "migration-refused", "rule": "no-drop"}})),
+        );
+        assert_eq!(ending.code, 1);
+        let (_, done) = ending.printed();
+        assert!(
+            done.text
+                .contains("The installation refused the Version: . Correct")
+        );
+        let wire = shown(&done);
+        assert_eq!(wire["error"]["rule"], json!("no-drop"));
+        assert_eq!(wire["error"]["migration"], json!(""));
+    }
+
+    #[test]
+    fn a_refusal_is_told_by_its_reason() {
+        let wire = json!({"error": {"reason": "not-shared", "message": "m"}});
+        let reply = Reply {
+            status: StatusCode::FORBIDDEN,
+            json: Some(wire),
+        };
+        assert!(super::refusal_is(&reply, "not-shared"));
+        assert!(!super::refusal_is(&reply, "not-found"));
+        let no_envelope = Reply {
+            status: StatusCode::FORBIDDEN,
+            json: Some(json!({"error": "not-shared"})),
+        };
+        assert!(!super::refusal_is(&no_envelope, "not-shared"));
+    }
+
+    /// The Application a deploy created stays: its sentence, and `created`
+    /// beside the reason, said by whatever ended the deploy.
+    #[test]
+    fn a_created_application_that_stays_says_so_in_the_error() {
+        let ending = super::created_stays(
+            super::Ending::new(super::Exit::Failed, "unreachable", "no answer".to_owned()),
+            "app",
+        );
+        let (_, done) = ending.printed();
+        let wire = shown(&done);
+        assert_eq!(wire["error"]["created"], json!(true));
+        assert!(
+            wire["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("unless the Version went live"))
+        );
+        let ending = super::created_stays(
+            super::Ending::new(super::Exit::Failed, "x", "no".to_owned()),
+            "app",
+        );
+        let (_, done) = ending.printed();
+        assert!(
+            !shown(&done)["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("unless the Version went live"))
+        );
+    }
+
+    #[test]
+    fn what_stops_a_deploy_names_the_files_and_the_build_errors() {
+        let ending = super::uncommitted(&super::Named {
+            prefix: String::new(),
+            first: ["a.ts".to_owned()].into_iter().collect(),
+            count: 3,
+        });
+        let (_, done) = ending.printed();
+        let wire = shown(&done);
+        assert_eq!(wire["error"]["reason"], json!("uncommitted-changes"));
+        assert_eq!(wire["error"]["files"], json!(["a.ts"]));
+        assert_eq!(wire["error"]["more"], json!(2));
+    }
+
+    #[test]
+    fn another_refusal_is_told_by_its_reason_and_what_is_no_envelope_is_unexpected() {
+        let other = refusal(
+            StatusCode::CONFLICT,
+            Some(json!({"error": {"reason": "migrations-diverged", "message": "m"}})),
+        );
+        assert_eq!(
+            (other.reason.as_str(), other.code),
+            ("migrations-diverged", 1)
+        );
+        for json in [None, Some(json!({"error": "text"})), Some(json!([]))] {
+            let ending = refusal(StatusCode::UNPROCESSABLE_ENTITY, json);
+            assert_eq!(ending.reason, "unexpected-answer");
+        }
     }
 }
