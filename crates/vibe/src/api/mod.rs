@@ -75,7 +75,7 @@ pub(crate) use error::{ApiError, Bound, Unidentified, answered};
 use extract::{ApiRoute, Policy};
 pub(crate) use extract::{Caller, Callers, RequestFacts};
 pub(crate) use forms::{FormProblem, MAX_ENTRY_BYTES, read_version};
-pub(crate) use query::{LOG_FILTERS, LogFilter, LogProblem, LogQuery, query_parameters};
+pub(crate) use query::{LOG_FILTERS, LogFilter, LogProblem, LogQuery};
 use route::Route;
 pub(crate) use wire::{AdminResourceView, AdminResourcesView};
 

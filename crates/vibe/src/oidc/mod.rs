@@ -4,12 +4,13 @@
 //! for the sign-in address (`auth.<domain>`) and one for each
 //! Application's address, none valid anywhere else.
 //!
-//! The way through, as Ingress drives it:
+//! The way through, as Ingress and the routes of [`routes`] drive it (the
+//! sign-in address's paths are registered once, there):
 //!
 //! 1. [`Oidc::not_signed_in`]: a page of an Application without a session
 //!    there is sent to the sign-in address, with a `state` held in a
 //!    cookie of the Application's address; anything else is `401`.
-//! 2. [`Oidc::sign_in_address`], `/sign-in`: with a platform session, a
+//! 2. `/sign-in` ([`routes::routes`]): with a platform session, a
 //!    one-time code for the Application; without, the provider's
 //!    authorization endpoint (code flow, PKCE `S256`, `state`, `nonce`),
 //!    the sign-in under way sealed into the `state` ([`under_way`]): the
@@ -42,6 +43,9 @@ pub mod connection;
 pub mod http;
 pub mod pages;
 pub mod provider;
+pub mod routes;
+#[cfg(test)]
+mod routes_tests;
 pub mod sessions;
 pub mod settings;
 pub mod token;
@@ -53,7 +57,6 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http_body_util::Full;
-use hyper::body::Body;
 use hyper::header::{ACCEPT, HeaderValue};
 use hyper::http::request::Parts;
 use hyper::{Method, Response, StatusCode};
@@ -63,7 +66,7 @@ use crate::cookies;
 use crate::credentials::key::{InstallationKey, KeyProblem};
 use crate::credentials::seal::{Sealer, Use};
 use crate::credentials::secret::{Secret, digest, looks_random, s256, same};
-use crate::origin::{AUTH_NAME, DASHBOARD_NAME, Public, from_another_origin};
+use crate::origin::{AUTH_NAME, DASHBOARD_NAME, Public};
 use crate::platform_db::PlatformDatabase;
 use crate::registry::{Registry, check_name};
 use crate::tool_credentials::ToolCredentials;
@@ -116,28 +119,36 @@ pub struct OidcParts {
     pub lifetime: Duration,
 }
 
-/// What a query string holds: the first value of each name.
-struct Query(Vec<(String, String)>);
+/// What the address of `/sign-in` holds. A value over
+/// [`MAX_PARAMETER_BYTES`] is taken as not given ([`short`]).
+#[derive(serde::Deserialize)]
+struct SignInParams {
+    application: Option<String>,
+    next: Option<String>,
+    state: Option<String>,
+}
 
-impl Query {
-    fn of(parts: &Parts) -> Self {
-        // Decoded into owned text: percent-decoding makes new strings;
-        // once a request, of a query hyper bounds with the head.
-        let pairs = parts
-            .uri
-            .query()
-            .map(|q| form_urlencoded::parse(q.as_bytes()).into_owned().collect())
-            .unwrap_or_default();
-        Self(pairs)
-    }
+/// What the address of `/callback` holds.
+#[derive(serde::Deserialize)]
+struct CallbackParams {
+    code: Option<String>,
+    state: Option<String>,
+    error: Option<String>,
+    iss: Option<String>,
+}
 
-    fn get(&self, name: &str) -> Option<&str> {
-        self.0
-            .iter()
-            .find(|(n, _)| n == name)
-            .map(|(_, v)| v.as_str())
-            .filter(|v| v.len() <= MAX_PARAMETER_BYTES)
-    }
+/// What the address of an Application's `/_vm/session` holds.
+#[derive(serde::Deserialize)]
+pub(crate) struct SessionParams {
+    code: Option<String>,
+    state: Option<String>,
+    next: Option<String>,
+}
+
+/// A parameter as the pages take it: not given when it is longer than
+/// [`MAX_PARAMETER_BYTES`].
+fn short(value: &Option<String>) -> Option<&str> {
+    value.as_deref().filter(|v| v.len() <= MAX_PARAMETER_BYTES)
 }
 
 /// `next` as the platform takes it: a path of one leading `/` (not `//`
@@ -343,38 +354,6 @@ impl Oidc {
         Some(pages::redirect(&location, cookie.into_iter().collect()))
     }
 
-    /// Every request to the sign-in address.
-    pub async fn sign_in_address<B>(&self, parts: &Parts, body: B, port: Option<u16>) -> Answer
-    where
-        B: Body<Data = Bytes> + Send,
-        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
-    {
-        if from_another_origin(&parts.method, &parts.headers, &self.auth_origin(port)) {
-            return pages::plain(
-                StatusCode::FORBIDDEN,
-                "Refused: this request comes from another origin.\n",
-            );
-        }
-        let Some(connected) = self.connected() else {
-            return pages::not_found(&self.domain);
-        };
-        let read = parts.method == Method::GET || parts.method == Method::HEAD;
-        let post = parts.method == Method::POST;
-        match (parts.uri.path(), read) {
-            ("/sign-in", true) => self.sign_in(&connected, parts, port).await,
-            ("/callback", true) => self.callback_step(&connected, parts, port).await,
-            ("/tool", true) => self.tool_begin(&connected, parts, port).await,
-            ("/tool", false) if post => self.tool_answer(parts, body).await,
-            ("/me", true) => self.me(parts).await,
-            ("/sign-out", true) => pages::sign_out_form(&self.domain),
-            ("/sign-out", false) if post => self.sign_out(parts).await,
-            ("/sign-in" | "/callback" | "/me" | "/sign-out" | "/tool", _) => {
-                pages::method_not_allowed(&self.domain)
-            }
-            _ => pages::not_found(&self.domain),
-        }
-    }
-
     /// The platform session of this browser, renewed when due.
     async fn platform_session(&self, parts: &Parts) -> Current {
         let Some(value) = cookies::find(&parts.headers, cookies::session_name(self.secure()))
@@ -386,9 +365,14 @@ impl Oidc {
     }
 
     /// Step 2.
-    async fn sign_in(&self, connected: &Connected, parts: &Parts, port: Option<u16>) -> Answer {
-        let query = Query::of(parts);
-        let Some(application) = query.get("application").filter(|a| signs_in_to(a)) else {
+    async fn sign_in(
+        &self,
+        connected: &Connected,
+        parts: &Parts,
+        port: Option<u16>,
+        query: SignInParams,
+    ) -> Answer {
+        let Some(application) = short(&query.application).filter(|a| signs_in_to(a)) else {
             return pages::failed(
                 &self.domain,
                 StatusCode::BAD_REQUEST,
@@ -396,10 +380,10 @@ impl Oidc {
                 None,
             );
         };
-        let next = path_only(query.get("next"));
+        let next = path_only(short(&query.next));
         let again = format!("{}{next}", self.app_origin(application, port));
         let again = Some(again.as_str());
-        let Some(state) = query.get("state").filter(|s| {
+        let Some(state) = short(&query.state).filter(|s| {
             !s.is_empty() && s.len() <= MAX_STEP_ONE_STATE && !s.chars().any(char::is_control)
         }) else {
             return pages::failed(
@@ -504,11 +488,11 @@ impl Oidc {
         connected: &Connected,
         parts: &Parts,
         port: Option<u16>,
+        query: CallbackParams,
     ) -> Answer {
-        let query = Query::of(parts);
         // Until the `state` opens, it is not known which Application the
         // sign-in was for: these pages link nowhere.
-        let Some(state) = query.get("state") else {
+        let Some(state) = short(&query.state) else {
             return pages::failed(
                 &self.domain,
                 StatusCode::BAD_REQUEST,
@@ -615,23 +599,20 @@ impl Oidc {
     async fn exchanged(
         &self,
         connected: &Connected,
-        query: &Query,
+        query: &CallbackParams,
         verifier: &Secret,
         nonce: &Secret,
         port: Option<u16>,
     ) -> Result<Tokens, ExchangeProblem> {
-        if query
-            .get("iss")
-            .is_some_and(|iss| iss != connected.settings.issuer)
-        {
+        if short(&query.iss).is_some_and(|iss| iss != connected.settings.issuer) {
             return Err(ExchangeProblem::OtherProvider);
         }
-        if let Some(error) = query.get("error") {
+        if let Some(error) = short(&query.error) {
             return Err(ExchangeProblem::NotSignedIn {
                 shown: provider_error(error),
             });
         }
-        let Some(code) = query.get("code").filter(|c| !c.is_empty()) else {
+        let Some(code) = short(&query.code).filter(|c| !c.is_empty()) else {
             return Err(ExchangeProblem::NoCode);
         };
         // Held as a secret from here; once a sign-in.
@@ -688,21 +669,18 @@ impl Oidc {
     }
 
     /// Step 4: `GET <application address>/_vm/session`.
-    pub async fn session_step(
+    pub(crate) async fn session_step(
         &self,
         parts: &Parts,
         application: &str,
         port: Option<u16>,
+        query: SessionParams,
     ) -> Answer {
-        let query = Query::of(parts);
         let again = format!("{}/", self.app_origin(application, port));
         let again = Some(again.as_str());
         let refused =
             |what: &str| pages::failed(&self.domain, StatusCode::BAD_REQUEST, what, again);
-        if parts.method != Method::GET && parts.method != Method::HEAD {
-            return refused("This address takes only a GET.");
-        }
-        let Some(code) = query.get("code").filter(|c| !c.is_empty()) else {
+        let Some(code) = short(&query.code).filter(|c| !c.is_empty()) else {
             return refused("The address holds no sign-in code.");
         };
         let taken = match self.sessions.take_code(&digest(code)).await {
@@ -714,7 +692,7 @@ impl Oidc {
             }
         };
         let cookie = cookies::find(&parts.headers, cookies::sign_in_name(self.secure()));
-        let state = query.get("state");
+        let state = short(&query.state);
         let bound = match (state, cookie) {
             (Some(state), Some(cookie)) => {
                 same(state.as_bytes(), cookie.as_bytes())
@@ -742,7 +720,7 @@ impl Oidc {
                 return pages::unavailable(&self.domain, again);
             }
         }
-        let next = path_only(query.get("next"));
+        let next = path_only(short(&query.next));
         let location = format!("{}{next}", self.app_origin(application, port));
         // The cookie of step 1 is left to run out: another page of this
         // Application signing in at once in this browser holds the same

@@ -1,7 +1,11 @@
 //! The API's HTTP is built one way (AGENTS.md, Rust rule 17; docs/adr/0030):
 //! a route is made by `ApiRoute` in `routes()`, a body is read by `ApiJson`,
-//! a refusal is an `ApiError` with one reason. This reads the program's
-//! source and fails on:
+//! a refusal is an `ApiError` with one reason. The pages' (the Dashboard's
+//! and the sign-in address's) are built one way too: a route is made by that
+//! surface's `PageRoute` in its `routes()`, a query and a form are read by
+//! `PageQuery` and `PageForm`, and a refusal that is no page of a route's own
+//! is that surface's `PageError`. This reads the program's source and fails
+//! on:
 //!
 //! - axum's own `Json`, `Query` and `Path`, which read leniently and say
 //!   what they refused in their own words (`crates/vibe/src/api/extract.rs`
@@ -11,7 +15,12 @@
 //! - a type `ApiJson` reads (`impl Sends for`) that is not `deny_unknown_fields`
 //!   or that has a member of no fixed shape (a map, `Open`);
 //! - a reason (`"not-signed-in"` and the like) written as a literal in the
-//!   moved API files outside `ApiError::reason`, which is its one writer.
+//!   moved API files outside `ApiError::reason`, which is its one writer;
+//! - in `dashboard/` and `oidc/`, a query or a form read by hand
+//!   (`form_urlencoded::parse`, `split('&')`, `percent::decode`,
+//!   `serde_json::from_slice`) or a method tested by hand (`== Method::`,
+//!   `.method ==`) anywhere but the places the tables below count: the
+//!   extractors read, and a route's methods are its constructor's.
 //!
 //! The counts are exact: one that falls makes this test fail until the number
 //! is lowered, so the table only shrinks. Files only: nothing is built. Test
@@ -60,9 +69,32 @@ const BUILT: [(&str, &str, usize); 8] = [
     ("crates/vibe/src/api/extract.rs", "axum::routing", 1),
     ("crates/vibe/src/api/mod.rs", ".route(", 6),
     ("crates/vibe/src/api/mod.rs", "Router::new(", 1),
-    ("crates/vibe/src/hosts.rs", "Router::new(", 2),
+    ("crates/vibe/src/hosts.rs", "Router::new(", 1),
     ("crates/vibe/src/hosts.rs", ".fallback_service(", 1),
     ("crates/vibe/src/hosts.rs", ".route_layer(", 1),
+];
+
+/// The same for the pages: what builds a router, by file and form. A new
+/// place is a review finding: a route of the Dashboard or of the sign-in
+/// address is registered in that surface's `routes()`, through its
+/// `PageRoute`.
+const PAGES_BUILT: [(&str, &str, usize); 12] = [
+    ("crates/vibe/src/dashboard/routes.rs", ".fallback(", 2),
+    (
+        "crates/vibe/src/dashboard/routes.rs",
+        ".fallback_service(",
+        1,
+    ),
+    ("crates/vibe/src/dashboard/routes.rs", ".route(", 14),
+    ("crates/vibe/src/dashboard/routes.rs", "MethodRouter", 4),
+    ("crates/vibe/src/dashboard/routes.rs", "Router::new(", 2),
+    ("crates/vibe/src/dashboard/routes.rs", "axum::routing", 1),
+    ("crates/vibe/src/oidc/routes.rs", ".fallback(", 2),
+    ("crates/vibe/src/oidc/routes.rs", ".fallback_service(", 2),
+    ("crates/vibe/src/oidc/routes.rs", ".route(", 6),
+    ("crates/vibe/src/oidc/routes.rs", "MethodRouter", 5),
+    ("crates/vibe/src/oidc/routes.rs", "Router::new(", 4),
+    ("crates/vibe/src/oidc/routes.rs", "axum::routing", 1),
 ];
 
 /// The forms that build or wrap a router, which `BUILT` is counted over.
@@ -256,7 +288,7 @@ fn routers_are_built_where_the_table_says_and_only_there() {
         }
     }
     let mut table: BTreeMap<(String, &str), usize> = BTreeMap::new();
-    for (file, form, n) in BUILT {
+    for (file, form, n) in BUILT.into_iter().chain(PAGES_BUILT) {
         table.insert((file.to_owned(), form), n);
     }
     assert_eq!(
@@ -322,4 +354,83 @@ fn a_reason_has_one_writer_among_the_moved_api_files() {
             );
         }
     }
+}
+
+/// Where the pages' input is read by hand, by file and form, counted: the
+/// extractors (`page_input.rs`, not under `dashboard/` or `oidc/`) read a
+/// query and a form; the rest of what is here is another reader's
+/// (`oidc/provider.rs` and `oidc/token.rs` read what the identity provider
+/// answers, not a request) or no dispatch at all (`asks_for_a_page` answers
+/// whether a request is one a browser makes for a page). The count only
+/// shrinks.
+const HAND_READ: [(&str, &str, usize); 4] = [
+    ("crates/vibe/src/oidc/mod.rs", ".method ==", 2),
+    ("crates/vibe/src/oidc/mod.rs", "== Method::", 2),
+    (
+        "crates/vibe/src/oidc/provider.rs",
+        "serde_json::from_slice",
+        3,
+    ),
+    ("crates/vibe/src/oidc/token.rs", "serde_json::from_slice", 1),
+];
+
+/// The forms a page's input is not read by.
+const HAND_FORMS: [&str; 6] = [
+    "form_urlencoded::parse",
+    ".split('&')",
+    "percent::decode",
+    "serde_json::from_slice",
+    "== Method::",
+    ".method ==",
+];
+
+/// How many times each hand reader is written in `code`.
+fn hand_readers(code: &str) -> BTreeMap<&'static str, usize> {
+    let mut found = BTreeMap::new();
+    for form in HAND_FORMS {
+        let n = code.matches(form).count();
+        if n > 0 {
+            found.insert(form, n);
+        }
+    }
+    found
+}
+
+#[test]
+fn the_pages_read_their_input_through_their_extractors_and_test_no_method() {
+    let mut found: BTreeMap<(String, &str), usize> = BTreeMap::new();
+    for (file, code) in sources() {
+        let of_the_pages = file.starts_with("crates/vibe/src/dashboard/")
+            || file.starts_with("crates/vibe/src/oidc/");
+        // The tests of a surface's routes are a file of their own.
+        if !of_the_pages || file.ends_with("_tests.rs") {
+            continue;
+        }
+        for (form, n) in hand_readers(&code) {
+            found.insert((file.clone(), form), n);
+        }
+    }
+    let table: BTreeMap<(String, &str), usize> = HAND_READ
+        .into_iter()
+        .map(|(file, form, n)| ((file.to_owned(), form), n))
+        .collect();
+    assert_eq!(
+        found, table,
+        "a query or a form is read by hand, or a method is tested, in the Dashboard's or the \
+         sign-in address's code (or the count fell: lower it). A query is read by `PageQuery`, a \
+         form by `PageForm`, a route's methods are `PageRoute`'s (crates/vibe/src/page_input.rs)."
+    );
+}
+
+#[test]
+fn the_hand_readers_are_found_where_they_are_written() {
+    let found = hand_readers(
+        "form_urlencoded::parse(x); a.split('&'); if m == Method::GET {}; q.method == y; \
+         form_urlencoded::Serializer::new(s)",
+    );
+    assert_eq!(found["form_urlencoded::parse"], 1);
+    assert_eq!(found[".split('&')"], 1);
+    assert_eq!(found["== Method::"], 1);
+    assert_eq!(found[".method =="], 1);
+    assert!(!found.contains_key("percent::decode"));
 }

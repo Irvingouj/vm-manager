@@ -2,11 +2,13 @@
 //! Dashboard"): the first page an employee sees. Pages of the platform's
 //! own, with links and forms and no script ([`pages`]).
 //!
-//! Ingress signs a request to it in as it signs one to an Application in
-//! (with OIDC the session is an Application session named
-//! [`DASHBOARD_NAME`], crate::oidc::signs_in_to; with the stand-in its
-//! headers), refuses one from another origin, and hands the rest to
-//! [`Ingress::dashboard`]:
+//! Its routes are registered once, in [`routes::routes`] (ADR 0030): the gate
+//! signs a request to it in as an Application's is (with OIDC the session is
+//! an Application session named [`DASHBOARD_NAME`],
+//! crate::oidc::signs_in_to; with the stand-in its headers), refuses one from
+//! another origin, and, for a path under `/admin`, one from anyone but a
+//! Platform administrator, before the path, the method or the body decides
+//! anything; the handlers are the methods of [`Ingress`] below:
 //!
 //! - `GET /`: the list. Exactly what `GET /v1/applications` answers the
 //!   User, read by the same query of the registry
@@ -37,6 +39,9 @@
 mod admin;
 mod admin_pages;
 mod pages;
+pub(crate) mod routes;
+#[cfg(test)]
+mod routes_tests;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -44,19 +49,17 @@ use std::sync::Arc;
 use authz::AccessLevel;
 use bytes::Bytes;
 use http_body_util::Full;
-use hyper::body::Body;
-use hyper::header::CONTENT_TYPE;
-use hyper::http::request::Parts;
-use hyper::{Method, Response};
-use url::form_urlencoded;
+use hyper::Response;
 
 use crate::api::{AdminRead, ListChanged, MAX_ENTRY_BYTES, Which};
-use crate::ingress::{BODY_READ_TIMEOUT, Ingress};
+use crate::ingress::Ingress;
 use crate::origin::AUTH_NAME;
+use crate::page_input::{FormError, FormProblem as Unread, PageForm};
 use crate::registry::{Asked, Change, Changed, List, Listing, Named, check_name};
 use crate::resources::{READ_BACK_WAIT, Resource};
 use crate::user::User;
 use pages::{Notice, Refusal, Viewer};
+use routes::Standing;
 
 /// How many Applications a page of the list holds.
 const PAGE_SIZE: i64 = 100;
@@ -65,29 +68,6 @@ const PAGE_SIZE: i64 = 100;
 const MAX_PAGE: i64 = 10_000;
 
 type Answer = Response<Full<Bytes>>;
-
-/// The Dashboard's paths.
-#[derive(Clone, Copy)]
-enum Route<'a> {
-    List,
-    Application(&'a str),
-    Sharing(&'a str),
-}
-
-impl<'a> Route<'a> {
-    /// The route of `path`, as sent; `None` for any other path.
-    fn of(path: &'a str) -> Option<Self> {
-        if path == "/" {
-            return Some(Self::List);
-        }
-        let rest = path.strip_prefix("/applications/")?;
-        match rest.split_once('/') {
-            None if !rest.is_empty() => Some(Self::Application(rest)),
-            Some((name, "sharing")) if !name.is_empty() => Some(Self::Sharing(name)),
-            _ => None,
-        }
-    }
-}
 
 /// What the page shows of a User's standing with one declared Resource.
 pub(crate) struct Seen {
@@ -105,75 +85,12 @@ struct ShareForm {
 }
 
 impl Ingress {
-    /// Answers a request to the Dashboard of `user`, signed in and from
-    /// the Dashboard's own origin.
-    pub(crate) async fn dashboard<B>(
-        &self,
-        parts: &Parts,
-        body: B,
-        user: &User,
-        port: Option<u16>,
-    ) -> Answer
-    where
-        B: Body<Data = Bytes> + Send,
-        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
-    {
-        let viewer = self.viewer(user, port).await;
-        let read = parts.method == Method::GET || parts.method == Method::HEAD;
-        let mut answer = if admin::is_admin_path(parts.uri.path()) {
-            // Before anything else of the path, its parameters or its
-            // body: nobody but a Platform administrator learns what is
-            // there.
-            if viewer.admin {
-                self.admin(&viewer, parts, body).await
-            } else {
-                admin_pages::not_an_administrator(&viewer)
-            }
-        } else {
-            self.dashboard_page(&viewer, parts, body, read, port).await
-        };
-        if parts.method == Method::HEAD {
-            *answer.body_mut() = Full::new(Bytes::new());
-        }
-        answer
-    }
-
-    /// A request to a path of the Dashboard outside `/admin`.
-    async fn dashboard_page<B>(
-        &self,
-        viewer: &Viewer<'_>,
-        parts: &Parts,
-        body: B,
-        read: bool,
-        port: Option<u16>,
-    ) -> Answer
-    where
-        B: Body<Data = Bytes> + Send,
-        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
-    {
-        match (Route::of(parts.uri.path()), read) {
-            (None, _) => pages::not_found(viewer),
-            (Some(Route::List), true) => self.list(viewer, parts.uri.query(), port).await,
-            (Some(Route::Application(name)), true) => {
-                self.application(viewer, name, parts.uri.query(), port)
-                    .await
-            }
-            (Some(Route::Sharing(name)), false) if parts.method == Method::POST => {
-                self.sharing(viewer, parts, name, body).await
-            }
-            (Some(Route::List | Route::Application(_)), false) => {
-                pages::method_not_allowed(viewer, "GET, HEAD")
-            }
-            (Some(Route::Sharing(_)), _) => pages::method_not_allowed(viewer, "POST"),
-        }
-    }
-
     /// Whom a page says the person is signed in as: with OIDC their name,
     /// read for it (when that fails, the page shows the id alone), and the
     /// sign-in address's sign-out; the stand-in keeps no record of people
     /// and has no sign-out.
-    async fn viewer<'a>(&self, user: &'a User, port: Option<u16>) -> Viewer<'a> {
-        let admin = self.api.is_administrator(user);
+    pub(crate) async fn standing(&self, user: User, port: Option<u16>) -> Standing {
+        let admin = self.api.is_administrator(&user);
         if self.oidc.as_ref().is_some_and(|o| o.connected().is_some()) {
             let name = self.registry.person_name(&user.id).await.ok().flatten();
             let sign_out = format!(
@@ -181,14 +98,14 @@ impl Ingress {
                 self.public
                     .origin(&format!("{AUTH_NAME}.{}", self.domain), port)
             );
-            Viewer {
+            Standing {
                 user,
                 name,
                 sign_out: Some(sign_out),
                 admin,
             }
         } else {
-            Viewer {
+            Standing {
                 user,
                 name: None,
                 sign_out: None,
@@ -206,7 +123,12 @@ impl Ingress {
     }
 
     /// `GET /`.
-    async fn list(&self, viewer: &Viewer<'_>, query: Option<&str>, port: Option<u16>) -> Answer {
+    pub(crate) async fn list(
+        &self,
+        viewer: &Viewer<'_>,
+        query: Result<ListParams, FormError>,
+        port: Option<u16>,
+    ) -> Answer {
         let Some(page) = page_of(query) else {
             return pages::bad_page(viewer);
         };
@@ -266,11 +188,11 @@ impl Ingress {
 
     /// `GET /applications/<name>`: by whoever can open it, and by a
     /// Platform administrator, as `GET /v1/applications/<name>`.
-    async fn application(
+    pub(crate) async fn application(
         &self,
         viewer: &Viewer<'_>,
         name: &str,
-        query: Option<&str>,
+        query: Result<NoticeParams, FormError>,
         port: Option<u16>,
     ) -> Answer {
         let user = viewer.user;
@@ -371,35 +293,24 @@ impl Ingress {
             &block,
             shared.as_deref(),
             contributor,
-            notice_of(query, administrator),
+            notice_of(query.ok(), administrator),
         )
     }
 
     /// `POST /applications/<name>/sharing`: the change the API makes, by
     /// its own code; `303` to the Application's page when made.
-    async fn sharing<B>(&self, viewer: &Viewer<'_>, parts: &Parts, name: &str, body: B) -> Answer
-    where
-        B: Body<Data = Bytes> + Send,
-        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
-    {
+    pub(crate) async fn sharing(&self, viewer: &Viewer<'_>, name: &str, body: PageForm) -> Answer {
         // The body is read before anything is decided, bounded; what is
         // wrong with it is told after `not-found` and `not-a-contributor`.
-        let form =
-            match crate::body::read(body, crate::body::MAX_FORM_BYTES, BODY_READ_TIMEOUT).await {
-                Ok(body) => {
-                    if is_form(parts) {
-                        read_form(&body)
-                    } else {
-                        Err(FormProblem::NotAForm)
-                    }
-                }
-                Err(crate::body::ReadFailure::TooLarge | crate::body::ReadFailure::Unreadable) => {
-                    Err(FormProblem::TooLarge)
-                }
-                Err(crate::body::ReadFailure::TimedOut) => {
-                    return pages::refused(viewer, name, &Refusal::TimedOut);
-                }
-            };
+        let form = match body.read::<ShareFields>().await {
+            Ok(fields) => share_form(fields),
+            Err(Unread::TimedOut) => {
+                return pages::refused(viewer, name, &Refusal::TimedOut);
+            }
+            Err(Unread::TooLarge | Unread::Unreadable) => Err(FormProblem::TooLarge),
+            Err(Unread::NotAForm) => Err(FormProblem::NotAForm),
+            Err(Unread::Fields(error)) => Err(FormProblem::of(&error)),
+        };
         let share = form.as_ref().map_or(true, |f| f.share);
         // The API's list-changing code takes its own problem; what the
         // page's reader said goes to it as the sentence it is.
@@ -499,14 +410,23 @@ impl Ingress {
     }
 }
 
+/// The query of `GET /`.
+#[derive(serde::Deserialize)]
+pub(crate) struct ListParams {
+    page: Option<String>,
+}
+
+/// The query of an Application's page.
+#[derive(serde::Deserialize)]
+pub(crate) struct NoticeParams {
+    changed: Option<String>,
+}
+
 /// `?page=`: a whole number from 1 to [`MAX_PAGE`], written in digits; 1
-/// without it. `None` for anything else.
-fn page_of(query: Option<&str>) -> Option<i64> {
-    let Some(given) = query.and_then(|q| {
-        form_urlencoded::parse(q.as_bytes())
-            .find(|(name, _)| name == "page")
-            .map(|(_, value)| value)
-    }) else {
+/// without it. `None` for anything else, a query that is not read (a parameter
+/// given twice, a broken escape) included.
+fn page_of(query: Result<ListParams, FormError>) -> Option<i64> {
+    let Some(given) = query.ok()?.page else {
         return Some(1);
     };
     if given.is_empty() || given.len() > 5 || !given.bytes().all(|b| b.is_ascii_digit()) {
@@ -518,13 +438,11 @@ fn page_of(query: Option<&str>) -> Option<i64> {
         .filter(|n| (1..=MAX_PAGE).contains(n))
 }
 
-/// `?changed=`: the notice a change leads to; any other value is ignored.
-/// `disabled` and `enabled` are a Platform administrator's (`admin`) only.
-fn notice_of(query: Option<&str>, admin: bool) -> Option<Notice> {
-    let given = form_urlencoded::parse(query?.as_bytes())
-        .find(|(name, _)| name == "changed")
-        .map(|(_, value)| value)?;
-    match given.as_ref() {
+/// `?changed=`: the notice a change leads to; any other value, or a query
+/// that is not read, is ignored. `disabled` and `enabled` are a Platform
+/// administrator's (`admin`) only.
+fn notice_of(query: Option<NoticeParams>, admin: bool) -> Option<Notice> {
+    match query?.changed?.as_str() {
         "shared" => Some(Notice::Shared),
         "unshared" => Some(Notice::Unshared),
         "nothing" => Some(Notice::Nothing),
@@ -532,20 +450,6 @@ fn notice_of(query: Option<&str>, admin: bool) -> Option<Notice> {
         "enabled" if admin => Some(Notice::Enabled),
         _ => None,
     }
-}
-
-/// Whether the body is declared `application/x-www-form-urlencoded`.
-fn is_form(parts: &Parts) -> bool {
-    let mut types = parts.headers.get_all(CONTENT_TYPE).iter();
-    let (Some(one), None) = (types.next(), types.next()) else {
-        return false;
-    };
-    one.to_str().is_ok_and(|t| {
-        t.split(';').next().is_some_and(|m| {
-            m.trim()
-                .eq_ignore_ascii_case("application/x-www-form-urlencoded")
-        })
-    })
 }
 
 /// What is wrong with a share or unshare form: the sentence the page shows
@@ -558,6 +462,10 @@ enum FormProblem {
     TooLarge,
     #[error("The form gives the field \u{201c}{name}\u{201d} twice.")]
     Twice { name: String },
+    #[error("The form has a % that is not an escape.")]
+    BrokenEscape,
+    #[error("The form is not written as this page's form is.")]
+    Unwritten,
     #[error("The form asks for neither sharing nor unsharing.")]
     NeitherAction,
     #[error("The form does not say whether to share or to unshare.")]
@@ -576,27 +484,38 @@ enum FormProblem {
     ValueBounds { what: &'static str },
 }
 
-/// The share and unshare forms: `action`, `kind` and `value` (surrounding
-/// white space dropped; not looked at for `everyone`), each at most once;
-/// other fields are not looked at. The words say what was wrong.
-fn read_form(body: &[u8]) -> Result<ShareForm, FormProblem> {
-    let mut action = None;
-    let mut kind = None;
-    let mut value = None;
-    for (name, given) in form_urlencoded::parse(body) {
-        let slot = match name.as_ref() {
-            "action" => &mut action,
-            "kind" => &mut kind,
-            "value" => &mut value,
-            _ => continue,
-        };
-        if slot.is_some() {
-            return Err(FormProblem::Twice {
-                name: name.into_owned(),
-            });
+impl FormProblem {
+    /// What the reader of fields said, as the page's sentence.
+    fn of(error: &FormError) -> Self {
+        match error {
+            FormError::Twice(name) => Self::Twice {
+                name: (*name).to_owned(),
+            },
+            FormError::BrokenEscape => Self::BrokenEscape,
+            FormError::Missing(_) | FormError::Wrong => Self::Unwritten,
         }
-        *slot = Some(given);
     }
+}
+
+/// The share and unshare forms as the body holds them: `action`, `kind` and
+/// `value`, each at most once (the reader refuses one given twice); other
+/// fields are not looked at.
+#[derive(serde::Deserialize)]
+struct ShareFields {
+    action: Option<String>,
+    kind: Option<String>,
+    value: Option<String>,
+}
+
+/// The share and unshare forms: `action`, `kind` and `value` (surrounding
+/// white space dropped; not looked at for `everyone`). The words say what was
+/// wrong.
+fn share_form(fields: ShareFields) -> Result<ShareForm, FormProblem> {
+    let ShareFields {
+        action,
+        kind,
+        value,
+    } = fields;
     let share = match action.as_deref() {
         Some("share") => true,
         Some("unshare") => false,
@@ -612,7 +531,7 @@ fn read_form(body: &[u8]) -> Result<ShareForm, FormProblem> {
             asked: Asked::Entry(Named::Everyone),
         });
     }
-    let what = match kind.as_ref() {
+    let what = match kind.as_str() {
         "email" => "email address",
         "user" => "user id",
         "group" => "Group",
@@ -629,7 +548,7 @@ fn read_form(body: &[u8]) -> Result<ShareForm, FormProblem> {
     }
     // Owned: the change is handed to the registry; once a change.
     let value = value.to_owned();
-    let asked = match kind.as_ref() {
+    let asked = match kind.as_str() {
         "email" => Asked::Email(value),
         "user" => Asked::Entry(Named::User(value)),
         _ => Asked::Entry(Named::Group(value)),
@@ -640,12 +559,24 @@ fn read_form(body: &[u8]) -> Result<ShareForm, FormProblem> {
 #[cfg(test)]
 mod form_tests {
     use super::*;
+    use crate::page_input::read_pairs;
+
+    /// A body read as the route reads one: its fields, then the form.
+    fn read_form(body: &[u8]) -> Result<ShareForm, FormProblem> {
+        let text = std::str::from_utf8(body).map_err(|_| FormProblem::BrokenEscape)?;
+        let fields = read_pairs::<ShareFields>(text).map_err(|e| FormProblem::of(&e))?;
+        share_form(fields)
+    }
 
     // The sentences are the literals of the code before `FormProblem`
     // existed.
     #[test]
     fn each_sentence_of_the_form_reader_is_the_old_one() {
-        let says = |body: &str| read_form(body.as_bytes()).err().map(|e| e.to_string());
+        let says = |body: &str| {
+            read_form(body.as_bytes())
+                .err()
+                .map(|problem| problem.to_string())
+        };
         let cases = [
             (
                 "action=share&action=share",

@@ -12,76 +12,21 @@
 
 use bytes::Bytes;
 use http_body_util::Full;
-use hyper::body::Body;
-use hyper::http::request::Parts;
-use hyper::{Method, Response, StatusCode};
-use url::form_urlencoded;
+use hyper::{Response, StatusCode};
 
 use super::Ingress;
 use super::admin_pages::{self, LogShown, Section, Typed};
 use super::pages::{self, Refusal, Viewer};
 use crate::api::{
     AdminRead, AdminResourceRead, LOG_FILTERS, LogFilter, LogProblem, LogQuery, MAX_ADMIN_PAGE,
-    Which, query_parameters,
+    Which,
 };
 use crate::calendar::{self, rfc3339_micros};
-use crate::ingress::BODY_READ_TIMEOUT;
+use crate::page_input::{FormError, FormProblem as Unread, PageForm};
 use crate::registry::{NameProblem, check_name};
 use crate::resources::GrantWritten;
 
 type Answer = Response<Full<Bytes>>;
-
-/// The paths under `/admin`.
-#[derive(Clone, Copy)]
-enum Route<'a> {
-    Root,
-    Applications,
-    Disable(&'a str),
-    Enable(&'a str),
-    OperationLog,
-    Resources,
-    /// `/admin/resources/<name>`
-    Resource(&'a str),
-    /// `/admin/resources/<name>/grants`
-    ResourceGrants(&'a str),
-    /// `/admin/resources/<name>/revoke`
-    ResourceRevoke(&'a str),
-    Outbound,
-    Installation,
-}
-
-impl<'a> Route<'a> {
-    /// The route of `path` (which is `/admin` or begins with `/admin/`);
-    /// `None` for any other.
-    fn of(path: &'a str) -> Option<Self> {
-        match path {
-            "/admin" => return Some(Self::Root),
-            "/admin/applications" => return Some(Self::Applications),
-            "/admin/operation-log" => return Some(Self::OperationLog),
-            "/admin/resources" => return Some(Self::Resources),
-            "/admin/outbound" => return Some(Self::Outbound),
-            "/admin/installation" => return Some(Self::Installation),
-            _ => {}
-        }
-        if let Some(rest) = path.strip_prefix("/admin/resources/") {
-            if rest.is_empty() {
-                return None;
-            }
-            return match rest.split_once('/') {
-                None => Some(Self::Resource(rest)),
-                Some((name, "grants")) if !name.is_empty() => Some(Self::ResourceGrants(name)),
-                Some((name, "revoke")) if !name.is_empty() => Some(Self::ResourceRevoke(name)),
-                _ => None,
-            };
-        }
-        let rest = path.strip_prefix("/admin/applications/")?;
-        match rest.split_once('/') {
-            Some((name, "disable")) if !name.is_empty() => Some(Self::Disable(name)),
-            Some((name, "enable")) if !name.is_empty() => Some(Self::Enable(name)),
-            _ => None,
-        }
-    }
-}
 
 /// Whether `path` is one of the pages of Platform administrators: `/admin`
 /// or under `/admin/`.
@@ -89,55 +34,59 @@ pub(super) fn is_admin_path(path: &str) -> bool {
     path == "/admin" || path.starts_with("/admin/")
 }
 
-impl Ingress {
-    /// A request under `/admin` by a Platform administrator.
-    pub(super) async fn admin<B>(&self, viewer: &Viewer<'_>, parts: &Parts, body: B) -> Answer
-    where
-        B: Body<Data = Bytes> + Send,
-        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
-    {
-        let method = &parts.method;
-        let read = method == Method::GET || method == Method::HEAD;
-        let query = parts.uri.query();
-        match Route::of(parts.uri.path()) {
-            None => pages::not_found(viewer),
-            Some(Route::Disable(name)) if read => self.confirm_disable(viewer, name).await,
-            Some(Route::Disable(name)) if method == Method::POST => {
-                self.switch(viewer, name, true, body).await
-            }
-            Some(Route::Disable(_)) => pages::method_not_allowed(viewer, "GET, HEAD, POST"),
-            Some(Route::Enable(name)) if method == Method::POST => {
-                self.switch(viewer, name, false, body).await
-            }
-            Some(Route::Enable(_)) => pages::method_not_allowed(viewer, "POST"),
-            Some(Route::ResourceGrants(name)) if method == Method::POST => {
-                self.set_grant(viewer, name, body).await
-            }
-            Some(Route::ResourceGrants(_)) => pages::method_not_allowed(viewer, "POST"),
-            Some(Route::ResourceRevoke(name)) if read => {
-                self.confirm_revoke(viewer, name, query).await
-            }
-            Some(Route::ResourceRevoke(name)) if method == Method::POST => {
-                self.revoke(viewer, name, body).await
-            }
-            Some(Route::ResourceRevoke(_)) => pages::method_not_allowed(viewer, "GET, HEAD, POST"),
-            Some(_) if !read => pages::method_not_allowed(viewer, "GET, HEAD"),
-            Some(Route::Root) => pages::see_other("/admin/applications"),
-            Some(Route::Applications) => self.every_application_page(viewer, query).await,
-            Some(Route::OperationLog) => self.operation_log_page(viewer, query).await,
-            Some(Route::Resources) => self.resources_page(viewer, query).await,
-            Some(Route::Resource(name)) => self.resource_page(viewer, name, query).await,
-            Some(Route::Outbound) => self.outbound_page(viewer).await,
-            Some(Route::Installation) => self.installation_page(viewer).await,
-        }
-    }
+/// The query of the pages that take an `after`: the name the page of a list
+/// goes on from.
+#[derive(serde::Deserialize)]
+pub(crate) struct AfterParams {
+    after: Option<String>,
+}
 
+/// The query of an administrators' page of a Resource: the notice a change
+/// leads to, and the Group it was about.
+#[derive(serde::Deserialize)]
+pub(crate) struct ResourceParams {
+    changed: Option<String>,
+    group: Option<String>,
+}
+
+/// The query of the page that confirms a revoke.
+#[derive(serde::Deserialize)]
+pub(crate) struct RevokeParams {
+    group: Option<String>,
+}
+
+/// The filters of the Operation log's page, each as the form holds it:
+/// [`LOG_FILTERS`] by name.
+#[derive(Default, serde::Deserialize)]
+pub(crate) struct LogParams {
+    user: Option<String>,
+    application: Option<String>,
+    resource: Option<String>,
+    host: Option<String>,
+    outcome: Option<String>,
+    since: Option<String>,
+    until: Option<String>,
+    before: Option<String>,
+}
+
+/// The form of a Grant, as the body holds it.
+#[derive(serde::Deserialize)]
+struct GrantFields {
+    group: Option<String>,
+    access: Option<String>,
+}
+
+impl Ingress {
     /// `GET /admin/applications`: one page of `GET /v1/admin/applications`,
     /// from the same reading. Only `after` is read; other parameters are
     /// ignored.
-    async fn every_application_page(&self, viewer: &Viewer<'_>, query: Option<&str>) -> Answer {
-        let after = match query_parameters(query, &["after"]) {
-            Ok(mut found) => found.remove("after"),
+    pub(super) async fn every_application_page(
+        &self,
+        viewer: &Viewer<'_>,
+        query: Result<AfterParams, FormError>,
+    ) -> Answer {
+        let after = match query {
+            Ok(found) => found.after,
             Err(_) => return admin_pages::not_a_place(viewer),
         };
         if let Some(after) = &after
@@ -169,7 +118,7 @@ impl Ingress {
 
     /// `GET /admin/applications/<name>/disable`: the page that confirms
     /// it, with its usage from a reading of every Application.
-    async fn confirm_disable(&self, viewer: &Viewer<'_>, name: &str) -> Answer {
+    pub(super) async fn confirm_disable(&self, viewer: &Viewer<'_>, name: &str) -> Answer {
         if check_name(name).is_err() {
             return admin_pages::no_application(viewer, name);
         }
@@ -188,29 +137,31 @@ impl Ingress {
     /// `POST /admin/applications/<name>/disable` (`disable`) and
     /// `/enable`: the change the API makes, by its own code; `303` to the
     /// Application's page when made. Nothing in the body is looked at.
-    async fn switch<B>(&self, viewer: &Viewer<'_>, name: &str, disable: bool, body: B) -> Answer
-    where
-        B: Body<Data = Bytes> + Send,
-        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
-    {
-        match read_form_body(body).await {
+    pub(super) async fn switch(
+        &self,
+        viewer: &Viewer<'_>,
+        name: &str,
+        disable: bool,
+        body: PageForm,
+    ) -> Answer {
+        match body.bytes().await {
             Ok(_) => {}
-            Err(crate::body::ReadFailure::TooLarge) => {
+            Err(Unread::TooLarge) => {
                 return pages::refused(
                     viewer,
                     name,
                     &Refusal::Malformed("The form is larger than 4 KiB.".to_owned()),
                 );
             }
-            Err(crate::body::ReadFailure::Unreadable) => {
+            Err(Unread::TimedOut) => {
+                return pages::refused(viewer, name, &Refusal::TimedOut);
+            }
+            Err(_) => {
                 return pages::refused(
                     viewer,
                     name,
                     &Refusal::Malformed("The form could not be read: send it again.".to_owned()),
                 );
-            }
-            Err(crate::body::ReadFailure::TimedOut) => {
-                return pages::refused(viewer, name, &Refusal::TimedOut);
             }
         }
         match self.api.switch(viewer.user, name, disable).await {
@@ -235,12 +186,31 @@ impl Ingress {
 
     /// `GET /admin/operation-log`: the entries `GET /v1/operation-log`
     /// answers to the same filters with `limit=100`, from the same reading.
-    async fn operation_log_page(&self, viewer: &Viewer<'_>, query: Option<&str>) -> Answer {
-        let typed = typed(query);
+    pub(super) async fn operation_log_page(
+        &self,
+        viewer: &Viewer<'_>,
+        query: Result<LogParams, FormError>,
+    ) -> Answer {
+        // What was typed is shown again beside the problem: nothing of a
+        // query that was not read.
+        let (typed, asked) = match query {
+            Ok(params) => (typed(&params), asked(params)),
+            // A filter given twice is named. Any other query that is not read
+            // (a broken escape) is told as the API's own check tells a
+            // `before` that is no place in the log: an empty one is not.
+            Err(FormError::Twice(name)) => (Typed::default(), Err(LogProblem::Repeated(name))),
+            Err(_) => (
+                Typed::default(),
+                LogQuery::of_filters(std::collections::BTreeMap::from([(
+                    "before",
+                    String::new(),
+                )])),
+            ),
+        };
         // Each Resource's mark: a Storage Resource is never shown as a
         // database.
         let kinds = self.api.resource_kinds();
-        let asked = match asked(query) {
+        let asked = match asked {
             Ok(asked) => asked,
             Err(problem) => {
                 let (field, words) = field_error(&problem, &typed);
@@ -275,9 +245,13 @@ impl Ingress {
 
     /// `GET /admin/resources`: one page of `GET /v1/admin/resources`, from
     /// the same reading, once the platform database is seen to answer.
-    async fn resources_page(&self, viewer: &Viewer<'_>, query: Option<&str>) -> Answer {
-        let after = match query_parameters(query, &["after"]) {
-            Ok(mut found) => found.remove("after"),
+    pub(super) async fn resources_page(
+        &self,
+        viewer: &Viewer<'_>,
+        query: Result<AfterParams, FormError>,
+    ) -> Answer {
+        let after = match query {
+            Ok(found) => found.after,
             Err(_) => return admin_pages::resources_not_a_place(viewer),
         };
         if let Some(after) = &after
@@ -307,7 +281,12 @@ impl Ingress {
     /// `GET /admin/resources/<name>`: the Resource as `GET
     /// /v1/admin/resources/<name>` answers it and its Grants as `GET
     /// /v1/resources/<name>/grants` does, with the notice a change left.
-    async fn resource_page(&self, viewer: &Viewer<'_>, name: &str, query: Option<&str>) -> Answer {
+    pub(super) async fn resource_page(
+        &self,
+        viewer: &Viewer<'_>,
+        name: &str,
+        query: Result<ResourceParams, FormError>,
+    ) -> Answer {
         if let Err(error) = self.registry.probe().await {
             return self.unavailable(viewer, &error);
         }
@@ -319,7 +298,7 @@ impl Ingress {
             }
             AdminResourceRead::Failed(error) => return self.unavailable(viewer, &error),
         };
-        let notice = resource_notice(query);
+        let notice = resource_notice(query.ok());
         admin_pages::resource_page(
             viewer,
             &read,
@@ -335,61 +314,43 @@ impl Ingress {
     /// /v1/resources/<name>/grants` makes, through the same write
     /// ([`crate::resources::Resources::write_grant`]): its checks, records
     /// and bounds are not written twice.
-    async fn set_grant<B>(&self, viewer: &Viewer<'_>, name: &str, body: B) -> Answer
-    where
-        B: Body<Data = Bytes> + Send,
-        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
-    {
+    pub(super) async fn set_grant(
+        &self,
+        viewer: &Viewer<'_>,
+        name: &str,
+        body: PageForm,
+    ) -> Answer {
         let Some(resource) = (match self.resources.find(name).await {
             Ok(found) => found,
             Err(error) => return self.unavailable(viewer, &error),
         }) else {
             return admin_pages::no_resource(viewer, name);
         };
-        let bytes = match read_form_body(body).await {
-            Ok(bytes) => bytes,
-            Err(crate::body::ReadFailure::TooLarge) => {
-                return admin_pages::resource_not_taken(
-                    viewer,
-                    name,
-                    StatusCode::BAD_REQUEST,
-                    "malformed",
-                    "The form is larger than 4 KiB: send it again with less.",
-                );
-            }
-            Err(crate::body::ReadFailure::Unreadable) => {
-                return admin_pages::resource_not_taken(
-                    viewer,
-                    name,
-                    StatusCode::BAD_REQUEST,
-                    "malformed",
-                    "The form could not be read: send it again.",
-                );
-            }
-            Err(crate::body::ReadFailure::TimedOut) => {
-                return admin_pages::resource_not_taken(
-                    viewer,
-                    name,
-                    StatusCode::REQUEST_TIMEOUT,
-                    "timed-out",
-                    "The form did not arrive in time: send it again.",
-                );
+        // What the form gave, and the field it gave twice. A Group given
+        // twice is told so; any other field given twice is as if the form
+        // had not given it.
+        let (form, twice) = match body.fields::<GrantFields>().await {
+            Ok(form) => (form, None),
+            Err(Unread::Fields(FormError::Twice(field))) => (
+                GrantFields {
+                    group: None,
+                    access: None,
+                },
+                Some(field),
+            ),
+            Err(refused) => {
+                return form_not_taken(viewer, name, &refused);
             }
         };
-        let form = Asked::read(&bytes);
-        let group = form.group.given();
-        let level = form
-            .access
-            .given()
-            .as_deref()
-            .and_then(crate::resources::level_of);
+        let GrantFields { group, access } = form;
+        let level = access.as_deref().and_then(crate::resources::level_of);
         let group_error = match &group {
             Some(group) if crate::resources::is_group(group) => None,
             Some(_) => Some(
                 "A Group is 1 to 256 bytes of UTF-8 without a control character: write it exactly as the company's directory names it."
                     .to_owned(),
             ),
-            None if matches!(form.group, Field::Twice) => {
+            None if twice == Some("group") => {
                 Some("The form gives the Group twice: give it once.".to_owned())
             }
             None => Some(
@@ -426,7 +387,7 @@ impl Ingress {
                 None,
                 &admin_pages::GrantForm {
                     group: group.unwrap_or_default(),
-                    access: form.access.given(),
+                    access,
                     group_error,
                     access_error,
                 },
@@ -479,7 +440,12 @@ impl Ingress {
 
     /// `GET /admin/resources/<name>/revoke?group=<group>`: the page that
     /// names the Group and the Resource and asks.
-    async fn confirm_revoke(&self, viewer: &Viewer<'_>, name: &str, query: Option<&str>) -> Answer {
+    pub(super) async fn confirm_revoke(
+        &self,
+        viewer: &Viewer<'_>,
+        name: &str,
+        query: Result<RevokeParams, FormError>,
+    ) -> Answer {
         if let Err(error) = self.registry.probe().await {
             return self.unavailable(viewer, &error);
         }
@@ -491,8 +457,8 @@ impl Ingress {
             }
             AdminResourceRead::Failed(error) => return self.unavailable(viewer, &error),
         };
-        let group = match query_parameters(query, &["group"]) {
-            Ok(mut found) => found.remove("group"),
+        let group = match query {
+            Ok(found) => found.group,
             Err(_) => return admin_pages::revoke_malformed(viewer, name),
         };
         let Some(group) = group.filter(|group| crate::resources::is_group(group)) else {
@@ -504,50 +470,22 @@ impl Ingress {
 
     /// `POST /admin/resources/<name>/revoke`: the change `DELETE
     /// /v1/resources/<name>/grants/<group>` makes, through the same write.
-    async fn revoke<B>(&self, viewer: &Viewer<'_>, name: &str, body: B) -> Answer
-    where
-        B: Body<Data = Bytes> + Send,
-        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
-    {
+    pub(super) async fn revoke(&self, viewer: &Viewer<'_>, name: &str, body: PageForm) -> Answer {
         let Some(resource) = (match self.resources.find(name).await {
             Ok(found) => found,
             Err(error) => return self.unavailable(viewer, &error),
         }) else {
             return admin_pages::no_resource(viewer, name);
         };
-        let bytes = match read_form_body(body).await {
-            Ok(bytes) => bytes,
-            Err(crate::body::ReadFailure::TooLarge) => {
-                return admin_pages::resource_not_taken(
-                    viewer,
-                    name,
-                    StatusCode::BAD_REQUEST,
-                    "malformed",
-                    "The form is larger than 4 KiB: send it again with less.",
-                );
-            }
-            Err(crate::body::ReadFailure::Unreadable) => {
-                return admin_pages::resource_not_taken(
-                    viewer,
-                    name,
-                    StatusCode::BAD_REQUEST,
-                    "malformed",
-                    "The form could not be read: send it again.",
-                );
-            }
-            Err(crate::body::ReadFailure::TimedOut) => {
-                return admin_pages::resource_not_taken(
-                    viewer,
-                    name,
-                    StatusCode::REQUEST_TIMEOUT,
-                    "timed-out",
-                    "The form did not arrive in time: send it again.",
-                );
-            }
+        let form = match body.fields::<GrantFields>().await {
+            Ok(form) => form,
+            // A form that is not read (a field twice, a broken escape) names
+            // no Group.
+            Err(Unread::Fields(_)) => return admin_pages::revoke_malformed(viewer, name),
+            Err(refused) => return form_not_taken(viewer, name, &refused),
         };
-        let form = Asked::read(&bytes);
         let group = match form.group {
-            Field::Given(group) if crate::resources::is_group(&group) => group,
+            Some(group) if crate::resources::is_group(&group) => group,
             _ => return admin_pages::revoke_malformed(viewer, name),
         };
         match self
@@ -589,7 +527,7 @@ impl Ingress {
     /// `GET /admin/outbound`: the list from memory, as `GET
     /// /v1/outbound-hosts` answers it, once the platform database is seen
     /// to answer (a page of the Dashboard tells nothing while it cannot).
-    async fn outbound_page(&self, viewer: &Viewer<'_>) -> Answer {
+    pub(super) async fn outbound_page(&self, viewer: &Viewer<'_>) -> Answer {
         if let Err(error) = self.registry.probe().await {
             return self.unavailable(viewer, &error);
         }
@@ -599,7 +537,7 @@ impl Ingress {
 
     /// `GET /admin/installation`: what `GET /v1/installation` answers, and
     /// with OIDC the connection as `GET /v1/oidc` reads it.
-    async fn installation_page(&self, viewer: &Viewer<'_>) -> Answer {
+    pub(super) async fn installation_page(&self, viewer: &Viewer<'_>) -> Answer {
         let (domain, sign_in, address) = self.api.installation_facts();
         let connection = if sign_in == "oidc" {
             match self.api.oidc_connection().await {
@@ -622,40 +560,49 @@ impl Ingress {
     }
 }
 
-/// The filters as the form holds them again: the first value of each,
-/// white space dropped; a time as a `datetime-local` field holds it, in
-/// UTC.
-fn typed(query: Option<&str>) -> Typed {
+/// The filters as the form holds them again: white space dropped; a time as
+/// a `datetime-local` field holds it, in UTC.
+fn typed(params: &LogParams) -> Typed {
+    fn trimmed(value: &Option<String>) -> Option<&str> {
+        value.as_deref().map(str::trim)
+    }
     // Owned copies of what was typed (each at most what one address
     // holds): the page writes them back into its form.
     let mut typed = Typed::default();
-    let mut seen = std::collections::BTreeSet::new();
-    for (name, value) in form_urlencoded::parse(query.unwrap_or_default().as_bytes()) {
-        if !seen.insert(name.clone()) {
-            continue;
-        }
-        let value = value.trim();
-        match name.as_ref() {
-            "user" => value.clone_into(&mut typed.user),
-            "application" => value.clone_into(&mut typed.application),
-            "resource" => value.clone_into(&mut typed.resource),
-            "host" => value.clone_into(&mut typed.host),
-            "outcome" => value.clone_into(&mut typed.outcome),
-            "since" | "until" => {
-                let held = as_rfc3339(value)
-                    .and_then(|t| rfc3339_micros(&t))
-                    .map(datetime_local);
-                let (slot, quoted) = if name == "since" {
-                    (&mut typed.since, &mut typed.since_typed)
-                } else {
-                    (&mut typed.until, &mut typed.until_typed)
-                };
-                match held {
-                    Some(held) => *slot = held,
-                    None => value.clone_into(quoted),
-                }
-            }
-            _ => {}
+    if let Some(value) = trimmed(&params.user) {
+        value.clone_into(&mut typed.user);
+    }
+    if let Some(value) = trimmed(&params.application) {
+        value.clone_into(&mut typed.application);
+    }
+    if let Some(value) = trimmed(&params.resource) {
+        value.clone_into(&mut typed.resource);
+    }
+    if let Some(value) = trimmed(&params.host) {
+        value.clone_into(&mut typed.host);
+    }
+    if let Some(value) = trimmed(&params.outcome) {
+        value.clone_into(&mut typed.outcome);
+    }
+    for (value, slot, quoted) in [
+        (
+            trimmed(&params.since),
+            &mut typed.since,
+            &mut typed.since_typed,
+        ),
+        (
+            trimmed(&params.until),
+            &mut typed.until,
+            &mut typed.until_typed,
+        ),
+    ] {
+        let Some(value) = value else { continue };
+        let held = as_rfc3339(value)
+            .and_then(|t| rfc3339_micros(&t))
+            .map(datetime_local);
+        match held {
+            Some(held) => *slot = held,
+            None => value.clone_into(quoted),
         }
     }
     typed
@@ -664,11 +611,31 @@ fn typed(query: Option<&str>) -> Typed {
 /// The filters read as the API reads them: an empty value (white space
 /// dropped) is a filter not given (but `before`, which no field sends); a
 /// time as a `datetime-local` field sends it is read in UTC.
-fn asked(query: Option<&str>) -> Result<LogQuery, LogProblem> {
-    let found = query_parameters(query, &LOG_FILTERS)
-        .map_err(|repeated| LogProblem::Repeated(repeated.0))?;
+fn asked(params: LogParams) -> Result<LogQuery, LogProblem> {
+    let LogParams {
+        user,
+        application,
+        resource,
+        host,
+        outcome,
+        since,
+        until,
+        before,
+    } = params;
+    let given = [
+        ("user", user),
+        ("application", application),
+        ("resource", resource),
+        ("host", host),
+        ("outcome", outcome),
+        ("since", since),
+        ("until", until),
+        ("before", before),
+    ];
+    debug_assert!(given.iter().map(|(name, _)| *name).eq(LOG_FILTERS));
     let mut kept = std::collections::BTreeMap::new();
-    for (name, value) in found {
+    for (name, value) in given {
+        let Some(value) = value else { continue };
         let value = value.trim();
         if value.is_empty() && name != "before" {
             continue;
@@ -770,73 +737,50 @@ fn field_error(problem: &LogProblem, typed: &Typed) -> (&'static str, String) {
     }
 }
 
-/// The form's body, at most 4 KiB, whole within 10 seconds.
-async fn read_form_body<B>(body: B) -> Result<Bytes, crate::body::ReadFailure>
-where
-    B: Body<Data = Bytes> + Send,
-    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
-{
-    crate::body::read(body, crate::body::MAX_FORM_BYTES, BODY_READ_TIMEOUT).await
-}
-
-/// One field of a form: not given, given once, or given twice.
-#[derive(Default)]
-enum Field {
-    #[default]
-    Missing,
-    Given(String),
-    Twice,
-}
-
-impl Field {
-    fn given(&self) -> Option<String> {
-        match self {
-            Self::Given(value) => Some(value.clone()),
-            Self::Missing | Self::Twice => None,
+/// The page of a Resource's form that was not taken because its body could
+/// not be read: too large, late or cut.
+fn form_not_taken(viewer: &Viewer<'_>, name: &str, problem: &Unread) -> Answer {
+    match problem {
+        Unread::TooLarge => admin_pages::resource_not_taken(
+            viewer,
+            name,
+            StatusCode::BAD_REQUEST,
+            "malformed",
+            "The form is larger than 4 KiB: send it again with less.",
+        ),
+        Unread::TimedOut => admin_pages::resource_not_taken(
+            viewer,
+            name,
+            StatusCode::REQUEST_TIMEOUT,
+            "timed-out",
+            "The form did not arrive in time: send it again.",
+        ),
+        Unread::Unreadable | Unread::NotAForm | Unread::Fields(_) => {
+            admin_pages::resource_not_taken(
+                viewer,
+                name,
+                StatusCode::BAD_REQUEST,
+                "malformed",
+                "The form could not be read: send it again.",
+            )
         }
-    }
-}
-
-/// The fields of a Grant's form as sent, `group` and `access`; another
-/// field is not looked at, and neither is white space dropped.
-#[derive(Default)]
-struct Asked {
-    group: Field,
-    access: Field,
-}
-
-impl Asked {
-    fn read(body: &[u8]) -> Self {
-        let mut form = Self::default();
-        for (name, value) in form_urlencoded::parse(body) {
-            let field = match name.as_ref() {
-                "group" => &mut form.group,
-                "access" => &mut form.access,
-                _ => continue,
-            };
-            *field = match std::mem::take(field) {
-                Field::Missing => Field::Given(value.into_owned()),
-                _ => Field::Twice,
-            };
-        }
-        form
     }
 }
 
 /// The notice a change leads to: `?changed=` with `&group=`, both as the
 /// address gives them; any other value, a missing Group or one that is none
 /// has no notice.
-fn resource_notice(query: Option<&str>) -> Option<(&'static str, String)> {
-    let found = query_parameters(query, &["changed", "group"]).ok()?;
-    let changed = match found.get("changed").map(String::as_str) {
+fn resource_notice(query: Option<ResourceParams>) -> Option<(&'static str, String)> {
+    let found = query?;
+    let changed = match found.changed.as_deref() {
         Some("granted") => "granted",
         Some("changed") => "changed",
         Some("revoked") => "revoked",
         Some("nothing") => "nothing",
         _ => return None,
     };
-    let group = found.get("group")?;
-    crate::resources::is_group(group).then(|| (changed, group.clone()))
+    let group = found.group?;
+    crate::resources::is_group(&group).then_some((changed, group))
 }
 
 #[cfg(test)]

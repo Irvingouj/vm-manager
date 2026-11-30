@@ -4,15 +4,21 @@
 //! through `axum::serve`: the connection, its bounds and its tasks stay in
 //! [`crate::server`].
 //!
-//! **The strangler.** Each of the three surfaces the platform routes itself
-//! (the API at `api.<domain>`, the Dashboard at `dashboard.<domain>`, OIDC's
-//! sign-in at `auth.<domain>`) has a router whose fallback is the old path,
-//! [`Ingress::handle`]. A request's span, its `request` record and the
-//! request id header are made there, once, as before, for every path the
-//! old path still answers. The API's router has routes of its own
-//! ([`crate::api::routes`], batches 1 and 2): for those, [`record_request`]
-//! makes the span, writes the same record and sets the same header, once,
-//! around the route. What is left to the next batches is in ADR 0030.
+//! **The surfaces.** The Dashboard (`dashboard.<domain>`, with `vibe serve`)
+//! and OIDC's sign-in address (`auth.<domain>`, while OIDC is connected) are
+//! routed by axum alone: their routers answer every path of theirs, and their
+//! layers make the span, write the `request` record and set the request id
+//! header ([`record_page_request`]), after a malformed stand-in sign-in is
+//! refused ([`refuse_a_malformed_stand_in`]). Step 4 of a sign-in,
+//! `/_vm/session`, is OIDC's on any address under the domain but the API's: it
+//! is routed here, by its path, to [`crate::oidc::routes::session_routes`],
+//! before the Dashboard's or an Application's own handling of the request.
+//! What the old path ([`Ingress::handle`]) still answers is an Application's
+//! request, and the sign-in address while OIDC is not connected (where it is an
+//! Application's too). The API's router has routes of its own
+//! ([`crate::api::routes`]) and the old path as the fallback of the paths not
+//! moved yet: its routes get [`record_request`], and the old path writes its
+//! own. What is left is in ADR 0030.
 //!
 //! **What axum adds is taken off again.** A router, as the top of a request,
 //! gives an answer whose body has an exact size a `content-length` it had not
@@ -39,11 +45,11 @@ use std::task::{Context, Poll};
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::Request;
+use axum::extract::{Request, State};
 use axum::handler::Handler as AxumHandler;
 use axum::http::header::{CONTENT_LENGTH, HOST};
 use axum::http::{Method, StatusCode};
-use axum::middleware::{Next, from_fn};
+use axum::middleware::{Next, from_fn, from_fn_with_state};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use hyper::HeaderMap;
@@ -51,8 +57,11 @@ use hyper::body::{Frame, Incoming, SizeHint};
 use tower::ServiceExt;
 
 use crate::api::{self, Api, ApiHost, Caller, Callers, RequestFacts, Unidentified};
+use crate::dashboard;
 use crate::ingress::{self, Ingress, Known, finish_as_it_is};
-use crate::origin::{API_NAME, AUTH_NAME, DASHBOARD_NAME};
+use crate::oidc;
+use crate::origin::{API_NAME, AUTH_NAME, DASHBOARD_NAME, Reached};
+use crate::page_input::Visited;
 use crate::sign_in::{SignIn, SignedIn};
 use crate::user::User;
 
@@ -72,21 +81,39 @@ enum Surface {
 
 impl Surface {
     /// The surface a `Host` header names, under `domain`.
+    #[cfg(test)]
     fn of(headers: &hyper::HeaderMap, domain: &str) -> Self {
-        // One allocation: the lower-cased host. The old path reads and
-        // lower-cases the `Host` again (`Ingress::serve`) until the
-        // surface's identity moves into `hosts` (batch 1), after which
-        // this is the only reading.
-        let Some((host, _)) = headers.get(HOST).and_then(ingress::host_name) else {
-            return Surface::Application;
-        };
-        match ingress::name_under(&host, domain) {
+        Self::reaching(reached_of(headers, domain).as_ref())
+    }
+
+    /// The surface of a request that arrived as `reached`.
+    fn reaching(reached: Option<&Reached>) -> Self {
+        match reached.and_then(|r| r.name.as_deref()) {
             Some(API_NAME) => Surface::Api,
             Some(DASHBOARD_NAME) => Surface::Dashboard,
             Some(AUTH_NAME) => Surface::Auth,
             _ => Surface::Application,
         }
     }
+}
+
+/// Where a request arrived, from its `Host`: `None` when it has none that
+/// can be read (the old path refuses it).
+fn reached_of(headers: &hyper::HeaderMap, domain: &str) -> Option<Reached> {
+    // One allocation for the host, lower-cased; the name under the domain,
+    // when there is one, is copied once a request.
+    let (host, port) = headers.get(HOST).and_then(ingress::host_name)?;
+    let name = ingress::name_under(&host, domain).map(str::to_owned);
+    Some(Reached { host, name, port })
+}
+
+/// What decides, for one request, which way it goes: whether OIDC is
+/// connected (the sign-in address and every address's `/_vm/session` are its
+/// then) and whether the program serves the Dashboard (`vibe serve`).
+#[derive(Clone, Copy, Debug)]
+struct Live {
+    oidc_connected: bool,
+    dashboard: bool,
 }
 
 /// How the old path's answer left it, kept in the answer's extensions across
@@ -153,12 +180,20 @@ fn restore(method: &Method, mut response: Response) -> Response {
     response
 }
 
-/// The three routers, each with `fallback` for the paths it has no route of.
+/// The routers of the surfaces axum routes. The API's has the old path as the
+/// fallback of the paths it has no route of yet; the Dashboard's and the
+/// sign-in address's answer every path of theirs themselves, so nothing of
+/// theirs falls to the old path (what the old path still answers for them is
+/// an Application's request: the sign-in address with OIDC not connected, and
+/// the Dashboard where the program does not serve one).
 #[derive(Clone)]
 struct Routers {
     api: Router,
     dashboard: Router,
-    auth: Router,
+    /// `None` without OIDC: the address is then an Application's.
+    auth: Option<Router>,
+    /// Step 4 of a sign-in on any address; `None` without OIDC.
+    session: Option<Router>,
 }
 
 /// `routes`, with the old path as the fallback of the paths they do not have,
@@ -174,37 +209,89 @@ where
     ))
 }
 
+impl Live {
+    /// Neither: what the tests with no OIDC and no Dashboard say.
+    #[cfg(test)]
+    const NONE: Self = Self {
+        oidc_connected: false,
+        dashboard: false,
+    };
+}
+
 impl Routers {
-    /// The routers: the API's with `api` as its routes, the others with
-    /// none.
+    /// The routers: the API's with `api` as its routes and `fallback` for
+    /// the rest; the pages' are put by [`Routers::with_pages`].
     fn new<H, T>(fallback: H, api: Router) -> Self
     where
         H: AxumHandler<T, ()> + Clone,
         T: 'static,
     {
         Self {
-            api: with_fallback(api, fallback.clone()),
-            dashboard: with_fallback(Router::new(), fallback.clone()),
-            auth: with_fallback(Router::new(), fallback),
+            api: with_fallback(api, fallback),
+            dashboard: Router::new(),
+            auth: None,
+            session: None,
         }
+    }
+
+    /// The routers of the pages: the Dashboard's, the sign-in address's and
+    /// step 4's.
+    fn with_pages(
+        mut self,
+        dashboard: Router,
+        auth: Option<Router>,
+        session: Option<Router>,
+    ) -> Self {
+        self.dashboard = dashboard;
+        self.auth = auth;
+        self.session = session;
+        self
     }
 
     /// Answers `request` through the router of the surface its `Host` names
     /// under `domain`, or, for any other host, by `direct`, which keeps the
-    /// request's own body and never meets a router.
-    async fn answer<B, D, F>(&self, domain: &str, request: Request<B>, direct: D) -> Response
+    /// request's own body and never meets a router. `live` says what the
+    /// program is now.
+    async fn answer<B, D, F>(
+        &self,
+        domain: &str,
+        live: Live,
+        mut request: Request<B>,
+        direct: D,
+    ) -> Response
     where
         B: hyper::body::Body<Data = Bytes> + Send + 'static,
         B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
         D: FnOnce(Request<B>) -> F,
         F: Future<Output = Response>,
     {
-        let router = match Surface::of(request.headers(), domain) {
+        let reached = reached_of(request.headers(), domain);
+        let surface = Surface::reaching(reached.as_ref());
+        // Step 4 of a sign-in is the platform's on an Application's address
+        // and the Dashboard's, as any: nothing of an Application's request
+        // is read for it.
+        let step_four = live.oidc_connected
+            && request.uri().path() == crate::oidc::SESSION_PATH
+            && reached.as_ref().is_some_and(|r| r.name.is_some())
+            && matches!(surface, Surface::Application | Surface::Dashboard);
+        let router = match surface {
             Surface::Api => &self.api,
-            Surface::Dashboard => &self.dashboard,
-            Surface::Auth => &self.auth,
-            Surface::Application => return direct(request).await,
+            _ if step_four => match &self.session {
+                Some(router) => router,
+                None => return direct(request).await,
+            },
+            Surface::Dashboard if live.dashboard => &self.dashboard,
+            Surface::Auth if live.oidc_connected => match &self.auth {
+                Some(router) => router,
+                None => return direct(request).await,
+            },
+            Surface::Dashboard | Surface::Auth | Surface::Application => {
+                return direct(request).await;
+            }
         };
+        if let Some(reached) = reached {
+            request.extensions_mut().insert(reached);
+        }
         let method = request.method().clone();
         // A router's error is `Infallible`.
         match router.clone().oneshot(request.map(Body::new)).await {
@@ -227,20 +314,50 @@ impl Hosts {
         // The record layer is on the routes only, not on the fallback: the
         // old path writes its own.
         let api = api::routes(Arc::clone(&ingress)).route_layer(from_fn(record_request));
+        // The pages answer every path of theirs, so their layers wrap the
+        // whole router: the stand-in's headers are read first (a malformed
+        // one is refused before anything else), and the record is written
+        // around it all.
+        let paged = |router: Router| {
+            router
+                .layer(from_fn_with_state(
+                    Arc::clone(&ingress),
+                    refuse_a_malformed_stand_in,
+                ))
+                .layer(from_fn(record_page_request))
+        };
+        let dashboard = paged(dashboard::routes::routes(Arc::clone(&ingress)));
+        let auth = ingress
+            .oidc
+            .as_ref()
+            .map(|oidc| paged(oidc::routes::routes(Arc::clone(oidc))));
+        let session = ingress
+            .oidc
+            .as_ref()
+            .map(|oidc| paged(oidc::routes::session_routes(Arc::clone(oidc))));
         let routers = Routers::new(
             move |request: Request| {
                 let ingress = Arc::clone(&old);
                 async move { ingress.handle(request).await.into_response() }
             },
             api,
-        );
+        )
+        .with_pages(dashboard, auth, session);
         Self { ingress, routers }
     }
 
     /// Answers one request off the wire.
     pub async fn answer(&self, request: Request<Incoming>) -> Response {
+        let live = Live {
+            oidc_connected: self
+                .ingress
+                .oidc
+                .as_ref()
+                .is_some_and(|oidc| oidc.connected().is_some()),
+            dashboard: self.ingress.decides_opening,
+        };
         self.routers
-            .answer(&self.ingress.domain, request, |request| async {
+            .answer(&self.ingress.domain, live, request, |request| async {
                 // Not through axum: the request keeps its own body.
                 self.ingress.handle(request).await.map(Body::new)
             })
@@ -296,6 +413,47 @@ async fn record_request(mut request: Request, next: Next) -> Response {
             application: None,
             version: None,
             user: facts.user(),
+            method: &method,
+            path: &path,
+        };
+        finish_as_it_is(&known, response)
+    };
+    tracing::Instrument::instrument(served, span).await
+}
+
+/// What the pages' routers do before anything else: a stand-in sign-in that
+/// is malformed is `400`, whatever the address and the path (the old path
+/// reads the stand-in's headers before it looks at the address).
+async fn refuse_a_malformed_stand_in(
+    State(ingress): State<Arc<Ingress>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let (parts, body) = request.into_parts();
+    if let SignedIn::Malformed(_) = ingress.sign_in.user_of(&parts) {
+        return crate::sign_in::malformed_refusal().map(Body::new);
+    }
+    next.run(Request::from_parts(parts, body)).await
+}
+
+/// [`record_request`] for the pages: the same span, record and header, the
+/// User from what the surface's gate learned ([`Visited`]).
+async fn record_page_request(mut request: Request, next: Next) -> Response {
+    let id: Arc<str> = uuid::Uuid::new_v4().to_string().into();
+    let span = crate::log::request_span(&id);
+    let visited = Arc::new(Visited::default());
+    request.extensions_mut().insert(Arc::clone(&visited));
+    // The method and the path are copied because the request moves into the
+    // route: once a request, for its record.
+    let method = request.method().as_str().to_owned();
+    let path = request.uri().path().to_owned();
+    let served = async move {
+        let response = next.run(request).await;
+        let known = Known {
+            request: &id,
+            application: None,
+            version: None,
+            user: visited.user(),
             method: &method,
             path: &path,
         };
@@ -729,7 +887,7 @@ mod pipeline_tests {
             .body(Body::empty())
             .expect("a request");
         routers
-            .answer("example.test", request, |_| async {
+            .answer("example.test", Live::NONE, request, |_| async {
                 panic!("an API request went the direct way")
             })
             .await
@@ -814,7 +972,7 @@ mod pipeline_tests {
             .body(Body::empty())
             .expect("a request");
         with_routes()
-            .answer("example.test", request, |_| async {
+            .answer("example.test", Live::NONE, request, |_| async {
                 panic!("an API request went the direct way")
             })
             .await
@@ -873,7 +1031,7 @@ mod pipeline_tests {
             }
             let request = request.body(Body::empty()).expect("a request");
             let response = routers
-                .answer("example.test", request, |_| async {
+                .answer("example.test", Live::NONE, request, |_| async {
                     let mut response = Response::new(Body::empty());
                     response
                         .headers_mut()
@@ -883,5 +1041,123 @@ mod pipeline_tests {
                 .await;
             assert_eq!(response.headers()["x-direct"], "yes", "{host:?}");
         }
+    }
+}
+
+/// Which router a request goes to: by host, by what is live now, and for
+/// step 4 of a sign-in by path. Each router says its own name.
+#[cfg(test)]
+mod page_routing_tests {
+    use super::*;
+    use axum::http::StatusCode;
+    use http_body_util::BodyExt;
+
+    fn built(auth: bool) -> Routers {
+        let says = |name: &'static str| Router::new().fallback(move || async move { name });
+        Routers {
+            api: says("api"),
+            dashboard: says("dashboard"),
+            auth: auth.then(|| says("auth")),
+            session: auth.then(|| says("session")),
+        }
+    }
+
+    async fn went_to(routers: &Routers, live: Live, host: Option<&str>, path: &str) -> String {
+        let mut request = Request::builder().uri(path);
+        if let Some(host) = host {
+            request = request.header(HOST, host);
+        }
+        let request = request.body(Body::empty()).expect("a request");
+        let response = routers
+            .answer("example.test", live, request, |_| async {
+                (StatusCode::OK, "direct").into_response()
+            })
+            .await;
+        let bytes = response.into_body().collect().await.expect("a body");
+        String::from_utf8_lossy(&bytes.to_bytes()).into_owned()
+    }
+
+    const LIVE: Live = Live {
+        oidc_connected: true,
+        dashboard: true,
+    };
+
+    #[tokio::test]
+    async fn each_host_goes_to_its_surface_and_an_application_never_enters_a_router() {
+        let routers = built(true);
+        for (host, path, wanted) in [
+            ("api.example.test", "/v1/me", "api"),
+            ("api.example.test", "/_vm/session", "api"),
+            ("dashboard.example.test", "/", "dashboard"),
+            ("auth.example.test:8443", "/sign-in", "auth"),
+            ("notes.example.test", "/", "direct"),
+            ("notes.example.test", "/anything", "direct"),
+            ("other.test", "/_vm/session", "direct"),
+        ] {
+            assert_eq!(
+                went_to(&routers, LIVE, Some(host), path).await,
+                wanted,
+                "{host}{path}"
+            );
+        }
+        assert_eq!(went_to(&routers, LIVE, None, "/").await, "direct");
+    }
+
+    #[tokio::test]
+    async fn step_four_is_the_platforms_on_an_applications_address_and_the_dashboards() {
+        let routers = built(true);
+        for host in ["notes.example.test", "dashboard.example.test"] {
+            assert_eq!(
+                went_to(&routers, LIVE, Some(host), "/_vm/session").await,
+                "session",
+                "{host}"
+            );
+            // Only that path, exactly.
+            assert_ne!(
+                went_to(&routers, LIVE, Some(host), "/_vm/session/").await,
+                "session",
+                "{host}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn without_oidc_connected_the_sign_in_address_and_step_four_are_an_applications() {
+        let off = Live {
+            oidc_connected: false,
+            ..LIVE
+        };
+        let routers = built(true);
+        assert_eq!(
+            went_to(&routers, off, Some("auth.example.test"), "/sign-in").await,
+            "direct"
+        );
+        assert_eq!(
+            went_to(&routers, off, Some("notes.example.test"), "/_vm/session").await,
+            "direct"
+        );
+        // And with none built at all (the program has no installation key).
+        let none = built(false);
+        assert_eq!(
+            went_to(&none, LIVE, Some("auth.example.test"), "/sign-in").await,
+            "direct"
+        );
+        assert_eq!(
+            went_to(&none, LIVE, Some("notes.example.test"), "/_vm/session").await,
+            "direct"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_dashboard_is_served_only_where_the_program_serves_one() {
+        let routers = built(true);
+        let off = Live {
+            dashboard: false,
+            ..LIVE
+        };
+        assert_eq!(
+            went_to(&routers, off, Some("dashboard.example.test"), "/").await,
+            "direct"
+        );
     }
 }

@@ -251,7 +251,12 @@ fn no_error_is_implemented_or_flattened_by_hand() {
                 continue;
             }
             assert!(
-                !(line.contains("Error for ") && !line.contains("From<")),
+                // `serde::de::Error` is serde's trait for the error a `Deserializer`
+                // makes; a type that reads with serde's own readers must implement
+                // it (its `std::error::Error` is still derived).
+                !(line.contains("Error for ")
+                    && !line.contains("From<")
+                    && !line.contains("serde::de::Error for ")),
                 "{file}: `{line}` implements `Error` by hand. Derive `thiserror::Error` \
                  (AGENTS.md, rule 11)."
             );
