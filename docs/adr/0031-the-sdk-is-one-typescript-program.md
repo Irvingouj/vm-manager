@@ -8,7 +8,7 @@ Decided by the product owner on 2026-11-29 as part of the goal "one formal mecha
 
 ## Why
 
-Read from the code on 2026-11-29: 1,217 lines of JavaScript that no type checker reads (`tsc` with `checkJs` and `strict` reports 229 errors, 175 of them a parameter with no type), beside a hand-written `index.d.ts` of some 500 lines that is a second source and had drifted: the four reasons an outbound request is refused with were not in the type `Refusal`, so the advice the project template gives did not compile without a cast. Two error classes share no base (`Refused`, `OperationFailed`) beside 8 plain `Error` and 22 `TypeError`. The host's words (14 refusal reasons, 16 kinds of failure, 8 limits) were written in Rust, in the declarations, in the contract and in fixtures with nothing holding them equal.
+Read from the code on 2026-11-29: 1,217 lines of JavaScript that no type checker reads (`tsc` with `checkJs` and `strict` reports 229 errors, 175 of them TS7006, "parameter implicitly has an 'any' type", counted again on 2026-11-29 from the compiler's output; 3 more, TS7031, are the same for a destructured name), beside a hand-written `index.d.ts` of some 500 lines that is a second source and had drifted: the four reasons an outbound request is refused with were not in the type `Refusal`, so the advice the project template gives did not compile without a cast. Two error classes share no base (`Refused`, `OperationFailed`) beside 8 plain `Error` and 22 `TypeError`. The host's words (14 refusal reasons, 16 kinds of failure, 8 limits) were written in Rust, in the declarations, in the contract and in fixtures with nothing holding them equal.
 
 ## What is decided
 

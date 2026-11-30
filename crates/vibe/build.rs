@@ -4,9 +4,10 @@
 //! needs neither `npm` nor `node`:
 //!
 //! - the SDK's package (`sdk/`) as the tarball `npm pack` would make of it,
-//!   the same bytes every time: every file of the folder but `node_modules`
-//!   and names beginning with `.`, in the order of their paths, under
-//!   `package/`, each with mode `0644`, owner and group `0`, and the fixed
+//!   the same bytes every time: `package.json` and what its `files` names (a
+//!   file, or a folder with every file under it but `node_modules` and names
+//!   beginning with `.`; a name that is not there fails the build), in the
+//!   order of their paths, under `package/`, each with mode `0644`, owner and group `0`, and the fixed
 //!   time npm itself gives every entry; gzip'd with no name and no time;
 //! - the versions a new project's `package.json` names: the SDK's own (from
 //!   `sdk/package.json`) and, from the root's `package-lock.json`, those of
@@ -23,6 +24,7 @@ use std::path::{Path, PathBuf, StripPrefixError};
 use std::process::ExitCode;
 
 use flate2::{Compression, GzBuilder};
+use serde::Deserialize;
 use serde_json::Value;
 use thiserror::Error;
 
@@ -60,6 +62,12 @@ enum Failed {
     NoSdkVersion,
     #[error("sdk/package.json does not name the package @vm/sdk")]
     NotTheSdk,
+    #[error("sdk/package.json has no `files`: it names what the package holds")]
+    NoFiles,
+    #[error("sdk/package.json: `files` names {name}, and there is no such file or folder in sdk/")]
+    FileMissing { name: String },
+    #[error("sdk/package.json: `files` names {name}, which is not a name inside sdk/")]
+    FileOutside { name: String },
     #[error(
         "package-lock.json has no version of node_modules/{name}: add {name} to the npm workspace and run npm install"
     )]
@@ -124,12 +132,19 @@ fn build() -> Result<(), Failed> {
     println!("cargo::rerun-if-changed={}", lock.display());
     println!("cargo::rerun-if-changed=build.rs");
 
-    let package = read_json(&sdk.join("package.json"))?;
-    let sdk_version = package
-        .get("version")
-        .and_then(Value::as_str)
-        .ok_or(Failed::NoSdkVersion)?;
-    if package.get("name").and_then(Value::as_str) != Some("@vm/sdk") {
+    let package_path = sdk.join("package.json");
+    let package: Package = {
+        let text = fs::read_to_string(&package_path).map_err(|source| Failed::Read {
+            path: package_path.display().to_string(),
+            source,
+        })?;
+        serde_json::from_str(&text).map_err(|source| Failed::NotJson {
+            path: package_path.display().to_string(),
+            source,
+        })?
+    };
+    let sdk_version = package.version.as_deref().ok_or(Failed::NoSdkVersion)?;
+    if package.name.as_deref() != Some("@vm/sdk") {
         return Err(Failed::NotTheSdk);
     }
 
@@ -155,15 +170,60 @@ fn build() -> Result<(), Failed> {
         source,
     })?;
 
-    let mut files = Vec::new();
-    walk(&sdk, &sdk, &mut files)?;
-    files.sort();
+    let files = package_files(&sdk, package.files.as_deref().ok_or(Failed::NoFiles)?)?;
     let tarball = tarball(&sdk, &files)?;
     fs::write(out.join("vm-sdk.tgz"), tarball).map_err(|source| Failed::Write {
         what: "the SDK's tarball",
         source,
     })?;
     Ok(())
+}
+
+/// What the build reads of `sdk/package.json`: its name, its version and the
+/// names the package holds (npm's `files`).
+#[derive(Debug, Deserialize)]
+struct Package {
+    name: Option<String>,
+    version: Option<String>,
+    files: Option<Vec<String>>,
+}
+
+/// The files of the package, by path relative to `sdk/`, in the order of
+/// their paths: `package.json` and every file `names` gives, itself or under
+/// the folder it is.
+fn package_files(sdk: &Path, names: &[String]) -> Result<Vec<String>, Failed> {
+    let mut files = vec!["package.json".to_owned()];
+    for name in names {
+        let name = name.trim_end_matches('/');
+        if name.is_empty()
+            || name.starts_with('/')
+            || name
+                .split('/')
+                .any(|part| part.is_empty() || part == "." || part == "..")
+        {
+            return Err(Failed::FileOutside {
+                name: name.to_owned(),
+            });
+        }
+        let path = sdk.join(name);
+        let meta = fs::symlink_metadata(&path).map_err(|_| Failed::FileMissing {
+            name: name.to_owned(),
+        })?;
+        if meta.is_dir() {
+            let mut inside = Vec::new();
+            walk(sdk, &path, &mut inside)?;
+            files.extend(inside);
+        } else if meta.is_file() {
+            files.push(name.to_owned());
+        } else {
+            return Err(Failed::FileMissing {
+                name: name.to_owned(),
+            });
+        }
+    }
+    files.sort();
+    files.dedup();
+    Ok(files)
 }
 
 fn read_json(path: &Path) -> Result<Value, Failed> {

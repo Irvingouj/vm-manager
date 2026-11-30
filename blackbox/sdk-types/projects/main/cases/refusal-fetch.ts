@@ -1,8 +1,10 @@
-// The advice of a new project's AGENTS.md compiles as written: a `fetch` to
-// a host that is not listed rejects with `Refused`, reason `host-not-listed`,
-// and the code tells it apart by `refusal.reason` with no cast. The four
-// reasons of a call to the outside are in the SDK's `Refusal` type, each with
-// the call's `host` (CONTRACT.md, "Outbound calls: Who may call what").
+// The advice of a new project's AGENTS.md (crates/vibe/template/AGENTS.md):
+// "A call to any other host rejects with `Refused`, reason `host-not-listed`".
+// This case is that sentence's content in code: a `fetch` to a host that is
+// not listed rejects with `Refused`, and the code tells the reason apart by
+// `refusal.reason` with no cast. The four reasons of a call to the outside
+// are in the SDK's `Refusal` type, each with the call's `host` (CONTRACT.md,
+// "Outbound calls: Who may call what").
 import { Refused } from "@vm/sdk";
 
 export async function callOut(url: string): Promise<Response> {
