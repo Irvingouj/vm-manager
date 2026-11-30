@@ -57,9 +57,31 @@ pub(crate) struct Viewer<'a> {
 impl Viewer<'_> {
     /// Whether the platform keeps a record of people here: with OIDC (whose
     /// pages link the sign-out); the stand-in keeps none.
-    pub fn records_people(&self) -> bool {
-        self.sign_out.is_some()
+    pub fn records_people(&self) -> Records {
+        if self.sign_out.is_some() {
+            Records::Kept
+        } else {
+            Records::NotKept
+        }
     }
+}
+
+/// Whether the platform keeps a record of people here ([`Viewer::records_people`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Records {
+    /// With OIDC.
+    Kept,
+    /// The stand-in keeps none.
+    NotKept,
+}
+
+/// Whether a list has a page after the one shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Next {
+    /// There is one.
+    Page,
+    /// This is the last.
+    End,
 }
 
 /// A person, a Group or everyone, as a page shows them.
@@ -73,16 +95,17 @@ pub(crate) struct Person<'a> {
 }
 
 impl<'a> Person<'a> {
-    /// `records`: whether the platform keeps a record of people here
-    /// ([`Viewer::records_people`]).
+    /// `records`: whether the platform keeps a record of people here.
     pub fn of(
         named: &'a Named,
         name: Option<&'a str>,
         email: Option<&'a str>,
-        records: bool,
+        records: Records,
     ) -> Self {
-        let unseen =
-            records && matches!(named, Named::User(_)) && name.is_none() && email.is_none();
+        let unseen = records == Records::Kept
+            && matches!(named, Named::User(_))
+            && name.is_none()
+            && email.is_none();
         Self {
             named,
             name,
@@ -166,6 +189,8 @@ impl<'a> Person<'a> {
 pub(crate) struct Block<'a> {
     pub name: &'a str,
     pub description: Option<&'a str>,
+    /// `contributor`, `shared`, or `none` for a Platform administrator it
+    /// is not shared with.
     pub relation: Relation,
     pub serving: Option<u64>,
     /// Its address with `/`, when a Version serves.
@@ -290,7 +315,7 @@ pub(crate) fn list(
     viewer: &Viewer<'_>,
     blocks: &[Block<'_>],
     page_number: i64,
-    more: bool,
+    more: Next,
 ) -> Answer {
     let (mine, shared): (Vec<&Block<'_>>, Vec<&Block<'_>>) = blocks
         .iter()
@@ -319,7 +344,7 @@ pub(crate) fn list(
                 div.empty { p.first { "There is no Application on this page." } }
             }
         }
-        @if page_number > 1 || more {
+        @if page_number > 1 || more == Next::Page {
             nav.pages aria-label="Pages" {
                 @if page_number > 1 {
                     a.btn data-vm-previous href={"/?page=" (page_number - 1)} {
@@ -327,7 +352,7 @@ pub(crate) fn list(
                         "Previous page"
                     }
                 }
-                @if more {
+                @if more == Next::Page {
                     a.btn.next data-vm-next href={"/?page=" (page_number + 1)} {
                         "Next page"
                         (Icon::Forward.svg())
@@ -345,11 +370,21 @@ pub(crate) fn list(
     )
 }
 
+/// Where an Application's element is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shown {
+    /// On its own page.
+    Whole,
+    /// In the list.
+    InList,
+}
+
 /// An Application's element, in the list and on its own page: the
 /// attributes every one carries, around `content`. `since`: whether
 /// `data-vm-disabled` says since when (and by whom, to a Platform
 /// administrator), as on its own page, or is a flag, as on the list.
-fn application_element(block: &Block<'_>, whole: bool, content: &Markup) -> Markup {
+fn application_element(block: &Block<'_>, shown: Shown, content: &Markup) -> Markup {
+    let whole = shown == Shown::Whole;
     let serving = block
         .serving
         .map_or_else(|| "none".to_owned(), |number| number.to_string());
@@ -442,7 +477,7 @@ fn card(block: &Block<'_>) -> Markup {
             (open_link(open, block.name, "btn"))
         }
     };
-    application_element(block, false, &content)
+    application_element(block, Shown::InList, &content)
 }
 
 words! {
@@ -652,7 +687,7 @@ fn whole(block: &Block<'_>, people: &Markup, notice: Option<Notice>) -> Markup {
         }
         (people)
     };
-    application_element(block, true, &content)
+    application_element(block, Shown::Whole, &content)
 }
 
 /// What a Platform administrator has on an Application's own page: its
@@ -755,9 +790,10 @@ pub(crate) fn application(
     viewer: &Viewer<'_>,
     block: &Block<'_>,
     shared: Option<&[Person<'_>]>,
-    contributor: bool,
     notice: Option<Notice>,
 ) -> Answer {
+    // `relation` is `contributor` for a Contributor, whom the forms are for.
+    let contributor = block.relation == Relation::Contributor;
     let action = format!("/applications/{}/sharing", theme::path_segment(block.name));
     // The notice of a disable is said where the disable is, in the
     // Application, when it is disabled and its Platform administrator sees
@@ -1203,7 +1239,7 @@ mod tests {
     async fn the_sharing_action_encodes_the_name() {
         let seen = BTreeMap::new();
         let user = user();
-        let answer = application(&viewer(&user), &block(&seen, false), Some(&[]), true, None);
+        let answer = application(&viewer(&user), &block(&seen, false), Some(&[]), None);
         let html = html_of(answer).await;
         assert!(
             html.contains("action=\"/applications/a%20b%2F%22%3Cc/sharing\""),

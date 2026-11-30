@@ -62,7 +62,7 @@ pub enum ContributorsCommand {
 impl ContributorsArgs {
     pub(super) fn json(&self) -> bool {
         match &self.command {
-            ContributorsCommand::Add(args) | ContributorsCommand::Remove(args) => args.json,
+            ContributorsCommand::Add(args) | ContributorsCommand::Remove(args) => args.json(),
         }
     }
 }
@@ -92,14 +92,43 @@ impl Given {
 /// entries, in the order given. `EVERYONE` is whether `--everyone` is
 /// taken (the sharing's, not the Contributors').
 pub struct ChangeArgs<const EVERYONE: bool> {
+    changed: Changed,
+}
+
+/// What a change needs of its arguments, whichever list it is for: the
+/// part of [`ChangeArgs`] that does not depend on the bool the command line
+/// is typed by.
+pub(super) struct Changed {
     application: String,
     entries: Vec<Given>,
     json: bool,
 }
 
+/// What the entries of a change can name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Entries {
+    /// Users, Groups and emails.
+    People,
+    /// And everyone.
+    PeopleAndEveryone,
+}
+
 impl<const EVERYONE: bool> ChangeArgs<EVERYONE> {
+    /// What the entries can name, from the one bool the command line is
+    /// typed by (`ChangeArgs<true>` is named by main.rs, after #100).
+    const ENTRIES: Entries = if EVERYONE {
+        Entries::PeopleAndEveryone
+    } else {
+        Entries::People
+    };
+
     pub(super) fn json(&self) -> bool {
-        self.json
+        self.changed.json
+    }
+
+    /// What [`change`] reads of the arguments.
+    pub(super) fn changed(&self) -> &Changed {
+        &self.changed
     }
 }
 
@@ -148,7 +177,7 @@ impl<const EVERYONE: bool> clap::Args for ChangeArgs<EVERYONE> {
                 "A person, by their email address: the one who signed in here with it",
             ))
             .arg(named("group", "GROUP", "A Group, by its name"));
-        let entries: &[&str] = if EVERYONE {
+        let entries: &[&str] = if Self::ENTRIES == Entries::PeopleAndEveryone {
             cmd = cmd.arg(
                 Arg::new("everyone")
                     .long("everyone")
@@ -198,7 +227,7 @@ impl<const EVERYONE: bool> FromArgMatches for ChangeArgs<EVERYONE> {
                 placed.extend(indices.zip(values.cloned().map(make)));
             }
         }
-        if EVERYONE
+        if Self::ENTRIES == Entries::PeopleAndEveryone
             && matches.get_flag("everyone")
             && let Some(index) = matches.index_of("everyone")
         {
@@ -206,9 +235,11 @@ impl<const EVERYONE: bool> FromArgMatches for ChangeArgs<EVERYONE> {
         }
         placed.sort_by_key(|(index, _)| *index);
         Ok(Self {
-            application,
-            entries: placed.into_iter().map(|(_, given)| given).collect(),
-            json: matches.get_flag("json"),
+            changed: Changed {
+                application,
+                entries: placed.into_iter().map(|(_, given)| given).collect(),
+                json: matches.get_flag("json"),
+            },
         })
     }
 
@@ -343,10 +374,7 @@ fn shown(kept: &Kept, application: &ApplicationView<'_>) -> String {
 }
 
 /// `vibe share`, `vibe unshare`, `vibe contributors add|remove`.
-pub(super) async fn change<const EVERYONE: bool>(
-    change: Change,
-    args: &ChangeArgs<EVERYONE>,
-) -> Result<Done, Ending> {
+pub(super) async fn change(change: Change, args: &Changed) -> Result<Done, Ending> {
     let name = args.application.as_str();
     let kept = signed_in_for(name)?;
     let entries: Vec<EntryBody> = args.entries.iter().map(Given::body).collect();

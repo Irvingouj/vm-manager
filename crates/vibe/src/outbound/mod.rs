@@ -44,6 +44,26 @@ pub struct Itself {
     pub local: bool,
 }
 
+/// Whose list of hosts a call may go to, and who changes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListOf {
+    /// An installation's: the Platform administrators'.
+    Installation,
+    /// The local run's: `outbound` of `vibe.dev.json`.
+    LocalRun,
+}
+
+impl Itself {
+    /// Whose list this is.
+    pub fn list_of(&self) -> ListOf {
+        if self.local {
+            ListOf::LocalRun
+        } else {
+            ListOf::Installation
+        }
+    }
+}
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -52,7 +72,9 @@ use parking_lot::{Mutex, RwLock};
 use tokio::sync::mpsc;
 use tokio_postgres::Client;
 
-use crate::platform_db::{DbError, FromRow, PlatformDatabase, all, column, rfc3339};
+use crate::platform_db::{
+    DbError, FromRow, PlatformDatabase, Statement, all, column, rfc3339, sql,
+};
 use crate::task::OwnedTask;
 
 /// The most entries the list holds, enforced where it is written.
@@ -488,7 +510,9 @@ impl Outbound {
             .pool()
             .run(async |client: &mut Client| {
                 let transaction = client.transaction().await?;
-                transaction.batch_execute(&table_lock(WRITE_TIME)).await?;
+                transaction
+                    .batch_execute(table_lock(WRITE_TIME).sql())
+                    .await?;
                 let found = transaction
                     .query_opt(
                         concat!(
@@ -543,7 +567,9 @@ impl Outbound {
                 // the lock is held until the transaction ends, and the
                 // read-back waits for it.
                 let transaction = client.transaction().await?;
-                transaction.batch_execute(&table_lock(WRITE_TIME)).await?;
+                transaction
+                    .batch_execute(table_lock(WRITE_TIME).sql())
+                    .await?;
                 let removed = transaction
                     .execute("DELETE FROM outbound_hosts WHERE host = $1", &[&text])
                     .await?;
@@ -605,10 +631,10 @@ impl FromRow for StoredHost {
 /// transaction given up here is given up there too and no backend is left
 /// waiting), then the table's lock. `EXCLUSIVE` lets plain readings through
 /// and makes every transaction of this module wait for the one before it.
-fn table_lock(limit: Duration) -> String {
-    format!(
-        "{}; LOCK TABLE outbound_hosts IN EXCLUSIVE MODE",
-        crate::platform_db::statement_timeout(limit)
+fn table_lock(limit: Duration) -> Statement {
+    sql!(
+        "{timeouts}; LOCK TABLE outbound_hosts IN EXCLUSIVE MODE",
+        timeouts = crate::platform_db::statement_timeout(limit)
     )
 }
 
@@ -620,7 +646,9 @@ async fn read_rows(database: &PlatformDatabase) -> Result<Vec<(String, String, S
             let transaction = client.transaction().await?;
             // `EXCLUSIVE` conflicts with every write's lock and with no
             // plain reading's, so only writes wait for it.
-            transaction.batch_execute(&table_lock(RELOAD_TIME)).await?;
+            transaction
+                .batch_execute(table_lock(RELOAD_TIME).sql())
+                .await?;
             let rows = transaction
                 .query(
                     concat!(

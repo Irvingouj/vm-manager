@@ -1216,7 +1216,9 @@ mod view_tests {
 
     use super::*;
     use crate::api::extract::ApiJson;
-    use crate::api::forms::{ChangeIn, CreateIn, GoBackIn, read_version};
+    use crate::api::forms::{
+        ChangeIn, CreateIn, GoBackIn, OfContributors, OfSharing, read_version,
+    };
     use crate::registry::{Asked, List};
 
     fn entry() -> EntryView<'static> {
@@ -1566,10 +1568,11 @@ mod view_tests {
             json!({"add": [{"user": "u1"}, {"email": "a@b.test"}, {"group": "g"},
                 {"everyone": true}]})
         );
-        let change = ApiJson::<ChangeIn<true>>::parse(&serde_json::to_vec(&add).expect("written"))
-            .expect("taken")
-            .into_change(List::SharedWith)
-            .expect("taken");
+        let change =
+            ApiJson::<ChangeIn<OfSharing>>::parse(&serde_json::to_vec(&add).expect("written"))
+                .expect("taken")
+                .into_change(List::SharedWith)
+                .expect("taken");
         assert!(change.remove.is_empty());
         assert_eq!(change.add.len(), 4);
         assert_eq!(change.add[0], Asked::Entry(Named::User("u1".into())));
@@ -1584,11 +1587,12 @@ mod view_tests {
             serde_json::to_value(&remove).expect("written"),
             json!({"remove": [{"group": "g"}]})
         );
-        let change =
-            ApiJson::<ChangeIn<false>>::parse(&serde_json::to_vec(&remove).expect("written"))
-                .expect("taken")
-                .into_change(List::Contributors)
-                .expect("taken");
+        let change = ApiJson::<ChangeIn<OfContributors>>::parse(
+            &serde_json::to_vec(&remove).expect("written"),
+        )
+        .expect("taken")
+        .into_change(List::Contributors)
+        .expect("taken");
         assert_eq!(change.remove, vec![Asked::Entry(Named::Group("g".into()))]);
         assert!(change.add.is_empty());
     }

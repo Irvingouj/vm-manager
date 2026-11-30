@@ -91,14 +91,21 @@ impl BodyProblem {
         // the path serde_path_to_error holds; one it lacks is in the object
         // the path ends at.
         let inside = words_of(path);
-        let named = |prefix: &str, in_path: bool| {
+        /// Whether the name is the path's end or a member of the object the
+        /// path ends at.
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Named {
+            AtPathEnd,
+            Member,
+        }
+        let named = |prefix: &str, named: Named| {
             said.strip_prefix(prefix)
                 .and_then(|rest| rest.split('`').next())
                 .map(|name| {
                     let name: String = name.chars().take(MOST_NAME_CHARS).collect();
                     if inside.is_empty() {
                         name
-                    } else if in_path {
+                    } else if named == Named::AtPathEnd {
                         inside.clone()
                     } else {
                         format!("{inside}.{name}")
@@ -122,11 +129,11 @@ impl BodyProblem {
                 path: list.to_owned(),
                 most,
             }
-        } else if let Some(name) = named("missing field `", false) {
+        } else if let Some(name) = named("missing field `", Named::Member) {
             Self::Missing(name)
-        } else if let Some(name) = named("unknown field `", true) {
+        } else if let Some(name) = named("unknown field `", Named::AtPathEnd) {
             Self::Unknown(name)
-        } else if let Some(name) = named("duplicate field `", true) {
+        } else if let Some(name) = named("duplicate field `", Named::AtPathEnd) {
             Self::Twice(name)
         } else if said.starts_with("invalid type:") && is_about_an_object(&said) {
             Self::NotAnObject

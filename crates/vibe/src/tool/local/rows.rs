@@ -59,9 +59,11 @@ use super::run::{
 };
 use super::standins::{self, Standin};
 use super::{PgFailed, database_failed};
-use crate::executor::{Failure, Label, Level, Values};
+use crate::executor::{Failure, Finish, Label, Level, Values};
 use crate::own_db::{Migration, Problem};
-use crate::platform_db::{Cause, Connection, DatabaseAddress, DbError, FromRow, quote_identifier};
+use crate::platform_db::{
+    Cause, Connection, DatabaseAddress, DbError, FromRow, Ident, Verbatim, sql,
+};
 use crate::registry::ApplicationName;
 
 /// The folder of the project's test rows.
@@ -70,8 +72,13 @@ const FOLDER: &str = "test-rows";
 /// The own database's file, in [`FOLDER`].
 const OWN_FILE: &str = "own-database.sql";
 
-/// The table of what was loaded last, in the maintenance database.
-const TABLE: &str = "vm_local_test_rows";
+/// The table of what was loaded last, in the maintenance database: a macro,
+/// so that the statements that name it are literals.
+macro_rules! TABLE {
+    () => {
+        "vm_local_test_rows"
+    };
+}
 
 /// The largest file loaded.
 const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -107,15 +114,17 @@ async fn within<T>(
 /// `test-rows-table`.
 async fn make_table(memory: &Connection, name: &str) -> Result<(), Ending> {
     const WHAT: &str = "making the table of the test rows loaded";
-    let statement = format!(
-        "CREATE TABLE IF NOT EXISTS {TABLE} (target text PRIMARY KEY, database oid NOT NULL, sha256 text)"
+    const STATEMENT: &str = concat!(
+        "CREATE TABLE IF NOT EXISTS ",
+        TABLE!(),
+        " (target text PRIMARY KEY, database oid NOT NULL, sha256 text)"
     );
     within(
         "test-rows-table",
         WHAT,
         STATEMENT_WAIT,
         name,
-        memory.client().batch_execute(&statement),
+        memory.client().batch_execute(STATEMENT),
     )
     .await
 }
@@ -457,11 +466,19 @@ async fn read_named(project: &Path, file: &str, command: &str) -> Result<Option<
 struct Owned {
     text: String,
     first_line: String,
+    kind: StatementKind,
+}
+
+/// What a statement of a file does that the loading cares about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StatementKind {
+    /// It begins, commits or ends a transaction: refused.
+    Transaction,
     /// It changes rows: `INSERT`, `UPDATE`, `DELETE`, `MERGE`; its count is
     /// counted.
-    counts: bool,
-    /// It begins, commits or ends a transaction.
-    transaction: bool,
+    Counts,
+    /// Any other.
+    Other,
 }
 
 /// The statements of `file`, split by Postgres's scanner off the async
@@ -486,13 +503,18 @@ async fn split(file: &RowsFile, name: &str) -> Result<Vec<Owned>, Ending> {
                     Owned {
                         text: statement.text.to_owned(),
                         first_line: statement.first_line.to_owned(),
-                        counts: types.iter().any(|t| {
+                        kind: if types.iter().any(|t| t == "TransactionStmt") {
+                            StatementKind::Transaction
+                        } else if types.iter().any(|t| {
                             matches!(
                                 t.as_str(),
                                 "InsertStmt" | "UpdateStmt" | "DeleteStmt" | "MergeStmt"
                             )
-                        }),
-                        transaction: types.iter().any(|t| t == "TransactionStmt"),
+                        }) {
+                            StatementKind::Counts
+                        } else {
+                            StatementKind::Other
+                        },
                     }
                 })
                 .collect::<Vec<Owned>>()
@@ -508,7 +530,7 @@ async fn split(file: &RowsFile, name: &str) -> Result<Vec<Owned>, Ending> {
             name,
         )
     })?;
-    if let Some(statement) = list.iter().find(|s| s.transaction) {
+    if let Some(statement) = list.iter().find(|s| s.kind == StatementKind::Transaction) {
         return Err(failed(
             &file.name,
             &statement.first_line,
@@ -562,7 +584,11 @@ async fn last(memory: &Connection, key: &str, name: &str) -> Result<Option<Last>
         STATEMENT_WAIT,
         name,
         memory.client().query_opt(
-            &format!("SELECT database, sha256 FROM {TABLE} WHERE target = $1"),
+            concat!(
+                "SELECT database, sha256 FROM ",
+                TABLE!(),
+                " WHERE target = $1"
+            ),
             &[&key],
         ),
     )
@@ -597,8 +623,10 @@ async fn remember(
         STATEMENT_WAIT,
         name,
         memory.client().execute(
-            &format!(
-                "INSERT INTO {TABLE} (target, database, sha256) VALUES ($1, $2, $3)
+            concat!(
+                "INSERT INTO ",
+                TABLE!(),
+                " (target, database, sha256) VALUES ($1, $2, $3)
                  ON CONFLICT (target) DO UPDATE SET database = EXCLUDED.database, sha256 = EXCLUDED.sha256"
             ),
             &[&key, &oid, &sha256],
@@ -614,7 +642,7 @@ async fn empty(pg: &Pg, database: &str, name: &str) -> Result<(), Ending> {
     const STEP: &str = "test-rows-empty";
     const WHAT: &str = "emptying a stand-in";
     let connection = open(&pg.superuser(database), STEP, WHAT, name).await?;
-    let statement = "DO $$ DECLARE t text; BEGIN
+    const STATEMENT: &str = "DO $$ DECLARE t text; BEGIN
         SELECT pg_catalog.string_agg(pg_catalog.format('%I.%I', n.nspname, c.relname), ', ')
           INTO t
           FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
@@ -628,7 +656,7 @@ async fn empty(pg: &Pg, database: &str, name: &str) -> Result<(), Ending> {
         WHAT,
         LOAD_WAIT,
         name,
-        connection.client().batch_execute(statement),
+        connection.client().batch_execute(STATEMENT),
     )
     .await
 }
@@ -665,17 +693,21 @@ async fn load_standin(
     .await?;
     let client = connection.client();
     let deadline = Instant::now() + LOAD_WAIT;
-    let begin = format!(
-        "BEGIN; SET LOCAL statement_timeout = {}",
-        STATEMENT_WAIT.as_millis()
+    let begin = sql!(
+        "BEGIN; SET LOCAL statement_timeout = {ms}",
+        ms = STATEMENT_WAIT.as_millis()
     );
-    tokio::time::timeout_at(deadline, client.batch_execute(&begin))
+    tokio::time::timeout_at(deadline, client.batch_execute(begin.sql()))
         .await
         .map_err(|_| failed(&file.name, "", "the loading did not begin in time", name))?
         .map_err(|e| failed(&file.name, "", &database_message(&e), name))?;
     let mut rows: u64 = 0;
     for statement in &list {
-        let ran = tokio::time::timeout_at(deadline, client.simple_query(&statement.text)).await;
+        let ran = tokio::time::timeout_at(
+            deadline,
+            client.simple_query(Verbatim::as_written(&statement.text).sql()),
+        )
+        .await;
         let messages = match ran {
             Ok(Ok(messages)) => messages,
             Ok(Err(error)) => {
@@ -698,7 +730,7 @@ async fn load_standin(
                 ));
             }
         };
-        if statement.counts {
+        if statement.kind == StatementKind::Counts {
             for message in messages {
                 if let SimpleQueryMessage::CommandComplete(count) = message {
                     rows = rows.saturating_add(count);
@@ -754,7 +786,7 @@ async fn load_own(target: &Target<'_>, file: &RowsFile) -> Result<u64, Ending> {
     let list = split(file, name).await?;
     const STEP: &str = "test-rows-own-database";
     const WHAT: &str = "beginning to load the own database's test rows";
-    let pool = match live.own.pool_or_problem(target.application, true).await {
+    let pool = match live.own.pool_for(target.application, Level::Write).await {
         Ok(Some(pool)) => pool,
         Ok(None) => {
             return Err(PgFailed::new(STEP, WHAT, Cause::Server(None))
@@ -796,11 +828,16 @@ async fn load_own(target: &Target<'_>, file: &RowsFile) -> Result<u64, Ending> {
     let mut rows: u64 = 0;
     for statement in &list {
         let outcome = held
-            .run(&statement.text, &[], Values::Typed, deadline)
+            .run(
+                Verbatim::as_written(&statement.text).sql(),
+                &[],
+                Values::Typed,
+                deadline,
+            )
             .await;
         match outcome.result {
             Ok(result) => {
-                if statement.counts {
+                if statement.kind == StatementKind::Counts {
                     rows = rows.saturating_add(result.affected.unwrap_or(0));
                 }
             }
@@ -811,13 +848,13 @@ async fn load_own(target: &Target<'_>, file: &RowsFile) -> Result<u64, Ending> {
                     Failure::Unavailable => "the own database could not be reached".to_owned(),
                 };
                 if held.is_open() {
-                    held.end(false).await.ok();
+                    held.finish(Finish::Rollback).await.ok();
                 }
                 return Err(failed(&file.name, &statement.first_line, &error, name));
             }
         }
     }
-    match held.end(true).await {
+    match held.finish(Finish::Commit).await {
         Ok(()) => {}
         Err(Failure::Database { message, .. }) => {
             return Err(failed(&file.name, "", &message, name));
@@ -871,10 +908,13 @@ async fn remake(
         "dropping the own database to make it anew",
         LOAD_WAIT,
         name,
-        memory.client().batch_execute(&format!(
-            "DROP DATABASE IF EXISTS {} WITH (FORCE)",
-            quote_identifier(database)
-        )),
+        memory.client().batch_execute(
+            sql!(
+                "DROP DATABASE IF EXISTS {database} WITH (FORCE)",
+                database = Ident::quote(database)
+            )
+            .sql(),
+        ),
     )
     .await?;
     let problem = |problem: Problem| match problem {
@@ -929,9 +969,13 @@ async fn remake(
         "readying the own database made anew",
         STATEMENT_WAIT,
         name,
-        inside.client().batch_execute(&format!(
-            "ALTER TABLE vm.outbox ALTER COLUMN id RESTART WITH {next}"
-        )),
+        inside.client().batch_execute(
+            sql!(
+                "ALTER TABLE vm.outbox ALTER COLUMN id RESTART WITH {next}",
+                next = next
+            )
+            .sql(),
+        ),
     )
     .await?;
     drop(inside);

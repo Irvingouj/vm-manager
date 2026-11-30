@@ -44,7 +44,7 @@ pub mod files;
 pub mod key;
 
 pub use bodies::{Bodies, Guard, Open};
-pub use directory::{Directory, Root, RootProblem};
+pub use directory::{Directory, Made, Root, RootProblem};
 pub use files::Files;
 pub use key::Key;
 
@@ -130,12 +130,30 @@ pub trait Reader: Send + Sync {
     fn read(&self) -> Op<'_, Read>;
 }
 
-/// Where a list goes on from: after `last`, and when `folder`, after
-/// every key that begins with `last` (a folder answered).
+/// What a name passed in a list is: a key, or a folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// A key.
+    File,
+    /// A folder, written with `/` at its end.
+    Folder,
+}
+
+/// Whether a list groups the keys beneath a folder as one folder.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Delimiter {
+    /// `delimiter: "/"`: a folder is answered whole.
+    Slash,
+    /// None given: every key is.
+    Unset,
+}
+
+/// Where a list goes on from: after `last`, and when `kind` is a folder,
+/// after every key that begins with `last` (a folder answered).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Position {
     pub last: String,
-    pub folder: bool,
+    pub kind: Kind,
 }
 
 impl Position {
@@ -143,7 +161,8 @@ impl Position {
     /// this position: in byte order after `last`, and not inside the
     /// folder `last` when it is one.
     pub fn before(&self, name: &str) -> bool {
-        name.as_bytes() > self.last.as_bytes() && !(self.folder && name.starts_with(&self.last))
+        name.as_bytes() > self.last.as_bytes()
+            && !(self.kind == Kind::Folder && name.starts_with(&self.last))
     }
 }
 
@@ -152,7 +171,7 @@ impl Position {
 #[derive(Debug)]
 pub struct ListQuery {
     pub prefix: String,
-    pub delimiter: bool,
+    pub delimiter: Delimiter,
     pub after: Option<Position>,
     pub limit: usize,
 }

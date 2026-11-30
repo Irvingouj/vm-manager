@@ -39,8 +39,10 @@ use tokio_postgres::Client;
 use super::super::wire::Notice;
 use super::super::{Ending, Exit, resource_folder, resources_folder};
 use super::postgres::{CONNECT_WAIT, HOST, Secret};
-use super::{NoRandomness, PgFailed};
-use crate::platform_db::{Cause, Connection, DatabaseAddress, quote_identifier, quote_literal};
+use super::{NoRandomness, PgFailed, Start};
+use crate::platform_db::{
+    Cause, Connection, DatabaseAddress, Ident, Literal, Statement as SqlText, Verbatim, sql,
+};
 use crate::resources::{NewReach, NewResource, Resources};
 use crate::storage::directory::{MARKER, STAGING};
 use crate::storage::{Directory, Location, Root, Storage};
@@ -406,8 +408,14 @@ impl Refused {
     }
 }
 
-async fn run(client: &Client, statement: &str) -> Result<(), Refused> {
-    match tokio::time::timeout(STATEMENT_WAIT, client.batch_execute(statement)).await {
+async fn run(client: &Client, statement: &SqlText) -> Result<(), Refused> {
+    run_text(client, &Verbatim::as_written(statement.sql())).await
+}
+
+/// Runs `text` as it is: the statement of a Resource's own `standin.sql`,
+/// the Builder's SQL, which the local Postgres is to run or to refuse.
+async fn run_text(client: &Client, text: &Verbatim<'_>) -> Result<(), Refused> {
+    match tokio::time::timeout(STATEMENT_WAIT, client.batch_execute(text.sql())).await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(error)) => Err(Refused::of(&error)),
         Err(_) => Err(Refused::timed_out()),
@@ -471,7 +479,6 @@ async fn ready_or_stop(
     let owner = format!("{database}_owner");
     let reader = format!("{database}_read");
     let writer = format!("{database}_write");
-    let quoted = |name: &str| quote_identifier(name);
     let of = |what: &str| format!("{what} of the stand-in of {}", file.resource);
     let marked = tokio::time::timeout(
         STATEMENT_WAIT,
@@ -488,33 +495,40 @@ async fn ready_or_stop(
     for role in [&owner, &reader, &writer] {
         run(
             superuser,
-            &format!(
+            &sql!(
                 "DO $$ BEGIN
                    IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = {literal}) THEN
                      CREATE ROLE {role} NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
                    END IF;
                  END $$",
-                literal = quote_literal(role),
-                role = quoted(role),
+                literal = Literal::quote(role),
+                role = Ident::quote(role),
             ),
         )
         .await
         .map_err(|refused| refused.failed("stand-in-roles", of("making the roles")))?;
     }
     if made {
+        let named = Ident::quote(&database);
         for statement in [
-            format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", quoted(&database)),
-            format!(
-                "CREATE DATABASE {} OWNER {} TEMPLATE template0 ENCODING 'UTF8'",
-                quoted(&database),
-                quoted(&owner)
+            sql!(
+                "DROP DATABASE IF EXISTS {database} WITH (FORCE)",
+                database = named
             ),
-            format!("REVOKE ALL ON DATABASE {} FROM PUBLIC", quoted(&database)),
-            format!(
-                "GRANT CONNECT ON DATABASE {} TO {}, {}",
-                quoted(&database),
-                quoted(&reader),
-                quoted(&writer)
+            sql!(
+                "CREATE DATABASE {database} OWNER {owner} TEMPLATE template0 ENCODING 'UTF8'",
+                database = named,
+                owner = Ident::quote(&owner)
+            ),
+            sql!(
+                "REVOKE ALL ON DATABASE {database} FROM PUBLIC",
+                database = named
+            ),
+            sql!(
+                "GRANT CONNECT ON DATABASE {database} TO {reader}, {writer}",
+                database = named,
+                reader = Ident::quote(&reader),
+                writer = Ident::quote(&writer)
             ),
         ] {
             run(superuser, &statement)
@@ -528,10 +542,10 @@ async fn ready_or_stop(
     for (role, secret) in [(&reader, &read), (&writer, &write)] {
         run(
             superuser,
-            &format!(
-                "ALTER ROLE {} LOGIN PASSWORD {}",
-                quoted(role),
-                quote_literal(&secret.verifier())
+            &sql!(
+                "ALTER ROLE {role} LOGIN PASSWORD {verifier}",
+                role = Ident::quote(role),
+                verifier = Literal::quote(&secret.verifier())
             ),
         )
         .await
@@ -563,14 +577,13 @@ async fn make(
     warnings: &mut Vec<Notice>,
 ) -> Result<(), Stop> {
     let of = |what: &str| format!("{what} of the stand-in of {}", file.resource);
-    let quoted = |name: &str| quote_identifier(name);
     let secret = Secret::generate().map_err(Stop::NoRandomness)?;
     run(
         superuser,
-        &format!(
-            "ALTER ROLE {} LOGIN PASSWORD {}",
-            quoted(owner),
-            quote_literal(&secret.verifier())
+        &sql!(
+            "ALTER ROLE {role} LOGIN PASSWORD {verifier}",
+            role = Ident::quote(owner),
+            verifier = Literal::quote(&secret.verifier())
         ),
     )
     .await
@@ -597,7 +610,7 @@ async fn make(
             return Ok(());
         };
         for statement in list {
-            if let Err(refused) = run(client, statement.text).await {
+            if let Err(refused) = run_text(client, &Verbatim::as_written(statement.text)).await {
                 let error = refused.words();
                 warnings.push(
                     Notice::new(
@@ -614,7 +627,7 @@ async fn make(
             }
         }
         // The logins' privileges, given by the owner of what they reach.
-        let grants = format!(
+        let grants = sql!(
             "DO $$ DECLARE s text; BEGIN
                FOR s IN SELECT nspname FROM pg_catalog.pg_namespace
                         WHERE nspname NOT LIKE 'pg\\_%' AND nspname <> 'information_schema' LOOP
@@ -624,8 +637,8 @@ async fn make(
                  EXECUTE format('GRANT USAGE, SELECT, UPDATE ON ALL SEQUENCES IN SCHEMA %I TO {writer}', s);
                END LOOP;
              END $$",
-            reader = quoted(&format!("{database}_read")).replace('\'', "''"),
-            writer = quoted(&format!("{database}_write")).replace('\'', "''"),
+            reader = Ident::quote(&format!("{database}_read")).within_literal(),
+            writer = Ident::quote(&format!("{database}_write")).within_literal(),
         );
         run(client, &grants).await.map_err(|refused| {
             refused.failed(
@@ -640,7 +653,10 @@ async fn make(
     // Whatever happened: the owner may not log in any more.
     let closed = run(
         superuser,
-        &format!("ALTER ROLE {} NOLOGIN PASSWORD NULL", quoted(owner)),
+        &sql!(
+            "ALTER ROLE {role} NOLOGIN PASSWORD NULL",
+            role = Ident::quote(owner)
+        ),
     )
     .await;
     made?;
@@ -649,10 +665,10 @@ async fn make(
     })?;
     run(
         superuser,
-        &format!(
-            "COMMENT ON DATABASE {} IS {}",
-            quoted(database),
-            quote_literal(&file.mark)
+        &sql!(
+            "COMMENT ON DATABASE {database} IS {mark}",
+            database = Ident::quote(database),
+            mark = Literal::quote(&file.mark)
         ),
     )
     .await
@@ -690,9 +706,9 @@ pub(super) async fn remove_others(superuser: &Client, kept: &[&str]) -> Result<(
         if is_standin_database(database) {
             run(
                 superuser,
-                &format!(
-                    "DROP DATABASE IF EXISTS {} WITH (FORCE)",
-                    quote_identifier(database)
+                &sql!(
+                    "DROP DATABASE IF EXISTS {database} WITH (FORCE)",
+                    database = Ident::quote(database)
                 ),
             )
             .await
@@ -708,7 +724,7 @@ pub(super) async fn remove_others(superuser: &Client, kept: &[&str]) -> Result<(
         if is_standin_database(database) && !kept.contains(&database) {
             run(
                 superuser,
-                &format!("DROP ROLE IF EXISTS {}", quote_identifier(role)),
+                &sql!("DROP ROLE IF EXISTS {role}", role = Ident::quote(role)),
             )
             .await
             .map_err(failed)?;
@@ -734,7 +750,7 @@ fn is_standin_database(name: &str) -> bool {
 /// which holds nothing the run waits for).
 const STATE_WAIT: Duration = Duration::from_secs(30);
 
-/// The pulled Storage Resources' folders made (with `fresh`, emptied but
+/// The pulled Storage Resources' folders made (with [`Start::Fresh`], emptied but
 /// for their marks, as `vibe local reset` says), the folders of those no
 /// longer pulled removed, then each usable one registered through the
 /// installation's own registration. A Resource whose `storage.json` is
@@ -752,7 +768,7 @@ pub(super) async fn register_storages(
     resources: &Arc<Resources>,
     pulled: &[StorageFile],
     unusable: &[String],
-    fresh: bool,
+    start: Start,
     command: &str,
 ) -> Result<Vec<(String, bool)>, Ending> {
     // Copied: the plan owns its names on its own thread; once a bring-up.
@@ -771,7 +787,7 @@ pub(super) async fn register_storages(
         let worker = Arc::clone(&stopped);
         let timed = tokio::time::timeout(
             STATE_WAIT,
-            super::run::off_thread(move || plan(&project, make, &keep, fresh, &words, &worker)),
+            super::run::off_thread(move || plan(&project, make, &keep, start, &words, &worker)),
         )
         .await;
         match timed {
@@ -897,7 +913,7 @@ fn state_stopped(command: &str) -> Ending {
 type Planned = (String, PathBuf, bool);
 
 /// The local state's Storage folders, off the async worker: the `make`
-/// ones made (and, with `fresh`, emptied but for their marks), the `keep`
+/// ones made (and, with [`Start::Fresh`], emptied but for their marks), the `keep`
 /// ones left as they are (a `storage.json` that is not the tool's), and
 /// every other folder under the root removed. No link is followed at
 /// `.vibe`, `.vibe/local`, `.vibe/local/storage` or a Resource's folder:
@@ -909,7 +925,7 @@ fn plan(
     project: &Path,
     make: Vec<String>,
     keep: &[String],
-    fresh: bool,
+    start: Start,
     command: &str,
     stopped: &AtomicBool,
 ) -> Result<Option<Vec<Planned>>, Ending> {
@@ -1014,7 +1030,7 @@ fn plan(
         let existed = fs::symlink_metadata(&folder).is_ok_and(|meta| meta.is_dir());
         fs::create_dir_all(&folder)
             .map_err(|e| failed("a Storage Resource's folder cannot be made", e))?;
-        if fresh && !empty(project, &folder, command, stopped)? {
+        if start == Start::Fresh && !empty(project, &folder, command, stopped)? {
             return Ok(None);
         }
         // `made` is true only when this run made the folder because it was

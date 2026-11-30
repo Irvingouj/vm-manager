@@ -18,6 +18,7 @@ use std::fmt::Write as _;
 use super::definition::is_serial;
 use super::{Action, Generated, Identity, Relation, Scalar, Structure};
 use crate::executor::oid;
+use crate::platform_db::{Ident, Literal, Statement};
 
 /// The first type OID Postgres gives to an object made in a database: below
 /// it every type is Postgres's own, with the same OID on every server.
@@ -170,7 +171,7 @@ fn serial(relation: &Relation, column: &super::Column) -> Option<&'static str> {
     let sequence = format!("{}_{}_seq", relation.name, column.name);
     let expression = column.expression.as_deref()?;
     let plain = format!(".{sequence}'::regclass)");
-    let quoted = format!(".\"{}\"'::regclass)", sequence.replace('"', "\"\""));
+    let quoted = format!(".{}'::regclass)", Ident::quote(&sequence));
     let names_it = sequence.len() <= NAME_BYTES
         && (expression.ends_with(&plain) || expression.ends_with(&quoted));
     if !names_it {
@@ -213,47 +214,14 @@ fn idents(names: &[String]) -> String {
     quoted.join(", ")
 }
 
-/// `name` as a quoted identifier: in double quotes, a double quote doubled;
-/// with a control character, in the Unicode escape form, so that no line
-/// end of a name's reaches the text raw.
+/// `name` as a quoted identifier, for the text of the stand-in (the one
+/// quoting is `platform_db::Ident`).
 pub fn ident(name: &str) -> String {
-    if !name.chars().any(char::is_control) {
-        return format!("\"{}\"", name.replace('"', "\"\""));
-    }
-    let mut text = String::with_capacity(name.len().saturating_add(6));
-    text.push_str("U&\"");
-    for c in name.chars() {
-        match c {
-            '"' => text.push_str("\"\""),
-            '\\' => text.push_str("\\\\"),
-            c if c.is_control() => {
-                write!(text, "\\{:04X}", u32::from(c)).ok();
-            }
-            c => text.push(c),
-        }
-    }
-    text.push('"');
-    text
+    Ident::printable(name).to_string()
 }
 
-/// `text` as a string literal: in single quotes, a single quote doubled;
-/// with a backslash or a control character, in the escape form.
+/// `text` as a string literal, for the text of the stand-in (the one quoting
+/// is `platform_db::Literal`).
 pub fn literal(text: &str) -> String {
-    if !text.chars().any(|c| c.is_control() || c == '\\') {
-        return format!("'{}'", text.replace('\'', "''"));
-    }
-    let mut out = String::with_capacity(text.len().saturating_add(4));
-    out.push_str("E'");
-    for c in text.chars() {
-        match c {
-            '\'' => out.push_str("''"),
-            '\\' => out.push_str("\\\\"),
-            c if c.is_control() => {
-                write!(out, "\\u{:04X}", u32::from(c)).ok();
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('\'');
-    out
+    Statement::of(&Literal::printable(text)).sql().to_owned()
 }

@@ -1,0 +1,1418 @@
+//! SQL text is not built by hand (AGENTS.md, Rust rule 30; ADR 0038). Read as
+//! a tree (`syn`, test code skipped), the program's source fails on:
+//!
+//! - a call of a sender of SQL (`query`, `query_one`, `query_opt`,
+//!   `query_raw`, `query_typed`, `query_typed_one`, `query_typed_raw`,
+//!   `execute`, `execute_raw`, `batch_execute`, `simple_query`, `prepare`,
+//!   `prepare_typed`, `copy_in`, `copy_out`, the executor's `simple` and a
+//!   Held's `run` (by its four arguments), as a method or as a path call
+//!   `Client::query(&c, ..)`, also inside a macro) whose statement is not one
+//!   of: a string literal; a `concat!` of literals and the crate's SQL macros
+//!   (`SQL_MACROS`, named one by one); a path that resolves to a `const` or
+//!   `static` the scan saw declared with such a value; a name bound to one of
+//!   those (a `let`, a `for` over an array of them, a `&'static str`
+//!   parameter), scoped as Rust scopes it, and dropped by a shadowing `let`
+//!   or an assignment of anything else; `.sql()` of a `sql!` call, of a
+//!   `Statement::..` or `Verbatim::..` constructor, of a function that returns
+//!   a `Statement`, of a field typed so, or of a name bound to one;
+//! - a macro whose tokens cannot be read as expressions (`tokio::select!`)
+//!   is read for its senders by tokens; a sender whose arguments cannot be
+//!   read there either is a row;
+//! - a `format!`, `write!`, `push_str`, `+`, `+=`, `.concat()` or `.join(..)`
+//!   with a literal that reads as a statement (its first word, or the first
+//!   after a `;`, a comment or a `(`, is an SQL verb in any case, or a hole
+//!   followed by `ROLE`, `TABLE`, `FROM` and the like), outside
+//!   `platform_db/sql.rs`;
+//! - `.replace` of a `"` or a `'`, quoting by hand, outside
+//!   `platform_db/sql.rs`;
+//! - a call of `Verbatim::as_written` or `Verbatim::quoted_by_postgres`
+//!   outside the rows of `VERBATIM_ALLOWED`: SQL a person wrote and the
+//!   program only passes on is its own type, and every place that makes one
+//!   is counted.
+//!
+//! The exceptions that remain are named below, each with its reason and its
+//! exact number: one that goes makes this fail until the number is lowered,
+//! so the lists only shrink. Not read: test code and vendored code. Files
+//! only: nothing is built.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing,
+    clippy::collapsible_if,
+    reason = "test code: a failed expectation is a failing test"
+)]
+
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+
+use proc_macro2::{Delimiter, TokenStream, TokenTree};
+use syn::parse::Parser;
+use syn::punctuated::Punctuated;
+use syn::visit::{self, Visit};
+use syn::{
+    Attribute, BinOp, Expr, ExprCall, ExprMacro, ExprMethodCall, Lit, Meta, Pat, Token, Type,
+};
+
+mod support;
+use support::{root, rust_files};
+
+/// The one home of the quoting and of the typed statement.
+const HOME: &str = "crates/vibe/src/platform_db/sql.rs";
+
+/// The number of arguments a sender takes (`None`: not one).
+fn arity(name: &str) -> Option<usize> {
+    match name {
+        "query" | "query_one" | "query_opt" | "query_raw" | "query_typed" | "query_typed_one"
+        | "query_typed_raw" | "execute" | "execute_raw" | "prepare_typed" => Some(2),
+        "batch_execute" | "simple_query" | "simple" | "prepare" | "copy_in" | "copy_out" => Some(1),
+        // A Held's `run(sql, &params, values, deadline)`: by its four arguments.
+        "run" => Some(4),
+        _ => None,
+    }
+}
+
+/// The crate's SQL macros that expand to a literal, one by one.
+const SQL_MACROS: [&str; 10] = [
+    "rfc3339",
+    "application_where",
+    "changes_query",
+    "is_contributor",
+    "can_open",
+    "names_person",
+    "ENTRY_COLUMNS",
+    "COLUMNS",
+    "RESOURCE_COLUMNS",
+    "TABLE",
+];
+
+/// The types of a typed statement (`SqlText` is `Statement` as `tool/local/standins.rs`
+/// imports it, its own `Statement` being another thing).
+const TYPES: [&str; 3] = ["Statement", "Verbatim", "SqlText"];
+
+/// The verbs a statement begins with, upper-case.
+const VERBS: [&str; 38] = [
+    "SELECT",
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "ALTER",
+    "CREATE",
+    "DROP",
+    "GRANT",
+    "REVOKE",
+    "SET",
+    "LOCK",
+    "COPY",
+    "TRUNCATE",
+    "RESET",
+    "SHOW",
+    "EXPLAIN",
+    "CALL",
+    "VACUUM",
+    "REINDEX",
+    "REFRESH",
+    "DISCARD",
+    "LISTEN",
+    "NOTIFY",
+    "REASSIGN",
+    "PREPARE",
+    "COMMENT",
+    "DO",
+    "WITH",
+    "BEGIN",
+    "COMMIT",
+    "ROLLBACK",
+    "SAVEPOINT",
+    "RELEASE",
+    "EXECUTE",
+    "MERGE",
+    "VALUES",
+    "UNLISTEN",
+    "CHECKPOINT",
+];
+
+/// What a hole at the start of a format string may be followed by to make it
+/// a statement (`{verb} ROLE {role}`).
+const AFTER_HOLE: [&str; 15] = [
+    "ROLE",
+    "TABLE",
+    "DATABASE",
+    "SCHEMA",
+    "INDEX",
+    "FROM",
+    "INTO",
+    "SEQUENCE",
+    "VIEW",
+    "FUNCTION",
+    "TYPE",
+    "USER",
+    "EXTENSION",
+    "OWNED",
+    "ON",
+];
+
+/// A statement that is not a literal, a constant or a typed statement, by
+/// file, function and number of calls (exact), with why.
+const TEXT_ALLOWED: [(&str, &str, usize, &str); 6] = [
+    (
+        "crates/vibe/src/executor/wire.rs",
+        "encode_host",
+        1,
+        "the executor's wire writer: the statement it frames is the caller's `&str`, which the gateway, the migrations and the history read took from a `Verbatim` or a `Statement`",
+    ),
+    (
+        "crates/vibe/src/executor/wire.rs",
+        "encode_statement",
+        1,
+        "the executor's wire writer: the Application's statement, as the gateway took it from a `Verbatim`",
+    ),
+    (
+        "crates/vibe/src/executor/wire.rs",
+        "end_transaction",
+        1,
+        "the executor's wire writer: `COMMIT`, `ROLLBACK` and `DISCARD ALL`, chosen among literals by a match",
+    ),
+    (
+        "crates/vibe/src/executor/wire.rs",
+        "simple",
+        1,
+        "the executor's wire writer: the text of `Connection::simple`, whose callers pass literals or a `Statement`'s text (the terminate of `executor/mod.rs`)",
+    ),
+    (
+        "crates/vibe/src/ingress.rs",
+        "serve",
+        1,
+        "not SQL: the request runner's `run(in_flight, serving, request, sender)` has four arguments too",
+    ),
+    (
+        "crates/vibe/src/platform_db/steps.rs",
+        "next_step",
+        1,
+        "the numbered steps of the platform database: `Step.sql` is a `&'static str` field (a field of that name elsewhere is another type, so the name is not trusted)",
+    ),
+];
+
+/// A `format!` and the like with a statement in its literal outside the
+/// home, by file, function and number (exact), with why.
+const FORMAT_ALLOWED: [(&str, &str, usize, &str); 6] = [
+    (
+        "crates/vibe/src/dashboard/admin_pages.rs",
+        "confirm_revoke",
+        3,
+        "not SQL: the title of a page that begins with the word Revoke",
+    ),
+    (
+        "crates/vibe/src/open_files.rs",
+        "raise_and_log",
+        1,
+        "not SQL: a message for a person with a clause that begins with a word that is also a verb",
+    ),
+    (
+        "crates/vibe/src/structure/standin.rs",
+        "statements",
+        4,
+        "the text of the stand-in file, written for a person to read and run by `run_text` as the Builder's text: a column's default is the catalog's own SQL text; names go through Ident::printable and Literal::printable",
+    ),
+    (
+        "crates/vibe/src/structure/standin.rs",
+        "table",
+        2,
+        "the same file's CREATE TABLE text, with the catalog's generated-column expressions",
+    ),
+    (
+        "crates/vibe/src/tool/admin.rs",
+        "connect_oidc",
+        1,
+        "not SQL: a message for a person that begins with `with`",
+    ),
+    (
+        "crates/vibe/src/tool/data_loss.rs",
+        "ty_of_text",
+        1,
+        "pg_query parses it and nothing is sent to Postgres: the Builder's column type inside a stub",
+    ),
+];
+
+/// A `.replace` of a quote outside the home, by file, function and number
+/// (exact), with why.
+const REPLACE_ALLOWED: [(&str, &str, usize, &str); 1] = [(
+    "crates/vibe/src/tool/mod.rs",
+    "shell_word",
+    1,
+    "shell quoting of a word for a command line, not SQL",
+)];
+
+/// A call of `Verbatim::as_written` or `Verbatim::quoted_by_postgres`, by
+/// file, function and number (exact), with why: SQL a person wrote, passed on
+/// as it is.
+const VERBATIM_ALLOWED: [(&str, &str, usize, &str); 7] = [
+    (
+        "crates/vibe/src/gateway/mod.rs",
+        "run_in_transaction",
+        1,
+        "by design: an Application's statement, checked by `check` and sent as it was written",
+    ),
+    (
+        "crates/vibe/src/own_db/migrate.rs",
+        "run",
+        1,
+        "by design: a statement of the Builder's migration, as it was written (or the literal `SET CONSTRAINTS ALL IMMEDIATE`)",
+    ),
+    (
+        "crates/vibe/src/own_db/provision.rs",
+        "set_up",
+        1,
+        "the statements `TAKE_OVER_VM` has Postgres itself compose with format(%I): quoted by the server",
+    ),
+    (
+        "crates/vibe/src/tool/local/rows.rs",
+        "load_own",
+        1,
+        "by design: the Builder's own test rows file, run on the own database through the executor",
+    ),
+    (
+        "crates/vibe/src/tool/local/rows.rs",
+        "load_standin",
+        1,
+        "by design: the Builder's test rows file, run statement by statement on the stand-in",
+    ),
+    (
+        "crates/vibe/src/tool/local/standins.rs",
+        "make",
+        1,
+        "by design: the Builder's `standin.sql` statements, run or refused by the local Postgres",
+    ),
+    (
+        "crates/vibe/src/tool/local/standins.rs",
+        "run",
+        1,
+        "the stand-in's own statements, built as a `Statement` and handed to the one sender `run_text`",
+    ),
+];
+
+fn test_attr(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        if attr
+            .path()
+            .segments
+            .last()
+            .is_some_and(|s| s.ident == "test")
+        {
+            return true;
+        }
+        attr.path().is_ident("cfg")
+            && attr.parse_args::<Meta>().is_ok_and(|meta| match meta {
+                Meta::Path(p) => p.is_ident("test"),
+                Meta::List(list) if list.path.is_ident("all") => list
+                    .tokens
+                    .to_string()
+                    .split(',')
+                    .any(|p| p.trim() == "test"),
+                _ => false,
+            })
+    })
+}
+
+fn strip(mut expr: &Expr) -> &Expr {
+    loop {
+        match expr {
+            Expr::Reference(r) => expr = &r.expr,
+            Expr::Paren(p) => expr = &p.expr,
+            Expr::Group(g) => expr = &g.expr,
+            _ => return expr,
+        }
+    }
+}
+
+fn macro_name(mac: &syn::Macro) -> String {
+    mac.path
+        .segments
+        .last()
+        .map(|s| s.ident.to_string())
+        .unwrap_or_default()
+}
+
+fn macro_args(tokens: &TokenStream) -> Option<Vec<Expr>> {
+    Punctuated::<Expr, Token![,]>::parse_terminated
+        .parse2(tokens.clone())
+        .ok()
+        .map(|p| p.into_iter().collect())
+}
+
+/// Whether `ty` is `&'static str`.
+fn is_static_str(ty: &Type) -> bool {
+    match ty {
+        Type::Reference(r) => {
+            r.lifetime.as_ref().is_some_and(|l| l.ident == "static")
+                && matches!(&*r.elem, Type::Path(p) if p.path.is_ident("str"))
+        }
+        Type::Paren(p) => is_static_str(&p.elem),
+        _ => false,
+    }
+}
+
+/// Whether `ty` is a `&'static str` or a tuple that holds one.
+fn holds_static_str(ty: &Type) -> bool {
+    match ty {
+        Type::Tuple(t) => t.elems.iter().any(holds_static_str),
+        other => is_static_str(other),
+    }
+}
+
+/// Whether `ty` is `Statement`, `Verbatim<..>` or a reference to one.
+fn is_typed_statement(ty: &Type) -> bool {
+    match ty {
+        Type::Reference(r) => is_typed_statement(&r.elem),
+        Type::Paren(p) => is_typed_statement(&p.elem),
+        Type::Path(p) => p
+            .path
+            .segments
+            .last()
+            .is_some_and(|s| TYPES.contains(&s.ident.to_string().as_str())),
+        _ => false,
+    }
+}
+
+fn bound_names(pat: &Pat, into: &mut Vec<String>) {
+    match pat {
+        Pat::Ident(i) => {
+            into.push(i.ident.to_string());
+            if let Some((_, sub)) = &i.subpat {
+                bound_names(sub, into);
+            }
+        }
+        Pat::Type(t) => bound_names(&t.pat, into),
+        Pat::Tuple(t) => t.elems.iter().for_each(|p| bound_names(p, into)),
+        Pat::TupleStruct(t) => t.elems.iter().for_each(|p| bound_names(p, into)),
+        Pat::Struct(s) => s.fields.iter().for_each(|f| bound_names(&f.pat, into)),
+        Pat::Slice(s) => s.elems.iter().for_each(|p| bound_names(p, into)),
+        Pat::Or(o) => o.cases.iter().for_each(|p| bound_names(p, into)),
+        Pat::Reference(r) => bound_names(&r.pat, into),
+        Pat::Paren(p) => bound_names(&p.pat, into),
+        _ => {}
+    }
+}
+
+/// Whether `expr` is a literal text: a literal, a `concat!` of such, or a
+/// macro of `SQL_MACROS`.
+fn literal_value(expr: &Expr) -> bool {
+    match strip(expr) {
+        Expr::Lit(l) => matches!(l.lit, Lit::Str(_)),
+        Expr::Macro(ExprMacro { mac, .. }) => {
+            let name = macro_name(mac);
+            // A file of the repository read at build time is as fixed as a literal.
+            if name == "include_str" {
+                true
+            } else if name == "concat" {
+                macro_args(&mac.tokens).is_some_and(|args| args.iter().all(literal_value))
+            } else {
+                SQL_MACROS.contains(&name.as_str())
+            }
+        }
+        _ => false,
+    }
+}
+
+/// The text of a literal, or of a `concat!` of literals (a macro's piece is
+/// read as a hole).
+fn literal_text(expr: &Expr) -> Option<String> {
+    match strip(expr) {
+        Expr::Lit(l) => match &l.lit {
+            Lit::Str(s) => Some(s.value()),
+            _ => None,
+        },
+        Expr::Macro(ExprMacro { mac, .. }) if mac.path.is_ident("concat") => {
+            let args = macro_args(&mac.tokens)?;
+            Some(
+                args.iter()
+                    .map(|a| literal_text(a).unwrap_or_else(|| "{}".to_owned()))
+                    .collect::<String>(),
+            )
+        }
+        _ => None,
+    }
+}
+
+/// Whether one piece of text (between `;`s) begins as a statement does.
+fn begins_statement(piece: &str) -> bool {
+    let mut rest = piece;
+    loop {
+        rest = rest.trim_start();
+        if let Some(r) = rest.strip_prefix('(') {
+            rest = r;
+        } else if let Some(r) = rest.strip_prefix("/*") {
+            rest = r.split_once("*/").map_or("", |(_, after)| after);
+        } else if let Some(r) = rest.strip_prefix("--") {
+            rest = r.split_once('\n').map_or("", |(_, after)| after);
+        } else {
+            break;
+        }
+    }
+    let mut hole = false;
+    if rest.starts_with('{') && !rest.starts_with("{{") {
+        hole = true;
+        rest = rest.split_once('}').map_or("", |(_, after)| after);
+        rest = rest.trim_start();
+    }
+    let word: String = rest
+        .chars()
+        .take_while(char::is_ascii_alphabetic)
+        .collect::<String>()
+        .to_ascii_uppercase();
+    if hole {
+        AFTER_HOLE.contains(&word.as_str())
+    } else {
+        VERBS.contains(&word.as_str())
+    }
+}
+
+/// Whether `text` reads as a statement: any of its `;`-separated pieces
+/// begins as one (a verb in any case, after whitespace, `(` and comments; or
+/// a hole and then `ROLE`, `TABLE`, `FROM` and the like). A message that
+/// names the verbs in a sentence is not one.
+fn statement_like(text: &str) -> bool {
+    text.split(';').any(begins_statement)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    /// A literal text.
+    Fixed,
+    /// A typed statement (`Statement`, `Verbatim`): `.sql()` of it is fixed.
+    Typed,
+    Other,
+}
+
+/// What the scan learns of the whole crate before it reads a call: by name,
+/// whether every declaration of that name has the property (a name declared
+/// twice, once otherwise, has not).
+#[derive(Default)]
+struct Index {
+    /// `const` and `static` items whose value is a literal text.
+    consts: HashMap<String, bool>,
+    /// Functions and methods that return a typed statement.
+    functions: HashMap<String, bool>,
+    /// Struct fields typed `Statement` or `Verbatim`.
+    typed_fields: HashMap<String, bool>,
+    /// Struct fields typed `&'static str`.
+    static_fields: HashMap<String, bool>,
+}
+
+fn note(map: &mut HashMap<String, bool>, name: String, ok: bool) {
+    map.entry(name).and_modify(|v| *v &= ok).or_insert(ok);
+}
+
+struct Indexer<'a>(&'a mut Index);
+
+impl Indexer<'_> {
+    fn function(&mut self, sig: &syn::Signature) {
+        let typed = matches!(&sig.output, syn::ReturnType::Type(_, ty) if is_typed_statement(ty));
+        note(&mut self.0.functions, sig.ident.to_string(), typed);
+    }
+}
+
+impl<'ast> Visit<'ast> for Indexer<'_> {
+    fn visit_item_mod(&mut self, m: &'ast syn::ItemMod) {
+        if !test_attr(&m.attrs) {
+            visit::visit_item_mod(self, m);
+        }
+    }
+    fn visit_item_impl(&mut self, i: &'ast syn::ItemImpl) {
+        if !test_attr(&i.attrs) {
+            visit::visit_item_impl(self, i);
+        }
+    }
+    fn visit_item_fn(&mut self, f: &'ast syn::ItemFn) {
+        if !test_attr(&f.attrs) {
+            self.function(&f.sig);
+            visit::visit_item_fn(self, f);
+        }
+    }
+    fn visit_impl_item_fn(&mut self, f: &'ast syn::ImplItemFn) {
+        if !test_attr(&f.attrs) {
+            self.function(&f.sig);
+            visit::visit_impl_item_fn(self, f);
+        }
+    }
+    fn visit_item_const(&mut self, c: &'ast syn::ItemConst) {
+        note(
+            &mut self.0.consts,
+            c.ident.to_string(),
+            literal_value(&c.expr),
+        );
+        visit::visit_item_const(self, c);
+    }
+    fn visit_item_static(&mut self, c: &'ast syn::ItemStatic) {
+        note(
+            &mut self.0.consts,
+            c.ident.to_string(),
+            literal_value(&c.expr),
+        );
+        visit::visit_item_static(self, c);
+    }
+    fn visit_impl_item_const(&mut self, c: &'ast syn::ImplItemConst) {
+        note(
+            &mut self.0.consts,
+            c.ident.to_string(),
+            literal_value(&c.expr),
+        );
+        visit::visit_impl_item_const(self, c);
+    }
+    fn visit_item_struct(&mut self, s: &'ast syn::ItemStruct) {
+        if let syn::Fields::Named(fields) = &s.fields {
+            for field in &fields.named {
+                if let Some(name) = &field.ident {
+                    note(
+                        &mut self.0.typed_fields,
+                        name.to_string(),
+                        is_typed_statement(&field.ty),
+                    );
+                    note(
+                        &mut self.0.static_fields,
+                        name.to_string(),
+                        is_static_str(&field.ty),
+                    );
+                }
+            }
+        }
+        visit::visit_item_struct(self, s);
+    }
+}
+
+#[derive(Default)]
+struct Found {
+    /// (function, what the statement looked like)
+    texts: Vec<(String, String)>,
+    formats: Vec<(String, String)>,
+    replaces: Vec<(String, String)>,
+    verbatims: Vec<(String, String)>,
+}
+
+struct Scan<'a> {
+    index: &'a Index,
+    found: Found,
+    function: Vec<String>,
+    scopes: Vec<Vec<(String, Kind)>>,
+}
+
+impl Scan<'_> {
+    fn here(&self) -> String {
+        self.function.last().cloned().unwrap_or_default()
+    }
+
+    fn lookup(&self, name: &str) -> Option<Kind> {
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.iter().rev().find(|(n, _)| n == name).map(|(_, k)| *k))
+    }
+
+    fn bind(&mut self, name: String, kind: Kind) {
+        if self.scopes.is_empty() {
+            self.scopes.push(Vec::new());
+        }
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.push((name, kind));
+        }
+    }
+
+    /// An assignment: the innermost binding of `name` takes `kind`.
+    fn reassign(&mut self, name: &str, kind: Kind) {
+        for scope in self.scopes.iter_mut().rev() {
+            if let Some(entry) = scope.iter_mut().rev().find(|(n, _)| n == name) {
+                entry.1 = kind;
+                return;
+            }
+        }
+    }
+
+    fn bind_type(&mut self, pat: &Pat, ty: &Type) {
+        let kind = if holds_static_str(ty) {
+            Kind::Fixed
+        } else if is_typed_statement(ty) {
+            Kind::Typed
+        } else {
+            Kind::Other
+        };
+        let mut names = Vec::new();
+        bound_names(pat, &mut names);
+        for name in names {
+            self.bind(name, kind);
+        }
+    }
+
+    fn bind_all(&mut self, pat: &Pat, kind: Kind) {
+        let mut names = Vec::new();
+        bound_names(pat, &mut names);
+        for name in names {
+            self.bind(name, kind);
+        }
+    }
+
+    /// What `expr` is as the text of a statement.
+    fn kind_of(&self, expr: &Expr) -> Kind {
+        let expr = strip(expr);
+        match expr {
+            Expr::Lit(l) if matches!(l.lit, Lit::Str(_)) => Kind::Fixed,
+            Expr::Macro(ExprMacro { mac, .. }) => {
+                if macro_name(mac) == "sql" {
+                    Kind::Typed
+                } else if literal_value(expr) {
+                    Kind::Fixed
+                } else {
+                    Kind::Other
+                }
+            }
+            Expr::Path(p) => {
+                let last = p.path.segments.last().map(|s| s.ident.to_string());
+                if let (Some(ident), true) = (p.path.get_ident(), true) {
+                    if let Some(kind) = self.lookup(&ident.to_string()) {
+                        return kind;
+                    }
+                }
+                match last {
+                    Some(name) if self.index.consts.get(&name) == Some(&true) => Kind::Fixed,
+                    _ => Kind::Other,
+                }
+            }
+            Expr::Call(call) => match strip(&call.func) {
+                Expr::Path(p) => {
+                    let names: Vec<String> = p
+                        .path
+                        .segments
+                        .iter()
+                        .map(|s| s.ident.to_string())
+                        .collect();
+                    let by_constructor =
+                        names.len() >= 2 && names.iter().any(|n| TYPES.contains(&n.as_str()));
+                    let by_function = names
+                        .last()
+                        .is_some_and(|n| self.index.functions.get(n) == Some(&true));
+                    if by_constructor || by_function {
+                        Kind::Typed
+                    } else {
+                        Kind::Other
+                    }
+                }
+                _ => Kind::Other,
+            },
+            Expr::MethodCall(call) => {
+                if call.method == "sql" && call.args.is_empty() {
+                    if self.kind_of(&call.receiver) == Kind::Typed {
+                        Kind::Fixed
+                    } else {
+                        Kind::Other
+                    }
+                } else if self.index.functions.get(&call.method.to_string()) == Some(&true) {
+                    Kind::Typed
+                } else {
+                    Kind::Other
+                }
+            }
+            Expr::Field(f) => {
+                let name = match &f.member {
+                    syn::Member::Named(n) => n.to_string(),
+                    syn::Member::Unnamed(_) => return Kind::Other,
+                };
+                if self.index.typed_fields.get(&name) == Some(&true) {
+                    Kind::Typed
+                } else if self.index.static_fields.get(&name) == Some(&true) {
+                    Kind::Fixed
+                } else {
+                    Kind::Other
+                }
+            }
+            _ => Kind::Other,
+        }
+    }
+
+    fn shown(&self, expr: &Expr) -> String {
+        match strip(expr) {
+            Expr::Path(p) => p
+                .path
+                .segments
+                .iter()
+                .map(|s| s.ident.to_string())
+                .collect::<Vec<_>>()
+                .join("::"),
+            Expr::MethodCall(c) => format!(".{}()", c.method),
+            Expr::Macro(m) => format!("{}!", macro_name(&m.mac)),
+            Expr::Call(c) => match strip(&c.func) {
+                Expr::Path(p) => format!(
+                    "{}(..)",
+                    p.path
+                        .segments
+                        .last()
+                        .map(|s| s.ident.to_string())
+                        .unwrap_or_default()
+                ),
+                _ => "call".to_owned(),
+            },
+            Expr::Field(f) => match &f.member {
+                syn::Member::Named(n) => format!(".{n}"),
+                syn::Member::Unnamed(_) => "field".to_owned(),
+            },
+            _ => "expression".to_owned(),
+        }
+    }
+
+    /// A call of the method `name` with `args`; `receiver` where it is known.
+    fn examine_method(&mut self, name: &str, receiver: Option<&Expr>, args: &[&Expr]) {
+        if arity(name) == Some(args.len()) {
+            if let Some(first) = args.first() {
+                if !matches!(strip(first), Expr::Closure(_) | Expr::Async(_))
+                    && self.kind_of(first) != Kind::Fixed
+                {
+                    let shown = self.shown(first);
+                    self.found.texts.push((self.here(), shown));
+                }
+            }
+        }
+        match name {
+            "replace" => {
+                if let Some(first) = args.first() {
+                    if let Expr::Lit(l) = strip(first) {
+                        let quote = match &l.lit {
+                            Lit::Char(c) => c.value() == '"' || c.value() == '\'',
+                            Lit::Str(s) => matches!(s.value().as_str(), "\"" | "'"),
+                            _ => false,
+                        };
+                        if quote {
+                            self.found.replaces.push((self.here(), "quote".to_owned()));
+                        }
+                    }
+                }
+            }
+            "push_str" => {
+                if let Some(text) = args.first().and_then(|a| literal_text(a)) {
+                    if statement_like(&text) {
+                        self.found.formats.push((self.here(), text));
+                    }
+                }
+            }
+            "concat" | "join" => {
+                if let Some(Expr::Array(array)) = receiver.map(strip) {
+                    for element in &array.elems {
+                        if let Some(text) = literal_text(element) {
+                            if statement_like(&text) {
+                                self.found.formats.push((self.here(), text));
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn check_format(&mut self, args: &[Expr]) {
+        for arg in args {
+            if let Some(text) = literal_text(arg) {
+                if statement_like(&text) {
+                    self.found.formats.push((self.here(), text));
+                }
+            }
+        }
+    }
+
+    /// The senders, formats and quotes in tokens that are not an expression
+    /// list (`tokio::select!` arms): a call is read where its arguments read
+    /// as expressions, and one that does not is a row.
+    fn scan_tokens(&mut self, stream: TokenStream) {
+        let tokens: Vec<TokenTree> = stream.into_iter().collect();
+        for (i, tree) in tokens.iter().enumerate() {
+            let TokenTree::Group(group) = tree else {
+                continue;
+            };
+            if group.delimiter() == Delimiter::Parenthesis && i >= 4 {
+                // `Verbatim::as_written(..)` among tokens.
+                if let (TokenTree::Ident(owner), TokenTree::Ident(made)) =
+                    (&tokens[i - 4], &tokens[i - 1])
+                {
+                    let made = made.to_string();
+                    if owner == "Verbatim" && (made == "as_written" || made == "quoted_by_postgres")
+                    {
+                        self.found.verbatims.push((self.here(), made));
+                    }
+                }
+            }
+            if group.delimiter() == Delimiter::Parenthesis && i >= 2 {
+                if let (TokenTree::Punct(dot), TokenTree::Ident(name)) =
+                    (&tokens[i - 2], &tokens[i - 1])
+                {
+                    if dot.as_char() == '.' {
+                        let name = name.to_string();
+                        match macro_args(&group.stream()) {
+                            Some(args) => {
+                                let refs: Vec<&Expr> = args.iter().collect();
+                                self.examine_method(&name, None, &refs);
+                            }
+                            None => {
+                                if arity(&name).is_some() {
+                                    self.found
+                                        .texts
+                                        .push((self.here(), format!("unread `{name}(..)`")));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if i >= 2 {
+                if let (TokenTree::Ident(name), TokenTree::Punct(bang)) =
+                    (&tokens[i - 2], &tokens[i - 1])
+                {
+                    if bang.as_char() == '!'
+                        && ["format", "write", "writeln", "format_args"]
+                            .contains(&name.to_string().as_str())
+                    {
+                        if let Some(args) = macro_args(&group.stream()) {
+                            self.check_format(&args);
+                        }
+                    }
+                }
+            }
+            self.scan_tokens(group.stream());
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for Scan<'_> {
+    fn visit_item_fn(&mut self, f: &'ast syn::ItemFn) {
+        if test_attr(&f.attrs) {
+            return;
+        }
+        self.enter_function(&f.sig, |scan| visit::visit_item_fn(scan, f));
+    }
+
+    fn visit_impl_item_fn(&mut self, f: &'ast syn::ImplItemFn) {
+        if test_attr(&f.attrs) {
+            return;
+        }
+        self.enter_function(&f.sig, |scan| visit::visit_impl_item_fn(scan, f));
+    }
+
+    fn visit_item_mod(&mut self, m: &'ast syn::ItemMod) {
+        if !test_attr(&m.attrs) {
+            visit::visit_item_mod(self, m);
+        }
+    }
+
+    fn visit_item_impl(&mut self, i: &'ast syn::ItemImpl) {
+        if !test_attr(&i.attrs) {
+            visit::visit_item_impl(self, i);
+        }
+    }
+
+    fn visit_block(&mut self, b: &'ast syn::Block) {
+        self.scopes.push(Vec::new());
+        visit::visit_block(self, b);
+        self.scopes.pop();
+    }
+
+    fn visit_expr_closure(&mut self, c: &'ast syn::ExprClosure) {
+        self.scopes.push(Vec::new());
+        for input in &c.inputs {
+            match input {
+                Pat::Type(t) => self.bind_type(&t.pat, &t.ty),
+                other => self.bind_all(other, Kind::Other),
+            }
+        }
+        visit::visit_expr_closure(self, c);
+        self.scopes.pop();
+    }
+
+    fn visit_local(&mut self, local: &'ast syn::Local) {
+        if let Some(init) = &local.init {
+            self.visit_expr(&init.expr);
+            if let Some((_, diverge)) = &init.diverge {
+                self.visit_expr(diverge);
+            }
+        }
+        match &local.pat {
+            Pat::Type(t) => self.bind_type(&t.pat, &t.ty),
+            Pat::Ident(i) if i.subpat.is_none() => {
+                let kind = local
+                    .init
+                    .as_ref()
+                    .map_or(Kind::Other, |init| self.kind_of(&init.expr));
+                self.bind(i.ident.to_string(), kind);
+            }
+            other => self.bind_all(other, Kind::Other),
+        }
+    }
+
+    fn visit_expr_assign(&mut self, a: &'ast syn::ExprAssign) {
+        visit::visit_expr_assign(self, a);
+        if let Expr::Path(p) = strip(&a.left) {
+            if let Some(ident) = p.path.get_ident() {
+                let kind = self.kind_of(&a.right);
+                self.reassign(&ident.to_string(), kind);
+            }
+        }
+    }
+
+    fn visit_expr_binary(&mut self, b: &'ast syn::ExprBinary) {
+        if matches!(b.op, BinOp::Add(_) | BinOp::AddAssign(_)) {
+            for side in [&b.left, &b.right] {
+                if let Some(text) = literal_text(side) {
+                    if statement_like(&text) {
+                        self.found.formats.push((self.here(), text));
+                    }
+                }
+            }
+        }
+        if matches!(b.op, BinOp::AddAssign(_)) {
+            if let Expr::Path(p) = strip(&b.left) {
+                if let Some(ident) = p.path.get_ident() {
+                    self.reassign(&ident.to_string(), Kind::Other);
+                }
+            }
+        }
+        visit::visit_expr_binary(self, b);
+    }
+
+    fn visit_expr_reference(&mut self, r: &'ast syn::ExprReference) {
+        if r.mutability.is_some() {
+            if let Expr::Path(p) = strip(&r.expr) {
+                if let Some(ident) = p.path.get_ident() {
+                    self.reassign(&ident.to_string(), Kind::Other);
+                }
+            }
+        }
+        visit::visit_expr_reference(self, r);
+    }
+
+    fn visit_expr_for_loop(&mut self, l: &'ast syn::ExprForLoop) {
+        self.visit_expr(&l.expr);
+        let kinds: Option<Vec<Kind>> = match strip(&l.expr) {
+            Expr::Array(a) if !a.elems.is_empty() => {
+                Some(a.elems.iter().map(|e| self.kind_of(e)).collect())
+            }
+            _ => None,
+        };
+        let kind = match kinds {
+            Some(k) if k.iter().all(|k| *k == Kind::Fixed) => Kind::Fixed,
+            Some(k) if k.iter().all(|k| *k == Kind::Typed) => Kind::Typed,
+            _ => Kind::Other,
+        };
+        self.scopes.push(Vec::new());
+        self.bind_all(&l.pat, kind);
+        self.visit_block(&l.body);
+        self.scopes.pop();
+    }
+
+    fn visit_arm(&mut self, arm: &'ast syn::Arm) {
+        self.scopes.push(Vec::new());
+        self.bind_all(&arm.pat, Kind::Other);
+        visit::visit_arm(self, arm);
+        self.scopes.pop();
+    }
+
+    fn visit_expr_let(&mut self, l: &'ast syn::ExprLet) {
+        self.visit_expr(&l.expr);
+        self.bind_all(&l.pat, Kind::Other);
+    }
+
+    fn visit_expr_method_call(&mut self, call: &'ast ExprMethodCall) {
+        let args: Vec<&Expr> = call.args.iter().collect();
+        self.examine_method(&call.method.to_string(), Some(&call.receiver), &args);
+        visit::visit_expr_method_call(self, call);
+    }
+
+    fn visit_expr_call(&mut self, call: &'ast ExprCall) {
+        if let Expr::Path(p) = strip(&call.func) {
+            let names: Vec<String> = p
+                .path
+                .segments
+                .iter()
+                .map(|s| s.ident.to_string())
+                .collect();
+            if let Some(last) = names.last() {
+                // `Client::query(&c, text, ..)`: the receiver comes first;
+                // the wire writer's `frontend::query(text, buf)` and
+                // `frontend::parse(name, text, ..)` take the text themselves.
+                let wire = names.first().is_some_and(|n| n == "frontend");
+                let place = if wire {
+                    match last.as_str() {
+                        "query" => Some(0),
+                        "parse" => Some(1),
+                        _ => None,
+                    }
+                } else if names.len() >= 2 && arity(last).is_some_and(|n| n + 1 == call.args.len())
+                {
+                    Some(1)
+                } else {
+                    None
+                };
+                if let Some(place) = place {
+                    if let Some(text) = call.args.iter().nth(place) {
+                        if !matches!(strip(text), Expr::Closure(_) | Expr::Async(_))
+                            && self.kind_of(text) != Kind::Fixed
+                        {
+                            let shown = self.shown(text);
+                            self.found.texts.push((self.here(), shown));
+                        }
+                    }
+                }
+                if names.iter().any(|n| n == "Verbatim")
+                    && (last == "as_written" || last == "quoted_by_postgres")
+                {
+                    self.found.verbatims.push((self.here(), last.clone()));
+                }
+            }
+        }
+        visit::visit_expr_call(self, call);
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        let name = macro_name(mac);
+        if name == "macro_rules" {
+            return;
+        }
+        match macro_args(&mac.tokens) {
+            Some(args) => {
+                if ["format", "write", "writeln", "format_args"].contains(&name.as_str()) {
+                    self.check_format(&args);
+                }
+                for arg in &args {
+                    match arg {
+                        // `sql!("..", name = piece)`: a name of the format
+                        // string, not an assignment.
+                        Expr::Assign(a) if name == "sql" => self.visit_expr(&a.right),
+                        other => self.visit_expr(other),
+                    }
+                }
+            }
+            None => self.scan_tokens(mac.tokens.clone()),
+        }
+    }
+}
+
+impl Scan<'_> {
+    fn enter_function(&mut self, sig: &syn::Signature, walk: impl FnOnce(&mut Self)) {
+        let saved = std::mem::take(&mut self.scopes);
+        self.scopes.push(Vec::new());
+        for input in &sig.inputs {
+            if let syn::FnArg::Typed(t) = input {
+                self.bind_type(&t.pat, &t.ty);
+            }
+        }
+        self.function.push(sig.ident.to_string());
+        walk(self);
+        self.function.pop();
+        self.scopes = saved;
+    }
+}
+
+/// Where the source is read from: the repository, or the folder `SQL_SCAN_ROOT`
+/// names (to measure another checkout; the tables below are for this one).
+fn scan_root() -> std::path::PathBuf {
+    std::env::var_os("SQL_SCAN_ROOT").map_or_else(root, std::path::PathBuf::from)
+}
+
+fn scan_all(files: &[(String, syn::File)]) -> BTreeMap<String, Found> {
+    let mut index = Index::default();
+    for (_, tree) in files {
+        Indexer(&mut index).visit_file(tree);
+    }
+    let mut out = BTreeMap::new();
+    for (shown, tree) in files {
+        let mut scan = Scan {
+            index: &index,
+            found: Found::default(),
+            function: Vec::new(),
+            scopes: Vec::new(),
+        };
+        scan.visit_file(tree);
+        out.insert(shown.clone(), scan.found);
+    }
+    out
+}
+
+fn scanned() -> BTreeMap<String, Found> {
+    let mut paths = Vec::new();
+    rust_files(&scan_root().join("crates/vibe/src"), &mut paths);
+    paths.sort();
+    let mut files = Vec::new();
+    for path in paths {
+        let shown = path
+            .strip_prefix(scan_root())
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .replace('\\', "/");
+        let tree = syn::parse_file(&fs::read_to_string(&path).unwrap())
+            .unwrap_or_else(|e| panic!("{shown}: {e}"));
+        if tree
+            .attrs
+            .iter()
+            .any(|a| test_attr(std::slice::from_ref(a)))
+        {
+            continue;
+        }
+        files.push((shown, tree));
+    }
+    assert!(
+        files.len() > 80,
+        "the source was not found: {}",
+        files.len()
+    );
+    scan_all(&files)
+}
+
+fn tally<'a>(
+    kind: &str,
+    found: &BTreeMap<String, Found>,
+    pick: impl Fn(&Found) -> &Vec<(String, String)>,
+    allowed: &[(&'a str, &'a str, usize, &'a str)],
+    exempt: &[&str],
+) {
+    let mut counts: BTreeMap<(String, String), usize> = BTreeMap::new();
+    for (file, f) in found {
+        if exempt.contains(&file.as_str()) {
+            continue;
+        }
+        for (function, _) in pick(f) {
+            *counts.entry((file.clone(), function.clone())).or_default() += 1;
+        }
+    }
+    if std::env::var_os("SQL_LIST").is_some() {
+        for ((file, function), n) in &counts {
+            let what: Vec<_> = pick(&found[file])
+                .iter()
+                .filter(|(f, _)| f == function)
+                .map(|(_, s)| s.chars().take(60).collect::<String>())
+                .collect();
+            eprintln!("{kind}: {file} {function} {n} {what:?}");
+        }
+    }
+    let mut problems = Vec::new();
+    for ((file, function), n) in &counts {
+        let row = allowed
+            .iter()
+            .find(|(f, func, _, _)| f == file && func == function);
+        match row {
+            Some((_, _, expected, _)) if expected == n => {}
+            Some((_, _, expected, _)) => problems.push(format!(
+                "{kind}: {file} `{function}` has {n}, the list says {expected}"
+            )),
+            None => problems.push(format!("{kind}: {file} `{function}` has {n}, not allowed")),
+        }
+    }
+    for (file, function, _, reason) in allowed {
+        if !counts.contains_key(&((*file).to_owned(), (*function).to_owned())) {
+            problems.push(format!(
+                "{kind}: {file} `{function}` is listed ({reason}) and has none: remove the row"
+            ));
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn a_statement_is_a_literal_a_constant_or_a_typed_statement() {
+    tally("text", &scanned(), |f| &f.texts, &TEXT_ALLOWED, &[]);
+}
+
+#[test]
+fn no_format_builds_a_statement_outside_the_home() {
+    tally(
+        "format",
+        &scanned(),
+        |f| &f.formats,
+        &FORMAT_ALLOWED,
+        &[HOME],
+    );
+}
+
+#[test]
+fn no_quoting_by_hand_outside_the_home() {
+    tally(
+        "replace",
+        &scanned(),
+        |f| &f.replaces,
+        &REPLACE_ALLOWED,
+        &[HOME],
+    );
+}
+
+#[test]
+fn sql_a_person_wrote_is_made_verbatim_in_counted_places() {
+    tally(
+        "verbatim",
+        &scanned(),
+        |f| &f.verbatims,
+        &VERBATIM_ALLOWED,
+        &[HOME],
+    );
+}
+
+/// What only `sql.rs` may name: the crate's own quoting, and the functions
+/// `sql!` expands to (a `Statement` made from a `String` by hand would be a
+/// way round the macro).
+#[test]
+fn only_the_home_names_the_quoting_and_the_macros_inside() {
+    let mut files = Vec::new();
+    rust_files(&scan_root().join("crates/vibe/src"), &mut files);
+    let mut problems = Vec::new();
+    for file in files {
+        let shown = file
+            .strip_prefix(scan_root())
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .replace('\\', "/");
+        if shown == HOME {
+            continue;
+        }
+        let code = support::code_of(&fs::read_to_string(&file).unwrap());
+        for word in ["escape_identifier", "escape_literal", "__made", "__shown"] {
+            // `platform_db/mod.rs` re-exports what the macro reaches by path.
+            let reexport = shown == "crates/vibe/src/platform_db/mod.rs" && word == "__shown";
+            if code.contains(word) && !reexport {
+                problems.push(format!("{shown} names `{word}`"));
+            }
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+fn scan_sample(source: &str) -> Found {
+    let tree = syn::parse_file(source).unwrap();
+    let files = [("sample.rs".to_owned(), tree)];
+    scan_all(&files).remove("sample.rs").unwrap()
+}
+
+#[test]
+fn a_statement_is_read_as_rust_scopes_it() {
+    let found = scan_sample(
+        r#"
+        const GOOD: &str = concat!("SELECT ", rfc3339!("x"));
+        const BAD: &str = other();
+        fn typed() -> Statement { todo() }
+        struct Held { fixed: &'static str, built: String, made: Statement }
+        fn a(c: &C, t: &str, fixed: &'static str, st: &Statement, h: &Held) {
+            c.query("SELECT 1", &[]);
+            c.query(concat!("SELECT ", rfc3339!("x"), ENTRY_COLUMNS!()), &[]);
+            c.query(GOOD, &[]);
+            c.query(fixed, &[]);
+            let own = "SELECT 2";
+            c.query(own, &[]);
+            for each in ["SELECT 3", "SELECT 4"] { c.execute(each, &[]); }
+            c.batch_execute(st.sql());
+            c.batch_execute(sql!("X").sql());
+            c.batch_execute(Statement::of(&x).sql());
+            c.batch_execute(typed().sql());
+            c.batch_execute(h.made.sql());
+            c.batch_execute(h.fixed);
+            let kept = sql!("Y");
+            c.batch_execute(kept.sql());
+            tokio::select! { r = held.run(Verbatim::as_written(t).sql(), &p, v, d) => 2 }
+            pool.run(async |client| {});
+            c.query(BAD, &[]);                     // 1: a const that is not a literal
+            c.query(UNKNOWN, &[]);                 // 2: never declared, upper case is not enough
+            c.query(concat!("S", WHATEVER!()), &[]); // 3: a macro not named
+            let own = t;
+            c.query(own, &[]);                     // 4: shadowed
+            let mut q = "SELECT 3";
+            q = t;
+            c.query(q, &[]);                       // 5: assigned
+            { let inner = "SELECT 4"; }
+            c.query(inner, &[]);                   // 6: out of scope
+            c.batch_execute(t.sql());              // 7: `.sql()` of a text
+            c.batch_execute(other().sql());        // 8: of any call
+            c.batch_execute(h.built.sql());        // 9: of a field of another type
+            c.simple_query(&format!("DROP TABLE {t}")); // 10 (and a format)
+            c.query_typed(t, &[]);                 // 11
+            c.prepare(t);                          // 12
+            Client::query(&c, t, &[]);             // 13: a path call
+            tokio::select! { biased; _ = x => 1, r = held.run(t, &p, v, d) => 2 } // 14
+            held.run(a, b, c, d);                  // 15: four arguments
+            let b = match z { Some(s) => s, None => "" };
+            c.query(b, &[]);                       // 16
+            if let Some(fixed) = t { c.query(fixed, &[]); } // 17: shadowed by a pattern
+        }
+        "#,
+    );
+    assert_eq!(found.texts.len(), 17, "{:?}", found.texts);
+    assert_eq!(found.formats.len(), 1, "{:?}", found.formats);
+    assert_eq!(found.verbatims.len(), 1, "{:?}", found.verbatims);
+}
+
+#[test]
+fn a_sender_in_a_macro_that_does_not_read_is_found_or_a_row() {
+    let found = scan_sample(
+        r#"
+        fn a(c: &C, t: &str) {
+            tokio::select! { x = c.query_opt(t, &[]) => x, y = c.batch_execute(!!) => y }
+        }
+        "#,
+    );
+    // The first is read by tokens and is not a literal; the second's
+    // arguments are not an expression.
+    assert_eq!(found.texts.len(), 2, "{:?}", found.texts);
+}
+
+#[test]
+fn what_reads_as_a_statement() {
+    for text in [
+        "select 1",
+        "  /* c */ (SELECT 1)",
+        "-- x\nDELETE FROM t",
+        "{verb} ROLE {r}",
+        "a;DROP x",
+        "truncate t",
+        "VACUUM",
+        "Do $$ x",
+        "begin",
+        "{x} from y",
+        "SHOW search_path",
+        "EXPLAIN SELECT 1",
+        "release s",
+        "lock table x",
+    ] {
+        assert!(statement_like(text), "{text:?}");
+    }
+    for text in [
+        "a statement of the kind {kind} is not allowed: SELECT, INSERT",
+        "relation {} does not exist",
+        "you hold no Grant on {name}",
+        "{name} is fine",
+        "{{ROLE}}",
+        "",
+    ] {
+        assert!(!statement_like(text), "{text:?}");
+    }
+}
+
+#[test]
+fn text_built_by_operators_and_quoting_by_hand_are_found() {
+    let found = scan_sample(
+        r#"
+        fn a(t: &str, mut s: String) {
+            let _ = String::new() + "SELECT 1";
+            s += "DELETE FROM t";
+            let _ = ["SELECT ", t].concat();
+            let _ = ["DROP ", "x"].join(" ");
+            s.push_str("ALTER TABLE x");
+            let _ = format!(concat!("ALTER ", "ROLE {}"), t);
+            let _ = write!(s, "{verb} ROLE {}", t);
+            let _ = format!("it is a SELECT, an INSERT or a DELETE: {t}");
+            let _ = t.replace('"', "x");
+            let _ = t.replace("'", "''");
+            let _ = t.replace('a', "b");
+            let _ = Verbatim::as_written(t);
+            let _ = Verbatim::quoted_by_postgres(t);
+            let _ = Other::as_written(t);
+        }
+        #[cfg(test)]
+        mod tests { fn b(c: &C) { c.batch_execute(&format!("SET x")); } }
+        "#,
+    );
+    assert_eq!(found.formats.len(), 7, "{:?}", found.formats);
+    assert_eq!(found.replaces.len(), 2);
+    assert_eq!(found.verbatims.len(), 2);
+    assert!(found.texts.is_empty(), "{:?}", found.texts);
+}

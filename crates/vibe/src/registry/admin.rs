@@ -7,7 +7,10 @@ use crate::platform_db::{DbError, FromRow, all, column, rfc3339};
 use super::Registry;
 use super::rows::{Key, disabled_of, number_of, record_of};
 use super::types::ApplicationName;
-use super::types::{ApplicationRecord, Disabled, Entry, EntryKind, Found, MAX_CONTRIBUTORS, Named};
+use super::types::{
+    ApplicationRecord, Disabled, Entry, EntryKind, Found, LostWrite, MAX_CONTRIBUTORS, Named,
+    Switch,
+};
 
 impl Registry {
     /// Disables `name` (`disable`) as the Platform administrator `by`, or
@@ -26,13 +29,13 @@ impl Registry {
     pub async fn set_disabled(
         &self,
         name: &ApplicationName,
-        disable: bool,
+        switch: Switch,
         by: &str,
         limit: std::time::Duration,
     ) -> Result<Option<(ApplicationRecord, bool)>, DbError> {
         let write = self.database.pool().run(async |client: &mut Client| {
             let transaction = client.transaction().await?;
-            let row = if disable {
+            let row = if switch == Switch::Disable {
                 transaction
                     .query_opt(
                         "UPDATE applications
@@ -71,8 +74,12 @@ impl Registry {
             Ok(written) => written,
             Err(error) => {
                 // The commit may land after this answer: forgotten at once.
-                let exists = !matches!(self.find(name), Found::NoSuchApplication);
-                self.after_lost(name, exists);
+                let lost = if matches!(self.find(name), Found::NoSuchApplication) {
+                    LostWrite::OfCreation
+                } else {
+                    LostWrite::OfExisting
+                };
+                self.after_lost(name, lost);
                 return Err(error);
             }
         };
@@ -81,8 +88,8 @@ impl Registry {
         };
         let changed = generation.is_some();
         if let Some(generation) = generation {
-            self.install_disabled(name, disable, generation);
-            if disable {
+            self.install_disabled(name, switch, generation);
+            if switch == Switch::Disable {
                 log::report(&ApplicationDisabled {
                     application: name.as_str(),
                     by,

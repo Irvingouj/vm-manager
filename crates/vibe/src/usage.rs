@@ -141,18 +141,22 @@ async fn write_all(usage: Arc<Usage>, database: Arc<PlatformDatabase>) {
             log::report(&UsageDropped { requests: dropped });
             dropped = 0;
         }
-        let delete = deleted.is_due(DELETE_EVERY);
-        if counts.is_empty() && !delete {
+        let sweep = if deleted.is_due(DELETE_EVERY) {
+            Sweep::Old
+        } else {
+            Sweep::Keep
+        };
+        if counts.is_empty() && sweep == Sweep::Keep {
             continue;
         }
         let requests: i64 = counts
             .values()
             .flat_map(HashMap::values)
             .fold(0, |sum, n| sum.saturating_add(*n));
-        let written = tokio::time::timeout(WRITE_TIME, write(&database, &counts, delete)).await;
+        let written = tokio::time::timeout(WRITE_TIME, write(&database, &counts, sweep)).await;
         match written {
             Ok(Ok(())) => {
-                if delete {
+                if sweep == Sweep::Old {
                     deleted.mark();
                 }
             }
@@ -162,14 +166,21 @@ async fn write_all(usage: Arc<Usage>, database: Arc<PlatformDatabase>) {
     }
 }
 
+/// Whether a write also deletes the rows older than the 30 days.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sweep {
+    Old,
+    Keep,
+}
+
 /// A write of `requests` counts that failed: they are not tried again.
 fn failed(requests: i64, error: &str) {
     log::report(&UsageWriteFailed { requests, error });
 }
 
 /// Adds `counts` to `application_usage` in one transaction, and when
-/// `delete`, deletes the rows older than the 30 days.
-async fn write(database: &PlatformDatabase, counts: &Counts, delete: bool) -> Result<(), DbError> {
+/// [`Sweep::Old`], deletes the rows older than the 30 days.
+async fn write(database: &PlatformDatabase, counts: &Counts, sweep: Sweep) -> Result<(), DbError> {
     let mut applications: Vec<&str> = Vec::new();
     let mut days: Vec<i32> = Vec::new();
     let mut users: Vec<&str> = Vec::new();
@@ -199,7 +210,7 @@ async fn write(database: &PlatformDatabase, counts: &Counts, delete: bool) -> Re
                     .await
                     ?;
             }
-            if delete {
+            if sweep == Sweep::Old {
                 transaction
                     .execute(
                         "DELETE FROM application_usage

@@ -56,7 +56,7 @@ use super::{
     Action, Column, Enum, Failed, ForeignKey, Generated, Identity, Key, Kind, MAX_BYTES, Relation,
     Scalar, Structure, Type,
 };
-use crate::executor::{Failure, Isolation, Level, Limit, Param, Pool, Rows};
+use crate::executor::{Failure, Finish, Isolation, Level, Limit, Param, Pool, Rows};
 use crate::log;
 
 /// Sets what the session reads under, for this transaction only: an empty
@@ -213,7 +213,7 @@ pub(super) async fn read(
     };
     let read = reading.structure().await;
     // Read-only: nothing to keep. Back to the pool only shown clean.
-    held.end(false).await.ok();
+    held.finish(Finish::Rollback).await.ok();
     read
 }
 

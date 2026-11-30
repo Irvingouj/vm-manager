@@ -826,8 +826,10 @@ fn a_list_is_bounded_while_it_is_read_a_16_mib_array_of_empty_entries_is_refused
     for list in ["add", "remove"] {
         let body = body.replacen("\"add\"", &format!("\"{list}\""), 1);
         for result in [
-            extract::ApiJson::<forms::ChangeIn<true>>::parse(body.as_bytes()).map(|_| ()),
-            extract::ApiJson::<forms::ChangeIn<false>>::parse(body.as_bytes()).map(|_| ()),
+            extract::ApiJson::<forms::ChangeIn<forms::OfSharing>>::parse(body.as_bytes())
+                .map(|_| ()),
+            extract::ApiJson::<forms::ChangeIn<forms::OfContributors>>::parse(body.as_bytes())
+                .map(|_| ()),
         ] {
             match result {
                 Err(ApiError::Malformed {
@@ -840,7 +842,9 @@ fn a_list_is_bounded_while_it_is_read_a_16_mib_array_of_empty_entries_is_refused
     }
     // 100 is taken (the entries' own problems are for the change).
     let hundred = format!(r#"{{"add":[{}]}}"#, vec![r#"{"user":"u"}"#; 100].join(","));
-    assert!(extract::ApiJson::<forms::ChangeIn<true>>::parse(hundred.as_bytes()).is_ok());
+    assert!(
+        extract::ApiJson::<forms::ChangeIn<forms::OfSharing>>::parse(hundred.as_bytes()).is_ok()
+    );
 }
 
 #[test]
@@ -1067,8 +1071,8 @@ fn strict<T: serde::de::DeserializeOwned + extract::Sends>(member: &str) {
 fn every_body_type_is_refused_for_an_unknown_member_a_repeated_one_and_a_non_object() {
     strict::<forms::CreateIn>(r#""name":"a""#);
     strict::<forms::VersionIn>(r#""bundle":"x""#);
-    strict::<forms::ChangeIn<false>>(r#""add":[]"#);
-    strict::<forms::ChangeIn<true>>(r#""remove":[]"#);
+    strict::<forms::ChangeIn<forms::OfContributors>>(r#""add":[]"#);
+    strict::<forms::ChangeIn<forms::OfSharing>>(r#""remove":[]"#);
     strict::<forms::GoBackIn>(r#""from":3"#);
     strict::<forms::RegisterIn>(r#""name":"d""#);
     strict::<forms::PatchIn>(r#""owner":"o""#);

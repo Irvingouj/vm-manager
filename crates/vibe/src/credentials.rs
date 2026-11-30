@@ -50,7 +50,7 @@ use tokio_postgres::Client;
 use tokio_postgres::error::SqlState;
 
 use crate::log;
-use crate::platform_db::{DbError, FromRow, PlatformDatabase, column};
+use crate::platform_db::{DbError, FromRow, Ident, PlatformDatabase, column, sql};
 use key::{InstallationKey, KeyProblem};
 use seal::{Sealer, Use};
 use secret::digest;
@@ -85,7 +85,10 @@ pub const SEALING_BOUND: Duration = Duration::from_secs(15);
 /// only the program): the sealing goes on with the next row and comes back
 /// to this one while its time lasts (blackbox/CONTRACT.md, "Resources and
 /// Grants in full: At start").
-const ROW_LOCK_WAIT: &str = "1s";
+///
+/// The wait is 1 s; the constant is the statement that sets it, a literal, so
+/// that no value is formatted into SQL at run time.
+const ROW_LOCK_WAIT: &str = "SET LOCAL lock_timeout = '1s'";
 
 /// What an own database's password stored in its `text` column begins with:
 /// the sealed form. What was stored before this ticket (64 hex digits) does
@@ -248,9 +251,7 @@ impl Vault {
             .pool()
             .run(async |client: &mut Client| {
                 let transaction = client.transaction().await?;
-                transaction
-                    .batch_execute(&format!("SET LOCAL lock_timeout = '{ROW_LOCK_WAIT}'"))
-                    .await?;
+                transaction.batch_execute(ROW_LOCK_WAIT).await?;
                 let found = match transaction
                     .query_opt(
                         "SELECT name, connection FROM resources WHERE id = $1 FOR UPDATE",
@@ -309,9 +310,7 @@ impl Vault {
             .pool()
             .run(async |client: &mut Client| {
                 let transaction = client.transaction().await?;
-                transaction
-                    .batch_execute(&format!("SET LOCAL lock_timeout = '{ROW_LOCK_WAIT}'"))
-                    .await?;
+                transaction.batch_execute(ROW_LOCK_WAIT).await?;
                 let found = match transaction
                     .query_opt(
                         "SELECT platform_password, runtime_password, owner_password
@@ -344,10 +343,11 @@ impl Vault {
                         .ok_or_else(no_randomness)?;
                     transaction
                         .execute(
-                            &format!(
-                                "UPDATE own_databases SET {} = $2 WHERE application_id = $1",
-                                which.column()
-                            ),
+                            sql!(
+                                "UPDATE own_databases SET {column} = $2 WHERE application_id = $1",
+                                column = which.column()
+                            )
+                            .sql(),
                             &[&application_id, &sealed],
                         )
                         .await?;
@@ -579,8 +579,8 @@ words! {
 
 impl Password {
     /// The column of `own_databases` that holds it.
-    pub fn column(self) -> String {
-        format!("{}_password", self.word())
+    pub(crate) fn column(self) -> Ident {
+        Ident::quote(&format!("{}_password", self.word()))
     }
 }
 

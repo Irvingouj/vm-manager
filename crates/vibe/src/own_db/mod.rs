@@ -93,11 +93,14 @@ use crate::credentials::{
     NotServed, Password as WhichPassword, Vault, is_sealed_own_password, open_own_password,
     seal_own_password,
 };
-use crate::executor::{self, IdentityKey, Levels, Password, Source, Target};
+use crate::executor::{self, IdentityKey, Level, Levels, Password, Source, Target};
 use crate::log;
-use crate::platform_db::{DatabaseAddress, DbError, FromRow, PlatformDatabase};
+use crate::platform_db::{
+    DatabaseAddress, DbError, FromRow, Ident, PlatformDatabase, Statement, sql,
+};
 
 use self::known::{FACTS, Facts, Known, Secret, Unusable};
+use self::relay::Asked;
 use self::structure::Occasion;
 
 mod history;
@@ -206,8 +209,8 @@ const PLATFORM_SCHEMA: &str = include_str!("../own_db_schema.sql");
 /// Not the capture's trigger functions: Postgres asks for `EXECUTE` on a
 /// trigger's function of whoever makes the trigger, so a migration cannot
 /// make a trigger of its own that calls one (`42501`). Nothing else.
-fn vm_grants(owner: &str, runtime: &str) -> String {
-    format!(
+fn vm_grants(owner: &Ident, runtime: &Ident) -> Statement {
+    sql!(
         "REVOKE ALL ON SCHEMA vm FROM {runtime}, {owner};
          GRANT USAGE ON SCHEMA vm TO {runtime}, {owner};
          REVOKE ALL ON ALL TABLES IN SCHEMA vm FROM {runtime}, {owner};
@@ -225,7 +228,9 @@ fn vm_grants(owner: &str, runtime: &str) -> String {
              vm.rewrite_read(text, oid, smallint), vm.rewrite_before(text, text[]),
              vm.rewrite_record_after(text, oid[]), vm.rewrite_record(text, oid),
              vm.rewrite_done(text, boolean) TO {owner};
-         GRANT EXECUTE ON FUNCTION vm.before_commit() TO {runtime};"
+         GRANT EXECUTE ON FUNCTION vm.before_commit() TO {runtime};",
+        owner = owner,
+        runtime = runtime
     )
 }
 
@@ -624,7 +629,7 @@ enum Opened {
 /// An own database held as not served, its record written at start.
 fn unusable_of(name: &ApplicationName, number: i64, problem: NotServed) -> Arc<Unusable> {
     let held = Arc::new(Unusable::new(number, problem));
-    held.mention(name, true);
+    held.mention(name, log::Mention::Always);
     held
 }
 
@@ -758,13 +763,11 @@ impl OwnDatabases {
             .pool()
             .run(async |client: &mut Client| {
                 let transaction = client.transaction().await?;
-                for table in ["own_database_states", "own_databases"] {
-                    transaction
-                        .execute(
-                            &format!("DELETE FROM {table} WHERE application_id = $1"),
-                            &[&number],
-                        )
-                        .await?;
+                for statement in [
+                    "DELETE FROM own_database_states WHERE application_id = $1",
+                    "DELETE FROM own_databases WHERE application_id = $1",
+                ] {
+                    transaction.execute(statement, &[&number]).await?;
                 }
                 transaction.commit().await.map_err(DbError::from)
             })
@@ -809,7 +812,7 @@ impl OwnDatabases {
     /// was answered (blackbox/CONTRACT.md, "Shipping: When"). Nothing for an
     /// Application without an own database.
     pub fn ship(&self, application: &ApplicationName) {
-        self.ask_shipment(application, false);
+        self.ask_shipment(application, Asked::Unawaited);
     }
 
     /// Whether `application` has a ready own database this program knows:
@@ -825,7 +828,7 @@ impl OwnDatabases {
     /// database. Before a read of the history; the caller bounds the wait
     /// (the shipment goes on by itself if it stops waiting).
     pub async fn ship_and_wait(&self, application: &ApplicationName) -> bool {
-        match self.ask_shipment(application, true) {
+        match self.ask_shipment(application, Asked::Waited) {
             Some((known, Some(ticket))) => known.shipping.wait(ticket).await,
             _ => false,
         }
@@ -838,20 +841,20 @@ impl OwnDatabases {
     pub fn ship_all(&self) {
         let names: Vec<Arc<ApplicationName>> = self.known.read().keys().map(Arc::clone).collect();
         for name in &names {
-            self.ask_shipment(name, false);
+            self.ask_shipment(name, Asked::Unawaited);
         }
     }
 
     /// A request for a shipment, its task started unless one runs; the own
-    /// database's state and, when `waited` (a read's), the request's number
+    /// database's state and, when [`Asked::Waited`] (a read's), the request's number
     /// to wait for it.
     fn ask_shipment(
         &self,
         application: &ApplicationName,
-        waited: bool,
+        asked: Asked,
     ) -> Option<(Arc<Known>, Option<u64>)> {
         let (name, known) = self.known(application)?;
-        let (ticket, start) = known.shipping.ask(waited);
+        let (ticket, start) = known.shipping.ask(asked);
         if !start {
             return Some((known, ticket));
         }
@@ -876,8 +879,8 @@ impl OwnDatabases {
     }
 
     /// The pool of the runtime role's connections to `application`'s own
-    /// database, if it has one in form; `write` when it is for a
-    /// read-write transaction. Before it: the own database brought to form
+    /// database, if it has one in form; `level` is the transaction it is for
+    /// (a [`Level::Write`] one is a read-write transaction). Before it: the own database brought to form
     /// and its migration role closed if this program has not yet (or could
     /// not after a Version); its keys read if they are not known yet (the
     /// first operation after the program starts); and its structure and
@@ -887,9 +890,9 @@ impl OwnDatabases {
     pub async fn pool(
         &self,
         application: &ApplicationName,
-        write: bool,
+        level: Level,
     ) -> Option<Arc<executor::Pool>> {
-        match self.pool_or_problem(application, write).await {
+        match self.pool_for(application, level).await {
             Ok(pool) => pool,
             Err(problem) => {
                 log::report(&crate::executor::OwnDatabaseUnavailable {
@@ -903,10 +906,10 @@ impl OwnDatabases {
 
     /// [`OwnDatabases::pool`], saying why it could not be had: `Ok(None)`
     /// when the Application has no own database.
-    pub async fn pool_or_problem(
+    pub async fn pool_for(
         &self,
         application: &ApplicationName,
-        write: bool,
+        level: Level,
     ) -> Result<Option<Arc<executor::Pool>>, Problem> {
         let (key, known) = match self.known(application) {
             Some(found) => found,
@@ -920,7 +923,7 @@ impl OwnDatabases {
         if known.never_compared() {
             self.compare_logged(application, &known, Occasion::FirstUse)
                 .await;
-        } else if write && known.due(COMPARE_EVERY) {
+        } else if level == Level::Write && known.due(COMPARE_EVERY) {
             self.compare_logged(application, &known, Occasion::Write)
                 .await;
         }
@@ -1067,7 +1070,10 @@ mod tests {
 
     #[test]
     fn form_is_raised_when_the_schema_or_the_grants_change() {
-        let text = format!("{PLATFORM_SCHEMA}{}", vm_grants("\"owner\"", "\"runtime\""));
+        let text = format!(
+            "{PLATFORM_SCHEMA}{}",
+            vm_grants(&Ident::quote("owner"), &Ident::quote("runtime")).sql()
+        );
         let now = crate::hex::encode(&crate::credentials::secret::digest(&text));
         assert_eq!(
             now, FORM_FINGERPRINT,
@@ -1090,7 +1096,8 @@ mod tests {
             "rewrite_who",
             "rewrite_inherits",
         ];
-        let grants = vm_grants("\"owner\"", "\"runtime\"");
+        let grants = vm_grants(&Ident::quote("owner"), &Ident::quote("runtime"));
+        let grants = grants.sql();
         let functions = schema_functions();
         assert!(functions.len() > 20, "the schema's functions were not read");
         for name in &functions {

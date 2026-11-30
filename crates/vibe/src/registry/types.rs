@@ -388,11 +388,52 @@ pub struct ShownPerson {
     pub email: Option<String>,
 }
 
-/// Where a User stands with an Application, by its two lists.
-#[derive(Clone, Copy, Debug)]
-pub struct Standing {
-    pub contributor: bool,
-    pub can_open: bool,
+/// What wrote the lists memory is given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ListsWrittenBy {
+    /// The Application's creation.
+    Creation,
+    /// A change of a list of an Application that existed.
+    Change,
+}
+
+/// What a write whose answer was lost was made on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LostWrite {
+    /// An Application the database has.
+    OfExisting,
+    /// A creation, or an Application the database does not have: adds
+    /// nothing to memory.
+    OfCreation,
+}
+
+/// What a Platform administrator does to an Application, or what memory is
+/// told its disabled state came to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Switch {
+    /// Disables it.
+    Disable,
+    /// Enables it.
+    Enable,
+}
+
+/// Where a User stands with an Application, by its two lists. A
+/// Contributor can open it too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Standing {
+    /// On its list of Contributors.
+    Contributor,
+    /// Not a Contributor, and it is shared with them. No reader asks for it
+    /// today; it is kept because the three are the truth of the row.
+    Opens,
+    /// Neither.
+    Neither,
+}
+
+impl Standing {
+    pub fn is_contributor(self) -> bool {
+        self == Self::Contributor
+    }
 }
 
 /// What is asked to be added or removed: an entry, or a person by the

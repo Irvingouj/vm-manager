@@ -34,7 +34,7 @@ use super::transaction::ended_why;
 use super::vocabulary::{FailureKind, LimitWord, Reason};
 use super::wire::{Fetched, Stream, Why};
 use super::{
-    Busy, Decision, Failed, MALFORMED, OperationLogFailed, Operations, OperationsBusy,
+    Activity, Busy, Decision, Failed, MALFORMED, OperationLogFailed, Operations, OperationsBusy,
     PlatformGateway, Refusal, Said,
 };
 use crate::log;
@@ -42,7 +42,7 @@ use crate::oplog::{Actor, Ending, Entry, Operation, OperationLog, Outcome};
 use crate::outbound::request::{self, Args, BodyArg, Redirect};
 use crate::outbound::target::{self, Target};
 use crate::outbound::wire::{self, Failed as Exchanged, NotConnected, Payload};
-use crate::outbound::{Itself, Outbound, PrivateRanges, Program};
+use crate::outbound::{Itself, ListOf, Outbound, PrivateRanges, Program};
 use crate::runner::InFlight;
 use crate::storage::bodies::Bodies;
 use crate::task::OwnedTask;
@@ -145,8 +145,8 @@ pub(super) fn platform_itself(host: &str) -> Refusal {
     )
 }
 
-pub(super) fn not_listed(host: &str, local: bool) -> Refusal {
-    let fix = if local {
+pub(super) fn not_listed(host: &str, list_of: ListOf) -> Refusal {
+    let fix = if list_of == ListOf::LocalRun {
         "locally the list of hosts a call may go to is `outbound.hosts` in `vibe.dev.json`: add the host there; in an installation the list is the Platform administrators' (`vibe outbound` shows it, and a Platform administrator allows a host with `vibe admin outbound add <host>`)"
     } else {
         "only a Platform administrator can allow a host: ask one to run `vibe admin outbound add <host>`; `vibe outbound` shows what may be called now"
@@ -181,10 +181,26 @@ enum Payloads {
     },
 }
 
+/// Whether a call found a place to run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Placement {
+    Placed,
+    /// No place for it: answered `unavailable`.
+    Unavailable,
+}
+
+/// How the answer was reached.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reached {
+    Directly,
+    /// After one redirect or more.
+    ByRedirect,
+}
+
 /// A call decided, and what its task needs.
 struct Work {
     in_flight: Arc<InFlight>,
-    active: bool,
+    activity: Activity,
     log: Arc<OperationLog>,
     calls: Arc<Calls>,
     method: &'static str,
@@ -194,8 +210,9 @@ struct Work {
     target: Target,
     /// The refusal the call's decision found, for the first hop.
     refusal: Option<Refusal>,
-    /// Failed before it began: no place for it (`unavailable`).
-    unavailable: bool,
+    /// Whether the call found a place, or failed before it began
+    /// (`unavailable`).
+    placement: Placement,
     admitted: Option<Arc<Admitted>>,
 }
 
@@ -224,7 +241,7 @@ impl PlatformGateway {
     pub(super) fn fetch_call(
         &self,
         in_flight: &Arc<InFlight>,
-        active: bool,
+        activity: Activity,
         args: &Value,
     ) -> FetchDecision {
         // Before anything is read, allocated or spawned: a call that finds
@@ -235,13 +252,13 @@ impl PlatformGateway {
                 host: None,
             };
         };
-        if !active {
+        if activity.has_ended() {
             let refusal = with_host(Refusal::no_request(), None);
-            return self.refused_call(in_flight, active, &refusal, None, admitted);
+            return self.refused_call(in_flight, activity, &refusal, None, admitted);
         }
         if in_flight.stop.is_stopped() {
             let refusal = with_host(Refusal::application_disabled(), None);
-            return self.refused_call(in_flight, active, &refusal, None, admitted);
+            return self.refused_call(in_flight, activity, &refusal, None, admitted);
         }
         let args = match request::read(args) {
             Ok(args) => args,
@@ -266,12 +283,12 @@ impl PlatformGateway {
             Ok(target) => target,
             Err(host) => {
                 let refusal = not_https(host.as_deref());
-                return self.refused_call(in_flight, active, &refusal, host, admitted);
+                return self.refused_call(in_flight, activity, &refusal, host, admitted);
             }
         };
         let text = target.text.clone();
         if let Some(refusal) = self.decide_hop(&target, None) {
-            return self.refused_call(in_flight, active, &refusal, Some(text), admitted);
+            return self.refused_call(in_flight, activity, &refusal, Some(text), admitted);
         }
         // The body's stream is the call's from here on, inside the code's
         // call, so that the code can neither read it nor race the call for
@@ -327,7 +344,7 @@ impl PlatformGateway {
         };
         let work = Work {
             in_flight: Arc::clone(in_flight),
-            active,
+            activity,
             log: Arc::clone(&self.log),
             calls: Arc::clone(&self.calls),
             method,
@@ -336,7 +353,11 @@ impl PlatformGateway {
             body: payloads,
             target,
             refusal: None,
-            unavailable,
+            placement: if unavailable {
+                Placement::Unavailable
+            } else {
+                Placement::Placed
+            },
             admitted: Some(admitted),
         };
         FetchDecision {
@@ -368,7 +389,7 @@ impl PlatformGateway {
     fn refused_call(
         &self,
         in_flight: &Arc<InFlight>,
-        active: bool,
+        activity: Activity,
         refusal: &Refusal,
         host: Option<String>,
         admitted: Arc<Admitted>,
@@ -389,13 +410,13 @@ impl PlatformGateway {
             let in_flight = Arc::clone(in_flight);
             let held = Arc::clone(&admitted);
             let write = async move {
-                let entry = entry_of(&in_flight, active, entry_host.as_deref());
+                let entry = entry_of(&in_flight, activity, entry_host.as_deref());
                 if let Err(error) = log.refused(&entry, reason).await {
                     unlogged(&in_flight, &error);
                 }
                 said
             };
-            if active {
+            if activity.is_in_flight() {
                 self.spawn_answer(write, admitted)
             } else {
                 // Answered at once: the runtime may not settle a call made
@@ -466,20 +487,22 @@ type Pending = std::pin::Pin<Box<dyn Future<Output = Said> + Send>>;
 /// The decision of memory on a call to `target`.
 fn decide(calls: &Calls, target: &Target, from: Option<&str>) -> Option<Refusal> {
     let text = target.text.as_str();
-    let found = if target.is_platform(&calls.itself.domain, calls.itself.bare) {
+    let found = if target.is_platform(&calls.itself) {
         Some(platform_itself(text))
     } else if !calls.list.allows(target.host_str(), target.port) {
-        Some(not_listed(text, calls.itself.local))
+        Some(not_listed(text, calls.itself.list_of()))
     } else {
         None
     };
     found.map(|refusal| refusal.redirected_from(from))
 }
 
-fn entry_of<'a>(in_flight: &'a InFlight, active: bool, host: Option<&'a str>) -> Entry<'a> {
+fn entry_of<'a>(in_flight: &'a InFlight, activity: Activity, host: Option<&'a str>) -> Entry<'a> {
     Entry {
-        request: active.then_some(&*in_flight.request),
-        user: active.then_some(in_flight.user.id.as_str()),
+        request: activity.is_in_flight().then_some(&*in_flight.request),
+        user: activity
+            .is_in_flight()
+            .then_some(in_flight.user.id.as_str()),
         application: &in_flight.application,
         version: in_flight.version,
         resource: None,
@@ -584,7 +607,7 @@ enum Next {
 
 impl Work {
     fn entry<'a>(&'a self, host: Option<&'a str>) -> Entry<'a> {
-        entry_of(&self.in_flight, self.active, host)
+        entry_of(&self.in_flight, self.activity, host)
     }
 
     async fn ended_answer(&self) -> Said {
@@ -603,7 +626,7 @@ impl Work {
         loop {
             let decided = Instant::now();
             let text = self.target.text.clone();
-            if self.unavailable {
+            if self.placement == Placement::Unavailable {
                 // No place for the call: its whole entry, failed, and the
                 // answer at once.
                 let entry = self.entry(Some(&text));
@@ -704,7 +727,15 @@ impl Work {
                     let Some(holding) = holding.take() else {
                         return unavailable();
                     };
-                    return self.answer(*head, holding, redirects > 0);
+                    return self.answer(
+                        *head,
+                        holding,
+                        if redirects > 0 {
+                            Reached::ByRedirect
+                        } else {
+                            Reached::Directly
+                        },
+                    );
                 }
                 Next::Follow {
                     to,
@@ -923,7 +954,7 @@ impl Work {
     /// The answer the code gets: the status and headers, and the body as a
     /// stream the host feeds, passed on by a pump that owns the
     /// connection and what the call holds.
-    fn answer(&self, head: wire::Head, holding: Holding, redirected: bool) -> Said {
+    fn answer(&self, head: wire::Head, holding: Holding, reached: Reached) -> Said {
         let wire::Head {
             response,
             connection,
@@ -977,7 +1008,7 @@ impl Work {
             status_text: status.canonical_reason().unwrap_or(""),
             headers,
             url: self.target.url.as_str(),
-            redirected,
+            redirected: reached == Reached::ByRedirect,
             body: stream.map(|stream| Stream { stream }),
         })
     }

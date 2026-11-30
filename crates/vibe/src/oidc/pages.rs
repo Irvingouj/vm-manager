@@ -376,6 +376,15 @@ pub struct Person<'a> {
     pub email: Option<&'a str>,
 }
 
+/// What the check code field of the tool's sign-in page is asked with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Code {
+    /// Asked for the first time.
+    Asked,
+    /// Asked again, the last one being wrong.
+    Wrong,
+}
+
 /// The page of a sign-in of the tool awaiting an answer: who, on which
 /// machine, and one form that posts to `/tool`. `sign_in` is the value
 /// that names it; with a `port`, the form may lead to the tool on this
@@ -388,8 +397,9 @@ pub fn tool_ask(
     machine: &str,
     port: Option<u16>,
     sign_in: &str,
-    wrong_code: bool,
+    code: Code,
 ) -> Response<Full<Bytes>> {
+    let wrong_code = code == Code::Wrong;
     let id = person.id;
     let body = html! {
         ul.rows.pair {

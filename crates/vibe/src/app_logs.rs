@@ -106,8 +106,17 @@ pub const MAX_READ: u16 = 1000;
 struct Printed {
     level: &'static str,
     message: String,
-    /// Printed while the script was loaded for the request.
-    loading: bool,
+    /// When it was printed.
+    phase: Phase,
+}
+
+/// When a line was printed in a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    /// While the script was loaded for the request.
+    Loading,
+    /// By the request's own code.
+    Handling,
 }
 
 /// What a request's context collected for its entry. Held by the request
@@ -117,15 +126,39 @@ struct Printed {
 #[derive(Debug, Default)]
 pub struct Collected(Mutex<Kept>);
 
+/// How much of what was printed or caught is kept.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Fill {
+    /// All of it.
+    #[default]
+    Whole,
+    /// Something was cut or left out.
+    Cut,
+    /// A record was not kept for the 64 KiB: none after it is either (and
+    /// something was left out).
+    Full,
+}
+
+impl Kept {
+    fn truncated(&self) -> bool {
+        self.fill != Fill::Whole
+    }
+
+    /// Something was cut or left out; a full one stays full.
+    fn cut(&mut self) {
+        if self.fill == Fill::Whole {
+            self.fill = Fill::Cut;
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct Kept {
     printed: Vec<Printed>,
     uncaught: Vec<String>,
     /// The bytes of the messages kept.
     bytes: usize,
-    /// A record was not kept for the 64 KiB: none after it is either.
-    full: bool,
-    truncated: bool,
+    fill: Fill,
     /// The entry was made: nothing more is taken.
     taken: bool,
 }
@@ -135,32 +168,38 @@ impl Collected {
         self.0.lock()
     }
 
-    /// A printed record, kept within the bounds: `loading` when the script
+    /// A printed record, kept within the bounds: [`Phase::Loading`] when the script
     /// printed it while it was loaded for the request. `message` is moved
     /// in, not copied. After the entry was made it is dropped.
     pub fn printed(&self, level: &'static str, mut message: String, loading: bool) {
+        // The Request runner (`runner/mod.rs`, not migrated before the work
+        // on a process per Application) says it with a `bool`.
+        let phase = if loading {
+            Phase::Loading
+        } else {
+            Phase::Handling
+        };
         let mut kept = self.lock();
         if kept.taken {
             return;
         }
-        if kept.full || kept.printed.len() >= PRINTED_RECORDS {
-            kept.truncated = true;
+        if kept.fill == Fill::Full || kept.printed.len() >= PRINTED_RECORDS {
+            kept.cut();
             return;
         }
         if cut(&mut message, MESSAGE_BYTES) {
-            kept.truncated = true;
+            kept.cut();
         }
         let bytes = kept.bytes.saturating_add(message.len());
         if bytes > PRINTED_BYTES {
-            kept.full = true;
-            kept.truncated = true;
+            kept.fill = Fill::Full;
             return;
         }
         kept.bytes = bytes;
         kept.printed.push(Printed {
             level,
             message,
-            loading,
+            phase,
         });
     }
 
@@ -171,12 +210,12 @@ impl Collected {
             return;
         }
         if kept.uncaught.len() >= UNCAUGHT_RECORDS {
-            kept.truncated = true;
+            kept.cut();
             return;
         }
         let end = error.floor_char_boundary(UNCAUGHT_BYTES);
         if end < error.len() {
-            kept.truncated = true;
+            kept.cut();
         }
         // Copied: the error is the caller's, and the entry outlives it. At
         // most 16 KiB, at most 10 times a request.
@@ -333,9 +372,9 @@ impl Logs {
             method: method.clone(),
             path: path.to_owned(),
             status: status.as_u16(),
+            truncated: kept.truncated(),
             printed: kept.printed,
             uncaught: kept.uncaught,
-            truncated: kept.truncated,
             dropped_before: 0,
         });
     }
@@ -594,7 +633,7 @@ impl<'a> Row<'a> {
                 .map(|p| RowPrinted {
                     level: p.level,
                     message: storable(&p.message),
-                    loading: p.loading,
+                    loading: p.phase == Phase::Loading,
                 })
                 .collect(),
             uncaught: entry.uncaught.iter().map(|u| storable(u)).collect(),

@@ -81,13 +81,22 @@ pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
 /// answer to be written.
 pub const REQUEST_WAIT: Duration = Duration::from_secs(5);
 
+/// Whether the sign-in opens a browser on this machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Opening {
+    /// It does, when one can be found.
+    Browser,
+    /// It does not: the address and a check code are shown.
+    AddressOnly,
+}
+
 /// A sign-in through the browser to the installation `at`, whose sign-in
-/// address is `sign_in_address`; `no_browser` and `timeout` as given. The
+/// address is `sign_in_address`; `opening` and `timeout` as given. The
 /// answer of `POST /v1/tool-sign-ins` once confirmed (the credential, once).
 pub async fn sign_in(
     at: &Installation<'_>,
     sign_in_address: &str,
-    no_browser: bool,
+    opening: Opening,
     timeout: Duration,
 ) -> Result<Value, Ending> {
     let deadline = Instant::now() + timeout;
@@ -105,7 +114,11 @@ pub async fn sign_in(
     let challenge = verifier.digest();
     let challenge_text = URL_SAFE_NO_PAD.encode(challenge);
     let machine = machine_name();
-    let opener = if no_browser { None } else { opener() };
+    let opener = if opening == Opening::AddressOnly {
+        None
+    } else {
+        opener()
+    };
     let listener = match opener {
         Some(_) => Some(
             TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))

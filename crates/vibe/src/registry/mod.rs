@@ -139,7 +139,8 @@ pub use types::{
     ApplicationName, ApplicationRecord, Asked, Change, Changed, Created, Declaration, Declared,
     DeclaredAccess, Disabled, Entry, Found, Held, Kept, List, ListedApplication, Listing,
     MAX_CONTRIBUTORS, MAX_SHARED_WITH, NameProblem, Named, NewVersion, Resource, Seen, Sent,
-    Serving, ShownApplication, ShownPerson, Standing, Stop, VersionRecord, WentBack, is_dns_label,
+    Serving, ShownApplication, ShownPerson, Standing, Stop, Switch, VersionRecord, WentBack,
+    is_dns_label,
 };
 
 pub struct Registry {

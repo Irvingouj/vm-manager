@@ -301,13 +301,10 @@ const ESCAPE_NAMED: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// Files that `.replace` a `"` and are not HTML: the quote of a SQL
-/// identifier is doubled. (file, how many, what)
-const HAND_REPLACES: &[(&str, usize, &str)] = &[(
-    "crates/vibe/src/structure/standin.rs",
-    2,
-    "doubles a `\"` in a SQL identifier",
-)];
+/// Files that `.replace` a `"` and are not HTML (file, how many, what).
+/// The doubling of a SQL identifier's quote is `platform_db::Ident`'s, and
+/// the table is empty.
+const HAND_REPLACES: &[(&str, usize, &str)] = &[];
 
 /// The files that name `maud`: the one home of the markup the pages share and
 /// the pages' own modules.

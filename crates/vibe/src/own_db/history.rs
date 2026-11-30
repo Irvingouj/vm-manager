@@ -35,10 +35,10 @@ use tokio_postgres::{Client, Row};
 
 use super::OwnDatabases;
 use crate::application_name::ApplicationName;
-use crate::executor::{self, Failure, Held, Label, Level, Limit, Param, Rows, Values};
+use crate::executor::{self, Failure, Finish, Held, Label, Level, Limit, Param, Rows, Values};
 use crate::log;
 use crate::open::Open;
-use crate::platform_db::{DbError, FromRow, column, quote_identifier, quote_literal, rfc3339};
+use crate::platform_db::{DbError, FromRow, Ident, Literal, Statement, column, rfc3339, sql};
 
 /// The most bytes of `old` and `new` (as `jsonb` text) a read takes from
 /// the platform database: an answer larger than the operation's byte
@@ -85,11 +85,19 @@ pub struct HistoryAnswer {
     pub changes: u64,
 }
 
+/// What a column of the table is, as far as a read of the history cares.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ColumnKind {
+    Json,
+    Jsonb,
+    /// Any other type.
+    Other,
+}
+
 /// The table as it is now.
 struct Table {
-    /// Its columns in order: name, and whether it is `json` (`Some(false)`)
-    /// or `jsonb` (`Some(true)`).
-    columns: Vec<(String, Option<bool>)>,
+    /// Its columns in order: name, and whether it is `json` or `jsonb`.
+    columns: Vec<(String, ColumnKind)>,
     /// The names of its primary key's columns; empty when it has none.
     key: Vec<String>,
 }
@@ -259,7 +267,7 @@ impl OwnDatabases {
         let read_whole = self.read_in(application, &mut held, read, deadline).await;
         // Read-only: nothing to keep. A connection a limit already ended is
         // given up either way.
-        held.end(false).await.ok();
+        held.finish(Finish::Rollback).await.ok();
         read_whole
     }
 
@@ -276,10 +284,10 @@ impl OwnDatabases {
         // qualified, and none of them runs with more than the runtime
         // role's rights.
         let table = describe(held, read, deadline).await?;
-        let relation = format!(
-            "{}.{}",
-            quote_identifier(&read.schema),
-            quote_identifier(&read.table)
+        let relation = sql!(
+            "{schema}.{table}",
+            schema = Ident::quote(&read.schema),
+            table = Ident::quote(&read.table)
         );
         let which = match &read.key {
             None => Which::All,
@@ -359,7 +367,7 @@ impl OwnDatabases {
         read: &HistoryRead,
         which: &Which,
     ) -> Result<Option<Vec<Kept>>, DbError> {
-        let (sql, key) = match which {
+        let (sql, key): (&'static str, Option<&str>) = match which {
             Which::All => (ALL, None),
             Which::Row(key) => (ROW, Some(key.as_str())),
             Which::Structure => (STRUCTURE, None),
@@ -400,12 +408,12 @@ impl OwnDatabases {
 /// One statement in the read's transaction, cut at `deadline`.
 async fn run(
     held: &mut Held<'_>,
-    sql: &str,
+    sql: &Statement,
     params: Vec<Param>,
     values: Values,
     deadline: Instant,
 ) -> Result<Rows, Failure> {
-    held.run(sql, &params, values, deadline).await.result
+    held.run(sql.sql(), &params, values, deadline).await.result
 }
 
 /// The table `read` names as it is now, or `42P01` when there is no table
@@ -417,7 +425,8 @@ async fn describe(
 ) -> Result<Table, Failure> {
     let rows = run(
         held,
-        "SELECT (c.oid IS NOT NULL)::text, a.attname::text,
+        &Statement::fixed(
+            "SELECT (c.oid IS NOT NULL)::text, a.attname::text,
                 CASE a.atttypid WHEN 'pg_catalog.json'::pg_catalog.regtype THEN 'json'
                                 WHEN 'pg_catalog.jsonb'::pg_catalog.regtype THEN 'jsonb' END,
                 coalesce(a.attnum = ANY (i.indkey::pg_catalog.int2[]), false)::text
@@ -428,6 +437,7 @@ async fn describe(
                   ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
            LEFT JOIN pg_catalog.pg_index i ON i.indrelid = c.oid AND i.indisprimary
           ORDER BY a.attnum",
+        ),
         // Copied: the parameters are the statement's own.
         vec![
             Param::Text(read.schema.clone()),
@@ -443,8 +453,8 @@ async fn describe(
             code: "42P01".to_owned(),
             message: format!(
                 "relation {}.{} does not exist",
-                quote_identifier(&read.schema),
-                quote_identifier(&read.table)
+                Ident::quote(&read.schema),
+                Ident::quote(&read.table)
             ),
         });
     }
@@ -457,9 +467,9 @@ async fn describe(
             continue;
         };
         let json = match rows.text_at(row, 2).as_deref() {
-            Some("json") => Some(false),
-            Some("jsonb") => Some(true),
-            _ => None,
+            Some("json") => ColumnKind::Json,
+            Some("jsonb") => ColumnKind::Jsonb,
+            _ => ColumnKind::Other,
         };
         if rows.text_at(row, 3).is_some_and(|k| k == "true") {
             table.key.push(name.clone());
@@ -477,21 +487,23 @@ async fn describe(
 /// refuses fails the read with that SQLSTATE.
 async fn as_captured(
     held: &mut Held<'_>,
-    relation: &str,
+    relation: &Statement,
     table: &Table,
     key: &Map<String, Value>,
     deadline: Instant,
 ) -> Result<String, Failure> {
+    let current = Statement::join(
+        ", ",
+        CAPTURE_SETTINGS.iter().map(|(name, _)| {
+            sql!(
+                "pg_catalog.current_setting({name})",
+                name = Literal::quote(name)
+            )
+        }),
+    );
     let saved = run(
         held,
-        &format!(
-            "SELECT {}",
-            CAPTURE_SETTINGS
-                .iter()
-                .map(|(name, _)| format!("pg_catalog.current_setting({})", quote_literal(name)))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
+        &sql!("SELECT {current}", current = current),
         Vec::new(),
         Values::Text,
         deadline,
@@ -499,32 +511,38 @@ async fn as_captured(
     .await?;
     let saved: Vec<String> = saved.first_texts();
     let set = |values: &mut dyn Iterator<Item = (&str, &str)>| {
-        format!(
-            "SELECT {}",
-            values
-                .map(|(name, value)| format!(
-                    "pg_catalog.set_config({}, {}, true)",
-                    quote_literal(name),
-                    quote_literal(value)
-                ))
-                .collect::<Vec<_>>()
-                .join(", ")
-        )
+        let each = Statement::join(
+            ", ",
+            values.map(|(name, value)| {
+                sql!(
+                    "pg_catalog.set_config({name}, {value}, true)",
+                    name = Literal::quote(name),
+                    value = Literal::quote(value)
+                )
+            }),
+        );
+        sql!("SELECT {each}", each = each)
     };
     let pin = set(&mut CAPTURE_SETTINGS.iter().copied());
     run(held, &pin, Vec::new(), Values::Text, deadline).await?;
-    let built = table
-        .key
-        .iter()
-        .map(|c| format!("{}, vm_r.{}", quote_literal(c), quote_identifier(c)))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let built = Statement::join(
+        ", ",
+        table.key.iter().map(|c| {
+            sql!(
+                "{name}, vm_r.{column}",
+                name = Literal::quote(c),
+                column = Ident::quote(c)
+            )
+        }),
+    );
     let key_text = serde_json::to_string(key).map_err(|_| Failure::Unavailable)?;
     let captured = run(
         held,
-        &format!(
+        &sql!(
             "SELECT pg_catalog.jsonb_build_object({built})::pg_catalog.text
-               FROM pg_catalog.jsonb_populate_record(NULL::{relation}, $1::pg_catalog.jsonb) AS vm_r"
+               FROM pg_catalog.jsonb_populate_record(NULL::{relation}, $1::pg_catalog.jsonb) AS vm_r",
+            built = built,
+            relation = relation
         ),
         vec![Param::Text(key_text)],
         Values::Text,
@@ -587,30 +605,35 @@ impl FromRow for RecordedChange {
 
 /// The statement that reads `$1`, an array of `{"j": row, "z": [json-null
 /// columns]}`, into the table's present row type, one row each, in order.
-fn shape_statement(relation: &str, table: &Table) -> String {
-    let columns = table
-        .columns
-        .iter()
-        .map(|(name, json)| {
-            let column = quote_identifier(name);
+fn shape_statement(relation: &Statement, table: &Table) -> Statement {
+    let columns = Statement::join(
+        ", ",
+        table.columns.iter().map(|(name, json)| {
+            let column = Ident::quote(name);
             match json {
-                None => format!("vm_r.{column}"),
-                Some(binary) => format!(
+                ColumnKind::Other => sql!("vm_r.{column}", column = column),
+                ColumnKind::Json | ColumnKind::Jsonb => sql!(
                     "CASE WHEN (vm_u.e OPERATOR(pg_catalog.->) 'z') OPERATOR(pg_catalog.?) {name} \
                      THEN 'null'::pg_catalog.{kind} ELSE vm_r.{column} END AS {column}",
-                    name = quote_literal(name),
-                    kind = if *binary { "jsonb" } else { "json" },
+                    name = Literal::quote(name),
+                    kind = if *json == ColumnKind::Jsonb {
+                        "jsonb"
+                    } else {
+                        "json"
+                    },
+                    column = column,
                 ),
             }
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!(
+        }),
+    );
+    sql!(
         "SELECT {columns}
            FROM pg_catalog.jsonb_array_elements($1::pg_catalog.jsonb) WITH ORDINALITY AS vm_u(e, n)
           CROSS JOIN LATERAL pg_catalog.jsonb_populate_record(
                 NULL::{relation}, vm_u.e OPERATOR(pg_catalog.->) 'j') AS vm_r
-          ORDER BY vm_u.n"
+          ORDER BY vm_u.n",
+        columns = columns,
+        relation = relation
     )
 }
 

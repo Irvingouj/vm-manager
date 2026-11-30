@@ -1130,14 +1130,12 @@ impl Api {
             directory: prepared.directory.to_string_lossy().into_owned(),
         };
         let new_path = prepared.directory.clone();
-        let (made_marker, made_staging) = prepared.made();
         // Recorded before the statement is sent: a request its sender gives
         // up owes the same record and cleaning as one whose answer is lost.
         let ours = resource.expect_location_change_if_none_for(
             user.id.as_str(),
             new_path.clone(),
-            made_marker,
-            made_staging,
+            prepared.made(),
         );
         // Given back when this function ends, or when the request is given
         // up while the write is on its way.

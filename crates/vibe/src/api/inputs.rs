@@ -38,8 +38,8 @@ fn pairs_of(query: &str) -> Option<Vec<(String, String)>> {
         .map(|pair| {
             let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
             Some((
-                crate::percent::decode(key, true)?,
-                crate::percent::decode(value, true)?,
+                crate::percent::decode_with(key, crate::percent::Plus::Space)?,
+                crate::percent::decode_with(value, crate::percent::Plus::Space)?,
             ))
         })
         .collect()
@@ -257,7 +257,7 @@ impl<S: Send + Sync, E: Escaped> FromRequestParts<S> for RawSegment<E> {
 
     async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, ApiError> {
         let written = segment(parts, E::CAPTURE).ok_or(ApiError::Internal)?;
-        let decoded = crate::percent::decode(written, false)
+        let decoded = crate::percent::decode_with(written, crate::percent::Plus::Kept)
             .ok_or_else(|| ApiError::BadSegment(E::BROKEN.to_owned()))?;
         E::read(decoded)
             .map(Self)

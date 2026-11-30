@@ -8,7 +8,7 @@ use crate::credentials::{
     NotServed, Password as WhichPassword, open_own_password, seal_own_password,
 };
 use crate::log;
-use crate::platform_db::{Connection, DbError, FromRow, quote_identifier, quote_literal};
+use crate::platform_db::{Connection, DbError, FromRow, Ident, Literal, SearchPath, Verbatim, sql};
 
 use super::known::{FACTS, Facts, Known, Names, REPLACEMENT_EVERY, Secret, verifiers};
 use super::problem::{Problem, steps};
@@ -61,7 +61,7 @@ impl OwnDatabases {
         // The forgetting `forget` last did: a replacement began before it
         // must not put the own database back.
         let generation = self.generation(application);
-        held.mention(application, false);
+        held.mention(application, crate::log::Mention::OncePerMinute);
         if held.problem != NotServed::DoesNotOpen {
             return Err(Problem::NotServed);
         }
@@ -159,11 +159,14 @@ impl OwnDatabases {
                     (&names.runtime, &runtime_verifier),
                 ] {
                     transaction
-                        .batch_execute(&format!(
-                            "ALTER ROLE {} LOGIN PASSWORD {}",
-                            quote_identifier(role),
-                            quote_literal(verifier)
-                        ))
+                        .batch_execute(
+                            sql!(
+                                "ALTER ROLE {role} LOGIN PASSWORD {verifier}",
+                                role = Ident::quote(role),
+                                verifier = Literal::quote(verifier)
+                            )
+                            .sql(),
+                        )
                         .await?;
                 }
                 transaction.commit().await.map_err(DbError::from)
@@ -379,13 +382,19 @@ impl OwnDatabases {
                 for (role, rest) in [
                     (
                         &names.platform,
-                        format!("LOGIN PASSWORD {}", quote_literal(&platform_verifier)),
+                        sql!(
+                            "LOGIN PASSWORD {verifier}",
+                            verifier = Literal::quote(&platform_verifier)
+                        ),
                     ),
                     (
                         &names.runtime,
-                        format!("LOGIN PASSWORD {}", quote_literal(&runtime_verifier)),
+                        sql!(
+                            "LOGIN PASSWORD {verifier}",
+                            verifier = Literal::quote(&runtime_verifier)
+                        ),
                     ),
-                    (&names.owner, "NOLOGIN PASSWORD NULL".to_owned()),
+                    (&names.owner, sql!("NOLOGIN PASSWORD NULL")),
                 ] {
                     let exists: bool = transaction
                         .query_one(
@@ -399,17 +408,28 @@ impl OwnDatabases {
                     // role of this name is this platform's, by its name.
                     let verb = if exists { "ALTER" } else { "CREATE" };
                     transaction
-                        .batch_execute(&format!("{verb} ROLE {} {rest}", quote_identifier(role)))
+                        .batch_execute(
+                            sql!(
+                                "{verb} ROLE {role} {rest}",
+                                verb = verb,
+                                role = Ident::quote(role),
+                                rest = rest
+                            )
+                            .sql(),
+                        )
                         .await
                         ?;
                 }
                 transaction
-                    .batch_execute(&format!(
-                        "GRANT {platform} TO CURRENT_USER WITH INHERIT FALSE, SET TRUE;
+                    .batch_execute(
+                        sql!(
+                            "GRANT {platform} TO CURRENT_USER WITH INHERIT FALSE, SET TRUE;
                          GRANT {owner} TO {platform} WITH INHERIT TRUE, SET FALSE;",
-                        platform = quote_identifier(&names.platform),
-                        owner = quote_identifier(&names.owner),
-                    ))
+                            platform = Ident::quote(&names.platform),
+                            owner = Ident::quote(&names.owner),
+                        )
+                        .sql(),
+                    )
                     .await
                     ?;
                 transaction.commit().await.map_err(DbError::from)
@@ -422,17 +442,17 @@ impl OwnDatabases {
     /// by the platform's role of it; one an earlier attempt made is taken
     /// as it is.
     async fn create_database(&self, names: &Names) -> Result<(), Problem> {
-        let statement = format!(
-            "CREATE DATABASE {} OWNER {} TEMPLATE template0",
-            quote_identifier(&names.database),
-            quote_identifier(&names.platform)
+        let statement = sql!(
+            "CREATE DATABASE {database} OWNER {platform} TEMPLATE template0",
+            database = Ident::quote(&names.database),
+            platform = Ident::quote(&names.platform)
         );
         let created = self
             .platform
             .pool()
             .run(async |client: &mut Client| {
                 client
-                    .batch_execute(&statement)
+                    .batch_execute(statement.sql())
                     .await
                     .map_err(DbError::from)
             })
@@ -474,14 +494,17 @@ impl OwnDatabases {
                     Some(owner) if owner == names.platform => {}
                     Some(owner) if owner == names.owner => {
                         transaction
-                            .batch_execute(&format!(
-                                "GRANT {owner} TO CURRENT_USER WITH INHERIT TRUE, SET FALSE;
+                            .batch_execute(
+                                sql!(
+                                    "GRANT {owner} TO CURRENT_USER WITH INHERIT TRUE, SET FALSE;
                                  ALTER DATABASE {database} OWNER TO {platform};
                                  REVOKE {owner} FROM CURRENT_USER;",
-                                owner = quote_identifier(&names.owner),
-                                database = quote_identifier(&names.database),
-                                platform = quote_identifier(&names.platform),
-                            ))
+                                    owner = Ident::quote(&names.owner),
+                                    database = Ident::quote(&names.database),
+                                    platform = Ident::quote(&names.platform),
+                                )
+                                .sql(),
+                            )
                             .await
                             ?;
                     }
@@ -512,10 +535,10 @@ impl OwnDatabases {
         let step = steps::PRIVILEGES;
         Problem::within(steps::SET_UP, SETUP_TIMEOUT, async {
             let mut connection = self.connect_platform(names, known).await?;
-            let database = quote_identifier(&names.database);
-            let owner = quote_identifier(&names.owner);
-            let runtime = quote_identifier(&names.runtime);
-            let privileges = format!(
+            let database = Ident::quote(&names.database);
+            let owner = Ident::quote(&names.owner);
+            let runtime = Ident::quote(&names.runtime);
+            let privileges = sql!(
                 "COMMENT ON DATABASE {database} IS {comment};
                  ALTER DATABASE {database} RESET ALL;
                  REVOKE ALL ON DATABASE {database} FROM PUBLIC;
@@ -530,7 +553,10 @@ impl OwnDatabases {
                      GRANT USAGE, SELECT ON SEQUENCES TO {runtime};
                  ALTER DEFAULT PRIVILEGES FOR ROLE {owner}
                      GRANT USAGE ON SCHEMAS TO {runtime};",
-                comment = quote_literal(&format!("vibe application {application}")),
+                database = database,
+                owner = owner,
+                runtime = runtime,
+                comment = Literal::quote(&format!("vibe application {application}")),
             );
             let fail = |e: &tokio_postgres::Error| Problem::postgres(step, e);
             let transaction = connection
@@ -546,7 +572,7 @@ impl OwnDatabases {
                 .await
                 .map_err(|e| fail(&e))?;
             transaction
-                .batch_execute(&privileges)
+                .batch_execute(privileges.sql())
                 .await
                 .map_err(|e| fail(&e))?;
             let take_over = transaction
@@ -556,7 +582,7 @@ impl OwnDatabases {
             for row in &take_over {
                 let statement: &str = row.try_get("s").map_err(|e| fail(&e))?;
                 transaction
-                    .batch_execute(statement)
+                    .batch_execute(Verbatim::quoted_by_postgres(statement).sql())
                     .await
                     .map_err(|e| fail(&e))?;
             }
@@ -565,7 +591,7 @@ impl OwnDatabases {
                 .await
                 .map_err(|e| Problem::postgres(steps::SCHEMA, &e))?;
             transaction
-                .batch_execute(&vm_grants(&owner, &runtime))
+                .batch_execute(vm_grants(&owner, &runtime).sql())
                 .await
                 .map_err(|e| fail(&e))?;
             transaction.commit().await.map_err(|e| fail(&e))
@@ -668,14 +694,19 @@ impl OwnDatabases {
         names: &Names,
         known: &Known,
     ) -> Result<Connection, Problem> {
-        self.connect(names, &names.platform, &known.platform_password, true)
-            .await
-            .map_err(|e| Problem::unavailable(steps::CONNECT, &e))
+        self.connect(
+            names,
+            &names.platform,
+            &known.platform_password,
+            SearchPath::Pinned,
+        )
+        .await
+        .map_err(|e| Problem::unavailable(steps::CONNECT, &e))
     }
 
     /// A connection to the own database, logged in as `role`.
-    /// `pinned`: the session's search path is set in the startup packet to
-    /// the catalog alone (`pg_catalog, pg_temp`), which no setting of the
+    /// `search_path`: [`SearchPath::Pinned`] sets the session's search path in
+    /// the startup packet to the catalog alone (`pg_catalog, pg_temp`), which no setting of the
     /// database's or the role's (`ALTER DATABASE ... SET`, `ALTER ROLE ...
     /// SET`) overrides, so that nothing of the Application's (a function,
     /// an operator or a type in `public`) is found by a statement of the
@@ -686,7 +717,7 @@ impl OwnDatabases {
         names: &Names,
         role: &str,
         password: &Secret,
-        pinned: bool,
+        search_path: SearchPath,
     ) -> Result<Connection, DbError> {
         let mut config = Config::new();
         config
@@ -697,7 +728,7 @@ impl OwnDatabases {
             .dbname(&names.database)
             .application_name("vibe")
             .connect_timeout(CONNECT_TIMEOUT);
-        config.options(crate::platform_db::startup_options(pinned, None));
+        config.options(crate::platform_db::startup_options(search_path, None));
         Connection::open(&config, CONNECT_TIMEOUT).await
     }
 
@@ -720,15 +751,18 @@ impl OwnDatabases {
                     .and_then(|row| row.try_get("until"))
                     ?;
                 transaction
-                    .batch_execute(&format!(
-                        "ALTER ROLE {owner} RESET ALL;
+                    .batch_execute(
+                        sql!(
+                            "ALTER ROLE {owner} RESET ALL;
                          ALTER ROLE {owner} IN DATABASE {database} RESET ALL;
                          ALTER ROLE {owner} LOGIN PASSWORD {verifier} VALID UNTIL {until};",
-                        owner = quote_identifier(&names.owner),
-                        database = quote_identifier(&names.database),
-                        verifier = quote_literal(&verifier),
-                        until = quote_literal(&until),
-                    ))
+                            owner = Ident::quote(&names.owner),
+                            database = Ident::quote(&names.database),
+                            verifier = Literal::quote(&verifier),
+                            until = Literal::quote(&until),
+                        )
+                        .sql(),
+                    )
                     .await
                     ?;
                 transaction.commit().await.map_err(DbError::from)
@@ -748,10 +782,13 @@ impl OwnDatabases {
             .pool()
             .run(async |client: &mut Client| {
                 client
-                    .batch_execute(&format!(
-                        "ALTER ROLE {} NOLOGIN PASSWORD NULL",
-                        quote_identifier(&names.owner)
-                    ))
+                    .batch_execute(
+                        sql!(
+                            "ALTER ROLE {owner} NOLOGIN PASSWORD NULL",
+                            owner = Ident::quote(&names.owner)
+                        )
+                        .sql(),
+                    )
                     .await
                     .map_err(DbError::from)
             })

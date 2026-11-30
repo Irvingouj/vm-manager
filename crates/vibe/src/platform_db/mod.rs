@@ -17,6 +17,7 @@
 
 mod address;
 mod pool;
+mod sql;
 pub mod steps;
 
 use std::time::Duration;
@@ -28,6 +29,9 @@ use tokio_postgres::{Client, Row};
 pub use address::{AddressProblem, DatabaseAddress, FORM, Password, VARIABLE};
 pub(crate) use pool::Connection;
 pub use pool::{Pool, PoolLimits};
+#[doc(hidden)]
+pub(crate) use sql::__shown;
+pub(crate) use sql::{Ident, Literal, Statement, Verbatim, sql};
 
 use crate::log;
 
@@ -355,21 +359,22 @@ impl PlatformDatabase {
         if !still_open {
             return Ok(());
         }
-        let statement = format!(
-            "REVOKE CONNECT ON DATABASE {} FROM PUBLIC",
-            quote_identifier(address.database())
+        let statement = sql!(
+            "REVOKE CONNECT ON DATABASE {database} FROM PUBLIC",
+            database = Ident::quote(address.database())
         );
         log::report(&PlatformDatabaseOpen {
             database: address.database(),
             server: &address.server(),
-            statement: &statement,
+            statement: statement.sql(),
         });
         Err(OpenError::new(
             None,
             format!(
-                "the platform database \"{}\" lets every role connect (PUBLIC has CONNECT on it), and the role \"{}\" may not take that away: the roles of Applications' own databases could read the Change history there. Have its owner run: {statement}",
+                "the platform database \"{}\" lets every role connect (PUBLIC has CONNECT on it), and the role \"{}\" may not take that away: the roles of Applications' own databases could read the Change history there. Have its owner run: {}",
                 address.database(),
-                address.role()
+                address.role(),
+                statement.sql()
             ),
         ))
     }
@@ -409,16 +414,27 @@ async fn public_may_connect(client: &Client) -> Result<bool, DbError> {
 }
 
 /// The startup option every connection of the program's own carries, so that
-/// [`quote_literal`] is right: with `standard_conforming_strings` on, a
+/// [`Literal::quote`] is right: with `standard_conforming_strings` on, a
 /// backslash in a literal is an ordinary character.
 pub(crate) const CONFORMING_STRINGS: &str = "-c standard_conforming_strings=on";
 
+/// What a connection of the program's own looks names up by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SearchPath {
+    /// The database's and the role's own.
+    Usual,
+    /// Set in the startup packet to the catalog alone (`pg_catalog,
+    /// pg_temp`), which no setting of the database's or the role's
+    /// overrides.
+    Pinned,
+}
+
 /// The startup options of a connection of the program's own: always the
-/// conforming strings; the search path pinned to the catalog when `pinned`;
-/// the server ending a statement or a lock wait at `limit` when there is one.
-pub(crate) fn startup_options(pinned: bool, limit: Option<Duration>) -> String {
+/// conforming strings; the search path as `search_path` says; the server
+/// ending a statement or a lock wait at `limit` when there is one.
+pub(crate) fn startup_options(search_path: SearchPath, limit: Option<Duration>) -> String {
     let mut options = CONFORMING_STRINGS.to_owned();
-    if pinned {
+    if search_path == SearchPath::Pinned {
         options.push_str(" -c search_path=pg_catalog,pg_temp");
     }
     if let Some(limit) = limit {
@@ -430,7 +446,7 @@ pub(crate) fn startup_options(pinned: bool, limit: Option<Duration>) -> String {
 
 fn config(address: &DatabaseAddress, limits: &PoolLimits) -> tokio_postgres::Config {
     let mut config = address.config(limits.connect);
-    config.options(startup_options(false, Some(limits.operation)));
+    config.options(startup_options(SearchPath::Usual, Some(limits.operation)));
     config
 }
 
@@ -443,7 +459,10 @@ async fn create_database(address: &DatabaseAddress, limits: &PoolLimits) -> Resu
         .await
         .map_err(|e| cannot_connect(&maintenance, &e))?;
     supported(&connection, &maintenance, limits.operation).await?;
-    let statement = format!("CREATE DATABASE {}", quote_identifier(address.database()));
+    let statement = sql!(
+        "CREATE DATABASE {database}",
+        database = Ident::quote(address.database())
+    );
     let created = tokio::time::timeout(
         limits.operation,
         connection_execute(&connection, &statement),
@@ -530,10 +549,10 @@ async fn supported(
     })
 }
 
-async fn connection_execute(connection: &Connection, statement: &str) -> Result<(), DbError> {
+async fn connection_execute(connection: &Connection, statement: &Statement) -> Result<(), DbError> {
     connection
         .client()
-        .batch_execute(statement)
+        .batch_execute(statement.sql())
         .await
         .map_err(DbError::from)
 }
@@ -574,28 +593,6 @@ fn cannot_connect_words(address: &DatabaseAddress, error: &DbError) -> String {
 /// The longest a Postgres identifier (a role, a database, a schema, a table)
 /// may be, in bytes: Postgres cuts longer ones.
 pub(crate) const IDENTIFIER_BYTES: usize = 63;
-
-/// `name` as a Postgres identifier in double quotes: the crate's own
-/// `escape_identifier` (libpq's `PQescapeInternal`), which doubles each `"`
-/// and leaves a backslash and a NUL as they are (read from
-/// postgres-protocol 0.6.12, `escape/mod.rs`).
-pub(crate) fn quote_identifier(name: &str) -> String {
-    postgres_protocol::escape::escape_identifier(name)
-}
-
-/// `text` as a Postgres string literal, with each single quote doubled.
-/// Right only on a connection whose `standard_conforming_strings` is on
-/// (a backslash is then an ordinary character): every connection of the
-/// program's own sets it as a startup option ([`CONFORMING_STRINGS`], in
-/// `DatabaseAddress::config`, the platform pool's options, the own-database
-/// provisioning and relay connections).
-/// Ours, and not the crate's `escape_literal`, which for a text holding a
-/// backslash writes ` E'..'` (a leading space, `E`, and each backslash
-/// doubled) where this writes `'..'` (read from postgres-protocol 0.6.12,
-/// `escape/mod.rs`): the statement's bytes would change.
-pub(crate) fn quote_literal(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "''"))
-}
 
 /// A `Row`'s column called `name` (its label in the statement's `SELECT`,
 /// `AS` where it is an expression or would repeat in a join), with the
@@ -667,9 +664,11 @@ pub(crate) mod testing {
 
 /// `SET LOCAL` of a statement and a lock timeout of `limit`, for a
 /// transaction whose statements Postgres must end then.
-pub(crate) fn statement_timeout(limit: Duration) -> String {
-    let ms = limit.as_millis();
-    format!("SET LOCAL statement_timeout = {ms}; SET LOCAL lock_timeout = {ms}")
+pub(crate) fn statement_timeout(limit: Duration) -> Statement {
+    sql!(
+        "SET LOCAL statement_timeout = {ms}; SET LOCAL lock_timeout = {ms}",
+        ms = limit.as_millis()
+    )
 }
 
 /// A read-only transaction on `client` whose statements and lock waits
@@ -681,7 +680,9 @@ pub(crate) async fn read_only_within<'a>(
     limit: Duration,
 ) -> Result<tokio_postgres::Transaction<'a>, DbError> {
     let transaction = client.build_transaction().read_only(true).start().await?;
-    transaction.batch_execute(&statement_timeout(limit)).await?;
+    transaction
+        .batch_execute(statement_timeout(limit).sql())
+        .await?;
     Ok(transaction)
 }
 
@@ -730,52 +731,6 @@ mod tests {
         );
     }
 
-    /// What `quote_identifier` was before it called the crate.
-    fn old_quote_identifier(name: &str) -> String {
-        format!("\"{}\"", name.replace('"', "\"\""))
-    }
-
-    #[test]
-    fn quote_identifier_writes_what_the_hand_written_one_did() {
-        let mut names: Vec<String> = [
-            "",
-            "a",
-            "\"",
-            "\"\"",
-            "a\"b\"c",
-            "back\\slash",
-            "\\\"",
-            "nul\0inside",
-            "\0",
-            "'single'",
-            "ünï-日本語-🦀",
-            "\"é\"日\"",
-            "Vm-Platform",
-            "with space and ; -- /* */",
-        ]
-        .iter()
-        .map(|name| (*name).to_owned())
-        .collect();
-        for byte in 0..=u8::MAX {
-            names.push(char::from(byte).to_string());
-            names.push(format!("a{}\"{}", char::from(byte), char::from(byte)));
-        }
-        names.push("x".repeat(63));
-        names.push("\"".repeat(63));
-        for name in &names {
-            assert_eq!(
-                quote_identifier(name),
-                old_quote_identifier(name),
-                "{name:?}"
-            );
-            assert_eq!(
-                postgres_protocol::escape::escape_identifier(name),
-                old_quote_identifier(name),
-                "the crate, {name:?}"
-            );
-        }
-    }
-
     /// The texts the hand-written `Display`s gave (HEAD): the message.
     #[test]
     fn db_error_and_open_error_print_their_message() {
@@ -799,34 +754,22 @@ mod tests {
     }
 
     #[test]
-    fn identifiers_are_quoted() {
-        assert_eq!(quote_identifier("Vm-Platform"), "\"Vm-Platform\"");
-        assert_eq!(quote_identifier("a\"b"), "\"a\"\"b\"");
-    }
-
-    #[test]
-    fn literals_double_their_quotes() {
-        assert_eq!(quote_literal("it's"), "'it''s'");
-        assert_eq!(quote_literal(r"a\'b"), r"'a\''b'");
-    }
-
-    #[test]
     fn startup_options_always_set_conforming_strings() {
         let two = Duration::from_secs(2);
         assert_eq!(
-            startup_options(false, Some(two)),
+            startup_options(SearchPath::Usual, Some(two)),
             "-c standard_conforming_strings=on -c statement_timeout=2000 -c lock_timeout=2000"
         );
         assert_eq!(
-            startup_options(true, None),
+            startup_options(SearchPath::Pinned, None),
             "-c standard_conforming_strings=on -c search_path=pg_catalog,pg_temp"
         );
         assert_eq!(
-            startup_options(true, Some(two)),
+            startup_options(SearchPath::Pinned, Some(two)),
             "-c standard_conforming_strings=on -c search_path=pg_catalog,pg_temp -c statement_timeout=2000 -c lock_timeout=2000"
         );
         assert_eq!(
-            startup_options(false, None),
+            startup_options(SearchPath::Usual, None),
             "-c standard_conforming_strings=on"
         );
     }

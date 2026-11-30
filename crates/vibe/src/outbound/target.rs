@@ -125,21 +125,21 @@ impl Target {
         self.port == other.port && self.host == other.host
     }
 
-    /// Whether the host is the installation's own: `domain` or a name
-    /// beneath it, whatever the port. With `bare` false the domain itself is
-    /// not (the local run's `localhost`: only the names beneath it are its
-    /// own addresses).
-    pub fn is_platform(&self, domain: &str, bare: bool) -> bool {
+    /// Whether the host is the installation's own: its domain or a name
+    /// beneath it, whatever the port. Where the domain itself is not its own
+    /// (`Itself::bare` is false: the local run's `localhost`, only the names
+    /// beneath it are its own addresses) the domain alone is not.
+    pub fn is_platform(&self, itself: &super::Itself) -> bool {
         let Where::Name(name) = &self.host else {
             return false;
         };
         let name = name.trim_end_matches('.');
-        let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+        let domain = itself.domain.trim_end_matches('.').to_ascii_lowercase();
         if domain.is_empty() {
             return false;
         }
         if name == domain {
-            return bare;
+            return itself.bare;
         }
         name.strip_suffix(domain.as_str())
             .is_some_and(|before| before.ends_with('.'))
@@ -149,6 +149,14 @@ impl Target {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn installation(domain: &str, bare: bool) -> super::super::Itself {
+        super::super::Itself {
+            domain: domain.into(),
+            bare,
+            local: false,
+        }
+    }
 
     fn target(text: &str) -> Target {
         read(text).unwrap_or_else(|e| panic!("{text:?} is not https: {e:?}"))
@@ -226,7 +234,10 @@ mod tests {
             "https://vm.test./",
             "https://app.vm.test./",
         ] {
-            assert!(target(text).is_platform("vm.test", true), "{text}");
+            assert!(
+                target(text).is_platform(&installation("vm.test", true)),
+                "{text}"
+            );
         }
         for text in [
             "https://notvm.test/",
@@ -235,12 +246,17 @@ mod tests {
             "https://[::1]/",
             "https://127.0.0.1/",
         ] {
-            assert!(!target(text).is_platform("vm.test", true), "{text}");
+            assert!(
+                !target(text).is_platform(&installation("vm.test", true)),
+                "{text}"
+            );
         }
         // The local run: names beneath `localhost` are its own, `localhost`
         // itself is not.
-        assert!(target("https://app.localhost:1234/").is_platform("localhost", false));
-        assert!(!target("https://localhost:1234/").is_platform("localhost", false));
+        assert!(
+            target("https://app.localhost:1234/").is_platform(&installation("localhost", false))
+        );
+        assert!(!target("https://localhost:1234/").is_platform(&installation("localhost", false)));
     }
 
     #[test]

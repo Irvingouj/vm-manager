@@ -11,7 +11,7 @@ use crate::application_name::ApplicationName;
 use crate::executor::{self, IdentityKey};
 use crate::log;
 use crate::migration_text::{self, MigrationRule};
-use crate::platform_db::{FromRow, all};
+use crate::platform_db::{FromRow, SearchPath, Verbatim, all};
 
 use super::known::{Known, Names, Secret};
 use super::problem::{Migration, Problem, Recorded, continues, steps};
@@ -165,7 +165,18 @@ impl OwnDatabases {
     async fn apply(&self, work: &Work<'_>) -> Result<(), Problem> {
         let mut learnt = Learnt::new();
         for run in 1..=RUNS {
-            match self.run(work, &learnt, run == RUNS).await? {
+            match self
+                .run(
+                    work,
+                    &learnt,
+                    if run == RUNS {
+                        Round::Last
+                    } else {
+                        Round::Learning
+                    },
+                )
+                .await?
+            {
                 Ran::Committed => return Ok(()),
                 Ran::Learnt(found) => {
                     for (statement, tables) in found {
@@ -182,7 +193,7 @@ impl OwnDatabases {
     /// One run of [`Self::apply`], on a session of its own: committed, or
     /// undone with what it learnt of the statements that write tables anew
     /// (blackbox/CONTRACT.md, "A statement may run more than once").
-    /// `learnt` is what earlier runs did; in the `last` run, a statement
+    /// `learnt` is what earlier runs did; in the [`Round::Last`] run, a statement
     /// seen to write anew a table it was not known to is refused
     /// (`rewrite-unsteady`).
     ///
@@ -203,7 +214,7 @@ impl OwnDatabases {
     /// would run with the reader's rights. What they read is kept in `vm`
     /// by functions that need the migration's [`executor::RewriteToken`],
     /// which only these statements carry, as a parameter.
-    async fn run(&self, work: &Work<'_>, learnt: &Learnt, last: bool) -> Result<Ran, Problem> {
+    async fn run(&self, work: &Work<'_>, learnt: &Learnt, round: Round) -> Result<Ran, Problem> {
         let deadline = work.deadline;
         let timed_out = || Problem::timed_out(steps::MIGRATE, MIGRATION_TIMEOUT);
         let unwritten = || Problem::Unavailable {
@@ -213,7 +224,12 @@ impl OwnDatabases {
         let unavailable = |e: &tokio_postgres::Error| Problem::postgres(steps::MIGRATE, e);
         let mut connection = tokio::time::timeout_at(
             deadline,
-            self.connect(work.names, &work.names.owner, work.password, false),
+            self.connect(
+                work.names,
+                &work.names.owner,
+                work.password,
+                SearchPath::Usual,
+            ),
         )
         .await
         .map_err(|_| timed_out())?
@@ -387,9 +403,10 @@ impl OwnDatabases {
                 // (one statement per Parse, which Postgres refuses to hold
                 // two), sent at once, answered in order. If the statement
                 // fails, the question fails after it.
+                let written = Verbatim::as_written(statement);
                 let (ran, after) = within(deadline, &cancel, async {
                     let (ran, after) = tokio::join!(
-                        transaction.query_typed(statement, &[]),
+                        transaction.query_typed(written.sql(), &[]),
                         transaction.query_typed_one(
                             "SELECT vm.transaction_key() AS transaction_key, vm.rewrites_seen() AS rewrites_seen",
                             &[]
@@ -442,7 +459,7 @@ impl OwnDatabases {
                         }
                     }
                     if !new.is_empty() {
-                        if last {
+                        if round == Round::Last {
                             let mut tables: Vec<String> = remembered
                                 .into_iter()
                                 .flatten()
@@ -712,6 +729,16 @@ impl OwnDatabases {
 /// The most runs of a Version's migrations (blackbox/CONTRACT.md, "A
 /// statement may run more than once").
 const RUNS: usize = 5;
+
+/// Which run of [`RUNS`] one is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Round {
+    /// One that learns what it can and is undone.
+    Learning,
+    /// The one before giving up: a statement seen to write anew a table it
+    /// was not known to is refused.
+    Last,
+}
 
 /// What runs of a Version's migrations learnt: for each statement (the
 /// migration's place in the list, the statement's in the migration, its

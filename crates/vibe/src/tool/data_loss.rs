@@ -333,6 +333,16 @@ pub(super) struct Decision {
     pub destroyed: Vec<(usize, Destroyed)>,
 }
 
+/// Whether the statements that destroy rows (a DELETE, a TRUNCATE) are
+/// counted among what is lost.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Rows {
+    /// They are: a migration already written.
+    Counted,
+    /// They are not: a migration just generated.
+    Ignored,
+}
+
 /// What the migration `text`, whose statements are `statements`, destroys:
 /// [`found`], and with `rows` also what it deletes or truncates; a change
 /// of type compared with the types of the snapshot before it, which
@@ -342,10 +352,10 @@ pub(super) fn decide(
     text: &str,
     statements: &[Parsed],
     previous_snapshot: impl FnOnce() -> Option<Vec<u8>>,
-    rows: bool,
+    rows: Rows,
 ) -> Decision {
     let mut all = found(text, statements);
-    if rows {
+    if rows == Rows::Counted {
         all.extend(rows_found(statements));
         // Stable: the order of the statements, and within one its own.
         all.sort_by_key(|(index, _)| *index);

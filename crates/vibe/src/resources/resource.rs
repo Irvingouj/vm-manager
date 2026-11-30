@@ -246,9 +246,9 @@ impl Resource {
     }
 
     /// Writes the `resource-unusable` record of this Resource now, unless
-    /// it was written less than a minute ago; and `force` writes it
-    /// whatever was written before (the start's record, for each).
-    pub fn mention_unserved(&self, force: bool) {
+    /// it was written less than a minute ago; and [`log::Mention::Always`]
+    /// writes it whatever was written before (the start's record, for each).
+    pub fn mention_unserved(&self, how: log::Mention) {
         let Reach::Database(state) = &self.reach else {
             return;
         };
@@ -257,7 +257,7 @@ impl Resource {
             return;
         };
         let problem = unserved.problem;
-        if !unserved.said.claim_unless_forced(force, log::MENTION_EVERY) {
+        if !how.claim(&unserved.said) {
             return;
         }
         drop(state);
@@ -419,8 +419,7 @@ impl Resource {
         &self,
         by: &str,
         path: std::path::PathBuf,
-        made_marker: bool,
-        made_staging: bool,
+        made: crate::storage::Made,
     ) -> bool {
         let mut pending = self.location_change.lock();
         if pending
@@ -432,8 +431,7 @@ impl Resource {
         *pending = Some(PendingLocation {
             by: by.to_owned(),
             path,
-            made_marker,
-            made_staging,
+            made,
         });
         true
     }

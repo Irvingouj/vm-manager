@@ -1069,15 +1069,25 @@ enum Opened {
     Dev(control::Found),
 }
 
+/// Whether the local state is started over: a reset's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Start {
+    /// What the last run left is used.
+    Resume,
+    /// The data is emptied and made anew (every local Storage folder too,
+    /// its marks kept).
+    Fresh,
+}
+
 /// The beginning `vibe request` and `vibe local reset` share: the tools, the
 /// programs, the project's lock (answering the `vibe dev` that holds it), the
-/// private Postgres (`fresh`: started over) and a Live on it.
+/// private Postgres ([`Start::Fresh`]: started over) and a Live on it.
 async fn open_alone(
     base: &Base<'_>,
     progress: &Progress,
     held: &Held,
     tried: Option<&control::Found>,
-    fresh: bool,
+    start: Start,
 ) -> Result<Opened, Ending> {
     let packages = run::tools(base, progress).await?;
     let programs = run::programs(base, progress).await?;
@@ -1085,7 +1095,7 @@ async fn open_alone(
     if let Some(dev) = run::lock_project(base, &local, progress, held, tried).await? {
         return Ok(Opened::Dev(dev));
     }
-    let pg = run::start_server(base, &programs, progress, held, fresh).await?;
+    let pg = run::start_server(base, &programs, progress, held, start).await?;
     let live = Live::open(&pg, base.project, one_request(), base.who).await?;
     Ok(Opened::Own(Box::new((packages, pg, live))))
 }
@@ -1100,12 +1110,13 @@ async fn request_alone(
     held: &Held,
     tried: Option<&control::Found>,
 ) -> Result<Alone, Ending> {
-    let (packages, pg, live) = match open_alone(base, progress, held, tried, false).await? {
+    let (packages, pg, live) = match open_alone(base, progress, held, tried, Start::Resume).await? {
         Opened::Own(opened) => *opened,
         Opened::Dev(dev) => return Ok(Alone::Dev(dev)),
     };
     let done = async {
-        let brought = run::bring_up(base, &pg, &live, file, &packages, progress, false).await?;
+        let brought =
+            run::bring_up(base, &pg, &live, file, &packages, progress, Start::Resume).await?;
         let Some(user) = file.user(wanted.user) else {
             return Err(run::no_such_test_user(file, wanted.user));
         };
@@ -1331,7 +1342,7 @@ async fn read_alone(
     if let Some(dev) = run::lock_project(base, &local, progress, held, tried).await? {
         return Ok(Alone::Dev(dev));
     }
-    let pg = run::start_server(base, &programs, progress, held, false).await?;
+    let pg = run::start_server(base, &programs, progress, held, Start::Resume).await?;
     progress.set(Stage::Reading);
     let database = Arc::new(
         PlatformDatabase::open(
@@ -1464,11 +1475,11 @@ async fn reset_alone(
     held: &Held,
     tried: Option<&control::Found>,
 ) -> Result<Alone, Ending> {
-    let (packages, pg, live) = match open_alone(base, progress, held, tried, true).await? {
+    let (packages, pg, live) = match open_alone(base, progress, held, tried, Start::Fresh).await? {
         Opened::Own(opened) => *opened,
         Opened::Dev(dev) => return Ok(Alone::Dev(dev)),
     };
-    let brought = run::bring_up(base, &pg, &live, file, &packages, progress, true).await;
+    let brought = run::bring_up(base, &pg, &live, file, &packages, progress, Start::Fresh).await;
     live.close().await;
     Ok(Alone::Did(reset_output(&brought?)?))
 }
