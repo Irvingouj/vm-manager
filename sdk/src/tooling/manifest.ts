@@ -70,8 +70,8 @@ const HOW =
   'manifest.ts must hold exactly one call: export default defineManifest({ name: "...", description: "...", resources: { ... } }).';
 
 function failure(file: string, source: ts.SourceFile | null, error: ManifestError): { error: ManifestProblem } {
-  let line = null;
-  let column = null;
+  let line: number | null = null;
+  let column: number | null = null;
   if (source !== null && error.node !== null) {
     const at = source.getLineAndCharacterOfPosition(error.node.getStart(source));
     line = at.line + 1;
@@ -198,7 +198,7 @@ function literal(node: ts.Node, source: ts.SourceFile, where: string): Read {
         throw notLiteral(property, source, "a method or accessor", `in ${where}, an entry`);
       }
       const name = property.name;
-      let key;
+      let key: string;
       if (ts.isIdentifier(name) || ts.isStringLiteral(name) || ts.isNoSubstitutionTemplateLiteral(name)) {
         key = name.text;
       } else if (ts.isNumericLiteral(name)) {

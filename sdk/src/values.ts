@@ -313,10 +313,9 @@ const ELEMENT = new Map<number, number>([
   ].map((oid): [number, number] => [oid, 0]),
 ]);
 
-/** One value as Postgres printed it, read as node-postgres with Drizzle's parsers would. */
-export function decodeValue(type: unknown, text: unknown): unknown {
-  if (text === null || text === undefined) return null;
-  if (typeof text !== "string") return text;
+/** One value as Postgres printed it (null for NULL), read as node-postgres with Drizzle's parsers would. */
+export function decodeValue(type: number, text: string | null): unknown {
+  if (text === null) return null;
   switch (type) {
     case BOOL:
       return text === "t" || text === "true";
@@ -328,32 +327,28 @@ export function decodeValue(type: unknown, text: unknown): unknown {
     case FLOAT8:
       return Number.parseFloat(text);
     default: {
-      const element = typeof type === "number" ? ELEMENT.get(type) : undefined;
+      const element = ELEMENT.get(type);
       if (element === undefined) return text;
       return parseArray(text, (item) => decodeValue(element, item));
     }
   }
 }
 
-/** Every row (an array of texts) read by the types of its columns. */
-export function decodeRows(types: unknown, rows: readonly unknown[]): unknown[][] {
-  const typed = isList(types) ? types : null;
-  const out: unknown[][] = new Array(rows.length);
-  for (let r = 0; r < rows.length; r += 1) {
-    const row = rows[r];
-    const cells = isList(row) ? row : [];
-    const values: unknown[] = new Array(cells.length);
-    for (let c = 0; c < cells.length; c += 1) values[c] = typed === null ? cells[c] : decodeValue(typed[c], cells[c]);
-    out[r] = values;
-  }
-  return out;
+/**
+ * Every row (one text or null for each column) read by the types of its
+ * columns. Each row has a cell for each type: wire.ts checks it.
+ */
+export function decodeRows(types: readonly number[], rows: readonly (readonly (string | null)[])[]): unknown[][] {
+  return rows.map((row) => types.map((type, column) => decodeValue(type, row[column] ?? null)));
 }
 
 /** Rows as objects by column name, as node-postgres gives them when not asked for arrays. */
-export function rowsAsObjects(columns: readonly unknown[], rows: readonly (readonly unknown[])[]): Record<string, unknown>[] {
+export function rowsAsObjects(columns: readonly string[], rows: readonly (readonly unknown[])[]): Record<string, unknown>[] {
   return rows.map((row) => {
     const object: Record<string, unknown> = {};
-    for (let c = 0; c < columns.length; c += 1) object[String(columns[c])] = row[c];
+    columns.forEach((name, column) => {
+      object[name] = row[column];
+    });
     return object;
   });
 }

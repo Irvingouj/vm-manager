@@ -330,12 +330,10 @@ const ELEMENT = new Map([
         1187, 1270, 1561, 1563, 1041, 651, 1040, 775, 791, 3643,
     ].map((oid) => [oid, 0]),
 ]);
-/** One value as Postgres printed it, read as node-postgres with Drizzle's parsers would. */
+/** One value as Postgres printed it (null for NULL), read as node-postgres with Drizzle's parsers would. */
 export function decodeValue(type, text) {
-    if (text === null || text === undefined)
+    if (text === null)
         return null;
-    if (typeof text !== "string")
-        return text;
     switch (type) {
         case BOOL:
             return text === "t" || text === "true";
@@ -347,33 +345,27 @@ export function decodeValue(type, text) {
         case FLOAT8:
             return Number.parseFloat(text);
         default: {
-            const element = typeof type === "number" ? ELEMENT.get(type) : undefined;
+            const element = ELEMENT.get(type);
             if (element === undefined)
                 return text;
             return parseArray(text, (item) => decodeValue(element, item));
         }
     }
 }
-/** Every row (an array of texts) read by the types of its columns. */
+/**
+ * Every row (one text or null for each column) read by the types of its
+ * columns. Each row has a cell for each type: wire.ts checks it.
+ */
 export function decodeRows(types, rows) {
-    const typed = isList(types) ? types : null;
-    const out = new Array(rows.length);
-    for (let r = 0; r < rows.length; r += 1) {
-        const row = rows[r];
-        const cells = isList(row) ? row : [];
-        const values = new Array(cells.length);
-        for (let c = 0; c < cells.length; c += 1)
-            values[c] = typed === null ? cells[c] : decodeValue(typed[c], cells[c]);
-        out[r] = values;
-    }
-    return out;
+    return rows.map((row) => types.map((type, column) => decodeValue(type, row[column] ?? null)));
 }
 /** Rows as objects by column name, as node-postgres gives them when not asked for arrays. */
 export function rowsAsObjects(columns, rows) {
     return rows.map((row) => {
         const object = {};
-        for (let c = 0; c < columns.length; c += 1)
-            object[String(columns[c])] = row[c];
+        columns.forEach((name, column) => {
+            object[name] = row[column];
+        });
         return object;
     });
 }

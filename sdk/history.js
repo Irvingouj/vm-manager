@@ -17,7 +17,8 @@
 // `mapToDriverValue` and `mapFromDriverValue`.
 import { getTableColumns, is } from "drizzle-orm";
 import { getTableConfig, PgTable } from "drizzle-orm/pg-core";
-import { decodeRows, encodeParam, isList, memberOf } from "./values.js";
+import { decodeRows, encodeParam, memberOf } from "./values.js";
+import { historyOf } from "./wire.js";
 /** What `history` forced onto a shared database's handle throws. */
 export const NOT_SHARED = "Change history is kept only in the own database: call history(...) on ctx.user().ownDb() or ctx.app().ownDb()";
 const DEFAULT_LIMIT = 100;
@@ -107,20 +108,14 @@ function optionsOf(options) {
  * their database names, in the order they were recorded.
  */
 function changedOf(table, properties, names) {
-    const recorded = new Set(names.filter((name) => typeof name === "string"));
+    const recorded = new Set(names);
     const declared = table.columns.filter(({ column }) => recorded.has(column.name)).map(({ property }) => property);
     const others = [...recorded].filter((name) => !properties.has(name));
     return [...declared, ...others];
 }
-// BOUNDARY (counted in sdk/boundaries.json): the host's answer
-// is an untyped value whose shape blackbox/CONTRACT.md fixes.
-const wireChange = (change) => change;
-/** One change as the host answered it, as a `Change`. */
-function changeOf(table, properties, at, types, given) {
-    const change = wireChange(given);
+/** One change as the host answered it (wire.ts has checked it), as a `Change`. */
+function changeOf(table, properties, at, types, change) {
     const rowOf = (values) => {
-        if (!isList(values))
-            return null;
         const [decoded] = decodeRows(types, [values]);
         const out = {};
         for (const { property, column } of table.columns) {
@@ -131,23 +126,70 @@ function changeOf(table, properties, at, types, given) {
         }
         return out;
     };
-    const structure = change.kind === "structure";
-    // BOUNDARY (counted): `Change<T>` is a union by `kind`, and the rows are
-    // read in the table's present shape, which only the Drizzle table knows.
-    return {
-        id: change.id,
-        at: new Date(change.at),
-        kind: change.kind,
-        old: structure ? null : rowOf(change.old),
-        new: structure ? null : rowOf(change.new),
-        changed: isList(change.changed) ? changedOf(table, properties, change.changed) : null,
-        userId: change.user_id,
-        application: change.application,
-        actor: change.actor,
-        request: change.request,
-        migration: change.migration,
-        structure: structure ? change.structure : null,
-    };
+    // The properties are in the order the Change type lists them.
+    const when = new Date(change.at);
+    switch (change.kind) {
+        case "insert":
+            return {
+                id: change.id,
+                at: when,
+                kind: "insert",
+                old: null,
+                new: rowOf(change.new),
+                changed: null,
+                userId: change.userId,
+                application: change.application,
+                actor: change.actor,
+                request: change.request,
+                migration: change.migration,
+                structure: null,
+            };
+        case "update":
+            return {
+                id: change.id,
+                at: when,
+                kind: "update",
+                old: rowOf(change.old),
+                new: rowOf(change.new),
+                changed: changedOf(table, properties, change.changed),
+                userId: change.userId,
+                application: change.application,
+                actor: change.actor,
+                request: change.request,
+                migration: change.migration,
+                structure: null,
+            };
+        case "delete":
+            return {
+                id: change.id,
+                at: when,
+                kind: "delete",
+                old: rowOf(change.old),
+                new: null,
+                changed: null,
+                userId: change.userId,
+                application: change.application,
+                actor: change.actor,
+                request: change.request,
+                migration: change.migration,
+                structure: null,
+            };
+        case "structure":
+            return {
+                id: change.id,
+                at: when,
+                kind: "structure",
+                old: null,
+                new: null,
+                changed: null,
+                userId: change.userId,
+                application: change.application,
+                actor: change.actor,
+                request: change.request,
+                migration: change.migration,
+                structure: change.structure,
+            };
+    }
 }
 /**
  * `history(table, key?, options?)` through `run(operation, args)`, which
@@ -170,13 +212,8 @@ export async function readHistory(run, target, table, key, options) {
         args.key = keyed;
     if (checked.before !== undefined)
         args.before = checked.before;
-    const result = await run("history", args);
-    const given = memberOf(result, "columns");
-    const columns = isList(given) ? given : [];
-    const at = new Map(columns.map((name, i) => [name, i]));
+    const answer = historyOf(await run("history", args));
+    const at = new Map(answer.columns.map((name, i) => [name, i]));
     const properties = new Map(described.columns.map(({ property, column }) => [column.name, property]));
-    const found = memberOf(result, "changes");
-    const changes = isList(found) ? found : [];
-    const types = memberOf(result, "types");
-    return changes.map((change) => changeOf(described, properties, at, types, change));
+    return answer.changes.map((change) => changeOf(described, properties, at, answer.types, change));
 }

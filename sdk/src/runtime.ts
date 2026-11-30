@@ -17,8 +17,9 @@ import { PgProxyTransaction, PgRemoteDatabase, PgRemoteSession, type PreparedQue
 import { failedOf, OperationFailed, Refused, refusedOf } from "./errors.js";
 import { NOT_SHARED, type OwnTarget, readHistory } from "./history.js";
 import { type Run, storageHandle } from "./storage.js";
-import type { DeclaredAccess, Manifest, TrustedContext } from "./types.js";
-import { decodeRows, encodeParam, hasOwn, isList, memberOf, operationOf, rowsAsObjects } from "./values.js";
+import type { DeclaredAccess, Storage } from "./types.js";
+import { decodeRows, encodeParam, hasOwn, memberOf, operationOf, rowsAsObjects } from "./values.js";
+import { isUnreadable, tableOf, unreadable } from "./wire.js";
 
 const freeze = Object.freeze;
 
@@ -60,7 +61,7 @@ function settle(answer: unknown): unknown {
   if (hasOwn(answer, "ok")) return answer.ok;
   if (hasOwn(answer, "refused")) throw refusedOf(answer.refused);
   if (hasOwn(answer, "error")) throw failedOf(answer.error);
-  throw new Error("the platform answered the operation with something the SDK cannot read");
+  throw unreadable();
 }
 
 /** One host operation: its answer's `ok`, or the rejection. */
@@ -71,7 +72,7 @@ const run: Run = async (operation, args) => settle(await invoke(operation, args)
  * operation, `query` for a select and `execute` otherwise, its values asked
  * for as text and read as Drizzle's columns expect them.
  */
-function callback(target: object) {
+function callback(target: Readonly<Record<string, unknown>>) {
   return async (sql: string, params: unknown[], method: "all" | "execute"): Promise<{ rows: unknown[] }> => {
     const answer = await invoke(operationOf(sql), {
       ...target,
@@ -79,23 +80,21 @@ function callback(target: object) {
       params: params.map(encodeParam),
       values: "text",
     });
-    const result = settle(answer);
-    const given = memberOf(result, "rows");
-    const columns = memberOf(result, "columns");
-    const rows = decodeRows(memberOf(result, "types"), isList(given) ? given : []);
-    return { rows: method === "all" ? rows : rowsAsObjects(isList(columns) ? columns : [], rows) };
+    const table = tableOf(settle(answer));
+    const rows = decodeRows(table.types, table.rows);
+    return { rows: method === "all" ? rows : rowsAsObjects(table.columns, rows) };
   };
 }
 
 /**
  * Drizzle wraps what the callback throws in its own error (whose message
- * also holds the parameters). A refusal or a failure reaches Application
- * code as itself.
+ * also holds the parameters). A refusal, a failure or an answer the SDK
+ * cannot read reaches Application code as itself.
  */
 function ownError(error: unknown): unknown {
   let e = error;
   for (let depth = 0; e !== null && typeof e === "object" && depth < 8; depth += 1) {
-    if (e instanceof Refused || e instanceof OperationFailed) return e;
+    if (e instanceof Refused || e instanceof OperationFailed || isUnreadable(e)) return e;
     e = memberOf(e, "cause");
   }
   return error;
@@ -124,6 +123,17 @@ class HostTransaction extends PgProxyTransaction<Full, Relations> {
 /** The `N`th parameter of Drizzle's `prepareQuery`, which this class overrides. */
 type Argument<N extends 0 | 1 | 2 | 3 | 5 | 6> = Parameters<PgRemoteSession<Full, Relations>["prepareQuery"]>[N];
 
+/** `prepareQuery`'s parameters, with the result mapper typed by the query's own `T`. */
+type PrepareArgs<T extends PreparedQueryConfig> = [
+  query: Argument<0>,
+  fields: Argument<1>,
+  name: Argument<2>,
+  isResponseInArrayMode: Argument<3>,
+  customResultMapper?: (rows: unknown[][]) => T["execute"],
+  queryMetadata?: Argument<5>,
+  cacheConfig?: Argument<6>,
+];
+
 class HostSession extends PgRemoteSession<Full, Relations> {
   readonly hostTarget: Target;
   readonly hostDeclared: DeclaredAccess;
@@ -151,30 +161,16 @@ class HostSession extends PgRemoteSession<Full, Relations> {
     this.hostRelational = relational;
   }
 
-  override prepareQuery<T extends PreparedQueryConfig>(
-    query: Argument<0>,
-    fields: Argument<1>,
-    name: Argument<2>,
-    isResponseInArrayMode: Argument<3>,
-    customResultMapper?: (rows: unknown[][]) => T["execute"],
-    queryMetadata?: Argument<5>,
-    cacheConfig?: Argument<6>,
-  ): PreparedQuery<T> {
-    const prepared = super.prepareQuery<T>(
-      query,
-      fields,
-      name,
-      isResponseInArrayMode,
-      customResultMapper,
-      queryMetadata,
-      cacheConfig,
-    );
+  /** Every argument Drizzle gives goes on to Drizzle's own: only the methods of what it returns are wrapped. */
+  override prepareQuery<T extends PreparedQueryConfig>(...args: PrepareArgs<T>): PreparedQuery<T> {
+    const prepared = super.prepareQuery<T>(...args);
     for (const name of ["execute", "all", "values"]) {
       const method: unknown = Reflect.get(prepared, name);
       if (typeof method !== "function") continue;
       Reflect.set(prepared, name, async function (this: unknown, ...given: unknown[]) {
         try {
-          return await Reflect.apply(method, this, given);
+          const result: unknown = await Reflect.apply(method, this, given);
+          return result;
         } catch (error) {
           throw ownError(error);
         }
@@ -201,9 +197,7 @@ class HostSession extends PgRemoteSession<Full, Relations> {
     const args: Record<string, unknown> = { ...this.hostTarget, access: readOnly ? "read" : "write" };
     if (config?.isolationLevel !== undefined) args.isolation = config.isolationLevel;
     const id = memberOf(settle(await invoke("tx.begin", args)), "tx");
-    if (typeof id !== "string") {
-      throw new Error("the platform answered the operation with something the SDK cannot read");
-    }
+    if (typeof id !== "string") throw unreadable();
     const session = new HostSession(this.hostTarget, this.hostDeclared, id, this.hostDialect, this.hostRelational);
     const tx = new HostTransaction(this.hostDialect, session, this.hostRelational);
     withoutRawSql(tx);
@@ -226,7 +220,7 @@ class HostSession extends PgRemoteSession<Full, Relations> {
 
 /** The handles offer no raw SQL (blackbox/CONTRACT.md, "What Application
  * code is given"); the database role is the boundary, this is guidance. */
-function withoutRawSql(db: object): void {
+function withoutRawSql(db: unknown): void {
   Object.defineProperty(db, "execute", { value: undefined });
 }
 
@@ -275,23 +269,49 @@ interface Declared {
   readonly access: Readonly<Record<string, unknown>>;
 }
 
-/** The Trusted context of one request, over the platform's `raw` one. */
-function context(raw: RawContext, structures: Declared): TrustedContext<Manifest> {
-  const handles = new Map<string, unknown>();
-  const handle = (key: string, target: Target, schema: Schema | undefined, access: DeclaredAccess) => {
-    let db = handles.get(key);
+/** What the User of a request is given: who, and handles on the Resources and the own database as the User. */
+interface UserSide {
+  readonly id: string;
+  readonly groups: readonly string[];
+  db(name: string): HostDatabase;
+  ownDb(): HostDatabase;
+  storage(name: string): Storage;
+}
+
+/** What the Application is given of itself: the same handles, as the Application. */
+interface ApplicationSide {
+  db(name: string): HostDatabase;
+  ownDb(): HostDatabase;
+  storage(name: string): Storage;
+}
+
+/**
+ * The context of one request, over the platform's `raw` one. Its public
+ * type (`TrustedContext<M>`, types.ts) is narrower than what is built here,
+ * and exists only for the compiler of the Application's code.
+ */
+interface Built {
+  user(): UserSide;
+  app(): ApplicationSide;
+}
+
+function context(raw: RawContext, structures: Declared): Built {
+  const databases = new Map<string, HostDatabase>();
+  const stores = new Map<string, Storage>();
+  const handle = (key: string, target: Target, schema: Schema | undefined, access: DeclaredAccess): HostDatabase => {
+    let db = databases.get(key);
     if (db === undefined) {
       db = database(target, access, schema);
-      handles.set(key, db);
+      databases.set(key, db);
     }
     return db;
   };
-  const files = (name: string, as: Actor) => {
+  const files = (name: string, as: Actor): Storage => {
     const key = `${as} storage ${name}`;
-    let made = handles.get(key);
+    let made = stores.get(key);
     if (made === undefined) {
       made = storageHandle(name, as, run);
-      handles.set(key, made);
+      stores.set(key, made);
     }
     return made;
   };
@@ -300,10 +320,6 @@ function context(raw: RawContext, structures: Declared): TrustedContext<Manifest
   // A Resource not declared is `write` here: the host refuses it anyway.
   const accessOf = (name: string): DeclaredAccess =>
     hasOwn(structures.access, name) && memberOf(structures.access[name], "access") === "read" ? "read" : "write";
-  // BOUNDARY (counted in sdk/boundaries.json): the public type
-  // of the context carries a brand that exists only in the types, and the
-  // handles' public types (`Database`, `ReadOnlyDatabase`, `Storage`, ...)
-  // are deliberately narrower than the Drizzle classes that implement them.
   return freeze({
     user() {
       const who = raw.user();
@@ -332,7 +348,7 @@ function context(raw: RawContext, structures: Declared): TrustedContext<Manifest
         storage: (name: string) => files(name, "application"),
       });
     },
-  }) as unknown as TrustedContext<Manifest>;
+  });
 }
 
 /** The response of a Refused that escaped `fetch`. */
@@ -355,10 +371,11 @@ const FETCH_WRAPPED = Symbol.for("vm.sdk.fetch");
  */
 function wrapFetch(): void {
   const original = globalThis.fetch;
-  if (typeof original !== "function" || Reflect.get(original, FETCH_WRAPPED) === true) return;
+  if (typeof original !== "function") return;
+  const wrappedAlready: unknown = Reflect.get(original, FETCH_WRAPPED);
+  if (wrappedAlready === true) return;
   const wrapped = function fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
-    const called: Promise<Response> = Reflect.apply(original, globalThis, [input, init]);
-    return called.then(undefined, (error: unknown) => {
+    return original.call(globalThis, input, init).then(undefined, (error: unknown) => {
       if (error !== null && typeof error === "object") {
         const refused = memberOf(error, "refused");
         const failure = memberOf(error, "failure");

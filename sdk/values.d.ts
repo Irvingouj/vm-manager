@@ -27,12 +27,15 @@ export declare function mainVerb(sql: string): string | null;
 export declare function encodeParam(value: unknown): string | boolean | null;
 /** A Postgres array literal: every element quoted, null as NULL, nested arrays nested. */
 export declare function arrayLiteral(array: readonly unknown[]): string;
-/** One value as Postgres printed it, read as node-postgres with Drizzle's parsers would. */
-export declare function decodeValue(type: unknown, text: unknown): unknown;
-/** Every row (an array of texts) read by the types of its columns. */
-export declare function decodeRows(types: unknown, rows: readonly unknown[]): unknown[][];
+/** One value as Postgres printed it (null for NULL), read as node-postgres with Drizzle's parsers would. */
+export declare function decodeValue(type: number, text: string | null): unknown;
+/**
+ * Every row (one text or null for each column) read by the types of its
+ * columns. Each row has a cell for each type: wire.ts checks it.
+ */
+export declare function decodeRows(types: readonly number[], rows: readonly (readonly (string | null)[])[]): unknown[][];
 /** Rows as objects by column name, as node-postgres gives them when not asked for arrays. */
-export declare function rowsAsObjects(columns: readonly unknown[], rows: readonly (readonly unknown[])[]): Record<string, unknown>[];
+export declare function rowsAsObjects(columns: readonly string[], rows: readonly (readonly unknown[])[]): Record<string, unknown>[];
 /**
  * A Postgres array as it prints (`{a,"b c",NULL,{1,2}}`, maybe with
  * dimensions first: `[0:1]={...}`), each element given to `element` as its

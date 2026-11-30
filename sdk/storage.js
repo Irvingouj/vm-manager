@@ -9,13 +9,9 @@
 // read (`arrayBuffer()`, `bytes()`, `text()` and `json()` each read it to
 // its end, once), and a put's body is a stream, a string, bytes, a Blob or
 // null (an empty file), handed to the host as it is.
-import { hasOwn, isList, memberOf } from "./values.js";
+import { hasOwn } from "./values.js";
+import { fileOf as fileAnswer, infoOf as infoAnswer, listOf } from "./wire.js";
 const freeze = Object.freeze;
-// BOUNDARY (counted in sdk/boundaries.json): the host's answers
-// are untyped values whose shape blackbox/CONTRACT.md fixes; these two are the
-// only places a Storage answer is given its type.
-const wireInfo = (answered) => answered;
-const wireFile = (answered) => answered;
 /** The state of a stream the code may still read. */
 function streamState(stream) {
     if (stream.locked === true)
@@ -25,13 +21,12 @@ function streamState(stream) {
     return state === "closed" || state === "errored" ? "ended" : "readable";
 }
 /** A file's metadata as the SDK gives it. */
-function infoOf(given) {
-    const answered = wireInfo(given);
+function infoOf(answered) {
     return freeze({
         key: answered.key,
         size: answered.size,
-        contentType: answered.content_type,
-        lastModified: new Date(answered.last_modified),
+        contentType: answered.contentType,
+        lastModified: new Date(answered.lastModified),
     });
 }
 /**
@@ -79,8 +74,8 @@ function fileOf(answered) {
     return freeze({
         key: answered.key,
         size: answered.size,
-        contentType: answered.content_type,
-        lastModified: new Date(answered.last_modified),
+        contentType: answered.contentType,
+        lastModified: new Date(answered.lastModified),
         get bodyUsed() {
             return used || streamState(body) !== "readable";
         },
@@ -95,7 +90,8 @@ function fileOf(answered) {
             return new TextDecoder("utf-8").decode(await drain());
         },
         async json() {
-            return JSON.parse(new TextDecoder("utf-8").decode(await drain()));
+            const parsed = JSON.parse(new TextDecoder("utf-8").decode(await drain()));
+            return parsed;
         },
     });
 }
@@ -140,12 +136,12 @@ export function storageHandle(name, as, run) {
         async head(key) {
             checkKey(key);
             const answered = await run("storage.head", target({ key }));
-            return answered === null || answered === undefined ? null : infoOf(answered);
+            return answered === null ? null : infoOf(infoAnswer(answered));
         },
         async get(key) {
             checkKey(key);
             const answered = await run("storage.get", target({ key }));
-            return answered === null || answered === undefined ? null : fileOf(wireFile(answered));
+            return answered === null ? null : fileOf(fileAnswer(answered));
         },
         put(key, body, options) {
             checkKey(key);
@@ -167,7 +163,7 @@ export function storageHandle(name, as, run) {
                 const args = target({ key, body: given });
                 if (contentType !== undefined)
                     args.content_type = contentType;
-                return run("storage.put", args).then(infoOf);
+                return run("storage.put", args).then((answered) => infoOf(infoAnswer(answered)));
             };
             if (typeof Blob === "function" && body instanceof Blob) {
                 // A Blob is read into bytes first; there is nothing to lock.
@@ -199,14 +195,11 @@ export function storageHandle(name, as, run) {
                 args[field] = options[field];
             }
             const answered = await run("storage.list", args);
-            const files = memberOf(answered, "files");
-            const folders = memberOf(answered, "folders");
-            const cursor = memberOf(answered, "cursor");
+            const page = listOf(answered);
             return freeze({
-                files: freeze((isList(files) ? files : []).map(infoOf)),
-                // BOUNDARY (counted): the host's folders are strings (CONTRACT.md, "Storage").
-                folders: freeze(isList(folders) ? [...folders] : []),
-                cursor: typeof cursor === "string" ? cursor : null,
+                files: freeze(page.files.map(infoOf)),
+                folders: freeze([...page.folders]),
+                cursor: page.cursor,
             });
         },
     });

@@ -37,7 +37,7 @@ async function main(args: string[]): Promise<void> {
   return out(built.bundle, 0);
 }
 
-main(process.argv.slice(2)).catch((error) => {
+main(process.argv.slice(2)).catch((error: unknown) => {
   process.exitCode = 1;
   process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
 });

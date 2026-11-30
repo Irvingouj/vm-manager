@@ -13,11 +13,6 @@ const MINT = Symbol("made by @vm/sdk");
 const freezeCopy = (value: unknown): Record<string, unknown> =>
   value !== null && typeof value === "object" ? Object.freeze({ ...value }) : {};
 
-// Set by the static blocks of the two classes, so that neither has a public
-// constructor and the makers below can still make one.
-let mintRefused: (refused: unknown) => Refused;
-let mintFailed: (error: unknown) => OperationFailed;
-
 /**
  * An operation the platform refused. Escaping `fetch`, it becomes the
  * response 403 with `{ refusal, fix }`. Only the platform makes one.
@@ -29,8 +24,16 @@ export class Refused extends Error {
   declare readonly fix: string;
   declare readonly name: "Refused";
 
-  static {
-    mintRefused = (refused) => new Refused(MINT, memberOf(refused, "refusal"), memberOf(refused, "fix"));
+  /**
+   * What the makers below call: the constructor is private, and this is
+   * the one way in, kept out of the declarations (`stripInternal`) and
+   * given the module's key, which no one else holds. It makes the instance with `new this`, not by the class's name: a class
+   * that names itself inside its body is renamed (`_Refused`) by esbuild in a
+   * bundle, and then `Refused.name` is not `Refused`.
+   * @internal
+   */
+  static make(key: symbol, refused: unknown): Refused {
+    return new this(key, memberOf(refused, "refusal"), memberOf(refused, "fix"));
   }
 
   private constructor(key: symbol, refusal: unknown, fix: unknown) {
@@ -68,8 +71,9 @@ export class OperationFailed extends Error {
   declare readonly detail: OperationError;
   declare readonly name: "OperationFailed";
 
-  static {
-    mintFailed = (error) => new OperationFailed(MINT, error);
+  /** As `Refused.make`. @internal */
+  static make(key: symbol, error: unknown): OperationFailed {
+    return new this(key, error);
   }
 
   private constructor(key: symbol, error: unknown) {
@@ -100,10 +104,10 @@ Object.defineProperty(OperationFailed.prototype, "name", {
 
 /** The `Refused` of the host's `{ refused: { refusal, fix } }`. */
 export function refusedOf(refused: unknown): Refused {
-  return mintRefused(refused);
+  return Refused.make(MINT, refused);
 }
 
 /** The `OperationFailed` of the host's `{ error: { kind, ... } }`. */
 export function failedOf(error: unknown): OperationFailed {
-  return mintFailed(error);
+  return OperationFailed.make(MINT, error);
 }

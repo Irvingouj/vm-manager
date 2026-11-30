@@ -27,13 +27,20 @@
     "runtime.d.ts",
     "storage.js",
     "storage.d.ts",
-    "types.js",
     "types.d.ts",
     "values.js",
     "values.d.ts",
-    "tooling"
+    "wire.js",
+    "wire.d.ts",
+    "tooling/bundle.js",
+    "tooling/bundle.d.ts",
+    "tooling/main.js",
+    "tooling/main.d.ts",
+    "tooling/manifest.js",
+    "tooling/manifest.d.ts"
   ],
   "scripts": {
+    "build": "node build.js",
     "test": "node check.js"
   },
   "peerDependencies": {

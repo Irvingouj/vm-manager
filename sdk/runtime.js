@@ -14,7 +14,8 @@ import { PgProxyTransaction, PgRemoteDatabase, PgRemoteSession } from "drizzle-o
 import { failedOf, OperationFailed, Refused, refusedOf } from "./errors.js";
 import { NOT_SHARED, readHistory } from "./history.js";
 import { storageHandle } from "./storage.js";
-import { decodeRows, encodeParam, hasOwn, isList, memberOf, operationOf, rowsAsObjects } from "./values.js";
+import { decodeRows, encodeParam, hasOwn, memberOf, operationOf, rowsAsObjects } from "./values.js";
+import { isUnreadable, tableOf, unreadable } from "./wire.js";
 const freeze = Object.freeze;
 /** `env.VM.invoke`, read when an operation is made. */
 function invoke(operation, args) {
@@ -33,7 +34,7 @@ function settle(answer) {
         throw refusedOf(answer.refused);
     if (hasOwn(answer, "error"))
         throw failedOf(answer.error);
-    throw new Error("the platform answered the operation with something the SDK cannot read");
+    throw unreadable();
 }
 /** One host operation: its answer's `ok`, or the rejection. */
 const run = async (operation, args) => settle(await invoke(operation, args));
@@ -50,22 +51,20 @@ function callback(target) {
             params: params.map(encodeParam),
             values: "text",
         });
-        const result = settle(answer);
-        const given = memberOf(result, "rows");
-        const columns = memberOf(result, "columns");
-        const rows = decodeRows(memberOf(result, "types"), isList(given) ? given : []);
-        return { rows: method === "all" ? rows : rowsAsObjects(isList(columns) ? columns : [], rows) };
+        const table = tableOf(settle(answer));
+        const rows = decodeRows(table.types, table.rows);
+        return { rows: method === "all" ? rows : rowsAsObjects(table.columns, rows) };
     };
 }
 /**
  * Drizzle wraps what the callback throws in its own error (whose message
- * also holds the parameters). A refusal or a failure reaches Application
- * code as itself.
+ * also holds the parameters). A refusal, a failure or an answer the SDK
+ * cannot read reaches Application code as itself.
  */
 function ownError(error) {
     let e = error;
     for (let depth = 0; e !== null && typeof e === "object" && depth < 8; depth += 1) {
-        if (e instanceof Refused || e instanceof OperationFailed)
+        if (e instanceof Refused || e instanceof OperationFailed || isUnreadable(e))
             return e;
         e = memberOf(e, "cause");
     }
@@ -102,15 +101,17 @@ class HostSession extends PgRemoteSession {
         this.hostDialect = dialect;
         this.hostRelational = relational;
     }
-    prepareQuery(query, fields, name, isResponseInArrayMode, customResultMapper, queryMetadata, cacheConfig) {
-        const prepared = super.prepareQuery(query, fields, name, isResponseInArrayMode, customResultMapper, queryMetadata, cacheConfig);
+    /** Every argument Drizzle gives goes on to Drizzle's own: only the methods of what it returns are wrapped. */
+    prepareQuery(...args) {
+        const prepared = super.prepareQuery(...args);
         for (const name of ["execute", "all", "values"]) {
             const method = Reflect.get(prepared, name);
             if (typeof method !== "function")
                 continue;
             Reflect.set(prepared, name, async function (...given) {
                 try {
-                    return await Reflect.apply(method, this, given);
+                    const result = await Reflect.apply(method, this, given);
+                    return result;
                 }
                 catch (error) {
                     throw ownError(error);
@@ -136,9 +137,8 @@ class HostSession extends PgRemoteSession {
         if (config?.isolationLevel !== undefined)
             args.isolation = config.isolationLevel;
         const id = memberOf(settle(await invoke("tx.begin", args)), "tx");
-        if (typeof id !== "string") {
-            throw new Error("the platform answered the operation with something the SDK cannot read");
-        }
+        if (typeof id !== "string")
+            throw unreadable();
         const session = new HostSession(this.hostTarget, this.hostDeclared, id, this.hostDialect, this.hostRelational);
         const tx = new HostTransaction(this.hostDialect, session, this.hostRelational);
         withoutRawSql(tx);
@@ -199,33 +199,29 @@ function database(target, declared, schema) {
     withoutRawSql(db);
     return db;
 }
-/** The Trusted context of one request, over the platform's `raw` one. */
 function context(raw, structures) {
-    const handles = new Map();
+    const databases = new Map();
+    const stores = new Map();
     const handle = (key, target, schema, access) => {
-        let db = handles.get(key);
+        let db = databases.get(key);
         if (db === undefined) {
             db = database(target, access, schema);
-            handles.set(key, db);
+            databases.set(key, db);
         }
         return db;
     };
     const files = (name, as) => {
         const key = `${as} storage ${name}`;
-        let made = handles.get(key);
+        let made = stores.get(key);
         if (made === undefined) {
             made = storageHandle(name, as, run);
-            handles.set(key, made);
+            stores.set(key, made);
         }
         return made;
     };
     const structureOf = (name) => hasOwn(structures.shared, name) ? structures.shared[name] : undefined;
     // A Resource not declared is `write` here: the host refuses it anyway.
     const accessOf = (name) => hasOwn(structures.access, name) && memberOf(structures.access[name], "access") === "read" ? "read" : "write";
-    // BOUNDARY (counted in sdk/boundaries.json): the public type
-    // of the context carries a brand that exists only in the types, and the
-    // handles' public types (`Database`, `ReadOnlyDatabase`, `Storage`, ...)
-    // are deliberately narrower than the Drizzle classes that implement them.
     return freeze({
         user() {
             const who = raw.user();
@@ -267,11 +263,13 @@ const FETCH_WRAPPED = Symbol.for("vm.sdk.fetch");
  */
 function wrapFetch() {
     const original = globalThis.fetch;
-    if (typeof original !== "function" || Reflect.get(original, FETCH_WRAPPED) === true)
+    if (typeof original !== "function")
+        return;
+    const wrappedAlready = Reflect.get(original, FETCH_WRAPPED);
+    if (wrappedAlready === true)
         return;
     const wrapped = function fetch(input, init) {
-        const called = Reflect.apply(original, globalThis, [input, init]);
-        return called.then(undefined, (error) => {
+        return original.call(globalThis, input, init).then(undefined, (error) => {
             if (error !== null && typeof error === "object") {
                 const refused = memberOf(error, "refused");
                 const failure = memberOf(error, "failure");

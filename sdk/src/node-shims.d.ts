@@ -1,4 +1,5 @@
-// The few parts of Node the build-side tooling uses, declared here because
+// The few parts of Node the build-side tooling (src/tooling, and only it:
+// tsconfig.tooling.json) uses, declared here because
 // the workspace does not install `@types/node` (the SDK's compile has
 // `types: []`, so that nothing but what is listed is known). Each is the
 // signature Node documents; a name used in the tooling and not declared here
@@ -21,7 +22,7 @@ declare module "node:path" {
 
 declare const process: {
   readonly argv: string[];
-  exitCode: number | undefined;
+  exitCode: number | string | null | undefined;
   readonly stdout: { write(text: string): unknown };
   readonly stderr: { write(text: string): unknown };
 };

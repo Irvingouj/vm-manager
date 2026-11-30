@@ -11,31 +11,13 @@
 // null (an empty file), handed to the host as it is.
 
 import type { FileBody, FileInfo, FileList, ListOptions, PutOptions, StoredFile, Storage } from "./types.js";
-import { hasOwn, isList, memberOf } from "./values.js";
+import { hasOwn } from "./values.js";
+import { fileOf as fileAnswer, infoOf as infoAnswer, listOf, type WireFile, type WireInfo } from "./wire.js";
 
 const freeze = Object.freeze;
 
 /** One host operation: its answer's `ok`, or the rejection `Refused` or `OperationFailed`. */
 export type Run = (operation: string, args: Record<string, unknown>) => Promise<unknown>;
-
-/** A file's metadata as the host answers it (blackbox/CONTRACT.md, "Storage"). */
-interface WireInfo {
-  readonly key: string;
-  readonly size: number;
-  readonly content_type: string;
-  readonly last_modified: string;
-}
-
-/** A file the host opened: its metadata and the stream it feeds. */
-interface WireFile extends WireInfo {
-  readonly body: ReadableStream<Uint8Array>;
-}
-
-// BOUNDARY (counted in sdk/boundaries.json): the host's answers
-// are untyped values whose shape blackbox/CONTRACT.md fixes; these two are the
-// only places a Storage answer is given its type.
-const wireInfo = (answered: unknown): WireInfo => answered as WireInfo;
-const wireFile = (answered: unknown): WireFile => answered as WireFile;
 
 /** The state of a stream the code may still read. */
 function streamState(stream: ReadableStream): "locked" | "ended" | "readable" {
@@ -46,13 +28,12 @@ function streamState(stream: ReadableStream): "locked" | "ended" | "readable" {
 }
 
 /** A file's metadata as the SDK gives it. */
-function infoOf(given: unknown): FileInfo {
-  const answered = wireInfo(given);
+function infoOf(answered: WireInfo): FileInfo {
   return freeze({
     key: answered.key,
     size: answered.size,
-    contentType: answered.content_type,
-    lastModified: new Date(answered.last_modified),
+    contentType: answered.contentType,
+    lastModified: new Date(answered.lastModified),
   });
 }
 
@@ -100,8 +81,8 @@ function fileOf(answered: WireFile): StoredFile {
   return freeze({
     key: answered.key,
     size: answered.size,
-    contentType: answered.content_type,
-    lastModified: new Date(answered.last_modified),
+    contentType: answered.contentType,
+    lastModified: new Date(answered.lastModified),
     get bodyUsed() {
       return used || streamState(body) !== "readable";
     },
@@ -116,7 +97,8 @@ function fileOf(answered: WireFile): StoredFile {
       return new TextDecoder("utf-8").decode(await drain());
     },
     async json() {
-      return JSON.parse(new TextDecoder("utf-8").decode(await drain()));
+      const parsed: unknown = JSON.parse(new TextDecoder("utf-8").decode(await drain()));
+      return parsed;
     },
   });
 }
@@ -161,12 +143,12 @@ export function storageHandle(name: string, as: "user" | "application", run: Run
     async head(key: string) {
       checkKey(key);
       const answered = await run("storage.head", target({ key }));
-      return answered === null || answered === undefined ? null : infoOf(answered);
+      return answered === null ? null : infoOf(infoAnswer(answered));
     },
     async get(key: string) {
       checkKey(key);
       const answered = await run("storage.get", target({ key }));
-      return answered === null || answered === undefined ? null : fileOf(wireFile(answered));
+      return answered === null ? null : fileOf(fileAnswer(answered));
     },
     put(key: string, body: FileBody, options?: PutOptions) {
       checkKey(key);
@@ -187,7 +169,7 @@ export function storageHandle(name: string, as: "user" | "application", run: Run
       const write = (given: unknown) => {
         const args = target({ key, body: given });
         if (contentType !== undefined) args.content_type = contentType;
-        return run("storage.put", args).then(infoOf);
+        return run("storage.put", args).then((answered) => infoOf(infoAnswer(answered)));
       };
       if (typeof Blob === "function" && body instanceof Blob) {
         // A Blob is read into bytes first; there is nothing to lock.
@@ -217,14 +199,11 @@ export function storageHandle(name: string, as: "user" | "application", run: Run
         args[field] = options[field];
       }
       const answered = await run("storage.list", args);
-      const files = memberOf(answered, "files");
-      const folders = memberOf(answered, "folders");
-      const cursor = memberOf(answered, "cursor");
+      const page = listOf(answered);
       return freeze({
-        files: freeze((isList(files) ? files : []).map(infoOf)),
-        // BOUNDARY (counted): the host's folders are strings (CONTRACT.md, "Storage").
-        folders: freeze(isList(folders) ? ([...folders] as string[]) : []),
-        cursor: typeof cursor === "string" ? cursor : null,
+        files: freeze(page.files.map(infoOf)),
+        folders: freeze([...page.folders]),
+        cursor: page.cursor,
       });
     },
   });

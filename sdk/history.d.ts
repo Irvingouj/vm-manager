@@ -2,10 +2,10 @@ import { PgTable } from "drizzle-orm/pg-core";
 import type { Run } from "./storage.js";
 import type { Change } from "./types.js";
 /** The own database, as a host operation's target. */
-export interface OwnTarget {
+export type OwnTarget = {
     readonly own: true;
     readonly as: "user" | "application";
-}
+};
 /** What `history` forced onto a shared database's handle throws. */
 export declare const NOT_SHARED = "Change history is kept only in the own database: call history(...) on ctx.user().ownDb() or ctx.app().ownDb()";
 /**

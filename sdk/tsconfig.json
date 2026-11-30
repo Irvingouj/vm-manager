@@ -3,7 +3,10 @@
     "target": "ES2022",
     "module": "ESNext",
     "moduleResolution": "bundler",
-    "lib": ["ES2022", "DOM"],
+    "lib": [
+      "ES2022",
+      "DOM"
+    ],
     "types": [],
     "strict": true,
     "noUncheckedIndexedAccess": true,
@@ -12,12 +15,23 @@
     "noFallthroughCasesInSwitch": true,
     "skipLibCheck": true,
     "declaration": true,
+    "stripInternal": true,
     "rootDir": "src",
     "outDir": ".",
     "newLine": "lf",
     "removeComments": false,
-    "paths": { "@vm/own-structure": ["./check-own-structure.d.ts"] }
+    "paths": {
+      "@vm/own-structure": [
+        "./check-own-structure.d.ts"
+      ]
+    }
   },
-  "include": ["src/**/*.ts"],
-  "exclude": ["node_modules"]
+  "include": [
+    "src/**/*.ts"
+  ],
+  "exclude": [
+    "node_modules",
+    "src/tooling",
+    "src/node-shims.d.ts"
+  ]
 }
