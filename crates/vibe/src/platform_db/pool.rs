@@ -11,10 +11,10 @@
 //! time and the connection is still open. One that timed out is dropped
 //! (its task ends with it), since what it was in the middle of is unknown.
 
-use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use crate::task::OwnedTask;
+use parking_lot::Mutex;
 use tokio::sync::Semaphore;
 use tokio_postgres::{Client, Config, NoTls};
 
@@ -149,7 +149,7 @@ impl Pool {
     }
 
     fn take_idle(&self) -> Option<Connection> {
-        let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut idle = self.idle.lock();
         while let Some(connection) = idle.pop() {
             if !connection.client.is_closed() {
                 return Some(connection);
@@ -159,10 +159,7 @@ impl Pool {
     }
 
     fn give_back(&self, connection: Connection) {
-        self.idle
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(connection);
+        self.idle.lock().push(connection);
     }
 }
 

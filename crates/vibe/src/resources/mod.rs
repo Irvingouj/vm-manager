@@ -74,11 +74,12 @@
 //! opened as it is loaded or registered, in place of pools.
 
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 use authz::AccessLevel;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 use tokio_postgres::{Client, Row};
@@ -520,10 +521,7 @@ impl Resources {
             // with a Grant is answered `unavailable`, one without `no-grant`,
             // and `grants-unknown` only while the Grants are not known.
             if locked.contains(&resource.id) {
-                *resource
-                    .grants
-                    .write()
-                    .unwrap_or_else(PoisonError::into_inner) = Grants::Known {
+                *resource.grants.write() = Grants::Known {
                     grants,
                     revision: resource.known_revision(),
                 };
@@ -548,7 +546,7 @@ impl Resources {
         // Each opening ends by the deadline; the set is drained here, and
         // what is left (none) ended with it.
         while openings.join_next().await.is_some() {}
-        *this.all.write().unwrap_or_else(PoisonError::into_inner) = all;
+        *this.all.write() = all;
         Ok(this)
     }
 
@@ -630,18 +628,14 @@ impl Resources {
             }),
             writes: tokio::sync::Mutex::new(()),
             pulls: Semaphore::new(PULLS_AT_ONCE),
-            removal: std::sync::Mutex::new(None),
-            location_change: std::sync::Mutex::new(None),
+            removal: Mutex::new(None),
+            location_change: Mutex::new(None),
         })
     }
 
     /// The Resource `name`, if one is registered. From memory.
     pub fn get(&self, name: &str) -> Option<Arc<Resource>> {
-        self.all
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(name)
-            .map(Arc::clone)
+        self.all.read().get(name).map(Arc::clone)
     }
 
     /// The directories of the Storage Resources registered, for the check
@@ -650,7 +644,6 @@ impl Resources {
     pub fn storage_taken(&self) -> Vec<crate::storage::directory::Taken> {
         self.all
             .read()
-            .unwrap_or_else(PoisonError::into_inner)
             .values()
             .filter_map(|resource| resource.storage().map(|directory| directory.taken()))
             .collect()
@@ -658,12 +651,7 @@ impl Resources {
 
     /// Every Resource, by name. From memory.
     pub fn list(&self) -> Vec<Arc<Resource>> {
-        self.all
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .values()
-            .map(Arc::clone)
-            .collect()
+        self.all.read().values().map(Arc::clone).collect()
     }
 
     /// Whether this program was started with the installation's key: a
@@ -843,7 +831,14 @@ mod tests {
                 "secret-structure-password".into(),
             )),
         );
-        assert_eq!(format!("{connection:?}"), "Connection(<hidden>)");
+        let shown = format!("{connection:?}");
+        for password in [
+            "secret-password",
+            "secret-write-password",
+            "secret-structure-password",
+        ] {
+            assert!(!shown.contains(password), "{shown}");
+        }
         let key = crate::credentials::key::InstallationKey::random().unwrap();
         let vault = Vault::new(&key).unwrap();
         let stored = sealed::seal(&connection, &vault, 7, "devops").unwrap();

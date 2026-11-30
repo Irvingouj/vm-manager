@@ -20,11 +20,12 @@
 //! finished the job it is in, up to a wait), which the program calls as it
 //! stops.
 
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
-use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use parking_lot::Mutex;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 
 use crate::log;
@@ -145,11 +146,7 @@ impl Files {
             share: None,
             place,
         };
-        let sender = self
-            .sender
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()?;
+        let sender = self.sender.lock().clone()?;
         match sender.try_send(handed) {
             Ok(()) => Some(answer),
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => None,
@@ -195,11 +192,7 @@ impl Files {
             share,
             place,
         };
-        let sender = self
-            .sender
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()?;
+        let sender = self.sender.lock().clone()?;
         match sender.try_send(handed) {
             Ok(()) => Some(answer),
             // Neither happens while a place is held and the threads run:
@@ -214,15 +207,9 @@ impl Files {
     /// in all; a thread still in a system call then (a disk that hangs) is
     /// left to the program's exit, and the log says how many.
     pub async fn stop(&self, wait: Duration) {
-        drop(
-            self.sender
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take(),
-        );
+        drop(self.sender.lock().take());
         self.places.close();
-        let threads =
-            std::mem::take(&mut *self.threads.lock().unwrap_or_else(PoisonError::into_inner));
+        let threads = std::mem::take(&mut *self.threads.lock());
         let deadline = tokio::time::Instant::now() + wait;
         let mut left = 0_usize;
         for thread in threads {
@@ -246,7 +233,7 @@ impl Files {
 fn work(receiver: &Mutex<Receiver<Handed>>) {
     loop {
         let handed = {
-            let receiver = receiver.lock().unwrap_or_else(PoisonError::into_inner);
+            let receiver = receiver.lock();
             receiver.recv()
         };
         let Ok(Handed { job, share, place }) = handed else {
@@ -291,7 +278,7 @@ mod tests {
                 files
                     .run(
                         move || {
-                            let waiting = waiting.lock().unwrap_or_else(PoisonError::into_inner);
+                            let waiting = waiting.lock();
                             waiting.recv().ok();
                         },
                         None,

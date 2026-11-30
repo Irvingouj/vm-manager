@@ -12,6 +12,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use crate::host_port::{self, HostPort, SplitProblem};
 use crate::origin::HTTPS_PORT;
 
 use super::target::MOST_HOST_BYTES;
@@ -205,28 +206,43 @@ impl Entry {
 
 /// The host and port of `rest`, which has no `*.` before it.
 fn parts(rest: &str, wildcard: bool) -> Result<(Host, u16), EntryProblem> {
-    if let Some(after_open) = rest.strip_prefix('[') {
-        if wildcard {
-            return Err(EntryProblem::Wildcard);
+    if wildcard && rest.starts_with('[') {
+        return Err(EntryProblem::Wildcard);
+    }
+    let split = host_port::split(rest);
+    // An address in brackets is judged before what follows it.
+    let in_brackets = |inside: &str| {
+        inside
+            .parse::<Ipv6Addr>()
+            .map_err(|_| EntryProblem::Address)
+    };
+    let HostPort {
+        host: name,
+        bracketed,
+        port,
+    } = match split {
+        Ok(split) => split,
+        Err(SplitProblem::NoClosingBracket) => return Err(EntryProblem::Address),
+        Err(SplitProblem::AfterBracket { host }) => {
+            in_brackets(host)?;
+            return Err(EntryProblem::Port);
         }
-        let close = after_open.find(']').ok_or(EntryProblem::Address)?;
-        let inside = after_open.get(..close).ok_or(EntryProblem::Address)?;
-        let after = after_open
-            .get(close..)
-            .and_then(|after| after.strip_prefix(']'))
-            .ok_or(EntryProblem::Address)?;
-        let address: Ipv6Addr = inside.parse().map_err(|_| EntryProblem::Address)?;
-        let port = match after {
-            "" => HTTPS_PORT,
-            other => port_of(other.strip_prefix(':').ok_or(EntryProblem::Port)?)?,
+    };
+    if bracketed {
+        let address = in_brackets(name)?;
+        let port = match port {
+            None => HTTPS_PORT,
+            Some(digits) => port_of(digits)?,
         };
         return Ok((Host::Address(IpAddr::V6(address)), port));
     }
-    let (name, port) = match rest.split_once(':') {
-        Some((name, digits)) => (name, port_of(digits)?),
-        None => (rest, HTTPS_PORT),
+    // A second colon is a port that is no number (`a:b:80`, `2001:db8::7`).
+    let port = match port {
+        Some(digits) if !name.contains(':') => port_of(digits)?,
+        Some(_) => return Err(EntryProblem::Port),
+        None => HTTPS_PORT,
     };
-    if name.contains(['[', ']', ':']) {
+    if name.contains(['[', ']']) {
         return Err(EntryProblem::Address);
     }
     if wildcard {

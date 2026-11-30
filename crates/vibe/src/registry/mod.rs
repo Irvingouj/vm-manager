@@ -67,9 +67,10 @@
 //! the Version recorded last.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, PoisonError, RwLock};
 
+use parking_lot::{Mutex, RwLock};
 use tokio::sync::Semaphore;
 use tokio_postgres::Client;
 
@@ -159,7 +160,7 @@ pub struct Registry {
     /// was given (so at most one per Application). Taken only while
     /// [`Registry::held`] is held (read or written), after it, and never
     /// across an await.
-    stops: std::sync::Mutex<HashMap<Arc<str>, Arc<Stop>>>,
+    stops: Mutex<HashMap<Arc<str>, Arc<Stop>>>,
 }
 
 impl Registry {
@@ -253,7 +254,7 @@ impl Registry {
             held: RwLock::new(held),
             forgotten,
             reading_back,
-            stops: std::sync::Mutex::new(HashMap::new()),
+            stops: Mutex::new(HashMap::new()),
         })
     }
 
@@ -298,7 +299,6 @@ impl Registry {
         let mut names: Vec<Arc<str>> = self
             .held
             .read()
-            .unwrap_or_else(PoisonError::into_inner)
             .iter()
             .filter(|(_, held)| matches!(held, Held::Known(kept) if kept.serving.is_some()))
             .map(|(name, _)| Arc::clone(name))

@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, PoisonError};
 
 use tokio::time::Instant;
 use tokio_postgres::error::SqlState;
@@ -10,6 +10,7 @@ use crate::credentials::NotServed;
 use crate::log;
 use crate::platform_db::{DbError, FromRow, all, column, rfc3339};
 use crate::storage::{Directory, Location};
+use crate::throttle::Throttle;
 
 use super::connection::sealed;
 use super::resource::{Database, Granted, Grants, Resource, Unserved};
@@ -93,10 +94,7 @@ impl Resources {
                 .await;
         }
         let revision = resource.known_revision();
-        *resource
-            .grants
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = Grants::Known {
+        *resource.grants.write() = Grants::Known {
             grants: grants_of(all::<StoredGrant>(&grants)?),
             revision,
         };
@@ -104,7 +102,6 @@ impl Resources {
         let held = Arc::clone(
             self.all
                 .write()
-                .unwrap_or_else(PoisonError::into_inner)
                 .entry(resource.name.clone())
                 .or_insert(resource),
         );
@@ -323,7 +320,7 @@ impl Resources {
             (!resource.reached_as(Err(problem))).then(|| {
                 Database::Unserved(Unserved {
                     problem,
-                    said: log::Mention::default(),
+                    said: Throttle::default(),
                 })
             })
         };

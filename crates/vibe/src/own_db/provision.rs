@@ -1,7 +1,6 @@
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, PoisonError};
 
-use tokio::time::Instant;
 use tokio_postgres::{Client, Config, Row};
 
 use crate::credentials::{
@@ -79,18 +78,13 @@ impl OwnDatabases {
         // At most one attempt in `REPLACEMENT_EVERY`, whatever became of it:
         // a failed replacement is tried again at a later use, never on every
         // use.
-        {
-            let mut attempted = held
-                .attempted
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if attempted.is_some_and(|at| at.elapsed() < REPLACEMENT_EVERY) {
-                return Err(Problem::NotServed);
-            }
-            *attempted = Some(Instant::now());
+        if !held.attempted.claim(REPLACEMENT_EVERY) {
+            return Err(Problem::NotServed);
         }
-        let platform_password = Secret::generate();
-        let runtime_password = Secret::generate();
+        let platform_password =
+            Secret::generate().map_err(|_| Problem::internal(steps::PASSWORDS_REPLACED))?;
+        let runtime_password =
+            Secret::generate().map_err(|_| Problem::internal(steps::PASSWORDS_REPLACED))?;
         let names = self.names(held.number)?;
         Problem::within(
             steps::PASSWORDS_REPLACED,
@@ -102,14 +96,14 @@ impl OwnDatabases {
             vault,
             held.number,
             WhichPassword::Platform,
-            &platform_password.0,
+            platform_password.expose(),
         )
         .ok_or_else(|| Problem::internal(steps::PASSWORDS_REPLACED))?;
         let sealed_runtime = seal_own_password(
             vault,
             held.number,
             WhichPassword::Runtime,
-            &runtime_password.0,
+            runtime_password.expose(),
         )
         .ok_or_else(|| Problem::internal(steps::PASSWORDS_REPLACED))?;
         self.platform
@@ -134,14 +128,11 @@ impl OwnDatabases {
         let known = Arc::new(Known::new(held.number, platform_password, runtime_password));
         // Under the known map's lock, as `forget` takes it: an own database
         // it let go is not put back.
-        let mut all = self.known.write().unwrap_or_else(PoisonError::into_inner);
+        let mut all = self.known.write();
         if self.generation(application) != generation {
             return Err(Problem::NotServed);
         }
-        self.unusable
-            .write()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(application);
+        self.unusable.write().remove(application);
         let known = Arc::clone(all.entry(name).or_insert(known));
         Ok(Some((Arc::from(application), known)))
     }
@@ -233,7 +224,7 @@ impl OwnDatabases {
         // Under the known map's lock, as `forget` takes it: what it let go
         // while this was under way is not put back, and this use is given
         // what memory holds (or what it made, for this answer only).
-        let mut all = self.known.write().unwrap_or_else(PoisonError::into_inner);
+        let mut all = self.known.write();
         if self.generation(name) != generation {
             return Ok(match all.get(name) {
                 Some(known) => Arc::clone(known),
@@ -275,16 +266,17 @@ impl OwnDatabases {
                 Problem::NoSecretKey
             });
         };
-        let fresh = (Secret::generate(), Secret::generate());
+        let generate = || Secret::generate().map_err(|_| Problem::internal(steps::PASSWORDS));
+        let fresh = (generate()?, generate()?);
         let seal = |which: WhichPassword, password: &Secret| {
-            seal_own_password(vault, number, which, &password.0)
+            seal_own_password(vault, number, which, password.expose())
                 .ok_or_else(|| Problem::internal(steps::PASSWORDS))
         };
         let (fresh_platform, fresh_runtime) = (
             seal(WhichPassword::Platform, &fresh.0)?,
             seal(WhichPassword::Runtime, &fresh.1)?,
         );
-        let fresh_again = (Secret::generate(), Secret::generate());
+        let fresh_again = (generate()?, generate()?);
         let (again_platform, again_runtime) = (
             seal(WhichPassword::Platform, &fresh_again.0)?,
             seal(WhichPassword::Runtime, &fresh_again.1)?,
@@ -328,7 +320,7 @@ impl OwnDatabases {
                     .zip(open_own_password(vault, number, WhichPassword::Runtime, &stored_runtime));
                 let (platform_password, runtime_password) = match opened {
                     Some((platform_password, runtime_password)) => {
-                        (Secret(platform_password), Secret(runtime_password))
+                        (Secret::new(platform_password), Secret::new(runtime_password))
                     }
                     // Stored under another key, or in the clear form of
                     // before: this program chooses new ones, and the roles
@@ -691,7 +683,7 @@ impl OwnDatabases {
             .host(&self.host)
             .port(self.port)
             .user(role)
-            .password(&password.0)
+            .password(password.expose())
             .dbname(&names.database)
             .application_name("vibe")
             .connect_timeout(CONNECT_TIMEOUT);
@@ -703,7 +695,7 @@ impl OwnDatabases {
     /// [`LOGIN_VALID`], its own settings (which a migration may have
     /// changed) reset; answers the password, which is kept nowhere else.
     pub(super) async fn open_owner(&self, names: &Names) -> Result<Secret, Problem> {
-        let fresh = Secret::generate();
+        let fresh = Secret::generate().map_err(|_| Problem::internal(steps::PASSWORDS))?;
         let [verifier] = verifiers([&fresh]).await?;
         self.platform
             .pool()
