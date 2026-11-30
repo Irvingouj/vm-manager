@@ -393,7 +393,27 @@ impl Settings {
     }
 }
 
-/// The mirror: text, and an `http://` or `https://` address with a host.
+/// The address of `path` below the mirror `base`: the base's path without
+/// its trailing slashes, then the path's segments, added as segments so that
+/// nothing in the base can become part of the path. `None` when `base` is no
+/// address a path can be put below. The one construction: the download
+/// uses it, and [`mirror`] checks with it.
+pub fn below_mirror(base: &str, path: &str) -> Option<String> {
+    let mut url = url::Url::parse(base).ok()?;
+    let trimmed = url.path().trim_end_matches('/').to_owned();
+    url.set_path(&trimmed);
+    url.path_segments_mut()
+        .ok()?
+        .pop_if_empty()
+        .extend(path.split('/'));
+    Some(url.into())
+}
+
+/// The mirror: text, and an `http://` or `https://` address with a host,
+/// with no fragment (it is never sent), such that the address of a file
+/// below it is one the download can use (`hyper::Uri` reads it): what the
+/// later steps cannot use is refused here, before any work begins, naming
+/// the variable.
 fn mirror(read: Reader<'_>) -> Result<Option<String>, ConfigError> {
     let variable = Variable::LocalPostgresMirror.name();
     let Some(value) = given(read, Variable::LocalPostgresMirror) else {
@@ -402,9 +422,20 @@ fn mirror(read: Reader<'_>) -> Result<Option<String>, ConfigError> {
     let text = value
         .into_string()
         .map_err(|_| ConfigError::NotUtf8 { variable })?;
-    match url::Url::parse(&text) {
-        Ok(url) if matches!(url.scheme(), "http" | "https") && url.has_host() => Ok(Some(text)),
-        _ => Err(ConfigError::NotAnAddress { variable }),
+    let usable = match url::Url::parse(&text) {
+        Ok(url) => {
+            matches!(url.scheme(), "http" | "https")
+                && url.has_host()
+                && url.fragment().is_none()
+                && below_mirror(&text, "a/b")
+                    .is_some_and(|below| below.parse::<hyper::Uri>().is_ok())
+        }
+        Err(_) => false,
+    };
+    if usable {
+        Ok(Some(text))
+    } else {
+        Err(ConfigError::NotAnAddress { variable })
     }
 }
 
@@ -614,6 +645,68 @@ mod tests {
         assert_eq!(s.browser, ["firefox", "--new-tab"]);
         assert!(s.display);
         assert!(!settings_of(&[("DISPLAY", "")]).display);
+    }
+
+    #[test]
+    fn a_mirror_the_download_cannot_use_is_refused_before_any_work() {
+        // What `url::Url` takes as an address and what the download can use
+        // (`hyper::Uri` reads the address of a file below it, and it has no
+        // fragment) are not the same set: the first step is the narrower.
+        let candidates = [
+            "https://m.example/maven",
+            "https://m.example/maven/",
+            "https://m.example",
+            "http://127.0.0.1:8080/m",
+            "http://[::1]:9000/m",
+            "https://u:p@m.example/m",
+            "https://m.example/a%20b",
+            "https://m.example/a b",
+            "https://m.example/a|b",
+            "https://m.example/a{b}",
+            "https://m.example/a^b",
+            "https://m.example/a`b",
+            "https://m.example/\u{e9}",
+            "https://m.example/%zz",
+            "https://m.example/m#frag",
+            "https://m.example/m#",
+            "https://m.example/m?x=1",
+            "https://m.example/m?x=1#f",
+            "https://m_x.example/m",
+            "https://m.example:0/m",
+            "https://m.example./m",
+            "https://\u{e9}.example/m",
+            "https://m.example/m\\n",
+            "https://m.example\\m",
+            "https://a.example/m/../n",
+        ];
+        let mut refused_by_the_later_steps = Vec::new();
+        for text in candidates {
+            let url_takes = url::Url::parse(text).is_ok_and(|u| u.has_host());
+            let settings = settings_of(&[("VIBE_LOCAL_POSTGRES_MIRROR", text)]);
+            let accepted = settings.local_postgres_mirror == Ok(Some(text.to_owned()));
+            if accepted {
+                // Whatever is accepted is an address the later steps read.
+                let below = below_mirror(text, "io/zonky/a.jar").unwrap();
+                assert!(below.parse::<hyper::Uri>().is_ok(), "{text}");
+                assert!(!below.contains('#'), "{text}");
+            } else if url_takes {
+                refused_by_the_later_steps.push(text);
+            }
+        }
+        // The table's own claim: a fragment is refused, and so is every
+        // other text `Url` takes and `Uri` does not.
+        // Of these 25, the only texts `Url` takes that are refused are the
+        // three with a fragment: `Url` writes every other one (a space, `|`,
+        // `{`, a non-ASCII letter, an underscore in the host) in a form `Uri`
+        // reads.
+        assert_eq!(
+            refused_by_the_later_steps,
+            [
+                "https://m.example/m#frag",
+                "https://m.example/m#",
+                "https://m.example/m?x=1#f"
+            ]
+        );
     }
 
     #[test]

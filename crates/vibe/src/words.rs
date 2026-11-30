@@ -94,6 +94,23 @@ impl<T: Words + std::fmt::Debug> ToSql for Stored<T> {
     to_sql_checked!();
 }
 
+/// A closed list of cases that is never read or written as data: only `ALL`,
+/// in declaration order, and the visibility the caller gives. No word, no
+/// `of`, no serde (a set that is stored, sent or read back is `words!`).
+macro_rules! listed {
+    ($(#[$meta:meta])* $vis:vis $name:ident { $($(#[$vmeta:meta])* $variant:ident),* $(,)? }) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        $vis enum $name { $($(#[$vmeta])* $variant),* }
+
+        impl $name {
+            /// Every case, in the order they are written here.
+            #[cfg_attr(not(test), allow(dead_code, reason = "an `allow`, not an `expect` (rule 10): inside a macro that every list expands, where an `expect` would be unfulfilled for the lists whose `ALL` is used only by tests"))]
+            $vis const ALL: &'static [Self] = &[$(Self::$variant),*];
+        }
+    };
+}
+
 /// An enum of words: `ALL` in declaration order, `word` and `of` for each.
 macro_rules! words {
     ($(#[$meta:meta])* $name:ident { $($(#[$vmeta:meta])* $variant:ident => $word:literal),* $(,)? }) => {

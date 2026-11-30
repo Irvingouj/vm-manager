@@ -88,8 +88,13 @@ pub struct Facts {
     pub serde_with: usize,
     /// `sleep(..).await` inside a `loop`, `while` or `for`: a wait written as
     /// look, pause, look again (`crate::wait` is the one loop that does it).
+    /// Also `sleep_until`, an aliased `sleep`, a name bound to either
+    /// (`let s = sleep(d); s.await`), and `std::thread::sleep(..)` in a loop.
     /// A `sleep` in a `select!` branch is a timer, has no `.await`, and is
-    /// not counted.
+    /// not counted. NOT read: `interval().tick().await` (a paced loop, in
+    /// `usage.rs` and `own_tls.rs`), a sleep inside a helper that a loop
+    /// calls, a future that is boxed or passed on before it is awaited, and
+    /// a sleep inside a macro's tokens.
     pub sleep_loops: usize,
     /// `include!`: code outside the scan.
     pub includes: usize,
@@ -505,9 +510,37 @@ struct Scan {
     tainted: HashSet<String>,
     /// How many `loop`, `while` and `for` bodies the visit is inside of.
     loops: usize,
+    /// Names bound in the function being read to a `sleep(..)` or
+    /// `sleep_until(..)` future (`let s = sleep(d);`), for `s.await`.
+    sleepers: HashSet<String>,
 }
 
 impl Scan {
+    /// `sleep(..)` or `sleep_until(..)`, by any import or alias.
+    fn is_sleep_call(&self, expr: &Expr) -> bool {
+        if let Expr::Call(call) = expr
+            && let Expr::Path(p) = &*call.func
+        {
+            return self.resolve(&p.path).iter().any(|full| {
+                full.last()
+                    .is_some_and(|last| last == "sleep" || last == "sleep_until")
+                    && !full.ends_with(&["thread".to_owned(), "sleep".to_owned()])
+            });
+        }
+        false
+    }
+
+    /// What an `.await` waits on is a sleep: a call, or a name bound to one.
+    fn is_sleep(&self, base: &Expr) -> bool {
+        match base {
+            Expr::Path(p) => p
+                .path
+                .get_ident()
+                .is_some_and(|ident| self.sleepers.contains(&ident.to_string())),
+            other => self.is_sleep_call(other),
+        }
+    }
+
     /// A path with its first segment replaced by what it was imported or
     /// aliased as: every way it can be read (a name imported two ways is
     /// both), up to four steps of aliases.
@@ -886,28 +919,43 @@ impl<'ast> Visit<'ast> for Scan {
         self.loops -= 1;
     }
     fn visit_expr_await(&mut self, a: &'ast syn::ExprAwait) {
-        if self.loops > 0
-            && let Expr::Call(call) = &*a.base
-            && let Expr::Path(p) = &*call.func
-            && p.path.segments.last().is_some_and(|s| s.ident == "sleep")
-        {
+        if self.loops > 0 && self.is_sleep(&a.base) {
             self.facts.sleep_loops += 1;
         }
         visit::visit_expr_await(self, a);
     }
 
+    fn visit_expr_call(&mut self, call: &'ast ExprCall) {
+        // `std::thread::sleep(..)` in a loop blocks a thread: the same
+        // look, pause, look again.
+        if self.loops > 0
+            && let Expr::Path(p) = &*call.func
+            && self
+                .resolve(&p.path)
+                .iter()
+                .any(|full| full.ends_with(&["thread".to_owned(), "sleep".to_owned()]))
+        {
+            self.facts.sleep_loops += 1;
+        }
+        visit::visit_expr_call(self, call);
+    }
+
     fn visit_item_fn(&mut self, f: &'ast ItemFn) {
         let saved = std::mem::take(&mut self.tainted);
+        let sleepers = std::mem::take(&mut self.sleepers);
         let loops = std::mem::take(&mut self.loops);
         visit::visit_item_fn(self, f);
         self.loops = loops;
+        self.sleepers = sleepers;
         self.tainted = saved;
     }
     fn visit_impl_item_fn(&mut self, f: &'ast syn::ImplItemFn) {
         let saved = std::mem::take(&mut self.tainted);
+        let sleepers = std::mem::take(&mut self.sleepers);
         let loops = std::mem::take(&mut self.loops);
         visit::visit_impl_item_fn(self, f);
         self.loops = loops;
+        self.sleepers = sleepers;
         self.tainted = saved;
     }
 
@@ -983,6 +1031,11 @@ impl<'ast> Visit<'ast> for Scan {
 
     fn visit_local(&mut self, local: &'ast Local) {
         if let Some(init) = &local.init {
+            if self.is_sleep_call(&init.expr)
+                && let Pat::Ident(i) = &local.pat
+            {
+                self.sleepers.insert(i.ident.to_string());
+            }
             if self.mentions_time(&init.expr) {
                 let mut pat = &local.pat;
                 if let Pat::Type(t) = pat {
@@ -1228,6 +1281,7 @@ pub fn facts_of(source: &str) -> Facts {
         aliases,
         tainted: HashSet::new(),
         loops: 0,
+        sleepers: HashSet::new(),
     };
     // Globs of the module imported are counted by `visit_item_use` as it
     // meets them; the aliases are known from the first pass.

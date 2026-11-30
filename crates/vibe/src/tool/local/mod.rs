@@ -333,23 +333,23 @@ fn table(text: &str) -> Result<TableName, Rejected> {
     })
 }
 
-words! {
+listed! {
     /// Where a command was, for the message of one that ran out of time or
     /// was interrupted. `ALL` is made with the variants, in their order.
     Stage {
-        Node => "node",
-        Packages => "packages",
-        Programs => "programs",
-        Waiting => "waiting",
-        Starting => "starting",
-        Standins => "standins",
-        Building => "building",
-        Version => "version",
-        Rows => "rows",
-        Request => "request",
-        Recording => "recording",
-        Reading => "reading",
-        Dev => "dev",
+        Node,
+        Packages,
+        Programs,
+        Waiting,
+        Starting,
+        Standins,
+        Building,
+        Version,
+        Rows,
+        Request,
+        Recording,
+        Reading,
+        Dev,
     }
 }
 

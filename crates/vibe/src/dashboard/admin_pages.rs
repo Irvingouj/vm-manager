@@ -69,49 +69,54 @@ fn kind_words(kind: Option<ResourceKind>) -> &'static str {
     }
 }
 
-words! {
+listed! {
     /// The five sections of the pages of Platform administrators, each with
-    /// the word the markup names it by.
-    Section {
-        Applications => "applications",
-        OperationLog => "operation-log",
-        Resources => "resources",
-        Outbound => "outbound",
-        Installation => "installation",
+    /// the word the markup names it by (`parts`).
+    pub(crate) Section {
+        Applications,
+        OperationLog,
+        Resources,
+        Outbound,
+        Installation,
     }
 }
 
 impl Section {
     fn parts(self) -> SectionParts {
-        let (path, words, icon) = match self {
+        let (value, path, words, icon) = match self {
             Self::Applications => (
+                "applications",
                 DashboardPattern::AdminApplications.word(),
                 "Applications",
                 Icon::Window,
             ),
             Self::OperationLog => (
+                "operation-log",
                 DashboardPattern::OperationLog.word(),
                 "Operation log",
                 Icon::Log,
             ),
             Self::Resources => (
+                "resources",
                 DashboardPattern::AdminResources.word(),
                 "Resources",
                 Icon::Database,
             ),
             Self::Outbound => (
+                "outbound",
                 DashboardPattern::Outbound.word(),
                 "Outbound",
                 Icon::Outbound,
             ),
             Self::Installation => (
+                "installation",
                 DashboardPattern::Installation.word(),
                 "Installation",
                 Icon::Server,
             ),
         };
         SectionParts {
-            value: self.word(),
+            value,
             path,
             words,
             icon,

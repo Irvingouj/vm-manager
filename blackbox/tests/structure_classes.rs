@@ -1342,6 +1342,33 @@ fn the_check_for_sleeps_in_loops_reads_what_it_should() {
         ),
         // Nested loops count the sleep once.
         ("async fn f() { loop { while y() { sleep(d).await; } } }", 1),
+        // `sleep_until`, an alias, a name bound to a sleep, a thread's sleep.
+        (
+            "async fn f() { loop { tokio::time::sleep_until(t).await; } }",
+            1,
+        ),
+        (
+            "use tokio::time::sleep as nap;\nasync fn f() { loop { nap(d).await; } }",
+            1,
+        ),
+        (
+            "use tokio::time::sleep_until as until;\nasync fn f() { loop { until(t).await; } }",
+            1,
+        ),
+        ("async fn f() { loop { let s = sleep(d); s.await; } }", 1),
+        ("fn f() { loop { std::thread::sleep(d); } }", 1),
+        (
+            "use std::thread;\nfn f() { while x() { thread::sleep(d); } }",
+            1,
+        ),
+        (
+            "use std::thread::sleep;\nfn f() { for _ in 0..3 { sleep(d); } }",
+            1,
+        ),
+        // A thread's sleep outside a loop, and a future awaited that is no sleep.
+        ("fn f() { std::thread::sleep(d); }", 0),
+        ("async fn f() { loop { let s = other(d); s.await; } }", 0),
+        ("async fn f() { let s = sleep(d); loop { s2.await; } }", 0),
         // Not in a loop, a timer in a `select!`, or a sleep not awaited here.
         ("async fn f() { sleep(d).await; }", 0),
         (
