@@ -24,14 +24,15 @@
 use std::collections::HashMap;
 
 use blackbox::history::{NO_IDENTITY, attempt};
+use blackbox::people::wanda;
 use blackbox::postgres::{for_shared_databases, shared};
-use blackbox::scenario::RESOURCE;
+use blackbox::scenario::{READERS, RESOURCE, WRITERS};
 use blackbox::server_log::{Entry, entries, log_everything, parse, sent_by, transactions};
 use blackbox::shared_database::token;
 use blackbox::sql::Sql;
 use blackbox::transactions::{
     APP, Target, Txs, assert_began, assert_ended, begin, commit, execute_in, in_tx_with, outside,
-    query_in, rollback, sleep, together, wanda,
+    query_in, rollback, sleep, together,
 };
 use serde_json::{Value, json};
 
@@ -55,7 +56,7 @@ fn entries_of(all: &[Entry], database: &str) -> Vec<Entry> {
 fn two_requests_in_flight_never_share_a_transactions_connection() {
     log_everything(shared());
     let t = Txs::start();
-    let user = wanda();
+    let user = wanda().in_groups(&[WRITERS, READERS]);
     let base = format!("mk-{}", token());
     let targets = [
         Target::Shared(RESOURCE),
@@ -221,7 +222,7 @@ fn two_requests_in_flight_never_share_a_transactions_connection() {
 fn replaying_what_the_log_shows_of_a_transaction_attaches_nothing() {
     log_everything(shared());
     let t = Txs::start();
-    let user = wanda();
+    let user = wanda().in_groups(&[WRITERS, READERS]);
     let marker = format!("replayed-{}", token());
     for (actor, access, end) in [
         ("user", "write", "commit"),

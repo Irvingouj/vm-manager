@@ -16,21 +16,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use blackbox::api::assert_recent_rfc3339;
+use blackbox::assert_api_error;
+use blackbox::people::{administrator, alice, other_administrator};
 use blackbox::resources::{
     admin_resource, admin_resources, assert_utc_time, fill_grants, forget_who_and_when,
     grants_of_group, member_names, records_waited, revoke,
 };
-use blackbox::scenario::{ADMINISTRATORS, RESOURCE, Scenario, administrator};
-use blackbox::{User, assert_api_error};
+use blackbox::scenario::{RESOURCE, Scenario};
 use serde_json::{Value, json};
-
-fn other_administrator() -> User {
-    User::new("other-admin").in_groups(&[ADMINISTRATORS])
-}
-
-fn alice() -> User {
-    User::new("alice").in_groups(&["staff"])
-}
 
 /// The Resource's Grants as `GET /v1/resources/<name>/grants` answers.
 fn listed(s: &Scenario) -> Value {
@@ -412,13 +405,15 @@ fn past_64_kib_is_too_large_for_everyone_and_at_64_kib_it_is_looked_at() {
     let at = format!("{body}{}", " ".repeat(64 * 1024 - body.len()));
     assert_eq!(over.len(), 64 * 1024 + 1);
     assert_eq!(at.len(), 64 * 1024);
-    for user in [administrator(), alice()] {
+    for user in [administrator(), alice().in_groups(&["staff"])] {
         let answer = s.vm.api_as(&user).post_raw(&path, &over);
         assert_api_error(&answer, 413, "too-large");
     }
     assert_eq!(listed(&s)["grants"], json!([]), "nothing written");
     assert_api_error(
-        &s.vm.api_as(&alice()).post_raw(&path, &at),
+        &s.vm
+            .api_as(&alice().in_groups(&["staff"]))
+            .post_raw(&path, &at),
         403,
         "not-an-administrator",
     );

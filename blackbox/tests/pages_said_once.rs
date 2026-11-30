@@ -27,25 +27,18 @@ use blackbox::admin_pages::{
 };
 use blackbox::browser::url;
 use blackbox::dashboard::{
-    Dashboard, Page, administrator, assert_attention, assert_attention_attribute,
+    Dashboard, Page, assert_attention, assert_attention_attribute,
     assert_list_holds_nothing_of_an_applications_own_page, create, deploy, start,
 };
 use blackbox::dev::Dev;
 use blackbox::local::{Local, local_project};
 use blackbox::page::Document;
+use blackbox::people::{administrator, alice, bob};
 use blackbox::scenario::{READERS, RESOURCE, Scenario};
 use blackbox::sessions::{ADA, Installation, ada};
 use blackbox::sharing::{add, contributors_ok, everyone, group, share_ok, user};
 use blackbox::tool_sign_ins::Challenge;
 use blackbox::{DOMAIN, Response, User};
-
-fn alice() -> User {
-    User::new("alice").in_groups(&["staff"])
-}
-
-fn bob() -> User {
-    User::new("bob")
-}
 
 /// Fails unless the person's id is in the text of the list once, and that
 /// once inside the element `data-vm-user`.
@@ -66,23 +59,36 @@ fn assert_id_once_in_the_header(page: &Page, id: &str, context: &str) {
 #[test]
 fn the_list_holds_no_contributor_no_resource_no_sharing_and_the_persons_id_once_in_the_header() {
     let vm = start();
-    create(&vm, &alice(), "ledger", Some("The quarterly ledger"));
-    deploy(&vm, &alice(), "ledger", &[("payments", "read")]);
+    create(
+        &vm,
+        &alice().in_groups(&["staff"]),
+        "ledger",
+        Some("The quarterly ledger"),
+    );
+    deploy(
+        &vm,
+        &alice().in_groups(&["staff"]),
+        "ledger",
+        &[("payments", "read")],
+    );
     contributors_ok(
-        &vm.api_as(&alice()),
+        &vm.api_as(&alice().in_groups(&["staff"])),
         &vm,
         "ledger",
         &add(&[group("staff"), user("carol")]),
     );
     share_ok(
-        &vm.api_as(&alice()),
+        &vm.api_as(&alice().in_groups(&["staff"])),
         &vm,
         "ledger",
         &add(&[user("bob"), everyone()]),
     );
-    create(&vm, &alice(), "draft", None);
+    create(&vm, &alice().in_groups(&["staff"]), "draft", None);
 
-    for (person, relation) in [(alice(), "contributor"), (bob(), "shared")] {
+    for (person, relation) in [
+        (alice().in_groups(&["staff"]), "contributor"),
+        (bob(), "shared"),
+    ] {
         let context = format!("{}'s list", person.id);
         let list = Dashboard::new(&vm, &person).list();
         assert_eq!(
@@ -116,18 +122,23 @@ fn the_list_holds_no_contributor_no_resource_no_sharing_and_the_persons_id_once_
 fn an_applications_page_holds_its_version_its_address_and_every_contributor_changed_with_the_tool()
 {
     let vm = start();
-    create(&vm, &alice(), "ledger", Some("The quarterly ledger"));
+    create(
+        &vm,
+        &alice().in_groups(&["staff"]),
+        "ledger",
+        Some("The quarterly ledger"),
+    );
     for _ in 0..3 {
-        deploy(&vm, &alice(), "ledger", &[]);
+        deploy(&vm, &alice().in_groups(&["staff"]), "ledger", &[]);
     }
     contributors_ok(
-        &vm.api_as(&alice()),
+        &vm.api_as(&alice().in_groups(&["staff"])),
         &vm,
         "ledger",
         &add(&[group("staff"), user("carol")]),
     );
-    create(&vm, &alice(), "draft", None);
-    let dashboard = Dashboard::new(&vm, &alice());
+    create(&vm, &alice().in_groups(&["staff"]), "draft", None);
+    let dashboard = Dashboard::new(&vm, &alice().in_groups(&["staff"]));
 
     let page = dashboard.details("ledger");
     let ledger = page.listed("ledger");
@@ -286,10 +297,20 @@ fn the_pages_of_platform_administrators_say_each_thing_once() {
     s.register(RESOURCE);
     s.grant(RESOURCE, READERS, "read");
     let vm = &s.vm;
-    create(vm, &alice(), "ledger", Some("The quarterly ledger"));
-    deploy(vm, &alice(), "ledger", &[(RESOURCE, "read")]);
+    create(
+        vm,
+        &alice().in_groups(&["staff"]),
+        "ledger",
+        Some("The quarterly ledger"),
+    );
+    deploy(
+        vm,
+        &alice().in_groups(&["staff"]),
+        "ledger",
+        &[(RESOURCE, "read")],
+    );
     contributors_ok(
-        &vm.api_as(&alice()),
+        &vm.api_as(&alice().in_groups(&["staff"])),
         vm,
         "ledger",
         &add(&[group("staff"), user("carol")]),

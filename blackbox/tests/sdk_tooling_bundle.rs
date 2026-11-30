@@ -5,7 +5,9 @@
 //! 2 with `{ error: { reason: "build-failed", message, errors: [ { file,
 //! line, message } ] } }`. `bundle` does not type-check.
 
-use blackbox::sdk::{Sdk, TSCONFIG, TempProject, Tooled, ann, built, node};
+use blackbox::people::ann;
+use blackbox::scenario::{READERS, WRITERS};
+use blackbox::sdk::{Sdk, TSCONFIG, TempProject, Tooled, built, node};
 use serde_json::{Value, json};
 
 /// Parses `path` as a classic script (`vm.Script`, as a browser's `<script>`
@@ -52,7 +54,7 @@ fn the_bundle_is_a_classic_script_with_no_import_or_export() {
 #[test]
 fn the_bundle_runs_on_the_program() {
     let sdk = Sdk::only("leftover");
-    let (_, body) = sdk.get_ok(&ann(), "/now");
+    let (_, body) = sdk.get_ok(&ann().in_groups(&[READERS, WRITERS]), "/now");
     assert_eq!(
         body,
         json!({ "asUser": { "ran": true, "rows": 1 }, "asApplication": { "ran": true, "rows": 1 } }),

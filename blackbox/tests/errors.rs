@@ -3,6 +3,7 @@
 //! program goes on serving (CONTRACT.md, "Responses the program itself
 //! gives", "What the log records per request").
 
+use blackbox::people::alice;
 use blackbox::records::{application_of, user_of};
 use blackbox::{Response, User, Vm};
 
@@ -12,10 +13,6 @@ fn vm() -> Vm {
         ("broken", "throws-at-load.js"),
         ("honest", "honest.js"),
     ])
-}
-
-fn alice() -> User {
-    User::new("alice")
 }
 
 /// The words of a failure that must never reach the User: the marker in

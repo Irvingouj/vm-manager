@@ -17,9 +17,10 @@ use std::path::Path;
 
 use blackbox::User;
 use blackbox::deploy::{
-    BUILDERS, Deployed, READS_INCIDENTS_TS, assert_project_unchanged_but, commit_all, dana, deploy,
+    BUILDERS, Deployed, READS_INCIDENTS_TS, assert_project_unchanged_but, commit_all, deploy,
     deploy_in_words, fingerprint_in, init_repository, project_tree, signed_in, status,
 };
+use blackbox::people::{dana, rita};
 use blackbox::project::{
     INDEX_TS, Report, check, checked_project, manifest_ts, pulled_by_hand, squashed,
 };
@@ -28,10 +29,6 @@ use blackbox::sdk::TempProject;
 use blackbox::structure::pull;
 use blackbox::tool::Machine;
 use serde_json::{Value, json};
-
-fn rita() -> User {
-    User::new("rita").in_groups(&["readers"])
-}
 
 /// A program with `devops` registered over the shared database and
 /// [`BUILDERS`] granted `read` on it, and a machine signed in as dana.
@@ -154,7 +151,7 @@ fn an_unchanged_structure_is_pulled_again_and_nothing_is_written() {
         &[("inventory", "read"), ("devops", "read")],
     );
     let before = project_tree(&project.dir);
-    let fingerprint = fingerprint_now(&scenario, &dana(), "devops");
+    let fingerprint = fingerprint_now(&scenario, &dana().in_groups(&[BUILDERS]), "devops");
     let deployed = Deployed::of(&deploy(&machine, &project.dir, &[]));
     assert_eq!(
         deployed.pulled,
@@ -165,7 +162,7 @@ fn an_unchanged_structure_is_pulled_again_and_nothing_is_written() {
         "expected every declared Resource in `pulled`, by name, unchanged\n{}",
         deployed.run.describe()
     );
-    let structures = json!({ "devops": fingerprint, "inventory": fingerprint_now(&scenario, &dana(), "inventory") });
+    let structures = json!({ "devops": fingerprint, "inventory": fingerprint_now(&scenario, &dana().in_groups(&[BUILDERS]), "inventory") });
     assert_eq!(deployed.structures, structures);
     assert!(deployed.notes_for("structure-updated").is_empty());
     assert!(deployed.warnings.is_empty(), "{}", deployed.run.describe());
@@ -176,7 +173,7 @@ fn an_unchanged_structure_is_pulled_again_and_nothing_is_written() {
     );
     let version = scenario
         .vm
-        .api_as(&dana())
+        .api_as(&dana().in_groups(&[BUILDERS]))
         .get_version("unchanged-board", 1)
         .expect_status(200)
         .json();
@@ -192,7 +189,9 @@ fn an_unchanged_structure_is_pulled_again_and_nothing_is_written() {
         } })
     );
     // The Application reads the shared database as dana.
-    let page = scenario.vm.get_as(&dana(), "unchanged-board", "/");
+    let page = scenario
+        .vm
+        .get_as(&dana().in_groups(&[BUILDERS]), "unchanged-board", "/");
     assert_eq!(page.status, 200, "{}", page.describe());
     assert!(
         page.json()["titles"]
@@ -213,14 +212,14 @@ fn a_structure_changed_so_the_code_still_type_checks_is_written_and_built_agains
         &[("devops", "read")],
     );
     let first = Deployed::of(&deploy(&machine, &project.dir, &[]));
-    let old = fingerprint_now(&scenario, &dana(), "devops");
+    let old = fingerprint_now(&scenario, &dana().in_groups(&[BUILDERS]), "devops");
     assert_eq!(first.structures, json!({ "devops": old }));
 
     scenario
         .db
         .superuser()
         .batch("ALTER TABLE incidents ADD COLUMN region text");
-    let new = fingerprint_now(&scenario, &dana(), "devops");
+    let new = fingerprint_now(&scenario, &dana().in_groups(&[BUILDERS]), "devops");
     assert_ne!(new, old, "the harness's own check");
     // vibe.dev.json says other than a pull would write (the Builder's Grant
     // at `write`, dana holding `read`): a deploy never touches it.
@@ -291,7 +290,7 @@ fn a_structure_changed_so_the_code_still_type_checks_is_written_and_built_agains
     assert_eq!(
         scenario
             .vm
-            .api_as(&dana())
+            .api_as(&dana().in_groups(&[BUILDERS]))
             .get_version("changed-board", 2)
             .expect_status(200)
             .json()["structures"],
@@ -347,9 +346,12 @@ fn a_structure_the_code_no_longer_type_checks_against_fails_the_deploy_and_stays
         .db
         .superuser()
         .batch("ALTER TABLE incidents DROP COLUMN title");
-    let new = fingerprint_now(&scenario, &dana(), "devops");
+    let new = fingerprint_now(&scenario, &dana().in_groups(&[BUILDERS]), "devops");
     let before = project_tree(&project.dir);
-    let versions_before = scenario.vm.api_as(&dana()).versions("incompatible-board");
+    let versions_before = scenario
+        .vm
+        .api_as(&dana().in_groups(&[BUILDERS]))
+        .versions("incompatible-board");
     let run = deploy(&machine, &project.dir, &[]);
     let report = Report::failed(&run);
     let errors = report.problems_for("type-error");
@@ -371,7 +373,7 @@ fn a_structure_the_code_no_longer_type_checks_against_fails_the_deploy_and_stays
         "expected the message of the failed deploy to say which Resource's structure changed, got {message:?}"
     );
     // No Version; the files stay updated.
-    let api = scenario.vm.api_as(&dana());
+    let api = scenario.vm.api_as(&dana().in_groups(&[BUILDERS]));
     assert_eq!(
         api.versions("incompatible-board"),
         versions_before,
@@ -423,7 +425,7 @@ fn a_resource_the_user_holds_no_grant_on_is_used_as_pulled_with_a_warning() {
     scenario.grant("devops", "readers", "read");
     let machine = signed_in(&scenario.vm);
     let ritas = Machine::new();
-    ritas.sign_in(&scenario.vm, &rita());
+    ritas.sign_in(&scenario.vm, &rita().in_groups(&["readers"]));
     // rita, who holds a Grant, pulled it; dana deploys.
     let project = reading_devops(
         &ritas,
@@ -477,7 +479,7 @@ fn a_resource_the_user_holds_no_grant_on_is_used_as_pulled_with_a_warning() {
     assert_eq!(
         scenario
             .vm
-            .api_as(&dana())
+            .api_as(&dana().in_groups(&[BUILDERS]))
             .get_version("no-grant-board", 1)
             .expect_status(200)
             .json()["structures"],
@@ -505,7 +507,7 @@ fn a_grant_below_the_declared_level_warns_as_the_check_does_and_goes_on() {
     assert_warns_as_the_check(&deployed, &machine, &project.dir, "devops");
     assert_eq!(
         deployed.structures,
-        json!({ "devops": fingerprint_now(&scenario, &dana(), "devops") })
+        json!({ "devops": fingerprint_now(&scenario, &dana().in_groups(&[BUILDERS]), "devops") })
     );
     assert_eq!(deployed.version, 1);
 
@@ -524,7 +526,10 @@ fn a_grant_below_the_declared_level_warns_as_the_check_does_and_goes_on() {
     assert_warns_as_the_check(&deployed, &machine, &project.dir, "devops");
     assert_eq!(deployed.version, 1);
     assert_eq!(
-        scenario.vm.api_as(&dana()).application("writing-board")["serving_version"],
+        scenario
+            .vm
+            .api_as(&dana().in_groups(&[BUILDERS]))
+            .application("writing-board")["serving_version"],
         json!(1)
     );
 }

@@ -12,13 +12,10 @@
 //! values: unmistakable markers (the shared database lives on a host and
 //! port of its own; see `shared_database`).
 
+use blackbox::people::rita;
 use blackbox::scenario::{READERS, Scenario, resource_body};
 use blackbox::{Response, User};
 use serde_json::{Value, json};
-
-fn rita() -> User {
-    User::new("rita").in_groups(&[READERS])
-}
 
 #[test]
 fn no_answer_and_no_log_record_ever_holds_a_resources_connection() {
@@ -66,17 +63,23 @@ fn no_answer_and_no_log_record_ever_holds_a_resources_connection() {
     let whole = devops.to_string();
     let cut = whole.strip_suffix('}').unwrap();
     answers.push(admin.post_raw("/v1/resources", cut));
-    answers.push(s.vm.api_as(&rita()).create_resource(&devops));
+    answers.push(
+        s.vm.api_as(&rita().in_groups(&[READERS]))
+            .create_resource(&devops),
+    );
 
     // Reading Resources and Grants.
     for name in ["devops", "loose", "wrongpw", "nodb", "closed", "ghost"] {
-        answers.push(s.vm.api_as(&rita()).get_resource(name));
+        answers.push(
+            s.vm.api_as(&rita().in_groups(&[READERS]))
+                .get_resource(name),
+        );
         answers.push(admin.get_resource(name));
         answers.push(admin.grant(name, READERS, "read"));
         answers.push(admin.list_grants(name));
     }
     answers.push(admin.list_resources());
-    answers.push(s.vm.api_as(&rita()).list_resources());
+    answers.push(s.vm.api_as(&rita().in_groups(&[READERS])).list_resources());
 
     // Queries of every outcome, through an Application that declares all.
     let declared: Vec<(&str, &str)> = ["devops", "loose", "wrongpw", "nodb", "closed"]
@@ -96,7 +99,11 @@ fn no_answer_and_no_log_record_ever_holds_a_resources_connection() {
         json!({ "resource": "devops", "sql": "select 1", "params": [{ "x": 1 }] }),
         json!({ "resource": "ghost", "sql": "select 1" }),
     ];
-    let (response, query_answers) = s.run(&rita(), "board", &json!({ "calls": calls }));
+    let (response, query_answers) = s.run(
+        &rita().in_groups(&[READERS]),
+        "board",
+        &json!({ "calls": calls }),
+    );
     assert!(
         query_answers[0].get("ok").is_some(),
         "expected the honest query to run, got {}",
@@ -121,7 +128,10 @@ fn no_answer_and_no_log_record_ever_holds_a_resources_connection() {
 
     // The Operation log.
     answers.push(admin.operation_log(None));
-    answers.push(s.vm.api_as(&rita()).operation_log(None));
+    answers.push(
+        s.vm.api_as(&rita().in_groups(&[READERS]))
+            .operation_log(None),
+    );
 
     // Everything the program said.
     let mut texts: Vec<(String, String)> = answers

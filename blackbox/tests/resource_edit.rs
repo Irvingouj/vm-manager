@@ -7,8 +7,9 @@
 //! log record `resource-changed`.
 
 use blackbox::api::assert_api_error;
+use blackbox::people::{administrator, nobody, rita};
 use blackbox::resources::{admin_resource, call, not_served, patch_resource};
-use blackbox::scenario::{CONTACT, RESOURCE, Scenario, administrator, sql_on};
+use blackbox::scenario::{CONTACT, RESOURCE, Scenario, sql_on};
 use blackbox::sealed::DEVOPS;
 use blackbox::storage::{MARKETING, Storage};
 use blackbox::{Response, User};
@@ -340,12 +341,12 @@ fn it_works_on_a_storage_resource_and_the_new_contact_is_named() {
     assert_eq!(view["description"], "Campaign files");
     assert_eq!(view["location"]["backend"], "directory", "{view}");
     let one: Response =
-        s.vm.api_as(&blackbox::storage::rita())
+        s.vm.api_as(&rita().in_groups(&[blackbox::storage::FILE_READERS]))
             .get_resource(MARKETING);
     assert_eq!(one.json()["contact"], "Pat Files");
     // A refusal for someone without a Grant names it.
     let (_, answer) = s.one(
-        &blackbox::storage::nobody(),
+        &nobody().in_groups(&["no-access"]),
         blackbox::storage::FILES,
         &blackbox::storage::get(MARKETING, "x"),
     );

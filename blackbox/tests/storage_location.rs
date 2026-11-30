@@ -13,12 +13,12 @@
 use std::path::{Path, PathBuf};
 use std::sync::Barrier;
 
+use blackbox::people::{administrator, rita, wanda};
 use blackbox::resources::{admin_resource, location_body, put_location, records_waited};
-use blackbox::scenario::administrator;
 use blackbox::shared_database::token;
 use blackbox::storage::{
-    FILES, MARKETING, Storage, VIEWER, assert_nowhere, assert_ok_null, get, mode, place, put, rita,
-    set_mode, tree, wanda,
+    FILE_READERS, FILE_WRITERS, FILES, MARKETING, Storage, VIEWER, assert_nowhere, assert_ok_null,
+    get, mode, place, put, set_mode, tree,
 };
 use blackbox::{Response, assert_api_error};
 use serde_json::{Value, json};
@@ -130,11 +130,17 @@ fn the_answer_has_its_shape_and_operations_use_the_new_directory_from_the_200_on
         b"in the old directory"
     );
     // Every Application, and a read-only one.
-    let viewer = s.one(&rita(), VIEWER, &get(MARKETING, "b.txt")).1;
+    let viewer = s
+        .one(
+            &rita().in_groups(&[FILE_READERS]),
+            VIEWER,
+            &get(MARKETING, "b.txt"),
+        )
+        .1;
     assert_file(&viewer, "b.txt", 22, "the read-only Application");
     // Listing sees the new directory's files.
     let (_, listed) = s.one(
-        &wanda(),
+        &wanda().in_groups(&[FILE_WRITERS]),
         FILES,
         &blackbox::storage::list(MARKETING, &json!({})),
     );
@@ -339,7 +345,11 @@ fn the_log_record_never_holds_the_path_and_the_path_is_in_no_other_answer_or_rec
         texts.push(s.admin().get(&path).text());
     }
     // An operation, answered and logged.
-    let (response, answer) = s.one(&wanda(), FILES, &put(MARKETING, "k.txt", "v", None));
+    let (response, answer) = s.one(
+        &wanda().in_groups(&[FILE_WRITERS]),
+        FILES,
+        &put(MARKETING, "k.txt", "v", None),
+    );
     texts.push(answer.to_string());
     texts.push(response.text());
     // Only `location` of the administrators' own views holds the path.

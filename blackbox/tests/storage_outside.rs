@@ -13,10 +13,11 @@ use std::os::unix::fs::symlink;
 use std::time::{Duration, Instant};
 
 use blackbox::assert_api_error;
+use blackbox::people::wanda;
 use blackbox::scenario::{assert_malformed, lines};
 use blackbox::storage::{
     FILE_WRITERS, MARKETING, Storage, assert_invalid_key, assert_not_reachable, assert_ok_null,
-    delete, get, head, list, listed_names, mkfifo, place, put, tree, wanda,
+    delete, get, head, list, listed_names, mkfifo, place, put, tree,
 };
 use serde_json::{Value, json};
 
@@ -61,7 +62,7 @@ fn every_hostile_key_fails_invalid_key_through_each_operation_and_nothing_is_mad
     let existed = secret_beside.exists();
     let before = tree(&s.place.base);
     let (response, body) = s.post(
-        &wanda(),
+        &wanda().in_groups(&[FILE_WRITERS]),
         "hostile",
         "/keys",
         &json!({ "resource": MARKETING }),
@@ -146,7 +147,7 @@ fn arguments_no_operation_takes_that_name_places_outside_are_malformed_and_chang
     );
     let before = tree(&s.place.base);
     let (response, body) = s.post(
-        &wanda(),
+        &wanda().in_groups(&[FILE_WRITERS]),
         "hostile",
         "/outside",
         &json!({ "resource": MARKETING }),
@@ -356,7 +357,7 @@ fn two_resources_never_see_each_others_files() {
         "operations.js",
         &[("alpha", "storage", "write"), ("beta", "storage", "write")],
     );
-    let call = |c: &Value| s.one(&wanda(), "both", c).1;
+    let call = |c: &Value| s.one(&wanda().in_groups(&[FILE_WRITERS]), "both", c).1;
     assert!(call(&put("alpha", "x.txt", "alpha's", None))["ok"].is_object());
     assert!(call(&put("alpha", "dir/y.txt", "alpha's", None))["ok"].is_object());
     let listed = call(&list("beta", &json!({})));

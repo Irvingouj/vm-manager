@@ -6,16 +6,15 @@
 //! contributes to, with name, description and address).
 
 use blackbox::http::keys_of;
-use blackbox::scenario::{Scenario, administrator, assert_none_holds, resource_body};
+use blackbox::people::{administrator, wren};
+use blackbox::scenario::{Scenario, assert_none_holds, resource_body};
 use blackbox::shared_database::find_port;
 use blackbox::tool::{Machine, Run};
 use blackbox::{DOMAIN, User, Vm, VmOptions};
 use serde_json::{Value, json};
 
-/// The User most of these tests list as.
-fn wren() -> User {
-    User::new("wren").in_groups(&["readers", "analysts", "warehouse-team"])
-}
+/// The Groups of wren, the User most of these tests list as.
+const WREN_GROUPS: [&str; 3] = ["readers", "analysts", "warehouse-team"];
 
 /// A Grant: (Group, Access level).
 type Grant = Option<(&'static str, &'static str)>;
@@ -75,7 +74,7 @@ fn four_resources() -> Scenario {
 fn vm_resources_lists_every_resource_with_the_users_access_and_whom_to_ask() {
     let s = four_resources();
     let machine = Machine::new();
-    machine.sign_in(&s.vm, &wren());
+    machine.sign_in(&s.vm, &wren().in_groups(&WREN_GROUPS));
     let listed = machine.run(&["resources", "--json"]).ok_json();
     let want: Vec<Value> = RESOURCES
         .iter()
@@ -203,7 +202,7 @@ fn vm_resources_shows_nothing_of_a_resources_connection_or_structure() {
 fn vm_resources_with_none_registered() {
     let s = Scenario::start();
     let machine = Machine::new();
-    machine.sign_in(&s.vm, &wren());
+    machine.sign_in(&s.vm, &wren().in_groups(&WREN_GROUPS));
     assert_eq!(
         machine.run(&["resources", "--json"]).ok_json(),
         json!({ "resources": [] })

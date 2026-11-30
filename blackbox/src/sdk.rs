@@ -348,17 +348,6 @@ INSERT INTO vals (label, j, jb, texts, ints) VALUES
 GRANT SELECT ON teams, services, vals TO %READER%, %WRITER%;
 "#;
 
-/// The User most SDK tests send: `read` on `devops` (through
-/// [`READERS`]) and `write` on `ops` (through [`WRITERS`]).
-pub fn ann() -> User {
-    User::new("ann").in_groups(&[READERS, WRITERS])
-}
-
-/// A User whose Groups hold no Grant on anything.
-pub fn nobody() -> User {
-    User::new("nobody").in_groups(&["no-access"])
-}
-
 /// A program with a fixture project installed, and for `board` the shared
 /// database it reads and writes.
 pub struct Sdk {

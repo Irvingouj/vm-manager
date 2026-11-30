@@ -15,7 +15,8 @@ use std::sync::Barrier;
 use std::thread;
 
 use blackbox::api::assert_json_content_type;
-use blackbox::scenario::{ADMINISTRATORS, administrator};
+use blackbox::people::{administrator, alice, bob, carol};
+use blackbox::scenario::ADMINISTRATORS;
 use blackbox::sharing::{
     MAX_ENTRIES_A_REQUEST, MAX_SHARED_WITH, TRACED, add, add_remove, as_read,
     assert_application_members, assert_cannot_open, assert_entry, assert_error_email_entry,
@@ -35,21 +36,9 @@ fn vm() -> Vm {
     )
 }
 
-fn alice() -> User {
-    User::new("alice").in_groups(&["staff"])
-}
-
-fn bob() -> User {
-    User::new("bob")
-}
-
-fn carol() -> User {
-    User::new("carol").in_groups(&["finance"])
-}
-
 fn with_board() -> Vm {
     let vm = vm();
-    create_unshared(&vm, &alice(), APP, TRACED);
+    create_unshared(&vm, &alice().in_groups(&["staff"]), APP, TRACED);
     vm
 }
 
@@ -78,7 +67,9 @@ fn read(vm: &Vm, reader: &User) -> Value {
 #[test]
 fn a_new_application_is_shared_with_nobody() {
     let vm = vm();
-    let created = vm.api_as(&alice()).create_application(APP);
+    let created = vm
+        .api_as(&alice().in_groups(&["staff"]))
+        .create_application(APP);
     created.expect_status(201);
     let application = created.json();
     assert_eq!(
@@ -87,13 +78,16 @@ fn a_new_application_is_shared_with_nobody() {
         "expected a new Application shared with nobody, in {application}"
     );
     assert_eq!(application["contributor"], true, "in {application}");
-    assert_eq!(read(&vm, &alice())["shared_with"], json!([]));
+    assert_eq!(
+        read(&vm, &alice().in_groups(&["staff"]))["shared_with"],
+        json!([])
+    );
 }
 
 #[test]
 fn someone_who_cannot_open_it_reads_403_not_shared_after_not_found() {
     let vm = with_board();
-    for reader in [bob(), carol(), User::new("ALICE")] {
+    for reader in [bob(), carol().in_groups(&["finance"]), User::new("ALICE")] {
         let answer = vm.api_as(&reader).get_application(APP);
         assert_api_error(&answer, 403, "not-shared");
         let message = answer.json()["error"]["message"]
@@ -120,12 +114,12 @@ fn someone_who_cannot_open_it_reads_403_not_shared_after_not_found() {
 fn someone_it_is_shared_with_reads_who_maintains_it_but_not_whom_it_is_shared_with() {
     let vm = with_board();
     share_ok(
-        &vm.api_as(&alice()),
+        &vm.api_as(&alice().in_groups(&["staff"])),
         &vm,
         APP,
         &add(&[user("bob"), group("finance")]),
     );
-    for reader in [bob(), carol()] {
+    for reader in [bob(), carol().in_groups(&["finance"])] {
         let application = read(&vm, &reader);
         assert!(
             application.get("shared_with").is_some_and(Value::is_null),
@@ -144,10 +138,13 @@ fn someone_it_is_shared_with_reads_who_maintains_it_but_not_whom_it_is_shared_wi
 #[test]
 fn a_contributor_reads_whom_it_is_shared_with() {
     let vm = with_board();
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     contributors_ok(&api, &vm, APP, &add(&[group("finance")]));
     share_ok(&api, &vm, APP, &add(&[user("bob"), everyone()]));
-    for reader in [alice(), carol()] {
+    for reader in [
+        alice().in_groups(&["staff"]),
+        carol().in_groups(&["finance"]),
+    ] {
         let application = read(&vm, &reader);
         assert_eq!(
             keys(&application["shared_with"]),
@@ -166,7 +163,12 @@ fn a_platform_administrator_reads_any_application_and_whom_it_is_shared_with() {
     let unshared = read(&vm, &admin);
     assert_eq!(unshared["shared_with"], json!([]), "in {unshared}");
     assert_eq!(unshared["contributor"], false, "in {unshared}");
-    share_ok(&vm.api_as(&alice()), &vm, APP, &add(&[user("bob")]));
+    share_ok(
+        &vm.api_as(&alice().in_groups(&["staff"])),
+        &vm,
+        APP,
+        &add(&[user("bob")]),
+    );
     let shared = read(&vm, &admin);
     assert_eq!(keys(&shared["shared_with"]), expected(&["user:bob"]));
 }
@@ -174,7 +176,7 @@ fn a_platform_administrator_reads_any_application_and_whom_it_is_shared_with() {
 #[test]
 fn sharing_keeps_each_entry_in_the_order_added_with_who_added_it_and_when() {
     let vm = with_board();
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     let after = share_ok(&api, &vm, APP, &add(&[group("finance"), user("bob")]));
     assert_eq!(
         keys(&after["shared_with"]),
@@ -213,7 +215,7 @@ fn sharing_keeps_each_entry_in_the_order_added_with_who_added_it_and_when() {
     );
     assert_eq!(
         as_read(&after),
-        read(&vm, &alice()),
+        read(&vm, &alice().in_groups(&["staff"])),
         "the answer is the Application as it is after"
     );
 }
@@ -221,7 +223,7 @@ fn sharing_keeps_each_entry_in_the_order_added_with_who_added_it_and_when() {
 #[test]
 fn a_change_answers_the_application_as_it_is_after() {
     let vm = with_board();
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     let answer = api.change_sharing(APP, &add(&[user("bob")]));
     answer.expect_status(200);
     assert_json_content_type(&answer);
@@ -242,16 +244,16 @@ fn a_change_answers_the_application_as_it_is_after() {
             "expected `{field}` in the Application answered, got {body}"
         );
     }
-    assert_eq!(as_read(&body), read(&vm, &alice()));
+    assert_eq!(as_read(&body), read(&vm, &alice().in_groups(&["staff"])));
     let removed = share_ok(&api, &vm, APP, &remove(&[user("bob")]));
     assert_eq!(removed["shared_with"], json!([]));
-    assert_eq!(as_read(&removed), read(&vm, &alice()));
+    assert_eq!(as_read(&removed), read(&vm, &alice().in_groups(&["staff"])));
 }
 
 #[test]
 fn adding_what_is_there_and_removing_what_is_not_change_nothing_and_are_not_refused() {
     let vm = with_board();
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     contributors_ok(&api, &vm, APP, &add(&[user("carol")]));
     let first = share_ok(&api, &vm, APP, &add(&[user("bob"), group("finance")]));
     let carols = vm.api_as(&User::new("carol"));
@@ -320,9 +322,9 @@ fn adding_what_is_there_and_removing_what_is_not_change_nothing_and_are_not_refu
 #[test]
 fn the_same_entry_in_add_and_in_remove_is_400_malformed_and_changes_nothing() {
     let vm = with_board();
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     share_ok(&api, &vm, APP, &add(&[user("bob")]));
-    let before = read(&vm, &alice());
+    let before = read(&vm, &alice().in_groups(&["staff"]));
     for (added, removed) in [
         (vec![user("carol")], vec![user("carol")]),
         (vec![user("bob")], vec![user("bob")]),
@@ -341,7 +343,7 @@ fn the_same_entry_in_add_and_in_remove_is_400_malformed_and_changes_nothing() {
         "malformed",
     );
     assert_eq!(
-        read(&vm, &alice()),
+        read(&vm, &alice().in_groups(&["staff"])),
         before,
         "a refused change changes nothing"
     );
@@ -429,8 +431,8 @@ fn malformed_bodies() -> Vec<(String, Vec<u8>)> {
 #[test]
 fn malformed_bodies_are_400_malformed_and_change_nothing() {
     let vm = with_board();
-    let api = vm.api_as(&alice());
-    let before = read(&vm, &alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
+    let before = read(&vm, &alice().in_groups(&["staff"]));
     for path in ["sharing", "contributors"] {
         for (what, body) in malformed_bodies() {
             let answer = api.post_raw(&format!("/v1/applications/{APP}/{path}"), &body);
@@ -450,13 +452,13 @@ fn malformed_bodies_are_400_malformed_and_change_nothing() {
     ] {
         assert_api_error(&api.change_contributors(APP, &body), 400, "malformed");
     }
-    assert_eq!(read(&vm, &alice()), before);
+    assert_eq!(read(&vm, &alice().in_groups(&["staff"])), before);
 }
 
 #[test]
 fn a_hundred_entries_in_one_request_are_taken() {
     let vm = with_board();
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     let hundred: Vec<Value> = (0..MAX_ENTRIES_A_REQUEST)
         .map(|n| user(&format!("p{n:03}")))
         .collect();
@@ -475,7 +477,7 @@ fn a_hundred_entries_in_one_request_are_taken() {
 #[test]
 fn ids_and_groups_of_256_bytes_any_letters_are_taken_and_compared_exactly() {
     let vm = with_board();
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     let long_user = "é".repeat(128);
     let long_group = "g".repeat(256);
     let after = share_ok(
@@ -506,7 +508,7 @@ fn ids_and_groups_of_256_bytes_any_letters_are_taken_and_compared_exactly() {
 fn a_person_or_group_need_not_exist_to_be_shared_with() {
     let vm = with_board();
     share_ok(
-        &vm.api_as(&alice()),
+        &vm.api_as(&alice().in_groups(&["staff"])),
         &vm,
         APP,
         &add(&[user("never-signed-in"), group("no-such-group-yet")]),
@@ -528,10 +530,15 @@ fn a_person_or_group_need_not_exist_to_be_shared_with() {
 #[test]
 fn refusals_come_in_their_order_not_found_method_not_allowed_not_a_contributor_malformed() {
     let vm = with_board();
-    share_ok(&vm.api_as(&alice()), &vm, APP, &add(&[user("bob")]));
+    share_ok(
+        &vm.api_as(&alice().in_groups(&["staff"])),
+        &vm,
+        APP,
+        &add(&[user("bob")]),
+    );
     for path in ["sharing", "contributors"] {
         // not-found first, whatever the body and the method.
-        for asker in [alice(), bob()] {
+        for asker in [alice().in_groups(&["staff"]), bob()] {
             let api = vm.api_as(&asker);
             assert_api_error(
                 &api.post_raw(
@@ -549,7 +556,11 @@ fn refusals_come_in_their_order_not_found_method_not_allowed_not_a_contributor_m
         }
         // method-not-allowed before not-a-contributor.
         for method in ["GET", "PUT", "DELETE", "PATCH"] {
-            for asker in [alice(), bob(), carol()] {
+            for asker in [
+                alice().in_groups(&["staff"]),
+                bob(),
+                carol().in_groups(&["finance"]),
+            ] {
                 let answer = vm
                     .api_as(&asker)
                     .request(&format!("/v1/applications/{APP}/{path}"))
@@ -560,7 +571,7 @@ fn refusals_come_in_their_order_not_found_method_not_allowed_not_a_contributor_m
         }
         // not-a-contributor before malformed, also for someone it is
         // shared with, and for a Platform administrator.
-        for asker in [bob(), carol(), administrator()] {
+        for asker in [bob(), carol().in_groups(&["finance"]), administrator()] {
             let api = vm.api_as(&asker);
             assert_api_error(
                 &api.post_raw(&format!("/v1/applications/{APP}/{path}"), "{ not json"),
@@ -577,7 +588,7 @@ fn refusals_come_in_their_order_not_found_method_not_allowed_not_a_contributor_m
             );
         }
         assert_api_error(
-            &vm.api_as(&alice())
+            &vm.api_as(&alice().in_groups(&["staff"]))
                 .post_raw(&format!("/v1/applications/{APP}/{path}"), "{ not json"),
             400,
             "malformed",
@@ -589,7 +600,7 @@ fn refusals_come_in_their_order_not_found_method_not_allowed_not_a_contributor_m
 fn a_platform_administrator_who_is_not_a_contributor_cannot_change_either_list() {
     let vm = with_board();
     let admin = vm.api_as(&administrator());
-    let before = read(&vm, &alice());
+    let before = read(&vm, &alice().in_groups(&["staff"]));
     assert_api_error(
         &admin.change_sharing(APP, &add(&[everyone()])),
         403,
@@ -600,7 +611,7 @@ fn a_platform_administrator_who_is_not_a_contributor_cannot_change_either_list()
         403,
         "not-a-contributor",
     );
-    assert_eq!(read(&vm, &alice()), before);
+    assert_eq!(read(&vm, &alice().in_groups(&["staff"])), before);
     assert_cannot_open(
         &vm,
         &administrator(),
@@ -613,8 +624,8 @@ fn a_platform_administrator_who_is_not_a_contributor_cannot_change_either_list()
 fn an_email_nobody_signed_in_with_is_422_unknown_email_and_changes_nothing() {
     // With the stand-in the platform knows nobody's email.
     let vm = with_board();
-    let api = vm.api_as(&alice());
-    let before = read(&vm, &alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
+    let before = read(&vm, &alice().in_groups(&["staff"]));
     for body in [
         add(&[email("bob@example.test")]),
         add(&[user("bob"), email("bob@example.test")]),
@@ -637,7 +648,7 @@ fn an_email_nobody_signed_in_with_is_422_unknown_email_and_changes_nothing() {
         );
     }
     assert_eq!(
-        read(&vm, &alice()),
+        read(&vm, &alice().in_groups(&["staff"])),
         before,
         "a change with one refused entry changes nothing, not even its good entries"
     );
@@ -647,14 +658,14 @@ fn an_email_nobody_signed_in_with_is_422_unknown_email_and_changes_nothing() {
 #[test]
 fn too_many_entries_is_409_too_many_and_changes_nothing() {
     let vm = with_board();
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     for round in 0..(MAX_SHARED_WITH / MAX_ENTRIES_A_REQUEST) {
         let batch: Vec<Value> = (0..MAX_ENTRIES_A_REQUEST)
             .map(|n| user(&format!("p{round}-{n}")))
             .collect();
         share_ok(&api, &vm, APP, &add(&batch));
     }
-    let full = read(&vm, &alice());
+    let full = read(&vm, &alice().in_groups(&["staff"]));
     assert_eq!(
         full["shared_with"].as_array().map(Vec::len),
         Some(MAX_SHARED_WITH)
@@ -691,7 +702,7 @@ fn too_many_entries_is_409_too_many_and_changes_nothing() {
         );
     }
     assert_eq!(
-        read(&vm, &alice()),
+        read(&vm, &alice().in_groups(&["staff"])),
         full,
         "a refused change changes nothing"
     );
@@ -711,7 +722,7 @@ fn too_many_entries_is_409_too_many_and_changes_nothing() {
 #[test]
 fn the_log_has_a_line_for_each_change_with_the_entries_as_kept() {
     let vm = with_board();
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     share_ok(
         &api,
         &vm,
@@ -752,7 +763,7 @@ fn the_log_has_a_line_for_each_change_with_the_entries_as_kept() {
 #[test]
 fn both_lists_are_kept_across_a_restart() {
     let vm = with_board();
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     contributors_ok(&api, &vm, APP, &add(&[group("finance"), user("dave")]));
     share_ok(
         &api,
@@ -761,15 +772,20 @@ fn both_lists_are_kept_across_a_restart() {
         &add(&[user("bob"), group("ops"), everyone()]),
     );
     share_ok(&api, &vm, APP, &remove(&[everyone()]));
-    let before = read(&vm, &alice());
+    let before = read(&vm, &alice().in_groups(&["staff"]));
     let vm = vm.restart();
     assert_eq!(
-        read(&vm, &alice()),
+        read(&vm, &alice().in_groups(&["staff"])),
         before,
         "the Contributors and whom it is shared with, with who added each and when, after a restart"
     );
     assert_opens(&vm, &bob(), APP, "bob, shared with before the restart");
-    assert_opens(&vm, &carol(), APP, "carol, a Contributor by finance");
+    assert_opens(
+        &vm,
+        &carol().in_groups(&["finance"]),
+        APP,
+        "carol, a Contributor by finance",
+    );
     assert_opens(
         &vm,
         &User::new("oscar").in_groups(&["ops"]),
@@ -811,7 +827,7 @@ fn pairs(items: &[(&str, bool)]) -> Vec<(String, bool)> {
 #[test]
 fn the_list_of_applications_is_exactly_those_contributed_to_and_those_shared_each_once() {
     let vm = vm();
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     for name in [
         "a-mine",
         "b-by-person",
@@ -820,7 +836,7 @@ fn the_list_of_applications_is_exactly_those_contributed_to_and_those_shared_eac
         "e-both",
         "f-hidden",
     ] {
-        create_unshared(&vm, &alice(), name, TRACED);
+        create_unshared(&vm, &alice().in_groups(&["staff"]), name, TRACED);
     }
     api.create_application("g-no-version").expect_status(201);
     share_ok(&api, &vm, "b-by-person", &add(&[user("bob")]));
@@ -848,7 +864,7 @@ fn the_list_of_applications_is_exactly_those_contributed_to_and_those_shared_eac
         ])
     );
     assert_eq!(
-        listed(&vm, &carol()),
+        listed(&vm, &carol().in_groups(&["finance"])),
         pairs(&[
             ("c-by-group", false),
             ("d-everyone", false),
@@ -860,7 +876,7 @@ fn the_list_of_applications_is_exactly_those_contributed_to_and_those_shared_eac
         pairs(&[("d-everyone", false), ("e-both", false)])
     );
     assert_eq!(
-        listed(&vm, &alice()),
+        listed(&vm, &alice().in_groups(&["staff"])),
         pairs(&[
             ("a-mine", true),
             ("b-by-person", true),
@@ -885,7 +901,7 @@ fn the_list_of_applications_is_exactly_those_contributed_to_and_those_shared_eac
 #[test]
 fn a_change_answers_what_it_added_and_removed_as_kept_in_the_order_added() {
     let vm = with_board();
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     for (path, first, second) in [
         ("sharing", group("finance"), everyone()),
         ("contributors", group("finance"), group("ops")),
@@ -954,7 +970,7 @@ fn a_change_answers_what_it_added_and_removed_as_kept_in_the_order_added() {
         );
         assert_eq!(
             as_read(&removed),
-            read(&vm, &alice()),
+            read(&vm, &alice().in_groups(&["staff"])),
             "{path}: beside `added` and `removed`, the Application as it is after"
         );
     }
@@ -978,12 +994,16 @@ const VERSION_TARGETS: [&str; 8] = [
 #[test]
 fn versions_are_read_by_a_contributor_and_a_platform_administrator_and_by_nobody_else() {
     let vm = with_board();
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     contributors_ok(&api, &vm, APP, &add(&[group("finance")]));
     share_ok(&api, &vm, APP, &add(&[user("bob"), group("ops")]));
     // A Contributor by id, a Contributor by a Group, and a Platform
     // administrator who is not a Contributor.
-    for reader in [alice(), carol(), administrator()] {
+    for reader in [
+        alice().in_groups(&["staff"]),
+        carol().in_groups(&["finance"]),
+        administrator(),
+    ] {
         let reads = vm.api_as(&reader);
         let versions = reads.list_versions(APP);
         assert_eq!(
@@ -1062,7 +1082,8 @@ fn versions_are_read_by_a_contributor_and_a_platform_administrator_and_by_nobody
     // A Contributor removed stops reading them at the next request.
     contributors_ok(&api, &vm, APP, &remove(&[group("finance")]));
     assert_api_error(
-        &vm.api_as(&carol()).list_versions(APP),
+        &vm.api_as(&carol().in_groups(&["finance"]))
+            .list_versions(APP),
         403,
         "not-a-contributor",
     );
@@ -1120,7 +1141,7 @@ fn assert_opening_agrees(vm: &Vm, application: &Value, context: &str) {
 #[test]
 fn changes_made_at_once_leave_the_address_deciding_by_the_lists_the_api_answers() {
     let vm = with_board();
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     let changes: Vec<(&str, Value)> = vec![
         // Different people and Groups at once.
         ("sharing", add(&[user("bob")])),
@@ -1172,7 +1193,7 @@ fn changes_made_at_once_leave_the_address_deciding_by_the_lists_the_api_answers(
                     let (vm, start) = (&vm, &start);
                     scope.spawn(move || {
                         let request = vm
-                            .api_as(&alice())
+                            .api_as(&alice().in_groups(&["staff"]))
                             .request(&format!("/v1/applications/{APP}/{path}"))
                             .method("POST")
                             .json(body);
@@ -1192,12 +1213,12 @@ fn changes_made_at_once_leave_the_address_deciding_by_the_lists_the_api_answers(
             );
             answered.push((round, body.clone(), answer.json()));
         }
-        let lists = read(&vm, &alice());
+        let lists = read(&vm, &alice().in_groups(&["staff"]));
         assert_opening_agrees(&vm, &lists, &format!("round {round}, after the changes"));
     }
-    let lists = read(&vm, &alice());
+    let lists = read(&vm, &alice().in_groups(&["staff"]));
     let vm = vm.restart();
-    let after = read(&vm, &alice());
+    let after = read(&vm, &alice().in_groups(&["staff"]));
     assert_eq!(after, lists, "the lists after a restart");
     assert_opening_agrees(&vm, &after, "after a restart");
     // What each answer says it added and removed (checked last, so that a

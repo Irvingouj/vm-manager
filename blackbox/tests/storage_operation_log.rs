@@ -11,17 +11,18 @@
 
 use std::os::unix::fs::symlink;
 
-use blackbox::scenario::{Expected, administrator, lines};
+use blackbox::people::{administrator, nobody, wanda};
+use blackbox::scenario::{Expected, lines};
 use blackbox::storage::{
-    FILES, MARKETING, Storage, assert_host_calls, assert_storage_entry, delete, get, head, list,
-    put, statement_of, storage_expected, wanda,
+    FILE_WRITERS, FILES, MARKETING, Storage, assert_host_calls, assert_storage_entry, delete, get,
+    head, list, put, statement_of, storage_expected,
 };
 use blackbox::tool::Machine;
 use serde_json::{Value, json};
 
 /// One call as wanda through `files`; its answer and its one entry.
 fn logged(s: &Storage, call: &Value) -> (String, Value, Value) {
-    let (response, answer) = s.one(&wanda(), FILES, call);
+    let (response, answer) = s.one(&wanda().in_groups(&[FILE_WRITERS]), FILES, call);
     let entry = s.entry_of(&response);
     (response.request_id(), answer, entry)
 }
@@ -318,7 +319,7 @@ fn no_field_holds_a_files_contents_content_type_or_size_nor_a_cursor() {
 fn the_host_call_record_names_the_operation() {
     let s = Storage::ready();
     let (response, _) = s.calls(
-        &wanda(),
+        &wanda().in_groups(&[FILE_WRITERS]),
         FILES,
         &[
             put(MARKETING, "a.txt", "x", None),
@@ -412,7 +413,11 @@ fn duration_ms_is_a_number_once_the_operation_is_handed_to_the_directory_and_nul
         assert_duration(&entry, true, what);
     }
     // Ended before: a refusal, invalid-key.
-    let (response, answer) = s.one(&blackbox::storage::nobody(), FILES, &head(MARKETING, "a"));
+    let (response, answer) = s.one(
+        &nobody().in_groups(&["no-access"]),
+        FILES,
+        &head(MARKETING, "a"),
+    );
     assert!(
         answer["refused"].is_object(),
         "expected a refusal, got {answer}"

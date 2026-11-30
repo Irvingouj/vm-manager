@@ -20,10 +20,10 @@
 use std::time::{Duration, Instant};
 
 use blackbox::api::version_body_declaring;
+use blackbox::people::{administrator, alice, bob, carol, dave, erin};
 use blackbox::postgres::{Platform, PrivatePostgres};
 use blackbox::scenario::{
-    ADMINISTRATORS, CONTACT, Expected, READERS, RESOURCE, Scenario, administrator, assert_entry,
-    assert_refusal,
+    ADMINISTRATORS, CONTACT, Expected, READERS, RESOURCE, Scenario, assert_entry, assert_refusal,
 };
 use blackbox::sessions::hrefs;
 use blackbox::sharing::{
@@ -44,45 +44,26 @@ fn vm() -> Vm {
     )
 }
 
-/// The creator, and so the first Contributor.
-fn alice() -> User {
-    User::new("alice").in_groups(&["staff"])
-}
-
-fn bob() -> User {
-    User::new("bob")
-}
-
-fn carol() -> User {
-    User::new("carol").in_groups(&["finance"])
-}
-
-fn dave() -> User {
-    User::new("dave").in_groups(&["staff", "finance"])
-}
-
-fn erin() -> User {
-    // Near misses of `finance` that the stand-in's header keeps as they are
-    // (it trims, so a space around a Group is no near miss).
-    User::new("erin").in_groups(&["Finance", "finance-team", "xfinance", "financ"])
-}
+/// erin's Groups: near misses of `finance` that the stand-in's header keeps
+/// as they are (it trims, so a space around a Group is no near miss).
+const NEAR_MISSES_OF_FINANCE: [&str; 4] = ["Finance", "finance-team", "xfinance", "financ"];
 
 /// A program with `board` (`fixtures/honest.js`) made by alice and shared
 /// with nobody.
 fn with_board() -> Vm {
     let vm = vm();
-    create_unshared(&vm, &alice(), APP, TRACED);
+    create_unshared(&vm, &alice().in_groups(&["staff"]), APP, TRACED);
     vm
 }
 
 #[test]
 fn a_new_application_is_opened_by_its_contributors_and_by_nobody_else() {
     let vm = with_board();
-    assert_opens(&vm, &alice(), APP, "its creator");
+    assert_opens(&vm, &alice().in_groups(&["staff"]), APP, "its creator");
     for other in [
         bob(),
-        carol(),
-        dave(),
+        carol().in_groups(&["finance"]),
+        dave().in_groups(&["staff", "finance"]),
         administrator(),
         User::new("ALICE"),
         User::new("alice2").in_groups(&["staff"]),
@@ -98,47 +79,102 @@ fn a_new_application_is_opened_by_its_contributors_and_by_nobody_else() {
 fn a_person_added_as_a_contributor_opens_it() {
     let vm = with_board();
     assert_cannot_open(&vm, &bob(), APP, "bob before");
-    contributors_ok(&vm.api_as(&alice()), &vm, APP, &add(&[user("bob")]));
+    contributors_ok(
+        &vm.api_as(&alice().in_groups(&["staff"])),
+        &vm,
+        APP,
+        &add(&[user("bob")]),
+    );
     assert_opens(&vm, &bob(), APP, "bob, a Contributor");
-    assert_cannot_open(&vm, &carol(), APP, "carol, still nobody's");
+    assert_cannot_open(
+        &vm,
+        &carol().in_groups(&["finance"]),
+        APP,
+        "carol, still nobody's",
+    );
 }
 
 #[test]
 fn the_members_of_a_group_that_is_a_contributor_open_it() {
     let vm = with_board();
-    contributors_ok(&vm.api_as(&alice()), &vm, APP, &add(&[group("finance")]));
-    assert_opens(&vm, &carol(), APP, "carol, in finance");
-    assert_opens(&vm, &dave(), APP, "dave, in finance");
+    contributors_ok(
+        &vm.api_as(&alice().in_groups(&["staff"])),
+        &vm,
+        APP,
+        &add(&[group("finance")]),
+    );
+    assert_opens(
+        &vm,
+        &carol().in_groups(&["finance"]),
+        APP,
+        "carol, in finance",
+    );
+    assert_opens(
+        &vm,
+        &dave().in_groups(&["staff", "finance"]),
+        APP,
+        "dave, in finance",
+    );
     assert_cannot_open(&vm, &bob(), APP, "bob, in no Group");
-    assert_cannot_open(&vm, &erin(), APP, "erin, in Groups only like finance");
+    assert_cannot_open(
+        &vm,
+        &erin().in_groups(&NEAR_MISSES_OF_FINANCE),
+        APP,
+        "erin, in Groups only like finance",
+    );
 }
 
 #[test]
 fn after_sharing_with_a_person_exactly_that_person_opens_it() {
     let vm = with_board();
     assert_cannot_open(&vm, &bob(), APP, "bob before the sharing");
-    share_ok(&vm.api_as(&alice()), &vm, APP, &add(&[user("bob")]));
+    share_ok(
+        &vm.api_as(&alice().in_groups(&["staff"])),
+        &vm,
+        APP,
+        &add(&[user("bob")]),
+    );
     assert_opens(&vm, &bob(), APP, "bob, shared with");
     for other in [
-        carol(),
+        carol().in_groups(&["finance"]),
         User::new("Bob"),
         User::new("bob2"),
         User::new("carol").in_groups(&["bob"]),
     ] {
         assert_cannot_open(&vm, &other, APP, &format!("{other:?}, not bob"));
     }
-    assert_opens(&vm, &alice(), APP, "alice, still a Contributor");
+    assert_opens(
+        &vm,
+        &alice().in_groups(&["staff"]),
+        APP,
+        "alice, still a Contributor",
+    );
 }
 
 #[test]
 fn after_sharing_with_a_group_exactly_its_members_open_it() {
     let vm = with_board();
-    share_ok(&vm.api_as(&alice()), &vm, APP, &add(&[group("finance")]));
-    assert_opens(&vm, &carol(), APP, "carol, in finance");
-    assert_opens(&vm, &dave(), APP, "dave, in staff and finance");
+    share_ok(
+        &vm.api_as(&alice().in_groups(&["staff"])),
+        &vm,
+        APP,
+        &add(&[group("finance")]),
+    );
+    assert_opens(
+        &vm,
+        &carol().in_groups(&["finance"]),
+        APP,
+        "carol, in finance",
+    );
+    assert_opens(
+        &vm,
+        &dave().in_groups(&["staff", "finance"]),
+        APP,
+        "dave, in staff and finance",
+    );
     for other in [
         bob(),
-        erin(),
+        erin().in_groups(&NEAR_MISSES_OF_FINANCE),
         User::new("finance"),
         User::new("frank").in_groups(&["FINANCE"]),
     ] {
@@ -154,11 +190,16 @@ fn after_sharing_with_a_group_exactly_its_members_open_it() {
 #[test]
 fn after_sharing_with_everyone_every_signed_in_user_opens_it_and_nobody_signed_out_does() {
     let vm = with_board();
-    share_ok(&vm.api_as(&alice()), &vm, APP, &add(&[everyone()]));
+    share_ok(
+        &vm.api_as(&alice().in_groups(&["staff"])),
+        &vm,
+        APP,
+        &add(&[everyone()]),
+    );
     for other in [
         bob(),
-        carol(),
-        erin(),
+        carol().in_groups(&["finance"]),
+        erin().in_groups(&NEAR_MISSES_OF_FINANCE),
         administrator(),
         User::new("zoë-数据"),
         User::new(&"u".repeat(256)),
@@ -177,7 +218,7 @@ fn after_sharing_with_everyone_every_signed_in_user_opens_it_and_nobody_signed_o
 #[test]
 fn unsharing_a_person_takes_effect_at_the_very_next_request() {
     let vm = with_board();
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     share_ok(&api, &vm, APP, &add(&[user("bob")]));
     assert_opens(&vm, &bob(), APP, "bob, shared with");
     share_ok(&api, &vm, APP, &remove(&[user("bob")]));
@@ -199,22 +240,42 @@ fn unsharing_a_person_takes_effect_at_the_very_next_request() {
 #[test]
 fn unsharing_a_group_or_everyone_takes_effect_at_the_very_next_request() {
     let vm = with_board();
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     share_ok(&api, &vm, APP, &add(&[group("finance"), everyone()]));
-    assert_opens(&vm, &carol(), APP, "carol, in finance");
+    assert_opens(
+        &vm,
+        &carol().in_groups(&["finance"]),
+        APP,
+        "carol, in finance",
+    );
     assert_opens(&vm, &bob(), APP, "bob, everyone");
     share_ok(&api, &vm, APP, &remove(&[everyone()]));
     assert_cannot_open(&vm, &bob(), APP, "bob, after everyone was unshared");
-    assert_opens(&vm, &carol(), APP, "carol, still through finance");
+    assert_opens(
+        &vm,
+        &carol().in_groups(&["finance"]),
+        APP,
+        "carol, still through finance",
+    );
     share_ok(&api, &vm, APP, &remove(&[group("finance")]));
-    assert_cannot_open(&vm, &carol(), APP, "carol, after finance was unshared");
-    assert_opens(&vm, &alice(), APP, "alice, a Contributor all along");
+    assert_cannot_open(
+        &vm,
+        &carol().in_groups(&["finance"]),
+        APP,
+        "carol, after finance was unshared",
+    );
+    assert_opens(
+        &vm,
+        &alice().in_groups(&["staff"]),
+        APP,
+        "alice, a Contributor all along",
+    );
 }
 
 #[test]
 fn a_contributor_removed_cannot_open_it_unless_it_is_shared_with_them() {
     let vm = with_board();
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     contributors_ok(&api, &vm, APP, &add(&[user("bob")]));
     assert_opens(&vm, &bob(), APP, "bob, a Contributor");
     contributors_ok(&api, &vm, APP, &remove(&[user("bob")]));
@@ -259,7 +320,7 @@ fn the_refusal_for_a_request_that_is_not_a_page_is_plain_text_that_says_so() {
 #[test]
 fn a_browser_is_answered_with_a_page_of_the_platforms_own_naming_the_person_and_no_contributor() {
     let vm = vm();
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     api.create_application_with(&json!({
         "name": APP,
         "description": "Description-only-its-Contributors-know",
@@ -396,10 +457,18 @@ fn none_of_its_code_runs_whatever_the_path_and_the_method() {
     }
     // The Application's code was given no request of bob's at all: its
     // log has no entry of his.
-    let control = open(&vm, &alice(), APP);
+    let control = open(&vm, &alice().in_groups(&["staff"]), APP);
     assert_eq!(control.status, 200, "{}", control.describe());
-    let entries = blackbox::logs::wait_for_entry(&vm.api_as(&alice()), APP, &control.request_id());
-    let page = blackbox::logs::page(&vm.api_as(&alice()), APP, "?limit=1000");
+    let entries = blackbox::logs::wait_for_entry(
+        &vm.api_as(&alice().in_groups(&["staff"])),
+        APP,
+        &control.request_id(),
+    );
+    let page = blackbox::logs::page(
+        &vm.api_as(&alice().in_groups(&["staff"])),
+        APP,
+        "?limit=1000",
+    );
     assert!(
         page.entries.iter().all(|e| e["user"] != "bob"),
         "expected no log entry of a request of bob's, got {:?} (control {:?})",
@@ -412,9 +481,9 @@ fn none_of_its_code_runs_whatever_the_path_and_the_method() {
 fn the_403_comes_after_the_401_and_the_404_of_an_unknown_address_and_before_the_404_of_no_version()
 {
     let vm = vm();
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     api.create_application("empty").expect_status(201);
-    create_unshared(&vm, &alice(), APP, TRACED);
+    create_unshared(&vm, &alice().in_groups(&["staff"]), APP, TRACED);
     // Not signed in: 401, whatever the Application.
     for name in [APP, "empty", "nothing-here"] {
         let response = vm.request(name, "/").send();
@@ -439,7 +508,7 @@ fn the_403_comes_after_the_401_and_the_404_of_an_unknown_address_and_before_the_
         "an Application with no Version",
     );
     // Its Contributor gets the 404 of no Version.
-    let contributor = open(&vm, &alice(), "empty");
+    let contributor = open(&vm, &alice().in_groups(&["staff"]), "empty");
     assert_eq!(
         contributor.status,
         404,
@@ -465,7 +534,7 @@ fn a_platform_administrator_who_is_not_a_contributor_opens_it_only_when_it_is_sh
         APP,
         "a Platform administrator, not shared with",
     );
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     share_ok(&api, &vm, APP, &add(&[group(ADMINISTRATORS)]));
     assert_opens(
         &vm,
@@ -599,9 +668,9 @@ fn with_the_platform_database_stopped_whoever_could_open_still_opens_and_nobody_
             .administrators_group(ADMINISTRATORS)
             .platform(&platform),
     );
-    create_unshared(&vm, &alice(), APP, TRACED);
-    create_unshared(&vm, &alice(), "open-to-all", TRACED);
-    let api = vm.api_as(&alice());
+    create_unshared(&vm, &alice().in_groups(&["staff"]), APP, TRACED);
+    create_unshared(&vm, &alice().in_groups(&["staff"]), "open-to-all", TRACED);
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     contributors_ok(&api, &vm, APP, &add(&[group("finance")]));
     share_ok(&api, &vm, APP, &add(&[user("bob"), group("night-shift")]));
     share_ok(&api, &vm, "open-to-all", &add(&[everyone()]));
@@ -644,14 +713,26 @@ fn with_the_platform_database_stopped_whoever_could_open_still_opens_and_nobody_
         );
     };
     // As before the stop, for comparison.
-    opening(&alice(), APP, "before the stop: a Contributor");
+    opening(
+        &alice().in_groups(&["staff"]),
+        APP,
+        "before the stop: a Contributor",
+    );
     refused("before the stop");
 
     postgres.stop();
     for round in 0..3 {
         let when = format!("platform database stopped, round {round}");
-        opening(&alice(), APP, &format!("{when}: a Contributor by id"));
-        opening(&carol(), APP, &format!("{when}: a Contributor by a Group"));
+        opening(
+            &alice().in_groups(&["staff"]),
+            APP,
+            &format!("{when}: a Contributor by id"),
+        );
+        opening(
+            &carol().in_groups(&["finance"]),
+            APP,
+            &format!("{when}: a Contributor by a Group"),
+        );
         opening(&bob(), APP, &format!("{when}: shared with by id"));
         opening(&oscar, APP, &format!("{when}: shared with by a Group"));
         opening(

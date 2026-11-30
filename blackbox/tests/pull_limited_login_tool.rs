@@ -12,9 +12,10 @@ use std::fs;
 use std::path::Path;
 
 use blackbox::deploy::{
-    BUILDERS, Deployed, READS_INCIDENTS_TS, commit_all, dana, deploy, fingerprint_in,
-    init_repository, signed_in,
+    BUILDERS, Deployed, READS_INCIDENTS_TS, commit_all, deploy, fingerprint_in, init_repository,
+    signed_in,
 };
+use blackbox::people::{dana, rita};
 use blackbox::project::{Report, checked_project, manifest_ts};
 use blackbox::resources::{login_with_privileges, payroll_shape};
 use blackbox::scenario::{CONTACT, READERS, Scenario};
@@ -25,10 +26,6 @@ use blackbox::{User, assert_api_error};
 use serde_json::{Value, json};
 
 const DEVOPS: &str = "devops";
-
-fn rita() -> User {
-    User::new("rita").in_groups(&[READERS])
-}
 
 /// A program, a shared database of `incidents`, `audit` and `payroll`, and
 /// `devops` registered with a read login that holds `SELECT` on `incidents`
@@ -74,12 +71,12 @@ fn project_of(machine: &Machine, name: &str) -> std::path::PathBuf {
 #[test]
 fn pull_json_prints_hidden_as_the_api_answers_it() {
     let (s, _read) = world(&[]);
-    let api = pull(&s.vm.api_as(&rita()), DEVOPS);
+    let api = pull(&s.vm.api_as(&rita().in_groups(&[READERS])), DEVOPS);
     api.expect_status(200);
     let api = api.json();
     assert_eq!(api["hidden"], json!(2), "{api}");
     let machine = Machine::new();
-    machine.sign_in(&s.vm, &rita());
+    machine.sign_in(&s.vm, &rita().in_groups(&[READERS]));
     let dir = project_of(&machine, "board");
     let printed = machine
         .run(&pull_args(dir.to_str().unwrap(), true))
@@ -92,7 +89,7 @@ fn pull_json_prints_hidden_as_the_api_answers_it() {
 fn pull_in_words_says_how_many_relations_are_not_shown_and_whom_to_ask() {
     let (s, _read) = world(&[]);
     let machine = Machine::new();
-    machine.sign_in(&s.vm, &rita());
+    machine.sign_in(&s.vm, &rita().in_groups(&[READERS]));
     let dir = project_of(&machine, "board");
     let words = machine
         .run(&pull_args(dir.to_str().unwrap(), false))
@@ -130,7 +127,7 @@ fn with_nothing_hidden_the_words_have_no_such_line_and_json_says_0() {
     let (s, read) = world(&["audit", "payroll"]);
     let _ = read;
     let machine = Machine::new();
-    machine.sign_in(&s.vm, &rita());
+    machine.sign_in(&s.vm, &rita().in_groups(&[READERS]));
     let dir = project_of(&machine, "board");
     let words = machine
         .run(&pull_args(dir.to_str().unwrap(), false))
@@ -200,7 +197,7 @@ fn schema_of(dir: &Path) -> String {
 }
 
 fn fingerprint_now(s: &Scenario) -> String {
-    let answer = pull(&s.vm.api_as(&dana()), DEVOPS);
+    let answer = pull(&s.vm.api_as(&dana().in_groups(&[BUILDERS])), DEVOPS);
     answer.expect_status(200);
     answer.json()["fingerprint"].as_str().unwrap().to_owned()
 }
@@ -219,7 +216,7 @@ fn a_project_whose_code_uses_no_relation_that_became_unreachable_deploys_with_th
     assert!(schema_of(&project.dir).contains("pgTable(\"payroll\""));
     let first = Deployed::of(&deploy(&machine, &project.dir, &[]));
     assert_eq!(first.version, 1);
-    let api = s.vm.api_as(&dana());
+    let api = s.vm.api_as(&dana().in_groups(&[BUILDERS]));
     let recorded = api
         .get_version("uses-incidents-board", 1)
         .expect_status(200)
@@ -263,7 +260,7 @@ fn a_project_whose_code_uses_a_relation_that_became_unreachable_fails_the_check_
     );
     Deployed::of(&deploy(&machine, &project.dir, &[]));
     commit_all(&project.dir, "deployed");
-    let api = s.vm.api_as(&dana());
+    let api = s.vm.api_as(&dana().in_groups(&[BUILDERS]));
     let versions_before = api.versions("uses-payroll-board");
 
     s.db.superuser()

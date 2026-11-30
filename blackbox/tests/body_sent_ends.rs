@@ -26,24 +26,17 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use blackbox::User;
-use blackbox::admin::{self, IN_FLIGHT_ALLOWED, administrator};
+use blackbox::admin::{self, IN_FLIGHT_ALLOWED};
 use blackbox::body::{
     BodyEnd, CHUNK, Checksum, Framing, MIB, Peeked, Raw, pattern_block, sockets_open_on,
 };
 use blackbox::logs::wait_for_entry;
+use blackbox::people::{administrator, bob, installer};
 use blackbox::wait::poll_until;
-use blackbox::{INSTALLER, Vm, fixture_bundle};
+use blackbox::{Vm, fixture_bundle};
 
 /// The fixture Application of this file.
 const APP: &str = "body-echo";
-
-fn bob() -> User {
-    User::new("bob").in_groups(&["staff"])
-}
-
-fn installer() -> User {
-    User::new(INSTALLER)
-}
 
 /// A program with the stand-in sign-in and this file's fixture, shared with
 /// everyone.
@@ -92,7 +85,7 @@ fn the_sending_goes_on_after_the_code_has_ended_for_longer_than_the_requests_30_
         "POST",
         "/echo-unread",
         &vm.host_of(APP),
-        Some(&bob()),
+        Some(&bob().in_groups(&["staff"])),
         Framing::Length(body_bytes),
         &[],
     );
@@ -180,7 +173,7 @@ fn a_client_that_takes_no_byte_for_30_seconds_gets_the_connection_closed_short_o
         "POST",
         "/echo-unread",
         &vm.host_of(APP),
-        Some(&bob()),
+        Some(&bob().in_groups(&["staff"])),
         Framing::Length(body_bytes),
         &[],
     );
@@ -258,7 +251,7 @@ fn a_disable_while_a_body_is_being_sent_closes_the_connection_within_a_second_sh
         "POST",
         "/echo-unread",
         &vm.host_of(APP),
-        Some(&bob()),
+        Some(&bob().in_groups(&["staff"])),
         Framing::Length(body_bytes),
         &[],
     );
@@ -343,7 +336,8 @@ fn a_client_that_goes_away_ends_the_sending_and_the_program_closes_its_connectio
     // counted from the kernel's table, against what they were before.
     let vm = vm();
     let port = vm.address().port();
-    vm.get_as(&bob(), APP, "/text?body=warm").expect_status(200);
+    vm.get_as(&bob().in_groups(&["staff"]), APP, "/text?body=warm")
+        .expect_status(200);
     let before = sockets_open_on(port);
 
     let body_bytes: u64 = 64 * MIB;
@@ -355,7 +349,7 @@ fn a_client_that_goes_away_ends_the_sending_and_the_program_closes_its_connectio
         "POST",
         "/echo-unread",
         &vm.host_of(APP),
-        Some(&bob()),
+        Some(&bob().in_groups(&["staff"])),
         Framing::Length(body_bytes),
         &[],
     );
@@ -409,7 +403,7 @@ fn a_client_that_goes_away_ends_the_sending_and_the_program_closes_its_connectio
         "expected the `request` record written at the head, {:?}",
         records.request
     );
-    let after = vm.get_as(&bob(), APP, "/text?body=after");
+    let after = vm.get_as(&bob().in_groups(&["staff"]), APP, "/text?body=after");
     after.expect_status(200);
     assert_eq!(after.body(), b"after");
 }

@@ -12,16 +12,13 @@
 use std::time::Duration;
 
 use blackbox::User;
+use blackbox::people::rita;
 use blackbox::scenario::{
     CONTACT, Expected, READERS, RESOURCE, Scenario, assert_entry, assert_malformed, assert_refusal,
     assert_rows, lines,
 };
 use blackbox::shared_database::token;
 use serde_json::{Value, json};
-
-fn rita() -> User {
-    User::new("rita").in_groups(&[READERS])
-}
 
 /// A statement that, if it ever reached the shared database, would show in
 /// its server log by a marker of its own.
@@ -41,7 +38,7 @@ fn ask(resource: &str, sql: &str) -> Value {
 /// another in the server's log means something.
 fn control(s: &Scenario) {
     let (marker, sql) = probe("control");
-    let (_, answer) = s.query(&rita(), "board", &ask(RESOURCE, &sql));
+    let (_, answer) = s.query(&rita().in_groups(&[READERS]), "board", &ask(RESOURCE, &sql));
     assert!(
         answer.get("ok").is_some(),
         "expected the control query to run, got {answer}"
@@ -53,7 +50,12 @@ fn control(s: &Scenario) {
 fn with_no_request_in_flight_a_query_is_refused_and_logged_without_a_user() {
     let s = Scenario::ready();
     s.install("loader", "query-hostile.js", &[(RESOURCE, "read")]);
-    let (response, body) = s.post(&rita(), "loader", "/at-load", &json!({}));
+    let (response, body) = s.post(
+        &rita().in_groups(&[READERS]),
+        "loader",
+        "/at-load",
+        &json!({}),
+    );
     drop(response);
     assert_refusal(
         &body["atLoad"],
@@ -92,7 +94,7 @@ fn a_query_from_a_timer_after_its_request_ended_is_never_allowed() {
     let (marker, _) = probe("later");
     let sql = format!("select '{marker}' as later_probe from incidents");
     s.post(
-        &rita(),
+        &rita().in_groups(&[READERS]),
         "loader",
         "/later",
         &json!({ "args": ask(RESOURCE, &sql), "delayMs": 100 }),
@@ -124,7 +126,8 @@ fn a_resource_the_version_does_not_declare_is_refused_whether_or_not_it_is_regis
     s.grant("billing", READERS, "write");
     for resource in ["billing", "ghost"] {
         let (marker, sql) = probe(resource);
-        let (response, answer) = s.query(&rita(), "board", &ask(resource, &sql));
+        let (response, answer) =
+            s.query(&rita().in_groups(&[READERS]), "board", &ask(resource, &sql));
         assert_refusal(
             &answer,
             "not-declared",
@@ -153,7 +156,11 @@ fn a_declared_resource_that_is_not_registered_is_refused() {
         &[("ghost", "read"), ("phantom", "structure")],
     );
     for resource in ["ghost", "phantom"] {
-        let (response, answer) = s.query(&rita(), "dreamer", &ask(resource, "select 1"));
+        let (response, answer) = s.query(
+            &rita().in_groups(&[READERS]),
+            "dreamer",
+            &ask(resource, "select 1"),
+        );
         // `phantom` is declared at structure: not-registered comes first.
         assert_refusal(
             &answer,
@@ -179,7 +186,7 @@ fn a_resource_declared_at_structure_cannot_be_read_whatever_the_users_grants() {
     s.grant(RESOURCE, "writers", "write");
     s.install("peek", "query.js", &[(RESOURCE, "structure")]);
     for user in [
-        rita(),
+        rita().in_groups(&[READERS]),
         User::new("wes").in_groups(&["writers"]),
         // declared-lower comes before no-grant.
         User::new("nobody"),
@@ -361,7 +368,11 @@ fn a_malformed_query_reaches_no_database_and_has_no_entry() {
         json!("select 1"),
         json!(null),
     ];
-    let (response, answers) = s.run(&rita(), "board", &json!({ "calls": calls }));
+    let (response, answers) = s.run(
+        &rita().in_groups(&[READERS]),
+        "board",
+        &json!({ "calls": calls }),
+    );
     for (call, answer) in calls.iter().zip(&answers) {
         assert_malformed(answer, &format!("the arguments {call}"));
     }
@@ -378,7 +389,8 @@ fn a_malformed_query_reaches_no_database_and_has_no_entry() {
 #[test]
 fn whoami_is_not_an_operation_on_a_resource_and_has_no_entry() {
     let s = Scenario::ready();
-    let response = s.vm.get_as(&rita(), "board", "/whoami");
+    let response =
+        s.vm.get_as(&rita().in_groups(&[READERS]), "board", "/whoami");
     response.expect_status(200);
     assert!(
         response.json()["whoami"]["ok"].is_object(),
@@ -399,7 +411,7 @@ fn each_refused_answer_still_lets_the_application_answer_its_request() {
     // answers, and its next query in the same request runs.
     let s = Scenario::ready();
     let (_, answers) = s.run(
-        &rita(),
+        &rita().in_groups(&[READERS]),
         "board",
         &json!({ "calls": [
             ask("ghost", "select 1"),

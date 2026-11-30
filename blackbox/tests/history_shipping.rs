@@ -38,18 +38,11 @@ use blackbox::history_shipping::{
     report_path, run_steps, titled_like, titles_not_once, wait_count, wait_for_record_within,
 };
 use blackbox::own_database::{Migration, Own, OwnDatabase, assert_ok, literal, own_execute};
+use blackbox::people::{alice, bob};
 use blackbox::transactions::{Target, begin, commit, execute_in, rollback, step};
 use blackbox::vm::INSTALLER;
 use blackbox::wait;
 use serde_json::{Value, json};
-
-fn alice() -> User {
-    User::new("alice")
-}
-
-fn bob() -> User {
-    User::new("bob")
-}
 
 /// One `execute` in `application` as `actor` for `user`, failing unless it
 /// ran; returns the request's id and the answer.

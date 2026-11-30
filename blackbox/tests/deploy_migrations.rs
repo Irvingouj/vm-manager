@@ -14,15 +14,16 @@
 use std::fs;
 
 use blackbox::deploy::{
-    DataLossAtDeploy, Deployed, NOTES_WITH_TITLE_AND_COPY_SCHEMA_TS,
-    NOTES_WITH_TITLE_AND_TAGS_SCHEMA_TS, NOTES_WITH_TITLE_REQUIRED_SCHEMA_TS, commit_all, dana,
-    deploy, deploy_in_words, init_repository, project_tree, signed_in,
+    BUILDERS, DataLossAtDeploy, Deployed, NOTES_WITH_TITLE_AND_COPY_SCHEMA_TS,
+    NOTES_WITH_TITLE_AND_TAGS_SCHEMA_TS, NOTES_WITH_TITLE_REQUIRED_SCHEMA_TS, commit_all, deploy,
+    deploy_in_words, init_repository, project_tree, signed_in,
 };
 use blackbox::generate::{
     Generated, NOTES_WITH_TITLE_SCHEMA_TS, amount_schema, assert_data_loss_message,
     assert_destroys, column, generate, journal, journal_tags, project_with, type_change,
 };
 use blackbox::own_database::OwnDatabase;
+use blackbox::people::dana;
 use blackbox::project::{NOTES_SCHEMA_TS, manifest_ts, squashed};
 use blackbox::sdk::TempProject;
 use blackbox::tool::Machine;
@@ -80,7 +81,7 @@ fn notes_columns(db: &OwnDatabase) -> Vec<String> {
 
 /// The Application's Versions and which one serves.
 fn versions_of(vm: &Vm, name: &str) -> (usize, Value) {
-    let api = vm.api_as(&dana());
+    let api = vm.api_as(&dana().in_groups(&[BUILDERS]));
     (
         api.versions(name).len(),
         api.application(name)["serving_version"].clone(),
@@ -106,7 +107,7 @@ fn a_versions_migrations_are_applied_and_each_deploy_names_those_it_added() {
         ["first", "second"]
     );
     let version = vm
-        .api_as(&dana())
+        .api_as(&dana().in_groups(&[BUILDERS]))
         .get_version("notes-board", 1)
         .expect_status(200)
         .json();
@@ -397,7 +398,7 @@ fn a_migration_that_fails_in_the_database_leaves_the_previous_version_serving() 
     );
     deploy_in_words(&machine, &project.dir, &[]).text_error(1);
     assert_eq!(versions_of(&vm, "failing-board"), (1, json!(1)));
-    let page = vm.get_as(&dana(), "failing-board", "/");
+    let page = vm.get_as(&dana().in_groups(&[BUILDERS]), "failing-board", "/");
     assert_eq!(page.status, 200, "{}", page.describe());
     assert!(page.text().contains("hello dana"));
     assert_eq!(
@@ -441,7 +442,11 @@ fn a_migration_the_platform_refuses_is_migration_refused_with_its_rule() {
     );
     assert_eq!(error["migration"], json!(committing));
     assert_eq!(versions_of(&vm, "refused-board"), (1, json!(1)));
-    assert_eq!(vm.get_as(&dana(), "refused-board", "/").status, 200);
+    assert_eq!(
+        vm.get_as(&dana().in_groups(&[BUILDERS]), "refused-board", "/")
+            .status,
+        200
+    );
 }
 
 #[test]
@@ -752,7 +757,7 @@ fn an_application_this_deploy_created_stays_when_its_version_is_not_taken() {
         !lower.contains("previous version goes on serving"),
         "expected no previous Version said to serve at a first deploy, got {message:?}"
     );
-    let api = vm.api_as(&dana());
+    let api = vm.api_as(&dana().in_groups(&[BUILDERS]));
     let application = api.application("stays-board");
     assert_eq!(application["serving_version"], Value::Null);
     assert_eq!(
@@ -760,7 +765,7 @@ fn an_application_this_deploy_created_stays_when_its_version_is_not_taken() {
         ["user:dana"]
     );
     assert_eq!(api.versions("stays-board"), Vec::<Value>::new());
-    let page = vm.get_as(&dana(), "stays-board", "/");
+    let page = vm.get_as(&dana().in_groups(&[BUILDERS]), "stays-board", "/");
     assert_ne!(
         page.status,
         200,
@@ -808,7 +813,7 @@ fn a_first_deploy_whose_migration_is_refused_names_no_serving_version_and_says_c
             "expected no word that a Version serves at a first deploy ({never:?}), got {message:?}"
         );
     }
-    let api = vm.api_as(&dana());
+    let api = vm.api_as(&dana().in_groups(&[BUILDERS]));
     assert_eq!(
         api.application("first-refused-board")["serving_version"],
         Value::Null

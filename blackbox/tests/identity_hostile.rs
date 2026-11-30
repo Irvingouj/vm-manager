@@ -24,6 +24,7 @@ use blackbox::history::{
 use blackbox::own_database::{
     ACTORS, Own, OwnDatabase, assert_ok, ident, literal, own_execute, own_query,
 };
+use blackbox::people::{alice, bob};
 use blackbox::scenario::lines;
 use blackbox::shared_database::token;
 use serde_json::{Value, json};
@@ -33,14 +34,6 @@ const ANY_FAILURE: &str = "any failure";
 
 /// Makes a statement from a row's title.
 type MakeSql = Box<dyn Fn(&str) -> String>;
-
-fn alice() -> User {
-    User::new("alice")
-}
-
-fn bob() -> User {
-    User::new("bob")
-}
 
 /// The `vm.ctx` of an operation of `user` as `actor` (through `query`), its
 /// backend's pid, and its request's id.

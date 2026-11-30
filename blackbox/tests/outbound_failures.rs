@@ -14,8 +14,9 @@ use blackbox::admin::{IN_FLIGHT_ALLOWED, disable_ok};
 use blackbox::body::{BodyEnd, Framing, Raw};
 use blackbox::outbound::listed;
 use blackbox::outbound::{
-    APP, Cert, Origin, Outbound, Reply, Wire, assert_failure, assert_resolved, bob,
+    APP, Cert, Origin, Outbound, Reply, Wire, assert_failure, assert_resolved,
 };
+use blackbox::people::bob;
 use blackbox::tls::Authority;
 use serde_json::{Value, json};
 

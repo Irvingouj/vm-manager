@@ -24,6 +24,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use blackbox::lost_answer::{HeldPostgres, QUICK, SETTLE};
+use blackbox::people::{alice, bob, carol};
 use blackbox::sharing::{
     TRACED, add, assert_cannot_open, assert_opens, create_unshared, keys, remove, share_ok, user,
 };
@@ -31,18 +32,6 @@ use blackbox::{Response, User, Vm, VmOptions, assert_api_error, wait};
 use serde_json::{Value, json};
 
 const APP: &str = "board";
-
-fn alice() -> User {
-    User::new("alice").in_groups(&["staff"])
-}
-
-fn bob() -> User {
-    User::new("bob")
-}
-
-fn carol() -> User {
-    User::new("carol")
-}
 
 /// A Postgres of the test's own whose commits can be held
 /// ([`HeldPostgres`]), a platform database on it, and the program on that
@@ -52,7 +41,7 @@ fn with_board(name: &str) -> (HeldPostgres, VmOptions, Vm) {
     let platform = postgres.platform(name);
     let options = VmOptions::new().stand_in_sign_in().platform(&platform);
     let vm = Vm::start(&options);
-    create_unshared(&vm, &alice(), APP, TRACED);
+    create_unshared(&vm, &alice().in_groups(&["staff"]), APP, TRACED);
     (postgres, options, vm)
 }
 
@@ -100,7 +89,9 @@ fn assert_503(response: &Response, user: &User, context: &str) {
 
 /// The lists as alice (the creator) reads them through the API.
 fn lists(vm: &Vm) -> Value {
-    let answer = vm.api_as(&alice()).get_application(APP);
+    let answer = vm
+        .api_as(&alice().in_groups(&["staff"]))
+        .get_application(APP);
     answer.expect_status(200);
     answer.json()
 }
@@ -109,7 +100,7 @@ fn lists(vm: &Vm) -> Value {
 /// gives up on it and answers `503` `unavailable`.
 fn change_lost(vm: &Vm, body: &Value) {
     let answer = vm
-        .api_as(&alice())
+        .api_as(&alice().in_groups(&["staff"]))
         .request(&format!("/v1/applications/{APP}/sharing"))
         .method("POST")
         .json(body)
@@ -176,7 +167,12 @@ fn settle(vm: &Vm, refused: &User, opener: &User, context: &str) {
 #[test]
 fn an_unshare_whose_answer_is_lost_lets_the_person_in_never_again() {
     let (postgres, _options, vm) = with_board("vm_platform_lost_unshare");
-    share_ok(&vm.api_as(&alice()), &vm, APP, &add(&[user("bob")]));
+    share_ok(
+        &vm.api_as(&alice().in_groups(&["staff"])),
+        &vm,
+        APP,
+        &add(&[user("bob")]),
+    );
     assert_opens(&vm, &bob(), APP, "bob, shared with");
 
     postgres.hold();
@@ -187,10 +183,19 @@ fn an_unshare_whose_answer_is_lost_lets_the_person_in_never_again() {
     );
     // From that answer on: `503` for everyone, at once, bob and alice
     // alike.
-    assert_503_for_a_while(&vm, &[bob(), alice()], "while the commit waits");
+    assert_503_for_a_while(
+        &vm,
+        &[bob(), alice().in_groups(&["staff"])],
+        "while the commit waits",
+    );
 
     postgres.let_through();
-    settle(&vm, &bob(), &alice(), "once commits go through");
+    settle(
+        &vm,
+        &bob(),
+        &alice().in_groups(&["staff"]),
+        "once commits go through",
+    );
     let after = lists(&vm);
     assert_eq!(
         after["shared_with"],
@@ -201,7 +206,7 @@ fn an_unshare_whose_answer_is_lost_lets_the_person_in_never_again() {
         assert_cannot_open(&vm, &bob(), APP, &format!("bob, settled, round {round}"));
         assert_opens(
             &vm,
-            &alice(),
+            &alice().in_groups(&["staff"]),
             APP,
             &format!("alice, settled, round {round}"),
         );
@@ -215,7 +220,11 @@ fn a_share_whose_answer_is_lost_is_not_refused_for_ever() {
 
     postgres.hold();
     change_lost(&vm, &add(&[user("carol")]));
-    assert_503_for_a_while(&vm, &[carol(), alice()], "while the commit waits");
+    assert_503_for_a_while(
+        &vm,
+        &[carol(), alice().in_groups(&["staff"])],
+        "while the commit waits",
+    );
 
     postgres.let_through();
     wait::within(SETTLE, Duration::from_millis(200), || {
@@ -237,19 +246,24 @@ fn a_share_whose_answer_is_lost_is_not_refused_for_ever() {
         )
     });
     assert_eq!(keys(&lists(&vm)["shared_with"]), vec!["user:carol"]);
-    assert_opens(&vm, &alice(), APP, "alice, settled");
+    assert_opens(&vm, &alice().in_groups(&["staff"]), APP, "alice, settled");
 }
 
 #[test]
 fn a_program_started_while_an_unshare_is_on_its_way_never_lets_the_person_in() {
     let (postgres, options, vm) = with_board("vm_platform_lost_at_start");
-    share_ok(&vm.api_as(&alice()), &vm, APP, &add(&[user("bob")]));
+    share_ok(
+        &vm.api_as(&alice().in_groups(&["staff"])),
+        &vm,
+        APP,
+        &add(&[user("bob")]),
+    );
     assert_opens(&vm, &bob(), APP, "bob, shared with");
 
     postgres.hold();
     // The unshare is sent; once its commit waits, the program is killed.
     let request = vm
-        .api_as(&alice())
+        .api_as(&alice().in_groups(&["staff"]))
         .request(&format!("/v1/applications/{APP}/sharing"))
         .method("POST")
         .json(&remove(&[user("bob")]))
@@ -284,7 +298,7 @@ fn a_program_started_while_an_unshare_is_on_its_way_never_lets_the_person_in() {
             settle(
                 &vm,
                 &bob(),
-                &alice(),
+                &alice().in_groups(&["staff"]),
                 "started meanwhile, once commits go through",
             );
             assert_eq!(lists(&vm)["shared_with"], json!([]));
@@ -295,7 +309,12 @@ fn a_program_started_while_an_unshare_is_on_its_way_never_lets_the_person_in() {
             // as the database has them.
             postgres.let_through();
             let vm = Vm::start(&options);
-            settle(&vm, &bob(), &alice(), "started after commits go through");
+            settle(
+                &vm,
+                &bob(),
+                &alice().in_groups(&["staff"]),
+                "started after commits go through",
+            );
             assert_eq!(lists(&vm)["shared_with"], json!([]));
         }
     }

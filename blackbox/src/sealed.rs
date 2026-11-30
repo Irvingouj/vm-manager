@@ -32,8 +32,9 @@ use crate::http::{REQUEST_TIMEOUT, Response, User};
 use crate::own_database::{
     FIXTURE, Migration, OwnDatabase, own_query, version_body_with_migrations,
 };
+use crate::people::{administrator, rita};
 use crate::postgres::Platform;
-use crate::scenario::{ADMINISTRATORS, READERS, administrator, op, resource_body, sql_on};
+use crate::scenario::{ADMINISTRATORS, READERS, op, resource_body, sql_on};
 use crate::shared_database::{Login, SharedDatabase, token};
 use crate::sql::Sql;
 use crate::vm::{INSTALLER, Vm, VmOptions, fixture_bundle};
@@ -46,11 +47,6 @@ pub const BOARD: &str = "board";
 
 /// The Application with an own database.
 pub const SHOP: &str = "shop";
-
-/// A User who may read [`DEVOPS`] once [`READERS`] holds a Grant on it.
-pub fn rita() -> User {
-    User::new("rita").in_groups(&[READERS])
-}
 
 /// A program on a platform database, and a shared database of the test's
 /// own.
@@ -238,7 +234,7 @@ impl Sealed {
     /// the call.
     pub fn read_devops(&self) -> (Response, Value) {
         self.call(
-            &rita(),
+            &rita().in_groups(&[READERS]),
             BOARD,
             &op("query", &sql_on(DEVOPS, "SELECT 1 AS one")),
         )
@@ -254,7 +250,7 @@ impl Sealed {
     /// (carrying `first_tables`), through it as the User.
     pub fn read_own(&self, application: &str) -> (Response, Value) {
         self.call(
-            &rita(),
+            &rita().in_groups(&[READERS]),
             application,
             &own_query("user", "SELECT label FROM seeded ORDER BY id"),
         )

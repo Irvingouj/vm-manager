@@ -11,6 +11,7 @@ use blackbox::api::{assert_served_by, marked_bundle};
 use blackbox::http::keys_of;
 use blackbox::logs::{commit_of, from_to, go_back, version_body_with_commit};
 use blackbox::own_database::{Own, first_tables, helpers, more_tables};
+use blackbox::people::{bob, installer};
 use blackbox::project::{
     code_in, help_commands, new_project, paragraphs, squashed, vm_commands_in,
 };
@@ -18,20 +19,11 @@ use blackbox::tool::{Machine, Run};
 use blackbox::{DOMAIN, INSTALLER, User, Vm};
 use serde_json::{Value, json};
 
-/// The Contributor of every Application these tests make.
-fn alice() -> User {
-    User::new(INSTALLER)
-}
-
-/// A User who is not a Contributor.
-fn bob() -> User {
-    User::new("bob").in_groups(&["staff"])
-}
-
-/// Creates `name` as [`alice`] with `n` Versions: `marked_bundle("v<i>")`
+/// Creates `name` as [`installer`] (the Contributor of every Application
+/// these tests make; bob, in `staff`, is not one) with `n` Versions: `marked_bundle("v<i>")`
 /// with the commit [`commit_of`]`(i)`.
 fn with_versions(vm: &Vm, name: &str, n: u64) {
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&installer());
     api.create_application(name).expect_status(201);
     // Shared with everyone: these tests are not about who can open it.
     api.share_with_everyone(name);
@@ -53,7 +45,7 @@ fn machine_as(vm: &Vm, user: &User) -> Machine {
 
 /// The Application's record and its Versions.
 fn state(vm: &Vm, name: &str) -> (Value, Vec<Value>) {
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&installer());
     (api.application(name), api.versions(name))
 }
 
@@ -61,10 +53,10 @@ fn state(vm: &Vm, name: &str) -> (Value, Vec<Value>) {
 fn vm_versions_lists_each_version_with_its_commit_when_and_by_whom_and_which_serves() {
     let own = Own::start();
     with_versions(&own.vm, "board", 3);
-    go_back(&own.vm.api_as(&alice()), "board", &from_to(3, None)).expect_status(200);
+    go_back(&own.vm.api_as(&installer()), "board", &from_to(3, None)).expect_status(200);
     // Read by a Contributor: Versions are not for whom it is only shared
     // with.
-    let machine = machine_as(&own.vm, &alice());
+    let machine = machine_as(&own.vm, &installer());
     let listed = machine.run(&["versions", "board", "--json"]).ok_json();
     assert_eq!(
         keys_of(&listed),
@@ -81,7 +73,7 @@ fn vm_versions_lists_each_version_with_its_commit_when_and_by_whom_and_which_ser
     assert_eq!(listed["address"], format!("board.{DOMAIN}"));
     assert_eq!(listed["serving_version"], 2);
     assert_eq!(listed["latest_version"], 3);
-    let api = own.vm.api_as(&alice());
+    let api = own.vm.api_as(&installer());
     let want: Vec<Value> = api
         .versions("board")
         .iter()
@@ -108,8 +100,8 @@ fn vm_versions_lists_each_version_with_its_commit_when_and_by_whom_and_which_ser
 fn vm_versions_in_words_has_a_line_for_each_version_and_marks_the_serving_one() {
     let own = Own::start();
     with_versions(&own.vm, "board", 3);
-    go_back(&own.vm.api_as(&alice()), "board", &from_to(3, None)).expect_status(200);
-    let machine = machine_as(&own.vm, &alice());
+    go_back(&own.vm.api_as(&installer()), "board", &from_to(3, None)).expect_status(200);
+    let machine = machine_as(&own.vm, &installer());
     let text = machine.run(&["versions", "board"]).ok_text();
     let line_of = |n: u64| -> String {
         let short: String = commit_of(n).chars().take(7).collect();
@@ -155,7 +147,7 @@ fn vm_versions_in_words_has_a_line_for_each_version_and_marks_the_serving_one() 
 fn vm_versions_limit_prints_the_newest_and_says_how_many_are_not_shown() {
     let own = Own::start();
     with_versions(&own.vm, "board", 3);
-    let machine = machine_as(&own.vm, &alice());
+    let machine = machine_as(&own.vm, &installer());
     let listed = machine
         .run(&["versions", "board", "--limit", "2", "--json"])
         .ok_json();
@@ -196,8 +188,8 @@ fn vm_versions_limit_prints_the_newest_and_says_how_many_are_not_shown() {
 fn vm_versions_names_the_serving_version_also_when_its_line_is_not_printed() {
     let own = Own::start();
     with_versions(&own.vm, "board", 3);
-    go_back(&own.vm.api_as(&alice()), "board", &from_to(3, Some(1))).expect_status(200);
-    let machine = machine_as(&own.vm, &alice());
+    go_back(&own.vm.api_as(&installer()), "board", &from_to(3, Some(1))).expect_status(200);
+    let machine = machine_as(&own.vm, &installer());
     let listed = machine
         .run(&["versions", "board", "--limit", "1", "--json"])
         .ok_json();
@@ -218,7 +210,7 @@ fn vm_versions_of_an_application_with_no_version_says_vm_deploy_sends_the_first(
     own.api().create_application("empty").expect_status(201);
     // Shared with everyone: this test is not about who can open it.
     own.api().share_with_everyone("empty");
-    let machine = machine_as(&own.vm, &alice());
+    let machine = machine_as(&own.vm, &installer());
     assert_eq!(
         machine.run(&["versions", "empty", "--json"]).ok_json(),
         json!({ "application": "empty", "address": format!("empty.{DOMAIN}"),
@@ -240,7 +232,7 @@ fn vm_versions_needs_a_sign_in_and_an_application_the_installation_has() {
         .run(&["versions", "board", "--json"])
         .json_error(4, "not-signed-in");
     nobody.run(&["versions", "board"]).text_error(4);
-    let machine = machine_as(&own.vm, &alice());
+    let machine = machine_as(&own.vm, &installer());
     machine
         .run(&["versions", "nothing-here", "--json"])
         .json_error(3, "not-found");
@@ -253,7 +245,7 @@ fn vm_versions_needs_a_sign_in_and_an_application_the_installation_has() {
 fn vm_go_back_goes_back_from_the_serving_version_to_the_one_before() {
     let own = Own::start();
     with_versions(&own.vm, "board", 3);
-    let machine = machine_as(&own.vm, &alice());
+    let machine = machine_as(&own.vm, &installer());
     let gone = machine.run(&["go-back", "board", "--json"]).ok_json();
     assert_eq!(
         gone,
@@ -263,7 +255,7 @@ fn vm_go_back_goes_back_from_the_serving_version_to_the_one_before() {
     );
     assert_served_by(
         &own.vm,
-        &own.vm.get_as(&bob(), "board", "/"),
+        &own.vm.get_as(&bob().in_groups(&["staff"]), "board", "/"),
         "board",
         "v2",
         2,
@@ -273,7 +265,7 @@ fn vm_go_back_goes_back_from_the_serving_version_to_the_one_before() {
     assert_eq!(again["was"], 2, "{again}");
     assert_served_by(
         &own.vm,
-        &own.vm.get_as(&bob(), "board", "/"),
+        &own.vm.get_as(&bob().in_groups(&["staff"]), "board", "/"),
         "board",
         "v1",
         1,
@@ -284,7 +276,7 @@ fn vm_go_back_goes_back_from_the_serving_version_to_the_one_before() {
 fn vm_go_back_to_goes_back_to_that_version() {
     let own = Own::start();
     with_versions(&own.vm, "board", 3);
-    let machine = machine_as(&own.vm, &alice());
+    let machine = machine_as(&own.vm, &installer());
     let gone = machine
         .run(&["go-back", "board", "--to", "1", "--json"])
         .ok_json();
@@ -292,7 +284,7 @@ fn vm_go_back_to_goes_back_to_that_version() {
     assert_eq!(gone["was"], 3, "{gone}");
     assert_served_by(
         &own.vm,
-        &own.vm.get_as(&bob(), "board", "/"),
+        &own.vm.get_as(&bob().in_groups(&["staff"]), "board", "/"),
         "board",
         "v1",
         1,
@@ -305,7 +297,7 @@ fn vm_go_back_in_words_says_migrations_are_not_undone_and_names_them() {
     own.create("notes");
     own.send_ok("notes", &[first_tables()]);
     own.send_ok("notes", &[first_tables(), helpers(), more_tables()]);
-    let machine = machine_as(&own.vm, &alice());
+    let machine = machine_as(&own.vm, &installer());
     let run = machine.run(&["go-back", "notes"]);
     let text = squashed(&run.ok_text());
     let lower = text.to_lowercase();
@@ -327,7 +319,7 @@ fn vm_go_back_in_words_says_migrations_are_not_undone_and_names_them() {
         text.contains(&format!("notes.{DOMAIN}")) && text.contains('1') && text.contains('2'),
         "expected the words to say Version 1 serves now at the address in place of Version 2, got\n{text}"
     );
-    assert_eq!(own.serving(&bob(), "notes"), 1);
+    assert_eq!(own.serving(&bob().in_groups(&["staff"]), "notes"), 1);
 
     // With no migration not undone, the words still say they are not.
     with_versions(&own.vm, "board", 2);
@@ -345,7 +337,7 @@ fn vm_go_back_json_names_the_migrations_not_undone() {
     own.send_ok("notes", &[first_tables()]);
     own.send_ok("notes", &[first_tables(), helpers()]);
     own.send_ok("notes", &[first_tables(), helpers(), more_tables()]);
-    let machine = machine_as(&own.vm, &alice());
+    let machine = machine_as(&own.vm, &installer());
     let gone = machine
         .run(&["go-back", "notes", "--to", "1", "--json"])
         .ok_json();
@@ -363,7 +355,7 @@ fn vm_go_back_with_nothing_before_the_serving_version_is_no_previous_version() {
     // Shared with everyone: this test is not about who can open it.
     own.api().share_with_everyone("empty");
     with_versions(&own.vm, "single", 1);
-    let machine = machine_as(&own.vm, &alice());
+    let machine = machine_as(&own.vm, &installer());
     for name in ["empty", "single"] {
         let before = state(&own.vm, name);
         let message = machine
@@ -386,7 +378,7 @@ fn vm_go_back_with_nothing_before_the_serving_version_is_no_previous_version() {
 fn vm_go_back_to_a_version_that_is_not_an_earlier_one_is_no_such_version() {
     let own = Own::start();
     with_versions(&own.vm, "board", 3);
-    let machine = machine_as(&own.vm, &alice());
+    let machine = machine_as(&own.vm, &installer());
     let before = state(&own.vm, "board");
     for to in ["3", "4", "9"] {
         let message = machine
@@ -413,7 +405,7 @@ fn vm_go_back_to_a_version_that_is_not_an_earlier_one_is_no_such_version() {
 fn vm_go_back_to_that_is_not_a_positive_integer_is_a_wrong_command_line() {
     let own = Own::start();
     with_versions(&own.vm, "board", 3);
-    let machine = machine_as(&own.vm, &alice());
+    let machine = machine_as(&own.vm, &installer());
     let before = state(&own.vm, "board");
     for to in ["0", "-1", "two", "1.5", ""] {
         let run = machine.run(&["go-back", "board", "--to", to, "--json"]);
@@ -429,7 +421,7 @@ fn vm_go_back_by_someone_who_is_not_a_contributor_is_refused() {
     let own = Own::start();
     with_versions(&own.vm, "board", 3);
     let before = state(&own.vm, "board");
-    let machine = machine_as(&own.vm, &bob());
+    let machine = machine_as(&own.vm, &bob().in_groups(&["staff"]));
     machine
         .run(&["go-back", "board", "--json"])
         .json_error(3, "not-a-contributor");
@@ -444,7 +436,7 @@ fn vm_go_back_needs_a_sign_in_and_an_application_the_installation_has() {
     Machine::new()
         .run(&["go-back", "board", "--json"])
         .json_error(4, "not-signed-in");
-    let machine = machine_as(&own.vm, &alice());
+    let machine = machine_as(&own.vm, &installer());
     machine
         .run(&["go-back", "nothing-here", "--json"])
         .json_error(3, "not-found");

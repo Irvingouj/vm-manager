@@ -8,6 +8,7 @@ use std::sync::Barrier;
 use std::thread;
 
 use blackbox::api::{assert_json_content_type, assert_recent_rfc3339};
+use blackbox::people::{alice, bob};
 use blackbox::sharing::{assert_entry, keys};
 use blackbox::{DOMAIN, Response, User, Vm, VmOptions, assert_api_error};
 use serde_json::{Value, json};
@@ -16,14 +17,6 @@ const RESERVED: [&str; 6] = ["api", "auth", "dashboard", "git", "admin", "www"];
 
 fn vm() -> Vm {
     Vm::start(&VmOptions::new().stand_in_sign_in())
-}
-
-fn alice() -> User {
-    User::new("alice").in_groups(&["staff"])
-}
-
-fn bob() -> User {
-    User::new("bob")
 }
 
 /// Fails unless `application` is the record of a fresh Application `name`
@@ -79,10 +72,12 @@ fn assert_new_application(application: &Value, name: &str, creator: &str) {
 #[test]
 fn creating_an_application_answers_201_with_the_application() {
     let vm = vm();
-    let response = vm.api_as(&alice()).create_application_with(&json!({
-        "name": "incident-board",
-        "description": "Where incidents are tracked",
-    }));
+    let response = vm
+        .api_as(&alice().in_groups(&["staff"]))
+        .create_application_with(&json!({
+            "name": "incident-board",
+            "description": "Where incidents are tracked",
+        }));
     response.expect_status(201);
     assert_json_content_type(&response);
     let application = response.json();
@@ -96,7 +91,7 @@ fn creating_an_application_answers_201_with_the_application() {
 #[test]
 fn the_description_is_optional_null_when_not_given_and_kept_exactly_as_given() {
     let vm = vm();
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     let without = api.create_application("no-description");
     without.expect_status(201);
     let description = &without.json()["description"];
@@ -120,9 +115,13 @@ fn its_contributor_reads_the_same_application_as_was_created_and_nobody_else_rea
     // CONTRACT.md, "Contributors and sharing": from that ticket on only who
     // can open it (and a Platform administrator) reads it.
     let vm = vm();
-    let created = vm.api_as(&alice()).create_application("board");
+    let created = vm
+        .api_as(&alice().in_groups(&["staff"]))
+        .create_application("board");
     created.expect_status(201);
-    let read = vm.api_as(&alice()).get_application("board");
+    let read = vm
+        .api_as(&alice().in_groups(&["staff"]))
+        .get_application("board");
     read.expect_status(200);
     assert_json_content_type(&read);
     assert_eq!(
@@ -177,7 +176,9 @@ fn names_that_are_lower_case_dns_labels_of_up_to_63_characters_are_accepted() {
         "admin-tools",
         longest.as_str(),
     ] {
-        let response = vm.api_as(&alice()).create_application(name);
+        let response = vm
+            .api_as(&alice().in_groups(&["staff"]))
+            .create_application(name);
         assert_eq!(
             response.status,
             201,
@@ -233,7 +234,7 @@ fn invalid_names() -> Vec<String> {
 #[test]
 fn names_that_are_not_lower_case_dns_labels_are_400_invalid_name() {
     let vm = vm();
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     for name in invalid_names() {
         let response = api.create_application(&name);
         let shown: String = name.chars().take(80).collect();
@@ -264,11 +265,17 @@ fn the_platforms_own_names_are_400_reserved_name() {
     let vm = vm();
     for name in RESERVED {
         assert_api_error(
-            &vm.api_as(&alice()).create_application(name),
+            &vm.api_as(&alice().in_groups(&["staff"]))
+                .create_application(name),
             400,
             "reserved-name",
         );
-        assert_api_error(&vm.api_as(&alice()).get_application(name), 404, "not-found");
+        assert_api_error(
+            &vm.api_as(&alice().in_groups(&["staff"]))
+                .get_application(name),
+            404,
+            "not-found",
+        );
     }
     // `api.<domain>` is still the platform's API.
     let still_api = vm.api_as(&bob()).get_application("nothing-here");
@@ -279,7 +286,9 @@ fn the_platforms_own_names_are_400_reserved_name() {
 fn a_name_may_start_with_a_digit() {
     let vm = vm();
     for name in ["0", "9", "9lives", "123", "1-2-3", "4u"] {
-        let response = vm.api_as(&alice()).create_application(name);
+        let response = vm
+            .api_as(&alice().in_groups(&["staff"]))
+            .create_application(name);
         assert_eq!(
             response.status,
             201,
@@ -289,7 +298,7 @@ fn a_name_may_start_with_a_digit() {
         assert_new_application(&response.json(), name, "alice");
         // Opened by its Contributor: someone else is refused before the
         // `404` of no Version ("Contributors and sharing").
-        let served_at = vm.get_as(&alice(), name, "/");
+        let served_at = vm.get_as(&alice().in_groups(&["staff"]), name, "/");
         assert_eq!(
             served_at.status,
             404,
@@ -303,7 +312,7 @@ fn a_name_may_start_with_a_digit() {
 #[test]
 fn names_starting_with_xn_dash_dash_are_400_invalid_name() {
     let vm = vm();
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     // `xn--` is how DNS writes a Unicode label (punycode): `xn--pi-...` could
     // read as a look-alike of a platform name once decoded.
     for name in [
@@ -322,7 +331,7 @@ fn names_starting_with_xn_dash_dash_are_400_invalid_name() {
 #[test]
 fn look_alikes_of_the_platforms_own_names_are_refused_and_never_take_their_place() {
     let vm = vm();
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     for name in [
         "API",
         "Api",
@@ -355,9 +364,11 @@ fn look_alikes_of_the_platforms_own_names_are_refused_and_never_take_their_place
 #[test]
 fn a_taken_name_is_409_name_taken_and_the_application_is_unchanged() {
     let vm = vm();
-    let created = vm.api_as(&alice()).create_application("board");
+    let created = vm
+        .api_as(&alice().in_groups(&["staff"]))
+        .create_application("board");
     created.expect_status(201);
-    for user in [bob(), alice(), User::new("Alice")] {
+    for user in [bob(), alice().in_groups(&["staff"]), User::new("Alice")] {
         assert_api_error(
             &vm.api_as(&user).create_application("board"),
             409,
@@ -371,7 +382,8 @@ fn a_taken_name_is_409_name_taken_and_the_application_is_unchanged() {
     }
     // Read by its Contributor: nobody else may read it until it is shared.
     assert_eq!(
-        vm.api_as(&alice()).application("board"),
+        vm.api_as(&alice().in_groups(&["staff"]))
+            .application("board"),
         created.json(),
         "expected the Application to be unchanged by the refused attempts"
     );
@@ -464,7 +476,8 @@ fn not_signed_in_is_401_on_the_api_before_anything_else() {
         );
     }
     assert_api_error(
-        &vm.api_as(&alice()).get_application("board"),
+        &vm.api_as(&alice().in_groups(&["staff"]))
+            .get_application("board"),
         404,
         "not-found",
     );
@@ -492,11 +505,12 @@ fn a_malformed_sign_in_or_no_host_on_the_api_is_the_programs_own_400() {
         .api_request("/v1/applications")
         .method("POST")
         .without_host()
-        .as_user(&alice())
+        .as_user(&alice().in_groups(&["staff"]))
         .json(&json!({ "name": "board" }));
     no_host.send().expect_status(400);
     assert_api_error(
-        &vm.api_as(&alice()).get_application("board"),
+        &vm.api_as(&alice().in_groups(&["staff"]))
+            .get_application("board"),
         404,
         "not-found",
     );
@@ -508,7 +522,7 @@ fn with_the_stand_in_off_the_api_is_401_and_creates_nothing() {
     let response = off
         .api_request("/v1/applications")
         .method("POST")
-        .as_user(&alice())
+        .as_user(&alice().in_groups(&["staff"]))
         .json(&json!({ "name": "board" }))
         .send();
     response.expect_status(401);
@@ -516,7 +530,8 @@ fn with_the_stand_in_off_the_api_is_401_and_creates_nothing() {
     drop(off);
     let on = Vm::start_on(&platform);
     assert_api_error(
-        &on.api_as(&alice()).get_application("board"),
+        &on.api_as(&alice().in_groups(&["staff"]))
+            .get_application("board"),
         404,
         "not-found",
     );

@@ -21,23 +21,17 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
-use blackbox::admin::{
-    self, IN_FLIGHT_ALLOWED, administrator, assert_disabled_plain, disable, disable_ok,
-};
+use blackbox::admin::{self, IN_FLIGHT_ALLOWED, assert_disabled_plain, disable, disable_ok};
 use blackbox::lost_answer::{HeldPostgres, LOST_WRITE_TIMEOUT, QUICK, SETTLE, assert_503_retry};
+use blackbox::people::{administrator, bob, wanda};
 use blackbox::scenario::{READERS, RESOURCE, Scenario, WRITERS, lines};
 use blackbox::sharing::{TRACED, add, user};
 use blackbox::transactions::{
-    self, APP, TX_REQUEST_TIMEOUT, Target, begin, commit, execute_in, insert_marker, outside,
-    sleep, wanda,
+    self, APP, TX_REQUEST_TIMEOUT, Target, begin, commit, execute_in, insert_marker, outside, sleep,
 };
 use blackbox::wait;
 use blackbox::{INSTALLER, Response, User, Vm, VmOptions, assert_api_error, fixture_bundle};
 use serde_json::{Value, json};
-
-fn bob() -> User {
-    User::new("bob")
-}
 
 /// A held Postgres, and the program on a platform database there with
 /// `board` (`fixtures/honest.js`) shared with everyone.
@@ -231,7 +225,7 @@ fn a_disable_while_the_program_finds_out_lost_lists_still_stops_the_request_in_f
         let running = scope.spawn(|| {
             let r = vm
                 .request(APP, "/")
-                .as_user(&wanda())
+                .as_user(&wanda().in_groups(&[WRITERS, READERS]))
                 .method("POST")
                 .json(&json!({ "steps": steps }))
                 .timeout(TX_REQUEST_TIMEOUT)

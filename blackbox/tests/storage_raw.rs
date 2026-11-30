@@ -9,11 +9,12 @@
 use std::collections::HashSet;
 
 use blackbox::api::assert_recent_rfc3339;
+use blackbox::people::{nobody, wanda};
 use blackbox::scenario::{assert_malformed, assert_refusal, lines};
 use blackbox::storage::{
-    FILES, MARKETING, Storage, assert_metadata, assert_not_reachable, assert_ok_metadata,
-    assert_ok_null, assert_pages_hold_the_limit, assert_read, binary_with, delete, get, head, list,
-    listed_names, mtime, op, place, put, tree, wanda,
+    FILE_WRITERS, FILES, MARKETING, Storage, assert_metadata, assert_not_reachable,
+    assert_ok_metadata, assert_ok_null, assert_pages_hold_the_limit, assert_read, binary_with,
+    delete, get, head, list, listed_names, mtime, op, place, put, tree,
 };
 use serde_json::{Value, json};
 
@@ -145,7 +146,7 @@ fn a_content_type_of_the_wrong_shape_is_malformed() {
         ("null", Value::Null),
     ] {
         let (response, answer) = s.one(
-            &wanda(),
+            &wanda().in_groups(&[FILE_WRITERS]),
             FILES,
             &op(
                 "storage.put",
@@ -317,7 +318,7 @@ fn arguments_of_the_wrong_shape_are_malformed_with_no_entry_and_nothing_touched(
         cases.push((format!("list: {what}"), list(MARKETING, &more)));
     }
     let calls: Vec<Value> = cases.iter().map(|(_, c)| c.clone()).collect();
-    let (response, answers) = s.calls(&wanda(), FILES, &calls);
+    let (response, answers) = s.calls(&wanda().in_groups(&[FILE_WRITERS]), FILES, &calls);
     for ((what, _), answer) in cases.iter().zip(&answers) {
         assert_malformed(answer, what);
     }
@@ -361,7 +362,11 @@ fn a_cursor_is_good_only_for_the_list_of_this_resource_prefix_and_delimiter() {
     );
     for key in ["a/1", "a/2", "a/3", "b/1"] {
         s.put_ok(key, "x", None);
-        s.one(&wanda(), "both", &put("other", key, "x", None));
+        s.one(
+            &wanda().in_groups(&[FILE_WRITERS]),
+            "both",
+            &put("other", key, "x", None),
+        );
     }
     let first = s.as_writer(&list(MARKETING, &json!({ "prefix": "a/", "limit": 1 })));
     let cursor = first["ok"]["cursor"].as_str().unwrap().to_owned();
@@ -398,7 +403,7 @@ fn a_cursor_is_good_only_for_the_list_of_this_resource_prefix_and_delimiter() {
     }
     let other = s
         .one(
-            &wanda(),
+            &wanda().in_groups(&[FILE_WRITERS]),
             "both",
             &list("other", &json!({ "prefix": "a/", "cursor": cursor })),
         )
@@ -485,7 +490,7 @@ fn failures_come_in_their_order() {
     // of the four.
     let answer = s
         .one(
-            &blackbox::storage::nobody(),
+            &nobody().in_groups(&["no-access"]),
             FILES,
             &op(
                 "storage.put",
@@ -496,7 +501,11 @@ fn failures_come_in_their_order() {
     assert_malformed(&answer, "malformed and refused");
     // A refusal before invalid-key.
     let answer = s
-        .one(&blackbox::storage::nobody(), FILES, &get(MARKETING, "../x"))
+        .one(
+            &nobody().in_groups(&["no-access"]),
+            FILES,
+            &get(MARKETING, "../x"),
+        )
         .1;
     assert_eq!(
         answer["refused"]["refusal"]["reason"], "no-grant",

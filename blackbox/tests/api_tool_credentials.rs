@@ -13,23 +13,16 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use blackbox::api::{assert_json_content_type, parse_rfc3339, version_body};
 use blackbox::http::keys_of;
+use blackbox::people::{administrator, alice, bob};
 use blackbox::postgres::{Platform, PrivatePostgres};
 use blackbox::records::event;
-use blackbox::scenario::{ADMINISTRATORS, Scenario, administrator, resource_body};
+use blackbox::scenario::{ADMINISTRATORS, Scenario, resource_body};
 use blackbox::shared_database::token;
 use blackbox::tool::{bearer, platform_tables_holding, windows_in};
 use blackbox::{Response, User, Vm, VmOptions, assert_api_error};
 use serde_json::{Value, json};
 
 const THIRTY_DAYS: i64 = 30 * 24 * 60 * 60;
-
-fn alice() -> User {
-    User::new("alice").in_groups(&["readers", "staff"])
-}
-
-fn bob() -> User {
-    User::new("bob").in_groups(&["bob-team"])
-}
 
 fn vm() -> Vm {
     Vm::start(
@@ -115,14 +108,14 @@ fn assert_same_401(answer: &Response, reference: &Response, context: &str) {
 #[test]
 fn a_user_signed_in_with_the_stand_in_is_given_a_tool_credential() {
     let vm = vm();
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["readers", "staff"]));
     let mut seen = BTreeSet::new();
     for answer in [
         api.post_raw("/v1/tool-credentials", ""),
         api.create_tool_credential(),
         vm.api_request("/v1/tool-credentials")
             .method("POST")
-            .as_user(&alice())
+            .as_user(&alice().in_groups(&["readers", "staff"]))
             .send(),
     ] {
         assert!(
@@ -158,7 +151,10 @@ fn a_user_signed_in_with_the_stand_in_is_given_a_tool_credential() {
             "expected every credential made to be new"
         );
         assert_eq!(body["user"], "alice");
-        assert_eq!(groups_set(&body["groups"]), set_of(&alice()));
+        assert_eq!(
+            groups_set(&body["groups"]),
+            set_of(&alice().in_groups(&["readers", "staff"]))
+        );
         assert_eq!(body["platform_administrator"], false);
         assert_expires_in(&body["expires_at"], THIRTY_DAYS, 300, "expires_at");
     }
@@ -171,7 +167,7 @@ fn a_user_signed_in_with_the_stand_in_is_given_a_tool_credential() {
 fn get_me_says_who_is_signed_in() {
     let vm = vm();
     for (user, admin) in [
-        (alice(), false),
+        (alice().in_groups(&["readers", "staff"]), false),
         (administrator(), true),
         (User::new("ünïcode"), false),
     ] {
@@ -194,13 +190,18 @@ fn get_me_says_who_is_signed_in() {
 #[test]
 fn a_tool_credential_signs_in_to_every_request_of_the_api() {
     let s = Scenario::start();
-    let (credential, _) = s.vm.api_as(&alice()).tool_credential();
+    let (credential, _) =
+        s.vm.api_as(&alice().in_groups(&["readers", "staff"]))
+            .tool_credential();
 
     let me = bearer(&s.vm, "/v1/me", &credential).send();
     me.expect_status(200);
     let body = me.json();
     assert_eq!(body["user"], "alice");
-    assert_eq!(groups_set(&body["groups"]), set_of(&alice()));
+    assert_eq!(
+        groups_set(&body["groups"]),
+        set_of(&alice().in_groups(&["readers", "staff"]))
+    );
     assert_eq!(body["platform_administrator"], false);
     let record = s.vm.records_of(&me).request;
     assert_eq!(
@@ -254,7 +255,9 @@ fn a_tool_credential_signs_in_to_every_request_of_the_api() {
 #[test]
 fn a_credential_cannot_renew_itself() {
     let vm = vm();
-    let (credential, _) = vm.api_as(&alice()).tool_credential();
+    let (credential, _) = vm
+        .api_as(&alice().in_groups(&["readers", "staff"]))
+        .tool_credential();
     for request in [
         bearer(&vm, "/v1/tool-credentials", &credential)
             .method("POST")
@@ -263,7 +266,7 @@ fn a_credential_cannot_renew_itself() {
         // Stand-in headers beside it change nothing.
         bearer(&vm, "/v1/tool-credentials", &credential)
             .method("POST")
-            .as_user(&alice())
+            .as_user(&alice().in_groups(&["readers", "staff"]))
             .json(&json!({})),
     ] {
         let answer = request.send();
@@ -299,7 +302,7 @@ fn an_authorization_header_alone_decides_the_sign_in() {
                     .method(method)
                     .header("authorization", &authorization);
                 if with_stand_in {
-                    request = request.as_user(&alice());
+                    request = request.as_user(&alice().in_groups(&["readers", "staff"]));
                 }
                 let answer = request.send();
                 assert_same_401(
@@ -322,12 +325,13 @@ fn an_authorization_header_alone_decides_the_sign_in() {
         .api_request("/v1/applications")
         .method("POST")
         .bearer(&unknown)
-        .as_user(&alice())
+        .as_user(&alice().in_groups(&["readers", "staff"]))
         .json(&json!({ "name": "sneaked" }))
         .send();
     assert_same_401(&created, &reference, "creating with an unknown credential");
     assert_api_error(
-        &vm.api_as(&alice()).get_application("sneaked"),
+        &vm.api_as(&alice().in_groups(&["readers", "staff"]))
+            .get_application("sneaked"),
         404,
         "not-found",
     );
@@ -336,7 +340,9 @@ fn an_authorization_header_alone_decides_the_sign_in() {
 #[test]
 fn malformed_stand_in_headers_are_still_400_beside_a_credential() {
     let vm = vm();
-    let (credential, _) = vm.api_as(&alice()).tool_credential();
+    let (credential, _) = vm
+        .api_as(&alice().in_groups(&["readers", "staff"]))
+        .tool_credential();
     for request in [
         bearer(&vm, "/v1/me", &credential)
             .header("x-vm-stand-in-user", "alice")
@@ -362,9 +368,11 @@ fn malformed_stand_in_headers_are_still_400_beside_a_credential() {
 #[test]
 fn a_credential_of_one_user_never_answers_as_the_stand_in_beside_it() {
     let s = Scenario::start();
-    let (credential, _) = s.vm.api_as(&alice()).tool_credential();
+    let (credential, _) =
+        s.vm.api_as(&alice().in_groups(&["readers", "staff"]))
+            .tool_credential();
     for beside in [
-        bob(),
+        bob().in_groups(&["bob-team"]),
         administrator(),
         User::new("alice").in_groups(&[ADMINISTRATORS]),
     ] {
@@ -377,7 +385,7 @@ fn a_credential_of_one_user_never_answers_as_the_stand_in_beside_it() {
         );
         assert_eq!(
             groups_set(&body["groups"]),
-            set_of(&alice()),
+            set_of(&alice().in_groups(&["readers", "staff"])),
             "expected the Groups of the moment the credential was made, got {body}"
         );
         assert_eq!(body["platform_administrator"], false);
@@ -392,7 +400,7 @@ fn a_credential_of_one_user_never_answers_as_the_stand_in_beside_it() {
         );
     }
     let created = bearer(&s.vm, "/v1/applications", &credential)
-        .as_user(&bob())
+        .as_user(&bob().in_groups(&["bob-team"]))
         .method("POST")
         .json(&json!({ "name": "whose" }))
         .send();
@@ -413,7 +421,9 @@ fn a_tool_credential_is_not_a_sign_in_on_an_applications_address() {
             .stand_in_sign_in()
             .application("board", "which-version.js"),
     );
-    let (credential, _) = vm.api_as(&alice()).tool_credential();
+    let (credential, _) = vm
+        .api_as(&alice().in_groups(&["readers", "staff"]))
+        .tool_credential();
     let alone = vm.request("board", "/").bearer(&credential).send();
     assert_eq!(
         alone.status,
@@ -430,7 +440,7 @@ fn a_tool_credential_is_not_a_sign_in_on_an_applications_address() {
     let beside = vm
         .request("board", "/")
         .bearer(&credential)
-        .as_user(&bob())
+        .as_user(&bob().in_groups(&["bob-team"]))
         .send();
     beside.expect_status(200);
     let body = beside.json();
@@ -444,7 +454,7 @@ fn a_tool_credential_is_not_a_sign_in_on_an_applications_address() {
 fn ending_the_current_credential() {
     let vm = vm();
     let reference = not_signed_in(&vm);
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["readers", "staff"]));
     let (first, _) = api.tool_credential();
     let (second, _) = api.tool_credential();
     let ended = bearer(&vm, "/v1/tool-credentials/current", &first)
@@ -503,7 +513,7 @@ fn an_ended_credential_is_refused_alike_whether_expired_signed_out_or_never_made
             .tool_credential_lifetime(2),
     );
     let reference = not_signed_in(&vm);
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["readers", "staff"]));
     let (expiring, made) = api.tool_credential();
     assert_expires_in(
         &made["expires_at"],
@@ -537,7 +547,7 @@ fn an_ended_credential_is_refused_alike_whether_expired_signed_out_or_never_made
 #[test]
 fn the_credential_is_never_logged_and_kept_only_in_a_form_that_cannot_be_used() {
     let vm = vm();
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["readers", "staff"]));
     let (credential, _) = api.tool_credential();
     let mut answers = vec![
         bearer(&vm, "/v1/me", &credential).send(),
@@ -592,12 +602,13 @@ fn the_credential_is_never_logged_and_kept_only_in_a_form_that_cannot_be_used() 
 fn the_tool_credentials_path_has_only_its_methods() {
     let vm = vm();
     assert_api_error(
-        &vm.api_as(&alice()).get("/v1/tool-credentials"),
+        &vm.api_as(&alice().in_groups(&["readers", "staff"]))
+            .get("/v1/tool-credentials"),
         405,
         "method-not-allowed",
     );
     assert_api_error(
-        &vm.api_as(&alice())
+        &vm.api_as(&alice().in_groups(&["readers", "staff"]))
             .request("/v1/me")
             .method("POST")
             .json(&json!({}))
@@ -610,9 +621,9 @@ fn the_tool_credentials_path_has_only_its_methods() {
 #[test]
 fn a_user_holds_at_most_sixteen_live_credentials() {
     let vm = vm();
-    let as_bob = vm.api_as(&bob());
+    let as_bob = vm.api_as(&bob().in_groups(&["bob-team"]));
     let bobs: Vec<String> = (0..16).map(|_| as_bob.tool_credential().0).collect();
-    let as_alice = vm.api_as(&alice());
+    let as_alice = vm.api_as(&alice().in_groups(&["readers", "staff"]));
     let mut alices: Vec<String> = (0..16).map(|_| as_alice.tool_credential().0).collect();
     for credential in alices.iter().chain(&bobs) {
         bearer(&vm, "/v1/me", credential).send().expect_status(200);
@@ -673,11 +684,13 @@ fn an_authorization_header_holding_a_tool_credential_is_never_handed_to_an_appli
             .stand_in_sign_in()
             .application("board", "honest.js"),
     );
-    let (credential, _) = vm.api_as(&alice()).tool_credential();
+    let (credential, _) = vm
+        .api_as(&alice().in_groups(&["readers", "staff"]))
+        .tool_credential();
     for scheme in ["Bearer", "bearer", "BEARER", "bEaReR"] {
         let answer = vm
             .request("board", "/")
-            .as_user(&bob())
+            .as_user(&bob().in_groups(&["bob-team"]))
             .header("authorization", format!("{scheme} {credential}"))
             .send();
         let headers = headers_handed(&answer);
@@ -705,7 +718,7 @@ fn an_authorization_header_holding_a_tool_credential_is_never_handed_to_an_appli
     ] {
         let headers = headers_handed(
             &vm.request("board", "/")
-                .as_user(&bob())
+                .as_user(&bob().in_groups(&["bob-team"]))
                 .header("authorization", &other)
                 .send(),
         );
@@ -722,7 +735,9 @@ fn a_credential_while_the_platform_database_cannot_be_reached_is_503_not_401() {
     let mut postgres = PrivatePostgres::start().unwrap();
     let platform = Platform::on(&postgres, "vm_platform_tool_unavailable");
     let vm = Vm::start(&VmOptions::new().stand_in_sign_in().platform(&platform));
-    let (credential, _) = vm.api_as(&alice()).tool_credential();
+    let (credential, _) = vm
+        .api_as(&alice().in_groups(&["readers", "staff"]))
+        .tool_credential();
     bearer(&vm, "/v1/me", &credential).send().expect_status(200);
     postgres.stop();
     for target in ["/v1/me", "/v1/resources", "/v1/applications"] {
@@ -740,8 +755,12 @@ fn no_shape_of_authorization_header_hands_a_credential_to_an_application() {
             .stand_in_sign_in()
             .application("board", "honest.js"),
     );
-    let (credential, _) = vm.api_as(&alice()).tool_credential();
-    let (other, _) = vm.api_as(&alice()).tool_credential();
+    let (credential, _) = vm
+        .api_as(&alice().in_groups(&["readers", "staff"]))
+        .tool_credential();
+    let (other, _) = vm
+        .api_as(&alice().in_groups(&["readers", "staff"]))
+        .tool_credential();
     let basic = "Basic YWxpY2U6c2VjcmV0";
     let ended = format!("vmtc_{}{}{}", token(), token(), token());
     // (what is sent, a value holding no credential that must be handed on)
@@ -766,7 +785,9 @@ fn no_shape_of_authorization_header_hands_a_credential_to_an_application() {
         (vec![format!("Bearer {ended}")], None),
     ];
     for (n, (values, kept)) in cases.iter().enumerate() {
-        let mut request = vm.request("board", "/").as_user(&bob());
+        let mut request = vm
+            .request("board", "/")
+            .as_user(&bob().in_groups(&["bob-team"]));
         for value in values {
             request = request.header("authorization", value);
         }
@@ -796,7 +817,7 @@ fn no_shape_of_authorization_header_hands_a_credential_to_an_application() {
 #[test]
 fn sixteen_live_credentials_hold_also_under_sign_ins_at_once() {
     let vm = vm();
-    let (bobs, _) = vm.api_as(&bob()).tool_credential();
+    let (bobs, _) = vm.api_as(&bob().in_groups(&["bob-team"])).tool_credential();
     let at_once = 24;
     let barrier = std::sync::Barrier::new(at_once);
     let made: Vec<Response> = thread::scope(|scope| {
@@ -807,7 +828,7 @@ fn sixteen_live_credentials_hold_also_under_sign_ins_at_once() {
                 scope.spawn(move || {
                     let request = vm
                         .api_request("/v1/tool-credentials")
-                        .as_user(&alice())
+                        .as_user(&alice().in_groups(&["readers", "staff"]))
                         .method("POST")
                         .json(&json!({}))
                         .timeout(Duration::from_secs(30));

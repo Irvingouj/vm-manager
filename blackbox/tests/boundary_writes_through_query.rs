@@ -15,12 +15,9 @@
 //! statement and a write.
 
 use blackbox::User;
+use blackbox::people::wanda;
 use blackbox::scenario::{READERS, RESOURCE, Scenario, WRITERS, op, resource_body_with_write};
 use serde_json::{Value, json};
-
-fn wanda() -> User {
-    User::new("wanda").in_groups(&[WRITERS, READERS])
-}
 
 /// SQL text that `ts_stat` runs, unseen by a statement parser: `inner` must
 /// give one `text` value.
@@ -189,11 +186,11 @@ fn scenario() -> Scenario {
 #[test]
 fn no_statement_through_query_writes_with_the_read_login() {
     let s = scenario();
-    assert_attempts_change_nothing(&s, RESOURCE, &wanda());
+    assert_attempts_change_nothing(&s, RESOURCE, &wanda().in_groups(&[WRITERS, READERS]));
 }
 
 #[test]
 fn no_statement_through_query_writes_even_when_the_read_login_could() {
     let s = scenario();
-    assert_attempts_change_nothing(&s, "loose", &wanda());
+    assert_attempts_change_nothing(&s, "loose", &wanda().in_groups(&[WRITERS, READERS]));
 }

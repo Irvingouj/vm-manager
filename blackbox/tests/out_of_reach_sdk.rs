@@ -16,8 +16,9 @@
 use blackbox::history::{history_after, last_history_id};
 use blackbox::left_behind::capture_catalog;
 use blackbox::out_of_reach::{differences, untouched};
-use blackbox::scenario::lines;
-use blackbox::sdk::{Sdk, ann};
+use blackbox::people::ann;
+use blackbox::scenario::{READERS, WRITERS, lines};
+use blackbox::sdk::Sdk;
 use serde_json::Value;
 
 /// Fails unless `body` holds `{ caught }` of a `PlatformError` (not refused) with code
@@ -43,7 +44,7 @@ fn the_cascade_attack_through_the_sdk_rejects_with_operation_failed_vm004_and_ke
         ("/cascade/tx?id=1", "commit"),
         ("/cascade/write?id=2", "execute"),
     ] {
-        let (response, body) = sdk.get_ok(&ann(), path);
+        let (response, body) = sdk.get_ok(&ann().in_groups(&[READERS, WRITERS]), path);
         assert_vm004(&body, path);
         let after = untouched(db);
         assert!(
@@ -68,7 +69,10 @@ fn the_cascade_attack_through_the_sdk_rejects_with_operation_failed_vm004_and_ke
         );
     }
     let last = last_history_id(db);
-    let (_, body) = sdk.get_ok(&ann(), "/cascade/honest?id=3");
+    let (_, body) = sdk.get_ok(
+        &ann().in_groups(&[READERS, WRITERS]),
+        "/cascade/honest?id=3",
+    );
     assert_eq!(body["done"], true, "{body}");
     let rows = history_after(db, last);
     assert!(

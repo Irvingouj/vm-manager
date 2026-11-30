@@ -18,7 +18,8 @@ use blackbox::admin_pages::{
     RESOURCES, api_grants, assert_not_an_administrator, grants_target, resource_target,
     revoke_page_target, revoke_target,
 };
-use blackbox::dashboard::{Dashboard, administrator, form_body, stand_in_options};
+use blackbox::dashboard::{Dashboard, form_body, stand_in_options};
+use blackbox::people::{administrator, alice, mallory};
 use blackbox::records::event;
 use blackbox::resources::records_waited;
 use blackbox::scenario::{ADMINISTRATORS, Scenario};
@@ -26,22 +27,14 @@ use blackbox::{Request, Response, User};
 
 const NAME: &str = "devops";
 
-fn alice() -> User {
-    User::new("alice").in_groups(&["staff"])
-}
-
-fn mallory() -> User {
-    User::new("mallory").in_groups(&["Platform-Admins", "platform-admins-x", "devops"])
-}
-
 /// Everyone who is not a Platform administrator that the tests try: a
 /// Contributor, someone in a Group that is not the administrators', someone
 /// who has the administrator's id and none of their Groups, and the
 /// Resource's owner as it is written in its registration.
 fn not_administrators() -> Vec<User> {
     vec![
-        alice(),
-        mallory(),
+        alice().in_groups(&["staff"]),
+        mallory().in_groups(&["Platform-Admins", "platform-admins-x", "devops"]),
         User::new(&administrator().id),
         User::new("The DevOps team"),
     ]
@@ -141,7 +134,7 @@ fn assert_same_body(
 fn everyone_who_is_not_a_platform_administrator_is_refused_on_each_of_the_five_requests_with_one_body()
  {
     let s = world();
-    let base = Dashboard::new(&s.vm, &alice()).url("/");
+    let base = Dashboard::new(&s.vm, &alice().in_groups(&["staff"])).url("/");
     let held = api_grants(&s.vm, NAME);
     let records = records_of_grants(&s);
     assert_eq!(
@@ -205,7 +198,10 @@ fn everyone_who_is_not_a_platform_administrator_is_refused_on_each_of_the_five_r
 #[test]
 fn the_refusal_comes_before_a_body_is_waited_for_or_its_length_looked_at() {
     let s = world();
-    for person in [alice(), mallory()] {
+    for person in [
+        alice().in_groups(&["staff"]),
+        mallory().in_groups(&["Platform-Admins", "platform-admins-x", "devops"]),
+    ] {
         let dashboard = Dashboard::new(&s.vm, &person);
         let base = dashboard.url("/");
         for target in [grants_target(NAME), revoke_target(NAME)] {
@@ -243,7 +239,7 @@ fn the_refusal_comes_before_a_body_is_waited_for_or_its_length_looked_at() {
 #[test]
 fn a_contributor_and_the_resources_owner_cannot_give_or_revoke_a_grant() {
     let s = world();
-    for person in [alice(), User::new("The DevOps team")] {
+    for person in [alice().in_groups(&["staff"]), User::new("The DevOps team")] {
         let dashboard = Dashboard::new(&s.vm, &person);
         let base = dashboard.url("/");
         assert_not_an_administrator(
@@ -329,7 +325,7 @@ fn a_form_or_a_fetch_from_another_origin_or_an_iframe_is_refused_also_for_an_adm
     let s = world();
     let port = s.vm.address().port();
     let board_origin = format!("http://board.vm.test:{port}");
-    for person in [administrator(), alice()] {
+    for person in [administrator(), alice().in_groups(&["staff"])] {
         let who = person.id.clone();
         let dashboard = Dashboard::new(&s.vm, &person);
         for (target, body) in [

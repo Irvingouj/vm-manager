@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 
 use crate::http::{Response, User};
 use crate::own_database::{Own, first_tables, version_body_with_migrations};
+use crate::people::alice;
 use crate::vm::fixture_bundle;
 
 /// The Application every test calls through.
@@ -74,10 +75,6 @@ impl Calls {
         h
     }
 
-    pub fn user() -> User {
-        User::new("alice")
-    }
-
     /// `POST <path>` on the Application `application` as `user`, whatever
     /// the answer.
     pub fn send_to(&self, application: &str, user: &User, path: &str, body: &Value) -> Response {
@@ -113,12 +110,8 @@ impl Calls {
 
     /// As [`Calls::seq`], on `application`.
     pub fn seq_on(&self, application: &str, calls: &[Value]) -> (Response, Vec<Value>) {
-        let (response, body) = self.post_to(
-            application,
-            &Self::user(),
-            "/seq",
-            &json!({ "calls": calls }),
-        );
+        let (response, body) =
+            self.post_to(application, &alice(), "/seq", &json!({ "calls": calls }));
         let results = self.results(&body, "results");
         (response, results)
     }
@@ -138,7 +131,7 @@ impl Calls {
     /// `POST <path>` as alice; fails unless `200` with JSON. Returns the
     /// response and its body.
     pub fn post(&self, path: &str, body: &Value) -> (Response, Value) {
-        self.post_as(&Self::user(), path, body)
+        self.post_as(&alice(), path, body)
     }
 
     pub fn post_as(&self, user: &User, path: &str, body: &Value) -> (Response, Value) {

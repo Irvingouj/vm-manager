@@ -9,18 +9,15 @@
 //! looked at under it.
 
 use blackbox::api::send;
+use blackbox::people::{administrator, alice};
 use blackbox::resources::{admin_resource, records_waited};
-use blackbox::scenario::{RESOURCE, Scenario, administrator};
+use blackbox::scenario::{RESOURCE, Scenario};
 use blackbox::{User, assert_api_error};
 use serde_json::json;
 
-fn alice() -> User {
-    User::new("alice").in_groups(&["staff"])
-}
-
 fn not_administrators() -> Vec<User> {
     vec![
-        alice(),
+        alice().in_groups(&["staff"]),
         User::new("mallory").in_groups(&["Platform-Admins", "platform-admins-x"]),
         User::new(&administrator().id),
         User::new("The DevOps team"),
@@ -171,7 +168,7 @@ fn no_body_is_looked_at_under_64_kib_and_past_it_is_413_for_everyone() {
     let path = format!("/v1/resources/{RESOURCE}/grants/ops");
     let at = " ".repeat(64 * 1024);
     let over = " ".repeat(64 * 1024 + 1);
-    for user in [administrator(), alice()] {
+    for user in [administrator(), alice().in_groups(&["staff"])] {
         assert_api_error(
             &send(&s.vm, Some(&user), &path, "DELETE", Some(&over)),
             413,
@@ -179,7 +176,13 @@ fn no_body_is_looked_at_under_64_kib_and_past_it_is_413_for_everyone() {
         );
     }
     assert_api_error(
-        &send(&s.vm, Some(&alice()), &path, "DELETE", Some(&at)),
+        &send(
+            &s.vm,
+            Some(&alice().in_groups(&["staff"])),
+            &path,
+            "DELETE",
+            Some(&at),
+        ),
         403,
         "not-an-administrator",
     );

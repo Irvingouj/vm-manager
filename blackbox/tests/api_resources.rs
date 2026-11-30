@@ -6,13 +6,10 @@
 
 use blackbox::api::{assert_json_content_type, assert_recent_rfc3339};
 use blackbox::http::keys_of;
-use blackbox::scenario::{ADMINISTRATORS, CONTACT, Scenario, administrator, resource_body};
+use blackbox::people::{administrator, alice};
+use blackbox::scenario::{ADMINISTRATORS, CONTACT, Scenario, resource_body};
 use blackbox::{User, Vm, VmOptions, assert_api_error};
 use serde_json::{Value, json};
-
-fn alice() -> User {
-    User::new("alice").in_groups(&["readers", "everyone"])
-}
 
 const PUBLIC_FACE: [&str; 7] = [
     "contact",
@@ -68,7 +65,7 @@ fn an_administrator_registers_a_resource_and_every_signed_in_user_reads_its_publ
 
     for reader in [
         administrator(),
-        alice(),
+        alice().in_groups(&["readers", "everyone"]),
         User::new("bob"),
         User::new("ünïcode-user"),
     ] {
@@ -99,7 +96,11 @@ fn the_list_of_resources_is_by_name_and_visible_to_every_signed_in_user() {
     for name in ["zeta_db", "alpha", "devops"] {
         s.register(name);
     }
-    for reader in [administrator(), alice(), User::new("bob")] {
+    for reader in [
+        administrator(),
+        alice().in_groups(&["readers", "everyone"]),
+        User::new("bob"),
+    ] {
         let listed = s.vm.api_as(&reader).list_resources();
         listed.expect_status(200);
         let body = listed.json();
@@ -134,12 +135,16 @@ fn the_list_of_resources_is_by_name_and_visible_to_every_signed_in_user() {
 fn a_resource_that_does_not_exist_is_not_found() {
     let s = Scenario::start();
     assert_api_error(
-        &s.vm.api_as(&alice()).get_resource("ghost"),
+        &s.vm
+            .api_as(&alice().in_groups(&["readers", "everyone"]))
+            .get_resource("ghost"),
         404,
         "not-found",
     );
     assert_api_error(&s.admin().get_resource("ghost"), 404, "not-found");
-    let listed = s.vm.api_as(&alice()).list_resources();
+    let listed =
+        s.vm.api_as(&alice().in_groups(&["readers", "everyone"]))
+            .list_resources();
     listed.expect_status(200);
     assert_eq!(listed.json(), json!({ "resources": [] }));
 }
@@ -166,7 +171,7 @@ fn only_an_administrator_may_register_a_resource() {
     // Not in the Group; in a Group that differs in case, by a look-alike
     // letter, or by a prefix.
     for user in [
-        alice(),
+        alice().in_groups(&["readers", "everyone"]),
         User::new("bob"),
         User::new("carol").in_groups(&["Platform-Admins"]),
         User::new("dave").in_groups(&["platform-аdmins"]),
@@ -230,7 +235,10 @@ fn with_no_administrators_group_nobody_is_an_administrator() {
 fn only_an_administrator_may_write_or_read_grants_even_of_a_resource_that_does_not_exist() {
     let s = Scenario::start();
     s.register("devops");
-    for user in [alice(), User::new("carol").in_groups(&["Platform-Admins"])] {
+    for user in [
+        alice().in_groups(&["readers", "everyone"]),
+        User::new("carol").in_groups(&["Platform-Admins"]),
+    ] {
         let api = s.vm.api_as(&user);
         for resource in ["devops", "ghost"] {
             assert_api_error(
@@ -416,7 +424,9 @@ fn valid_resource_names_are_accepted() {
             .create_resource(&resource_body(name, &s.db, &s.db.reader));
         created.expect_status(201);
         assert_eq!(created.json()["name"], name);
-        s.vm.api_as(&alice()).get_resource(name).expect_status(200);
+        s.vm.api_as(&alice().in_groups(&["readers", "everyone"]))
+            .get_resource(name)
+            .expect_status(200);
     }
 }
 

@@ -9,18 +9,14 @@
 
 use blackbox::api::assert_recent_rfc3339;
 use blackbox::api::send;
+use blackbox::people::{administrator, alice, other_administrator};
 use blackbox::resources::{
     assert_utc_time, delete_resource, forget_who_and_when, grants_of_group, grants_of_group_query,
     member_names, revoke,
 };
-use blackbox::scenario::{ADMINISTRATORS, administrator};
 use blackbox::storage::{MARKETING, Storage};
 use blackbox::{User, assert_api_error};
 use serde_json::{Value, json};
-
-fn alice() -> User {
-    User::new("alice").in_groups(&["staff"])
-}
 
 /// Storage `marketing` and databases `zeta`, `alpha`, `devops` (registered
 /// in this order, not by name).
@@ -49,7 +45,7 @@ fn it_answers_each_grant_of_the_group_by_resource_with_kind_who_and_when() {
         s.grant(resource, group, access);
     }
     // One of them set by another Platform administrator.
-    s.vm.api_as(&User::new("other-admin").in_groups(&[ADMINISTRATORS]))
+    s.vm.api_as(&other_administrator())
         .grant("zeta", "sre", "write")
         .expect_status(200);
     let answer = grants_of_group(&admin, "sre");
@@ -211,7 +207,7 @@ fn it_is_for_platform_administrators_and_takes_get_only() {
     ];
     let mut bodies: Vec<Vec<u8>> = Vec::new();
     for user in [
-        alice(),
+        alice().in_groups(&["staff"]),
         User::new("mallory").in_groups(&["Platform-Admins"]),
         User::new(&administrator().id),
     ] {
@@ -284,12 +280,18 @@ fn past_64_kib_is_413_for_everyone_and_exactly_64_kib_is_not() {
     let over = " ".repeat(64 * 1024 + 1);
     let at = " ".repeat(64 * 1024);
     let path = "/v1/admin/grants?group=sre";
-    for user in [alice(), administrator()] {
+    for user in [alice().in_groups(&["staff"]), administrator()] {
         let answer = send(&s.vm, Some(&user), path, "GET", Some(&over));
         assert_api_error(&answer, 413, "too-large");
     }
     assert_api_error(
-        &send(&s.vm, Some(&alice()), path, "GET", Some(&at)),
+        &send(
+            &s.vm,
+            Some(&alice().in_groups(&["staff"])),
+            path,
+            "GET",
+            Some(&at),
+        ),
         403,
         "not-an-administrator",
     );

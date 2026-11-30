@@ -1202,7 +1202,10 @@ impl Board {
         }
         scenario.register_writable(DEVOPS);
         scenario.grant(DEVOPS, crate::deploy::BUILDERS, held);
-        local.machine.sign_in(&scenario.vm, &crate::deploy::dana());
+        local.machine.sign_in(
+            &scenario.vm,
+            &crate::people::dana().in_groups(&[crate::deploy::BUILDERS]),
+        );
         let project = local_project(&local.machine, name, &[(DEVOPS, declared)]);
         local.pull_ok(&project.dir, DEVOPS);
         Self {

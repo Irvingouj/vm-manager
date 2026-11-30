@@ -23,8 +23,9 @@ use serde_json::{Value, json};
 
 use crate::api::{Api, SOME_GIT_COMMIT};
 use crate::http::{REQUEST_TIMEOUT, Response, User};
+use crate::people::administrator;
 use crate::postgres::{Platform, shared};
-use crate::scenario::{ADMINISTRATORS, administrator, entries_for, op, the_one_entry};
+use crate::scenario::{ADMINISTRATORS, entries_for, op, the_one_entry};
 use crate::sql::{DbError, Sql};
 use crate::vm::{INSTALLER, Vm, VmOptions, fixture_bundle};
 

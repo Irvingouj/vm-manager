@@ -9,19 +9,12 @@
 
 use blackbox::api::{marked_bundle, version_body_declaring};
 use blackbox::own_database::{Migration, migrations_json};
-use blackbox::{Api, User, Vm, VmOptions, assert_api_error};
+use blackbox::people::{alice, bob};
+use blackbox::{Api, Vm, VmOptions, assert_api_error};
 use serde_json::{Value, json};
 
 fn vm() -> Vm {
     Vm::start(&VmOptions::new().stand_in_sign_in())
-}
-
-fn alice() -> User {
-    User::new("alice").in_groups(&["staff"])
-}
-
-fn bob() -> User {
-    User::new("bob").in_groups(&["staff"])
 }
 
 /// A fingerprint made of 64 times this hex digit.
@@ -44,7 +37,7 @@ fn body(structures: Option<Value>) -> Value {
 
 /// `board` created by alice, with one Version that has no `structures`.
 fn board(vm: &Vm) -> Api<'_> {
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     api.create_application("board").expect_status(201);
     api.send_version("board", &body(None)).expect_status(201);
     api
@@ -53,7 +46,7 @@ fn board(vm: &Vm) -> Api<'_> {
 #[test]
 fn structures_are_recorded_as_sent_and_answered_for_ever() {
     let vm = vm();
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     api.create_application("board").expect_status(201);
     let structures = json!({ "devops": fp('a'), "inventory": fp('0') });
     let sent = api.send_version("board", &body(Some(structures.clone())));
@@ -93,7 +86,7 @@ fn structures_are_recorded_as_sent_and_answered_for_ever() {
 
     // After a restart, the same.
     let vm = vm.restart();
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     assert_eq!(
         api.get_version("board", 1).expect_status(200).json()["structures"],
         structures
@@ -103,7 +96,7 @@ fn structures_are_recorded_as_sent_and_answered_for_ever() {
 #[test]
 fn some_of_the_declared_resources_or_none_and_an_empty_object_are_taken() {
     let vm = vm();
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     api.create_application("board").expect_status(201);
     for structures in [json!({ "devops": fp('f') }), json!({})] {
         let sent = api.send_version("board", &body(Some(structures.clone())));
@@ -213,17 +206,21 @@ fn not_a_contributor_and_not_found_come_before_malformed_structures() {
     let _api = board(&vm);
     let bad = body(Some(json!({ "payroll": "nope" })));
     // bob is not a Contributor of board: he learns nothing of his body.
-    let answer = vm.api_as(&bob()).send_version("board", &bad);
+    let answer = vm
+        .api_as(&bob().in_groups(&["staff"]))
+        .send_version("board", &bad);
     assert_api_error(&answer, 403, "not-a-contributor");
     // No such Application.
-    let answer = vm.api_as(&alice()).send_version("no-such-board", &bad);
+    let answer = vm
+        .api_as(&alice().in_groups(&["staff"]))
+        .send_version("no-such-board", &bad);
     assert_api_error(&answer, 404, "not-found");
 }
 
 #[test]
 fn malformed_structures_come_before_migrations_diverged() {
     let vm = vm();
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     api.create_application("board").expect_status(201);
     let first = Migration::new("0000_first", &["CREATE TABLE first_table (id integer);"]);
     let mut v1 = body(None);

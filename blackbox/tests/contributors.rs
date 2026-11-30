@@ -10,7 +10,8 @@
 
 use blackbox::api::{marked_bundle, version_body};
 use blackbox::logs::{from_to, go_back, page};
-use blackbox::scenario::{ADMINISTRATORS, administrator};
+use blackbox::people::{administrator, alice, bob, carol};
+use blackbox::scenario::ADMINISTRATORS;
 use blackbox::sharing::{
     MAX_CONTRIBUTORS, MAX_ENTRIES_A_REQUEST, TRACED, add, add_remove, as_read,
     assert_application_members, assert_entry, assert_error_entries, contributors_ok,
@@ -29,21 +30,9 @@ fn vm() -> Vm {
     )
 }
 
-fn alice() -> User {
-    User::new("alice").in_groups(&["staff"])
-}
-
-fn bob() -> User {
-    User::new("bob")
-}
-
-fn carol() -> User {
-    User::new("carol").in_groups(&["finance"])
-}
-
 fn with_board() -> Vm {
     let vm = vm();
-    create_unshared(&vm, &alice(), APP, TRACED);
+    create_unshared(&vm, &alice().in_groups(&["staff"]), APP, TRACED);
     vm
 }
 
@@ -56,7 +45,9 @@ fn read(vm: &Vm, reader: &User) -> Value {
 #[test]
 fn the_creator_is_the_first_contributor_with_who_added_them_and_when() {
     let vm = vm();
-    let created = vm.api_as(&alice()).create_application(APP);
+    let created = vm
+        .api_as(&alice().in_groups(&["staff"]))
+        .create_application(APP);
     created.expect_status(201);
     let application = created.json();
     assert_eq!(
@@ -78,7 +69,7 @@ fn the_creator_is_the_first_contributor_with_who_added_them_and_when() {
     );
     assert_eq!(application["contributor"], true);
     assert_eq!(
-        read(&vm, &alice())["contributors"],
+        read(&vm, &alice().in_groups(&["staff"]))["contributors"],
         application["contributors"],
         "the creator's entry is answered the same when read"
     );
@@ -88,7 +79,7 @@ fn the_creator_is_the_first_contributor_with_who_added_them_and_when() {
 fn a_contributor_adds_people_and_groups_in_the_order_added_with_who_and_when() {
     let vm = with_board();
     let after = contributors_ok(
-        &vm.api_as(&alice()),
+        &vm.api_as(&alice().in_groups(&["staff"])),
         &vm,
         APP,
         &add(&[user("bob"), group("finance")]),
@@ -97,7 +88,7 @@ fn a_contributor_adds_people_and_groups_in_the_order_added_with_who_and_when() {
         keys(&after["contributors"]),
         expected(&["user:alice", "user:bob", "group:finance"])
     );
-    let carols = vm.api_as(&carol());
+    let carols = vm.api_as(&carol().in_groups(&["finance"]));
     let after = contributors_ok(&carols, &vm, APP, &add(&[group("ops"), user("dave")]));
     let list = &after["contributors"];
     assert_eq!(
@@ -128,7 +119,7 @@ fn a_contributor_adds_people_and_groups_in_the_order_added_with_who_and_when() {
     assert_entry(entry_named(list, "user:dave"), "carol", None, None, "dave");
     assert_eq!(
         as_read(&after),
-        read(&vm, &carol()),
+        read(&vm, &carol().in_groups(&["finance"])),
         "the answer is the Application as it is after"
     );
     // Added again, by someone else: each keeps its place, `added_by` and
@@ -138,7 +129,7 @@ fn a_contributor_adds_people_and_groups_in_the_order_added_with_who_and_when() {
     // Each of them is a Contributor now.
     for each in [
         bob(),
-        carol(),
+        carol().in_groups(&["finance"]),
         User::new("oscar").in_groups(&["ops"]),
         User::new("dave"),
     ] {
@@ -154,12 +145,12 @@ fn a_contributor_adds_people_and_groups_in_the_order_added_with_who_and_when() {
 #[test]
 fn a_contributor_removes_people_and_groups_and_they_can_no_longer_deploy() {
     let vm = with_board();
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     contributors_ok(&api, &vm, APP, &add(&[user("bob"), group("finance")]));
     vm.api_as(&bob())
         .send_bundle(APP, &marked_bundle("by-bob"))
         .expect_status(201);
-    vm.api_as(&carol())
+    vm.api_as(&carol().in_groups(&["finance"]))
         .send_bundle(APP, &marked_bundle("by-carol"))
         .expect_status(201);
     let after = contributors_ok(&vm.api_as(&bob()), &vm, APP, &remove(&[group("finance")]));
@@ -168,7 +159,7 @@ fn a_contributor_removes_people_and_groups_and_they_can_no_longer_deploy() {
         expected(&["user:alice", "user:bob"])
     );
     assert_api_error(
-        &vm.api_as(&carol())
+        &vm.api_as(&carol().in_groups(&["finance"]))
             .send_bundle(APP, &marked_bundle("by-carol-again")),
         403,
         "not-a-contributor",
@@ -191,13 +182,18 @@ fn a_contributor_removes_people_and_groups_and_they_can_no_longer_deploy() {
 #[test]
 fn a_contributor_by_a_group_deploys_goes_back_and_reads_logs() {
     let vm = with_board();
-    contributors_ok(&vm.api_as(&alice()), &vm, APP, &add(&[group("finance")]));
-    let carols = vm.api_as(&carol());
+    contributors_ok(
+        &vm.api_as(&alice().in_groups(&["staff"])),
+        &vm,
+        APP,
+        &add(&[group("finance")]),
+    );
+    let carols = vm.api_as(&carol().in_groups(&["finance"]));
     let sent = carols.send_bundle(APP, &marked_bundle("carols"));
     sent.expect_status(201);
     assert_eq!(sent.json()["number"], 2, "{}", sent.describe());
     assert_eq!(sent.json()["created_by"], "carol");
-    let served = vm.get_as(&carol(), APP, "/");
+    let served = vm.get_as(&carol().in_groups(&["finance"]), APP, "/");
     assert_eq!(served.status, 200, "{}", served.describe());
     let gone_back = go_back(&carols, APP, &from_to(2, None));
     gone_back.expect_status(200);
@@ -207,7 +203,7 @@ fn a_contributor_by_a_group_deploys_goes_back_and_reads_logs() {
         "{}",
         gone_back.describe()
     );
-    let opened = vm.get_as(&carol(), APP, "/hello");
+    let opened = vm.get_as(&carol().in_groups(&["finance"]), APP, "/hello");
     assert_eq!(opened.status, 200, "{}", opened.describe());
     let entry = blackbox::logs::wait_for_entry(&carols, APP, &opened.request_id()).0;
     assert_eq!(entry["user"], "carol", "{entry}");
@@ -237,7 +233,12 @@ fn a_contributor_by_a_group_deploys_goes_back_and_reads_logs() {
 #[test]
 fn a_contributor_by_a_group_stops_being_one_when_their_groups_no_longer_hold_it() {
     let vm = with_board();
-    contributors_ok(&vm.api_as(&alice()), &vm, APP, &add(&[group("finance")]));
+    contributors_ok(
+        &vm.api_as(&alice().in_groups(&["staff"])),
+        &vm,
+        APP,
+        &add(&[group("finance")]),
+    );
     let still = User::new("carol").in_groups(&["finance"]);
     vm.api_as(&still)
         .send_bundle(APP, &marked_bundle("in-finance"))
@@ -251,7 +252,9 @@ fn a_contributor_by_a_group_stops_being_one_when_their_groups_no_longer_hold_it(
         "not-a-contributor",
     );
     assert_eq!(
-        read(&vm, &alice())["contributors"].as_array().map(Vec::len),
+        read(&vm, &alice().in_groups(&["staff"]))["contributors"]
+            .as_array()
+            .map(Vec::len),
         Some(2)
     );
 }
@@ -259,8 +262,8 @@ fn a_contributor_by_a_group_stops_being_one_when_their_groups_no_longer_hold_it(
 #[test]
 fn the_last_contributor_cannot_be_removed() {
     let vm = with_board();
-    let api = vm.api_as(&alice());
-    let before = read(&vm, &alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
+    let before = read(&vm, &alice().in_groups(&["staff"]));
     let alices = entry_named(&before["contributors"], "user:alice").clone();
     for body in [
         remove(&[user("alice")]),
@@ -298,7 +301,7 @@ fn the_last_contributor_cannot_be_removed() {
         &["user:alice", "group:finance"],
         "last-contributor, two removed at once",
     );
-    let after = read(&vm, &alice());
+    let after = read(&vm, &alice().in_groups(&["staff"]));
     assert_eq!(
         keys(&after["contributors"]),
         expected(&["user:alice", "group:finance"]),
@@ -319,9 +322,13 @@ fn the_last_contributor_cannot_be_removed() {
 #[test]
 fn a_contributor_may_remove_themselves_while_one_is_left() {
     let vm = with_board();
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     contributors_ok(&api, &vm, APP, &add(&[user("bob")]));
-    let alices = entry_named(&read(&vm, &alice())["contributors"], "user:alice").clone();
+    let alices = entry_named(
+        &read(&vm, &alice().in_groups(&["staff"]))["contributors"],
+        "user:alice",
+    )
+    .clone();
     let after = contributors_ok(&api, &vm, APP, &remove(&[user("alice")]));
     assert_eq!(keys(&after["contributors"]), expected(&["user:bob"]));
     assert_eq!(
@@ -354,8 +361,18 @@ fn a_contributor_may_remove_themselves_while_one_is_left() {
 #[test]
 fn a_contributor_by_a_group_may_remove_their_group_while_one_is_left() {
     let vm = with_board();
-    contributors_ok(&vm.api_as(&alice()), &vm, APP, &add(&[group("finance")]));
-    let after = contributors_ok(&vm.api_as(&carol()), &vm, APP, &remove(&[group("finance")]));
+    contributors_ok(
+        &vm.api_as(&alice().in_groups(&["staff"])),
+        &vm,
+        APP,
+        &add(&[group("finance")]),
+    );
+    let after = contributors_ok(
+        &vm.api_as(&carol().in_groups(&["finance"])),
+        &vm,
+        APP,
+        &remove(&[group("finance")]),
+    );
     assert_eq!(keys(&after["contributors"]), expected(&["user:alice"]));
 }
 
@@ -375,7 +392,7 @@ fn a_platform_administrator_who_is_not_a_contributor_cannot_change_the_contribut
         );
     }
     assert_eq!(
-        keys(&read(&vm, &alice())["contributors"]),
+        keys(&read(&vm, &alice().in_groups(&["staff"]))["contributors"]),
         expected(&["user:alice"])
     );
     assert_api_error(
@@ -388,7 +405,7 @@ fn a_platform_administrator_who_is_not_a_contributor_cannot_change_the_contribut
 #[test]
 fn at_most_a_hundred_contributors() {
     let vm = with_board();
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     let first: Vec<Value> = (0..MAX_ENTRIES_A_REQUEST - 1)
         .map(|n| user(&format!("c{n:02}")))
         .collect();
@@ -425,7 +442,7 @@ fn at_most_a_hundred_contributors() {
         );
     }
     assert_eq!(
-        read(&vm, &alice()),
+        read(&vm, &alice().in_groups(&["staff"])),
         as_read(&full),
         "a refused change changes nothing"
     );
@@ -444,14 +461,14 @@ fn at_most_a_hundred_contributors() {
 #[test]
 fn an_email_nobody_signed_in_with_is_422_unknown_email_for_the_contributors_too() {
     let vm = with_board();
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     let answer = api.change_contributors(
         APP,
         &add(&[user("bob"), blackbox::sharing::email("bob@example.test")]),
     );
     assert_api_error(&answer, 422, "unknown-email");
     assert_eq!(
-        keys(&read(&vm, &alice())["contributors"]),
+        keys(&read(&vm, &alice().in_groups(&["staff"]))["contributors"]),
         expected(&["user:alice"])
     );
 }
@@ -459,7 +476,7 @@ fn an_email_nobody_signed_in_with_is_422_unknown_email_for_the_contributors_too(
 #[test]
 fn the_log_has_a_line_for_each_change_of_the_contributors() {
     let vm = with_board();
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     contributors_ok(&api, &vm, APP, &add(&[user("bob"), group("finance")]));
     let line = vm.wait_for_record("a `contributors-changed` record", |r| {
         r["event"] == "contributors-changed"
@@ -502,7 +519,12 @@ fn the_log_has_a_line_for_each_change_of_the_contributors() {
 #[test]
 fn a_version_sent_by_a_contributor_added_later_serves() {
     let vm = with_board();
-    contributors_ok(&vm.api_as(&alice()), &vm, APP, &add(&[user("bob")]));
+    contributors_ok(
+        &vm.api_as(&alice().in_groups(&["staff"])),
+        &vm,
+        APP,
+        &add(&[user("bob")]),
+    );
     let sent = vm
         .api_as(&bob())
         .send_version(APP, &version_body(&marked_bundle("bobs")));

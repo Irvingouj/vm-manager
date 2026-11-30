@@ -13,8 +13,9 @@
 //! database names the right actor and User.
 
 use blackbox::history::history;
-use blackbox::scenario::RESOURCE;
-use blackbox::sdk::{OPS, Sdk, ann, assert_one_entry_per_statement, d, own_op, shared_op};
+use blackbox::people::ann;
+use blackbox::scenario::{READERS, RESOURCE, WRITERS};
+use blackbox::sdk::{OPS, Sdk, assert_one_entry_per_statement, d, own_op, shared_op};
 use serde_json::{Value, json};
 
 fn incident(id: &str, title: &str, severity: &str) -> Value {
@@ -39,7 +40,7 @@ fn assert_no_entry_holds(sdk: &Sdk, response: &blackbox::Response, marker: &str,
 #[test]
 fn a_typed_select_on_a_shared_database_is_one_query_with_the_statement_drizzle_built() {
     let sdk = Sdk::board();
-    let (response, body) = sdk.get_ok(&ann(), "/shared/select");
+    let (response, body) = sdk.get_ok(&ann().in_groups(&[READERS, WRITERS]), "/shared/select");
     assert_eq!(
         body["rows"],
         json!([
@@ -52,7 +53,7 @@ fn a_typed_select_on_a_shared_database_is_one_query_with_the_statement_drizzle_b
         &sdk,
         &response,
         &body,
-        &ann(),
+        &ann().in_groups(&[READERS, WRITERS]),
         &[shared_op("query", RESOURCE)],
         "a typed select on devops",
     );
@@ -67,7 +68,7 @@ fn a_typed_select_on_a_shared_database_is_one_query_with_the_statement_drizzle_b
 #[test]
 fn a_join_on_a_shared_database_is_one_query() {
     let sdk = Sdk::board();
-    let (response, body) = sdk.get_ok(&ann(), "/shared/join");
+    let (response, body) = sdk.get_ok(&ann().in_groups(&[READERS, WRITERS]), "/shared/join");
     let row = |service: &str, tier: &str| {
         d::object(&[
             ("service", d::string(service)),
@@ -84,7 +85,7 @@ fn a_join_on_a_shared_database_is_one_query() {
         &sdk,
         &response,
         &body,
-        &ann(),
+        &ann().in_groups(&[READERS, WRITERS]),
         &[shared_op("query", RESOURCE)],
         "a join on devops",
     );
@@ -94,7 +95,7 @@ fn a_join_on_a_shared_database_is_one_query() {
 #[test]
 fn a_relational_query_on_a_shared_database_is_one_query() {
     let sdk = Sdk::board();
-    let (response, body) = sdk.get_ok(&ann(), "/shared/relational");
+    let (response, body) = sdk.get_ok(&ann().in_groups(&[READERS, WRITERS]), "/shared/relational");
     let row = |id: &str, name: &str, team: &str| {
         d::object(&[
             ("id", d::number(id)),
@@ -115,7 +116,7 @@ fn a_relational_query_on_a_shared_database_is_one_query() {
         &sdk,
         &response,
         &body,
-        &ann(),
+        &ann().in_groups(&[READERS, WRITERS]),
         &[shared_op("query", RESOURCE)],
         "a relational query on devops",
     );
@@ -124,7 +125,7 @@ fn a_relational_query_on_a_shared_database_is_one_query() {
 #[test]
 fn a_with_select_on_a_shared_database_is_a_query() {
     let sdk = Sdk::board();
-    let (response, body) = sdk.get_ok(&ann(), "/shared/with");
+    let (response, body) = sdk.get_ok(&ann().in_groups(&[READERS, WRITERS]), "/shared/with");
     let row = |id: &str, severity: &str| {
         d::object(&[("id", d::number(id)), ("severity", d::number(severity))])
     };
@@ -142,7 +143,7 @@ fn a_with_select_on_a_shared_database_is_a_query() {
         &sdk,
         &response,
         &body,
-        &ann(),
+        &ann().in_groups(&[READERS, WRITERS]),
         &[shared_op("query", RESOURCE)],
         "a `with ... select` on devops",
     );
@@ -152,7 +153,10 @@ fn a_with_select_on_a_shared_database_is_a_query() {
 fn inserts_updates_and_deletes_on_a_shared_database_declared_at_write_are_each_one_execute() {
     let sdk = Sdk::board();
     let marker = "sdk-shared-write-5c1e";
-    let (response, body) = sdk.get_ok(&ann(), &format!("/shared/write?marker={marker}"));
+    let (response, body) = sdk.get_ok(
+        &ann().in_groups(&[READERS, WRITERS]),
+        &format!("/shared/write?marker={marker}"),
+    );
     let inserted = &body["inserted"]["entries"];
     assert_eq!(
         inserted["body"],
@@ -182,7 +186,7 @@ fn inserts_updates_and_deletes_on_a_shared_database_declared_at_write_are_each_o
         &sdk,
         &response,
         &body,
-        &ann(),
+        &ann().in_groups(&[READERS, WRITERS]),
         &[
             shared_op("execute", OPS),
             shared_op("execute", OPS),
@@ -206,7 +210,10 @@ fn inserts_updates_and_deletes_on_a_shared_database_declared_at_write_are_each_o
 fn own_database_sequence_as(actor: &str) {
     let sdk = Sdk::board();
     let marker = format!("sdk-own-{actor}-9d2b");
-    let (response, body) = sdk.get_ok(&ann(), &format!("/own?as={actor}&marker={marker}"));
+    let (response, body) = sdk.get_ok(
+        &ann().in_groups(&[READERS, WRITERS]),
+        &format!("/own?as={actor}&marker={marker}"),
+    );
     let context = format!("the own database as {actor}");
     let inserted = &body["inserted"]["entries"];
     assert_eq!(
@@ -261,7 +268,7 @@ fn own_database_sequence_as(actor: &str) {
         &sdk,
         &response,
         &body,
-        &ann(),
+        &ann().in_groups(&[READERS, WRITERS]),
         &[
             own_op("execute", actor),
             own_op("execute", actor),
@@ -351,13 +358,20 @@ fn the_sdk_sends_a_statement_as_the_operation_sql_and_the_log_says_query_or_exec
             ],
         ),
     ] {
-        let (response, body) = sdk.get_ok(&ann(), path);
+        let (response, body) = sdk.get_ok(&ann().in_groups(&[READERS, WRITERS]), path);
         let operations = host_call_operations(&sdk, &response);
         assert_eq!(
             operations,
             vec!["sql"; entries.len()],
             "{path}: expected one `host-call` record named `sql` for each statement, got {operations:?}"
         );
-        assert_one_entry_per_statement(&sdk, &response, &body, &ann(), &entries, path);
+        assert_one_entry_per_statement(
+            &sdk,
+            &response,
+            &body,
+            &ann().in_groups(&[READERS, WRITERS]),
+            &entries,
+            path,
+        );
     }
 }

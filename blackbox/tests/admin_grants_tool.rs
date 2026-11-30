@@ -9,10 +9,11 @@
 use std::time::{Duration, Instant};
 
 use blackbox::admin::{platform_sql, request_records, utc_day};
+use blackbox::people::{administrator, alice, other_administrator};
 use blackbox::postgres::{Platform, PrivatePostgres};
 use blackbox::project::help_commands;
 use blackbox::resources::{fill_grants, forget_who_and_when, grants_of_group, revoke};
-use blackbox::scenario::{RESOURCE, Scenario, administrator};
+use blackbox::scenario::{RESOURCE, Scenario};
 use blackbox::sql::Sql;
 use blackbox::storage::{MARKETING, Storage};
 use blackbox::tool::{Machine, Run};
@@ -33,10 +34,6 @@ fn admin_run(machine: &Machine, args: &[&str], json: bool) -> Run {
         all.push("--json");
     }
     machine.run(&all)
-}
-
-fn alice() -> User {
-    User::new("alice").in_groups(&["staff"])
 }
 
 fn world() -> (Scenario, Machine) {
@@ -463,7 +460,7 @@ fn a_group_with_a_slash_and_a_space_is_revoked_through_the_tool_and_no_other() {
 fn grants_of_a_resource_prints_the_apis_answer_and_a_line_for_each_grant() {
     let (s, machine) = world();
     s.grant(RESOURCE, "ops", "write");
-    s.vm.api_as(&User::new("other-admin").in_groups(&[blackbox::scenario::ADMINISTRATORS]))
+    s.vm.api_as(&other_administrator())
         .grant(RESOURCE, "auditors", "read")
         .expect_status(200);
     let json_run = admin_run(&machine, &["grants", "--resource", RESOURCE], true).ok_json();
@@ -638,7 +635,7 @@ fn the_apis_refusals_keep_their_reasons_and_end_with_3() {
         admin_run(&machine, &args, false).text_error(3);
     }
     // Not a Platform administrator.
-    let alice = signed_in(&s.vm, &alice());
+    let alice = signed_in(&s.vm, &alice().in_groups(&["staff"]));
     for args in [
         vec!["grant", "devops", "--group", "ops", "--access", "write"],
         vec!["revoke", "devops", "--group", "ops"],

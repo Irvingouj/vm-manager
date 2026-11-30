@@ -18,6 +18,7 @@ use blackbox::host_call::{
     CALL_BOUND, Calls, MIB, REQUEST_BOUND, REQUEST_CALLS, assert_limit, assert_taken,
     assert_unavailable, at, call, plain, query_of, quick, short, sized, sleeper, times, unknown,
 };
+use blackbox::people::alice;
 use blackbox::records::{event, request_of};
 use blackbox::scenario::lines;
 use blackbox::wait;
@@ -483,7 +484,7 @@ fn leave_calls_behind(h: &Calls, tx: bool) {
     });
     let applications: Vec<&str> = HOLDING.iter().copied().chain([PROBING]).collect();
     for n in 0..20 {
-        let (_, answer) = h.post_to(applications[n % 5], &Calls::user(), "/abandon", &body);
+        let (_, answer) = h.post_to(applications[n % 5], &alice(), "/abandon", &body);
         assert_eq!(
             answer["abandoned"],
             json!(true),

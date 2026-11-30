@@ -11,11 +11,10 @@
 
 use blackbox::admin_pages::INSTALLATION;
 use blackbox::connection::{Connection, SecretKey, connect_with_setup, hide, setup_credential};
-use blackbox::dashboard::{
-    Dashboard, Page, administrator, oidc_page, oidc_sign_in, stand_in_options, whole,
-};
+use blackbox::dashboard::{Dashboard, Page, oidc_page, oidc_sign_in, stand_in_options, whole};
 use blackbox::oidc::Provider;
 use blackbox::page::Element;
+use blackbox::people::administrator;
 use blackbox::scenario::ADMINISTRATORS;
 use blackbox::sessions::{
     ADA, Installation, SESSION_COOKIE, ada_administrator, grace, oidc_options,

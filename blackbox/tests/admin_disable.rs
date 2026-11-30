@@ -17,12 +17,13 @@
 use std::thread;
 
 use blackbox::admin::{
-    self, administrator, assert_disabled_member, assert_disabled_page, assert_disabled_plain,
-    assert_disabled_record, disable, disable_ok, enable, enable_ok, logged, other_administrator,
+    self, assert_disabled_member, assert_disabled_page, assert_disabled_plain,
+    assert_disabled_record, disable, disable_ok, enable, enable_ok, logged,
 };
 use blackbox::api::{assert_json_content_type, assert_served_by, marked_bundle, version_body};
 use blackbox::browser::NAVIGATION_ACCEPT;
 use blackbox::logs::{ENTRY_WAIT, from_to, go_back, logs};
+use blackbox::people::{administrator, alice, bob, carol, second_administrator};
 use blackbox::sessions::hrefs;
 use blackbox::sharing::{
     TRACED, add, as_read, assert_not_shared_plain, contributors_ok, create_unshared, group,
@@ -33,24 +34,17 @@ use serde_json::{Value, json};
 
 const APP: &str = "board";
 
-fn alice() -> User {
-    User::new("alice").in_groups(&["staff"])
-}
-
-fn bob() -> User {
-    User::new("bob")
-}
-
-fn carol() -> User {
-    User::new("carol")
-}
-
 /// A program with `board` made by alice (`fixtures/honest.js`), shared
 /// with bob.
 fn with_board() -> Vm {
     let vm = admin::start();
-    create_unshared(&vm, &alice(), APP, TRACED);
-    share_ok(&vm.api_as(&alice()), &vm, APP, &add(&[user("bob")]));
+    create_unshared(&vm, &alice().in_groups(&["staff"]), APP, TRACED);
+    share_ok(
+        &vm.api_as(&alice().in_groups(&["staff"])),
+        &vm,
+        APP,
+        &add(&[user("bob")]),
+    );
     vm
 }
 
@@ -90,7 +84,7 @@ fn disable_and_enable_answer_the_application_and_whether_they_changed_it() {
     );
 
     // Again, by another administrator: nothing changes, not refused.
-    let again = disable(&vm, &other_administrator(), APP);
+    let again = disable(&vm, &second_administrator(), APP);
     again.expect_status(200);
     let again = again.json();
     assert_eq!(again["changed"], false, "{again}");
@@ -165,7 +159,7 @@ fn disabled_is_on_every_object_of_the_api_the_same_to_everyone() {
     let vm = with_board();
     let answer = disable_ok(&vm, APP);
     let disabled = answer["disabled"].clone();
-    for user in [alice(), bob(), administrator()] {
+    for user in [alice().in_groups(&["staff"]), bob(), administrator()] {
         assert_eq!(
             read(&vm, &user)["disabled"],
             disabled,
@@ -173,14 +167,16 @@ fn disabled_is_on_every_object_of_the_api_the_same_to_everyone() {
             user.id
         );
     }
-    let created = vm.api_as(&alice()).create_application("fresh");
+    let created = vm
+        .api_as(&alice().in_groups(&["staff"]))
+        .create_application("fresh");
     created.expect_status(201);
     assert!(
         created.json().get("disabled").is_some_and(Value::is_null),
         "POST /v1/applications answers `disabled` null\n{}",
         created.describe()
     );
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     let shared = share_ok(&api, &vm, APP, &add(&[user("carol")]));
     assert_eq!(
         shared["disabled"], disabled,
@@ -191,7 +187,10 @@ fn disabled_is_on_every_object_of_the_api_the_same_to_everyone() {
         contributed["disabled"], disabled,
         "the answer to a change of the Contributors"
     );
-    assert_eq!(as_read(&contributed), read(&vm, &alice()));
+    assert_eq!(
+        as_read(&contributed),
+        read(&vm, &alice().in_groups(&["staff"]))
+    );
     // The User's own list: a boolean.
     let list = api.list_applications().json();
     let flags: Vec<(String, Value)> = list["applications"]
@@ -228,7 +227,7 @@ fn a_disabled_application_answers_one_plain_sentence_and_runs_no_code() {
         ("DELETE", "/"),
         ("GET", "/_vm/session"),
     ] {
-        for user in [bob(), alice()] {
+        for user in [bob(), alice().in_groups(&["staff"])] {
             let response = vm
                 .request(APP, path)
                 .as_user(&user)
@@ -248,7 +247,11 @@ fn a_disabled_application_answers_one_plain_sentence_and_runs_no_code() {
     }
     // No entry in the logs and nothing counted: its code was given none.
     std::thread::sleep(ENTRY_WAIT / 4);
-    let read_logs = logs(&vm.api_as(&alice()), APP, "?limit=1000");
+    let read_logs = logs(
+        &vm.api_as(&alice().in_groups(&["staff"])),
+        APP,
+        "?limit=1000",
+    );
     read_logs.expect_status(200);
     let entries = read_logs.json()["entries"].as_array().unwrap().clone();
     for response in &answered {
@@ -264,9 +267,9 @@ fn a_disabled_application_answers_one_plain_sentence_and_runs_no_code() {
 fn a_disabled_application_answers_a_page_to_a_person_at_a_browser() {
     let vm = admin::start();
     let odd = User::new("<b>bob</b> & \"co\"");
-    create_unshared(&vm, &alice(), APP, TRACED);
+    create_unshared(&vm, &alice().in_groups(&["staff"]), APP, TRACED);
     share_ok(
-        &vm.api_as(&alice()),
+        &vm.api_as(&alice().in_groups(&["staff"])),
         &vm,
         APP,
         &add(&[user("bob"), user(&odd.id)]),
@@ -340,8 +343,8 @@ fn a_disabled_application_answers_a_page_to_a_person_at_a_browser() {
 #[test]
 fn only_who_can_open_it_learns_that_it_is_disabled_and_no_version_comes_after() {
     let vm = admin::start();
-    create_unshared(&vm, &alice(), APP, TRACED);
-    vm.api_as(&alice())
+    create_unshared(&vm, &alice().in_groups(&["staff"]), APP, TRACED);
+    vm.api_as(&alice().in_groups(&["staff"]))
         .create_application("empty")
         .expect_status(201);
     disable_ok(&vm, APP);
@@ -353,23 +356,27 @@ fn only_who_can_open_it_learns_that_it_is_disabled_and_no_version_comes_after() 
     let anonymous = vm.request(APP, "/hello").send();
     assert_eq!(anonymous.status, 401, "{}", anonymous.describe());
     // Its Contributor: disabled.
-    assert_disabled_plain(&open(&vm, &alice()), APP, "alice, its Contributor");
+    assert_disabled_plain(
+        &open(&vm, &alice().in_groups(&["staff"])),
+        APP,
+        "alice, its Contributor",
+    );
     // No Version: disabled comes before the `404`.
     let empty = vm
         .request("empty", "/")
-        .as_user(&alice())
+        .as_user(&alice().in_groups(&["staff"]))
         .header("accept", "application/json")
         .send();
     assert_disabled_plain(&empty, "empty", "an Application with no Version");
     // A name no Application has: `404` as ever.
-    let nothing = vm.get_as(&alice(), "nothing-here", "/");
+    let nothing = vm.get_as(&alice().in_groups(&["staff"]), "nothing-here", "/");
     assert_eq!(nothing.status, 404, "{}", nothing.describe());
 }
 
 #[test]
 fn enabling_serves_by_the_version_that_serves_now_and_deploying_going_back_and_sharing_go_on() {
     let vm = admin::start();
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     api.create_with_bundle(APP, &marked_bundle("v1"));
     assert_served_by(&vm, &vm.get_as(&bob(), APP, "/"), APP, "v1", 1);
     disable_ok(&vm, APP);
@@ -378,7 +385,10 @@ fn enabling_serves_by_the_version_that_serves_now_and_deploying_going_back_and_s
     // not served.
     let sent = api.send_version(APP, &version_body(&marked_bundle("v2")));
     sent.expect_status(201);
-    assert_eq!(read(&vm, &alice())["serving_version"], 2);
+    assert_eq!(
+        read(&vm, &alice().in_groups(&["staff"]))["serving_version"],
+        2
+    );
     assert_disabled_plain(
         &vm.request(APP, "/")
             .as_user(&bob())
@@ -395,8 +405,12 @@ fn enabling_serves_by_the_version_that_serves_now_and_deploying_going_back_and_s
     api.get_application(APP).expect_status(200);
     // Only a Platform administrator enables: not a Contributor, not a
     // deploy, not a go-back.
-    assert_api_error(&enable(&vm, &alice(), APP), 403, "not-an-administrator");
-    assert!(!read(&vm, &alice())["disabled"].is_null());
+    assert_api_error(
+        &enable(&vm, &alice().in_groups(&["staff"]), APP),
+        403,
+        "not-an-administrator",
+    );
+    assert!(!read(&vm, &alice().in_groups(&["staff"]))["disabled"].is_null());
 
     let enabled = enable_ok(&vm, APP);
     assert_eq!(enabled["serving_version"], 2, "{enabled}");
@@ -414,7 +428,7 @@ fn enabling_serves_by_the_version_that_serves_now_and_deploying_going_back_and_s
         "after a go-back while disabled",
     );
     assert!(
-        !read(&vm, &alice())["disabled"].is_null(),
+        !read(&vm, &alice().in_groups(&["staff"]))["disabled"].is_null(),
         "a go-back does not enable"
     );
     enable_ok(&vm, APP);
@@ -429,19 +443,19 @@ fn a_disabled_application_stays_disabled_across_a_restart() {
     let disabled = answer["disabled"].clone();
     let vm = vm.restart();
     assert_eq!(
-        read(&vm, &alice())["disabled"],
+        read(&vm, &alice().in_groups(&["staff"]))["disabled"],
         disabled,
         "kept with its since and by"
     );
     assert_disabled_plain(&open(&vm, &bob()), APP, "after a restart");
-    let again = disable(&vm, &other_administrator(), APP).json();
+    let again = disable(&vm, &second_administrator(), APP).json();
     assert_eq!(again["changed"], false);
     assert_eq!(again["disabled"], disabled);
     enable_ok(&vm, APP);
     assert!(opens(&vm, &bob()));
     let vm = vm.restart();
     assert!(opens(&vm, &bob()), "enabled is kept too");
-    assert!(read(&vm, &alice())["disabled"].is_null());
+    assert!(read(&vm, &alice().in_groups(&["staff"]))["disabled"].is_null());
 }
 
 #[test]
@@ -475,7 +489,10 @@ fn refusals_come_in_the_contracts_order_and_change_nothing() {
             .send();
         assert_api_error(&large, 413, "too-large");
     }
-    assert!(read(&vm, &alice())["disabled"].is_null(), "nothing changed");
+    assert!(
+        read(&vm, &alice().in_groups(&["staff"]))["disabled"].is_null(),
+        "nothing changed"
+    );
     assert!(logged(&vm, "application-disabled").is_empty());
     assert!(logged(&vm, "application-enabled").is_empty());
     assert!(opens(&vm, &bob()));
@@ -487,7 +504,7 @@ fn two_disables_at_once_change_it_once_and_by_names_that_caller() {
         let vm = with_board();
         let (a, b) = thread::scope(|scope| {
             let a = scope.spawn(|| disable(&vm, &administrator(), APP));
-            let b = scope.spawn(|| disable(&vm, &other_administrator(), APP));
+            let b = scope.spawn(|| disable(&vm, &second_administrator(), APP));
             (a.join().unwrap(), b.join().unwrap())
         });
         a.expect_status(200);
@@ -505,7 +522,7 @@ fn two_disables_at_once_change_it_once_and_by_names_that_caller() {
         let winner = if changed[0] {
             administrator()
         } else {
-            other_administrator()
+            second_administrator()
         };
         assert_eq!(
             a["disabled"]["by"],

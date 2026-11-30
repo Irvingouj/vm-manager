@@ -29,6 +29,7 @@ use blackbox::engine_process::{
     self as engine, Stamp, ended_of, engine_of, processes_started, wait_for_ended, with_stamps,
 };
 use blackbox::logs::page;
+use blackbox::people::alice;
 use blackbox::records::{is_from_application_code, request_of};
 use blackbox::{INSTALLER, User, Vm, VmOptions, wait};
 
@@ -51,10 +52,6 @@ fn start() -> Vm {
             .application(HEALTHY, "honest.js")
             .memory_cap_mib(768),
     )
-}
-
-fn alice() -> User {
-    User::new("alice")
 }
 
 /// The Application with its first process started (not hostile), as the

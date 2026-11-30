@@ -12,9 +12,10 @@ use std::fs;
 use std::path::Path;
 
 use blackbox::deploy::{
-    Deployed, commit_all, dana, deploy, deploy_in_words, deploy_project, deploy_with_env, git_ok,
-    head, init_repository, path_without_git, project_tree, signed_in,
+    BUILDERS, Deployed, commit_all, deploy, deploy_in_words, deploy_project, deploy_with_env,
+    git_ok, head, init_repository, path_without_git, project_tree, signed_in,
 };
+use blackbox::people::dana;
 use blackbox::project::{manifest_ts, write_checked};
 use blackbox::sdk::TempProject;
 use blackbox::tool::Run;
@@ -27,7 +28,9 @@ fn vm() -> Vm {
 
 /// Fails unless the Application `name` was not created: nothing was sent.
 fn assert_not_created(vm: &Vm, name: &str, context: &str) {
-    let answer = vm.api_as(&dana()).get_application(name);
+    let answer = vm
+        .api_as(&dana().in_groups(&[BUILDERS]))
+        .get_application(name);
     assert_eq!(
         answer.status,
         404,
@@ -188,7 +191,7 @@ fn ignored_files_do_not_count_and_the_version_records_head() {
     assert_eq!(deployed.git_commit, commit);
     assert_eq!(deployed.git_commit, head(&project.dir));
     let version = vm
-        .api_as(&dana())
+        .api_as(&dana().in_groups(&[BUILDERS]))
         .get_version("ignored-board", 1)
         .expect_status(200)
         .json();
@@ -277,7 +280,12 @@ fn a_project_in_a_sub_folder_of_a_repository_counts_only_its_own_folder() {
         &["src/index.ts"],
         "a change inside the project's folder",
     );
-    assert_eq!(vm.api_as(&dana()).versions("sub-board").len(), 1);
+    assert_eq!(
+        vm.api_as(&dana().in_groups(&[BUILDERS]))
+            .versions("sub-board")
+            .len(),
+        1
+    );
 }
 
 #[test]

@@ -4,15 +4,12 @@
 
 use std::collections::HashSet;
 
+use blackbox::people::alice;
 use blackbox::records::user_of;
-use blackbox::{Request, Response, User, Vm};
+use blackbox::{Request, Response, Vm};
 
 fn vm() -> Vm {
     Vm::with_stand_in(&[("honest", "honest.js"), ("errors", "errors.js")])
-}
-
-fn alice() -> User {
-    User::new("alice").in_groups(&["staff"])
 }
 
 /// Sends `request`, expects `status`, and fails if any Application code ran
@@ -36,7 +33,9 @@ fn a_request_without_host_is_400_whether_signed_in_or_not() {
     refused(&vm, &vm.request("honest", "/").without_host(), 400);
     refused(
         &vm,
-        &vm.request("honest", "/").without_host().as_user(&alice()),
+        &vm.request("honest", "/")
+            .without_host()
+            .as_user(&alice().in_groups(&["staff"])),
         400,
     );
     refused(
@@ -74,7 +73,12 @@ fn not_signed_in_is_401_for_known_and_unknown_subdomains_alike() {
 #[test]
 fn a_signed_in_request_to_an_unknown_subdomain_is_404_and_runs_no_application_code() {
     let vm = vm();
-    refused(&vm, &vm.request("nowhere", "/").as_user(&alice()), 404);
+    refused(
+        &vm,
+        &vm.request("nowhere", "/")
+            .as_user(&alice().in_groups(&["staff"])),
+        404,
+    );
 }
 
 #[test]
@@ -91,7 +95,10 @@ fn a_host_that_is_not_an_application_subdomain_of_the_domain_is_404() {
         "localhost".to_owned(),
         ".vm.test".to_owned(),
     ] {
-        let request = vm.request("honest", "/").host(&host).as_user(&alice());
+        let request = vm
+            .request("honest", "/")
+            .host(&host)
+            .as_user(&alice().in_groups(&["staff"]));
         let response = request.send();
         assert_eq!(
             response.status,
@@ -115,7 +122,7 @@ fn letter_case_and_a_port_in_host_are_ignored() {
         let response = vm
             .request("honest", "/hello")
             .host(host)
-            .as_user(&alice())
+            .as_user(&alice().in_groups(&["staff"]))
             .send();
         assert_eq!(
             response.status,
@@ -135,13 +142,17 @@ fn letter_case_and_a_port_in_host_are_ignored() {
 fn every_response_carries_a_request_id_unique_to_its_request() {
     let vm = vm();
     let requests = [
-        vm.request("honest", "/hello").as_user(&alice()),
-        vm.request("honest", "/hello").as_user(&alice()),
+        vm.request("honest", "/hello")
+            .as_user(&alice().in_groups(&["staff"])),
+        vm.request("honest", "/hello")
+            .as_user(&alice().in_groups(&["staff"])),
         vm.request("honest", "/"),
-        vm.request("nowhere", "/").as_user(&alice()),
+        vm.request("nowhere", "/")
+            .as_user(&alice().in_groups(&["staff"])),
         vm.request("honest", "/").without_host(),
         malformed_sign_in(vm.request("honest", "/")),
-        vm.request("errors", "/throw").as_user(&alice()),
+        vm.request("errors", "/throw")
+            .as_user(&alice().in_groups(&["staff"])),
     ];
     let mut ids = HashSet::new();
     for request in &requests {
@@ -161,8 +172,18 @@ fn the_programs_own_responses_are_short_plain_text() {
         (400, vm.request("honest", "/").without_host().send()),
         (400, malformed_sign_in(vm.request("honest", "/")).send()),
         (401, vm.request("honest", "/").send()),
-        (404, vm.request("nowhere", "/").as_user(&alice()).send()),
-        (500, vm.request("errors", "/throw").as_user(&alice()).send()),
+        (
+            404,
+            vm.request("nowhere", "/")
+                .as_user(&alice().in_groups(&["staff"]))
+                .send(),
+        ),
+        (
+            500,
+            vm.request("errors", "/throw")
+                .as_user(&alice().in_groups(&["staff"]))
+                .send(),
+        ),
     ];
     for (status, response) in &responses {
         response.expect_status(*status);
@@ -219,7 +240,9 @@ fn the_request_record_of_a_refused_request_names_what_is_known() {
     );
     check(&vm.request("honest", "/somewhere").send(), 401, None);
     check(
-        &vm.request("nowhere", "/somewhere").as_user(&alice()).send(),
+        &vm.request("nowhere", "/somewhere")
+            .as_user(&alice().in_groups(&["staff"]))
+            .send(),
         404,
         Some("alice"),
     );

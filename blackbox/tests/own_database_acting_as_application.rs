@@ -12,6 +12,7 @@
 
 use blackbox::User;
 use blackbox::expect::assert_refused;
+use blackbox::people::wanda;
 use blackbox::records::{event, request_of};
 use blackbox::scenario::{
     Expected, READERS, RESOURCE, Scenario, WRITERS, assert_entry, assert_malformed, assert_refusal,
@@ -19,11 +20,6 @@ use blackbox::scenario::{
 };
 use blackbox::shared_database::token;
 use serde_json::{Value, json};
-
-/// A User who holds `write` (and `read`) on the Resource.
-fn wanda() -> User {
-    User::new("wanda").in_groups(&[WRITERS, READERS])
-}
 
 /// A select that carries `marker`, to show it never reached the shared
 /// database.
@@ -38,7 +34,11 @@ fn acting_as_the_application_on_a_resource_is_refused_with_not_own_database_what
     for operation in ["query", "execute"] {
         let marker = format!("as-application-{}", token());
         let args = json!({ "resource": RESOURCE, "as": "application", "sql": marked(&marker) });
-        let (response, answer) = s.one(&wanda(), "board", &op(operation, &args));
+        let (response, answer) = s.one(
+            &wanda().in_groups(&[WRITERS, READERS]),
+            "board",
+            &op(operation, &args),
+        );
         assert_refusal(
             &answer,
             "not-own-database",
@@ -69,7 +69,7 @@ fn acting_as_the_application_on_a_resource_is_refused_with_not_own_database_what
     }
     // A control: the same as the User runs.
     let (_, answer) = s.one(
-        &wanda(),
+        &wanda().in_groups(&[WRITERS, READERS]),
         "board",
         &op(
             "query",
@@ -92,10 +92,34 @@ fn not_own_database_comes_before_anything_about_the_resource() {
     let nobody = User::new("nobody");
     // (who, application, operation, resource, what would refuse otherwise)
     let cases: [(&User, &str, &str, &str, &str); 6] = [
-        (&wanda(), "plain", "query", RESOURCE, "not-declared"),
-        (&wanda(), "plain", "query", "nothing_here", "not-declared"),
-        (&wanda(), "dreamer", "query", "ghost", "not-registered"),
-        (&wanda(), "viewer", "execute", RESOURCE, "declared-lower"),
+        (
+            &wanda().in_groups(&[WRITERS, READERS]),
+            "plain",
+            "query",
+            RESOURCE,
+            "not-declared",
+        ),
+        (
+            &wanda().in_groups(&[WRITERS, READERS]),
+            "plain",
+            "query",
+            "nothing_here",
+            "not-declared",
+        ),
+        (
+            &wanda().in_groups(&[WRITERS, READERS]),
+            "dreamer",
+            "query",
+            "ghost",
+            "not-registered",
+        ),
+        (
+            &wanda().in_groups(&[WRITERS, READERS]),
+            "viewer",
+            "execute",
+            RESOURCE,
+            "declared-lower",
+        ),
         (&nobody, "board", "query", RESOURCE, "no-grant"),
         (&nobody, "board", "execute", RESOURCE, "no-grant"),
     ];
@@ -151,7 +175,11 @@ fn as_defaults_to_the_user_and_entries_on_a_resource_say_so() {
         json!({ "resource": RESOURCE, "sql": "select 1 as one" }),
         json!({ "resource": RESOURCE, "as": "user", "sql": "select 1 as one" }),
     ] {
-        let (response, answer) = s.one(&wanda(), "board", &op("query", &args));
+        let (response, answer) = s.one(
+            &wanda().in_groups(&[WRITERS, READERS]),
+            "board",
+            &op("query", &args),
+        );
         assert_rows(&answer, &["one"], &json!([[1]]), &format!("{args}"));
         let id = response.request_id();
         assert_entry(
@@ -254,7 +282,11 @@ fn a_malformed_target_or_actor_is_malformed_and_nothing_is_sent() {
     for operation in ["query", "execute"] {
         let cases = malformed_targets(&marker);
         let calls: Vec<Value> = cases.iter().map(|(_, args)| op(operation, args)).collect();
-        let (response, answers) = s.run(&wanda(), "board", &json!({ "calls": calls }));
+        let (response, answers) = s.run(
+            &wanda().in_groups(&[WRITERS, READERS]),
+            "board",
+            &json!({ "calls": calls }),
+        );
         for ((what, _), answer) in cases.iter().zip(&answers) {
             assert_malformed(answer, &format!("{operation} with {what}"));
         }
@@ -283,7 +315,8 @@ fn a_malformed_target_or_actor_is_malformed_and_nothing_is_sent() {
 fn with_no_request_in_flight_every_actor_and_target_is_refused_with_no_request() {
     let s = Scenario::writable();
     s.install("loader", "own-at-load.js", &[(RESOURCE, "write")]);
-    let response = s.vm.get_as(&wanda(), "loader", "/");
+    let response =
+        s.vm.get_as(&wanda().in_groups(&[WRITERS, READERS]), "loader", "/");
     response.expect_status(200);
     let body = response.json();
     let at_load = &body["atLoad"];

@@ -8,7 +8,9 @@
 //! Nothing is sent to the host: no host call, no Operation
 //! log entry.
 
-use blackbox::sdk::{Sdk, ann};
+use blackbox::people::ann;
+use blackbox::scenario::{READERS, WRITERS};
+use blackbox::sdk::Sdk;
 use blackbox::sdk_history::{
     HistoryCall, assert_nothing_sent, assert_type_error, caught_of, chronicle,
 };
@@ -18,7 +20,11 @@ use blackbox::sdk_history::{
 /// `history` that is missing.
 fn assert_the_right_calls_answer(sdk: &Sdk, calls: &[HistoryCall<'_>]) {
     for call in calls {
-        call.changes(sdk, &ann(), "a right call, beside the wrong ones");
+        call.changes(
+            sdk,
+            &ann().in_groups(&[READERS, WRITERS]),
+            "a right call, beside the wrong ones",
+        );
     }
 }
 use serde_json::{Value, json};
@@ -27,7 +33,7 @@ const ACTORS: [&str; 2] = ["user", "application"];
 
 fn assert_refused_by_the_sdk(sdk: &Sdk, call: &HistoryCall<'_>, names: &[&str], context: &str) {
     let context = format!("{context} ({call:?})");
-    let (response, body) = call.send(sdk, &ann());
+    let (response, body) = call.send(sdk, &ann().in_groups(&[READERS, WRITERS]));
     let caught = caught_of(&body, &context);
     assert_type_error(caught, names, &context);
     assert_nothing_sent(sdk, &response, &context);
@@ -157,13 +163,23 @@ fn a_limit_that_is_not_an_integer_from_1_to_1000_throws_a_type_error_and_sends_n
 #[test]
 fn a_before_that_is_not_a_string_of_decimal_digits_throws_a_type_error_and_sends_nothing() {
     let sdk = chronicle();
-    sdk.get_ok(&ann(), "/tasks/put?as=user&id=1&v=a");
-    sdk.get_ok(&ann(), "/tasks/set?as=user&id=1&v=b");
+    sdk.get_ok(
+        &ann().in_groups(&[READERS, WRITERS]),
+        "/tasks/put?as=user&id=1&v=a",
+    );
+    sdk.get_ok(
+        &ann().in_groups(&[READERS, WRITERS]),
+        "/tasks/set?as=user&id=1&v=b",
+    );
     // The right ones first: `before: undefined`, and a `before` of digits.
     let (_, changes) = HistoryCall::of("tasks")
         .key(json!({ "id": 1 }))
         .options(json!({ "before": "<undefined>" }))
-        .changes(&sdk, &ann(), "before: undefined");
+        .changes(
+            &sdk,
+            &ann().in_groups(&[READERS, WRITERS]),
+            "before: undefined",
+        );
     assert_eq!(
         changes.len(),
         2,
@@ -173,7 +189,11 @@ fn a_before_that_is_not_a_string_of_decimal_digits_throws_a_type_error_and_sends
     let (_, older) = HistoryCall::of("tasks")
         .key(json!({ "id": 1 }))
         .options(json!({ "before": newest }))
-        .changes(&sdk, &ann(), "before, a string of digits");
+        .changes(
+            &sdk,
+            &ann().in_groups(&[READERS, WRITERS]),
+            "before, a string of digits",
+        );
     assert_eq!(older.len(), 1, "before the newest: the insert: {older:?}");
     let numeric: u64 = newest.parse().unwrap();
     let befores = [json!(numeric), json!("12x"), json!(""), json!(null)];

@@ -32,9 +32,10 @@ use blackbox::body::{BodyEnd, CHUNK, Framing, MIB, REQUEST_BODY_BOUND, Raw, patt
 use blackbox::dev::Dev;
 use blackbox::local::{Local, OUTSIDER, local_project};
 use blackbox::logs::{page, wait_for_entry};
+use blackbox::people::{bob, installer};
 use blackbox::records::is_from_application_code;
 use blackbox::wait::poll_until;
-use blackbox::{INSTALLER, Vm, fixture_bundle};
+use blackbox::{Vm, fixture_bundle};
 use serde_json::Value;
 
 /// The fixture Application of this file.
@@ -43,14 +44,6 @@ const APP: &str = "body-request";
 /// How long a test waits for the platform's own answer before it says the
 /// platform waited for the body.
 const ANSWER_WAIT: Duration = Duration::from_secs(5);
-
-fn bob() -> User {
-    User::new("bob").in_groups(&["staff"])
-}
-
-fn installer() -> User {
-    User::new(INSTALLER)
-}
 
 /// A program with the stand-in sign-in and this file's fixture, shared with
 /// everyone.
@@ -80,7 +73,7 @@ fn a_request_whose_body_the_code_never_reads_is_answered_though_the_client_has_n
         "POST",
         "/never-reads",
         &vm.host_of(APP),
-        Some(&bob()),
+        Some(&bob().in_groups(&["staff"])),
         Framing::Length(MIB),
         &[],
     );
@@ -106,7 +99,7 @@ fn a_request_whose_body_the_code_never_reads_is_answered_though_the_client_has_n
 
     // The unread body is dropped: the request is over, and the program's
     // next answer does not wait for it either.
-    let after = vm.get_as(&bob(), APP, "/never-reads");
+    let after = vm.get_as(&bob().in_groups(&["staff"]), APP, "/never-reads");
     after.expect_status(200);
 }
 
@@ -139,7 +132,7 @@ fn sign_in_sharing_and_not_there_are_answered_as_that_whatever_length_is_stated_
     api.create_application("body-private").expect_status(201);
     api.send_bundle("body-private", &fixture_bundle("body-request.js"))
         .expect_status(201);
-    let bob = bob();
+    let bob = bob().in_groups(&["staff"]);
     let cases: [(&str, String, Option<&User>, u16); 3] = [
         ("not signed in", vm.host_of(APP), None, 401),
         ("not there", vm.host_of("nothing-here"), Some(&bob), 404),
@@ -173,7 +166,7 @@ fn a_method_the_platform_does_not_hand_on_is_405_whatever_length_is_stated() {
         "PURGE",
         "/never-reads",
         &vm.host_of(APP),
-        Some(&bob()),
+        Some(&bob().in_groups(&["staff"])),
         Framing::Length(REQUEST_BODY_BOUND + 1),
         &[],
     );
@@ -217,7 +210,7 @@ fn a_disabled_application_answers_as_disabled_whatever_length_is_stated() {
     let alice = User::new("alice");
     vm.api_as(&alice)
         .create_with_bundle("body-off", &fixture_bundle("body-request.js"));
-    let bob = bob();
+    let bob = bob().in_groups(&["staff"]);
     let host = vm.host_of("body-off");
     let served = vm.get_as(&bob, "body-off", "/never-reads");
     served.expect_status(200);
@@ -243,7 +236,7 @@ fn a_stated_content_length_over_the_bound_is_413_before_the_code_and_has_no_log_
         "POST",
         "/read-all",
         &vm.host_of(APP),
-        Some(&bob()),
+        Some(&bob().in_groups(&["staff"])),
         Framing::Length(REQUEST_BODY_BOUND + 1),
         &[],
     );
@@ -271,7 +264,7 @@ fn a_stated_content_length_over_the_bound_is_413_before_the_code_and_has_no_log_
         "expected Application code never to run for the request answered 413, got {code:?}"
     );
     // A later request's entry is there once the earlier one's would be.
-    let served = vm.get_as(&bob(), APP, "/never-reads");
+    let served = vm.get_as(&bob().in_groups(&["staff"]), APP, "/never-reads");
     wait_for_entry(&vm.api_as(&installer()), APP, &served.request_id());
     let all = page(&vm.api_as(&installer()), APP, "?limit=1000");
     let mine: Vec<&Value> = all
@@ -293,7 +286,7 @@ fn a_stated_content_length_of_exactly_the_bound_is_taken_and_answered_without_th
         "POST",
         "/never-reads",
         &vm.host_of(APP),
-        Some(&bob()),
+        Some(&bob().in_groups(&["staff"])),
         Framing::Length(REQUEST_BODY_BOUND),
         &[],
     );
@@ -325,7 +318,7 @@ fn the_body_reaches_the_code_as_it_arrives_while_the_client_holds_the_rest_back(
         "POST",
         "/first-bytes?n=65536",
         &vm.host_of(APP),
-        Some(&bob()),
+        Some(&bob().in_groups(&["staff"])),
         Framing::Length(MIB),
         &[],
     );
@@ -376,7 +369,7 @@ fn a_body_given_back_unread_is_cut_once_the_request_has_passed_the_bound() {
         "POST",
         "/echo-unread",
         &vm.host_of("body-echo"),
-        Some(&bob()),
+        Some(&bob().in_groups(&["staff"])),
         Framing::Chunked,
         &[],
     );
@@ -465,7 +458,7 @@ fn a_body_that_sends_no_byte_for_ten_seconds_is_408_with_its_log_entry_and_recor
         "POST",
         "/read-all",
         &vm.host_of(APP),
-        Some(&bob()),
+        Some(&bob().in_groups(&["staff"])),
         Framing::Chunked,
         &[],
     );
@@ -513,7 +506,7 @@ fn a_body_that_never_goes_quiet_for_ten_seconds_is_read_whole_however_long_it_ta
         "POST",
         "/read-all",
         &vm.host_of(APP),
-        Some(&bob()),
+        Some(&bob().in_groups(&["staff"])),
         Framing::Chunked,
         &[],
     );
@@ -557,7 +550,7 @@ fn a_body_nobody_is_reading_is_not_timed_out_while_the_code_runs_for_longer_than
         "POST",
         "/sleep?ms=12000",
         &vm.host_of(APP),
-        Some(&bob()),
+        Some(&bob().in_groups(&["staff"])),
         Framing::Length(MIB),
         &[],
     );
@@ -591,7 +584,7 @@ fn a_body_the_code_asked_for_and_then_stopped_reading_fails_after_ten_quiet_seco
         "POST",
         "/read-one-then-sleep?ms=12000",
         &vm.host_of(APP),
-        Some(&bob()),
+        Some(&bob().in_groups(&["staff"])),
         Framing::Chunked,
         &[],
     );
@@ -631,7 +624,7 @@ fn a_body_nobody_asked_for_is_not_taken_from_the_client() {
         "POST",
         "/sleep?ms=3000",
         &vm.host_of(APP),
-        Some(&bob()),
+        Some(&bob().in_groups(&["staff"])),
         Framing::Length(total),
         &[],
     );
@@ -675,7 +668,7 @@ fn an_unread_body_the_client_had_not_finished_sending_closes_the_connection_afte
         "POST",
         "/never-reads",
         &vm.host_of(APP),
-        Some(&bob()),
+        Some(&bob().in_groups(&["staff"])),
         Framing::Length(MIB),
         &[],
     );

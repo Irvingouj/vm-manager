@@ -12,20 +12,13 @@
 //! transaction, also for a User with `write`.
 
 use blackbox::User;
+use blackbox::people::{rita, wanda};
 use blackbox::scenario::{
     CONTACT, Expected, READERS, RESOURCE, Scenario, WRITERS, assert_entry, assert_error_kind,
     assert_executed, assert_refusal, assert_rows, lines, op, sql_on,
 };
 use blackbox::shared_database::token;
 use serde_json::{Value, json};
-
-fn wanda() -> User {
-    User::new("wanda").in_groups(&[WRITERS])
-}
-
-fn rita() -> User {
-    User::new("rita").in_groups(&[READERS])
-}
 
 /// An insert into `notes` that carries an unmistakable marker, and the
 /// marker.
@@ -75,7 +68,7 @@ fn an_application_declaring_less_than_write_is_refused_a_write() {
     for (application, resource, reason, fields) in cases {
         let mut args = args.clone();
         args["resource"] = json!(resource);
-        let (response, answer) = s.execute(&wanda(), application, &args);
+        let (response, answer) = s.execute(&wanda().in_groups(&[WRITERS]), application, &args);
         let context = format!("wanda (write Grant) in {application} executing on {resource}");
         assert_refusal(&answer, reason, &fields, &context);
         let id = response.request_id();
@@ -101,7 +94,7 @@ fn a_user_whose_grant_is_read_is_refused_a_write_even_when_the_application_decla
     let before = s.db.fingerprint();
     let (marker, args) = marked_insert("no-grant");
     let cases = [
-        (rita(), json!("read")),
+        (rita().in_groups(&[READERS]), json!("read")),
         (
             User::new("ruth").in_groups(&["finance", READERS, "auditors"]),
             json!("read"),
@@ -230,7 +223,7 @@ fn a_resource_without_a_write_login_answers_read_only_resource_and_sends_nothing
     let before = s.db.fingerprint();
     let marker = format!("read-only-resource-{}", token());
     let (response, answers) = s.run(
-        &wanda(),
+        &wanda().in_groups(&[WRITERS]),
         "archivist",
         &json!({ "calls": [
             op("execute", &sql_on("archive", &format!("insert into notes (body) values ('{marker}') returning id"))),
@@ -275,10 +268,10 @@ fn query_runs_as_the_read_login_in_a_read_only_transaction_whatever_the_levels()
     let s = Scenario::writable();
     let both = User::new("bea").in_groups(&[READERS, WRITERS]);
     for (user, application) in [
-        (rita(), "viewer"),
-        (rita(), "board"),
-        (wanda(), "viewer"),
-        (wanda(), "board"),
+        (rita().in_groups(&[READERS]), "viewer"),
+        (rita().in_groups(&[READERS]), "board"),
+        (wanda().in_groups(&[WRITERS]), "viewer"),
+        (wanda().in_groups(&[WRITERS]), "board"),
         (both.clone(), "board"),
     ] {
         let marker = format!("query-as-{}-{application}-{}", user.id, token());

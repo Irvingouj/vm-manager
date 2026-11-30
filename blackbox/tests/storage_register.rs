@@ -19,11 +19,11 @@ use std::time::Duration;
 
 use blackbox::api::{assert_json_content_type, assert_recent_rfc3339};
 use blackbox::http::keys_of;
+use blackbox::people::{administrator, wanda};
 use blackbox::postgres::Platform;
-use blackbox::scenario::administrator;
 use blackbox::storage::{
     FILE_READERS, FILE_WRITERS, FILES_CONTACT, MARKETING, Place, Storage, get, list, postgres_body,
-    put, set_mode, storage_body, tree, wanda,
+    put, set_mode, storage_body, tree,
 };
 use blackbox::{User, VmOptions, assert_api_error};
 use serde_json::{Value, json};
@@ -648,7 +648,7 @@ fn keep_the_file_threads_busy(s: &Storage, stop: &AtomicBool) {
         // Only the load matters, not the answer.
         drop(
             s.vm.request("lister", "/")
-                .as_user(&wanda())
+                .as_user(&wanda().in_groups(&[FILE_WRITERS]))
                 .method("POST")
                 .json(&json!({ "mode": "together", "calls": calls }))
                 .timeout(Duration::from_secs(60))
@@ -787,7 +787,7 @@ fn registrations_asked_at_the_same_moment_are_decided_one_after_the_other() {
             let secret = format!("put through {}", pair.names[from]);
             let written = s
                 .one(
-                    &wanda(),
+                    &wanda().in_groups(&[FILE_WRITERS]),
                     "cross",
                     &put(&pair.names[from], put_key, &secret, None),
                 )
@@ -797,7 +797,13 @@ fn registrations_asked_at_the_same_moment_are_decided_one_after_the_other() {
                 "expected the file put through {} to land: {written}",
                 pair.names[from]
             );
-            let got = s.one(&wanda(), "cross", &get(&pair.names[to], get_key)).1;
+            let got = s
+                .one(
+                    &wanda().in_groups(&[FILE_WRITERS]),
+                    "cross",
+                    &get(&pair.names[to], get_key),
+                )
+                .1;
             // A file answered at all is one read across: a Resource that
             // does not hold the key answers `{ ok: null }`.
             if got["ok"].is_object() {

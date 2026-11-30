@@ -10,11 +10,12 @@
 use std::fs;
 
 use blackbox::deploy::{
-    Deployed, NOTES_WITH_TITLE_AND_TAGS_SCHEMA_TS, commit_all, dana, deploy, git_ok,
+    BUILDERS, Deployed, NOTES_WITH_TITLE_AND_TAGS_SCHEMA_TS, commit_all, deploy, git_ok,
     init_repository, signed_in,
 };
 use blackbox::generate::{Generated, NOTES_WITH_TITLE_SCHEMA_TS, generate, project_with};
 use blackbox::own_database::OwnDatabase;
+use blackbox::people::dana;
 use blackbox::project::{NOTES_SCHEMA_TS, manifest_ts};
 use blackbox::records::event;
 use blackbox::sdk::TempProject;
@@ -67,7 +68,7 @@ fn go_back(machine: &Machine, name: &str) -> Value {
 
 /// The Application's Versions and which one serves.
 fn versions_of(vm: &Vm, name: &str) -> (usize, Value) {
-    let api = vm.api_as(&dana());
+    let api = vm.api_as(&dana().in_groups(&[BUILDERS]));
     (
         api.versions(name).len(),
         api.application(name)["serving_version"].clone(),

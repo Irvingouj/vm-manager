@@ -18,15 +18,16 @@
 //!   all carrying the transaction's id; statements outside carry null.
 
 use blackbox::User;
+use blackbox::people::{rita, wanda};
 use blackbox::scenario::{
-    Expected, RESOURCE, assert_database_error, assert_entry, assert_error_kind, assert_refusal,
-    assert_statement_refused, lines,
+    Expected, READERS, RESOURCE, WRITERS, assert_database_error, assert_entry, assert_error_kind,
+    assert_refusal, assert_statement_refused, lines,
 };
 use blackbox::shared_database::token;
 use blackbox::transactions::{
     APP, TARGETS, Target, TxEntry, Txs, VIEWER, assert_began, assert_ended, assert_no_transaction,
     assert_tx_entry, begin, begin_with, commit, count_marker, counted, execute_in, insert_marker,
-    outside, query_in, rita, rollback, wanda,
+    outside, query_in, rollback,
 };
 use serde_json::{Value, json};
 
@@ -47,7 +48,7 @@ fn resource_of(target: Target<'_>) -> Option<&str> {
 #[test]
 fn statements_in_a_transaction_take_effect_together_at_the_commit() {
     let t = Txs::start();
-    let user = wanda();
+    let user = wanda().in_groups(&[WRITERS, READERS]);
     for target in TARGETS {
         let context = target.describe();
         let marker = format!("together-{}", token());
@@ -157,7 +158,7 @@ fn statements_in_a_transaction_take_effect_together_at_the_commit() {
 #[test]
 fn the_identity_label_on_a_shared_database_holds_for_the_whole_transaction() {
     let t = Txs::start();
-    let user = wanda();
+    let user = wanda().in_groups(&[WRITERS, READERS]);
     let marker = format!("label-{}", token());
     let target = Target::Shared(RESOURCE);
     let (response, answers) = t.run(
@@ -207,7 +208,7 @@ fn the_identity_label_on_a_shared_database_holds_for_the_whole_transaction() {
 #[test]
 fn a_rollback_keeps_nothing() {
     let t = Txs::start();
-    let user = wanda();
+    let user = wanda().in_groups(&[WRITERS, READERS]);
     for target in TARGETS {
         let context = target.describe();
         let marker = format!("rolled-back-{}", token());
@@ -267,7 +268,7 @@ fn a_rollback_keeps_nothing() {
 #[test]
 fn a_transaction_begun_at_read_is_read_only_and_runs_as_the_read_login() {
     let t = Txs::start();
-    let user = wanda();
+    let user = wanda().in_groups(&[WRITERS, READERS]);
     for target in TARGETS {
         let context = format!("{} at read", target.describe());
         let marker = format!("read-only-{}", token());
@@ -313,7 +314,7 @@ fn execute_in_a_read_transaction_is_refused_as_it_would_be_outside() {
     let target = Target::Shared(RESOURCE);
     // Declared at read: declared-lower.
     let (_, answers) = t.run(
-        &wanda(),
+        &wanda().in_groups(&[WRITERS, READERS]),
         VIEWER,
         &[
             begin(target, "read", "t"),
@@ -337,7 +338,7 @@ fn execute_in_a_read_transaction_is_refused_as_it_would_be_outside() {
     assert_ended(&answers[3], "commit after a refusal");
     // A User whose Groups hold read only: no-grant.
     let (_, answers) = t.run(
-        &rita(),
+        &rita().in_groups(&[READERS]),
         APP,
         &[
             begin(target, "read", "t"),
@@ -361,7 +362,7 @@ fn execute_in_a_read_transaction_is_refused_as_it_would_be_outside() {
 #[test]
 fn the_isolation_level_and_the_access_reach_postgres() {
     let t = Txs::start();
-    let user = wanda();
+    let user = wanda().in_groups(&[WRITERS, READERS]);
     for target in TARGETS {
         let mut steps = Vec::new();
         let mut asked = Vec::new();
@@ -400,7 +401,7 @@ fn the_isolation_level_and_the_access_reach_postgres() {
 #[test]
 fn without_isolation_the_transaction_has_the_databases_default() {
     let t = Txs::start();
-    let user = wanda();
+    let user = wanda().in_groups(&[WRITERS, READERS]);
     let ask = "select current_setting('transaction_isolation') as iso";
     // A database left at its default.
     for target in TARGETS {
@@ -446,7 +447,7 @@ fn without_isolation_the_transaction_has_the_databases_default() {
 #[test]
 fn a_statement_postgres_refuses_aborts_the_transaction_and_the_commit_says_so() {
     let t = Txs::start();
-    let user = wanda();
+    let user = wanda().in_groups(&[WRITERS, READERS]);
     for target in TARGETS {
         let context = target.describe();
         let marker = format!("aborted-{}", token());
@@ -556,7 +557,7 @@ fn a_statement_postgres_refuses_aborts_the_transaction_and_the_commit_says_so() 
 #[test]
 fn the_statement_check_applies_inside_a_transaction() {
     let t = Txs::start();
-    let user = wanda();
+    let user = wanda().in_groups(&[WRITERS, READERS]);
     for target in TARGETS {
         let context = target.describe();
         let marker = format!("checked-{}", token());
@@ -631,7 +632,7 @@ fn a_read_only_resource_answers_read_only_resource_at_write_and_begins_at_read()
     let t = Txs::start();
     let target = Target::Shared(blackbox::transactions::RO);
     let (response, answers) = t.run(
-        &wanda(),
+        &wanda().in_groups(&[WRITERS, READERS]),
         APP,
         &[
             begin(target, "write", "w"),

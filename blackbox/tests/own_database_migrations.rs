@@ -12,17 +12,14 @@
 //! made by a later migration are usable at once by both actors. A restart
 //! keeps the own database and which migrations were applied.
 
+use blackbox::assert_api_error;
 use blackbox::own_database::{
     ACTORS, Migration, Own, first_tables, helpers, more_tables, own_execute, own_query, standard,
     version_body_with_raw_migrations,
 };
+use blackbox::people::ann;
 use blackbox::scenario::{assert_executed, assert_rows};
-use blackbox::{User, assert_api_error};
 use serde_json::{Value, json};
-
-fn ann() -> User {
-    User::new("ann").in_groups(&["staff"])
-}
 
 /// Writes a row into `items` as each actor, and returns their titles.
 fn write_rows(own: &Own, application: &str, tag: &str) -> Vec<String> {
@@ -40,7 +37,7 @@ fn write_rows(own: &Own, application: &str, tag: &str) -> Vec<String> {
             )
         })
         .collect();
-    let (_, answers) = own.run(&ann(), application, &calls);
+    let (_, answers) = own.run(&ann().in_groups(&["staff"]), application, &calls);
     for answer in &answers {
         assert!(answer["ok"].is_object(), "writing a row: {answer}");
     }
@@ -80,7 +77,7 @@ fn a_second_version_with_one_more_migration_applies_only_that_one() {
         vec!["id", "title", "written_by", "session_login", "extra"],
         "expected the new migration's column on items"
     );
-    assert_eq!(own.serving(&ann(), "board"), 2);
+    assert_eq!(own.serving(&ann().in_groups(&["staff"]), "board"), 2);
     // And again: Version 3 adds one more, in two steps of two.
     let fourth = Migration::new(
         "0003_flags",
@@ -143,7 +140,7 @@ fn a_version_with_the_same_list_changes_nothing_in_the_database() {
         before,
         "expected a Version with the same migrations to change nothing in the own database"
     );
-    assert_eq!(own.serving(&ann(), "board"), 2);
+    assert_eq!(own.serving(&ann().in_groups(&["staff"]), "board"), 2);
 }
 
 /// Lists that do not begin with exactly `standard() + more_tables()`.
@@ -249,7 +246,7 @@ fn a_list_that_does_not_continue_the_earlier_one_is_409_migrations_diverged_and_
         "after a Version without the field"
     );
     assert_eq!(own.api().versions("board"), versions);
-    assert_eq!(own.serving(&ann(), "board"), 1);
+    assert_eq!(own.serving(&ann().in_groups(&["staff"]), "board"), 1);
     // A list that does continue it is still taken, as Version 2.
     let mut longer = previous.clone();
     longer.push(Migration::new(
@@ -414,7 +411,7 @@ fn tables_made_by_a_later_migration_are_readable_and_writable_by_both_actors_at_
     own.send_ok("board", &list);
     for actor in ACTORS {
         let (_, answers) = own.run(
-            &ann(),
+            &ann().in_groups(&["staff"]),
             "board",
             &[
                 own_execute(
@@ -453,7 +450,11 @@ fn tables_made_by_a_later_migration_are_readable_and_writable_by_both_actors_at_
             &format!("a read of the new migration's row as the {actor}"),
         );
     }
-    let (_, answer) = own.one(&ann(), "board", &own_execute("user", "delete from extras"));
+    let (_, answer) = own.one(
+        &ann().in_groups(&["staff"]),
+        "board",
+        &own_execute("user", "delete from extras"),
+    );
     assert_executed(&answer, &[], &json!([]), 2, "a delete from the new table");
     assert_eq!(db.column("SELECT count(*) FROM extras"), vec!["0"]);
 }
@@ -477,7 +478,7 @@ fn a_restart_keeps_the_own_database_and_which_migrations_were_applied() {
         "expected a restart to change nothing in the own database"
     );
     let (_, answer) = own.one(
-        &ann(),
+        &ann().in_groups(&["staff"]),
         "board",
         &own_query("user", "select title from items order by id"),
     );

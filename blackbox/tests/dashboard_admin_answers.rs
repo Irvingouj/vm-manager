@@ -21,20 +21,15 @@ use blackbox::admin_pages::{
     APPLICATIONS, INSTALLATION, OPERATION_LOG, OUTBOUND, RESOURCES, assert_title, disable_target,
     enable_target, get_paths, grants_target, resource_target, revoke_page_target, revoke_target,
 };
-use blackbox::dashboard::{
-    Dashboard, Page, administrator, create, deploy, stand_in_options, start,
-};
+use blackbox::dashboard::{Dashboard, Page, create, deploy, stand_in_options, start};
+use blackbox::people::{administrator, alice};
 use blackbox::postgres::{Platform, PrivatePostgres};
 use blackbox::scenario::Scenario;
 use blackbox::sharing::assert_own_page_headers;
 use blackbox::wait;
-use blackbox::{Request, Response, User, Vm};
+use blackbox::{Request, Response, Vm};
 
 const APP: &str = "board";
-
-fn alice() -> User {
-    User::new("alice")
-}
 
 fn with_board() -> Vm {
     let vm = start();

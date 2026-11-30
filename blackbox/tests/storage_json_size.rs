@@ -11,7 +11,8 @@
 use std::fs;
 use std::path::Path;
 
-use blackbox::deploy::{BUILDERS, Deployed, commit_all, dana, deploy, init_repository};
+use blackbox::deploy::{BUILDERS, Deployed, commit_all, deploy, init_repository};
+use blackbox::people::dana;
 use blackbox::project::{Report, check, checked_project};
 use blackbox::storage::{MARKETING, Storage};
 use blackbox::tool::Machine;
@@ -43,7 +44,7 @@ fn start(contact: Option<&str>) -> (Storage, Machine) {
     }
     s.grant(MARKETING, BUILDERS, "write");
     let machine = Machine::new();
-    machine.sign_in(&s.vm, &dana());
+    machine.sign_in(&s.vm, &dana().in_groups(&[BUILDERS]));
     (s, machine)
 }
 

@@ -12,23 +12,18 @@
 //! never shared, with Declared access, Contributors, serving Version, and
 //! requests and Users over a recent period."
 
-use blackbox::admin::{
-    self, LIST, administrator, disable_ok, every_application, list, list_page, listed, names,
-};
+use blackbox::admin::{self, LIST, disable_ok, every_application, list, list_page, listed, names};
 use blackbox::api::{assert_recent_rfc3339, marked_bundle, version_body_declaring};
 use blackbox::logs::{from_to, go_back};
+use blackbox::people::{administrator, alice};
 use blackbox::sharing::{add, contributors_ok, everyone, group, share_ok, user};
-use blackbox::{DOMAIN, User, Vm, assert_api_error, fixture_bundle};
+use blackbox::{DOMAIN, Vm, assert_api_error, fixture_bundle};
 use serde_json::{Value, json};
-
-fn alice() -> User {
-    User::new("alice").in_groups(&["staff"])
-}
 
 /// Creates `name` as alice, shared with nobody; with a first Version
 /// (`fixtures/honest.js`) when `version` is true.
 fn create(vm: &Vm, name: &str, version: bool) {
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     api.create_application(name).expect_status(201);
     if version {
         api.send_bundle(name, &fixture_bundle("honest.js"))
@@ -52,7 +47,7 @@ fn every_application_is_listed_once_by_name_shared_or_not_with_a_version_or_not_
     ] {
         create(&vm, name, version);
     }
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     api.share_with_everyone("shared");
     share_ok(&api, &vm, "stopped", &add(&[group("staff")]));
     disable_ok(&vm, "stopped");
@@ -112,7 +107,7 @@ fn every_application_is_listed_once_by_name_shared_or_not_with_a_version_or_not_
 #[test]
 fn each_member_says_what_the_contract_says() {
     let vm = admin::start();
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     api.create_application_with(
         &json!({ "name": "board", "description": "Where incidents are triaged" }),
     )
@@ -182,7 +177,7 @@ fn each_member_says_what_the_contract_says() {
 #[test]
 fn at_most_200_declared_resources_are_listed_and_declared_more_counts_the_rest() {
     let vm = admin::start();
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     api.create_application("wide").expect_status(201);
     let names: Vec<String> = (0..203).rev().map(|i| format!("r{i:03}")).collect();
     let declared: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), "read")).collect();

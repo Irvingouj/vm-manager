@@ -10,12 +10,9 @@
 
 use blackbox::User;
 use blackbox::own_database::{ACTORS, Own, own_execute, own_query, standard};
+use blackbox::people::ann;
 use blackbox::scenario::{assert_malformed, assert_rows, op};
 use serde_json::{Value, json};
-
-fn ann() -> User {
-    User::new("ann").in_groups(&["staff"])
-}
 
 #[test]
 fn two_applications_with_the_same_tables_each_see_only_their_own_rows() {
@@ -35,7 +32,7 @@ fn two_applications_with_the_same_tables_each_see_only_their_own_rows() {
                 )
             })
             .collect();
-        let (_, answers) = own.run(&ann(), app, &calls);
+        let (_, answers) = own.run(&ann().in_groups(&["staff"]), app, &calls);
         assert!(answers.iter().all(|a| a["ok"].is_object()), "{answers:?}");
     }
     // Both at once, as both actors, many times.
@@ -78,7 +75,7 @@ fn two_applications_with_the_same_tables_each_see_only_their_own_rows() {
     for (app, db) in [("board", &board), ("ledger", &ledger)] {
         for actor in ACTORS {
             let (_, answer) = own.one(
-                &ann(),
+                &ann().in_groups(&["staff"]),
                 app,
                 &own_query(actor, "select current_database()::text as d"),
             );
@@ -108,14 +105,14 @@ fn nothing_an_operation_passes_names_another_database() {
         json!({ "own": true, "as": "application", "sql": "insert into items (title) values ('x') returning id", "own_database": ledger.name }),
     ];
     for args in &tries {
-        let (_, answer) = own.one(&ann(), "board", &op("execute", args));
+        let (_, answer) = own.one(&ann().in_groups(&["staff"]), "board", &op("execute", args));
         assert_malformed(
             &answer,
             &format!("an argument the operation does not take: {args}"),
         );
     }
     let (_, answer) = own.one(
-        &ann(),
+        &ann().in_groups(&["staff"]),
         "board",
         &op("execute", &json!({ "own": "ledger", "as": "application", "sql": "insert into items (title) values ('x')" })),
     );

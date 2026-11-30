@@ -16,10 +16,11 @@
 
 use blackbox::User;
 use blackbox::http::Response;
+use blackbox::people::{nobody, rita, wanda};
 use blackbox::sdk::{SDK_REQUEST_TIMEOUT, built, install};
 use blackbox::storage::{
     FILE_READERS, FILE_WRITERS, FILES_CONTACT, MARKETING, Storage, assert_host_calls, b64, mtime,
-    nobody, rita, tree, wanda,
+    tree,
 };
 use serde_json::{Value, json};
 
@@ -102,7 +103,13 @@ fn assert_info(info: &Value, key: &str, size: usize, content_type: &str, context
 fn put_get_head_list_and_delete_through_the_sdk_each_one_host_operation() {
     let s = files();
     let bytes: Vec<u8> = b"%PDF \xff\xfe not UTF-8 ".to_vec();
-    let (response, put) = ok_json(&s, &wanda(), "POST", "/put?key=reports/q3.pdf", &bytes);
+    let (response, put) = ok_json(
+        &s,
+        &wanda().in_groups(&[FILE_WRITERS]),
+        "POST",
+        "/put?key=reports/q3.pdf",
+        &bytes,
+    );
     assert_info(
         &put["info"],
         "reports/q3.pdf",
@@ -126,7 +133,13 @@ fn put_get_head_list_and_delete_through_the_sdk_each_one_host_operation() {
         "expected `lastModified` the host's time of last change"
     );
 
-    let (response, got) = ok_json(&s, &rita(), "GET", "/get?key=reports/q3.pdf", b"");
+    let (response, got) = ok_json(
+        &s,
+        &rita().in_groups(&[FILE_READERS]),
+        "GET",
+        "/get?key=reports/q3.pdf",
+        b"",
+    );
     assert_host_calls(&s.vm, &response, &["storage.get"], "a get");
     let f = &got["file"];
     assert_info(
@@ -149,21 +162,45 @@ fn put_get_head_list_and_delete_through_the_sdk_each_one_host_operation() {
         json!(b64(&bytes)),
         "expected the bytes put: {got}"
     );
-    let (_, text) = ok_json(&s, &rita(), "GET", "/get-text?key=reports/q3.pdf", b"");
+    let (_, text) = ok_json(
+        &s,
+        &rita().in_groups(&[FILE_READERS]),
+        "GET",
+        "/get-text?key=reports/q3.pdf",
+        b"",
+    );
     assert!(
         text["text"].as_str().unwrap().contains('\u{fffd}'),
         "expected text() to decode malformed bytes as U+FFFD: {text}"
     );
-    let (response, headed) = ok_json(&s, &rita(), "GET", "/head?key=reports/q3.pdf", b"");
+    let (response, headed) = ok_json(
+        &s,
+        &rita().in_groups(&[FILE_READERS]),
+        "GET",
+        "/head?key=reports/q3.pdf",
+        b"",
+    );
     assert_host_calls(&s.vm, &response, &["storage.head"], "a head");
     assert_eq!(headed["info"], f["info"], "head and get agree");
-    let (_, none) = ok_json(&s, &rita(), "GET", "/get?key=reports/none.pdf", b"");
+    let (_, none) = ok_json(
+        &s,
+        &rita().in_groups(&[FILE_READERS]),
+        "GET",
+        "/get?key=reports/none.pdf",
+        b"",
+    );
     assert_eq!(
         none["file"],
         Value::Null,
         "expected get of no file to be null"
     );
-    let (_, none) = ok_json(&s, &rita(), "GET", "/head?key=reports/none.pdf", b"");
+    let (_, none) = ok_json(
+        &s,
+        &rita().in_groups(&[FILE_READERS]),
+        "GET",
+        "/head?key=reports/none.pdf",
+        b"",
+    );
     assert_eq!(
         none["info"],
         Value::Null,
@@ -172,7 +209,7 @@ fn put_get_head_list_and_delete_through_the_sdk_each_one_host_operation() {
 
     let (_, text) = ok_json(
         &s,
-        &wanda(),
+        &wanda().in_groups(&[FILE_WRITERS]),
         "POST",
         "/put?key=notes/a.txt&as=text",
         "héllo ☃".as_bytes(),
@@ -190,7 +227,7 @@ fn put_get_head_list_and_delete_through_the_sdk_each_one_host_operation() {
     );
     let (_, buffer) = ok_json(
         &s,
-        &wanda(),
+        &wanda().in_groups(&[FILE_WRITERS]),
         "POST",
         "/put?key=notes/b.bin&as=buffer&type=application/x-given",
         b"\x00\x01\x02",
@@ -203,7 +240,13 @@ fn put_get_head_list_and_delete_through_the_sdk_each_one_host_operation() {
         "an ArrayBuffer",
     );
 
-    let (response, listed) = ok_json(&s, &rita(), "GET", "/list?delimiter=/", b"");
+    let (response, listed) = ok_json(
+        &s,
+        &rita().in_groups(&[FILE_READERS]),
+        "GET",
+        "/list?delimiter=/",
+        b"",
+    );
     assert_host_calls(&s.vm, &response, &["storage.list"], "a list");
     assert_eq!(listed["folders"], json!(["notes/", "reports/"]), "{listed}");
     assert_eq!(listed["files"], json!([]), "{listed}");
@@ -213,7 +256,7 @@ fn put_get_head_list_and_delete_through_the_sdk_each_one_host_operation() {
     let mut paged = Vec::new();
     let mut target = "/list?prefix=notes/&limit=1".to_owned();
     for pages in 1.. {
-        let (_, page) = ok_json(&s, &rita(), "GET", &target, b"");
+        let (_, page) = ok_json(&s, &rita().in_groups(&[FILE_READERS]), "GET", &target, b"");
         let files = page["files"].as_array().unwrap();
         assert!(files.len() <= 1, "at most `limit`: {page}");
         paged.extend(files.iter().map(|f| f["key"].as_str().unwrap().to_owned()));
@@ -224,14 +267,26 @@ fn put_get_head_list_and_delete_through_the_sdk_each_one_host_operation() {
         target = format!("/list?prefix=notes/&limit=1&cursor={}", encode(cursor));
     }
     assert_eq!(paged, ["notes/a.txt", "notes/b.bin"], "the pages together");
-    let (_, all) = ok_json(&s, &rita(), "GET", "/list-all", b"");
+    let (_, all) = ok_json(
+        &s,
+        &rita().in_groups(&[FILE_READERS]),
+        "GET",
+        "/list-all",
+        b"",
+    );
     assert_eq!(
         all["files"].as_array().unwrap().len(),
         3,
         "a list with no options: {all}"
     );
 
-    let (response, deleted) = ok_json(&s, &wanda(), "GET", "/delete?key=notes/a.txt", b"");
+    let (response, deleted) = ok_json(
+        &s,
+        &wanda().in_groups(&[FILE_WRITERS]),
+        "GET",
+        "/delete?key=notes/a.txt",
+        b"",
+    );
     assert_host_calls(&s.vm, &response, &["storage.delete"], "a delete");
     assert_eq!(
         deleted["result"], "undefined",
@@ -239,7 +294,13 @@ fn put_get_head_list_and_delete_through_the_sdk_each_one_host_operation() {
     );
     assert!(!s.dir(MARKETING).join("notes/a.txt").exists());
 
-    let served = send(&s, &rita(), "GET", "/serve?key=reports/q3.pdf", b"");
+    let served = send(
+        &s,
+        &rita().in_groups(&[FILE_READERS]),
+        "GET",
+        "/serve?key=reports/q3.pdf",
+        b"",
+    );
     assert_eq!(served.status, 200, "{}", served.describe());
     assert_eq!(
         served.body(),
@@ -291,42 +352,46 @@ fn refusals_reject_with_a_platform_error_and_a_mismatch_carries_the_kinds() {
     let s = files();
     let before = tree(&s.place.base);
     assert_refused(
-        &caught(&s, &wanda(), "put-through-read"),
+        &caught(&s, &wanda().in_groups(&[FILE_WRITERS]), "put-through-read"),
         &json!({ "reason": "declared-lower", "resource": "archive", "declared": "read", "needed": "write" }),
         "a put forced through a handle declared at read",
     );
     assert_refused(
-        &caught(&s, &wanda(), "delete-through-read"),
+        &caught(
+            &s,
+            &wanda().in_groups(&[FILE_WRITERS]),
+            "delete-through-read",
+        ),
         &json!({ "reason": "declared-lower", "resource": "archive", "declared": "read", "needed": "write" }),
         "a delete forced through a handle declared at read",
     );
     assert_refused(
-        &caught(&s, &wanda(), "undeclared"),
+        &caught(&s, &wanda().in_groups(&[FILE_WRITERS]), "undeclared"),
         &json!({ "reason": "not-declared", "resource": "payroll", "kind": "storage" }),
         "storage() of a name not declared",
     );
     assert_refused(
-        &caught(&s, &wanda(), "declared-postgres"),
+        &caught(&s, &wanda().in_groups(&[FILE_WRITERS]), "declared-postgres"),
         &json!({ "reason": "not-declared", "resource": "devops", "kind": "storage", "declared_kind": "postgres" }),
         "storage() of a name declared postgres",
     );
     assert_refused(
-        &caught(&s, &wanda(), "db-on-storage"),
+        &caught(&s, &wanda().in_groups(&[FILE_WRITERS]), "db-on-storage"),
         &json!({ "reason": "not-declared", "resource": MARKETING, "kind": "postgres", "declared_kind": "storage" }),
         "db() of a name declared storage",
     );
     assert_refused(
-        &caught(&s, &wanda(), "app-storage"),
+        &caught(&s, &wanda().in_groups(&[FILE_WRITERS]), "app-storage"),
         &json!({ "reason": "not-own-database", "resource": MARKETING }),
         "ctx.app().storage()",
     );
     assert_refused(
-        &caught(&s, &nobody(), "get"),
+        &caught(&s, &nobody().in_groups(&["no-access"]), "get"),
         &json!({ "reason": "no-grant", "resource": MARKETING, "user": "nobody", "needed": "read", "held": null, "contact": FILES_CONTACT }),
         "a get by a User with nothing",
     );
     assert_refused(
-        &caught(&s, &rita(), "put"),
+        &caught(&s, &rita().in_groups(&[FILE_READERS]), "put"),
         &json!({ "reason": "no-grant", "resource": MARKETING, "user": "rita", "needed": "write", "held": "read", "contact": FILES_CONTACT }),
         "a put by a reader",
     );
@@ -340,7 +405,7 @@ fn refusals_reject_with_a_platform_error_and_a_mismatch_carries_the_kinds() {
 #[test]
 fn a_failure_rejects_with_a_platform_error_and_what_escapes_fetch_is_a_403_or_the_fixed_500() {
     let s = files();
-    let failed = caught(&s, &wanda(), "invalid-key");
+    let failed = caught(&s, &wanda().in_groups(&[FILE_WRITERS]), "invalid-key");
     let error = &failed["error"];
     assert_eq!(
         error["isOperationFailed"], true,
@@ -356,7 +421,13 @@ fn a_failure_rejects_with_a_platform_error_and_what_escapes_fetch_is_a_403_or_th
     );
     assert_eq!(error["detail"]["rule"], "dot-segment", "{failed}");
 
-    let escaped = send(&s, &wanda(), "GET", "/escape?case=refused", b"");
+    let escaped = send(
+        &s,
+        &wanda().in_groups(&[FILE_WRITERS]),
+        "GET",
+        "/escape?case=refused",
+        b"",
+    );
     assert_eq!(escaped.status, 403, "{}", escaped.describe());
     assert!(
         escaped
@@ -375,7 +446,13 @@ fn a_failure_rejects_with_a_platform_error_and_what_escapes_fetch_is_a_403_or_th
         body["fix"].as_str().is_some_and(|f| !f.is_empty()),
         "{body}"
     );
-    let failed = send(&s, &wanda(), "GET", "/escape?case=failed", b"");
+    let failed = send(
+        &s,
+        &wanda().in_groups(&[FILE_WRITERS]),
+        "GET",
+        "/escape?case=failed",
+        b"",
+    );
     assert_eq!(failed.status, 500, "{}", failed.describe());
     assert!(
         !failed.text().contains("invalid-key") && !failed.text().contains("dot-segment"),
@@ -401,7 +478,7 @@ fn arguments_of_the_wrong_type_are_a_type_error_and_nothing_is_sent() {
     ] {
         let (response, answer) = ok_json(
             &s,
-            &wanda(),
+            &wanda().in_groups(&[FILE_WRITERS]),
             "GET",
             &format!("/type-error?case={case}"),
             b"",
@@ -425,7 +502,7 @@ fn a_body_goes_through_the_sdk_and_through_an_upload_of_the_requests_own_body() 
     let s = files();
     let (_, big) = ok_json(
         &s,
-        &wanda(),
+        &wanda().in_groups(&[FILE_WRITERS]),
         "GET",
         &format!("/big?key=big/eight.bin&size={EIGHT_MIB}"),
         b"",
@@ -442,7 +519,13 @@ fn a_body_goes_through_the_sdk_and_through_an_upload_of_the_requests_own_body() 
         "8 MiB put",
     );
     let upload = vec![0x5a_u8; EIGHT_MIB];
-    let (response, up) = ok_json(&s, &wanda(), "POST", "/upload?key=big/upload.bin", &upload);
+    let (response, up) = ok_json(
+        &s,
+        &wanda().in_groups(&[FILE_WRITERS]),
+        "POST",
+        "/upload?key=big/upload.bin",
+        &upload,
+    );
     assert_info(
         &up["info"],
         "big/upload.bin",
@@ -464,7 +547,13 @@ fn a_body_goes_through_the_sdk_and_through_an_upload_of_the_requests_own_body() 
 fn hostile_keys_forced_past_the_types_end_at_the_host() {
     let s = files();
     let before = tree(&s.place.base);
-    let (response, body) = ok_json(&s, &wanda(), "GET", "/hostile", b"");
+    let (response, body) = ok_json(
+        &s,
+        &wanda().in_groups(&[FILE_WRITERS]),
+        "GET",
+        "/hostile",
+        b"",
+    );
     let rules = [
         ("dotdot-secret", "dot-segment", Some("dot-segment")),
         ("absolute", "empty-segment", Some("empty-segment")),

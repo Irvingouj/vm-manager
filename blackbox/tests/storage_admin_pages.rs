@@ -6,17 +6,13 @@
 //! and a Storage Resource is never said or marked to be a database: the
 //! text of its element does not have the word `database`.
 
-use blackbox::User;
 use blackbox::admin_pages::{APPLICATIONS, OPERATION_LOG, RESOURCES};
-use blackbox::dashboard::{Dashboard, Page, administrator, create, stand_in_options};
+use blackbox::dashboard::{Dashboard, Page, create, stand_in_options};
 use blackbox::page::Element;
+use blackbox::people::{administrator, alice};
 use blackbox::sharing::TRACED;
 use blackbox::storage::{MARKETING, Place, Storage};
 use blackbox::vm::fixture_bundle;
-
-fn alice() -> User {
-    User::new("alice").in_groups(&["staff"])
-}
 
 /// A program for the Dashboard with [`MARKETING`] a Storage Resource and
 /// `devops` a database Resource, and `board` (alice's) declaring both.
@@ -28,8 +24,8 @@ fn world() -> Storage {
     s.register_postgres("devops");
     s.grant(MARKETING, "staff", "read");
     s.grant("devops", "staff", "read");
-    create(&s.vm, &alice(), "board", None);
-    let sent = s.vm.api_as(&alice()).send_version(
+    create(&s.vm, &alice().in_groups(&["staff"]), "board", None);
+    let sent = s.vm.api_as(&alice().in_groups(&["staff"])).send_version(
         "board",
         &blackbox::storage::version_body_with_kinds(
             &fixture_bundle(TRACED),
@@ -131,7 +127,8 @@ fn a_row_of_the_operation_log_naming_a_storage_resource_never_says_database_or_p
     let s = world();
     // A pull of the Storage Resource writes an entry of the Operation log
     // that names it.
-    blackbox::structure::pull(&s.vm.api_as(&alice()), MARKETING).expect_status(200);
+    blackbox::structure::pull(&s.vm.api_as(&alice().in_groups(&["staff"])), MARKETING)
+        .expect_status(200);
     let page =
         Dashboard::new(&s.vm, &administrator()).page(OPERATION_LOG, 200, "the Operation log");
     let rows: Vec<Element<'_>> = page

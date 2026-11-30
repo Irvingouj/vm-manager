@@ -12,25 +12,18 @@
     reason = "test code: a failed expectation is a failing test"
 )]
 
-use blackbox::admin::{self, administrator, assert_disabled_member, disable_ok};
+use blackbox::admin::{self, assert_disabled_member, disable_ok};
 use blackbox::api::{marked_bundle, version_body};
 use blackbox::dashboard::Dashboard;
 use blackbox::deploy::{
-    Deployed, commit_all, dana, deploy, deploy_in_words, deploy_project, signed_in,
+    BUILDERS, Deployed, commit_all, deploy, deploy_in_words, deploy_project, signed_in,
 };
+use blackbox::people::{administrator, alice, bob, dana};
 use blackbox::project::{manifest_ts, squashed};
 use blackbox::sharing::{TRACED, add, create_unshared, share_ok, user};
 use blackbox::tool::{Machine, Run};
 use blackbox::{DOMAIN, User, Vm};
 use serde_json::{Value, json};
-
-fn alice() -> User {
-    User::new("alice").in_groups(&["staff"])
-}
-
-fn bob() -> User {
-    User::new("bob")
-}
 
 fn signed_in_as(vm: &Vm, user: &User) -> Machine {
     let machine = Machine::new();
@@ -42,10 +35,20 @@ fn signed_in_as(vm: &Vm, user: &User) -> Machine {
 /// `other` (alice's, not disabled); the disable's `disabled`.
 fn with_disabled_board() -> (Vm, Value) {
     let vm = admin::start();
-    create_unshared(&vm, &alice(), "board", TRACED);
-    create_unshared(&vm, &alice(), "other", TRACED);
-    share_ok(&vm.api_as(&alice()), &vm, "board", &add(&[user("bob")]));
-    share_ok(&vm.api_as(&alice()), &vm, "other", &add(&[user("bob")]));
+    create_unshared(&vm, &alice().in_groups(&["staff"]), "board", TRACED);
+    create_unshared(&vm, &alice().in_groups(&["staff"]), "other", TRACED);
+    share_ok(
+        &vm.api_as(&alice().in_groups(&["staff"])),
+        &vm,
+        "board",
+        &add(&[user("bob")]),
+    );
+    share_ok(
+        &vm.api_as(&alice().in_groups(&["staff"])),
+        &vm,
+        "other",
+        &add(&[user("bob")]),
+    );
     let disabled = disable_ok(&vm, "board")["disabled"].clone();
     (vm, disabled)
 }
@@ -53,7 +56,7 @@ fn with_disabled_board() -> (Vm, Value) {
 #[test]
 fn vm_applications_says_which_is_disabled() {
     let (vm, _) = with_disabled_board();
-    for user in [alice(), bob()] {
+    for user in [alice().in_groups(&["staff"]), bob()] {
         let machine = signed_in_as(&vm, &user);
         let printed = machine.run(&["applications", "--json"]).ok_json();
         assert_eq!(printed, vm.api_as(&user).list_applications().json());
@@ -97,7 +100,7 @@ fn block(words: &str, name: &str) -> String {
 fn vm_show_says_since_when_by_whom_and_that_an_administrator_enables_it() {
     let (vm, disabled) = with_disabled_board();
     let since = disabled["since"].as_str().unwrap();
-    for user in [alice(), bob()] {
+    for user in [alice().in_groups(&["staff"]), bob()] {
         let machine = signed_in_as(&vm, &user);
         let shown = machine.run(&["show", "board", "--json"]).ok_json();
         assert_eq!(shown, vm.api_as(&user).application("board"));
@@ -132,11 +135,11 @@ fn assert_disabled_after_migrations(run: &Run) {
 #[test]
 fn vm_go_back_on_an_application_that_is_not_disabled_has_disabled_null_and_no_warnings() {
     let vm = admin::start();
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     api.create_with_bundle("board", &marked_bundle("v1"));
     api.send_version("board", &version_body(&marked_bundle("v2")))
         .expect_status(201);
-    let machine = signed_in_as(&vm, &alice());
+    let machine = signed_in_as(&vm, &alice().in_groups(&["staff"]));
     let run = machine.run(&["go-back", "board", "--json"]);
     let gone = run.ok_json();
     assert_eq!(
@@ -153,12 +156,12 @@ fn vm_go_back_on_an_application_that_is_not_disabled_has_disabled_null_and_no_wa
 #[test]
 fn vm_go_back_on_a_disabled_application_is_made_and_warns() {
     let vm = admin::start();
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     api.create_with_bundle("board", &marked_bundle("v1"));
     api.send_version("board", &version_body(&marked_bundle("v2")))
         .expect_status(201);
     let disabled = disable_ok(&vm, "board")["disabled"].clone();
-    let machine = signed_in_as(&vm, &alice());
+    let machine = signed_in_as(&vm, &alice().in_groups(&["staff"]));
     let run = machine.run(&["go-back", "board", "--json"]);
     let gone = run.ok_json();
     assert_disabled_after_migrations(&run);
@@ -245,7 +248,9 @@ fn vm_deploy_to_a_disabled_application_is_made_and_warns_and_never_says_it_is_li
         "the deploy's `disabled`",
     );
     assert_disabled_warning(&second.body, &run.describe());
-    let read = vm.api_as(&dana()).application("parked");
+    let read = vm
+        .api_as(&dana().in_groups(&[BUILDERS]))
+        .application("parked");
     assert_eq!(
         read["serving_version"], 2,
         "the Version was made and serves once enabled"
@@ -253,7 +258,7 @@ fn vm_deploy_to_a_disabled_application_is_made_and_warns_and_never_says_it_is_li
     assert_eq!(second.body["address"], format!("parked.{DOMAIN}"));
     let page = vm
         .request("parked", "/")
-        .as_user(&dana())
+        .as_user(&dana().in_groups(&[BUILDERS]))
         .header("accept", "application/json")
         .send();
     admin::assert_disabled_plain(&page, "parked", "after a deploy while disabled");
@@ -279,7 +284,7 @@ fn vm_deploy_to_a_disabled_application_is_made_and_warns_and_never_says_it_is_li
     );
     // Enabled, it serves the latest deploy.
     admin::enable_ok(&vm, "parked");
-    let served = vm.get_as(&dana(), "parked", "/");
+    let served = vm.get_as(&dana().in_groups(&[BUILDERS]), "parked", "/");
     assert_eq!(served.status, 200, "{}", served.describe());
 }
 
@@ -287,7 +292,7 @@ fn vm_deploy_to_a_disabled_application_is_made_and_warns_and_never_says_it_is_li
 fn the_dashboard_marks_a_disabled_application_and_offers_no_way_to_open_it() {
     let (vm, disabled) = with_disabled_board();
     let since = disabled["since"].as_str().unwrap().to_owned();
-    for user in [alice(), bob()] {
+    for user in [alice().in_groups(&["staff"]), bob()] {
         let dashboard = Dashboard::new(&vm, &user);
         let list = dashboard.list();
         let root = list.root();

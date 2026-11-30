@@ -10,15 +10,12 @@
 
 use std::time::{Duration, Instant};
 
+use blackbox::people::rita;
 use blackbox::scenario::{
     Expected, READERS, RESOURCE, Scenario, assert_database_error, assert_entry, assert_limit,
 };
-use blackbox::{User, wait};
+use blackbox::wait;
 use serde_json::{Value, json};
-
-fn rita() -> User {
-    User::new("rita").in_groups(&[READERS])
-}
 
 fn ask(sql: &str) -> Value {
     json!({ "resource": RESOURCE, "sql": sql })
@@ -33,7 +30,7 @@ fn a_statement_with_a_syntax_error_is_refused_unsent_and_logged_unparsed() {
     let s = Scenario::ready();
     let marker = format!("syntax-{}", blackbox::shared_database::token());
     let (response, answer) = s.query(
-        &rita(),
+        &rita().in_groups(&[READERS]),
         "board",
         &ask(&format!("selec title, '{marker}' from incidents")),
     );
@@ -60,7 +57,7 @@ fn errors_postgres_reports_reach_the_application_with_their_sqlstate() {
         ("select 1 / 0", "22012"),
         ("select 'not a number'::int4", "22P02"),
     ] {
-        let (response, answer) = s.query(&rita(), "board", &ask(sql));
+        let (response, answer) = s.query(&rita().in_groups(&[READERS]), "board", &ask(sql));
         assert_database_error(&answer, code, sql);
         let id = response.request_id();
         assert_entry(
@@ -70,7 +67,11 @@ fn errors_postgres_reports_reach_the_application_with_their_sqlstate() {
         );
     }
     // The program goes on serving queries.
-    let (_, answer) = s.query(&rita(), "board", &ask("select 1 as one"));
+    let (_, answer) = s.query(
+        &rita().in_groups(&[READERS]),
+        "board",
+        &ask("select 1 as one"),
+    );
     blackbox::scenario::assert_rows(&answer, &["one"], &json!([[1]]), "after the errors");
 }
 
@@ -78,7 +79,7 @@ fn errors_postgres_reports_reach_the_application_with_their_sqlstate() {
 fn a_result_of_more_than_10000_rows_is_ended_at_the_row_limit() {
     let s = Scenario::ready();
     let (response, answers) = s.run(
-        &rita(),
+        &rita().in_groups(&[READERS]),
         "board",
         &json!({
             "calls": [
@@ -117,7 +118,7 @@ fn a_result_of_more_than_10000_rows_is_ended_at_the_row_limit() {
 fn a_result_of_more_than_8_mib_is_ended_at_the_byte_limit() {
     let s = Scenario::ready();
     let (response, answers) = s.run(
-        &rita(),
+        &rita().in_groups(&[READERS]),
         "board",
         &json!({
             "calls": [
@@ -150,7 +151,7 @@ fn a_statement_running_longer_than_10_seconds_is_ended() {
     let began = Instant::now();
     let response =
         s.vm.request("board", "/")
-            .as_user(&rita())
+            .as_user(&rita().in_groups(&[READERS]))
             .method("POST")
             .json(&json!({ "calls": [ask("select pg_sleep(60) as slept")] }))
             .timeout(Duration::from_secs(40))

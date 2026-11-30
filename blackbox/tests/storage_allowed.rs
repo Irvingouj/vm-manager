@@ -11,15 +11,16 @@
 
 use std::time::Duration;
 
+use blackbox::VmOptions;
 use blackbox::admin::disable_ok;
+use blackbox::people::{eve, nobody, rita, wanda};
 use blackbox::postgres::{Platform, PrivatePostgres};
 use blackbox::scenario::{Expected, assert_malformed, assert_refusal, lines};
 use blackbox::storage::{
-    FILE_READERS, FILES, FILES_CONTACT, MARKETING, Place, Storage, VIEWER, assert_storage_entry,
-    delete, get, head, list, mtime, nobody, op, put, rita, statement_of, storage_expected, tree,
-    wanda,
+    FILE_READERS, FILE_WRITERS, FILES, FILES_CONTACT, MARKETING, Place, Storage, VIEWER,
+    assert_storage_entry, delete, get, head, list, mtime, op, put, statement_of, storage_expected,
+    tree,
 };
-use blackbox::{User, VmOptions};
 use serde_json::{Value, json};
 
 /// The five operations on `key` of `resource`: (operation, statement, call).
@@ -67,7 +68,7 @@ fn a_user_whose_groups_hold_nothing_is_refused_every_operation_with_the_contact(
     let time = mtime(&file);
     let before = tree(&s.place.base);
     for (operation, statement, call) in five(MARKETING, "kept/file.txt") {
-        let (response, answer) = s.one(&nobody(), FILES, &call);
+        let (response, answer) = s.one(&nobody().in_groups(&["no-access"]), FILES, &call);
         let needed = if matches!(operation, "storage.put" | "storage.delete") {
             "write"
         } else {
@@ -110,7 +111,7 @@ fn a_reader_reads_and_is_refused_put_and_delete_with_what_they_hold() {
     s.put_ok("kept.txt", "kept", None);
     let before = tree(&s.place.base);
     for (operation, statement, call) in five(MARKETING, "kept.txt") {
-        let (response, answer) = s.one(&rita(), FILES, &call);
+        let (response, answer) = s.one(&rita().in_groups(&[FILE_READERS]), FILES, &call);
         let id = response.request_id();
         if matches!(operation, "storage.put" | "storage.delete") {
             assert_refusal(
@@ -147,7 +148,7 @@ fn a_version_that_declared_read_is_refused_put_and_delete_even_for_a_writer() {
     s.put_ok("kept.txt", "kept", None);
     let before = tree(&s.place.base);
     for (operation, statement, call) in five(MARKETING, "kept.txt") {
-        let (response, answer) = s.one(&wanda(), VIEWER, &call);
+        let (response, answer) = s.one(&wanda().in_groups(&[FILE_WRITERS]), VIEWER, &call);
         if matches!(operation, "storage.put" | "storage.delete") {
             assert_refusal(
                 &answer,
@@ -178,7 +179,13 @@ fn a_version_that_declared_read_is_refused_put_and_delete_even_for_a_writer() {
 #[test]
 fn declared_lower_comes_before_no_grant_and_not_declared_before_everything_about_the_resource() {
     let s = Storage::ready();
-    let answer = s.one(&nobody(), VIEWER, &put(MARKETING, "x", "x", None)).1;
+    let answer = s
+        .one(
+            &nobody().in_groups(&["no-access"]),
+            VIEWER,
+            &put(MARKETING, "x", "x", None),
+        )
+        .1;
     assert_refusal(
         &answer,
         "declared-lower",
@@ -186,7 +193,13 @@ fn declared_lower_comes_before_no_grant_and_not_declared_before_everything_about
         "a Version at read, a User with nothing",
     );
     s.install("bare", "operations.js", &[]);
-    let answer = s.one(&nobody(), "bare", &head(MARKETING, "x")).1;
+    let answer = s
+        .one(
+            &nobody().in_groups(&["no-access"]),
+            "bare",
+            &head(MARKETING, "x"),
+        )
+        .1;
     assert_refusal(
         &answer,
         "not-declared",
@@ -203,7 +216,7 @@ fn declared_lower_comes_before_no_grant_and_not_declared_before_everything_about
     // the Resource.
     let answer = s
         .one(
-            &nobody(),
+            &nobody().in_groups(&["no-access"]),
             "bare",
             &op(
                 "storage.get",
@@ -247,16 +260,16 @@ fn mixed() -> Storage {
     s
 }
 
-fn everyone() -> User {
-    User::new("eve").in_groups(&["everyone", "file-writers"])
-}
-
 #[test]
 fn a_storage_operation_on_a_name_declared_or_registered_as_a_database_is_refused_with_the_kinds() {
     let s = mixed();
     let before = tree(&s.place.base);
     for (operation, _, call) in five("devops", "x.txt") {
-        let (response, answer) = s.one(&everyone(), "mixed", &call);
+        let (response, answer) = s.one(
+            &eve().in_groups(&["everyone", "file-writers"]),
+            "mixed",
+            &call,
+        );
         assert_refusal(
             &answer,
             "not-declared",
@@ -277,7 +290,13 @@ fn a_storage_operation_on_a_name_declared_or_registered_as_a_database_is_refused
         );
     }
     for (operation, _, call) in five("ghost", "x.txt") {
-        let answer = s.one(&everyone(), "mixed", &call).1;
+        let answer = s
+            .one(
+                &eve().in_groups(&["everyone", "file-writers"]),
+                "mixed",
+                &call,
+            )
+            .1;
         assert_refusal(
             &answer,
             "not-registered",
@@ -286,7 +305,13 @@ fn a_storage_operation_on_a_name_declared_or_registered_as_a_database_is_refused
         );
     }
     for (operation, _, call) in five("ledger", "x.txt") {
-        let answer = s.one(&everyone(), "mixed", &call).1;
+        let answer = s
+            .one(
+                &eve().in_groups(&["everyone", "file-writers"]),
+                "mixed",
+                &call,
+            )
+            .1;
         assert_refusal(
             &answer,
             "not-registered",
@@ -314,7 +339,13 @@ fn a_database_operation_on_a_name_declared_or_registered_as_storage_is_refused_w
         ("execute", sql(MARKETING)),
         ("tx.begin", tx(MARKETING)),
     ] {
-        let answer = s.one(&everyone(), "mixed", &op(operation, &args)).1;
+        let answer = s
+            .one(
+                &eve().in_groups(&["everyone", "file-writers"]),
+                "mixed",
+                &op(operation, &args),
+            )
+            .1;
         assert_refusal(
             &answer,
             "not-declared",
@@ -327,7 +358,13 @@ fn a_database_operation_on_a_name_declared_or_registered_as_storage_is_refused_w
         ("execute", sql("filesdb")),
         ("tx.begin", tx("filesdb")),
     ] {
-        let answer = s.one(&everyone(), "mixed", &op(operation, &args)).1;
+        let answer = s
+            .one(
+                &eve().in_groups(&["everyone", "file-writers"]),
+                "mixed",
+                &op(operation, &args),
+            )
+            .1;
         assert_refusal(
             &answer,
             "not-registered",
@@ -346,7 +383,12 @@ fn with_no_request_in_flight_a_storage_operation_is_refused_and_never_lands() {
         "storage-hostile.js",
         &[(MARKETING, "storage", "write")],
     );
-    let (_, body) = s.post(&wanda(), "hostile", "/at-load", &json!({}));
+    let (_, body) = s.post(
+        &wanda().in_groups(&[FILE_WRITERS]),
+        "hostile",
+        "/at-load",
+        &json!({}),
+    );
     assert_refusal(
         &body["atLoad"],
         "no-request",
@@ -354,7 +396,7 @@ fn with_no_request_in_flight_a_storage_operation_is_refused_and_never_lands() {
         "a put made while the script loaded",
     );
     s.post(
-        &wanda(),
+        &wanda().in_groups(&[FILE_WRITERS]),
         "hostile",
         "/later",
         &json!({ "resource": MARKETING, "key": "later.txt", "delayMs": 100 }),
@@ -387,7 +429,7 @@ fn an_identity_claimed_in_the_arguments_changes_nothing() {
         &[(MARKETING, "storage", "write")],
     );
     let (_, body) = s.post(
-        &rita(),
+        &rita().in_groups(&[FILE_READERS]),
         "hostile",
         "/claim",
         &json!({ "resource": MARKETING, "key": "claimed.txt" }),
@@ -417,7 +459,12 @@ fn a_resource_name_that_tries_to_leave_is_not_declared() {
         &[(MARKETING, "storage", "write")],
     );
     s.put_ok("x.txt", "x", None);
-    let (_, body) = s.post(&wanda(), "hostile", "/names", &json!({ "key": "x.txt" }));
+    let (_, body) = s.post(
+        &wanda().in_groups(&[FILE_WRITERS]),
+        "hostile",
+        "/names",
+        &json!({ "key": "x.txt" }),
+    );
     for (name, answer) in body["answers"].as_object().unwrap() {
         assert_eq!(
             answer["refused"]["refusal"]["reason"], "not-declared",
@@ -443,7 +490,7 @@ fn when_the_entry_cannot_be_written_the_operation_is_refused_and_nothing_is_touc
     for (operation, _, call) in five(MARKETING, "kept.txt") {
         let response =
             s.vm.request(FILES, "/")
-                .as_user(&wanda())
+                .as_user(&wanda().in_groups(&[FILE_WRITERS]))
                 .method("POST")
                 .json(&json!({ "calls": [call] }))
                 .timeout(Duration::from_secs(40))
@@ -465,7 +512,7 @@ fn after_a_disable_no_storage_operation_of_the_application_is_allowed() {
     let request = s
         .vm
         .request(FILES, "/")
-        .as_user(&wanda())
+        .as_user(&wanda().in_groups(&[FILE_WRITERS]))
         .method("POST")
         .json(&json!({
             "calls": [put(MARKETING, "before.txt", "x", None), put(MARKETING, "after.txt", "x", None)],
@@ -502,7 +549,7 @@ fn after_a_disable_no_storage_operation_of_the_application_is_allowed() {
     drop(answered);
     let fresh =
         s.vm.request(FILES, "/")
-            .as_user(&wanda())
+            .as_user(&wanda().in_groups(&[FILE_WRITERS]))
             .method("POST")
             .json(&json!({ "calls": [head(MARKETING, "before.txt")] }))
             .send();

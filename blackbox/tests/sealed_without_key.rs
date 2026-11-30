@@ -16,8 +16,9 @@ use std::time::Duration;
 
 use blackbox::api::assert_api_error;
 use blackbox::own_database::{FIXTURE, first_tables, helpers, version_body_with_migrations};
-use blackbox::scenario::{Expected, assert_entry, assert_error_kind, resource_body};
-use blackbox::sealed::{BOARD, Before, DEVOPS, SHOP, Sealed, rita};
+use blackbox::people::rita;
+use blackbox::scenario::{Expected, READERS, assert_entry, assert_error_kind, resource_body};
+use blackbox::sealed::{BOARD, Before, DEVOPS, SHOP, Sealed};
 use blackbox::storage::{FILE_READERS, FILE_WRITERS, FILES, MARKETING, Place, Storage};
 use blackbox::{INSTALLER, User, Vm, VmOptions, fixture_bundle};
 use serde_json::{Value, json};
@@ -119,7 +120,7 @@ fn an_allowed_operation_on_a_database_resource_fails_unavailable_and_nothing_is_
 fn the_structure_pull_is_503_structure_unavailable_and_its_entry_is_failed_unavailable() {
     let s = without_the_key();
     let pulled =
-        s.vm.api_as(&rita())
+        s.vm.api_as(&rita().in_groups(&[READERS]))
             .get(&format!("/v1/resources/{DEVOPS}/structure"));
     assert_api_error(&pulled, 503, "structure-unavailable");
     let entries: Vec<Value> = s
@@ -136,7 +137,7 @@ fn the_structure_pull_is_503_structure_unavailable_and_its_entry_is_failed_unava
 #[test]
 fn the_lists_still_show_the_resource() {
     let s = without_the_key();
-    let list = s.vm.api_as(&rita()).list_resources();
+    let list = s.vm.api_as(&rita().in_groups(&[READERS])).list_resources();
     list.expect_status(200);
     let names: Vec<String> = list.json()["resources"]
         .as_array()
@@ -145,7 +146,9 @@ fn the_lists_still_show_the_resource() {
         .map(|r| r["name"].as_str().unwrap_or_default().to_owned())
         .collect();
     assert_eq!(names, [DEVOPS], "the list");
-    let one = s.vm.api_as(&rita()).get_resource(DEVOPS);
+    let one =
+        s.vm.api_as(&rita().in_groups(&[READERS]))
+            .get_resource(DEVOPS);
     one.expect_status(200);
     assert_eq!(one.json()["name"], DEVOPS);
 }
@@ -168,7 +171,7 @@ fn grants_work_and_an_application_serves_requests_that_do_not_use_its_own_databa
         "expected the new Grant in the list, got {groups:?}"
     );
     let (_, answer) = s.call(
-        &rita(),
+        &rita().in_groups(&[READERS]),
         "plain",
         &blackbox::scenario::op("whoami", &json!({})),
     );
@@ -331,7 +334,11 @@ fn assert_a_second_version_is_refused(migrations: &[blackbox::own_database::Migr
         "expected the Version not to be recorded"
     );
     // The request that does not use the own database says which Version serves.
-    let (_, answer) = s.call(&rita(), SHOP, &blackbox::scenario::op("whoami", &json!({})));
+    let (_, answer) = s.call(
+        &rita().in_groups(&[READERS]),
+        SHOP,
+        &blackbox::scenario::op("whoami", &json!({})),
+    );
     assert_eq!(answer["ok"]["version"], json!(1), "{answer}");
 }
 

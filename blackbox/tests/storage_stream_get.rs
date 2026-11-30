@@ -35,10 +35,11 @@ use std::time::{Duration, Instant};
 use blackbox::User;
 use blackbox::admin::disable_ok;
 use blackbox::body::{BodyEnd, Framing, Head, MIB, Raw, assert_framed_truly, memory_of};
+use blackbox::people::wanda;
 use blackbox::sdk::{SDK_REQUEST_TIMEOUT, built, install};
 use blackbox::storage::{
     CHUNK_BOUND, FILE_READERS, FILE_WRITERS, MARKETING, STREAM_READ, SparseCheck, Storage,
-    entries_by_request, fnv1a, place, place_sparse, post_raw, sampled, wanda,
+    entries_by_request, fnv1a, place, place_sparse, post_raw, sampled,
 };
 use serde_json::{Value, json};
 
@@ -85,7 +86,13 @@ fn serve(s: &Storage, key: &str, more: &Value) -> (Raw, Head) {
             o.insert(k.clone(), v.clone());
         }
     }
-    let mut raw = post_raw(&s.vm, &wanda(), STREAM_READ, "/serve", &body);
+    let mut raw = post_raw(
+        &s.vm,
+        &wanda().in_groups(&[FILE_WRITERS]),
+        STREAM_READ,
+        "/serve",
+        &body,
+    );
     let head = raw.read_head(Duration::from_secs(30));
     (raw, head)
 }
@@ -266,7 +273,7 @@ fn how_a_files_response_is_framed_is_the_platforms_also_on_a_connection_kept_for
             "POST",
             "/serve",
             &s.vm.host_of(STREAM_READ),
-            Some(&wanda()),
+            Some(&wanda().in_groups(&[FILE_WRITERS])),
             Some(&sent),
             Duration::from_secs(20),
         );
@@ -318,7 +325,7 @@ fn the_body_is_the_file_as_it_was_opened_a_put_and_a_delete_meanwhile_change_not
         let request = s
             .vm
             .request(STREAM_READ, "/read-until")
-            .as_user(&wanda())
+            .as_user(&wanda().in_groups(&[FILE_WRITERS]))
             .method("POST")
             .json(&json!({ "resource": MARKETING, "key": "raced/file.bin", "until": "deleted" }))
             .timeout(Duration::from_secs(40));
@@ -385,7 +392,7 @@ fn a_file_found_shorter_while_it_is_read_fails_the_stream_and_never_ends_as_if_w
     let reader = {
         let request =
             s.vm.request(STREAM_READ, "/read-until")
-                .as_user(&wanda())
+                .as_user(&wanda().in_groups(&[FILE_WRITERS]))
                 .method("POST")
                 .json(&json!({ "resource": MARKETING, "key": "cut/short.bin", "until": "changed" }))
                 .timeout(Duration::from_secs(40));
@@ -447,7 +454,7 @@ fn each_reader_reads_the_body_once_and_the_second_use_is_a_type_error() {
     ] {
         let answer = ok_json(
             &s,
-            &wanda(),
+            &wanda().in_groups(&[FILE_WRITERS]),
             "sdk-files",
             &format!("/readers?case={case}&key=readers/doc.json"),
             &json!({}),
@@ -458,7 +465,7 @@ fn each_reader_reads_the_body_once_and_the_second_use_is_a_type_error() {
         );
         let twice = ok_json(
             &s,
-            &wanda(),
+            &wanda().in_groups(&[FILE_WRITERS]),
             "sdk-files",
             &format!("/read-twice?case={case}&key=readers/doc.json"),
             &json!({}),
@@ -474,7 +481,7 @@ fn each_reader_reads_the_body_once_and_the_second_use_is_a_type_error() {
     }
     let after = ok_json(
         &s,
-        &wanda(),
+        &wanda().in_groups(&[FILE_WRITERS]),
         "sdk-files",
         "/read-after-body?key=readers/doc.json",
         &json!({}),
@@ -485,7 +492,7 @@ fn each_reader_reads_the_body_once_and_the_second_use_is_a_type_error() {
     );
     let used = ok_json(
         &s,
-        &wanda(),
+        &wanda().in_groups(&[FILE_WRITERS]),
         "sdk-files",
         "/body-used?key=readers/doc.json",
         &json!({}),
@@ -505,7 +512,7 @@ fn the_entry_of_a_get_is_complete_when_the_file_is_open_though_the_body_is_still
     let reader = {
         let request =
             s.vm.request(STREAM_READ, "/read-stall")
-                .as_user(&wanda())
+                .as_user(&wanda().in_groups(&[FILE_WRITERS]))
                 .method("POST")
                 .json(&json!({ "resource": MARKETING, "key": "logged/slow.bin", "pauseMs": 6000 }))
                 .timeout(Duration::from_secs(30));
@@ -647,7 +654,7 @@ fn a_file_served_through_the_sdk_as_new_response_of_its_body_arrives_whole_with_
         "GET",
         "/serve?key=sdk/served.bin",
         &s.vm.host_of("sdk-files"),
-        Some(&wanda()),
+        Some(&wanda().in_groups(&[FILE_WRITERS])),
         Framing::None,
         &[],
     );

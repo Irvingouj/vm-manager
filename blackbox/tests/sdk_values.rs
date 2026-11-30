@@ -13,10 +13,9 @@
 
 use std::collections::BTreeMap;
 
-use blackbox::scenario::lines;
-use blackbox::sdk::{
-    OWN_TIME_ZONE, SHARED_TIME_ZONE, Sdk, ann, assert_entry_holds_no_parameter, d,
-};
+use blackbox::people::ann;
+use blackbox::scenario::{READERS, WRITERS, lines};
+use blackbox::sdk::{OWN_TIME_ZONE, SHARED_TIME_ZONE, Sdk, assert_entry_holds_no_parameter, d};
 use serde_json::{Value, json};
 
 /// The columns of `vals`, as the fixture's Drizzle schema names them.
@@ -256,7 +255,10 @@ fn the_test_databases_are_set_to_time_zones_other_than_utc() {
 #[test]
 fn every_value_type_round_trips_through_drizzle_in_the_own_database() {
     let sdk = Sdk::board();
-    let (response, body) = sdk.get_ok(&ann(), "/values/own?as=application");
+    let (response, body) = sdk.get_ok(
+        &ann().in_groups(&[READERS, WRITERS]),
+        "/values/own?as=application",
+    );
     let tstz_text = "2026-01-01 23:34:05.678412-03:30";
 
     // Results: rows the migration put in, read in America/St_Johns.
@@ -384,7 +386,7 @@ fn every_value_type_round_trips_through_drizzle_in_the_own_database() {
 #[test]
 fn every_value_type_reads_as_drizzle_declares_from_a_shared_database_in_another_time_zone() {
     let sdk = Sdk::board();
-    let (response, body) = sdk.get_ok(&ann(), "/values/shared");
+    let (response, body) = sdk.get_ok(&ann().in_groups(&[READERS, WRITERS]), "/values/shared");
     let mut expected = vec![
         every(
             "every",

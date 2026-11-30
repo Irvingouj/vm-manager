@@ -11,13 +11,13 @@
 
 use std::time::Duration;
 
-use blackbox::admin::{administrator, other_administrator};
 use blackbox::assert_api_error;
 use blackbox::outbound_surface::{
-    HOSTS, MOST, add, alice, assert_added, assert_deleted, assert_put_answer, bob, change_records,
-    delete, entries, entries_as, entries_of, hosts, list, path_of, put, records_of, request, start,
+    HOSTS, MOST, add, assert_added, assert_deleted, assert_put_answer, change_records, delete,
+    entries, entries_as, entries_of, hosts, list, path_of, put, records_of, request, start,
     wait_for_records,
 };
+use blackbox::people::{administrator, alice, bob, second_administrator};
 use blackbox::tool::bearer;
 use serde_json::json;
 
@@ -42,11 +42,16 @@ fn name_of(bytes: usize) -> String {
 #[test]
 fn a_new_installations_list_is_empty_and_everyone_signed_in_reads_it() {
     let vm = start();
-    let carol = alice();
+    let carol = alice().in_groups(&["staff"]);
     vm.api_as(&carol)
         .create_application("board")
         .expect_status(201);
-    for user in [administrator(), alice(), bob(), other_administrator()] {
+    for user in [
+        administrator(),
+        alice().in_groups(&["staff"]),
+        bob(),
+        second_administrator(),
+    ] {
         let answer = list(&vm, &user);
         assert!(
             answer.status == 200,
@@ -82,7 +87,7 @@ fn put_adds_and_answers_every_field_and_again_it_says_who_added_it_first_and_whe
         &first.id,
         "the first PUT",
     );
-    let again = put(&vm, &other_administrator(), "api.example.com");
+    let again = put(&vm, &second_administrator(), "api.example.com");
     let second = assert_put_answer(
         &again,
         "api.example.com",
@@ -129,7 +134,7 @@ fn the_list_is_answered_to_everyone_signed_in_alike_in_the_order_of_host() {
         .map(|e| e["host"].as_str().unwrap_or_default())
         .collect();
     assert_eq!(got, want, "the order of `host`");
-    for user in [alice(), bob(), other_administrator()] {
+    for user in [alice().in_groups(&["staff"]), bob(), second_administrator()] {
         assert_eq!(
             entries_as(&vm, &user),
             reference,
@@ -137,7 +142,7 @@ fn the_list_is_answered_to_everyone_signed_in_alike_in_the_order_of_host() {
             user.id
         );
     }
-    let (credential, _) = vm.api_as(&alice()).tool_credential();
+    let (credential, _) = vm.api_as(&alice().in_groups(&["staff"])).tool_credential();
     let answer = bearer(&vm, HOSTS, &credential).send();
     assert!(
         answer.status == 200,
@@ -168,7 +173,7 @@ fn delete_removes_and_says_whether_it_changed_anything() {
     );
     assert_eq!(hosts(&vm), ["other.example.com"], "only the other is left");
     assert_deleted(
-        &delete(&vm, &other_administrator(), "api.example.com"),
+        &delete(&vm, &second_administrator(), "api.example.com"),
         "api.example.com",
         false,
         "the second DELETE",
@@ -239,7 +244,7 @@ fn every_form_of_an_entry_is_taken_and_answered_as_kept() {
         ("MIXED.example.org", "mixed.example.org"),
     ];
     for (given, kept) in aliases {
-        let answer = put(&vm, &other_administrator(), given);
+        let answer = put(&vm, &second_administrator(), given);
         assert_put_answer(
             &answer,
             kept,
@@ -574,7 +579,7 @@ fn the_list_is_kept_in_the_platform_database_and_survives_a_restart() {
         before,
         "after a restart against the same platform database: the same entries, who added them and when"
     );
-    let again = put(&vm, &other_administrator(), "api.example.com");
+    let again = put(&vm, &second_administrator(), "api.example.com");
     let again = assert_put_answer(
         &again,
         "api.example.com",
@@ -589,7 +594,7 @@ fn the_list_is_kept_in_the_platform_database_and_survives_a_restart() {
 fn a_change_has_a_record_in_the_programs_log_and_what_changed_nothing_has_none() {
     let vm = start();
     let admin = administrator();
-    let other = other_administrator();
+    let other = second_administrator();
     put(&vm, &admin, "api.example.com").expect_status(200);
     let added = wait_for_records(&vm, "outbound-host-added", "api.example.com", 1);
     assert_eq!(

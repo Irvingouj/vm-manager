@@ -16,22 +16,16 @@ use blackbox::logs::{
     prints_bundle, read_after, record, records_of, wait_for_entries, wait_for_entry,
 };
 use blackbox::own_database::Own;
+use blackbox::people::{administrator, bob, installer};
 use blackbox::postgres::{Platform, PrivatePostgres};
 use blackbox::records::{event, request_of};
-use blackbox::scenario::{ADMINISTRATORS, administrator};
-use blackbox::{INSTALLER, Response, User, Vm, VmOptions, assert_api_error};
+use blackbox::scenario::ADMINISTRATORS;
+use blackbox::{Response, User, Vm, VmOptions, assert_api_error};
 use serde_json::{Value, json};
 
-/// The Contributor of every Application these tests make.
-fn alice() -> User {
-    User::new(INSTALLER)
-}
-
-/// A User who is not a Contributor, and whose requests the Application
-/// serves.
-fn bob() -> User {
-    User::new("bob").in_groups(&["staff"])
-}
+// The Contributor of every Application these tests make is the
+// [`installer`]; bob, in `staff`, is not a Contributor, and the
+// Application serves his requests.
 
 /// A program with the stand-in sign-in and a Platform administrators'
 /// Group, and `board`: `fixtures/prints.js` marked `v1`, printing
@@ -45,20 +39,26 @@ fn board(at_load: usize) -> Own {
 
 /// A `GET <path>` of `board` as [`bob`], which prints nothing.
 fn quiet(vm: &Vm, path: &str) -> Response {
-    let response = vm.get_as(&bob(), "board", path);
+    let response = vm.get_as(&bob().in_groups(&["staff"]), "board", path);
     response.expect_status(200);
     response
 }
 
 /// A `POST <path>` of `board` as [`bob`] that prints these.
 fn printed(vm: &Vm, path: &str, prints: &[Print]) -> Response {
-    post_to(vm, &bob(), "board", path, &printing(prints, None))
+    post_to(
+        vm,
+        &bob().in_groups(&["staff"]),
+        "board",
+        path,
+        &printing(prints, None),
+    )
 }
 
-/// Every entry of `application` as alice reads it, oldest first (at most
+/// Every entry of `application` as the installer reads it, oldest first (at most
 /// 1000).
 fn all_entries(vm: &Vm, application: &str) -> Page {
-    page(&vm.api_as(&alice()), application, "?limit=1000")
+    page(&vm.api_as(&installer()), application, "?limit=1000")
 }
 
 /// The entries whose `request` is this request's id.
@@ -75,8 +75,12 @@ fn entries_of(page: &Page, response: &Response) -> Vec<Value> {
 fn a_contributor_and_a_platform_administrator_read_the_logs_and_nobody_else() {
     let own = board(0);
     let response = quiet(&own.vm, "/");
-    let (entry, _) = wait_for_entry(&own.vm.api_as(&alice()), "board", &response.request_id());
-    for reader in [alice(), administrator()] {
+    let (entry, _) = wait_for_entry(
+        &own.vm.api_as(&installer()),
+        "board",
+        &response.request_id(),
+    );
+    for reader in [installer(), administrator()] {
         let read = page(&own.vm.api_as(&reader), "board", "");
         assert!(
             read.entries.contains(&entry),
@@ -88,7 +92,7 @@ fn a_contributor_and_a_platform_administrator_read_the_logs_and_nobody_else() {
     // Another User, also one the Application served, and also one in a
     // Group named like the administrators' but not it.
     for other in [
-        bob(),
+        bob().in_groups(&["staff"]),
         User::new("carol").in_groups(&["platform-admin", "staff"]),
     ] {
         let api = own.vm.api_as(&other);
@@ -103,7 +107,7 @@ fn a_contributor_and_a_platform_administrator_read_the_logs_and_nobody_else() {
     }
     let anonymous = own.vm.api_request("/v1/applications/board/logs").send();
     anonymous.expect_status(401);
-    for user in [alice(), bob(), administrator()] {
+    for user in [installer(), bob().in_groups(&["staff"]), administrator()] {
         assert_api_error(
             &logs(&own.vm.api_as(&user), "nothing-here", ""),
             404,
@@ -117,7 +121,7 @@ fn each_request_has_one_entry_with_its_user_version_method_path_status_and_what_
     let own = board(0);
     let response = post_to(
         &own.vm,
-        &bob(),
+        &bob().in_groups(&["staff"]),
         "board",
         "/notes?page=2&sort=new",
         &json!({ "print": [ { "level": "log", "message": "loading notes" },
@@ -125,7 +129,7 @@ fn each_request_has_one_entry_with_its_user_version_method_path_status_and_what_
                  "status": 201 }),
     );
     response.expect_status(201);
-    let api = own.vm.api_as(&alice());
+    let api = own.vm.api_as(&installer());
     let (entry, _) = wait_for_entry(&api, "board", &response.request_id());
     assert_eq!(entry["request"], json!(response.request_id()), "{entry}");
     assert_eq!(entry["version"], 1, "{entry}");
@@ -168,7 +172,11 @@ fn printed_records_are_kept_in_order_with_the_name_of_their_console_method() {
     ];
     let response = printed(&own.vm, "/", &prints);
     response.expect_status(200);
-    let (entry, _) = wait_for_entry(&own.vm.api_as(&alice()), "board", &response.request_id());
+    let (entry, _) = wait_for_entry(
+        &own.vm.api_as(&installer()),
+        "board",
+        &response.request_id(),
+    );
     assert_eq!(
         entry["printed"],
         json!(records_of(&prints)),
@@ -182,13 +190,17 @@ fn an_uncaught_error_is_in_its_entry_with_its_message_and_stack_as_the_programs_
     let message = "the notes could not be counted ERR-5d1";
     let response = post_to(
         &own.vm,
-        &bob(),
+        &bob().in_groups(&["staff"]),
         "board",
         "/count",
         &printing(&[Print::new("log", "counting notes")], Some(message)),
     );
     response.expect_status(500);
-    let (entry, _) = wait_for_entry(&own.vm.api_as(&alice()), "board", &response.request_id());
+    let (entry, _) = wait_for_entry(
+        &own.vm.api_as(&installer()),
+        "board",
+        &response.request_id(),
+    );
     assert_eq!(entry["status"], 500, "{entry}");
     assert_eq!(
         entry["printed"],
@@ -216,7 +228,11 @@ fn an_uncaught_error_is_in_its_entry_with_its_message_and_stack_as_the_programs_
 fn a_request_that_prints_nothing_has_an_entry_with_nothing_printed() {
     let own = board(0);
     let response = quiet(&own.vm, "/quiet");
-    let (entry, _) = wait_for_entry(&own.vm.api_as(&alice()), "board", &response.request_id());
+    let (entry, _) = wait_for_entry(
+        &own.vm.api_as(&installer()),
+        "board",
+        &response.request_id(),
+    );
     assert_eq!(entry["printed"], json!([]), "{entry}");
     assert_eq!(entry["uncaught"], json!([]), "{entry}");
     assert_eq!(entry["method"], "GET", "{entry}");
@@ -229,12 +245,12 @@ fn a_request_no_application_code_was_given_has_no_entry() {
     // Not signed in, and an Application with no Version: no code ran.
     let anonymous = own.vm.request("board", "/").send();
     anonymous.expect_status(401);
-    let api = own.vm.api_as(&alice());
+    let api = own.vm.api_as(&installer());
     api.create_application("empty").expect_status(201);
     // Shared with everyone, so that bob's request is the `404` of no
     // Version (this test is not about who can open it).
     api.share_with_everyone("empty");
-    let none = own.vm.get_as(&bob(), "empty", "/");
+    let none = own.vm.get_as(&bob().in_groups(&["staff"]), "empty", "/");
     none.expect_status(404);
     let served = quiet(&own.vm, "/after");
     wait_for_entry(&api, "board", &served.request_id());
@@ -246,7 +262,7 @@ fn a_request_no_application_code_was_given_has_no_entry() {
 #[test]
 fn what_is_printed_while_loading_is_first_in_the_requests_own_entry() {
     let own = board(2);
-    let api = own.vm.api_as(&alice());
+    let api = own.vm.api_as(&installer());
     let first = quiet(&own.vm, "/");
     let (entry, _) = wait_for_entry(&api, "board", &first.request_id());
     assert_eq!(
@@ -311,7 +327,11 @@ fn the_bound_of_200_records_counts_the_loading_lines_too() {
         .collect();
     let response = printed(&own.vm, "/", &prints);
     response.expect_status(200);
-    let (entry, _) = wait_for_entry(&own.vm.api_as(&alice()), "board", &response.request_id());
+    let (entry, _) = wait_for_entry(
+        &own.vm.api_as(&installer()),
+        "board",
+        &response.request_id(),
+    );
     let mut want: Vec<Value> = (0..150)
         .map(|i| record("log", &format!("v1 loading {i}"), true))
         .collect();
@@ -329,7 +349,11 @@ fn a_nul_character_is_kept_as_the_replacement_character_and_the_programs_log_has
     let own = board(0);
     let response = printed(&own.vm, "/", &[Print::new("log", "before\u{0}after")]);
     response.expect_status(200);
-    let (entry, _) = wait_for_entry(&own.vm.api_as(&alice()), "board", &response.request_id());
+    let (entry, _) = wait_for_entry(
+        &own.vm.api_as(&installer()),
+        "board",
+        &response.request_id(),
+    );
     assert_eq!(
         entry["printed"],
         json!([record("log", "before\u{fffd}after", false)]),
@@ -337,13 +361,13 @@ fn a_nul_character_is_kept_as_the_replacement_character_and_the_programs_log_has
     );
     let error = post_to(
         &own.vm,
-        &bob(),
+        &bob().in_groups(&["staff"]),
         "board",
         "/",
         &printing(&[], Some("bad\u{0}value")),
     );
     error.expect_status(500);
-    let (entry, _) = wait_for_entry(&own.vm.api_as(&alice()), "board", &error.request_id());
+    let (entry, _) = wait_for_entry(&own.vm.api_as(&installer()), "board", &error.request_id());
     let kept = entry["uncaught"][0].as_str().unwrap();
     assert!(
         kept.contains("bad\u{fffd}value") && !kept.contains('\u{0}'),
@@ -367,7 +391,7 @@ fn a_nul_character_is_kept_as_the_replacement_character_and_the_programs_log_has
 #[test]
 fn a_request_the_platform_answers_before_the_code_is_given_it_has_no_entry() {
     let own = board(0);
-    let api = own.vm.api_as(&alice());
+    let api = own.vm.api_as(&installer());
     // A request whose stated content-length is over the platform's bound for
     // a request's body (5,368,774,656 bytes: CONTRACT.md, "What an
     // Application is handed"). Only the head is sent: 5 GiB of body is never
@@ -376,7 +400,7 @@ fn a_request_the_platform_answers_before_the_code_is_given_it_has_no_entry() {
     let refused = own
         .vm
         .request("board", "/")
-        .as_user(&bob())
+        .as_user(&bob().in_groups(&["staff"]))
         .method("POST")
         .header("content-type", "application/json")
         .declare_length(5_368_774_657)
@@ -398,7 +422,7 @@ fn a_request_the_platform_answers_before_the_code_is_given_it_has_no_entry() {
 fn entries_are_oldest_first_in_the_order_the_requests_ended() {
     let own = board(0);
     let responses: Vec<Response> = (0..5).map(|i| quiet(&own.vm, &format!("/n{i}"))).collect();
-    let api = own.vm.api_as(&alice());
+    let api = own.vm.api_as(&installer());
     wait_for_entries(&api, "board", &responses.iter().collect::<Vec<_>>());
     let all = all_entries(&own.vm, "board");
     let want: Vec<Option<String>> = responses.iter().map(|r| Some(r.request_id())).collect();
@@ -414,7 +438,7 @@ fn entries_are_oldest_first_in_the_order_the_requests_ended() {
 #[test]
 fn without_after_the_newest_limit_entries_are_answered_oldest_first() {
     let own = board(0);
-    let api = own.vm.api_as(&alice());
+    let api = own.vm.api_as(&installer());
     let responses: Vec<Response> = (0..105)
         .map(|i| quiet(&own.vm, &format!("/n{i}")))
         .collect();
@@ -446,7 +470,7 @@ fn without_after_the_newest_limit_entries_are_answered_oldest_first() {
 #[test]
 fn after_answers_the_oldest_limit_entries_after_that_one() {
     let own = board(0);
-    let api = own.vm.api_as(&alice());
+    let api = own.vm.api_as(&installer());
     let responses: Vec<Response> = (0..5).map(|i| quiet(&own.vm, &format!("/n{i}"))).collect();
     wait_for_entries(&api, "board", &responses.iter().collect::<Vec<_>>());
     let all = page(&api, "board", "");
@@ -481,7 +505,7 @@ fn after_answers_the_oldest_limit_entries_after_that_one() {
 #[test]
 fn reading_with_after_next_again_and_again_gives_every_entry_once_from_an_empty_log() {
     let own = board(0);
-    let api = own.vm.api_as(&alice());
+    let api = own.vm.api_as(&installer());
     let empty = page(&api, "board", "");
     assert_eq!(empty.entries, Vec::<Value>::new(), "no request yet");
     // From an empty log, `next` is a cursor after which only later entries
@@ -510,11 +534,13 @@ fn reading_with_after_next_again_and_again_gives_every_entry_once_from_an_empty_
 #[test]
 fn request_answers_only_that_requests_entry() {
     let own = board(0);
-    let api = own.vm.api_as(&alice());
+    let api = own.vm.api_as(&installer());
     api.create_with_bundle("other", &prints_bundle("other", 0));
     let mine = quiet(&own.vm, "/mine");
     let also = quiet(&own.vm, "/also");
-    let theirs = own.vm.get_as(&bob(), "other", "/theirs");
+    let theirs = own
+        .vm
+        .get_as(&bob().in_groups(&["staff"]), "other", "/theirs");
     theirs.expect_status(200);
     let (entry, _) = wait_for_entry(&api, "board", &mine.request_id());
     wait_for_entry(&api, "board", &also.request_id());
@@ -562,7 +588,7 @@ fn request_answers_only_that_requests_entry() {
 #[test]
 fn malformed_parameters_are_400_and_unknown_ones_are_ignored() {
     let own = board(0);
-    let api = own.vm.api_as(&alice());
+    let api = own.vm.api_as(&installer());
     let response = quiet(&own.vm, "/");
     let (entry, _) = wait_for_entry(&api, "board", &response.request_id());
     let cursor = encode(entry["id"].as_str().unwrap());
@@ -591,7 +617,7 @@ fn malformed_parameters_are_400_and_unknown_ones_are_ignored() {
 #[test]
 fn an_entry_can_be_read_within_2_seconds_of_its_response() {
     let own = board(0);
-    let api = own.vm.api_as(&alice());
+    let api = own.vm.api_as(&installer());
     for i in 0..5 {
         let response = printed(&own.vm, &format!("/n{i}"), &[Print::new("log", "a line")]);
         response.expect_status(200);
@@ -617,7 +643,11 @@ fn a_message_longer_than_8192_bytes_is_cut_at_a_character_boundary() {
         &[Print::new("log", &long), Print::new("info", &exact)],
     );
     response.expect_status(200);
-    let (entry, _) = wait_for_entry(&own.vm.api_as(&alice()), "board", &response.request_id());
+    let (entry, _) = wait_for_entry(
+        &own.vm.api_as(&installer()),
+        "board",
+        &response.request_id(),
+    );
     let kept = entry["printed"][0]["message"].as_str().unwrap();
     assert!(
         kept.len() <= 8192 && kept.len() >= 8191 && long.starts_with(kept),
@@ -646,13 +676,21 @@ fn an_entry_within_every_bound_is_not_truncated() {
         .map(|i| Print::new("log", &format!("line {i}")))
         .collect();
     let response = printed(&own.vm, "/", &[exact]);
-    let (entry, _) = wait_for_entry(&own.vm.api_as(&alice()), "board", &response.request_id());
+    let (entry, _) = wait_for_entry(
+        &own.vm.api_as(&installer()),
+        "board",
+        &response.request_id(),
+    );
     assert_eq!(
         entry["truncated"], false,
         "a message of exactly 8,192 bytes"
     );
     let response = printed(&own.vm, "/", &prints);
-    let (entry, _) = wait_for_entry(&own.vm.api_as(&alice()), "board", &response.request_id());
+    let (entry, _) = wait_for_entry(
+        &own.vm.api_as(&installer()),
+        "board",
+        &response.request_id(),
+    );
     assert_eq!(entry["printed"].as_array().map(Vec::len), Some(200));
     assert_eq!(entry["truncated"], false, "exactly 200 printed records");
 }
@@ -661,9 +699,19 @@ fn an_entry_within_every_bound_is_not_truncated() {
 fn an_uncaught_error_longer_than_16384_bytes_is_cut_at_a_character_boundary() {
     let own = board(0);
     let long = format!("a{}", "é".repeat(10_000));
-    let response = post_to(&own.vm, &bob(), "board", "/", &printing(&[], Some(&long)));
+    let response = post_to(
+        &own.vm,
+        &bob().in_groups(&["staff"]),
+        "board",
+        "/",
+        &printing(&[], Some(&long)),
+    );
     response.expect_status(500);
-    let (entry, _) = wait_for_entry(&own.vm.api_as(&alice()), "board", &response.request_id());
+    let (entry, _) = wait_for_entry(
+        &own.vm.api_as(&installer()),
+        "board",
+        &response.request_id(),
+    );
     let kept = entry["uncaught"][0].as_str().unwrap();
     let records = own.vm.records_of(&response);
     let logged = records.uncaught()[0]["error"].as_str().unwrap().to_owned();
@@ -688,7 +736,11 @@ fn more_than_200_printed_records_keep_the_first_200() {
         .collect();
     let response = printed(&own.vm, "/", &prints);
     response.expect_status(200);
-    let (entry, _) = wait_for_entry(&own.vm.api_as(&alice()), "board", &response.request_id());
+    let (entry, _) = wait_for_entry(
+        &own.vm.api_as(&installer()),
+        "board",
+        &response.request_id(),
+    );
     let messages: Vec<&str> = entry["printed"]
         .as_array()
         .unwrap()
@@ -713,7 +765,11 @@ fn more_than_64_kib_of_messages_keeps_what_came_first() {
         .collect();
     let response = printed(&own.vm, "/", &prints);
     response.expect_status(200);
-    let (entry, _) = wait_for_entry(&own.vm.api_as(&alice()), "board", &response.request_id());
+    let (entry, _) = wait_for_entry(
+        &own.vm.api_as(&installer()),
+        "board",
+        &response.request_id(),
+    );
     // 13 messages of 5,000 bytes are 65,000; the fourteenth would pass
     // 64 KiB: it is not kept, nor any after it.
     assert_eq!(
@@ -739,7 +795,7 @@ fn more_than_64_kib_of_messages_keeps_what_came_first() {
 #[test]
 fn entries_stay_when_a_version_is_gone_back_from() {
     let own = board(0);
-    let api = own.vm.api_as(&alice());
+    let api = own.vm.api_as(&installer());
     api.send_bundle("board", &prints_bundle("v2", 0))
         .expect_status(201);
     let on_two = printed(&own.vm, "/", &[Print::new("log", "served by two")]);
@@ -769,19 +825,19 @@ fn a_request_is_answered_the_same_when_its_entry_cannot_be_written() {
             .administrators_group(ADMINISTRATORS)
             .platform(&platform),
     );
-    vm.api_as(&alice())
+    vm.api_as(&installer())
         .create_with_bundle("board", &prints_bundle("v1", 0));
     let body = printing(&[Print::new("log", "a line")], None);
-    let before = post_to(&vm, &bob(), "board", "/", &body);
+    let before = post_to(&vm, &bob().in_groups(&["staff"]), "board", "/", &body);
     before.expect_status(200);
-    wait_for_entry(&vm.api_as(&alice()), "board", &before.request_id());
+    wait_for_entry(&vm.api_as(&installer()), "board", &before.request_id());
 
     postgres.stop();
     for _ in 0..3 {
         let began = Instant::now();
         let after = vm
             .request("board", "/")
-            .as_user(&bob())
+            .as_user(&bob().in_groups(&["staff"]))
             .method("POST")
             .json(&body)
             .timeout(Duration::from_secs(30))
@@ -802,7 +858,7 @@ fn a_request_is_answered_the_same_when_its_entry_cannot_be_written() {
 #[test]
 fn any_other_method_on_the_path_is_405() {
     let own = board(0);
-    let api = own.vm.api_as(&alice());
+    let api = own.vm.api_as(&installer());
     for method in ["POST", "PUT", "PATCH", "DELETE"] {
         let answer = api
             .request("/v1/applications/board/logs")

@@ -10,13 +10,14 @@
 use std::thread;
 use std::time::Duration;
 
-use blackbox::admin::{administrator, every_entry, operation_log};
+use blackbox::admin::{every_entry, operation_log};
 use blackbox::api::assert_recent_rfc3339;
 use blackbox::outbound::listed;
 use blackbox::outbound::{
     APP, Origin, Outbound, Reply, Wire, assert_fetch_entry, assert_refused, assert_resolved,
     fetch_records,
 };
+use blackbox::people::administrator;
 use blackbox::scenario::{READERS, RESOURCE, Scenario};
 use blackbox::{User, assert_api_error};
 use serde_json::{Value, json};

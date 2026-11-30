@@ -11,6 +11,7 @@
 //! a structure login's own privileges play no part; a role dropped at the
 //! shared database holds nothing and the pull does not fail.
 
+use blackbox::people::rita;
 use blackbox::resources::{
     body, connection, drop_role, login_holding_nothing, login_with_privileges, new_login,
     payroll_shape,
@@ -24,14 +25,6 @@ use blackbox::{User, assert_api_error};
 use serde_json::Value;
 
 const LIM: &str = "lim";
-
-fn rita() -> User {
-    User::new("rita").in_groups(&[READERS])
-}
-
-fn crew() -> User {
-    User::new("crew-user").in_groups(&["crew"])
-}
 
 /// A program and a shared database of `incidents`, `audit` and `payroll`.
 fn world() -> Scenario {
@@ -58,7 +51,7 @@ fn register(
 
 /// `GET /v1/resources/<name>/structure` as [`rita`], which must be `200`.
 fn pulled(s: &Scenario, name: &str) -> Value {
-    let answer = pull(&s.vm.api_as(&rita()), name);
+    let answer = pull(&s.vm.api_as(&rita().in_groups(&[READERS])), name);
     answer.expect_status(200);
     answer.json()
 }
@@ -127,7 +120,7 @@ fn the_contracts_test_a_limited_read_login_a_write_login_on_one_table_and_a_stru
 
     // The queries: the table the read login holds nothing on fails 42501.
     let (response, refused) = s.one(
-        &crew(),
+        &User::new("crew-user").in_groups(&["crew"]),
         "board",
         &op("query", &sql_on(LIM, "select salary from payroll")),
     );
@@ -143,7 +136,7 @@ fn the_contracts_test_a_limited_read_login_a_write_login_on_one_table_and_a_stru
         "the Operation log entry of the query of `payroll`",
     );
     let (_, ran) = s.one(
-        &crew(),
+        &User::new("crew-user").in_groups(&["crew"]),
         "board",
         &op(
             "query",
@@ -469,7 +462,7 @@ fn a_role_dropped_at_the_shared_database_holds_nothing_and_the_pull_does_not_fai
     // The read login's role dropped too: the pull still answers `200`
     // through the structure login, listing nothing.
     drop_role(db, &read);
-    let none = pull(&s.vm.api_as(&rita()), LIM);
+    let none = pull(&s.vm.api_as(&rita().in_groups(&[READERS])), LIM);
     none.expect_status(200);
     assert!(!has_table(&none.json(), "incidents"));
 }
@@ -481,7 +474,11 @@ fn no_login_of_a_resource_that_does_not_exist_changes_what_is_refused() {
     let s = world();
     let read = login_with_privileges(&s.db, &["SELECT ON incidents"]);
     register(&s, LIM, &read, None, None);
-    assert_api_error(&pull(&s.vm.api_as(&rita()), "ghost"), 404, "not-found");
+    assert_api_error(
+        &pull(&s.vm.api_as(&rita().in_groups(&[READERS])), "ghost"),
+        404,
+        "not-found",
+    );
     let nora = User::new("nora").in_groups(&["elsewhere"]);
     assert_api_error(&pull(&s.vm.api_as(&nora), LIM), 403, "no-grant");
 }

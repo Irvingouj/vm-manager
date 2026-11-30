@@ -21,6 +21,7 @@ use blackbox::User;
 use blackbox::api::assert_recent_rfc3339;
 use blackbox::assert_api_error;
 use blackbox::http::Response;
+use blackbox::people::{nora, rita, wanda};
 use blackbox::scenario::READERS;
 use blackbox::storage::{FILE_READERS, FILE_WRITERS, FILES_CONTACT, MARKETING, Storage};
 use blackbox::storage_tool::{
@@ -30,15 +31,8 @@ use blackbox::structure::{FIRST_LINE, STOCK, Stock, assert_fingerprint, pull};
 use blackbox::tool::Machine;
 use serde_json::{Value, json};
 
-/// A Builder whose Groups hold no Grant.
-fn nora() -> User {
-    User::new("nora").in_groups(&["elsewhere"])
-}
-
-/// A Builder in [`READERS`], granted on the fixture shared database.
-fn rita() -> User {
-    User::new("rita").in_groups(&[READERS])
-}
+/// The Group of nora, a Builder whose Groups hold no Grant.
+const NO_GRANT: &str = "elsewhere";
 
 /// A program with [`MARKETING`] registered and [`FILE_READERS`] granted
 /// `read` and [`FILE_WRITERS`] `write` on it.
@@ -147,8 +141,8 @@ fn the_structure_of_a_storage_resource_is_resource_kind_your_access_and_contact_
     let s = ready();
     // A Grant at any level is enough: `read` and `write` both answer.
     for (user, access) in [
-        (blackbox::storage::rita(), "read"),
-        (blackbox::storage::wanda(), "write"),
+        (rita().in_groups(&[FILE_READERS]), "read"),
+        (wanda().in_groups(&[FILE_WRITERS]), "write"),
     ] {
         let answer = pull_marketing(&s, &user);
         answer.expect_status(200);
@@ -173,7 +167,7 @@ fn the_structure_of_a_storage_resource_is_resource_kind_your_access_and_contact_
 #[test]
 fn a_user_with_no_grant_is_refused_with_the_resource_and_its_contact() {
     let s = ready();
-    let answer = pull_marketing(&s, &nora());
+    let answer = pull_marketing(&s, &nora().in_groups(&[NO_GRANT]));
     assert_api_error(&answer, 403, "no-grant");
     let error = &answer.json()["error"];
     assert_eq!(
@@ -201,22 +195,22 @@ fn a_user_with_no_grant_is_refused_with_the_resource_and_its_contact() {
 #[test]
 fn every_structure_pull_allowed_or_refused_has_one_operation_log_entry() {
     let s = ready();
-    let allowed = pull_marketing(&s, &blackbox::storage::rita());
+    let allowed = pull_marketing(&s, &rita().in_groups(&[FILE_READERS]));
     allowed.expect_status(200);
     assert_structure_entry(
         &s.entry_of(&allowed),
         &allowed,
-        &blackbox::storage::rita(),
+        &rita().in_groups(&[FILE_READERS]),
         MARKETING,
         "allowed",
         None,
     );
-    let refused = pull_marketing(&s, &nora());
+    let refused = pull_marketing(&s, &nora().in_groups(&[NO_GRANT]));
     refused.expect_status(403);
     assert_structure_entry(
         &s.entry_of(&refused),
         &refused,
-        &nora(),
+        &nora().in_groups(&[NO_GRANT]),
         MARKETING,
         "refused",
         Some("no-grant"),
@@ -226,7 +220,7 @@ fn every_structure_pull_allowed_or_refused_has_one_operation_log_entry() {
 #[test]
 fn on_a_database_the_structure_answer_gains_kind_postgres_and_nothing_else_changes() {
     let stock = Stock::ready();
-    let answer = stock.pull_ok(&rita(), STOCK);
+    let answer = stock.pull_ok(&rita().in_groups(&[READERS]), STOCK);
     let mut keys: Vec<&str> = answer
         .as_object()
         .map(|o| o.keys().map(String::as_str).collect())
@@ -263,7 +257,7 @@ fn on_a_database_the_structure_answer_gains_kind_postgres_and_nothing_else_chang
 fn vibe_pull_writes_one_storage_json_and_prints_as_a_database_with_fingerprint_null() {
     let s = ready();
     let machine = Machine::new();
-    machine.sign_in(&s.vm, &blackbox::storage::rita());
+    machine.sign_in(&s.vm, &rita().in_groups(&[FILE_READERS]));
     let dir = project(&machine, "pull-board");
     let printed = machine.run(&pull_command(&dir)).ok_json();
     assert_pull_printed(&printed, MARKETING, "read", true, true);
@@ -288,7 +282,7 @@ fn vibe_pull_writes_one_storage_json_and_prints_as_a_database_with_fingerprint_n
 fn pulling_twice_writes_nothing_and_says_changed_false() {
     let s = ready();
     let machine = Machine::new();
-    machine.sign_in(&s.vm, &blackbox::storage::rita());
+    machine.sign_in(&s.vm, &rita().in_groups(&[FILE_READERS]));
     let dir = project(&machine, "twice-board");
     machine.run(&pull_command(&dir)).ok_json();
     let before = blackbox::project::Tree::of(&dir);
@@ -308,7 +302,7 @@ fn pulling_twice_writes_nothing_and_says_changed_false() {
 fn a_storage_json_the_tool_did_not_write_is_not_generated_and_nothing_is_written() {
     let s = ready();
     let machine = Machine::new();
-    machine.sign_in(&s.vm, &blackbox::storage::rita());
+    machine.sign_in(&s.vm, &rita().in_groups(&[FILE_READERS]));
     let dir = project(&machine, "hand-board");
     fs::create_dir_all(dir.join(format!("resources/{MARKETING}"))).unwrap();
     let hand_written = format!(
@@ -351,7 +345,7 @@ fn a_link_anywhere_under_resources_is_not_written_through() {
     ] {
         let s = ready();
         let machine = Machine::new();
-        machine.sign_in(&s.vm, &blackbox::storage::rita());
+        machine.sign_in(&s.vm, &rita().in_groups(&[FILE_READERS]));
         let dir = project(&machine, "linked-board");
         let outside = machine.root().join("outside");
         fs::create_dir_all(&outside).unwrap();
@@ -390,14 +384,14 @@ fn a_refused_pull_leaves_the_file_an_earlier_pull_wrote_as_it_was() {
     // pull's files are there".
     let s = ready();
     let machine = Machine::new();
-    machine.sign_in(&s.vm, &blackbox::storage::rita());
+    machine.sign_in(&s.vm, &rita().in_groups(&[FILE_READERS]));
     let dir = project(&machine, "kept-board");
     machine.run(&pull_command(&dir)).ok_json();
     let file = dir.join(format!("resources/{MARKETING}/storage.json"));
     let written = fs::read_to_string(&file).unwrap();
     let before = blackbox::project::Tree::of(&dir);
     std::thread::sleep(Duration::from_millis(1100));
-    machine.sign_in(&s.vm, &nora());
+    machine.sign_in(&s.vm, &nora().in_groups(&[NO_GRANT]));
     machine.run(&pull_command(&dir)).json_error(3, "no-grant");
     assert_eq!(
         fs::read_to_string(&file).unwrap(),
@@ -417,7 +411,7 @@ fn the_pull_in_words_says_the_resource_its_kind_and_the_file_and_no_fingerprint(
     // written or unchanged, and no fingerprint".
     let s = ready();
     let machine = Machine::new();
-    machine.sign_in(&s.vm, &blackbox::storage::rita());
+    machine.sign_in(&s.vm, &rita().in_groups(&[FILE_READERS]));
     let dir = project(&machine, "words-board");
     let words_command = ["pull", MARKETING, "--project", dir.to_str().unwrap()];
     let path = format!("resources/{MARKETING}/storage.json");
@@ -450,7 +444,7 @@ fn the_pull_in_words_says_the_resource_its_kind_and_the_file_and_no_fingerprint(
 fn the_builders_own_grant_is_copied_into_vibe_dev_json_and_replaced_when_it_changes() {
     let s = ready();
     let machine = Machine::new();
-    machine.sign_in(&s.vm, &blackbox::storage::rita());
+    machine.sign_in(&s.vm, &rita().in_groups(&[FILE_READERS]));
     let dir = project(&machine, "grant-board");
     machine.run(&pull_command(&dir)).ok_json();
     let file = blackbox::local::dev_json(&dir);
@@ -468,7 +462,7 @@ fn the_builders_own_grant_is_copied_into_vibe_dev_json_and_replaced_when_it_chan
 
     // Another Builder, whose Grant is at `write`, pulls into the same
     // project: the Grant that Group had on the Resource is replaced.
-    machine.sign_in(&s.vm, &blackbox::storage::wanda());
+    machine.sign_in(&s.vm, &wanda().in_groups(&[FILE_WRITERS]));
     let printed = machine.run(&pull_command(&dir)).ok_json();
     assert_pull_printed(&printed, MARKETING, "write", false, true);
     assert_eq!(
@@ -482,7 +476,7 @@ fn the_builders_own_grant_is_copied_into_vibe_dev_json_and_replaced_when_it_chan
 fn a_pull_without_a_grant_is_refused_and_writes_nothing() {
     let s = ready();
     let machine = Machine::new();
-    machine.sign_in(&s.vm, &nora());
+    machine.sign_in(&s.vm, &nora().in_groups(&[NO_GRANT]));
     let dir = project(&machine, "refused-board");
     let before = blackbox::project::Tree::of(&dir);
     let message = machine.run(&pull_command(&dir)).json_error(3, "no-grant");
@@ -603,9 +597,12 @@ fn a_pull_of_a_storage_resource_checks_the_project_before_it_asks_the_platform_a
     let machines = [
         (
             "with a Grant",
-            machine_as(&s.vm, Some(&blackbox::storage::rita())),
+            machine_as(&s.vm, Some(&rita().in_groups(&[FILE_READERS]))),
         ),
-        ("without a Grant", machine_as(&s.vm, Some(&nora()))),
+        (
+            "without a Grant",
+            machine_as(&s.vm, Some(&nora().in_groups(&[NO_GRANT]))),
+        ),
         ("not signed in", machine_as(&s.vm, None)),
     ];
     pull_ends_on_the_project("a Storage Resource", MARKETING, &machines);
@@ -617,8 +614,14 @@ fn a_pull_of_a_database_checks_the_project_before_it_asks_the_platform_anything(
     let stock = Stock::ready();
     let vm = &stock.scenario.vm;
     let machines = [
-        ("with a Grant", machine_as(vm, Some(&rita()))),
-        ("without a Grant", machine_as(vm, Some(&nora()))),
+        (
+            "with a Grant",
+            machine_as(vm, Some(&rita().in_groups(&[READERS]))),
+        ),
+        (
+            "without a Grant",
+            machine_as(vm, Some(&nora().in_groups(&[NO_GRANT]))),
+        ),
         ("not signed in", machine_as(vm, None)),
     ];
     pull_ends_on_the_project("a database", STOCK, &machines);
@@ -632,7 +635,7 @@ const TOO_LARGE: usize = 17 * 1024 * 1024;
 fn a_storage_json_too_large_to_be_the_tools_is_not_generated_and_left_as_it_was() {
     let s = ready();
     let machine = Machine::new();
-    machine.sign_in(&s.vm, &blackbox::storage::rita());
+    machine.sign_in(&s.vm, &rita().in_groups(&[FILE_READERS]));
     for (case, content) in [
         ("17 MiB of anything", vec![b'x'; TOO_LARGE]),
         ("a start like the tool's file, going on", {

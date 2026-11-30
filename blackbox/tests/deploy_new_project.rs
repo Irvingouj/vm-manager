@@ -13,9 +13,10 @@
 use std::fs;
 
 use blackbox::deploy::{
-    Deployed, commit_all, dana, deploy, deploy_in_words, head, init_repository, project_tree,
+    BUILDERS, Deployed, commit_all, deploy, deploy_in_words, head, init_repository, project_tree,
     signed_in,
 };
+use blackbox::people::dana;
 use blackbox::project::{
     code_in, help_commands, html_text, new_project, new_project_in_repository, paragraphs,
     squashed, vm_commands_in,
@@ -96,7 +97,7 @@ fn a_new_project_deploys_as_it_stands_and_a_signed_in_user_gets_its_page() {
 
     // The Application: the Manifest's description, dana its Contributor.
     let manifest = run_tooling("manifest", &project.dir).json().unwrap();
-    let api = vm.api_as(&dana());
+    let api = vm.api_as(&dana().in_groups(&[BUILDERS]));
     let application = api.application(name);
     assert_eq!(application["description"], manifest["description"]);
     assert_eq!(keys(&application["contributors"]), ["user:dana"]);
@@ -110,7 +111,7 @@ fn a_new_project_deploys_as_it_stands_and_a_signed_in_user_gets_its_page() {
     assert_eq!(version["created_by"], json!("dana"));
 
     // The page, at <name>.<domain>.
-    let page = vm.get_as(&dana(), name, "/");
+    let page = vm.get_as(&dana().in_groups(&[BUILDERS]), name, "/");
     assert_eq!(page.status, 200, "{}", page.describe());
     assert!(
         page.header("content-type")
@@ -135,7 +136,7 @@ fn a_new_project_deploys_as_it_stands_and_a_signed_in_user_gets_its_page() {
     assert_eq!(second.git_commit, second_commit);
     assert_eq!(keys(&json!(second.contributors)), ["user:dana"]);
     assert_eq!(second.migrations_applied, Vec::<String>::new());
-    let page = vm.get_as(&dana(), name, "/");
+    let page = vm.get_as(&dana().in_groups(&[BUILDERS]), name, "/");
     assert!(
         html_text(&page.text()).contains("Welcome back, dana."),
         "expected the new page after the second deploy\n{}",
@@ -155,7 +156,9 @@ fn visible_to_is_the_contributors_as_the_installation_answers_them() {
     init_repository(&project.dir);
     commit_all(&project.dir, "first");
     let deployed = Deployed::of(&deploy(&machine, &project.dir, &[]));
-    let application = vm.api_as(&dana()).application("seen-by");
+    let application = vm
+        .api_as(&dana().in_groups(&[BUILDERS]))
+        .application("seen-by");
     assert_eq!(
         keys(&json!(deployed.contributors)),
         keys(&application["contributors"])

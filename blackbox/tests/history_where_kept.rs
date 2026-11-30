@@ -26,6 +26,7 @@
 //!   log shows that a history was read and of which table, never a value
 //!   of a row, and no route under `/v1` answers changes.
 
+use blackbox::VmOptions;
 use blackbox::history::{APP, history_standard, own_call, platform_sql, wait_shipped};
 use blackbox::history_kept::{
     attacks_on, it_made_platform, public_connect, records_in, refusals_as, roles_of, serve_to_exit,
@@ -34,17 +35,13 @@ use blackbox::history_kept::{
 use blackbox::history_op::{changes_of, history_call};
 use blackbox::out_of_reach::{ANY_CODE, Answers, Case, failed, install_seeded, run_cases, start};
 use blackbox::own_database::{ACTORS, Own, assert_ok, ident, literal, try_login};
+use blackbox::people::{administrator, alice};
 use blackbox::postgres::shared;
-use blackbox::scenario::{administrator, lines};
+use blackbox::scenario::lines;
 use blackbox::sql::Sql;
-use blackbox::{User, VmOptions};
 use serde_json::{Value, json};
 
 const DENIED: Answers = &[failed("42501")];
-
-fn alice() -> User {
-    User::new("alice")
-}
 
 /// CONTRACT.md: "In the own database there is no `vm.history`: for every
 /// role, a statement that names it fails with `42P01`." Each of the three

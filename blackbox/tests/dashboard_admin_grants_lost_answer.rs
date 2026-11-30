@@ -16,10 +16,11 @@ use std::time::{Duration, Instant};
 use blackbox::admin_pages::{
     assert_error_page, error_words, grants_shown, grants_target, resource_target, revoke_target,
 };
-use blackbox::dashboard::{Dashboard, Page, administrator, stand_in_options};
+use blackbox::dashboard::{Dashboard, Page, stand_in_options};
 use blackbox::lost_answer::{HeldPostgres, LOST_WRITE_TIMEOUT, SETTLE, quickly};
+use blackbox::people::administrator;
 use blackbox::resources::records_waited;
-use blackbox::scenario::{Scenario, administrator as admin_user};
+use blackbox::scenario::Scenario;
 use blackbox::wait;
 use serde_json::{Value, json};
 
@@ -164,7 +165,7 @@ fn a_setting_whose_answer_is_lost_is_503_saying_it_cannot_be_told_and_the_page_s
     assert_eq!(record["group"], "crew2");
     assert_eq!(record["asked"], "set");
     assert_eq!(record["access"], "write");
-    assert_eq!(record["by"], json!(admin_user().id), "{record}");
+    assert_eq!(record["by"], json!(administrator().id), "{record}");
     assert!(
         records_waited(&s.vm, "grant-revoked", 0).is_empty(),
         "no `grant-revoked` for a setting"
@@ -209,7 +210,7 @@ fn a_revoke_whose_answer_is_lost_is_503_saying_it_cannot_be_told_and_the_page_se
     assert_eq!(record["group"], "crew");
     assert_eq!(record["asked"], "revoke");
     assert_eq!(record["access"], Value::Null);
-    assert_eq!(record["by"], json!(admin_user().id), "{record}");
+    assert_eq!(record["by"], json!(administrator().id), "{record}");
     assert!(
         records_waited(&s.vm, "grant-set", 0).len() == 1,
         "no `grant-set` but the setup's"

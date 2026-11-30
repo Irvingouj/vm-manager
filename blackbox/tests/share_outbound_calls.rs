@@ -11,7 +11,8 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
-use blackbox::outbound::{APP, OPEN_LOOPBACK, Origin, Outbound, Reply, bob};
+use blackbox::outbound::{APP, OPEN_LOOPBACK, Origin, Outbound, Reply};
+use blackbox::people::bob;
 use blackbox::records::event;
 use blackbox::wait;
 use serde_json::Value;

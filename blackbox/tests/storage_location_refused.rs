@@ -10,16 +10,12 @@
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
+use blackbox::people::{administrator, alice};
 use blackbox::resources::{admin_resource, location_body, put_location, records_waited};
-use blackbox::scenario::administrator;
 use blackbox::shared_database::token;
 use blackbox::storage::{MARKETING, Storage, get, set_mode, terminate, tree};
 use blackbox::{Request, Response, User, assert_api_error};
 use serde_json::{Value, json};
-
-fn alice() -> User {
-    User::new("alice").in_groups(&["staff"])
-}
 
 fn change(s: &Storage, name: &str, directory: &str) -> Response {
     put_location(&s.admin(), name, &location_body(directory))
@@ -476,7 +472,12 @@ fn a_body_that_is_not_a_location_is_malformed_whatever_the_directory() {
         "too-large",
     );
     assert_api_error(
-        &send(&s, Some(&alice()), MARKETING, Some(&over)),
+        &send(
+            &s,
+            Some(&alice().in_groups(&["staff"])),
+            MARKETING,
+            Some(&over),
+        ),
         413,
         "too-large",
     );
@@ -489,7 +490,12 @@ fn only_a_platform_administrator_and_the_order_of_what_refuses() {
     std::fs::create_dir_all(&dir).unwrap();
     let good = json!({ "backend": "directory", "directory": dir.to_string_lossy() }).to_string();
     let before = location_of(&s, MARKETING);
-    let first = send(&s, Some(&alice()), MARKETING, Some(&good));
+    let first = send(
+        &s,
+        Some(&alice().in_groups(&["staff"])),
+        MARKETING,
+        Some(&good),
+    );
     assert_api_error(&first, 403, "not-an-administrator");
     // The same answer whatever the body and whatever the Resource.
     for (name, body) in [
@@ -498,7 +504,7 @@ fn only_a_platform_administrator_and_the_order_of_what_refuses() {
         ("ghost", good.as_str()),
         ("Not_A_Name", good.as_str()),
     ] {
-        let answer = send(&s, Some(&alice()), name, Some(body));
+        let answer = send(&s, Some(&alice().in_groups(&["staff"])), name, Some(body));
         assert_api_error(&answer, 403, "not-an-administrator");
         assert_eq!(answer.body(), first.body(), "{name}");
     }

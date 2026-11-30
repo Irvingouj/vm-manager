@@ -11,7 +11,7 @@
 //! (A Resource name that would write outside `resources/` is in
 //! `pull_tool.rs`.)
 
-use blackbox::User;
+use blackbox::people::rita;
 use blackbox::program::manifest_dir;
 use blackbox::scenario::{READERS, Scenario};
 use blackbox::sdk::{TSCONFIG, TempProject, node};
@@ -21,10 +21,6 @@ use blackbox::structure::{
 };
 use blackbox::tool::Machine;
 use serde_json::Value;
-
-fn rita() -> User {
-    User::new("rita").in_groups(&[READERS])
-}
 
 const MANIFEST: &str = r#"import { defineManifest } from "@vm/sdk";
 export default defineManifest({
@@ -85,7 +81,7 @@ fn hostile_names_do_not_break_out_of_the_definition_and_stay_intact_as_data() {
     scenario.grant("odd", READERS, "structure");
     let project = odd_project();
     let machine = Machine::new();
-    machine.sign_in(&scenario.vm, &rita());
+    machine.sign_in(&scenario.vm, &rita().in_groups(&[READERS]));
     machine
         .run(&[
             "pull",

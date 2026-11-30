@@ -33,12 +33,11 @@ use blackbox::admin_pages::{
     lock_everything, log_target, query_pairs, to_the_minute, to_the_second, wait_for_lock_waiters,
 };
 use blackbox::browser::target_of;
-use blackbox::dashboard::{Dashboard, Page, administrator, stand_in_options, start};
+use blackbox::dashboard::{Dashboard, Page, stand_in_options, start};
 use blackbox::logs::encode;
-use blackbox::scenario::{RESOURCE, lines};
-use blackbox::transactions::{
-    APP, GHOST, RO, Target, Txs, VIEWER, nobody, outside, rita, slow_select, wanda,
-};
+use blackbox::people::{administrator, nobody, rita, wanda};
+use blackbox::scenario::{READERS, RESOURCE, WRITERS, lines};
+use blackbox::transactions::{APP, GHOST, RO, Target, Txs, VIEWER, outside, slow_select};
 use blackbox::wait;
 use serde_json::Value;
 
@@ -50,7 +49,7 @@ fn populated() -> (Txs, Vec<Value>) {
     let t = Txs::start_with(&stand_in_options());
     let devops = Target::Shared(RESOURCE);
     t.run(
-        &wanda(),
+        &wanda().in_groups(&[WRITERS, READERS]),
         APP,
         &[
             outside("query", devops, "select 1 as one"),
@@ -60,26 +59,26 @@ fn populated() -> (Txs, Vec<Value>) {
         ],
     );
     t.run(
-        &rita(),
+        &rita().in_groups(&[READERS]),
         VIEWER,
         &[outside("query", devops, "select 2 as two")],
     );
     t.run(
-        &nobody(),
+        &nobody().in_groups(&["no-access"]),
         APP,
         &[outside("query", devops, "select 3 as three")],
     );
     t.run(
-        &rita(),
+        &rita().in_groups(&[READERS]),
         APP,
         &[outside("query", Target::Shared(RO), "select 4 as four")],
     );
     t.vm()
-        .api_as(&rita())
+        .api_as(&rita().in_groups(&[READERS]))
         .get(&format!("/v1/resources/{RESOURCE}/structure"))
         .expect_status(200);
     t.run(
-        &wanda(),
+        &wanda().in_groups(&[WRITERS, READERS]),
         APP,
         &[outside("query", devops, "select 5 as five")],
     );
@@ -506,9 +505,9 @@ fn following_older_to_the_end_shows_every_matching_entry_once_and_newest_leads_b
     let steps: Vec<Value> = (0..130)
         .map(|i| outside("query", devops, &format!("select {i} as n")))
         .collect();
-    t.run(&wanda(), APP, &steps);
+    t.run(&wanda().in_groups(&[WRITERS, READERS]), APP, &steps);
     t.run(
-        &rita(),
+        &rita().in_groups(&[READERS]),
         VIEWER,
         &[outside("query", devops, "select 1 as one")],
     );
@@ -731,7 +730,7 @@ fn an_unfinished_entry_is_shown_with_its_own_mark() {
     thread::scope(|scope| {
         let running = scope.spawn(|| {
             t.send(
-                &wanda(),
+                &wanda().in_groups(&[WRITERS, READERS]),
                 APP,
                 &[outside(
                     "query",

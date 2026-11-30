@@ -3,14 +3,11 @@
 //! Applications": every command has a JSON form, exit codes separate
 //! failure from refused-or-waiting, and the help says which is which).
 
+use blackbox::people::alice;
 use blackbox::postgres::{Platform, PrivatePostgres};
 use blackbox::scenario::Scenario;
 use blackbox::tool::{Broken, Machine, Run, closed_address, sign_in_args};
-use blackbox::{DOMAIN, User, VmOptions};
-
-fn alice() -> User {
-    User::new("alice").in_groups(&["readers"])
-}
+use blackbox::{DOMAIN, VmOptions};
 
 /// The commands that need a credential.
 const SIGNED_IN_COMMANDS: [&str; 3] = ["whoami", "resources", "applications"];
@@ -53,7 +50,7 @@ fn help_lists_the_five_exit_codes_and_what_each_means() {
 fn every_command_with_json_prints_one_object_and_a_line_end() {
     let s = Scenario::start();
     let machine = Machine::new();
-    let mut sign_in: Vec<String> = sign_in_args(s.vm.address(), &alice());
+    let mut sign_in: Vec<String> = sign_in_args(s.vm.address(), &alice().in_groups(&["readers"]));
     sign_in.push("--json".to_owned());
     let sign_in: Vec<&str> = sign_in.iter().map(String::as_str).collect();
     machine.run(&sign_in).ok_json();
@@ -74,7 +71,7 @@ fn every_command_with_json_prints_one_object_and_a_line_end() {
 fn without_json_results_are_text_on_standard_output_and_errors_on_standard_error() {
     let s = Scenario::start();
     let machine = Machine::new();
-    let sign_in: Vec<String> = sign_in_args(s.vm.address(), &alice());
+    let sign_in: Vec<String> = sign_in_args(s.vm.address(), &alice().in_groups(&["readers"]));
     let sign_in: Vec<&str> = sign_in.iter().map(String::as_str).collect();
     let printed = machine.run(&sign_in).ok_text();
     assert!(
@@ -220,7 +217,7 @@ fn a_wrong_command_line_ends_with_2_and_keeps_nothing() {
     );
     // The control: the same command line made right is not refused, so it
     // is the wrong part that made each of those `2`.
-    machine.sign_in(&s.vm, &alice());
+    machine.sign_in(&s.vm, &alice().in_groups(&["readers"]));
     machine.run(&["whoami", "--json"]).ok_json();
 }
 
@@ -267,7 +264,7 @@ fn a_command_whose_standard_output_is_closed_ends_without_a_crash() {
     let s = Scenario::start();
     s.register("devops");
     let machine = Machine::new();
-    machine.sign_in(&s.vm, &alice());
+    machine.sign_in(&s.vm, &alice().in_groups(&["readers"]));
     let commands = [
         vec!["resources"],
         vec!["resources", "--json"],
@@ -295,7 +292,7 @@ fn a_command_whose_standard_output_is_closed_ends_without_a_crash() {
 fn a_command_whose_standard_error_is_closed_ends_without_a_crash() {
     let nobody = Machine::new();
     let unreachable = Machine::new();
-    let owned = sign_in_args(closed_address(), &alice());
+    let owned = sign_in_args(closed_address(), &alice().in_groups(&["readers"]));
     let sign_in: Vec<&str> = owned.iter().map(String::as_str).collect();
     for broken in [Broken::StderrClosed, Broken::BothClosed] {
         // Not signed in: the message goes to standard error.
@@ -318,7 +315,7 @@ fn an_answer_of_5xx_keeps_the_apis_reason_and_ends_with_1() {
     let platform = Platform::on(&postgres, "vm_platform_tool_5xx");
     let s = Scenario::start_with(&VmOptions::new().platform(&platform));
     let machine = Machine::new();
-    machine.sign_in(&s.vm, &alice());
+    machine.sign_in(&s.vm, &alice().in_groups(&["readers"]));
     machine.run(&["applications", "--json"]).ok_json();
     postgres.stop();
     for command in SIGNED_IN_COMMANDS {

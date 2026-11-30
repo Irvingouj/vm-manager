@@ -7,10 +7,11 @@
 use std::time::{Duration, Instant};
 
 use blackbox::admin::request_records;
+use blackbox::people::administrator;
 use blackbox::postgres::{Platform, PrivatePostgres};
 use blackbox::project::help_commands;
 use blackbox::resources::{admin_resource, delete_resource};
-use blackbox::scenario::{Scenario, administrator};
+use blackbox::scenario::Scenario;
 use blackbox::shared_database::token;
 use blackbox::sql::Sql;
 use blackbox::storage::{MARKETING, Storage, set_mode};

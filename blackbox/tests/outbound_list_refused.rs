@@ -11,11 +11,10 @@
 //! Acceptance criterion (ticket "Outbound calls"): "Only Platform
 //! administrators change the list."
 
-use blackbox::admin::{administrator, logged};
+use blackbox::admin::logged;
 use blackbox::assert_api_error;
-use blackbox::outbound_surface::{
-    HOSTS, add, alice, bob, change_records, entries, path_of, request, start,
-};
+use blackbox::outbound_surface::{HOSTS, add, change_records, entries, path_of, request, start};
+use blackbox::people::{administrator, alice, bob, mallory};
 use blackbox::scenario::ADMINISTRATORS;
 use blackbox::tool::bearer;
 use blackbox::{Response, User, Vm};
@@ -25,9 +24,9 @@ use blackbox::{Response, User, Vm};
 /// with the administrator's id and not its Group.
 fn not_administrators() -> Vec<User> {
     vec![
-        alice(),
+        alice().in_groups(&["staff"]),
         bob(),
-        User::new("mallory").in_groups(&["Platform-Admins", "platform-admins-x"]),
+        mallory().in_groups(&["Platform-Admins", "platform-admins-x"]),
         User::new(&administrator().id),
     ]
 }
@@ -50,7 +49,7 @@ fn entries_of_every_kind() -> Vec<String> {
 
 fn with_one() -> Vm {
     let vm = start();
-    vm.api_as(&alice())
+    vm.api_as(&alice().in_groups(&["staff"]))
         .create_application("board")
         .expect_status(201);
     add(&vm, "there.example.com");
@@ -166,14 +165,14 @@ fn an_entry_path_is_the_administrators_whatever_the_method_and_the_collection_ta
                 answer.describe()
             );
             // Anyone else: the refusal, before `405` and `400`.
-            for user in [alice(), bob()] {
+            for user in [alice().in_groups(&["staff"]), bob()] {
                 let answer = request(&vm, Some(&user), method, &path_of(entry)).send();
                 assert_refused(&answer, &format!("{}: {method} {entry:?}", user.id));
             }
         }
     }
     // The collection takes GET only: 405 for anyone signed in.
-    for user in [admin, alice(), bob()] {
+    for user in [admin, alice().in_groups(&["staff"]), bob()] {
         for method in ["POST", "PATCH", "PUT", "DELETE"] {
             let answer = request(&vm, Some(&user), method, HOSTS).send();
             assert_eq!(
@@ -201,7 +200,13 @@ fn an_empty_entry_is_malformed_for_put_and_delete_by_an_administrator() {
 #[test]
 fn not_an_administrator_comes_before_malformed() {
     let vm = with_one();
-    let answer = request(&vm, Some(&alice()), "PUT", &path_of("*.com")).send();
+    let answer = request(
+        &vm,
+        Some(&alice().in_groups(&["staff"])),
+        "PUT",
+        &path_of("*.com"),
+    )
+    .send();
     assert_refused(&answer, "alice PUT *.com");
     let answer = request(&vm, Some(&administrator()), "PUT", &path_of("*.com")).send();
     assert_api_error(&answer, 400, "malformed");
@@ -211,7 +216,7 @@ fn not_an_administrator_comes_before_malformed() {
 fn a_tool_credential_is_an_administrator_when_its_user_is_and_not_when_it_is_not() {
     let vm = with_one();
     let (admins, _) = vm.api_as(&administrator()).tool_credential();
-    let (others, _) = vm.api_as(&alice()).tool_credential();
+    let (others, _) = vm.api_as(&alice().in_groups(&["staff"])).tool_credential();
     let put = bearer(&vm, &path_of("by-credential.example.com"), &admins)
         .method("PUT")
         .send();

@@ -7,7 +7,8 @@
 //! `fixtures/sdk/outbound`, built with the SDK's tooling.
 
 use blackbox::http::Response;
-use blackbox::outbound::{OPEN_LOOPBACK, Origin, Outbound, Reply, Setup, bob};
+use blackbox::outbound::{OPEN_LOOPBACK, Origin, Outbound, Reply, Setup};
+use blackbox::people::bob;
 use blackbox::sdk::{SDK_REQUEST_TIMEOUT, built, install};
 use serde_json::Value;
 

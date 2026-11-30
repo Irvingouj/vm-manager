@@ -7,19 +7,12 @@
 
 use blackbox::api::{assert_served_by, marked_bundle, version_body};
 use blackbox::body::sha256_hex;
+use blackbox::people::{alice, mallory};
 use blackbox::{Api, Response, User, Vm, VmOptions, assert_api_error};
 use serde_json::{Value, json};
 
 fn vm() -> Vm {
     Vm::start(&VmOptions::new().stand_in_sign_in())
-}
-
-fn alice() -> User {
-    User::new("alice")
-}
-
-fn mallory() -> User {
-    User::new("mallory")
 }
 
 /// alice owns `theirs` (one Version, marked "alice"); mallory owns `mine`.

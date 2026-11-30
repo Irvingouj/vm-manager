@@ -12,7 +12,8 @@ use std::time::Duration;
 
 use blackbox::body::sha256_hex;
 use blackbox::outbound::listed;
-use blackbox::outbound::{APP, Reply, assert_failure, assert_resolved, bob, host_call_records};
+use blackbox::outbound::{APP, Reply, assert_failure, assert_resolved, host_call_records};
+use blackbox::people::bob;
 use serde_json::{Value, json};
 
 /// What the fixture's `bytes`, `arraybuffer`, `view` and `dataview` bodies

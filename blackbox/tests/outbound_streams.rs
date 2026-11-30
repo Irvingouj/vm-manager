@@ -15,10 +15,11 @@ use blackbox::body::{
 };
 use blackbox::outbound::listed;
 use blackbox::outbound::{
-    APP, OPEN_LOOPBACK, Origin, Outbound, Reply, Setup, allow_on, assert_resolved, bob,
+    APP, OPEN_LOOPBACK, Origin, Outbound, Reply, Setup, allow_on, assert_resolved,
     host_call_records, pattern_sha256,
 };
-use blackbox::storage::{FILE_WRITERS, MARKETING, Place, Storage, wanda};
+use blackbox::people::{bob, wanda};
+use blackbox::storage::{FILE_WRITERS, MARKETING, Place, Storage};
 use serde_json::{Value, json};
 
 /// 64 MiB, the size of the bodies that pass.
@@ -220,7 +221,7 @@ fn a_stored_files_body_given_as_a_calls_body_goes_from_the_directory_to_the_othe
     let (response, peak) = peak_rss_during(w.s.vm.pid(), || {
         w.s.vm
             .request(APP, "/send-file")
-            .as_user(&wanda())
+            .as_user(&wanda().in_groups(&[FILE_WRITERS]))
             .method("POST")
             .json(&json!({
                 "url": w.origin.url("/upload"), "method": "PUT",
@@ -266,7 +267,7 @@ fn an_answers_body_put_into_storage_lands_as_it_came_without_entering_the_memory
     let (response, peak) = peak_rss_during(w.s.vm.pid(), || {
         w.s.vm
             .request(APP, "/put-answer")
-            .as_user(&wanda())
+            .as_user(&wanda().in_groups(&[FILE_WRITERS]))
             .method("POST")
             .json(&json!({
                 "url": w.origin.url("/download"), "resource": MARKETING, "key": "from-outside.bin",
@@ -335,7 +336,7 @@ fn a_body_read_to_its_end_and_named_to_a_call_again_sends_nothing_of_another_bod
         let response =
             w.s.vm
                 .request(APP, "/send-drained")
-                .as_user(&wanda())
+                .as_user(&wanda().in_groups(&[FILE_WRITERS]))
                 .method("POST")
                 .json(&json!({
                     "url": w.origin.url(""), "resource": MARKETING, "source": source,
@@ -380,7 +381,7 @@ fn order(
     let response =
         w.s.vm
             .request(APP, "/order")
-            .as_user(&wanda())
+            .as_user(&wanda().in_groups(&[FILE_WRITERS]))
             .method("POST")
             .json(&json!({
                 "url": host.url(""), "resource": MARKETING, "kind": kind, "marker": marker,
@@ -582,7 +583,7 @@ fn a_marker_of_two_keys_given_to_a_call_is_refused_alike_whether_its_stream_was_
                 let response =
                     w.s.vm
                         .request(APP, &spec_path("/hand-two-keys", &spec))
-                        .as_user(&wanda())
+                        .as_user(&wanda().in_groups(&[FILE_WRITERS]))
                         .method("POST")
                         .body(&request_bytes)
                         .timeout(Duration::from_secs(45))
@@ -706,7 +707,7 @@ fn a_body_sent_by_its_stream_and_named_again_by_its_number_by_hand_is_not_sent_a
         let response =
             w.s.vm
                 .request(APP, &spec_path("/given-twice", &spec))
-                .as_user(&wanda())
+                .as_user(&wanda().in_groups(&[FILE_WRITERS]))
                 .method("POST")
                 .body(&request_bytes)
                 .timeout(Duration::from_secs(45))
@@ -882,7 +883,7 @@ fn a_refused_call_leaves_the_body_it_was_given_as_it_was() {
                     let response =
                         w.s.vm
                             .request(APP, &spec_path("/refused-then", &spec))
-                            .as_user(&wanda())
+                            .as_user(&wanda().in_groups(&[FILE_WRITERS]))
                             .method("POST")
                             .body(&request_bytes)
                             .timeout(Duration::from_secs(45))
@@ -997,7 +998,7 @@ fn a_body_given_to_a_call_and_read_at_once_is_sent_whole_or_rejected_and_the_rea
                 let response =
                     w.s.vm
                         .request(APP, &spec_path("/give-and-read", &spec))
-                        .as_user(&wanda())
+                        .as_user(&wanda().in_groups(&[FILE_WRITERS]))
                         .method("POST")
                         .body(&body)
                         .timeout(Duration::from_secs(45))
@@ -1114,7 +1115,7 @@ fn a_body_given_to_a_call_and_read_at_once_is_sent_whole_or_rejected_and_the_rea
         let response =
             w.s.vm
                 .request(APP, &spec_path("/give-and-read", &spec))
-                .as_user(&wanda())
+                .as_user(&wanda().in_groups(&[FILE_WRITERS]))
                 .method("POST")
                 .body(&body)
                 .timeout(Duration::from_secs(45))

@@ -162,6 +162,10 @@
 //! - [`wait`] is the rig's one way to wait for something outside the test:
 //!   look, pause, look again, within a time, with what the last look saw.
 //!
+//! - [`people`] is who the tests act as: a person by name in no Group
+//!   (`alice()`), the fixtures' installer and the Platform administrators;
+//!   the Groups a request needs are said at the request (`in_groups`).
+//!
 //! Every wait has a timeout, so a failing test fails within seconds and
 //! never hangs. Each test starts its own program on its own port, so tests
 //! run in parallel.
@@ -206,6 +210,7 @@ pub mod outbound_surface;
 pub mod own_database;
 pub mod own_tls;
 pub mod page;
+pub mod people;
 pub mod ports;
 pub mod postgres;
 pub mod program;

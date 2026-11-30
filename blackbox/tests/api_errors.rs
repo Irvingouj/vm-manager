@@ -8,20 +8,13 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use blackbox::api::{marked_bundle, version_body};
+use blackbox::people::{alice, bob};
 use blackbox::records::user_of;
-use blackbox::{Response, User, Vm, VmOptions, assert_api_error};
+use blackbox::{Response, Vm, VmOptions, assert_api_error};
 use serde_json::{Value, json};
 
 fn vm() -> Vm {
     Vm::start(&VmOptions::new().stand_in_sign_in())
-}
-
-fn alice() -> User {
-    User::new("alice")
-}
-
-fn bob() -> User {
-    User::new("bob")
 }
 
 #[test]

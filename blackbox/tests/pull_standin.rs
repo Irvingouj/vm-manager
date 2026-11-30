@@ -23,6 +23,7 @@ use blackbox::api::assert_api_error;
 use blackbox::local::{
     STANDIN_FIRST_LINE, standin_body, standin_file, standin_statements, statements_in_text,
 };
+use blackbox::people::rita;
 use blackbox::project::{Tree, squashed};
 use blackbox::scenario::{CONTACT, READERS};
 use blackbox::shared_database::token;
@@ -30,10 +31,6 @@ use blackbox::sql::Sql;
 use blackbox::structure::{IN_ANOTHER_ORDER, STOCK, Stock, body_with_structure};
 use blackbox::tool::Machine;
 use serde_json::json;
-
-fn rita() -> User {
-    User::new("rita").in_groups(&[READERS])
-}
 
 const MANIFEST: &str = r#"import { defineManifest } from "@vm/sdk";
 export default defineManifest({
@@ -172,7 +169,7 @@ fn rows(sql: &Sql, query: &str) -> Vec<Vec<String>> {
 #[test]
 fn the_structure_answer_has_the_standin_statements_and_the_resources_contact() {
     let stock = Stock::ready();
-    let answer = stock.pull_ok(&rita(), STOCK);
+    let answer = stock.pull_ok(&rita().in_groups(&[READERS]), STOCK);
     assert_eq!(
         answer["contact"],
         json!(CONTACT),
@@ -198,7 +195,7 @@ fn the_structure_answer_has_the_standin_statements_and_the_resources_contact() {
 #[test]
 fn the_statements_are_one_kind_after_another_in_the_stated_order() {
     let stock = Stock::ready();
-    let answer = stock.pull_ok(&rita(), STOCK);
+    let answer = stock.pull_ok(&rita().in_groups(&[READERS]), STOCK);
     let statements = standin_statements(&answer["standin_sql"]);
     let mut last = 0;
     for statement in &statements {
@@ -271,7 +268,7 @@ fn the_statements_are_one_kind_after_another_in_the_stated_order() {
 #[test]
 fn the_statements_make_an_empty_standin_with_the_structures_columns_keys_and_defaults() {
     let stock = Stock::ready();
-    let answer = stock.pull_ok(&rita(), STOCK);
+    let answer = stock.pull_ok(&rita().in_groups(&[READERS]), STOCK);
     let statements = standin_statements(&answer["standin_sql"]);
     let standin = empty_database();
     run_each(&standin, &statements);
@@ -356,9 +353,9 @@ fn the_same_structure_gives_the_same_statements_however_it_was_made() {
     let second = Stock::start_ordered(&IN_ANOTHER_ORDER);
     second.register(STOCK);
     second.scenario.grant(STOCK, READERS, "read");
-    let one = first.pull_ok(&rita(), STOCK);
-    let again = first.pull_ok(&rita(), STOCK);
-    let other = second.pull_ok(&rita(), STOCK);
+    let one = first.pull_ok(&rita().in_groups(&[READERS]), STOCK);
+    let again = first.pull_ok(&rita().in_groups(&[READERS]), STOCK);
+    let other = second.pull_ok(&rita().in_groups(&[READERS]), STOCK);
     assert!(
         !standin_statements(&one["standin_sql"]).is_empty(),
         "expected the stand-in's statements, got {}",
@@ -381,7 +378,7 @@ fn the_statements_hold_no_row_privilege_owner_comment_or_connection() {
         .db()
         .superuser()
         .batch("COMMENT ON TABLE sites IS 'a comment of the database''s'");
-    let answer = stock.pull_ok(&rita(), STOCK);
+    let answer = stock.pull_ok(&rita().in_groups(&[READERS]), STOCK);
     let text = standin_statements(&answer["standin_sql"]).join("\n");
     let mut markers = stock.markers();
     markers.push(("a row's value", stock.db().row_marker.clone()));
@@ -418,9 +415,9 @@ fn the_statements_hold_no_row_privilege_owner_comment_or_connection() {
 #[test]
 fn the_pull_writes_standin_sql_with_its_three_first_lines_and_the_statements() {
     let stock = Stock::ready();
-    let answer = stock.pull_ok(&rita(), STOCK);
+    let answer = stock.pull_ok(&rita().in_groups(&[READERS]), STOCK);
     let machine = Machine::new();
-    machine.sign_in(&stock.scenario.vm, &rita());
+    machine.sign_in(&stock.scenario.vm, &rita().in_groups(&[READERS]));
     let dir = project(&machine, "board");
     let printed = pull(&machine, &dir, STOCK).ok_json();
     let files = printed["files"].as_array().unwrap();
@@ -488,9 +485,9 @@ fn a_description_of_several_lines_breaks_nothing_in_what_a_pull_writes() {
         json!("The stock desk\nroom 4\n-- not a comment of the file;\nsecond floor");
     stock.scenario.register_body("stock", &body);
     stock.scenario.grant("stock", READERS, "read");
-    let answer = stock.pull_ok(&rita(), STOCK);
+    let answer = stock.pull_ok(&rita().in_groups(&[READERS]), STOCK);
     let machine = Machine::new();
-    machine.sign_in(&stock.scenario.vm, &rita());
+    machine.sign_in(&stock.scenario.vm, &rita().in_groups(&[READERS]));
     let dir = project(&machine, "board");
     pull(&machine, &dir, STOCK).ok_json();
     let text = fs::read_to_string(dir.join("resources/stock/standin.sql")).unwrap();
@@ -515,7 +512,7 @@ fn a_description_of_several_lines_breaks_nothing_in_what_a_pull_writes() {
 fn pulling_twice_leaves_standin_sql_as_it_was_and_a_changed_structure_rewrites_it() {
     let stock = Stock::ready();
     let machine = Machine::new();
-    machine.sign_in(&stock.scenario.vm, &rita());
+    machine.sign_in(&stock.scenario.vm, &rita().in_groups(&[READERS]));
     let dir = project(&machine, "board");
     pull(&machine, &dir, STOCK).ok_json();
     let before = Tree::of(&dir);
@@ -558,7 +555,7 @@ fn pulling_twice_leaves_standin_sql_as_it_was_and_a_changed_structure_rewrites_i
 fn a_standin_sql_the_tool_did_not_write_is_not_overwritten_and_nothing_is_written() {
     let stock = Stock::ready();
     let machine = Machine::new();
-    machine.sign_in(&stock.scenario.vm, &rita());
+    machine.sign_in(&stock.scenario.vm, &rita().in_groups(&[READERS]));
     let dir = project(&machine, "hand");
     fs::create_dir_all(dir.join("resources/stock")).unwrap();
     let hand_written = "-- Written by hand.\nCREATE TABLE mine (id integer);\n";
@@ -581,7 +578,7 @@ fn a_standin_sql_that_is_a_link_is_not_written_through() {
     use std::os::unix::fs::symlink;
     let stock = Stock::ready();
     let machine = Machine::new();
-    machine.sign_in(&stock.scenario.vm, &rita());
+    machine.sign_in(&stock.scenario.vm, &rita().in_groups(&[READERS]));
     let dir = project(&machine, "linked");
     let outside = machine.root().join("outside");
     fs::create_dir_all(&outside).unwrap();
@@ -611,7 +608,7 @@ fn a_refused_pull_writes_no_standin_and_leaves_an_earlier_one_as_it_was() {
     let stock = Stock::ready();
     let nora = User::new("nora").in_groups(&["elsewhere"]);
     let rita_machine = Machine::new();
-    rita_machine.sign_in(&stock.scenario.vm, &rita());
+    rita_machine.sign_in(&stock.scenario.vm, &rita().in_groups(&[READERS]));
     let nora_machine = Machine::new();
     nora_machine.sign_in(&stock.scenario.vm, &nora);
 

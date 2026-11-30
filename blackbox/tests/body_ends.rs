@@ -18,9 +18,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use blackbox::User;
-use blackbox::admin::{self, IN_FLIGHT_ALLOWED, administrator};
+use blackbox::admin::{self, IN_FLIGHT_ALLOWED};
 use blackbox::body::{BodyEnd, Framing, MIB, Raw, assert_framed_truly, memory_of, pattern_block};
 use blackbox::logs::wait_for_entry;
+use blackbox::people::{administrator, alice, bob};
 use blackbox::wait;
 use blackbox::{INSTALLER, Vm, fixture_bundle};
 
@@ -29,14 +30,6 @@ const APP: &str = "body-request";
 
 /// The fixture of the response-body routes.
 const ECHO: &str = "body-echo";
-
-fn bob() -> User {
-    User::new("bob").in_groups(&["staff"])
-}
-
-fn alice() -> User {
-    User::new("alice")
-}
 
 // ---------------------------------------------------------------------
 // 1. A disable comes before a body's `413` or `408`
@@ -57,7 +50,7 @@ fn disabled_while_the_body_is_quiet(quiet_before_disable: Duration) {
         "POST",
         "/read-one-then-sleep?ms=25000",
         &vm.host_of(APP),
-        Some(&bob()),
+        Some(&bob().in_groups(&["staff"])),
         Framing::Chunked,
         &[],
     );
@@ -74,7 +67,7 @@ fn disabled_while_the_body_is_quiet(quiet_before_disable: Duration) {
     raw.drain_body(Duration::from_secs(5), |b| body.extend_from_slice(b));
 
     // What a disabled Application answers, as a request made now sees it.
-    let plain = vm.get_as(&bob(), APP, "/never-reads");
+    let plain = vm.get_as(&bob().in_groups(&["staff"]), APP, "/never-reads");
     assert_ne!(plain.status, 200, "the Application is disabled");
     assert!(
         head.status != 408 && head.status != 413,
@@ -138,7 +131,7 @@ fn four_mib_requests(vm: &Vm, path: &str, count: usize, threads: usize) -> Vec<S
                         "POST",
                         path,
                         &vm.host_of(APP),
-                        Some(&bob()),
+                        Some(&bob().in_groups(&["staff"])),
                         Framing::Length(4 * MIB),
                         &[],
                     );
@@ -296,7 +289,7 @@ fn no_body_case(vm: &Vm, case: &NoBody<'_>) {
         case.method,
         case.target,
         &vm.host_of(ECHO),
-        Some(&bob()),
+        Some(&bob().in_groups(&["staff"])),
         framing,
         &[],
     );
@@ -336,7 +329,7 @@ fn no_body_case(vm: &Vm, case: &NoBody<'_>) {
         "GET",
         &format!("/text?body={}", encoded_marker(&marker)),
         &vm.host_of(ECHO),
-        Some(&bob()),
+        Some(&bob().in_groups(&["staff"])),
         None,
         Duration::from_secs(10),
     );
@@ -455,7 +448,7 @@ fn a_client_that_expects_100_continue_is_not_told_when_nobody_asks_for_the_body(
         "POST",
         "/never-reads",
         &vm.host_of(APP),
-        Some(&bob()),
+        Some(&bob().in_groups(&["staff"])),
         Framing::Length(MIB),
         &[("Expect", "100-continue")],
     );
@@ -480,7 +473,7 @@ fn a_client_that_expects_100_continue_is_told_only_after_the_code_ran_and_asked_
         "POST",
         "/sleep-then-read-all?ms=1000",
         &vm.host_of(APP),
-        Some(&bob()),
+        Some(&bob().in_groups(&["staff"])),
         Framing::Length(16),
         &[("Expect", "100-continue")],
     );
@@ -584,7 +577,7 @@ fn the_code_cannot_write_into_the_stream_the_host_feeds_and_the_body_arrives_as_
         "POST",
         "/write-into-host-stream",
         &vm.host_of(ECHO),
-        Some(&bob()),
+        Some(&bob().in_groups(&["staff"])),
         Some(&sent),
         Duration::from_secs(10),
     );
@@ -598,7 +591,7 @@ fn the_code_cannot_write_into_the_stream_the_host_feeds_and_the_body_arrives_as_
         "GET",
         "/text?body=next",
         &vm.host_of(ECHO),
-        Some(&bob()),
+        Some(&bob().in_groups(&["staff"])),
         None,
         Duration::from_secs(10),
     );
@@ -622,7 +615,7 @@ fn the_code_cannot_write_into_the_stream_the_host_feeds_when_no_length_is_stated
         "POST",
         "/write-into-host-stream",
         &vm.host_of(ECHO),
-        Some(&bob()),
+        Some(&bob().in_groups(&["staff"])),
         Framing::Chunked,
         &[],
     );
@@ -677,7 +670,14 @@ fn a_body_the_code_cancelled_is_never_sent_as_the_clients_bytes() {
                 } else {
                     Framing::Length(MIB)
                 };
-                raw.send_head("POST", route, &vm.host_of(ECHO), Some(&bob()), framing, &[]);
+                raw.send_head(
+                    "POST",
+                    route,
+                    &vm.host_of(ECHO),
+                    Some(&bob().in_groups(&["staff"])),
+                    framing,
+                    &[],
+                );
                 if whole {
                     raw.write(&sent).expect("the body is written");
                 }
@@ -724,7 +724,7 @@ fn a_body_the_code_cancelled_is_never_sent_as_the_clients_bytes() {
                         "GET",
                         "/text?body=next",
                         &vm.host_of(ECHO),
-                        Some(&bob()),
+                        Some(&bob().in_groups(&["staff"])),
                         None,
                         Duration::from_secs(10),
                     );
@@ -765,7 +765,7 @@ fn a_body_the_code_still_holds_a_reader_on_is_the_fixed_500_and_a_released_one_i
                 "POST",
                 route,
                 &vm.host_of(ECHO),
-                Some(&bob()),
+                Some(&bob().in_groups(&["staff"])),
                 Some(&block),
                 Duration::from_secs(10),
             );
@@ -800,7 +800,7 @@ fn a_body_the_code_still_holds_a_reader_on_is_the_fixed_500_and_a_released_one_i
                 "POST",
                 "/echo-read-then-give-back",
                 &vm.host_of(ECHO),
-                Some(&bob()),
+                Some(&bob().in_groups(&["staff"])),
                 Some(&block),
                 Duration::from_secs(10),
             );
@@ -847,7 +847,7 @@ fn cancelling_the_body_and_reading_after_it_do_not_ask_the_client_to_send_it() {
                 "POST",
                 route,
                 &vm.host_of(ECHO),
-                Some(&bob()),
+                Some(&bob().in_groups(&["staff"])),
                 Framing::Length(MIB),
                 &[("Expect", "100-continue")],
             );

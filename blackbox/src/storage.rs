@@ -39,10 +39,9 @@ use serde_json::{Map, Value, json};
 use crate::api::{Api, SOME_GIT_COMMIT};
 use crate::body::{Framing, Raw, hex};
 use crate::http::{Response, User};
+use crate::people::{administrator, rita, wanda};
 use crate::program::run_to_exit;
-use crate::scenario::{
-    ADMINISTRATORS, Expected, administrator, assert_entry, entries_for, the_one_entry,
-};
+use crate::scenario::{ADMINISTRATORS, Expected, assert_entry, entries_for, the_one_entry};
 use crate::shared_database::SharedDatabase;
 use crate::shared_database::token;
 use crate::vm::{INSTALLER, Vm, VmOptions, fixture_bundle};
@@ -95,21 +94,6 @@ pub const STORAGE_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The extended attribute that holds a file's content type.
 pub const CONTENT_TYPE_ATTRIBUTE: &str = "user.vibe.content-type";
-
-/// A User whose Groups hold `write` on [`MARKETING`].
-pub fn wanda() -> User {
-    User::new("wanda").in_groups(&[FILE_WRITERS])
-}
-
-/// A User whose Groups hold `read` on [`MARKETING`].
-pub fn rita() -> User {
-    User::new("rita").in_groups(&[FILE_READERS])
-}
-
-/// A User whose Groups hold nothing.
-pub fn nobody() -> User {
-    User::new("nobody").in_groups(&["no-access"])
-}
 
 /// Standard base64 with padding.
 pub fn b64(bytes: &[u8]) -> String {
@@ -350,7 +334,7 @@ impl Storage {
             Duration::from_millis(500),
             || {
                 self.post(
-                    &wanda(),
+                    &wanda().in_groups(&[FILE_WRITERS]),
                     STREAM_READ,
                     "/get-unread",
                     &json!({ "resource": MARKETING, "key": "ready-probe" }),
@@ -507,7 +491,7 @@ impl Storage {
 
     /// One call as [`wanda`] through [`FILES`]; the host's answer.
     pub fn as_writer(&self, call: &Value) -> Value {
-        self.one(&wanda(), FILES, call).1
+        self.one(&wanda().in_groups(&[FILE_WRITERS]), FILES, call).1
     }
 
     /// Puts `text` at `key` of [`MARKETING`] as [`wanda`], failing the test
@@ -534,7 +518,12 @@ impl Storage {
         if let Some(content_type) = content_type {
             body["content_type"] = json!(content_type);
         }
-        let (_, answer) = self.post(&wanda(), STREAM_PUT, "/put-buffer", &body);
+        let (_, answer) = self.post(
+            &wanda().in_groups(&[FILE_WRITERS]),
+            STREAM_PUT,
+            "/put-buffer",
+            &body,
+        );
         let answer = &answer["answer"];
         if !answer["ok"].is_object() {
             self.vm.fail(&format!(
@@ -549,7 +538,7 @@ impl Storage {
     /// `{ ok: <metadata>, isStream, read: { length, digest, chunks,
     /// maxChunk } }` (or `read.failed` when the stream failed).
     pub fn read(&self, key: &str) -> Value {
-        self.read_on(&rita(), MARKETING, key)
+        self.read_on(&rita().in_groups(&[FILE_READERS]), MARKETING, key)
     }
 
     /// A get of `key` of `resource` as `user` through [`STREAM_READ`]'s

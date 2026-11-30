@@ -18,13 +18,10 @@
 use blackbox::own_database::{
     ACTORS, Migration, Own, OwnDatabase, more_tables, own_execute, own_query, standard,
 };
+use blackbox::people::ann;
 use blackbox::scenario::assert_rows;
-use blackbox::{Response, User, assert_api_error};
+use blackbox::{Response, assert_api_error};
 use serde_json::json;
-
-fn ann() -> User {
-    User::new("ann").in_groups(&["staff"])
-}
 
 /// Fails unless `sent` is `422 migration-failed` naming `migration`, with
 /// this SQLSTATE and a `database_message` containing `message`.
@@ -61,7 +58,7 @@ fn write_rows(own: &Own) {
             )
         })
         .collect();
-    let (_, answers) = own.run(&ann(), "board", &calls);
+    let (_, answers) = own.run(&ann().in_groups(&["staff"]), "board", &calls);
     for answer in &answers {
         assert!(answer["ok"].is_object(), "{answer}");
     }
@@ -83,12 +80,12 @@ fn assert_nothing_changed(own: &Own, db: &OwnDatabase, before: &str, what: &str)
     );
     assert_eq!(own.api().application("board")["serving_version"], 1);
     assert_eq!(
-        own.serving(&ann(), "board"),
+        own.serving(&ann().in_groups(&["staff"]), "board"),
         1,
         "expected Version 1 still serving after {what}"
     );
     let (_, answer) = own.one(
-        &ann(),
+        &ann().in_groups(&["staff"]),
         "board",
         &own_query("application", "select count(*)::int4 as n from items"),
     );
@@ -110,7 +107,7 @@ fn assert_next_version_is_2(own: &Own, db: &OwnDatabase) {
         "expected the next Version after failed ones to be 2, with no number used up, in {record}"
     );
     assert!(db.has_table("extras"), "got {:?}", db.tables());
-    assert_eq!(own.serving(&ann(), "board"), 2);
+    assert_eq!(own.serving(&ann().in_groups(&["staff"]), "board"), 2);
 }
 
 #[test]
@@ -245,7 +242,7 @@ fn a_first_version_whose_migration_fails_is_422_and_records_no_version() {
         json!(null),
         "expected no serving Version"
     );
-    let response = own.vm.get_as(&ann(), "board", "/");
+    let response = own.vm.get_as(&ann().in_groups(&["staff"]), "board", "/");
     assert_eq!(
         response.status,
         404,
@@ -270,5 +267,5 @@ fn a_first_version_whose_migration_fails_is_422_and_records_no_version() {
         "got {:?}",
         db.tables()
     );
-    assert_eq!(own.serving(&ann(), "board"), 1);
+    assert_eq!(own.serving(&ann().in_groups(&["staff"]), "board"), 1);
 }

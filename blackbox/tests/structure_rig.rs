@@ -22,7 +22,14 @@
 //! - a `[lints]` table of `blackbox/Cargo.toml` that is not the workspace's
 //!   (`[workspace.lints]` of the root `Cargo.toml`) with exactly the lints of
 //!   [`RIG_ALLOWS`] set to `allow`: Cargo does not let a member add to the
-//!   workspace's table, so the rig holds a copy, and this keeps it the same.
+//!   workspace's table, so the rig holds a copy, and this keeps it the same;
+//! - a person defined by hand outside `blackbox/src/people.rs`: a function
+//!   (free or in an `impl`) whose body is only `User::new(..)` of a string
+//!   literal, a reference or a constant, or a call of a person of `people`,
+//!   with or without `.in_groups(..)`. The people the tests act as have one
+//!   home, and what differs (the Groups) is said at the call
+//!   (`people::alice().in_groups(&["staff"])`); a helper that makes a User
+//!   from a parameter (`crew(id)`, `user(n)`) is not a person and is allowed.
 //!
 //! Unlike the program's structure tests, nothing is skipped by `#[test]` or
 //! `cfg(test)`: the rig is test code throughout.
@@ -463,6 +470,230 @@ fn the_check_for_allows_reads_what_it_should() {
         ("fn f() { o.allow(&host); }", 0),
     ] {
         assert_eq!(allows(code), n, "{code}");
+    }
+}
+
+/// The rig's one home of the people the tests act as.
+const PEOPLE: &str = "blackbox/src/people.rs";
+
+/// Where a person is still defined by hand outside [`PEOPLE`], with the
+/// number and why.
+const PEOPLE_ALLOWED: [(&str, usize); 0] = [];
+
+/// How many functions of `source` are a person written by hand: a body that
+/// is only `User::new(..)` of a string literal or a constant (a name in
+/// capitals), or a person of [`PEOPLE`] (`people::alice()`, or `alice()`
+/// imported from it), with `.in_groups(..)` or not. Such a function hides
+/// what a request is made as behind a name that means other Groups in each
+/// file. A function that makes a User from its parameter or a generated
+/// name is not a person written by hand.
+fn hand_people(source: &str) -> usize {
+    /// The names a file imports from `people`.
+    fn imported(tree: &UseTree, under_people: bool, names: &mut BTreeSet<String>) {
+        match tree {
+            UseTree::Path(p) => imported(&p.tree, under_people || p.ident == "people", names),
+            UseTree::Name(n) if under_people => {
+                names.insert(n.ident.to_string());
+            }
+            UseTree::Rename(r) if under_people => {
+                names.insert(r.rename.to_string());
+            }
+            UseTree::Group(g) => {
+                for item in &g.items {
+                    imported(item, under_people, names);
+                }
+            }
+            UseTree::Name(_) | UseTree::Rename(_) | UseTree::Glob(_) => {}
+        }
+    }
+
+    /// A name in capitals: a constant.
+    fn is_constant(path: &syn::Path) -> bool {
+        path.segments.last().is_some_and(|s| {
+            let name = s.ident.to_string();
+            name.chars().any(|c| c.is_ascii_uppercase())
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        })
+    }
+
+    /// `"alice"`, `&"alice"`, `INSTALLER`, `crate::vm::INSTALLER`.
+    fn is_fixed_name(arg: &Expr) -> bool {
+        match arg {
+            Expr::Lit(l) => matches!(l.lit, syn::Lit::Str(_)),
+            Expr::Reference(r) => is_fixed_name(&r.expr),
+            Expr::Paren(p) => is_fixed_name(&p.expr),
+            Expr::Path(p) => is_constant(&p.path),
+            _ => false,
+        }
+    }
+
+    fn is_person(expr: &Expr, people: &BTreeSet<String>) -> bool {
+        match expr {
+            Expr::Paren(p) => is_person(&p.expr, people),
+            Expr::Group(g) => is_person(&g.expr, people),
+            Expr::MethodCall(m) if m.method == "in_groups" => is_person(&m.receiver, people),
+            Expr::Call(call) => {
+                let Expr::Path(p) = &*call.func else {
+                    return false;
+                };
+                let segments: Vec<String> = p
+                    .path
+                    .segments
+                    .iter()
+                    .map(|s| s.ident.to_string())
+                    .collect();
+                match segments.as_slice() {
+                    [.., user, new] if user == "User" && new == "new" => {
+                        call.args.len() == 1 && call.args.iter().all(is_fixed_name)
+                    }
+                    [.., module, _] if module == "people" => call.args.is_empty(),
+                    [name] => call.args.is_empty() && people.contains(name),
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn is_hand_person(block: &syn::Block, people: &BTreeSet<String>) -> bool {
+        match block.stmts.as_slice() {
+            [syn::Stmt::Expr(expr, None)] => is_person(expr, people),
+            _ => false,
+        }
+    }
+
+    struct People<'a> {
+        imported: &'a BTreeSet<String>,
+        found: usize,
+    }
+    impl<'ast> Visit<'ast> for People<'_> {
+        fn visit_item_fn(&mut self, f: &'ast ItemFn) {
+            if is_hand_person(&f.block, self.imported) {
+                self.found += 1;
+            }
+            visit::visit_item_fn(self, f);
+        }
+        fn visit_impl_item_fn(&mut self, f: &'ast syn::ImplItemFn) {
+            if is_hand_person(&f.block, self.imported) {
+                self.found += 1;
+            }
+            visit::visit_impl_item_fn(self, f);
+        }
+    }
+
+    struct Imports(BTreeSet<String>);
+    impl<'ast> Visit<'ast> for Imports {
+        fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
+            imported(&item.tree, false, &mut self.0);
+        }
+    }
+
+    let file = syn::parse_file(source).expect("a file of the rig parses");
+    let mut imports = Imports(BTreeSet::new());
+    imports.visit_file(&file);
+    let mut people = People {
+        imported: &imports.0,
+        found: 0,
+    };
+    people.visit_file(&file);
+    people.found
+}
+
+#[test]
+fn the_people_the_tests_act_as_are_the_people_module_s() {
+    let mut found = BTreeMap::new();
+    for (file, text) in rig_files() {
+        if file == PEOPLE {
+            continue;
+        }
+        let n = hand_people(&text);
+        if n > 0 {
+            found.insert(file, n);
+        }
+    }
+    hold(
+        "a person defined by hand (a function that is only `User::new(..)` of a fixed name, \
+         or a person of `people`, with `.in_groups(..)` or not)",
+        "Take the person from `blackbox::people` (`alice()`, `installer()`, \
+         `administrator()`) and say the Groups a request needs at the request: \
+         `alice().in_groups(&[\"staff\"])`. A name the tests share is added to `people.rs`; \
+         a function that defines a person by hand is listed here with its reason",
+        &found,
+        &PEOPLE_ALLOWED,
+    );
+}
+
+#[test]
+fn the_check_for_people_defined_by_hand_reads_what_it_should() {
+    for (code, n) in [
+        // A person by a literal or a constant, with Groups or not, by any
+        // path of `User`, in a function or a method.
+        ("fn alice() -> User { User::new(\"alice\") }", 1),
+        (
+            "fn alice() -> User { User::new(\"alice\").in_groups(&[\"staff\"]) }",
+            1,
+        ),
+        (
+            "fn rita() -> User { User::new(\"rita\").in_groups(&[READERS]) }",
+            1,
+        ),
+        ("fn alice() -> User { User::new(INSTALLER) }", 1),
+        ("fn alice() -> User { User::new(crate::vm::INSTALLER) }", 1),
+        (
+            "pub fn dana() -> crate::http::User { crate::http::User::new(\"dana\").in_groups(&[BUILDERS]) }",
+            1,
+        ),
+        (
+            "impl H { pub fn user() -> User { User::new(\"alice\") } }",
+            1,
+        ),
+        (
+            "#[test]\nfn t() { fn bob() -> User { User::new(\"bob\") } }",
+            1,
+        ),
+        // A person of `people` given Groups again, or only renamed.
+        (
+            "fn alice() -> User { people::alice().in_groups(&[\"staff\"]) }",
+            1,
+        ),
+        (
+            "use blackbox::people::alice;\nfn staff() -> User { alice().in_groups(&[\"staff\"]) }",
+            1,
+        ),
+        (
+            "use blackbox::people::{bob as b};\nfn bob() -> User { b() }",
+            1,
+        ),
+        (
+            "fn administrator() -> User { crate::people::administrator() }",
+            1,
+        ),
+        // A User made from a parameter or a generated name, a function that
+        // does more, a call of another module's function, a person made at
+        // the call.
+        (
+            "fn crew(id: &str) -> User { User::new(id).in_groups(&[CREW]) }",
+            0,
+        ),
+        (
+            "fn user(n: usize) -> User { User::new(&format!(\"user-{n}\")) }",
+            0,
+        ),
+        (
+            "fn user_for(actor: &str) -> User { if actor == \"user\" { alice() } else { bob() } }",
+            0,
+        ),
+        ("fn f() -> User { let u = User::new(\"alice\"); u }", 0),
+        ("fn f() -> User { other::alice() }", 0),
+        ("fn f() -> User { alice() }", 0),
+        (
+            "fn t() { vm.api_as(&User::new(\"alice\").in_groups(&[\"staff\"])); }",
+            0,
+        ),
+    ] {
+        assert_eq!(hand_people(code), n, "{code}");
     }
 }
 

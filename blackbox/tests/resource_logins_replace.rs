@@ -24,19 +24,19 @@ use std::time::{Duration, Instant};
 use blackbox::Response;
 use blackbox::api::assert_api_error;
 use blackbox::outbound_surface::DbProxy;
+use blackbox::people::{administrator, rita, wanda};
 use blackbox::resources::{
     Hanging, admin_resource, change_password, connections_of, drop_role, login_holding_nothing,
     login_json, put_connection, reader_direct, sessions_of, wait_for_no_sessions, writer_direct,
 };
-use blackbox::scenario::assert_error_kind;
+use blackbox::scenario::{READERS, WRITERS, assert_error_kind};
 use blackbox::sealed::{DEVOPS, Sealed, Stored};
 use blackbox::server_log::log_everything;
 use blackbox::shared_database::SharedDatabase;
 use blackbox::sql::Sql;
 use blackbox::storage::{MARKETING, Storage};
 use blackbox::transactions::{
-    APP, Target, Txs, VIEWER, assert_began, assert_ended, begin, commit, execute_in, outside, rita,
-    sleep, wanda,
+    APP, Target, Txs, VIEWER, assert_began, assert_ended, begin, commit, execute_in, outside, sleep,
 };
 use blackbox::wait;
 use serde_json::{Value, json};
@@ -50,7 +50,7 @@ fn put(t: &Txs, body: &Value) -> Response {
 /// Who a read operation on `devops` runs as, through `board` or `viewer`.
 fn who_reads(t: &Txs, application: &str) -> String {
     let (_, answers) = t.run(
-        &rita(),
+        &rita().in_groups(&[READERS]),
         application,
         &[outside(
             "query",
@@ -72,7 +72,7 @@ fn who_reads(t: &Txs, application: &str) -> String {
 /// Who a write on `devops` runs as through `board`, or the answer.
 fn who_writes(t: &Txs) -> Result<String, Value> {
     let (_, answers) = t.run(
-        &wanda(),
+        &wanda().in_groups(&[WRITERS, READERS]),
         APP,
         &[outside(
             "execute",
@@ -492,7 +492,7 @@ fn what_a_replacement_leaves_alone_is_the_grants_the_declared_access_and_the_log
     assert_eq!(record.len(), 1, "{record:?}");
     assert_eq!(record[0]["resource"], RESOURCE);
     assert_eq!(record[0]["members"], json!(["read"]));
-    assert_eq!(record[0]["by"], blackbox::scenario::administrator().id);
+    assert_eq!(record[0]["by"], administrator().id);
     put(&t, &json!({ "host": db.host(), "write": null })).expect_status(200);
     let record = records(&t, "resource-logins-replaced", 2);
     assert_eq!(record[1]["members"], json!(["host", "write"]), "{record:?}");
@@ -554,7 +554,7 @@ fn removing_the_write_login_ends_writes_but_an_open_transaction_finishes() {
     let (open, replaced) = thread::scope(|scope| {
         let open = scope.spawn(|| {
             t.run(
-                &wanda(),
+                &wanda().in_groups(&[WRITERS, READERS]),
                 APP,
                 &[
                     begin(target, "write", "w"),
@@ -592,7 +592,7 @@ fn removing_the_write_login_ends_writes_but_an_open_transaction_finishes() {
     );
     // After the 200 every write is refused, in every Application.
     let (_, answers) = t.run(
-        &wanda(),
+        &wanda().in_groups(&[WRITERS, READERS]),
         APP,
         &[
             outside(
@@ -722,7 +722,7 @@ fn a_resource_that_does_not_open_or_is_not_sealed_needs_a_whole_connection_and_i
             "{problem}: served after the 200: {read}"
         );
         let (_, written) = s.call(
-            &blackbox::scenario::administrator(),
+            &administrator(),
             blackbox::sealed::BOARD,
             &blackbox::scenario::op(
                 "query",

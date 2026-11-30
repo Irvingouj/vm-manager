@@ -42,20 +42,15 @@ use rustls::{ServerConfig, ServerConnection, StreamOwned};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::admin::administrator;
 use crate::body::{CHUNK, hex, pattern_block};
-use crate::http::{Response, User, first_header};
+use crate::http::{Response, first_header};
+use crate::people::{administrator, bob};
 use crate::tls::{Authority, Files, Identity};
 use crate::vm::{START_TIMEOUT, Vm, VmOptions, fixture_bundle};
 use crate::wait::poll_until;
 
 /// The fixture Application of these tests, and its name.
 pub const APP: &str = "outbound";
-
-/// The User who calls through it.
-pub fn bob() -> User {
-    User::new("bob")
-}
 
 /// How long a harness wait is, at most, for something the program does at
 /// once.

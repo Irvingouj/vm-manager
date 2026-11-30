@@ -10,10 +10,12 @@
 //! - a transaction rolled back leaves no history row.
 
 use blackbox::history::{Change, assert_change, assert_ids_increase, history_where};
+use blackbox::people::wanda;
+use blackbox::scenario::{READERS, WRITERS};
 use blackbox::shared_database::token;
 use blackbox::transactions::{
     APP, Target, Txs, assert_began, assert_ended, begin, commit, execute_in, in_tx_with, query_in,
-    rollback, wanda,
+    rollback,
 };
 use serde_json::json;
 
@@ -22,7 +24,7 @@ const IDENTITY: &str = "select user_id, application, actor, request from vm.iden
 #[test]
 fn the_identity_holds_for_the_whole_transaction_and_every_change_is_in_the_history() {
     let t = Txs::start();
-    let user = wanda();
+    let user = wanda().in_groups(&[WRITERS, READERS]);
     for actor in ["user", "application"] {
         let target = Target::Own(actor);
         let marker = format!("identity-{actor}-{}", token());
@@ -94,7 +96,7 @@ fn the_identity_holds_for_the_whole_transaction_and_every_change_is_in_the_histo
 #[test]
 fn a_read_transaction_on_the_own_database_has_the_identity_and_a_rolled_back_one_no_history() {
     let t = Txs::start();
-    let user = wanda();
+    let user = wanda().in_groups(&[WRITERS, READERS]);
     let marker = format!("rolled-identity-{}", token());
     let (response, answers) = t.run(
         &user,

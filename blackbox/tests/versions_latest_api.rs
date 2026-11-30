@@ -6,15 +6,12 @@
 
 use blackbox::api::marked_bundle;
 use blackbox::logs::{from_to, go_back};
+use blackbox::people::alice;
 use blackbox::{User, Vm, VmOptions, assert_api_error};
 use serde_json::Value;
 
 fn vm() -> Vm {
     Vm::start(&VmOptions::new().stand_in_sign_in())
-}
-
-fn alice() -> User {
-    User::new("alice")
 }
 
 fn numbers(versions: &Value) -> Vec<u64> {

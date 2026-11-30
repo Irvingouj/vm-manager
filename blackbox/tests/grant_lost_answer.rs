@@ -29,14 +29,14 @@ use blackbox::lost_answer::behind_a_proxy;
 use blackbox::lost_answer::lose_dropped;
 use blackbox::lost_answer::{HeldPostgres, LOST_WRITE_TIMEOUT, SETTLE, host_call_refused, quickly};
 use blackbox::lost_answer::{assert_lost, insert_note};
+use blackbox::people::{administrator, other_administrator};
 use blackbox::postgres::Platform;
 use blackbox::resources::{
     admin_resource, body, connection, encode_segment, grants_of_group, member_names, reader_direct,
     records_waited, revoke, writer_direct,
 };
 use blackbox::scenario::{
-    ADMINISTRATORS, CONTACT, Scenario, administrator, assert_executed, assert_refusal, assert_rows,
-    op, sql_on,
+    CONTACT, Scenario, assert_executed, assert_refusal, assert_rows, op, sql_on,
 };
 use blackbox::shared_database::{Login, token};
 use blackbox::wait;
@@ -49,10 +49,6 @@ const OTHERS: &str = "others";
 
 fn crew(id: &str) -> User {
     User::new(id).in_groups(&[CREW])
-}
-
-fn other_administrator() -> User {
-    User::new("other-admin").in_groups(&[ADMINISTRATORS])
 }
 
 /// `devops` over a read and a write login of their own, these Grants given

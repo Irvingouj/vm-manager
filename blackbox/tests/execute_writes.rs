@@ -12,16 +12,13 @@
 //! beside the other ten-second tests.)
 
 use blackbox::User;
+use blackbox::people::wanda;
 use blackbox::scenario::{
     Expected, RESOURCE, Scenario, WRITERS, assert_database_error, assert_entry, assert_executed,
     assert_limit, assert_malformed, execute_sql, lines, op, sql_on,
 };
 use blackbox::shared_database::token;
 use serde_json::{Value, json};
-
-fn wanda() -> User {
-    User::new("wanda").in_groups(&[WRITERS])
-}
 
 /// The rows of `answer` (an `{ ok: { rows } }`), sorted by their text, for
 /// statements whose `RETURNING` order Postgres does not promise.
@@ -36,7 +33,7 @@ fn insert_update_and_delete_succeed_and_are_there_afterwards() {
     let s = Scenario::writable();
     let title = format!("written-{}", token());
     let (response, answers) = s.run(
-        &wanda(),
+        &wanda().in_groups(&[WRITERS]),
         "board",
         &json!({ "calls": [
             op("execute", &json!({
@@ -129,7 +126,7 @@ fn an_inserted_row_stays_after_the_request_ends() {
     let s = Scenario::writable();
     let body = format!("kept-{}", token());
     let (_, answer) = s.execute(
-        &wanda(),
+        &wanda().in_groups(&[WRITERS]),
         "board",
         &json!({ "resource": RESOURCE, "sql": "insert into notes (body) values ($1) returning body", "params": [body] }),
     );
@@ -158,7 +155,7 @@ fn execute_runs_as_the_write_login_in_a_read_write_transaction() {
     let s = Scenario::writable();
     let marker = format!("as-writer-{}", token());
     let (_, answer) = s.execute(
-        &wanda(),
+        &wanda().in_groups(&[WRITERS]),
         "board",
         &sql_on(
             RESOURCE,
@@ -204,7 +201,11 @@ fn a_statement_that_fails_rolls_back_everything_it_did() {
         ("insert into staff_only values ('not allowed')", "42501"),
     ];
     let calls: Vec<Value> = cases.iter().map(|(sql, _)| execute_sql(sql)).collect();
-    let (response, answers) = s.run(&wanda(), "board", &json!({ "calls": calls }));
+    let (response, answers) = s.run(
+        &wanda().in_groups(&[WRITERS]),
+        "board",
+        &json!({ "calls": calls }),
+    );
     for ((sql, code), answer) in cases.iter().zip(&answers) {
         assert_database_error(answer, code, sql);
     }
@@ -228,7 +229,7 @@ fn a_statement_that_fails_rolls_back_everything_it_did() {
     }
     // The connection is fit for the next write.
     let (_, answer) = s.execute(
-        &wanda(),
+        &wanda().in_groups(&[WRITERS]),
         "board",
         &sql_on(
             RESOURCE,
@@ -249,7 +250,7 @@ fn a_statement_ended_at_the_row_or_byte_limit_rolls_back() {
     let s = Scenario::writable();
     let before = s.db.fingerprint();
     let (response, answers) = s.run(
-        &wanda(),
+        &wanda().in_groups(&[WRITERS]),
         "board",
         &json!({
             "calls": [
@@ -281,7 +282,7 @@ fn a_statement_ended_at_the_row_or_byte_limit_rolls_back() {
     }
     // Exactly 10,000 rows returned is within the limit, and committed.
     let (_, answers) = s.run(
-        &wanda(),
+        &wanda().in_groups(&[WRITERS]),
         "board",
         &json!({
             "calls": [execute_sql("insert into notes (body) select 'm' || g from generate_series(1, 10000) g returning id")],
@@ -325,7 +326,11 @@ fn malformed_arguments_to_execute_reach_no_database_and_have_no_entry() {
         json!({ "resource": RESOURCE, "sql": format!("{sql} returning $1"), "params": [[1]] }),
     ];
     let calls: Vec<Value> = cases.iter().map(|args| op("execute", args)).collect();
-    let (response, answers) = s.run(&wanda(), "board", &json!({ "calls": calls }));
+    let (response, answers) = s.run(
+        &wanda().in_groups(&[WRITERS]),
+        "board",
+        &json!({ "calls": calls }),
+    );
     for (args, answer) in cases.iter().zip(&answers) {
         assert_malformed(answer, &format!("execute with {args}"));
     }

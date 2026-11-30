@@ -16,6 +16,7 @@ use blackbox::admin::{log_page, platform_sql};
 use blackbox::api::version_body_declaring;
 use blackbox::deploy::signed_in;
 use blackbox::http::keys_of;
+use blackbox::people::{administrator, alice, rita, wanda, wendy};
 use blackbox::project::{Report, check, checked_project, manifest_ts};
 use blackbox::resources::{
     admin_resource, admin_resources, body, connection, delete_resource, location_body, login_json,
@@ -23,23 +24,14 @@ use blackbox::resources::{
     sessions_of, wait_for_no_sessions, writer_direct,
 };
 use blackbox::scenario::{
-    READERS, RESOURCE, Scenario, WRITERS, administrator, assert_error_kind, assert_refusal,
-    assert_rows, op, sql_on,
+    READERS, RESOURCE, Scenario, WRITERS, assert_error_kind, assert_refusal, assert_rows, op,
+    sql_on,
 };
 use blackbox::storage::{
     FILE_READERS, FILE_WRITERS, FILES, MARKETING, Storage, VIEWER, get, place, put, set_mode, tree,
-    wanda,
 };
 use blackbox::{INSTALLER, Response, User, assert_api_error, fixture_bundle};
 use serde_json::{Value, json};
-
-fn wendy() -> User {
-    User::new("wendy").in_groups(&[WRITERS, READERS])
-}
-
-fn alice() -> User {
-    User::new("alice").in_groups(&["staff"])
-}
 
 fn remove(s: &Scenario, name: &str) -> Response {
     delete_resource(&s.admin(), name)
@@ -168,7 +160,10 @@ fn it_is_404_again_after_a_200_and_everything_that_named_it_is_gone() {
         "{admin_list}"
     );
     assert_api_error(
-        &blackbox::structure::pull(&s.vm.api_as(&wendy()), RESOURCE),
+        &blackbox::structure::pull(
+            &s.vm.api_as(&wendy().in_groups(&[WRITERS, READERS])),
+            RESOURCE,
+        ),
         404,
         "not-found",
     );
@@ -179,12 +174,15 @@ fn from_the_200_on_operations_are_refused_not_registered_in_every_application() 
     let s = Scenario::writable();
     // Before: both Applications work.
     for application in ["board", "viewer"] {
-        let answer = query_one(&s, application, &wendy());
+        let answer = query_one(&s, application, &wendy().in_groups(&[WRITERS, READERS]));
         assert_rows(&answer, &["one"], &json!([[1]]), "before the removal");
     }
     remove(&s, RESOURCE).expect_status(200);
     for application in ["board", "viewer"] {
-        for user in [wendy(), alice()] {
+        for user in [
+            wendy().in_groups(&[WRITERS, READERS]),
+            alice().in_groups(&["staff"]),
+        ] {
             for operation in ["query", "execute"] {
                 let answer = s
                     .one(
@@ -249,7 +247,11 @@ fn the_name_is_free_again_with_no_grant_and_the_old_logins_are_not_used() {
     s.grant(RESOURCE, WRITERS, "write");
     s.install("board", "operations.js", &[(RESOURCE, "write")]);
     let who = sql_on(RESOURCE, "select current_user as who");
-    let (_, before) = s.one(&wendy(), "board", &op("query", &who));
+    let (_, before) = s.one(
+        &wendy().in_groups(&[WRITERS, READERS]),
+        "board",
+        &op("query", &who),
+    );
     assert_rows(
         &before,
         &["who"],
@@ -270,7 +272,11 @@ fn the_name_is_free_again_with_no_grant_and_the_old_logins_are_not_used() {
         json!([]),
         "a Group's old Grant does not come back: {grants}"
     );
-    let (_, refused) = s.one(&wendy(), "board", &op("query", &who));
+    let (_, refused) = s.one(
+        &wendy().in_groups(&[WRITERS, READERS]),
+        "board",
+        &op("query", &who),
+    );
     assert_refusal(
         &refused,
         "no-grant",
@@ -284,7 +290,11 @@ fn the_name_is_free_again_with_no_grant_and_the_old_logins_are_not_used() {
         "the old Grant does not come back",
     );
     s.grant(RESOURCE, WRITERS, "write");
-    let (_, now) = s.one(&wendy(), "board", &op("query", &who));
+    let (_, now) = s.one(
+        &wendy().in_groups(&[WRITERS, READERS]),
+        "board",
+        &op("query", &who),
+    );
     assert_rows(
         &now,
         &["who"],
@@ -292,7 +302,7 @@ fn the_name_is_free_again_with_no_grant_and_the_old_logins_are_not_used() {
         "the new read login, not the old one",
     );
     let (_, execute) = s.one(
-        &wendy(),
+        &wendy().in_groups(&[WRITERS, READERS]),
         "board",
         &op(
             "execute",
@@ -319,13 +329,13 @@ fn a_database_connections_are_closed_within_15_seconds_and_the_shared_database_i
     s.grant(RESOURCE, WRITERS, "write");
     s.install("board", "operations.js", &[(RESOURCE, "write")]);
     let (_, read) = s.one(
-        &wendy(),
+        &wendy().in_groups(&[WRITERS, READERS]),
         "board",
         &op("query", &sql_on(RESOURCE, "select 1 as one")),
     );
     assert_rows(&read, &["one"], &json!([[1]]), "the harness's own check");
     let (_, written) = s.one(
-        &wendy(),
+        &wendy().in_groups(&[WRITERS, READERS]),
         "board",
         &op(
             "execute",
@@ -382,7 +392,10 @@ fn a_resource_that_is_not_served_is_removed_all_the_same() {
 #[test]
 fn the_operation_logs_entries_stay_and_the_filter_answers_for_a_name_no_longer_registered() {
     let s = Scenario::writable();
-    for user in [wendy(), alice()] {
+    for user in [
+        wendy().in_groups(&[WRITERS, READERS]),
+        alice().in_groups(&["staff"]),
+    ] {
         query_one(&s, "board", &user);
     }
     let before = log_page(&s.vm, &format!("?resource={RESOURCE}&limit=100"));
@@ -438,11 +451,15 @@ fn a_body_is_not_looked_at_and_only_an_administrator_removes() {
     s.register("second");
     let path = "/v1/resources/second";
     // Someone who is not an administrator is refused and nothing is removed.
-    let refused = s.vm.api_as(&alice()).request(path).method("DELETE").send();
+    let refused =
+        s.vm.api_as(&alice().in_groups(&["staff"]))
+            .request(path)
+            .method("DELETE")
+            .send();
     assert_api_error(&refused, 403, "not-an-administrator");
     s.admin().get_resource("second").expect_status(200);
     let refused =
-        s.vm.api_as(&alice())
+        s.vm.api_as(&alice().in_groups(&["staff"]))
             .request("/v1/resources/ghost")
             .method("DELETE")
             .send();
@@ -512,7 +529,10 @@ fn a_storage_resources_answer_says_its_directory_was_cleaned_and_its_files_are_n
         "expected the files of a removed Resource never touched, and neither `.vibe-resource` nor an empty `.vibe-staging/` left"
     );
     // Every operation is refused, in every Application.
-    for (application, user) in [(FILES, wanda()), (VIEWER, blackbox::storage::rita())] {
+    for (application, user) in [
+        (FILES, wanda().in_groups(&[FILE_WRITERS])),
+        (VIEWER, rita().in_groups(&[FILE_READERS])),
+    ] {
         for call in [get(MARKETING, "a.txt"), put(MARKETING, "x.txt", "x", None)] {
             let (_, answer) = s.one(&user, application, &call);
             assert_refusal(
@@ -620,7 +640,11 @@ fn removed_at_once_and_gone(s: &Storage) -> Value {
         "expected the removal to be answered within 2 seconds: a directory that cannot be opened is not waited for, nothing is under way; it took {took:?}"
     );
     let cleaned = answer.json()["directory_cleaned"].clone();
-    let (_, refused) = s.one(&wanda(), FILES, &get(MARKETING, "a.txt"));
+    let (_, refused) = s.one(
+        &wanda().in_groups(&[FILE_WRITERS]),
+        FILES,
+        &get(MARKETING, "a.txt"),
+    );
     assert_refusal(
         &refused,
         "not-registered",
@@ -628,7 +652,9 @@ fn removed_at_once_and_gone(s: &Storage) -> Value {
         "an operation after the removal",
     );
     assert_api_error(
-        &s.vm.api_as(&wanda()).get_resource(MARKETING),
+        &s.vm
+            .api_as(&wanda().in_groups(&[FILE_WRITERS]))
+            .get_resource(MARKETING),
         404,
         "not-found",
     );
@@ -693,7 +719,11 @@ fn a_storage_resource_registered_again_has_no_grant_and_serves_the_same_files() 
     s.register(MARKETING);
     let grants = s.admin().list_grants(MARKETING).json();
     assert_eq!(grants["grants"], json!([]), "{grants}");
-    let (_, answer) = s.one(&wanda(), FILES, &get(MARKETING, "a.txt"));
+    let (_, answer) = s.one(
+        &wanda().in_groups(&[FILE_WRITERS]),
+        FILES,
+        &get(MARKETING, "a.txt"),
+    );
     assert_refusal(
         &answer,
         "no-grant",
@@ -707,7 +737,11 @@ fn a_storage_resource_registered_again_has_no_grant_and_serves_the_same_files() 
         "a Group's old Grant does not come back",
     );
     s.grant(MARKETING, FILE_WRITERS, "write");
-    let (_, answer) = s.one(&wanda(), FILES, &get(MARKETING, "a.txt"));
+    let (_, answer) = s.one(
+        &wanda().in_groups(&[FILE_WRITERS]),
+        FILES,
+        &get(MARKETING, "a.txt"),
+    );
     assert_eq!(answer["ok"]["size"], json!(4), "{answer}");
 }
 
@@ -756,7 +790,7 @@ fn delete_row_behind_the_programs_back(vm: &blackbox::Vm, name: &str) {
 /// After a write that found no row: the program has let the database
 /// Resource go.
 fn assert_database_resource_let_go(s: &Scenario) {
-    let refused = query_one(s, "board", &wendy());
+    let refused = query_one(s, "board", &wendy().in_groups(&[WRITERS, READERS]));
     assert_refusal(
         &refused,
         "not-registered",
@@ -764,7 +798,9 @@ fn assert_database_resource_let_go(s: &Scenario) {
         "an operation after a write that found no row",
     );
     assert_api_error(
-        &s.vm.api_as(&wendy()).get_resource(RESOURCE),
+        &s.vm
+            .api_as(&wendy().in_groups(&[WRITERS, READERS]))
+            .get_resource(RESOURCE),
         404,
         "not-found",
     );
@@ -773,7 +809,11 @@ fn assert_database_resource_let_go(s: &Scenario) {
 
 /// As [`assert_database_resource_let_go`], for the Storage Resource.
 fn assert_storage_resource_let_go(s: &Storage) {
-    let (_, refused) = s.one(&wanda(), FILES, &get(MARKETING, "a.txt"));
+    let (_, refused) = s.one(
+        &wanda().in_groups(&[FILE_WRITERS]),
+        FILES,
+        &get(MARKETING, "a.txt"),
+    );
     assert_refusal(
         &refused,
         "not-registered",
@@ -781,7 +821,9 @@ fn assert_storage_resource_let_go(s: &Storage) {
         "an operation after a write that found no row",
     );
     assert_api_error(
-        &s.vm.api_as(&wanda()).get_resource(MARKETING),
+        &s.vm
+            .api_as(&wanda().in_groups(&[FILE_WRITERS]))
+            .get_resource(MARKETING),
         404,
         "not-found",
     );

@@ -8,10 +8,11 @@
 //! platform database.
 
 use blackbox::Vm;
+use blackbox::people::{nobody, rita, wanda};
 use blackbox::scenario::assert_refusal;
 use blackbox::storage::{
-    FILES, FILES_CONTACT, MARKETING, Stopped, Storage, assert_read, head, kill, list, listed_names,
-    nobody, put, rita, terminate, wanda,
+    FILE_READERS, FILE_WRITERS, FILES, FILES_CONTACT, MARKETING, Stopped, Storage, assert_read,
+    head, kill, list, listed_names, put, terminate,
 };
 use serde_json::{Value, json};
 
@@ -87,22 +88,44 @@ fn survives(stop: fn(Vm) -> Stopped, what: &str) {
         3,
         "{what}: the list after the restart"
     );
-    assert!(s.one(&rita(), FILES, &head(MARKETING, "typed.bin")).1["ok"].is_object());
+    assert!(
+        s.one(
+            &rita().in_groups(&[FILE_READERS]),
+            FILES,
+            &head(MARKETING, "typed.bin")
+        )
+        .1["ok"]
+            .is_object()
+    );
     assert_refusal(
-        &s.one(&rita(), FILES, &put(MARKETING, "x", "x", None)).1,
+        &s.one(
+            &rita().in_groups(&[FILE_READERS]),
+            FILES,
+            &put(MARKETING, "x", "x", None),
+        )
+        .1,
         "no-grant",
         &json!({ "resource": MARKETING, "user": "rita", "needed": "write", "held": "read", "contact": FILES_CONTACT }),
         what,
     );
     assert_refusal(
-        &s.one(&nobody(), FILES, &head(MARKETING, "x")).1,
+        &s.one(
+            &nobody().in_groups(&["no-access"]),
+            FILES,
+            &head(MARKETING, "x"),
+        )
+        .1,
         "no-grant",
         &json!({ "resource": MARKETING, "user": "nobody", "needed": "read", "held": null, "contact": FILES_CONTACT }),
         what,
     );
     assert!(
-        s.one(&wanda(), FILES, &put(MARKETING, "after.txt", "after", None))
-            .1["ok"]
+        s.one(
+            &wanda().in_groups(&[FILE_WRITERS]),
+            FILES,
+            &put(MARKETING, "after.txt", "after", None)
+        )
+        .1["ok"]
             .is_object(),
         "{what}: a put after the restart"
     );

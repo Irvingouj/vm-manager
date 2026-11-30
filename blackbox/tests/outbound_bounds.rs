@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 
 use blackbox::body::{BodyEnd, Checksum, Framing, MIB, Raw, memory_of, peak_rss_during};
 use blackbox::outbound::listed;
-use blackbox::outbound::{APP, OPEN_LOOPBACK, Origin, Outbound, Reply, bob, pattern_sha256};
+use blackbox::outbound::{APP, OPEN_LOOPBACK, Origin, Outbound, Reply, pattern_sha256};
+use blackbox::people::bob;
 use blackbox::wait;
 use serde_json::Value;
 

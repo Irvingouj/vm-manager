@@ -25,16 +25,9 @@ use blackbox::history::{
     snapshot,
 };
 use blackbox::own_database::{ACTORS, Own, assert_ok, own_execute, own_query};
+use blackbox::people::{alice, bob};
 use blackbox::scenario::lines;
 use serde_json::{Value, json};
-
-fn alice() -> User {
-    User::new("alice")
-}
-
-fn bob() -> User {
-    User::new("bob")
-}
 
 /// Runs one `execute` as `actor` for `user`, failing unless it ran;
 /// returns the request's id and the answer.

@@ -38,10 +38,11 @@ use blackbox::User;
 use blackbox::body::hex;
 use blackbox::body::{BodyEnd, CHUNK, Framing, MIB, Raw, memory_of, pattern_block};
 use blackbox::http::Response;
+use blackbox::people::wanda;
 use blackbox::sdk::{SDK_REQUEST_TIMEOUT, built, install};
 use blackbox::storage::{
     FILE_READERS, FILE_WRITERS, MARKETING, STREAM_PUT, Storage, assert_host_calls, binary_with,
-    entries_by_request, fnv1a, sampled, staging_sizes, tree, wanda,
+    entries_by_request, fnv1a, sampled, staging_sizes, tree,
 };
 use blackbox::wait::eventually;
 use serde_json::{Value, json};
@@ -99,7 +100,7 @@ fn upload(s: &Storage, key: &str, size: u64) -> Raw {
         "POST",
         &put_request_body_path(key),
         &s.vm.host_of(STREAM_PUT),
-        Some(&wanda()),
+        Some(&wanda().in_groups(&[FILE_WRITERS])),
         Framing::Length(size),
         &[("content-type", "application/octet-stream")],
     );
@@ -385,7 +386,7 @@ fn every_body_kind_the_raw_interface_takes_lands_and_every_other_is_malformed() 
     // A string is written as UTF-8.
     let text = "héllo ☃ — a string body";
     let (_, answer) = s.post(
-        &wanda(),
+        &wanda().in_groups(&[FILE_WRITERS]),
         STREAM_PUT,
         "/put-string",
         &json!({ "resource": MARKETING, "key": "kinds/string.txt", "body": text }),
@@ -400,7 +401,7 @@ fn every_body_kind_the_raw_interface_takes_lands_and_every_other_is_malformed() 
     );
     // An empty string is an empty file.
     let (_, answer) = s.post(
-        &wanda(),
+        &wanda().in_groups(&[FILE_WRITERS]),
         STREAM_PUT,
         "/put-string",
         &json!({ "resource": MARKETING, "key": "kinds/empty-string.txt", "body": "" }),
@@ -414,7 +415,7 @@ fn every_body_kind_the_raw_interface_takes_lands_and_every_other_is_malformed() 
         ("/put-view", "kinds/view.bin"),
     ] {
         let (_, answer) = s.post(
-            &wanda(),
+            &wanda().in_groups(&[FILE_WRITERS]),
             STREAM_PUT,
             route,
             &json!({ "resource": MARKETING, "key": key, "hex": hex(&bytes) }),
@@ -436,7 +437,7 @@ fn every_body_kind_the_raw_interface_takes_lands_and_every_other_is_malformed() 
         .map(|c| hex(c))
         .collect();
     let (_, answer) = s.post(
-        &wanda(),
+        &wanda().in_groups(&[FILE_WRITERS]),
         STREAM_PUT,
         "/put-own-stream",
         &json!({ "resource": MARKETING, "key": "kinds/stream.bin", "hexChunks": chunks }),
@@ -452,7 +453,7 @@ fn every_body_kind_the_raw_interface_takes_lands_and_every_other_is_malformed() 
 
     // `null` is an empty file.
     let (_, answer) = s.post(
-        &wanda(),
+        &wanda().in_groups(&[FILE_WRITERS]),
         STREAM_PUT,
         "/put-none",
         &json!({ "resource": MARKETING, "key": "kinds/null.bin", "kind": "null" }),
@@ -469,7 +470,7 @@ fn every_body_kind_the_raw_interface_takes_lands_and_every_other_is_malformed() 
     let before = tree(&s.place.base);
     for kind in ["number", "undefined", "boolean", "object", "array", "blob"] {
         let (response, answer) = s.post(
-            &wanda(),
+            &wanda().in_groups(&[FILE_WRITERS]),
             STREAM_PUT,
             "/put-none",
             &json!({ "resource": MARKETING, "key": "kinds/none.bin", "kind": kind }),
@@ -488,7 +489,7 @@ fn every_body_kind_the_raw_interface_takes_lands_and_every_other_is_malformed() 
     }
     for route in ["/put-locked", "/put-read"] {
         let (response, answer) = s.post(
-            &wanda(),
+            &wanda().in_groups(&[FILE_WRITERS]),
             STREAM_PUT,
             route,
             &json!({ "resource": MARKETING, "key": "kinds/none.bin" }),
@@ -517,7 +518,7 @@ fn a_streams_chunks_may_be_of_any_size_and_the_file_has_the_same_bytes() {
         ));
     }
     let (response, answer) = s.post(
-        &wanda(),
+        &wanda().in_groups(&[FILE_WRITERS]),
         STREAM_PUT,
         "/put-own-stream",
         &json!({ "resource": MARKETING, "key": "sizes/any.bin", "sizes": sizes }),
@@ -552,7 +553,7 @@ fn every_body_kind_a_put_takes_through_the_sdk_and_every_one_it_refuses() {
     ] {
         let response =
             s.vm.request("sdk-files", &format!("/put?key={key}&as={as_kind}"))
-                .as_user(&wanda())
+                .as_user(&wanda().in_groups(&[FILE_WRITERS]))
                 .method("POST")
                 .header("content-type", "application/octet-stream")
                 .body(bytes)
@@ -583,7 +584,7 @@ fn every_body_kind_a_put_takes_through_the_sdk_and_every_one_it_refuses() {
     // `null` is an empty file, and so is a request with no body.
     let (_, answer) = ok_json(
         &s,
-        &wanda(),
+        &wanda().in_groups(&[FILE_WRITERS]),
         "sdk-files",
         "/put-null?key=sdk/null.bin",
         &json!({}),
@@ -592,7 +593,7 @@ fn every_body_kind_a_put_takes_through_the_sdk_and_every_one_it_refuses() {
     assert_eq!(std::fs::read(dir.join("sdk/null.bin")).unwrap(), b"");
     let response =
         s.vm.request("sdk-files", "/upload?key=sdk/no-body.bin")
-            .as_user(&wanda())
+            .as_user(&wanda().in_groups(&[FILE_WRITERS]))
             .method("POST")
             .timeout(SDK_REQUEST_TIMEOUT)
             .send();
@@ -609,7 +610,7 @@ fn every_body_kind_a_put_takes_through_the_sdk_and_every_one_it_refuses() {
     // the platform's glue; the file still holds every byte.
     let (_, answer) = ok_json(
         &s,
-        &wanda(),
+        &wanda().in_groups(&[FILE_WRITERS]),
         "sdk-files",
         "/own-stream?key=sdk/stream.bin&chunks=4&chunkSize=1048576",
         &json!({}),
@@ -641,7 +642,7 @@ fn every_body_kind_a_put_takes_through_the_sdk_and_every_one_it_refuses() {
     ] {
         let (response, answer) = ok_json(
             &s,
-            &wanda(),
+            &wanda().in_groups(&[FILE_WRITERS]),
             "sdk-files",
             &format!("/type-error?case={case}"),
             &json!({}),
@@ -673,7 +674,7 @@ fn a_stream_of_the_codes_own_that_errors_half_way_fails_body_failed_and_one_it_t
     for fail_at in [1, 2] {
         let key = format!("own/failed-{fail_at}.bin");
         let (response, answer) = s.post(
-            &wanda(),
+            &wanda().in_groups(&[FILE_WRITERS]),
             STREAM_PUT,
             "/put-own-stream",
             &json!({
@@ -699,7 +700,7 @@ fn a_stream_of_the_codes_own_that_errors_half_way_fails_body_failed_and_one_it_t
     // A put over a file already there leaves it as it was.
     s.put_ok("own/kept.bin", "kept", None);
     let (_, answer) = s.post(
-        &wanda(),
+        &wanda().in_groups(&[FILE_WRITERS]),
         STREAM_PUT,
         "/put-own-stream",
         &json!({
@@ -716,7 +717,7 @@ fn a_stream_of_the_codes_own_that_errors_half_way_fails_body_failed_and_one_it_t
     // put goes on to land the stream's bytes.
     let key = "own/locked.bin";
     let (_, answer) = s.post(
-        &wanda(),
+        &wanda().in_groups(&[FILE_WRITERS]),
         STREAM_PUT,
         "/put-own-stream",
         &json!({
@@ -753,7 +754,7 @@ fn a_stream_given_to_a_put_through_the_sdk_is_locked_and_cannot_be_cancelled() {
     let s = sdk_files();
     let (_, answer) = ok_json(
         &s,
-        &wanda(),
+        &wanda().in_groups(&[FILE_WRITERS]),
         "sdk-files",
         "/own-stream-cancel?key=sdk/locked.bin",
         &json!({}),
@@ -772,7 +773,7 @@ fn a_stream_given_to_a_put_through_the_sdk_is_locked_and_cannot_be_cancelled() {
     s.put_ok("sdk/failed.bin", "kept", None);
     let (_, failed) = ok_json(
         &s,
-        &wanda(),
+        &wanda().in_groups(&[FILE_WRITERS]),
         "sdk-files",
         "/own-stream?key=sdk/failed.bin&chunks=3&chunkSize=1024&failAt=1",
         &json!({}),
@@ -793,7 +794,7 @@ fn a_copy_moves_the_body_as_the_file_was_opened_not_as_the_key_is_now() {
     blackbox::storage::place(&s.dir(MARKETING).join("copy/a.txt"), copied_bytes);
     let (_, copied) = ok_json(
         &s,
-        &wanda(),
+        &wanda().in_groups(&[FILE_WRITERS]),
         "sdk-files",
         "/copy?from=copy/a.txt&to=copy/b.txt",
         &json!({}),
@@ -814,7 +815,7 @@ fn a_copy_moves_the_body_as_the_file_was_opened_not_as_the_key_is_now() {
     blackbox::storage::place(&s.dir(MARKETING).join("copy/source.bin"), &original);
     let replace_with = "replaced before the copy's put read it";
     let (_, answer) = s.post(
-        &wanda(),
+        &wanda().in_groups(&[FILE_WRITERS]),
         STREAM_PUT,
         "/copy-after-replace",
         &json!({
@@ -884,7 +885,7 @@ fn a_put_still_running_when_its_request_ends_is_given_up_and_lands_nothing() {
     let started = Instant::now();
     let response =
         s.vm.request(STREAM_PUT, "/put-own-stream")
-            .as_user(&wanda())
+            .as_user(&wanda().in_groups(&[FILE_WRITERS]))
             .method("POST")
             .json(&json!({
                 "resource": MARKETING,
@@ -984,7 +985,7 @@ fn a_body_read_to_its_end_or_cancelled_and_named_to_a_put_writes_nothing_of_anot
         let started = Instant::now();
         let response =
             s.vm.request(STREAM_PUT, "/named-again")
-                .as_user(&wanda())
+                .as_user(&wanda().in_groups(&[FILE_WRITERS]))
                 .method("POST")
                 .json(&json!({
                     "resource": MARKETING, "key": key, "bFirst": b_first,
@@ -1035,7 +1036,7 @@ fn a_body_read_to_its_end_or_cancelled_and_named_to_a_put_writes_nothing_of_anot
     assert!(problems.is_empty(), "{}", problems.join("\n"));
     // The program serves on.
     let (_, answer) = s.post(
-        &wanda(),
+        &wanda().in_groups(&[FILE_WRITERS]),
         STREAM_PUT,
         "/put-string",
         &json!({ "resource": MARKETING, "key": "after.txt", "body": "still serving" }),
@@ -1047,7 +1048,7 @@ fn a_body_read_to_its_end_or_cancelled_and_named_to_a_put_writes_nothing_of_anot
 fn a_marker_written_by_hand_never_names_the_body_of_another_stream() {
     let (s, _, b) = with_a_and_b();
     let (_, report) = s.post(
-        &wanda(),
+        &wanda().in_groups(&[FILE_WRITERS]),
         STREAM_PUT,
         "/hand-markers",
         &json!({ "resource": MARKETING, "count": 40 }),
@@ -1087,7 +1088,7 @@ fn a_marker_written_by_hand_never_names_the_body_of_another_stream() {
     assert!(problems.is_empty(), "{}", problems.join("\n"));
     // The program serves on.
     let (_, answer) = s.post(
-        &wanda(),
+        &wanda().in_groups(&[FILE_WRITERS]),
         STREAM_PUT,
         "/put-string",
         &json!({ "resource": MARKETING, "key": "after.txt", "body": "still serving" }),
@@ -1099,7 +1100,7 @@ fn a_marker_written_by_hand_never_names_the_body_of_another_stream() {
 fn put_order(s: &Storage, spec: &Value) -> Option<Value> {
     let response =
         s.vm.request(STREAM_PUT, "/put-order")
-            .as_user(&wanda())
+            .as_user(&wanda().in_groups(&[FILE_WRITERS]))
             .method("POST")
             .json(spec)
             .timeout(Duration::from_secs(45))
@@ -1226,7 +1227,7 @@ fn a_marker_with_pumped_length_or_an_extra_key_is_refused_alike_and_one_of_its_n
             });
             let response =
                 s.vm.request(STREAM_PUT, &query_path("/hand-two-keys", &spec))
-                    .as_user(&wanda())
+                    .as_user(&wanda().in_groups(&[FILE_WRITERS]))
                     .method("POST")
                     .body(&request_bytes)
                     .timeout(Duration::from_secs(45))
@@ -1360,7 +1361,7 @@ fn a_body_put_by_its_stream_and_named_again_by_its_number_by_hand_writes_nothing
         });
         let response =
             s.vm.request(STREAM_PUT, &query_path("/given-twice", &spec))
-                .as_user(&wanda())
+                .as_user(&wanda().in_groups(&[FILE_WRITERS]))
                 .method("POST")
                 .body(&request_bytes)
                 .timeout(Duration::from_secs(45))
@@ -1535,7 +1536,7 @@ fn a_refused_put_leaves_the_body_it_was_given_as_it_was() {
                     });
                     let response =
                         s.vm.request(STREAM_PUT, &query_path("/refused-then", &spec))
-                            .as_user(&wanda())
+                            .as_user(&wanda().in_groups(&[FILE_WRITERS]))
                             .method("POST")
                             .body(&request_bytes)
                             .timeout(Duration::from_secs(45))
@@ -1665,7 +1666,7 @@ fn a_body_given_to_a_put_and_read_at_once_is_written_whole_and_the_read_gets_not
                 });
                 let response =
                     s.vm.request(STREAM_PUT, &query_path("/give-and-read", &spec))
-                        .as_user(&wanda())
+                        .as_user(&wanda().in_groups(&[FILE_WRITERS]))
                         .method("POST")
                         .body(&body)
                         .timeout(Duration::from_secs(45))

@@ -7,16 +7,13 @@
 //! `malformed`; a parameter a path names, given twice, is `400`
 //! `malformed`; one it does not name is ignored, given twice too.
 
-use blackbox::admin::{self, LIST, OPERATION_LOG, administrator};
+use blackbox::admin::{self, LIST, OPERATION_LOG};
 use blackbox::api::marked_bundle;
+use blackbox::people::{administrator, alice};
 use blackbox::scenario::{RESOURCE, Scenario};
 use blackbox::sharing::{add, user};
 use blackbox::{User, Vm, assert_api_error};
 use serde_json::json;
-
-fn alice() -> User {
-    User::new("alice")
-}
 
 /// A program with the stand-in sign-in and a Platform administrators'
 /// Group; alice owns `board`, with one Version.

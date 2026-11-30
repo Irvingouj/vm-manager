@@ -20,11 +20,12 @@ use std::time::{Duration, Instant};
 use blackbox::admin::disable_ok;
 use blackbox::body::{Framing, Head, MIB, Raw, memory_of};
 use blackbox::http::Response;
+use blackbox::people::wanda;
 use blackbox::sdk::{SDK_REQUEST_TIMEOUT, built, install};
 use blackbox::storage::{
     FILE_BOUND, FILE_READERS, FILE_WRITERS, MARKETING, REQUEST_BODY_BOUND, STREAM_HOSTILE,
     STREAM_PUT, STREAM_READ, Storage, assert_invalid_key, assert_ok_metadata, fnv1a, place,
-    place_sparse, sampled, staging_sizes, tree, wanda,
+    place_sparse, sampled, staging_sizes, tree,
 };
 use blackbox::wait::eventually;
 use serde_json::{Value, json};
@@ -108,7 +109,13 @@ fn a_put_of_a_request_stating_more_than_5_gib_fails_limit_bytes_before_a_byte_is
         ("etc/x", "bytes"),
         ("fine.bin", "bytes"),
     ] {
-        let mut raw = stated(&s, STREAM_PUT, Some(&wanda()), key, Framing::Length(over));
+        let mut raw = stated(
+            &s,
+            STREAM_PUT,
+            Some(&wanda().in_groups(&[FILE_WRITERS])),
+            key,
+            Framing::Length(over),
+        );
         let began = Instant::now();
         let (head, body) = answered(&mut raw, Duration::from_secs(20));
         assert!(
@@ -151,7 +158,7 @@ fn a_request_stating_over_5_gib_and_64_kib_is_413_after_every_other_check_and_be
     let mut raw = stated(
         &s,
         STREAM_PUT,
-        Some(&wanda()),
+        Some(&wanda().in_groups(&[FILE_WRITERS])),
         "request/too-big.bin",
         Framing::Length(over),
     );
@@ -181,9 +188,13 @@ fn a_request_stating_over_5_gib_and_64_kib_is_413_after_every_other_check_and_be
         (
             "an Application that is not there",
             "no-such-application",
-            Some(wanda()),
+            Some(wanda().in_groups(&[FILE_WRITERS])),
         ),
-        ("a disabled Application", disabled, Some(wanda())),
+        (
+            "a disabled Application",
+            disabled,
+            Some(wanda().in_groups(&[FILE_WRITERS])),
+        ),
     ] {
         let control = {
             let mut raw = Raw::connect(s.vm.address());
@@ -219,7 +230,7 @@ fn a_request_stating_over_5_gib_and_64_kib_is_413_after_every_other_check_and_be
     let mut raw = stated(
         &s,
         STREAM_PUT,
-        Some(&wanda()),
+        Some(&wanda().in_groups(&[FILE_WRITERS])),
         "request/exact.bin",
         Framing::Length(REQUEST_BODY_BOUND),
     );
@@ -241,7 +252,7 @@ fn a_sparse_file_of_more_than_5_gib_is_not_opened_and_its_head_answers() {
     let dir = s.dir(MARKETING);
     place_sparse(&dir.join("hand/over.bin"), FILE_BOUND + 1);
     let (response, answer) = s.post(
-        &wanda(),
+        &wanda().in_groups(&[FILE_WRITERS]),
         STREAM_READ,
         "/get-unread",
         &json!({ "resource": MARKETING, "key": "hand/over.bin" }),
@@ -268,7 +279,7 @@ fn a_sparse_file_of_more_than_5_gib_is_not_opened_and_its_head_answers() {
     // Exactly the bound: the file is opened.
     place_sparse(&dir.join("hand/exact.bin"), FILE_BOUND);
     let (_, answer) = s.post(
-        &wanda(),
+        &wanda().in_groups(&[FILE_WRITERS]),
         STREAM_READ,
         "/get-unread",
         &json!({ "resource": MARKETING, "key": "hand/exact.bin" }),
@@ -296,7 +307,7 @@ fn a_sparse_file_of_more_than_5_gib_fails_the_sdks_get_with_limit_bytes() {
     place_sparse(&s.dir(MARKETING).join("hand/over.bin"), FILE_BOUND + 1);
     let response =
         s.vm.request("sdk-files", "/caught?case=get&key=hand/over.bin")
-            .as_user(&wanda())
+            .as_user(&wanda().in_groups(&[FILE_WRITERS]))
             .timeout(SDK_REQUEST_TIMEOUT)
             .send();
     assert_eq!(response.status, 200, "{}", response.describe());
@@ -317,7 +328,7 @@ fn sixteen_bodies_are_open_at_once_for_a_request_and_the_seventeenth_waits_5_sec
     let hold = |body: Value| {
         let request =
             s.vm.request(STREAM_READ, "/hold-bodies")
-                .as_user(&wanda())
+                .as_user(&wanda().in_groups(&[FILE_WRITERS]))
                 .method("POST")
                 .json(&body)
                 .timeout(Duration::from_secs(30));
@@ -353,7 +364,7 @@ fn sixteen_bodies_are_open_at_once_for_a_request_and_the_seventeenth_waits_5_sec
     let holder = hold(json!({ "resource": MARKETING, "keys": keys, "holdMs": 3_000 }));
     std::thread::sleep(Duration::from_millis(1_500));
     let (_, other) = s.post(
-        &wanda(),
+        &wanda().in_groups(&[FILE_WRITERS]),
         STREAM_READ,
         "/get-one",
         &json!({ "resource": MARKETING, "key": "held.txt" }),
@@ -418,7 +429,7 @@ fn five_hundred_and_twelve_bodies_are_open_in_the_program_and_one_more_waits_the
         .map(|application| {
             let request =
                 s.vm.request(application, "/hold-bodies")
-                    .as_user(&wanda())
+                    .as_user(&wanda().in_groups(&[FILE_WRITERS]))
                     .method("POST")
                     .json(&json!({ "resource": MARKETING, "keys": keys, "holdMs": 12_000 }))
                     .timeout(Duration::from_secs(40));
@@ -443,7 +454,7 @@ fn five_hundred_and_twelve_bodies_are_open_in_the_program_and_one_more_waits_the
     assert!(all_open, "expected 512 bodies opened within 10 seconds");
     let began = Instant::now();
     let (response, answer) = s.post(
-        &wanda(),
+        &wanda().in_groups(&[FILE_WRITERS]),
         fifth,
         "/get-one",
         &json!({ "resource": MARKETING, "key": "held.txt" }),
@@ -486,7 +497,7 @@ fn five_hundred_and_twelve_bodies_are_open_in_the_program_and_one_more_waits_the
     );
     // The places are free again once the holders' requests ended.
     let (_, answer) = s.post(
-        &wanda(),
+        &wanda().in_groups(&[FILE_WRITERS]),
         fifth,
         "/get-one",
         &json!({ "resource": MARKETING, "key": "held.txt" }),
@@ -520,7 +531,7 @@ fn a_body_whose_sending_ended_early_gives_back_its_place_so_more_than_512_may_be
                         "POST",
                         "/serve",
                         &host,
-                        Some(&wanda()),
+                        Some(&wanda().in_groups(&[FILE_WRITERS])),
                         Framing::Length(u64::try_from(body.len()).unwrap_or(0)),
                         &[],
                     );
@@ -546,7 +557,7 @@ fn a_body_whose_sending_ended_early_gives_back_its_place_so_more_than_512_may_be
     assert_eq!(served, 520);
     let began = Instant::now();
     let (_, answer) = s.post(
-        &wanda(),
+        &wanda().in_groups(&[FILE_WRITERS]),
         STREAM_READ,
         "/get-one",
         &json!({ "resource": MARKETING, "key": "big/dropped.bin" }),
@@ -563,7 +574,7 @@ fn sixteen_streams_of_the_codes_own_and_the_seventeenth_fails_unavailable_at_onc
     let s = Storage::ready_streams();
     let began = Instant::now();
     let (response, answer) = s.post(
-        &wanda(),
+        &wanda().in_groups(&[FILE_WRITERS]),
         STREAM_PUT,
         "/own-stream-puts",
         &json!({ "resource": MARKETING, "keyPrefix": "held", "count": 16 }),
@@ -617,7 +628,12 @@ fn the_runtimes_own_globals_throw_on_a_17th_stream_and_on_a_chunk_over_64_kib() 
     // limit is the request's own: a second request has 16 again.
     let s = Storage::ready_streams();
     for round in 0..2 {
-        let (_, answer) = s.post(&wanda(), STREAM_HOSTILE, "/globals", &json!({}));
+        let (_, answer) = s.post(
+            &wanda().in_groups(&[FILE_WRITERS]),
+            STREAM_HOSTILE,
+            "/globals",
+            &json!({}),
+        );
         assert_eq!(
             (
                 answer["defined"]["create"].as_str(),
@@ -679,7 +695,7 @@ fn a_hostile_application_opens_every_stream_and_writes_the_largest_chunks_within
     let bytes_each: usize = 4 * 1024 * 1024;
     let flood = |gets: usize, puts: usize, bytes_each: usize| {
         s.post(
-            &wanda(),
+            &wanda().in_groups(&[FILE_WRITERS]),
             STREAM_HOSTILE,
             "/flood",
             &json!({
@@ -764,7 +780,7 @@ fn a_chunk_larger_than_64_kib_is_cut_by_the_platform_and_the_file_has_the_same_b
     ] {
         let total: usize = sizes.iter().sum();
         let (_, answer) = s.post(
-            &wanda(),
+            &wanda().in_groups(&[FILE_WRITERS]),
             STREAM_HOSTILE,
             "/put-sizes",
             &json!({ "resource": MARKETING, "key": key, "sizes": sizes }),

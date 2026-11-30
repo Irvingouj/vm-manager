@@ -14,8 +14,9 @@ use blackbox::dashboard::{
     stand_in_options,
 };
 use blackbox::lost_answer::{HeldPostgres, LOST_WRITE_TIMEOUT, quickly};
-use blackbox::scenario::{CONTACT, Scenario, administrator};
-use blackbox::{User, Vm, assert_api_error};
+use blackbox::people::{administrator, alice};
+use blackbox::scenario::{CONTACT, Scenario};
+use blackbox::{Vm, assert_api_error};
 use serde_json::json;
 
 const APP: &str = "board";
@@ -23,14 +24,10 @@ const APP: &str = "board";
 /// Declares `crewdb` beside a Resource that is not registered.
 const MIXED: &str = "mixed";
 
-fn alice() -> User {
-    User::new("alice").in_groups(&["crew"])
-}
-
 /// (yours, standing, ask) of a Resource of `board` on its page on alice's
 /// Dashboard.
 fn standing(vm: &Vm, resource: &str) -> (String, String, Option<String>) {
-    let page = Dashboard::new(vm, &alice()).details(APP);
+    let page = Dashboard::new(vm, &alice().in_groups(&["crew"])).details(APP);
     let shown = page.resource(resource);
     (
         shown.yours.unwrap_or_default(),
@@ -49,12 +46,17 @@ fn while_a_grant_cannot_be_told_its_standing_is_unknown_and_then_what_the_databa
     s.grant("crewdb", "crew", "read");
     s.grant("steady", "crew", "read");
     let vm = &s.vm;
-    create(vm, &alice(), APP, None);
-    deploy(vm, &alice(), APP, &[("crewdb", "read"), ("steady", "read")]);
-    create(vm, &alice(), MIXED, None);
+    create(vm, &alice().in_groups(&["crew"]), APP, None);
     deploy(
         vm,
-        &alice(),
+        &alice().in_groups(&["crew"]),
+        APP,
+        &[("crewdb", "read"), ("steady", "read")],
+    );
+    create(vm, &alice().in_groups(&["crew"]), MIXED, None);
+    deploy(
+        vm,
+        &alice().in_groups(&["crew"]),
         MIXED,
         &[("crewdb", "read"), ("nowhere", "read")],
     );
@@ -63,7 +65,7 @@ fn while_a_grant_cannot_be_told_its_standing_is_unknown_and_then_what_the_databa
         "enough",
         "the harness's own check: crew holds read on crewdb"
     );
-    let list = Dashboard::new(vm, &alice()).list();
+    let list = Dashboard::new(vm, &alice().in_groups(&["crew"])).list();
     assert_attention(&list.listed(APP), "none", "before: board");
     assert_attention(&list.listed(MIXED), "not-registered", "before: mixed");
 
@@ -86,7 +88,7 @@ fn while_a_grant_cannot_be_told_its_standing_is_unknown_and_then_what_the_databa
 
     // Answered `200` within the bound of the API's reading, never held
     // until the write is settled: the Application's page, and the list.
-    let dashboard = Dashboard::new(vm, &alice());
+    let dashboard = Dashboard::new(vm, &alice().in_groups(&["crew"]));
     let target = format!("/applications/{APP}");
     let answer = quickly(
         vm,
@@ -159,7 +161,7 @@ fn while_a_grant_cannot_be_told_its_standing_is_unknown_and_then_what_the_databa
         ),
         "expected the Grant the database has once the write is settled, at the next request"
     );
-    let list = Dashboard::new(vm, &alice()).list();
+    let list = Dashboard::new(vm, &alice().in_groups(&["crew"])).list();
     assert_attention(&list.listed(APP), "missing-access", "after: board");
     assert_attention(
         &list.listed(MIXED),
@@ -173,8 +175,8 @@ fn a_change_of_sharing_whose_answer_is_lost_is_refused_503_unavailable() {
     let postgres = HeldPostgres::start();
     let platform = postgres.platform("vm_platform_dashboard_lost_share");
     let vm = Vm::start(&stand_in_options().platform(&platform));
-    create(&vm, &alice(), APP, None);
-    let dashboard = Dashboard::new(&vm, &alice());
+    create(&vm, &alice().in_groups(&["crew"]), APP, None);
+    let dashboard = Dashboard::new(&vm, &alice().in_groups(&["crew"]));
     let request = dashboard
         .share_request(APP, "user", "bob")
         .timeout(LOST_WRITE_TIMEOUT);

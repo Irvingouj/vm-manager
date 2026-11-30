@@ -15,21 +15,18 @@ use std::time::{Duration, Instant};
 
 use blackbox::api::{assert_api_error, assert_recent_rfc3339};
 use blackbox::lost_answer::HeldPostgres;
+use blackbox::people::{administrator, rita, wanda};
 use blackbox::resources::{
     admin_resource, admin_resources, body, connection, found_in, named_login, not_served,
     reader_body, secrets_of,
 };
-use blackbox::scenario::{READERS, Scenario, WRITERS, administrator};
+use blackbox::scenario::{READERS, Scenario, WRITERS};
 use blackbox::sealed::{DEVOPS, Sealed, Stored};
 use blackbox::shared_database::{SharedDatabase, find_port, token};
-use blackbox::storage::{FILES, MARKETING, Storage, get, wanda};
+use blackbox::storage::{FILE_WRITERS, FILES, MARKETING, Storage, get};
 use blackbox::wait::poll_until;
-use blackbox::{Response, User, VmOptions};
+use blackbox::{Response, VmOptions};
 use serde_json::{Value, json};
-
-fn rita() -> User {
-    User::new("rita").in_groups(&[READERS])
-}
 
 /// The names of a page, in order.
 fn names(page: &Value) -> Vec<String> {
@@ -166,7 +163,11 @@ fn a_storage_resource_whose_directory_cannot_be_used_is_not_usable_and_says_why(
     let s = Storage::ready();
     std::fs::remove_dir_all(s.dir(MARKETING)).unwrap();
     // The program finds out as it uses the directory.
-    let _ = s.one(&wanda(), FILES, &get(MARKETING, "anything"));
+    let _ = s.one(
+        &wanda().in_groups(&[FILE_WRITERS]),
+        FILES,
+        &get(MARKETING, "anything"),
+    );
     let answer = admin_resource(&s.admin(), MARKETING);
     answer.expect_status(200);
     let resource = answer.json();
@@ -403,11 +404,15 @@ fn the_list_has_no_credential_host_port_database_or_role_and_no_location_but_for
         s.admin().list_resources(),
         s.admin().get_resource("devops"),
         s.admin().list_grants("devops"),
-        s.vm.api_as(&rita()).list_resources(),
-        s.vm.api_as(&rita()).get_resource("devops"),
-        admin_resource(&s.vm.api_as(&rita()), "devops"),
+        s.vm.api_as(&rita().in_groups(&[READERS])).list_resources(),
+        s.vm.api_as(&rita().in_groups(&[READERS]))
+            .get_resource("devops"),
+        admin_resource(&s.vm.api_as(&rita().in_groups(&[READERS])), "devops"),
     ];
-    answers.push(admin_resources(&s.vm.api_as(&rita()), ""));
+    answers.push(admin_resources(
+        &s.vm.api_as(&rita().in_groups(&[READERS])),
+        "",
+    ));
     // The harness's own check that the administrators' answers are there to
     // search: the list and the one are `200`, the ghost `404`.
     answers[0].expect_status(200);
@@ -457,10 +462,11 @@ fn the_directory_is_in_the_administrators_answers_and_nowhere_else() {
         admin.list_resources(),
         admin.get_resource(MARKETING),
         admin.list_grants(MARKETING),
-        s.vm.api_as(&rita()).list_resources(),
-        s.vm.api_as(&rita()).get_resource(MARKETING),
-        admin_resource(&s.vm.api_as(&rita()), MARKETING),
-        admin_resources(&s.vm.api_as(&rita()), ""),
+        s.vm.api_as(&rita().in_groups(&[READERS])).list_resources(),
+        s.vm.api_as(&rita().in_groups(&[READERS]))
+            .get_resource(MARKETING),
+        admin_resource(&s.vm.api_as(&rita().in_groups(&[READERS])), MARKETING),
+        admin_resources(&s.vm.api_as(&rita().in_groups(&[READERS])), ""),
     ];
     for answer in &nowhere {
         assert!(
@@ -491,7 +497,7 @@ fn what_every_user_sees_of_a_resource_has_none_of_the_new_members() {
         "grants",
         "grants_more",
     ];
-    for user in [rita(), administrator()] {
+    for user in [rita().in_groups(&[READERS]), administrator()] {
         let api = s.vm.api_as(&user);
         let list = api.list_resources().json();
         let one = api.get_resource("devops").json();

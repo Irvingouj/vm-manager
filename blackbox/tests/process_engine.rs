@@ -31,6 +31,7 @@ use blackbox::engine_process::{
     started_of, wait_for_ended, wait_for_started,
 };
 use blackbox::logs::{from_to, go_back};
+use blackbox::people::alice;
 use blackbox::postgres::Platform;
 use blackbox::records::event;
 use blackbox::scenario::{RESOURCE, WRITERS, query_sql, resource_body_with_write};
@@ -55,10 +56,6 @@ fn locked() -> MutexGuard<'static, ()> {
     ONE_AT_A_TIME
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-fn alice() -> User {
-    User::new("alice")
 }
 
 fn options() -> VmOptions {

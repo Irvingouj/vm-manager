@@ -12,10 +12,11 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::admin::{self, administrator, logged};
+use crate::admin::{self, logged};
 use crate::api::{assert_json_content_type, assert_recent_rfc3339};
 use crate::http::{Request, Response, User};
 use crate::logs::encode;
+use crate::people::administrator;
 use crate::tool::Machine;
 use crate::vm::Vm;
 use crate::wait::poll_until;
@@ -29,16 +30,6 @@ pub const MOST: usize = 1000;
 /// A program with the stand-in sign-in and the administrators' Group.
 pub fn start() -> Vm {
     admin::start()
-}
-
-/// A signed-in User who is not a Platform administrator.
-pub fn alice() -> User {
-    User::new("alice").in_groups(&["staff"])
-}
-
-/// A signed-in User with no Group.
-pub fn bob() -> User {
-    User::new("bob")
 }
 
 /// The address of one entry, the entry percent-encoded as a path segment.

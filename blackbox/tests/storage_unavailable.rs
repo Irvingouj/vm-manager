@@ -16,11 +16,12 @@ use std::path::Path;
 use std::time::Duration;
 
 use blackbox::Vm;
+use blackbox::people::{nobody, wanda};
 use blackbox::records::event;
 use blackbox::scenario::Expected;
 use blackbox::storage::{
     FILE_READERS, FILE_WRITERS, FILES, MARKETING, Storage, assert_ok_metadata, assert_read,
-    assert_storage_entry, delete, get, head, list, put, storage_expected, terminate, tree, wanda,
+    assert_storage_entry, delete, get, head, list, put, storage_expected, terminate, tree,
 };
 use blackbox::wait::eventually;
 use serde_json::{Value, json};
@@ -105,7 +106,7 @@ fn calls() -> [(&'static str, Value, &'static str); 5] {
 /// entry.
 fn assert_every_operation_unavailable(s: &Storage, problem: &str) {
     for (operation, call, statement) in &calls() {
-        let (response, answer) = s.one(&wanda(), FILES, call);
+        let (response, answer) = s.one(&wanda().in_groups(&[FILE_WRITERS]), FILES, call);
         assert_eq!(
             answer["error"]["kind"], "unavailable",
             "{problem}: expected {operation} to fail {{ error: {{ kind: \"unavailable\" }} }}, got {answer}"
@@ -272,7 +273,11 @@ fn a_refused_operation_on_an_unavailable_resource_keeps_its_refusal() {
         place,
     };
     let answer = s
-        .one(&blackbox::storage::nobody(), FILES, &head(MARKETING, "x"))
+        .one(
+            &nobody().in_groups(&["no-access"]),
+            FILES,
+            &head(MARKETING, "x"),
+        )
         .1;
     assert_eq!(
         answer["refused"]["refusal"]["reason"], "no-grant",

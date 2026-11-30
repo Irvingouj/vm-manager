@@ -51,22 +51,6 @@ pub const GHOST: &str = "ghost";
 /// so that a test waits for what the host does on its own.
 pub const TX_REQUEST_TIMEOUT: Duration = Duration::from_secs(40);
 
-/// A User whose Groups hold `write` on `devops` and [`RO`], and `read` on
-/// `devops`.
-pub fn wanda() -> User {
-    User::new("wanda").in_groups(&[WRITERS, READERS])
-}
-
-/// A User whose Groups hold `read` on `devops` only.
-pub fn rita() -> User {
-    User::new("rita").in_groups(&[READERS])
-}
-
-/// A User whose Groups hold no Grant.
-pub fn nobody() -> User {
-    User::new("nobody").in_groups(&["no-access"])
-}
-
 /// `0003_stash`: a table where a request leaves a value for the harness
 /// (or another request) to read: `stash (k text PK, v text)`.
 pub fn stash() -> Migration {

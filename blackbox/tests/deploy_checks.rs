@@ -9,10 +9,11 @@
 use std::fs;
 
 use blackbox::deploy::{
-    BUILDERS, IMPORTS_NOWHERE_TS, NOWHERE_DTS, commit_all, dana, deploy, deploy_in_words,
-    deploy_project, init_repository, project_tree, signed_in,
+    BUILDERS, IMPORTS_NOWHERE_TS, NOWHERE_DTS, commit_all, deploy, deploy_in_words, deploy_project,
+    init_repository, project_tree, signed_in,
 };
 use blackbox::generate::{Generated, generate};
+use blackbox::people::dana;
 use blackbox::project::{NOTES_SCHEMA_TS, Report, check, manifest_ts, type_errors};
 use blackbox::scenario::Scenario;
 use blackbox::sdk::TempProject;
@@ -59,7 +60,10 @@ fn assert_fails_as_the_check(
         Vec::<String>::new(),
         "expected nothing written in the project"
     );
-    let answer = scenario.vm.api_as(&dana()).get_application(name);
+    let answer = scenario
+        .vm
+        .api_as(&dana().in_groups(&[BUILDERS]))
+        .get_application(name);
     assert_eq!(
         answer.status,
         404,
@@ -220,7 +224,7 @@ fn a_project_that_type_checks_and_does_not_bundle_is_build_failed() {
     assert_eq!(
         scenario
             .vm
-            .api_as(&dana())
+            .api_as(&dana().in_groups(&[BUILDERS]))
             .get_application("unbuilt-board")
             .status,
         404,
@@ -248,7 +252,7 @@ fn a_version_over_16_mib_is_too_large_and_nothing_is_kept() {
     commit_all(&project.dir, "a large migration");
     let run = deploy(&machine, &project.dir, &[]);
     run.json_error(1, "too-large");
-    let api = scenario.vm.api_as(&dana());
+    let api = scenario.vm.api_as(&dana().in_groups(&[BUILDERS]));
     let answer = api.get_application("large-board");
     if answer.status == 200 {
         assert_eq!(

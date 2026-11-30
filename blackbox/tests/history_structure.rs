@@ -51,8 +51,9 @@ use blackbox::history_structure::{
     assert_structure_rows, newest_first, send_chronicle, structure_entries,
 };
 use blackbox::own_database::{Migration, assert_ok, own_execute};
-use blackbox::scenario::lines;
-use blackbox::sdk::{ann, d};
+use blackbox::people::ann;
+use blackbox::scenario::{READERS, WRITERS, lines};
+use blackbox::sdk::d;
 use blackbox::sdk_history::{
     HistoryCall, SEED_MIGRATION, Want, assert_change as assert_sdk_change,
     assert_ids_are_history_rows, assert_ids_decrease, assert_one_history_entry_under, chronicle,
@@ -780,7 +781,7 @@ fn a_table_rewritten_with_no_column_type_entry_to_say_why_is_an_entry() {
 #[test]
 fn through_the_sdk_a_structure_entry_is_a_change_of_kind_structure() {
     let sdk = chronicle();
-    let user = ann();
+    let user = ann().in_groups(&[READERS, WRITERS]);
     let full =
         |actor: &str, key: Option<Value>, options: Option<Value>| -> (Response, Vec<Value>) {
             let mut path = format!("/history/full?as={actor}&table=reshaped");

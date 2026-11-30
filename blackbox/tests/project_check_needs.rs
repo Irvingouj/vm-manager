@@ -10,6 +10,7 @@
 use std::fs;
 use std::time::Duration;
 
+use blackbox::people::bea;
 use blackbox::project::{
     CHECK_TIMEOUT, KillOnDrop, NODE_20, NOTES_SCHEMA_TS, Report, Tree, check, check_args,
     check_in_words, checked_project, escapes_in, generate_migrations, manifest_ts, pids_in,
@@ -17,17 +18,13 @@ use blackbox::project::{
 };
 use blackbox::scenario::{Scenario, resource_body_with_write};
 use blackbox::tool::{Broken, Machine};
-use blackbox::{User, Vm, VmOptions, wait};
+use blackbox::{Vm, VmOptions, wait};
 use serde_json::json;
-
-fn bea() -> User {
-    User::new("bea").in_groups(&["builders"])
-}
 
 fn signed_in() -> (Vm, Machine) {
     let vm = Vm::start(&VmOptions::new().stand_in_sign_in());
     let machine = Machine::new();
-    machine.sign_in(&vm, &bea());
+    machine.sign_in(&vm, &bea().in_groups(&["builders"]));
     (vm, machine)
 }
 
@@ -295,7 +292,7 @@ fn the_installations_text_is_printed_as_any_text_not_the_tools_own() {
     let vm = blackbox::storage::terminate(vm).start();
     let scenario = Scenario { vm, db };
     let machine = Machine::new();
-    machine.sign_in(&scenario.vm, &bea());
+    machine.sign_in(&scenario.vm, &bea().in_groups(&["builders"]));
     let project = checked_project("needs-escaped-contact");
     project.write(
         "manifest.ts",

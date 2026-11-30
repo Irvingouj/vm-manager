@@ -86,7 +86,7 @@ fn a_call_with_no_request_in_flight_is_refused_no_request_at_load_and_after_the_
     let origin = o.origin();
     o.allow(&origin.host());
     let at_load: Value =
-        o.vm.get_as(&blackbox::outbound::bob(), APP, "/at-load")
+        o.vm.get_as(&blackbox::people::bob(), APP, "/at-load")
             .json();
     assert_refused(
         &at_load["atLoad"],
@@ -95,7 +95,7 @@ fn a_call_with_no_request_in_flight_is_refused_no_request_at_load_and_after_the_
         "a call made while the script loads",
     );
     let started = o.vm.get_as(
-        &blackbox::outbound::bob(),
+        &blackbox::people::bob(),
         APP,
         &format!("/after-request?url={}", origin.url("/after")),
     );
@@ -485,7 +485,7 @@ fn a_change_of_the_list_takes_effect_at_the_next_call_both_ways_with_nothing_dep
     let origin = o.origin();
     origin.always(Reply::ok(b"hello"));
     let version_before =
-        o.vm.api_as(&blackbox::outbound::bob())
+        o.vm.api_as(&blackbox::people::bob())
             .get_application(APP)
             .json();
 
@@ -516,7 +516,7 @@ fn a_change_of_the_list_takes_effect_at_the_next_call_both_ways_with_nothing_dep
         "expected exactly the two allowed calls to arrive"
     );
     let version_after =
-        o.vm.api_as(&blackbox::outbound::bob())
+        o.vm.api_as(&blackbox::people::bob())
             .get_application(APP)
             .json();
     assert_eq!(

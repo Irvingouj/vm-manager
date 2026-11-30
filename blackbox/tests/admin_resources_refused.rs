@@ -10,17 +10,14 @@
 //! of administrators).
 
 use blackbox::api::send;
+use blackbox::people::{administrator, alice};
 use blackbox::resources::admin_resource;
-use blackbox::scenario::{ADMINISTRATORS, RESOURCE, Scenario, administrator};
+use blackbox::scenario::{ADMINISTRATORS, RESOURCE, Scenario};
 use blackbox::{User, assert_api_error};
-
-fn alice() -> User {
-    User::new("alice").in_groups(&["staff"])
-}
 
 fn not_administrators() -> Vec<User> {
     vec![
-        alice(),
+        alice().in_groups(&["staff"]),
         User::new("mallory").in_groups(&["Platform-Admins", "platform-admins-x"]),
         User::new(&administrator().id),
         // The Resource's owner, as it is written in the registration.
@@ -142,13 +139,25 @@ fn past_64_kib_is_413_for_everyone_and_under_it_403_whatever_the_body() {
     let at = format!("{}{}", r#"{"contact":"x"}"#, " ".repeat(64 * 1024 - 15));
     assert_eq!(at.len(), 64 * 1024);
     for (path, method) in &paths {
-        for user in [alice(), administrator()] {
+        for user in [alice().in_groups(&["staff"]), administrator()] {
             let answer = send(&s.vm, Some(&user), path, method, Some(&over));
             assert_api_error(&answer, 413, "too-large");
         }
-        let answer = send(&s.vm, Some(&alice()), path, method, Some(&at));
+        let answer = send(
+            &s.vm,
+            Some(&alice().in_groups(&["staff"])),
+            path,
+            method,
+            Some(&at),
+        );
         assert_api_error(&answer, 403, "not-an-administrator");
-        let answer = send(&s.vm, Some(&alice()), path, method, Some("not json"));
+        let answer = send(
+            &s.vm,
+            Some(&alice().in_groups(&["staff"])),
+            path,
+            method,
+            Some("not json"),
+        );
         assert_api_error(&answer, 403, "not-an-administrator");
     }
 }
@@ -179,7 +188,13 @@ fn a_name_no_resource_could_have_is_404_for_an_administrator_on_every_new_path()
             "not-found",
         );
         assert_api_error(
-            &send(&s.vm, Some(&alice()), path, method, body),
+            &send(
+                &s.vm,
+                Some(&alice().in_groups(&["staff"])),
+                path,
+                method,
+                body,
+            ),
             403,
             "not-an-administrator",
         );
@@ -211,7 +226,7 @@ fn someone_not_signed_in_gets_the_plain_401_everywhere() {
 #[test]
 fn one_path_two_kinds_of_request_get_stays_open_and_the_rest_is_405_for_anyone() {
     let s = world();
-    for user in [alice(), administrator()] {
+    for user in [alice().in_groups(&["staff"]), administrator()] {
         // `GET` is for every signed-in User, as before.
         let answer = send(
             &s.vm,
@@ -248,7 +263,7 @@ fn one_path_two_kinds_of_request_get_stays_open_and_the_rest_is_405_for_anyone()
     for method in ["PATCH", "DELETE"] {
         let answer = send(
             &s.vm,
-            Some(&alice()),
+            Some(&alice().in_groups(&["staff"])),
             &format!("/v1/resources/{RESOURCE}"),
             method,
             Some("{}"),
@@ -329,12 +344,18 @@ fn past_64_kib_is_413_for_everyone_on_the_administrators_listings_too() {
         "/v1/admin/resources".to_owned(),
         format!("/v1/admin/resources/{RESOURCE}"),
     ] {
-        for user in [alice(), administrator()] {
+        for user in [alice().in_groups(&["staff"]), administrator()] {
             let answer = send(&s.vm, Some(&user), &path, "GET", Some(&over));
             assert_api_error(&answer, 413, "too-large");
         }
         assert_api_error(
-            &send(&s.vm, Some(&alice()), &path, "GET", Some(&at)),
+            &send(
+                &s.vm,
+                Some(&alice().in_groups(&["staff"])),
+                &path,
+                "GET",
+                Some(&at),
+            ),
             403,
             "not-an-administrator",
         );

@@ -34,14 +34,14 @@ use blackbox::lost_answer::behind_a_proxy;
 use blackbox::lost_answer::lose_dropped;
 use blackbox::lost_answer::{HeldPostgres, LOST_WRITE_TIMEOUT, SETTLE, host_call_refused, quickly};
 use blackbox::lost_answer::{assert_lost, insert_note};
+use blackbox::people::{administrator, nora};
 use blackbox::postgres::{Platform, PrivatePostgres};
 use blackbox::resources::{
     admin_resource, body, connection, connections_of, drop_role, login_json, reader_direct,
     sent_by_login, writer_direct,
 };
 use blackbox::scenario::{
-    CONTACT, Scenario, administrator, assert_error_kind, assert_executed, assert_refusal,
-    assert_rows, op, sql_on,
+    CONTACT, Scenario, assert_error_kind, assert_executed, assert_refusal, assert_rows, op, sql_on,
 };
 use blackbox::server_log::log_everything;
 use blackbox::shared_database::{Login, token};
@@ -57,11 +57,6 @@ const CREW: &str = "crew";
 /// can be found.
 fn crew(id: &str) -> User {
     User::new(id).in_groups(&[CREW])
-}
-
-/// A User no Grant reaches.
-fn nora() -> User {
-    User::new("nora").in_groups(&["elsewhere"])
 }
 
 /// The setting: `devops` registered with a read login and a write login
@@ -466,14 +461,14 @@ fn a_contact_change_that_lands_after_its_503_is_named_in_the_next_no_grant() {
 
     let before = call(
         vm,
-        &nora(),
+        &nora().in_groups(&["elsewhere"]),
         &op("query", &sql_on(RESOURCE, "select 1 as one")),
         "before the change",
     );
     assert_refusal(
         &before,
         "no-grant",
-        &no_grant(&nora(), "read", CONTACT),
+        &no_grant(&nora().in_groups(&["elsewhere"]), "read", CONTACT),
         "the harness's own check: the old contact before the change",
     );
 
@@ -522,7 +517,7 @@ fn a_contact_change_that_never_lands_leaves_the_old_contact_in_the_next_no_grant
         "the change of the contact whose connection is held",
     );
     proxy.fail();
-    let user = nora();
+    let user = nora().in_groups(&["elsewhere"]);
     let answer = wait::poll_until(
         SETTLE,
         Duration::from_millis(300),

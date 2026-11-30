@@ -13,8 +13,8 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
-use blackbox::User;
 use blackbox::own_database::{Migration, Own, own_query, standard};
+use blackbox::people::ann;
 use blackbox::scenario::op;
 use blackbox::wait::{self, Probe};
 use serde_json::{Value, json};
@@ -25,10 +25,6 @@ const SLOW_SECONDS: u32 = 4;
 /// The text the slow migration's sleeping statement carries, to find it in
 /// `pg_stat_activity`.
 const SLOW_MARKER: &str = "slow-migration-marker";
-
-fn ann() -> User {
-    User::new("ann").in_groups(&["staff"])
-}
 
 /// whoami and a read of the new table, in one request: which Version
 /// served it and whether it sees the new structure.
@@ -80,7 +76,7 @@ fn while_a_slow_migration_runs_the_previous_version_serves_and_after_the_201_the
         );
         // Meanwhile: Version 1 serves, and the new table is not there for it.
         wait::rounds(3, Duration::from_millis(200), |round| {
-            let (_, answers) = own.run(&ann(), "board", &probe());
+            let (_, answers) = own.run(&ann().in_groups(&["staff"]), "board", &probe());
             assert_eq!(
                 answers[0]["ok"]["version"],
                 json!(1),
@@ -117,7 +113,7 @@ fn while_a_slow_migration_runs_the_previous_version_serves_and_after_the_201_the
         );
         // After the 201: every new request sees Version 2 and its table.
         for round in 0..5 {
-            let (_, answers) = own.run(&ann(), "board", &probe());
+            let (_, answers) = own.run(&ann().in_groups(&["staff"]), "board", &probe());
             assert_eq!(
                 answers[0]["ok"]["version"],
                 json!(2),

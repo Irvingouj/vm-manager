@@ -19,10 +19,12 @@
 //!   table, the table without a primary key, a key that was updated, and
 //!   paging with `limit` and `before`.
 
-use blackbox::sdk::{Sdk, ann, d};
+use blackbox::people::{ann, bob, carol};
+use blackbox::scenario::{READERS, WRITERS};
+use blackbox::sdk::{Sdk, d};
 use blackbox::sdk_history::{
     HistoryCall, Want, assert_at_within, assert_changes, assert_ids_are_history_rows,
-    assert_one_history_entry, bob, carol, chronicle, epoch_ms, id_text, row_of, task_key,
+    assert_one_history_entry, chronicle, epoch_ms, id_text, row_of, task_key,
 };
 use serde_json::{Value, json};
 
@@ -39,7 +41,7 @@ fn event_row(body: &Value, n: usize) -> Value {
 #[test]
 fn two_users_change_a_row_and_its_history_names_each_of_them_newest_first() {
     let sdk = chronicle();
-    let (ann, bob, carol) = (ann(), bob(), carol());
+    let (ann, bob, carol) = (ann().in_groups(&[READERS, WRITERS]), bob(), carol());
     let from = epoch_ms(&sdk.own);
     let (put, body) = sdk.get_ok(&ann, &format!("/tasks/put?as=user&id={KEY}&v=a"));
     let a = row_of(&body);
@@ -128,7 +130,7 @@ fn two_users_change_a_row_and_its_history_names_each_of_them_newest_first() {
 #[test]
 fn a_composite_key_names_one_row_and_without_a_key_every_row_of_the_table() {
     let sdk = chronicle();
-    let (ann, bob) = (ann(), bob());
+    let (ann, bob) = (ann().in_groups(&[READERS, WRITERS]), bob());
     let line = |user: &blackbox::User, route: &str, order: i64, line: i64, item: &str| {
         let (response, body) = sdk.get_ok(
             user,
@@ -182,7 +184,7 @@ fn a_composite_key_names_one_row_and_without_a_key_every_row_of_the_table() {
 #[test]
 fn the_table_without_a_primary_key_is_read_whole() {
     let sdk = chronicle();
-    let (ann, bob) = (ann(), bob());
+    let (ann, bob) = (ann().in_groups(&[READERS, WRITERS]), bob());
     let (alpha, body) = sdk.get_ok(&ann, "/events/put?as=user&what=alpha&n=1");
     let alpha_1 = event_row(&body, 0);
     let (beta, body) = sdk.get_ok(&bob, "/events/put?as=user&what=beta&n=2");
@@ -220,7 +222,7 @@ fn the_table_without_a_primary_key_is_read_whole() {
 #[test]
 fn a_table_in_another_schema_has_its_history_too() {
     let sdk = chronicle();
-    let (ann, bob) = (ann(), bob());
+    let (ann, bob) = (ann().in_groups(&[READERS, WRITERS]), bob());
     let (put, body) = sdk.get_ok(&ann, "/archive/put?as=user&id=5&body=kept");
     let kept = row_of(&body);
     let (set, body) = sdk.get_ok(&bob, "/archive/set?as=user&id=5&body=rewritten");
@@ -249,7 +251,7 @@ fn a_table_in_another_schema_has_its_history_too() {
 #[test]
 fn a_row_whose_key_was_updated_has_its_earlier_changes_under_the_old_key() {
     let sdk = chronicle();
-    let (ann, bob) = (ann(), bob());
+    let (ann, bob) = (ann().in_groups(&[READERS, WRITERS]), bob());
     let (put, body) = sdk.get_ok(&ann, "/tasks/put?as=user&id=11&v=a");
     let a = row_of(&body);
     let (set_b, body) = sdk.get_ok(&bob, "/tasks/set?as=user&id=11&v=b");
@@ -319,13 +321,13 @@ fn page(sdk: &Sdk, id: i64, options: Value, context: &str) -> (blackbox::Respons
     HistoryCall::of("tasks")
         .key(task_key(id))
         .options(options)
-        .changes(sdk, &ann(), context)
+        .changes(sdk, &ann().in_groups(&[READERS, WRITERS]), context)
 }
 
 #[test]
 fn limit_and_before_page_back_through_a_long_history() {
     let sdk = chronicle();
-    let user = ann();
+    let user = ann().in_groups(&[READERS, WRITERS]);
     sdk.get_ok(&user, "/tasks/put?as=user&id=21&v=a");
     sdk.get_ok(&user, "/tasks/bump?as=user&id=21&n=5");
     let (_, full) = HistoryCall::of("tasks").key(task_key(21)).changes(
@@ -390,7 +392,7 @@ fn limit_and_before_page_back_through_a_long_history() {
 #[test]
 fn the_limit_is_100_by_default_and_1000_at_most() {
     let sdk = chronicle();
-    let user = ann();
+    let user = ann().in_groups(&[READERS, WRITERS]);
     sdk.get_ok(&user, "/tasks/put?as=user&id=31&v=a");
     sdk.get_ok(&user, "/tasks/bump?as=user&id=31&n=120");
     let (_, all) = page(&sdk, 31, json!({ "limit": 1000 }), "limit 1000");

@@ -17,12 +17,11 @@
     reason = "test code: a failed expectation is a failing test"
 )]
 
-use blackbox::admin::{
-    OPERATION_LOG, administrator, every_entry, ids, log_page, micros, operation_log,
-};
+use blackbox::admin::{OPERATION_LOG, every_entry, ids, log_page, micros, operation_log};
 use blackbox::logs::encode;
-use blackbox::scenario::{READERS, RESOURCE, Scenario, lines};
-use blackbox::transactions::{APP, GHOST, RO, Target, Txs, VIEWER, nobody, outside, rita, wanda};
+use blackbox::people::{administrator, nobody, rita, wanda};
+use blackbox::scenario::{READERS, RESOURCE, Scenario, WRITERS, lines};
+use blackbox::transactions::{APP, GHOST, RO, Target, Txs, VIEWER, outside};
 use blackbox::{User, assert_api_error};
 use serde_json::{Value, json};
 
@@ -35,7 +34,7 @@ fn populated() -> (Txs, Vec<Value>) {
     let t = Txs::start();
     let devops = Target::Shared(RESOURCE);
     t.run(
-        &wanda(),
+        &wanda().in_groups(&[WRITERS, READERS]),
         APP,
         &[
             outside("query", devops, "select 1 as one"),
@@ -45,27 +44,27 @@ fn populated() -> (Txs, Vec<Value>) {
         ],
     );
     t.run(
-        &rita(),
+        &rita().in_groups(&[READERS]),
         VIEWER,
         &[outside("query", devops, "select 2 as two")],
     );
     t.run(
-        &nobody(),
+        &nobody().in_groups(&["no-access"]),
         APP,
         &[outside("query", devops, "select 3 as three")],
     );
     t.run(
-        &rita(),
+        &rita().in_groups(&[READERS]),
         APP,
         &[outside("query", Target::Shared(RO), "select 4 as four")],
     );
     let pulled = t
         .vm()
-        .api_as(&rita())
+        .api_as(&rita().in_groups(&[READERS]))
         .get(&format!("/v1/resources/{RESOURCE}/structure"));
     pulled.expect_status(200);
     t.run(
-        &wanda(),
+        &wanda().in_groups(&[WRITERS, READERS]),
         APP,
         &[outside("query", devops, "select 5 as five")],
     );

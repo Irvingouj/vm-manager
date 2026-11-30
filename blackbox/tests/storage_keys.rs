@@ -4,11 +4,12 @@
 //! bounds taken exactly; letter case; what else is taken; a file and a
 //! folder of the same name; and what a prefix of `list` is.
 
+use blackbox::people::wanda;
 use blackbox::scenario::Expected;
 use blackbox::storage::{
-    FILES, MARKETING, Storage, assert_invalid_key, assert_ok_metadata, assert_ok_null, assert_read,
-    assert_storage_entry, delete, get, head, list, listed_names, put, statement_of,
-    storage_expected, tree, wanda,
+    FILE_WRITERS, FILES, MARKETING, Storage, assert_invalid_key, assert_ok_metadata,
+    assert_ok_null, assert_read, assert_storage_entry, delete, get, head, list, listed_names, put,
+    statement_of, storage_expected, tree,
 };
 use serde_json::{Value, json};
 
@@ -59,7 +60,7 @@ fn a_key_that_breaks_a_rule_fails_invalid_key_naming_it_and_has_its_failed_entry
             ("storage.put", "put", put(MARKETING, &key, "x", None)),
             ("storage.delete", "delete", delete(MARKETING, &key)),
         ] {
-            let (response, answer) = s.one(&wanda(), FILES, &call);
+            let (response, answer) = s.one(&wanda().in_groups(&[FILE_WRITERS]), FILES, &call);
             let what = format!("{operation} of {key:?}");
             assert_invalid_key(&answer, rule, &what);
             let entry = s.entry_of(&response);
@@ -219,7 +220,11 @@ fn a_file_and_a_folder_of_the_same_name_cannot_both_exist() {
         ("a/b/c", "a key two beneath a file"),
         ("b", "a key that is a folder"),
     ] {
-        let (response, answer) = s.one(&wanda(), FILES, &put(MARKETING, key, "x", None));
+        let (response, answer) = s.one(
+            &wanda().in_groups(&[FILE_WRITERS]),
+            FILES,
+            &put(MARKETING, key, "x", None),
+        );
         assert_eq!(
             answer["error"]["kind"], "key-conflict",
             "{what}: expected {{ error: {{ kind: \"key-conflict\", message }} }}, got {answer}"
@@ -253,7 +258,7 @@ fn a_file_and_a_folder_of_the_same_name_cannot_both_exist() {
 /// answer a page when `rule` is `None`).
 fn list_prefix(s: &Storage, prefix: &str, rule: Option<&str>) -> Value {
     let (response, answer) = s.one(
-        &wanda(),
+        &wanda().in_groups(&[FILE_WRITERS]),
         FILES,
         &list(MARKETING, &json!({ "prefix": prefix })),
     );
@@ -339,7 +344,7 @@ fn reserved_names_are_reserved_in_any_letter_case_and_the_marker_is_untouched() 
             put(MARKETING, key, "over the marker", None),
             delete(MARKETING, key),
         ] {
-            let (response, answer) = s.one(&wanda(), FILES, &call);
+            let (response, answer) = s.one(&wanda().in_groups(&[FILE_WRITERS]), FILES, &call);
             let what = format!("{} of {key:?}", call["operation"]);
             assert_invalid_key(&answer, "reserved", &what);
             let entry = s.entry_of(&response);

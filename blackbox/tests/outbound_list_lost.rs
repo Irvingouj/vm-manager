@@ -8,12 +8,13 @@
 
 use std::time::{Duration, Instant};
 
-use blackbox::admin::{self, administrator};
+use blackbox::admin;
 use blackbox::assert_api_error;
 use blackbox::lost_answer::{HeldPostgres, QUICK};
 use blackbox::outbound_surface::{
     HOSTS, assert_deleted, assert_put_answer, hosts, path_of, request,
 };
+use blackbox::people::administrator;
 use blackbox::wait;
 use blackbox::{Vm, VmOptions};
 use std::thread;

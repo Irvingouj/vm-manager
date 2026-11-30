@@ -15,9 +15,10 @@ use blackbox::admin_pages::{
     api_grants, assert_changed_resource, assert_error_page, assert_no_sections, confirm_revoke,
     grants_shown, resource_target, revoke_page_target, revoke_target,
 };
-use blackbox::dashboard::{Dashboard, MAX_FORM_BODY, administrator, form_body, stand_in_options};
+use blackbox::dashboard::{Dashboard, MAX_FORM_BODY, form_body, stand_in_options};
+use blackbox::people::administrator;
 use blackbox::resources::{member_names, records_waited};
-use blackbox::scenario::{RESOURCE, Scenario, administrator as admin_user, op, sql_on};
+use blackbox::scenario::{RESOURCE, Scenario, op, sql_on};
 use serde_json::json;
 
 const NAME: &str = "devops";
@@ -382,7 +383,7 @@ fn the_log_has_the_grant_revoked_record_the_apis_revoke_makes_with_the_same_by()
     assert_eq!(page["event"], "grant-revoked");
     assert_eq!(page["resource"], NAME);
     assert_eq!(page["was"], "write");
-    assert_eq!(page["by"], json!(admin_user().id), "{page}");
+    assert_eq!(page["by"], json!(administrator().id), "{page}");
     assert_eq!(api["by"], page["by"]);
 }
 

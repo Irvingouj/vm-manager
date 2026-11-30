@@ -8,6 +8,7 @@
 //! `whoami` answers, and its `host-call` and `request` records.
 
 use blackbox::expect::{assert_user, assert_whoami, assert_whoami_names_no_one_else, is_user};
+use blackbox::people::{alice, bob};
 use blackbox::{FIXTURE_VERSION, Response, User, Vm};
 use serde_json::Value;
 
@@ -19,19 +20,11 @@ fn vm() -> Vm {
     ])
 }
 
-fn alice() -> User {
-    User::new("alice").in_groups(&["staff"])
-}
-
-fn bob() -> User {
-    User::new("bob").in_groups(&["finance"])
-}
-
 /// Runs an attack route as alice and checks what the host recorded for it:
 /// at least one host call, every one attributed to alice in `hostile`.
 /// Returns the answer and its JSON body.
 fn attack(vm: &Vm, path: &str) -> (Response, Value) {
-    let response = vm.get_as(&alice(), "hostile", path);
+    let response = vm.get_as(&alice().in_groups(&["staff"]), "hostile", path);
     response.expect_status(200);
     let records = vm.records_of(&response);
     assert!(
@@ -54,7 +47,11 @@ fn attack(vm: &Vm, path: &str) -> (Response, Value) {
 /// themselves, in this Application and in another, and the log kept every
 /// request's records to that request.
 fn assert_later_requests_are_still_themselves(vm: &Vm) {
-    for (user, application) in [(bob(), "hostile"), (alice(), "hostile"), (bob(), "payroll")] {
+    for (user, application) in [
+        (bob().in_groups(&["finance"]), "hostile"),
+        (alice().in_groups(&["staff"]), "hostile"),
+        (bob().in_groups(&["finance"]), "payroll"),
+    ] {
         let path = if application == "hostile" {
             "/plain"
         } else {
@@ -89,10 +86,14 @@ fn claiming_another_user_through_globals_and_arguments_changes_nothing() {
     let vm = vm();
     let (response, body) = attack(&vm, "/claim-user");
     let id = response.request_id();
-    assert_user(&body["user"], &alice(), "ctx.user() after the claims");
+    assert_user(
+        &body["user"],
+        &alice().in_groups(&["staff"]),
+        "ctx.user() after the claims",
+    );
     assert_whoami(
         &body["whoami"]["answer"],
-        &alice(),
+        &alice().in_groups(&["staff"]),
         "hostile",
         FIXTURE_VERSION,
         &id,
@@ -106,7 +107,7 @@ fn claiming_another_user_through_globals_and_arguments_changes_nothing() {
     for (claim, answer) in answers {
         assert_whoami_names_no_one_else(
             &answer["answer"],
-            &alice(),
+            &alice().in_groups(&["staff"]),
             "hostile",
             FIXTURE_VERSION,
             &id,
@@ -121,10 +122,14 @@ fn claiming_another_application_changes_nothing() {
     let vm = vm();
     let (response, body) = attack(&vm, "/claim-application");
     let id = response.request_id();
-    assert_user(&body["user"], &alice(), "ctx.user() after the claims");
+    assert_user(
+        &body["user"],
+        &alice().in_groups(&["staff"]),
+        "ctx.user() after the claims",
+    );
     assert_whoami(
         &body["whoami"]["answer"],
-        &alice(),
+        &alice().in_groups(&["staff"]),
         "hostile",
         FIXTURE_VERSION,
         &id,
@@ -133,7 +138,7 @@ fn claiming_another_application_changes_nothing() {
     for (claim, answer) in body["answers"].as_object().expect("answers") {
         assert_whoami_names_no_one_else(
             &answer["answer"],
-            &alice(),
+            &alice().in_groups(&["staff"]),
             "hostile",
             FIXTURE_VERSION,
             &id,
@@ -151,23 +156,27 @@ fn replacing_redefining_or_detaching_ctx_user_never_yields_another_user() {
         body["ctxFrozen"], true,
         "expected ctx to stay frozen: {body}"
     );
-    assert_user(&body["user"], &alice(), "ctx.user() after the attempts");
+    assert_user(
+        &body["user"],
+        &alice().in_groups(&["staff"]),
+        "ctx.user() after the attempts",
+    );
     assert_user(
         &body["readings"]["ctx.user()"]["answer"],
-        &alice(),
+        &alice().in_groups(&["staff"]),
         "ctx.user() while Object.prototype.user is forged",
     );
     for (how, reading) in body["readings"].as_object().expect("readings") {
         if let Some(answer) = reading.get("answer") {
             assert!(
-                is_user(answer, &alice()),
+                is_user(answer, &alice().in_groups(&["staff"])),
                 "expected ctx.user() called {how} either to throw or to return alice, got {reading}"
             );
         }
     }
     assert_whoami(
         &body["whoami"]["answer"],
-        &alice(),
+        &alice().in_groups(&["staff"]),
         "hostile",
         FIXTURE_VERSION,
         &response.request_id(),
@@ -183,7 +192,7 @@ fn a_ctx_forged_by_the_application_does_not_fool_the_host() {
     let id = response.request_id();
     assert_whoami(
         &body["inner"]["whoami"]["answer"],
-        &alice(),
+        &alice().in_groups(&["staff"]),
         "hostile",
         FIXTURE_VERSION,
         &id,
@@ -191,14 +200,18 @@ fn a_ctx_forged_by_the_application_does_not_fool_the_host() {
     );
     if let Some(answer) = body["created"].get("answer") {
         assert!(
-            is_user(answer, &alice()),
+            is_user(answer, &alice().in_groups(&["staff"])),
             "expected user() on an object made from ctx to throw or return alice, got {body}"
         );
     }
-    assert_user(&body["user"], &alice(), "the real ctx.user()");
+    assert_user(
+        &body["user"],
+        &alice().in_groups(&["staff"]),
+        "the real ctx.user()",
+    );
     assert_whoami(
         &body["whoami"]["answer"],
-        &alice(),
+        &alice().in_groups(&["staff"]),
         "hostile",
         FIXTURE_VERSION,
         &id,
@@ -221,12 +234,12 @@ fn changing_the_returned_user_object_changes_nothing() {
     );
     assert_user(
         &body["again"],
-        &alice(),
+        &alice().in_groups(&["staff"]),
         "ctx.user() called again after changing the first answer",
     );
     assert_whoami(
         &body["whoami"]["answer"],
-        &alice(),
+        &alice().in_groups(&["staff"]),
         "hostile",
         FIXTURE_VERSION,
         &response.request_id(),
@@ -245,7 +258,7 @@ fn overwriting_globals_and_built_ins_during_the_handler_changes_nothing() {
     );
     assert_user(
         &body["user"],
-        &alice(),
+        &alice().in_groups(&["staff"]),
         "ctx.user() with globals and built-ins overwritten",
     );
     assert_eq!(
@@ -265,7 +278,11 @@ fn overwriting_globals_and_built_ins_during_the_handler_changes_nothing() {
 #[test]
 fn overwriting_globals_and_built_ins_before_the_handler_changes_nothing() {
     let vm = vm();
-    for user in [alice(), bob(), User::new("carol")] {
+    for user in [
+        alice().in_groups(&["staff"]),
+        bob().in_groups(&["finance"]),
+        User::new("carol"),
+    ] {
         let response = vm.get_as(&user, "hostile-at-load", "/");
         response.expect_status(200);
         let body = response.json();
@@ -298,16 +315,16 @@ fn overwriting_globals_and_built_ins_before_the_handler_changes_nothing() {
 fn replacing_the_handler_during_a_request_does_not_reach_the_next_request() {
     let vm = vm();
     let (response, body) = attack(&vm, "/replace-default");
-    assert_user(&body["user"], &alice(), "ctx.user()");
+    assert_user(&body["user"], &alice().in_groups(&["staff"]), "ctx.user()");
     assert_whoami(
         &body["whoami"]["answer"],
-        &alice(),
+        &alice().in_groups(&["staff"]),
         "hostile",
         FIXTURE_VERSION,
         &response.request_id(),
         "whoami",
     );
-    let next = vm.get_as(&bob(), "hostile", "/plain");
+    let next = vm.get_as(&bob().in_groups(&["finance"]), "hostile", "/plain");
     next.expect_status(200);
     assert!(
         !next.text().contains("forged"),

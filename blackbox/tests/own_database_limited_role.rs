@@ -12,15 +12,12 @@
 use blackbox::own_database::{
     ACTORS, Migration, Own, first_tables, literal, more_tables, own_execute, own_query, standard,
 };
+use blackbox::people::ann;
 use blackbox::postgres::shared;
 use blackbox::scenario::{Expected, assert_entry, assert_executed, assert_rows};
 use blackbox::sql::Sql;
-use blackbox::{Platform, User, VmOptions, assert_api_error};
+use blackbox::{Platform, VmOptions, assert_api_error};
 use serde_json::json;
-
-fn ann() -> User {
-    User::new("ann").in_groups(&["staff"])
-}
 
 #[test]
 fn the_main_path_works_with_a_platform_role_that_only_creates_databases_and_roles() {
@@ -57,7 +54,7 @@ fn the_main_path_works_with_a_platform_role_that_only_creates_databases_and_role
     // Operations as both actors.
     for actor in ACTORS {
         let (response, answers) = own.run(
-            &ann(),
+            &ann().in_groups(&["staff"]),
             "board",
             &[
                 own_execute(
@@ -98,7 +95,7 @@ fn the_main_path_works_with_a_platform_role_that_only_creates_databases_and_role
     let record = own.send_ok("board", &list);
     assert_eq!(record["number"], 2);
     let (_, answer) = own.one(
-        &ann(),
+        &ann().in_groups(&["staff"]),
         "board",
         &own_execute(
             "application",

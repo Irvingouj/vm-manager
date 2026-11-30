@@ -30,7 +30,8 @@ use blackbox::engine_process::{
     running_engines, signal, started_of, wait_for_ended, wait_for_started,
 };
 use blackbox::natives::gone_within;
-use blackbox::{User, Vm, VmOptions, wait};
+use blackbox::people::alice;
+use blackbox::{Vm, VmOptions, wait};
 
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
@@ -38,10 +39,6 @@ fn locked() -> MutexGuard<'static, ()> {
     ONE_AT_A_TIME
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-fn alice() -> User {
-    User::new("alice")
 }
 
 fn get(vm: &Vm, application: &str, path: &str) {

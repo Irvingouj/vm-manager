@@ -18,7 +18,7 @@
 
 use std::fs;
 
-use blackbox::User;
+use blackbox::people::rita;
 use blackbox::scenario::READERS;
 use blackbox::sdk::{SDK_REQUEST_TIMEOUT, build, fixture_project, install};
 use blackbox::structure::{STOCK, Stock, copy_project, type_check};
@@ -26,10 +26,6 @@ use blackbox::tool::Machine;
 use serde_json::{Value, json};
 
 const PROJECT: &str = "stockroom";
-
-fn rita() -> User {
-    User::new("rita").in_groups(&[READERS])
-}
 
 /// Sends a project built from `dir` as a Version, then `GET`s each route as
 /// [`rita`] and returns the bodies.
@@ -43,7 +39,7 @@ fn run_routes(stock: &Stock, dir: &std::path::Path) -> Vec<(String, Value)> {
                 .scenario
                 .vm
                 .request(&built.name, route)
-                .as_user(&rita())
+                .as_user(&rita().in_groups(&[READERS]))
                 .timeout(SDK_REQUEST_TIMEOUT)
                 .send();
             if response.status != 200 {
@@ -89,7 +85,7 @@ fn the_pulled_definition_compiles_and_typed_queries_type_check_against_it() {
     let project = copy_project(PROJECT);
     fs::remove_dir_all(project.path("resources/stock")).unwrap();
     let machine = Machine::new();
-    machine.sign_in(&stock.scenario.vm, &rita());
+    machine.sign_in(&stock.scenario.vm, &rita().in_groups(&[READERS]));
     machine
         .run(&[
             "pull",
@@ -122,7 +118,7 @@ fn a_version_built_from_the_pulled_definition_reads_the_fixture_database() {
     let project = copy_project(PROJECT);
     fs::remove_dir_all(project.path("resources/stock")).unwrap();
     let machine = Machine::new();
-    machine.sign_in(&stock.scenario.vm, &rita());
+    machine.sign_in(&stock.scenario.vm, &rita().in_groups(&[READERS]));
     machine
         .run(&[
             "pull",
@@ -198,7 +194,7 @@ fn a_foreign_key_to_a_partition_is_in_the_fingerprint_not_the_definition_and_an_
         "CREATE TYPE no_labels AS ENUM ();
          CREATE TABLE reading_notes (id integer PRIMARY KEY, site_id integer, taken_on date, kind no_labels);",
     );
-    let before = stock.pull_ok(&rita(), STOCK);
+    let before = stock.pull_ok(&rita().in_groups(&[READERS]), STOCK);
     let listed = before["unsupported"]
         .as_array()
         .unwrap()
@@ -217,7 +213,7 @@ fn a_foreign_key_to_a_partition_is_in_the_fingerprint_not_the_definition_and_an_
         "ALTER TABLE reading_notes ADD CONSTRAINT reading_notes_partition_fkey
            FOREIGN KEY (site_id, taken_on) REFERENCES readings_2025 (site_id, taken_on)",
     );
-    let after = stock.pull_ok(&rita(), STOCK);
+    let after = stock.pull_ok(&rita().in_groups(&[READERS]), STOCK);
     assert_ne!(
         after["fingerprint"], before["fingerprint"],
         "expected a foreign key to a partition to change the fingerprint"
@@ -236,7 +232,7 @@ fn a_foreign_key_to_a_partition_is_in_the_fingerprint_not_the_definition_and_an_
     let project = copy_project(PROJECT);
     fs::remove_dir_all(project.path("resources/stock")).unwrap();
     let machine = Machine::new();
-    machine.sign_in(&stock.scenario.vm, &rita());
+    machine.sign_in(&stock.scenario.vm, &rita().in_groups(&[READERS]));
     machine
         .run(&[
             "pull",

@@ -9,6 +9,7 @@
 //! declared Resource's kind with its level.
 
 use blackbox::User;
+use blackbox::people::{administrator, nobody, rita, wanda};
 use blackbox::storage::{FILE_READERS, FILE_WRITERS, FILES_CONTACT, MARKETING, Storage};
 use blackbox::tool::{Machine, Run};
 use serde_json::json;
@@ -81,7 +82,7 @@ fn lines_of(words: &str, name: &str) -> String {
 fn the_kind_is_said_for_each_resource_and_json_is_unchanged() {
     let s = ready();
     let machine = Machine::new();
-    machine.sign_in(&s.vm, &blackbox::storage::rita());
+    machine.sign_in(&s.vm, &rita().in_groups(&[FILE_READERS]));
     let listed = machine.run(&["resources", "--json"]).ok_json();
     assert_eq!(
         listed,
@@ -132,7 +133,7 @@ fn a_storage_resources_access_is_said_in_its_own_words() {
     let machine = Machine::new();
 
     // `read`: files can be listed and read.
-    machine.sign_in(&s.vm, &blackbox::storage::rita());
+    machine.sign_in(&s.vm, &rita().in_groups(&[FILE_READERS]));
     let words = machine.run(&["resources"]).ok_text();
     assert!(
         words.contains(&format!("{MARKETING} (storage)")),
@@ -164,7 +165,7 @@ fn a_storage_resources_access_is_said_in_its_own_words() {
     }
 
     // `write`: they can also be put and deleted.
-    machine.sign_in(&s.vm, &blackbox::storage::wanda());
+    machine.sign_in(&s.vm, &wanda().in_groups(&[FILE_WRITERS]));
     let words = machine.run(&["resources"]).ok_text();
     let block = block_of(&words, MARKETING, Some("payroll"));
     let lower = block.to_lowercase();
@@ -184,7 +185,7 @@ fn a_storage_resources_access_is_said_in_its_own_words() {
     );
 
     // No access: whom to ask, as for any.
-    machine.sign_in(&s.vm, &blackbox::storage::nobody());
+    machine.sign_in(&s.vm, &nobody().in_groups(&["no-access"]));
     let words = machine.run(&["resources"]).ok_text();
     let block = block_of(&words, MARKETING, Some("payroll"));
     assert!(
@@ -215,7 +216,7 @@ fn vm_admin_applications_says_each_declared_resources_kind_with_its_level() {
     sent.expect_status(201);
 
     let machine = Machine::new();
-    machine.sign_in(&s.vm, &blackbox::admin::administrator());
+    machine.sign_in(&s.vm, &administrator());
     let printed = json_run(&machine, &["applications"]).ok_json();
     assert_eq!(
         printed,

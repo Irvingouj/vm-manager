@@ -19,6 +19,7 @@ use std::path::Path;
 use blackbox::generate::{
     assert_says_remove_if_never_committed, assert_unreadable_fix_names_vm_generate,
 };
+use blackbox::people::bea;
 use blackbox::project::{
     NOTES_AND_TAGS_SCHEMA_TS, NOTES_RENAMED_SCHEMA_TS, NOTES_SCHEMA_TS, Report, SCHEMA_FIRST_LINE,
     Tree, check, check_in_words, checked_project, generate_migrations, holds_number, manifest_ts,
@@ -30,15 +31,11 @@ use blackbox::tool::Machine;
 use blackbox::{User, Vm, VmOptions};
 use serde_json::{Value, json};
 
-fn bea() -> User {
-    User::new("bea").in_groups(&["builders"])
-}
-
 /// A program, and a machine signed in to it as [`bea`].
 fn signed_in() -> (Vm, Machine) {
     let vm = Vm::start(&VmOptions::new().stand_in_sign_in());
     let machine = Machine::new();
-    machine.sign_in(&vm, &bea());
+    machine.sign_in(&vm, &bea().in_groups(&["builders"]));
     (vm, machine)
 }
 
@@ -51,7 +48,7 @@ fn with_resources() -> (Scenario, Machine) {
         scenario.grant(name, "builders", "read");
     }
     let machine = Machine::new();
-    machine.sign_in(&scenario.vm, &bea());
+    machine.sign_in(&scenario.vm, &bea().in_groups(&["builders"]));
     (scenario, machine)
 }
 

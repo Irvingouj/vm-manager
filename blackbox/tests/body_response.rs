@@ -20,12 +20,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use blackbox::User;
 use blackbox::Vm;
 use blackbox::body::{
     BodyEnd, CHUNK, Checksum, Framing, Head, MIB, Raw, assert_framed_truly, memory_of,
     pattern_block, peak_rss_during,
 };
+use blackbox::people::bob;
 
 /// The fixture Application of this file.
 const APP: &str = "body-echo";
@@ -36,10 +36,6 @@ const MEMORY_SLACK: u64 = 64 * MIB;
 
 /// What the program holds in memory for a body the code made or read: 8 MiB.
 const WHOLE_BODY_LIMIT: u64 = 8 * MIB;
-
-fn bob() -> User {
-    User::new("bob").in_groups(&["staff"])
-}
 
 /// A program with the stand-in sign-in and this file's fixture, shared with
 /// everyone.
@@ -115,7 +111,7 @@ fn made(vm: &Vm, query: &str) -> (Head, Vec<u8>) {
         "GET",
         &format!("/made?{query}"),
         &vm.host_of(APP),
-        Some(&bob()),
+        Some(&bob().in_groups(&["staff"])),
         None,
         Duration::from_secs(30),
     );
@@ -142,7 +138,7 @@ fn echo_200_mib(chunked: bool) {
         "POST",
         "/echo-unread",
         &vm.host_of(APP),
-        Some(&bob()),
+        Some(&bob().in_groups(&["staff"])),
         Some(&pattern_block(CHUNK)),
         Duration::from_secs(10),
     );
@@ -154,7 +150,7 @@ fn echo_200_mib(chunked: bool) {
         "POST",
         "/echo-unread",
         &vm.host_of(APP),
-        Some(&bob()),
+        Some(&bob().in_groups(&["staff"])),
         if chunked {
             Framing::Chunked
         } else {
@@ -228,7 +224,7 @@ fn the_platform_sets_content_length_itself_whatever_the_code_set() {
             "POST",
             &format!("/echo-unread?set_length={lie}"),
             &vm.host_of(APP),
-            Some(&bob()),
+            Some(&bob().in_groups(&["staff"])),
             Some(&block),
             Duration::from_secs(10),
         );
@@ -312,7 +308,7 @@ fn a_body_the_code_began_to_read_and_gave_back_is_the_rest_whole_and_over_8_mib_
         "POST",
         "/echo-read-then-give-back",
         &vm.host_of(APP),
-        Some(&bob()),
+        Some(&bob().in_groups(&["staff"])),
         Some(&block),
         Duration::from_secs(10),
     );
@@ -339,7 +335,7 @@ fn a_body_the_code_began_to_read_and_gave_back_is_the_rest_whole_and_over_8_mib_
         "POST",
         "/echo-read-then-give-back",
         &vm.host_of(APP),
-        Some(&bob()),
+        Some(&bob().in_groups(&["staff"])),
         Framing::Length(10 * MIB),
         &[],
     );

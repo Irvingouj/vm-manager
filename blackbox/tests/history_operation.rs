@@ -39,14 +39,14 @@ use blackbox::expect::assert_refused;
 use blackbox::history::{APP, history_standard};
 use blackbox::history_op::{history_call, history_with};
 use blackbox::history_reading::{
-    RESHAPE, ReadEntry, RowChange, alice, assert_change_fields, assert_history_entry,
-    assert_newest_first, assert_row_change, bob, column_values, hold_change_history, id_of,
-    id_text, ok_changes, public, read, read_ok, reader, reading_migrations, reshape, statement_of,
-    the_entry, user_for, write,
+    RESHAPE, ReadEntry, RowChange, assert_change_fields, assert_history_entry, assert_newest_first,
+    assert_row_change, column_values, hold_change_history, id_of, id_text, ok_changes, public,
+    read, read_ok, reader, reading_migrations, reshape, statement_of, the_entry, user_for, write,
 };
 use blackbox::own_database::{
     ACTORS, Migration, Own, OwnDatabase, ident, literal, version_body_with_migrations,
 };
+use blackbox::people::{alice, bob};
 use blackbox::postgres::PrivatePostgres;
 use blackbox::scenario::{assert_database_error, assert_limit, assert_malformed, lines};
 use blackbox::transactions::{Target, begin, commit, execute_in, rollback, step, tx};

@@ -683,7 +683,7 @@ pub fn fill_grants(vm: &crate::vm::Vm, resource: &str, from: usize, count: usize
         let workers: Vec<_> = (0..CONNECTIONS)
             .map(|_| {
                 scope.spawn(|| {
-                    let api = vm.api_as(&crate::scenario::administrator());
+                    let api = vm.api_as(&crate::people::administrator());
                     loop {
                         let n = next.fetch_add(1, Ordering::SeqCst);
                         if n >= count {

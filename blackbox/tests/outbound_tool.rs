@@ -8,8 +8,8 @@
 
 use std::time::Duration;
 
-use blackbox::admin::administrator;
-use blackbox::outbound_surface::{add, alice, asked, entries, hosts, signed_in, start};
+use blackbox::outbound_surface::{add, asked, entries, hosts, signed_in, start};
+use blackbox::people::{administrator, alice};
 use blackbox::project::{help_commands, squashed};
 use blackbox::tool::{Machine, Run};
 use blackbox::wait;
@@ -80,7 +80,7 @@ fn outbound_prints_the_apis_answer_with_json_and_a_line_an_entry_in_words() {
     add(&vm, "api.example.com");
     add(&vm, "*.example.org:8443");
     // A plain User may run it.
-    let machine = signed_in(&vm, &alice());
+    let machine = signed_in(&vm, &alice().in_groups(&["staff"]));
     let printed = json_run(&machine, &["outbound"]).ok_json();
     assert_eq!(
         printed,
@@ -118,7 +118,7 @@ fn outbound_prints_the_apis_answer_with_json_and_a_line_an_entry_in_words() {
 #[test]
 fn with_no_host_it_says_none_may_be_called_and_how_an_administrator_allows_one() {
     let vm = start();
-    let machine = signed_in(&vm, &alice());
+    let machine = signed_in(&vm, &alice().in_groups(&["staff"]));
     assert_eq!(
         json_run(&machine, &["outbound"]).ok_json(),
         json!({ "hosts": [] })
@@ -284,7 +284,7 @@ fn remove_says_in_words_that_applications_may_no_longer_call_it() {
 fn someone_who_is_not_a_platform_administrator_is_refused_with_exit_code_3() {
     let vm = start();
     add(&vm, "there.example.com");
-    let machine = signed_in(&vm, &alice());
+    let machine = signed_in(&vm, &alice().in_groups(&["staff"]));
     for args in [
         vec!["admin", "outbound", "add", "api.example.com"],
         vec!["admin", "outbound", "remove", "there.example.com"],

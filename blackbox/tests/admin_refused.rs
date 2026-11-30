@@ -11,22 +11,19 @@
 //! Acceptance criterion: "Someone who is not a Platform administrator can
 //! do none of this."
 
-use blackbox::admin::{self, LIST, OPERATION_LOG, administrator, disable_ok, list_page, logged};
+use blackbox::admin::{self, LIST, OPERATION_LOG, disable_ok, list_page, logged};
 use blackbox::api::send;
+use blackbox::people::{administrator, alice};
 use blackbox::scenario::ADMINISTRATORS;
 use blackbox::sharing::{TRACED, create_unshared};
 use blackbox::{User, Vm, assert_api_error};
-
-fn alice() -> User {
-    User::new("alice").in_groups(&["staff"])
-}
 
 /// Everyone who is not a Platform administrator, signed in: alice (the
 /// Contributor of `board`), someone in a Group of a near name, someone of
 /// the administrator's id without its Group.
 fn not_administrators() -> Vec<User> {
     vec![
-        alice(),
+        alice().in_groups(&["staff"]),
         User::new("mallory").in_groups(&["Platform-Admins", "platform-admins-x"]),
         User::new(&administrator().id),
     ]
@@ -71,8 +68,8 @@ fn requests() -> Vec<(String, &'static str, Option<String>)> {
 /// The program with `board` (alice's) and `stopped` (alice's, disabled).
 fn with_two() -> Vm {
     let vm = admin::start();
-    create_unshared(&vm, &alice(), "board", TRACED);
-    create_unshared(&vm, &alice(), "stopped", TRACED);
+    create_unshared(&vm, &alice().in_groups(&["staff"]), "board", TRACED);
+    create_unshared(&vm, &alice().in_groups(&["staff"]), "stopped", TRACED);
     disable_ok(&vm, "stopped");
     vm
 }
@@ -122,7 +119,7 @@ fn everyone_else_is_refused_the_same_byte_for_byte_and_nothing_changes() {
     // disable it.
     let opened = vm
         .request("board", "/hello")
-        .as_user(&alice())
+        .as_user(&alice().in_groups(&["staff"]))
         .header("accept", "application/json")
         .send();
     assert_eq!(opened.status, 200, "{}", opened.describe());
@@ -154,7 +151,7 @@ fn someone_not_signed_in_gets_the_401_and_too_large_comes_first() {
     ] {
         let large = vm
             .api_request(path)
-            .as_user(&alice())
+            .as_user(&alice().in_groups(&["staff"]))
             .method("POST")
             .header("content-type", "application/json")
             .body(vec![b' '; 16 * 1024 * 1024 + 1])

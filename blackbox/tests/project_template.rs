@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+use blackbox::people::bea;
 use blackbox::program::run_to_exit;
 use blackbox::project::{
     PACKAGES, Report, Tree, check, check_in_words, dev_users, generate_migrations, help_commands,
@@ -43,10 +44,6 @@ fn made() -> (Machine, PathBuf) {
     let dir = machine.root().join(NAME);
     new_project(&machine, NAME, &dir);
     (machine, dir)
-}
-
-fn bea() -> User {
-    User::new("bea").in_groups(&["builders"])
 }
 
 #[test]
@@ -395,7 +392,7 @@ fn agents_md_names_only_commands_this_program_has() {
 fn a_new_project_passes_the_check_untouched() {
     let vm = Vm::start(&VmOptions::new().stand_in_sign_in());
     let machine = Machine::new();
-    machine.sign_in(&vm, &bea());
+    machine.sign_in(&vm, &bea().in_groups(&["builders"]));
     let project = new_project_in_repository(&machine, NAME);
     let before = Tree::of(&project.dir);
     Report::clean(&check(&machine, &project.dir));
@@ -412,7 +409,7 @@ fn a_new_project_passes_the_check_untouched() {
 fn a_new_project_installed_by_npm_outside_the_repository_passes_the_check() {
     let vm = Vm::start(&VmOptions::new().stand_in_sign_in());
     let machine = Machine::new();
-    machine.sign_in(&vm, &bea());
+    machine.sign_in(&vm, &bea().in_groups(&["builders"]));
     let dir = machine.root().join(NAME);
     let printed = new_project(&machine, NAME, &dir);
     assert!(

@@ -14,6 +14,7 @@ use blackbox::dashboard::{
     Dashboard, MAX_FORM_BODY, assert_changed, assert_refusal_words, assert_refused, create, deploy,
     form_body, read_back, start,
 };
+use blackbox::people::{alice, bob, carol, dave};
 use blackbox::sharing::{
     MAX_SHARED_WITH, add, assert_cannot_open, assert_opens, group, keys, share_ok, user,
 };
@@ -21,22 +22,6 @@ use blackbox::{Response, User, Vm};
 use serde_json::Value;
 
 const APP: &str = "board";
-
-fn alice() -> User {
-    User::new("alice")
-}
-
-fn bob() -> User {
-    User::new("bob")
-}
-
-fn carol() -> User {
-    User::new("carol").in_groups(&["finance"])
-}
-
-fn dave() -> User {
-    User::new("dave")
-}
 
 /// `board`, made by alice with `fixtures/honest.js` as its Version, shared
 /// with nobody.
@@ -170,8 +155,13 @@ fn a_group_and_everyone_are_shared_with_and_unshared_from_the_dashboard() {
         "shared",
         "the Group finance",
     );
-    assert_listed(&vm, &carol(), "carol, in finance");
-    assert_opens(&vm, &carol(), APP, "carol, in finance");
+    assert_listed(&vm, &carol().in_groups(&["finance"]), "carol, in finance");
+    assert_opens(
+        &vm,
+        &carol().in_groups(&["finance"]),
+        APP,
+        "carol, in finance",
+    );
     assert_not_listed(&vm, &dave(), "dave, in no Group");
 
     assert_changed(
@@ -194,7 +184,11 @@ fn a_group_and_everyone_are_shared_with_and_unshared_from_the_dashboard() {
     );
     assert_not_listed(&vm, &dave(), "dave, after everyone is unshared");
     assert_cannot_open(&vm, &dave(), APP, "dave, after everyone is unshared");
-    assert_listed(&vm, &carol(), "carol, still by her Group");
+    assert_listed(
+        &vm,
+        &carol().in_groups(&["finance"]),
+        "carol, still by her Group",
+    );
 
     assert_changed(
         &dashboard.unshare(APP, "group", "finance"),
@@ -203,7 +197,11 @@ fn a_group_and_everyone_are_shared_with_and_unshared_from_the_dashboard() {
         "unshared",
         "unsharing finance",
     );
-    assert_not_listed(&vm, &carol(), "carol, after finance is unshared");
+    assert_not_listed(
+        &vm,
+        &carol().in_groups(&["finance"]),
+        "carol, after finance is unshared",
+    );
     assert!(shared_with(&vm).is_empty());
 }
 

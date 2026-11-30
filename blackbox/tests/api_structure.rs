@@ -14,8 +14,9 @@
 use std::time::{Duration, Instant};
 
 use blackbox::http::keys_of;
+use blackbox::people::{administrator, nora, rita};
 use blackbox::postgres::{Platform, PrivatePostgres};
-use blackbox::scenario::{CONTACT, READERS, Scenario, administrator, resource_body};
+use blackbox::scenario::{CONTACT, READERS, Scenario, resource_body};
 use blackbox::sql::Sql;
 use blackbox::structure::{
     FIRST_LINE, STOCK, Stock, UNSUPPORTED, assert_fingerprint, assert_no_grant_error,
@@ -24,16 +25,6 @@ use blackbox::structure::{
 use blackbox::wait;
 use blackbox::{Response, User, VmOptions, assert_api_error};
 use serde_json::{Value, json};
-
-/// A Builder in [`READERS`].
-fn rita() -> User {
-    User::new("rita").in_groups(&[READERS])
-}
-
-/// A Builder whose Groups hold no Grant.
-fn nora() -> User {
-    User::new("nora").in_groups(&["elsewhere"])
-}
 
 /// The statements the shared database received from these roles.
 fn statements_from(stock: &Stock, roles: &[&str]) -> Vec<String> {
@@ -96,7 +87,7 @@ fn assert_pull_entry(
 fn the_answer_holds_the_resource_its_fingerprint_the_users_access_the_definition_and_what_is_unsupported()
  {
     let stock = Stock::ready();
-    let answer = stock.pull_ok(&rita(), STOCK);
+    let answer = stock.pull_ok(&rita().in_groups(&[READERS]), STOCK);
     assert_eq!(
         keys_of(&answer),
         [
@@ -227,7 +218,7 @@ fn without_a_grant_the_pull_is_refused_with_whom_to_ask_and_nothing_is_sent() {
             );
         }
     }
-    let refused = stock.pull(&nora(), STOCK);
+    let refused = stock.pull(&nora().in_groups(&["elsewhere"]), STOCK);
     assert_api_error(&refused, 403, "no-grant");
     let body = refused.json();
     assert_no_grant_error(&body, STOCK, "a pull with no Grant");
@@ -249,7 +240,11 @@ fn without_a_grant_the_pull_is_refused_with_whom_to_ask_and_nothing_is_sent() {
 #[test]
 fn a_resource_that_does_not_exist_is_not_found() {
     let stock = Stock::ready();
-    assert_api_error(&stock.pull(&rita(), "nothing_here"), 404, "not-found");
+    assert_api_error(
+        &stock.pull(&rita().in_groups(&[READERS]), "nothing_here"),
+        404,
+        "not-found",
+    );
     assert_api_error(
         &stock.pull(&administrator(), "nothing_here"),
         404,
@@ -303,7 +298,7 @@ fn a_database_that_cannot_be_reached_or_refuses_the_login_is_structure_unavailab
     markers.push(("a database that does not exist", missing_database));
     markers.push(("a wrong password", wrong_password));
     for name in ["nodb", "wrongpw", "wrongread", "closed"] {
-        let answer = stock.pull(&rita(), name);
+        let answer = stock.pull(&rita().in_groups(&[READERS]), name);
         assert_api_error(&answer, 503, "structure-unavailable");
         let text = answer.describe();
         for (what, marker) in &markers {
@@ -321,7 +316,7 @@ fn a_database_that_cannot_be_reached_or_refuses_the_login_is_structure_unavailab
         assert_pull_entry(
             &entries[0],
             &answer,
-            &rita(),
+            &rita().in_groups(&[READERS]),
             name,
             "failed",
             None,
@@ -336,17 +331,38 @@ fn every_pull_allowed_refused_or_failed_has_one_operation_log_entry() {
     blackbox::resources::register_gone(&stock.scenario, "gone");
     stock.scenario.grant("gone", READERS, "read");
 
-    let allowed = stock.pull(&rita(), STOCK);
+    let allowed = stock.pull(&rita().in_groups(&[READERS]), STOCK);
     allowed.expect_status(200);
-    let refused = stock.pull(&nora(), STOCK);
+    let refused = stock.pull(&nora().in_groups(&["elsewhere"]), STOCK);
     assert_api_error(&refused, 403, "no-grant");
-    let failed = stock.pull(&rita(), "gone");
+    let failed = stock.pull(&rita().in_groups(&[READERS]), "gone");
     assert_api_error(&failed, 503, "structure-unavailable");
 
     for (response, user, resource, outcome, reason, error) in [
-        (&allowed, rita(), STOCK, "allowed", None, None),
-        (&refused, nora(), STOCK, "refused", Some("no-grant"), None),
-        (&failed, rita(), "gone", "failed", None, Some("unavailable")),
+        (
+            &allowed,
+            rita().in_groups(&[READERS]),
+            STOCK,
+            "allowed",
+            None,
+            None,
+        ),
+        (
+            &refused,
+            nora().in_groups(&["elsewhere"]),
+            STOCK,
+            "refused",
+            Some("no-grant"),
+            None,
+        ),
+        (
+            &failed,
+            rita().in_groups(&[READERS]),
+            "gone",
+            "failed",
+            None,
+            Some("unavailable"),
+        ),
     ] {
         let entries = entries_of(&stock.scenario, response);
         assert_eq!(
@@ -365,7 +381,7 @@ fn every_pull_allowed_refused_or_failed_has_one_operation_log_entry() {
         );
     }
     // A pull of a Resource that does not exist is no operation on one.
-    let none = stock.pull(&rita(), "nothing_here");
+    let none = stock.pull(&rita().in_groups(&[READERS]), "nothing_here");
     assert_api_error(&none, 404, "not-found");
 }
 
@@ -390,7 +406,7 @@ fn the_structure_login_is_in_no_answer_and_no_log_record() {
         stock
             .scenario
             .vm
-            .api_as(&rita())
+            .api_as(&rita().in_groups(&[READERS]))
             .create_resource(&body_with_structure("other", stock.db(), &stock.structure)),
     );
     let mut bad = body_with_structure("bad", stock.db(), &stock.structure);
@@ -398,9 +414,9 @@ fn the_structure_login_is_in_no_answer_and_no_log_record() {
     answers.push(admin.create_resource(&bad));
     answers.push(admin.get_resource(STOCK));
     answers.push(admin.list_resources());
-    answers.push(stock.pull(&rita(), STOCK));
-    answers.push(stock.pull(&rita(), "wrongpw"));
-    answers.push(stock.pull(&nora(), STOCK));
+    answers.push(stock.pull(&rita().in_groups(&[READERS]), STOCK));
+    answers.push(stock.pull(&rita().in_groups(&[READERS]), "wrongpw"));
+    answers.push(stock.pull(&nora().in_groups(&["elsewhere"]), STOCK));
     answers.push(admin.operation_log(None));
     answers[7].expect_status(200);
 
@@ -486,7 +502,7 @@ fn when_the_entry_cannot_be_written_the_pull_is_unavailable_and_nothing_is_sent(
     // The registration's own: the connections and the probe.
     let registered = sent_by(&scenario);
     platform_postgres.stop();
-    let answer = pull(&scenario.vm.api_as(&rita()), STOCK);
+    let answer = pull(&scenario.vm.api_as(&rita().in_groups(&[READERS])), STOCK);
     assert_api_error(&answer, 503, "unavailable");
     std::thread::sleep(Duration::from_millis(300));
     let sent = sent_by(&scenario);
@@ -519,14 +535,14 @@ fn a_structure_larger_than_4_mib_is_structure_too_large() {
     }
     stock.register(STOCK);
     stock.scenario.grant(STOCK, READERS, "structure");
-    let answer = stock.pull(&rita(), STOCK);
+    let answer = stock.pull(&rita().in_groups(&[READERS]), STOCK);
     assert_api_error(&answer, 422, "structure-too-large");
     let entries = entries_of(&stock.scenario, &answer);
     assert_eq!(entries.len(), 1, "{entries:?}");
     assert_pull_entry(
         &entries[0],
         &answer,
-        &rita(),
+        &rita().in_groups(&[READERS]),
         STOCK,
         "failed",
         None,
@@ -542,7 +558,7 @@ fn a_pull_that_does_not_answer_within_10_seconds_is_structure_unavailable() {
     let holder = Sql::connect(&stock.db().server().url(stock.db().name())).unwrap();
     holder.batch("BEGIN; LOCK TABLE pg_catalog.pg_constraint IN ACCESS EXCLUSIVE MODE");
     let began = Instant::now();
-    let answer = stock.pull(&rita(), STOCK);
+    let answer = stock.pull(&rita().in_groups(&[READERS]), STOCK);
     let took = began.elapsed();
     holder.batch("ROLLBACK");
     assert_api_error(&answer, 503, "structure-unavailable");
@@ -555,20 +571,20 @@ fn a_pull_that_does_not_answer_within_10_seconds_is_structure_unavailable() {
     assert_pull_entry(
         &entries[0],
         &answer,
-        &rita(),
+        &rita().in_groups(&[READERS]),
         STOCK,
         "failed",
         None,
         Some("time"),
     );
     // Once the lock is gone, the next pull answers.
-    stock.pull_ok(&rita(), STOCK);
+    stock.pull_ok(&rita().in_groups(&[READERS]), STOCK);
 }
 
 #[test]
 fn every_kind_of_relation_of_every_schema_but_postgress_own_is_in_the_structure() {
     let stock = Stock::ready();
-    let answer = stock.pull_ok(&rita(), STOCK);
+    let answer = stock.pull_ok(&rita().in_groups(&[READERS]), STOCK);
     let ts = answer["schema_ts"].as_str().unwrap();
     for (what, needle) in [
         ("an ordinary table", "pgTable(\"sites\""),
@@ -684,7 +700,7 @@ fn at_most_two_pulls_of_one_resource_run_at_once_and_its_applications_are_served
 
     let query = || {
         stock.scenario.query(
-            &rita(),
+            &rita().in_groups(&[READERS]),
             "board",
             &blackbox::scenario::sql_on(STOCK, "select 'served-while-pulling' as probe"),
         )
@@ -700,7 +716,7 @@ fn at_most_two_pulls_of_one_resource_run_at_once_and_its_applications_are_served
     let observer = Sql::connect(&db.server().url("postgres")).unwrap();
     let holder = Sql::connect(&db.server().url(db.name())).unwrap();
     holder.batch("BEGIN; LOCK TABLE pg_catalog.pg_constraint IN ACCESS EXCLUSIVE MODE");
-    let api = stock.scenario.vm.api_as(&rita());
+    let api = stock.scenario.vm.api_as(&rita().in_groups(&[READERS]));
     std::thread::scope(|scope| {
         let first = scope.spawn(|| pull(&api, STOCK));
         let second = scope.spawn(|| pull(&api, STOCK));
@@ -738,7 +754,7 @@ fn at_most_two_pulls_of_one_resource_run_at_once_and_its_applications_are_served
         assert_pull_entry(
             &entries[0],
             &third,
-            &rita(),
+            &rita().in_groups(&[READERS]),
             STOCK,
             "failed",
             None,
@@ -782,5 +798,5 @@ fn at_most_two_pulls_of_one_resource_run_at_once_and_its_applications_are_served
         }
     });
     // And a new pull is allowed.
-    stock.pull_ok(&rita(), STOCK);
+    stock.pull_ok(&rita().in_groups(&[READERS]), STOCK);
 }

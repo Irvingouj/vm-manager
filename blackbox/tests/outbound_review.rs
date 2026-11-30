@@ -15,14 +15,15 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
-use blackbox::admin::{self, administrator};
+use blackbox::admin;
 use blackbox::body::{BodyEnd, Framing, MIB, Raw, memory_of};
 use blackbox::outbound::listed;
 use blackbox::outbound::{
     APP, Cert, OPEN_LOOPBACK, Origin, Outbound, Reply, assert_failure, assert_fetch_entry,
-    assert_refused, assert_resolved, bob, host_call_records, refusal_of,
+    assert_refused, assert_resolved, host_call_records, refusal_of,
 };
 use blackbox::outbound_surface::{DbProxy, hosts, path_of, request};
+use blackbox::people::{administrator, bob};
 use blackbox::postgres::{Platform, PrivatePostgres};
 use blackbox::storage::sampled;
 use blackbox::tls::{Authority, Files, text_of};

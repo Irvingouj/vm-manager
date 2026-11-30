@@ -4,6 +4,7 @@
 //! "Operations on a shared database" and "Who is allowed".
 
 use blackbox::User;
+use blackbox::people::rita;
 use blackbox::records::event;
 use blackbox::scenario::{
     Expected, READERS, RESOURCE, Scenario, assert_database_error, assert_entry, assert_refusal,
@@ -11,17 +12,13 @@ use blackbox::scenario::{
 };
 use serde_json::{Value, json};
 
-fn rita() -> User {
-    User::new("rita").in_groups(&[READERS])
-}
-
 const OPEN_INCIDENTS: &str = "select id, title from incidents where open = $1 order by id";
 
 #[test]
 fn a_user_in_a_granted_group_gets_rows_and_the_query_is_logged() {
     let s = Scenario::ready();
     let (response, answer) = s.query(
-        &rita(),
+        &rita().in_groups(&[READERS]),
         "board",
         &json!({ "resource": RESOURCE, "sql": OPEN_INCIDENTS, "params": [true] }),
     );
@@ -62,11 +59,11 @@ fn a_statement_without_params_runs_too() {
         json!({ "resource": RESOURCE, "sql": "select count(*)::int4 as n from incidents" }),
         json!({ "resource": RESOURCE, "sql": "select count(*)::int4 as n from incidents", "params": [] }),
     ] {
-        let (_, answer) = s.query(&rita(), "board", &args);
+        let (_, answer) = s.query(&rita().in_groups(&[READERS]), "board", &args);
         assert_rows(&answer, &["n"], &json!([[3]]), &format!("{args}"));
     }
     let (_, answer) = s.query(
-        &rita(),
+        &rita().in_groups(&[READERS]),
         "board",
         &json!({ "resource": RESOURCE, "sql": "select id from incidents where id > 100" }),
     );
@@ -81,7 +78,7 @@ fn every_value_is_encoded_as_the_contract_says() {
         "n", "b", "i2", "i4", "i8", "f4", "f8", "num", "t", "ts", "u", "jb", "j",
     ];
     let (_, answer) = s.query(
-        &rita(),
+        &rita().in_groups(&[READERS]),
         "board",
         &json!({ "resource": RESOURCE, "sql": sql, "params": ["every"] }),
     );
@@ -109,7 +106,7 @@ fn every_value_is_encoded_as_the_contract_says() {
         "a row of every type",
     );
     let (_, answer) = s.query(
-        &rita(),
+        &rita().in_groups(&[READERS]),
         "board",
         &json!({ "resource": RESOURCE, "sql": sql, "params": ["nulls"] }),
     );
@@ -127,7 +124,7 @@ fn every_value_is_encoded_as_the_contract_says() {
 fn params_are_sent_as_text_for_the_server_to_interpret() {
     let s = Scenario::ready();
     let (_, answer) = s.query(
-        &rita(),
+        &rita().in_groups(&[READERS]),
         "board",
         &json!({
             "resource": RESOURCE,
@@ -142,7 +139,7 @@ fn params_are_sent_as_text_for_the_server_to_interpret() {
         "params of each kind",
     );
     let (_, answer) = s.query(
-        &rita(),
+        &rita().in_groups(&[READERS]),
         "board",
         &json!({ "resource": RESOURCE, "sql": "select title from incidents where id = $1", "params": ["2"] }),
     );
@@ -159,7 +156,7 @@ fn the_query_runs_as_the_resources_read_login() {
     let s = Scenario::ready();
     let marker = format!("as-login-{}", blackbox::shared_database::token());
     let (_, answer) = s.query(
-        &rita(),
+        &rita().in_groups(&[READERS]),
         "board",
         &json!({ "resource": RESOURCE, "sql": format!("select '{marker}' as probe") }),
     );
@@ -179,7 +176,7 @@ fn the_query_runs_as_the_resources_read_login() {
     );
     // What the read login may not read, the query may not either.
     let (_, answer) = s.query(
-        &rita(),
+        &rita().in_groups(&[READERS]),
         "board",
         &json!({ "resource": RESOURCE, "sql": "select note from staff_only" }),
     );
@@ -219,7 +216,7 @@ fn one_grant_holds_in_two_applications_with_nothing_set_up_per_application() {
     s.install("ledger", "query.js", &[(RESOURCE, "read")]);
     let args = json!({ "resource": RESOURCE, "sql": OPEN_INCIDENTS, "params": [false] });
     for application in ["board", "ledger"] {
-        let (response, answer) = s.query(&rita(), application, &args);
+        let (response, answer) = s.query(&rita().in_groups(&[READERS]), application, &args);
         assert_rows(
             &answer,
             &["id", "title"],
@@ -247,7 +244,10 @@ fn an_application_that_does_not_declare_the_resource_cannot_reach_it_whatever_th
     s.install("elsewhere", "query.js", &[("billing", "read")]);
     let marker = format!("undeclared-{}", blackbox::shared_database::token());
     for application in ["other", "elsewhere"] {
-        for user in [rita(), User::new("wes").in_groups(&["writers", READERS])] {
+        for user in [
+            rita().in_groups(&[READERS]),
+            User::new("wes").in_groups(&["writers", READERS]),
+        ] {
             let (response, answer) = s.query(
                 &user,
                 application,
@@ -273,7 +273,7 @@ fn an_application_that_does_not_declare_the_resource_cannot_reach_it_whatever_th
     // The same User reaches it through an Application that declares it,
     // which also shows the statement log is working.
     let (_, answer) = s.query(
-        &rita(),
+        &rita().in_groups(&[READERS]),
         "board",
         &json!({ "resource": RESOURCE, "sql": "select 'declared-control' as probe" }),
     );
@@ -291,10 +291,10 @@ fn an_application_that_does_not_declare_the_resource_cannot_reach_it_whatever_th
 fn a_later_grant_for_the_same_group_takes_effect_for_the_next_request() {
     let s = Scenario::ready();
     let args = json!({ "resource": RESOURCE, "sql": "select count(*)::int4 as n from incidents" });
-    let (_, answer) = s.query(&rita(), "board", &args);
+    let (_, answer) = s.query(&rita().in_groups(&[READERS]), "board", &args);
     assert_rows(&answer, &["n"], &json!([[3]]), "with read");
     s.grant(RESOURCE, READERS, "structure");
-    let (_, answer) = s.query(&rita(), "board", &args);
+    let (_, answer) = s.query(&rita().in_groups(&[READERS]), "board", &args);
     assert_refusal(
         &answer,
         "no-grant",
@@ -305,7 +305,7 @@ fn a_later_grant_for_the_same_group_takes_effect_for_the_next_request() {
         "after the Grant was lowered to structure",
     );
     s.grant(RESOURCE, READERS, "read");
-    let (_, answer) = s.query(&rita(), "board", &args);
+    let (_, answer) = s.query(&rita().in_groups(&[READERS]), "board", &args);
     assert_rows(&answer, &["n"], &json!([[3]]), "after it was raised again");
 }
 
@@ -318,7 +318,7 @@ fn queries_made_together_in_one_request_each_get_their_own_answer_and_entry() {
         })
         .collect();
     let (response, answers) = s.run(
-        &rita(),
+        &rita().in_groups(&[READERS]),
         "board",
         &json!({ "calls": calls, "mode": "together" }),
     );

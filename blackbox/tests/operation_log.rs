@@ -9,19 +9,16 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
+use blackbox::people::{administrator, rita};
 use blackbox::postgres::PrivatePostgres;
 use blackbox::scenario::{
-    CONTACT, Expected, READERS, RESOURCE, Scenario, administrator, assert_entry, assert_refusal,
-    assert_rows, lines,
+    CONTACT, Expected, READERS, RESOURCE, Scenario, assert_entry, assert_refusal, assert_rows,
+    lines,
 };
 use blackbox::shared_database::{find_standalone, token};
 use blackbox::wait;
 use blackbox::{Platform, User, Vm, VmOptions, assert_api_error};
 use serde_json::{Value, json};
-
-fn rita() -> User {
-    User::new("rita").in_groups(&[READERS])
-}
 
 fn ask(sql: &str) -> Value {
     json!({ "resource": RESOURCE, "sql": sql })
@@ -57,7 +54,11 @@ fn no_value_from_a_statement_a_parameter_or_a_row_reaches_the_log() {
     calls.push(ask(&format!("select '{failing}'::int4 as n")));
     calls.push(ask(&format!("selec '{unparsed}' from incidents")));
     calls.push(json!({ "resource": "ghost", "sql": format!("select '{refused}'") }));
-    let (response, answers) = s.run(&rita(), "board", &json!({ "calls": calls }));
+    let (response, answers) = s.run(
+        &rita().in_groups(&[READERS]),
+        "board",
+        &json!({ "calls": calls }),
+    );
     // The Application got what it asked for, the row's value included.
     assert!(
         answers[0]["ok"]["rows"]
@@ -151,7 +152,7 @@ fn an_entry_is_unfinished_while_its_statement_runs_and_completed_when_it_ends() 
     let s = Scenario::ready();
     let request =
         s.vm.request("board", "/")
-            .as_user(&rita())
+            .as_user(&rita().in_groups(&[READERS]))
             .method("POST")
             .json(&json!({ "calls": [ask("select pg_sleep(3) as slept")] }));
     let began = Instant::now();
@@ -209,7 +210,7 @@ fn an_entry_stays_unfinished_when_the_program_dies_while_its_statement_runs() {
     let s = Scenario::ready();
     let request =
         s.vm.request("board", "/")
-            .as_user(&rita())
+            .as_user(&rita().in_groups(&[READERS]))
             .method("POST")
             .json(&json!({ "calls": [ask("select pg_sleep(3) as slept")] }));
     let sender = thread::spawn(move || drop(request.try_send()));
@@ -242,7 +243,11 @@ fn an_entry_stays_unfinished_when_the_program_dies_while_its_statement_runs() {
 fn entries_are_oldest_first_and_limit_gives_the_newest() {
     let s = Scenario::ready();
     for n in 0..5 {
-        s.query(&rita(), "board", &ask(&format!("select {n} as n")));
+        s.query(
+            &rita().in_groups(&[READERS]),
+            "board",
+            &ask(&format!("select {n} as n")),
+        );
     }
     let all = s.log();
     assert_eq!(all.len(), 5, "{}", lines(&all));
@@ -283,7 +288,11 @@ fn without_a_limit_the_newest_100_are_given() {
     let calls: Vec<Value> = (0..105)
         .map(|_| json!({ "resource": "ghost", "sql": "select 1" }))
         .collect();
-    s.run(&rita(), "board", &json!({ "calls": calls }));
+    s.run(
+        &rita().in_groups(&[READERS]),
+        "board",
+        &json!({ "calls": calls }),
+    );
     let all = s.log();
     assert_eq!(all.len(), 105, "expected 105 entries");
     let answer = s.admin().operation_log(None);
@@ -298,9 +307,13 @@ fn without_a_limit_the_newest_100_are_given() {
 #[test]
 fn only_a_platform_administrator_reads_the_operation_log() {
     let s = Scenario::ready();
-    s.query(&rita(), "board", &ask("select 1 as one"));
+    s.query(
+        &rita().in_groups(&[READERS]),
+        "board",
+        &ask("select 1 as one"),
+    );
     for user in [
-        rita(),
+        rita().in_groups(&[READERS]),
         User::new("carol").in_groups(&["Platform-Admins"]),
         User::new(&administrator().id),
     ] {
@@ -326,7 +339,11 @@ fn a_restart_keeps_resources_grants_and_the_operation_log() {
     s.register("billing");
     s.grant("billing", "finance", "structure");
     s.grant(RESOURCE, "writers", "write");
-    s.query(&rita(), "board", &ask("select 1 as one"));
+    s.query(
+        &rita().in_groups(&[READERS]),
+        "board",
+        &ask("select 1 as one"),
+    );
     s.query(&User::new("nobody"), "board", &ask("select 2 as two"));
     let before = (
         s.admin().list_resources().json(),
@@ -349,7 +366,11 @@ fn a_restart_keeps_resources_grants_and_the_operation_log() {
         before, after,
         "expected Resources, Grants and the Operation log as they were"
     );
-    let (response, answer) = s.query(&rita(), "board", &ask("select 3 as three"));
+    let (response, answer) = s.query(
+        &rita().in_groups(&[READERS]),
+        "board",
+        &ask("select 3 as three"),
+    );
     assert_rows(&answer, &["three"], &json!([[3]]), "after the restart");
     let newest = s.entry_of(&response);
     let last_before = before.3.last().unwrap()["id"].as_u64().unwrap();
@@ -369,7 +390,11 @@ fn when_the_entry_cannot_be_written_the_query_is_refused_and_nothing_is_sent() {
     s.register(RESOURCE);
     s.grant(RESOURCE, READERS, "read");
     s.install("board", "query.js", &[(RESOURCE, "read")]);
-    let (_, answer) = s.query(&rita(), "board", &ask("select 'before-the-stop' as probe"));
+    let (_, answer) = s.query(
+        &rita().in_groups(&[READERS]),
+        "board",
+        &ask("select 'before-the-stop' as probe"),
+    );
     assert_rows(
         &answer,
         &["probe"],
@@ -382,7 +407,7 @@ fn when_the_entry_cannot_be_written_the_query_is_refused_and_nothing_is_sent() {
     let marker = format!("after-the-stop-{}", token());
     let response =
         s.vm.request("board", "/")
-            .as_user(&rita())
+            .as_user(&rita().in_groups(&[READERS]))
             .method("POST")
             .json(&json!({ "calls": [ask(&format!("select '{marker}' as probe"))] }))
             .timeout(Duration::from_secs(30))

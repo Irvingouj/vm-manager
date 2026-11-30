@@ -16,23 +16,17 @@ use blackbox::logs::{GONE_BACK_KEYS, from_to, go_back};
 use blackbox::own_database::{
     Migration, Own, first_tables, helpers, more_tables, names, own_query,
 };
+use blackbox::people::{administrator, bob, installer};
 use blackbox::records::{event, request_of};
-use blackbox::scenario::{administrator, op};
+use blackbox::scenario::op;
 use blackbox::{INSTALLER, User, Vm, assert_api_error, fixture_bundle};
 use serde_json::{Value, json};
 
 /// How long the slow request of the in-flight test takes.
 const SLOW_MS: u64 = 3000;
 
-/// The Contributor of every Application these tests make.
-fn alice() -> User {
-    User::new(INSTALLER)
-}
-
-/// A User who is not a Contributor.
-fn bob() -> User {
-    User::new("bob").in_groups(&["staff"])
-}
+// The Contributor of every Application these tests make is the
+// [`installer`]; bob, in `staff`, is not a Contributor.
 
 /// A program with the stand-in sign-in and a Platform administrators'
 /// Group.
@@ -40,9 +34,9 @@ fn start() -> Own {
     Own::start()
 }
 
-/// Creates `name` as [`alice`] with `n` Versions, each `marked_bundle("v<i>")`.
+/// Creates `name` as [`installer`] with `n` Versions, each `marked_bundle("v<i>")`.
 fn with_versions(vm: &Vm, name: &str, n: u64) {
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&installer());
     api.create_application(name).expect_status(201);
     // Shared with everyone: these tests are not about who can open it.
     api.share_with_everyone(name);
@@ -55,7 +49,7 @@ fn with_versions(vm: &Vm, name: &str, n: u64) {
 /// The Application's record and its Versions, as the API answers them: what
 /// a refused go-back must leave as it was.
 fn state(vm: &Vm, name: &str) -> (Value, Vec<Value>) {
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&installer());
     (api.application(name), api.versions(name))
 }
 
@@ -67,9 +61,9 @@ fn assert_nothing_changed(vm: &Vm, name: &str, before: &(Value, Vec<Value>), con
     );
 }
 
-/// Goes back as [`alice`], which must answer `200`; the answer.
+/// Goes back as [`installer`], which must answer `200`; the answer.
 fn gone_back(vm: &Vm, name: &str, from: u64, to: Option<u64>) -> Value {
-    let answer = go_back(&vm.api_as(&alice()), name, &from_to(from, to));
+    let answer = go_back(&vm.api_as(&installer()), name, &from_to(from, to));
     assert!(
         answer.status == 200,
         "expected `200` going back from {from} (to {to:?}) in {name:?}, got\n{}",
@@ -106,18 +100,20 @@ fn once_the_200_is_received_every_new_request_is_served_by_the_version_gone_back
     with_versions(&own.vm, "board", 3);
     gone_back(&own.vm, "board", 3, None);
     assert_eq!(
-        own.vm.api_as(&bob()).application("board")["serving_version"],
+        own.vm
+            .api_as(&bob().in_groups(&["staff"]))
+            .application("board")["serving_version"],
         2,
         "expected `serving_version` 2 once the 200 was received"
     );
-    for user in [alice(), bob(), User::new("carol")] {
+    for user in [installer(), bob().in_groups(&["staff"]), User::new("carol")] {
         let response = own.vm.get_as(&user, "board", "/");
         assert_served_by(&own.vm, &response, "board", "v2", 2);
     }
     gone_back(&own.vm, "board", 2, None);
     assert_served_by(
         &own.vm,
-        &own.vm.get_as(&bob(), "board", "/"),
+        &own.vm.get_as(&bob().in_groups(&["staff"]), "board", "/"),
         "board",
         "v1",
         1,
@@ -132,7 +128,7 @@ fn a_request_in_flight_finishes_on_the_version_it_started_on() {
     let token = "go-back-in-flight-1";
     let slow = vm
         .request("board", &format!("/slow?ms={SLOW_MS}&token={token}"))
-        .as_user(&bob());
+        .as_user(&bob().in_groups(&["staff"]));
     thread::scope(|scope| {
         let in_flight = scope.spawn(|| {
             let response = slow.send();
@@ -182,14 +178,14 @@ fn the_version_gone_back_to_serves_with_its_own_declared_access() {
     api.send_version("board", &version_body_declaring(&bundle, &[]))
         .expect_status(201);
     let call = op("query", &json!({ "resource": "devops", "sql": "select 1" }));
-    let (_, answer) = own.one(&bob(), "board", &call);
+    let (_, answer) = own.one(&bob().in_groups(&["staff"]), "board", &call);
     assert_refused(
         &answer,
         "not-declared",
         "under Version 2, which declares nothing",
     );
     gone_back(&own.vm, "board", 2, None);
-    let (_, answer) = own.one(&bob(), "board", &call);
+    let (_, answer) = own.one(&bob().in_groups(&["staff"]), "board", &call);
     assert_refused(
         &answer,
         "not-registered",
@@ -206,7 +202,7 @@ fn to_names_an_earlier_version_to_go_back_to() {
     assert_eq!(answer["was"], 3, "{answer}");
     assert_served_by(
         &own.vm,
-        &own.vm.get_as(&bob(), "board", "/"),
+        &own.vm.get_as(&bob().in_groups(&["staff"]), "board", "/"),
         "board",
         "v1",
         1,
@@ -218,7 +214,7 @@ fn to_left_out_or_null_is_the_version_before_from() {
     let own = start();
     with_versions(&own.vm, "board", 3);
     let answer = go_back(
-        &own.vm.api_as(&alice()),
+        &own.vm.api_as(&installer()),
         "board",
         &json!({ "from": 3, "to": null }),
     );
@@ -260,9 +256,9 @@ fn migrations_not_undone_are_the_latest_versions_that_the_version_gone_back_to_l
         ["seeded by 0000", "seeded by 0002"],
         "expected the rows of the migrations not undone still there"
     );
-    assert_eq!(own.serving(&bob(), "notes"), 1);
+    assert_eq!(own.serving(&bob().in_groups(&["staff"]), "notes"), 1);
     let (_, read) = own.one(
-        &bob(),
+        &bob().in_groups(&["staff"]),
         "notes",
         &own_query("application", "SELECT count(*) AS n FROM extras"),
     );
@@ -327,7 +323,7 @@ fn versions_are_not_removed_or_renumbered_and_the_next_continues_the_latest() {
 fn only_backwards_to_a_version_below_from() {
     let own = start();
     with_versions(&own.vm, "board", 3);
-    let api = own.vm.api_as(&alice());
+    let api = own.vm.api_as(&installer());
     let before = state(&own.vm, "board");
     for to in [3_u64, 4, 9] {
         let answer = go_back(&api, "board", &from_to(3, Some(to)));
@@ -354,7 +350,7 @@ fn only_backwards_to_a_version_below_from() {
 fn a_body_that_is_not_the_one_asked_for_is_malformed_and_changes_nothing() {
     let own = start();
     with_versions(&own.vm, "board", 3);
-    let api = own.vm.api_as(&alice());
+    let api = own.vm.api_as(&installer());
     let before = state(&own.vm, "board");
     let bodies = [
         json!({}),
@@ -396,7 +392,7 @@ fn a_body_that_is_not_the_one_asked_for_is_malformed_and_changes_nothing() {
 #[test]
 fn no_such_application_is_not_found_whoever_asks() {
     let own = start();
-    for user in [alice(), bob(), administrator()] {
+    for user in [installer(), bob().in_groups(&["staff"]), administrator()] {
         let api = own.vm.api_as(&user);
         assert_api_error(
             &go_back(&api, "nothing-here", &from_to(2, None)),
@@ -414,7 +410,7 @@ fn someone_who_is_not_a_contributor_is_refused_before_their_body_is_looked_at() 
     let before = state(&own.vm, "board");
     // A Platform administrator who is not a Contributor may read logs, but
     // going back is a Contributor's.
-    for user in [bob(), administrator()] {
+    for user in [bob().in_groups(&["staff"]), administrator()] {
         let api = own.vm.api_as(&user);
         for body in [
             from_to(3, None),
@@ -437,7 +433,7 @@ fn someone_who_is_not_a_contributor_is_refused_before_their_body_is_looked_at() 
 fn from_that_does_not_serve_is_serving_changed_and_names_the_one_that_serves() {
     let own = start();
     with_versions(&own.vm, "board", 3);
-    let api = own.vm.api_as(&alice());
+    let api = own.vm.api_as(&installer());
     let before = state(&own.vm, "board");
     for from in [2_u64, 1, 4, 99] {
         let answer = go_back(&api, "board", &from_to(from, None));
@@ -470,7 +466,7 @@ fn from_that_does_not_serve_is_serving_changed_and_names_the_one_that_serves() {
 #[test]
 fn an_application_with_no_version_is_serving_changed() {
     let own = start();
-    let api = own.vm.api_as(&alice());
+    let api = own.vm.api_as(&installer());
     api.create_application("empty").expect_status(201);
     let before = state(&own.vm, "empty");
     for from in [1_u64, 2] {
@@ -487,7 +483,7 @@ fn an_application_with_no_version_is_serving_changed() {
 fn version_1_serving_has_no_previous_version() {
     let own = start();
     with_versions(&own.vm, "single", 1);
-    let api = own.vm.api_as(&alice());
+    let api = own.vm.api_as(&installer());
     let before = state(&own.vm, "single");
     let answer = go_back(&api, "single", &from_to(1, None));
     assert_api_error(&answer, 409, "no-previous-version");
@@ -516,7 +512,7 @@ fn two_go_backs_from_the_same_version_at_once_one_is_taken_and_the_other_is_serv
                 let barrier = &barrier;
                 let vm = &own.vm;
                 scope.spawn(move || {
-                    let api = vm.api_as(&alice());
+                    let api = vm.api_as(&installer());
                     barrier.wait();
                     (to, go_back(&api, "board", &from_to(3, Some(to))))
                 })
@@ -539,7 +535,7 @@ fn two_go_backs_from_the_same_version_at_once_one_is_taken_and_the_other_is_serv
     let winner = taken[0].0;
     assert_eq!(taken[0].1.json()["serving_version"], winner);
     assert_eq!(
-        own.vm.api_as(&alice()).application("board")["serving_version"],
+        own.vm.api_as(&installer()).application("board")["serving_version"],
         winner,
         "expected the Version the taken go-back named to serve"
     );
@@ -558,13 +554,15 @@ fn a_go_back_is_one_went_back_record_in_the_programs_log() {
     assert_eq!(record["from"], 3, "{record}");
     assert_eq!(record["to"], 1, "{record}");
     // A refused one leaves none.
-    let api = own.vm.api_as(&alice());
+    let api = own.vm.api_as(&installer());
     assert_api_error(
         &go_back(&api, "board", &from_to(3, None)),
         409,
         "serving-changed",
     );
-    own.vm.get_as(&bob(), "board", "/").expect_status(200);
+    own.vm
+        .get_as(&bob().in_groups(&["staff"]), "board", "/")
+        .expect_status(200);
     let count = own
         .vm
         .records()
@@ -581,7 +579,7 @@ fn a_go_back_is_one_went_back_record_in_the_programs_log() {
 fn any_other_method_on_the_path_is_405() {
     let own = start();
     with_versions(&own.vm, "board", 2);
-    let api = own.vm.api_as(&alice());
+    let api = own.vm.api_as(&installer());
     for method in ["GET", "PUT", "PATCH", "DELETE"] {
         let answer = api
             .request("/v1/applications/board/go-back")
@@ -604,7 +602,7 @@ fn someone_not_signed_in_is_401_and_nothing_changes() {
         .send();
     answer.expect_status(401);
     assert_eq!(
-        own.vm.api_as(&alice()).application("board")["serving_version"],
+        own.vm.api_as(&installer()).application("board")["serving_version"],
         2
     );
 }

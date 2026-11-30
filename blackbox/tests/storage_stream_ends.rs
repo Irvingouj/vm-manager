@@ -17,7 +17,8 @@ use std::time::{Duration, Instant};
 use blackbox::admin::{IN_FLIGHT_ALLOWED, disable_ok};
 use blackbox::body::{MIB, memory_of};
 use blackbox::http::Response;
-use blackbox::storage::{MARKETING, Storage, place, sampled, staging_sizes, wanda};
+use blackbox::people::wanda;
+use blackbox::storage::{FILE_WRITERS, MARKETING, Storage, place, sampled, staging_sizes};
 use blackbox::wait::eventually;
 use serde_json::{Value, json};
 
@@ -36,7 +37,7 @@ fn ends() -> Storage {
 
 fn post(s: &Storage, path: &str, body: &Value, timeout: Duration) -> Response {
     s.vm.request(ENDS, path)
-        .as_user(&wanda())
+        .as_user(&wanda().in_groups(&[FILE_WRITERS]))
         .method("POST")
         .json(body)
         .timeout(timeout)
@@ -239,7 +240,7 @@ fn a_get_waiting_for_a_place_is_given_up_when_the_application_is_disabled() {
     place(&s.dir(MARKETING).join("held.txt"), b"held");
     let request =
         s.vm.request(ENDS, "/wait-17")
-            .as_user(&wanda())
+            .as_user(&wanda().in_groups(&[FILE_WRITERS]))
             .method("POST")
             .json(&json!({ "resource": MARKETING, "key": "held.txt", "mode": "await" }))
             .timeout(Duration::from_secs(30));
@@ -252,7 +253,8 @@ fn a_get_waiting_for_a_place_is_given_up_when_the_application_is_disabled() {
         .expect("the holder's thread ended")
         .unwrap_or_else(|e| panic!("the holder got no answer: {e}"));
     let answered_after = disabled_at.elapsed();
-    let plain = s.vm.get_as(&wanda(), ENDS, "/wait-17");
+    let plain =
+        s.vm.get_as(&wanda().in_groups(&[FILE_WRITERS]), ENDS, "/wait-17");
     assert_eq!(
         response.status,
         plain.status,

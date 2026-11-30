@@ -13,16 +13,13 @@ use blackbox::User;
 use blackbox::own_database::{
     ACTORS, Own, assert_did_not_run, own_args, own_execute, own_query, standard,
 };
+use blackbox::people::ann;
 use blackbox::scenario::{
     Expected, assert_database_error, assert_entry, assert_limit, assert_malformed, assert_rows,
     assert_statement_refused, op,
 };
 use blackbox::shared_database::{Session, observe_insert, observe_select};
 use serde_json::{Value, json};
-
-fn ann() -> User {
-    User::new("ann").in_groups(&["staff"])
-}
 
 /// SQL text run by `ts_stat`, out of a statement parser's sight.
 fn hidden_call(expression: &str) -> String {
@@ -54,7 +51,7 @@ fn a_write_through_query_fails_in_the_database_as_either_actor() {
     ];
     for actor in ACTORS {
         let calls: Vec<Value> = writes.iter().map(|sql| own_query(actor, sql)).collect();
-        let (_, answers) = own.run(&ann(), "board", &calls);
+        let (_, answers) = own.run(&ann().in_groups(&["staff"]), "board", &calls);
         let mut read_only = 0;
         for (sql, answer) in writes.iter().zip(&answers) {
             let code = assert_did_not_run(answer, &format!("{sql} through query as the {actor}"));
@@ -68,7 +65,7 @@ fn a_write_through_query_fails_in_the_database_as_either_actor() {
         );
         // And then, in a later operation, a write through query still fails.
         let (_, answer) = own.one(
-            &ann(),
+            &ann().in_groups(&["staff"]),
             "board",
             &own_query(
                 actor,
@@ -91,7 +88,7 @@ fn execute_commits_when_its_statement_succeeds_and_rolls_back_when_it_fails() {
     for actor in ACTORS {
         let tag = format!("by the {actor}");
         let (_, answers) = own.run(
-            &ann(),
+            &ann().in_groups(&["staff"]),
             "board",
             &[
                 own_execute(
@@ -161,7 +158,7 @@ fn the_row_and_byte_limits_hold_on_the_own_database() {
     own.install("board", &standard());
     for actor in ACTORS {
         let (_, answers) = own.run(
-            &ann(),
+            &ann().in_groups(&["staff"]),
             "board",
             &[
                 own_query(actor, "select n from generate_series(1, 10001) n"),
@@ -211,7 +208,12 @@ fn the_time_limit_holds_on_the_own_database_whatever_settings_application_sql_ch
         ],
         "mode": "together",
     });
-    let (_, answers) = own.run_body(&ann(), "board", &body, Duration::from_secs(40));
+    let (_, answers) = own.run_body(
+        &ann().in_groups(&["staff"]),
+        "board",
+        &body,
+        Duration::from_secs(40),
+    );
     for (i, answer) in answers.iter().enumerate() {
         assert_limit(
             answer,
@@ -252,7 +254,7 @@ fn the_statement_check_applies_on_the_own_database() {
                 .iter()
                 .map(|(sql, _)| op(operation, &own_args(actor, sql)))
                 .collect();
-            let (response, answers) = own.run(&ann(), "board", &calls);
+            let (response, answers) = own.run(&ann().in_groups(&["staff"]), "board", &calls);
             for ((sql, reason), answer) in cases.iter().zip(&answers) {
                 assert_statement_refused(
                     answer,
@@ -292,7 +294,7 @@ fn errors_and_malformed_arguments_are_answered_as_on_a_shared_database() {
     own.install("board", &standard());
     for actor in ACTORS {
         let (response, answer) = own.one(
-            &ann(),
+            &ann().in_groups(&["staff"]),
             "board",
             &own_query(actor, "select * from missing_table"),
         );
@@ -313,7 +315,7 @@ fn errors_and_malformed_arguments_are_answered_as_on_a_shared_database() {
             "select $1::text as a, $2::int4 as b, $3::bool as c, $4::text as d",
         );
         args["params"] = json!(["x", 7, true, null]);
-        let (_, answer) = own.one(&ann(), "board", &op("query", &args));
+        let (_, answer) = own.one(&ann().in_groups(&["staff"]), "board", &op("query", &args));
         assert_rows(
             &answer,
             &["a", "b", "c", "d"],
@@ -323,7 +325,8 @@ fn errors_and_malformed_arguments_are_answered_as_on_a_shared_database() {
         for bad in [json!([{ "x": 1 }]), json!("not an array"), json!([[1]])] {
             let mut args = own_args(actor, "select $1::text as a");
             args["params"] = bad.clone();
-            let (response, answer) = own.one(&ann(), "board", &op("execute", &args));
+            let (response, answer) =
+                own.one(&ann().in_groups(&["staff"]), "board", &op("execute", &args));
             assert_malformed(&answer, &format!("params {bad}"));
             assert!(
                 own.entries_of(&response).is_empty(),
@@ -331,7 +334,7 @@ fn errors_and_malformed_arguments_are_answered_as_on_a_shared_database() {
             );
         }
         let (_, answer) = own.one(
-            &ann(),
+            &ann().in_groups(&["staff"]),
             "board",
             &op("query", &json!({ "own": true, "as": actor })),
         );

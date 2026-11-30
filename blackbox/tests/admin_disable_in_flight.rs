@@ -18,15 +18,16 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use blackbox::admin::{
-    self, IN_FLIGHT_ALLOWED, WAITS, administrator, assert_disabled_page, assert_disabled_plain,
-    disable, wait_for_printed, wait_for_usage,
+    self, IN_FLIGHT_ALLOWED, WAITS, assert_disabled_page, assert_disabled_plain, disable,
+    wait_for_printed, wait_for_usage,
 };
 use blackbox::browser::NAVIGATION_ACCEPT;
 use blackbox::logs::wait_for_entry;
+use blackbox::people::{administrator, bob, wanda};
 use blackbox::records::{event, request_of};
-use blackbox::scenario::{RESOURCE, lines};
+use blackbox::scenario::{READERS, RESOURCE, WRITERS, lines};
 use blackbox::transactions::{
-    APP, Target, Txs, begin, execute_in, insert_marker, outside, slow_select, step, wanda,
+    APP, Target, Txs, begin, execute_in, insert_marker, outside, slow_select, step,
 };
 use blackbox::wait;
 use blackbox::{Response, User, Vm, fixture_bundle};
@@ -37,10 +38,6 @@ const HELD_MS: u64 = 8000;
 
 /// How long the harness waits for the answer of a request in flight.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(40);
-
-fn bob() -> User {
-    User::new("bob")
-}
 
 /// Disables `name` as the administrator, failing unless `200`; returns
 /// when its `200` was received.
@@ -212,11 +209,11 @@ fn an_open_transaction_is_rolled_back_and_a_running_statement_cancelled() {
     let started = Instant::now();
     let (a, b, disabled_at) = thread::scope(|scope| {
         let a = scope.spawn(|| {
-            let r = t.send(&wanda(), APP, &a_steps);
+            let r = t.send(&wanda().in_groups(&[WRITERS, READERS]), APP, &a_steps);
             (r, Instant::now())
         });
         let b = scope.spawn(|| {
-            let r = t.send(&wanda(), APP, &b_steps);
+            let r = t.send(&wanda().in_groups(&[WRITERS, READERS]), APP, &b_steps);
             (r, Instant::now())
         });
         // A has begun and written; B's statement runs.
@@ -309,7 +306,7 @@ fn an_open_transaction_is_rolled_back_and_a_running_statement_cancelled() {
     );
     // A later request's operation is not given to its code at all.
     let later = t.send(
-        &wanda(),
+        &wanda().in_groups(&[WRITERS, READERS]),
         APP,
         &[outside("query", devops, "select 1 as one")],
     );

@@ -21,16 +21,13 @@
 
 use std::collections::BTreeSet;
 
+use blackbox::Response;
 use blackbox::own_database::{
     ACTORS, Migration, Own, OwnDatabase, literal, more_tables, own_execute, own_query, standard,
     try_login, version_body_with_raw_migrations,
 };
-use blackbox::{Response, User};
+use blackbox::people::{administrator, ann};
 use serde_json::json;
-
-fn ann() -> User {
-    User::new("ann").in_groups(&["staff"])
-}
 
 /// The parts of `role`'s stored SCRAM verifier
 /// (`SCRAM-SHA-256$<iterations>:<salt>$<stored key>:<server key>`) that are
@@ -116,7 +113,7 @@ fn no_answer_and_no_log_record_holds_the_own_database_s_passwords() {
     let db = own.own_database("board");
     for actor in ACTORS {
         let (response, _) = own.run(
-            &ann(),
+            &ann().in_groups(&["staff"]),
             "board",
             &[
                 own_query(actor, "select title from items"),
@@ -135,11 +132,7 @@ fn no_answer_and_no_log_record_holds_the_own_database_s_passwords() {
         );
         answers.push(response);
     }
-    answers.push(
-        own.vm
-            .api_as(&blackbox::scenario::administrator())
-            .operation_log(None),
-    );
+    answers.push(own.vm.api_as(&administrator()).operation_log(None));
     answers.push(own.api().get_version("board", 1));
     answers.push(own.api().list_versions("board"));
     let Own { vm } = own;

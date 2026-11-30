@@ -10,17 +10,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use blackbox::User;
 use blackbox::local::{builder_user, dev_json, outsider_user, write_dev_json};
+use blackbox::people::rita;
 use blackbox::project::{Tree, new_project};
 use blackbox::scenario::READERS;
 use blackbox::structure::{STOCK, Stock};
 use blackbox::tool::{Machine, Run};
 use serde_json::{Value, json};
-
-fn rita() -> User {
-    User::new("rita").in_groups(&[READERS])
-}
 
 const MANIFEST: &str = r#"import { defineManifest } from "@vm/sdk";
 export default defineManifest({
@@ -88,7 +84,7 @@ fn assert_two_spaces_a_level(text: &str) {
 fn a_pull_makes_vm_dev_json_when_it_is_not_there_with_outsider_and_the_builders_grant() {
     let stock = Stock::ready();
     let machine = Machine::new();
-    machine.sign_in(&stock.scenario.vm, &rita());
+    machine.sign_in(&stock.scenario.vm, &rita().in_groups(&[READERS]));
     let dir = bare_project(&machine, "board");
     let printed = pull(&machine, &dir).ok_json();
     assert_eq!(
@@ -115,7 +111,7 @@ fn a_pull_makes_vm_dev_json_when_it_is_not_there_with_outsider_and_the_builders_
 fn a_new_projects_file_keeps_what_it_had_and_gains_the_builder_and_the_grant() {
     let stock = Stock::ready();
     let machine = Machine::new();
-    machine.sign_in(&stock.scenario.vm, &rita());
+    machine.sign_in(&stock.scenario.vm, &rita().in_groups(&[READERS]));
     let dir = machine.root().join("fresh");
     new_project(&machine, "stock-board", &dir);
     fs::write(dir.join("manifest.ts"), MANIFEST).unwrap();
@@ -140,7 +136,7 @@ fn a_new_projects_file_keeps_what_it_had_and_gains_the_builder_and_the_grant() {
 fn pulling_again_with_the_same_access_writes_nothing_and_says_so() {
     let stock = Stock::ready();
     let machine = Machine::new();
-    machine.sign_in(&stock.scenario.vm, &rita());
+    machine.sign_in(&stock.scenario.vm, &rita().in_groups(&[READERS]));
     let dir = bare_project(&machine, "board");
     pull(&machine, &dir).ok_json();
     let before = Tree::of(&dir);
@@ -162,7 +158,7 @@ fn pulling_again_with_the_same_access_writes_nothing_and_says_so() {
 fn a_changed_access_replaces_the_grant_that_group_had_on_the_resource() {
     let stock = Stock::ready();
     let machine = Machine::new();
-    machine.sign_in(&stock.scenario.vm, &rita());
+    machine.sign_in(&stock.scenario.vm, &rita().in_groups(&[READERS]));
     let dir = bare_project(&machine, "board");
     pull(&machine, &dir).ok_json();
     stock.scenario.grant(STOCK, READERS, "structure");
@@ -184,7 +180,7 @@ fn a_changed_access_replaces_the_grant_that_group_had_on_the_resource() {
 fn everything_else_in_the_file_is_kept() {
     let stock = Stock::ready();
     let machine = Machine::new();
-    machine.sign_in(&stock.scenario.vm, &rita());
+    machine.sign_in(&stock.scenario.vm, &rita().in_groups(&[READERS]));
     let dir = bare_project(&machine, "board");
     let carol = json!({ "id": "carol", "groups": ["ops", "night shift"], "team": "on call" });
     let outsider = json!({
@@ -240,7 +236,7 @@ fn everything_else_in_the_file_is_kept() {
 fn a_file_that_cannot_be_read_ends_the_pull_before_anything_is_written() {
     let stock = Stock::ready();
     let machine = Machine::new();
-    machine.sign_in(&stock.scenario.vm, &rita());
+    machine.sign_in(&stock.scenario.vm, &rita().in_groups(&[READERS]));
     for (case, text, named) in [
         ("not JSON", "{ \"users\": [ \n".to_owned(), None),
         (
@@ -289,7 +285,7 @@ fn a_file_that_cannot_be_read_ends_the_pull_before_anything_is_written() {
 fn a_new_user_and_a_new_grant_are_added_after_the_others() {
     let stock = Stock::ready();
     let machine = Machine::new();
-    machine.sign_in(&stock.scenario.vm, &rita());
+    machine.sign_in(&stock.scenario.vm, &rita().in_groups(&[READERS]));
     let dir = bare_project(&machine, "board");
     let carol = json!({ "id": "carol", "groups": ["ops"] });
     let ops_grant = json!({ "group": "ops", "resource": STOCK, "access": "read" });
@@ -319,7 +315,7 @@ fn a_new_user_and_a_new_grant_are_added_after_the_others() {
 fn a_builder_already_in_the_builder_group_is_kept_as_it_is() {
     let stock = Stock::ready();
     let machine = Machine::new();
-    machine.sign_in(&stock.scenario.vm, &rita());
+    machine.sign_in(&stock.scenario.vm, &rita().in_groups(&[READERS]));
     let dir = bare_project(&machine, "board");
     let mine = json!({
         "id": "builder",
@@ -347,7 +343,7 @@ fn a_builder_already_in_the_builder_group_is_kept_as_it_is() {
 fn a_builder_not_in_the_builder_group_gains_it_and_nothing_else_changes() {
     let stock = Stock::ready();
     let machine = Machine::new();
-    machine.sign_in(&stock.scenario.vm, &rita());
+    machine.sign_in(&stock.scenario.vm, &rita().in_groups(&[READERS]));
     let dir = bare_project(&machine, "board");
     let mine = json!({
         "id": "builder",
@@ -392,7 +388,7 @@ fn a_builder_not_in_the_builder_group_gains_it_and_nothing_else_changes() {
 fn a_file_with_users_only_is_taken_and_gains_the_grant() {
     let stock = Stock::ready();
     let machine = Machine::new();
-    machine.sign_in(&stock.scenario.vm, &rita());
+    machine.sign_in(&stock.scenario.vm, &rita().in_groups(&[READERS]));
     let dir = bare_project(&machine, "board");
     write_dev_json(&dir, &json!({ "users": [outsider_user()] }));
     let printed = pull(&machine, &dir).ok_json();

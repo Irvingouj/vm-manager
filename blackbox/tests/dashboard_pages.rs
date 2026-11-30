@@ -11,15 +11,12 @@ use blackbox::dashboard::{
     Dashboard, Page, assert_list_holds_nothing_of_an_applications_own_page, assert_refused, create,
     deploy, form_body, stand_in_options, start,
 };
+use blackbox::people::alice;
 use blackbox::postgres::{Platform, PrivatePostgres};
 use blackbox::sharing::{add, assert_own_page_headers, contributors_ok, group, share_ok};
 use blackbox::{Request, User, Vm};
 
 const APP: &str = "board";
-
-fn alice() -> User {
-    User::new("alice")
-}
 
 fn with_board() -> Vm {
     let vm = start();

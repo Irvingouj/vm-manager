@@ -20,17 +20,10 @@ use blackbox::dashboard::{
     Dashboard, Declared, Page, assert_attention, assert_attention_attribute,
     assert_list_holds_nothing_of_an_applications_own_page, create, deploy, stand_in_options,
 };
+use blackbox::people::{alice, bob};
 use blackbox::scenario::{CONTACT, Scenario, resource_body};
 use blackbox::sharing::{add, share_ok, user};
 use blackbox::{User, Vm};
-
-fn alice() -> User {
-    User::new("alice").in_groups(&["staff"])
-}
-
-fn bob() -> User {
-    User::new("bob")
-}
 
 /// What `board` declares: (Resource, level).
 const DECLARED: [(&str, &str); 5] = [
@@ -54,9 +47,14 @@ fn world() -> Scenario {
     s.grant("lower_res", "staff", "structure");
     s.grant("higher_res", "staff", "write");
     s.grant("none_res", "others", "write");
-    create(&s.vm, &alice(), "board", None);
-    deploy(&s.vm, &alice(), "board", &DECLARED);
-    share_ok(&s.vm.api_as(&alice()), &s.vm, "board", &add(&[user("bob")]));
+    create(&s.vm, &alice().in_groups(&["staff"]), "board", None);
+    deploy(&s.vm, &alice().in_groups(&["staff"]), "board", &DECLARED);
+    share_ok(
+        &s.vm.api_as(&alice().in_groups(&["staff"])),
+        &s.vm,
+        "board",
+        &add(&[user("bob")]),
+    );
     s
 }
 
@@ -209,7 +207,7 @@ fn assert_says_its_standing(resource: &Declared, context: &str) {
 fn each_declared_resource_is_on_the_applications_page_with_the_level_declared_what_the_person_holds_and_whether_it_is_enough()
  {
     let s = world();
-    let page = Dashboard::new(&s.vm, &alice()).details("board");
+    let page = Dashboard::new(&s.vm, &alice().in_groups(&["staff"])).details("board");
     assert_eq!(
         seen(&page.resources()),
         vec![
@@ -222,7 +220,7 @@ fn each_declared_resource_is_on_the_applications_page_with_the_level_declared_wh
         "expected each Resource the serving Version declares, by name, with `data-vm-declared`, `data-vm-yours`, `data-vm-standing`, and `data-vm-ask` the Resource's contact for `lower` and `none`, on the Application's page\n{}",
         page.describe()
     );
-    assert_yours_is_your_access(&s.vm, &alice(), &page);
+    assert_yours_is_your_access(&s.vm, &alice().in_groups(&["staff"]), &page);
     for resource in &page.resources() {
         assert_says_its_standing(resource, "alice at board");
     }
@@ -262,27 +260,32 @@ fn the_list_holds_no_resource_only_one_mark_for_the_worst_standing() {
     // `ghostly`: one not registered, one enough. `fine`: all enough.
     // `lowered`: one `lower` and nothing else. `plain`: none declared.
     // `draft`: no Version.
-    create(vm, &alice(), "ghostly", None);
+    create(vm, &alice().in_groups(&["staff"]), "ghostly", None);
     deploy(
         vm,
-        &alice(),
+        &alice().in_groups(&["staff"]),
         "ghostly",
         &[("ghost_res", "read"), ("enough_res", "read")],
     );
-    create(vm, &alice(), "fine", None);
+    create(vm, &alice().in_groups(&["staff"]), "fine", None);
     deploy(
         vm,
-        &alice(),
+        &alice().in_groups(&["staff"]),
         "fine",
         &[("enough_res", "read"), ("higher_res", "write")],
     );
-    create(vm, &alice(), "lowered", None);
-    deploy(vm, &alice(), "lowered", &[("lower_res", "read")]);
-    create(vm, &alice(), "plain", None);
-    deploy(vm, &alice(), "plain", &[]);
-    create(vm, &alice(), "draft", None);
+    create(vm, &alice().in_groups(&["staff"]), "lowered", None);
+    deploy(
+        vm,
+        &alice().in_groups(&["staff"]),
+        "lowered",
+        &[("lower_res", "read")],
+    );
+    create(vm, &alice().in_groups(&["staff"]), "plain", None);
+    deploy(vm, &alice().in_groups(&["staff"]), "plain", &[]);
+    create(vm, &alice().in_groups(&["staff"]), "draft", None);
 
-    let dashboard = Dashboard::new(vm, &alice());
+    let dashboard = Dashboard::new(vm, &alice().in_groups(&["staff"]));
     let list = dashboard.list();
     assert_list_holds_nothing_of_an_applications_own_page(&list, "alice's list");
     for resource in [
@@ -324,13 +327,23 @@ fn the_list_holds_no_resource_only_one_mark_for_the_worst_standing() {
 fn only_the_serving_versions_resources_are_shown_and_none_without_a_version() {
     let s = world();
     let vm = &s.vm;
-    create(vm, &alice(), "moving", None);
-    deploy(vm, &alice(), "moving", &[("enough_res", "read")]);
-    deploy(vm, &alice(), "moving", &[("lower_res", "read")]);
-    create(vm, &alice(), "plain", None);
-    deploy(vm, &alice(), "plain", &[]);
-    create(vm, &alice(), "draft", None);
-    let dashboard = Dashboard::new(vm, &alice());
+    create(vm, &alice().in_groups(&["staff"]), "moving", None);
+    deploy(
+        vm,
+        &alice().in_groups(&["staff"]),
+        "moving",
+        &[("enough_res", "read")],
+    );
+    deploy(
+        vm,
+        &alice().in_groups(&["staff"]),
+        "moving",
+        &[("lower_res", "read")],
+    );
+    create(vm, &alice().in_groups(&["staff"]), "plain", None);
+    deploy(vm, &alice().in_groups(&["staff"]), "plain", &[]);
+    create(vm, &alice().in_groups(&["staff"]), "draft", None);
+    let dashboard = Dashboard::new(vm, &alice().in_groups(&["staff"]));
     let page = dashboard.details("moving");
     assert_eq!(
         rows(&page.resources())
@@ -359,7 +372,7 @@ fn only_the_serving_versions_resources_are_shown_and_none_without_a_version() {
 #[test]
 fn a_grant_given_shows_at_the_next_request() {
     let s = world();
-    let dashboard = Dashboard::new(&s.vm, &alice());
+    let dashboard = Dashboard::new(&s.vm, &alice().in_groups(&["staff"]));
     assert_eq!(
         dashboard
             .details("board")
@@ -401,9 +414,14 @@ fn a_resources_contact_is_escaped_in_the_attribute_and_in_the_words_and_is_not_o
     let mut body = resource_body("hostile_res", &s.db, &s.db.reader);
     body["contact"] = serde_json::json!(hostile);
     s.register_body("hostile_res", &body);
-    create(&s.vm, &alice(), "asks", None);
-    deploy(&s.vm, &alice(), "asks", &[("hostile_res", "read")]);
-    let dashboard = Dashboard::new(&s.vm, &alice());
+    create(&s.vm, &alice().in_groups(&["staff"]), "asks", None);
+    deploy(
+        &s.vm,
+        &alice().in_groups(&["staff"]),
+        "asks",
+        &[("hostile_res", "read")],
+    );
+    let dashboard = Dashboard::new(&s.vm, &alice().in_groups(&["staff"]));
     let page = dashboard.details("asks");
     let resource = page.resource("hostile_res");
     assert_eq!(

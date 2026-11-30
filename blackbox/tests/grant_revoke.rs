@@ -16,21 +16,18 @@ use std::thread;
 use std::time::Duration;
 
 use blackbox::api::assert_recent_rfc3339;
+use blackbox::people::other_administrator;
 use blackbox::resources::{
     admin_resource, grants_of_group, member_names, records_waited, revoke, revoke_raw,
     without_who_and_when,
 };
-use blackbox::scenario::{ADMINISTRATORS, RESOURCE, Scenario, assert_refusal};
+use blackbox::scenario::{RESOURCE, Scenario, assert_refusal};
 use blackbox::storage::{
     FILE_READERS, FILES_CONTACT, MARKETING, Storage, VIEWER, assert_ok_null, get,
 };
 use blackbox::structure::pull;
 use blackbox::{User, assert_api_error};
 use serde_json::{Value, json};
-
-fn other_administrator() -> User {
-    User::new("other-admin").in_groups(&[ADMINISTRATORS])
-}
 
 /// The groups of the Grants on `resource`, by Group.
 fn held(s: &Scenario, resource: &str) -> Vec<(String, String)> {

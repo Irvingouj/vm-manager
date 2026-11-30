@@ -29,23 +29,16 @@ use blackbox::admin_pages::{
 };
 use blackbox::api::{assert_served_by, marked_bundle, version_body};
 use blackbox::dashboard::{
-    Dashboard, MAX_FORM_BODY, Page, administrator, assert_changed, assert_refused, error_text,
-    stand_in_options, start,
+    Dashboard, MAX_FORM_BODY, Page, assert_changed, assert_refused, error_text, stand_in_options,
+    start,
 };
 use blackbox::lost_answer::{HeldPostgres, LOST_WRITE_TIMEOUT, quickly};
+use blackbox::people::{administrator, alice, bob};
 use blackbox::records::event;
 use blackbox::wait;
-use blackbox::{Response, User, Vm, fixture_bundle};
+use blackbox::{Response, Vm, fixture_bundle};
 
 const APP: &str = "board";
-
-fn alice() -> User {
-    User::new("alice")
-}
-
-fn bob() -> User {
-    User::new("bob")
-}
 
 /// `board`, alice's, `fixtures/honest.js`, shared with everyone, used by
 /// two Users.

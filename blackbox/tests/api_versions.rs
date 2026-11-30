@@ -13,6 +13,7 @@ use blackbox::api::{
     marked_bundle, version_body,
 };
 use blackbox::body::sha256_hex;
+use blackbox::people::{alice, bob};
 use blackbox::{Api, User, Vm, VmOptions, assert_api_error};
 use serde_json::{Value, json};
 
@@ -21,14 +22,6 @@ const LIMIT: usize = 16 * 1024 * 1024;
 
 fn vm() -> Vm {
     Vm::start(&VmOptions::new().stand_in_sign_in())
-}
-
-fn alice() -> User {
-    User::new("alice").in_groups(&["staff"])
-}
-
-fn bob() -> User {
-    User::new("bob").in_groups(&["staff"])
 }
 
 /// The Application's record and its list of Versions, to compare before
@@ -40,7 +33,7 @@ fn state_of(api: &Api<'_>, name: &str) -> (Value, Vec<Value>) {
 #[test]
 fn a_contributor_sends_a_version_and_gets_201_with_its_record() {
     let vm = vm();
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     api.create_application("board").expect_status(201);
     let bundle = marked_bundle("first");
     let declared_access = json!({ "resources": {} });
@@ -89,7 +82,7 @@ fn a_contributor_sends_a_version_and_gets_201_with_its_record() {
 #[test]
 fn declared_access_is_kept_as_sent_for_each_kind_of_access() {
     let vm = vm();
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     api.create_application("board").expect_status(201);
     let declared_access = json!({
         "resources": {
@@ -122,7 +115,7 @@ fn declared_access_is_kept_as_sent_for_each_kind_of_access() {
 #[test]
 fn a_bundle_that_is_not_ascii_is_kept_and_hashed_as_utf_8() {
     let vm = vm();
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     let bundle = format!("// Zoë 数据 🚀\n{}", marked_bundle("ünïcödé-数据"));
     let version = api.create_with_bundle("board", &bundle);
     assert_eq!(
@@ -133,7 +126,7 @@ fn a_bundle_that_is_not_ascii_is_kept_and_hashed_as_utf_8() {
     );
     assert_served_by(
         &vm,
-        &vm.get_as(&bob(), "board", "/"),
+        &vm.get_as(&bob().in_groups(&["staff"]), "board", "/"),
         "board",
         "ünïcödé-数据",
         1,
@@ -143,7 +136,7 @@ fn a_bundle_that_is_not_ascii_is_kept_and_hashed_as_utf_8() {
 #[test]
 fn versions_are_numbered_1_2_3_in_the_order_they_were_sent() {
     let vm = vm();
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     api.create_application("board").expect_status(201);
     let mut sent = Vec::new();
     for n in 1..=3_u64 {
@@ -166,7 +159,7 @@ fn versions_are_numbered_1_2_3_in_the_order_they_were_sent() {
 #[test]
 fn versions_sent_at_once_get_distinct_numbers_listed_in_order() {
     let vm = vm();
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     api.create_application("board").expect_status(201);
     const SENDERS: usize = 8;
     let start = Barrier::new(SENDERS);
@@ -209,11 +202,11 @@ fn versions_sent_at_once_get_distinct_numbers_listed_in_order() {
 #[test]
 fn a_user_who_is_not_a_contributor_gets_403_not_a_contributor_and_nothing_changes() {
     let vm = vm();
-    let owner = vm.api_as(&alice());
+    let owner = vm.api_as(&alice().in_groups(&["staff"]));
     owner.create_with_bundle("board", &marked_bundle("alices"));
     let before = state_of(&owner, "board");
     for intruder in [
-        bob(),
+        bob().in_groups(&["staff"]),
         User::new("mallory").in_groups(&["alice", "board", "contributors"]),
         User::new("Alice"),
         User::new("ALICE"),
@@ -239,7 +232,13 @@ fn a_user_who_is_not_a_contributor_gets_403_not_a_contributor_and_nothing_change
         before,
         "expected nothing to change"
     );
-    assert_served_by(&vm, &vm.get_as(&bob(), "board", "/"), "board", "alices", 1);
+    assert_served_by(
+        &vm,
+        &vm.get_as(&bob().in_groups(&["staff"]), "board", "/"),
+        "board",
+        "alices",
+        1,
+    );
 }
 
 fn super_long_alice() -> String {
@@ -249,12 +248,12 @@ fn super_long_alice() -> String {
 #[test]
 fn a_user_who_created_another_application_is_not_a_contributor_of_this_one() {
     let vm = vm();
-    vm.api_as(&alice())
+    vm.api_as(&alice().in_groups(&["staff"]))
         .create_with_bundle("theirs", &marked_bundle("theirs"));
     let mallory = vm.api_as(&User::new("mallory"));
     mallory.create_with_bundle("mine", &marked_bundle("mine"));
     // Read as its Contributor: the Versions are not mallory's to read.
-    let owner = vm.api_as(&alice());
+    let owner = vm.api_as(&alice().in_groups(&["staff"]));
     let before = state_of(&owner, "theirs");
     assert_api_error(
         &mallory.send_bundle("theirs", &marked_bundle("hijack")),
@@ -264,12 +263,13 @@ fn a_user_who_created_another_application_is_not_a_contributor_of_this_one() {
     assert_eq!(state_of(&owner, "theirs"), before);
     // And bob's attempt to take the name does not make him a Contributor.
     assert_api_error(
-        &vm.api_as(&bob()).create_application("theirs"),
+        &vm.api_as(&bob().in_groups(&["staff"]))
+            .create_application("theirs"),
         409,
         "name-taken",
     );
     assert_api_error(
-        &vm.api_as(&bob())
+        &vm.api_as(&bob().in_groups(&["staff"]))
             .send_bundle("theirs", &marked_bundle("bob")),
         403,
         "not-a-contributor",
@@ -280,7 +280,7 @@ fn a_user_who_created_another_application_is_not_a_contributor_of_this_one() {
 #[test]
 fn sending_a_version_to_an_application_that_does_not_exist_is_404_not_found() {
     let vm = vm();
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     assert_api_error(
         &api.send_bundle("nowhere", &marked_bundle("x")),
         404,
@@ -392,7 +392,7 @@ fn malformed_version_bodies() -> Vec<(&'static str, Vec<u8>)> {
 #[test]
 fn a_malformed_version_body_is_400_malformed_and_sends_nothing() {
     let vm = vm();
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     api.create_application("board").expect_status(201);
     let before = state_of(&api, "board");
     for (case, body) in malformed_version_bodies() {
@@ -409,7 +409,8 @@ fn a_malformed_version_body_is_400_malformed_and_sends_nothing() {
         before,
         "expected no Version to have been made"
     );
-    vm.get_as(&alice(), "board", "/").expect_status(404);
+    vm.get_as(&alice().in_groups(&["staff"]), "board", "/")
+        .expect_status(404);
 }
 
 /// A Version body of exactly `size` bytes: a valid one whose bundle is
@@ -435,7 +436,7 @@ fn big(api: &Api<'_>, target: &str, body: Vec<u8>, chunked: bool) -> blackbox::R
 #[test]
 fn a_body_larger_than_16_mib_is_413_too_large_and_changes_nothing() {
     let vm = vm();
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     api.create_with_bundle("board", &marked_bundle("small"));
     let before = state_of(&api, "board");
     for chunked in [false, true] {
@@ -464,13 +465,19 @@ fn a_body_larger_than_16_mib_is_413_too_large_and_changes_nothing() {
     }
     assert_eq!(state_of(&api, "board"), before);
     assert_api_error(&api.get_application("huge"), 404, "not-found");
-    assert_served_by(&vm, &vm.get_as(&bob(), "board", "/"), "board", "small", 1);
+    assert_served_by(
+        &vm,
+        &vm.get_as(&bob().in_groups(&["staff"]), "board", "/"),
+        "board",
+        "small",
+        1,
+    );
 }
 
 #[test]
 fn a_body_of_exactly_16_mib_is_not_too_large() {
     let vm = vm();
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     api.create_application("board").expect_status(201);
     let body = version_body_of_size(LIMIT);
     let digest = sha256_hex(

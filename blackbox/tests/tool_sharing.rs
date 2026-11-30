@@ -11,7 +11,8 @@
 
 use std::time::Duration;
 
-use blackbox::deploy::{dana, deploy_in_words, deploy_ok, deploy_project, signed_in};
+use blackbox::deploy::{BUILDERS, deploy_in_words, deploy_ok, deploy_project, signed_in};
+use blackbox::people::{administrator, alice, bob, dana};
 use blackbox::project::{help_commands, new_project, paragraphs, squashed, vm_commands_in};
 use blackbox::scenario::ADMINISTRATORS;
 use blackbox::sessions::{ADA, GRACE, Installation, ada, grace};
@@ -34,21 +35,13 @@ fn vm() -> Vm {
     )
 }
 
-fn alice() -> User {
-    User::new("alice").in_groups(&["staff"])
-}
-
-fn bob() -> User {
-    User::new("bob")
-}
-
 /// The program with `board` made by alice and shared with nobody, and a
 /// machine signed in as alice.
 fn with_board() -> (Vm, Machine) {
     let vm = vm();
-    create_unshared(&vm, &alice(), APP, TRACED);
+    create_unshared(&vm, &alice().in_groups(&["staff"]), APP, TRACED);
     let machine = Machine::new();
-    machine.sign_in(&vm, &alice());
+    machine.sign_in(&vm, &alice().in_groups(&["staff"]));
     (vm, machine)
 }
 
@@ -74,7 +67,7 @@ fn vm_help_lists_show_share_unshare_and_contributors() {
 #[test]
 fn each_command_needs_a_sign_in() {
     let vm = vm();
-    create_unshared(&vm, &alice(), APP, TRACED);
+    create_unshared(&vm, &alice().in_groups(&["staff"]), APP, TRACED);
     let machine = Machine::new();
     for args in [
         vec!["show", APP],
@@ -150,7 +143,7 @@ fn vm_share_prints_what_it_changed_and_who_can_see_it_now() {
 fn vm_unshare_prints_what_it_removed_and_bob_can_no_longer_open_it() {
     let (vm, machine) = with_board();
     share_ok(
-        &vm.api_as(&alice()),
+        &vm.api_as(&alice().in_groups(&["staff"])),
         &vm,
         APP,
         &add(&[user("bob"), blackbox::sharing::everyone()]),
@@ -249,7 +242,7 @@ fn vm_contributors_add_and_remove_print_what_changed_and_who_can_see_it() {
 fn in_words_a_change_names_who_can_see_the_application_now() {
     let (vm, machine) = with_board();
     contributors_ok(
-        &vm.api_as(&alice()),
+        &vm.api_as(&alice().in_groups(&["staff"])),
         &vm,
         APP,
         &add(&[group("board-keepers")]),
@@ -298,7 +291,7 @@ fn in_words_a_change_names_who_can_see_the_application_now() {
 fn vm_show_prints_the_application_as_the_api_answers_it() {
     let (vm, machine) = with_board();
     share_ok(
-        &vm.api_as(&alice()),
+        &vm.api_as(&alice().in_groups(&["staff"])),
         &vm,
         APP,
         &add(&[user("bob"), group("finance")]),
@@ -306,7 +299,7 @@ fn vm_show_prints_the_application_as_the_api_answers_it() {
     let shown = tool_json(&machine, &["show", APP]).ok_json();
     assert_eq!(
         shown,
-        vm.api_as(&alice()).application(APP),
+        vm.api_as(&alice().in_groups(&["staff"])).application(APP),
         "expected `vibe show --json` to print the Application as the API answers it"
     );
     let words = machine.run(&["show", APP]).ok_text();
@@ -350,7 +343,7 @@ fn refusals_keep_the_apis_reasons_and_end_with_their_exit_codes() {
     )
     .json_error(3, "last-contributor");
     // too-many is one of "the rest": exit code 1.
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     for round in 0..(MAX_SHARED_WITH / MAX_ENTRIES_A_REQUEST) {
         let batch: Vec<Value> = (0..MAX_ENTRIES_A_REQUEST)
             .map(|n| user(&format!("p{round}-{n}")))
@@ -366,9 +359,9 @@ fn refusals_keep_the_apis_reasons_and_end_with_their_exit_codes() {
 #[test]
 fn vm_applications_lists_those_contributed_to_and_those_shared_saying_which() {
     let vm = vm();
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     for name in ["kept-by-bob", "shared-to-bob", "not-for-bob"] {
-        create_unshared(&vm, &alice(), name, TRACED);
+        create_unshared(&vm, &alice().in_groups(&["staff"]), name, TRACED);
     }
     contributors_ok(&api, &vm, "kept-by-bob", &add(&[user("bob")]));
     share_ok(&api, &vm, "shared-to-bob", &add(&[group("finance")]));
@@ -422,7 +415,7 @@ fn vm_deploy_names_whom_the_application_is_shared_with() {
         "expected the words to say it is visible to its Contributors only and that `vibe share` shares it\n{words}"
     );
     share_ok(
-        &vm.api_as(&dana()),
+        &vm.api_as(&dana().in_groups(&[BUILDERS])),
         &vm,
         name,
         &add(&[group("finance"), user("bob")]),
@@ -627,7 +620,7 @@ fn run_as_one_request(vm: &Vm, machine: &Machine, id: &str, args: &[&str], path:
 #[test]
 fn each_change_is_one_request_and_prints_what_the_api_answered_it_added_and_removed() {
     let (vm, machine) = with_board();
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     share_ok(&api, &vm, APP, &add(&[user("bob"), group("finance")]));
     let sharing = format!("/v1/applications/{APP}/sharing");
     let contributors = format!("/v1/applications/{APP}/contributors");
@@ -728,7 +721,7 @@ fn each_change_is_one_request_and_prints_what_the_api_answered_it_added_and_remo
 fn in_words_a_contributor_who_took_themselves_off_is_told_only_contributors_see_whom_it_is_shared_with()
  {
     let (vm, machine) = with_board();
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     contributors_ok(&api, &vm, APP, &add(&[user("bob")]));
     share_ok(&api, &vm, APP, &add(&[group("night-shift")]));
     let run = machine.run(&["contributors", "remove", APP, "--user", "alice"]);
@@ -754,13 +747,18 @@ fn in_words_a_contributor_who_took_themselves_off_is_told_only_contributors_see_
 #[test]
 fn vm_versions_is_exit_code_3_for_someone_it_is_only_shared_with() {
     let (vm, machine) = with_board();
-    share_ok(&vm.api_as(&alice()), &vm, APP, &add(&[user("bob")]));
+    share_ok(
+        &vm.api_as(&alice().in_groups(&["staff"])),
+        &vm,
+        APP,
+        &add(&[user("bob")]),
+    );
     let bobs = signed_in_as(&vm, &bob());
     assert_opens(&vm, &bob(), APP, "bob, shared with");
     tool_json(&bobs, &["versions", APP]).json_error(3, "not-a-contributor");
     bobs.run(&["versions", APP]).text_error(3);
     // A Platform administrator who is not a Contributor reads them.
-    let admins = signed_in_as(&vm, &blackbox::scenario::administrator());
+    let admins = signed_in_as(&vm, &administrator());
     tool_json(&admins, &["versions", APP]).ok_json();
     tool_json(&machine, &["versions", APP]).ok_json();
 }

@@ -15,9 +15,10 @@
 
 use std::time::Duration;
 
+use blackbox::people::{ann, nobody};
 use blackbox::records::{application_of, event, request_of};
-use blackbox::scenario::{CONTACT, Expected, RESOURCE, assert_entry, lines};
-use blackbox::sdk::{LEFTOVER, Sdk, ann, nobody};
+use blackbox::scenario::{CONTACT, Expected, READERS, RESOURCE, WRITERS, assert_entry, lines};
+use blackbox::sdk::{LEFTOVER, Sdk};
 use serde_json::{Value, json};
 
 /// Fails unless `caught` (the fixture's description of a caught error) is a
@@ -103,7 +104,7 @@ fn assert_refused_entry(
 #[test]
 fn a_select_through_drizzle_by_a_user_without_a_grant_rejects_with_refused_no_grant() {
     let sdk = Sdk::board();
-    let (response, body) = sdk.get_ok(&nobody(), "/refuse/no-grant");
+    let (response, body) = sdk.get_ok(&nobody().in_groups(&["no-access"]), "/refuse/no-grant");
     let fix = assert_refused(
         &body["caught"],
         &json!({
@@ -128,7 +129,10 @@ fn a_select_through_drizzle_by_a_user_without_a_grant_rejects_with_refused_no_gr
 #[test]
 fn a_resource_not_in_the_manifest_forced_past_the_types_is_refused_not_declared() {
     let sdk = Sdk::board();
-    let (response, body) = sdk.get_ok(&ann(), "/refuse/not-declared");
+    let (response, body) = sdk.get_ok(
+        &ann().in_groups(&[READERS, WRITERS]),
+        "/refuse/not-declared",
+    );
     assert_refused(
         &body["caught"],
         &json!({ "reason": "not-declared", "resource": "payroll" }),
@@ -148,7 +152,10 @@ fn a_resource_not_in_the_manifest_forced_past_the_types_is_refused_not_declared(
 #[test]
 fn an_insert_through_a_read_declaration_forced_past_the_types_is_refused_declared_lower() {
     let sdk = Sdk::board();
-    let (response, body) = sdk.get_ok(&ann(), "/refuse/declared-lower");
+    let (response, body) = sdk.get_ok(
+        &ann().in_groups(&[READERS, WRITERS]),
+        "/refuse/declared-lower",
+    );
     assert_refused(
         &body["caught"],
         &json!({ "reason": "declared-lower", "resource": RESOURCE, "declared": "read", "needed": "write" }),
@@ -168,7 +175,10 @@ fn an_insert_through_a_read_declaration_forced_past_the_types_is_refused_declare
 #[test]
 fn the_application_on_a_shared_resource_forced_past_the_types_is_refused_not_own_database() {
     let sdk = Sdk::board();
-    let (response, body) = sdk.get_ok(&ann(), "/refuse/not-own-database");
+    let (response, body) = sdk.get_ok(
+        &ann().in_groups(&[READERS, WRITERS]),
+        "/refuse/not-own-database",
+    );
     assert_refused(
         &body["caught"],
         &json!({ "reason": "not-own-database", "resource": RESOURCE }),
@@ -188,7 +198,7 @@ fn the_application_on_a_shared_resource_forced_past_the_types_is_refused_not_own
 #[test]
 fn a_refusal_that_escapes_fetch_is_a_403_with_the_refusal_and_the_fix() {
     let sdk = Sdk::board();
-    let response = sdk.get(&nobody(), "/refuse/escape");
+    let response = sdk.get(&nobody().in_groups(&["no-access"]), "/refuse/escape");
     assert_eq!(
         response.status,
         403,
@@ -236,7 +246,7 @@ fn a_refusal_that_escapes_fetch_is_a_403_with_the_refusal_and_the_fix() {
 #[test]
 fn application_code_cannot_make_a_platform_error_at_run_time() {
     let sdk = Sdk::board();
-    let (_, body) = sdk.get_ok(&ann(), "/refuse/construct");
+    let (_, body) = sdk.get_ok(&ann().in_groups(&[READERS, WRITERS]), "/refuse/construct");
     assert_eq!(
         body["constructed"],
         json!(false),
@@ -252,7 +262,7 @@ fn application_code_cannot_make_a_platform_error_at_run_time() {
 #[test]
 fn any_other_error_that_escapes_fetch_is_still_the_fixed_500() {
     let sdk = Sdk::board();
-    let response = sdk.get(&ann(), "/throw");
+    let response = sdk.get(&ann().in_groups(&[READERS, WRITERS]), "/throw");
     assert_eq!(
         response.status,
         500,
@@ -264,7 +274,7 @@ fn any_other_error_that_escapes_fetch_is_still_the_fixed_500() {
         !text.contains("marker-uncaught-7f3a") && !text.contains("refusal"),
         "expected the fixed body, holding neither the error's message nor a refusal, got {text:?}"
     );
-    let other = sdk.get(&ann(), "/throw");
+    let other = sdk.get(&ann().in_groups(&[READERS, WRITERS]), "/throw");
     assert_eq!(
         other.text(),
         text,
@@ -293,7 +303,7 @@ fn entries_without_request(sdk: &Sdk) -> Vec<Value> {
 #[test]
 fn handles_used_after_the_response_are_refused_with_no_request() {
     let sdk = Sdk::only("leftover");
-    let (response, body) = sdk.get_ok(&ann(), "/after");
+    let (response, body) = sdk.get_ok(&ann().in_groups(&[READERS, WRITERS]), "/after");
     assert_eq!(body, json!({ "left": true }));
     // Long enough for every timer the fixture arms (the last at 300 ms), if
     // it ever runs. Code left running may also never run.

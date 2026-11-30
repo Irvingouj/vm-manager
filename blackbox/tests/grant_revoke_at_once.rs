@@ -12,15 +12,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use blackbox::lost_answer::host_call_of;
+use blackbox::people::wanda;
 use blackbox::records::{event, user_of};
 use blackbox::resources::revoke;
 use blackbox::scenario::{
-    CONTACT, Expected, RESOURCE, Scenario, assert_entry, assert_refusal, assert_rows, op, sql_on,
+    CONTACT, Expected, READERS, RESOURCE, Scenario, WRITERS, assert_entry, assert_refusal,
+    assert_rows, op, sql_on,
 };
 use blackbox::shared_database::token;
-use blackbox::transactions::{
-    APP, Target, Txs, begin, query_in, rollback, sleep, slow_select, wanda,
-};
+use blackbox::transactions::{APP, Target, Txs, begin, query_in, rollback, sleep, slow_select};
 use blackbox::wait;
 use blackbox::{User, VmOptions};
 use serde_json::{Value, json};
@@ -182,7 +182,7 @@ fn a_transaction_already_open_has_its_next_statement_refused_and_is_not_rolled_b
 {
     let t = Txs::start_with(&VmOptions::new().args_extra(&["--session-renewal", "86400"]));
     let trent = User::new("trent").in_groups(&["writers"]);
-    assert_ne!(trent.id, wanda().id);
+    assert_ne!(trent.id, wanda().in_groups(&[WRITERS, READERS]).id);
     let target = Target::Shared(RESOURCE);
     let steps = [
         begin(target, "write", "t"),

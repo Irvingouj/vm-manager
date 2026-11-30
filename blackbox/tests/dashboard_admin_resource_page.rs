@@ -27,16 +27,17 @@ use blackbox::admin_pages::{
     OPERATION_LOG, RESOURCES, assert_sections, assert_title, changed_target, error_words,
     grant_form, grants_shown, grants_target, query_pairs, resource_target, revoke_target,
 };
-use blackbox::dashboard::{Dashboard, Page, administrator, stand_in_options, whole};
+use blackbox::dashboard::{Dashboard, Page, stand_in_options, whole};
+use blackbox::people::{administrator, wanda};
 use blackbox::resources::{
     admin_resource, admin_resources, body as registration, connection, fill_grants,
     forget_who_and_when, login_holding_nothing, named_login, not_served,
 };
-use blackbox::scenario::{Scenario, administrator as admin_user};
+use blackbox::scenario::Scenario;
 use blackbox::sealed::DEVOPS;
 use blackbox::shared_database::token;
 use blackbox::sharing::assert_own_page_headers;
-use blackbox::storage::{FILE_WRITERS, FILES, MARKETING, Place, Storage, get, wanda};
+use blackbox::storage::{FILE_WRITERS, FILES, MARKETING, Place, Storage, get};
 use blackbox::wait;
 use serde_json::{Value, json};
 
@@ -159,7 +160,7 @@ fn the_page_shows_what_the_api_answers_of_the_resource_and_every_grant() {
             api["granted_at"].as_str(),
             "{context}: `data-vm-granted-at` as the API gives it"
         );
-        assert_eq!(grant.by.as_deref(), Some(admin_user().id.as_str()));
+        assert_eq!(grant.by.as_deref(), Some(administrator().id.as_str()));
         let minute: String = api["granted_at"]
             .as_str()
             .unwrap()
@@ -169,7 +170,7 @@ fn the_page_shows_what_the_api_answers_of_the_resource_and_every_grant() {
         assert!(
             grant.text.contains(&grant.group)
                 && grant.text.contains(grant.access.as_deref().unwrap())
-                && grant.text.contains(&admin_user().id)
+                && grant.text.contains(&administrator().id)
                 && (grant.text.contains(&minute) || grant.text.contains(&minute.replace('T', " "))),
             "{context}: expected the Group, its level, who set it and when (UTC, to the minute: {minute}) in {:?}",
             grant.text
@@ -637,7 +638,11 @@ fn a_storage_resource_whose_directory_is_gone_names_the_directory_as_the_problem
     s.install(FILES, "operations.js", &[(MARKETING, "storage", "write")]);
     std::fs::remove_dir_all(s.dir(MARKETING)).unwrap();
     // The program finds out as it uses the directory.
-    let _ = s.one(&wanda(), FILES, &get(MARKETING, "anything"));
+    let _ = s.one(
+        &wanda().in_groups(&[FILE_WRITERS]),
+        FILES,
+        &get(MARKETING, "anything"),
+    );
     let api = admin_resource(&s.admin(), MARKETING).json();
     assert_eq!(
         api["usable"],

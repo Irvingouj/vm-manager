@@ -16,12 +16,15 @@
 use std::thread;
 use std::time::Duration;
 
-use blackbox::scenario::{CONTACT, RESOURCE, WRITERS, assert_limit, assert_refusal, lines};
+use blackbox::people::wanda;
+use blackbox::scenario::{
+    CONTACT, READERS, RESOURCE, WRITERS, assert_limit, assert_refusal, lines,
+};
 use blackbox::shared_database::token;
 use blackbox::transactions::{
     APP, Target, Txs, assert_began, assert_ended, assert_no_transaction, assert_program_never_sent,
     assert_refused_begin_entry, begin, commit, count_marker, counted, execute_in, insert_marker,
-    of_operations, query_in, sleep, the_rollback, wanda,
+    of_operations, query_in, sleep, the_rollback,
 };
 use blackbox::{Response, User};
 use serde_json::{Value, json};
@@ -29,7 +32,7 @@ use serde_json::{Value, json};
 #[test]
 fn a_statement_ended_for_a_limit_ends_its_transaction() {
     let t = Txs::start();
-    let user = wanda();
+    let user = wanda().in_groups(&[WRITERS, READERS]);
     let cases = [
         (
             Target::Shared(RESOURCE),
@@ -88,7 +91,7 @@ fn a_statement_ended_for_a_limit_ends_its_transaction() {
 #[test]
 fn a_fifth_transaction_open_in_one_request_answers_the_transactions_limit() {
     let t = Txs::start();
-    let user = wanda();
+    let user = wanda().in_groups(&[WRITERS, READERS]);
     let marker = format!("fifth-{}", token());
     let own = Target::Own("user");
     let (response, answers) = t.run(

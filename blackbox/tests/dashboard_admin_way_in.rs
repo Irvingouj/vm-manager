@@ -22,9 +22,10 @@ use blackbox::admin_pages::{
     disable_target, enable_target, pages_with_sections,
 };
 use blackbox::dashboard::{
-    Dashboard, Page, administrator, create, deploy, form_body, oidc_page, oidc_sign_in, start,
+    Dashboard, Page, create, deploy, form_body, oidc_page, oidc_sign_in, start,
 };
 use blackbox::oidc::Person;
+use blackbox::people::{administrator, alice, bob};
 use blackbox::scenario::ADMINISTRATORS;
 use blackbox::sessions::{ADA, Installation, grace};
 use blackbox::sharing::{add, share_ok, user};
@@ -32,22 +33,24 @@ use blackbox::{Response, User, Vm};
 
 const APP: &str = "board";
 
-fn alice() -> User {
-    User::new("alice").in_groups(&["staff"])
-}
-
-fn bob() -> User {
-    User::new("bob")
-}
-
 /// `board` made by alice with a Version, shared with bob; `draft` made by
 /// alice with none.
 fn with_board() -> Vm {
     let vm = start();
-    create(&vm, &alice(), APP, Some("The incident board"));
-    deploy(&vm, &alice(), APP, &[]);
-    share_ok(&vm.api_as(&alice()), &vm, APP, &add(&[user("bob")]));
-    create(&vm, &alice(), "draft", None);
+    create(
+        &vm,
+        &alice().in_groups(&["staff"]),
+        APP,
+        Some("The incident board"),
+    );
+    deploy(&vm, &alice().in_groups(&["staff"]), APP, &[]);
+    share_ok(
+        &vm.api_as(&alice().in_groups(&["staff"])),
+        &vm,
+        APP,
+        &add(&[user("bob")]),
+    );
+    create(&vm, &alice().in_groups(&["staff"]), "draft", None);
     vm
 }
 
@@ -162,7 +165,7 @@ fn a_platform_administrators_header_holds_the_way_in_on_every_page_of_the_dashbo
 fn nobody_else_has_anything_of_the_way_in_on_any_page() {
     let vm = with_board();
     for person in [
-        alice(),
+        alice().in_groups(&["staff"]),
         bob(),
         User::new("carol").in_groups(&["platform-admins-not"]),
     ] {

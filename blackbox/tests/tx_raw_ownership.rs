@@ -19,13 +19,14 @@ use std::thread;
 use std::time::Duration;
 
 use blackbox::User;
+use blackbox::people::wanda;
 use blackbox::records::{event, request_of};
-use blackbox::scenario::RESOURCE;
+use blackbox::scenario::{READERS, RESOURCE, WRITERS};
 use blackbox::shared_database::token;
 use blackbox::transactions::{
     APP, Target, Txs, VIEWER, assert_began, assert_ended, assert_no_transaction,
     assert_program_never_sent, begin, commit, count_marker, counted, execute_in, insert_marker,
-    later, query_in, rollback, stash_value, step, tx, wanda,
+    later, query_in, rollback, stash_value, step, tx,
 };
 use serde_json::{Value, json};
 
@@ -79,7 +80,7 @@ fn what_it_says(answer: &Value, ids: &[String]) -> String {
 #[test]
 fn an_id_never_begun_or_already_ended_answers_no_transaction_for_every_use() {
     let t = Txs::start();
-    let user = wanda();
+    let user = wanda().in_groups(&[WRITERS, READERS]);
     let shared = Target::Shared(RESOURCE);
     let own = Target::Own("user");
     let marker = format!("ended-{}", token());
@@ -162,7 +163,7 @@ fn an_id_never_begun_or_already_ended_answers_no_transaction_for_every_use() {
 #[test]
 fn an_id_begun_by_another_request_answers_no_transaction_while_it_runs_and_after() {
     let t = Txs::start();
-    let user = wanda();
+    let user = wanda().in_groups(&[WRITERS, READERS]);
     for target in [Target::Shared(RESOURCE), Target::Own("user")] {
         let context = target.describe();
         let mine = format!("first-{}", token());
@@ -277,7 +278,7 @@ fn an_id_begun_by_another_request_answers_no_transaction_while_it_runs_and_after
 #[test]
 fn a_transaction_kept_past_its_request_is_unusable_and_was_rolled_back() {
     let t = Txs::start();
-    let user = wanda();
+    let user = wanda().in_groups(&[WRITERS, READERS]);
     for target in [Target::Shared(RESOURCE), Target::Own("application")] {
         let context = target.describe();
         let during = format!("kept-during-{}", token());

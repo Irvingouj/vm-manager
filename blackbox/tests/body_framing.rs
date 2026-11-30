@@ -17,17 +17,14 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Duration;
 
+use blackbox::Vm;
 use blackbox::body::{BodyEnd, Head, Raw, assert_framed_truly, pattern_block};
-use blackbox::{User, Vm};
+use blackbox::people::bob;
 
 /// The fixture Application of this file (shared with `body_response.rs`).
 const APP: &str = "body-echo";
 
 const WITHIN: Duration = Duration::from_secs(10);
-
-fn bob() -> User {
-    User::new("bob").in_groups(&["staff"])
-}
 
 fn vm() -> Vm {
     Vm::with_stand_in(&[(APP, "body-response.js")])
@@ -96,7 +93,7 @@ fn assert_next_request_is_answered_as_its_own(raw: &mut Raw, vm: &Vm, after: &st
         "GET",
         &format!("/text?body={}", encoded(&marker)),
         &vm.host_of(APP),
-        Some(&bob()),
+        Some(&bob().in_groups(&["staff"])),
         None,
         WITHIN,
     );
@@ -151,7 +148,7 @@ fn made_case(vm: &Vm, kind: &str, size: usize, name: &str, value: &str) {
         "GET",
         &format!("/made?kind={kind}&size={size}{}", sets(name, value)),
         &vm.host_of(APP),
-        Some(&bob()),
+        Some(&bob().in_groups(&["staff"])),
         None,
         WITHIN,
     );
@@ -202,7 +199,7 @@ fn a_body_the_code_made_is_sent_with_the_platforms_framing_and_the_next_request_
             "GET",
             &format!("/made?kind=string&size=10{}", sets("content-length", "5")),
             &vm.host_of(APP),
-            Some(&bob()),
+            Some(&bob().in_groups(&["staff"])),
             None,
             WITHIN,
         );
@@ -243,7 +240,7 @@ fn a_request_body_given_back_unread_is_sent_with_the_platforms_framing_and_the_n
                 "POST",
                 &format!("/echo-unread?status=200{set}"),
                 &vm.host_of(APP),
-                Some(&bob()),
+                Some(&bob().in_groups(&["staff"])),
                 Some(&block),
                 WITHIN,
             );
@@ -277,7 +274,7 @@ fn a_request_body_of_no_stated_length_given_back_is_chunked_whatever_length_the_
         "POST",
         &format!("/echo-unread?x=1{}", sets("content-length", "5")),
         &vm.host_of(APP),
-        Some(&bob()),
+        Some(&bob().in_groups(&["staff"])),
         blackbox::body::Framing::Chunked,
         &[],
     );

@@ -13,18 +13,15 @@
 use std::time::Duration;
 
 use blackbox::connection::hide;
+use blackbox::people::dana;
 use blackbox::tls::{Authority, Behind, Files, Front, Handshake, api_name, place_at, text_of};
 use blackbox::tool::{Machine, Run, closed_address, sign_in_args};
-use blackbox::{DOMAIN, User, Vm};
+use blackbox::{DOMAIN, Vm};
 use serde_json::Value;
 
 /// Within this a refused or unreachable sign-in has ended (the tool's own
 /// connection limit is 5 seconds).
 const WITHIN: Duration = Duration::from_secs(15);
-
-fn dana() -> User {
-    User::new("dana").in_groups(&["builders"])
-}
 
 /// `vibe sign-in --domain <domain> --resolve 127.0.0.1 --port <port>` as
 /// dana, `--json`.
@@ -260,7 +257,7 @@ fn a_resolve_that_is_not_an_ip_address_is_exit_code_2() {
 fn connect_together_with_port_or_resolve_is_exit_code_2() {
     let vm = Vm::with_stand_in(&[]);
     let behind = Behind::before(vm.address());
-    let plain = sign_in_args(vm.address(), &dana());
+    let plain = sign_in_args(vm.address(), &dana().in_groups(&["builders"]));
     let with_port: Vec<String> = plain
         .iter()
         .cloned()
@@ -296,7 +293,7 @@ fn connect_to_an_address_that_is_not_loopback_is_still_exit_code_2() {
 fn a_plain_connect_sign_in_works_as_before_and_its_credential_file_serves_later_commands() {
     let vm = Vm::with_stand_in(&[]);
     let machine = Machine::new();
-    let printed = machine.sign_in(&vm, &dana());
+    let printed = machine.sign_in(&vm, &dana().in_groups(&["builders"]));
     assert_eq!(printed["user"], "dana", "{printed}");
     let me = machine.run(&["whoami", "--json"]).ok_json();
     assert_eq!(me["user"], "dana", "{me}");
@@ -311,7 +308,7 @@ fn an_installation_that_cannot_be_reached_over_https_ends_as_with_connect() {
     let nowhere = closed_address();
     let machine = Machine::new();
     let plain = machine.run(
-        &refs(&sign_in_args(nowhere, &dana()))
+        &refs(&sign_in_args(nowhere, &dana().in_groups(&["builders"])))
             .into_iter()
             .chain(["--json"])
             .collect::<Vec<_>>(),

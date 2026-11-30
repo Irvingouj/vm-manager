@@ -17,12 +17,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use blackbox::lost_answer::HeldPostgres;
+use blackbox::people::administrator;
 use blackbox::resources::{
     Hanging, body, connection, connections_of, found_in, login_holding_nothing,
     login_that_may_not_connect, new_login, reader_body, secrets_of, sent_by_login,
     with_wrong_password,
 };
-use blackbox::scenario::{Scenario, administrator};
+use blackbox::scenario::Scenario;
 use blackbox::server_log::log_everything;
 use blackbox::shared_database::{Login, SharedDatabase, find_port, token};
 use blackbox::sql::Sql;

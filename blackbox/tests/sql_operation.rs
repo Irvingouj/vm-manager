@@ -11,21 +11,13 @@
 //! `fixtures/operations.js`, which passes each call's operation name and
 //! arguments exactly as sent.
 
-use blackbox::User;
+use blackbox::people::{rita, wanda};
 use blackbox::scenario::{
     Expected, READERS, RESOURCE, Scenario, WRITERS, assert_entry, assert_malformed, assert_refusal,
     lines, op, sql_on,
 };
 use blackbox::shared_database::token;
 use serde_json::json;
-
-fn wanda() -> User {
-    User::new("wanda").in_groups(&[WRITERS])
-}
-
-fn rita() -> User {
-    User::new("rita").in_groups(&[READERS])
-}
 
 #[test]
 fn sql_is_decided_by_its_first_statement_and_logged_as_query_or_execute() {
@@ -44,7 +36,7 @@ fn sql_is_decided_by_its_first_statement_and_logged_as_query_or_execute() {
         ),
     ];
     let body = json!({ "calls": calls.iter().map(|(sql, _)| op("sql", &sql_on(RESOURCE, sql))).collect::<Vec<_>>() });
-    let (response, answers) = s.run(&wanda(), "board", &body);
+    let (response, answers) = s.run(&wanda().in_groups(&[WRITERS]), "board", &body);
     for ((sql, _), answer) in calls.iter().zip(&answers) {
         assert!(
             answer.get("ok").is_some(),
@@ -95,7 +87,7 @@ fn sql_holds_a_write_to_the_level_an_execute_needs() {
     // `viewer` declares the Resource at `read`: a write sent as `sql` is
     // refused as an `execute` would be, and a read goes through.
     let (response, answers) = s.run(
-        &wanda(),
+        &wanda().in_groups(&[WRITERS]),
         "viewer",
         &json!({ "calls": [
             op("sql", &sql_on(RESOURCE, &insert)),
@@ -111,7 +103,7 @@ fn sql_holds_a_write_to_the_level_an_execute_needs() {
     assert!(answers[1].get("ok").is_some(), "{}", answers[1]);
     // A User holding only `read`, in an Application declaring `write`.
     let (second, refused) = s.run(
-        &rita(),
+        &rita().in_groups(&[READERS]),
         "board",
         &json!({ "calls": [op("sql", &sql_on(RESOURCE, &insert))] }),
     );
@@ -167,7 +159,11 @@ fn an_argument_member_an_operation_does_not_take_is_malformed_and_reaches_no_dat
             &json!({ "own": true, "table": "notes", "unexpected": 1 }),
         ),
     ];
-    let (response, answers) = s.run(&wanda(), "board", &json!({ "calls": calls }));
+    let (response, answers) = s.run(
+        &wanda().in_groups(&[WRITERS]),
+        "board",
+        &json!({ "calls": calls }),
+    );
     for (call, answer) in calls.iter().zip(&answers) {
         assert_malformed(answer, &format!("{call}"));
     }

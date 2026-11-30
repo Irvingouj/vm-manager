@@ -7,7 +7,8 @@
 
 use blackbox::api::assert_json_content_type;
 use blackbox::http::keys_of;
-use blackbox::scenario::{Scenario, administrator};
+use blackbox::people::administrator;
+use blackbox::scenario::Scenario;
 use blackbox::tool::bearer;
 use blackbox::{DOMAIN, User, Vm, VmOptions};
 use serde_json::{Value, json};

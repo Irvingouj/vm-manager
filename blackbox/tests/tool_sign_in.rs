@@ -10,8 +10,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use blackbox::api::parse_rfc3339;
 use blackbox::http::keys_of;
+use blackbox::people::{administrator, alice, bob};
 use blackbox::records::event;
-use blackbox::scenario::{ADMINISTRATORS, Scenario, administrator};
+use blackbox::scenario::{ADMINISTRATORS, Scenario};
 use blackbox::tool::{Machine, NotAnInstallation, Pretender, bearer, closed_address, sign_in_args};
 use blackbox::{DOMAIN, User, Vm, VmOptions, wait};
 use serde_json::Value;
@@ -23,14 +24,6 @@ const THIRTY_DAYS: i64 = 30 * 24 * 60 * 60;
 const QUICK: Duration = Duration::from_secs(10);
 
 const SIGNED_IN_COMMANDS: [&str; 3] = ["whoami", "resources", "applications"];
-
-fn alice() -> User {
-    User::new("alice").in_groups(&["readers", "staff"])
-}
-
-fn bob() -> User {
-    User::new("bob").in_groups(&["bob-team"])
-}
 
 fn vm_with(options: VmOptions) -> Vm {
     Vm::start(
@@ -98,7 +91,7 @@ fn assert_says_sign_in_again_to(message: &str, vm_address: &str) {
 fn signing_in_prints_the_user_their_groups_and_the_installation() {
     let vm = vm_with(VmOptions::new());
     let machine = Machine::new();
-    let printed = machine.sign_in(&vm, &alice());
+    let printed = machine.sign_in(&vm, &alice().in_groups(&["readers", "staff"]));
     assert_eq!(
         keys_of(&printed),
         [
@@ -111,7 +104,10 @@ fn signing_in_prints_the_user_their_groups_and_the_installation() {
         "expected {{ user, groups, platform_administrator, domain, expires_at }}, got {printed}"
     );
     assert_eq!(printed["user"], "alice");
-    assert_eq!(groups_set(&printed["groups"]), set_of(&alice()));
+    assert_eq!(
+        groups_set(&printed["groups"]),
+        set_of(&alice().in_groups(&["readers", "staff"]))
+    );
     assert_eq!(printed["platform_administrator"], false);
     assert_eq!(printed["domain"], DOMAIN);
     assert_expires_in(&printed["expires_at"], THIRTY_DAYS, 300);
@@ -123,13 +119,16 @@ fn signing_in_prints_the_user_their_groups_and_the_installation() {
         "expected {{ user, groups, platform_administrator, domain }}, got {who}"
     );
     assert_eq!(who["user"], "alice");
-    assert_eq!(groups_set(&who["groups"]), set_of(&alice()));
+    assert_eq!(
+        groups_set(&who["groups"]),
+        set_of(&alice().in_groups(&["readers", "staff"]))
+    );
     assert_eq!(who["platform_administrator"], false);
     assert_eq!(who["domain"], DOMAIN);
 
     // In words.
     let other = Machine::new();
-    let owned = sign_in_args(vm.address(), &alice());
+    let owned = sign_in_args(vm.address(), &alice().in_groups(&["readers", "staff"]));
     let words = other.run(&args(&owned, false)).ok_text();
     let who = other.run(&["whoami"]).ok_text();
     for text in [&words, &who] {
@@ -168,7 +167,7 @@ fn a_user_with_no_groups_signs_in() {
 fn whoami_asks_the_installation() {
     let vm = vm_with(VmOptions::new());
     let machine = Machine::new();
-    machine.sign_in(&vm, &alice());
+    machine.sign_in(&vm, &alice().in_groups(&["readers", "staff"]));
     let before = vm
         .records()
         .iter()
@@ -194,9 +193,9 @@ fn whoami_asks_the_installation() {
 fn signing_in_again_replaces_the_credential_and_ends_the_earlier_one() {
     let vm = vm_with(VmOptions::new());
     let machine = Machine::new();
-    machine.sign_in(&vm, &alice());
+    machine.sign_in(&vm, &alice().in_groups(&["readers", "staff"]));
     let first = machine.kept_credential(&vm);
-    machine.sign_in(&vm, &bob());
+    machine.sign_in(&vm, &bob().in_groups(&["bob-team"]));
     let second = machine.kept_credential(&vm);
     assert_ne!(first, second, "expected a new credential");
     let answer = bearer(&vm, "/v1/me", &first).send();
@@ -211,7 +210,10 @@ fn signing_in_again_replaces_the_credential_and_ends_the_earlier_one() {
     );
     let who = machine.run(&["whoami", "--json"]).ok_json();
     assert_eq!(who["user"], "bob");
-    assert_eq!(groups_set(&who["groups"]), set_of(&bob()));
+    assert_eq!(
+        groups_set(&who["groups"]),
+        set_of(&bob().in_groups(&["bob-team"]))
+    );
 }
 
 #[test]
@@ -219,7 +221,7 @@ fn signing_out_ends_the_credential_and_removes_it() {
     let vm = vm_with(VmOptions::new());
     for json in [true, false] {
         let machine = Machine::new();
-        machine.sign_in(&vm, &alice());
+        machine.sign_in(&vm, &alice().in_groups(&["readers", "staff"]));
         let credential = machine.kept_credential(&vm);
         let run = machine.run(&args(&["sign-out".to_owned()], json));
         if json {
@@ -259,7 +261,7 @@ fn signing_out_with_nothing_to_sign_out_of() {
 fn signing_out_when_the_installation_cannot_be_reached_removes_the_credential_all_the_same() {
     let vm = vm_with(VmOptions::new());
     let machine = Machine::new();
-    machine.sign_in(&vm, &alice());
+    machine.sign_in(&vm, &alice().in_groups(&["readers", "staff"]));
     let credential = machine.kept_credential(&vm);
     drop(vm);
     let run = machine.run(&["sign-out", "--json"]);
@@ -284,7 +286,7 @@ fn signing_out_when_the_installation_cannot_be_reached_removes_the_credential_al
 fn an_installation_without_the_stand_in_refuses_the_sign_in() {
     let vm = Vm::start(&VmOptions::new());
     let machine = Machine::new();
-    let owned = sign_in_args(vm.address(), &alice());
+    let owned = sign_in_args(vm.address(), &alice().in_groups(&["readers", "staff"]));
     machine
         .run(&args(&owned, true))
         .json_error(3, "sign-in-refused");
@@ -319,7 +321,7 @@ fn a_missing_credential_says_to_sign_in() {
 fn an_expired_credential_says_to_sign_in_again_to_the_same_installation() {
     let s = Scenario::start_with(&VmOptions::new().tool_credential_lifetime(2));
     let machine = Machine::new();
-    let printed = machine.sign_in(&s.vm, &alice());
+    let printed = machine.sign_in(&s.vm, &alice().in_groups(&["readers", "staff"]));
     assert_expires_in(&printed["expires_at"], 2, 60);
     machine.run(&["whoami", "--json"]).ok_json();
     thread::sleep(Duration::from_millis(3500));
@@ -341,7 +343,7 @@ fn an_expired_credential_says_to_sign_in_again_to_the_same_installation() {
         "expected an expired credential to count as ended at the installation, got {out}"
     );
     // Signing in again mends it.
-    machine.sign_in(&s.vm, &alice());
+    machine.sign_in(&s.vm, &alice().in_groups(&["readers", "staff"]));
     machine.run(&["whoami", "--json"]).ok_json();
 }
 
@@ -349,7 +351,7 @@ fn an_expired_credential_says_to_sign_in_again_to_the_same_installation() {
 fn a_credential_signed_out_elsewhere_is_expired_to_the_tool() {
     let vm = vm_with(VmOptions::new());
     let machine = Machine::new();
-    machine.sign_in(&vm, &alice());
+    machine.sign_in(&vm, &alice().in_groups(&["readers", "staff"]));
     let credential = machine.kept_credential(&vm);
     bearer(&vm, "/v1/tool-credentials/current", &credential)
         .method("DELETE")
@@ -377,7 +379,7 @@ fn a_credential_signed_out_elsewhere_is_expired_to_the_tool() {
 fn an_installation_that_is_not_there_is_unreachable() {
     let machine = Machine::new();
     let nowhere = closed_address();
-    let owned = sign_in_args(nowhere, &alice());
+    let owned = sign_in_args(nowhere, &alice().in_groups(&["readers", "staff"]));
     let run = machine.run(&args(&owned, true));
     run.json_error(1, "unreachable");
     assert!(run.elapsed < QUICK, "took {:?}", run.elapsed);
@@ -389,7 +391,7 @@ fn an_installation_that_is_not_there_is_unreachable() {
     );
 
     let vm = vm_with(VmOptions::new());
-    machine.sign_in(&vm, &alice());
+    machine.sign_in(&vm, &alice().in_groups(&["readers", "staff"]));
     drop(vm);
     for command in SIGNED_IN_COMMANDS {
         let run = machine.run(&[command, "--json"]);
@@ -403,7 +405,7 @@ fn an_installation_that_is_not_there_is_unreachable() {
 fn something_that_is_not_an_installation_is_an_unexpected_answer() {
     let other = NotAnInstallation::start();
     let machine = Machine::new();
-    let owned = sign_in_args(other.address(), &alice());
+    let owned = sign_in_args(other.address(), &alice().in_groups(&["readers", "staff"]));
     machine
         .run(&args(&owned, true))
         .json_error(1, "unexpected-answer");
@@ -419,7 +421,7 @@ fn something_that_is_not_an_installation_is_an_unexpected_answer() {
 fn an_installation_that_accepts_the_connection_and_never_answers_is_unreachable_after_30_s() {
     let silent = NotAnInstallation::pretending(Pretender::Silent);
     let machine = Machine::new();
-    let owned = sign_in_args(silent.address(), &alice());
+    let owned = sign_in_args(silent.address(), &alice().in_groups(&["readers", "staff"]));
     let run = machine.run(&args(&owned, true));
     run.json_error(1, "unreachable");
     assert!(
@@ -438,7 +440,7 @@ fn an_installation_that_accepts_the_connection_and_never_answers_is_unreachable_
 fn an_answer_larger_than_8_mib_is_an_unexpected_answer() {
     let huge = NotAnInstallation::pretending(Pretender::Huge);
     let machine = Machine::new();
-    let owned = sign_in_args(huge.address(), &alice());
+    let owned = sign_in_args(huge.address(), &alice().in_groups(&["readers", "staff"]));
     machine
         .run(&args(&owned, true))
         .json_error(1, "unexpected-answer");

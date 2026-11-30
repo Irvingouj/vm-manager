@@ -17,7 +17,8 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
-use blackbox::admin::{self, LIST, OPERATION_LOG, administrator, platform_sql};
+use blackbox::admin::{self, LIST, OPERATION_LOG, platform_sql};
+use blackbox::people::administrator;
 use blackbox::sharing::TRACED;
 use blackbox::sql::Sql;
 use blackbox::wait;

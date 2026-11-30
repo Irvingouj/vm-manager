@@ -20,19 +20,12 @@
 
 use blackbox::admin::{disable_ok, list_page, place_usage};
 use blackbox::admin_pages::APPLICATIONS;
-use blackbox::dashboard::{Dashboard, Page, administrator, create, deploy, start};
+use blackbox::dashboard::{Dashboard, Page, create, deploy, start};
 use blackbox::logs::{from_to, go_back};
 use blackbox::page::Element;
+use blackbox::people::{administrator, alice, carol};
 use blackbox::sharing::{add, contributors_ok, everyone, group, keys, share_ok, user};
-use blackbox::{DOMAIN, User, Vm};
-
-fn alice() -> User {
-    User::new("alice").in_groups(&["staff"])
-}
-
-fn carol() -> User {
-    User::new("carol")
-}
+use blackbox::{DOMAIN, Vm};
 
 /// Five Applications:
 /// - `board`, alice's, described, Versions 1 and 2 with Version 1 serving
@@ -46,35 +39,55 @@ fn carol() -> User {
 /// - `stopped`, carol's, no Version, disabled.
 fn world() -> Vm {
     let vm = start();
-    create(&vm, &alice(), "board", Some("The incident board"));
+    create(
+        &vm,
+        &alice().in_groups(&["staff"]),
+        "board",
+        Some("The incident board"),
+    );
     deploy(
         &vm,
-        &alice(),
+        &alice().in_groups(&["staff"]),
         "board",
         &[("devops", "read"), ("ghost", "write")],
     );
     deploy(
         &vm,
-        &alice(),
+        &alice().in_groups(&["staff"]),
         "board",
         &[("devops", "read"), ("ghost", "write")],
     );
-    go_back(&vm.api_as(&alice()), "board", &from_to(2, None)).expect_status(200);
+    go_back(
+        &vm.api_as(&alice().in_groups(&["staff"])),
+        "board",
+        &from_to(2, None),
+    )
+    .expect_status(200);
     contributors_ok(
-        &vm.api_as(&alice()),
+        &vm.api_as(&alice().in_groups(&["staff"])),
         &vm,
         "board",
         &add(&[group("staff"), user("carol")]),
     );
-    share_ok(&vm.api_as(&alice()), &vm, "board", &add(&[everyone()]));
+    share_ok(
+        &vm.api_as(&alice().in_groups(&["staff"])),
+        &vm,
+        "board",
+        &add(&[everyone()]),
+    );
     place_usage(&vm, "board", 0, "bob", 7);
     place_usage(&vm, "board", 3, "dave", 5);
     place_usage(&vm, "board", 40, "erin", 100);
-    create(&vm, &alice(), "draft", None);
-    create(&vm, &alice(), "frozen", Some("Frozen for audit"));
-    deploy(&vm, &alice(), "frozen", &[]);
+    create(&vm, &alice().in_groups(&["staff"]), "draft", None);
+    create(
+        &vm,
+        &alice().in_groups(&["staff"]),
+        "frozen",
+        Some("Frozen for audit"),
+    );
+    deploy(&vm, &alice().in_groups(&["staff"]), "frozen", &[]);
     share_ok(
-        &vm.api_as(&alice()),
+        &vm.api_as(&alice().in_groups(&["staff"])),
         &vm,
         "frozen",
         &add(&[group("finance"), user("bob"), user("dave")]),
@@ -437,8 +450,8 @@ fn declared_more_is_said_when_more_than_200_resources_are_declared() {
     let vm = start();
     let names: Vec<String> = (0..203).map(|i| format!("res_{i:03}")).collect();
     let declared: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), "read")).collect();
-    create(&vm, &alice(), "wide", None);
-    deploy(&vm, &alice(), "wide", &declared);
+    create(&vm, &alice().in_groups(&["staff"]), "wide", None);
+    deploy(&vm, &alice().in_groups(&["staff"]), "wide", &declared);
     let api = list_page(&vm, "");
     assert_eq!(
         api["applications"][0]["declared_more"], 3,
@@ -460,7 +473,7 @@ fn more_than_100_are_paged_forward_by_next_with_a_link_to_the_first() {
     let vm = start();
     let mut names: Vec<String> = (0..205).map(|i| format!("app-{i:03}")).collect();
     for name in &names {
-        create(&vm, &alice(), name, None);
+        create(&vm, &alice().in_groups(&["staff"]), name, None);
     }
     names.sort();
     let dashboard = Dashboard::new(&vm, &administrator());

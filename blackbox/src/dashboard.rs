@@ -56,11 +56,6 @@ pub fn start() -> Vm {
     Vm::start(&stand_in_options())
 }
 
-/// A Platform administrator of [`stand_in_options`].
-pub fn administrator() -> User {
-    crate::scenario::administrator()
-}
-
 /// The Dashboard for one User of the stand-in sign-in, on a program
 /// started with `--public-scheme http` and no `--public-port`.
 pub struct Dashboard<'a> {

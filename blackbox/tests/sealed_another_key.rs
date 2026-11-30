@@ -13,8 +13,9 @@ use base64::engine::general_purpose::STANDARD;
 use blackbox::api::assert_api_error;
 use blackbox::connection::SecretKey;
 use blackbox::own_database::{OwnDatabase, first_tables, own_execute, own_query};
-use blackbox::scenario::{Expected, assert_entry, assert_error_kind};
-use blackbox::sealed::{BOARD, DEVOPS, SHOP, Sealed, Stored, rita};
+use blackbox::people::rita;
+use blackbox::scenario::{Expected, READERS, assert_entry, assert_error_kind};
+use blackbox::sealed::{BOARD, DEVOPS, SHOP, Sealed, Stored};
 use blackbox::{Vm, VmOptions, wait};
 use serde_json::{Value, json};
 
@@ -25,7 +26,7 @@ fn sealed() -> (Sealed, OwnDatabase) {
     s.with_board();
     let own = s.with_shop(&[first_tables()]);
     let (_, answer) = s.call(
-        &rita(),
+        &rita().in_groups(&[READERS]),
         SHOP,
         &own_execute("user", "INSERT INTO items (title) VALUES ('kept')"),
     );
@@ -71,7 +72,7 @@ fn with_another_key_a_database_resource_is_not_served_and_is_left_as_it_is() {
         "the query that failed under another key",
     );
     let pulled =
-        s.vm.api_as(&rita())
+        s.vm.api_as(&rita().in_groups(&[READERS]))
             .get(&format!("/v1/resources/{DEVOPS}/structure"));
     assert_api_error(&pulled, 503, "structure-unavailable");
     std::thread::sleep(Duration::from_millis(500));
@@ -154,7 +155,7 @@ fn with_another_key_an_own_database_is_not_served_until_used_and_then_gets_new_p
     std::thread::sleep(Duration::from_millis(700));
     assert_eq!(history_now(), history, "the Change history");
     let (_, rows) = s.call(
-        &rita(),
+        &rita().in_groups(&[READERS]),
         SHOP,
         &own_query("user", "SELECT title FROM items ORDER BY id"),
     );
@@ -230,7 +231,7 @@ fn with_another_key_a_version_sent_is_a_use_the_passwords_are_replaced_and_the_d
     assert_eq!(replaced.len(), 1, "expected one record, got {replaced:?}");
     assert_eq!(replaced[0]["reason"], "does-not-open", "{}", replaced[0]);
     let (_, rows) = s.call(
-        &rita(),
+        &rita().in_groups(&[READERS]),
         SHOP,
         &own_query("user", "SELECT title FROM items ORDER BY id"),
     );

@@ -11,7 +11,8 @@
 //! "A signed-in person sees the Applications they contribute to and those
 //! shared with them, and no others".
 
-use blackbox::dashboard::{Dashboard, Page, administrator, create, deploy, start};
+use blackbox::dashboard::{Dashboard, Page, create, deploy, start};
+use blackbox::people::{administrator, alice, bob, carol};
 use blackbox::sharing::{
     add, assert_not_shared_page, contributors_ok, everyone, group, share_ok, user,
 };
@@ -19,18 +20,6 @@ use blackbox::{DOMAIN, User, Vm};
 
 const APP: &str = "board";
 const DESCRIPTION: &str = "secret-board-description";
-
-fn alice() -> User {
-    User::new("alice")
-}
-
-fn bob() -> User {
-    User::new("bob")
-}
-
-fn carol() -> User {
-    User::new("carol").in_groups(&["staff"])
-}
 
 /// `board`, made by alice with a description and a Version, Contributors
 /// alice and the Group `staff`, shared with nobody.
@@ -115,7 +104,7 @@ fn a_name_no_application_has_or_could_have_is_404() {
 fn a_contributor_sees_every_contributor_its_address_and_whom_it_is_shared_with_in_order() {
     let vm = with_board();
     share_four(&vm);
-    for person in [alice(), carol()] {
+    for person in [alice(), carol().in_groups(&["staff"])] {
         let page = Dashboard::new(&vm, &person).details(APP);
         let board = page.listed(APP);
         assert_eq!(
@@ -153,7 +142,7 @@ fn a_contributor_sees_every_contributor_its_address_and_whom_it_is_shared_with_i
 fn a_contributor_gets_one_share_form_and_an_unshare_form_beside_each_entry() {
     let vm = with_board();
     share_four(&vm);
-    for person in [alice(), carol()] {
+    for person in [alice(), carol().in_groups(&["staff"])] {
         let page = Dashboard::new(&vm, &person).details(APP);
         let share = page.share_form();
         let mut choices = share.choices("kind");

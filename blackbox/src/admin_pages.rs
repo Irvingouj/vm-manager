@@ -699,7 +699,7 @@ pub fn while_two_readings_run<T>(vm: &Vm, during: impl FnOnce() -> T) -> T {
         READINGS_TABLES.join(", ")
     ));
     let read = |target: &str| {
-        vm.api_as(&crate::admin::administrator())
+        vm.api_as(&crate::people::administrator())
             .request(target)
             .timeout(Duration::from_secs(40))
             .send()
@@ -966,7 +966,7 @@ pub fn confirm_revoke(dashboard: &Dashboard<'_>, resource: &str, group: &str) ->
 /// them, as (Group, level), by Group.
 pub fn api_grants(vm: &Vm, resource: &str) -> Vec<(String, String)> {
     let answer = vm
-        .api_as(&crate::scenario::administrator())
+        .api_as(&crate::people::administrator())
         .list_grants(resource);
     answer.expect_status(200);
     answer.json()["grants"]

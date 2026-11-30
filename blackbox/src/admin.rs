@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use crate::api::{assert_api_error, assert_json_content_type, assert_recent_rfc3339};
 use crate::http::{Response, User};
 use crate::logs::encode;
+use crate::people::administrator;
 use crate::records::event;
 use crate::sql::Sql;
 use crate::vm::{Vm, VmOptions};
@@ -75,16 +76,6 @@ pub fn options() -> VmOptions {
 /// A program with [`options`].
 pub fn start() -> Vm {
     Vm::start(&options())
-}
-
-/// A Platform administrator: `it-admin`, in the administrators' Group.
-pub fn administrator() -> User {
-    crate::scenario::administrator()
-}
-
-/// Another Platform administrator.
-pub fn other_administrator() -> User {
-    User::new("it-admin-2").in_groups(&[crate::scenario::ADMINISTRATORS])
 }
 
 /// `POST /v1/applications/<name>/disable` with `{}`.

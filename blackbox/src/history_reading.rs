@@ -26,6 +26,7 @@ use crate::history::{APP, history_standard, platform_sql};
 use crate::history_op::history_call;
 use crate::http::{Response, User};
 use crate::own_database::{Migration, Own, OwnDatabase, own_execute};
+use crate::people::{alice, bob};
 use crate::scenario::{Expected, assert_entry, lines};
 use crate::sql::Sql;
 
@@ -35,17 +36,7 @@ pub const READING: &str = "0003_reading_tables";
 /// The name of [`reshape`].
 pub const RESHAPE: &str = "0004_reshape";
 
-/// The User the tests write and read as, as the User.
-pub fn alice() -> User {
-    User::new("alice")
-}
-
-/// The User in flight when the tests act as the Application.
-pub fn bob() -> User {
-    User::new("bob")
-}
-
-/// alice as the User, bob in flight when acting as the Application.
+/// [`alice`] as the User, [`bob`] in flight when acting as the Application.
 pub fn user_for(actor: &str) -> User {
     if actor == "user" { alice() } else { bob() }
 }

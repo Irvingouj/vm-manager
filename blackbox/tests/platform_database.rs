@@ -10,16 +10,9 @@
 //! the same start-up path, changes nothing.
 
 use blackbox::api::{assert_served_by, marked_bundle};
+use blackbox::people::{alice, bob};
 use blackbox::{Platform, User, Vm, VmOptions, assert_api_error};
 use serde_json::Value;
-
-fn alice() -> User {
-    User::new("alice")
-}
-
-fn bob() -> User {
-    User::new("bob")
-}
 
 /// Everything the API says about an Application: its record (as bob, whom
 /// it is shared with, reads it), its list of Versions, and each Version's

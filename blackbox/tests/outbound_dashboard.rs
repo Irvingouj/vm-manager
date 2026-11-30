@@ -10,13 +10,13 @@
 //! Operation log page shows a `fetch` entry's host (`→ <host>`) and takes
 //! `host` among its filters.
 
-use blackbox::admin::other_administrator;
 use blackbox::admin_pages::{
     APPLICATIONS, INSTALLATION, OPERATION_LOG, OUTBOUND, RESOURCES, SECTIONS, assert_admin_link,
     assert_not_an_administrator, assert_sections, assert_title, entries, field_value, log_target,
 };
-use blackbox::dashboard::{Dashboard, Page, administrator, stand_in_options};
-use blackbox::outbound_surface::{add, alice, bob, delete, entries as listed, put, start};
+use blackbox::dashboard::{Dashboard, Page, stand_in_options};
+use blackbox::outbound_surface::{add, delete, entries as listed, put, start};
+use blackbox::people::{administrator, alice, bob, second_administrator};
 use blackbox::sharing::{TRACED, assert_own_page_headers};
 use blackbox::{Request, User, Vm};
 
@@ -69,7 +69,7 @@ fn each_entry_is_one_row_with_who_added_it_and_when_in_the_apis_order() {
         add(&vm, entry);
     }
     // A second administrator adds one.
-    let other = other_administrator();
+    let other = second_administrator();
     put(&vm, &other, "by-other.example.net").expect_status(200);
     let api = listed(&vm);
     assert_eq!(api.len(), 7, "the harness's own check");
@@ -222,10 +222,10 @@ fn everyone_who_is_not_a_platform_administrator_is_refused_as_on_every_page_unde
     let vm = start();
     add(&vm, "api.example.com");
     let carol = User::new("carol").in_groups(&["finance"]);
-    vm.api_as(&alice())
+    vm.api_as(&alice().in_groups(&["staff"]))
         .create_application("board")
         .expect_status(201);
-    for person in [alice(), bob(), carol] {
+    for person in [alice().in_groups(&["staff"]), bob(), carol] {
         let who = person.id.clone();
         let dashboard = Dashboard::new(&vm, &person);
         let base = dashboard.url("/");

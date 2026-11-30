@@ -8,22 +8,15 @@
 
 use std::fs;
 
+use blackbox::people::{alice, bob};
 use blackbox::scenario::{READERS, Scenario};
 use blackbox::tool::{
     ConfigHome, Machine, Run, bearer, mode_of, platform_tables_holding, set_mode, sign_in_args,
     windows_in,
 };
-use blackbox::{User, Vm, VmOptions, wait};
+use blackbox::{Vm, VmOptions, wait};
 
 const SIGNED_IN_COMMANDS: [&str; 3] = ["whoami", "resources", "applications"];
-
-fn alice() -> User {
-    User::new("alice").in_groups(&[READERS])
-}
-
-fn bob() -> User {
-    User::new("bob").in_groups(&["bob-team"])
-}
 
 fn vm() -> Vm {
     Vm::start(&VmOptions::new().stand_in_sign_in())
@@ -65,7 +58,7 @@ fn the_credential_is_kept_in_xdg_config_home_when_it_is_absolute() {
         if let Some(umask) = umask {
             machine = machine.umask(umask);
         }
-        machine.sign_in(&vm, &alice());
+        machine.sign_in(&vm, &alice().in_groups(&[READERS]));
         assert_kept_privately(&machine);
         assert!(
             machine
@@ -90,7 +83,7 @@ fn the_credential_is_kept_in_home_config_when_xdg_config_home_is_unset_or_relati
         ConfigHome::Relative("relative-config".to_owned()),
     ] {
         let machine = Machine::with_config_home(config_home.clone()).umask("000");
-        machine.sign_in(&vm, &alice());
+        machine.sign_in(&vm, &alice().in_groups(&[READERS]));
         assert_kept_privately(&machine);
         assert!(
             machine
@@ -116,10 +109,10 @@ fn the_file_is_written_0600_whatever_mode_it_had() {
     let vm = vm();
     for mode in [0o644, 0o666, 0o604] {
         let machine = Machine::new();
-        machine.sign_in(&vm, &alice());
+        machine.sign_in(&vm, &alice().in_groups(&[READERS]));
         let file = assert_kept_privately(&machine);
         set_mode(&file, mode);
-        machine.sign_in(&vm, &bob());
+        machine.sign_in(&vm, &bob().in_groups(&["bob-team"]));
         assert_eq!(
             mode_of(&machine.credential_file()),
             0o600,
@@ -134,11 +127,11 @@ fn the_credential_is_never_printed_logged_or_kept_usable_by_the_installation() {
     let s = Scenario::start();
     s.register("devops");
     s.grant("devops", READERS, "read");
-    s.vm.api_as(&alice())
+    s.vm.api_as(&alice().in_groups(&[READERS]))
         .create_application("board")
         .expect_status(201);
     let machine = Machine::new();
-    let owned = sign_in_args(s.vm.address(), &alice());
+    let owned = sign_in_args(s.vm.address(), &alice().in_groups(&[READERS]));
     let sign_in = |json: bool| {
         let mut args: Vec<&str> = owned.iter().map(String::as_str).collect();
         if json {
@@ -234,7 +227,7 @@ fn assert_credential_file_error(machine: &Machine, path: &std::path::Path, conte
 fn a_credential_file_that_cannot_be_read_is_credential_file() {
     let vm = vm();
     let machine = Machine::new();
-    machine.sign_in(&vm, &alice());
+    machine.sign_in(&vm, &alice().in_groups(&[READERS]));
     let file = machine.credential_file();
 
     set_mode(&file, 0o000);
@@ -259,7 +252,7 @@ fn a_credential_folder_that_cannot_be_made_is_credential_file() {
     let blocked = machine.credential_dir();
     fs::write(&blocked, b"a file where the folder would be")
         .unwrap_or_else(|e| panic!("cannot write {}: {e}", blocked.display()));
-    let owned = sign_in_args(vm.address(), &alice());
+    let owned = sign_in_args(vm.address(), &alice().in_groups(&[READERS]));
     let mut args: Vec<&str> = owned.iter().map(String::as_str).collect();
     let words = machine.run(&args).text_error(1);
     args.push("--json");
@@ -276,7 +269,9 @@ fn a_credential_folder_that_cannot_be_made_is_credential_file() {
 #[test]
 fn the_credential_is_not_taken_from_the_environment_or_the_command_line() {
     let s = Scenario::start();
-    let (bobs, _) = s.vm.api_as(&bob()).tool_credential();
+    let (bobs, _) =
+        s.vm.api_as(&bob().in_groups(&["bob-team"]))
+            .tool_credential();
     let names = [
         "VIBE_CREDENTIAL",
         "VIBE_TOOL_CREDENTIAL",
@@ -302,7 +297,7 @@ fn the_credential_is_not_taken_from_the_environment_or_the_command_line() {
 
     // Signed in as alice: the environment and extra arguments change
     // nothing about who the tool is.
-    machine.sign_in(&s.vm, &alice());
+    machine.sign_in(&s.vm, &alice().in_groups(&[READERS]));
     let who = machine.run_with_env(&["whoami", "--json"], &env).ok_json();
     assert_eq!(who["user"], "alice", "{who}");
     for extra in [
@@ -352,7 +347,7 @@ fn a_sign_in_whose_credential_cannot_be_kept_leaves_no_credential_alive() {
         );
         return;
     }
-    let owned = sign_in_args(vm.address(), &alice());
+    let owned = sign_in_args(vm.address(), &alice().in_groups(&[READERS]));
     let mut args: Vec<&str> = owned.iter().map(String::as_str).collect();
     args.push("--json");
     let message = machine.run(&args).json_error(1, "credential-file");
@@ -406,5 +401,5 @@ fn a_sign_in_whose_credential_cannot_be_kept_leaves_no_credential_alive() {
         )
     });
     // And the machine can sign in once the folder can be written.
-    machine.sign_in(&vm, &alice());
+    machine.sign_in(&vm, &alice().in_groups(&[READERS]));
 }

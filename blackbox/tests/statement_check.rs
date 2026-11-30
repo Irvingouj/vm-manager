@@ -14,7 +14,7 @@
 //! database (its server log) and has an Operation log entry with outcome
 //! `failed`, error `statement`, and no value of the statement in it.
 
-use blackbox::User;
+use blackbox::people::wanda;
 use blackbox::postgres::SUPERUSER;
 use blackbox::scenario::{
     Expected, READERS, RESOURCE, Scenario, WRITERS, assert_entry, assert_statement_refused, lines,
@@ -22,10 +22,6 @@ use blackbox::scenario::{
 };
 use blackbox::shared_database::token;
 use serde_json::{Value, json};
-
-fn wanda() -> User {
-    User::new("wanda").in_groups(&[READERS, WRITERS])
-}
 
 /// A statement the check must refuse with `reason`, sent through
 /// `operation`. `%V%` in it is replaced by a value marker that must reach
@@ -69,7 +65,11 @@ fn assert_all_refused(s: &Scenario, cases: &[Refused]) {
                 op(case.operation, &json!({ "resource": RESOURCE, "sql": sql }))
             })
             .collect();
-        let (response, answers) = s.run(&wanda(), "board", &json!({ "calls": calls }));
+        let (response, answers) = s.run(
+            &wanda().in_groups(&[READERS, WRITERS]),
+            "board",
+            &json!({ "calls": calls }),
+        );
         let id = response.request_id();
         let entries = s.entries_of(&response);
         for (i, (case, answer)) in chunk.iter().zip(&answers).enumerate() {
@@ -147,7 +147,11 @@ fn every_allowed_form_runs() {
         args["resource"] = json!(RESOURCE);
         calls.push(op("execute", &args));
     }
-    let (_, answers) = s.run(&wanda(), "board", &json!({ "calls": calls }));
+    let (_, answers) = s.run(
+        &wanda().in_groups(&[READERS, WRITERS]),
+        "board",
+        &json!({ "calls": calls }),
+    );
     let refused: Vec<String> = calls
         .iter()
         .zip(&answers)
@@ -468,7 +472,7 @@ fn several_statements_and_unparseable_ones_are_refused() {
         format!("set role {SUPERUSER}; select '{marker}'"),
     ] {
         let (_, answer) = s.one(
-            &wanda(),
+            &wanda().in_groups(&[READERS, WRITERS]),
             "board",
             &op("query", &json!({ "resource": RESOURCE, "sql": sql })),
         );

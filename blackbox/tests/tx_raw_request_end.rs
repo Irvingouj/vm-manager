@@ -28,11 +28,12 @@
 
 use std::time::Duration;
 
-use blackbox::scenario::{RESOURCE, lines};
+use blackbox::people::wanda;
+use blackbox::scenario::{READERS, RESOURCE, WRITERS, lines};
 use blackbox::shared_database::{OBSERVE_SESSION, Session, token};
 use blackbox::transactions::{
     APP, Target, Txs, assert_began, begin, execute_in, fire, insert_marker, query_in, sleep, step,
-    the_rollback, throw, together, wanda,
+    the_rollback, throw, together,
 };
 use serde_json::{Value, json};
 
@@ -92,7 +93,7 @@ fn wait_for_no_locks(t: &Txs, target: Target<'_>) -> Vec<String> {
 #[test]
 fn a_request_that_ends_with_a_transaction_open_has_it_rolled_back_and_its_connection_clean() {
     let t = Txs::start();
-    let user = wanda();
+    let user = wanda().in_groups(&[WRITERS, READERS]);
     for ending in [Ending::Answers, Ending::Throws] {
         for (target, access) in [
             (Target::Shared(RESOURCE), "write"),
@@ -217,7 +218,7 @@ fn a_request_that_ends_with_a_transaction_open_has_it_rolled_back_and_its_connec
 /// left on their sessions and carry their own request's label.
 fn next_operations_are_clean(t: &Txs, target: Target<'_>, context: &str) {
     let (next, answers) = t.run(
-        &wanda(),
+        &wanda().in_groups(&[WRITERS, READERS]),
         APP,
         &[together(&vec![observe_execute(target, 300); 6])],
     );
@@ -241,7 +242,7 @@ fn next_operations_are_clean(t: &Txs, target: Target<'_>, context: &str) {
 #[test]
 fn a_request_that_ends_while_a_statement_of_its_transaction_runs_has_it_stopped_and_rolled_back() {
     let t = Txs::start();
-    let user = wanda();
+    let user = wanda().in_groups(&[WRITERS, READERS]);
     for target in [Target::Shared(RESOURCE), Target::Own("user")] {
         let context = format!(
             "{}: the request answers while `select pg_sleep(30)` runs in its transaction",

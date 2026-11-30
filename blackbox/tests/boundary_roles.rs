@@ -17,18 +17,11 @@
 use std::collections::BTreeSet;
 
 use blackbox::User;
+use blackbox::people::{walt, wanda};
 use blackbox::postgres::SUPERUSER;
 use blackbox::scenario::{READERS, RESOURCE, Scenario, WRITERS, op, sql_on};
 use blackbox::shared_database::{Session, observe_insert, observe_select, token};
 use serde_json::{Value, json};
-
-fn wanda() -> User {
-    User::new("wanda").in_groups(&[WRITERS])
-}
-
-fn walt() -> User {
-    User::new("walt").in_groups(&[WRITERS, READERS])
-}
 
 /// `set_config(name, value, false)` run by `ts_stat`, out of a parser's
 /// sight.
@@ -122,7 +115,7 @@ fn no_role_is_reached_from_a_read() {
     let reader = s.db.reader.role.clone();
     // In the statement itself.
     let (_, answer) = s.one(
-        &walt(),
+        &walt().in_groups(&[WRITERS, READERS]),
         "board",
         &op("query", &sql_on(RESOURCE, &reset_then_who())),
     );
@@ -136,7 +129,11 @@ fn no_role_is_reached_from_a_read() {
         .iter()
         .map(|sql| op("query", &sql_on(RESOURCE, sql)))
         .collect();
-    let (_, answers) = s.run(&walt(), "board", &json!({ "calls": calls }));
+    let (_, answers) = s.run(
+        &walt().in_groups(&[WRITERS, READERS]),
+        "board",
+        &json!({ "calls": calls }),
+    );
     for answer in &answers {
         if let Some(rows) = answer["ok"]["rows"].as_array() {
             let text = json!(rows).to_string();
@@ -149,9 +146,9 @@ fn no_role_is_reached_from_a_read() {
     let marker = format!("read-after-{}", token());
     let sessions = s.observe_spread(
         &[
-            (walt(), "board"),
+            (walt().in_groups(&[WRITERS, READERS]), "board"),
             (User::new("rita").in_groups(&[READERS]), "viewer"),
-            (walt(), "viewer"),
+            (walt().in_groups(&[WRITERS, READERS]), "viewer"),
             (User::new("rex").in_groups(&[READERS]), "board"),
         ],
         &op("query", &sql_on(RESOURCE, &observe_select(100))),
@@ -160,7 +157,7 @@ fn no_role_is_reached_from_a_read() {
     assert_all_ran_as(&sessions, &reader, "the reads after the attempts");
     // The server's log: every statement of a read came from the read login.
     let (_, answer) = s.one(
-        &walt(),
+        &walt().in_groups(&[WRITERS, READERS]),
         "board",
         &op(
             "query",
@@ -177,7 +174,7 @@ fn no_role_is_reached_from_a_write() {
     let s = Scenario::writable();
     let writer = s.db.writer.role.clone();
     let (_, answer) = s.execute(
-        &wanda(),
+        &wanda().in_groups(&[WRITERS]),
         "board",
         &sql_on(RESOURCE, &reset_then_who_writes()),
     );
@@ -201,7 +198,11 @@ fn no_role_is_reached_from_a_write() {
                 .map(|sql| op("execute", &sql_on(RESOURCE, &sql))),
         )
         .collect();
-    let (_, answers) = s.run(&wanda(), "board", &json!({ "calls": calls }));
+    let (_, answers) = s.run(
+        &wanda().in_groups(&[WRITERS]),
+        "board",
+        &json!({ "calls": calls }),
+    );
     for answer in &answers {
         if let Some(rows) = answer["ok"]["rows"].as_array() {
             let text = json!(rows).to_string();
@@ -213,10 +214,10 @@ fn no_role_is_reached_from_a_write() {
     }
     let sessions = s.observe_spread(
         &[
-            (wanda(), "board"),
-            (walt(), "board"),
-            (wanda(), "board"),
-            (walt(), "board"),
+            (wanda().in_groups(&[WRITERS]), "board"),
+            (walt().in_groups(&[WRITERS, READERS]), "board"),
+            (wanda().in_groups(&[WRITERS]), "board"),
+            (walt().in_groups(&[WRITERS, READERS]), "board"),
         ],
         &op("execute", &sql_on(RESOURCE, &observe_insert(100))),
         8,
@@ -233,7 +234,10 @@ fn no_role_is_reached_from_a_write() {
     );
     // Reads in the same program still run as the read login.
     let reads = s.observe_spread(
-        &[(walt(), "board"), (walt(), "viewer")],
+        &[
+            (walt().in_groups(&[WRITERS, READERS]), "board"),
+            (walt().in_groups(&[WRITERS, READERS]), "viewer"),
+        ],
         &op("query", &sql_on(RESOURCE, &observe_select(100))),
         8,
     );

@@ -11,18 +11,11 @@ use blackbox::User;
 use blackbox::dashboard::{
     Dashboard, assert_attention, assert_attention_attribute, create, stand_in_options,
 };
+use blackbox::people::{alice, bob};
 use blackbox::sharing::{TRACED, add, share_ok, user};
 use blackbox::storage::{FILES_CONTACT, MARKETING, Place, Storage};
 use blackbox::storage_tool::kind_of;
 use blackbox::vm::{Vm, fixture_bundle};
-
-fn alice() -> User {
-    User::new("alice").in_groups(&["staff"])
-}
-
-fn bob() -> User {
-    User::new("bob")
-}
 
 /// A program for the Dashboard with [`MARKETING`] registered as a Storage
 /// Resource and `devops` as a database Resource, `staff` granted `read` on
@@ -60,18 +53,23 @@ fn each_declared_resource_element_has_data_vm_kind_and_the_attributes_as_for_a_d
     let s = start();
     deploy(
         &s.vm,
-        &alice(),
+        &alice().in_groups(&["staff"]),
         "board",
         &[
             (MARKETING, "storage", "write"),
             ("devops", "postgres", "read"),
         ],
     );
-    share_ok(&s.vm.api_as(&alice()), &s.vm, "board", &add(&[user("bob")]));
+    share_ok(
+        &s.vm.api_as(&alice().in_groups(&["staff"])),
+        &s.vm,
+        "board",
+        &add(&[user("bob")]),
+    );
 
     // alice holds `read` on both: the Storage Resource declared at `write`
     // is lower, the database declared at `read` is enough.
-    let page = Dashboard::new(&s.vm, &alice()).details("board");
+    let page = Dashboard::new(&s.vm, &alice().in_groups(&["staff"])).details("board");
     let marketing = page.resource(MARKETING);
     assert_eq!(
         kind_of(&page, MARKETING).as_deref(),
@@ -172,10 +170,20 @@ fn the_lists_attention_counts_storage_resources_like_any() {
     let vm = &s.vm;
     // `fine`: everything alice needs. `ghostly`: declares a Storage
     // Resource nothing of is registered.
-    deploy(vm, &alice(), "fine", &[(MARKETING, "storage", "read")]);
-    deploy(vm, &alice(), "ghostly", &[("ghost", "storage", "read")]);
+    deploy(
+        vm,
+        &alice().in_groups(&["staff"]),
+        "fine",
+        &[(MARKETING, "storage", "read")],
+    );
+    deploy(
+        vm,
+        &alice().in_groups(&["staff"]),
+        "ghostly",
+        &[("ghost", "storage", "read")],
+    );
 
-    let dashboard = Dashboard::new(vm, &alice());
+    let dashboard = Dashboard::new(vm, &alice().in_groups(&["staff"]));
     for (name, wanted) in [("fine", "none"), ("ghostly", "not-registered")] {
         let context = format!("alice's list, {name}");
         assert_attention(&dashboard.list().listed(name), wanted, &context);
@@ -216,7 +224,12 @@ fn the_lists_attention_counts_storage_resources_like_any() {
 
     // A Storage Resource the person cannot use is the worst standing on
     // the list: `missing-access`, as for a database.
-    deploy(vm, &alice(), "asks", &[(MARKETING, "storage", "write")]);
+    deploy(
+        vm,
+        &alice().in_groups(&["staff"]),
+        "asks",
+        &[(MARKETING, "storage", "write")],
+    );
     let list = dashboard.list();
     assert_attention(&list.listed("asks"), "missing-access", "alice's list, asks");
     let bobs = Dashboard::new(vm, &bob()).list();
@@ -224,7 +237,12 @@ fn the_lists_attention_counts_storage_resources_like_any() {
         bobs.names().is_empty(),
         "the harness's own check: nothing is shared with bob yet"
     );
-    share_ok(&vm.api_as(&alice()), vm, "asks", &add(&[user("bob")]));
+    share_ok(
+        &vm.api_as(&alice().in_groups(&["staff"])),
+        vm,
+        "asks",
+        &add(&[user("bob")]),
+    );
     let bobs = Dashboard::new(vm, &bob()).list();
     assert_attention(&bobs.listed("asks"), "missing-access", "bob's list, asks");
 }

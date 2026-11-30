@@ -11,17 +11,13 @@
 //! undoing it (building the probe schema again, with new object ids) gives
 //! the first one back. What is not in the structure changes neither.
 
-use blackbox::User;
+use blackbox::people::rita;
 use blackbox::scenario::{READERS, Scenario};
 use blackbox::structure::{
     IN_ANOTHER_ORDER, PROBE_AGAIN, STOCK, Stock, assert_fingerprint, body_with_structure,
     build_stock, probe, structure_login, without_second_line,
 };
 use serde_json::Value;
-
-fn rita() -> User {
-    User::new("rita").in_groups(&[READERS])
-}
 
 /// (fingerprint, schema_ts) of a pull's answer.
 fn both(answer: &Value) -> (String, String) {
@@ -58,14 +54,15 @@ fn the_same_structure_gives_the_same_fingerprint_and_text_whichever_login_and_in
         "the harness's own check: the second database's tables must have other object ids"
     );
 
-    let (first, first_ts) = both(&stock.pull_ok(&rita(), STOCK));
-    let (again, again_ts) = both(&stock.pull_ok(&rita(), STOCK));
+    let (first, first_ts) = both(&stock.pull_ok(&rita().in_groups(&[READERS]), STOCK));
+    let (again, again_ts) = both(&stock.pull_ok(&rita().in_groups(&[READERS]), STOCK));
     assert_eq!(first, again, "expected the same fingerprint pulled twice");
     assert_eq!(
         first_ts, again_ts,
         "expected the same text, byte for byte, pulled twice"
     );
-    let (by_reader, by_reader_ts) = both(&stock.pull_ok(&rita(), "stock_by_reader"));
+    let (by_reader, by_reader_ts) =
+        both(&stock.pull_ok(&rita().in_groups(&[READERS]), "stock_by_reader"));
     assert_eq!(
         first, by_reader,
         "expected the same fingerprint pulled with the read login as with the structure login"
@@ -75,7 +72,8 @@ fn the_same_structure_gives_the_same_fingerprint_and_text_whichever_login_and_in
         without_second_line(&by_reader_ts),
         "expected the same text, but for the line that names the Resource, pulled with the other login"
     );
-    let (reordered, reordered_ts) = both(&stock.pull_ok(&rita(), "stock_reordered"));
+    let (reordered, reordered_ts) =
+        both(&stock.pull_ok(&rita().in_groups(&[READERS]), "stock_reordered"));
     assert_eq!(
         first, reordered,
         "expected the same fingerprint for the same structure made in another order, with other object ids"
@@ -252,7 +250,7 @@ fn each_kind_of_change_gives_another_fingerprint_and_undoing_it_gives_the_first_
         &body_with_structure("probed", &scenario.db, &login),
     );
     scenario.grant("probed", READERS, "structure");
-    let api = scenario.vm.api_as(&rita());
+    let api = scenario.vm.api_as(&rita().in_groups(&[READERS]));
     let pulled = || {
         let answer = blackbox::structure::pull(&api, "probed");
         if answer.status != 200 {
@@ -364,7 +362,7 @@ fn what_is_not_in_the_structure_changes_neither_the_definition_nor_the_fingerpri
         &body_with_structure("probed", &scenario.db, &login),
     );
     scenario.grant("probed", READERS, "structure");
-    let api = scenario.vm.api_as(&rita());
+    let api = scenario.vm.api_as(&rita().in_groups(&[READERS]));
     let pulled = || {
         let answer = blackbox::structure::pull(&api, "probed");
         if answer.status != 200 {
@@ -433,7 +431,7 @@ fn a_first_privilege_of_the_read_or_write_login_on_a_table_lists_it_and_changes_
     let login = structure_login(db);
     scenario.register_body("probed", &body_with_structure("probed", db, &login));
     scenario.grant("probed", READERS, "structure");
-    let api = scenario.vm.api_as(&rita());
+    let api = scenario.vm.api_as(&rita().in_groups(&[READERS]));
     let pulled = || {
         let answer = blackbox::structure::pull(&api, "probed");
         if answer.status != 200 {

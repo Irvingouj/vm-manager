@@ -6,11 +6,12 @@
 //! checks before it asks; the exit code of each refusal; `vibe admin --help`.
 
 use blackbox::admin::request_records;
+use blackbox::people::administrator;
 use blackbox::project::help_commands;
 use blackbox::resources::{
     Evidence, admin_resource, admin_resources, not_served, reader_of_its_own, writing_login,
 };
-use blackbox::scenario::{READERS, Scenario, administrator};
+use blackbox::scenario::{READERS, Scenario};
 use blackbox::sealed::DEVOPS;
 use blackbox::storage::{MARKETING, Storage};
 use blackbox::tool::{Machine, Run};

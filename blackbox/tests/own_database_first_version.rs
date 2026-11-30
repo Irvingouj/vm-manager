@@ -18,13 +18,10 @@ use blackbox::own_database::{
     ACTORS, FIXTURE, Own, comment_of, first_tables, own_databases_of, own_execute, own_query,
     standard, version_body_with_raw_migrations,
 };
+use blackbox::people::{administrator, ann};
 use blackbox::scenario::{Expected, assert_entry, assert_executed, assert_rows, lines};
 use blackbox::vm::fixture_bundle;
 use serde_json::{Value, json};
-
-fn ann() -> User {
-    User::new("ann").in_groups(&["staff"])
-}
 
 #[test]
 fn the_first_version_creates_the_own_database_named_and_commented_as_the_contract_says() {
@@ -127,7 +124,11 @@ fn a_first_version_without_migrations_also_creates_the_own_database() {
         assert!(db.role_exists(&db.owner) && db.role_exists(&db.runtime));
         // Application code reaches it, as either actor.
         for actor in ACTORS {
-            let (_, answer) = own.one(&ann(), name, &own_query(actor, "select 41 + 1 as n"));
+            let (_, answer) = own.one(
+                &ann().in_groups(&["staff"]),
+                name,
+                &own_query(actor, "select 41 + 1 as n"),
+            );
             assert_rows(
                 &answer,
                 &["n"],
@@ -145,7 +146,7 @@ fn application_code_reads_and_writes_rows_as_the_user_and_as_the_application() {
     let own = Own::start();
     let db = own.install("board", &standard());
     let (_, answers) = own.run(
-        &ann(),
+        &ann().in_groups(&["staff"]),
         "board",
         &[
             own_execute(
@@ -228,7 +229,7 @@ fn the_operation_log_says_which_actor_and_names_the_user_in_flight_for_both() {
             } else {
                 own_execute(actor, sql)
             };
-            let (response, answer) = own.one(&ann(), "board", &call);
+            let (response, answer) = own.one(&ann().in_groups(&["staff"]), "board", &call);
             assert!(answer["ok"].is_object(), "{operation} as {actor}: {answer}");
             let id = response.request_id();
             let entry = own.entry_of(&response);
@@ -256,7 +257,7 @@ fn the_label_has_vm_actor_and_vm_user_is_the_user_in_flight_for_both_actors() {
                  current_setting('vm.request') as r, current_setting('vm.actor') as actor";
     for actor in ACTORS {
         for call in [own_query(actor, label), own_execute(actor, label)] {
-            let (response, answer) = own.one(&ann(), "board", &call);
+            let (response, answer) = own.one(&ann().in_groups(&["staff"]), "board", &call);
             assert_eq!(
                 answer["ok"]["rows"],
                 json!([["ann", "board", response.request_id(), actor]]),
@@ -312,10 +313,7 @@ fn a_user_who_holds_no_grant_at_all_can_use_the_own_database() {
         lines(&entries)
     );
     assert_eq!(
-        own.vm
-            .api_as(&blackbox::scenario::administrator())
-            .list_resources()
-            .json()["resources"],
+        own.vm.api_as(&administrator()).list_resources().json()["resources"],
         json!([]),
         "the test's own check: no Resource is registered"
     );

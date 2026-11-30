@@ -12,21 +12,18 @@ use std::fs;
 
 use blackbox::api::marked_bundle;
 use blackbox::deploy::{
-    DEPLOY_TIMEOUT, Deployed, MANIFEST_DESCRIPTION, commit_all, dana, deploy, deploy_args,
+    BUILDERS, DEPLOY_TIMEOUT, Deployed, MANIFEST_DESCRIPTION, commit_all, deploy, deploy_args,
     deploy_in_words, deploy_project, deploy_with_env, init_repository, path_without_git,
     path_without_node, project_tree, signed_in, tool_path,
 };
+use blackbox::people::{dana, erin};
 use blackbox::project::{manifest_ts, type_errors, write_checked};
 use blackbox::tool::Machine;
-use blackbox::{User, Vm, VmOptions};
+use blackbox::{Vm, VmOptions};
 use serde_json::json;
 
 fn vm() -> Vm {
     Vm::start(&VmOptions::new().stand_in_sign_in())
-}
-
-fn erin() -> User {
-    User::new("erin").in_groups(&["elsewhere"])
 }
 
 #[test]
@@ -37,7 +34,9 @@ fn the_first_deploy_creates_the_application_with_the_manifests_description() {
     let deployed = Deployed::of(&deploy(&machine, &project.dir, &[]));
     assert!(deployed.created);
     assert_eq!(deployed.version, 1);
-    let application = vm.api_as(&dana()).application("created-board");
+    let application = vm
+        .api_as(&dana().in_groups(&[BUILDERS]))
+        .application("created-board");
     assert_eq!(application["description"], json!(MANIFEST_DESCRIPTION));
     assert_eq!(
         blackbox::sharing::keys(&application["contributors"]),
@@ -46,7 +45,7 @@ fn the_first_deploy_creates_the_application_with_the_manifests_description() {
     assert_eq!(application["created_by"], json!("dana"));
     assert_eq!(application["serving_version"], json!(1));
     // The page answers.
-    let page = vm.get_as(&dana(), "created-board", "/");
+    let page = vm.get_as(&dana().in_groups(&[BUILDERS]), "created-board", "/");
     assert_eq!(page.status, 200, "{}", page.describe());
     assert!(page.text().contains("hello dana"), "{}", page.describe());
 }
@@ -66,7 +65,8 @@ fn a_later_change_of_the_description_is_not_sent() {
     assert_eq!(second.version, 2);
     assert!(!second.created);
     assert_eq!(
-        vm.api_as(&dana()).application("described-board")["description"],
+        vm.api_as(&dana().in_groups(&[BUILDERS]))
+            .application("described-board")["description"],
         json!(MANIFEST_DESCRIPTION),
         "expected the description of the first deploy kept"
     );
@@ -92,7 +92,7 @@ fn refused_deploy(
     machine: &Machine,
     name: &str,
 ) -> (String, blackbox::tool::Run, blackbox::tool::Run) {
-    let erins = vm.api_as(&erin());
+    let erins = vm.api_as(&erin().in_groups(&["elsewhere"]));
     let project = deploy_project(&format!("deploy-taken-{name}"), name);
     let before = project_tree(&project.dir);
     let versions = erins.versions(name);
@@ -129,7 +129,7 @@ fn refused_deploy(
 fn a_name_taken_by_an_application_not_shared_with_the_user_is_refused_naming_no_contributor() {
     let vm = vm();
     let machine = signed_in(&vm);
-    let erins = vm.api_as(&erin());
+    let erins = vm.api_as(&erin().in_groups(&["elsewhere"]));
     // One with a Version, one created only; neither shared with dana
     // (CONTRACT.md, "Contributors and sharing: The tool": the API answers
     // dana `not-shared`).
@@ -154,7 +154,7 @@ fn a_name_taken_by_an_application_not_shared_with_the_user_is_refused_naming_no_
 fn a_name_taken_by_an_application_shared_with_the_user_is_refused_naming_its_contributors() {
     let vm = vm();
     let machine = signed_in(&vm);
-    let erins = vm.api_as(&erin());
+    let erins = vm.api_as(&erin().in_groups(&["elsewhere"]));
     erins.create_application("taken-board").expect_status(201);
     erins
         .send_bundle("taken-board", &marked_bundle("erin's"))
@@ -259,7 +259,7 @@ fn git_comes_before_node_and_the_packages() {
 fn node_comes_before_the_packages_and_the_packages_before_the_application() {
     let vm = vm();
     let machine = signed_in(&vm);
-    vm.api_as(&erin())
+    vm.api_as(&erin().in_groups(&["elsewhere"]))
         .create_application("taken-board")
         .expect_status(201);
     // Outside this repository, so that nothing resolves; committed.
@@ -290,7 +290,7 @@ fn node_comes_before_the_packages_and_the_packages_before_the_application() {
 fn the_application_comes_before_the_pull_and_the_checks() {
     let vm = vm();
     let machine = signed_in(&vm);
-    vm.api_as(&erin())
+    vm.api_as(&erin().in_groups(&["elsewhere"]))
         .create_application("taken-board")
         .expect_status(201);
     // A project with a type error, declaring a Resource that is not

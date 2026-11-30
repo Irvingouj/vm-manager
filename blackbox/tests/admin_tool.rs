@@ -14,8 +14,9 @@
     reason = "test code: a failed expectation is a failing test"
 )]
 
-use blackbox::admin::{self, administrator, disable_ok, list_page, log_page, request_records};
+use blackbox::admin::{self, disable_ok, list_page, log_page, request_records};
 use blackbox::api::version_body_declaring;
+use blackbox::people::{administrator, alice};
 use blackbox::project::{help_commands, new_project, paragraphs, squashed, vm_commands_in};
 use blackbox::scenario::{READERS, RESOURCE, Scenario};
 use blackbox::sharing::{TRACED, add, group, share_ok, user};
@@ -23,10 +24,6 @@ use blackbox::tool::{Machine, Run};
 use blackbox::wait;
 use blackbox::{DOMAIN, User, Vm, fixture_bundle};
 use serde_json::json;
-
-fn alice() -> User {
-    User::new("alice").in_groups(&["staff"])
-}
 
 fn signed_in_as(vm: &Vm, user: &User) -> Machine {
     let machine = Machine::new();
@@ -51,7 +48,7 @@ fn words_run(machine: &Machine, args: &[&str]) -> Run {
 /// contributors and sharing, and a machine signed in as the administrator.
 fn with_board() -> (Vm, Machine) {
     let vm = admin::start();
-    let api = vm.api_as(&alice());
+    let api = vm.api_as(&alice().in_groups(&["staff"]));
     api.create_application_with(&json!({ "name": "board", "description": "Incidents" }))
         .expect_status(201);
     api.send_version(
@@ -250,10 +247,10 @@ fn what_the_tool_checks_before_it_asks_is_exit_code_2_and_asks_nothing() {
 #[test]
 fn vm_admin_applications_prints_the_apis_page_and_in_words_one_block_each() {
     let (vm, machine) = with_board();
-    vm.api_as(&alice())
+    vm.api_as(&alice().in_groups(&["staff"]))
         .create_application("empty")
         .expect_status(201);
-    vm.api_as(&alice())
+    vm.api_as(&alice().in_groups(&["staff"]))
         .create_with_bundle("open-to-all", &fixture_bundle(TRACED));
     disable_ok(&vm, "board");
     let printed = json_run(&machine, &["applications"]).ok_json();
@@ -342,7 +339,7 @@ fn vm_admin_applications_pages_and_says_how_to_read_the_next_page() {
         "expected the words to say the installation has no Application yet\n{words}"
     );
     for name in ["a", "b", "c"] {
-        vm.api_as(&alice())
+        vm.api_as(&alice().in_groups(&["staff"]))
             .create_application(name)
             .expect_status(201);
     }
@@ -364,7 +361,7 @@ fn vm_admin_applications_pages_and_says_how_to_read_the_next_page() {
 fn vm_admin_applications_after_a_name_with_none_after_it_says_so() {
     let vm = admin::start();
     let machine = signed_in_as(&vm, &administrator());
-    vm.api_as(&alice())
+    vm.api_as(&alice().in_groups(&["staff"]))
         .create_application("board")
         .expect_status(201);
     // A name no Application has, after every one; and the last
@@ -509,7 +506,7 @@ fn vm_admin_disable_and_enable_print_what_they_did() {
         "expected the words to say it serves again at its address as Version 1\n{words}"
     );
     // One with no Version.
-    vm.api_as(&alice())
+    vm.api_as(&alice().in_groups(&["staff"]))
         .create_application("empty")
         .expect_status(201);
     json_run(&machine, &["disable", "empty"]).ok_json();
@@ -651,7 +648,7 @@ fn the_apis_refusals_keep_their_reasons_and_exit_codes() {
     words_run(&machine, &["enable", "nothing-here"]).text_error(3);
     // Someone who is not an administrator: exit 3, the API's reason, and
     // nothing on standard output without --json.
-    let alices = signed_in_as(&vm, &alice());
+    let alices = signed_in_as(&vm, &alice().in_groups(&["staff"]));
     for args in [
         vec!["applications"],
         vec!["disable", "board"],
@@ -671,7 +668,7 @@ fn the_apis_refusals_keep_their_reasons_and_exit_codes() {
 fn what_the_installation_wrote_is_escaped_in_words() {
     let vm = admin::start();
     let escape = "Ops\u{1b}[2Jboard\u{202e}x";
-    vm.api_as(&alice())
+    vm.api_as(&alice().in_groups(&["staff"]))
         .create_application_with(&json!({ "name": "board", "description": escape }))
         .expect_status(201);
     let machine = signed_in_as(&vm, &administrator());

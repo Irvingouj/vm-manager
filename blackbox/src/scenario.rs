@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 
 use crate::api::{Api, assert_recent_rfc3339, version_body_declaring};
 use crate::http::{REQUEST_TIMEOUT, Response, User};
+use crate::people::administrator;
 use crate::shared_database::{Login, Session, SharedDatabase};
 use crate::vm::{INSTALLER, Vm, VmOptions, fixture_bundle};
 
@@ -32,11 +33,6 @@ pub const WRITERS: &str = "writers";
 
 /// Whom to ask for access to the Resource: a `no-grant` refusal names it.
 pub const CONTACT: &str = "Dana Ops, #devops-access on chat";
-
-/// A Platform administrator: a User in [`ADMINISTRATORS`].
-pub fn administrator() -> User {
-    User::new("it-admin").in_groups(&[ADMINISTRATORS])
-}
 
 /// The body that registers a Resource of this name over `database` with
 /// `login` as its read login.

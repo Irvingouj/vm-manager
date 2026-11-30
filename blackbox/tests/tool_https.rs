@@ -17,8 +17,9 @@ use std::thread;
 use std::time::Duration;
 
 use blackbox::connection::{Connection, hide, setup_credential};
-use blackbox::deploy::{Deployed, commit_all, dana, deploy_with_env, init_repository};
+use blackbox::deploy::{BUILDERS, Deployed, commit_all, deploy_with_env, init_repository};
 use blackbox::oidc::Person;
+use blackbox::people::dana;
 use blackbox::project::new_project_in_repository;
 use blackbox::scenario::ADMINISTRATORS;
 use blackbox::sessions::{ADA, Installation, ada, oidc_options};
@@ -111,7 +112,7 @@ fn a_sign_in_with_resolve_and_port_signs_in_over_https_through_the_front() {
     let vm = Vm::with_stand_in(&[]);
     let behind = Behind::before(vm.address());
     let machine = Machine::new();
-    let printed = sign_in(&machine, &behind, &dana());
+    let printed = sign_in(&machine, &behind, &dana().in_groups(&[BUILDERS]));
     assert_eq!(printed["user"], "dana", "{printed}");
     assert_eq!(printed["groups"], json!(["builders"]), "{printed}");
     assert_eq!(printed["domain"], DOMAIN, "{printed}");
@@ -157,7 +158,7 @@ fn sign_out_over_https_ends_the_credential_at_the_installation() {
     let vm = Vm::with_stand_in(&[]);
     let behind = Behind::before(vm.address());
     let machine = Machine::new();
-    sign_in(&machine, &behind, &dana());
+    sign_in(&machine, &behind, &dana().in_groups(&[BUILDERS]));
     let credential = machine.kept_credential(&vm);
     let out = through_the_front(&machine, &behind, &["sign-out", "--json"]);
     assert_eq!(
@@ -183,7 +184,7 @@ fn a_deploy_of_the_template_project_goes_over_https_from_the_credential_file_alo
     let vm = Vm::start(&VmOptions::new().stand_in_sign_in());
     let behind = Behind::before(vm.address());
     let machine = Machine::new();
-    sign_in(&machine, &behind, &dana());
+    sign_in(&machine, &behind, &dana().in_groups(&[BUILDERS]));
     let name = "over-https";
     let project = new_project_in_repository(&machine, name);
     init_repository(&project.dir);
@@ -205,7 +206,7 @@ fn a_deploy_of_the_template_project_goes_over_https_from_the_credential_file_alo
     );
     assert_all_to_the_api(&behind);
     assert_eq!(
-        vm.api_as(&dana()).application(name)["serving_version"],
+        vm.api_as(&dana().in_groups(&[BUILDERS])).application(name)["serving_version"],
         json!(1),
         "expected the Version sent over HTTPS to serve"
     );
@@ -289,7 +290,7 @@ fn the_sign_in_expired_message_gives_the_sign_in_with_resolve_and_port() {
     );
     let behind = Behind::before(vm.address());
     let machine = Machine::new();
-    sign_in(&machine, &behind, &dana());
+    sign_in(&machine, &behind, &dana().in_groups(&[BUILDERS]));
     thread::sleep(Duration::from_millis(3500));
     let message = run(&machine, &behind, &["whoami", "--json"]).json_error(4, "sign-in-expired");
     for part in [

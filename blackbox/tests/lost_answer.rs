@@ -41,9 +41,9 @@ use blackbox::lost_answer::{
     HeldPostgres, LOST_WRITE_TIMEOUT, assert_503_retry, host_call_of, host_call_refused, quickly,
 };
 use blackbox::lost_answer::{assert_lost, insert_note};
+use blackbox::people::{administrator, visitor};
 use blackbox::scenario::{
-    CONTACT, Scenario, administrator, assert_executed, assert_refusal, assert_rows, op,
-    resource_body, sql_on,
+    CONTACT, Scenario, assert_executed, assert_refusal, assert_rows, op, resource_body, sql_on,
 };
 use blackbox::shared_database::{SharedDatabase, token};
 use blackbox::{INSTALLER, Request, Response, User, Vm, VmOptions, assert_api_error, wait};
@@ -65,11 +65,6 @@ const LATE: &str = "late";
 /// User of its own, so that its `host-call` record can be found.
 fn crew(id: &str) -> User {
     User::new(id).in_groups(&[CREW])
-}
-
-/// Someone who opens the Applications (shared with everyone).
-fn visitor() -> User {
-    User::new("visitor")
 }
 
 /// `{ resource, sql }` of a read.

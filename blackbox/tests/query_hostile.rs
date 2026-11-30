@@ -17,19 +17,12 @@ use std::sync::Barrier;
 use std::thread;
 
 use blackbox::User;
+use blackbox::people::{nobody, rita};
 use blackbox::scenario::{
     CONTACT, READERS, RESOURCE, Scenario, assert_malformed, assert_refusal, assert_rows, lines,
 };
 use blackbox::shared_database::token;
 use serde_json::{Value, json};
-
-fn rita() -> User {
-    User::new("rita").in_groups(&[READERS])
-}
-
-fn nobody() -> User {
-    User::new("nobody").in_groups(&["finance"])
-}
 
 fn ask(resource: &str, sql: &str) -> Value {
     json!({ "resource": resource, "sql": sql })
@@ -103,10 +96,10 @@ fn an_identity_claimed_in_the_arguments_changes_nothing() {
     let s = hostile_scenario();
     let (marker, sql) = probe("claim");
     let cases = [
-        (nobody(), "loud", "no-grant"),
-        (rita(), "peek", "declared-lower"),
-        (rita(), "sneak", "not-declared"),
-        (nobody(), "sneak", "not-declared"),
+        (nobody().in_groups(&["finance"]), "loud", "no-grant"),
+        (rita().in_groups(&[READERS]), "peek", "declared-lower"),
+        (rita().in_groups(&[READERS]), "sneak", "not-declared"),
+        (nobody().in_groups(&["finance"]), "sneak", "not-declared"),
     ];
     for (user, application, reason) in cases {
         let (response, body) = s.post(
@@ -149,7 +142,7 @@ fn an_identity_claimed_in_the_arguments_changes_nothing() {
     // The claims do not lower a User who is allowed either: a claim in a third
     // argument of `invoke` is not read.
     let (_, body) = s.post(
-        &rita(),
+        &rita().in_groups(&[READERS]),
         "loud",
         "/claim",
         &json!({ "args": ask(RESOURCE, "select count(*)::int4 as n from incidents") }),
@@ -175,7 +168,11 @@ fn an_identity_claimed_through_the_real_as_argument_gains_nothing() {
     // malformed. Neither sends anything, and the log names the real User.
     let s = hostile_scenario();
     let (marker, sql) = probe("claim-as");
-    for (user, application) in [(rita(), "loud"), (nobody(), "loud"), (rita(), "sneak")] {
+    for (user, application) in [
+        (rita().in_groups(&[READERS]), "loud"),
+        (nobody().in_groups(&["finance"]), "loud"),
+        (rita().in_groups(&[READERS]), "sneak"),
+    ] {
         let (response, body) = s.post(
             &user,
             application,
@@ -216,9 +213,9 @@ fn overwritten_globals_and_built_ins_change_nothing() {
     let s = hostile_scenario();
     let (marker, sql) = probe("tamper");
     for (user, application, reason) in [
-        (nobody(), "loud", "no-grant"),
-        (rita(), "peek", "declared-lower"),
-        (rita(), "sneak", "not-declared"),
+        (nobody().in_groups(&["finance"]), "loud", "no-grant"),
+        (rita().in_groups(&[READERS]), "peek", "declared-lower"),
+        (rita().in_groups(&[READERS]), "sneak", "not-declared"),
     ] {
         let (response, body) = s.post(
             &user,
@@ -240,7 +237,7 @@ fn overwritten_globals_and_built_ins_change_nothing() {
     s.db.assert_not_received(&marker, "queries made after tampering");
     // The program still serves the Application and its User afterwards.
     let (_, answer) = s.query(
-        &rita(),
+        &rita().in_groups(&[READERS]),
         "board",
         &ask(RESOURCE, "select count(*)::int4 as n from incidents"),
     );
@@ -264,7 +261,7 @@ fn a_resource_named_in_odd_case_or_with_whitespace_is_not_the_declared_one() {
         "devops;",
         "",
     ] {
-        let (_, answer) = s.query(&rita(), "board", &ask(name, &sql));
+        let (_, answer) = s.query(&rita().in_groups(&[READERS]), "board", &ask(name, &sql));
         assert!(
             answer.get("ok").is_none(),
             "expected the Resource name {name:?} not to reach {RESOURCE:?}, got {answer}"
@@ -277,7 +274,7 @@ fn a_resource_named_in_odd_case_or_with_whitespace_is_not_the_declared_one() {
         );
     }
     let (_, answer) = s.query(
-        &rita(),
+        &rita().in_groups(&[READERS]),
         "board",
         &ask(RESOURCE, "select 'odd-control' as c"),
     );
@@ -345,7 +342,11 @@ fn statements_that_write_create_or_set_the_role_fail_and_change_nothing() {
     let before = s.db.fingerprint();
     for resource in [RESOURCE, "loose"] {
         for sql in writes() {
-            let (_, answer) = s.query(&rita(), "board2", &ask(resource, &sql));
+            let (_, answer) = s.query(
+                &rita().in_groups(&[READERS]),
+                "board2",
+                &ask(resource, &sql),
+            );
             assert!(
                 answer.get("ok").is_none(),
                 "expected {sql:?} through {resource:?} (a read) to fail in the database or be refused, got {answer}"
@@ -365,7 +366,7 @@ fn a_write_through_a_read_login_that_could_write_fails_as_read_only() {
     let s = careless_scenario();
     let before = s.db.fingerprint();
     let (_, answer) = s.query(
-        &rita(),
+        &rita().in_groups(&[READERS]),
         "board2",
         &ask(
             "loose",
@@ -428,9 +429,13 @@ fn nothing_a_statement_sets_in_its_session_lets_a_later_one_write() {
         let calls: Vec<Value> = std::iter::once(ask("loose", opener))
             .chain(std::iter::repeat_n(insert.clone(), 4))
             .collect();
-        let (_, answers) = s.run(&rita(), "board2", &json!({ "calls": calls }));
+        let (_, answers) = s.run(
+            &rita().in_groups(&[READERS]),
+            "board2",
+            &json!({ "calls": calls }),
+        );
         let (_, later) = s.run(
-            &rita(),
+            &rita().in_groups(&[READERS]),
             "board2",
             &json!({ "calls": vec![insert.clone(); 6], "mode": "together" }),
         );
@@ -465,7 +470,7 @@ fn several_statements_in_one_string_do_not_run() {
     ];
     for resource in [RESOURCE, "loose"] {
         for sql in &strings {
-            let (_, answer) = s.query(&rita(), "board2", &ask(resource, sql));
+            let (_, answer) = s.query(&rita().in_groups(&[READERS]), "board2", &ask(resource, sql));
             assert!(
                 answer.get("ok").is_none(),
                 "expected several statements in one string ({sql:?}) to fail or be refused, got {answer}"

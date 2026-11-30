@@ -483,7 +483,7 @@ fn a_redirected_answer_given_back_as_the_response_is_the_last_one() {
             blackbox::outbound::APP,
             &format!("/pass?url={}", a.url("/start")),
         )
-        .as_user(&blackbox::outbound::bob())
+        .as_user(&blackbox::people::bob())
         .send();
     assert_eq!(response.status, 200, "{}", response.describe());
     assert_eq!(response.text(), "given back");

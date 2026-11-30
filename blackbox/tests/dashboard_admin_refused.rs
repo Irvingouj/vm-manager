@@ -22,37 +22,30 @@ use blackbox::admin_pages::{
 };
 use blackbox::browser::describe_steps;
 use blackbox::dashboard::{
-    Dashboard, Page, administrator, create, deploy, oidc_page, oidc_post, oidc_sign_in, oidc_url,
-    start,
+    Dashboard, Page, create, deploy, oidc_page, oidc_post, oidc_sign_in, oidc_url, start,
 };
+use blackbox::people::{administrator, alice, bob, carol};
 use blackbox::scenario::ADMINISTRATORS;
 use blackbox::sessions::{ADA, GRACE, Installation, ada_administrator, grace};
-use blackbox::{Request, Response, User, Vm};
+use blackbox::{Request, Response, Vm};
 
 const APP: &str = "board";
-
-fn alice() -> User {
-    User::new("alice").in_groups(&["staff"])
-}
-
-fn bob() -> User {
-    User::new("bob")
-}
-
-fn carol() -> User {
-    User::new("carol").in_groups(&["finance", "devops"])
-}
 
 /// `board`, alice's, with a Version.
 fn with_board() -> Vm {
     let vm = start();
-    create(&vm, &alice(), APP, Some("The incident board"));
-    deploy(&vm, &alice(), APP, &[]);
+    create(
+        &vm,
+        &alice().in_groups(&["staff"]),
+        APP,
+        Some("The incident board"),
+    );
+    deploy(&vm, &alice().in_groups(&["staff"]), APP, &[]);
     vm
 }
 
 fn disabled_now(vm: &Vm) -> serde_json::Value {
-    vm.api_as(&alice()).application(APP)["disabled"].clone()
+    vm.api_as(&alice().in_groups(&["staff"])).application(APP)["disabled"].clone()
 }
 
 /// The paths of the refusal for `GET`: those of the table, and others.
@@ -118,8 +111,12 @@ fn assert_same_body(
 fn everyone_who_is_not_a_platform_administrator_is_refused_on_every_path_and_method_with_one_body()
 {
     let vm = with_board();
-    let base = Dashboard::new(&vm, &alice()).url("/");
-    for person in [alice(), bob(), carol()] {
+    let base = Dashboard::new(&vm, &alice().in_groups(&["staff"])).url("/");
+    for person in [
+        alice().in_groups(&["staff"]),
+        bob(),
+        carol().in_groups(&["finance", "devops"]),
+    ] {
         let who = person.id.clone();
         let dashboard = Dashboard::new(&vm, &person);
         let mut first = None;
@@ -213,7 +210,7 @@ fn the_refusal_comes_before_a_body_is_waited_for_or_its_length_looked_at() {
 #[test]
 fn a_contributor_is_refused_on_its_disable_and_enable_and_nothing_changes() {
     let vm = with_board();
-    let dashboard = Dashboard::new(&vm, &alice());
+    let dashboard = Dashboard::new(&vm, &alice().in_groups(&["staff"]));
     let base = dashboard.url("/");
     assert_not_an_administrator(
         dashboard.get(&disable_target(APP)),
@@ -268,7 +265,7 @@ fn a_form_or_a_fetch_from_another_origin_or_an_iframe_is_refused_also_for_an_adm
     let vm = with_board();
     let port = vm.address().port();
     let board_origin = format!("http://board.vm.test:{port}");
-    for person in [administrator(), alice()] {
+    for person in [administrator(), alice().in_groups(&["staff"])] {
         let who = person.id.clone();
         let dashboard = Dashboard::new(&vm, &person);
         for target in [disable_target(APP), enable_target(APP)] {

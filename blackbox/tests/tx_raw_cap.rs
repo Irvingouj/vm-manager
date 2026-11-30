@@ -23,18 +23,19 @@
 use std::thread;
 use std::time::{Duration, Instant};
 
-use blackbox::scenario::{RESOURCE, assert_limit, lines};
+use blackbox::people::wanda;
+use blackbox::scenario::{READERS, RESOURCE, WRITERS, assert_limit, lines};
 use blackbox::shared_database::token;
 use blackbox::transactions::{
     APP, Target, Txs, assert_began, assert_no_transaction, begin, commit, count_marker, execute_in,
-    in_transaction, insert_marker, query_in, sleep, slow_select, the_rollback, wanda,
+    in_transaction, insert_marker, query_in, sleep, slow_select, the_rollback,
 };
 use serde_json::Value;
 
 #[test]
 fn a_transaction_open_past_the_cap_is_ended_and_its_statements_cut_at_the_remaining_time() {
     let t = Txs::start();
-    let user = wanda();
+    let user = wanda().in_groups(&[WRITERS, READERS]);
     let a = Target::Shared(RESOURCE);
     let b = Target::Own("user");
     let mark_a = format!("capped-a-{}", token());

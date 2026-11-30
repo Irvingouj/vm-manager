@@ -7,13 +7,10 @@
 
 use std::collections::BTreeSet;
 
-use blackbox::admin::{self, administrator};
+use blackbox::admin;
 use blackbox::api::marked_bundle;
+use blackbox::people::{administrator, alice};
 use blackbox::{Response, User, Vm, assert_api_error};
-
-fn alice() -> User {
-    User::new("alice")
-}
 
 /// A program with the stand-in sign-in and a Platform administrators'
 /// Group; alice owns `board`, with one Version.

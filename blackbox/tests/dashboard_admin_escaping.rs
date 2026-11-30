@@ -17,9 +17,8 @@ use blackbox::admin_pages::{
     APPLICATIONS, OPERATION_LOG, RESOURCES, changed_target, disable_target, field_errors,
     grants_target, group_typed, log_target, resource_target, revoke_page_target, revoke_target,
 };
-use blackbox::dashboard::{
-    Dashboard, Page, administrator, create, deploy, form_body, stand_in_options,
-};
+use blackbox::dashboard::{Dashboard, Page, create, deploy, form_body, stand_in_options};
+use blackbox::people::administrator;
 use blackbox::scenario::{READERS, RESOURCE};
 use blackbox::sharing::{add, group, share_ok};
 use blackbox::transactions::{APP, Target, Txs, outside};
@@ -32,6 +31,8 @@ const STATEMENT_MARK: &str = "<script>alert(2)</script>";
 const OWNER: &str = "<em>Owners</em> & \"co\"";
 const CONTACT: &str = "Ops <ops@example.test> & 'Q'";
 const RESOURCE_DESCRIPTION: &str = "<img src=x onerror=alert(3)> database";
+/// The id of the User the hostile texts come from.
+const HOSTILE_USER: &str = "<i>o'neil & \"co\"</i>";
 
 /// The raw markup that must never be on a page.
 const RAW: [&str; 7] = [
@@ -44,16 +45,12 @@ const RAW: [&str; 7] = [
     "<img src=x",
 ];
 
-fn hostile_user() -> User {
-    User::new("<i>o'neil & \"co\"</i>").in_groups(&[READERS, GROUP])
-}
-
 #[test]
 fn every_text_of_an_application_an_entry_and_a_resource_is_escaped_on_every_page() {
     let t = Txs::start_with(&stand_in_options());
     let s = &t.scenario;
     let vm = t.vm();
-    let h = hostile_user();
+    let h = User::new(HOSTILE_USER).in_groups(&[READERS, GROUP]);
     // An Application of the hostile User's, described and shared with a
     // hostile Group.
     create(vm, &h, HOSTILE_APP, Some(DESCRIPTION));

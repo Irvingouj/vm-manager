@@ -10,10 +10,11 @@ use std::os::unix::fs::PermissionsExt;
 use std::time::{Duration, Instant};
 
 use blackbox::deploy::{
-    DEPLOY_TIMEOUT, Deployed, commit_all, dana, deploy, deploy_args, deploy_project,
+    BUILDERS, DEPLOY_TIMEOUT, Deployed, commit_all, deploy, deploy_args, deploy_project,
     deploy_with_env, project_tree, signed_in, tool_path,
 };
 use blackbox::generate::{listed, own_tmpdir, wait_for_pids};
+use blackbox::people::dana;
 use blackbox::project::{
     KillOnDrop, pids_in, schema_starting_a_child, still_running_after, type_errors,
 };
@@ -38,7 +39,9 @@ fn hanging(label: &str, name: &str) -> (TempProject, std::path::PathBuf) {
 
 fn assert_not_created(vm: &Vm, name: &str, context: &str) {
     assert_eq!(
-        vm.api_as(&dana()).get_application(name).status,
+        vm.api_as(&dana().in_groups(&[BUILDERS]))
+            .get_application(name)
+            .status,
         404,
         "{context}: expected nothing sent (no Application {name:?} created)"
     );

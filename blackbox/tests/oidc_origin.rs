@@ -8,6 +8,7 @@
 //! refused".
 
 use blackbox::oidc::{Person, Provider};
+use blackbox::people::wanda;
 use blackbox::scenario::{ADMINISTRATORS, Scenario, WRITERS, execute_sql};
 use blackbox::sessions::{ADA, Installation, oidc_options};
 use blackbox::tool::bearer;
@@ -373,10 +374,6 @@ fn the_rule_comes_after_the_sign_in_a_request_without_a_session_is_answered_as_e
     assert_eq!(anonymous.status, 401, "{}", anonymous.describe());
 }
 
-fn writer() -> User {
-    User::new("wanda").in_groups(&[WRITERS])
-}
-
 /// A Platform administrator at the provider: in the connection's
 /// administrators' Group.
 const IT_ADMIN: &str = "00u-it-admin";
@@ -386,7 +383,7 @@ const WRITE: &str = "update incidents set open = false where id = 1";
 /// `POST /` on `board` (`fixtures/operations.js`) with one `execute`.
 fn write_request(vm: &Vm, origin: &str) -> Request {
     vm.request("board", "/")
-        .as_user(&writer())
+        .as_user(&wanda().in_groups(&[WRITERS]))
         .method("POST")
         .header("origin", origin)
         .json(&json!({ "calls": [execute_sql(WRITE)] }))

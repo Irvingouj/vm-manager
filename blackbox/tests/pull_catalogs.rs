@@ -16,17 +16,13 @@
 //! it (the log's `user=`), and never as the read or the write login;
 //! without one, as the read login, never as the write login.
 
-use blackbox::User;
+use blackbox::people::rita;
 use blackbox::postgres::for_shared_databases;
 use blackbox::scenario::READERS;
 use blackbox::server_log::log_everything;
 use blackbox::structure::{
     STOCK, Stock, catalog_reads, catalog_reads_since, log_mark, own_names, statements_sent_since,
 };
-
-fn rita() -> User {
-    User::new("rita").in_groups(&[READERS])
-}
 
 /// How many statements the shared database's server log shows from `role`
 /// after the log held `mark` entries: registering a Resource connects every
@@ -64,7 +60,7 @@ fn a_pull_reads_only_the_catalogs_in_a_read_only_transaction_as_the_structure_lo
     );
 
     // With a structure login: as it, and as no other.
-    stock.pull_ok(&rita(), STOCK);
+    stock.pull_ok(&rita().in_groups(&[READERS]), STOCK);
     std::thread::sleep(std::time::Duration::from_millis(300));
     assert!(
         sent_by_role(&stock, structure, mark) > 0,
@@ -90,7 +86,7 @@ fn a_pull_reads_only_the_catalogs_in_a_read_only_transaction_as_the_structure_lo
     );
 
     // Without one: as the read login.
-    stock.pull_ok(&rita(), "stock_by_reader");
+    stock.pull_ok(&rita().in_groups(&[READERS]), "stock_by_reader");
     std::thread::sleep(std::time::Duration::from_millis(300));
     let with_reader = catalog_reads_since(db, reader, &names, mark);
     assert!(

@@ -10,8 +10,9 @@ use std::time::Duration;
 
 use blackbox::VmOptions;
 use blackbox::own_database::{first_tables, own_query};
-use blackbox::scenario::{assert_error_kind, op, resource_body, sql_on};
-use blackbox::sealed::{DEVOPS, SHOP, Sealed, Stored, rita};
+use blackbox::people::rita;
+use blackbox::scenario::{READERS, assert_error_kind, op, resource_body, sql_on};
+use blackbox::sealed::{DEVOPS, SHOP, Sealed, Stored};
 use blackbox::shared_database::SharedDatabase;
 use serde_json::{Value, json};
 
@@ -32,7 +33,7 @@ fn two_resources() -> (Sealed, SharedDatabase) {
 
 fn read_ledger(s: &Sealed) -> Value {
     s.call(
-        &rita(),
+        &rita().in_groups(&[READERS]),
         LEDGER_BOARD,
         &op("query", &sql_on(LEDGER, "SELECT 1 AS one")),
     )
@@ -140,7 +141,7 @@ fn an_own_database_s_passwords_copied_to_another_application_s_row_do_not_open_t
     // At its next use shop2 gets new passwords and keeps its data.
     let answer = s
         .call(
-            &rita(),
+            &rita().in_groups(&[READERS]),
             "shop2",
             &own_query("user", "SELECT label FROM seeded"),
         )

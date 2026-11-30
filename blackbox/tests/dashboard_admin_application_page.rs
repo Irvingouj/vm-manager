@@ -9,31 +9,34 @@
 //! `nothing`; a Contributor sees none of these, and everything the page
 //! shows anyone is shown as before.
 
+use blackbox::Vm;
 use blackbox::admin::{disable_ok, place_usage, usage_of};
 use blackbox::admin_pages::{
     OPERATION_LOG, disable_target, enable_target, query_pairs, while_two_readings_run,
 };
-use blackbox::dashboard::{Dashboard, Page, administrator, create, deploy, start};
+use blackbox::dashboard::{Dashboard, Page, create, deploy, start};
+use blackbox::people::{administrator, alice, bob};
 use blackbox::sharing::{add, share_ok, user};
-use blackbox::{User, Vm};
 use std::time::{Duration, Instant};
 
 const APP: &str = "board";
 
-fn alice() -> User {
-    User::new("alice").in_groups(&["staff"])
-}
-
-fn bob() -> User {
-    User::new("bob")
-}
-
 /// `board`, alice's, a Version, shared with bob, used by two Users.
 fn with_board() -> Vm {
     let vm = start();
-    create(&vm, &alice(), APP, Some("The incident board"));
-    deploy(&vm, &alice(), APP, &[]);
-    share_ok(&vm.api_as(&alice()), &vm, APP, &add(&[user("bob")]));
+    create(
+        &vm,
+        &alice().in_groups(&["staff"]),
+        APP,
+        Some("The incident board"),
+    );
+    deploy(&vm, &alice().in_groups(&["staff"]), APP, &[]);
+    share_ok(
+        &vm.api_as(&alice().in_groups(&["staff"])),
+        &vm,
+        APP,
+        &add(&[user("bob")]),
+    );
     place_usage(&vm, APP, 0, "bob", 4);
     place_usage(&vm, APP, 1, "alice", 2);
     vm
@@ -205,7 +208,7 @@ fn a_contributor_who_is_not_a_platform_administrator_sees_none_of_it() {
     let vm = with_board();
     let disabled = disable_ok(&vm, APP)["disabled"].clone();
     let since = disabled["since"].as_str().unwrap();
-    for person in [alice(), bob()] {
+    for person in [alice().in_groups(&["staff"]), bob()] {
         let dashboard = Dashboard::new(&vm, &person);
         for query in ["", "?changed=disabled", "?changed=enabled"] {
             let context = format!("{}'s page of board{query}", person.id);
@@ -244,7 +247,7 @@ fn a_contributor_who_is_not_a_platform_administrator_sees_none_of_it() {
     }
     // `?changed=nothing` is the sharing's notice, as before, to its
     // Contributor.
-    let page = Dashboard::new(&vm, &alice()).page(
+    let page = Dashboard::new(&vm, &alice().in_groups(&["staff"])).page(
         &format!("/applications/{APP}?changed=nothing"),
         200,
         "alice's page with ?changed=nothing",
@@ -262,7 +265,7 @@ fn while_two_readings_run_an_administrators_view_is_503_at_once_and_a_contributo
     let vm = with_board();
     let target = format!("/applications/{APP}");
     let admin = Dashboard::new(&vm, &administrator());
-    let contributor = Dashboard::new(&vm, &alice());
+    let contributor = Dashboard::new(&vm, &alice().in_groups(&["staff"]));
     admin.page(&target, 200, "before");
     let (answer, took, contributors, contributor_took) = while_two_readings_run(&vm, || {
         let began = Instant::now();

@@ -16,25 +16,14 @@
 use std::collections::BTreeMap;
 
 use blackbox::dashboard::{
-    Dashboard, Listed, PAGE_SIZE, administrator,
-    assert_list_holds_nothing_of_an_applications_own_page, create, deploy, stand_in_options, start,
+    Dashboard, Listed, PAGE_SIZE, assert_list_holds_nothing_of_an_applications_own_page, create,
+    deploy, stand_in_options, start,
 };
+use blackbox::people::{administrator, alice, bob, carol};
 use blackbox::sharing::{add, assert_opens, contributors_ok, everyone, group, share_ok, user};
 use blackbox::tool::Machine;
 use blackbox::{User, Vm, VmOptions};
 use serde_json::Value;
-
-fn alice() -> User {
-    User::new("alice").in_groups(&["staff"])
-}
-
-fn bob() -> User {
-    User::new("bob")
-}
-
-fn carol() -> User {
-    User::new("carol").in_groups(&["finance"])
-}
 
 /// Shares `application` as `owner` with these entries.
 fn share(vm: &Vm, owner: &User, application: &str, entries: &[Value]) {
@@ -47,8 +36,8 @@ fn share(vm: &Vm, owner: &User, application: &str, entries: &[Value]) {
 /// `hidden-vault` (shared with nobody), `carols-desk` (shared with carol)
 /// and `finance-only` (shared with the Group `finance`) are not hers.
 fn alices_world(vm: &Vm) {
-    create(vm, &alice(), "zeta-notes", None);
-    create(vm, &alice(), "alpha-notes", None);
+    create(vm, &alice().in_groups(&["staff"]), "zeta-notes", None);
+    create(vm, &alice().in_groups(&["staff"]), "alpha-notes", None);
     create(vm, &bob(), "team-board", None);
     contributors_ok(
         &vm.api_as(&bob()),
@@ -89,7 +78,7 @@ fn the_list_holds_what_they_contribute_to_then_what_is_shared_with_them_each_by_
  {
     let vm = start();
     alices_world(&vm);
-    let page = Dashboard::new(&vm, &alice()).list();
+    let page = Dashboard::new(&vm, &alice().in_groups(&["staff"])).list();
     assert_eq!(
         relations(&page.applications()),
         pairs(&[
@@ -133,7 +122,7 @@ fn the_list_holds_what_they_contribute_to_then_what_is_shared_with_them_each_by_
         bobs.describe()
     );
 
-    let carols = Dashboard::new(&vm, &carol()).list();
+    let carols = Dashboard::new(&vm, &carol().in_groups(&["finance"])).list();
     assert_eq!(
         relations(&carols.applications()),
         pairs(&[
@@ -163,11 +152,16 @@ fn a_platform_administrators_list_is_their_own() {
 #[test]
 fn each_application_shows_its_serving_version_and_a_link_that_opens_it_only_when_one_serves() {
     let vm = start();
-    create(&vm, &alice(), "board", Some("The incident board"));
-    deploy(&vm, &alice(), "board", &[]);
-    deploy(&vm, &alice(), "board", &[]);
-    create(&vm, &alice(), "draft", None);
-    let dashboard = Dashboard::new(&vm, &alice());
+    create(
+        &vm,
+        &alice().in_groups(&["staff"]),
+        "board",
+        Some("The incident board"),
+    );
+    deploy(&vm, &alice().in_groups(&["staff"]), "board", &[]);
+    deploy(&vm, &alice().in_groups(&["staff"]), "board", &[]);
+    create(&vm, &alice().in_groups(&["staff"]), "draft", None);
+    let dashboard = Dashboard::new(&vm, &alice().in_groups(&["staff"]));
     let page = dashboard.list();
 
     let board = page.listed("board");
@@ -258,7 +252,12 @@ fn each_application_shows_its_serving_version_and_a_link_that_opens_it_only_when
         );
     }
     // The link opens it.
-    assert_opens(&vm, &alice(), "board", "the Application the link names");
+    assert_opens(
+        &vm,
+        &alice().in_groups(&["staff"]),
+        "board",
+        "the Application the link names",
+    );
 }
 
 #[test]
@@ -275,9 +274,9 @@ fn the_link_to_open_is_the_applications_address_as_a_browser_reaches_it() {
         ),
     ] {
         let vm = Vm::start(&VmOptions::new().stand_in_sign_in().args_extra(&more));
-        create(&vm, &alice(), "board", None);
-        deploy(&vm, &alice(), "board", &[]);
-        let page = Dashboard::new(&vm, &alice()).list();
+        create(&vm, &alice().in_groups(&["staff"]), "board", None);
+        deploy(&vm, &alice().in_groups(&["staff"]), "board", &[]);
+        let page = Dashboard::new(&vm, &alice().in_groups(&["staff"])).list();
         assert_eq!(
             page.listed("board").open_href().as_deref(),
             Some(wanted),
@@ -290,14 +289,19 @@ fn the_link_to_open_is_the_applications_address_as_a_browser_reaches_it() {
 #[test]
 fn every_contributor_is_on_the_applications_page_in_the_order_of_the_list_and_none_on_the_list() {
     let vm = start();
-    create(&vm, &alice(), "crowded", None);
+    create(&vm, &alice().in_groups(&["staff"]), "crowded", None);
     let mut entries = vec![group("ops-team")];
     let ids: Vec<String> = (1..=23).map(|i| format!("u{i:02}")).collect();
     entries.extend(ids.iter().map(|id| user(id)));
-    contributors_ok(&vm.api_as(&alice()), &vm, "crowded", &add(&entries));
-    create(&vm, &alice(), "pair", None);
     contributors_ok(
-        &vm.api_as(&alice()),
+        &vm.api_as(&alice().in_groups(&["staff"])),
+        &vm,
+        "crowded",
+        &add(&entries),
+    );
+    create(&vm, &alice().in_groups(&["staff"]), "pair", None);
+    contributors_ok(
+        &vm.api_as(&alice().in_groups(&["staff"])),
         &vm,
         "pair",
         &add(&[group("night-shift")]),
@@ -307,7 +311,7 @@ fn every_contributor_is_on_the_applications_page_in_the_order_of_the_list_and_no
     all.extend(ids.iter().map(|id| format!("user:{id}")));
     assert_eq!(all.len(), 25, "the harness's own count");
 
-    let dashboard = Dashboard::new(&vm, &alice());
+    let dashboard = Dashboard::new(&vm, &alice().in_groups(&["staff"]));
     let list = dashboard.list();
     assert_list_holds_nothing_of_an_applications_own_page(&list, "alice's list");
     for absent in ["ops-team", "night-shift", "u01", "u23"] {
@@ -471,8 +475,8 @@ fn exactly_100_applications_are_one_page_with_no_link_to_a_next() {
 #[test]
 fn a_page_that_is_not_a_whole_number_from_1_to_10000_is_400() {
     let vm = start();
-    create(&vm, &alice(), "board", None);
-    let dashboard = Dashboard::new(&vm, &alice());
+    create(&vm, &alice().in_groups(&["staff"]), "board", None);
+    let dashboard = Dashboard::new(&vm, &alice().in_groups(&["staff"]));
     for page in [
         "0",
         "-1",
@@ -505,7 +509,7 @@ fn a_page_that_is_not_a_whole_number_from_1_to_10000_is_400() {
 fn someone_with_no_application_is_told_nothing_is_shared_with_them_yet_and_that_the_vm_tool_makes_one()
  {
     let vm = start();
-    create(&vm, &alice(), "board", None);
+    create(&vm, &alice().in_groups(&["staff"]), "board", None);
     let page = Dashboard::new(&vm, &User::new("dave")).list();
     assert!(
         page.names().is_empty(),
@@ -579,12 +583,17 @@ fn facts_of_json(list: &Value) -> Facts {
 fn the_dashboard_and_the_tools_list_agree_for_the_same_person() {
     let vm = Vm::start(&stand_in_options());
     alices_world(&vm);
-    deploy(&vm, &alice(), "alpha-notes", &[]);
+    deploy(&vm, &alice().in_groups(&["staff"]), "alpha-notes", &[]);
     deploy(&vm, &bob(), "by-group", &[]);
     deploy(&vm, &bob(), "by-group", &[]);
     create(&vm, &bob(), "described", Some("Shared with a description"));
     share(&vm, &bob(), "described", &[user("alice")]);
-    for person in [alice(), bob(), carol(), User::new("dave")] {
+    for person in [
+        alice().in_groups(&["staff"]),
+        bob(),
+        carol().in_groups(&["finance"]),
+        User::new("dave"),
+    ] {
         let listed = Dashboard::new(&vm, &person).every_listed();
         let dashboard = facts_of_listed(&listed);
         let api = vm.api_as(&person).list_applications();

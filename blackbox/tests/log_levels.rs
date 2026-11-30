@@ -16,14 +16,11 @@
 use std::thread;
 use std::time::Duration;
 
+use blackbox::people::alice;
 use blackbox::records::event;
 use blackbox::resources::member_names;
-use blackbox::{User, Vm, VmOptions};
+use blackbox::{Vm, VmOptions};
 use serde_json::{Value, json};
-
-fn alice() -> User {
-    User::new("alice")
-}
 
 fn options(level: Option<&str>) -> VmOptions {
     let base = VmOptions::new()

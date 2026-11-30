@@ -11,6 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use blackbox::api::{assert_served_by, marked_bundle};
+use blackbox::people::{alice, bob};
 use blackbox::records::{event, request_of};
 use blackbox::{Response, User, Vm, VmOptions, assert_api_error, fixture_bundle};
 use serde_json::Value;
@@ -26,14 +27,6 @@ fn vm() -> Vm {
     Vm::start(&VmOptions::new().stand_in_sign_in())
 }
 
-fn alice() -> User {
-    User::new("alice")
-}
-
-fn bob() -> User {
-    User::new("bob").in_groups(&["staff"])
-}
-
 #[test]
 fn an_application_with_no_version_is_404_and_runs_no_code() {
     let vm = vm();
@@ -44,7 +37,7 @@ fn an_application_with_no_version_is_404_and_runs_no_code() {
     assert!(api.application("board")["serving_version"].is_null());
     assert_eq!(api.versions("board"), Vec::<Value>::new());
     assert_api_error(&api.get_version("board", 1), 404, "not-found");
-    for user in [alice(), bob()] {
+    for user in [alice(), bob().in_groups(&["staff"])] {
         let response = vm.get_as(&user, "board", "/");
         response.expect_status(404);
         let records = vm.records_of(&response);
@@ -68,7 +61,7 @@ fn once_the_first_version_is_sent_requests_are_served_by_it() {
     api.send_bundle("board", &marked_bundle("first"))
         .expect_status(201);
     assert_eq!(api.application("board")["serving_version"], 1);
-    for user in [alice(), bob(), User::new("carol")] {
+    for user in [alice(), bob().in_groups(&["staff"]), User::new("carol")] {
         let response = vm.get_as(&user, "board", "/");
         assert_served_by(&vm, &response, "board", "first", 1);
         assert_eq!(response.json()["user"]["id"], user.id.as_str());
@@ -119,7 +112,13 @@ fn the_second_version_takes_over_the_first_is_unchanged_and_both_are_listed() {
         application_after, application_before,
         "expected only serving_version and latest_version to change in the Application's record"
     );
-    assert_served_by(&vm, &vm.get_as(&bob(), "board", "/"), "board", "second", 2);
+    assert_served_by(
+        &vm,
+        &vm.get_as(&bob().in_groups(&["staff"]), "board", "/"),
+        "board",
+        "second",
+        2,
+    );
 }
 
 #[test]
@@ -131,7 +130,7 @@ fn every_request_sent_after_the_201_is_served_by_the_new_version() {
         let marker = format!("v{n}");
         api.send_bundle("board", &marked_bundle(&marker))
             .expect_status(201);
-        let response = vm.get_as(&bob(), "board", "/");
+        let response = vm.get_as(&bob().in_groups(&["staff"]), "board", "/");
         assert_served_by(&vm, &response, "board", &marker, n);
     }
 }
@@ -144,7 +143,7 @@ fn a_request_in_flight_finishes_on_the_version_it_started_on() {
     let token = "in-flight-token-1";
     let slow = vm
         .request("board", &format!("/slow?ms={SLOW_MS}&token={token}"))
-        .as_user(&bob());
+        .as_user(&bob().in_groups(&["staff"]));
     thread::scope(|scope| {
         let in_flight = scope.spawn(|| {
             let response = slow.send();
@@ -253,9 +252,9 @@ fn a_bundle_that_throws_at_load_is_still_a_version_and_its_requests_get_the_fixe
     assert_eq!(api.versions("broken"), vec![version]);
     assert_eq!(api.application("broken")["serving_version"], 1);
 
-    let response = vm.get_as(&bob(), "broken", "/");
+    let response = vm.get_as(&bob().in_groups(&["staff"]), "broken", "/");
     response.expect_status(500);
-    let fixed = vm.get_as(&bob(), "errors", "/throw");
+    let fixed = vm.get_as(&bob().in_groups(&["staff"]), "errors", "/throw");
     fixed.expect_status(500);
     assert_eq!(
         response.text(),
@@ -278,7 +277,13 @@ fn a_bundle_that_throws_at_load_is_still_a_version_and_its_requests_get_the_fixe
 
     api.send_bundle("broken", &marked_bundle("fixed"))
         .expect_status(201);
-    assert_served_by(&vm, &vm.get_as(&bob(), "broken", "/"), "broken", "fixed", 2);
+    assert_served_by(
+        &vm,
+        &vm.get_as(&bob().in_groups(&["staff"]), "broken", "/"),
+        "broken",
+        "fixed",
+        2,
+    );
 }
 
 #[test]
@@ -296,7 +301,7 @@ fn a_bundle_that_is_not_javascript_is_still_a_version_and_its_requests_get_the_f
         let name = format!("not-a-script-{n}");
         let version = api.create_with_bundle(&name, bundle);
         assert_eq!(version["number"], 1, "in {version}");
-        let response = vm.get_as(&bob(), &name, "/");
+        let response = vm.get_as(&bob().in_groups(&["staff"]), &name, "/");
         assert_eq!(
             response.status,
             500,

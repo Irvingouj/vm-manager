@@ -10,7 +10,8 @@
 //! `storage_sdk.rs`.
 
 use blackbox::host_call::{CALL_BOUND, MIB, assert_limit, assert_measured, padded, short};
-use blackbox::storage::{MARKETING, Storage, wanda};
+use blackbox::people::wanda;
+use blackbox::storage::{FILE_WRITERS, MARKETING, Storage};
 use blackbox::wait;
 use serde_json::json;
 
@@ -27,7 +28,12 @@ fn ready() -> Storage {
 }
 
 fn seq(s: &Storage, calls: &[serde_json::Value]) -> Vec<serde_json::Value> {
-    let (_, body) = s.post(&wanda(), APP, "/seq", &json!({ "calls": calls }));
+    let (_, body) = s.post(
+        &wanda().in_groups(&[FILE_WRITERS]),
+        APP,
+        "/seq",
+        &json!({ "calls": calls }),
+    );
     body["results"].as_array().cloned().unwrap_or_default()
 }
 
@@ -151,7 +157,7 @@ fn puts_ready() -> Storage {
         std::time::Duration::from_millis(500),
         || {
             let (_, body) = s.post(
-                &wanda(),
+                &wanda().in_groups(&[FILE_WRITERS]),
                 PUTS,
                 "/run",
                 &json!({ "steps": [put_bytes(MARKETING, "warm.bin", 1)] }),
@@ -176,7 +182,7 @@ fn run(
     steps: &[serde_json::Value],
 ) -> Vec<serde_json::Value> {
     let (_, body) = s.post(
-        &wanda(),
+        &wanda().in_groups(&[FILE_WRITERS]),
         app,
         "/run",
         &json!({ "streams": streams, "steps": steps }),
@@ -453,7 +459,8 @@ fn a_put_of_100_kib_of_bytes_or_of_a_string_lands_when_nothing_was_refused_befor
 const STREAMS_IN_ALL: usize = 16_384;
 
 fn post_route(s: &Storage, path: &str, body: &serde_json::Value) -> serde_json::Value {
-    s.post(&wanda(), PUTS, path, body).1
+    s.post(&wanda().in_groups(&[FILE_WRITERS]), PUTS, path, body)
+        .1
 }
 
 #[test]

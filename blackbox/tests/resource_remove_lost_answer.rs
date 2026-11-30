@@ -32,14 +32,13 @@ use blackbox::lost_answer::behind_a_proxy;
 use blackbox::lost_answer::lose_dropped;
 use blackbox::lost_answer::{HeldPostgres, LOST_WRITE_TIMEOUT, SETTLE, host_call_refused, quickly};
 use blackbox::lost_answer::{assert_lost, insert_note};
+use blackbox::people::administrator;
 use blackbox::postgres::Platform;
 use blackbox::resources::{
     admin_resource, body, connection, connections_of, location_body, reader_direct, records_waited,
     sent_by_login, writer_direct,
 };
-use blackbox::scenario::{
-    Scenario, administrator, assert_executed, assert_refusal, assert_rows, op, sql_on,
-};
+use blackbox::scenario::{Scenario, assert_executed, assert_refusal, assert_rows, op, sql_on};
 use blackbox::server_log::log_everything;
 use blackbox::shared_database::{Login, token};
 use blackbox::sql::Sql;

@@ -14,10 +14,10 @@
 use std::fs;
 use std::path::Path;
 
-use blackbox::User;
 use blackbox::deploy::{
-    BUILDERS, Deployed, commit_all, dana, deploy, deploy_in_words, init_repository, status,
+    BUILDERS, Deployed, commit_all, deploy, deploy_in_words, init_repository, status,
 };
+use blackbox::people::{dana, nora};
 use blackbox::project::{Report, Tree, check, checked_project};
 use blackbox::sdk::TempProject;
 use blackbox::storage::{FILES_CONTACT, MARKETING, Storage};
@@ -25,15 +25,9 @@ use blackbox::storage_tool::{assert_storage_json, stale_storage_json, storage_de
 use blackbox::tool::Machine;
 use serde_json::{Value, json};
 
-/// A Builder whose Groups hold no Grant.
-fn dana_without_a_grant() -> User {
-    User::new("dana").in_groups(&["elsewhere"])
-}
-
-/// A Builder whose Groups hold no Grant.
-fn nora() -> User {
-    User::new("nora").in_groups(&["elsewhere"])
-}
+/// The Group of a Builder whose Groups hold no Grant (dana without one, and
+/// nora).
+const NO_GRANT: &str = "elsewhere";
 
 /// A program with [`MARKETING`] registered and [`BUILDERS`] granted
 /// `granted` on it, and a machine signed in to it as dana.
@@ -42,7 +36,7 @@ fn ready(granted: &str) -> (Storage, Machine) {
     s.register(MARKETING);
     s.grant(MARKETING, BUILDERS, granted);
     let machine = Machine::new();
-    machine.sign_in(&s.vm, &dana());
+    machine.sign_in(&s.vm, &dana().in_groups(&[BUILDERS]));
     (s, machine)
 }
 
@@ -250,7 +244,7 @@ fn a_builder_whose_grant_is_below_the_declared_level_is_warned_about() {
     );
     pull(&machine, &project.dir, MARKETING);
     let other = Machine::new();
-    other.sign_in(&s.vm, &nora());
+    other.sign_in(&s.vm, &nora().in_groups(&[NO_GRANT]));
     let report = Report::passed(&check(&other, &project.dir));
     let warning = &report.warnings_for("own-grant-below-declared")[0];
     assert_eq!(warning["declared"], json!("read"), "{warning}");
@@ -301,7 +295,7 @@ fn a_deploy_pulls_each_declared_storage_resource_again_and_sends_no_structures_e
     );
     assert!(deployed.warnings.is_empty(), "{}", deployed.run.describe());
     assert!(deployed.notes.is_empty(), "{}", deployed.run.describe());
-    let api = s.vm.api_as(&dana());
+    let api = s.vm.api_as(&dana().in_groups(&[BUILDERS]));
     let version = api.get_version("unchanged-files-board", 1);
     version.expect_status(200);
     assert_eq!(
@@ -309,7 +303,8 @@ fn a_deploy_pulls_each_declared_storage_resource_again_and_sends_no_structures_e
         json!({ "resources": { MARKETING: { "kind": "storage", "access": "write" } } }),
         "expected the Version's Declared access as sent"
     );
-    let page = s.vm.get_as(&dana(), "unchanged-files-board", "/");
+    let page =
+        s.vm.get_as(&dana().in_groups(&[BUILDERS]), "unchanged-files-board", "/");
     assert_eq!(page.status, 200, "{}", page.describe());
     assert_eq!(
         before.differences(&Tree::of(&project.dir)),
@@ -415,7 +410,7 @@ fn a_deploy_of_a_declared_storage_resource_that_is_not_pulled_fails_the_checks()
     // The checks end the deploy before anything is built or sent: no
     // Application of the name exists.
     let answer =
-        s.vm.api_as(&dana())
+        s.vm.api_as(&dana().in_groups(&[BUILDERS]))
             .get_application("not-pulled-files-board");
     answer.expect_status(404);
     assert!(
@@ -455,7 +450,7 @@ fn a_deploy_does_not_write_a_storage_json_that_is_not_there() {
         !file.exists(),
         "expected the deploy not to write the file that was not there"
     );
-    s.vm.api_as(&dana())
+    s.vm.api_as(&dana().in_groups(&[BUILDERS]))
         .get_application("missing-files-board")
         .expect_status(404);
 }
@@ -475,7 +470,7 @@ fn a_builder_without_a_grant_deploys_with_the_storage_json_of_the_project_and_a_
     );
     let before = Tree::of(&project.dir);
     let other = Machine::new();
-    other.sign_in(&s.vm, &dana_without_a_grant());
+    other.sign_in(&s.vm, &dana().in_groups(&[NO_GRANT]));
     let deployed = Deployed::of(&deploy(&other, &project.dir, &[]));
     assert_eq!(
         deployed.pulled,
@@ -528,7 +523,7 @@ fn a_builder_without_a_grant_deploys_with_the_storage_json_of_the_project_and_a_
         Vec::<String>::new(),
         "expected nothing written by a deploy that pulled nothing"
     );
-    s.vm.api_as(&dana())
+    s.vm.api_as(&dana().in_groups(&[BUILDERS]))
         .get_version("no-grant-files-board", 1)
         .expect_status(200);
 }

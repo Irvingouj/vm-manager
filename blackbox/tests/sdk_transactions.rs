@@ -31,9 +31,10 @@ use std::time::Duration;
 
 use blackbox::history::history_where;
 use blackbox::own_database::literal;
+use blackbox::people::ann;
 use blackbox::records::event;
-use blackbox::scenario::{RESOURCE, lines};
-use blackbox::sdk::{LEDGER, OPS, Sdk, ann, has_constants};
+use blackbox::scenario::{READERS, RESOURCE, WRITERS, lines};
+use blackbox::sdk::{LEDGER, OPS, Sdk, has_constants};
 use blackbox::shared_database::token;
 use blackbox::transactions::{TxEntry, assert_tx_entry, in_transaction, wait_for_none};
 use serde_json::{Value, json};
@@ -95,7 +96,7 @@ fn id_of_begin(entries: &[Value], context: &str) -> String {
 #[test]
 fn statements_in_a_transaction_on_the_own_database_commit_together() {
     let sdk = ledger();
-    let user = ann();
+    let user = ann().in_groups(&[READERS, WRITERS]);
     for actor in ACTORS {
         let context = format!("the own database as the {actor}");
         let marker = format!("commit-{actor}-{}", token());
@@ -218,7 +219,7 @@ fn statements_in_a_transaction_on_the_own_database_commit_together() {
 #[test]
 fn a_thrown_error_rolls_everything_back_and_is_what_transaction_rejects_with() {
     let sdk = ledger();
-    let user = ann();
+    let user = ann().in_groups(&[READERS, WRITERS]);
     for actor in ACTORS {
         let context = format!("the own database as the {actor}");
         let marker = format!("throw-{actor}-{}", token());
@@ -279,7 +280,10 @@ fn tx_rollback_rolls_back_and_rejects_with_drizzles_rollback_error() {
     let sdk = ledger();
     for actor in ACTORS {
         let marker = format!("rollback-{actor}-{}", token());
-        let (response, body) = sdk.get_ok(&ann(), &format!("/rollback?as={actor}&marker={marker}"));
+        let (response, body) = sdk.get_ok(
+            &ann().in_groups(&[READERS, WRITERS]),
+            &format!("/rollback?as={actor}&marker={marker}"),
+        );
         let caught = &body["caught"];
         assert_eq!(
             caught["isRollbackError"], true,
@@ -302,7 +306,7 @@ fn tx_rollback_rolls_back_and_rejects_with_drizzles_rollback_error() {
 #[test]
 fn a_transaction_on_a_shared_database_declared_at_write_commits_together() {
     let sdk = ledger();
-    let user = ann();
+    let user = ann().in_groups(&[READERS, WRITERS]);
     let marker = format!("shared-commit-{}", token());
     let (response, body) = sdk.get_ok(&user, &format!("/shared/commit?marker={marker}"));
     let request = response.request_id();
@@ -337,7 +341,7 @@ fn a_transaction_on_a_shared_database_declared_at_write_commits_together() {
 #[test]
 fn a_transaction_through_a_handle_declared_at_read_is_read_only() {
     let sdk = ledger();
-    let user = ann();
+    let user = ann().in_groups(&[READERS, WRITERS]);
     let reader = sdk.scenario.db.reader.role.clone();
     for mode in ["", "&mode=read%20write", "&mode=read%20only"] {
         let (_, body) = sdk.get_ok(&user, &format!("/settings?target=devops{mode}"));
@@ -375,7 +379,7 @@ fn a_transaction_through_a_handle_declared_at_read_is_read_only() {
 #[test]
 fn the_isolation_level_and_the_access_mode_reach_postgres() {
     let sdk = ledger();
-    let user = ann();
+    let user = ann().in_groups(&[READERS, WRITERS]);
     let writer = sdk.scenario.db.writer.role.clone();
     for target in ["own&as=user", "own&as=application", "ops"] {
         for iso in ["read committed", "repeatable read", "serializable"] {
@@ -460,7 +464,10 @@ fn a_nested_transaction_is_refused_and_nothing_of_it_reaches_the_host() {
     for actor in ACTORS {
         let context = format!("as the {actor}");
         let marker = format!("nested-{actor}-{}", token());
-        let (response, body) = sdk.get_ok(&ann(), &format!("/nested?as={actor}&marker={marker}"));
+        let (response, body) = sdk.get_ok(
+            &ann().in_groups(&[READERS, WRITERS]),
+            &format!("/nested?as={actor}&marker={marker}"),
+        );
         let nested = &body["result"];
         assert_eq!(
             nested["isError"], true,
@@ -501,7 +508,10 @@ fn a_commit_after_a_statement_failed_rejects_with_transaction_aborted() {
     for actor in ACTORS {
         let context = format!("as the {actor}");
         let marker = format!("aborted-{actor}-{}", token());
-        let (response, body) = sdk.get_ok(&ann(), &format!("/aborted?as={actor}&marker={marker}"));
+        let (response, body) = sdk.get_ok(
+            &ann().in_groups(&[READERS, WRITERS]),
+            &format!("/aborted?as={actor}&marker={marker}"),
+        );
         let inner = &body["inner"];
         assert_eq!(inner["isOperationFailed"], true, "{context}: {body}");
         assert_eq!(
@@ -543,7 +553,7 @@ fn a_commit_after_a_statement_failed_rejects_with_transaction_aborted() {
 #[test]
 fn another_request_does_not_see_a_transactions_writes_until_the_commit() {
     let sdk = ledger();
-    let user = ann();
+    let user = ann().in_groups(&[READERS, WRITERS]);
     let marker = format!("held-{}", token());
     let database = sdk.own.name.clone();
     let runtime = vec![sdk.own.runtime.clone()];

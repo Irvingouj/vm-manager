@@ -25,13 +25,10 @@ use blackbox::own_database::{
     ACTORS, Own, OwnDatabase, assert_did_not_run, first_tables, forbidden_statements, ident,
     literal, more_tables, own_execute, own_query, runnable_by_run_sql, standard, try_login,
 };
+use blackbox::people::ann;
 use blackbox::scenario::op;
 use blackbox::shared_database::{Session, observe_insert, observe_select};
 use serde_json::{Value, json};
-
-fn ann() -> User {
-    User::new("ann").in_groups(&["staff"])
-}
 
 #[test]
 fn the_runtime_role_owns_nothing_and_holds_no_power_beyond_rows() {
@@ -297,7 +294,7 @@ fn application_code_cannot_change_the_structure_through_the_program() {
                 &format!("with h as ({call} as done) select done from h"),
             ));
         }
-        let (_, answers) = own.run(&ann(), "board", &calls);
+        let (_, answers) = own.run(&ann().in_groups(&["staff"]), "board", &calls);
         assert_eq!(answers.len(), calls.len());
         for (call, answer) in calls.iter().zip(&answers) {
             if let Some(code) = assert_did_not_run(answer, &format!("{call} as the {actor}")) {
@@ -322,7 +319,7 @@ fn application_code_cannot_change_the_structure_through_the_program() {
     // The same function, on a row: allowed, which shows the attempts failed
     // for what they tried, not for the way they were made.
     let (_, answer) = own.one(
-        &ann(),
+        &ann().in_groups(&["staff"]),
         "board",
         &own_execute(
             "application",
@@ -385,7 +382,7 @@ fn every_own_database_operation_runs_as_the_runtime_role_for_both_actors() {
             .iter()
             .flat_map(|sql| [own_query(actor, sql), own_execute(actor, sql)])
             .collect();
-        let (_, answers) = own.run(&ann(), "board", &calls);
+        let (_, answers) = own.run(&ann().in_groups(&["staff"]), "board", &calls);
         for answer in &answers {
             if let Some(rows) = answer["ok"]["rows"].as_array() {
                 let text = json!(rows).to_string();
@@ -503,7 +500,7 @@ fn the_runtime_role_cannot_make_a_temporary_table_even_through_a_function() {
     let db = own.install("board", &standard());
     for actor in ACTORS {
         let (_, answers) = own.run(
-            &ann(),
+            &ann().in_groups(&["staff"]),
             "board",
             &[
                 own_execute(actor, "select run_sql('create temp table t_through_run_sql (x int)')"),

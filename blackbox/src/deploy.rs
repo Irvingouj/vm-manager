@@ -35,6 +35,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+use crate::people::dana;
 use crate::program::run_to_exit;
 use crate::project::{Tree, checked_project, manifest_ts};
 use crate::sdk::{TempProject, Tooled};
@@ -270,18 +271,13 @@ export default defineApp(manifest, {
 });
 "#;
 
-/// The Group of [`dana`].
+/// The Group of the Builder who deploys in these tests, [`dana`] in it.
 pub const BUILDERS: &str = "builders";
 
-/// The Builder who deploys in these tests.
-pub fn dana() -> crate::http::User {
-    crate::http::User::new("dana").in_groups(&[BUILDERS])
-}
-
-/// A machine signed in to `vibe` as [`dana`].
+/// A machine signed in to `vibe` as [`dana`] in [`BUILDERS`].
 pub fn signed_in(vm: &crate::vm::Vm) -> Machine {
     let machine = Machine::new();
-    machine.sign_in(vm, &dana());
+    machine.sign_in(vm, &dana().in_groups(&[BUILDERS]));
     machine
 }
 

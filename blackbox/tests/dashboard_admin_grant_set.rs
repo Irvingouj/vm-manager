@@ -17,11 +17,10 @@ use blackbox::admin_pages::{
     access_chosen, api_grants, assert_changed_resource, assert_error_page, field_errors,
     grant_form, grants_shown, grants_target, group_typed, resource_target, set_access,
 };
-use blackbox::dashboard::{
-    Dashboard, MAX_FORM_BODY, Page, administrator, form_body, stand_in_options,
-};
+use blackbox::dashboard::{Dashboard, MAX_FORM_BODY, Page, form_body, stand_in_options};
+use blackbox::people::administrator;
 use blackbox::resources::{fill_grants, member_names, records_waited};
-use blackbox::scenario::{Scenario, administrator as admin_user};
+use blackbox::scenario::Scenario;
 use blackbox::storage::{MARKETING, Place, Storage};
 use blackbox::{Response, VmOptions};
 use serde_json::{Value, json};
@@ -73,7 +72,7 @@ fn giving_a_group_access_is_303_to_the_page_with_granted_and_the_api_has_the_gra
     );
     let entry = api_entry(&s, "sre").unwrap_or_else(|| panic!("expected a Grant for sre"));
     assert_eq!(entry["access"], "read");
-    assert_eq!(entry["granted_by"], json!(admin_user().id), "{entry}");
+    assert_eq!(entry["granted_by"], json!(administrator().id), "{entry}");
     blackbox::resources::assert_utc_time(&entry["granted_at"], "when it was set");
     // The page it leads to says so, and shows who set it.
     let page = dashboard.page(
@@ -91,7 +90,7 @@ fn giving_a_group_access_is_303_to_the_page_with_granted_and_the_api_has_the_gra
     assert_eq!(shown.len(), 1);
     assert_eq!(shown[0].group, "sre");
     assert_eq!(shown[0].access.as_deref(), Some("read"));
-    assert_eq!(shown[0].by.as_deref(), Some(admin_user().id.as_str()));
+    assert_eq!(shown[0].by.as_deref(), Some(administrator().id.as_str()));
     assert_eq!(shown[0].at, entry["granted_at"].as_str().map(str::to_owned));
 }
 
@@ -184,7 +183,7 @@ fn the_log_has_the_grant_set_record_the_apis_write_makes_with_the_same_by() {
         );
         assert_eq!(record["event"], "grant-set");
         assert_eq!(record["resource"], NAME);
-        assert_eq!(record["by"], json!(admin_user().id), "{record}");
+        assert_eq!(record["by"], json!(administrator().id), "{record}");
     }
     assert_eq!(page_new["access"], "read");
     assert_eq!(page_changed["access"], "write");

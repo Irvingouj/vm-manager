@@ -10,8 +10,9 @@
 //! the statement check refuses (an `update` whose `sql` fragment calls
 //! `set_config`, which Drizzle sends as a non-select), and the row limit.
 
-use blackbox::scenario::{Expected, assert_entry, lines};
-use blackbox::sdk::{Sdk, ann};
+use blackbox::people::ann;
+use blackbox::scenario::{Expected, READERS, WRITERS, assert_entry, lines};
+use blackbox::sdk::Sdk;
 use serde_json::{Value, json};
 
 /// Fails unless `caught` is a `PlatformError` (an `Error`, with `refused`
@@ -82,7 +83,10 @@ fn entries(sdk: &Sdk, response: &blackbox::Response, count: usize) -> Vec<Value>
 
 fn a_unique_violation_rejects_with_operation_failed_as(actor: &str) {
     let sdk = Sdk::board();
-    let (response, body) = sdk.get_ok(&ann(), &format!("/fail/unique?as={actor}&tag=twice"));
+    let (response, body) = sdk.get_ok(
+        &ann().in_groups(&[READERS, WRITERS]),
+        &format!("/fail/unique?as={actor}&tag=twice"),
+    );
     let context = format!("a unique violation as {actor}");
     let detail = assert_failed(&body["caught"], "database", Some("23505"), &context);
     assert_eq!(
@@ -126,7 +130,10 @@ fn a_unique_violation_as_the_application_rejects_with_operation_failed_23505() {
 #[test]
 fn a_statement_the_statement_check_refuses_rejects_with_operation_failed_of_kind_statement() {
     let sdk = Sdk::board();
-    let (response, body) = sdk.get_ok(&ann(), "/fail/statement?as=user");
+    let (response, body) = sdk.get_ok(
+        &ann().in_groups(&[READERS, WRITERS]),
+        "/fail/statement?as=user",
+    );
     let sql = body["statements"][0]["sql"].as_str().unwrap_or_default();
     assert!(
         sql.trim_start().to_ascii_lowercase().starts_with("update") && sql.contains("set_config"),
@@ -165,7 +172,7 @@ fn a_select_past_the_row_limit_rejects_with_operation_failed_of_kind_limit() {
     let response = sdk
         .vm()
         .request(&sdk.application, "/fail/limit?as=application")
-        .as_user(&ann())
+        .as_user(&ann().in_groups(&[READERS, WRITERS]))
         .timeout(std::time::Duration::from_secs(60))
         .send();
     response.expect_status(200);
@@ -193,14 +200,17 @@ fn a_select_past_the_row_limit_rejects_with_operation_failed_of_kind_limit() {
 #[test]
 fn an_operation_failed_that_escapes_fetch_is_the_fixed_500() {
     let sdk = Sdk::board();
-    let response = sdk.get(&ann(), "/fail/escape?tag=escaping");
+    let response = sdk.get(
+        &ann().in_groups(&[READERS, WRITERS]),
+        "/fail/escape?tag=escaping",
+    );
     assert_eq!(
         response.status,
         500,
         "expected an escaped failure (a PlatformError) to be the fixed `500`, got\n{}",
         response.describe()
     );
-    let ordinary = sdk.get(&ann(), "/throw");
+    let ordinary = sdk.get(&ann().in_groups(&[READERS, WRITERS]), "/throw");
     assert_eq!(
         response.text(),
         ordinary.text(),

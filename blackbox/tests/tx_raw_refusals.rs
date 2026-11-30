@@ -14,21 +14,22 @@
 //!   whose login Postgres lets have one connection only, so a second
 //!   transaction cannot get one while the first holds it.
 
+use blackbox::people::{nobody, rita, wanda};
 use blackbox::scenario::{
-    CONTACT, READERS, RESOURCE, assert_error_kind, assert_malformed, assert_refusal, lines,
+    CONTACT, READERS, RESOURCE, WRITERS, assert_error_kind, assert_malformed, assert_refusal, lines,
 };
 use blackbox::shared_database::token;
 use blackbox::transactions::{
     APP, GHOST, Target, TxEntry, Txs, VIEWER, assert_began, assert_ended,
     assert_refused_begin_entry, assert_tx_entry, begin, begin_with, commit, insert_marker, install,
-    nobody, query_in, rita, step, tx, wanda,
+    query_in, step, tx,
 };
 use serde_json::{Value, json};
 
 #[test]
 fn malformed_begins_are_answered_malformed_and_reach_nothing() {
     let t = Txs::start();
-    let user = wanda();
+    let user = wanda().in_groups(&[WRITERS, READERS]);
     let cases: Vec<(&str, Value)> = vec![
         ("no access", json!({ "resource": RESOURCE })),
         ("no access, own", json!({ "own": true, "as": "user" })),
@@ -111,7 +112,7 @@ fn malformed_begins_are_answered_malformed_and_reach_nothing() {
 #[test]
 fn tx_beside_resource_own_or_as_is_malformed_and_runs_nothing() {
     let t = Txs::start();
-    let user = wanda();
+    let user = wanda().in_groups(&[WRITERS, READERS]);
     let marker = format!("beside-{}", token());
     let target = Target::Shared(RESOURCE);
     let insert = insert_marker(target, &marker);
@@ -226,7 +227,7 @@ fn begin_is_refused_as_an_operation_needing_its_access_in_the_contract_order() {
     // not-own-database comes right after no-request: before not-declared.
     for resource in [RESOURCE, "payroll"] {
         let (response, answers) = t.run(
-            &wanda(),
+            &wanda().in_groups(&[WRITERS, READERS]),
             APP,
             &[begin_with(
                 json!({ "resource": resource, "as": "application", "access": "read" }),
@@ -251,7 +252,7 @@ fn begin_is_refused_as_an_operation_needing_its_access_in_the_contract_order() {
     }
 
     let (response, answers) = t.run(
-        &wanda(),
+        &wanda().in_groups(&[WRITERS, READERS]),
         APP,
         &[begin(Target::Shared("payroll"), "read", "t")],
     );
@@ -271,7 +272,11 @@ fn begin_is_refused_as_an_operation_needing_its_access_in_the_contract_order() {
         "user",
     );
 
-    let (response, answers) = t.run(&wanda(), APP, &[begin(Target::Shared(GHOST), "read", "t")]);
+    let (response, answers) = t.run(
+        &wanda().in_groups(&[WRITERS, READERS]),
+        APP,
+        &[begin(Target::Shared(GHOST), "read", "t")],
+    );
     assert_refusal(
         &answers[0],
         "not-registered",
@@ -290,7 +295,7 @@ fn begin_is_refused_as_an_operation_needing_its_access_in_the_contract_order() {
 
     // declared-lower before no-grant: a User with no Grant at all.
     let (response, answers) = t.run(
-        &nobody(),
+        &nobody().in_groups(&["no-access"]),
         VIEWER,
         &[begin(Target::Shared(RESOURCE), "write", "t")],
     );
@@ -311,7 +316,7 @@ fn begin_is_refused_as_an_operation_needing_its_access_in_the_contract_order() {
     );
 
     let (response, answers) = t.run(
-        &nobody(),
+        &nobody().in_groups(&["no-access"]),
         APP,
         &[begin(Target::Shared(RESOURCE), "read", "t")],
     );
@@ -332,7 +337,7 @@ fn begin_is_refused_as_an_operation_needing_its_access_in_the_contract_order() {
     );
 
     let (response, answers) = t.run(
-        &rita(),
+        &rita().in_groups(&[READERS]),
         APP,
         &[begin(Target::Shared(RESOURCE), "write", "t")],
     );
@@ -354,7 +359,7 @@ fn begin_is_refused_as_an_operation_needing_its_access_in_the_contract_order() {
 
     // At read, the same User begins.
     let (_, answers) = t.run(
-        &rita(),
+        &rita().in_groups(&[READERS]),
         APP,
         &[begin(Target::Shared(RESOURCE), "read", "t"), commit("t")],
     );
@@ -392,7 +397,7 @@ fn a_pool_with_no_connection_to_give_answers_unavailable() {
     install(t.vm(), "tightly", &[("tight", "read")]);
     let target = Target::Shared("tight");
     let (response, answers) = t.run(
-        &rita(),
+        &rita().in_groups(&[READERS]),
         "tightly",
         &[
             begin(target, "read", "a"),

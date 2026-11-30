@@ -15,20 +15,9 @@ use blackbox::admin::{
     self, USAGE_PROMISED, disable_ok, place_usage, platform_sql, usage_of, usage_rows, utc_day,
     wait_for_usage,
 };
+use blackbox::people::{alice, bob, carol};
 use blackbox::sharing::{TRACED, create_unshared};
 use blackbox::{User, Vm, fixture_bundle};
-
-fn alice() -> User {
-    User::new("alice")
-}
-
-fn bob() -> User {
-    User::new("bob")
-}
-
-fn carol() -> User {
-    User::new("carol")
-}
 
 /// Creates `name` as alice with `file` as its first Version, shared with
 /// everyone.

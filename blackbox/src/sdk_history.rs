@@ -71,16 +71,6 @@ pub fn get_ok_on(sdk: &Sdk, application: &str, user: &User, path: &str) -> (Resp
     (response, body)
 }
 
-/// A second User, without any Group.
-pub fn bob() -> User {
-    User::new("bob")
-}
-
-/// A third User, who changes nothing and reads.
-pub fn carol() -> User {
-    User::new("carol")
-}
-
 /// `text` percent-encoded for a query string: everything but the
 /// unreserved characters.
 pub fn encode(text: &str) -> String {

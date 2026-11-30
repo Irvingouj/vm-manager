@@ -22,12 +22,13 @@ use std::time::{Duration, Instant};
 use blackbox::shared_database::{SharedDatabase, token};
 
 use blackbox::admin_pages::{OPERATION_LOG, RESOURCES, query_pairs};
-use blackbox::dashboard::{Dashboard, Page, administrator, stand_in_options, start, whole};
+use blackbox::dashboard::{Dashboard, Page, stand_in_options, start, whole};
 use blackbox::lost_answer::{HeldPostgres, LOST_WRITE_TIMEOUT, quickly};
 use blackbox::page::Element;
+use blackbox::people::{administrator, wanda};
 use blackbox::resources::{fill_grants, not_served};
 use blackbox::scenario::Scenario;
-use blackbox::storage::{FILE_WRITERS, FILES, MARKETING, Place, Storage, get, storage_body, wanda};
+use blackbox::storage::{FILE_WRITERS, FILES, MARKETING, Place, Storage, get, storage_body};
 use blackbox::wait;
 use blackbox::{VmOptions, assert_api_error};
 use serde_json::{Value, json};
@@ -574,7 +575,11 @@ fn a_resource_that_is_not_usable_is_marked_not_usable_with_its_problem_and_a_usa
     s.install(FILES, "operations.js", &[(MARKETING, "storage", "write")]);
     std::fs::remove_dir_all(s.dir(MARKETING)).unwrap();
     // The program finds out as it uses the directory.
-    let _ = s.one(&wanda(), FILES, &get(MARKETING, "anything"));
+    let _ = s.one(
+        &wanda().in_groups(&[FILE_WRITERS]),
+        FILES,
+        &get(MARKETING, "anything"),
+    );
     let api = blackbox::resources::admin_resource(&s.admin(), MARKETING).json();
     assert_eq!(
         api["usable"],

@@ -18,8 +18,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use blackbox::http::Response;
+use blackbox::people::wanda;
 use blackbox::records::event;
-use blackbox::storage::{MARKETING, STREAM_READ, Storage, mtime, place, wanda};
+use blackbox::storage::{FILE_WRITERS, MARKETING, STREAM_READ, Storage, mtime, place};
 use blackbox::wait::eventually;
 use serde_json::{Value, json};
 
@@ -51,7 +52,7 @@ fn holders(s: &Storage, application: &str, count: usize, hold_ms: u64) -> Vec<Ho
         .map(|_| {
             let request =
                 s.vm.request(application, "/hold-bodies")
-                    .as_user(&wanda())
+                    .as_user(&wanda().in_groups(&[FILE_WRITERS]))
                     .method("POST")
                     .json(&json!({ "resource": MARKETING, "keys": keys, "holdMs": hold_ms }))
                     .timeout(Duration::from_secs(60));
@@ -103,7 +104,7 @@ fn assert_open(s: &Storage, before: usize, bodies: usize) {
 fn get_one(s: &Storage, application: &str, key: &str) -> (Response, Value, Duration) {
     let began = Instant::now();
     let (response, answer) = s.post(
-        &wanda(),
+        &wanda().in_groups(&[FILE_WRITERS]),
         application,
         "/get-one",
         &json!({ "resource": MARKETING, "key": key }),
@@ -147,7 +148,7 @@ fn an_application_at_128_open_bodies_waits_5_seconds_for_the_129th_while_another
     let probe = {
         let request =
             s.vm.request(A, "/get-one")
-                .as_user(&wanda())
+                .as_user(&wanda().in_groups(&[FILE_WRITERS]))
                 .method("POST")
                 .json(&json!({ "resource": MARKETING, "key": "held.txt" }))
                 .timeout(Duration::from_secs(30));
@@ -256,7 +257,7 @@ fn a_put_of_an_application_at_128_open_bodies_waits_5_seconds_and_fails_unavaila
     let put_probe = {
         let request =
             s.vm.request(A, "/put-one")
-                .as_user(&wanda())
+                .as_user(&wanda().in_groups(&[FILE_WRITERS]))
                 .method("POST")
                 .json(&json!({ "resource": MARKETING, "key": "a-put.txt", "body": "from A" }))
                 .timeout(Duration::from_secs(30));
@@ -269,7 +270,7 @@ fn a_put_of_an_application_at_128_open_bodies_waits_5_seconds_and_fails_unavaila
     std::thread::sleep(Duration::from_millis(1_000));
     let began = Instant::now();
     let (_, b_put) = s.post(
-        &wanda(),
+        &wanda().in_groups(&[FILE_WRITERS]),
         B,
         "/put-one",
         &json!({ "resource": MARKETING, "key": "b-put.txt", "body": "from B" }),
@@ -307,7 +308,7 @@ fn a_put_of_an_application_at_128_open_bodies_waits_5_seconds_and_fails_unavaila
         "expected no file at the key of the refused put"
     );
     let (_, head) = s.post(
-        &wanda(),
+        &wanda().in_groups(&[FILE_WRITERS]),
         B,
         "/get-one",
         &json!({ "resource": MARKETING, "key": "a-put.txt" }),
@@ -340,7 +341,7 @@ fn a_body_read_to_its_end_or_cancelled_gives_back_a_place_of_the_share_at_once()
         }
         let response =
             s.vm.request(A, "/hold-bodies")
-                .as_user(&wanda())
+                .as_user(&wanda().in_groups(&[FILE_WRITERS]))
                 .method("POST")
                 .json(&body)
                 .timeout(Duration::from_secs(30))
@@ -371,7 +372,7 @@ fn a_get_waiting_for_the_share_is_given_up_at_once_when_its_application_is_disab
     assert_open(&s, 0, 128);
     let request =
         s.vm.request(A, "/get-one")
-            .as_user(&wanda())
+            .as_user(&wanda().in_groups(&[FILE_WRITERS]))
             .method("POST")
             .json(&json!({ "resource": MARKETING, "key": "held.txt" }))
             .timeout(Duration::from_secs(30));

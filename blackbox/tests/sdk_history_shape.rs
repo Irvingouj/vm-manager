@@ -27,8 +27,9 @@
 
 use blackbox::INSTALLER;
 use blackbox::history::history_where;
-use blackbox::scenario::lines;
-use blackbox::sdk::{ann, d};
+use blackbox::people::ann;
+use blackbox::scenario::{READERS, WRITERS, lines};
+use blackbox::sdk::d;
 use blackbox::sdk_history::{
     HistoryCall, SEED_MIGRATION, Want, assert_changes, assert_one_history_entry, caught_of,
     chronicle, row_of,
@@ -51,7 +52,7 @@ fn reshaped(keep: &str, added: Option<&str>, after: Option<&str>) -> Value {
 #[test]
 fn rows_a_migration_changed_are_read_as_the_migrations_in_the_present_shape() {
     let sdk = chronicle();
-    let user = ann();
+    let user = ann().in_groups(&[READERS, WRITERS]);
     let by_seed = |want: Want<'static>| want.by_migration(INSTALLER, SEED_MIGRATION);
     let k1 = reshaped("k1", None, None);
     let k2 = reshaped("k2", None, None);
@@ -107,7 +108,7 @@ fn rows_a_migration_changed_are_read_as_the_migrations_in_the_present_shape() {
 #[test]
 fn a_value_that_no_longer_casts_fails_the_read_and_changes_nothing_stored() {
     let sdk = chronicle();
-    let user = ann();
+    let user = ann().in_groups(&[READERS, WRITERS]);
     let stored = || history_where(&sdk.own, "h.table_name = 'recast'");
     let before = stored();
     // Since "A rewrite records each row it changed", 0002_reshape's `code`

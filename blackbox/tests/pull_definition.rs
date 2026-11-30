@@ -11,24 +11,20 @@
 //! as custom types. That it type-checks and that typed queries type-check
 //! against it is `pull_compiles.rs`.
 
-use blackbox::User;
+use blackbox::people::rita;
 use blackbox::scenario::READERS;
 use blackbox::structure::{FIRST_LINE, STOCK, Stock, UNSUPPORTED, export_of, key_of, second_line};
 
-fn rita() -> User {
-    User::new("rita").in_groups(&[READERS])
-}
-
 fn pulled() -> String {
     let stock = Stock::ready();
-    let answer = stock.pull_ok(&rita(), STOCK);
+    let answer = stock.pull_ok(&rita().in_groups(&[READERS]), STOCK);
     answer["schema_ts"].as_str().unwrap().to_owned()
 }
 
 #[test]
 fn the_definition_begins_with_the_two_stated_lines() {
     let stock = Stock::ready();
-    let answer = stock.pull_ok(&rita(), STOCK);
+    let answer = stock.pull_ok(&rita().in_groups(&[READERS]), STOCK);
     let ts = answer["schema_ts"].as_str().unwrap();
     let expected = format!(
         "{FIRST_LINE}\n{}\n",

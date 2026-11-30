@@ -14,23 +14,17 @@ use blackbox::logs::{
     wait_for_entry,
 };
 use blackbox::own_database::Own;
+use blackbox::people::{bob, installer};
 use blackbox::tool::{Broken, Machine, Running};
 use blackbox::wait;
-use blackbox::{INSTALLER, Response, User, Vm, VmOptions};
+use blackbox::{Response, Vm, VmOptions};
 use serde_json::{Value, json};
 
 /// How long a test waits for `vibe logs --follow` to print what it expects.
 const FOLLOW_WAIT: Duration = Duration::from_secs(15);
 
-/// The Contributor of every Application these tests make.
-fn alice() -> User {
-    User::new(INSTALLER)
-}
-
-/// A User who is not a Contributor.
-fn bob() -> User {
-    User::new("bob").in_groups(&["staff"])
-}
+// The Contributor of every Application these tests make is the
+// [`installer`]; bob, in `staff`, is not a Contributor.
 
 /// `board`, `fixtures/prints.js` marked `v1` printing `at_load` lines
 /// while it loads, on a program of its own.
@@ -41,10 +35,10 @@ fn board(at_load: usize) -> Own {
     own
 }
 
-/// A machine signed in as alice.
+/// A machine signed in as the installer.
 fn signed_in(vm: &Vm) -> Machine {
     let machine = Machine::new();
-    machine.sign_in(vm, &alice());
+    machine.sign_in(vm, &installer());
     machine
 }
 
@@ -53,13 +47,13 @@ fn signed_in(vm: &Vm) -> Machine {
 fn one_line(vm: &Vm, path: &str, message: &str) -> Response {
     let response = post_to(
         vm,
-        &bob(),
+        &bob().in_groups(&["staff"]),
         "board",
         path,
         &printing(&[Print::new("log", message)], None),
     );
     response.expect_status(200);
-    wait_for_entry(&vm.api_as(&alice()), "board", &response.request_id());
+    wait_for_entry(&vm.api_as(&installer()), "board", &response.request_id());
     response
 }
 
@@ -77,7 +71,7 @@ fn vm_logs_json_is_the_application_and_its_entries_as_the_api_gives_them() {
         "{printed}"
     );
     assert_eq!(printed["application"], "board");
-    let api = page(&own.vm.api_as(&alice()), "board", "");
+    let api = page(&own.vm.api_as(&installer()), "board", "");
     assert_eq!(
         printed["entries"],
         json!(api.entries),
@@ -92,7 +86,7 @@ fn vm_logs_request_after_and_limit_are_the_apis() {
     let responses: Vec<Response> = (0..4)
         .map(|i| one_line(&own.vm, &format!("/n{i}"), &format!("line {i}")))
         .collect();
-    let api = own.vm.api_as(&alice());
+    let api = own.vm.api_as(&installer());
     let machine = signed_in(&own.vm);
     let all = page(&api, "board", "");
     let first = all.ids()[0].clone();
@@ -158,7 +152,7 @@ fn vm_logs_refusals_and_wrong_command_lines() {
         .json_error(3, "not-found");
     machine.run(&["logs", "--json"]).expect_code(2);
     let other = Machine::new();
-    other.sign_in(&own.vm, &bob());
+    other.sign_in(&own.vm, &bob().in_groups(&["staff"]));
     other
         .run(&["logs", "board", "--json"])
         .json_error(3, "not-a-contributor");
@@ -175,7 +169,7 @@ fn vm_logs_in_words_gives_each_requests_facts_its_printed_lines_and_its_error_wi
     let message = "the notes could not be counted ERR-77a";
     let response = post_to(
         &own.vm,
-        &bob(),
+        &bob().in_groups(&["staff"]),
         "board",
         "/count?x=1",
         &printing(
@@ -184,7 +178,11 @@ fn vm_logs_in_words_gives_each_requests_facts_its_printed_lines_and_its_error_wi
         ),
     );
     response.expect_status(500);
-    let (entry, _) = wait_for_entry(&own.vm.api_as(&alice()), "board", &response.request_id());
+    let (entry, _) = wait_for_entry(
+        &own.vm.api_as(&installer()),
+        "board",
+        &response.request_id(),
+    );
     let text = signed_in(&own.vm).run(&["logs", "board"]).ok_text();
     let id = response.request_id();
     let first: Vec<&str> = text.lines().filter(|l| l.contains(&id)).collect();
@@ -255,12 +253,12 @@ fn vm_logs_in_words_says_no_entries_and_says_an_entry_was_cut() {
         none.to_lowercase().contains("no entries"),
         "expected the words `no entries` with no entry yet, got\n{none}"
     );
-    let api = own.vm.api_as(&alice());
+    let api = own.vm.api_as(&installer());
     api.send_bundle("board", &prints_bundle("v2", 1))
         .expect_status(201);
     let long = post_to(
         &own.vm,
-        &bob(),
+        &bob().in_groups(&["staff"]),
         "board",
         "/long",
         &printing(&[Print::new("log", "y").repeated(9000)], None),
@@ -292,7 +290,7 @@ fn vm_logs_in_words_lets_no_control_character_reach_the_terminal_and_indents_a_m
     let lines = "first line of the note\nsecond line of the note";
     let response = post_to(
         &own.vm,
-        &bob(),
+        &bob().in_groups(&["staff"]),
         "board",
         "/",
         &printing(
@@ -301,7 +299,11 @@ fn vm_logs_in_words_lets_no_control_character_reach_the_terminal_and_indents_a_m
         ),
     );
     response.expect_status(200);
-    wait_for_entry(&own.vm.api_as(&alice()), "board", &response.request_id());
+    wait_for_entry(
+        &own.vm.api_as(&installer()),
+        "board",
+        &response.request_id(),
+    );
     let machine = signed_in(&own.vm);
     let text = machine.run(&["logs", "board"]).ok_text();
     let raw: Vec<String> = text
@@ -423,7 +425,7 @@ fn vm_logs_follow_json_prints_one_line_for_each_entry_as_it_is_made_until_interr
         .map(Response::request_id)
         .collect();
     assert_eq!(requests, want, "expected each entry once, oldest first");
-    let api = own.vm.api_as(&alice());
+    let api = own.vm.api_as(&installer());
     let entries = wait_for_entries(&api, "board", &new.iter().collect::<Vec<_>>());
     for (object, entry) in objects[2..].iter().zip(&entries) {
         let mut without = object.clone();
