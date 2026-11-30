@@ -37,12 +37,14 @@ use hyper::header::{HOST, HeaderName, HeaderValue};
 use hyper::{Method, Request};
 use serde::Serialize;
 
+use super::super::Format;
 use super::super::check::{self, Found, Packages};
 use super::super::deploy;
 use super::super::project_tools::{Cx, Who, node_is_there, tool_failed};
 use super::super::test_users::{self, BUILDER, TestUser, TestUsersFile};
 use super::super::wire::Notice;
 use super::super::{Ending, Exit};
+use super::Start;
 use super::postgres::{
     self, CONNECT_WAIT, HOST as LOOPBACK, Local, PLATFORM_DATABASE, PLATFORM_ROLE, Programs, Server,
 };
@@ -81,9 +83,20 @@ pub(super) struct Base<'a> {
     pub json: bool,
 }
 
+impl Base<'_> {
+    /// What the command prints.
+    pub(super) fn format(&self) -> Format {
+        if self.json {
+            Format::Json
+        } else {
+            Format::Words
+        }
+    }
+}
+
 /// A line of the command's words on standard error, unless it prints JSON.
-pub(super) fn tell(json: bool, line: &str) {
-    if !json {
+pub(super) fn tell(format: Format, line: &str) {
+    if format == Format::Words {
         let mut err = std::io::stderr().lock();
         writeln!(err, "{line}").and_then(|()| err.flush()).ok();
     }
@@ -128,8 +141,8 @@ impl Held {
 /// The programs of the private Postgres, found or downloaded.
 pub(super) async fn programs(base: &Base<'_>, progress: &Progress) -> Result<Programs, Ending> {
     progress.set(Stage::Programs);
-    let json = base.json;
-    postgres::programs(base.own, base.who.command, |line| tell(json, line)).await
+    let format = base.format();
+    postgres::programs(base.own, base.who.command, |line| tell(format, line)).await
 }
 
 /// `node` and the project's packages, as every run needs them.
@@ -161,12 +174,12 @@ pub(super) async fn lock_project(
     super::check_local_state(base.project, name)?;
     local.make().map_err(|why| local_state_failed(&why, name))?;
     progress.set(Stage::Waiting);
-    let json = base.json;
+    let format = base.format();
     let taken = local
         .lock(
             || {
                 tell(
-                    json,
+                    format,
                     "Another local command of this project (vibe request, vibe dev or vibe local) is running: waiting for it to end.",
                 );
             },
@@ -223,14 +236,14 @@ impl Pg {
 
 /// Starts the private Postgres of the project (whose lock the caller
 /// holds): a server a killed run left is stopped, the data folder made
-/// (emptied and made anew, with new passwords, when `fresh`: a reset), the server started
+/// (emptied and made anew, with new passwords, when [`Start::Fresh`]: a reset), the server started
 /// (into `held`), the first run's set-up done.
 pub(super) async fn start_server(
     base: &Base<'_>,
     programs: &Programs,
     progress: &Progress,
     held: &Held,
-    fresh: bool,
+    start: Start,
 ) -> Result<Pg, Ending> {
     let name = base.who.command;
     // Checked again before the private Postgres is started or reset: a link
@@ -240,7 +253,7 @@ pub(super) async fn start_server(
     super::check_local_state(base.project, name)?;
     progress.set(Stage::Starting);
     let local = Local::of(base.project);
-    if fresh {
+    if start == Start::Fresh {
         // A server a killed run left is stopped first, when the state that
         // shows it is ours can be read; then the data goes.
         if let Ok(state) = local.state() {
@@ -769,7 +782,7 @@ pub(super) fn no_such_test_user(file: &TestUsersFile, id: &str) -> Ending {
 /// structure changed) with the local Storage of each pulled Storage
 /// Resource and the Grants of `file`, the build, the local Version (a new
 /// one when the bundle, the Declared access or the migrations differ) with
-/// the migrations it adds, and the test rows that changed. `fresh` is a
+/// the migrations it adds, and the test rows that changed. [`Start::Fresh`] is a
 /// reset's: every local Storage folder is emptied, its marks kept.
 pub(super) async fn bring_up(
     base: &Base<'_>,
@@ -778,7 +791,7 @@ pub(super) async fn bring_up(
     file: &TestUsersFile,
     packages: &Packages,
     progress: &Progress,
-    fresh: bool,
+    start: Start,
 ) -> Result<Brought, Ending> {
     let who = base.who;
     let cx = Cx::new(base.project, base.own, who);
@@ -802,7 +815,7 @@ pub(super) async fn bring_up(
         .unwrap_or_default();
 
     progress.set(Stage::Standins);
-    let (standins, storages) = standins_of(base, pg, live, file, &kinds, fresh, &mut said).await?;
+    let (standins, storages) = standins_of(base, pg, live, file, &kinds, start, &mut said).await?;
 
     let manifest = match manifest {
         Some(manifest) if found.problems.is_empty() => manifest,
@@ -902,7 +915,7 @@ async fn standins_of(
     live: &Live,
     file: &TestUsersFile,
     kinds: &std::collections::BTreeMap<String, String>,
-    fresh: bool,
+    start: Start,
     said: &mut Said,
 ) -> Result<(Vec<Standin>, Vec<(String, bool)>), Ending> {
     let name = base.who.command;
@@ -1006,7 +1019,7 @@ async fn standins_of(
         resources,
         &pulled.storages,
         &pulled.unusable,
-        fresh,
+        start,
         name,
     )
     .await?;

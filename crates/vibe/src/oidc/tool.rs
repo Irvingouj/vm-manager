@@ -431,7 +431,7 @@ impl Oidc {
             &under_way.machine,
             under_way.port,
             value.expose(),
-            false,
+            pages::Code::Asked,
         )
     }
 
@@ -448,7 +448,7 @@ impl Oidc {
             return pages::tool_not_a_form(&self.domain);
         };
         let Some(browser) =
-            cookies::find(&parts.headers, cookies::sign_in_name(self.secure())).map(digest)
+            cookies::find(&parts.headers, cookies::sign_in_name(self.scheme())).map(digest)
         else {
             return pages::tool_over(&self.domain);
         };
@@ -630,7 +630,7 @@ impl Oidc {
             &awaiting.machine,
             None,
             sign_in,
-            true,
+            pages::Code::Wrong,
         ))
     }
 

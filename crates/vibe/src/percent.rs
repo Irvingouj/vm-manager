@@ -41,7 +41,7 @@ pub enum Refused {
     NotUtf8,
 }
 
-/// Decodes `%XX` escapes (two hex digits, nothing else) as UTF-8. In a form, `+` represents a space;
+/// Decodes `%XX` escapes (two hex digits, nothing else) as UTF-8. With [`Plus::Space`], a form's, `+` represents a space;
 /// elsewhere it is kept as-is. Returns `None` for a broken escape or a
 /// result that is not UTF-8.
 ///
@@ -49,12 +49,21 @@ pub enum Refused {
 /// (percent-encoding 2.3.2 and form_urlencoded 1.2.2 were looked at): they
 /// pass a `%` without two hex digits through unchanged, and read non-UTF-8
 /// lossily, where the API refuses such a value.
-pub fn decode(value: &str, form: bool) -> Option<String> {
-    decode_checked(value, form).ok()
+pub fn decode_with(value: &str, plus: Plus) -> Option<String> {
+    decode_checked(value, plus).ok()
 }
 
-/// [`decode`], saying why a value was refused.
-pub fn decode_checked(value: &str, form: bool) -> Result<String, Refused> {
+/// What a `+` is in a text that is decoded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Plus {
+    /// A form's: a space.
+    Space,
+    /// Anywhere else: kept as it is.
+    Kept,
+}
+
+/// [`decode_with`], saying why a value was refused.
+pub fn decode_checked(value: &str, plus: Plus) -> Result<String, Refused> {
     let bytes = value.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut at = 0;
@@ -69,7 +78,7 @@ pub fn decode_checked(value: &str, form: bool) -> Result<String, Refused> {
                 decoded.push((high << 4) | low);
                 at = at.saturating_add(3);
             }
-            b'+' if form => {
+            b'+' if plus == Plus::Space => {
                 decoded.push(b' ');
                 at = at.saturating_add(1);
             }
@@ -91,7 +100,7 @@ fn digit(byte: u8) -> Option<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Refused, decode, decode_checked, encode_path, encode_segment};
+    use super::{Plus, Refused, decode_checked, decode_with, encode_path, encode_segment};
 
     /// What `encode_segment` and `encode_path` were before they called the
     /// crate.
@@ -149,10 +158,16 @@ mod tests {
 
     #[test]
     fn decode_checked_says_why() {
-        assert_eq!(decode_checked("a%2", false), Err(Refused::BrokenEscape));
-        assert_eq!(decode_checked("%+1", true), Err(Refused::BrokenEscape));
-        assert_eq!(decode_checked("%FF", false), Err(Refused::NotUtf8));
-        assert_eq!(decode_checked("a%20b", false).as_deref(), Ok("a b"));
+        assert_eq!(
+            decode_checked("a%2", Plus::Kept),
+            Err(Refused::BrokenEscape)
+        );
+        assert_eq!(
+            decode_checked("%+1", Plus::Space),
+            Err(Refused::BrokenEscape)
+        );
+        assert_eq!(decode_checked("%FF", Plus::Kept), Err(Refused::NotUtf8));
+        assert_eq!(decode_checked("a%20b", Plus::Kept).as_deref(), Ok("a b"));
     }
 
     #[test]
@@ -168,18 +183,21 @@ mod tests {
 
     #[test]
     fn decode_keeps_plus_unless_reading_a_form() {
-        assert_eq!(decode("a+b%20c", false).as_deref(), Some("a+b c"));
-        assert_eq!(decode("a+b%20c", true).as_deref(), Some("a b c"));
+        assert_eq!(decode_with("a+b%20c", Plus::Kept).as_deref(), Some("a+b c"));
+        assert_eq!(
+            decode_with("a+b%20c", Plus::Space).as_deref(),
+            Some("a b c")
+        );
     }
 
     #[test]
     fn decode_refuses_broken_escapes_and_non_utf8() {
-        assert_eq!(decode("%", false), None);
+        assert_eq!(decode_with("%", Plus::Kept), None);
         // Two hex digits and nothing else: a number's sign is not one.
-        assert_eq!(decode("%+1", false), None);
-        assert_eq!(decode("%+f", true), None);
-        assert_eq!(decode("%-1", false), None);
-        assert_eq!(decode("%GG", false), None);
-        assert_eq!(decode("%FF", false), None);
+        assert_eq!(decode_with("%+1", Plus::Kept), None);
+        assert_eq!(decode_with("%+f", Plus::Space), None);
+        assert_eq!(decode_with("%-1", Plus::Kept), None);
+        assert_eq!(decode_with("%GG", Plus::Kept), None);
+        assert_eq!(decode_with("%FF", Plus::Kept), None);
     }
 }

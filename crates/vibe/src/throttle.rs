@@ -41,13 +41,8 @@ impl Throttle {
     /// Whether it is due, and if it is, marks it now, as one step: of two
     /// callers at once only one is told yes.
     pub fn claim(&self, every: Duration) -> bool {
-        self.claim_unless_forced(false, every)
-    }
-
-    /// [`Throttle::claim`], or yes and marked now when `force`.
-    pub fn claim_unless_forced(&self, force: bool, every: Duration) -> bool {
         let mut last = self.last.lock();
-        if !force && last.is_some_and(|at| at.elapsed() < every) {
+        if last.is_some_and(|at| at.elapsed() < every) {
             return false;
         }
         *last = Some(Instant::now());
@@ -77,11 +72,11 @@ mod tests {
     }
 
     #[test]
-    fn force_claims_and_marks() {
+    fn mark_makes_claim_refuse() {
         let throttle = Throttle::default();
-        assert!(throttle.claim_unless_forced(true, EVERY));
-        assert!(!throttle.claim_unless_forced(false, EVERY));
-        assert!(throttle.claim_unless_forced(true, EVERY));
+        throttle.mark();
+        assert!(!throttle.claim(EVERY));
+        throttle.mark();
         assert!(!throttle.claim(EVERY));
     }
 

@@ -66,7 +66,7 @@ use crate::cookies;
 use crate::credentials::key::{InstallationKey, KeyProblem};
 use crate::credentials::seal::{Sealer, Use};
 use crate::credentials::secret::{Secret, digest, looks_random, s256, same};
-use crate::origin::{AUTH_NAME, DASHBOARD_NAME, Public};
+use crate::origin::{AUTH_NAME, DASHBOARD_NAME, Public, Scheme};
 use crate::platform_db::PlatformDatabase;
 use crate::registry::{ApplicationName, Registry};
 use crate::tool_credentials::ToolCredentials;
@@ -304,8 +304,8 @@ impl Oidc {
         self.sessions.renew_tool(digest).await
     }
 
-    fn secure(&self) -> bool {
-        self.public.secure()
+    fn scheme(&self) -> Scheme {
+        self.public.scheme()
     }
 
     fn auth_origin(&self, port: Option<u16>) -> String {
@@ -324,10 +324,10 @@ impl Oidc {
 
     fn session_cookie(&self, value: &Secret) -> Option<HeaderValue> {
         cookies::set_cookie(
-            cookies::session_name(self.secure()),
+            cookies::session_name(self.scheme()),
             value.expose(),
             self.lifetime.as_secs(),
-            self.secure(),
+            self.scheme(),
         )
     }
 
@@ -335,7 +335,7 @@ impl Oidc {
     /// it is one the platform made, else a new one; `None` when the
     /// operating system gives no randomness.
     fn browser_value(&self, parts: &Parts) -> Option<String> {
-        let kept = cookies::find(&parts.headers, cookies::sign_in_name(self.secure()))
+        let kept = cookies::find(&parts.headers, cookies::sign_in_name(self.scheme()))
             .filter(|v| looks_random(v))
             .map(str::to_owned);
         // Owned: the value is written into the cookie and hashed; once a
@@ -372,16 +372,16 @@ impl Oidc {
 
     fn sign_in_cookie(&self, value: &str, seconds: u64) -> Option<HeaderValue> {
         cookies::set_cookie(
-            cookies::sign_in_name(self.secure()),
+            cookies::sign_in_name(self.scheme()),
             value,
             seconds,
-            self.secure(),
+            self.scheme(),
         )
     }
 
     /// The User of a request with this Application's cookie.
     pub async fn user_of(&self, parts: &Parts, application: &str) -> Current {
-        let Some(value) = cookies::find(&parts.headers, cookies::session_name(self.secure()))
+        let Some(value) = cookies::find(&parts.headers, cookies::session_name(self.scheme()))
         else {
             return Current::None;
         };
@@ -404,7 +404,7 @@ impl Oidc {
         }
         // A sign-in already begun in this browser keeps its value, so
         // that two pages of one Application signing in at once both land.
-        let kept = cookies::find(&parts.headers, cookies::sign_in_name(self.secure()))
+        let kept = cookies::find(&parts.headers, cookies::sign_in_name(self.scheme()))
             .filter(|v| looks_random(v))
             .map(str::to_owned);
         // Owned: the value is written into the address and the cookie;
@@ -429,7 +429,7 @@ impl Oidc {
 
     /// The platform session of this browser, renewed when due.
     async fn platform_session(&self, parts: &Parts) -> Current {
-        let Some(value) = cookies::find(&parts.headers, cookies::session_name(self.secure()))
+        let Some(value) = cookies::find(&parts.headers, cookies::session_name(self.scheme()))
         else {
             return Current::None;
         };
@@ -585,7 +585,7 @@ impl Oidc {
             );
         };
         let browser =
-            cookies::find(&parts.headers, cookies::sign_in_name(self.secure())).map(digest);
+            cookies::find(&parts.headers, cookies::sign_in_name(self.scheme())).map(digest);
         let opened = match self.states.open(state, browser.as_ref()) {
             Ok(opened) => opened,
             Err(NotTaken::Unreadable) => {
@@ -732,13 +732,13 @@ impl Oidc {
     /// `POST /sign-out`: the platform session ends, and every Application
     /// session made from it.
     async fn sign_out(&self, parts: &Parts) -> Answer {
-        if let Some(value) = cookies::find(&parts.headers, cookies::session_name(self.secure()))
+        if let Some(value) = cookies::find(&parts.headers, cookies::session_name(self.scheme()))
             && let Err(error) = self.sessions.end_by_cookie(&digest(value)).await
         {
             log_database(&error);
             return pages::unavailable(&self.domain, Some("/sign-out"));
         }
-        let clear = cookies::set_cookie(cookies::session_name(self.secure()), "", 0, self.secure());
+        let clear = cookies::set_cookie(cookies::session_name(self.scheme()), "", 0, self.scheme());
         pages::signed_out(&self.domain, clear)
     }
 
@@ -766,7 +766,7 @@ impl Oidc {
                 return pages::unavailable(&self.domain, again);
             }
         };
-        let cookie = cookies::find(&parts.headers, cookies::sign_in_name(self.secure()));
+        let cookie = cookies::find(&parts.headers, cookies::sign_in_name(self.scheme()));
         // Over-long or absent: it matches no cookie.
         let state = match given(&query.state) {
             Given::Short(state) => Some(state),

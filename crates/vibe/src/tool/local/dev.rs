@@ -73,6 +73,7 @@ use super::super::test_users::TestUsersFile;
 use super::super::theirs::Theirs;
 use super::super::wire::{Report, Rest};
 use super::super::{Done, Ending, Exit, json_line};
+use super::Start;
 use super::control::{self, ControlSecret};
 use super::page::{self, COOKIE as TEST_USER_COOKIE};
 use super::postgres::{self, Local, LocalProblem, Programs, StateFailed};
@@ -123,6 +124,15 @@ const FORM_BYTES: usize = 64 * 1024;
 
 /// The longest a body sent to the local run's own paths may take to come.
 const BODY_WAIT: Duration = Duration::from_secs(30);
+
+/// Whether the pulled Resources are listed beside the test Users.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pulled {
+    /// They are: the page's.
+    Listed,
+    /// They are not.
+    Skipped,
+}
 
 /// The private Postgres and the installation's parts on it.
 struct Session {
@@ -431,12 +441,13 @@ async fn start(base: &Base<'_>, progress: &Progress, held: &Held) -> Result<Star
         }
         tried = Some(other);
     }
-    let pg = run::start_server(base, &programs, progress, held, false).await?;
+    let pg = run::start_server(base, &programs, progress, held, Start::Resume).await?;
     let live = Live::open(&pg, base.project, dev_size(), base.who).await?;
     let brought = async {
         let file = run::test_users(base.project, base.who).await?;
         let seen = look_at(base.project).await.look;
-        let brought = run::bring_up(base, &pg, &live, &file, &packages, progress, false).await?;
+        let brought =
+            run::bring_up(base, &pg, &live, &file, &packages, progress, Start::Resume).await?;
         Ok::<_, Ending>((brought, seen))
     }
     .await;
@@ -824,7 +835,8 @@ impl Front {
     /// Opens the private Postgres and the parts again (after a reset that
     /// failed half way).
     async fn session(&self, ctx: &Ctx<'_>, base: &Base<'_>) -> Result<Session, Ending> {
-        let pg = run::start_server(base, ctx.programs, ctx.progress, ctx.held, false).await?;
+        let pg =
+            run::start_server(base, ctx.programs, ctx.progress, ctx.held, Start::Resume).await?;
         let live = Live::open(&pg, base.project, dev_size(), base.who).await?;
         Ok(Session { pg, live })
     }
@@ -873,7 +885,7 @@ impl Front {
                 &file,
                 &packages,
                 ctx.progress,
-                false,
+                Start::Resume,
             )
             .await
         }
@@ -1030,7 +1042,8 @@ impl Front {
         let result = async {
             let file = run::test_users(base.project, &WHO_RESET).await?;
             let packages = run::packages(base.project, &WHO_RESET).await?;
-            let pg = run::start_server(&base, ctx.programs, ctx.progress, ctx.held, true).await?;
+            let pg = run::start_server(&base, ctx.programs, ctx.progress, ctx.held, Start::Fresh)
+                .await?;
             let live = Live::open(&pg, base.project, dev_size(), &WHO_RESET).await?;
             let session = state.session.insert(Session { pg, live });
             run::bring_up(
@@ -1040,7 +1053,7 @@ impl Front {
                 &file,
                 &packages,
                 ctx.progress,
-                true,
+                Start::Fresh,
             )
             .await
         }
@@ -1205,7 +1218,12 @@ impl Front {
                 let (name, value) = (pair.get(..at)?, pair.get(at.saturating_add(1)..)?);
                 (name == TEST_USER_COOKIE.as_bytes()).then_some(value)
             })
-            .find_map(|value| crate::percent::decode(std::str::from_utf8(value).ok()?, false))
+            .find_map(|value| {
+                crate::percent::decode_with(
+                    std::str::from_utf8(value).ok()?,
+                    crate::percent::Plus::Kept,
+                )
+            })
     }
 
     /// The kind the Manifest declared for each Resource, as the last
@@ -1222,13 +1240,14 @@ impl Front {
         }
     }
 
-    /// `vibe.dev.json` as it is now, and (for the page, `with_pulled`) the
+    /// `vibe.dev.json` as it is now, and (for the page, [`Pulled::Listed`]) the
     /// pulled Resources with the kind the Manifest declares, read off the
     /// async workers.
     async fn users(
         &self,
-        with_pulled: bool,
+        pulled_names: Pulled,
     ) -> Result<(TestUsersFile, Vec<(String, String)>), Ending> {
+        let with_pulled = pulled_names == Pulled::Listed;
         let kinds = if with_pulled {
             self.manifest_kinds().await
         } else {
@@ -1263,7 +1282,7 @@ impl Front {
             .map(|(_, v)| v);
         let next = page::local_path(next.as_deref());
         let chosen = Self::chosen(request.headers());
-        match self.users(true).await {
+        match self.users(Pulled::Listed).await {
             Ok((file, pulled)) => page::chooser(
                 StatusCode::OK,
                 application,
@@ -1302,7 +1321,7 @@ impl Front {
                 .map(|(_, v)| v.as_str())
         };
         let next = page::local_path(field("next"));
-        let (file, pulled) = match self.users(true).await {
+        let (file, pulled) = match self.users(Pulled::Listed).await {
             Ok(read) => read,
             Err(ending) => return page::failed(error_of(&ending.printed().1).as_ref()),
         };
@@ -1401,7 +1420,7 @@ impl Front {
         request: Request<Incoming>,
         address: &str,
     ) -> Response<Sent> {
-        let users = self.users(false).await;
+        let users = self.users(Pulled::Skipped).await;
         let Ok(state) = tokio::time::timeout(READ_WAIT, self.state.read()).await else {
             return page::unavailable("vibe dev is busy: try again shortly.").map(Sent::from);
         };
@@ -1446,7 +1465,7 @@ impl Front {
                     &format!(
                         "{}?next={}",
                         page::CHOOSER,
-                        page::percent_encode(target, true)
+                        crate::percent::encode_path(target)
                     ),
                 )
                 .map(Sent::from);

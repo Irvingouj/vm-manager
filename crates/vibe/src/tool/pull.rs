@@ -155,7 +155,7 @@ impl<'a> Pull<'a> {
         project: &'a Path,
         name: &'a str,
         command: &'a str,
-        deploy: bool,
+        by: By,
     ) -> Result<Self, Ending> {
         let folder = resource_folder(project, name);
         let database = [
@@ -190,13 +190,17 @@ impl<'a> Pull<'a> {
             project,
             name,
             database.iter().chain(std::iter::once(&storage)),
-            !deploy,
+            if by == By::Pull {
+                Writes::TestUsers
+            } else {
+                Writes::ResourceOnly
+            },
             command,
         )?;
         for file in database.iter().chain(std::iter::once(&storage)) {
             generated_or_none(file, command)?;
         }
-        let kind = if deploy {
+        let kind = if by == By::Deploy {
             Kind::Deploy
         } else {
             Kind::Pull(test_users::read(project, command)?)
@@ -303,8 +307,12 @@ impl<'a> Pull<'a> {
             Kind::Pull(None) => Some(test_users::as_new()?),
             Kind::Deploy => None,
         };
-        let made = test_users.is_some() && !project.join(test_users::FILE).exists();
-        let relations = folder.join("relations.ts").exists();
+        let made = dev_file(test_users.as_ref(), project);
+        let relations = if folder.join("relations.ts").exists() {
+            Relations::With
+        } else {
+            Relations::Without
+        };
         let link = link(name, relations);
         let standin = standin_file(name, fingerprint.as_str(), &contact, &standin_sql);
         let files = database;
@@ -312,7 +320,13 @@ impl<'a> Pull<'a> {
         // Checked just before writing: a file made meanwhile by someone
         // else is not overwritten either, nor a link made meanwhile written
         // through.
-        no_link(project, name, files.iter(), test_users.is_some(), command)?;
+        no_link(
+            project,
+            name,
+            files.iter(),
+            writes_test_users(test_users.as_ref()),
+            command,
+        )?;
         let mut present: Vec<Option<Vec<u8>>> = Vec::with_capacity(files.len());
         for file in &files {
             present.push(generated_or_none(file, command)?);
@@ -390,7 +404,7 @@ impl<'a> Pull<'a> {
             Kind::Pull(None) => Some(test_users::as_new()?),
             Kind::Deploy => None,
         };
-        let made = test_users.is_some() && !project.join(test_users::FILE).exists();
+        let made = dev_file(test_users.as_ref(), project);
         let file = storage;
         let content = storage_file(name, &contact)?;
         // Checked just before writing: a file made meanwhile by someone
@@ -400,7 +414,7 @@ impl<'a> Pull<'a> {
             project,
             name,
             std::iter::once(&file),
-            test_users.is_some(),
+            writes_test_users(test_users.as_ref()),
             command,
         )?;
         let was = generated_or_none(&file, command)?;
@@ -439,14 +453,14 @@ fn wrote_test_users(
     name: &str,
     access: AccessLevel,
     test_users: Option<TestUsersFile>,
-    made: bool,
+    made: DevFile,
     command: &str,
 ) -> Result<Option<TestUsersDone>, Ending> {
     let mut test_users = match test_users {
         Some(file) => file,
         None => return Ok(None),
     };
-    let changed = test_users.copy_grant(name, access.word()) || made;
+    let changed = test_users.copy_grant(name, access.word()) || made == DevFile::New;
     if changed {
         let text = test_users.text().map_err(|_| {
             Ending::new(
@@ -473,7 +487,7 @@ fn wrote_test_users(
 pub(super) async fn pull(args: &PullArgs) -> Result<Done, Ending> {
     let project = project_of(args.project.as_deref(), "vibe pull")?;
     let name = &args.resource;
-    let pull = Pull::prepare(&project, name, "vibe pull", false)?;
+    let pull = Pull::prepare(&project, name, "vibe pull", By::Pull)?;
     let place = Place::from_environment().map_err(|problem| Ending::credential_file(&problem))?;
     let kept = read_kept(&place)?;
     let pulled = pull.fetch(&kept).await?;
@@ -543,14 +557,70 @@ pub(super) async fn pull(args: &PullArgs) -> Result<Done, Ending> {
     )?)
 }
 
+/// Which command pulls.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum By {
+    /// `vibe pull`.
+    Pull,
+    /// `vibe deploy`, for a declared Resource.
+    Deploy,
+}
+
+/// What a pull writes beside the Resource's own files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Writes {
+    /// The test Users file too.
+    TestUsers,
+    /// Nothing else.
+    ResourceOnly,
+}
+
+/// Whether the Resource has a `relations.ts`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Relations {
+    /// It has.
+    With,
+    /// It has not.
+    Without,
+}
+
+/// Whether this pull makes the test Users file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DevFile {
+    /// It is made by this pull.
+    New,
+    /// It is there already, or this pull writes none.
+    There,
+}
+
+/// Whether the pull that writes the test Users file (`file`, when it does)
+/// finds it missing.
+fn dev_file(file: Option<&TestUsersFile>, project: &Path) -> DevFile {
+    if file.is_some() && !project.join(test_users::FILE).exists() {
+        DevFile::New
+    } else {
+        DevFile::There
+    }
+}
+
+/// What a pull writes beside the Resource's files: the test Users file when
+/// it has one (`file`).
+fn writes_test_users(file: Option<&TestUsersFile>) -> Writes {
+    if file.is_some() {
+        Writes::TestUsers
+    } else {
+        Writes::ResourceOnly
+    }
+}
+
 /// The generated link of `name` (blackbox/CONTRACT.md, "A project"), with
 /// the `relations` lines when `relations`.
-fn link(name: &str, relations: bool) -> String {
+fn link(name: &str, relations: Relations) -> String {
     let mut text = format!("{INDEX_FIRST_LINE}\nimport type * as schema from \"./schema.ts\";\n");
-    if relations {
+    if relations == Relations::With {
         text.push_str("import type * as relations from \"./relations.ts\";\n");
     }
-    let structure = if relations {
+    let structure = if relations == Relations::With {
         "typeof schema & typeof relations"
     } else {
         "typeof schema"
@@ -623,14 +693,14 @@ fn no_link<'f>(
     project: &Path,
     name: &str,
     files: impl IntoIterator<Item = &'f Generated>,
-    test_users: bool,
+    writes: Writes,
     command: &str,
 ) -> Result<(), Ending> {
     let mut shown = vec!["resources".to_owned(), format!("resources/{name}")];
     for file in files {
         shown.push(file.shown.clone());
     }
-    if test_users {
+    if writes == Writes::TestUsers {
         shown.push(test_users::FILE.to_owned());
     }
     for path in &shown {

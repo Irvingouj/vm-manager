@@ -190,13 +190,24 @@ impl Default for Shipping {
     }
 }
 
+/// Whether the caller of a shipment waits for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Asked {
+    /// A read's: it waits for what was committed before it is shipped.
+    Waited,
+    /// After a write, a commit or at start: not waited for.
+    Unawaited,
+}
+
 impl Shipping {
-    /// A request for a shipment: its read number when it is `waited` for,
-    /// and whether the caller must start the shipment task (none runs).
-    pub fn ask(&self, waited: bool) -> (Option<u64>, bool) {
+    /// A request for a shipment: its read number when it is
+    /// [`Asked::Waited`] for, and whether the caller must start the shipment
+    /// task (none runs).
+    pub fn ask(&self, asked: Asked) -> (Option<u64>, bool) {
         // A read's number before the request's: a task that sees the
         // request (`asked`) sees the read.
-        let ticket = waited.then(|| self.reads.fetch_add(1, Ordering::SeqCst).saturating_add(1));
+        let ticket = (asked == Asked::Waited)
+            .then(|| self.reads.fetch_add(1, Ordering::SeqCst).saturating_add(1));
         self.asked.fetch_add(1, Ordering::SeqCst);
         let start = !self.running.swap(true, Ordering::SeqCst);
         if !start {
@@ -561,7 +572,7 @@ impl Courier {
             .application_name("vibe relay")
             .connect_timeout(super::CONNECT_TIMEOUT)
             .options(crate::platform_db::startup_options(
-                true,
+                crate::platform_db::SearchPath::Pinned,
                 Some(STEP_TIMEOUT),
             ));
         let (client, connection) =

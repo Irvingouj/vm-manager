@@ -42,6 +42,7 @@ use crate::ingress::Ingress;
 use crate::origin::{DASHBOARD_NAME, Reached, from_another_origin};
 use crate::page_input::{At, FormError, Name, PageForm, PageQuery, Visited};
 use crate::page_routes::{self, Refusal, Surface};
+use crate::registry::Switch;
 use crate::sign_in::{SignIn, SignedIn};
 use crate::theme::own;
 use crate::user::User;
@@ -160,12 +161,12 @@ pub(crate) trait PageHost: Send + Sync + 'static {
         viewer: &Viewer<'_>,
         name: &str,
     ) -> impl Future<Output = Answer> + Send;
-    /// `POST /admin/applications/{name}/disable` (`disable`) and `.../enable`.
+    /// `POST /admin/applications/{name}/disable` ([`Switch::Disable`]) and `.../enable`.
     fn switch(
         &self,
         viewer: &Viewer<'_>,
         name: &str,
-        disable: bool,
+        switch: Switch,
         form: PageForm,
     ) -> impl Future<Output = Answer> + Send;
     /// `POST /admin/resources/{name}/grants`.
@@ -295,10 +296,10 @@ impl PageHost for Ingress {
         &self,
         viewer: &Viewer<'_>,
         name: &str,
-        disable: bool,
+        switch: Switch,
         form: PageForm,
     ) -> impl Future<Output = Answer> + Send {
-        Ingress::switch(self, viewer, name, disable, form)
+        Ingress::switch(self, viewer, name, switch, form)
     }
 
     fn set_grant(
@@ -655,7 +656,7 @@ async fn disable<H: PageHost>(
 ) -> Result<Answer, PageError> {
     let name = named(name, &stand)?;
     let viewer = stand.0.viewer();
-    Ok(host.switch(&viewer, &name, true, form).await)
+    Ok(host.switch(&viewer, &name, Switch::Disable, form).await)
 }
 
 async fn enable<H: PageHost>(
@@ -666,7 +667,7 @@ async fn enable<H: PageHost>(
 ) -> Result<Answer, PageError> {
     let name = named(name, &stand)?;
     let viewer = stand.0.viewer();
-    Ok(host.switch(&viewer, &name, false, form).await)
+    Ok(host.switch(&viewer, &name, Switch::Enable, form).await)
 }
 
 async fn set_grant<H: PageHost>(

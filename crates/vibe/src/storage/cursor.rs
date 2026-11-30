@@ -13,8 +13,8 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ring::hmac;
 
-use super::Position;
 use super::key::{KEY_BYTES, SEGMENT_BYTES};
+use super::{Delimiter, Kind, Position};
 use crate::platform_db::{DbError, PlatformDatabase};
 
 /// The longest position: the last name a list passed, which may be a name
@@ -63,7 +63,7 @@ impl Sealer {
         &self,
         resource: &str,
         prefix: &str,
-        delimiter: bool,
+        delimiter: Delimiter,
         position: &Position,
     ) -> String {
         let payload = payload(position);
@@ -80,7 +80,7 @@ impl Sealer {
         &self,
         resource: &str,
         prefix: &str,
-        delimiter: bool,
+        delimiter: Delimiter,
         cursor: &str,
     ) -> Option<Position> {
         if cursor.len() > CURSOR_BYTES {
@@ -102,7 +102,7 @@ impl Sealer {
         let last = String::from_utf8(last.to_vec()).ok()?;
         Some(Position {
             last,
-            folder: *flag == 1,
+            kind: if *flag == 1 { Kind::Folder } else { Kind::File },
         })
     }
 }
@@ -110,14 +110,14 @@ impl Sealer {
 /// A position as bytes: one byte, 1 for a folder, then the key.
 fn payload(position: &Position) -> Vec<u8> {
     let mut payload = Vec::with_capacity(position.last.len() + 1);
-    payload.push(u8::from(position.folder));
+    payload.push(u8::from(position.kind == Kind::Folder));
     payload.extend_from_slice(position.last.as_bytes());
     payload
 }
 
 /// What is signed: each part with its length, so that no two lists'
 /// parts read the same.
-fn signed(resource: &str, prefix: &str, delimiter: bool, payload: &[u8]) -> Vec<u8> {
+fn signed(resource: &str, prefix: &str, delimiter: Delimiter, payload: &[u8]) -> Vec<u8> {
     let mut signed = Vec::with_capacity(32 + resource.len() + prefix.len() + payload.len());
     signed.extend_from_slice(b"vibe storage cursor 1\0");
     for part in [resource.as_bytes(), prefix.as_bytes(), payload] {
@@ -125,7 +125,7 @@ fn signed(resource: &str, prefix: &str, delimiter: bool, payload: &[u8]) -> Vec<
         signed.extend_from_slice(&len.to_be_bytes());
         signed.extend_from_slice(part);
     }
-    signed.push(u8::from(delimiter));
+    signed.push(u8::from(delimiter == Delimiter::Slash));
     signed
 }
 

@@ -287,7 +287,15 @@ fn relation_text(
     for (column, key) in relation.columns.iter().zip(&keys) {
         let mut line = format!("  {key}: ");
         let serial = is_serial(&column.ty, column);
-        match builder(names, &column.ty, serial) {
+        match builder(
+            names,
+            &column.ty,
+            if serial {
+                Counting::Serial
+            } else {
+                Counting::Plain
+            },
+        ) {
             Some((callee, options)) => {
                 put!(
                     line,
@@ -475,9 +483,19 @@ pub(super) fn is_serial(ty: &Type, column: &super::Column) -> bool {
         && next_value
 }
 
+/// How an integer column counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Counting {
+    /// `serial`, `smallserial` or `bigserial`.
+    Serial,
+    /// An integer that takes what it is given.
+    Plain,
+}
+
 /// The column builder of `ty` and its options (`, { ... }`), or `None`
 /// when the definition cannot express it.
-fn builder(names: &Names, ty: &Type, serial: bool) -> Option<(String, String)> {
+fn builder(names: &Names, ty: &Type, column: Counting) -> Option<(String, String)> {
+    let serial = column == Counting::Serial;
     let modifier = ty.modifier;
     let id = match ty.scalar {
         // An enum with no label has no export: it cannot be expressed.

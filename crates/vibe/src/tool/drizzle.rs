@@ -69,8 +69,8 @@ const MAX_NAMED: usize = 10;
 /// fix: bring the folder back as it was last committed, remove a `.sql`
 /// file the journal does not name if it was never committed (when there is
 /// one: `stray`), then `vibe generate` for the migrations the schema needs.
-pub(super) fn unreadable_message(what: &str, stray: bool, who: &Who) -> String {
-    let stray = if stray {
+pub(super) fn unreadable_message(what: &str, stray: Stray, who: &Who) -> String {
+    let stray = if stray == Stray::Present {
         "; a .sql file the journal does not name is not removed by that if it was never committed (git does not know it): remove it yourself"
     } else {
         ""
@@ -165,13 +165,22 @@ pub(super) fn sql_files(dir: &Path) -> BTreeSet<String> {
         .unwrap_or_default()
 }
 
+/// Whether a `.sql` file is in `migrations/` that the journal does not name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Stray {
+    /// One is there.
+    Present,
+    /// None is.
+    Absent,
+}
+
 /// What the command finds wrong in `migrations/` by reading it itself: a
 /// file (named as the project's) and what is wrong with it.
 struct Unreadable {
     file: String,
     why: String,
     /// Whether a `.sql` file is there that the journal does not name.
-    stray: bool,
+    stray: Stray,
 }
 
 /// The journal `drizzle-kit` keeps: the migrations, in order, by tag.
@@ -213,7 +222,7 @@ fn read_migrations(copy: &Path, sql: &BTreeSet<String>) -> Result<(), Unreadable
                 Some(first) => Err(Unreadable {
                     file: journal_file,
                     why: format!("is not there, and migrations/{first} is"),
-                    stray: true,
+                    stray: Stray::Present,
                 }),
             };
         }
@@ -221,7 +230,7 @@ fn read_migrations(copy: &Path, sql: &BTreeSet<String>) -> Result<(), Unreadable
             return Err(Unreadable {
                 file: journal_file,
                 why: format!("cannot be read ({error})"),
-                stray: false,
+                stray: Stray::Absent,
             });
         }
     };
@@ -229,17 +238,17 @@ fn read_migrations(copy: &Path, sql: &BTreeSet<String>) -> Result<(), Unreadable
         .map_err(|error| Unreadable {
             file: journal_file.clone(),
             why: format!("cannot be read ({error})"),
-            stray: false,
+            stray: Stray::Absent,
         })?
         .ok_or_else(|| Unreadable {
             file: journal_file.clone(),
             why: format!("is larger than {} MiB", MAX_JOURNAL_BYTES / (1024 * 1024)),
-            stray: false,
+            stray: Stray::Absent,
         })?;
     let journal: Journal = crate::open::read(&text).map_err(|error| Unreadable {
         file: journal_file.clone(),
         why: format!("is not the journal drizzle-kit writes ({error})"),
-        stray: false,
+        stray: Stray::Absent,
     })?;
 
     // Every snapshot, without keeping it: the copy is bounded already.
@@ -258,13 +267,13 @@ fn read_migrations(copy: &Path, sql: &BTreeSet<String>) -> Result<(), Unreadable
         let opened = File::open(copy.join("meta").join(&name)).map_err(|error| Unreadable {
             file: file.clone(),
             why: format!("cannot be read ({error})"),
-            stray: false,
+            stray: Stray::Absent,
         })?;
         serde_json::from_reader::<_, serde::de::IgnoredAny>(io::BufReader::new(opened)).map_err(
             |error| Unreadable {
                 file,
                 why: format!("is not a snapshot drizzle-kit writes ({error})"),
-                stray: false,
+                stray: Stray::Absent,
             },
         )?;
     }
@@ -274,7 +283,11 @@ fn read_migrations(copy: &Path, sql: &BTreeSet<String>) -> Result<(), Unreadable
         .into_iter()
         .map(|e| format!("{}.sql", e.tag))
         .collect();
-    let stray = sql.difference(&tags).next().is_some();
+    let stray = if sql.difference(&tags).next().is_some() {
+        Stray::Present
+    } else {
+        Stray::Absent
+    };
     let mut wrong = Vec::new();
     for gone in tags.difference(sql) {
         wrong.push(format!(
@@ -307,7 +320,7 @@ pub(super) enum Outcome {
     /// `migrations/` cannot be read: what is wrong, named as the project's
     /// (the message's beginning: see [`unreadable_message`]), and whether a
     /// `.sql` file is there that the journal does not name.
-    Unreadable { what: String, stray: bool },
+    Unreadable { what: String, stray: Stray },
     /// It wrote these `.sql` files (by name), which were not there before.
     Written(BTreeSet<String>),
     /// Nothing to generate: the schema is in step with the migrations.
@@ -391,7 +404,7 @@ pub(super) async fn generate(
                 "drizzle-kit cannot read migrations/ (it {}: {tool_said})",
                 ended(ran.status)
             ),
-            stray: false,
+            stray: Stray::Absent,
         }
     } else {
         Outcome::SchemaFailed(format!("it {}: {tool_said}", ended(ran.status)))

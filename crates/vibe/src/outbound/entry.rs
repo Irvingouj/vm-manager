@@ -111,19 +111,19 @@ impl Entry {
         if text.is_empty() {
             return Err(EntryProblem::Empty);
         }
-        let (wildcard, rest) = match text.strip_prefix("*.") {
-            Some(rest) => (true, rest),
+        let (form, rest) = match text.strip_prefix("*.") {
+            Some(rest) => (Form::Wildcard, rest),
             None => {
                 if text.contains('*') {
                     return Err(EntryProblem::Wildcard);
                 }
-                (false, text)
+                (Form::Exact, text)
             }
         };
         if rest.is_empty() {
             return Err(EntryProblem::Wildcard);
         }
-        let (host, port) = parts(rest, wildcard)?;
+        let (host, port) = parts(rest, form)?;
         Ok(Self {
             text: text_of(&host, port),
             port,
@@ -204,9 +204,17 @@ impl Entry {
     }
 }
 
+/// How an entry is written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Form {
+    /// `*.` before a name.
+    Wildcard,
+    Exact,
+}
+
 /// The host and port of `rest`, which has no `*.` before it.
-fn parts(rest: &str, wildcard: bool) -> Result<(Host, u16), EntryProblem> {
-    if wildcard && rest.starts_with('[') {
+fn parts(rest: &str, form: Form) -> Result<(Host, u16), EntryProblem> {
+    if form == Form::Wildcard && rest.starts_with('[') {
         return Err(EntryProblem::Wildcard);
     }
     let split = host_port::split(rest);
@@ -245,7 +253,7 @@ fn parts(rest: &str, wildcard: bool) -> Result<(Host, u16), EntryProblem> {
     if name.contains(['[', ']']) {
         return Err(EntryProblem::Address);
     }
-    if wildcard {
+    if form == Form::Wildcard {
         // A wildcard is over a name, and an address is called by its
         // address: `*.203.0.113.7` is no entry, and a second `*` never is.
         if name.contains('*') || name.parse::<Ipv4Addr>().is_ok() {

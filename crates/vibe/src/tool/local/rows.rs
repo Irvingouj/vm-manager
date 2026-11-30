@@ -59,7 +59,7 @@ use super::run::{
 };
 use super::standins::{self, Standin};
 use super::{PgFailed, database_failed};
-use crate::executor::{Failure, Label, Level, Values};
+use crate::executor::{Failure, Finish, Label, Level, Values};
 use crate::own_db::{Migration, Problem};
 use crate::platform_db::{
     Cause, Connection, DatabaseAddress, DbError, FromRow, Ident, Verbatim, sql,
@@ -465,11 +465,19 @@ async fn read_named(project: &Path, file: &str, command: &str) -> Result<Option<
 struct Owned {
     text: String,
     first_line: String,
+    kind: StatementKind,
+}
+
+/// What a statement of a file does that the loading cares about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StatementKind {
+    /// It begins, commits or ends a transaction: refused.
+    Transaction,
     /// It changes rows: `INSERT`, `UPDATE`, `DELETE`, `MERGE`; its count is
     /// counted.
-    counts: bool,
-    /// It begins, commits or ends a transaction.
-    transaction: bool,
+    Counts,
+    /// Any other.
+    Other,
 }
 
 /// The statements of `file`, split by Postgres's scanner off the async
@@ -494,13 +502,18 @@ async fn split(file: &RowsFile, name: &str) -> Result<Vec<Owned>, Ending> {
                     Owned {
                         text: statement.text.to_owned(),
                         first_line: statement.first_line.to_owned(),
-                        counts: types.iter().any(|t| {
+                        kind: if types.iter().any(|t| t == "TransactionStmt") {
+                            StatementKind::Transaction
+                        } else if types.iter().any(|t| {
                             matches!(
                                 t.as_str(),
                                 "InsertStmt" | "UpdateStmt" | "DeleteStmt" | "MergeStmt"
                             )
-                        }),
-                        transaction: types.iter().any(|t| t == "TransactionStmt"),
+                        }) {
+                            StatementKind::Counts
+                        } else {
+                            StatementKind::Other
+                        },
                     }
                 })
                 .collect::<Vec<Owned>>()
@@ -516,7 +529,7 @@ async fn split(file: &RowsFile, name: &str) -> Result<Vec<Owned>, Ending> {
             name,
         )
     })?;
-    if let Some(statement) = list.iter().find(|s| s.transaction) {
+    if let Some(statement) = list.iter().find(|s| s.kind == StatementKind::Transaction) {
         return Err(failed(
             &file.name,
             &statement.first_line,
@@ -716,7 +729,7 @@ async fn load_standin(
                 ));
             }
         };
-        if statement.counts {
+        if statement.kind == StatementKind::Counts {
             for message in messages {
                 if let SimpleQueryMessage::CommandComplete(count) = message {
                     rows = rows.saturating_add(count);
@@ -772,7 +785,7 @@ async fn load_own(target: &Target<'_>, file: &RowsFile) -> Result<u64, Ending> {
     let list = split(file, name).await?;
     const STEP: &str = "test-rows-own-database";
     const WHAT: &str = "beginning to load the own database's test rows";
-    let pool = match live.own.pool_or_problem(target.application, true).await {
+    let pool = match live.own.pool_for(target.application, Level::Write).await {
         Ok(Some(pool)) => pool,
         Ok(None) => {
             return Err(PgFailed::new(STEP, WHAT, Cause::Server(None))
@@ -823,7 +836,7 @@ async fn load_own(target: &Target<'_>, file: &RowsFile) -> Result<u64, Ending> {
             .await;
         match outcome.result {
             Ok(result) => {
-                if statement.counts {
+                if statement.kind == StatementKind::Counts {
                     rows = rows.saturating_add(result.affected.unwrap_or(0));
                 }
             }
@@ -834,13 +847,13 @@ async fn load_own(target: &Target<'_>, file: &RowsFile) -> Result<u64, Ending> {
                     Failure::Unavailable => "the own database could not be reached".to_owned(),
                 };
                 if held.is_open() {
-                    held.end(false).await.ok();
+                    held.finish(Finish::Rollback).await.ok();
                 }
                 return Err(failed(&file.name, &statement.first_line, &error, name));
             }
         }
     }
-    match held.end(true).await {
+    match held.finish(Finish::Commit).await {
         Ok(()) => {}
         Err(Failure::Database { message, .. }) => {
             return Err(failed(&file.name, "", &message, name));

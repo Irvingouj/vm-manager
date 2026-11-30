@@ -216,10 +216,12 @@ fn split_host_port(hostport: &str) -> Result<(String, u16), AddressProblem> {
 /// Percent-decodes one part of the address into UTF-8. A refusal names the
 /// part and never repeats it (it may hold the password).
 fn decode(part: &str, what: &'static str) -> Result<String, AddressProblem> {
-    crate::percent::decode_checked(part, false).map_err(|refused| match refused {
-        Refused::BrokenEscape => AddressProblem::BadPercent { part: what },
-        Refused::NotUtf8 => AddressProblem::NotUtf8 { part: what },
-    })
+    crate::percent::decode_checked(part, crate::percent::Plus::Kept).map_err(
+        |refused| match refused {
+            Refused::BrokenEscape => AddressProblem::BadPercent { part: what },
+            Refused::NotUtf8 => AddressProblem::NotUtf8 { part: what },
+        },
+    )
 }
 
 #[cfg(test)]

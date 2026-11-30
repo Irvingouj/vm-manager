@@ -25,7 +25,7 @@ use crate::calendar::{self, rfc3339_micros};
 use crate::page_input::{
     FormError, FormProblem as Unread, PageForm, fields_of, read_pairs_leaving_repeats,
 };
-use crate::registry::ApplicationName;
+use crate::registry::{ApplicationName, Switch};
 use crate::resources::GrantWritten;
 
 type Answer = Response<Full<Bytes>>;
@@ -173,7 +173,7 @@ impl Ingress {
         &self,
         viewer: &Viewer<'_>,
         name: &str,
-        disable: bool,
+        switch: Switch,
         body: PageForm,
     ) -> Answer {
         match body.bytes().await {
@@ -196,12 +196,12 @@ impl Ingress {
                 );
             }
         }
-        match self.api.switch(viewer.user, name, disable).await {
+        match self.api.switch(viewer.user, name, switch).await {
             Ok(Some((_, changed))) => {
-                let notice = match (changed, disable) {
+                let notice = match (changed, switch) {
                     (false, _) => Notice::Nothing,
-                    (true, true) => Notice::Disabled,
-                    (true, false) => Notice::Enabled,
+                    (true, Switch::Disable) => Notice::Disabled,
+                    (true, Switch::Enable) => Notice::Enabled,
                 };
                 pages::see_other(&format!("/applications/{name}?changed={}", notice.word()))
             }

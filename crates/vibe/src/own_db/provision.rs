@@ -7,7 +7,7 @@ use crate::credentials::{
     NotServed, Password as WhichPassword, open_own_password, seal_own_password,
 };
 use crate::log;
-use crate::platform_db::{Connection, DbError, FromRow, Ident, Literal, Verbatim, sql};
+use crate::platform_db::{Connection, DbError, FromRow, Ident, Literal, SearchPath, Verbatim, sql};
 
 use super::known::{FACTS, Facts, Known, Names, REPLACEMENT_EVERY, Secret, verifiers};
 use super::problem::{Problem, steps};
@@ -60,7 +60,7 @@ impl OwnDatabases {
         // The forgetting `forget` last did: a replacement began before it
         // must not put the own database back.
         let generation = self.generation(application);
-        held.mention(application, false);
+        held.mention(application, crate::log::Mention::OncePerMinute);
         if held.problem != NotServed::DoesNotOpen {
             return Err(Problem::NotServed);
         }
@@ -684,14 +684,19 @@ impl OwnDatabases {
         names: &Names,
         known: &Known,
     ) -> Result<Connection, Problem> {
-        self.connect(names, &names.platform, &known.platform_password, true)
-            .await
-            .map_err(|e| Problem::unavailable(steps::CONNECT, &e))
+        self.connect(
+            names,
+            &names.platform,
+            &known.platform_password,
+            SearchPath::Pinned,
+        )
+        .await
+        .map_err(|e| Problem::unavailable(steps::CONNECT, &e))
     }
 
     /// A connection to the own database, logged in as `role`.
-    /// `pinned`: the session's search path is set in the startup packet to
-    /// the catalog alone (`pg_catalog, pg_temp`), which no setting of the
+    /// `search_path`: [`SearchPath::Pinned`] sets the session's search path in
+    /// the startup packet to the catalog alone (`pg_catalog, pg_temp`), which no setting of the
     /// database's or the role's (`ALTER DATABASE ... SET`, `ALTER ROLE ...
     /// SET`) overrides, so that nothing of the Application's (a function,
     /// an operator or a type in `public`) is found by a statement of the
@@ -702,7 +707,7 @@ impl OwnDatabases {
         names: &Names,
         role: &str,
         password: &Secret,
-        pinned: bool,
+        search_path: SearchPath,
     ) -> Result<Connection, DbError> {
         let mut config = Config::new();
         config
@@ -713,7 +718,7 @@ impl OwnDatabases {
             .dbname(&names.database)
             .application_name("vibe")
             .connect_timeout(CONNECT_TIMEOUT);
-        config.options(crate::platform_db::startup_options(pinned, None));
+        config.options(crate::platform_db::startup_options(search_path, None));
         Connection::open(&config, CONNECT_TIMEOUT).await
     }
 

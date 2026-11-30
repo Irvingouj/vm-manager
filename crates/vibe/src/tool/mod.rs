@@ -114,12 +114,32 @@ Exit codes:
 
 With --json, standard output is one JSON object; a command that does not end with 0 prints { \"error\": { \"reason\", \"message\" } } there.";
 
-/// `--json`, which every command of the tool takes.
+/// `--json`, which every command of the tool takes. The flag is the command
+/// line's contract; what is read after parsing is [`Output::format`].
 #[derive(clap::Args)]
 pub struct Output {
     /// Print exactly one JSON object on standard output.
     #[arg(long)]
     pub json: bool,
+}
+
+/// What a command prints on standard output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    /// Words for a person.
+    Words,
+    /// JSON.
+    Json,
+}
+
+impl Output {
+    pub fn format(&self) -> Format {
+        if self.json {
+            Format::Json
+        } else {
+            Format::Words
+        }
+    }
 }
 
 /// `vibe sign-in`.
@@ -567,16 +587,19 @@ pub fn run(command: Command) -> ExitCode {
                     Command::Dev(args) => local::dev(&args).await,
                     Command::Local(args) => local::local(&args).await,
                     Command::Show(args) => sharing::show(&args).await,
-                    Command::Share(args) => sharing::change(sharing::Change::Share, &args).await,
+                    Command::Share(args) => {
+                        sharing::change(sharing::Change::Share, args.changed()).await
+                    }
                     Command::Unshare(args) => {
-                        sharing::change(sharing::Change::Unshare, &args).await
+                        sharing::change(sharing::Change::Unshare, args.changed()).await
                     }
                     Command::Contributors(args) => match &args.command {
                         ContributorsCommand::Add(args) => {
-                            sharing::change(sharing::Change::AddContributors, args).await
+                            sharing::change(sharing::Change::AddContributors, args.changed()).await
                         }
                         ContributorsCommand::Remove(args) => {
-                            sharing::change(sharing::Change::RemoveContributors, args).await
+                            sharing::change(sharing::Change::RemoveContributors, args.changed())
+                                .await
                         }
                     },
                 }
@@ -1085,14 +1108,21 @@ fn listed(texts: &[Theirs], between: &str) -> String {
     joined
 }
 
-fn who_in_words(domain: &str, user: &Theirs, groups: &[Theirs], administrator: bool) -> String {
+/// What a signed-in person is on the platform.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Standing {
+    Member,
+    PlatformAdministrator,
+}
+
+fn who_in_words(domain: &str, user: &Theirs, groups: &[Theirs], standing: Standing) -> String {
     let mut text = format!("Signed in to {domain} as {user}");
     if groups.is_empty() {
         text.push_str(", in no Group.\n");
     } else {
         say!(text, ", in the Groups {}.", listed(groups, ", "));
     }
-    if administrator {
+    if standing == Standing::PlatformAdministrator {
         text.push_str("You are a Platform administrator.\n");
     }
     text
@@ -1161,7 +1191,11 @@ async fn sign_in(args: &SignInArgs) -> Result<Done, Ending> {
             let answer = browser::sign_in(
                 &at,
                 address,
-                args.no_browser,
+                if args.no_browser {
+                    browser::Opening::AddressOnly
+                } else {
+                    browser::Opening::Browser
+                },
                 std::time::Duration::from_secs(args.timeout),
             )
             .await?;
@@ -1194,7 +1228,11 @@ async fn sign_in(args: &SignInArgs) -> Result<Done, Ending> {
         &kept.domain,
         &kept.user,
         &kept.groups,
-        made.platform_administrator,
+        if made.platform_administrator {
+            Standing::PlatformAdministrator
+        } else {
+            Standing::Member
+        },
     );
     say!(
         text,
@@ -1310,7 +1348,11 @@ async fn whoami() -> Result<Done, Ending> {
             &kept.domain,
             &me.user,
             &me.groups,
-            me.platform_administrator,
+            if me.platform_administrator {
+                Standing::PlatformAdministrator
+            } else {
+                Standing::Member
+            },
         ),
     )?)
 }

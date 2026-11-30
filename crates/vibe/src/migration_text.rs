@@ -161,7 +161,14 @@ pub fn statements(sql: &str) -> Result<Vec<Range<usize>>, Refusal> {
                     "the statement on line {} ({}) is {}: it controls the transaction. The platform applies all of a Version's migrations in one transaction that it begins and commits itself, so that the Version applies whole or not at all; remove the statement (a migration that fails is undone with everything else of the Version)",
                     line_of(sql, here),
                     excerpt(text),
-                    control_words(control.kind(), control.chain),
+                    control_words(
+                        control.kind(),
+                        if control.chain {
+                            Chain::Chained
+                        } else {
+                            Chain::Plain
+                        },
+                    ),
                 ),
             });
         }
@@ -291,16 +298,23 @@ fn excerpt(text: &str) -> String {
     format!("\"{cut}...\"")
 }
 
+/// Whether a `COMMIT` or `ROLLBACK` says `AND CHAIN`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Chain {
+    Chained,
+    Plain,
+}
+
 /// What a transaction statement does, in Postgres's words.
-fn control_words(kind: TransactionStmtKind, chain: bool) -> &'static str {
+fn control_words(kind: TransactionStmtKind, chain: Chain) -> &'static str {
     match (kind, chain) {
         (TransactionStmtKind::TransStmtBegin | TransactionStmtKind::TransStmtStart, _) => {
             "BEGIN or START TRANSACTION"
         }
-        (TransactionStmtKind::TransStmtCommit, false) => "COMMIT or END",
-        (TransactionStmtKind::TransStmtCommit, true) => "COMMIT AND CHAIN",
-        (TransactionStmtKind::TransStmtRollback, false) => "ROLLBACK or ABORT",
-        (TransactionStmtKind::TransStmtRollback, true) => "ROLLBACK AND CHAIN",
+        (TransactionStmtKind::TransStmtCommit, Chain::Plain) => "COMMIT or END",
+        (TransactionStmtKind::TransStmtCommit, Chain::Chained) => "COMMIT AND CHAIN",
+        (TransactionStmtKind::TransStmtRollback, Chain::Plain) => "ROLLBACK or ABORT",
+        (TransactionStmtKind::TransStmtRollback, Chain::Chained) => "ROLLBACK AND CHAIN",
         (TransactionStmtKind::TransStmtSavepoint, _) => "SAVEPOINT",
         (TransactionStmtKind::TransStmtRelease, _) => "RELEASE SAVEPOINT",
         (TransactionStmtKind::TransStmtRollbackTo, _) => "ROLLBACK TO SAVEPOINT",

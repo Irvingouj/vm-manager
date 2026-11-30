@@ -29,8 +29,8 @@ use tokio::time::{Instant, timeout, timeout_at};
 
 use super::oid;
 use super::{
-    Failure, IdentityKey, Isolation, Label, Level, Limit, Limits, Param, Rows, Target, Values,
-    identity,
+    Failure, Finish, IdentityKey, Isolation, Label, Level, Limit, Limits, Param, Rows, Target,
+    Values, identity,
 };
 
 /// The largest message other than a row that is read. A larger one is a
@@ -173,18 +173,58 @@ pub(super) struct Run {
     pub(super) sent: Option<Instant>,
     /// When it ended.
     pub(super) ended: Instant,
-    /// Whether the connection is clean and may serve another operation.
-    pub(super) reusable: bool,
+    /// What is left of the connection.
+    pub(super) left: Left,
     /// The connection did not come back within the grace period after a
     /// cancel: its backend must be ended from another connection.
     pub(super) stuck: Option<i32>,
+}
+
+/// What is left of a connection after an operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Left {
+    /// Not to be used again.
+    Closed,
     /// The connection failed before the server answered anything: it was
     /// probably closed while idle, and the statement may be tried on a new
     /// one.
-    pub(super) stale: bool,
+    Stale,
+    /// Clean: it may serve another operation (a transaction left open, with
+    /// its next statement).
+    Reusable,
     /// In a transaction left open ([`Connection::statement`]): Postgres has
-    /// it aborted, after a statement it refused.
-    pub(super) aborted: bool,
+    /// it aborted, after a statement it refused; usable for the rest.
+    Aborted,
+}
+
+impl Left {
+    /// Whether the connection may serve another operation.
+    pub(super) fn is_reusable(self) -> bool {
+        matches!(self, Self::Reusable | Self::Aborted)
+    }
+}
+
+/// Whether a transaction's ending is the host's own checked commit (a
+/// read-write transaction on an own database, blackbox/CONTRACT.md, "What a
+/// migration leaves behind").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Checking {
+    Unchecked,
+    Checked,
+}
+
+impl Checking {
+    fn is_checked(self) -> bool {
+        self == Self::Checked
+    }
+}
+
+/// Whether the server has answered anything yet, so that a failure now is
+/// not a stale connection's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Heard {
+    Nothing,
+    Something,
 }
 
 pub(super) struct Connection {
@@ -407,12 +447,12 @@ impl Connection {
                     Ok(Ok(transaction_key)) => transaction_key,
                     Ok(Err(Exchange::Stale)) => {
                         return Run {
-                            stale: true,
-                            ..self.ended(Err(Failure::Unavailable), None, false)
+                            left: Left::Stale,
+                            ..self.ended(Err(Failure::Unavailable), None, Left::Closed)
                         };
                     }
                     Ok(Err(Exchange::Failed | Exchange::Refused | Exchange::TimedOut)) | Err(_) => {
-                        return self.ended(Err(Failure::Unavailable), None, false);
+                        return self.ended(Err(Failure::Unavailable), None, Left::Closed);
                     }
                 };
                 let label = operation.label;
@@ -423,11 +463,11 @@ impl Connection {
                     Some(label.request),
                     None,
                 ) else {
-                    return self.ended(Err(Failure::Unavailable), None, false);
+                    return self.ended(Err(Failure::Unavailable), None, Left::Closed);
                 };
                 let ctx = key.attach(&transaction_key, &who);
                 if encode_attached(&ctx, operation, &mut out).is_err() {
-                    return self.ended(Err(Failure::Unavailable), None, false);
+                    return self.ended(Err(Failure::Unavailable), None, Left::Closed);
                 }
                 1
             }
@@ -435,7 +475,7 @@ impl Connection {
                 if encode_operation(operation, &mut out).is_err() {
                     // The text holds a NUL; checked before, so not expected
                     // here.
-                    return self.ended(Err(Failure::Unavailable), None, false);
+                    return self.ended(Err(Failure::Unavailable), None, Left::Closed);
                 }
                 2
             }
@@ -444,17 +484,25 @@ impl Connection {
             return Run {
                 // After the key's round trip the server has answered: the
                 // connection was not stale, it broke.
-                stale: host_left == 2,
-                ..self.ended(Err(Failure::Unavailable), None, false)
+                left: if host_left == 2 {
+                    Left::Stale
+                } else {
+                    Left::Closed
+                },
+                ..self.ended(Err(Failure::Unavailable), None, Left::Closed)
             };
         }
         let sent = Instant::now();
         let deadline = sent + limits.statement;
         let mut result = Reading::new(limits, host_left, operation.values);
         // After the key's round trip, the server has answered already.
-        let answered = host_left < 2;
+        let heard = if host_left < 2 {
+            Heard::Something
+        } else {
+            Heard::Nothing
+        };
         let status = match self
-            .read_answer(&mut result, &mut out, sent, deadline, answered, limits)
+            .read_answer(&mut result, &mut out, sent, deadline, heard, limits)
             .await
         {
             Answered::Ready(status) => status,
@@ -468,20 +516,32 @@ impl Connection {
         // server is somewhere unexpected) it is closed, which rolls back.
         let ran_or_refused = matches!(result, Ok(_) | Err(Failure::Database { .. }));
         if !(matches!(status, b'T' | b'E' | b'I') && ran_or_refused) {
-            return self.ended(result, Some(sent), false);
+            return self.ended(result, Some(sent), Left::Closed);
         }
-        let commit = result.is_ok();
+        let finish = if result.is_ok() {
+            Finish::Commit
+        } else {
+            Finish::Rollback
+        };
         // A write on an own database is committed only after the check
         // (blackbox/CONTRACT.md, "What a migration leaves behind").
-        let checked = operation.key.is_some() && operation.level == Level::Write;
-        let (ending, clean) = self.end_transaction(commit, checked, limits.grace).await;
+        let checking = if operation.key.is_some() && operation.level == Level::Write {
+            Checking::Checked
+        } else {
+            Checking::Unchecked
+        };
+        let (ending, clean) = self.end_transaction(finish, checking, limits.grace).await;
         let result = match (result, ending) {
             (Ok(_), Err(failure)) => Err(failure),
             (result, _) => result,
         };
         Run {
             ended: statement_ended,
-            ..self.ended(result, Some(sent), clean)
+            ..self.ended(
+                result,
+                Some(sent),
+                if clean { Left::Reusable } else { Left::Closed },
+            )
         }
     }
 
@@ -489,7 +549,7 @@ impl Connection {
     /// ready again: its transaction status ([`Answered::Ready`]). Past `deadline`, or past the row
     /// or byte limit, the statement is stopped ([`Connection::stop`]); a
     /// connection that fails is given up. Either way the run is answered
-    /// whole, as [`Answered::Over`]. `answered`: the server has answered something
+    /// whole, as [`Answered::Over`]. `heard`: the server has answered something
     /// already (so a failure now is not a stale connection's).
     async fn read_answer(
         &mut self,
@@ -497,9 +557,10 @@ impl Connection {
         out: &mut BytesMut,
         sent: Instant,
         deadline: Instant,
-        mut answered: bool,
+        heard: Heard,
         limits: &Limits,
     ) -> Answered {
+        let mut answered = heard == Heard::Something;
         loop {
             let row_limit = result.bytes_left();
             let incoming = match timeout_at(deadline, self.receive(row_limit)).await {
@@ -507,8 +568,12 @@ impl Connection {
                 Ok(Err(_)) => {
                     let failure = Err(Failure::Unavailable);
                     return Answered::Over(Run {
-                        stale: !answered,
-                        ..self.ended(failure, if answered { Some(sent) } else { None }, false)
+                        left: if answered { Left::Closed } else { Left::Stale },
+                        ..self.ended(
+                            failure,
+                            if answered { Some(sent) } else { None },
+                            Left::Closed,
+                        )
                     });
                 }
                 Err(_) => return Answered::Over(self.stop(Limit::Time, sent, limits.grace).await),
@@ -521,7 +586,7 @@ impl Connection {
                         return Answered::Over(self.ended(
                             Err(Failure::Unavailable),
                             Some(sent),
-                            false,
+                            Left::Closed,
                         ));
                     }
                 }
@@ -533,7 +598,7 @@ impl Connection {
                     return Answered::Over(self.ended(
                         Err(Failure::Unavailable),
                         Some(sent),
-                        false,
+                        Left::Closed,
                     ));
                 }
             }
@@ -587,7 +652,14 @@ impl Connection {
                     Exchange::Stale
                 }
             })?;
-            match self.host_answer(answered).await? {
+            match self
+                .host_answer(if answered {
+                    Heard::Something
+                } else {
+                    Heard::Nothing
+                })
+                .await?
+            {
                 b'T' => Ok(()),
                 _ => Err(Exchange::Failed),
             }
@@ -612,7 +684,7 @@ impl Connection {
             encode_host(begin_of(level, isolation), &[], &mut out).map_err(|_| Exchange::Failed)?;
             frontend::sync(&mut out);
             self.send(&mut out).await.map_err(|_| Exchange::Stale)?;
-            match self.host_answer(false).await? {
+            match self.host_answer(Heard::Nothing).await? {
                 b'T' => Ok(()),
                 _ => Err(Exchange::Failed),
             }
@@ -624,7 +696,8 @@ impl Connection {
 
     /// Reads the answer to statements of the host's own, up to the Sync:
     /// the transaction status, or `Failed` if any of them failed.
-    async fn host_answer(&mut self, mut answered: bool) -> Result<u8, Exchange> {
+    async fn host_answer(&mut self, heard: Heard) -> Result<u8, Exchange> {
+        let mut answered = heard == Heard::Something;
         let mut failed = false;
         loop {
             let incoming = match self.receive(MAX_MESSAGE).await {
@@ -662,16 +735,23 @@ impl Connection {
     ) -> Run {
         let mut out = BytesMut::new();
         if encode_statement(statement.sql, statement.params, &mut out).is_err() {
-            return self.ended(Err(Failure::Unavailable), None, false);
+            return self.ended(Err(Failure::Unavailable), None, Left::Closed);
         }
         if self.send(&mut out).await.is_err() {
-            return self.ended(Err(Failure::Unavailable), None, false);
+            return self.ended(Err(Failure::Unavailable), None, Left::Closed);
         }
         let sent = Instant::now();
         let deadline = (sent + limits.statement).min(cap);
         let mut result = Reading::new(limits, 0, statement.values);
         let status = match self
-            .read_answer(&mut result, &mut out, sent, deadline, true, limits)
+            .read_answer(
+                &mut result,
+                &mut out,
+                sent,
+                deadline,
+                Heard::Something,
+                limits,
+            )
             .await
         {
             Answered::Ready(status) => status,
@@ -683,10 +763,12 @@ impl Connection {
         // the host cannot read) and the transaction is given up.
         let ran_or_refused = matches!(result, Ok(_) | Err(Failure::Database { .. }));
         let open = matches!(status, b'T' | b'E') && ran_or_refused;
-        Run {
-            aborted: status == b'E',
-            ..self.ended(result, Some(sent), open)
-        }
+        let left = match (open, status == b'E') {
+            (false, _) => Left::Closed,
+            (true, true) => Left::Aborted,
+            (true, false) => Left::Reusable,
+        };
+        self.ended(result, Some(sent), left)
     }
 
     /// Stops what the connection is doing, as [`Connection::stop`] does,
@@ -746,15 +828,13 @@ impl Connection {
         }
     }
 
-    fn ended(&self, result: Result<Rows, Failure>, sent: Option<Instant>, reusable: bool) -> Run {
+    fn ended(&self, result: Result<Rows, Failure>, sent: Option<Instant>, left: Left) -> Run {
         Run {
             result,
             sent,
             ended: Instant::now(),
-            reusable,
+            left,
             stuck: None,
-            stale: false,
-            aborted: false,
         }
     }
 
@@ -774,15 +854,16 @@ impl Connection {
     /// is only a warning after a commit).
     pub(super) async fn end_transaction(
         &mut self,
-        commit: bool,
-        checked: bool,
+        finish: Finish,
+        checking: Checking,
         limit: Duration,
     ) -> (Result<(), Failure>, bool) {
+        let checked = checking.is_checked();
         let mut out = BytesMut::new();
-        let queries: &[&str] = match (commit, checked) {
-            (true, true) => &[CHECKED_COMMIT, "ROLLBACK", "DISCARD ALL"],
-            (true, false) => &["COMMIT", "DISCARD ALL"],
-            (false, _) => &["ROLLBACK", "DISCARD ALL"],
+        let queries: &[&str] = match (finish, checking) {
+            (Finish::Commit, Checking::Checked) => &[CHECKED_COMMIT, "ROLLBACK", "DISCARD ALL"],
+            (Finish::Commit, Checking::Unchecked) => &["COMMIT", "DISCARD ALL"],
+            (Finish::Rollback, _) => &["ROLLBACK", "DISCARD ALL"],
         };
         for query in queries {
             if frontend::query(query, &mut out).is_err() {
@@ -852,10 +933,8 @@ impl Connection {
                     result: Err(Failure::Limit(limit)),
                     sent: Some(sent),
                     ended,
-                    reusable: false,
+                    left: Left::Closed,
                     stuck: self.process_id,
-                    stale: false,
-                    aborted: false,
                 };
             }
         }
@@ -863,10 +942,8 @@ impl Connection {
             result: Err(Failure::Limit(limit)),
             sent: Some(sent),
             ended,
-            reusable: false,
+            left: Left::Closed,
             stuck: if back { None } else { self.process_id },
-            stale: false,
-            aborted: false,
         }
     }
 

@@ -28,7 +28,7 @@ Begun by a delegated model and stopped before its end; what it left was reviewed
 
 ## Round 2b: the harness and the repository (in a second worktree, merged)
 
-- **Structure tests** (files only, a second each): `structure_blackbox_alone` (nothing `blackbox` reaches in `Cargo.lock` is a package of this repository; the gate's `cargo tree` in bash is gone and `release_gate_browser`'s list of the gate's steps with it), `structure_adrs` (numbered once each without a gap, each with a status), `structure_versions` (Rust's version in three files, Postgres's major in four).
+- **Structure tests** (files only, a second each): `structure_blackbox_alone` (nothing `blackbox` reaches in `Cargo.lock` is a package of this repository; the gate's `cargo tree` in bash is gone and `release_gate_browser`'s list of the gate's steps with it), `structure_adrs` (numbered once each without a gap, each with a status), `structure_versions` (Rust's version in three files, Postgres's major in four). `structure_states` (a state a caller picks is an enum, never a bool; counted tables; ADR 0037). `structure_sql` (SQL text is a literal, a constant or a typed statement; no quoting by hand; user SQL passed on is a `Verbatim`; counted tables; ADR 0038).
 - **The rig**: nineteen `pub` items nothing used are gone (each looked for in all three checkouts in use); six helpers that test files each wrote for themselves are the rig's (31 files, 400 lines out, 159 in).
 - **Scripts**: `scripts/package-version.sh` is the one reading of the package's version.
 - **Documents**: the README names no one release; the seven early decision records say `accepted`; `prototypes/execution-core/runtime-snapshot.bin` is gone (its removal is in the commit of the six helpers, by a slip of staging).

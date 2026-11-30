@@ -48,7 +48,7 @@ use crate::config::Login;
 use crate::credentials::NotServed;
 use crate::hidden::HiddenText;
 use crate::oplog::LoggedEntry;
-use crate::registry::ApplicationName;
+use crate::registry::{ApplicationName, Switch};
 use crate::resources::{Group, ResourceKind, Warning, WarningReason};
 
 /// The variable that holds the client secret.
@@ -497,8 +497,8 @@ pub async fn admin(args: &AdminArgs) -> Result<Done, Ending> {
     match &args.command {
         AdminCommand::ConnectOidc(args) => connect_oidc(args).await,
         AdminCommand::Applications(args) => applications(args).await,
-        AdminCommand::Disable(args) => switch(args, true).await,
-        AdminCommand::Enable(args) => switch(args, false).await,
+        AdminCommand::Disable(args) => switch(args, Switch::Disable).await,
+        AdminCommand::Enable(args) => switch(args, Switch::Enable).await,
         AdminCommand::OperationLog(args) => operation_log(args).await,
         AdminCommand::Outbound(args) => match &args.command {
             super::outbound::OutboundAdminCommand::Add(args) => {
@@ -676,8 +676,9 @@ fn entry_words(entry: &EntryView<'_>) -> String {
     "everyone".to_owned()
 }
 
-/// `vibe admin disable` (`disable`) and `vibe admin enable`.
-async fn switch(args: &SwitchArgs, disable: bool) -> Result<Done, Ending> {
+/// `vibe admin disable` ([`Switch::Disable`]) and `vibe admin enable`.
+async fn switch(args: &SwitchArgs, switch: Switch) -> Result<Done, Ending> {
+    let disable = switch == Switch::Disable;
     let kept = signed_in()?;
     let name = args.application.as_str();
     let action = if disable { "disable" } else { "enable" };

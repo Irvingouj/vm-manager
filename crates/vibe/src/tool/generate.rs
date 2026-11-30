@@ -59,7 +59,7 @@ use std::time::Duration;
 use serde::Serialize;
 
 use super::argument::Rejected;
-use super::data_loss::{self, Destroyed, lost, push_statement};
+use super::data_loss::{self, Destroyed, Rows, lost, push_statement};
 use super::drizzle::{self, Journal, Outcome};
 use super::project_tools::{
     Bounded, Cx, DEFAULT_TIMEOUT, Scratch, Signals, Who, drizzle_kit, node_is_there,
@@ -247,8 +247,8 @@ async fn decided(
         stage.set(Stage::InStep);
         match drizzle::generate(&cx, &kit, &[], &WHO).await? {
             Outcome::InStep => {}
-            Outcome::Written(_) => return Err(behind(false)),
-            Outcome::Asked => return Err(behind(true)),
+            Outcome::Written(_) => return Err(behind(Question::None)),
+            Outcome::Asked => return Err(behind(Question::Asked)),
             other => return Err(stopped(other)),
         }
         extra.push(OsStr::new("--custom"));
@@ -267,7 +267,16 @@ async fn decided(
             stage.set(Stage::Reading);
             let mut written = written.into_iter();
             match (written.next(), written.next()) {
-                (Some(file), None) => read_generated(&cx, &file, args.allow_data_loss).map(Some),
+                (Some(file), None) => read_generated(
+                    &cx,
+                    &file,
+                    if args.allow_data_loss {
+                        Loss::Allowed
+                    } else {
+                        Loss::Refused
+                    },
+                )
+                .map(Some),
                 _ => Err(failed("drizzle-kit wrote more than one migration at once")),
             }
         }
@@ -309,8 +318,26 @@ fn failed(what: &str) -> Ending {
 }
 
 /// `--empty` while the schema is not in step.
-fn behind(asked: bool) -> Ending {
-    let question = if asked {
+/// Whether a migration that destroys data may be written.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Loss {
+    /// It may: the Builder said so.
+    Allowed,
+    /// It may not: the command stops for it.
+    Refused,
+}
+
+/// Whether drizzle-kit has a question about the change.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Question {
+    /// It has none.
+    None,
+    /// It has one.
+    Asked,
+}
+
+fn behind(question: Question) -> Ending {
+    let question = if question == Question::Asked {
         " (and drizzle-kit has a question about the change: run vibe generate without --empty to see how to make it)"
     } else {
         ""
@@ -334,7 +361,7 @@ fn rename_not_generated() -> Ending {
 
 /// What `drizzle-kit` wrote in the copy for the migration `file` (a `.sql`
 /// file's name), read and decided on.
-fn read_generated(cx: &Cx<'_>, file: &str, allow_data_loss: bool) -> Result<Migration, Ending> {
+fn read_generated(cx: &Cx<'_>, file: &str, loss: Loss) -> Result<Migration, Ending> {
     let copy = cx.copy();
     let meta = copy.join("meta");
     let tag = file.strip_suffix(".sql").unwrap_or(file).to_owned();
@@ -388,10 +415,10 @@ fn read_generated(cx: &Cx<'_>, file: &str, allow_data_loss: bool) -> Result<Migr
             .ok()
             .flatten()
         },
-        false,
+        Rows::Ignored,
     );
     let (destroyed, texts) = (decision.destroyed, decision.statements);
-    if !destroyed.is_empty() && !allow_data_loss {
+    if !destroyed.is_empty() && loss == Loss::Refused {
         return Err(data_loss_ending(&destroyed, &texts));
     }
     Ok(Migration {

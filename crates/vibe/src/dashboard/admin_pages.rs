@@ -20,7 +20,7 @@ use hyper::StatusCode;
 use maud::{Markup, html};
 use url::form_urlencoded;
 
-use super::pages::{self, Person, Viewer, disabled_mark, not_deployed, thousands, when};
+use super::pages::{self, Person, Records, Viewer, disabled_mark, not_deployed, thousands, when};
 use crate::api::{AdminResourceView, LogQuery};
 use crate::credentials::NotServed;
 use crate::oidc::connection::Stored;
@@ -323,7 +323,7 @@ pub(crate) fn every_application(
         } @else {
             div.empty { p.first { "There is no Application after this place in the list." } }
         }
-        (pager("/admin/applications", after.is_some(), next))
+        (pager("/admin/applications", after, next))
     };
     section_page(
         StatusCode::OK,
@@ -337,11 +337,11 @@ pub(crate) fn every_application(
 /// The pages' links under a list at `path`: back to the first page when
 /// the page is not the first (`after`), on to the next one when there is
 /// one (`next`, the place it starts after). Nothing when neither is.
-fn pager(path: &str, after: bool, next: Option<&str>) -> Markup {
+fn pager(path: &str, after: Option<&str>, next: Option<&str>) -> Markup {
     html! {
-        @if after || next.is_some() {
+        @if after.is_some() || next.is_some() {
             nav.pages aria-label="Pages" {
-                @if after {
+                @if after.is_some() {
                     a.btn data-vm-first href=(path) {
                         (Icon::Back.svg())
                         "The first page"
@@ -409,7 +409,7 @@ fn admin_card(
     application: &AdminApplication,
     declared: Option<&DeclaredAccess>,
     more: usize,
-    records: bool,
+    records: Records,
 ) -> Markup {
     let name = application.name.as_str();
     let serving = application
@@ -1130,7 +1130,7 @@ pub(crate) fn resources(
                 }
             }
         }
-        (pager(RESOURCES_PATH, after.is_some(), read.next.as_deref()))
+        (pager(RESOURCES_PATH, after, read.next.as_deref()))
     };
     section_page(
         StatusCode::OK,
@@ -1362,8 +1362,8 @@ fn grant_form(resource_name: &str, kind: ResourceKind, form: &GrantForm) -> Mark
             ("write", "Write"),
         ]
     };
-    let described = |help: &'static str, error: &'static str, has: bool| -> String {
-        if has {
+    let described = |help: &'static str, error: &'static str, words: Option<&str>| -> String {
+        if words.is_some() {
             format!("{help} {error}")
         } else {
             help.to_owned()
@@ -1376,7 +1376,7 @@ fn grant_form(resource_name: &str, kind: ResourceKind, form: &GrantForm) -> Mark
                 p.help id="group-help" { "Written exactly as the company's directory names it." }
                 div.control {
                     input id="group" type="text" name="group" value=(form.group) autocomplete="off" spellcheck="false"
-                        aria-describedby=(described("group-help", "group-error", form.group_error.is_some()))
+                        aria-describedby=(described("group-help", "group-error", form.group_error.as_deref()))
                         aria-invalid=[form.group_error.is_some().then_some("true")];
                 }
                 @if let Some(words) = &form.group_error { (field_error("group", words)) }
@@ -1385,7 +1385,7 @@ fn grant_form(resource_name: &str, kind: ResourceKind, form: &GrantForm) -> Mark
                 label for="access" { "Access" }
                 div.control {
                     select id="access" name="access"
-                        aria-describedby=(described("access-help", "access-error", form.access_error.is_some()))
+                        aria-describedby=(described("access-help", "access-error", form.access_error.as_deref()))
                         aria-invalid=[form.access_error.is_some().then_some("true")]
                     {
                         @for (value, words) in levels {
@@ -1705,7 +1705,7 @@ mod tests {
             .declared_access
             .as_ref()
             .map(crate::registry::DeclaredAccess::stored);
-        admin_card(application, declared.as_ref(), 0, false).into_string()
+        admin_card(application, declared.as_ref(), 0, Records::NotKept).into_string()
     }
 
     #[test]

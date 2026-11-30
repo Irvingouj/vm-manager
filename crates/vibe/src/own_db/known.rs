@@ -153,10 +153,10 @@ impl Unusable {
     }
 
     /// Writes the `own-database-unusable` record now, unless one was
-    /// written less than a minute ago; `force` writes it whatever was
-    /// written before (the start's record, for each).
-    pub(super) fn mention(&self, application: &str, force: bool) {
-        if !self.said.claim_unless_forced(force, log::MENTION_EVERY) {
+    /// written less than a minute ago; [`log::Mention::Always`] writes it
+    /// whatever was written before (the start's record, for each).
+    pub(super) fn mention(&self, application: &str, how: log::Mention) {
+        if !how.claim(&self.said) {
             return;
         }
         log::report(&OwnDatabaseUnusable {

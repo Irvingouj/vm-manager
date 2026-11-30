@@ -17,7 +17,9 @@ use super::error::{ApiError, Contributing, Taken};
 use super::extract::{
     Administrator, ApiJson, ApiJsonOrEmpty, NoMembers, Sends, Signed, WrongMethod,
 };
-use super::forms::{ChangeIn, CreateIn, FormProblem, GoBackIn, VersionIn, list_form};
+use super::forms::{
+    ChangeIn, CreateIn, FormProblem, GoBackIn, OfContributors, OfSharing, VersionIn, list_form,
+};
 use super::inputs::{ApiQuery, AppName, Named, VersionPath};
 use super::queries::{LogsQuery, VersionsQuery};
 use super::wire::{
@@ -30,7 +32,7 @@ use crate::log;
 use crate::platform_db::DbError;
 use crate::registry::{
     ApplicationName, ApplicationRecord, Change, Changed, Created, Entry, List, Listing, Sent,
-    Standing, WentBack,
+    Standing, Switch, WentBack,
 };
 use crate::user::User;
 use crate::version_number::{GoBack, VersionNumber};
@@ -127,7 +129,7 @@ pub(super) async fn contributors<H: ApiHost>(
     State(host): State<Arc<H>>,
     signed: Signed,
     Named(AppName(name)): Named<AppName>,
-    body: ApiJson<ChangeIn<false>>,
+    body: ApiJson<ChangeIn<OfContributors>>,
 ) -> Result<Answer, ApiError> {
     host.api()
         .changed_list(&signed.user, name.as_str(), List::Contributors, body)
@@ -139,7 +141,7 @@ pub(super) async fn sharing<H: ApiHost>(
     State(host): State<Arc<H>>,
     signed: Signed,
     Named(AppName(name)): Named<AppName>,
-    body: ApiJson<ChangeIn<true>>,
+    body: ApiJson<ChangeIn<OfSharing>>,
 ) -> Result<Answer, ApiError> {
     host.api()
         .changed_list(&signed.user, name.as_str(), List::SharedWith, body)
@@ -245,7 +247,7 @@ pub(super) async fn disable<H: ApiHost>(
     body: ApiJsonOrEmpty<NoMembers>,
 ) -> Result<Answer, ApiError> {
     host.api()
-        .switched(&administrator.user, name.as_str(), true, body)
+        .switched(&administrator.user, name.as_str(), Switch::Disable, body)
         .await
 }
 
@@ -257,7 +259,7 @@ pub(super) async fn enable<H: ApiHost>(
     body: ApiJsonOrEmpty<NoMembers>,
 ) -> Result<Answer, ApiError> {
     host.api()
-        .switched(&administrator.user, name.as_str(), false, body)
+        .switched(&administrator.user, name.as_str(), Switch::Enable, body)
         .await
 }
 
@@ -396,7 +398,7 @@ impl Api {
     /// Contributor, and a Platform administrator. Someone it is only
     /// shared with uses it and does not read how it is made.
     pub(super) fn may_read(&self, standing: Standing, user: &User) -> bool {
-        standing.contributor || self.is_administrator(user)
+        standing.is_contributor() || self.is_administrator(user)
     }
 
     /// `POST /v1/applications/<name>/contributors` and `.../sharing`
@@ -405,18 +407,18 @@ impl Api {
     /// `method-not-allowed` (the route's), `not-a-contributor`, `malformed`;
     /// then the change's own refusals ([`Api::make_change`], which the
     /// Dashboard's changes go through too).
-    pub(super) async fn changed_list<const SHARING: bool>(
+    pub(super) async fn changed_list<W>(
         &self,
         user: &User,
         name: &str,
         list: List,
-        body: ApiJson<ChangeIn<SHARING>>,
+        body: ApiJson<ChangeIn<W>>,
     ) -> Result<Answer, ApiError>
     where
-        ChangeIn<SHARING>: Sends,
+        ChangeIn<W>: Sends + serde::de::DeserializeOwned,
     {
         let standing = self.standing_of(name, user).await?;
-        if !standing.contributor {
+        if !standing.is_contributor() {
             return Err(ApiError::NotAContributor(Contributing::Lists));
         }
         let change = body
@@ -455,7 +457,7 @@ impl Api {
         let Some(standing) = self.standing(name, user).await? else {
             return Ok(ListChanged::NoSuchApplication);
         };
-        if !standing.contributor {
+        if !standing.is_contributor() {
             return Ok(ListChanged::NotAContributor);
         }
         match change {
@@ -521,7 +523,7 @@ impl Api {
         body: ApiJson<VersionIn>,
     ) -> Result<Answer, ApiError> {
         let standing = self.standing_of(name, user).await?;
-        if !standing.contributor {
+        if !standing.is_contributor() {
             return Err(ApiError::NotAContributor(Contributing::SendVersion));
         }
         let version = body
@@ -591,7 +593,7 @@ impl Api {
         body: ApiJson<GoBackIn>,
     ) -> Result<Answer, ApiError> {
         let standing = self.standing_of(name, user).await?;
-        if !standing.contributor {
+        if !standing.is_contributor() {
             return Err(ApiError::NotAContributor(Contributing::GoBack));
         }
         let back = body
@@ -664,7 +666,7 @@ impl Api {
         found.map(|_| ()).ok_or(ApiError::NoApplication)
     }
 
-    /// `POST /v1/applications/<name>/disable` (`disable`) and `/enable`, by
+    /// `POST /v1/applications/<name>/disable` ([`Switch::Disable`]) and `/enable`, by
     /// a Platform administrator (blackbox/CONTRACT.md, "Disabling and
     /// enabling, on the platform's API"). Each read and the write within
     /// [`ADMIN_READ_TIME`].
@@ -672,12 +674,12 @@ impl Api {
         &self,
         user: &User,
         name: &str,
-        disable: bool,
+        switch: Switch,
         body: ApiJsonOrEmpty<NoMembers>,
     ) -> Result<Answer, ApiError> {
         self.existing(name).await?;
         body.read()?;
-        match self.switch(user, name, disable).await? {
+        match self.switch(user, name, switch).await? {
             Some((application, changed)) => Ok(Answer::json(
                 StatusCode::OK,
                 &SwitchedView {
@@ -690,7 +692,7 @@ impl Api {
         }
     }
 
-    /// Disables (`disable`) or enables the Application `name` by `user`,
+    /// Disables ([`Switch::Disable`]) or enables the Application `name` by `user`,
     /// a Platform administrator, as `POST /v1/applications/<name>/disable`
     /// and `/enable` do and the Dashboard's forms do: within
     /// [`ADMIN_READ_TIME`]; `None` for no such Application (also, without
@@ -700,13 +702,13 @@ impl Api {
         &self,
         user: &User,
         name: &str,
-        disable: bool,
+        switch: Switch,
     ) -> Result<Option<(ApplicationRecord, bool)>, DbError> {
         if ApplicationName::new(name).is_err() {
             return Ok(None);
         }
         self.registry
-            .set_disabled(name, disable, user.id.as_str(), ADMIN_READ_TIME)
+            .set_disabled(name, switch, user.id.as_str(), ADMIN_READ_TIME)
             .await
     }
 

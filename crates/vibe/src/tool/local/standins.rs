@@ -39,7 +39,7 @@ use tokio_postgres::Client;
 use super::super::wire::Notice;
 use super::super::{Ending, Exit, resource_folder, resources_folder};
 use super::postgres::{CONNECT_WAIT, HOST, Secret};
-use super::{NoRandomness, PgFailed};
+use super::{NoRandomness, PgFailed, Start};
 use crate::platform_db::{
     Cause, Connection, DatabaseAddress, Ident, Literal, Statement as SqlText, Verbatim, sql,
 };
@@ -748,7 +748,7 @@ fn is_standin_database(name: &str) -> bool {
 /// which holds nothing the run waits for).
 const STATE_WAIT: Duration = Duration::from_secs(30);
 
-/// The pulled Storage Resources' folders made (with `fresh`, emptied but
+/// The pulled Storage Resources' folders made (with [`Start::Fresh`], emptied but
 /// for their marks, as `vibe local reset` says), the folders of those no
 /// longer pulled removed, then each usable one registered through the
 /// installation's own registration. A Resource whose `storage.json` is
@@ -766,7 +766,7 @@ pub(super) async fn register_storages(
     resources: &Arc<Resources>,
     pulled: &[StorageFile],
     unusable: &[String],
-    fresh: bool,
+    start: Start,
     command: &str,
 ) -> Result<Vec<(String, bool)>, Ending> {
     // Copied: the plan owns its names on its own thread; once a bring-up.
@@ -785,7 +785,7 @@ pub(super) async fn register_storages(
         let worker = Arc::clone(&stopped);
         let timed = tokio::time::timeout(
             STATE_WAIT,
-            super::run::off_thread(move || plan(&project, make, &keep, fresh, &words, &worker)),
+            super::run::off_thread(move || plan(&project, make, &keep, start, &words, &worker)),
         )
         .await;
         match timed {
@@ -911,7 +911,7 @@ fn state_stopped(command: &str) -> Ending {
 type Planned = (String, PathBuf, bool);
 
 /// The local state's Storage folders, off the async worker: the `make`
-/// ones made (and, with `fresh`, emptied but for their marks), the `keep`
+/// ones made (and, with [`Start::Fresh`], emptied but for their marks), the `keep`
 /// ones left as they are (a `storage.json` that is not the tool's), and
 /// every other folder under the root removed. No link is followed at
 /// `.vibe`, `.vibe/local`, `.vibe/local/storage` or a Resource's folder:
@@ -923,7 +923,7 @@ fn plan(
     project: &Path,
     make: Vec<String>,
     keep: &[String],
-    fresh: bool,
+    start: Start,
     command: &str,
     stopped: &AtomicBool,
 ) -> Result<Option<Vec<Planned>>, Ending> {
@@ -1028,7 +1028,7 @@ fn plan(
         let existed = fs::symlink_metadata(&folder).is_ok_and(|meta| meta.is_dir());
         fs::create_dir_all(&folder)
             .map_err(|e| failed("a Storage Resource's folder cannot be made", e))?;
-        if fresh && !empty(project, &folder, command, stopped)? {
+        if start == Start::Fresh && !empty(project, &folder, command, stopped)? {
             return Ok(None);
         }
         // `made` is true only when this run made the folder because it was

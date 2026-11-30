@@ -102,6 +102,23 @@ impl Body for Sent {
     }
 }
 
+/// Where a streamed body is in what it gives the connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Flow {
+    /// Nothing is held by the connection that it has not flushed.
+    Flushed,
+    /// A data frame was given to the connection and the body has not been
+    /// `Pending` since: the connection flushes what it holds (the head
+    /// with it) when the body is pending, and not before, so a failure is
+    /// given only after that.
+    Unflushed,
+    /// A failure was seen and is owed to the connection: given at the next
+    /// poll whatever the channel says then (it may say `Pending`, or a
+    /// closed end once its sender is gone, which must never read as a
+    /// clean end).
+    Failed,
+}
+
 /// The body the host itself feeds, as the connection sends it.
 #[derive(Debug)]
 pub struct SentStream {
@@ -109,16 +126,7 @@ pub struct SentStream {
     /// runtime's bound), each at most 64 KiB; an error ends the connection
     /// without a clean end.
     chunks: mpsc::Receiver<Result<Bytes, String>>,
-    /// A data frame was given to the connection and the body has not been
-    /// `Pending` since: the connection flushes what it holds (the head
-    /// with it) when the body is pending, and not before, so a failure is
-    /// given only after that.
-    unflushed: bool,
-    /// A failure was seen and is owed to the connection: given at the next
-    /// poll whatever the channel says then (it may say `Pending`, or a
-    /// closed end once its sender is gone, which must never read as a
-    /// clean end).
-    failed: bool,
+    flow: Flow,
     /// When the last chunk was handed to the connection's writes: the
     /// watchdog's clock (see [`NO_BYTE`]).
     progress: watch::Sender<Instant>,
@@ -151,8 +159,7 @@ impl SentStream {
         }
         Self {
             chunks,
-            unflushed: false,
-            failed: false,
+            flow: Flow::Flushed,
             progress,
             control,
             owned,
@@ -169,35 +176,34 @@ impl Body for SentStream {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
         let this = self.get_mut();
-        if this.failed {
+        if this.flow == Flow::Failed {
             return Poll::Ready(Some(Err(io::Error::other(
                 "the body being sent ended early",
             ))));
         }
         match this.chunks.poll_recv(cx) {
             Poll::Pending => {
-                this.unflushed = false;
+                this.flow = Flow::Flushed;
                 Poll::Pending
             }
             Poll::Ready(None) => Poll::Ready(None),
             Poll::Ready(Some(Ok(bytes))) => {
-                this.unflushed = true;
+                this.flow = Flow::Unflushed;
                 // A change the watchdog sees; nothing waits on the send.
                 let _ = this.progress.send_replace(Instant::now());
                 Poll::Ready(Some(Ok(Frame::data(bytes))))
             }
             Poll::Ready(Some(Err(_))) => {
-                if this.unflushed {
+                if this.flow == Flow::Unflushed {
                     // What came before the failure is in the connection's
                     // buffer, the head with it, and a body that fails now
                     // would lose them: be pending once, so the connection
                     // flushes, and fail when polled again.
-                    this.unflushed = false;
-                    this.failed = true;
+                    this.flow = Flow::Failed;
                     cx.waker().wake_by_ref();
                     return Poll::Pending;
                 }
-                this.failed = true;
+                this.flow = Flow::Failed;
                 Poll::Ready(Some(Err(io::Error::other(
                     "the body being sent ended early",
                 ))))

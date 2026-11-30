@@ -9,7 +9,9 @@ use crate::user::User;
 
 use super::Registry;
 use super::rows::{number_of, recorded_of};
-use super::types::{NewVersion, Sent, Serving, StoredDeclaration, VersionRecord, WentBack};
+use super::types::{
+    LostWrite, NewVersion, Sent, Serving, StoredDeclaration, VersionRecord, WentBack,
+};
 use crate::own_db::Recorded;
 use crate::version_number::{GoBack, VersionNumber};
 
@@ -308,7 +310,7 @@ impl Registry {
             Err(error) => {
                 // The commit may land after this answer (its first
                 // statement took the row's lock): forgotten at once.
-                self.after_lost(name, true);
+                self.after_lost(name, LostWrite::OfExisting);
                 Err(error)
             }
         }
@@ -393,7 +395,7 @@ impl Registry {
             Err(error) => {
                 // The commit may land after this answer: forgotten at once
                 // (the API found the Application before).
-                self.after_lost(name, true);
+                self.after_lost(name, LostWrite::OfExisting);
                 return Err(error);
             }
         };

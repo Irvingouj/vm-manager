@@ -464,6 +464,13 @@ impl Sends for RegisterIn {
     const FORM: &'static str = RESOURCE_FORM;
 }
 
+/// Whether a text may have line ends among its control characters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LineEnds {
+    Allowed,
+    Refused,
+}
+
 /// Bounds of a text of a Resource, as "Registering a database, checked:
 /// What the fields take" gives them.
 /// The text fields of a Resource's body that `text_bounds` checks, each with
@@ -479,7 +486,7 @@ fn text_bounds(
     value: &str,
     min: usize,
     max: usize,
-    line_ends: bool,
+    line_ends: LineEnds,
     field: TextField,
 ) -> Result<(), FormProblem> {
     if value.len() < min || value.len() > max || value.contains('\0') {
@@ -491,7 +498,7 @@ fn text_bounds(
     }
     if value
         .chars()
-        .any(|c| c.is_control() && !(line_ends && (c == '\n' || c == '\r')))
+        .any(|c| c.is_control() && !(line_ends == LineEnds::Allowed && (c == '\n' || c == '\r')))
     {
         return Err(FormProblem::Fixed(match field {
             TextField::Description => "description has a control character other than a line end",
@@ -520,9 +527,15 @@ impl RegisterIn {
     /// The Resource the body asks to register, its fields within their
     /// bounds and the members of its kind there and none of the other's.
     pub(super) fn into_register(self) -> Result<ToRegister, FormProblem> {
-        text_bounds(&self.description, 0, 2_048, true, TextField::Description)?;
-        text_bounds(&self.owner, 1, 256, false, TextField::Owner)?;
-        text_bounds(&self.contact, 1, 256, false, TextField::Contact)?;
+        text_bounds(
+            &self.description,
+            0,
+            2_048,
+            LineEnds::Allowed,
+            TextField::Description,
+        )?;
+        text_bounds(&self.owner, 1, 256, LineEnds::Refused, TextField::Owner)?;
+        text_bounds(&self.contact, 1, 256, LineEnds::Refused, TextField::Contact)?;
         match self.kind {
             ResourceKind::Postgres => {
                 if self.location.is_some() {
@@ -691,22 +704,30 @@ struct EntryIn {
     everyone: Option<bool>,
 }
 
-/// The body of a change of a list: `SHARING` is whom it is shared with
-/// (`everyone` may be an entry), else its Contributors.
+/// The list a body changes is the Contributors.
+pub(super) struct OfContributors;
+
+/// The list a body changes is whom the Application is shared with
+/// (`everyone` may be an entry).
+pub(super) struct OfSharing;
+
+/// The body of a change of a list, of the list `W` names.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct ChangeIn<const SHARING: bool> {
+#[serde(deny_unknown_fields, bound = "")]
+pub(super) struct ChangeIn<W> {
     #[serde(default, deserialize_with = "given")]
     add: Option<AtMost<MAX_ENTRIES_A_CHANGE, ObjectOnly<EntryIn>>>,
     #[serde(default, deserialize_with = "given")]
     remove: Option<AtMost<MAX_ENTRIES_A_CHANGE, ObjectOnly<EntryIn>>>,
+    #[serde(skip)]
+    list: std::marker::PhantomData<fn() -> W>,
 }
 
-impl Sends for ChangeIn<false> {
+impl Sends for ChangeIn<OfContributors> {
     const FORM: &'static str = CONTRIBUTORS_FORM;
 }
 
-impl Sends for ChangeIn<true> {
+impl Sends for ChangeIn<OfSharing> {
     const FORM: &'static str = SHARING_FORM;
 }
 
@@ -746,7 +767,7 @@ impl EntryIn {
     }
 }
 
-impl<const SHARING: bool> ChangeIn<SHARING> {
+impl<W> ChangeIn<W> {
     /// The change of `list`: `add` and `remove` at least one given, 1 to
     /// [`MAX_ENTRIES_A_CHANGE`] entries in all, none in both (an email
     /// compared letter case ignored).
@@ -846,13 +867,13 @@ impl PatchIn {
             ));
         }
         if let Some(text) = &self.description {
-            text_bounds(text, 0, 2_048, true, TextField::Description)?;
+            text_bounds(text, 0, 2_048, LineEnds::Allowed, TextField::Description)?;
         }
         if let Some(text) = &self.owner {
-            text_bounds(text, 1, 256, false, TextField::Owner)?;
+            text_bounds(text, 1, 256, LineEnds::Refused, TextField::Owner)?;
         }
         if let Some(text) = &self.contact {
-            text_bounds(text, 1, 256, false, TextField::Contact)?;
+            text_bounds(text, 1, 256, LineEnds::Refused, TextField::Contact)?;
         }
         Ok(TextChange {
             description: self.description,
@@ -1145,7 +1166,7 @@ mod tests {
     #[test]
     fn a_change_is_counted_and_checked_entry_by_entry() {
         let read = |body: &str, list: List| {
-            ApiJson::<ChangeIn<true>>::parse(body.as_bytes())
+            ApiJson::<ChangeIn<OfSharing>>::parse(body.as_bytes())
                 .map(|c| c.into_change(list).map(|_| ()).map_err(|p| p.to_string()))
         };
         let shared = |body: &str| read(body, List::SharedWith).ok();
@@ -1164,7 +1185,7 @@ mod tests {
         // The element past 100 is refused while the array is read, with the
         // refusal of the count (`400` `malformed`, as the count's was).
         assert!(matches!(
-            ApiJson::<ChangeIn<true>>::parse(format!(r#"{{"add":{many}}}"#).as_bytes()),
+            ApiJson::<ChangeIn<OfSharing>>::parse(format!(r#"{{"add":{many}}}"#).as_bytes()),
             Err(ApiError::Malformed {
                 problem: BodyProblem::TooMany { most: 100, .. },
                 ..

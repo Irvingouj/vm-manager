@@ -28,7 +28,8 @@ mod tests {
     use super::super::wire::{Why as Unreached, every_answer};
     use super::super::{Failed, Kinds, Refusal, Said, fetch};
     use crate::check;
-    use crate::executor::{Rows, Values};
+    use crate::executor::{Affected, Rows, Values};
+    use crate::outbound::ListOf;
     use crate::resources::ResourceKind;
     use crate::storage::key::Rule;
     use crate::storage::{Metadata, Page, Unreachable};
@@ -84,10 +85,10 @@ mod tests {
             fetch::not_https(Some("example.com")),
             fetch::not_https(None),
             fetch::platform_itself("api.example.test"),
-            fetch::not_listed("example.com", false),
+            fetch::not_listed("example.com", ListOf::Installation),
             fetch::address_not_allowed("internal.example.com"),
             fetch::redirected(
-                fetch::not_listed("b.example.com", false),
+                fetch::not_listed("b.example.com", ListOf::Installation),
                 Some("a.example.com"),
             ),
             fetch::redirected(
@@ -226,16 +227,16 @@ mod tests {
     /// same member names, operation by operation.
     fn requests() -> Vec<Value> {
         use super::super::args::{Args, Begin, Call, Shape, read_end, read_history, read_storage};
-        use crate::storage::Position;
         use crate::storage::cursor::Sealer;
+        use crate::storage::{Delimiter, Kind, Position};
         let sealer = Sealer::new(&[0; 32]);
         let cursor = sealer.seal(
             "marketing",
             "reports/",
-            true,
+            Delimiter::Slash,
             &Position {
                 last: "reports/q3.pdf".into(),
-                folder: false,
+                kind: Kind::File,
             },
         );
         let sql = |target: Value| {
@@ -336,7 +337,14 @@ mod tests {
                         rows,
                         affected,
                     }
-                    .into_wire(affected.is_some(), Values::Text),
+                    .into_wire(
+                        if affected.is_some() {
+                            Affected::Included
+                        } else {
+                            Affected::Omitted
+                        },
+                        Values::Text,
+                    ),
                 ))
             };
         let metadata = || Metadata {

@@ -9,7 +9,9 @@ use crate::platform_db::{DbError, FromRow, column};
 
 use super::Registry;
 use super::rows::ReadBack;
-use super::types::{Began, Found, Held, Kept, Lists, Seen, Serving, Stop};
+use super::types::{
+    Began, Found, Held, Kept, Lists, ListsWrittenBy, LostWrite, Seen, Serving, Stop, Switch,
+};
 
 impl Registry {
     /// [`Registry::find`], with the Application's [`Stop`] when memory
@@ -37,13 +39,13 @@ impl Registry {
         }
     }
 
-    /// After memory's disabled state of `name` changed (`disabled`), with
+    /// After memory's disabled state of `name` changed (`switch`), with
     /// [`Registry::held`] written: a disable fires the Application's
     /// [`Stop`]; an enable leaves a fired one behind, so that the next
     /// request gets a new one.
-    fn settle_stop(&self, name: &str, disabled: bool) {
+    fn settle_stop(&self, name: &str, switch: Switch) {
         let mut stops = self.stops.lock();
-        if disabled {
+        if switch == Switch::Disable {
             if let Some(stop) = stops.get(name) {
                 stop.fire();
             }
@@ -163,11 +165,11 @@ impl Registry {
     /// further. An Application memory does not hold that was not just
     /// created (its creation's answer was lost) is held as not known: its
     /// serving Version is read back at a request.
-    pub(super) fn install_lists(&self, name: &str, lists: Lists, created: bool) {
+    pub(super) fn install_lists(&self, name: &str, lists: Lists, by: ListsWrittenBy) {
         let mut all = self.held.write();
         match all.get_mut(name) {
             None => {
-                let held = if created {
+                let held = if by == ListsWrittenBy::Creation {
                     Held::Known(Arc::new(Kept {
                         lists: Arc::new(lists),
                         serving: None,
@@ -236,7 +238,7 @@ impl Registry {
     /// disable of a higher generation fires the Application's [`Stop`] (the
     /// requests in flight hold it) and an enable takes a fired one away. An
     /// Application memory does not hold is held as not known.
-    pub(super) fn install_disabled(&self, name: &str, disabled: bool, generation: i64) {
+    pub(super) fn install_disabled(&self, name: &str, switch: Switch, generation: i64) {
         let mut all = self.held.write();
         match all.get_mut(name) {
             None => {
@@ -247,7 +249,7 @@ impl Registry {
                 let epoch = self.forgotten.fetch_add(1, Ordering::Relaxed);
                 all.insert(Arc::from(name), Held::Unknown { seen, epoch });
                 // Requests begun while it was known hold its stop.
-                self.settle_stop(name, disabled);
+                self.settle_stop(name, switch);
             }
             Some(Held::Known(kept)) => {
                 if kept.disabled_generation < generation {
@@ -255,10 +257,10 @@ impl Registry {
                         lists: Arc::clone(&kept.lists),
                         serving: kept.serving.as_ref().map(Arc::clone),
                         serving_generation: kept.serving_generation,
-                        disabled,
+                        disabled: switch == Switch::Disable,
                         disabled_generation: generation,
                     });
-                    self.settle_stop(name, disabled);
+                    self.settle_stop(name, switch);
                 }
             }
             Some(Held::Unknown { seen, .. }) => {
@@ -270,7 +272,7 @@ impl Registry {
                 // changes nothing.
                 if seen.disabled < generation {
                     seen.disabled = generation;
-                    self.settle_stop(name, disabled);
+                    self.settle_stop(name, switch);
                 }
             }
         }
@@ -282,12 +284,16 @@ impl Registry {
     /// over one memory knows (its writes keep it).
     fn install_read(&self, name: &str, kept: Kept, began: Began) {
         let mut all = self.held.write();
-        let disabled = kept.disabled;
+        let switch = if kept.disabled {
+            Switch::Disable
+        } else {
+            Switch::Enable
+        };
         match all.get_mut(name) {
             None => {
                 if matches!(began, Began::Nothing) {
                     all.insert(Arc::from(name), Held::Known(Arc::new(kept)));
-                    self.settle_stop(name, disabled);
+                    self.settle_stop(name, switch);
                 }
             }
             Some(Held::Known(_)) => {}
@@ -299,7 +305,7 @@ impl Registry {
                     && seen.disabled <= kept.disabled_generation
                 {
                     *held = Held::Known(Arc::new(kept));
-                    self.settle_stop(name, disabled);
+                    self.settle_stop(name, switch);
                 }
             }
         }
@@ -309,9 +315,9 @@ impl Registry {
     /// commit on its way), so the Application is forgotten at once, with
     /// nothing read first that could be earlier than it; requests read it
     /// back once it is settled. A name memory does not hold is held as not
-    /// known only when the database has the Application (`exists`: it was
+    /// known only when the database has the Application ([`LostWrite::OfExisting`]: it was
     /// found there before the write); a lost creation adds nothing.
-    pub(super) fn after_lost(&self, name: &str, exists: bool) {
+    pub(super) fn after_lost(&self, name: &str, lost: LostWrite) {
         log::report(&super::ApplicationUnknown::of_one(name));
         let epoch = self.forgotten.fetch_add(1, Ordering::Relaxed);
         let mut all = self.held.write();
@@ -327,7 +333,7 @@ impl Registry {
                 };
                 *held = Held::Unknown { seen, epoch };
             }
-            None if exists => {
+            None if lost == LostWrite::OfExisting => {
                 let seen = Seen::default();
                 all.insert(Arc::from(name), Held::Unknown { seen, epoch });
             }
