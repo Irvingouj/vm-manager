@@ -1748,7 +1748,7 @@ mod tests {
     use crate::user::User;
     use serde_json::json;
 
-    fn application_declaring(declared: Value) -> AdminApplication {
+    fn application_declaring(declared: serde_json::Value) -> AdminApplication {
         AdminApplication {
             name: "shop".to_owned(),
             description: None,
@@ -1770,27 +1770,24 @@ mod tests {
 
     fn card_html(application: &AdminApplication) -> String {
         let mut out = String::new();
-        admin_card(
-            &mut out,
-            application,
-            application.declared_access.as_ref(),
-            0,
-            false,
-        );
+        let declared = application
+            .declared_access
+            .as_ref()
+            .map(crate::registry::DeclaredAccess::stored);
+        admin_card(&mut out, application, declared.as_ref(), 0, false);
         out
     }
 
     #[test]
-    fn a_declared_kind_is_the_kinds_word_or_escaped_text() {
+    fn a_declared_kind_is_the_kinds_word_and_an_unknown_one_is_not_shown() {
         let hostile = application_declaring(
             json!({ "resources": { "db": { "kind": "\"><script>", "access": "read" } } }),
         );
         let html = card_html(&hostile);
         assert!(!html.contains("<script"), "{html}");
-        assert!(
-            html.contains("data-vm-kind=\"&quot;&gt;&lt;script&gt;\""),
-            "{html}"
-        );
+        // One reader of a stored Declared access: an entry of a kind the
+        // program does not know is used by nobody, so it is not shown.
+        assert!(!html.contains("data-vm-declared-resource"), "{html}");
         let storage = application_declaring(
             json!({ "resources": { "files": { "kind": "storage", "access": "read" } } }),
         );
@@ -1858,7 +1855,7 @@ mod tests {
         let user = administrator();
         let page = crate::api::AdminResourcePage {
             name: ODD.to_owned(),
-            kind: "postgres",
+            kind: crate::resources::ResourceKind::Postgres,
             description: String::new(),
             owner: String::new(),
             contact: String::new(),
