@@ -368,6 +368,11 @@ impl Directory {
             // Another opening is under way: it settles the state itself,
             // and says so when it ends.
             if tokio::time::timeout_at(deadline, ended).await.is_err() {
+                // The same answer the polling loop gave at the deadline: it
+                // looked at `identity()` first on every pass, the last one
+                // after the deadline included, and only then at the
+                // deadline, so a state set by then was answered and none
+                // was `None`.
                 return self.identity();
             }
         }

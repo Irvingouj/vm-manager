@@ -30,25 +30,25 @@ pub const MOST_HEADER_BYTES: usize = 64 * 1024;
 /// a body: the glue pumps a larger one as a stream.
 pub const INLINE_BODY_BYTES: usize = 64 * 1024;
 
-words! {
+listed! {
     /// Why a call's arguments are none: one fixed sentence for each
     /// (`words()`), never naming what was sent. `ALL` is made with the
     /// variants.
-    Problem {
-        Shape => "shape",
-        Url => "url",
-        UrlLong => "url-long",
-        MethodWord => "method-word",
-        MethodType => "method-type",
-        RedirectWord => "redirect-word",
-        RedirectType => "redirect-type",
-        Headers => "headers",
-        HeadersMany => "headers-many",
-        HeaderShape => "header-shape",
-        HeadersBytes => "headers-bytes",
-        HeaderName => "header-name",
-        HeaderValue => "header-value",
-        Body => "body",
+    pub Problem {
+        Shape,
+        Url,
+        UrlLong,
+        MethodWord,
+        MethodType,
+        RedirectWord,
+        RedirectType,
+        Headers,
+        HeadersMany,
+        HeaderShape,
+        HeadersBytes,
+        HeaderName,
+        HeaderValue,
+        Body,
     }
 }
 

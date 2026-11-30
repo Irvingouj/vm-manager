@@ -49,7 +49,6 @@ use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
-use url::Url;
 
 /// The version downloaded.
 pub(super) const VERSION: &str = "18.6.0";
@@ -271,10 +270,12 @@ pub(super) enum Failed {
     NoProgram { url: String, program: &'static str },
     #[error("{} cannot be made", home.display())]
     HomeNotMade { home: PathBuf },
-    #[error("{url} is not an address the tool can download from")]
-    NotAnAddress { url: String },
-    #[error("{url} is neither http:// nor https://")]
-    NotHttp { url: String },
+    /// The mirror (named by its variable, never repeated: it may hold a
+    /// credential) is no address the tool can download from.
+    #[error("{variable} is not an address the tool can download from")]
+    NotAnAddress { variable: &'static str },
+    #[error("{variable} is neither http:// nor https://")]
+    NotHttp { variable: &'static str },
     #[error("{url} redirects to an address that cannot be read")]
     RedirectUnreadable { url: String },
     #[error("{url} redirects to {next}, which is neither https:// nor the mirror's own scheme")]
@@ -363,19 +364,13 @@ pub(super) enum Refused {
 /// The address of `path` below `base` (the operator's mirror, as text): the
 /// base's path without its trailing slashes, then the path's segments, added
 /// as segments so that nothing in the base can become part of the path. A
-/// base that is no address is refused as `NotAnAddress`.
+/// base that is no address is refused as `NotAnAddress`, naming the mirror's
+/// variable and not its text (`config` has refused one the later steps cannot
+/// use before any work begins, so this is a second line of defence).
 fn jar_address(base: &str, path: &str) -> Result<String, Failed> {
-    let not_an_address = || Failed::NotAnAddress {
-        url: base.to_owned(),
-    };
-    let mut url = Url::parse(base).map_err(|_| not_an_address())?;
-    let trimmed = url.path().trim_end_matches('/').to_owned();
-    url.set_path(&trimmed);
-    url.path_segments_mut()
-        .map_err(|()| not_an_address())?
-        .pop_if_empty()
-        .extend(path.split('/'));
-    Ok(url.into())
+    crate::config::below_mirror(base, path).ok_or(Failed::NotAnAddress {
+        variable: crate::config::Variable::LocalPostgresMirror.name(),
+    })
 }
 
 /// Downloads `archive` from `base` (a repository's base address) into
@@ -453,14 +448,14 @@ pub(super) async fn download(
 /// Fetches `url` (following redirects) into the file `into`, and answers
 /// the SHA-256 of what came, in lower-case hex.
 async fn fetch(url: &str, into: &Path) -> Result<String, Failed> {
-    let first: Uri = url.parse().map_err(|_| Failed::NotAnAddress {
-        url: url.to_owned(),
-    })?;
+    // `url` is the mirror's address: a failure here names the variable.
+    let mirror = crate::config::Variable::LocalPostgresMirror.name();
+    let first: Uri = url
+        .parse()
+        .map_err(|_| Failed::NotAnAddress { variable: mirror })?;
     let scheme = first.scheme_str().unwrap_or_default().to_owned();
     if scheme != Scheme::Https.word() && scheme != Scheme::Http.word() {
-        return Err(Failed::NotHttp {
-            url: url.to_owned(),
-        });
+        return Err(Failed::NotHttp { variable: mirror });
     }
     let mut at = first;
     for _ in 0..=MAX_REDIRECTS {
@@ -862,10 +857,14 @@ mod tests {
             jar_address("https://m.example/x?token=1", "a/b").unwrap(),
             "https://m.example/x/a/b?token=1"
         );
+        // The refusal names the variable and never the text (it may hold a
+        // credential).
+        let refused = jar_address("not a url with s3cret", "a/b").unwrap_err();
         assert!(matches!(
-            jar_address("not a url", "a/b"),
-            Err(Failed::NotAnAddress { url }) if url == "not a url"
+            refused,
+            Failed::NotAnAddress { variable } if variable == "VIBE_LOCAL_POSTGRES_MIRROR"
         ));
+        assert!(!refused.to_string().contains("s3cret"));
         assert!(matches!(
             jar_address("mailto:x@y", "a/b"),
             Err(Failed::NotAnAddress { .. })
@@ -889,8 +888,8 @@ mod tests {
             (Failed::UnpackingLost, "the archive could not be unpacked (the unpacking stopped)".into()),
             (Failed::NoProgram { url: "u".into(), program: "initdb" }, "the archive from u has no bin/initdb: it is not a build of Postgres".into()),
             (Failed::HomeNotMade { home: PathBuf::from("/h") }, "/h cannot be made".into()),
-            (Failed::NotAnAddress { url: "u".into() }, "u is not an address the tool can download from".into()),
-            (Failed::NotHttp { url: "u".into() }, "u is neither http:// nor https://".into()),
+            (Failed::NotAnAddress { variable: "V" }, "V is not an address the tool can download from".into()),
+            (Failed::NotHttp { variable: "V" }, "V is neither http:// nor https://".into()),
             (Failed::RedirectUnreadable { url: uri() }, format!("{u} redirects to an address that cannot be read")),
             (Failed::RedirectScheme { url: uri(), next: "ftp://x/".to_owned() }, format!("{u} redirects to ftp://x/, which is neither https:// nor the mirror's own scheme")),
             (Failed::TooManyRedirects { url: "u".into() }, format!("u redirects more than {MAX_REDIRECTS} times")),
