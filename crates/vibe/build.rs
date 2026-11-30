@@ -117,6 +117,10 @@ fn main() -> ExitCode {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a build script is told its folders by cargo in the environment; it is not the program, whose one reader is crate::config"
+)]
 fn build() -> Result<(), Failed> {
     let crate_dir = PathBuf::from(
         std::env::var_os("CARGO_MANIFEST_DIR").ok_or(Failed::NotSet("CARGO_MANIFEST_DIR"))?,

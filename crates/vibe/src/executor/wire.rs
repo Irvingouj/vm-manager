@@ -1012,12 +1012,12 @@ fn encode_labelled_begin(
     label: Label<'_>,
     out: &mut BytesMut,
 ) -> Result<(), WireError> {
-    let shared = [label.user, label.application, label.request];
+    let shared = [label.user.as_str(), label.application, label.request];
     let own;
     let (first, values): (&str, &[&str]) = match label.actor {
         None => (HOST_FIRST_STATEMENT, &shared),
         Some(actor) => {
-            own = [label.user, label.application, label.request, actor];
+            own = [label.user.as_str(), label.application, label.request, actor];
             (HOST_FIRST_STATEMENT_OWN, &own)
         }
     };
@@ -1034,7 +1034,7 @@ fn encode_keyed_begin(
     out: &mut BytesMut,
 ) -> Result<(), WireError> {
     let actor = label.actor.unwrap_or_default();
-    let values = [label.user, label.application, label.request, actor];
+    let values = [label.user.as_str(), label.application, label.request, actor];
     encode_host(begin_of(level, isolation), &[], out)?;
     encode_host(HOST_FIRST_STATEMENT_KEYED, &values, out)
 }

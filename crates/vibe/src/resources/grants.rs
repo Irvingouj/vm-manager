@@ -84,7 +84,7 @@ impl Resources {
         // Armed before the statement is sent: a future given up, or an
         // answer lost, forgets what memory knows of the Resource and writes
         // the record of who asked.
-        let mut unsettled = GrantUnsettled::new(self, resource, group, "set", Some(access), by);
+        let mut unsettled = GrantUnsettled::new(self, resource, group, "set", Some(level), by);
         let written = self
             .database
             .pool()
@@ -186,10 +186,10 @@ impl Resources {
                     revision,
                 );
                 log::report(&GrantSet {
-                    resource: resource.name.as_str(),
-                    group: group.as_str(),
-                    access,
-                    was: was.map(AccessLevel::word),
+                    resource: &resource.name,
+                    group,
+                    access: level,
+                    was,
                     by,
                 });
                 Ok(GrantWritten::Written(GrantChange { changed: true, was }))
@@ -294,9 +294,9 @@ impl Resources {
                     Some(was) => {
                         resource.uninstall(group, revision);
                         log::report(&GrantRevoked {
-                            resource: resource.name.as_str(),
-                            group: group.as_str(),
-                            was: was.word(),
+                            resource: &resource.name,
+                            group,
+                            was,
                             by,
                         });
                         Ok(GrantWritten::Written(GrantChange {
@@ -367,10 +367,10 @@ impl Resources {
 log::record_type! {
     /// A Group was granted access to a Resource.
     GrantSet<'a> = "grant-set", Info {
-        resource: &'a str,
-        group: &'a str,
-        access: &'a str,
-        was: Option<&'static str>,
+        resource: &'a ResourceName,
+        group: &'a Group,
+        access: AccessLevel,
+        was: Option<AccessLevel>,
         by: Option<&'a str>,
     }
 }
@@ -378,9 +378,9 @@ log::record_type! {
 log::record_type! {
     /// A Group's access to a Resource was revoked.
     GrantRevoked<'a> = "grant-revoked", Info {
-        resource: &'a str,
-        group: &'a str,
-        was: &'static str,
+        resource: &'a ResourceName,
+        group: &'a Group,
+        was: AccessLevel,
         by: Option<&'a str>,
     }
 }

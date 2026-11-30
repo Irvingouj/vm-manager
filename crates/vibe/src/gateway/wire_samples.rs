@@ -433,6 +433,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a test's switch for the developer who writes the SDK's file again, not a setting of the program"
+    )]
     fn the_sdks_samples_are_what_the_hosts_writers_make() {
         let rendered = render();
         if std::env::var_os("VIBE_WRITE_VOCABULARY").is_some() {

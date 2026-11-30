@@ -105,8 +105,10 @@ fn nothing_an_operation_passes_names_another_database() {
     let board = own.install("board", &standard());
     let ledger = own.install("ledger", &standard());
     let before = ledger.fingerprint();
-    // Arguments naming the other database are ignored (unknown) or
-    // malformed; none reaches it.
+    // Arguments naming the other database are malformed: a member the
+    // operation does not take is refused (CONTRACT.md, "Operations on a
+    // shared database": "An argument the operation does not take ... is
+    // `malformed` too, and nothing reaches any database"); none reaches it.
     let tries = [
         json!({ "own": true, "as": "user", "sql": "insert into items (title) values ('x') returning id", "database": ledger.name }),
         json!({ "own": true, "as": "application", "sql": "insert into items (title) values ('x') returning id", "application": "ledger" }),
@@ -114,9 +116,9 @@ fn nothing_an_operation_passes_names_another_database() {
     ];
     for args in &tries {
         let (_, answer) = own.one(&ann(), "board", &op("execute", args));
-        assert!(
-            answer["ok"].is_object(),
-            "expected arguments the operation does not have to be ignored, and the insert to go to board's own database, got {answer}"
+        assert_malformed(
+            &answer,
+            &format!("an argument the operation does not take: {args}"),
         );
     }
     let (_, answer) = own.one(
@@ -130,5 +132,6 @@ fn nothing_an_operation_passes_names_another_database() {
         before,
         "expected nothing done in board to reach ledger's own database"
     );
-    assert_eq!(board.column("SELECT count(*) FROM items"), vec!["3"]);
+    // Nothing reached board's own database either: every try was refused.
+    assert_eq!(board.column("SELECT count(*) FROM items"), vec!["0"]);
 }

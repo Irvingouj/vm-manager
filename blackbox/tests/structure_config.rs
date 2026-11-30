@@ -30,8 +30,8 @@
 //! shrinks. Tests of `config` give it a reader and set nothing.
 //!
 //! No exception remains outside the home (since 2026-11-30). `clippy.toml`
-//! has the same ban as a commented block, because `build.rs` and the
-//! black-box harness trip it.
+//! has the same ban in force: the home and `build.rs` say `#[expect]`, and
+//! the black-box harness is linted by its own `blackbox/clippy.toml`.
 //!
 //! Files only: nothing is built. Not read: vendored code.
 #![allow(
@@ -90,12 +90,11 @@ const HOME: (&str, usize) = ("crates/vibe/src/config.rs", 1);
 /// from `Settings::temp_dir`).
 const EXCEPTIONS: [(&str, usize); 0] = [];
 
-/// What test modules read or set: only shrinks. `disk.rs` and `own_tls.rs`
-/// make a folder in `temp_dir()`; the two vocabulary tests ask whether
-/// `VIBE_WRITE_VOCABULARY` is set (to write the sample files).
-const TEST_READS: [(&str, usize); 4] = [
-    ("crates/vibe/src/disk.rs", 1),
-    ("crates/vibe/src/own_tls.rs", 1),
+/// What test modules read or set: only shrinks. The two vocabulary tests ask
+/// whether `VIBE_WRITE_VOCABULARY` is set (to write the sample files).
+/// (`disk.rs`'s and `own_tls.rs`'s folders are made in `Settings::temp_dir`
+/// since 2026-11-30.)
+const TEST_READS: [(&str, usize); 2] = [
     ("crates/vibe/src/gateway/vocabulary.rs", 1),
     ("crates/vibe/src/gateway/wire_samples.rs", 1),
 ];

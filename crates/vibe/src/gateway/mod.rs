@@ -117,15 +117,6 @@ use crate::runner::InFlight;
 use crate::statement;
 use crate::version_number::VersionNumber;
 
-/// The Application a request runs for, as the type: the one place the
-/// gateway makes it from the runner's text (`InFlight.application` is text
-/// until the runner is retyped, after #100). A Version only serves under a
-/// name the registry made, so `None` is not reached; the caller answers
-/// `unavailable` (or ships nothing) if it were.
-pub(crate) fn application_name(in_flight: &InFlight) -> Option<ApplicationName> {
-    ApplicationName::shaped(&in_flight.application).ok()
-}
-
 /// What an `operations-busy` record says: the one operation that was not run
 /// (its Application and Resource), or the problem in words.
 #[derive(serde::Serialize)]
@@ -135,7 +126,7 @@ pub(crate) enum Busy<'a> {
         problem: &'a str,
     },
     Operation {
-        application: &'a str,
+        application: &'a ApplicationName,
         resource: Option<&'a str>,
         own_database: bool,
     },
@@ -152,7 +143,7 @@ log::record_type! {
 log::record_type! {
     /// An entry of the Operation log could not be written or completed.
     OperationLogFailed<'a> = "operation-log-failed", Error {
-        application: &'a str,
+        application: &'a ApplicationName,
         resource: Option<&'a str>,
         own_database: bool,
         error: String
@@ -445,7 +436,7 @@ impl Decision {
 /// Whether the request an operation was made in is still in flight: an
 /// operation made after it ended is answered `no-request`, its entry written
 /// with no request and no User. The engine says it with each call, so it is
-/// the boundary's word.
+/// the boundary's word; no `bool` is turned into it anywhere.
 pub use crate::boundary::Activity;
 
 /// Decides and runs the operations Application code asks for.
@@ -1353,7 +1344,7 @@ impl Work {
             user: self
                 .activity
                 .is_in_flight()
-                .then_some(self.in_flight.user.id.as_str()),
+                .then_some(&self.in_flight.user.id),
             application: &self.in_flight.application,
             version: VersionNumber::new(self.in_flight.version).ok(),
             resource: self.target.name(),
@@ -1410,21 +1401,17 @@ impl Work {
                 }
             }
             On::Own => {
-                own_pool = match application_name(&self.in_flight) {
-                    Some(name) => {
-                        self.own
-                            .pool(
-                                &name,
-                                if self.kind == Kind::Execute {
-                                    Level::Write
-                                } else {
-                                    Level::Read
-                                },
-                            )
-                            .await
-                    }
-                    None => None,
-                };
+                own_pool = self
+                    .own
+                    .pool(
+                        &self.in_flight.application,
+                        if self.kind == Kind::Execute {
+                            Level::Write
+                        } else {
+                            Level::Read
+                        },
+                    )
+                    .await;
                 match &own_pool {
                     Some(pool) => Arc::clone(pool),
                     // A serving Version means a ready own database: reached
@@ -1447,7 +1434,7 @@ impl Work {
             }
         };
         let label = Label {
-            user: self.in_flight.user.id.as_str(),
+            user: &self.in_flight.user.id,
             application: &self.in_flight.application,
             request: &self.in_flight.request,
             actor: self.target.label_actor(self.actor),
@@ -1486,12 +1473,8 @@ impl Work {
         // What a write committed on the own database is shipped to the
         // Change history once it is answered: asked for now, not waited for
         // (blackbox/CONTRACT.md, "Shipping: When").
-        if self.kind == Kind::Execute
-            && matches!(self.target, On::Own)
-            && outcome.result.is_ok()
-            && let Some(name) = application_name(&self.in_flight)
-        {
-            self.own.ship(&name);
+        if self.kind == Kind::Execute && matches!(self.target, On::Own) && outcome.result.is_ok() {
+            self.own.ship(&self.in_flight.application);
         }
         let ending = self.ending_of(&outcome);
         if let Err(error) = self.log.finish(id, &ending).await {
@@ -1513,22 +1496,20 @@ impl Work {
             }
         };
         let label = Label {
-            user: self.in_flight.user.id.as_str(),
+            user: &self.in_flight.user.id,
             application: &self.in_flight.application,
             request: &self.in_flight.request,
             actor: Some(self.actor.word()),
         };
         let started = tokio::time::Instant::now();
         let deadline = started + HISTORY_TIME;
-        let read = match application_name(&self.in_flight) {
-            Some(name) => tokio::time::timeout_at(
-                deadline,
-                self.own.read_history(&name, pool, read, label, deadline),
-            )
-            .await
-            .unwrap_or(Err(Failure::Limit(crate::executor::Limit::Time))),
-            None => Err(Failure::Unavailable),
-        };
+        let read = tokio::time::timeout_at(
+            deadline,
+            self.own
+                .read_history(&self.in_flight.application, pool, read, label, deadline),
+        )
+        .await
+        .unwrap_or(Err(Failure::Limit(crate::executor::Limit::Time)));
         let duration = Some(started.elapsed());
         let (changes, answer, error) = match read {
             Ok(read) => (Some(read.changes), Said::changes(read.answer), None),

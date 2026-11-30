@@ -718,15 +718,13 @@ fn run_setup(args: &SetupArgs) -> ExitCode {
     match setup_credential() {
         Ok(made) => {
             let written = if args.json {
-                // `json!` and not a type: a type would hold the credential
-                // in a text field or write it with `serialize_with`, a new
-                // way out for a secret; this is the one line it is printed
-                // in, once (structure_json counts it).
-                let line = serde_json::json!({
-                    "setup_credential": made.credential.expose(),
-                    "expires_at": made.expires_at,
-                });
-                write_out(&format!("{line}\n"))
+                // The one line the credential is printed in, once.
+                serde_json::to_string(&SetupLine {
+                    expires_at: made.expires_at,
+                    setup_credential: made.credential.hidden(),
+                })
+                .map_err(std::io::Error::other)
+                .and_then(|line| write_out(&format!("{line}\n")))
             } else {
                 say_on_stderr(&format!(
                     "The setup credential, good until {} for connecting OIDC once:\n\
@@ -752,6 +750,16 @@ fn run_setup(args: &SetupArgs) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// `vibe setup --json`'s line. The members are in the order the line has
+/// always had them (by name), and the credential is written by
+/// `hidden::store`, the one way a secret is written out.
+#[derive(serde::Serialize)]
+struct SetupLine<'a> {
+    expires_at: vibe::calendar::Timestamp,
+    #[serde(serialize_with = "vibe::hidden::store")]
+    setup_credential: &'a vibe::hidden::HiddenText,
 }
 
 fn write_out(text: &str) -> std::io::Result<()> {

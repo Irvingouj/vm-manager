@@ -1,0 +1,61 @@
+# Clippy configuration for the black-box harness (blackbox/src and
+# blackbox/tests): clippy reads this file for this crate instead of the
+# workspace's ../clippy.toml. It is that file without two of its bans, which
+# hold the program and not the harness, a different program that drives the
+# real one:
+#
+# - std::env's readers and writers (rule 27: the program reads the
+#   environment once, by crate::config): the harness sets and reads variables
+#   of its own for the programs it starts;
+# - std::sync::Mutex, RwLock and Condvar (rule 23: a lock is parking_lot's):
+#   the harness holds std locks in some thirty places, among them the
+#   process_*.rs files of another effort.
+#
+# Everything else is the workspace's, entry for entry: change both files
+# together.
+
+# A failed expectation in a test is the test failing.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
+
+disallowed-methods = [
+  { path = "getrandom::getrandom", reason = "the one source of randomness is crate::random (AGENTS.md, rule 19)", allow-invalid = true },
+  { path = "uuid::Uuid::new_v4", reason = "the one source of randomness is crate::random (AGENTS.md, rule 19): crate::random::uuid()", allow-invalid = true },
+  { path = "uuid::Uuid::new_v7", reason = "a clock and a random source of its own: use crate::random (AGENTS.md, rule 19)", allow-invalid = true },
+  { path = "rand::rng", reason = "the one source of randomness is crate::random (AGENTS.md, rule 19)", allow-invalid = true },
+  { path = "tokio::fs::rename", reason = "a file lands through crate::disk::write_atomic (AGENTS.md, rule 22)", allow-invalid = true },
+  { path = "tokio::fs::set_permissions", reason = "a mode is a named one of crate::disk (AGENTS.md, rule 22)", allow-invalid = true },
+  { path = "tokio::sync::mpsc::unbounded_channel", reason = "unbounded: use tokio::sync::mpsc::channel with a stated bound" },
+  { path = "std::sync::mpsc::channel", reason = "unbounded: use std::sync::mpsc::sync_channel with a stated bound" },
+  { path = "futures::channel::mpsc::unbounded", reason = "unbounded: use futures::channel::mpsc::channel with a stated bound", allow-invalid = true },
+  { path = "futures_channel::mpsc::unbounded", reason = "unbounded: use futures_channel::mpsc::channel with a stated bound", allow-invalid = true },
+  { path = "crossbeam_channel::unbounded", reason = "unbounded: use crossbeam_channel::bounded", allow-invalid = true },
+  { path = "flume::unbounded", reason = "unbounded: use flume::bounded", allow-invalid = true },
+  { path = "async_channel::unbounded", reason = "unbounded: use async_channel::bounded", allow-invalid = true },
+  { path = "uuid::Uuid::now_v7", reason = "a clock and a random source of its own: use crate::random (AGENTS.md, rule 19)", allow-invalid = true },
+  { path = "rand::random", reason = "the one source of randomness is crate::random (AGENTS.md, rule 19)", allow-invalid = true },
+  { path = "rand::thread_rng", reason = "the one source of randomness is crate::random (AGENTS.md, rule 19)", allow-invalid = true },
+  { path = "tokio_postgres::Row::get", reason = "panics on a missing column or a wrong type (rule 4), and takes a position as readily as a name: read a row with platform_db::column(row, \"name\") or Row::try_get(\"name\") (AGENTS.md, rule 16)" },
+]
+
+disallowed-types = [
+  { path = "tokio::sync::mpsc::UnboundedSender", reason = "unbounded: use tokio::sync::mpsc::Sender with a stated bound" },
+  { path = "tokio::sync::mpsc::UnboundedReceiver", reason = "unbounded: use tokio::sync::mpsc::Receiver with a stated bound" },
+  { path = "std::sync::mpsc::Sender", reason = "the sender of an unbounded channel: use std::sync::mpsc::SyncSender" },
+  { path = "futures::channel::mpsc::UnboundedSender", reason = "unbounded: use futures::channel::mpsc::Sender", allow-invalid = true },
+  { path = "futures::channel::mpsc::UnboundedReceiver", reason = "unbounded: use futures::channel::mpsc::Receiver", allow-invalid = true },
+  { path = "futures_channel::mpsc::UnboundedSender", reason = "unbounded: use futures_channel::mpsc::Sender", allow-invalid = true },
+  { path = "futures_channel::mpsc::UnboundedReceiver", reason = "unbounded: use futures_channel::mpsc::Receiver", allow-invalid = true },
+  { path = "axum::Json", reason = "a body is read by ApiJson (crates/vibe/src/api/extract.rs), which refuses what the contract refuses", allow-invalid = true },
+  { path = "axum::Form", reason = "a form is read by PageForm (crates/vibe/src/page_input.rs)", allow-invalid = true },
+  { path = "axum::extract::Query", reason = "a query is read by ApiQuery or PageQuery, strictly", allow-invalid = true },
+  { path = "axum::extract::Path", reason = "a segment is read by Named or RawSegment (API), Name (pages)", allow-invalid = true },
+  { path = "axum::extract::RawForm", reason = "a form is read by PageForm", allow-invalid = true },
+  { path = "axum::extract::RawPathParams", reason = "a segment is read by Named or RawSegment, Name", allow-invalid = true },
+  { path = "axum::extract::rejection::JsonRejection", reason = "no axum Json is used", allow-invalid = true },
+  { path = "axum_extra::extract::Query", reason = "a query is read by ApiQuery or PageQuery", allow-invalid = true },
+  { path = "axum_extra::extract::Form", reason = "a form is read by PageForm", allow-invalid = true },
+  { path = "axum_extra::extract::Json", reason = "a body is read by ApiJson", allow-invalid = true },
+]

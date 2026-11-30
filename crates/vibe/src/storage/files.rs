@@ -28,6 +28,7 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
 
+use crate::application_name::ApplicationName;
 use crate::log;
 use crate::shares::{Kind, Mentions, Place as Shared, Places};
 
@@ -141,7 +142,7 @@ impl Files {
     pub async fn run<T: Send + 'static>(
         &self,
         job: impl FnOnce() -> T + Send + 'static,
-        application: Option<&Arc<str>>,
+        application: Option<&ApplicationName>,
     ) -> Option<oneshot::Receiver<T>> {
         self.run_or_undo(job, drop, application).await
     }
@@ -178,7 +179,7 @@ impl Files {
         &self,
         job: impl FnOnce() -> T + Send + 'static,
         undelivered: impl FnOnce(T) + Send + 'static,
-        application: Option<&Arc<str>>,
+        application: Option<&ApplicationName>,
     ) -> Option<oneshot::Receiver<T>> {
         // One deadline for both places: the Application's first, so that
         // one at its share holds none of the program's while it waits.
@@ -283,8 +284,8 @@ log::record_type! {
 mod tests {
     use super::*;
 
-    fn app(name: &str) -> Arc<str> {
-        Arc::from(name)
+    fn app(name: &str) -> ApplicationName {
+        ApplicationName::from(name)
     }
 
     #[tokio::test]

@@ -295,7 +295,7 @@ mod tests {
     use super::*;
 
     fn scratch(name: &str) -> std::path::PathBuf {
-        let folder = std::env::temp_dir().join(format!(
+        let folder = crate::config::settings().temp_dir.join(format!(
             "vibe-disk-{name}-{}",
             crate::random::hex::<8>().unwrap()
         ));

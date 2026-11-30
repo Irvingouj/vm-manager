@@ -144,10 +144,7 @@ impl From<&str> for ProviderGroup<'static> {
 /// they were first stated.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct User {
-    /// The User's id. The struct has a private member, so it is made only by
-    /// [`User::new`], and nothing outside this module can write another id
-    /// into it by building one (`structure_values` holds that nobody assigns
-    /// the field).
+    /// The id.
     pub id: UserId,
     /// The provider's Groups as text, as the engine is told them (the
     /// `groups` of `RequestHead`, a list of the provider's texts, which a

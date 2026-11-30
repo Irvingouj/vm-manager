@@ -120,6 +120,20 @@ pub struct Made {
     pub expires_at: Timestamp,
 }
 
+/// The one answer that hands a credential out, once: `POST
+/// /v1/tool-credentials` (`api::credentials`) and a confirmed sign-in of the
+/// tool through the browser (`POST /v1/tool-sign-ins`, `oidc::tool`). The
+/// credential is written only by `hidden::store`.
+#[derive(serde::Serialize)]
+pub struct MadeView<'a> {
+    #[serde(serialize_with = "crate::hidden::store")]
+    pub credential: &'a HiddenText,
+    pub user: &'a UserId,
+    pub groups: &'a [String],
+    pub platform_administrator: bool,
+    pub expires_at: Timestamp,
+}
+
 /// Why a credential could not be made.
 #[derive(Debug, thiserror::Error)]
 pub enum MakeError {

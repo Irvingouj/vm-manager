@@ -77,7 +77,7 @@ pub async fn connect(
     target: &Target,
     private: &PrivateRanges,
     program: &Program,
-    application: &Arc<str>,
+    application: &crate::application_name::ApplicationName,
     tls: &Arc<ClientConfig>,
     overall: Instant,
 ) -> Result<TlsStream<TcpStream>, NotConnected> {

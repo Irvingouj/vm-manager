@@ -29,6 +29,7 @@ use parking_lot::Mutex;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant as Deadline;
 
+use crate::application_name::ApplicationName;
 use crate::log;
 
 /// The most (Application, kind) pairs remembered for the one-a-minute
@@ -67,7 +68,7 @@ impl Kind {
 /// pairs remembered in all.
 #[derive(Debug)]
 struct Said {
-    by_kind: [HashMap<Arc<str>, Instant>; 4],
+    by_kind: [HashMap<ApplicationName, Instant>; 4],
     len: usize,
 }
 
@@ -92,10 +93,10 @@ impl Mentions {
     /// Writes the `share-full` record of this refusal when it is the first
     /// for `application` and `kind` within the minute; names no User,
     /// Resource or host.
-    pub fn record(&self, application: &Arc<str>, kind: Kind) {
+    pub fn record(&self, application: &ApplicationName, kind: Kind) {
         if self.refused(application, kind) {
             log::report(&ShareFull {
-                application: application.as_ref(),
+                application,
                 what: kind,
             });
         }
@@ -104,27 +105,19 @@ impl Mentions {
     /// Whether a refusal of `application` for `kind` writes a record now,
     /// and remembering it when it does: the first for the pair, then none
     /// for a minute, and at most [`MENTIONS`] pairs remembered.
-    pub fn refused(&self, application: &Arc<str>, kind: Kind) -> bool {
-        self.decide(application.as_ref(), kind, Instant::now(), || {
-            Arc::clone(application)
-        })
+    pub fn refused(&self, application: &ApplicationName, kind: Kind) -> bool {
+        self.decide(application, kind, Instant::now())
     }
 
     /// [`Mentions::refused`] as of `now`, for the tests.
     #[cfg(test)]
     fn refused_at(&self, application: &str, kind: Kind, now: Instant) -> bool {
-        self.decide(application, kind, now, || Arc::from(application))
+        self.decide(&ApplicationName::from(application), kind, now)
     }
 
-    /// The decision, with the Application's name made only when the pair is
-    /// first remembered.
-    fn decide(
-        &self,
-        application: &str,
-        kind: Kind,
-        now: Instant,
-        keep: impl FnOnce() -> Arc<str>,
-    ) -> bool {
+    /// The decision; the Application's name is kept (a count raised, no
+    /// copy) only when the pair is first remembered.
+    fn decide(&self, application: &ApplicationName, kind: Kind, now: Instant) -> bool {
         let mut said = self.said.lock();
         let Some(map) = said.by_kind.get_mut(kind.index()) else {
             return false;
@@ -142,7 +135,7 @@ impl Mentions {
             let expired = said.by_kind.iter().enumerate().find_map(|(index, map)| {
                 map.iter()
                     .find(|(_, at)| now.saturating_duration_since(**at) >= log::MENTION_EVERY)
-                    .map(|(key, _)| (index, Arc::clone(key)))
+                    .map(|(key, _)| (index, key.clone()))
             });
             let Some((index, key)) = expired else {
                 return false;
@@ -157,7 +150,7 @@ impl Mentions {
         let Some(map) = said.by_kind.get_mut(kind.index()) else {
             return false;
         };
-        map.insert(keep(), now);
+        map.insert(application.clone(), now);
         said.len = said.len.saturating_add(1);
         true
     }
@@ -187,7 +180,7 @@ pub struct Places {
     /// taken only for a moment, never across an await. At most as many
     /// entries as operations wait or hold (the program's bounds are
     /// bounded).
-    entries: Arc<Mutex<HashMap<Arc<str>, Slot>>>,
+    entries: Arc<Mutex<HashMap<ApplicationName, Slot>>>,
     mention: Option<(Arc<Mentions>, Kind)>,
 }
 
@@ -216,7 +209,7 @@ impl Places {
     /// semaphore: its entry stays while the count is above zero. The
     /// Application's name is cloned only when its entry is made, or for
     /// the count that keeps it.
-    fn count(&self, application: &Arc<str>) -> (Counted, Arc<Semaphore>) {
+    fn count(&self, application: &ApplicationName) -> (Counted, Arc<Semaphore>) {
         let mut entries = self.entries.lock();
         if let Some(slot) = entries.get_mut(application.as_ref()) {
             slot.users = slot.users.saturating_add(1);
@@ -224,14 +217,14 @@ impl Places {
             return (
                 Counted {
                     entries: Arc::clone(&self.entries),
-                    application: Arc::clone(application),
+                    application: application.clone(),
                 },
                 places,
             );
         }
         let places = Arc::new(Semaphore::new(self.cap));
         entries.insert(
-            Arc::clone(application),
+            application.clone(),
             Slot {
                 places: Arc::clone(&places),
                 users: 1,
@@ -240,7 +233,7 @@ impl Places {
         (
             Counted {
                 entries: Arc::clone(&self.entries),
-                application: Arc::clone(application),
+                application: application.clone(),
             },
             places,
         )
@@ -250,13 +243,13 @@ impl Places {
     /// its share. No record is written: the caller may go on to wait. The
     /// entry and its permit are taken under one lock, and an entry made for
     /// a place that was not free goes with it.
-    pub fn try_place(&self, application: &Arc<str>) -> Option<Place> {
+    pub fn try_place(&self, application: &ApplicationName) -> Option<Place> {
         let mut entries = self.entries.lock();
         let made = if entries.contains_key(application.as_ref()) {
             false
         } else {
             entries.insert(
-                Arc::clone(application),
+                application.clone(),
                 Slot {
                     places: Arc::new(Semaphore::new(self.cap)),
                     users: 0,
@@ -277,7 +270,7 @@ impl Places {
                 _place: place,
                 _counted: Counted {
                     entries: Arc::clone(&self.entries),
-                    application: Arc::clone(application),
+                    application: application.clone(),
                 },
             }),
             Err(_) => {
@@ -293,7 +286,7 @@ impl Places {
     /// by then, when one `share-full` record is written. When both are
     /// full, the refusal is the share's: the Application's place is asked
     /// for first.
-    pub async fn place(&self, application: &Arc<str>, by: Deadline) -> Option<Place> {
+    pub async fn place(&self, application: &ApplicationName, by: Deadline) -> Option<Place> {
         let (counted, places) = self.count(application);
         match tokio::time::timeout_at(by, places.acquire_owned()).await {
             Ok(Ok(place)) => Some(Place {
@@ -311,7 +304,7 @@ impl Places {
 
     /// Says that an operation of `application` is refused for this share:
     /// one `share-full` record for the first within the minute.
-    pub fn refused(&self, application: &Arc<str>) {
+    pub fn refused(&self, application: &ApplicationName) {
         if let Some((mentions, kind)) = &self.mention {
             mentions.record(application, *kind);
         }
@@ -328,8 +321,8 @@ impl Places {
 /// dropped (the entry goes with the last one).
 #[derive(Debug)]
 struct Counted {
-    entries: Arc<Mutex<HashMap<Arc<str>, Slot>>>,
-    application: Arc<str>,
+    entries: Arc<Mutex<HashMap<ApplicationName, Slot>>>,
+    application: ApplicationName,
 }
 
 impl Drop for Counted {
@@ -360,7 +353,7 @@ pub struct Place {
 pub struct Bytes {
     cap: u64,
     /// The bytes each Application holds; an entry goes when it holds none.
-    held: HashMap<Arc<str>, u64>,
+    held: HashMap<ApplicationName, u64>,
 }
 
 impl Bytes {
@@ -373,7 +366,7 @@ impl Bytes {
 
     /// Whether `size` bytes of `application` would be taken, taking
     /// nothing. Exactly the cap is taken.
-    pub fn would_take(&self, application: &Arc<str>, size: u64) -> bool {
+    pub fn would_take(&self, application: &ApplicationName, size: u64) -> bool {
         size == 0
             || self
                 .held
@@ -386,7 +379,7 @@ impl Bytes {
 
     /// Takes `size` bytes of `application`, which must be within the cap
     /// ([`Bytes::would_take`]).
-    pub fn take(&mut self, application: &Arc<str>, size: u64) {
+    pub fn take(&mut self, application: &ApplicationName, size: u64) {
         if size == 0 {
             return;
         }
@@ -395,12 +388,12 @@ impl Bytes {
         } else {
             // The entry is made once, for the first bytes this Application
             // holds.
-            self.held.insert(Arc::clone(application), size);
+            self.held.insert(application.clone(), size);
         }
     }
 
     /// Gives `size` bytes of `application` back; its entry goes at zero.
-    pub fn give_back(&mut self, application: &Arc<str>, size: u64) {
+    pub fn give_back(&mut self, application: &ApplicationName, size: u64) {
         if let Some(now) = self.held.get_mut(application.as_ref()) {
             *now = now.saturating_sub(size);
             if *now == 0 {
@@ -418,7 +411,7 @@ impl Bytes {
 
 log::record_type! {
     /// An Application's share of a bound is full.
-    ShareFull<'a> = "share-full", Warn { application: &'a str, what: Kind }
+    ShareFull<'a> = "share-full", Warn { application: &'a ApplicationName, what: Kind }
 }
 
 #[cfg(test)]
@@ -427,8 +420,8 @@ mod tests {
 
     use super::*;
 
-    fn app(name: &str) -> Arc<str> {
-        Arc::from(name)
+    fn app(name: &str) -> ApplicationName {
+        ApplicationName::from(name)
     }
 
     fn soon(millis: u64) -> Deadline {

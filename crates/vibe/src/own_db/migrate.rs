@@ -14,6 +14,7 @@ use crate::log;
 use crate::migration_text::{self, MigrationRule};
 use crate::platform_db::{FromRow, SearchPath, Verbatim, all};
 use crate::structure::TableName;
+use crate::user::UserId;
 
 use super::known::{Known, Names, Secret};
 use super::problem::{Migration, Problem, Recorded, continues, steps};
@@ -42,7 +43,7 @@ impl OwnDatabases {
         &self,
         known: &Known,
         application: &ApplicationName,
-        sender: &str,
+        sender: &UserId,
         list: &[Migration],
     ) -> Result<(), Problem> {
         let deadline = Instant::now() + MIGRATION_TIMEOUT;
@@ -311,7 +312,7 @@ impl OwnDatabases {
             // The migration's own identity, valid in this transaction only.
             let who = executor::identity(
                 work.sender,
-                work.application.as_str(),
+                work.application,
                 "migration",
                 None,
                 Some(&migration.name),
@@ -558,7 +559,7 @@ impl OwnDatabases {
             // before its first statement.
             let recording = executor::identity(
                 work.sender,
-                work.application.as_str(),
+                work.application,
                 "platform",
                 None,
                 Some(&migration.name),
@@ -604,14 +605,8 @@ impl OwnDatabases {
         }
         // The record, under the platform's own identity, which no migration
         // can attach; then read back.
-        let platform = executor::identity(
-            work.sender,
-            work.application.as_str(),
-            "platform",
-            None,
-            None,
-        )
-        .map_err(|_| unwritten())?;
+        let platform = executor::identity(work.sender, work.application, "platform", None, None)
+            .map_err(|_| unwritten())?;
         let ctx = work.key.attach(&transaction_key, &platform);
         within(
             deadline,
@@ -832,7 +827,7 @@ struct Work<'a> {
     password: &'a Secret,
     key: &'a IdentityKey,
     application: &'a ApplicationName,
-    sender: &'a str,
+    sender: &'a UserId,
     list: &'a [Migration],
     /// The length of the record of migrations when the text was checked:
     /// `plans` are of `list` from there on.

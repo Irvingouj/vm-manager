@@ -383,6 +383,10 @@ mod render {
         }
 
         #[test]
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "a test's switch for the developer who writes the SDK's file again, not a setting of the program"
+        )]
         fn the_sdks_vocabulary_is_what_the_enums_render() {
             let rendered = render();
             if std::env::var_os("VIBE_WRITE_VOCABULARY").is_some() {

@@ -36,10 +36,9 @@ pub struct Itself {
     /// The installation's domain: it and the names beneath it are the
     /// platform's own.
     pub domain: Arc<str>,
-    /// Whose list this is: an installation's, whose domain itself is the
-    /// platform's own too, or the local run's, whose list is `outbound` of
-    /// `vibe.dev.json` (which the refusal's `fix` says) and where only the
-    /// names beneath `localhost` are the platform's.
+    /// Whose list this is. An installation's domain itself is its own too;
+    /// in the local run only the names beneath `localhost` are, and its
+    /// list is `outbound` of `vibe.dev.json`, which the refusal's `fix` says.
     pub list: ListOf,
 }
 
@@ -56,12 +55,6 @@ impl Itself {
     /// Whose list this is.
     pub fn list_of(&self) -> ListOf {
         self.list
-    }
-
-    /// Whether the domain itself is the platform's own (not in the local
-    /// run, where only the names beneath `localhost` are).
-    pub fn domain_is_its_own(&self) -> bool {
-        self.list == ListOf::Installation
     }
 }
 

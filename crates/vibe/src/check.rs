@@ -477,6 +477,36 @@ mod tests {
         found
     }
 
+    /// Why the walk is over the tree as JSON and not the crate's typed
+    /// `ParseResult::nodes()`: `nodes()` descends into 39 node kinds by a
+    /// hand `match` with `_ => ()` for the rest (pg_query 18.1.0,
+    /// `node_enum.rs`; its own comment in `parse_result.rs`: "this doesn't
+    /// iterate over every possible node type"), so a call inside an `ARRAY[..]`, an indirection, a
+    /// call's `FILTER` or a `COLLATE` is not visited, and a check that must
+    /// fail closed would pass it. Each statement below holds a listed call
+    /// that `nodes()` does not report and the check refuses. If a version of
+    /// the crate visits them all, this fails, and the walk can be typed.
+    #[test]
+    fn the_crates_typed_walk_misses_calls_the_check_must_see() {
+        for sql in [
+            "select array[pg_read_file('x')]",
+            "select (pg_ls_dir('x')).a",
+            "select count(*) filter (where pg_read_file('x') <> '') from t",
+            "select pg_read_file('x') collate \"C\"",
+        ] {
+            let parsed = pg_query::parse(sql, 0).expect("parsed");
+            let seen = parsed.protobuf.nodes().iter().any(|(node, ..)| {
+                matches!(node, pg_query::NodeRef::FuncCall(call)
+                if call.funcname.iter().any(|part| matches!(
+                    &part.node,
+                    Some(pg_query::NodeEnum::String(s)) if s.sval.starts_with("pg_")
+                )))
+            });
+            assert!(!seen, "nodes() now visits the call in {sql}");
+            assert_eq!(reason(sql), Some(Reason::FunctionNotAllowed), "{sql}");
+        }
+    }
+
     /// A tree that lacks a key the walk expects is refused, not passed.
     #[test]
     fn a_tree_that_lacks_a_key_the_walk_expects_is_refused() {

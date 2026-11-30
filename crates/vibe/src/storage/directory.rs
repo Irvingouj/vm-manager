@@ -81,6 +81,7 @@ use super::{
     Unreachable, Until, content_type_of, is_content_type,
 };
 use crate::answer::RefusalReason;
+use crate::application_name::ApplicationName;
 use crate::disk;
 use crate::log;
 use crate::random;
@@ -473,7 +474,7 @@ impl Directory {
     async fn on_files<'a, T: Send + 'static>(
         &'a self,
         until: Until,
-        application: &'a Arc<str>,
+        application: &'a ApplicationName,
         job: impl FnOnce(&Opened) -> Result<T, Failure> + Send + 'static,
     ) -> Result<T, Failure> {
         let inner = Arc::clone(&self.inner);
@@ -922,7 +923,7 @@ impl Backend for Directory {
         &'a self,
         key: Key,
         until: Until,
-        application: &'a Arc<str>,
+        application: &'a ApplicationName,
     ) -> Op<'a, Option<Metadata>> {
         Box::pin(self.on_files(until, application, move |opened| {
             let Some((chain, last)) = folders_of(opened, &key)? else {
@@ -940,7 +941,7 @@ impl Backend for Directory {
         &'a self,
         key: Key,
         until: Until,
-        application: &'a Arc<str>,
+        application: &'a ApplicationName,
     ) -> Op<'a, Option<super::Opened>> {
         let files = Arc::clone(&self.files);
         Box::pin(async move {
@@ -974,7 +975,7 @@ impl Backend for Directory {
                     size,
                     at: Mutex::new(0),
                     files,
-                    application: Arc::clone(application),
+                    application: application.clone(),
                 }),
             }))
         })
@@ -986,7 +987,7 @@ impl Backend for Directory {
         body: Source,
         content_type: Option<String>,
         mut given_up: GivenUp,
-        application: &'a Arc<str>,
+        application: &'a ApplicationName,
     ) -> Op<'a, Metadata> {
         Box::pin(async move {
             // The staging file, made on a file thread.
@@ -1131,7 +1132,12 @@ impl Backend for Directory {
         })
     }
 
-    fn delete<'a>(&'a self, key: Key, until: Until, application: &'a Arc<str>) -> Op<'a, ()> {
+    fn delete<'a>(
+        &'a self,
+        key: Key,
+        until: Until,
+        application: &'a ApplicationName,
+    ) -> Op<'a, ()> {
         let job_until = until.clone();
         Box::pin(self.on_files(until, application, move |opened| {
             delete(opened, &key, &job_until)
@@ -1142,7 +1148,7 @@ impl Backend for Directory {
         &'a self,
         query: ListQuery,
         until: Until,
-        application: &'a Arc<str>,
+        application: &'a ApplicationName,
     ) -> Op<'a, Page> {
         let job_until = until.clone();
         Box::pin(self.on_files(until, application, move |opened| {
@@ -1176,7 +1182,7 @@ impl Directory {
     /// The staging file, opened on a file thread: `.vibe-staging/` (made
     /// when it is not there), a fresh name, `O_CREAT | O_EXCL`, mode
     /// `0640` whatever the program's umask.
-    async fn open_staging(&self, application: &Arc<str>) -> Result<Staged, Failure> {
+    async fn open_staging(&self, application: &ApplicationName) -> Result<Staged, Failure> {
         let inner = Arc::clone(&self.inner);
         in_time(
             &self.files,
@@ -1218,7 +1224,7 @@ impl Directory {
 async fn in_time<T: Send + 'static>(
     files: &Files,
     job: impl FnOnce() -> Result<T, Failure> + Send + 'static,
-    application: Option<&Arc<str>>,
+    application: Option<&ApplicationName>,
 ) -> Result<T, Failure> {
     in_time_setting(files, job, application, None).await
 }
@@ -1230,7 +1236,7 @@ async fn in_time_until<T: Send + 'static>(
     files: &Files,
     timed_out: &Arc<AtomicBool>,
     job: impl FnOnce() -> Result<T, Failure> + Send + 'static,
-    application: &Arc<str>,
+    application: &ApplicationName,
 ) -> Result<T, Failure> {
     in_time_setting(files, job, Some(application), Some(timed_out)).await
 }
@@ -1241,7 +1247,7 @@ async fn in_time_until<T: Send + 'static>(
 async fn in_time_setting<T: Send + 'static>(
     files: &Files,
     job: impl FnOnce() -> Result<T, Failure> + Send + 'static,
-    application: Option<&Arc<str>>,
+    application: Option<&ApplicationName>,
     timed_out: Option<&AtomicBool>,
 ) -> Result<T, Failure> {
     let placed = tokio::time::timeout(OPERATION_TIME, files.run(job, application)).await;
@@ -1269,7 +1275,7 @@ async fn write(
     bytes: Bytes,
     offset: u64,
     files: &Files,
-    application: &Arc<str>,
+    application: &ApplicationName,
 ) -> Result<(), Failure> {
     let file = Arc::clone(file);
     in_time(
@@ -1329,7 +1335,7 @@ async fn land(
     content_type: Option<String>,
     given_up: GivenUp,
     files: &Files,
-    application: &Arc<str>,
+    application: &ApplicationName,
 ) -> Result<Metadata, Failure> {
     let inner = Arc::clone(inner);
     let timed_out = Arc::new(AtomicBool::new(false));
@@ -1459,7 +1465,7 @@ struct FileReader {
     files: Arc<Files>,
     /// Whose body this is: its reads count against its Application's
     /// share of the file jobs.
-    application: Arc<str>,
+    application: ApplicationName,
 }
 
 impl super::Reader for FileReader {

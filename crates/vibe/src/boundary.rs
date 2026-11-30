@@ -82,8 +82,9 @@ words! {
 
 words! {
     /// The level of a line Application code printed (`console.error`, ...),
-    /// as the log's `printed` record and the Application's Logs write it.
-    PrintLevel {
+    /// as the log's `printed` record and the Application's Logs write it
+    /// (`app_logs` re-exports it).
+    ConsoleLevel {
         Error => "error",
         Warn => "warn",
         Info => "info",
@@ -147,6 +148,13 @@ pub enum BodyMessage {
 
 pub type BodyReceiver = mpsc::Receiver<BodyMessage>;
 pub type BodySender = mpsc::Sender<BodyMessage>;
+
+/// One piece of a body as the vendored runtime streams it: its
+/// `RequestBody::Stream` and `ResponseBody::Stream` take a
+/// `Receiver<Result<Bytes, String>>`, the `String` being the message a
+/// reader of a failed body is told. Written once, here; Ingress, the
+/// engine, the runner and `sent` name it.
+pub type VendorChunk = Result<Bytes, String>;
 pub type EngineEventSender = mpsc::Sender<EngineMessage>;
 pub type EngineEventReceiver = mpsc::Receiver<EngineMessage>;
 pub type EngineFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -317,7 +325,7 @@ pub enum EngineEnd {
 pub enum EngineMessage {
     Given,
     Printed {
-        level: PrintLevel,
+        level: ConsoleLevel,
         message: String,
         phase: PrintPhase,
     },

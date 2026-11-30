@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+use crate::application_name::ApplicationName;
 use crate::shares::{Mentions, Places};
 
 /// Calls of one request under way at once.
@@ -173,7 +174,7 @@ impl Lookups {
     /// time) and owns nothing but its places and the name.
     pub async fn resolve<R>(
         &self,
-        application: &Arc<str>,
+        application: &ApplicationName,
         name: &str,
         port: u16,
         most: usize,
@@ -225,7 +226,7 @@ impl Program {
     /// `most`, resolved by the system before `by`; see [`Lookups::resolve`].
     pub async fn resolve(
         &self,
-        application: &Arc<str>,
+        application: &ApplicationName,
         name: &str,
         port: u16,
         most: usize,
@@ -241,7 +242,7 @@ impl Program {
     /// [`PROGRAM_WAIT`] for both in all; `None` when there is none then
     /// (and one `share-full` record when it was the Application's share
     /// that had none).
-    pub async fn place(&self, application: &Arc<str>) -> Option<Held> {
+    pub async fn place(&self, application: &ApplicationName) -> Option<Held> {
         let by = tokio::time::Instant::now() + PROGRAM_WAIT;
         // The Application's own place first: one that is at its 64 does
         // not wait holding one of the program's.
@@ -314,13 +315,13 @@ mod tests {
         tokio::time::Instant::now() + Duration::from_millis(millis)
     }
 
-    fn app(name: &str) -> Arc<str> {
-        Arc::from(name)
+    fn app(name: &str) -> ApplicationName {
+        ApplicationName::from(name)
     }
 
     /// Starts a lookup of `application` that hangs until released, and
     /// gives up on it at once (as a call whose time ran out does).
-    async fn hang(lookups: &Arc<Lookups>, application: &Arc<str>) -> Release {
+    async fn hang(lookups: &Arc<Lookups>, application: &ApplicationName) -> Release {
         let (release, wait) = std_mpsc::sync_channel::<()>(1);
         // A resolver that hangs until released, then answers one address.
         let resolver = move |_: &str, _: u16, _: usize| {
@@ -328,7 +329,7 @@ mod tests {
             Ok(vec![IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))])
         };
         let lookups = Arc::clone(lookups);
-        let application = Arc::clone(application);
+        let application = application.clone();
         let call = tokio::spawn(async move {
             lookups
                 .resolve(&application, "x.example.com", 443, 16, soon(50), resolver)

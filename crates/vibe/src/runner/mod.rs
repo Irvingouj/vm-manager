@@ -18,15 +18,15 @@ use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 
 use crate::app_logs::{Collected, Phase};
 use crate::boundary::{
-    self, EngineAnswerBody, EngineEnd, EngineLimits, EngineMessage, EngineRequest, HeaderText,
-    PrintLevel, PrintPhase, RequestBody as BoundaryBody, RequestHead, SubmitError, VersionCode,
+    self, ConsoleLevel, EngineAnswerBody, EngineEnd, EngineLimits, EngineMessage, EngineRequest,
+    HeaderText, PrintPhase, RequestBody as BoundaryBody, RequestHead, SubmitError, VersionCode,
     VersionKey,
 };
 use crate::engine::{EngineFailed, LocalEngine, PoolLimits};
 use crate::gateway::{Gateway, Transactions};
 use crate::log;
 use crate::registry::{ApplicationName, Declared, Serving, Stop};
-use crate::storage::bodies::{Bodies, Sending};
+use crate::storage::bodies::{Bodies, Held};
 use crate::task::{Ended, OwnedTask};
 use crate::user::User;
 use host::{RequestProgram, TakenStream};
@@ -37,14 +37,9 @@ pub struct InFlight {
     /// The request's id, as in `x-vm-request-id` and the log.
     pub request: Arc<str>,
     pub user: User,
-    /// The Application's name, shared (an `Arc`) with the serving Version and
-    /// with every operation of the request that keys a bound or a record by
-    /// it: a copy of the registry's `Serving.application`, never read from
-    /// the request. An `Arc<str>` and not an `ApplicationName` (a `String`):
-    /// the gateway's bounds, the outbound turns, Storage's guards and usage
-    /// key by this `Arc` and clone it for each operation; the name passed
-    /// the registry's rule when the Version was put in place.
-    pub application: Arc<str>,
+    /// The Application's name, the registry's `Serving.application` (its
+    /// `Arc` shared, not copied), never read from the request.
+    pub application: ApplicationName,
     /// The Version running the request.
     pub version: u64,
     /// That Version's Declared access.
@@ -104,7 +99,7 @@ pub enum AnswerBody {
     Streamed {
         /// The connection's byte channel (`crate::sent` takes it): a failure
         /// is the text a reader of a failed body is told.
-        chunks: mpsc::Receiver<Result<Bytes, String>>,
+        chunks: mpsc::Receiver<boundary::VendorChunk>,
         /// What feeds the body and must outlive the request's code.
         held: Vec<OwnedTask>,
         /// The length the platform states, when it knows one.
@@ -235,15 +230,9 @@ impl RequestRunner {
                 return Outcome::Busy;
             }
         };
-        // A Version only serves under a name the registry made: one that is
-        // not a name is a failure of the program's own, never run.
-        let Ok(application) = ApplicationName::shaped(&serving.application) else {
-            log_engine_failure(&serving);
-            end_request(&in_flight);
-            return Outcome::Failed;
-        };
+        // The name's `Arc` is shared, not copied.
         let version = VersionKey {
-            application,
+            application: serving.application.clone(),
             version: serving.version,
         };
 
@@ -531,7 +520,7 @@ log::record_type! {
         request: Option<&'a str>,
         application: &'a str,
         user: Option<&'a str>,
-        level: PrintLevel,
+        level: ConsoleLevel,
         message: &'a str,
     }
 }
@@ -585,7 +574,7 @@ fn split_request(
     ))
 }
 
-fn record_printed(in_flight: &InFlight, level: PrintLevel, message: String, phase: PrintPhase) {
+fn record_printed(in_flight: &InFlight, level: ConsoleLevel, message: String, phase: PrintPhase) {
     let in_request = matches!(phase, PrintPhase::Request);
     log::report(&PrintedRecord {
         request: in_request.then_some(&*in_flight.request),
@@ -656,10 +645,10 @@ fn outcome(ended: EngineEnd, in_flight: &InFlight, program: &RequestProgram) -> 
                         };
                     };
                     let mut held = vec![pump];
-                    let length = if let Some(Sending { pump, length }) =
+                    let length = if let Some(Held { task, length }) =
                         in_flight.bodies.take_for_sending(stream)
                     {
-                        held.push(pump);
+                        held.push(task);
                         length
                     } else {
                         None

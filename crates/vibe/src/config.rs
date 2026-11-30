@@ -112,7 +112,7 @@ pub enum ConfigError {
 }
 
 words! {
-    /// The levels of the log a person can ask for, as `VIBE_LOG` names them.
+    /// The levels of the log a person can ask for, as `VIBE_LOG` says them.
     LogLevel {
         Error => "error",
         Warn => "warn",
@@ -249,6 +249,10 @@ pub fn settings() -> &'static Settings {
 }
 
 /// The one read of the process's environment.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the one home of the environment's reading (AGENTS.md, rule 27)"
+)]
 fn from_process(variable: Variable) -> Option<OsString> {
     std::env::var_os(variable.name())
 }

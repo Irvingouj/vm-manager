@@ -30,7 +30,7 @@ use crate::boundary::send_engine_event;
 use crate::boundary::{
     self, BodyMessage, Engine as EngineInterface, EngineAnswer, EngineAnswerBody, EngineEnd,
     EngineEventReceiver, EngineEventSender, EngineFuture, EngineMessage, EngineRequest, HeaderText,
-    LoadFailed, RequestBody, SubmitError, SubmitFailure, VersionCode, VersionKey,
+    LoadFailed, RequestBody, SubmitError, SubmitFailure, VendorChunk, VersionCode, VersionKey,
 };
 use crate::log;
 use host::{EngineHostOps, event_deadline};
@@ -836,7 +836,7 @@ struct RequestBodyBridge {
     program_stream: u64,
     /// The runtime's own body channel (`openworkers_core::RequestBody::Stream`),
     /// whose failure is a text.
-    sender: mpsc::Sender<Result<Bytes, String>>,
+    sender: mpsc::Sender<VendorChunk>,
 }
 
 fn http_request(

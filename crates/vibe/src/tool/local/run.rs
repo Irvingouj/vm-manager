@@ -1341,7 +1341,7 @@ pub(super) async fn serve_and_collect(
             .map(|g| ProviderGroup::from(g.as_str()))
             .collect(),
     )));
-    let response = live.ingress.handle(request).await;
+    let response = crate::hosts::direct(&live.ingress, request).await;
     let given_to_code = response.extensions().get::<GivenToCode>().is_some();
     let (parts, body) = response.into_parts();
     // The body is read whole here, as the tool prints it: a body being sent

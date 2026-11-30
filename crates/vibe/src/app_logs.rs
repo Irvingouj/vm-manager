@@ -62,12 +62,12 @@ use tokio_postgres::types::Json;
 
 use crate::open::Open;
 
-use crate::boundary::PrintLevel;
 use crate::calendar::Timestamp;
 use crate::log;
 use crate::platform_db::{DbError, FromRow, PlatformDatabase, all, column};
 use crate::registry::ApplicationName;
 use crate::runner::InFlight;
+use crate::user::UserId;
 
 /// Entries waiting for the writer. When full, an entry is dropped and
 /// counted, never waited for.
@@ -107,11 +107,16 @@ pub const MAX_READ: u16 = 1000;
 /// One printed record of an entry.
 #[derive(Debug)]
 struct Printed {
-    level: PrintLevel,
+    level: ConsoleLevel,
     message: String,
     /// When it was printed.
     phase: Phase,
 }
+
+/// The level of a printed record, as Application code's `console` said it
+/// (any other method reads as `log`): the boundary's, because the engine
+/// says it.
+pub use crate::boundary::ConsoleLevel;
 
 /// When a line was printed in a request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -174,7 +179,7 @@ impl Collected {
     /// A printed record, kept within the bounds: [`Phase::Loading`] when the script
     /// printed it while it was loaded for the request. `message` is moved
     /// in, not copied. After the entry was made it is dropped.
-    pub fn printed(&self, level: PrintLevel, mut message: String, phase: Phase) {
+    pub fn printed(&self, level: ConsoleLevel, mut message: String, phase: Phase) {
         let mut kept = self.lock();
         if kept.taken {
             return;
@@ -241,12 +246,12 @@ fn cut(text: &mut String, bytes: usize) -> bool {
 /// One log entry, waiting to be written.
 #[derive(Debug)]
 pub struct Entry {
-    application: Arc<str>,
+    application: ApplicationName,
     version: u64,
     /// When the request ended; the epoch when the clock cannot be read.
     made_at: Timestamp,
     request: Arc<str>,
-    user: String,
+    user: UserId,
     method: Method,
     path: String,
     status: u16,
@@ -262,19 +267,19 @@ pub struct Entry {
 #[derive(Default)]
 struct Dropped {
     pending: AtomicBool,
-    by_application: Mutex<HashMap<Arc<str>, u64>>,
+    by_application: Mutex<HashMap<ApplicationName, u64>>,
 }
 
 impl Dropped {
-    fn add(&self, application: &Arc<str>, count: u64) {
+    fn add(&self, application: &ApplicationName, count: u64) {
         let mut by = self.by_application.lock();
-        let counted = by.entry(Arc::clone(application)).or_insert(0);
+        let counted = by.entry(application.clone()).or_insert(0);
         *counted = counted.saturating_add(count);
         self.pending.store(true, Ordering::SeqCst);
     }
 
     /// The count for `application`, which is then told.
-    fn take(&self, application: &str) -> u64 {
+    fn take(&self, application: &ApplicationName) -> u64 {
         if !self.pending.load(Ordering::SeqCst) {
             return 0;
         }
@@ -381,7 +386,7 @@ impl Logs {
     ) {
         let kept = in_flight.collected.take();
         self.keep(Entry {
-            application: Arc::clone(&in_flight.application),
+            application: in_flight.application.clone(),
             version: in_flight.version,
             made_at: Timestamp::now().unwrap_or(Timestamp::from_unix_seconds(0)),
             request: Arc::clone(&in_flight.request),
@@ -389,7 +394,7 @@ impl Logs {
             // most 256 bytes; the path is as long as the request's head
             // allows; a method is a constant but for one that is not
             // standard.
-            user: in_flight.user.id.as_str().to_owned(),
+            user: in_flight.user.id.clone(),
             method: method.clone(),
             path: path.to_owned(),
             status: status.as_u16(),
@@ -600,11 +605,11 @@ fn as_text<S: serde::Serializer>(id: &i64, serializer: S) -> Result<S::Ok, S::Er
 /// An entry as the writer sends it to the database, in one JSON array.
 #[derive(Debug, Serialize)]
 struct Row<'a> {
-    application: &'a str,
+    application: &'a ApplicationName,
     version: u64,
     made_at: Timestamp,
     request: &'a str,
-    user_id: &'a str,
+    user_id: &'a UserId,
     method: &'a str,
     path: &'a str,
     status: u16,
@@ -616,7 +621,7 @@ struct Row<'a> {
 
 #[derive(Debug, Serialize)]
 struct RowPrinted<'a> {
-    level: PrintLevel,
+    level: ConsoleLevel,
     message: Cow<'a, str>,
     loading: bool,
 }
@@ -669,7 +674,7 @@ async fn write_all(
     // Entries written for each Application since its last trim: one number
     // per Application that has had an entry since the program started. An
     // Application not here has not been trimmed since then.
-    let mut since_trim: HashMap<Arc<str>, u64> = HashMap::new();
+    let mut since_trim: HashMap<ApplicationName, u64> = HashMap::new();
     let mut batch = Vec::with_capacity(BATCH);
     loop {
         // Returns as soon as one entry waits, with up to BATCH of them: no
@@ -677,7 +682,7 @@ async fn write_all(
         if receiver.recv_many(&mut batch, BATCH).await == 0 {
             return;
         }
-        let mut in_batch: BTreeMap<&Arc<str>, u64> = BTreeMap::new();
+        let mut in_batch: BTreeMap<&ApplicationName, u64> = BTreeMap::new();
         for entry in &batch {
             *in_batch.entry(&entry.application).or_insert(0) += 1;
         }
@@ -685,10 +690,10 @@ async fn write_all(
             .iter()
             .filter(|(application, n)| {
                 since_trim
-                    .get(&***application)
+                    .get(**application)
                     .is_none_or(|since| since.saturating_add(**n) > TRIM_EVERY)
             })
-            .map(|(application, _)| &***application)
+            .map(|(application, _)| application.as_str())
             .collect();
         let written = tokio::time::timeout(WRITE_TIMEOUT, write(&database, &batch, &due)).await;
         let failed = match written {
@@ -702,8 +707,8 @@ async fn write_all(
         match failed {
             None => {
                 for (application, n) in &in_batch {
-                    let since = since_trim.entry(Arc::clone(application)).or_insert(0);
-                    *since = if due.contains(&&***application) {
+                    let since = since_trim.entry((*application).clone()).or_insert(0);
+                    *since = if due.contains(&application.as_str()) {
                         0
                     } else {
                         since.saturating_add(*n)
@@ -762,12 +767,21 @@ async fn write(database: &PlatformDatabase, batch: &[Entry], due: &[&str]) -> Re
             if !due.is_empty() {
                 transaction
                     .execute(
-                        "DELETE FROM log_entries e
-                         USING (SELECT a.id,
-                                       (SELECT l.id FROM log_entries l
-                                        WHERE l.application_id = a.id
-                                        ORDER BY l.id DESC OFFSET $2::bigint LIMIT 1) AS oldest_kept
-                                FROM applications a WHERE a.name = ANY($1::text[])) k
+                        // `MATERIALIZED`: the oldest entry kept is found
+                        // once for each Application. Prepared once a
+                        // connection (ADR 0038), the statement soon runs
+                        // on Postgres's generic plan, which otherwise put
+                        // the subquery in the join's filter and ran it for
+                        // every entry: 1.7 s at 4,000 entries, measured,
+                        // and the writer fell behind (logs_kept.rs).
+                        "WITH k AS MATERIALIZED (
+                             SELECT a.id,
+                                    (SELECT l.id FROM log_entries l
+                                     WHERE l.application_id = a.id
+                                     ORDER BY l.id DESC OFFSET $2::bigint LIMIT 1) AS oldest_kept
+                             FROM applications a WHERE a.name = ANY($1::text[]))
+                         DELETE FROM log_entries e
+                         USING k
                          WHERE e.application_id = k.id AND e.id < k.oldest_kept",
                         &[&due, &offset],
                     )

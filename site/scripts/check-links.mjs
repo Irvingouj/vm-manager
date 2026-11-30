@@ -5,11 +5,10 @@
 import { readFileSync, readdirSync, statSync, existsSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+import { basePath } from "../base.mjs";
 
 const DIST = join(dirname(fileURLToPath(import.meta.url)), "..", "dist");
-let BASE = process.env.BASE_PATH || "/";
-if (!BASE.startsWith("/")) BASE = "/" + BASE;
-if (!BASE.endsWith("/")) BASE += "/";
+const BASE = basePath();
 
 const files = [];
 (function walk(d) {

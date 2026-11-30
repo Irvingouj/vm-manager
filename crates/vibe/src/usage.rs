@@ -27,11 +27,11 @@ use crate::platform_db::Client;
 use crate::task::OwnedTask;
 use parking_lot::Mutex;
 
+use crate::application_name::ApplicationName;
 use crate::calendar::Timestamp;
 use crate::log;
 use crate::platform_db::{DbError, PlatformDatabase};
 use crate::throttle::Throttle;
-use crate::user::UserId;
 
 /// The most (Application, day, User) waiting to be written at once.
 pub const MAX_WAITING: usize = 10_000;
@@ -52,7 +52,7 @@ const DELETE_EVERY: Duration = Duration::from_secs(60 * 60);
 
 /// The counts of one Application on one UTC day (days since 1970-01-01),
 /// by User id.
-type Counts = HashMap<(Arc<str>, i32), HashMap<String, i64>>;
+type Counts = HashMap<(ApplicationName, i32), HashMap<String, i64>>;
 
 /// What was counted and not yet written.
 #[derive(Default)]
@@ -75,8 +75,7 @@ pub struct Usage {
 impl Usage {
     /// Counts one request of `user` to `application`, today (UTC). Never
     /// waits: when [`MAX_WAITING`] other keys wait, it is not counted.
-    pub fn count(&self, application: &Arc<str>, user: &UserId) {
-        let user = user.as_str();
+    pub fn count(&self, application: &ApplicationName, user: &str) {
         let Some(day) = today() else {
             return;
         };
@@ -86,7 +85,7 @@ impl Usage {
             keys,
             dropped,
         } = &mut *waiting;
-        let key = (Arc::clone(application), day);
+        let key = (application.clone(), day);
         if let Some(count) = counts.get_mut(&key).and_then(|of_day| of_day.get_mut(user)) {
             *count = count.saturating_add(1);
         } else if *keys >= MAX_WAITING {

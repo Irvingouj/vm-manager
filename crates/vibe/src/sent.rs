@@ -37,6 +37,7 @@ use http_body_util::Full;
 use hyper::body::{Body, Frame, SizeHint};
 use tokio::sync::{mpsc, watch};
 
+use crate::boundary::VendorChunk;
 use crate::registry::Stop;
 use crate::task::OwnedTask;
 
@@ -125,7 +126,7 @@ pub struct SentStream {
     /// The chunks, from the runner: at most 16 in the channel (the
     /// runtime's bound), each at most 64 KiB; an error ends the connection
     /// without a clean end.
-    chunks: mpsc::Receiver<Result<Bytes, String>>,
+    chunks: mpsc::Receiver<VendorChunk>,
     flow: Flow,
     /// When the last chunk was handed to the connection's writes: the
     /// watchdog's clock (see [`NO_BYTE`]).
@@ -143,7 +144,7 @@ impl SentStream {
     /// watched and cut when the client takes no byte for [`NO_BYTE`] or the
     /// Application is disabled.
     pub fn new(
-        chunks: mpsc::Receiver<Result<Bytes, String>>,
+        chunks: mpsc::Receiver<VendorChunk>,
         control: Option<SentControl>,
         stop: Option<Arc<Stop>>,
         mut owned: Vec<OwnedTask>,

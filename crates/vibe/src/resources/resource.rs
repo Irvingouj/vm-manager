@@ -761,7 +761,7 @@ pub(super) struct GrantUnsettled<'a> {
     group: &'a Group,
     /// `set` or `revoke`.
     asked: &'static str,
-    access: Option<&'static str>,
+    access: Option<AccessLevel>,
     by: Option<&'a str>,
     armed: bool,
 }
@@ -772,7 +772,7 @@ impl<'a> GrantUnsettled<'a> {
         resource: &'a Resource,
         group: &'a Group,
         asked: &'static str,
-        access: Option<&'static str>,
+        access: Option<AccessLevel>,
         by: Option<&'a str>,
     ) -> Self {
         Self {
@@ -805,8 +805,8 @@ impl Drop for GrantUnsettled<'_> {
         if self.armed {
             self.resources.write_failed(self.resource);
             log::report(&GrantUnsettledRecord {
-                resource: self.resource.name.as_str(),
-                group: self.group.as_str(),
+                resource: &self.resource.name,
+                group: self.group,
                 asked: self.asked,
                 access: self.access,
                 by: self.by,
@@ -843,10 +843,10 @@ log::record_type! {
 log::record_type! {
     /// A Grant's write ended without an answer: what it came to is not known.
     GrantUnsettledRecord<'a> = "grant-unsettled", Warn {
-        resource: &'a str,
-        group: &'a str,
+        resource: &'a ResourceName,
+        group: &'a Group,
         asked: &'static str,
-        access: Option<&'static str>,
+        access: Option<AccessLevel>,
         by: Option<&'a str>,
     }
 }

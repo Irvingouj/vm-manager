@@ -37,21 +37,19 @@ mod manifest_reader;
 /// are read like the rest since 2026-11-30.
 const NOT_READ: [&str; 0] = [];
 
-/// A `Result` whose error is not a type of its own, by file. `ingress.rs`'s
-/// and `sent.rs`'s are the item of the channel a body is streamed through,
+/// A `Result` whose error is not a type of its own, by file. `boundary.rs`'s
+/// is `VendorChunk`, the item of the channel a body is streamed through,
 /// whose type the vendored runtime fixes (`RequestBody::Stream` and
 /// `ResponseBody::Stream` take a `Receiver<Result<Bytes, String>>`): the
-/// `String` is the message Application code reads from a failed body.
+/// `String` is the message Application code reads from a failed body. It is
+/// written once there and named by Ingress, the engine, the runner and
+/// `sent`, each of which wrote it before (7 in 5 files).
 /// `engine/host.rs`'s is the vendored `OperationsHandler::handle_fetch`'s
 /// signature (`OpFuture<Result<HttpResponse, String>>`), which the engine
 /// implements to refuse (a fetch of the program is a binding call).
-/// `engine/mod.rs`'s two are the vendored runtime's too: the
+/// `engine/mod.rs`'s is the vendored runtime's too: the
 /// `call_args::Reservation` trait's `reserve` answers
-/// `Result<Option<u64>, &'static str>` (the word of the bound refused), and
-/// the request body's channel is that same `Sender<Result<Bytes, String>>`.
-/// `runner/host.rs`'s is that channel's other end: `TakenStream::chunks`, the
-/// `Receiver<Result<Bytes, String>>` a connection's body is read from and
-/// handed to the vendored `RequestBody::Stream`.
+/// `Result<Option<u64>, &'static str>` (the word of the bound refused).
 ///
 /// The `FromSql` impls of an enum that reads itself from a column (AGENTS.md,
 /// rule 16; ADR 0032): the trait fixes `Box<dyn Error + Sync + Send>` as the
@@ -68,13 +66,11 @@ const NOT_READ: [&str; 0] = [];
 /// nullable `timestamptz` where an infinite value reads as none) and `Day`'s
 /// `from_sql` (a `date`), 6; what the box holds is a `TimestampError` or the
 /// protocol's own error.
-const RESULTS_ALLOWED: [(&str, usize); 7] = [
+const RESULTS_ALLOWED: [(&str, usize); 5] = [
+    ("crates/vibe/src/boundary.rs", 1),
     ("crates/vibe/src/calendar.rs", 6),
     ("crates/vibe/src/engine/host.rs", 1),
-    ("crates/vibe/src/engine/mod.rs", 2),
-    ("crates/vibe/src/ingress.rs", 2),
-    ("crates/vibe/src/runner/host.rs", 1),
-    ("crates/vibe/src/sent.rs", 2),
+    ("crates/vibe/src/engine/mod.rs", 1),
     ("crates/vibe/src/words.rs", 5),
 ];
 

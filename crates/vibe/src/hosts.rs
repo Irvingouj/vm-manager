@@ -17,9 +17,10 @@
 //! address under the domain but the API's: it is routed here, by its path, to
 //! [`crate::oidc::routes::session_routes`], before the Dashboard's or an
 //! Application's own handling of the request. What the old path
-//! ([`Ingress::handle`]) still answers is an Application's request, and the
-//! sign-in address while OIDC is not connected (where it is an Application's
-//! too). What is left is in ADR 0030.
+//! ([`Ingress::serve`], through [`direct`]) still answers is an Application's
+//! request, and the sign-in address while OIDC is not connected (where it is
+//! an Application's too); its id, span and `request` record are made by the
+//! same [`recorded`] as a routed request's. What is left is in ADR 0030.
 //!
 //! **A `204` has no `content-length`.** A router gives an answer whose body
 //! has an exact size a `content-length` it had not; a `204` never has one,
@@ -31,7 +32,7 @@
 //! the session router ([`crate::oidc::routes::session_routes`]), which does not
 //! read its body: it is handed over wrapped as it came and dropped unread. Every
 //! other request of an Application (and one with no usable `Host`, which the old
-//! path refuses) goes straight to [`Ingress::handle`] with its own body, as it
+//! path refuses) goes straight to Ingress ([`direct`]) with its own body, as it
 //! does today: its body is fed from the connection only when the code asks
 //! (ADR 0030, decision of 2026-11-22), and no layer may hold it.
 //!
@@ -56,10 +57,11 @@ use tower::ServiceExt;
 
 use crate::api::{self, Api, ApiHost, Caller, Callers, Unidentified};
 use crate::dashboard;
-use crate::ingress::{self, Ingress, Known, finish_as_it_is};
-use crate::log::RequestFacts;
+use crate::ingress::{self, Answered, Ingress, Known, REQUEST_ID_HEADER};
+use crate::log::{self, RequestFacts};
 use crate::oidc;
 use crate::origin::{API_NAME, AUTH_NAME, DASHBOARD_NAME, Reached};
+use crate::sent::Sent;
 use crate::sign_in::{SignIn, SignedIn};
 use crate::user::User;
 
@@ -276,7 +278,7 @@ impl Hosts {
         self.routers
             .answer(&self.ingress.domain, live, request, |request| async {
                 // Not through axum: the request keeps its own body.
-                self.ingress.handle(request).await.map(Body::new)
+                direct(&self.ingress, request).await.map(Body::new)
             })
             .await
     }
@@ -333,18 +335,14 @@ impl Surfaced {
 }
 
 /// The one layer around the routes of every surface axum routes (the API's
-/// and each of the pages'): what [`Ingress::handle`] does around every
-/// request it answers, once, for a request a route answers. It makes the
-/// request's id, opens its span (every record made while the request is
-/// served carries the id), and, after the answer is made, writes the
-/// `request` record and names the request on the answer. The User of the
-/// record is what the surface's gate left in [`RequestFacts`].
+/// and each of the pages'). It makes the request's id and hands the rest to
+/// [`recorded`], as [`direct`] does for an Application's request. The User
+/// of the record is what the surface's gate left in [`RequestFacts`].
 async fn record(State(surface): State<Surfaced>, mut request: Request, next: Next) -> Response {
     let Ok(id) = crate::random::uuid() else {
         return surface.without_an_id();
     };
     let id: Arc<str> = id.to_string().into();
-    let span = crate::log::request_span(&id);
     // What the gate learns of who asked, for the record.
     let facts = Arc::new(RequestFacts::default());
     request.extensions_mut().insert(Arc::clone(&facts));
@@ -357,17 +355,93 @@ async fn record(State(surface): State<Surfaced>, mut request: Request, next: Nex
     let path = request.uri().path().to_owned();
     let served = async move {
         let response = next.run(request).await;
-        let known = Known {
-            request: &id,
+        Answered {
+            response,
             application: None,
             version: None,
-            user: facts.user(),
-            method: &method,
-            path: &path,
-        };
-        finish_as_it_is(&known, response)
+            user: facts.user().map(str::to_owned),
+        }
     };
-    tracing::Instrument::instrument(served, span).await
+    recorded(id, &method, &path, served).await
+}
+
+/// An Application's request (and one with no usable `Host`, which
+/// [`Ingress::serve`] refuses), answered by Ingress with its own body: the
+/// same id, span and `request` record as a routed request's ([`recorded`]).
+/// With no randomness there is no id, and the answer is the plain `503`
+/// with no record, as for every surface.
+pub(crate) async fn direct<B>(ingress: &Ingress, request: Request<B>) -> hyper::Response<Sent>
+where
+    B: hyper::body::Body<Data = Bytes> + Send + Unpin + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let Ok(id) = crate::random::uuid() else {
+        return ingress::unavailable().map(Sent::from);
+    };
+    let id: Arc<str> = id.to_string().into();
+    // As in `record`: the request moves into Ingress; once a request, for
+    // its record.
+    let method = request.method().as_str().to_owned();
+    let path = request.uri().path().to_owned();
+    let served = ingress.serve(request, Arc::clone(&id));
+    recorded(id, &method, &path, served).await
+}
+
+/// What every request answered goes through, once: `served` runs inside the
+/// request's span (every record made while it is served carries the id; the
+/// span goes with the future across awaits, never held as a guard), then
+/// the `request` record is written and the request named on its answer.
+async fn recorded<B>(
+    id: Arc<str>,
+    method: &str,
+    path: &str,
+    served: impl Future<Output = Answered<B>>,
+) -> hyper::Response<B> {
+    let span = log::request_span(&id);
+    let answered = tracing::Instrument::instrument(served, span).await;
+    let known = Known {
+        request: &id,
+        application: answered.application.as_ref(),
+        version: answered.version,
+        user: answered.user.as_deref(),
+        method,
+        path,
+    };
+    finish_as_it_is(&known, answered.response)
+}
+
+log::record_type! {
+    /// A request was answered: the one record of it, written last.
+    RequestServed<'a> = "request", Info {
+        request: &'a str,
+        application: Option<&'a str>,
+        version: Option<u64>,
+        user: Option<&'a str>,
+        method: &'a str,
+        path: &'a str,
+        status: u16,
+    }
+}
+
+/// Writes the request record, then names the request on its answer.
+fn finish_as_it_is<B>(known: &Known<'_>, response: hyper::Response<B>) -> hyper::Response<B> {
+    log::report(&RequestServed {
+        request: known.request,
+        application: known.application.map(|name| name.as_str()),
+        version: known.version,
+        user: known.user,
+        method: known.method,
+        path: known.path,
+        status: response.status().as_u16(),
+    });
+    let mut response = response;
+    if let Ok(id) = hyper::header::HeaderValue::from_str(known.request) {
+        response.headers_mut().insert(
+            hyper::header::HeaderName::from_static(REQUEST_ID_HEADER),
+            id,
+        );
+    }
+    response
 }
 
 /// What a page's layer asks of the program: the sign-in in use, whose
@@ -1196,6 +1270,42 @@ mod page_routing_tests {
         assert_eq!(
             went_to(&routers, off, Some("dashboard.example.test"), "/").await,
             "direct"
+        );
+    }
+}
+
+#[cfg(test)]
+mod record_tests {
+    use super::*;
+    use crate::log::{Severity, pin};
+
+    #[test]
+    fn the_request_record_is_written_as_it_was() {
+        pin(
+            &RequestServed {
+                request: "r1",
+                application: Some("notes"),
+                version: Some(3),
+                user: None,
+                method: "GET",
+                path: "/x",
+                status: 200,
+            },
+            Severity::Info,
+            r#"{"application":"notes","event":"request","method":"GET","path":"/x","request":"r1","status":200,"time_ms":0,"user":null,"version":3}"#,
+        );
+        pin(
+            &RequestServed {
+                request: "r2",
+                application: None,
+                version: None,
+                user: Some("u"),
+                method: "POST",
+                path: "/",
+                status: 404,
+            },
+            Severity::Info,
+            r#"{"application":null,"event":"request","method":"POST","path":"/","request":"r2","status":404,"time_ms":0,"user":"u","version":null}"#,
         );
     }
 }

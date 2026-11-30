@@ -116,7 +116,8 @@ mod structure;
 #[cfg(test)]
 pub(crate) use history::testing::samples as history_samples;
 pub use history::{
-    ChangeKind, HistoryAnswer, HistoryRead, RecordedChange, recorded as recorded_changes,
+    ChangeKind, HistoryAnswer, HistoryKey, HistoryRead, KeyValue, RecordedChange,
+    recorded as recorded_changes,
 };
 pub use problem::{Migration, Problem, Recorded, Step, continues, steps};
 
@@ -756,7 +757,7 @@ impl OwnDatabases {
         &self,
         number: i64,
         name: &ApplicationName,
-        sender: &str,
+        sender: &crate::user::UserId,
         list: &[Migration],
     ) -> Result<(), Problem> {
         let known = match self.known(name) {
@@ -920,7 +921,7 @@ impl OwnDatabases {
             Ok(pool) => pool,
             Err(problem) => {
                 log::report(&crate::executor::OwnDatabaseUnavailable {
-                    application: application.as_str(),
+                    application,
                     problem: problem.step(),
                 });
                 None
@@ -973,7 +974,7 @@ impl OwnDatabases {
         );
         let pool = Arc::new(
             executor::Pool::new(
-                Source::OwnDatabase(Arc::from(key.as_str())),
+                Source::OwnDatabase(ApplicationName::clone(&key)),
                 Levels::Both,
                 target,
                 self.limits.clone(),

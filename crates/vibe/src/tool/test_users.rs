@@ -229,7 +229,7 @@ pub fn read(project: &Path, command: &str) -> Result<Option<TestUsersFile>, Endi
             command,
         ));
     }
-    let whole: Json = serde_json::from_slice(&bytes)
+    let whole: Json = crate::open::read_any(&bytes)
         .map_err(|error| wrong(&format!("is not JSON ({error})"), command))?;
     checked(whole)
         .map(Some)
@@ -238,7 +238,7 @@ pub fn read(project: &Path, command: &str) -> Result<Option<TestUsersFile>, Endi
 
 /// The file's text as a new project has it, read (the template's).
 pub fn as_new() -> Result<TestUsersFile, Ending> {
-    let whole: Json = serde_json::from_str(super::template::NEW_TEST_USERS).map_err(|_| {
+    let whole: Json = crate::open::read_any_str(super::template::NEW_TEST_USERS).map_err(|_| {
         Ending::new(
             Exit::Failed,
             "tool-failed",

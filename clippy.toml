@@ -25,26 +25,24 @@ allow-indexing-slicing-in-tests = true
 # Never an unbounded channel (AGENTS.md, Rust rules): every queue has a stated
 # bound and a stated behaviour when full. `allow-invalid` keeps the entries for
 # crates we do not depend on (yet) from being reported as unresolved paths.
-# Not here, though rule 27 says it: std::env::{var, var_os, vars, vars_os, args,
-# args_os, set_var, remove_var}. Clippy reads every target of the workspace,
-# and the program is not what trips them now (its only reader is
-# crates/vibe/src/config.rs, the one home, since 2026-11-30): crates/vibe/build.rs
-# and the black-box harness in blackbox/src and blackbox/tests (a different
-# program that sets and reads variables of its own, in files not ours to edit
-# among them) would. blackbox/tests/structure_config.rs holds the program's
-# source with a table that is empty. The entries, to add when the harness and
-# the build script are given #[expect(clippy::disallowed_methods, reason = "..")]
-# (and config.rs the same):
-# { path = "std::env::var", reason = "the environment is read once, by crate::config (AGENTS.md, rule 27)" },
-# { path = "std::env::var_os", reason = "the environment is read once, by crate::config (AGENTS.md, rule 27)" },
-# { path = "std::env::vars", reason = "the environment is read once, by crate::config (AGENTS.md, rule 27)" },
-# { path = "std::env::vars_os", reason = "the environment is read once, by crate::config (AGENTS.md, rule 27)" },
-# { path = "std::env::args", reason = "the command line is read by clap, once (AGENTS.md, rule 27)" },
-# { path = "std::env::args_os", reason = "the command line is read by clap, once (AGENTS.md, rule 27)" },
-# { path = "std::env::set_var", reason = "the process's environment is not changed by the program (AGENTS.md, rule 27)" },
-# { path = "std::env::remove_var", reason = "the process's environment is not changed by the program (AGENTS.md, rule 27)" },
+#
+# The environment is read once, by crate::config (rule 27): its one reader
+# says so with #[expect], and so does crates/vibe/build.rs, which cargo hands
+# its settings in the environment. The black-box harness, a different program
+# that sets and reads variables of its own, has its own blackbox/clippy.toml,
+# which clippy reads for that crate instead of this one: this file without
+# these entries and without the std locks below.
 
 disallowed-methods = [
+  { path = "std::env::var", reason = "the environment is read once, by crate::config (AGENTS.md, rule 27)" },
+  { path = "std::env::var_os", reason = "the environment is read once, by crate::config (AGENTS.md, rule 27)" },
+  { path = "std::env::vars", reason = "the environment is read once, by crate::config (AGENTS.md, rule 27)" },
+  { path = "std::env::vars_os", reason = "the environment is read once, by crate::config (AGENTS.md, rule 27)" },
+  { path = "std::env::args", reason = "the command line is read by clap, once (AGENTS.md, rule 27)" },
+  { path = "std::env::args_os", reason = "the command line is read by clap, once (AGENTS.md, rule 27)" },
+  { path = "std::env::set_var", reason = "the process's environment is not changed by the program (AGENTS.md, rule 27)" },
+  { path = "std::env::remove_var", reason = "the process's environment is not changed by the program (AGENTS.md, rule 27)" },
+  { path = "std::env::temp_dir", reason = "the temporary folder is crate::config's Settings::temp_dir (AGENTS.md, rule 27)" },
   { path = "getrandom::getrandom", reason = "the one source of randomness is crate::random (AGENTS.md, rule 19)", allow-invalid = true },
   { path = "uuid::Uuid::new_v4", reason = "the one source of randomness is crate::random (AGENTS.md, rule 19): crate::random::uuid()", allow-invalid = true },
   { path = "uuid::Uuid::new_v7", reason = "a clock and a random source of its own: use crate::random (AGENTS.md, rule 19)", allow-invalid = true },
@@ -64,15 +62,14 @@ disallowed-methods = [
   { path = "tokio_postgres::Row::get", reason = "panics on a missing column or a wrong type (rule 4), and takes a position as readily as a name: read a row with platform_db::column(row, \"name\") or Row::try_get(\"name\") (AGENTS.md, rule 16)" },
 ]
 
-# Not here, though rule 23 says it: std::sync::Mutex, RwLock and Condvar in
-# disallowed-types. The program holds none (blackbox/tests/structure_classes.rs
-# holds that with an empty table, 2026-11-30), but this file is read for every
-# crate of the workspace, and the black-box harness (blackbox/src and
-# blackbox/tests, a different program that drives the real one, with its
-# process_*.rs files not ours to edit) holds std locks in some twenty places;
-# the entries would fail its build. structure_classes.rs is the rule for the
-# program.
+# A lock is parking_lot's (rule 23): the program holds no std lock
+# (blackbox/tests/structure_classes.rs also holds it by any path, with an
+# empty table). The black-box harness holds std locks in some thirty places
+# and is held by blackbox/clippy.toml, which leaves these three out.
 disallowed-types = [
+  { path = "std::sync::Mutex", reason = "a lock is parking_lot's: no poisoning (AGENTS.md, rule 23)" },
+  { path = "std::sync::RwLock", reason = "a lock is parking_lot's: no poisoning (AGENTS.md, rule 23)" },
+  { path = "std::sync::Condvar", reason = "a lock is parking_lot's: no poisoning (AGENTS.md, rule 23)" },
   { path = "tokio::sync::mpsc::UnboundedSender", reason = "unbounded: use tokio::sync::mpsc::Sender with a stated bound" },
   { path = "tokio::sync::mpsc::UnboundedReceiver", reason = "unbounded: use tokio::sync::mpsc::Receiver with a stated bound" },
   { path = "std::sync::mpsc::Sender", reason = "the sender of an unbounded channel: use std::sync::mpsc::SyncSender" },

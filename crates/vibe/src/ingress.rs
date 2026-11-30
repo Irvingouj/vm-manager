@@ -66,6 +66,7 @@ use tokio_postgres::error::SqlState;
 
 use crate::api::Api;
 use crate::app_logs::{Collected, Logs};
+use crate::boundary::VendorChunk;
 use crate::cookies;
 use crate::gateway::Transactions;
 use crate::log;
@@ -158,11 +159,20 @@ pub struct Ingress {
 /// What the request record knows.
 pub(crate) struct Known<'a> {
     pub(crate) request: &'a str,
-    pub(crate) application: Option<&'a str>,
+    pub(crate) application: Option<&'a ApplicationName>,
     pub(crate) version: Option<u64>,
     pub(crate) user: Option<&'a str>,
     pub(crate) method: &'a str,
     pub(crate) path: &'a str,
+}
+
+/// An answer of [`Ingress::serve`], and what its request's record says of
+/// it beyond the method and the path: `crate::hosts` writes the record.
+pub(crate) struct Answered<B = Sent> {
+    pub(crate) response: Response<B>,
+    pub(crate) application: Option<ApplicationName>,
+    pub(crate) version: Option<u64>,
+    pub(crate) user: Option<String>,
 }
 
 /// What is known of the person a page is for: their name and the address
@@ -305,28 +315,12 @@ impl Ingress {
         }
     }
 
-    /// Answers one request: off the wire (`vibe serve`, whose body is
-    /// [`hyper::body::Incoming`]) or handed over in the process (the local
-    /// run's).
-    pub async fn handle<B>(&self, request: Request<B>) -> Response<Sent>
-    where
-        B: Body<Data = Bytes> + Send + Unpin + 'static,
-        B::Error: Into<Box<dyn Error + Send + Sync>>,
-    {
-        // No randomness is no id: the answer of a request whose sign-in
-        // cannot be checked, the plain `503` (rule 19).
-        let Ok(id) = crate::random::uuid() else {
-            return unavailable().map(Sent::from);
-        };
-        let id: Arc<str> = id.to_string().into();
-        // Every record made while the request is served carries its id: the
-        // span goes with the future across awaits, never held as a guard.
-        let span = crate::log::request_span(&id);
-        tracing::Instrument::instrument(self.serve(request, id), span).await
-    }
-
-    /// [`Ingress::handle`] with the request's id made.
-    async fn serve<B>(&self, request: Request<B>, id: Arc<str>) -> Response<Sent>
+    /// Answers one request of an Application (or one no router takes), off
+    /// the wire (`vibe serve`, whose body is [`hyper::body::Incoming`]) or
+    /// handed over in the process (the local run's), under the id `id`.
+    /// `crate::hosts::direct` makes the id and the span around it and writes
+    /// the `request` record of what it answers, as for every surface.
+    pub(crate) async fn serve<B>(&self, request: Request<B>, id: Arc<str>) -> Answered
     where
         B: Body<Data = Bytes> + Send + Unpin + 'static,
         B::Error: Into<Box<dyn Error + Send + Sync>>,
@@ -424,7 +418,7 @@ impl Ingress {
             Found::NotKnown => {
                 let known = Known {
                     user: Some(user.id.as_str()),
-                    application: application.as_ref().map(ApplicationName::as_str),
+                    application: application.as_ref(),
                     ..known
                 };
                 return finish(&known, application_unknown());
@@ -445,7 +439,7 @@ impl Ingress {
         {
             let known = Known {
                 user: Some(user.id.as_str()),
-                application: Some(name.as_str()),
+                application: Some(name),
                 ..known
             };
             let answer = if asks_for_a_page(&parts) {
@@ -463,7 +457,7 @@ impl Ingress {
         {
             let known = Known {
                 user: Some(user.id.as_str()),
-                application: Some(name.as_str()),
+                application: Some(name),
                 ..known
             };
             let answer = self
@@ -510,7 +504,7 @@ impl Ingress {
         let in_flight = Arc::new(InFlight {
             request: Arc::clone(&id),
             user,
-            application: Arc::clone(&serving.application),
+            application: serving.application.clone(),
             version: serving.version,
             declared: Arc::clone(&serving.declared),
             transactions: Transactions::default(),
@@ -625,14 +619,15 @@ impl Ingress {
         // handed"): a request to an Application disabled meanwhile is
         // answered as disabled, also when its body had failed.
         let mut response = match (outcome, platform_answer) {
-            (Outcome::Stopped { .. }, _) => match crate::gateway::application_name(&in_flight) {
-                Some(name) => self
-                    .disabled_answer(&parts, &name, in_flight.user.id.as_str(), port)
-                    .await
-                    .map(Sent::from),
-                // Not reached: a request only runs under a name the registry made.
-                None => no_application().map(Sent::from),
-            },
+            (Outcome::Stopped { .. }, _) => self
+                .disabled_answer(
+                    &parts,
+                    &in_flight.application,
+                    in_flight.user.id.as_str(),
+                    port,
+                )
+                .await
+                .map(Sent::from),
             (_, Some((status, text))) => own(status, text).map(Sent::from),
             (Outcome::Answered(answer), None) => {
                 // An answer with no body on the wire has none, whatever the
@@ -732,7 +727,7 @@ impl Ingress {
             );
             response.extensions_mut().insert(GivenToCode);
             if let Some(usage) = &self.usage {
-                usage.count(&in_flight.application, &in_flight.user.id);
+                usage.count(&in_flight.application, in_flight.user.id.as_str());
             }
         }
         finish(&known, response)
@@ -894,43 +889,17 @@ log::record_type! {
     SetCookieDropped<'a> = "set-cookie-dropped", Warn { application: &'a str, reason: &'a str }
 }
 
-log::record_type! {
-    /// A request was answered: the one record of it, written last.
-    RequestServed<'a> = "request", Info {
-        request: &'a str,
-        application: Option<&'a str>,
-        version: Option<u64>,
-        user: Option<&'a str>,
-        method: &'a str,
-        path: &'a str,
-        status: u16,
-    }
-}
-
-/// Writes the request record, then names the request on its answer.
-fn finish<B: Into<Sent>>(known: &Known<'_>, response: Response<B>) -> Response<Sent> {
-    finish_as_it_is(known, response).map(Into::into)
-}
-
-/// [`finish`] for an answer whose body is already what it is sent as
-/// (crate::hosts's, for the routes axum answers).
-pub(crate) fn finish_as_it_is<B>(known: &Known<'_>, response: Response<B>) -> Response<B> {
-    log::report(&RequestServed {
-        request: known.request,
-        application: known.application,
+/// The answer, with what its record says of it (`crate::hosts` writes the
+/// record and names the request on the answer). The User's id and the
+/// Application's name are kept past the request's own values: the id is
+/// copied (once a request, for its record), the name's `Arc` shared.
+fn finish<B: Into<Sent>>(known: &Known<'_>, response: Response<B>) -> Answered {
+    Answered {
+        response: response.map(Into::into),
+        application: known.application.cloned(),
         version: known.version,
-        user: known.user,
-        method: known.method,
-        path: known.path,
-        status: response.status().as_u16(),
-    });
-    let mut response = response;
-    if let Ok(id) = HeaderValue::from_str(known.request) {
-        response
-            .headers_mut()
-            .insert(HeaderName::from_static(REQUEST_ID_HEADER), id);
+        user: known.user.map(str::to_owned),
     }
-    response
 }
 
 /// How a request's body ended, as far as the platform must answer for it.
@@ -968,7 +937,7 @@ impl Pump {
     /// `asked` says the body is wanted.
     fn start<B>(
         body: B,
-        chunks: mpsc::Sender<Result<Bytes, String>>,
+        chunks: mpsc::Sender<VendorChunk>,
         max: usize,
         asked: watch::Receiver<bool>,
     ) -> Self
@@ -1006,7 +975,7 @@ impl Pump {
 /// ([`Pump::ended`]).
 async fn read_body<B>(
     body: B,
-    chunks: mpsc::Sender<Result<Bytes, String>>,
+    chunks: mpsc::Sender<VendorChunk>,
     max: usize,
     ended: Arc<Mutex<Option<BodyEnd>>>,
     mut asked: watch::Receiver<bool>,
@@ -1155,32 +1124,6 @@ mod record_tests {
             },
             Severity::Warn,
             r#"{"application":"notes","event":"set-cookie-dropped","reason":"domain","time_ms":0}"#,
-        );
-        pin(
-            &RequestServed {
-                request: "r1",
-                application: Some("notes"),
-                version: Some(3),
-                user: None,
-                method: "GET",
-                path: "/x",
-                status: 200,
-            },
-            Severity::Info,
-            r#"{"application":"notes","event":"request","method":"GET","path":"/x","request":"r1","status":200,"time_ms":0,"user":null,"version":3}"#,
-        );
-        pin(
-            &RequestServed {
-                request: "r2",
-                application: None,
-                version: None,
-                user: Some("u"),
-                method: "POST",
-                path: "/",
-                status: 404,
-            },
-            Severity::Info,
-            r#"{"application":null,"event":"request","method":"POST","path":"/","request":"r2","status":404,"time_ms":0,"user":"u","version":null}"#,
         );
     }
 }

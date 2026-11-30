@@ -149,8 +149,8 @@ pub enum Level {
 /// Change history rely on.
 #[derive(Clone, Copy, Debug)]
 pub struct Label<'a> {
-    pub user: &'a str,
-    pub application: &'a str,
+    pub user: &'a crate::user::UserId,
+    pub application: &'a crate::application_name::ApplicationName,
     pub request: &'a str,
     /// `user` or `application`, on an own database; `None` on a shared one.
     pub actor: Option<&'a str>,
@@ -190,9 +190,9 @@ impl Levels {
 #[derive(Clone, Debug)]
 pub enum Source {
     /// A Resource, by name.
-    Resource(String),
+    Resource(crate::resource_name::ResourceName),
     /// An Application's own database, by the Application's name.
-    OwnDatabase(Arc<str>),
+    OwnDatabase(crate::application_name::ApplicationName),
 }
 
 /// A parameter, sent as text for the server to interpret. It holds what
@@ -893,7 +893,7 @@ fn unavailable() -> Outcome {
 log::record_type! {
     /// A shared database could not be used.
     SharedDatabaseUnavailable<'a> = "shared-database-unavailable", Warn {
-        resource: &'a str,
+        resource: &'a crate::resource_name::ResourceName,
         problem: &'a str,
     }
 }
@@ -901,7 +901,7 @@ log::record_type! {
 log::record_type! {
     /// An own database could not be used.
     OwnDatabaseUnavailable<'a> = "own-database-unavailable", Warn {
-        application: &'a str,
+        application: &'a crate::application_name::ApplicationName,
         problem: &'a str,
     }
 }

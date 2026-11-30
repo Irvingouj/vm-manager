@@ -308,10 +308,10 @@ pub(super) async fn run(
             return;
         }
         On::Own => {
-            own_pool = match super::application_name(&opened.in_flight) {
-                Some(name) => opened.own.pool(&name, opened.level).await,
-                None => None,
-            };
+            own_pool = opened
+                .own
+                .pool(&opened.in_flight.application, opened.level)
+                .await;
             if let Some(pool) = &own_pool {
                 Arc::clone(pool)
             } else {
@@ -383,7 +383,7 @@ impl Opened {
     fn entry<'a>(&'a self, operation: Operation, transaction: Option<&'a str>) -> Entry<'a> {
         Entry {
             request: Some(&self.in_flight.request),
-            user: Some(self.in_flight.user.id.as_str()),
+            user: Some(&self.in_flight.user.id),
             application: &self.in_flight.application,
             version: VersionNumber::new(self.in_flight.version).ok(),
             resource: self.target.name(),
@@ -431,7 +431,7 @@ impl Opened {
             }
         };
         let label = Label {
-            user: self.in_flight.user.id.as_str(),
+            user: &self.in_flight.user.id,
             application: &self.in_flight.application,
             request: &self.in_flight.request,
             actor: self.target.label_actor(self.actor),
@@ -493,13 +493,8 @@ impl Opened {
         // What it committed is shipped to the Change history once it is
         // answered: asked for now, not waited for (blackbox/CONTRACT.md,
         // "Shipping: When").
-        if commit
-            && !aborted
-            && ended.is_ok()
-            && self.target.name().is_none()
-            && let Some(name) = super::application_name(&self.in_flight)
-        {
-            self.own.ship(&name);
+        if commit && !aborted && ended.is_ok() && self.target.name().is_none() {
+            self.own.ship(&self.in_flight.application);
         }
         let (outcome, failure) = match &ended {
             Ok(()) if aborted => (Outcome::Failed, Some(Failed::transaction_aborted())),

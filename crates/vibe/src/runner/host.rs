@@ -4,7 +4,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::Bytes;
 use openworkers_runtime_v8::runtime::stream_manager::{
     DEFAULT_HIGH_WATER_MARK, StreamChunk, StreamManager,
 };
@@ -83,7 +82,7 @@ struct PendingCallBody {
 pub struct TakenStream {
     /// The connection's byte channel (`crate::sent`): a failure is the text
     /// a reader of a failed body is told.
-    pub chunks: mpsc::Receiver<Result<Bytes, String>>,
+    pub chunks: mpsc::Receiver<boundary::VendorChunk>,
     pub pump: OwnedTask,
 }
 

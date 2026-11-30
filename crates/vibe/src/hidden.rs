@@ -20,12 +20,24 @@
 
 use std::fmt;
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 
-/// A value never to be shown. See the module.
+/// A value never to be shown. See the module. Read as the value it holds,
+/// kept hidden from then on (`from = "T"`); never written but through
+/// [`store`].
+#[derive(Deserialize)]
+#[serde(from = "T", bound(deserialize = "T: Zeroize + Deserialize<'de>"))]
 pub struct Hidden<T: Zeroize>(Zeroizing<T>);
+
+/// A value read (a password in a body, a key in a file), kept as a secret
+/// from now on.
+impl<T: Zeroize> From<T> for Hidden<T> {
+    fn from(value: T) -> Self {
+        Self::new(value)
+    }
+}
 
 /// A secret that is text: a password, a token, a credential.
 pub type HiddenText = Hidden<String>;
@@ -108,9 +120,15 @@ pub fn store<T: Zeroize + Serialize, S: Serializer>(
     secret.sealed_form().serialize(serializer)
 }
 
-impl<'de, T: Zeroize + Deserialize<'de>> Deserialize<'de> for Hidden<T> {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        T::deserialize(deserializer).map(Self::new)
+/// `serialize_with` for a member that holds a `Hidden` or none, beside
+/// `skip_serializing_if = "Option::is_none"`.
+pub fn store_any<T: Zeroize + Serialize, S: Serializer>(
+    secret: &Option<&Hidden<T>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match secret {
+        Some(secret) => store(secret, serializer),
+        None => serializer.serialize_none(),
     }
 }
 

@@ -1467,10 +1467,11 @@ fn a_request_body_is_read_to_its_bound_by_one_function() {
 }
 
 /// What writes the `request` record or opens the request's span: the record
-/// is `RequestServed`, written by `ingress::finish_as_it_is`, and the span is
-/// `log::request_span`; `hosts::record` is the one layer that does both for
-/// the surfaces axum routes (the old path does both for an Application's
-/// request, in `ingress.rs`).
+/// is `RequestServed`, written by `hosts::finish_as_it_is`, and the span is
+/// `log::request_span`; `hosts::recorded` does both, once, for the surfaces
+/// axum routes (`hosts::record`) and for an Application's request, which
+/// Ingress answers with its own body (`hosts::direct`, since 2026-11-30;
+/// `ingress.rs` wrote its own until then).
 const REQUEST_WRITERS: [&str; 7] = [
     "RequestServed",
     "request_span(",
@@ -1483,12 +1484,10 @@ const REQUEST_WRITERS: [&str; 7] = [
 ];
 
 /// Where they are written outside `log.rs` (which defines the span), counted.
-const REQUEST_WRITTEN_BY: [(&str, &str, usize); 5] = [
+const REQUEST_WRITTEN_BY: [(&str, &str, usize); 3] = [
+    ("crates/vibe/src/hosts.rs", "RequestServed", 2),
     ("crates/vibe/src/hosts.rs", "finish_as_it_is(", 1),
     ("crates/vibe/src/hosts.rs", "request_span(", 1),
-    ("crates/vibe/src/ingress.rs", "RequestServed", 2),
-    ("crates/vibe/src/ingress.rs", "finish_as_it_is(", 1),
-    ("crates/vibe/src/ingress.rs", "request_span(", 1),
 ];
 
 #[test]

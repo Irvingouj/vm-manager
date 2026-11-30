@@ -116,7 +116,7 @@ impl Handler for Ingress {
     type Body = Sent;
 
     fn handle(&self, request: Request<Incoming>) -> impl Future<Output = Response<Sent>> + Send {
-        Ingress::handle(self, request)
+        crate::hosts::direct(self, request)
     }
 }
 

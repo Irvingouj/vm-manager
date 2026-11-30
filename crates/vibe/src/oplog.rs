@@ -49,8 +49,8 @@ pub const MAX_READ: u16 = 1000;
 pub struct Entry<'a> {
     /// `None` when no request was in flight; then `user` is `None` too.
     pub request: Option<&'a str>,
-    pub user: Option<&'a str>,
-    pub application: &'a str,
+    pub user: Option<&'a crate::user::UserId>,
+    pub application: &'a crate::application_name::ApplicationName,
     /// The Version running the request; `None` for a number that is no
     /// Version's (0), which the log refuses to write rather than write as
     /// another number.
@@ -139,8 +139,8 @@ impl OperationLog {
                      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'refused', $11, $12)",
                     &[
                         &entry.request,
-                        &entry.user,
-                        &entry.application,
+                        &entry.user.map(crate::user::UserId::as_str),
+                        &entry.application.as_str(),
                         &version,
                         &entry.resource,
                         &entry.actor,
@@ -184,8 +184,8 @@ impl OperationLog {
                      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
                     &[
                         &entry.request,
-                        &entry.user,
-                        &entry.application,
+                        &entry.user.map(crate::user::UserId::as_str),
+                        &entry.application.as_str(),
                         &version,
                         &entry.resource,
                         &entry.actor,
@@ -218,8 +218,8 @@ impl OperationLog {
                      RETURNING id",
                     &[
                         &entry.request,
-                        &entry.user,
-                        &entry.application,
+                        &entry.user.map(crate::user::UserId::as_str),
+                        &entry.application.as_str(),
                         &version,
                         &entry.resource,
                         &entry.actor,

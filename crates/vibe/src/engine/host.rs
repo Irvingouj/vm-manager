@@ -24,8 +24,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 use super::RequestCallBounds;
 use crate::boundary::{
     self, Activity, BindingCall, BodyDescription, BodyHandoff, BodyMarkerKind, BodyMessage,
-    CallBody, CallDecision, EngineEventSender, EngineMessage, FetchCall, HostCall, PlatformCall,
-    PrintLevel, PrintPhase,
+    CallBody, CallDecision, ConsoleLevel, EngineEventSender, EngineMessage, FetchCall, HostCall,
+    PlatformCall, PrintPhase,
 };
 use crate::open::{Open, lenient};
 use crate::task::OwnedTask;
@@ -691,14 +691,14 @@ async fn fill_host_fed_stream(
 }
 
 /// The runtime's level of a printed line, as ours.
-fn print_level(level: &LogLevel) -> PrintLevel {
+fn print_level(level: &LogLevel) -> ConsoleLevel {
     match level {
-        LogLevel::Error => PrintLevel::Error,
-        LogLevel::Warn => PrintLevel::Warn,
-        LogLevel::Info => PrintLevel::Info,
-        LogLevel::Log => PrintLevel::Log,
-        LogLevel::Debug => PrintLevel::Debug,
-        LogLevel::Trace => PrintLevel::Trace,
+        LogLevel::Error => ConsoleLevel::Error,
+        LogLevel::Warn => ConsoleLevel::Warn,
+        LogLevel::Info => ConsoleLevel::Info,
+        LogLevel::Log => ConsoleLevel::Log,
+        LogLevel::Debug => ConsoleLevel::Debug,
+        LogLevel::Trace => ConsoleLevel::Trace,
     }
 }
 

@@ -915,7 +915,9 @@ mod tests {
             FileProblem::Unreadable(std::io::Error::other("boom")).to_string(),
             "cannot be read (boom)"
         );
-        let empty = std::env::temp_dir().join(format!("vibe-own-tls-empty-{}", std::process::id()));
+        let empty = crate::config::settings()
+            .temp_dir
+            .join(format!("vibe-own-tls-empty-{}", std::process::id()));
         std::fs::write(&empty, " \n").unwrap();
         let read = read_file(&empty);
         std::fs::remove_file(&empty).unwrap();
