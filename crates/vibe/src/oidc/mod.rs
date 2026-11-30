@@ -4,12 +4,13 @@
 //! for the sign-in address (`auth.<domain>`) and one for each
 //! Application's address, none valid anywhere else.
 //!
-//! The way through, as Ingress drives it:
+//! The way through, as Ingress and the routes of [`routes`] drive it (the
+//! sign-in address's paths are registered once, there):
 //!
 //! 1. [`Oidc::not_signed_in`]: a page of an Application without a session
 //!    there is sent to the sign-in address, with a `state` held in a
 //!    cookie of the Application's address; anything else is `401`.
-//! 2. [`Oidc::sign_in_address`], `/sign-in`: with a platform session, a
+//! 2. `/sign-in` ([`routes::routes`]): with a platform session, a
 //!    one-time code for the Application; without, the provider's
 //!    authorization endpoint (code flow, PKCE `S256`, `state`, `nonce`),
 //!    the sign-in under way sealed into the `state` ([`under_way`]): the
@@ -42,6 +43,9 @@ pub mod connection;
 pub mod http;
 pub mod pages;
 pub mod provider;
+pub mod routes;
+#[cfg(test)]
+mod routes_tests;
 pub mod sessions;
 pub mod settings;
 pub mod token;
@@ -53,7 +57,6 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use http_body_util::Full;
-use hyper::body::Body;
 use hyper::header::{ACCEPT, HeaderValue};
 use hyper::http::request::Parts;
 use hyper::{Method, Response, StatusCode};
@@ -63,7 +66,7 @@ use crate::cookies;
 use crate::credentials::key::{InstallationKey, KeyProblem};
 use crate::credentials::seal::{Sealer, Use};
 use crate::credentials::secret::{Secret, digest, looks_random, s256, same};
-use crate::origin::{AUTH_NAME, DASHBOARD_NAME, Public, from_another_origin};
+use crate::origin::{AUTH_NAME, DASHBOARD_NAME, Public};
 use crate::platform_db::PlatformDatabase;
 use crate::registry::{Registry, check_name};
 use crate::tool_credentials::ToolCredentials;
@@ -116,27 +119,108 @@ pub struct OidcParts {
     pub lifetime: Duration,
 }
 
-/// What a query string holds: the first value of each name.
-struct Query(Vec<(String, String)>);
+/// A parameter of an address as it was read. One over
+/// [`MAX_PARAMETER_BYTES`] is `TooLong` and its text is dropped: it is a
+/// state of its own, so that no check reads it as "not given" by
+/// accident (each use through [`Given`] says what it means there).
+#[derive(Debug, PartialEq, Eq)]
+enum Param {
+    Short(String),
+    TooLong,
+}
 
-impl Query {
-    fn of(parts: &Parts) -> Self {
-        // Decoded into owned text: percent-decoding makes new strings;
-        // once a request, of a query hyper bounds with the head.
-        let pairs = parts
-            .uri
-            .query()
-            .map(|q| form_urlencoded::parse(q.as_bytes()).into_owned().collect())
-            .unwrap_or_default();
-        Self(pairs)
+impl<'de> serde::Deserialize<'de> for Param {
+    fn deserialize<D: serde::Deserializer<'de>>(reader: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(reader)?;
+        Ok(if text.len() > MAX_PARAMETER_BYTES {
+            Self::TooLong
+        } else {
+            Self::Short(text)
+        })
     }
+}
 
-    fn get(&self, name: &str) -> Option<&str> {
-        self.0
-            .iter()
-            .find(|(n, _)| n == name)
-            .map(|(_, v)| v.as_str())
-            .filter(|v| v.len() <= MAX_PARAMETER_BYTES)
+/// What a parameter is, for a check to match on.
+#[derive(Debug, PartialEq, Eq)]
+enum Given<'a> {
+    Absent,
+    Short(&'a str),
+    TooLong,
+}
+
+fn given(value: &Option<Param>) -> Given<'_> {
+    match value {
+        None => Given::Absent,
+        Some(Param::Short(text)) => Given::Short(text),
+        Some(Param::TooLong) => Given::TooLong,
+    }
+}
+
+/// What the address of `/sign-in` holds. Over-long means: `application`
+/// and `state` are refused (a 400 page, as an absent one is); `next` is
+/// `/` (as an absent one is).
+#[derive(Debug, serde::Deserialize)]
+pub(crate) struct SignInParams {
+    application: Option<Param>,
+    next: Option<Param>,
+    state: Option<Param>,
+}
+
+/// What the address of `/callback` holds. Over-long means: `state` is
+/// refused (400, as an absent one is); `iss` is `OtherProvider` (an absent
+/// one is not checked); `error` is the provider's refusal (`NotSignedIn`;
+/// an absent one lets the code be used); `code` is `NoCode`, as absent.
+#[derive(Debug, serde::Deserialize)]
+pub(crate) struct CallbackParams {
+    code: Option<Param>,
+    state: Option<Param>,
+    error: Option<Param>,
+    iss: Option<Param>,
+}
+
+/// What the address of an Application's `/_vm/session` holds. Over-long
+/// means: `code` is refused and `state` is no match for the cookie (both
+/// as absent ones are); `next` is `/` (as absent).
+#[derive(Debug, serde::Deserialize)]
+pub(crate) struct SessionParams {
+    code: Option<Param>,
+    state: Option<Param>,
+    next: Option<Param>,
+}
+
+/// A `next` as the pages take it: over-long or absent, it is `/`.
+fn next_of(next: &Option<Param>) -> String {
+    match given(next) {
+        Given::Short(next) => path_only(Some(next)),
+        Given::Absent | Given::TooLong => path_only(None),
+    }
+}
+
+/// What came back at `/callback` as far as the address says: the code to
+/// exchange, or why it is not taken. `iss` is checked first (the
+/// mix-up check), then the provider's own `error`, then the `code`.
+fn read_return<'q>(query: &'q CallbackParams, issuer: &str) -> Result<&'q str, ExchangeProblem> {
+    match given(&query.iss) {
+        Given::Absent => {}
+        Given::Short(iss) if iss == issuer => {}
+        Given::Short(_) | Given::TooLong => return Err(ExchangeProblem::OtherProvider),
+    }
+    match given(&query.error) {
+        Given::Absent => {}
+        Given::Short(error) => {
+            return Err(ExchangeProblem::NotSignedIn {
+                shown: provider_error(error),
+            });
+        }
+        Given::TooLong => {
+            return Err(ExchangeProblem::NotSignedIn {
+                shown: provider_error(""),
+            });
+        }
+    }
+    match given(&query.code) {
+        Given::Short(code) if !code.is_empty() => Ok(code),
+        _ => Err(ExchangeProblem::NoCode),
     }
 }
 
@@ -343,38 +427,6 @@ impl Oidc {
         Some(pages::redirect(&location, cookie.into_iter().collect()))
     }
 
-    /// Every request to the sign-in address.
-    pub async fn sign_in_address<B>(&self, parts: &Parts, body: B, port: Option<u16>) -> Answer
-    where
-        B: Body<Data = Bytes> + Send,
-        B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
-    {
-        if from_another_origin(&parts.method, &parts.headers, &self.auth_origin(port)) {
-            return pages::plain(
-                StatusCode::FORBIDDEN,
-                "Refused: this request comes from another origin.\n",
-            );
-        }
-        let Some(connected) = self.connected() else {
-            return pages::not_found(&self.domain);
-        };
-        let read = parts.method == Method::GET || parts.method == Method::HEAD;
-        let post = parts.method == Method::POST;
-        match (parts.uri.path(), read) {
-            ("/sign-in", true) => self.sign_in(&connected, parts, port).await,
-            ("/callback", true) => self.callback_step(&connected, parts, port).await,
-            ("/tool", true) => self.tool_begin(&connected, parts, port).await,
-            ("/tool", false) if post => self.tool_answer(parts, body).await,
-            ("/me", true) => self.me(parts).await,
-            ("/sign-out", true) => pages::sign_out_form(&self.domain),
-            ("/sign-out", false) if post => self.sign_out(parts).await,
-            ("/sign-in" | "/callback" | "/me" | "/sign-out" | "/tool", _) => {
-                pages::method_not_allowed(&self.domain)
-            }
-            _ => pages::not_found(&self.domain),
-        }
-    }
-
     /// The platform session of this browser, renewed when due.
     async fn platform_session(&self, parts: &Parts) -> Current {
         let Some(value) = cookies::find(&parts.headers, cookies::session_name(self.secure()))
@@ -386,28 +438,43 @@ impl Oidc {
     }
 
     /// Step 2.
-    async fn sign_in(&self, connected: &Connected, parts: &Parts, port: Option<u16>) -> Answer {
-        let query = Query::of(parts);
-        let Some(application) = query.get("application").filter(|a| signs_in_to(a)) else {
-            return pages::failed(
-                &self.domain,
-                StatusCode::BAD_REQUEST,
-                "The address names no Application that could exist.",
-                None,
-            );
+    async fn sign_in(
+        &self,
+        connected: &Connected,
+        parts: &Parts,
+        port: Option<u16>,
+        query: SignInParams,
+    ) -> Answer {
+        let application = match given(&query.application) {
+            Given::Short(application) if signs_in_to(application) => application,
+            Given::Short(_) | Given::Absent | Given::TooLong => {
+                return pages::failed(
+                    &self.domain,
+                    StatusCode::BAD_REQUEST,
+                    "The address names no Application that could exist.",
+                    None,
+                );
+            }
         };
-        let next = path_only(query.get("next"));
+        let next = next_of(&query.next);
         let again = format!("{}{next}", self.app_origin(application, port));
         let again = Some(again.as_str());
-        let Some(state) = query.get("state").filter(|s| {
-            !s.is_empty() && s.len() <= MAX_STEP_ONE_STATE && !s.chars().any(char::is_control)
-        }) else {
-            return pages::failed(
-                &self.domain,
-                StatusCode::BAD_REQUEST,
-                "The address does not say which sign-in this is, or says it in more than 128 bytes.",
-                again,
-            );
+        let state = match given(&query.state) {
+            Given::Short(s)
+                if !s.is_empty()
+                    && s.len() <= MAX_STEP_ONE_STATE
+                    && !s.chars().any(char::is_control) =>
+            {
+                s
+            }
+            Given::Short(_) | Given::Absent | Given::TooLong => {
+                return pages::failed(
+                    &self.domain,
+                    StatusCode::BAD_REQUEST,
+                    "The address does not say which sign-in this is, or says it in more than 128 bytes.",
+                    again,
+                );
+            }
         };
         match self.platform_session(parts).await {
             Current::User { session, .. } => {
@@ -504,11 +571,12 @@ impl Oidc {
         connected: &Connected,
         parts: &Parts,
         port: Option<u16>,
+        query: CallbackParams,
     ) -> Answer {
-        let query = Query::of(parts);
         // Until the `state` opens, it is not known which Application the
         // sign-in was for: these pages link nowhere.
-        let Some(state) = query.get("state") else {
+        let Given::Short(state) = given(&query.state) else {
+            // Absent or over-long: it names no sign-in.
             return pages::failed(
                 &self.domain,
                 StatusCode::BAD_REQUEST,
@@ -615,25 +683,12 @@ impl Oidc {
     async fn exchanged(
         &self,
         connected: &Connected,
-        query: &Query,
+        query: &CallbackParams,
         verifier: &Secret,
         nonce: &Secret,
         port: Option<u16>,
     ) -> Result<Tokens, ExchangeProblem> {
-        if query
-            .get("iss")
-            .is_some_and(|iss| iss != connected.settings.issuer)
-        {
-            return Err(ExchangeProblem::OtherProvider);
-        }
-        if let Some(error) = query.get("error") {
-            return Err(ExchangeProblem::NotSignedIn {
-                shown: provider_error(error),
-            });
-        }
-        let Some(code) = query.get("code").filter(|c| !c.is_empty()) else {
-            return Err(ExchangeProblem::NoCode);
-        };
+        let code = read_return(query, &connected.settings.issuer)?;
         // Held as a secret from here; once a sign-in.
         let code = Secret::from_text(code.to_owned());
         let exchanged = connected
@@ -688,22 +743,20 @@ impl Oidc {
     }
 
     /// Step 4: `GET <application address>/_vm/session`.
-    pub async fn session_step(
+    pub(crate) async fn session_step(
         &self,
         parts: &Parts,
         application: &str,
         port: Option<u16>,
+        query: SessionParams,
     ) -> Answer {
-        let query = Query::of(parts);
         let again = format!("{}/", self.app_origin(application, port));
         let again = Some(again.as_str());
         let refused =
             |what: &str| pages::failed(&self.domain, StatusCode::BAD_REQUEST, what, again);
-        if parts.method != Method::GET && parts.method != Method::HEAD {
-            return refused("This address takes only a GET.");
-        }
-        let Some(code) = query.get("code").filter(|c| !c.is_empty()) else {
-            return refused("The address holds no sign-in code.");
+        let code = match given(&query.code) {
+            Given::Short(code) if !code.is_empty() => code,
+            _ => return refused("The address holds no sign-in code."),
         };
         let taken = match self.sessions.take_code(&digest(code)).await {
             Ok(Some(taken)) => taken,
@@ -714,7 +767,11 @@ impl Oidc {
             }
         };
         let cookie = cookies::find(&parts.headers, cookies::sign_in_name(self.secure()));
-        let state = query.get("state");
+        // Over-long or absent: it matches no cookie.
+        let state = match given(&query.state) {
+            Given::Short(state) => Some(state),
+            Given::Absent | Given::TooLong => None,
+        };
         let bound = match (state, cookie) {
             (Some(state), Some(cookie)) => {
                 same(state.as_bytes(), cookie.as_bytes())
@@ -742,7 +799,7 @@ impl Oidc {
                 return pages::unavailable(&self.domain, again);
             }
         }
-        let next = path_only(query.get("next"));
+        let next = next_of(&query.next);
         let location = format!("{}{next}", self.app_origin(application, port));
         // The cookie of step 1 is left to run out: another page of this
         // Application signing in at once in this browser holds the same
@@ -861,5 +918,120 @@ mod exchange_tests {
             assert_eq!(problem.to_string(), words);
             assert_eq!(problem.status(), status, "{words}");
         }
+    }
+}
+
+#[cfg(test)]
+mod parameter_tests {
+    use super::*;
+    use crate::page_input::read_pairs;
+
+    const ISSUER: &str = "https://idp.example";
+
+    fn long() -> String {
+        "a".repeat(MAX_PARAMETER_BYTES + 1)
+    }
+
+    fn callback(query: &str) -> CallbackParams {
+        read_pairs(query).expect("a readable query")
+    }
+
+    #[test]
+    fn a_value_over_the_bound_is_its_own_state_and_the_bound_itself_is_short() {
+        let params: SignInParams = read_pairs(&format!(
+            "next={}&state={}",
+            long(),
+            "b".repeat(MAX_PARAMETER_BYTES)
+        ))
+        .expect("read");
+        assert_eq!(given(&params.next), Given::TooLong);
+        assert_eq!(given(&params.application), Given::Absent);
+        assert!(matches!(given(&params.state), Given::Short(s) if s.len() == MAX_PARAMETER_BYTES));
+    }
+
+    #[test]
+    fn an_issuer_given_but_over_long_or_other_is_another_provider() {
+        for query in [
+            format!("code=c&iss={}", long()),
+            "code=c&iss=https%3A%2F%2Fother.example".to_owned(),
+            "code=c&iss=".to_owned(),
+        ] {
+            assert_eq!(
+                read_return(&callback(&query), ISSUER),
+                Err(ExchangeProblem::OtherProvider),
+                "{}",
+                query.len()
+            );
+        }
+        for query in ["code=c", "code=c&iss=https%3A%2F%2Fidp.example"] {
+            assert_eq!(read_return(&callback(query), ISSUER), Ok("c"));
+        }
+    }
+
+    #[test]
+    fn an_error_given_but_over_long_is_the_providers_refusal_not_an_absent_one() {
+        let query = format!("code=c&error={}", long());
+        assert_eq!(
+            read_return(&callback(&query), ISSUER),
+            Err(ExchangeProblem::NotSignedIn {
+                shown: "an error".to_owned()
+            })
+        );
+        assert_eq!(
+            read_return(&callback("code=c&error=access_denied"), ISSUER),
+            Err(ExchangeProblem::NotSignedIn {
+                shown: "access_denied".to_owned()
+            })
+        );
+    }
+
+    #[test]
+    fn a_code_absent_empty_or_over_long_is_no_code() {
+        for query in [
+            "state=s".to_owned(),
+            "code=".to_owned(),
+            format!("code={}", long()),
+        ] {
+            assert_eq!(
+                read_return(&callback(&query), ISSUER),
+                Err(ExchangeProblem::NoCode)
+            );
+        }
+    }
+
+    #[test]
+    fn a_next_absent_or_over_long_is_the_root() {
+        let params: SessionParams = read_pairs(&format!("next={}", long())).expect("read");
+        assert_eq!(next_of(&params.next), "/");
+        let params: SessionParams = read_pairs("next=%2Fa").expect("read");
+        assert_eq!(next_of(&params.next), "/a");
+        assert_eq!(next_of(&None), "/");
+    }
+}
+
+#[cfg(test)]
+mod page_or_not_tests {
+    use super::*;
+
+    fn asks(method: Method, accept: &[&str]) -> bool {
+        let mut request = axum::http::Request::builder().method(method).uri("/");
+        for value in accept {
+            request = request.header(axum::http::header::ACCEPT, *value);
+        }
+        asks_for_a_page(&request.body(()).expect("a request").into_parts().0)
+    }
+
+    // The split between a page (sent to sign in) and anything else (`401`),
+    // which the Dashboard's and an Application's gates share.
+    #[test]
+    fn only_a_get_or_head_that_accepts_html_asks_for_a_page() {
+        assert!(asks(Method::GET, &["text/html,application/xhtml+xml"]));
+        assert!(asks(Method::HEAD, &["TEXT/HTML"]));
+        assert!(asks(Method::GET, &["application/json", "text/html;q=0.1"]));
+        assert!(!asks(Method::GET, &[]));
+        assert!(!asks(Method::GET, &["application/json"]));
+        assert!(!asks(Method::GET, &["*/*"]));
+        assert!(!asks(Method::POST, &["text/html"]));
+        assert!(!asks(Method::PUT, &["text/html"]));
     }
 }

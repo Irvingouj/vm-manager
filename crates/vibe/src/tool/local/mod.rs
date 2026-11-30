@@ -57,6 +57,7 @@ mod walk;
 
 pub(super) use dev::dev;
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
@@ -69,15 +70,15 @@ use bytes::Bytes;
 use hyper::header::{HeaderName, HeaderValue};
 use hyper::{Method, Uri};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
 
 use super::argument::Rejected;
 use super::check::Packages;
 use super::project_tools::{Bounded, DEFAULT_TIMEOUT, Scratch, Signals, Who, own_folder_failed};
 use super::test_users::TestUsersFile;
 use super::theirs::Theirs;
-use super::wire::error_done;
+use super::wire::{Notice, error_done};
 use super::{Done, Ending, Exit, Output, project_of};
+use crate::open::{ObjectOnly, Open, lenient};
 use crate::oplog::{LoggedEntry, OperationLog};
 use crate::platform_db::{Cause, DbError, OpenError, PlatformDatabase, seconds_text};
 use crate::runner;
@@ -834,6 +835,7 @@ impl PgFailed {
             Cause::Server(Some(code)) => format!("it refused (SQLSTATE {})", code.code()),
             Cause::Server(None) => "it answered what the program did not expect".to_owned(),
             Cause::Ended => "it did not start, or it ended".to_owned(),
+            Cause::Unwritten => "what is sent to it could not be written as JSON".to_owned(),
         };
         let said = self
             .said
@@ -1117,7 +1119,7 @@ async fn request_alone(
         };
         let served =
             run::serve_and_collect(&live, &brought.application, &asked, progress, base.who).await?;
-        Ok(Alone::Did(request_output(&brought, &served, &asked)))
+        Ok(Alone::Did(request_output(&brought, &served, &asked)?))
     }
     .await;
     live.close().await;
@@ -1126,45 +1128,92 @@ async fn request_alone(
 
 /// What `vibe request` prints: the response, what the request recorded, and
 /// what the bring-up before it did.
-fn request_output(brought: &Brought, served: &Served, asked: &run::Asked<'_>) -> Done {
-    let mut headers = Map::new();
+fn request_output(
+    brought: &Brought,
+    served: &Served,
+    asked: &run::Asked<'_>,
+) -> Result<Done, Ending> {
+    let mut headers: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     for name in served.parts.headers.keys() {
-        let values: Vec<Value> = served
+        let values = served
             .parts
             .headers
             .get_all(name)
             .iter()
-            .map(|v| json!(String::from_utf8_lossy(v.as_bytes())))
+            .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
             .collect();
-        headers.insert(name.as_str().to_owned(), Value::Array(values));
+        headers.insert(name.as_str(), values);
     }
     let shown = Shown::of(&served.body);
+    // Copied: the two lists of warnings are one in the output, once per
+    // request.
     let mut warnings = brought.said.warnings.clone();
     warnings.extend(served.warnings.iter().cloned());
-    let json = json!({
-        "as": asked.user.id,
-        "method": asked.method.as_str(),
-        "path": asked.path,
-        "application": brought.application,
-        "version": brought.version,
-        "request_id": served.request_id,
-        "status": served.parts.status.as_u16(),
-        "headers": headers,
-        "body": shown.text,
-        "body_base64": shown.base64,
-        "body_truncated": shown.truncated,
-        "printed": served.printed,
-        "uncaught": served.uncaught,
-        "operations": served.operations,
-        "migrations_applied": brought.migrations_applied,
-        "standins": brought.standins_json(),
-        "storages": brought.storages_json(),
-        "test_rows": brought.test_rows_json(),
-        "warnings": warnings,
-        "notes": brought.said.notes,
-    });
-    let text = in_words(&json, &shown, &served.operations);
-    Done::passing(json, text)
+    let output = RequestOutput {
+        application: &brought.application,
+        as_user: &asked.user.id,
+        body: shown.text.as_deref(),
+        body_base64: shown.base64.as_deref(),
+        body_truncated: shown.truncated,
+        headers,
+        method: asked.method.as_str(),
+        migrations_applied: &brought.migrations_applied,
+        notes: &brought.said.notes,
+        operations: &served.operations,
+        path: asked.path,
+        printed: &served.printed,
+        request_id: &served.request_id,
+        standins: brought.standins_json(),
+        status: served.parts.status.as_u16(),
+        storages: brought.storages_json(),
+        test_rows: brought.test_rows_json(),
+        uncaught: &served.uncaught,
+        version: brought.version,
+        warnings: &warnings,
+    };
+    let text = in_words(&output, &shown);
+    Ok(Done::of(&output, text)?)
+}
+
+/// What `vibe request --json` prints.
+#[derive(Serialize)]
+struct RequestOutput<'a> {
+    application: &'a str,
+    #[serde(rename = "as")]
+    as_user: &'a str,
+    /// The body as text; null when it is not text.
+    body: Option<&'a str>,
+    body_base64: Option<&'a str>,
+    body_truncated: bool,
+    /// Each header's values, by its name.
+    headers: BTreeMap<&'a str, Vec<String>>,
+    method: &'a str,
+    migrations_applied: &'a [String],
+    notes: &'a [Notice],
+    operations: &'a [LoggedEntry],
+    path: &'a str,
+    /// What the Application printed: a list of [`PrintedLine`].
+    printed: &'a Open,
+    request_id: &'a str,
+    standins: Vec<run::StandinMade<'a>>,
+    status: u16,
+    storages: Vec<run::StorageMade<'a>>,
+    test_rows: Vec<run::RowsLoaded<'a>>,
+    /// The errors the Application did not catch: a list of texts.
+    uncaught: &'a Open,
+    version: u64,
+    warnings: &'a [Notice],
+}
+
+/// A line the Application printed, as the Logs keep it.
+#[derive(Default, Deserialize)]
+struct PrintedLine {
+    #[serde(default)]
+    level: Open,
+    #[serde(default)]
+    message: Open,
+    #[serde(default, deserialize_with = "lenient")]
+    loading: bool,
 }
 
 /// The body in `path`, at most [`MAX_BODY_BYTES`].
@@ -1246,8 +1295,14 @@ pub(super) async fn local(args: &LocalArgs) -> Result<Done, Ending> {
     if found.is_none() && !local.has_run() {
         // Nothing made, nothing downloaded.
         return Ok(match reading {
-            Reading::OperationLog { .. } => Done::passing(json!({ "entries": [] }), "No local run was made in this project yet (vibe request makes one): the local Operation log is empty.\n".to_owned()),
-            Reading::ChangeHistory { .. } => Done::passing(json!({ "changes": [] }), "No local run was made in this project yet (vibe request makes one): the local Change history is empty.\n".to_owned()),
+            Reading::OperationLog { .. } => Done::of(
+                &EntriesOutput { entries: &[] },
+                "No local run was made in this project yet (vibe request makes one): the local Operation log is empty.\n".to_owned(),
+            )?,
+            Reading::ChangeHistory { .. } => Done::of(
+                &ChangesOutput { changes: &[] },
+                "No local run was made in this project yet (vibe request makes one): the local Change history is empty.\n".to_owned(),
+            )?,
         });
     }
     let sent = control::Sent::Reading(control::reading_body(&reading));
@@ -1294,6 +1349,18 @@ async fn read_alone(
     read.map(Alone::Did)
 }
 
+/// What `vibe local operation-log --json` prints.
+#[derive(Serialize)]
+struct EntriesOutput<'a> {
+    entries: &'a [LoggedEntry],
+}
+
+/// What `vibe local change-history --json` prints.
+#[derive(Serialize)]
+struct ChangesOutput<'a> {
+    changes: &'a [crate::own_db::RecordedChange],
+}
+
 /// The local Operation log or Change history, as the command prints them.
 async fn read_records(
     database: &Arc<PlatformDatabase>,
@@ -1320,7 +1387,7 @@ async fn read_records(
                 }
                 text.push('\n');
             }
-            Ok(Done::passing(json!({ "entries": entries }), text))
+            Ok(Done::of(&EntriesOutput { entries: &entries }, text)?)
         }
         Reading::ChangeHistory { limit, table } => {
             let table = table.as_ref().map(|(s, t)| (s.as_str(), t.as_str()));
@@ -1335,22 +1402,27 @@ async fn read_records(
                 say!(
                     text,
                     "{} {} of {}.{} by {} ({}), request {}",
-                    one_line(&change["at"]),
-                    one_line(&change["kind"]),
-                    one_line(&change["schema"]),
-                    one_line(&change["table"]),
-                    one_line(&change["user_id"]),
-                    one_line(&change["actor"]),
-                    one_line(&change["request"])
+                    or_null(change.at.as_deref()),
+                    or_null(change.kind.as_deref()),
+                    or_null(change.schema.as_deref()),
+                    or_null(change.table.as_deref()),
+                    or_null(change.user_id.as_deref()),
+                    or_null(change.actor.as_deref()),
+                    or_null(change.request.as_deref())
                 );
-                for key in ["key", "old", "new", "changed"] {
-                    if !change[key].is_null() {
-                        say!(text, "  {key}: {}", one_line(&change[key]));
+                for (key, cell) in [
+                    ("key", &change.key),
+                    ("old", &change.old),
+                    ("new", &change.new),
+                    ("changed", &change.changed),
+                ] {
+                    if !cell.is_null() {
+                        say!(text, "  {key}: {}", one_line(cell));
                     }
                 }
                 text.push('\n');
             }
-            Ok(Done::passing(json!({ "changes": changes }), text))
+            Ok(Done::of(&ChangesOutput { changes: &changes }, text)?)
         }
     }
 }
@@ -1398,22 +1470,22 @@ async fn reset_alone(
     };
     let brought = run::bring_up(base, &pg, &live, file, &packages, progress, true).await;
     live.close().await;
-    Ok(Alone::Did(reset_output(&brought?)))
+    Ok(Alone::Did(reset_output(&brought?)?))
 }
 
 /// What `vibe local reset` prints.
-fn reset_output(brought: &Brought) -> Done {
-    let json = json!({
-        "reset": true,
-        "application": brought.application,
-        "version": brought.version,
-        "migrations_applied": brought.migrations_applied,
-        "standins": brought.standins_json(),
-        "storages": brought.storages_json(),
-        "test_rows": brought.test_rows_json(),
-        "warnings": brought.said.warnings,
-        "notes": brought.said.notes,
-    });
+fn reset_output(brought: &Brought) -> Result<Done, Ending> {
+    let output = ResetOutput {
+        application: &brought.application,
+        migrations_applied: &brought.migrations_applied,
+        notes: &brought.said.notes,
+        reset: true,
+        standins: brought.standins_json(),
+        storages: brought.storages_json(),
+        test_rows: brought.test_rows_json(),
+        version: brought.version,
+        warnings: &brought.said.warnings,
+    };
     let mut text = String::new();
     say!(
         text,
@@ -1421,53 +1493,85 @@ fn reset_output(brought: &Brought) -> Done {
         Theirs::from(brought.application.as_str()),
         brought.version
     );
-    text.push_str(&brought_in_words(&json));
-    Done::passing(json, text)
+    text.push_str(&brought_in_words(&Told {
+        migrations_applied: output.migrations_applied,
+        standins: &output.standins,
+        storages: &output.storages,
+        test_rows: &output.test_rows,
+        warnings: output.warnings,
+        notes: output.notes,
+    }));
+    Ok(Done::of(&output, text)?)
+}
+
+/// What `vibe local reset --json` prints.
+#[derive(Serialize)]
+struct ResetOutput<'a> {
+    application: &'a str,
+    migrations_applied: &'a [String],
+    notes: &'a [Notice],
+    reset: bool,
+    standins: Vec<run::StandinMade<'a>>,
+    storages: Vec<run::StorageMade<'a>>,
+    test_rows: Vec<run::RowsLoaded<'a>>,
+    version: u64,
+    warnings: &'a [Notice],
+}
+
+/// What a bring-up did, as it is told in words.
+struct Told<'a> {
+    migrations_applied: &'a [String],
+    standins: &'a [run::StandinMade<'a>],
+    storages: &'a [run::StorageMade<'a>],
+    test_rows: &'a [run::RowsLoaded<'a>],
+    warnings: &'a [Notice],
+    notes: &'a [Notice],
 }
 
 /// What a bring-up did, in words: the migrations it applied, the stand-ins
 /// it made, the test rows it loaded, its warnings and notes.
-fn brought_in_words(json: &Value) -> String {
+fn brought_in_words(brought: &Told<'_>) -> String {
     let mut text = String::new();
-    let applied = json["migrations_applied"]
-        .as_array()
-        .map_or(&[][..], Vec::as_slice);
-    if !applied.is_empty() {
-        let names: Vec<String> = applied.iter().map(one_line).collect();
+    if !brought.migrations_applied.is_empty() {
+        let names: Vec<String> = brought
+            .migrations_applied
+            .iter()
+            .map(|name| Theirs::from(name.as_str()).to_string())
+            .collect();
         say!(text, "Migrations applied: {}", names.join(", "));
     }
-    for standin in json["standins"].as_array().into_iter().flatten() {
-        if standin["made"].as_bool() == Some(true) {
+    for standin in brought.standins {
+        if standin.made {
             say!(
                 text,
                 "The stand-in of {} was made from its standin.sql.",
-                one_line(&standin["resource"])
+                Theirs::from(standin.resource)
             );
         }
     }
-    for storage in json["storages"].as_array().into_iter().flatten() {
+    for storage in brought.storages {
         say!(
             text,
             "The local Storage of {} is at {}.",
-            one_line(&storage["resource"]),
-            one_line(&storage["directory"])
+            Theirs::from(storage.resource),
+            Theirs::from(storage.directory.as_str())
         );
     }
-    for loaded in json["test_rows"].as_array().into_iter().flatten() {
+    for loaded in brought.test_rows {
         say!(
             text,
             "Test rows loaded from {}: {} rows.",
-            one_line(&loaded["file"]),
-            loaded["rows"]
+            Theirs::from(loaded.file),
+            loaded.rows
         );
     }
-    for (list, label) in [("warnings", "Warning"), ("notes", "Note")] {
-        for item in json[list].as_array().into_iter().flatten() {
+    for (list, label) in [(brought.warnings, "Warning"), (brought.notes, "Note")] {
+        for item in list {
             say!(
                 text,
                 "{label} ({}): {}",
-                one_line(&item["reason"]),
-                one_line(&item["message"])
+                Theirs::from(item.reason.as_str()),
+                Theirs::from(item.message.as_str())
             );
         }
     }
@@ -1539,28 +1643,25 @@ fn escaped_lines(text: &str) -> String {
 }
 
 /// `value` as one escaped line: a text as it is, anything else as JSON.
-fn one_line(value: &Value) -> String {
-    match value {
-        Value::String(text) => Theirs::from(text.as_str()).to_string(),
-        other => Theirs::from(other.to_string().as_str()).to_string(),
+fn one_line(value: &Open) -> String {
+    match value.to::<String>() {
+        Ok(text) => Theirs::from(text.as_str()).to_string(),
+        Err(_) => Theirs::from(value.compact().as_str()).to_string(),
     }
 }
 
 /// What `vibe request` prints in words.
-fn in_words(json: &Value, shown: &Shown, operations: &[LoggedEntry]) -> String {
+fn in_words(output: &RequestOutput<'_>, shown: &Shown) -> String {
     let mut text = String::new();
-    let status = json["status"].as_u64().unwrap_or_default();
-    let reason = u16::try_from(status)
+    let status = output.status;
+    let reason = hyper::StatusCode::from_u16(status)
         .ok()
-        .and_then(|s| hyper::StatusCode::from_u16(s).ok())
         .and_then(|s| s.canonical_reason())
         .unwrap_or("");
     say!(text, "{status} {reason}");
-    if let Some(headers) = json["headers"].as_object() {
-        for (name, values) in headers {
-            for value in values.as_array().into_iter().flatten() {
-                say!(text, "{name}: {}", one_line(value));
-            }
+    for (name, values) in &output.headers {
+        for value in values {
+            say!(text, "{name}: {}", Theirs::from(value.as_str()));
         }
     }
     text.push('\n');
@@ -1581,44 +1682,53 @@ fn in_words(json: &Value, shown: &Shown, operations: &[LoggedEntry]) -> String {
     say!(
         text,
         "As {}: {} {} of {}, Version {} (request {})",
-        one_line(&json["as"]),
-        one_line(&json["method"]),
-        one_line(&json["path"]),
-        one_line(&json["application"]),
-        json["version"],
-        one_line(&json["request_id"])
+        Theirs::from(output.as_user),
+        Theirs::from(output.method),
+        Theirs::from(output.path),
+        Theirs::from(output.application),
+        output.version,
+        Theirs::from(output.request_id)
     );
-    let printed = json["printed"].as_array().map_or(&[][..], Vec::as_slice);
+    let printed = output
+        .printed
+        .to::<Vec<ObjectOnly<PrintedLine>>>()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|line| line.0)
+        .collect::<Vec<_>>();
     if !printed.is_empty() {
         say!(text, "Printed:");
-        for line in printed {
-            let loading = if line["loading"].as_bool() == Some(true) {
-                " (while loading)"
-            } else {
-                ""
-            };
+        for line in &printed {
+            let loading = if line.loading { " (while loading)" } else { "" };
             say!(
                 text,
                 "  {}{loading}: {}",
-                one_line(&line["level"]),
-                one_line(&line["message"])
+                one_line(&line.level),
+                one_line(&line.message)
             );
         }
     }
-    let uncaught = json["uncaught"].as_array().map_or(&[][..], Vec::as_slice);
+    let uncaught = output.uncaught.to::<Vec<Open>>().unwrap_or_default();
     if !uncaught.is_empty() {
         say!(text, "Uncaught:");
-        for error in uncaught {
+        for error in &uncaught {
             say!(text, "  {}", one_line(error));
         }
     }
-    if !operations.is_empty() {
+    if !output.operations.is_empty() {
         say!(text, "Operations:");
-        for entry in operations {
+        for entry in output.operations {
             say!(text, "  {}", operation_line(entry));
         }
     }
-    text.push_str(&brought_in_words(json));
+    text.push_str(&brought_in_words(&Told {
+        migrations_applied: output.migrations_applied,
+        standins: &output.standins,
+        storages: &output.storages,
+        test_rows: &output.test_rows,
+        warnings: output.warnings,
+        notes: output.notes,
+    }));
     text
 }
 

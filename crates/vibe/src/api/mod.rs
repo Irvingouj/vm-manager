@@ -71,7 +71,7 @@ pub(crate) use error::Unidentified;
 use extract::{Administrators, Anyone, ApiRoute, Emptied, SetupOrAdministrators, Users};
 pub(crate) use extract::{Caller, Callers, RequestFacts, RequestId};
 pub(crate) use forms::{FormProblem, MAX_ENTRY_BYTES, read_version};
-pub(crate) use queries::{LOG_FILTERS, LogFilter, LogProblem, LogQuery, query_parameters};
+pub(crate) use queries::{LOG_FILTERS, LogFilter, LogProblem, LogQuery};
 pub(crate) use wire::{AdminResourceView, AdminResourcesView};
 
 /// How the installation signs people in, as the API needs it.

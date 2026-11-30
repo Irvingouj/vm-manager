@@ -33,10 +33,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio_postgres::Client;
 
+use super::super::wire::Notice;
 use super::super::{Ending, Exit, resource_folder, resources_folder};
 use super::postgres::{CONNECT_WAIT, HOST, Secret};
 use super::{NoRandomness, PgFailed};
@@ -75,7 +75,7 @@ pub(super) struct Pulled {
     /// and they are not registered for the run.
     pub unusable: Vec<String>,
     /// `stand-in-not-pulled` and the like.
-    pub warnings: Vec<Value>,
+    pub warnings: Vec<Notice>,
 }
 
 /// A pulled Storage Resource's `storage.json`, read.
@@ -138,13 +138,15 @@ pub(super) fn pulled(project: &Path, kinds: &BTreeMap<String, String>, command: 
                 StorageState::Missing => {}
                 StorageState::Unusable => {
                     pulled.unusable.push(name.clone());
-                    pulled.warnings.push(json!({
-                        "reason": "storage-file-unusable",
-                        "resource": name,
-                        "message": format!(
-                            "resources/{name}/storage.json is there and is not a file the tool wrote (it cannot be read, does not hold the tool's `generated`, or is a link), so the local run has no Storage Resource {name} this time: its folder is left as it is. Run vibe pull {name} again once the file is right, then {command} again"
-                        ),
-                    }));
+                    pulled.warnings.push(
+                        Notice::new(
+                            "storage-file-unusable",
+                            format!(
+                                "resources/{name}/storage.json is there and is not a file the tool wrote (it cannot be read, does not hold the tool's `generated`, or is a link), so the local run has no Storage Resource {name} this time: its folder is left as it is. Run vibe pull {name} again once the file is right, then {command} again"
+                            ),
+                        )
+                        .with("resource", &name),
+                    );
                 }
                 StorageState::Ready(file) => pulled.storages.push(file),
             }
@@ -155,13 +157,15 @@ pub(super) fn pulled(project: &Path, kinds: &BTreeMap<String, String>, command: 
         }
         match read(project, &name) {
             Some(file) => pulled.files.push(file),
-            None => pulled.warnings.push(json!({
-                "reason": "stand-in-not-pulled",
-                "resource": name,
-                "message": format!(
-                    "{name} was pulled before the local run could make a stand-in of it (it has no resources/{name}/standin.sql the tool wrote): it has no stand-in, so its operations are refused not-registered. Run vibe pull {name} again, then {command} again"
-                ),
-            })),
+            None => pulled.warnings.push(
+                Notice::new(
+                    "stand-in-not-pulled",
+                    format!(
+                        "{name} was pulled before the local run could make a stand-in of it (it has no resources/{name}/standin.sql the tool wrote): it has no stand-in, so its operations are refused not-registered. Run vibe pull {name} again, then {command} again"
+                    ),
+                )
+                .with("resource", &name),
+            ),
         }
     }
     pulled
@@ -243,17 +247,15 @@ fn read_storage(project: &Path, name: &str) -> Option<StorageFile> {
         return None;
     }
     let text = String::from_utf8(bytes).ok()?;
-    let body: Value = serde_json::from_str(&text).ok()?;
-    if body.get("generated").and_then(Value::as_str) != Some(super::super::pull::STORAGE_GENERATED)
+    let body = super::super::pull::read_storage_file(text.as_bytes())?;
+    if body.generated.as_deref() != Some(super::super::pull::STORAGE_GENERATED)
+        || body.resource.as_deref() != Some(name)
     {
-        return None;
-    }
-    if body.get("resource").and_then(Value::as_str) != Some(name) {
         return None;
     }
     Some(StorageFile {
         resource: name.to_owned(),
-        contact: body.get("contact").and_then(Value::as_str)?.to_owned(),
+        contact: body.contact?,
     })
 }
 
@@ -449,7 +451,7 @@ pub(super) async fn ready(
     file: &StandinFile,
     superuser: &Client,
     address: &DatabaseAddress,
-    warnings: &mut Vec<Value>,
+    warnings: &mut Vec<Notice>,
     command: &str,
 ) -> Result<Standin, Ending> {
     ready_or_stop(file, superuser, address, warnings)
@@ -461,7 +463,7 @@ async fn ready_or_stop(
     file: &StandinFile,
     superuser: &Client,
     address: &DatabaseAddress,
-    warnings: &mut Vec<Value>,
+    warnings: &mut Vec<Notice>,
 ) -> Result<Standin, Stop> {
     let database = database_of(&file.resource);
     let owner = format!("{database}_owner");
@@ -556,7 +558,7 @@ async fn make(
     owner: &str,
     superuser: &Client,
     address: &DatabaseAddress,
-    warnings: &mut Vec<Value>,
+    warnings: &mut Vec<Notice>,
 ) -> Result<(), Stop> {
     let of = |what: &str| format!("{what} of the stand-in of {}", file.resource);
     let quoted = |name: &str| quote_identifier(name);
@@ -578,31 +580,35 @@ async fn make(
             .map_err(|e| PgFailed::db("stand-in-owner-connect", of("connecting as the owner"), &e))?;
         let client = connection.client();
         let Some(list) = statements(&file.text) else {
-            warnings.push(json!({
-                "reason": "stand-in-incomplete",
-                "resource": file.resource,
-                "statement": "",
-                "error": "Postgres's scanner cannot split the file into statements",
-                "message": format!(
-                    "resources/{}/standin.sql cannot be split into statements, so its stand-in is empty: run vibe pull {} again",
-                    file.resource, file.resource
-                ),
-            }));
+            warnings.push(
+                Notice::new(
+                    "stand-in-incomplete",
+                    format!(
+                        "resources/{}/standin.sql cannot be split into statements, so its stand-in is empty: run vibe pull {} again",
+                        file.resource, file.resource
+                    ),
+                )
+                .with("resource", &file.resource)
+                .with("statement", "")
+                .with("error", "Postgres's scanner cannot split the file into statements"),
+            );
             return Ok(());
         };
         for statement in list {
             if let Err(refused) = run(client, statement.text).await {
                 let error = refused.words();
-                warnings.push(json!({
-                    "reason": "stand-in-incomplete",
-                    "resource": file.resource,
-                    "statement": statement.first_line,
-                    "error": error,
-                    "message": format!(
-                        "A statement of resources/{}/standin.sql cannot run in the local Postgres, so it was left out of the stand-in ({error}): {}",
-                        file.resource, statement.first_line
-                    ),
-                }));
+                warnings.push(
+                    Notice::new(
+                        "stand-in-incomplete",
+                        format!(
+                            "A statement of resources/{}/standin.sql cannot run in the local Postgres, so it was left out of the stand-in ({error}): {}",
+                            file.resource, statement.first_line
+                        ),
+                    )
+                    .with("resource", &file.resource)
+                    .with("statement", &statement.first_line)
+                    .with("error", &error),
+                );
             }
         }
         // The logins' privileges, given by the owner of what they reach.

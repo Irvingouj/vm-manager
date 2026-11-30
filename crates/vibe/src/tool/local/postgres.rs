@@ -36,7 +36,6 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use rustix::fs::{FlockOperation, flock};
 use rustix::process::{Pid, Signal, kill_process, kill_process_group, test_kill_process};
-use serde_json::{Value, json};
 
 use super::super::Exit;
 use super::super::child::{self, Kept};
@@ -458,19 +457,14 @@ impl Local {
         let read = super::read_plain_file(&path, STATE_BYTES);
         match read {
             Ok(Some(bytes)) => {
-                let value: Value = serde_json::from_slice(&bytes)
-                    .map_err(|_| StateFailed::State(self.broken()))?;
-                let text = |key: &str| {
-                    value
-                        .get(key)
-                        .and_then(Value::as_str)
-                        .map(|s| Secret(s.to_owned()))
-                        .ok_or_else(|| StateFailed::State(self.broken()))
-                };
+                // A file the tool wrote and a person may have touched: read as
+                // written, and nothing else.
+                let file: StateFile =
+                    crate::open::read(&bytes).map_err(|_| StateFailed::State(self.broken()))?;
                 Ok(State {
-                    superuser: text("superuser")?,
-                    platform: text("platform")?,
-                    ready: value.get("ready").and_then(Value::as_bool).unwrap_or(false),
+                    superuser: Secret(file.superuser),
+                    platform: Secret(file.platform),
+                    ready: file.ready,
                 })
             }
             Ok(None) => {
@@ -565,12 +559,15 @@ impl Local {
     pub(super) fn write_state(&self, state: &State) -> Result<(), LocalProblem> {
         let path = self.dir.join("state.json");
         let partial = self.dir.join(".state.json.partial");
-        let text = json!({
-            "superuser": state.superuser.0,
-            "platform": state.platform.0,
-            "ready": state.ready,
+        let text = serde_json::to_string(&StateFile {
+            platform: state.platform.0.clone(),
+            ready: state.ready,
+            superuser: state.superuser.0.clone(),
         })
-        .to_string();
+        .map_err(|error| LocalProblem::NotWritten {
+            path: path.clone(),
+            error,
+        })?;
         let nofollow = super::nofollow().ok_or_else(|| LocalProblem::NoNofollow {
             path: path.clone(),
             what: "written",
@@ -952,6 +949,11 @@ pub(super) enum LocalProblem {
     HbaNotWritten(std::io::Error),
     #[error("{0}")]
     Control(super::control::WriteFailed),
+    #[error("{} cannot be written as JSON ({error})", path.display())]
+    NotWritten {
+        path: PathBuf,
+        error: serde_json::Error,
+    },
 }
 
 /// Why the local state could not be had: `.vibe/local/` that cannot be used
@@ -1268,6 +1270,21 @@ fn free_port() -> Result<u16, LocalProblem> {
         .map_err(LocalProblem::NoPort)
 }
 
+/// (Written and read by the tool alone, so read strictly; every file v0.1.4
+/// wrote reads, `old_bytes_of_v0_1_4_read`.)
+///
+/// `.vibe/local/state.json`: the two passwords of the local Postgres and
+/// whether it is ready. The passwords are in it as the file's own bytes and
+/// in no other form (this type has no `Debug`).
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StateFile {
+    platform: String,
+    #[serde(default)]
+    ready: bool,
+    superuser: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1384,5 +1401,20 @@ mod tests {
             Unchecked::Other("has no initdb".to_owned()).to_string(),
             "has no initdb"
         );
+    }
+}
+
+#[cfg(test)]
+mod old_bytes {
+    use super::StateFile;
+
+    /// The exact bytes v0.1.4's writer made (`json!(..).to_string()`).
+    #[test]
+    fn old_bytes_of_v0_1_4_read() {
+        let file: StateFile =
+            crate::open::read(br#"{"platform":"p","ready":true,"superuser":"s"}"#).expect("read");
+        assert_eq!((file.platform.as_str(), file.ready), ("p", true));
+        assert_eq!(file.superuser, "s");
+        assert!(crate::open::read::<StateFile>(br#"["p","s"]"#).is_err());
     }
 }

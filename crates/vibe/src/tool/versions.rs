@@ -243,7 +243,7 @@ pub(super) async fn go_back(args: &GoBackArgs) -> Result<Done, Ending> {
             super::disabled_message(name)
         )
         .ok();
-        [Open::from(super::disabled_warning(name))]
+        [super::disabled_warning(name)]
     });
     Ok(Done::of(
         &GoBackOutput {

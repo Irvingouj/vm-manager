@@ -32,12 +32,13 @@ use bytes::{Bytes, BytesMut};
 use http_body_util::{BodyExt, Full};
 use hyper::header::{HOST, HeaderName, HeaderValue};
 use hyper::{Method, Request};
-use serde_json::{Value, json};
+use serde::Serialize;
 
 use super::super::check::{self, Found, Packages};
 use super::super::deploy;
 use super::super::project_tools::{Cx, Who, node_is_there, tool_failed};
 use super::super::test_users::{self, BUILDER, TestUser, TestUsersFile};
+use super::super::wire::Notice;
 use super::super::{Ending, Exit};
 use super::postgres::{
     self, CONNECT_WAIT, HOST as LOOPBACK, Local, PLATFORM_DATABASE, PLATFORM_ROLE, Programs, Server,
@@ -53,9 +54,10 @@ use crate::app_logs::{self, Query, Writer};
 use crate::executor;
 use crate::gateway::PlatformGateway;
 use crate::ingress::{GivenToCode, Ingress, REQUEST_ID_HEADER};
+use crate::open::Open;
 use crate::oplog::{LoggedEntry, OperationLog};
 use crate::origin::Public;
-use crate::own_db::OwnDatabases;
+use crate::own_db::{OwnDatabases, Recorded};
 use crate::platform::{Limits, Platform};
 use crate::platform_db::{Connection, DatabaseAddress, DbError, PlatformDatabase, PoolLimits};
 use crate::registry::{NewVersion, Registry, Sent};
@@ -564,8 +566,30 @@ impl Live {
 /// What a run says beside its result.
 #[derive(Default)]
 pub(super) struct Said {
-    pub warnings: Vec<Value>,
-    pub notes: Vec<Value>,
+    pub warnings: Vec<Notice>,
+    pub notes: Vec<Notice>,
+}
+
+/// A pulled Resource, and whether this bring-up made its stand-in.
+#[derive(Serialize)]
+pub(super) struct StandinMade<'a> {
+    pub made: bool,
+    pub resource: &'a str,
+}
+
+/// A pulled Storage Resource, its local folder, and whether this run made it.
+#[derive(Serialize)]
+pub(super) struct StorageMade<'a> {
+    pub directory: String,
+    pub made: bool,
+    pub resource: &'a str,
+}
+
+/// A file of test rows loaded, and how many rows it changed.
+#[derive(Serialize)]
+pub(super) struct RowsLoaded<'a> {
+    pub file: &'a str,
+    pub rows: u64,
 }
 
 /// What bringing the project up did.
@@ -591,30 +615,31 @@ pub(super) struct Brought {
 }
 
 impl Brought {
-    pub(super) fn standins_json(&self) -> Vec<Value> {
+    pub(super) fn standins_json(&self) -> Vec<StandinMade<'_>> {
         self.standins
             .iter()
-            .map(|(resource, made)| json!({ "resource": resource, "made": made }))
-            .collect()
-    }
-
-    pub(super) fn storages_json(&self) -> Vec<Value> {
-        self.storages
-            .iter()
-            .map(|(resource, made)| {
-                json!({
-                    "resource": resource,
-                    "directory": format!(".vibe/local/storage/{resource}"),
-                    "made": made,
-                })
+            .map(|(resource, made)| StandinMade {
+                made: *made,
+                resource,
             })
             .collect()
     }
 
-    pub(super) fn test_rows_json(&self) -> Vec<Value> {
+    pub(super) fn storages_json(&self) -> Vec<StorageMade<'_>> {
+        self.storages
+            .iter()
+            .map(|(resource, made)| StorageMade {
+                directory: format!(".vibe/local/storage/{resource}"),
+                made: *made,
+                resource,
+            })
+            .collect()
+    }
+
+    pub(super) fn test_rows_json(&self) -> Vec<RowsLoaded<'_>> {
         self.test_rows
             .iter()
-            .map(|(file, rows)| json!({ "file": file, "rows": rows }))
+            .map(|(file, rows)| RowsLoaded { file, rows: *rows })
             .collect()
     }
 
@@ -622,10 +647,10 @@ impl Brought {
     /// every pulled Resource, none made, nothing applied or loaded, and the
     /// warnings and notes every bring-up gives again.
     pub(super) fn standing(&self) -> Self {
-        let again = |items: &[Value]| -> Vec<Value> {
+        let again = |items: &[Notice]| -> Vec<Notice> {
             items
                 .iter()
-                .filter(|item| item["reason"] != "stand-in-incomplete")
+                .filter(|item| item.reason != "stand-in-incomplete")
                 // Copied: a few small objects, once per request that
                 // caused no bring-up.
                 .cloned()
@@ -990,44 +1015,50 @@ async fn standins_of(
     for grant in &file.grants {
         let level = resources::level_of(&grant.access);
         let Some(resource) = resources.get(&grant.resource) else {
-            said.notes.push(json!({
-                "reason": "grant-without-resource",
-                "resource": grant.resource,
-                "group": grant.group,
-                "message": format!(
-                    "{} grants {} on {}, which has no stand-in here (it is not pulled): the Grant does nothing in the local run. Run vibe pull {} to have it",
-                    test_users::FILE, grant.group, grant.resource, grant.resource
-                ),
-            }));
+            said.notes.push(
+                Notice::new(
+                    "grant-without-resource",
+                    format!(
+                        "{} grants {} on {}, which has no stand-in here (it is not pulled): the Grant does nothing in the local run. Run vibe pull {} to have it",
+                        test_users::FILE, grant.group, grant.resource, grant.resource
+                    ),
+                )
+                .with("resource", &grant.resource)
+                .with("group", &grant.group),
+            );
             continue;
         };
         let Some(level) = level else {
             // The file's Grants are checked when it is read; not reached.
-            said.notes.push(json!({
-                "reason": "grant-without-resource",
-                "resource": grant.resource,
-                "group": grant.group,
-                "message": format!(
-                    "{} grants {} on {} at a level that is not one of structure, read and write: the Grant does nothing in the local run",
-                    test_users::FILE, grant.group, grant.resource
-                ),
-            }));
+            said.notes.push(
+                Notice::new(
+                    "grant-without-resource",
+                    format!(
+                        "{} grants {} on {} at a level that is not one of structure, read and write: the Grant does nothing in the local run",
+                        test_users::FILE, grant.group, grant.resource
+                    ),
+                )
+                .with("resource", &grant.resource)
+                .with("group", &grant.group),
+            );
             continue;
         };
         // A Storage Resource has read and write only: a Grant at
         // `structure` is a note, and holds nothing (blackbox/CONTRACT.md,
         // "Storage: The local loop").
         if resource.kind == ResourceKind::Storage && level == authz::AccessLevel::Structure {
-            said.notes.push(json!({
-                "reason": "grant-level-not-for-kind",
-                "resource": grant.resource,
-                "group": grant.group,
-                "access": grant.access,
-                "message": format!(
-                    "{} grants {} the level structure on {}, which is a Storage Resource: its levels are read and write only, so this Grant holds nothing. Give it read or write instead",
-                    test_users::FILE, grant.group, grant.resource
-                ),
-            }));
+            said.notes.push(
+                Notice::new(
+                    "grant-level-not-for-kind",
+                    format!(
+                        "{} grants {} the level structure on {}, which is a Storage Resource: its levels are read and write only, so this Grant holds nothing. Give it read or write instead",
+                        test_users::FILE, grant.group, grant.resource
+                    ),
+                )
+                .with("resource", &grant.resource)
+                .with("group", &grant.group)
+                .with("access", &grant.access),
+            );
             continue;
         }
         resources
@@ -1067,43 +1098,41 @@ async fn local_version(
             None => None,
         },
     };
-    let ours: Vec<Value> = version
+    // Copies of the names and digests: once per `vibe request`, which
+    // reads the project's files anyway.
+    let ours: Vec<Recorded> = version
         .migrations
         .iter()
-        .map(|m| json!({ "name": m.name, "sha256": m.sha256 }))
+        .map(|m| Recorded {
+            name: m.name.clone(),
+            sha256: m.sha256.clone(),
+        })
         .collect();
     let bundle_sha256 = crate::hex::sha256(version.bundle.as_bytes());
-    let declared = serde_json::to_value(&version.declared_access).ok();
+    let declared = crate::open::Open::from_typed(&version.declared_access).ok();
+    let theirs: Option<Vec<Recorded>> = latest
+        .as_ref()
+        .and_then(|l| l.migrations.to::<Vec<Recorded>>().ok());
     if let Some(latest) = &latest
         && latest.bundle_sha256 == bundle_sha256
         && Some(&latest.declared_access) == declared.as_ref()
-        && latest.migrations.as_array() == Some(&ours)
+        && theirs.as_ref() == Some(&ours)
     {
         return Ok((latest.number, Vec::new()));
     }
-    let before: BTreeSet<&str> = latest
-        .as_ref()
-        .and_then(|l| l.migrations.as_array())
-        .map(|list| {
-            list.iter()
-                .filter_map(|m| m.get("name").and_then(Value::as_str))
-                .collect()
-        })
-        .unwrap_or_default();
+    let before: BTreeSet<&str> = theirs.iter().flatten().map(|m| m.name.as_str()).collect();
     let added: Vec<String> = version
         .migrations
         .iter()
         .filter(|m| !before.contains(m.name.as_str()))
         .map(|m| m.name.clone())
         .collect();
-    let diverged_at = latest.as_ref().and_then(|l| {
-        let theirs = l.migrations.as_array()?;
+    let diverged_at = theirs.as_ref().and_then(|theirs| {
         theirs
             .iter()
             .enumerate()
             .find(|(at, recorded)| ours.get(*at) != Some(*recorded))
-            .and_then(|(_, recorded)| recorded.get("name").and_then(Value::as_str))
-            .map(str::to_owned)
+            .map(|(_, recorded)| recorded.name.clone())
     });
     // The local run's Builder, in no Group: the Contributor who created
     // the local Application.
@@ -1217,22 +1246,22 @@ pub(super) struct Served {
     pub request_id: String,
     /// Its operations' entries in the local Operation log, oldest first.
     pub operations: Vec<LoggedEntry>,
-    pub printed: Value,
-    pub uncaught: Value,
+    pub printed: Open,
+    pub uncaught: Open,
     /// `records-incomplete`, for each part that did not come in time.
-    pub warnings: Vec<Value>,
+    pub warnings: Vec<Notice>,
     /// Whether the Application's code was given it.
     pub given_to_code: bool,
 }
 
 /// The warning of a part of what the request recorded that did not come
 /// in time.
-fn incomplete(part: &str, what: &str) -> Value {
-    json!({
-        "reason": "records-incomplete",
-        "part": part,
-        "message": format!("{what}. The response above is the Application's all the same."),
-    })
+fn incomplete(part: &str, what: &str) -> Notice {
+    Notice::new(
+        "records-incomplete",
+        format!("{what}. The response above is the Application's all the same."),
+    )
+    .with("part", part)
 }
 
 /// Hands `asked` to the Application `application` through the
@@ -1370,15 +1399,17 @@ pub(super) async fn serve_and_collect(
         })?
         .entries
         .first()
-        .and_then(|entry| serde_json::to_value(entry).ok());
+        .and_then(|entry| Open::from_typed(entry).ok());
         (operations, entry)
     };
+    // What an entry of the Logs holds of `part`; none when there is no entry
+    // is an empty list.
     let part = |key: &str| {
         entry
             .as_ref()
-            .and_then(|e| e.get(key))
-            .cloned()
-            .unwrap_or_else(|| json!([]))
+            .and_then(|e| e.to::<BTreeMap<String, Open>>().ok())
+            .and_then(|mut members| members.remove(key))
+            .unwrap_or_else(|| Open::from_typed(&Vec::<u8>::new()).unwrap_or_default())
     };
     Ok(Served {
         printed: part("printed"),

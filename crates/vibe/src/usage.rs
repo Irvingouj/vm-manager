@@ -24,7 +24,6 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use crate::task::OwnedTask;
-use serde_json::json;
 use tokio::time::Instant;
 use tokio_postgres::Client;
 
@@ -138,7 +137,7 @@ async fn write_all(usage: Arc<Usage>, database: Arc<PlatformDatabase>) {
         let (counts, newly_dropped) = usage.take();
         dropped = dropped.saturating_add(newly_dropped);
         if dropped > 0 && reported.is_none_or(|at| at.elapsed() >= DROPPED_EVERY) {
-            log::record("usage-dropped", json!({ "requests": dropped }));
+            log::report(&UsageDropped { requests: dropped });
             dropped = 0;
             reported = Some(Instant::now());
         }
@@ -165,10 +164,7 @@ async fn write_all(usage: Arc<Usage>, database: Arc<PlatformDatabase>) {
 
 /// A write of `requests` counts that failed: they are not tried again.
 fn failed(requests: i64, error: &str) {
-    log::record(
-        "usage-write-failed",
-        json!({ "requests": requests, "error": error }),
-    );
+    log::report(&UsageWriteFailed { requests, error });
 }
 
 /// Adds `counts` to `application_usage` in one transaction, and when
@@ -216,4 +212,14 @@ async fn write(database: &PlatformDatabase, counts: &Counts, delete: bool) -> Re
             transaction.commit().await.map_err(DbError::from)
         })
         .await
+}
+
+log::record_type! {
+    /// Requests whose counts were dropped for want of room.
+    UsageDropped = "usage-dropped", Warn { requests: u64 }
+}
+
+log::record_type! {
+    /// A write of the usage counts failed.
+    UsageWriteFailed<'a> = "usage-write-failed", Error { requests: i64, error: &'a str }
 }

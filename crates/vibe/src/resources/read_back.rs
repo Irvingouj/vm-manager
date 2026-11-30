@@ -236,10 +236,10 @@ impl Resources {
                     {
                         // Memory already held the place the row has: the
                         // change is in force and its record is owed.
-                        log::record(
-                            "resource-location-changed",
-                            serde_json::json!({ "resource": &resource.name, "by": pending.by }),
-                        );
+                        log::report(&super::resource::ResourceLocationChanged {
+                            resource: &resource.name,
+                            by: &pending.by,
+                        });
                     }
                 }
                 if let Some((path, marker, staging)) = stale {
@@ -278,7 +278,7 @@ impl Resources {
                 // A write on its way is no failure: it is waited out by
                 // trying again later.
                 if error.code() != Some(&SqlState::LOCK_NOT_AVAILABLE) {
-                    unknown("grants-unknown", &resource.name, &error);
+                    unknown(&resource.name, &error);
                 }
             }
         }
@@ -438,11 +438,22 @@ struct StoredRow {
 
 /// A record of something that could not be read back, without the
 /// database's own words (which could name a role).
-pub(super) fn unknown(event: &str, resource: &str, error: &DbError) {
-    log::record(
-        event,
-        serde_json::json!({ "resource": resource, "error": error.to_string() }),
-    );
+pub(super) fn unknown(resource: &str, error: &DbError) {
+    log::report(&super::GrantsUnknown::failed(resource, error.to_string()));
+}
+
+/// A record of a Resource that could not be found again, without the
+/// database's own words.
+pub(super) fn resource_unknown(resource: &str, error: &DbError) {
+    log::report(&ResourceUnknown {
+        resource,
+        error: error.to_string(),
+    });
+}
+
+log::record_type! {
+    /// A Resource's registration could not be read back.
+    ResourceUnknown<'a> = "resource-unknown", Info { resource: &'a str, error: String }
 }
 
 /// The Grants of rows `group_name, access, revision`, by Group.

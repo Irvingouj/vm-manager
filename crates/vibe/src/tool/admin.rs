@@ -21,7 +21,8 @@ use authz::AccessLevel;
 use bytes::Bytes;
 use hyper::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+
+use crate::open::{Open, lenient};
 
 use crate::api::wire::{
     AdminApplicationView, AdminApplicationsView, AdminChangedView, AdminResourceView,
@@ -831,6 +832,53 @@ fn variable(name: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+/// What `PUT /v1/oidc` is sent: the identity provider's issuer, the client
+/// and its secret, and what the platform reads of the tokens. The secret is
+/// in these bytes once, in the one request, and is never printed or kept.
+#[derive(Serialize)]
+struct OidcBody<'a> {
+    administrators_group: &'a str,
+    client_id: &'a str,
+    client_secret: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    groups_claim: Option<&'a str>,
+    issuer: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scopes: Option<&'a str>,
+}
+
+/// What the words of `connect-oidc` take of the connection the API answers:
+/// each member as text, empty when it is anything else.
+#[derive(Default, Deserialize)]
+struct Connected {
+    #[serde(default, deserialize_with = "lenient")]
+    administrators_group: String,
+    #[serde(default, deserialize_with = "lenient")]
+    client_id: String,
+    #[serde(default, deserialize_with = "lenient")]
+    connected_at: String,
+    #[serde(default, deserialize_with = "lenient")]
+    connected_by: String,
+    #[serde(default, deserialize_with = "lenient")]
+    groups_claim: String,
+    #[serde(default, deserialize_with = "lenient")]
+    issuer: String,
+    #[serde(default, deserialize_with = "lenient_texts")]
+    scopes: Vec<String>,
+}
+
+/// A list of texts: the texts of a list, whatever else it holds.
+fn lenient_texts<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<String>, D::Error> {
+    Ok(Open::deserialize(deserializer)?
+        .to::<Vec<Open>>()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|item| item.to::<String>().ok())
+        .collect())
+}
+
 async fn connect_oidc(args: &ConnectOidcArgs) -> Result<Done, Ending> {
     let Some(client_secret) = variable(CLIENT_SECRET_VARIABLE).map(ClientSecret::new) else {
         return Err(Ending::new(
@@ -843,22 +891,22 @@ async fn connect_oidc(args: &ConnectOidcArgs) -> Result<Done, Ending> {
     };
     // The body that carries the client secret is bytes sent once, in the
     // one request below; it is never printed or kept.
-    let mut body = serde_json::Map::new();
-    body.insert("issuer".into(), json!(args.issuer));
-    body.insert("client_id".into(), json!(args.client_id));
-    body.insert("client_secret".into(), json!(client_secret.expose()));
-    body.insert(
-        "administrators_group".into(),
-        json!(args.administrators_group),
-    );
+    let body = OidcBody {
+        administrators_group: &args.administrators_group,
+        client_id: &args.client_id,
+        client_secret: client_secret.expose(),
+        groups_claim: args.groups_claim.as_deref(),
+        issuer: &args.issuer,
+        scopes: args.scopes.as_deref(),
+    };
+    let body = Bytes::from(serde_json::to_vec(&body).map_err(|_| {
+        Ending::new(
+            Exit::Failed,
+            "unexpected",
+            "the body could not be written".to_owned(),
+        )
+    })?);
     drop(client_secret);
-    if let Some(claim) = &args.groups_claim {
-        body.insert("groups_claim".into(), json!(claim));
-    }
-    if let Some(scopes) = &args.scopes {
-        body.insert("scopes".into(), json!(scopes));
-    }
-    let body = Bytes::from(Value::Object(body).to_string());
     // The setup credential is a Secret from the moment it is read; a value
     // that cannot be one is said so, never shown.
     // What is kept, when the command goes with the tool's own credential:
@@ -941,44 +989,35 @@ async fn connect_oidc(args: &ConnectOidcArgs) -> Result<Done, Ending> {
         return Err(not_success(at, &reply));
     }
     let connection = json_of(at, reply.json)?;
-    let text_of = |name: &str| {
-        Theirs::from(
-            connection
-                .get(name)
-                .and_then(Value::as_str)
-                .unwrap_or_default(),
-        )
-    };
-    let scopes: Vec<Theirs> = connection
-        .get("scopes")
-        .and_then(Value::as_array)
-        .map(|scopes| {
-            scopes
-                .iter()
-                .filter_map(Value::as_str)
-                .map(Theirs::from)
-                .collect()
-        })
+    // Read as far as the words need: a member that is not text is none.
+    let read = Open::from(connection.clone())
+        .to_object::<Connected>()
         .unwrap_or_default();
+    let text_of = |text: &str| Theirs::from(text);
+    let scopes: Vec<Theirs> = read
+        .scopes
+        .iter()
+        .map(|s| Theirs::from(s.as_str()))
+        .collect();
     let mut text = String::new();
     say!(
         text,
         "OIDC is connected: issuer {}, client id {}.",
-        text_of("issuer"),
-        text_of("client_id")
+        text_of(&read.issuer),
+        text_of(&read.client_id)
     );
     say!(
         text,
         "Groups are read from the claim {}; the scopes asked are {}.",
-        text_of("groups_claim"),
+        text_of(&read.groups_claim),
         super::listed(&scopes, " ")
     );
     say!(
         text,
         "Platform administrators are the members of {}. Connected at {} by {}.",
-        text_of("administrators_group"),
-        text_of("connected_at"),
-        text_of("connected_by")
+        text_of(&read.administrators_group),
+        text_of(&read.connected_at),
+        text_of(&read.connected_by)
     );
     Ok(Done::passing(connection, text))
 }

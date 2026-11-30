@@ -3,9 +3,8 @@
 //! take it is `400` `malformed`, and one the path does not name is ignored.
 //! A number is a [`Limit`]; a name is checked as the path's own name is.
 //!
-//! What the Dashboard's pages still read of a query by hand
-//! ([`query_parameters`], [`LogQuery::of_filters`]) is here until the
-//! Dashboard moves to typed queries of its own.
+//! The Dashboard's pages read their own queries as `page_input::PageQuery`
+//! and hand [`LogQuery::of_filters`] the filters it checks.
 
 use std::collections::BTreeMap;
 
@@ -206,37 +205,6 @@ impl OperationLogQuery {
         }
         Ok(asked)
     }
-}
-
-/// A parameter given twice, or whose value is not percent-encoded: the
-/// name of the parameter.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("?{0} is given twice or is not percent-encoded")]
-pub(crate) struct Repeated<'k>(pub(crate) &'k str);
-
-/// A query's parameters, each value percent-decoded (`+` read as a space,
-/// as a form writes one), only those named in `known`; `Err` with the name
-/// of one given twice or whose value cannot be decoded. A parameter written
-/// without `=` has the empty value. Read by the Dashboard's pages.
-pub(crate) fn query_parameters<'k>(
-    query: Option<&str>,
-    known: &[&'k str],
-) -> Result<BTreeMap<&'k str, String>, Repeated<'k>> {
-    let mut found = BTreeMap::new();
-    for pair in query.unwrap_or("").split('&') {
-        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        let Some(name) = known.iter().find(|k| **k == key) else {
-            continue;
-        };
-        let spaced = value.replace('+', " ");
-        let Some(decoded) = crate::percent::decode(&spaced, false) else {
-            return Err(Repeated(name));
-        };
-        if found.insert(*name, decoded).is_some() {
-            return Err(Repeated(name));
-        }
-    }
-    Ok(found)
 }
 
 /// The filters of `GET /v1/operation-log`, read and checked.
@@ -471,23 +439,5 @@ mod tests {
             Some("?before must be a positive whole number, written plainly")
         );
         assert_eq!(said(&[("outcome", "refused")]), None);
-    }
-
-    #[test]
-    fn the_dashboards_reader_refuses_a_repeated_or_broken_parameter() {
-        assert_eq!(
-            query_parameters(Some("after=a&after=b"), &["after"]),
-            Err(Repeated("after"))
-        );
-        assert_eq!(
-            query_parameters(Some("after=%zz"), &["after"]),
-            Err(Repeated("after"))
-        );
-        assert_eq!(
-            query_parameters(Some("x=%zz&after=a+b"), &["after"])
-                .ok()
-                .and_then(|found| found.get("after").cloned()),
-            Some("a b".to_owned())
-        );
     }
 }

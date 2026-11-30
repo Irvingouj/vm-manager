@@ -256,6 +256,30 @@ pub struct Rows {
 }
 
 impl Rows {
+    /// The text in cell `at` of the first row (the rows of a statement run
+    /// with [`Values::Text`]); `None` when there is none, or it is no text.
+    pub fn first_text(&self, at: usize) -> Option<String> {
+        self.text_at(0, at)
+    }
+
+    /// The text in cell `cell` of row `row`; `None` when there is none, or
+    /// it is no text.
+    pub fn text_at(&self, row: usize, cell: usize) -> Option<String> {
+        crate::open::cell_text(&self.rows, row, cell)
+    }
+
+    /// The boolean in cell `cell` of row `row`; `None` when there is none,
+    /// or it is no boolean.
+    pub fn flag_at(&self, row: usize, cell: usize) -> Option<bool> {
+        crate::open::cell_flag(&self.rows, row, cell)
+    }
+
+    /// The first row's cells as text; a cell that is none is empty. Empty
+    /// when there is no row.
+    pub fn first_texts(&self) -> Vec<String> {
+        crate::open::first_row_texts(&self.rows)
+    }
+
     /// `{ columns, rows, row_count }`, `rows_affected` when `affected` is
     /// asked for, and `types` when the values are [`Values::Text`], as
     /// Application code receives it.
@@ -580,14 +604,13 @@ impl Pool {
     /// connection.
     fn report(&self, problem: &str) {
         match &self.source {
-            Source::Resource(resource) => log::record(
-                "shared-database-unavailable",
-                serde_json::json!({ "resource": resource, "problem": problem }),
-            ),
-            Source::OwnDatabase(application) => log::record(
-                "own-database-unavailable",
-                serde_json::json!({ "application": &**application, "problem": problem }),
-            ),
+            Source::Resource(resource) => {
+                log::report(&SharedDatabaseUnavailable { resource, problem })
+            }
+            Source::OwnDatabase(application) => log::report(&OwnDatabaseUnavailable {
+                application,
+                problem,
+            }),
         }
     }
 
@@ -863,6 +886,22 @@ fn unavailable() -> Outcome {
     Outcome {
         result: Err(Failure::Unavailable),
         duration: None,
+    }
+}
+
+log::record_type! {
+    /// A shared database could not be used.
+    SharedDatabaseUnavailable<'a> = "shared-database-unavailable", Warn {
+        resource: &'a str,
+        problem: &'a str,
+    }
+}
+
+log::record_type! {
+    /// An own database could not be used.
+    OwnDatabaseUnavailable<'a> = "own-database-unavailable", Warn {
+        application: &'a str,
+        problem: &'a str,
     }
 }
 

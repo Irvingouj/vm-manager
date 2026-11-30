@@ -25,7 +25,6 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use serde_json::json;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 
 use crate::log;
@@ -178,10 +177,10 @@ impl Files {
             match tokio::time::timeout_at(by, Arc::clone(&self.places).acquire_owned()).await {
                 Ok(Ok(place)) => place,
                 Ok(Err(_)) | Err(_) => {
-                    log::record(
-                        "storage-busy",
-                        json!({ "waiting": WAITING, "threads": THREADS }),
-                    );
+                    log::report(&StorageBusy {
+                        waiting: WAITING,
+                        threads: THREADS,
+                    });
                     return None;
                 }
             };
@@ -238,7 +237,7 @@ impl Files {
             }
         }
         if left > 0 {
-            log::record("storage-threads-left", json!({ "threads": left }));
+            log::report(&StorageThreadsLeft { threads: left });
         }
     }
 }
@@ -258,6 +257,16 @@ fn work(receiver: &Mutex<Receiver<Handed>>) {
         drop(place);
         job();
     }
+}
+
+log::record_type! {
+    /// The pool of file threads is full and the queue too.
+    StorageBusy = "storage-busy", Warn { waiting: usize, threads: usize }
+}
+
+log::record_type! {
+    /// File threads did not end when the pool was dropped.
+    StorageThreadsLeft = "storage-threads-left", Warn { threads: usize }
 }
 
 #[cfg(test)]

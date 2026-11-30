@@ -220,8 +220,8 @@ async fn check_one(
     .await
     {
         Ok(rows) => {
-            if let Some(row) = rows.rows.first() {
-                checked.warnings.extend(warnings_of(which, &fill(row)));
+            if !rows.rows.is_empty() {
+                checked.warnings.extend(warnings_of(which, &fill(&rows)));
             } else {
                 checked.warnings.push(incomplete(which));
             }
@@ -249,12 +249,8 @@ fn incomplete(which: Which) -> Warning {
 }
 
 /// The probe's one row as the booleans the warnings are made of.
-fn fill(row: &serde_json::Value) -> Probed {
-    let get = |at: usize| {
-        row.get(at)
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false)
-    };
+fn fill(rows: &crate::executor::Rows) -> Probed {
+    let get = |at: usize| rows.flag_at(0, at).unwrap_or(false);
     Probed {
         superuser: get(0),
         write_membership: get(1),

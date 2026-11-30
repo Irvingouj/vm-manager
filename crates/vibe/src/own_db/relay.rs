@@ -360,10 +360,10 @@ pub async fn run(courier: Arc<Courier>, route: Route) {
                 marks.waiting.clear();
                 marks.seen_reads = marks.seen_reads.max(reads_before);
                 marks.seen_asked = marks.seen_asked.max(asked_before);
-                log::record(
-                    "history-not-shipped",
-                    serde_json::json!({ "application": &*route.application, "problem": step.as_str() }),
-                );
+                log::report(&HistoryNotShipped {
+                    application: &route.application,
+                    problem: step.as_str(),
+                });
                 let failed = marks.seen_reads;
                 shipping
                     .passes
@@ -667,6 +667,14 @@ async fn within<T>(
     match tokio::time::timeout(STEP_TIMEOUT + Duration::from_secs(1), work).await {
         Ok(Ok(done)) => Ok(done),
         Ok(Err(_)) | Err(_) => Err(Stopped(step)),
+    }
+}
+
+log::record_type! {
+    /// A step of shipping an Application's change history failed.
+    HistoryNotShipped<'a> = "history-not-shipped", Error {
+        application: &'a str,
+        problem: &'a str,
     }
 }
 
