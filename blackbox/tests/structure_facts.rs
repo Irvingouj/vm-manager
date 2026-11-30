@@ -4,7 +4,7 @@
 //! the release's image is named in a workflow, a script and the harness.
 //!
 //! - The names no Application may take: `crates/vibe/src/origin.rs` and the
-//!   SDK's check of a Manifest (`sdk/tooling/manifest.js`), which refuses
+//!   SDK's check of a Manifest (`sdk/src/tooling/manifest.ts`), which refuses
 //!   before the API would.
 //! - The `tsconfig.json` a new project is given (`crates/vibe/template/`)
 //!   and the copies the fixture projects carry: the fixtures stand for what
@@ -91,7 +91,7 @@ fn the_sdk_reserves_the_names_the_program_reserves() {
         })
         .collect();
     let sdk: BTreeSet<String> = quoted(&line_with(
-        "sdk/tooling/manifest.js",
+        "sdk/src/tooling/manifest.ts",
         "const RESERVED = new Set(",
     ))
     .into_iter()
@@ -103,7 +103,7 @@ fn the_sdk_reserves_the_names_the_program_reserves() {
     assert_eq!(
         program, sdk,
         "the names no Application may take differ between crates/vibe/src/origin.rs (left) \
-         and sdk/tooling/manifest.js (right): `vibe check` and the API would disagree about \
+         and sdk/src/tooling/manifest.ts (right): `vibe check` and the API would disagree about \
          a name. Change both."
     );
 }
@@ -232,7 +232,7 @@ fn the_released_tool_has_one_list_of_targets() {
 // ---------------------------------------------------------------- the host's words in the SDK
 //
 // The words the host says to Application code are written in Rust (the
-// gateway), and again in the SDK's `index.d.ts`, where Application code is
+// gateway), and again in the SDK's types (`sdk/src/types.ts`), where Application code is
 // typed against them. Nothing ties the two, so these tests do: a word the
 // host can say and the types lack makes a correct program not compile (the
 // template's own advice once needed a cast for `host-not-listed`); a word the
@@ -526,16 +526,16 @@ fn quoted_after(text: &str, before: &str) -> BTreeSet<String> {
 }
 
 /// The words that follow `after` inside the `export type NAME = ...;` of
-/// `index.d.ts`: its text up to the first empty line.
+/// `sdk/src/types.ts`: its text up to the first empty line.
 fn declared_words(name: &str, after: &str) -> BTreeSet<String> {
-    let dts = read("sdk/index.d.ts");
+    let dts = read("sdk/src/types.ts");
     let at = dts
         .find(&format!("export type {name} ="))
-        .unwrap_or_else(|| panic!("sdk/index.d.ts: no `export type {name} =`"));
+        .unwrap_or_else(|| panic!("sdk/src/types.ts: no `export type {name} =`"));
     let body = &dts[at..];
     let end = body
         .find("\n\n")
-        .unwrap_or_else(|| panic!("sdk/index.d.ts: {name} does not end"));
+        .unwrap_or_else(|| panic!("sdk/src/types.ts: {name} does not end"));
     quoted_after(&body[..end], after)
 }
 
@@ -579,7 +579,7 @@ fn assert_same_words(what: &str, host: &BTreeSet<String>, sdk: &BTreeSet<String>
     let extra: Vec<_> = sdk.difference(host).collect();
     assert!(
         missing.is_empty() && extra.is_empty(),
-        "the {what} differ between the host ({where_}) and sdk/index.d.ts. The host says, and \
+        "the {what} differ between the host ({where_}) and sdk/src/types.ts. The host says, and \
          the types lack: {missing:?}. The types have, and the host never says: {extra:?}. \
          Change both, and blackbox/CONTRACT.md."
     );
@@ -762,13 +762,17 @@ fn f() { Refusal::new("literal-two", x); refusal(PRIVATE, None, fix); }
 fn the_sdk_package_ships_its_code_and_not_its_own_checks() {
     // `sdk/package.json`'s `files` names what `npm pack` puts in the package;
     // the SDK's own checks (check.js, the structure it checks against, the
-    // tsconfig of its strict check) stay out. A new file of the SDK that is
-    // not named there would be missing from the package, so each is either
-    // named or one of these.
-    const CHECKS: [&str; 4] = [
+    // table of its casts), its source and its compiler's configuration stay
+    // out. A new file of the SDK that is not named there would be missing
+    // from the package, so each is either named or one of these.
+    const CHECKS: [&str; 8] = [
         "check.js",
+        "build.js",
         "check-own-structure.d.ts",
-        "tsconfig.check.json",
+        "boundaries.json",
+        "tsconfig.json",
+        "tsconfig.tooling.json",
+        "src",
         "package.json",
     ];
     let package: serde_json::Value = serde_json::from_str(&read("sdk/package.json")).unwrap();
@@ -778,7 +782,17 @@ fn the_sdk_package_ships_its_code_and_not_its_own_checks() {
         .iter()
         .map(|file| file.as_str().unwrap().to_owned())
         .collect();
+    // A folder is named by the files in it (`tooling/main.js`), one by one:
+    // a folder named whole would pack whatever is left in it.
+    let named_folders: BTreeSet<&str> = files
+        .iter()
+        .filter_map(|file| file.split_once('/').map(|(folder, _)| folder))
+        .collect();
     for named in &files {
+        assert!(
+            !root().join("sdk").join(named).is_dir(),
+            "sdk/package.json: `files` names the folder {named}: name its files one by one"
+        );
         assert!(
             root().join("sdk").join(named).exists(),
             "sdk/package.json: `files` names {named}, and there is no such file or folder in \
@@ -798,6 +812,7 @@ fn the_sdk_package_ships_its_code_and_not_its_own_checks() {
             && name != "node_modules"
             && !CHECKS.contains(&name.as_str())
             && !files.contains(&name)
+            && !named_folders.contains(name.as_str())
         {
             unnamed.push(name);
         }
@@ -806,5 +821,80 @@ fn the_sdk_package_ships_its_code_and_not_its_own_checks() {
         unnamed.is_empty(),
         "sdk/ holds {unnamed:?}, which neither `files` of sdk/package.json names nor is one of \
          the SDK's own checks: name it, or add it to this test's list of checks"
+    );
+}
+
+/// The number written right after `mark` in `text` (spaces skipped), or a
+/// failing test that says what it looked for and where.
+fn number_after(path: &str, text: &str, mark: &str) -> u64 {
+    let at = text
+        .find(mark)
+        .unwrap_or_else(|| panic!("{path}: no {mark:?}: the fact this test holds has moved"));
+    let digits: String = text[at + mark.len()..]
+        .trim_start()
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits
+        .parse()
+        .unwrap_or_else(|_| panic!("{path}: no number after {mark:?}"))
+}
+
+#[test]
+fn the_sdk_and_the_host_bound_a_history_and_a_page_by_the_same_numbers() {
+    // The host decides every bound (an SDK call is checked before anything
+    // is sent only so that its error is clear), so each number the SDK
+    // states is the host's. Three pairs: what the most changes one `history`
+    // answers, how many when `limit` is not given, and the same for a
+    // Storage list's page.
+    let history_sdk = "sdk/src/history.ts";
+    let history_host = "crates/vibe/src/gateway/mod.rs";
+    let page_host = "crates/vibe/src/storage/mod.rs";
+    let types_sdk = "sdk/src/types.ts";
+    let sdk = read(history_sdk);
+    let host = read(history_host);
+    let page = read(page_host);
+    let types = read(types_sdk);
+    assert_eq!(
+        number_after(history_sdk, &sdk, "const MAX_LIMIT ="),
+        number_after(history_host, &host, "const HISTORY_LIMIT: i64 ="),
+        "the most changes one history answers: {history_sdk} and {history_host} differ"
+    );
+    assert_eq!(
+        number_after(history_sdk, &sdk, "const DEFAULT_LIMIT ="),
+        number_after(history_host, &host, "const HISTORY_DEFAULT_LIMIT: i64 ="),
+        "the changes a history answers when `limit` is not given: {history_sdk} and {history_host} differ"
+    );
+    // The same numbers are written in the types, for the Coding agent.
+    assert_eq!(
+        number_after(
+            types_sdk,
+            &types,
+            "How many changes at most: an integer from 1 to"
+        ),
+        number_after(history_host, &host, "const HISTORY_LIMIT: i64 =")
+    );
+    assert_eq!(
+        number_after(
+            types_sdk,
+            &types,
+            "The most files and folders a page holds: 1 to"
+        ),
+        number_after(page_host, &page, "pub const PAGE: usize =")
+    );
+    let default_of = |after: &str| {
+        // "...; 100 when left out" / "...; 100 without it"
+        let at = types
+            .find(after)
+            .unwrap_or_else(|| panic!("{types_sdk}: no {after:?}"));
+        number_after(types_sdk, &types[at..], "; ")
+    };
+    assert_eq!(
+        default_of("How many changes at most:"),
+        number_after(history_host, &host, "const HISTORY_DEFAULT_LIMIT: i64 =")
+    );
+    assert_eq!(
+        default_of("The most files and folders a page holds:"),
+        number_after(page_host, &page, "pub const DEFAULT_PAGE: usize =")
     );
 }

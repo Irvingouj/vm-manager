@@ -9,7 +9,10 @@
       "types": "./index.d.ts",
       "default": "./index.js"
     },
-    "./runtime": "./runtime.js",
+    "./runtime": {
+      "types": "./runtime.d.ts",
+      "default": "./runtime.js"
+    },
     "./package.json": "./package.json"
   },
   "types": "./index.d.ts",
@@ -17,13 +20,27 @@
     "index.js",
     "index.d.ts",
     "errors.js",
+    "errors.d.ts",
     "history.js",
+    "history.d.ts",
     "runtime.js",
+    "runtime.d.ts",
     "storage.js",
+    "storage.d.ts",
+    "types.d.ts",
     "values.js",
-    "tooling"
+    "values.d.ts",
+    "wire.js",
+    "wire.d.ts",
+    "tooling/bundle.js",
+    "tooling/bundle.d.ts",
+    "tooling/main.js",
+    "tooling/main.d.ts",
+    "tooling/manifest.js",
+    "tooling/manifest.d.ts"
   ],
   "scripts": {
+    "build": "node build.js",
     "test": "node check.js"
   },
   "peerDependencies": {

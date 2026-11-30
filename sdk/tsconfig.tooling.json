@@ -1,0 +1,11 @@
+{
+  "extends": "./tsconfig.json",
+  "//": "The build-side tooling runs in Node, which the guest code (tsconfig.json) must not assume: it alone sees the few Node names src/node-shims.d.ts declares.",
+  "include": [
+    "src/tooling/**/*.ts",
+    "src/node-shims.d.ts"
+  ],
+  "exclude": [
+    "node_modules"
+  ]
+}

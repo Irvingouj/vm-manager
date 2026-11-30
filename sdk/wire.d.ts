@@ -1,0 +1,80 @@
+import type { StructureChange } from "./types.js";
+/**
+ * What the SDK throws when the platform's answer is not what the contract
+ * says: a plain `Error`, neither a `Refused` nor an `OperationFailed`,
+ * which are what the host itself answers.
+ */
+export declare function unreadable(): Error;
+/** Whether `error` is one `unreadable()` made. */
+export declare function isUnreadable(error: unknown): boolean;
+/** One text value of a row (Postgres's own print of it), or null. */
+export type Cell = string | null;
+/** A row: one cell for each column. */
+export type Cells = readonly Cell[];
+/** A result: its columns, each column's type OID, and the rows as text. */
+export interface Table {
+    readonly columns: readonly string[];
+    readonly types: readonly number[];
+    readonly rows: readonly Cells[];
+}
+/** The `ok` of `query` and `execute` asked with `values: "text"`. */
+export declare function tableOf(answer: unknown): Table;
+/** The user or the application, or the migration, that made a change. */
+export type Author = "user" | "application" | "migration";
+/** What every change has. */
+export interface WireCommon {
+    readonly id: string;
+    readonly at: string;
+    readonly userId: string;
+    readonly application: string;
+    readonly actor: Author;
+    readonly request: string | null;
+    readonly migration: string | null;
+}
+/** One change of the history, discriminated by `kind`. */
+export type WireChange = WireCommon & ({
+    readonly kind: "insert";
+    readonly new: Cells;
+} | {
+    readonly kind: "update";
+    readonly old: Cells;
+    readonly new: Cells;
+    readonly changed: readonly string[];
+} | {
+    readonly kind: "delete";
+    readonly old: Cells;
+} | {
+    readonly kind: "structure";
+    readonly structure: StructureChange;
+});
+/** The `ok` of `history` asked with `values: "text"`. */
+export interface WireHistory {
+    readonly columns: readonly string[];
+    readonly types: readonly number[];
+    readonly changes: readonly WireChange[];
+}
+/** The `ok` of `history`. `types` is always there: the SDK asks for text. */
+export declare function historyOf(answer: unknown): WireHistory;
+/** A file's metadata as the host answers it. */
+export interface WireInfo {
+    readonly key: string;
+    readonly size: number;
+    readonly contentType: string;
+    readonly lastModified: string;
+}
+/** The metadata `storage.head`, `.put` and each file of `.list` answer. */
+export declare function infoOf(value: unknown): WireInfo;
+/** A file the host opened: its metadata and the stream it feeds. */
+export interface WireFile extends WireInfo {
+    readonly body: ReadableStream<Uint8Array>;
+}
+/** The file `storage.get` answers. */
+export declare function fileOf(value: unknown): WireFile;
+/** A page of `storage.list`: files, folders, and where the next page starts. */
+export interface WireList {
+    readonly files: readonly WireInfo[];
+    readonly folders: readonly string[];
+    readonly cursor: string | null;
+}
+/** The `ok` of `storage.list`. */
+export declare function listOf(value: unknown): WireList;
