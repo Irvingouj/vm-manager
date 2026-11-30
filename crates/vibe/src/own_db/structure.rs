@@ -4,6 +4,7 @@ use sha2::{Digest, Sha256};
 use tokio_postgres::types::Json;
 use tokio_postgres::{Client, GenericClient};
 
+use crate::application_name::ApplicationName;
 use crate::log;
 use crate::oplog::WRITE_TIMEOUT;
 use crate::platform_db::{DbError, FromRow, all};
@@ -25,7 +26,7 @@ impl OwnDatabases {
     /// [`COMPARE_EVERY`] are not held up again by it.
     pub(super) async fn compare_logged(
         &self,
-        application: &str,
+        application: &ApplicationName,
         known: &Known,
         occasion: Occasion,
     ) {
@@ -60,7 +61,7 @@ impl OwnDatabases {
         });
         if let Err(problem) = compared {
             log::report(&OwnDatabaseNotCompared {
-                application,
+                application: application.as_str(),
                 problem: problem.step(),
             });
         }
@@ -77,7 +78,7 @@ impl OwnDatabases {
     /// the capture is put back (`vm.restore_capture()`), what is then found
     /// is kept, and it is said once, in the Operation log and the program's
     /// log. All of it as the platform's role of the database.
-    async fn compare(&self, application: &str, known: &Known) -> Result<(), Problem> {
+    async fn compare(&self, application: &ApplicationName, known: &Known) -> Result<(), Problem> {
         let names = self.names(known.number)?;
         let mut connection = self.connect_platform(&names, known).await?;
         let (record, found) = read_structure(connection.client_mut()).await?;
@@ -125,7 +126,7 @@ impl OwnDatabases {
         // differ) and says it then, once.
         self.keep_said(known.number, application, &now).await?;
         log::report(&CaptureChangedOutside {
-            application,
+            application: application.as_str(),
             tables,
             uncaptured,
         });
@@ -139,7 +140,7 @@ impl OwnDatabases {
     async fn keep_said(
         &self,
         number: i64,
-        application: &str,
+        application: &ApplicationName,
         structure: &Structure,
     ) -> Result<(), Problem> {
         let tables = Json(structure);
@@ -163,7 +164,7 @@ impl OwnDatabases {
                            SET tables = excluded.tables, pending = NULL, pending_record = NULL
                            RETURNING application_id)
                          SELECT count(*) AS count FROM kept",
-                        &[&number, &application, &tables],
+                        &[&number, &application.as_str(), &tables],
                     )
                     .await
                     .and_then(|row| row.try_get::<_, i64>("count"))

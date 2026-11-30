@@ -149,7 +149,7 @@ pub struct Registry {
     /// What memory holds of every Application, by name: one entry per
     /// Application. Held only for a lookup or an insert, never across an
     /// await.
-    held: RwLock<HashMap<Arc<str>, Held>>,
+    held: RwLock<HashMap<Arc<ApplicationName>, Held>>,
     /// The number of forgettings so far, each one's `epoch`.
     forgotten: AtomicU64,
     /// The readings of what memory does not know under way, shared with
@@ -160,7 +160,7 @@ pub struct Registry {
     /// was given (so at most one per Application). Taken only while
     /// [`Registry::held`] is held (read or written), after it, and never
     /// across an await.
-    stops: Mutex<HashMap<Arc<str>, Arc<Stop>>>,
+    stops: Mutex<HashMap<Arc<ApplicationName>, Arc<Stop>>>,
 }
 
 impl Registry {
@@ -231,7 +231,12 @@ impl Registry {
         let mut unknown = Vec::new();
         for row in &applications {
             let loaded = Loaded::from_row(row)?;
-            let name: Arc<str> = Arc::from(loaded.name.as_str());
+            // The row's text is the edge: a name that fails the rule is left
+            // out (no request can carry one, so nothing could ask for it).
+            let Ok(name) = ApplicationName::shaped(&loaded.name) else {
+                continue;
+            };
+            let name = Arc::new(name);
             if !loaded.locked {
                 unknown.push(Arc::clone(&name));
                 let epoch = forgotten.fetch_add(1, Ordering::Relaxed);
@@ -245,7 +250,7 @@ impl Registry {
         }
         if !unknown.is_empty() {
             log::report(&ApplicationUnknown::of_many(
-                unknown.iter().map(|n| &**n).collect(),
+                unknown.iter().map(|n| n.as_str()).collect(),
             ));
         }
         Ok(Self {
@@ -296,12 +301,13 @@ impl Registry {
     /// The names of the Applications memory knows to have a serving
     /// Version, sorted.
     pub fn serving_names(&self) -> Vec<Arc<str>> {
+        // Text for `main.rs` (after #100), which is not retyped here.
         let mut names: Vec<Arc<str>> = self
             .held
             .read()
             .iter()
             .filter(|(_, held)| matches!(held, Held::Known(kept) if kept.serving.is_some()))
-            .map(|(name, _)| Arc::clone(name))
+            .map(|(name, _)| Arc::from(name.as_str()))
             .collect();
         names.sort_unstable();
         names
@@ -352,7 +358,7 @@ mod tests {
                 Ok(name.to_owned()),
                 "{name}"
             );
-            assert!(ApplicationName::shaped(name).is_ok(), "{name}");
+            assert!(ApplicationName::check_shaped(name).is_ok(), "{name}");
         }
         let long = "a".repeat(64);
         for name in [

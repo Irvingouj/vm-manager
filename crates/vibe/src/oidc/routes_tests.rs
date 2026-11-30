@@ -18,6 +18,7 @@ use super::tool::ToolParams;
 use super::{CallbackParams, SessionParams, SignInParams};
 use crate::origin::{Public, Reached};
 use crate::page_input::{FormError, PageForm};
+use crate::registry::ApplicationName;
 use axum::http::request::Parts;
 
 struct Fake {
@@ -33,7 +34,7 @@ impl SignInHost for Fake {
         Public::local().origin("auth.example.test", port)
     }
 
-    fn app_origin(&self, application: &str, port: Option<u16>) -> String {
+    fn app_origin(&self, application: &ApplicationName, port: Option<u16>) -> String {
         Public::local().origin(&format!("{application}.example.test"), port)
     }
 
@@ -73,7 +74,7 @@ impl SignInHost for Fake {
     async fn session(
         &self,
         _: &Parts,
-        application: &str,
+        application: &ApplicationName,
         _: Option<u16>,
         params: SessionParams,
     ) -> Answer {

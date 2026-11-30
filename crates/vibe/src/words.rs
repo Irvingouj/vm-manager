@@ -104,12 +104,12 @@ macro_rules! words {
         impl $name {
             /// Every word, in the order they are written here (the SDK's
             /// vocabulary is rendered from these lists).
-            #[cfg_attr(not(test), allow(dead_code, reason = "some sets are listed only by tests"))]
+            #[cfg_attr(not(test), allow(dead_code, reason = "an `allow`, not an `expect` (rule 10): this is inside a macro that every set expands, and an `expect` would be unfulfilled in the expansions where the item is used; some sets are listed only by tests"))]
             pub const ALL: &'static [Self] = &[$(Self::$variant),*];
 
             /// The word on the wire.
             #[must_use]
-            #[cfg_attr(not(test), allow(dead_code, reason = "some sets are written only through serde"))]
+            #[cfg_attr(not(test), allow(dead_code, reason = "an `allow`, not an `expect` (rule 10): inside the macro every set expands, where an `expect` would be unfulfilled for the sets that call it; some sets are written only through serde"))]
             pub const fn word(self) -> &'static str {
                 match self { $(Self::$variant => $word),* }
             }
@@ -117,7 +117,10 @@ macro_rules! words {
             /// The member a word names, exactly as written: the one reader
             /// of the words.
             #[must_use]
-            #[allow(dead_code, reason = "some sets are read only through serde")]
+            #[allow(
+                dead_code,
+                reason = "an `allow`, not an `expect` (rule 10): inside the macro every set expands, where an `expect` would be unfulfilled for the sets that call it; some sets are read only through serde"
+            )]
             pub fn of(word: &str) -> Option<Self> {
                 Self::ALL.iter().copied().find(|member| member.word() == word)
             }
@@ -175,6 +178,29 @@ macro_rules! sql_words {
             }
 
             tokio_postgres::types::to_sql_checked!();
+        }
+    };
+}
+
+/// `FromSql` for a name with rules (`ApplicationName`, `ResourceName`,
+/// `Group`): a column of text read through the type's constructor `$make`.
+/// A stored value that fails the rule fails the read of its row, as a stored
+/// word outside a set does ([`UnknownWord`]); no write path of the program
+/// stores one.
+macro_rules! sql_name {
+    ($name:ty, $make:path) => {
+        impl<'a> tokio_postgres::types::FromSql<'a> for $name {
+            fn from_sql(
+                ty: &tokio_postgres::types::Type,
+                raw: &'a [u8],
+            ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+                let text = <&str as tokio_postgres::types::FromSql>::from_sql(ty, raw)?;
+                Ok($make(text)?)
+            }
+
+            fn accepts(ty: &tokio_postgres::types::Type) -> bool {
+                <&str as tokio_postgres::types::FromSql>::accepts(ty)
+            }
         }
     };
 }

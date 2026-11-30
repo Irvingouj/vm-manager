@@ -6,6 +6,7 @@ use crate::platform_db::{DbError, FromRow, all, column, rfc3339};
 
 use super::Registry;
 use super::rows::{Key, disabled_of, number_of, record_of};
+use super::types::ApplicationName;
 use super::types::{
     ApplicationRecord, Disabled, Entry, EntryKind, Found, LostWrite, MAX_CONTRIBUTORS, Named,
     Switch,
@@ -27,7 +28,7 @@ impl Registry {
     /// Application at once, as every write whose answer is lost does.
     pub async fn set_disabled(
         &self,
-        name: &str,
+        name: &ApplicationName,
         switch: Switch,
         by: &str,
         limit: std::time::Duration,
@@ -42,7 +43,7 @@ impl Registry {
                              disabled_generation = disabled_generation + 1
                          WHERE name = $1 AND disabled_at IS NULL
                          RETURNING disabled_generation",
-                        &[&name, &by],
+                        &[&name.as_str(), &by],
                     )
                     .await
             } else {
@@ -53,7 +54,7 @@ impl Registry {
                              disabled_generation = disabled_generation + 1
                          WHERE name = $1 AND disabled_at IS NOT NULL
                          RETURNING disabled_generation",
-                        &[&name],
+                        &[&name.as_str()],
                     )
                     .await
             }?;
@@ -90,12 +91,12 @@ impl Registry {
             self.install_disabled(name, switch, generation);
             if switch == Switch::Disable {
                 log::report(&ApplicationDisabled {
-                    application: name,
+                    application: name.as_str(),
                     by,
                 });
             } else {
                 log::report(&ApplicationEnabled {
-                    application: name,
+                    application: name.as_str(),
                     by,
                 });
             }

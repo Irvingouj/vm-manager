@@ -85,6 +85,7 @@ use super::{
 };
 use crate::answer::ErrorWords;
 use crate::open::Open;
+use crate::registry::ApplicationName;
 use crate::runner;
 use crate::sent::Sent;
 use crate::server::{self, Handler};
@@ -203,7 +204,7 @@ struct Front {
     json: bool,
     /// The Application's name, as the last bring-up gave it. Held only to
     /// read or replace, never across an await.
-    application: parking_lot::RwLock<Arc<str>>,
+    application: parking_lot::RwLock<Arc<ApplicationName>>,
     secret: Arc<ControlSecret>,
     state: RwLock<State>,
     jobs: mpsc::Sender<Job>,
@@ -272,7 +273,7 @@ pub(in super::super) async fn dev(args: &DevArgs) -> Result<Done, Ending> {
         brought,
         seen,
     } = started;
-    let application: Arc<str> = Arc::from(brought.application.as_str());
+    let application: Arc<ApplicationName> = Arc::new(brought.application.clone());
     let secret = match write_control(&project, args.port, &application).await {
         Ok(secret) => secret,
         Err(failed) => {
@@ -305,13 +306,13 @@ pub(in super::super) async fn dev(args: &DevArgs) -> Result<Done, Ending> {
     let mut listening = front.line(
         &DevEvent::Listening {
             url: front.address(&application),
-            application: &application,
+            application: application.as_str(),
             port: args.port,
             version: brought.version,
         },
         &format!(
             "vibe dev serves {} at {} (local Version {}), as the test User you choose there. It runs until interrupted (Ctrl-C).",
-            Theirs::from(&*application),
+            Theirs::from(application.as_str()),
             front.address(&application),
             brought.version
         ),
@@ -375,7 +376,7 @@ pub(in super::super) async fn dev(args: &DevArgs) -> Result<Done, Ending> {
 async fn write_control(
     project: &Path,
     port: u16,
-    application: &str,
+    application: &ApplicationName,
 ) -> Result<Arc<ControlSecret>, StateFailed> {
     let secret = Arc::new(ControlSecret::generate().map_err(StateFailed::NoRandomness)?);
     rewrite_control(project, port, application, &secret)
@@ -388,13 +389,13 @@ async fn write_control(
 async fn rewrite_control(
     project: &Path,
     port: u16,
-    application: &str,
+    application: &ApplicationName,
     secret: &Arc<ControlSecret>,
 ) -> Result<(), control::WriteFailed> {
     // Copied: the write owns what it writes on its own thread; once a
     // start or a rename.
     let project = project.to_path_buf();
-    let application = application.to_owned();
+    let application = application.clone();
     let secret = Arc::clone(secret);
     run::off_thread(move || control::write(&Local::of(&project), port, &application, &secret))
         .await
@@ -737,12 +738,12 @@ async fn look_at(project: &Path) -> Looked {
 }
 
 impl Front {
-    fn application(&self) -> Arc<str> {
+    fn application(&self) -> Arc<ApplicationName> {
         Arc::clone(&self.application.read())
     }
 
     /// `http://<application>.localhost:<port>/`.
-    fn address(&self, application: &str) -> String {
+    fn address(&self, application: &ApplicationName) -> String {
         format!("http://{application}.localhost:{}/", self.port)
     }
 
@@ -785,13 +786,13 @@ impl Front {
 
     /// The Application's name after a bring-up: the file that finds `vibe
     /// dev` says it too.
-    async fn named(&self, application: &str) {
+    async fn named(&self, application: &ApplicationName) {
         let changed = {
             let mut name = self.application.write();
-            if &**name == application {
+            if **name == *application {
                 false
             } else {
-                *name = Arc::from(application);
+                *name = Arc::new(application.clone());
                 true
             }
         };
@@ -904,7 +905,7 @@ impl Front {
                 let url = self.address(&brought.application);
                 self.say(
                     DevEvent::Rebuilt {
-                        application: &brought.application,
+                        application: brought.application.as_str(),
                         migrations_applied: &brought.migrations_applied,
                         standins: brought.standins_json(),
                         storages: brought.storages_json(),
@@ -1153,7 +1154,7 @@ impl Front {
 
     /// Whose `host` is: the Application's, the loopback address's, or
     /// another's.
-    fn which(&self, host: &str, application: &str) -> Which {
+    fn which(&self, host: &str, application: &ApplicationName) -> Which {
         let host = host.trim().to_ascii_lowercase();
         let Ok(split) = crate::host_port::split(&host) else {
             return Which::Other;
@@ -1182,7 +1183,7 @@ impl Front {
     async fn own_path(
         &self,
         request: Request<Incoming>,
-        application: &str,
+        application: &ApplicationName,
     ) -> Response<Full<Bytes>> {
         let path = request.uri().path();
         if path == page::CHOOSER {
@@ -1272,7 +1273,7 @@ impl Front {
     async fn chooser(
         &self,
         request: &Request<Incoming>,
-        application: &str,
+        application: &ApplicationName,
     ) -> Response<Full<Bytes>> {
         let next = request
             .uri()
@@ -1297,7 +1298,11 @@ impl Front {
     }
 
     /// `POST /_vm/test-user`.
-    async fn choose(&self, request: Request<Incoming>, application: &str) -> Response<Full<Bytes>> {
+    async fn choose(
+        &self,
+        request: Request<Incoming>,
+        application: &ApplicationName,
+    ) -> Response<Full<Bytes>> {
         let own_origin = format!("http://{application}.localhost:{}", self.port);
         if let Some(origin) = request.headers().get(ORIGIN)
             && !origin
@@ -1480,11 +1485,11 @@ impl Front {
             .uri
             .path_and_query()
             .map_or_else(|| "/".to_owned(), |p| p.as_str().to_owned());
-        parts.extensions.insert(ChosenTestUser(User {
+        parts.extensions.insert(ChosenTestUser(User::new(
             // Copied: the line printed after names the User too.
-            id: id.clone(),
+            id.clone(),
             groups,
-        }));
+        )));
         let response = session
             .live
             .ingress

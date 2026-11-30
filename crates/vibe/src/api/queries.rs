@@ -78,7 +78,7 @@ struct ResourceAfter(String);
 impl<'de> Deserialize<'de> for ResourceAfter {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let text = String::deserialize(deserializer)?;
-        if ResourceName::new(&text).is_ok() {
+        if ResourceName::check(&text).is_ok() {
             Ok(Self(text))
         } else {
             Err(serde::de::Error::custom("not a name a Resource could have"))
@@ -111,7 +111,7 @@ struct ApplicationAfter(String);
 impl<'de> Deserialize<'de> for ApplicationAfter {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let text = String::deserialize(deserializer)?;
-        if ApplicationName::shaped(&text).is_err() {
+        if ApplicationName::check_shaped(&text).is_err() {
             Err(serde::de::Error::custom(
                 "not a name an Application could have",
             ))
@@ -141,16 +141,14 @@ impl ApplicationsPageQuery {
 
 /// A Group, as `?group` takes it: 1 to 256 bytes without a control
 /// character.
-struct GroupParam(String);
+struct GroupParam(Group);
 
 impl<'de> Deserialize<'de> for GroupParam {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let text = String::deserialize(deserializer)?;
-        if Group::new(&text).is_ok() {
-            Ok(Self(text))
-        } else {
-            Err(serde::de::Error::custom("not a Group"))
-        }
+        Group::from_owned(text)
+            .map(Self)
+            .map_err(|_| serde::de::Error::custom("not a Group"))
     }
 }
 
@@ -161,7 +159,7 @@ pub(super) struct GroupQuery {
 }
 
 impl GroupQuery {
-    pub(super) fn group(self) -> String {
+    pub(super) fn group(self) -> Group {
         self.group.0
     }
 }
@@ -313,13 +311,13 @@ impl LogQuery {
             asked.user = Some(user);
         }
         if let Some(application) = found.remove(&LogFilter::Application) {
-            if ApplicationName::shaped(&application).is_err() {
+            if ApplicationName::check_shaped(&application).is_err() {
                 return Err(LogProblem::Value(LogFilter::Application));
             }
             asked.application = Some(application);
         }
         if let Some(resource) = found.remove(&LogFilter::Resource) {
-            if ResourceName::new(&resource).is_err() {
+            if ResourceName::check(&resource).is_err() {
                 return Err(LogProblem::Value(LogFilter::Resource));
             }
             asked.resource = Some(resource);

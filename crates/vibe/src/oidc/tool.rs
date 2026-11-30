@@ -679,10 +679,7 @@ impl Oidc {
         }) else {
             return not_confirmed();
         };
-        let user = User {
-            id: taken.user,
-            groups: taken.groups,
-        };
+        let user = User::new(taken.user, taken.groups);
         let refresh = taken
             .refresh_token
             .as_deref()

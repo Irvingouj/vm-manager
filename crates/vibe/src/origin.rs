@@ -52,7 +52,13 @@ pub fn reserved_names_text() -> String {
 }
 
 words! {
-    /// `https` or `http`, as `--public-scheme` says.
+    /// The URL schemes this program speaks: `https` or `http`, one set for
+    /// the public address (`--public-scheme`), an Application's outbound
+    /// call (https only), the OIDC provider and its issuer, and the tool's
+    /// downloads and redirects. Decided: the sets are and must stay the
+    /// same two words (every one of those places refuses a URL of any other
+    /// scheme), so there is one type; a place that takes only one of them
+    /// says so beside its test (`outbound::target` takes `Https` only).
     #[derive(clap::ValueEnum)]
     Scheme {
         Https => "https",
@@ -213,6 +219,13 @@ pub fn from_another_origin(method: &Method, headers: &HeaderMap, own: &str) -> b
 
 #[cfg(test)]
 mod tests {
+    /// The one set of URL schemes is these two words, in this order.
+    #[test]
+    fn the_schemes_the_program_speaks_are_https_and_http() {
+        let words: Vec<&str> = super::Scheme::ALL.iter().map(|s| s.word()).collect();
+        assert_eq!(words, ["https", "http"]);
+    }
+
     use super::*;
 
     #[test]

@@ -305,10 +305,10 @@ pub(super) async fn run(
             return;
         }
         On::Own => {
-            own_pool = opened
-                .own
-                .pool(&opened.in_flight.application, opened.level)
-                .await;
+            own_pool = match super::application_name(&opened.in_flight) {
+                Some(name) => opened.own.pool(&name, opened.level).await,
+                None => None,
+            };
             if let Some(pool) = &own_pool {
                 Arc::clone(pool)
             } else {
@@ -490,8 +490,13 @@ impl Opened {
         // What it committed is shipped to the Change history once it is
         // answered: asked for now, not waited for (blackbox/CONTRACT.md,
         // "Shipping: When").
-        if commit && !aborted && ended.is_ok() && self.target.name().is_none() {
-            self.own.ship(&self.in_flight.application);
+        if commit
+            && !aborted
+            && ended.is_ok()
+            && self.target.name().is_none()
+            && let Some(name) = super::application_name(&self.in_flight)
+        {
+            self.own.ship(&name);
         }
         let (outcome, failure) = match &ended {
             Ok(()) if aborted => (Outcome::Failed, Some(Failed::transaction_aborted())),

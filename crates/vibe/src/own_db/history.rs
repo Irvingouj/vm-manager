@@ -34,6 +34,7 @@ use tokio_postgres::types::Json;
 use tokio_postgres::{Client, Row};
 
 use super::OwnDatabases;
+use crate::application_name::ApplicationName;
 use crate::executor::{self, Failure, Finish, Held, Label, Level, Limit, Param, Rows, Values};
 use crate::log;
 use crate::open::Open;
@@ -244,7 +245,7 @@ impl OwnDatabases {
     /// `deadline`; see the module's comment.
     pub async fn read_history(
         &self,
-        application: &str,
+        application: &ApplicationName,
         pool: &executor::Pool,
         read: &HistoryRead,
         label: Label<'_>,
@@ -272,7 +273,7 @@ impl OwnDatabases {
 
     async fn read_in(
         &self,
-        application: &str,
+        application: &ApplicationName,
         held: &mut Held<'_>,
         read: &HistoryRead,
         deadline: Instant,
@@ -307,7 +308,7 @@ impl OwnDatabases {
             .map_err(|_| {
                 // Never the row's data: the table's name, and the column.
                 log::report(&HistoryNotRead {
-                    application,
+                    application: application.as_str(),
                     table: Some(&read.table),
                     problem: "the changes of the table could not be read from the platform database: an error of the database, or a word in its column `kind` that this program does not know",
                 });
@@ -349,7 +350,7 @@ impl OwnDatabases {
         let answered = answer(application, kept, shaped, read.values).ok_or_else(|| {
             // Never a row's values left out: the read fails whole.
             log::report(&HistoryNotRead {
-                application,
+                application: application.as_str(),
                 table: None,
                 problem: "the own database gave back another number of rows than the changes hold",
             });
@@ -362,7 +363,7 @@ impl OwnDatabases {
     /// what they are of `old` and `new` passes the answer's byte limit.
     async fn changes(
         &self,
-        application: &str,
+        application: &ApplicationName,
         read: &HistoryRead,
         which: &Which,
     ) -> Result<Option<Vec<Kept>>, DbError> {
@@ -379,7 +380,7 @@ impl OwnDatabases {
                     .query(
                         sql,
                         &[
-                            &application,
+                            &application.as_str(),
                             &read.schema,
                             &read.table,
                             &read.before,
@@ -639,7 +640,12 @@ fn shape_statement(relation: &Statement, table: &Table) -> Statement {
 /// The answer, from the changes kept and their rows shaped (in the order
 /// of the changes, `old` before `new`); `None` unless there is exactly one
 /// shaped row for each `old` and `new` there is.
-fn answer(application: &str, kept: Vec<Kept>, shaped: Rows, values: Values) -> Option<Value> {
+fn answer(
+    application: &ApplicationName,
+    kept: Vec<Kept>,
+    shaped: Rows,
+    values: Values,
+) -> Option<Value> {
     let mut rows = shaped.rows.into_iter();
     let count = kept.len();
     let parse = |text: Option<String>| {
@@ -658,7 +664,7 @@ fn answer(application: &str, kept: Vec<Kept>, shaped: Rows, values: Values) -> O
         };
         changes.push(ChangeView {
             actor: k.actor,
-            application,
+            application: application.as_str(),
             at: k.at,
             changed: parse(k.changed),
             id: k.id,
@@ -846,8 +852,13 @@ pub(crate) mod testing {
             rows: shaped,
             affected: None,
         };
-        answer("tickets", changes, shaped, Values::Text)
-            .into_iter()
-            .collect()
+        answer(
+            &ApplicationName::new("tickets").expect("a name"),
+            changes,
+            shaped,
+            Values::Text,
+        )
+        .into_iter()
+        .collect()
     }
 }

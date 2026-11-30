@@ -174,15 +174,18 @@ pub struct ResourceName(String);
 
 impl ResourceName {
     pub fn new(text: &str) -> Result<Self, NotAResourceName> {
+        Self::check(text)?;
+        Ok(Self(text.to_owned()))
+    }
+
+    /// Whether `text` is a Resource's name, without making one (no
+    /// allocation): for a test that keeps no proof.
+    pub fn check(text: &str) -> Result<(), NotAResourceName> {
         let mut bytes = text.bytes();
         let fits = bytes.next().is_some_and(|b| b.is_ascii_lowercase())
             && text.len() <= crate::platform_db::IDENTIFIER_BYTES
             && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
-        if fits {
-            Ok(Self(text.to_owned()))
-        } else {
-            Err(NotAResourceName)
-        }
+        if fits { Ok(()) } else { Err(NotAResourceName) }
     }
 
     #[must_use]
@@ -201,6 +204,8 @@ impl std::fmt::Display for ResourceName {
         f.write_str(&self.0)
     }
 }
+
+sql_name!(ResourceName, ResourceName::new);
 
 impl AsRef<str> for ResourceName {
     fn as_ref(&self) -> &str {
@@ -359,8 +364,14 @@ pub struct Group(String);
 
 impl Group {
     pub fn new(text: &str) -> Result<Self, NotAGroup> {
+        Self::check(text)?;
+        Ok(Self(text.to_owned()))
+    }
+
+    /// Whether `text` is a Group, without making one (no allocation).
+    pub fn check(text: &str) -> Result<(), NotAGroup> {
         if fits_text(text, 256) {
-            Ok(Self(text.to_owned()))
+            Ok(())
         } else {
             Err(NotAGroup)
         }
@@ -368,11 +379,8 @@ impl Group {
 
     /// The Group of a text already owned (what a path's decoding made).
     pub fn from_owned(text: String) -> Result<Self, NotAGroup> {
-        if fits_text(&text, 256) {
-            Ok(Self(text))
-        } else {
-            Err(NotAGroup)
-        }
+        Self::check(&text)?;
+        Ok(Self(text))
     }
 
     #[must_use]
@@ -391,6 +399,8 @@ impl std::fmt::Display for Group {
         f.write_str(&self.0)
     }
 }
+
+sql_name!(Group, Group::new);
 
 impl AsRef<str> for Group {
     fn as_ref(&self) -> &str {

@@ -53,7 +53,7 @@ pub struct GoBackArgs {
 pub(super) fn signed_in_for(name: &str) -> Result<Kept, Ending> {
     let place = Place::from_environment().map_err(|problem| Ending::credential_file(&problem))?;
     let kept = read_kept(&place)?;
-    if ApplicationName::new(name).is_err() {
+    if ApplicationName::check(name).is_err() {
         return Err(Ending::new(
             Exit::Refused,
             RefusalReason::NotFound.word(),

@@ -320,7 +320,7 @@ impl Api {
             ToRegister::Database(new) => &new.name,
             ToRegister::Storage { name, .. } => name,
         };
-        if crate::resources::ResourceName::new(name).is_err() {
+        if crate::resources::ResourceName::check(name).is_err() {
             return Err(ApiError::InvalidResourceName);
         }
         let new = match new {
@@ -562,7 +562,12 @@ impl Api {
         let mut declared: Vec<RemovedDeclaredBy> = Vec::new();
         let mut declaring: u64 = 0;
         for name in self.registry.serving_names() {
-            if let crate::registry::Found::Known(kept) = self.registry.find(&name)
+            // Text from `serving_names` (which `main.rs` also reads): made
+            // the type here, and one that fails the rule is not served.
+            let Ok(typed) = crate::registry::ApplicationName::shaped(&name) else {
+                continue;
+            };
+            if let crate::registry::Found::Known(kept) = self.registry.find(&typed)
                 && let Some(serving) = kept.serving()
                 && let Some(declaration) = serving.declared.get(&resource.name)
             {
@@ -1328,7 +1333,7 @@ impl Api {
                 StatusCode::OK,
                 &GrantSet {
                     resource: Cow::Borrowed(&resource.name),
-                    group: Cow::Borrowed(&group),
+                    group: Cow::Borrowed(group.as_str()),
                     access: level,
                     changed: change.changed,
                     was: change.was,
@@ -1358,7 +1363,7 @@ impl Api {
         let GroupPath(group) = group?;
         let revoked = self
             .resources
-            .write_grant(&resource, group.as_str(), None, user.id.as_str())
+            .write_grant(&resource, &group, None, user.id.as_str())
             .await?;
         match revoked {
             GrantWritten::Written(change) => Ok(Answer::json(

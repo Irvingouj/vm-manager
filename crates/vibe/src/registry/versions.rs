@@ -5,6 +5,7 @@ use tokio_postgres::{Client, Row};
 
 use crate::own_db::{NotToTheEnd, Problem, continues};
 use crate::platform_db::{DbError, FromRow, column, rfc3339};
+use crate::registry::ApplicationName;
 use crate::user::User;
 
 use super::Registry;
@@ -101,13 +102,13 @@ impl Registry {
     /// committed and the Version recorded, or neither.
     pub async fn send_version(
         self: &Arc<Self>,
-        name: &str,
+        name: &ApplicationName,
         version: NewVersion,
         sender: &User,
     ) -> Result<Sent, DbError> {
         let registry = Arc::clone(self);
         // Copied: the task owns what it works on; once per Version sent.
-        let name = name.to_owned();
+        let name = name.clone();
         let sender = sender.clone();
         self.own
             .to_the_end(async move { registry.send_version_here(&name, version, &sender).await })
@@ -121,7 +122,7 @@ impl Registry {
     /// [`Registry::send_version`]'s work, in its task.
     async fn send_version_here(
         &self,
-        name: &str,
+        name: &ApplicationName,
         version: NewVersion,
         sender: &User,
     ) -> Result<Sent, DbError> {
@@ -140,7 +141,7 @@ impl Registry {
                                a.serving_version
                              FROM applications a WHERE a.name = $1"
                         ),
-                        &[&name, &sender.id.as_str(), &sender.groups],
+                        &[&name.as_str(), &sender.id.as_str(), &sender.groups],
                     )
                     .await
                     .map_err(DbError::from)
@@ -208,7 +209,7 @@ impl Registry {
     /// Version recorded meanwhile has migrations it does not continue.
     async fn record(
         &self,
-        name: &str,
+        name: &ApplicationName,
         id: i64,
         version: NewVersion,
         sender: &str,
@@ -298,7 +299,7 @@ impl Registry {
         match sent {
             Ok(Some((generation, record))) => {
                 let serving = Serving {
-                    application: Arc::from(name),
+                    application: Arc::from(name.as_str()),
                     version: record.number,
                     bundle,
                     declared,
@@ -328,7 +329,7 @@ impl Registry {
     /// transaction of its own so that its COMMIT is sent only once it holds
     /// the row's lock: a switch still waiting for the lock when its answer
     /// is lost never lands, and one that lands after held the lock first.
-    pub async fn go_back(&self, name: &str, back: GoBack) -> Result<WentBack, DbError> {
+    pub async fn go_back(&self, name: &ApplicationName, back: GoBack) -> Result<WentBack, DbError> {
         let GoBack { from, to } = back;
         // No Version before `from`: nothing to go back to.
         let Some(to) = to else {
@@ -359,7 +360,7 @@ impl Registry {
                                 ORDER BY l.number DESC LIMIT 1) AS latest_migrations
                         FROM switched s
                         JOIN versions v ON v.application_id = s.id AND v.number = $3",
-                        &[&name, &from_stored, &to_stored],
+                        &[&name.as_str(), &from_stored, &to_stored],
                     )
                     .await?;
                 // What the switch answered is read before the commit: a
@@ -381,7 +382,7 @@ impl Registry {
                     .map(|m| m.name)
                     .collect();
                 let serving = Serving {
-                    application: Arc::from(name),
+                    application: Arc::from(name.as_str()),
                     version: to.get(),
                     bundle,
                     declared,
@@ -410,7 +411,11 @@ impl Registry {
 
     /// Why a go-back from `from` changed nothing: `from` serves (so there
     /// was no Version to go back to), or another does.
-    async fn not_gone_back(&self, name: &str, from: VersionNumber) -> Result<WentBack, DbError> {
+    async fn not_gone_back(
+        &self,
+        name: &ApplicationName,
+        from: VersionNumber,
+    ) -> Result<WentBack, DbError> {
         let row = self
             .database
             .pool()
@@ -418,7 +423,7 @@ impl Registry {
                 client
                     .query_opt(
                         "SELECT serving_version FROM applications WHERE name = $1",
-                        &[&name],
+                        &[&name.as_str()],
                     )
                     .await
                     .map_err(DbError::from)
@@ -441,7 +446,7 @@ impl Registry {
     /// there is no such Application.
     pub async fn versions(
         &self,
-        name: &str,
+        name: &ApplicationName,
         limit: u16,
     ) -> Result<Option<Vec<VersionRecord>>, DbError> {
         let limit = i64::from(limit);
@@ -462,7 +467,7 @@ impl Registry {
                               WHERE a.name = $1
                               ORDER BY v.number"
                         ),
-                        &[&name, &limit],
+                        &[&name.as_str(), &limit],
                     )
                     .await
                     .map_err(DbError::from)
@@ -483,7 +488,7 @@ impl Registry {
     /// The Version `number` of `name`, if there is one.
     pub async fn version(
         &self,
-        name: &str,
+        name: &ApplicationName,
         number: VersionNumber,
     ) -> Result<Option<VersionRecord>, DbError> {
         let Ok(number) = i32::try_from(number.get()) else {
@@ -503,7 +508,7 @@ impl Registry {
                               JOIN versions v ON v.application_id = a.id
                               WHERE a.name = $1 AND v.number = $2"
                         ),
-                        &[&name, &number],
+                        &[&name.as_str(), &number],
                     )
                     .await
                     .map_err(DbError::from)

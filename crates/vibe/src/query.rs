@@ -82,18 +82,18 @@ pub fn read<T: DeserializeOwned, E: serde::de::Error>(text: &str) -> Result<T, U
         declared: &declared,
     };
     serde_path_to_error::deserialize(named).map_err(|failed| {
-        let parameter = failed
-            .path()
-            .iter()
-            .next()
-            .and_then(|segment| match segment {
-                serde_path_to_error::Segment::Map { key } => declared
-                    .get()
-                    .iter()
-                    .find(|own| **own == key.as_str())
-                    .map(|own| (*own).to_owned()),
-                _ => None,
-            });
+        let parameter = failed.path().iter().next().and_then(|segment| {
+            // A step of the path is shown as text (a member's key as it
+            // is) and carried only when it is one of the names the type
+            // declares: so what is carried is the type's own word, never
+            // one the sender wrote.
+            let shown = segment.to_string();
+            declared
+                .get()
+                .iter()
+                .find(|own| **own == shown.as_str())
+                .map(|own| (*own).to_owned())
+        });
         Unread::Fields {
             error: failed.into_inner(),
             parameter,

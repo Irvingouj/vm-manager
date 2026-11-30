@@ -118,9 +118,7 @@ impl Answer {
             // views below have none.
             Err(_) => Self {
                 status: StatusCode::INTERNAL_SERVER_ERROR,
-                body: Bytes::from_static(
-                    br#"{"error":{"reason":"internal","message":"the answer could not be written"}}"#,
-                ),
+                body: Bytes::from_static(UNWRITABLE.as_bytes()),
             },
         }
     }
@@ -164,8 +162,15 @@ impl Answer {
     }
 }
 
+/// The body of the answer when an answer could not be written: a constant,
+/// because it is made when serializing failed. Its `reason` is
+/// [`RefusalReason::Internal`]'s word, held by a test.
+const UNWRITABLE: &str =
+    r#"{"error":{"reason":"internal","message":"the answer could not be written"}}"#;
+
 #[cfg(test)]
 mod tests {
+    use super::UNWRITABLE;
     use hyper::StatusCode;
     use serde::Serialize;
     use serde_json::json;
@@ -278,5 +283,12 @@ mod tests {
         );
         assert!(serde_json::from_value::<ErrorBody>(json!({"error": "text"})).is_err());
         assert!(serde_json::from_value::<ErrorBody>(json!({"error": {"message": "m"}})).is_err());
+    }
+
+    /// The constant body says the word of `RefusalReason::Internal`.
+    #[test]
+    fn the_unwritable_answer_names_the_internal_reason() {
+        let body: serde_json::Value = serde_json::from_str(UNWRITABLE).expect("JSON");
+        assert_eq!(body["error"]["reason"], RefusalReason::Internal.word());
     }
 }

@@ -64,6 +64,7 @@ use crate::own_db::{Migration, Problem};
 use crate::platform_db::{
     Cause, Connection, DatabaseAddress, DbError, FromRow, Ident, Verbatim, sql,
 };
+use crate::registry::ApplicationName;
 
 /// The folder of the project's test rows.
 const FOLDER: &str = "test-rows";
@@ -133,7 +134,7 @@ pub(super) struct Target<'a> {
     pub project: &'a Path,
     pub pg: &'a Pg,
     pub live: &'a Live,
-    pub application: &'a str,
+    pub application: &'a ApplicationName,
     /// The project's migrations: an own database made anew gets them all.
     pub migrations: &'a [Migration],
     pub who: &'a Who,
@@ -750,7 +751,7 @@ async fn load_standin(
 /// The Application's number in the local platform database.
 async fn application_number(
     live: &Live,
-    application: &str,
+    application: &ApplicationName,
     name: &str,
 ) -> Result<Option<i64>, Ending> {
     live.database
@@ -759,7 +760,7 @@ async fn application_number(
             client
                 .query_opt(
                     "SELECT id FROM applications WHERE name = $1",
-                    &[&application],
+                    &[&application.as_str()],
                 )
                 .await
                 .map_err(DbError::from)
@@ -812,7 +813,7 @@ async fn load_own(target: &Target<'_>, file: &RowsFile) -> Result<u64, Ending> {
     let request = format!("test-rows-{request_id}");
     let label = Label {
         user: "test-rows",
-        application: target.application,
+        application: target.application.as_str(),
         request: &request,
         actor: Some("application"),
     };
@@ -948,7 +949,7 @@ async fn remake(
             client
                 .query_one(
                     "SELECT coalesce(max(id), 0) + 1 AS next FROM change_history WHERE application = $1",
-                    &[&target.application],
+                    &[&target.application.as_str()],
                 )
                 .await
                 .and_then(|row| row.try_get("next"))

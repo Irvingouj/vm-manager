@@ -55,6 +55,7 @@ use super::postgres::Local;
 use super::{Reading, Wanted};
 use crate::hidden::HiddenText;
 use crate::open::Open;
+use crate::registry::ApplicationName;
 
 /// The file, in `.vibe/local/`.
 const FILE: &str = "dev.json";
@@ -156,7 +157,7 @@ struct Unreached;
 pub(super) fn write(
     local: &Local,
     port: u16,
-    application: &str,
+    application: &ApplicationName,
     secret: &ControlSecret,
 ) -> Result<(), WriteFailed> {
     let partial = local.dir.join(format!(
@@ -164,7 +165,7 @@ pub(super) fn write(
         crate::random::hex::<8>().map_err(|_| WriteFailed::NoRandomness(NoRandomness::System))?
     ));
     let text = serde_json::to_string(&ControlFile {
-        application: application.to_owned(),
+        application: application.as_str().to_owned(),
         port,
         // A copy made on purpose, once, to be written to the file.
         secret: secret.0.clone(),

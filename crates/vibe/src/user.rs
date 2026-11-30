@@ -97,11 +97,32 @@ impl<'de> Deserialize<'de> for UserId {
 /// they were first stated.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct User {
-    pub id: UserId,
+    /// The id as text, which the runner reads as text (`in_flight.user.id.clone()`
+    /// is the `String` of `RequestHead.user_id`, until the runner is retyped,
+    /// after #100). It is always a [`UserId`]'s: the struct has a private
+    /// member, so it is made only by [`User::new`], from a `UserId`, and
+    /// nothing outside this module can write another text into it by
+    /// building one (`structure_values` holds that nobody assigns the field).
+    pub id: String,
     pub groups: Vec<String>,
+    made_by_new: MadeByNew,
 }
 
+/// Why a `User` cannot be written as a struct literal outside this module.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MadeByNew;
+
 impl User {
+    /// A User of the proven `id` and `groups`.
+    #[must_use]
+    pub fn new(id: UserId, groups: Vec<String>) -> Self {
+        Self {
+            id: id.into_string(),
+            groups,
+            made_by_new: MadeByNew,
+        }
+    }
+
     /// The Groups' names as the Authorization decision takes them:
     /// borrowed, not copied.
     pub fn group_names(&self) -> Vec<&str> {
@@ -179,18 +200,12 @@ mod tests {
 
     #[test]
     fn a_user_is_in_the_groups_it_names_and_no_other() {
-        let user = User {
-            id: "ada".into(),
-            groups: vec!["builders".into(), "admins".into()],
-        };
+        let user = User::new("ada".into(), vec!["builders".into(), "admins".into()]);
         assert_eq!(user.group_names(), ["builders", "admins"]);
         assert!(user.is_in("admins"));
         assert!(!user.is_in("admin"));
         assert!(!user.is_in(""));
-        let nobody = User {
-            id: "bob".into(),
-            groups: Vec::new(),
-        };
+        let nobody = User::new("bob".into(), Vec::new());
         assert!(nobody.group_names().is_empty());
         assert!(!nobody.is_in("admins"));
     }

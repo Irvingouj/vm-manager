@@ -63,6 +63,7 @@ use crate::open::Open;
 
 use crate::log;
 use crate::platform_db::{DbError, FromRow, PlatformDatabase, all, column, rfc3339};
+use crate::registry::ApplicationName;
 use crate::runner::InFlight;
 
 /// Entries waiting for the writer. When full, an entry is dropped and
@@ -415,7 +416,11 @@ impl Logs {
 
     /// The entries of `application` that `query` asks for, oldest first,
     /// and the cursor `next`.
-    pub async fn read(&self, application: &str, query: &Query) -> Result<Page, DbError> {
+    pub async fn read(
+        &self,
+        application: &ApplicationName,
+        query: &Query,
+    ) -> Result<Page, DbError> {
         read(&self.database, application, query).await
     }
 }
@@ -424,7 +429,7 @@ impl Logs {
 /// let go of its [`Logs`] (the local run, once its writer has finished).
 pub async fn read(
     database: &PlatformDatabase,
-    application: &str,
+    application: &ApplicationName,
     query: &Query,
 ) -> Result<Page, DbError> {
     let limit = i64::from(query.limit);
@@ -448,7 +453,7 @@ pub async fn read(
                                        AND ($3::text IS NULL OR e.request = $3)
                                      ORDER BY e.id LIMIT $4"
                             ),
-                            &[&application, after, &request, &limit],
+                            &[&application.as_str(), after, &request, &limit],
                         )
                         .await
                 }
@@ -468,7 +473,7 @@ pub async fn read(
                                      ORDER BY e.id DESC LIMIT $3) newest
                                      ORDER BY id"
                             ),
-                            &[&application, &request, &limit],
+                            &[&application.as_str(), &request, &limit],
                         )
                         .await
                 }

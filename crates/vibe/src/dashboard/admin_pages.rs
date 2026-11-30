@@ -28,6 +28,7 @@ use crate::oplog::{LoggedEntry, Outcome};
 use crate::registry::{AdminApplication, DeclaredAccess};
 use crate::resources::ResourceKind;
 use crate::theme::{self, Icon, Layout, Mark, NoticeAttrs, Role};
+use authz::AccessLevel;
 
 type Answer = hyper::Response<http_body_util::Full<bytes::Bytes>>;
 
@@ -750,14 +751,11 @@ fn filter_form(typed: &Typed, error: Option<(&str, &str)>) -> Markup {
                             aria-invalid=[invalid("outcome").then_some("true")]
                             aria-describedby=[described("outcome")]
                         {
-                            @for (value, words) in [
-                                ("", "Any"),
-                                ("allowed", "Allowed"),
-                                ("refused", "Refused"),
-                                ("failed", "Failed"),
-                                ("unfinished", "Unfinished"),
-                            ] {
-                                option value=(value) selected[typed.outcome == value] { (words) }
+                            option value="" selected[typed.outcome.is_empty()] { "Any" }
+                            @for outcome in Outcome::ALL {
+                                option value=(outcome.word()) selected[typed.outcome == outcome.word()] {
+                                    (outcome_label(*outcome))
+                                }
                             }
                         }
                         (theme::chevron())
@@ -790,6 +788,25 @@ fn filter_form(typed: &Typed, error: Option<(&str, &str)>) -> Markup {
 }
 
 /// The mark of an outcome: its drawing, its colour and its word.
+/// An Access level's name as the page capitalizes it.
+fn level_label(level: AccessLevel) -> &'static str {
+    match level {
+        AccessLevel::Structure => "Structure",
+        AccessLevel::Read => "Read",
+        AccessLevel::Write => "Write",
+    }
+}
+
+/// An outcome's name as the page capitalizes it.
+fn outcome_label(outcome: Outcome) -> &'static str {
+    match outcome {
+        Outcome::Allowed => "Allowed",
+        Outcome::Refused => "Refused",
+        Outcome::Failed => "Failed",
+        Outcome::Unfinished => "Unfinished",
+    }
+}
+
 fn outcome_mark(outcome: Outcome) -> Markup {
     let (icon, word) = match outcome {
         Outcome::Allowed => (Icon::Check, "Allowed"),
@@ -937,8 +954,10 @@ fn entry_html(
                         // Its registered kind; a Storage operation tells its own
                         // when the Resource is no longer registered.
                         @let kind = kinds.get(resource).copied().or_else(|| {
-                            Some(entry.operation.as_str())
-                                .filter(|operation| operation.starts_with("storage."))
+                            // A word this program does not know (a newer
+                            // program's) names no kind.
+                            crate::oplog::Operation::of(&entry.operation)
+                                .filter(|operation| operation.is_storage())
                                 .map(|_| ResourceKind::Storage)
                         });
                         span {
@@ -1353,15 +1372,11 @@ fn grant_row(resource_name: &str, grant: &crate::resources::GrantEntry) -> Marku
 /// The form that sets a Grant on a Resource.
 fn grant_form(resource_name: &str, kind: ResourceKind, form: &GrantForm) -> Markup {
     let segment = theme::path_segment(resource_name);
-    let levels: &[(&str, &str)] = if kind == ResourceKind::Storage {
-        &[("read", "Read"), ("write", "Write")]
-    } else {
-        &[
-            ("structure", "Structure"),
-            ("read", "Read"),
-            ("write", "Write"),
-        ]
-    };
+    // The levels the kind takes, lowest first: the enum's own list.
+    let levels = AccessLevel::ALL
+        .iter()
+        .copied()
+        .filter(|level| crate::resources::level_allowed(kind, *level));
     let described = |help: &'static str, error: &'static str, words: Option<&str>| -> String {
         if words.is_some() {
             format!("{help} {error}")
@@ -1388,8 +1403,10 @@ fn grant_form(resource_name: &str, kind: ResourceKind, form: &GrantForm) -> Mark
                         aria-describedby=(described("access-help", "access-error", form.access_error.as_deref()))
                         aria-invalid=[form.access_error.is_some().then_some("true")]
                     {
-                        @for (value, words) in levels {
-                            option value=(value) selected[form.access.as_deref() == Some(*value)] { (words) }
+                        @for level in levels {
+                            option value=(level.word()) selected[form.access.as_deref() == Some(level.word())] {
+                                (level_label(level))
+                            }
                         }
                     }
                     (theme::chevron())
@@ -1512,9 +1529,10 @@ fn notice_html(changed: GrantNotice, group: &str) -> Markup {
 pub(crate) fn confirm_revoke(
     viewer: &Viewer<'_>,
     read: &crate::api::AdminResourcePage,
-    group: &str,
+    group: &crate::resources::Group,
     held: Option<&crate::resources::GrantEntry>,
 ) -> Answer {
+    let group = group.as_str();
     let name = read.name.as_str();
     let segment = theme::path_segment(name);
     let title = format!("Revoke {group} on {name}");
@@ -1805,7 +1823,13 @@ mod tests {
             granted_at: None,
         };
         for held in [Some(&held), None] {
-            let (_, html) = html_of(confirm_revoke(&odd_viewer(&user), &page, "staff", held)).await;
+            let (_, html) = html_of(confirm_revoke(
+                &odd_viewer(&user),
+                &page,
+                &crate::resources::Group::new("staff").expect("a group"),
+                held,
+            ))
+            .await;
             assert!(html.contains("a%20b%2F%22%3Cc"), "{html}");
             assert!(html.contains("a b/&quot;&lt;c"), "{html}");
             assert!(!html.contains(ODD), "{html}");
@@ -1893,10 +1917,7 @@ mod tests {
     const NEXT: &str = "b c&d\u{e9}";
 
     fn administrator() -> User {
-        User {
-            id: "ada".into(),
-            groups: vec![],
-        }
+        User::new("ada".into(), vec![])
     }
 
     #[tokio::test]

@@ -3,6 +3,7 @@ use std::sync::atomic::Ordering;
 
 use tokio_postgres::{Client, Config, Row};
 
+use crate::application_name::ApplicationName;
 use crate::credentials::{
     NotServed, Password as WhichPassword, open_own_password, seal_own_password,
 };
@@ -52,8 +53,8 @@ impl OwnDatabases {
     /// known one).
     pub(super) async fn replace_at_use(
         &self,
-        application: &str,
-    ) -> Result<Option<(Arc<str>, Arc<Known>)>, Problem> {
+        application: &ApplicationName,
+    ) -> Result<Option<(Arc<ApplicationName>, Arc<Known>)>, Problem> {
         let Some((name, held)) = self.unusable(application) else {
             return Ok(self.known(application));
         };
@@ -122,7 +123,7 @@ impl OwnDatabases {
             .await
             .map_err(|e| Problem::unavailable(steps::PASSWORDS_REPLACED, &e))?;
         log::report(&OwnDatabasePasswordsReplaced {
-            application,
+            application: application.as_str(),
             reason: held.problem.word(),
         });
         let known = Arc::new(Known::new(held.number, platform_password, runtime_password));
@@ -134,7 +135,7 @@ impl OwnDatabases {
         }
         self.unusable.write().remove(application);
         let known = Arc::clone(all.entry(name).or_insert(known));
-        Ok(Some((Arc::from(application), known)))
+        Ok(Some((Arc::new(application.clone()), known)))
     }
 
     /// Sets the two logging-in role passwords on the roles, as the
@@ -192,7 +193,11 @@ impl OwnDatabases {
 
     /// Creates the own database of `name` and its roles, or finishes what
     /// an earlier attempt left half done.
-    pub(super) async fn provision(&self, number: i64, name: &str) -> Result<Arc<Known>, Problem> {
+    pub(super) async fn provision(
+        &self,
+        number: i64,
+        name: &ApplicationName,
+    ) -> Result<Arc<Known>, Problem> {
         // The forgetting `forget` last did: a provisioning begun before one
         // must not put the own database back, its rows having been deleted.
         let generation = self.generation(name);
@@ -219,7 +224,7 @@ impl OwnDatabases {
                 .map_err(|e| Problem::unavailable(steps::RECORD_READY, &e))?;
             known.in_form.store(true, Ordering::Release);
             log::report(&OwnDatabaseCreated {
-                application: name,
+                application: name.as_str(),
                 database: &names.database,
             });
         }
@@ -234,7 +239,7 @@ impl OwnDatabases {
                 None => known,
             });
         }
-        let known = all.entry(Arc::from(name)).or_insert(known);
+        let known = all.entry(Arc::new(name.clone())).or_insert(known);
         Ok(Arc::clone(known))
     }
 
@@ -521,7 +526,12 @@ impl OwnDatabases {
     /// the migration role makes later; whatever in `vm` the migration role
     /// owns (the earlier form) taken over; the platform's schema `vm` made
     /// sure of, and the grants in it.
-    async fn set_up(&self, names: &Names, application: &str, known: &Known) -> Result<(), Problem> {
+    async fn set_up(
+        &self,
+        names: &Names,
+        application: &ApplicationName,
+        known: &Known,
+    ) -> Result<(), Problem> {
         let step = steps::PRIVILEGES;
         Problem::within(steps::SET_UP, SETUP_TIMEOUT, async {
             let mut connection = self.connect_platform(names, known).await?;
@@ -594,7 +604,7 @@ impl OwnDatabases {
     /// own database.
     pub(super) async fn ensure_form(
         &self,
-        application: &str,
+        application: &ApplicationName,
         known: &Known,
     ) -> Result<(), Problem> {
         if known.in_form.load(Ordering::Acquire) {
@@ -614,7 +624,7 @@ impl OwnDatabases {
     /// [`Self::ensure_form`], its turn already held.
     pub(super) async fn ensure_form_in_turn(
         &self,
-        application: &str,
+        application: &ApplicationName,
         known: &Known,
     ) -> Result<(), Problem> {
         if known.in_form.load(Ordering::Acquire) {
@@ -661,7 +671,7 @@ impl OwnDatabases {
                 .await
                 .map_err(|e| Problem::unavailable(steps::FORM_RECORD, &e))?;
             log::report(&OwnDatabaseBroughtToForm {
-                application,
+                application: application.as_str(),
                 database: &names.database,
                 form: FORM,
             });

@@ -16,7 +16,7 @@ use crate::throttle::Throttle;
 
 use super::connection::{Connection, HeldPools, Pools};
 use super::read_back::ReachRead;
-use super::{PendingLocation, ResourceKind, Resources};
+use super::{Group, PendingLocation, ResourceKind, Resources};
 
 /// A Resource being registered.
 #[derive(Debug)]
@@ -527,12 +527,12 @@ impl Resource {
 
     /// The Grant `group` holds, if any; `None` while memory does not know
     /// them.
-    pub fn grant_named(&self, group: &str) -> Option<Option<GrantEntry>> {
+    pub fn grant_named(&self, group: &Group) -> Option<Option<GrantEntry>> {
         match &*self.grants.read() {
             Grants::Known { grants, .. } => Some(
                 grants
-                    .get(group)
-                    .map(|granted| GrantEntry::of(group, granted)),
+                    .get(group.as_str())
+                    .map(|granted| GrantEntry::of(group.as_str(), granted)),
             ),
             Grants::LetGo => Some(None),
             Grants::Unknown { .. } => None,
@@ -543,18 +543,18 @@ impl Resource {
     /// already has a later revision for it, and the Resource's counter
     /// `revision`; over forgotten Grants it only raises `seen`, since a
     /// lost write may have gone further.
-    pub(super) fn install(&self, group: &str, granted: Granted, revision: i64) {
+    pub(super) fn install(&self, group: &Group, granted: Granted, revision: i64) {
         let mut grants = self.grants.write();
         match &mut *grants {
             Grants::Known {
                 grants,
                 revision: known,
             } => {
-                match grants.get_mut(group) {
+                match grants.get_mut(group.as_str()) {
                     Some(current) if current.revision >= granted.revision => {}
                     Some(current) => *current = granted,
                     None => {
-                        grants.insert(group.to_owned(), granted);
+                        grants.insert(group.as_str().to_owned(), granted);
                     }
                 }
                 *known = (*known).max(revision);
@@ -566,14 +566,14 @@ impl Resource {
 
     /// Takes what a revoke committed: `group` is gone, and the Resource's
     /// counter is `revision`; over forgotten Grants it only raises `seen`.
-    pub(super) fn uninstall(&self, group: &str, revision: i64) {
+    pub(super) fn uninstall(&self, group: &Group, revision: i64) {
         let mut grants = self.grants.write();
         match &mut *grants {
             Grants::Known {
                 grants,
                 revision: known,
             } => {
-                grants.remove(group);
+                grants.remove(group.as_str());
                 *known = (*known).max(revision);
             }
             Grants::Unknown { seen, .. } => *seen = (*seen).max(revision),
@@ -736,7 +736,7 @@ impl Drop for Unsettled<'_> {
 pub(super) struct GrantUnsettled<'a> {
     resources: &'a Resources,
     resource: &'a Resource,
-    group: &'a str,
+    group: &'a Group,
     /// `set` or `revoke`.
     asked: &'static str,
     access: Option<&'static str>,
@@ -748,7 +748,7 @@ impl<'a> GrantUnsettled<'a> {
     pub(super) fn new(
         resources: &'a Resources,
         resource: &'a Resource,
-        group: &'a str,
+        group: &'a Group,
         asked: &'static str,
         access: Option<&'static str>,
         by: Option<&'a str>,
@@ -784,7 +784,7 @@ impl Drop for GrantUnsettled<'_> {
             self.resources.write_failed(self.resource);
             log::report(&GrantUnsettledRecord {
                 resource: &self.resource.name,
-                group: self.group,
+                group: self.group.as_str(),
                 asked: self.asked,
                 access: self.access,
                 by: self.by,

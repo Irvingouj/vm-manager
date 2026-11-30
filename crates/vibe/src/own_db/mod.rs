@@ -88,6 +88,7 @@ use parking_lot::{Mutex, RwLock};
 use tokio::task::JoinSet;
 use tokio_postgres::{Client, GenericClient, Row};
 
+use crate::application_name::ApplicationName;
 use crate::credentials::{
     NotServed, Password as WhichPassword, Vault, is_sealed_own_password, open_own_password,
     seal_own_password,
@@ -281,6 +282,9 @@ async fn read_key(client: &impl GenericClient) -> Result<IdentityKey, Problem> {
 /// `name` (the Application's), `application_id`, `platform_password` and
 /// `runtime_password` hold them.
 struct StoredOwn {
+    /// Text: the edge. `load` makes it an `ApplicationName`, and leaves out
+    /// a row whose name fails the rule (no request can carry such a name, so
+    /// nothing could have asked for it).
     name: String,
     number: i64,
     platform: Option<String>,
@@ -336,7 +340,7 @@ fn key_of(parts: KeyParts) -> Result<IdentityKey, Problem> {
 /// The runtime pools held, with when each was last used.
 struct Pools {
     /// At most [`OWN_POOLS_HELD`].
-    held: HashMap<Arc<str>, Held>,
+    held: HashMap<Arc<ApplicationName>, Held>,
     clock: u64,
 }
 
@@ -365,17 +369,17 @@ pub struct OwnDatabases {
     /// that has had a Version, as the registry holds one serving Version
     /// per Application. Held only for a lookup or an insert, never across
     /// an await.
-    known: RwLock<HashMap<Arc<str>, Arc<Known>>>,
+    known: RwLock<HashMap<Arc<ApplicationName>, Arc<Known>>>,
     /// Every ready own database that is not served now (no key, a password
     /// that does not open), by Application, with the reason. One whose
     /// passwords do not open gets new ones at its next use and moves to
     /// `known`. Held only for a lookup or an insert, never across an await.
-    unusable: RwLock<HashMap<Arc<str>, Arc<Unusable>>>,
+    unusable: RwLock<HashMap<Arc<ApplicationName>, Arc<Unusable>>>,
     /// Each Application's forgetting, by name: a number that rises when
     /// [`OwnDatabases::forget`] lets it go, so that a provisioning or a
     /// replacement under way does not put it back into `known`. Held only
     /// for a check or a write, never across an await, and after `known`.
-    forgotten: Mutex<HashMap<Arc<str>, u64>>,
+    forgotten: Mutex<HashMap<Arc<ApplicationName>, u64>>,
     /// Held only to find, make or let go of a pool, never across an await.
     pools: Mutex<Pools>,
     /// The Versions being sent, each a task of its own so that it runs to
@@ -423,7 +427,7 @@ impl OwnDatabases {
             })
             .await?;
         let mut known = HashMap::with_capacity(rows.len());
-        let mut unusable: HashMap<Arc<str>, Arc<Unusable>> = HashMap::new();
+        let mut unusable: HashMap<Arc<ApplicationName>, Arc<Unusable>> = HashMap::new();
         for row in &rows {
             let StoredOwn {
                 name,
@@ -431,7 +435,9 @@ impl OwnDatabases {
                 platform: stored_platform,
                 runtime: stored_runtime,
             } = StoredOwn::from_row(row)?;
-            let name = name.as_str();
+            let Ok(name) = ApplicationName::shaped(&name) else {
+                continue;
+            };
             let opened = match &vault {
                 None => Opened::NoKey,
                 Some(vault) => {
@@ -448,26 +454,26 @@ impl OwnDatabases {
             match opened {
                 Opened::Values(platform_password, runtime_password) => {
                     known.insert(
-                        Arc::from(name),
+                        Arc::new(name.clone()),
                         Arc::new(Known::new(number, platform_password, runtime_password)),
                     );
                 }
                 Opened::NoKey => {
                     unusable.insert(
-                        Arc::from(name),
-                        unusable_of(name, number, NotServed::NoSecretKey),
+                        Arc::new(name.clone()),
+                        unusable_of(&name, number, NotServed::NoSecretKey),
                     );
                 }
                 Opened::Clear => {
                     unusable.insert(
-                        Arc::from(name),
-                        unusable_of(name, number, NotServed::NotSealed),
+                        Arc::new(name.clone()),
+                        unusable_of(&name, number, NotServed::NotSealed),
                     );
                 }
                 Opened::DoesNotOpen => {
                     unusable.insert(
-                        Arc::from(name),
-                        unusable_of(name, number, NotServed::DoesNotOpen),
+                        Arc::new(name.clone()),
+                        unusable_of(&name, number, NotServed::DoesNotOpen),
                     );
                 }
             }
@@ -621,7 +627,7 @@ enum Opened {
 }
 
 /// An own database held as not served, its record written at start.
-fn unusable_of(name: &str, number: i64, problem: NotServed) -> Arc<Unusable> {
+fn unusable_of(name: &ApplicationName, number: i64, problem: NotServed) -> Arc<Unusable> {
     let held = Arc::new(Unusable::new(number, problem));
     held.mention(name, log::Mention::Always);
     held
@@ -654,10 +660,10 @@ impl OwnDatabases {
             }
         };
         for row in &rows {
-            let Ok(name) = row.try_get::<_, &str>("name") else {
+            let Ok(name) = row.try_get::<_, ApplicationName>("name") else {
                 continue;
             };
-            let Some((_, known)) = self.known(name) else {
+            let Some((_, known)) = self.known(&name) else {
                 continue;
             };
             match Facts::from_row(row) {
@@ -665,9 +671,9 @@ impl OwnDatabases {
                     known.in_form.store(true, Ordering::Release);
                 }
                 _ => {
-                    if let Err(problem) = self.ensure_form(name, &known).await {
+                    if let Err(problem) = self.ensure_form(&name, &known).await {
                         log::report(&OwnDatabaseNotInForm {
-                            application: name,
+                            application: name.as_str(),
                             problem: problem.step(),
                         });
                     }
@@ -725,7 +731,7 @@ impl OwnDatabases {
     pub async fn prepare(
         &self,
         number: i64,
-        name: &str,
+        name: &ApplicationName,
         sender: &str,
         list: &[Migration],
     ) -> Result<(), Problem> {
@@ -749,7 +755,7 @@ impl OwnDatabases {
     /// [`OwnDatabases::prepare`] makes it again from nothing: its roles
     /// (which stay, by their names, and get new passwords), its database,
     /// the platform's schema and keys. Answers its number when it had one.
-    pub async fn forget(&self, application: &str) -> Result<Option<i64>, DbError> {
+    pub async fn forget(&self, application: &ApplicationName) -> Result<Option<i64>, DbError> {
         let Some(number) = self.let_go(application) else {
             return Ok(None);
         };
@@ -781,12 +787,12 @@ impl OwnDatabases {
     /// a provisioning or a replacement under way either put the own
     /// database back before this (and it is removed here) or sees the new
     /// number and does not.
-    fn let_go(&self, application: &str) -> Option<i64> {
+    fn let_go(&self, application: &ApplicationName) -> Option<i64> {
         let number = {
             let mut all = self.known.write();
             let held = self.unusable.write().remove(application);
             let mut forgotten = self.forgotten.lock();
-            let generation = forgotten.entry(Arc::from(application)).or_insert(0);
+            let generation = forgotten.entry(Arc::new(application.clone())).or_insert(0);
             *generation = generation.saturating_add(1);
             all.remove(application)
                 .map(|known| known.number)
@@ -805,14 +811,14 @@ impl OwnDatabases {
     /// not wait for it: after a write, a committed transaction or a Version
     /// was answered (blackbox/CONTRACT.md, "Shipping: When"). Nothing for an
     /// Application without an own database.
-    pub fn ship(&self, application: &str) {
+    pub fn ship(&self, application: &ApplicationName) {
         self.ask_shipment(application, Asked::Unawaited);
     }
 
     /// Whether `application` has a ready own database this program knows:
     /// one whose outbox [`OwnDatabases::ship_and_wait`] can ship, or one it
     /// holds as not served (no key, a password that does not open).
-    pub fn has_own_database(&self, application: &str) -> bool {
+    pub fn has_own_database(&self, application: &ApplicationName) -> bool {
         self.known(application).is_some() || self.unusable(application).is_some()
     }
 
@@ -821,7 +827,7 @@ impl OwnDatabases {
     /// `change_history`, `false` if the shipment failed or there is no own
     /// database. Before a read of the history; the caller bounds the wait
     /// (the shipment goes on by itself if it stops waiting).
-    pub async fn ship_and_wait(&self, application: &str) -> bool {
+    pub async fn ship_and_wait(&self, application: &ApplicationName) -> bool {
         match self.ask_shipment(application, Asked::Waited) {
             Some((known, Some(ticket))) => known.shipping.wait(ticket).await,
             _ => false,
@@ -833,7 +839,7 @@ impl OwnDatabases {
     /// is not delayed. Each own database has at most one task; they take
     /// turns of one batch ([`relay::AT_ONCE`] at once).
     pub fn ship_all(&self) {
-        let names: Vec<Arc<str>> = self.known.read().keys().map(Arc::clone).collect();
+        let names: Vec<Arc<ApplicationName>> = self.known.read().keys().map(Arc::clone).collect();
         for name in &names {
             self.ask_shipment(name, Asked::Unawaited);
         }
@@ -842,7 +848,11 @@ impl OwnDatabases {
     /// A request for a shipment, its task started unless one runs; the own
     /// database's state and, when [`Asked::Waited`] (a read's), the request's number
     /// to wait for it.
-    fn ask_shipment(&self, application: &str, asked: Asked) -> Option<(Arc<Known>, Option<u64>)> {
+    fn ask_shipment(
+        &self,
+        application: &ApplicationName,
+        asked: Asked,
+    ) -> Option<(Arc<Known>, Option<u64>)> {
         let (name, known) = self.known(application)?;
         let (ticket, start) = known.shipping.ask(asked);
         if !start {
@@ -877,12 +887,16 @@ impl OwnDatabases {
     /// capture compared with what is kept (blackbox/CONTRACT.md, "What
     /// something else changed") at its first use in this run, and then
     /// with a write whenever the last comparison is [`COMPARE_EVERY`] old.
-    pub async fn pool(&self, application: &str, level: Level) -> Option<Arc<executor::Pool>> {
+    pub async fn pool(
+        &self,
+        application: &ApplicationName,
+        level: Level,
+    ) -> Option<Arc<executor::Pool>> {
         match self.pool_for(application, level).await {
             Ok(pool) => pool,
             Err(problem) => {
                 log::report(&crate::executor::OwnDatabaseUnavailable {
-                    application,
+                    application: application.as_str(),
                     problem: problem.step(),
                 });
                 None
@@ -894,7 +908,7 @@ impl OwnDatabases {
     /// when the Application has no own database.
     pub async fn pool_for(
         &self,
-        application: &str,
+        application: &ApplicationName,
         level: Level,
     ) -> Result<Option<Arc<executor::Pool>>, Problem> {
         let (key, known) = match self.known(application) {
@@ -935,7 +949,7 @@ impl OwnDatabases {
         );
         let pool = Arc::new(
             executor::Pool::new(
-                Source::OwnDatabase(Arc::clone(&key)),
+                Source::OwnDatabase(Arc::from(key.as_str())),
                 Levels::Both,
                 target,
                 self.limits.clone(),
@@ -963,7 +977,7 @@ impl OwnDatabases {
     }
 
     /// The pool held for `application`, marked as just used.
-    fn held(&self, application: &str) -> Option<Arc<executor::Pool>> {
+    fn held(&self, application: &ApplicationName) -> Option<Arc<executor::Pool>> {
         let mut pools = self.pools.lock();
         pools.clock = pools.clock.saturating_add(1);
         let now = pools.clock;
@@ -986,14 +1000,17 @@ impl OwnDatabases {
         Ok(Arc::clone(known.key.get_or_init(|| Arc::new(read))))
     }
 
-    fn known(&self, application: &str) -> Option<(Arc<str>, Arc<Known>)> {
+    fn known(&self, application: &ApplicationName) -> Option<(Arc<ApplicationName>, Arc<Known>)> {
         self.known
             .read()
             .get_key_value(application)
             .map(|(name, known)| (Arc::clone(name), Arc::clone(known)))
     }
 
-    fn unusable(&self, application: &str) -> Option<(Arc<str>, Arc<Unusable>)> {
+    fn unusable(
+        &self,
+        application: &ApplicationName,
+    ) -> Option<(Arc<ApplicationName>, Arc<Unusable>)> {
         self.unusable
             .read()
             .get_key_value(application)
@@ -1003,7 +1020,7 @@ impl OwnDatabases {
     /// How many times `forget` has let `application` go: a provisioning or a
     /// replacement under way compares it before putting the own database
     /// back into memory.
-    fn generation(&self, application: &str) -> u64 {
+    fn generation(&self, application: &ApplicationName) -> u64 {
         self.forgotten.lock().get(application).copied().unwrap_or(0)
     }
 }
